@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Personal Career Agent Logo" width="128" />
+</p>
+
 # B2B RSI Agent
 
 融合 **[Linger](https://github.com/simplexai-labs/linger)** 与 **[Hermes Agent](https://github.com/NousResearch/hermes-agent)** 核心思路的轻量级 B2B Agent 框架，内置**从无参数进化到模型权重训练的三层 RSI（Recursive Self-Improvement，递归自我改进）飞轮**。
