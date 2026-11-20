@@ -1,0 +1,5 @@
+# 员工聊天记录及其衍生数据含个人信息，不入库
+data/raw/
+data/out/
+__pycache__/
+*.pyc
