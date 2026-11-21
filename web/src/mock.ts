@@ -7,6 +7,7 @@ import {
   type Agent,
   type ModelService,
   type Plugin,
+  type Skill,
   type ConvStatus,
   type FieldSpec,
   type Job,
@@ -137,27 +138,74 @@ const tools: ToolDef[] = [
   { type: "function", writes: true, function: { name: "schedule_interview", description: "登记面试或到站安排。", parameters: params({ date: { type: "string" }, time: { type: "string" }, location: { type: "string" } }, ["date", "location"]) } },
   { type: "function", writes: true, function: { name: "handoff_human", description: "转人工。", parameters: params({ reason: { type: "string" }, urgency: { type: "string", enum: ["low", "normal", "high"], default: "normal" } }, ["reason"]) } },
   { type: "function", writes: false, function: { name: "search_chat_history", description: "检索历史聊天记录中的相似问答。", parameters: params({ query: { type: "string" }, top_k: { type: "integer", default: 5 }, only_human: { type: "boolean", default: true } }, ["query"]) } },
+  { type: "function", writes: false, function: { name: "mcp_mcp-roster__query_shifts", description: "查询合作站点未来 7 天排班空缺。", parameters: params({ station: { type: "string", description: "站点名称" } }, ["station"]) } },
+];
+
+const skills: Skill[] = [
+  {
+    id: "interview-booking",
+    name: "预约站点面试",
+    description: "骑手确认岗位意向、询问怎么去站点或希望预约到站面试时使用",
+    enabled: true,
+    tools: ["check_job_available", "send_map_location", "schedule_interview", "contact_profile"],
+    body: "# 预约站点面试流程\n\n1. **核对基本条件**：确认骑手所在城市、常驻区县与意向班次，若有新增信息先调用 `contact_profile` 写入档案。\n2. **核实岗位名额**：调用 `check_job_available` 确认目标站点仍在招且有剩余名额。\n3. **发送站点定位**：确定具体岗位后，调用 `send_map_location` 发送站点地图卡片。\n4. **确认到站时间并登记**：商定具体日期与时段后，调用 `schedule_interview` 登记并将阶段更新为 `待面试`。\n5. **行前提醒**：提醒携带身份证原件，说明全程不收押金或报名费。\n",
+  },
+  {
+    id: "vehicle-deposit",
+    name: "电动车与押金解答",
+    description: "骑手询问自备车要求、站点租车费用、押金退还规则或遇到收费质疑时使用",
+    enabled: true,
+    tools: ["search_wiki", "contact_profile", "handoff_human"],
+    body: "# 电动车与押金解答流程\n\n1. **先给明确定心丸**：直接说明正式入职不收报名费、保证金或培训费，装备由站点免费配发。\n2. **查询政策细则**：调用 `search_wiki`（关键词 `押金` 或 `电动车`）核对最新 FAQ。\n3. **区分自备车与租车**：自备车无车辆押金（记 `has_ebike=true`）；站点租车按政策说明月租与可退车辆押金（记 `has_ebike=false`）。\n4. **收费异常升级**：遇到疑似私下收费或要求转账，提醒切勿转账并调用 `handoff_human`（`urgency=\"high\"`）。\n",
+  },
+  {
+    id: "complaint-handoff",
+    name: "薪资争议与投诉转接",
+    description: "骑手反映工资少发漏算、扣款异议、预支工资、工伤事故或情绪激动投诉时使用",
+    enabled: true,
+    tools: ["search_chat_history", "search_wiki", "handoff_human"],
+    body: "# 薪资争议与投诉转接流程\n\n1. **调取上下文**：先调用 `search_chat_history` 查看该骑手近期反映过的情况。\n2. **核实标准政策**：涉及结算发薪日或保险规则时调用 `search_wiki` 核对。\n3. **严守承诺红线**：不对扣款、补发金额或预支工资作口头承诺，简短口语表达理解。\n4. **高优转接人工**：调用 `handoff_human`（`urgency=\"high\"`）写清争议类型与诉求，告知已转交专员跟进。\n",
+  },
 ];
 
 const plugin = (fields: Partial<Plugin> & Pick<Plugin, "id" | "name" | "category" | "description">): Plugin => ({
   icon: "", version: "1.0", kind: "builtin", auth: "none", status: "enabled", config_schema: [], config: {}, tools: [], ...fields,
 });
 const pluginTools = (...names: string[]) => tools.filter((t) => names.includes(t.function.name)).map((t) => ({ ...t.function, writes: t.writes }));
-const connector = (id: string, name: string, category: string, description: string, auth: Plugin["auth"] = "oauth2") =>
-  plugin({ id, name, category, description, auth, kind: "connector", status: "needs_auth",
-    config_schema: auth === "api_key" ? [{ name: "api_key", label: "API Key", type: "password", secret: true, required: true }] : [] });
+const connector = (id: string, name: string, category: string, description: string, auth: Plugin["auth"] = "oauth2", config_schema?: Plugin["config_schema"]) =>
+  plugin({ id, name, category, description, auth, kind: "connector", status: auth === "none" ? "disabled" : "needs_auth",
+    config_schema: config_schema ?? (auth === "api_key" ? [{ name: "api_key", label: "API Key", type: "password", secret: true, required: true }] : []) });
 const plugins: Plugin[] = [
   plugin({ id: "knowledge", name: "招聘知识库", category: "knowledge", description: "检索通用文档和附近在招岗位。", tools: pluginTools("search_wiki") }),
-  plugin({ id: "riders", name: "骑手管理", category: "rider", description: "读取或更新档案，并将会话交给人工。", tools: pluginTools("contact_profile", "check_job_available", "schedule_interview") }),
-  plugin({ id: "messaging", name: "会话助手", category: "communication", description: "发送消息与检索历史沟通记录。", tools: pluginTools("send_message", "search_chat_history", "send_map_location") }),
+  plugin({ id: "riders", name: "骑手管理", category: "rider", description: "维护骑手档案、查看岗位名额并登记面试。", tools: pluginTools("contact_profile", "check_job_available", "schedule_interview") }),
+  plugin({ id: "messaging", name: "会话助手", category: "communication", description: "发送消息、定位卡片与检索历史沟通记录。", tools: pluginTools("send_message", "search_chat_history", "send_map_location") }),
   plugin({ id: "handoff", name: "转人工", category: "workflow", description: "提交会话和交接原因给人工客服。", tools: pluginTools("handoff_human") }),
   plugin({ id: "amap", name: "高德地图", category: "map", description: "查询地址与骑手到站点的距离。", status: "needs_auth", auth: "api_key", tools: pluginTools("amap_query"),
     config_schema: [{ name: "api_key", label: "API Key", type: "password", secret: true, required: true }] }),
   connector("google-calendar", "Google Calendar", "calendar", "查看日程空档与安排面试。"),
   connector("outlook", "Outlook", "email", "接入 Microsoft 365 邮箱和日历。"),
   connector("gmail", "Gmail", "email", "接入 Google 邮箱。"),
-  connector("feishu", "飞书", "channel", "接入飞书消息渠道。"),
-  connector("wecom", "企业微信", "channel", "接入企业微信消息渠道。", "api_key"),
+  plugin({ id: "web-channel", name: "网页会话", category: "channel", description: "接收和发送网页控制台的骑手会话消息。" }),
+  connector("feishu", "飞书", "channel", "接入飞书消息渠道。", "api_key", [
+    { name: "app_id", label: "App ID", type: "string", required: true },
+    { name: "app_secret", label: "App Secret", type: "password", secret: true, required: true },
+  ]),
+  connector("wecom", "企业微信", "channel", "接入企业微信消息渠道。", "api_key", [
+    { name: "corp_id", label: "企业 ID", type: "string", required: true },
+    { name: "secret", label: "应用 Secret", type: "password", secret: true, required: true },
+    { name: "agent_id", label: "应用 Agent ID", type: "string", required: true },
+  ]),
+  connector("qq-channel", "QQ", "channel", "QQ 消息渠道。开发中。", "none"),
+  connector("wechat-channel", "微信", "channel", "微信消息渠道。开发中。", "none"),
+  plugin({
+    id: "mcp-roster",
+    name: "站点排班 MCP",
+    kind: "mcp",
+    category: "mcp",
+    description: "MCP 工具服务器",
+    config: { transport: "http", url: "https://roster.internal.example/mcp", env: null },
+    tools: pluginTools("mcp_mcp-roster__query_shifts"),
+  }),
 ];
 
 const files = [
@@ -171,9 +219,9 @@ const models: ModelService[] = [
   { id: "cloud", label: "云端模型", base_url: "https://api.example.com/v1", model: "qwen-plus", supports_lora: false, loras: [], key_configured: true, key_source: "env" },
 ];
 const agents: Agent[] = [
-  { id: "recruiter", name: "招聘接待", avatar: "招", enabled: true, default: true, description: "解答入职问题，推荐附近在招岗位。", channels: ["web"], model: { provider: "local", model: "Qwen3-8B", lora: "rider-v1", temperature: 0.4 }, tools: tools.map((t) => t.function.name), conversations: 0, persona: "你是骑手招聘顾问。先询问常驻区县，再推荐合适的岗位。", playbook: "## 转人工\n\n- 合同、预支工资等问题交给站点负责人。\n- 确认骑手同意后，再提供面试安排。" },
-  { id: "followup", name: "面试跟进", avatar: "面", enabled: true, default: false, description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["contact_profile", "send_message"], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
-  { id: "trial", name: "岗前答疑", avatar: "岗", enabled: false, default: false, description: "回答健康证和装备相关问题。", channels: [], model: { provider: "local", model: "Qwen3-8B", lora: null, temperature: 0.4 }, tools: ["search_wiki"], conversations: 0, persona: "", playbook: "" },
+  { id: "recruiter", name: "招聘接待", avatar: "招", enabled: true, default: true, description: "解答入职问题，推荐附近在招岗位。", channels: ["web"], model: { provider: "local", model: "Qwen3-8B", lora: "rider-v1", temperature: 0.4 }, tools: tools.map((t) => t.function.name), skills: ["interview-booking", "vehicle-deposit"], conversations: 0, persona: "你是骑手招聘顾问。先询问常驻区县，再推荐合适的岗位。", playbook: "## 转人工\n\n- 合同、预支工资等问题交给站点负责人。\n- 确认骑手同意后，再提供面试安排。" },
+  { id: "followup", name: "面试跟进", avatar: "面", enabled: true, default: false, description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["contact_profile", "send_message"], skills: ["interview-booking"], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
+  { id: "trial", name: "岗前答疑", avatar: "岗", enabled: false, default: false, description: "回答健康证和装备相关问题。", channels: [], model: { provider: "local", model: "Qwen3-8B", lora: null, temperature: 0.4 }, tools: ["search_wiki"], skills: null, conversations: 0, persona: "", playbook: "" },
 ];
 const assignments = new Map([["c002", "followup"], ["c004", "followup"]]);
 const defaultAgent = () => agents.find((a) => a.default)!;
@@ -232,13 +280,68 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   const q = u.searchParams;
   let m: RegExpMatchArray | null;
 
+  if (p === "/api/skills") {
+    if (method === "GET") return skills.map(({ body: _b, ...s }) => structuredClone(s));
+    if (method === "POST") {
+      const name = String(body.name ?? "").trim();
+      if (!name) throw new ApiError(422, "技能名称不能为空");
+      const id = String(body.id || `skill-${crypto.randomUUID().slice(0, 6)}`).trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id)) throw new ApiError(422, `非法技能编号：${id}`);
+      if (skills.some((s) => s.id === id)) throw new ApiError(409, `技能已存在：${id}`);
+      const item: Skill = {
+        id,
+        name,
+        description: String(body.description ?? "").trim(),
+        enabled: body.enabled !== false,
+        tools: Array.isArray(body.tools) ? body.tools.map(String).filter(Boolean) : [],
+        body: String(body.body ?? ""),
+      };
+      skills.push(item);
+      emit({ type: "skill", skill_id: id });
+      return structuredClone(item);
+    }
+  }
+  if ((m = p.match(/^\/api\/skills\/([^/]+)$/))) {
+    const id = decodeURIComponent(m[1]);
+    const index = skills.findIndex((s) => s.id === id);
+    if (index < 0) throw new ApiError(404, `技能不存在：${id}`);
+    if (method === "GET") return structuredClone(skills[index]);
+    if (method === "PUT") {
+      const cur = skills[index];
+      const nextName = body.name !== undefined ? String(body.name).trim() : cur.name;
+      if (!nextName) throw new ApiError(422, "技能名称不能为空");
+      skills[index] = {
+        ...cur,
+        name: nextName,
+        description: body.description !== undefined ? String(body.description).trim() : cur.description,
+        enabled: body.enabled !== undefined ? Boolean(body.enabled) : cur.enabled,
+        tools: body.tools !== undefined && Array.isArray(body.tools) ? body.tools.map(String).filter(Boolean) : cur.tools,
+        body: body.body !== undefined ? String(body.body) : cur.body,
+      };
+      emit({ type: "skill", skill_id: id });
+      return structuredClone(skills[index]);
+    }
+    if (method === "DELETE") {
+      skills.splice(index, 1);
+      emit({ type: "skill", skill_id: id, deleted: true });
+      return { ok: true };
+    }
+  }
   if (p === "/api/plugins" && method === "GET") return structuredClone(plugins);
   if (p === "/api/plugins/mcp" && method === "POST") {
-    const mcp = plugin({ id: `mcp-${crypto.randomUUID().slice(0, 8)}`, name: body.name, kind: "mcp", category: "mcp",
-      description: body.transport === "http" ? body.url : body.command, config: { transport: body.transport } });
+    const mcp = plugin({
+      id: `mcp-${crypto.randomUUID().slice(0, 8)}`,
+      name: body.name,
+      kind: "mcp",
+      category: "mcp",
+      description: "MCP 工具服务器",
+      config: body.transport === "http"
+        ? { transport: "http", url: body.url, env: null }
+        : { transport: "stdio", command: body.command, args: body.args ?? [], env: body.env ? "***" : null },
+    });
     plugins.push(mcp);
     emit({ type: "plugin", id: mcp.id });
-    return mcp;
+    return structuredClone(mcp);
   }
   if ((m = p.match(/^\/api\/plugins\/([^/]+)(?:\/([^/]+))?$/))) {
     const index = plugins.findIndex((item) => item.id === decodeURIComponent(m![1]));
@@ -249,10 +352,27 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       if (item.kind !== "mcp") throw new ApiError(409, "只能删除 MCP 插件");
       plugins.splice(index, 1);
     } else if (action === "config") {
-      for (const field of item.config_schema) {
-        if (Object.prototype.hasOwnProperty.call(body.config, field.name)) {
-          const value = body.config[field.name];
-          item.config[field.name] = field.secret ? (value ? "***" : null) : value;
+      if (item.kind === "mcp") {
+        const cfg = body.config ?? {};
+        if (cfg.name) item.name = String(cfg.name).trim();
+        const transport = cfg.transport ?? item.config.transport;
+        if (transport === "http") {
+          item.config = { transport: "http", url: cfg.url ?? item.config.url, env: null };
+        } else {
+          const prevEnv = item.config.env;
+          const nextEnv = cfg.env === "" ? null : cfg.env ? "***" : prevEnv;
+          item.config = { transport: "stdio", command: cfg.command ?? item.config.command, args: cfg.args ?? item.config.args ?? [], env: nextEnv };
+        }
+        if (item.status !== "disabled") {
+          item.status = "enabled";
+          delete item.error;
+        }
+      } else {
+        for (const field of item.config_schema) {
+          if (Object.prototype.hasOwnProperty.call(body.config, field.name)) {
+            const value = body.config[field.name];
+            item.config[field.name] = field.secret ? (value ? "***" : null) : value;
+          }
         }
       }
     } else if (action === "enable") {
@@ -260,7 +380,9 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
         throw new ApiError(422, "请先填写连接配置");
       }
       item.status = "enabled";
+      delete item.error;
     } else if (action === "disable") {
+      if (item.id === "web-channel") throw new ApiError(409, "网页会话是内置渠道，不能停用");
       item.status = "disabled";
     } else if (action === "disconnect") {
       item.status = "needs_auth";
@@ -269,7 +391,8 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       item.status = "enabled";
       item.account = "recruiting@example.com";
       emit({ type: "plugin", id: item.id });
-      return { auth_url: `${location.origin}${location.pathname}${location.search}#/plugins/${item.id}` };
+      const target = item.category === "channel" ? "channels" : "plugins";
+      return { auth_url: `${location.origin}${location.pathname}${location.search}#/${target}/${item.id}` };
     }
     emit({ type: "plugin", id: item.id });
     return { ok: true };
@@ -280,7 +403,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     const { copy_from, ...fields } = body;
     const fresh: Agent = {
       ...defaultAgent(),
-      tools: [], channels: [], avatar: "", description: "", persona: "", playbook: "",
+      tools: [], skills: null, channels: [], avatar: "", description: "", persona: "", playbook: "",
       ...template,
       ...fields,
       id: `agent-${crypto.randomUUID().slice(0, 8)}`,
@@ -517,6 +640,10 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       const parts = String(args.text).split(/\n+/).filter(Boolean);
       parts.forEach((t) => push({ contact_id: cid, role: "human", kind: "text", text: t, meta: {} }));
       return { ok: true, result: { sent: true, contact_id: cid, bubbles: parts.length } };
+    }
+    if (name === "read_skill") {
+      const s = skills.find((x) => x.id === args.skill_id && x.enabled);
+      return s ? { ok: true, result: s } : { ok: false, error: `技能不存在或已停用：${args.skill_id ?? ""}` };
     }
     if (name === "search_wiki") return { ok: true, result: wiki.filter((w) => w.body.includes(args.query ?? "")).map((w) => ({ path: w.path, title: w.title })) };
     return { ok: true, result: { echo: args, contact_id: body.contact_id ?? null } };

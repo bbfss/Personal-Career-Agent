@@ -112,7 +112,7 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .page-wide { @apply max-w-[1180px]; }
   .page-heading { @apply mb-6 flex flex-wrap items-center justify-between gap-3; }
   .page-heading h1 { @apply text-2xl font-semibold tracking-tight; }
-  .page-tabs { @apply flex h-12 shrink-0 items-stretch gap-5 border-b border-line px-5 sm:gap-7 sm:px-8; }
+  .page-tabs { @apply flex h-12 shrink-0 items-stretch gap-5 overflow-x-auto whitespace-nowrap border-b border-line px-5 sm:gap-7 sm:px-8; }
   .page-tabs a { @apply flex items-center border-b-2 border-transparent text-[13px] font-medium text-muted hover:text-fg; }
   .page-tabs a[aria-current] { @apply border-primary text-fg; }
   .settings-form { @apply flex flex-col gap-7; }

@@ -90,15 +90,15 @@ def test_example_plugins_and_visibility(client, workspace):
 
     before = {"tools": ["search_wiki", "search_chat_history"]}
     ctx = ToolContext(client.state.ws, client.state.store, plugins=client.state.plugins)
-    assert {t["function"]["name"] for t in tools_for(ctx, before)} == set(before["tools"])
+    assert {t["function"]["name"] for t in tools_for(ctx, before)} == set(before["tools"]) | {"read_skill"}
     events = []
     client.state.store.subscribe(events.append)
     assert client.post("/api/plugins/knowledge/disable").json() == {"ok": True}
     assert plugins(client)["knowledge"]["tools"] == []
     assert "search_wiki" not in tool_names(client)
     assert not run_tool(client, "search_wiki", query="骑手")["ok"]
-    assert {t["function"]["name"] for t in tools_for(ctx, before)} == {"search_chat_history"}
-    assert {t["function"]["name"] for t in tools_for(ctx, {})} == tool_names(client)
+    assert {t["function"]["name"] for t in tools_for(ctx, before)} == {"search_chat_history", "read_skill"}
+    assert {t["function"]["name"] for t in tools_for(ctx, {})} == tool_names(client) | {"read_skill"}
 
     with TestClient(create_app()) as restarted:
         assert "search_wiki" not in tool_names(restarted)
@@ -348,9 +348,15 @@ def test_mcp_stdio_lifecycle_and_persistence(client, workspace):
         assert restarted.post(f"/api/plugins/{pid}/enable").status_code == 200
         second = run_tool(restarted, name, message="重连")["result"]["structuredContent"]
         assert second["calls"] == 1
+        assert restarted.patch(f"/api/plugins/{pid}/config", json={
+            "config": {"name": "Echo Renamed", "env": {"ECHO_PREFIX": "updated:"}},
+        }).status_code == 200
+        assert plugins(restarted)[pid]["name"] == "Echo Renamed"
+        third = run_tool(restarted, name, message="测试")["result"]["structuredContent"]
+        assert third["echo"] == "updated:测试" and third["calls"] == 1
         assert restarted.delete(f"/api/plugins/{pid}").status_code == 200
         with pytest.raises(ProcessLookupError):
-            os.kill(second["pid"], 0)
+            os.kill(third["pid"], 0)
         assert pid not in plugins(restarted) and name not in tool_names(restarted)
     assert pid not in json.loads((workspace / "data" / "secrets.json").read_text())["plugins"]
 

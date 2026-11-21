@@ -135,7 +135,7 @@ def init_workspace() -> Workspace:
     if not ws.root.exists():
         shutil.copytree(ROOT / "examples" / "workspace", ws.root)
         print(f"[server] 工作区 {ws.root} 不存在，已用 examples/workspace 的演示数据初始化")
-    for d in (ws.clients_dir, ws.files_dir, ws.wiki_dir):
+    for d in (ws.clients_dir, ws.files_dir, ws.wiki_dir, ws.skills_dir):
         d.mkdir(parents=True, exist_ok=True)
     return ws
 
@@ -244,7 +244,7 @@ def create_app() -> FastAPI:
     def agent_payload(a: dict, load: dict | None = None) -> dict:
         load = S.store.agent_load() if load is None else load
         out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "model", "tools",
-                                 "channels")}
+                                 "skills", "channels")}
         out["conversations"] = load.get(a["id"], 0) + (load.get(None, 0) if a["default"] else 0)
         for k in ("persona", "playbook"):
             if k in a:
@@ -257,7 +257,8 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"员工不存在：{aid}")
         return a
 
-    def check_agent_fields(fields: dict, previous_tools: list[str] | None = None) -> None:
+    def check_agent_fields(fields: dict, previous_tools: list[str] | None = None,
+                           previous_skills: list[str] | None = None) -> None:
         tools = fields.get("tools") or []
         if isinstance(tools, str):
             tools = [t.strip() for t in tools.split(",") if t.strip()]
@@ -268,6 +269,17 @@ def create_app() -> FastAPI:
             bad = [t for t in tools if t.strip() and t.strip() not in known]
             if bad:
                 raise HTTPException(422, f"没有这些工具：{', '.join(bad)}；可用：{', '.join(sorted(known))}")
+        if "skills" in fields and fields["skills"] is not None:
+            skills = fields["skills"]
+            if isinstance(skills, str):
+                skills = [s.strip() for s in skills.split(",") if s.strip()]
+            if not isinstance(skills, list) or any(not isinstance(s, str) for s in skills):
+                raise HTTPException(422, "skills 需要是技能 ID 列表")
+            if skills:
+                known_skills = {s["id"] for s in S.ws.skills()}.union(previous_skills or ())
+                bad_skills = [s for s in skills if s.strip() and s.strip() not in known_skills]
+                if bad_skills:
+                    raise HTTPException(422, f"没有这些技能：{', '.join(bad_skills)}")
         m = fields.get("model")
         if isinstance(m, dict) and m.get("provider"):
             prov = S.models.get(m["provider"])
@@ -539,9 +551,9 @@ def create_app() -> FastAPI:
     def patch_agent(aid: str, body: dict[str, Any] = Body(...)):
         cur = get_agent_or_404(aid)
         if isinstance(body.get("model"), dict):
-            check_agent_fields({**body, "model": {**cur["model"], **body["model"]}}, cur["tools"])
+            check_agent_fields({**body, "model": {**cur["model"], **body["model"]}}, cur["tools"], cur["skills"])
         else:
-            check_agent_fields(body, cur["tools"])
+            check_agent_fields(body, cur["tools"], cur["skills"])
         try:
             a = S.staff.update(aid, body)
         except KeyError:
@@ -657,6 +669,58 @@ def create_app() -> FastAPI:
     @app.get("/api/wiki/search")
     def wiki_search(q: str, top_k: int = Query(5, ge=1, le=20)):
         return call_tool(ctx("human"), "search_wiki", {"query": q, "top_k": top_k})
+
+    # ---- 技能（Skills） ----
+    @app.get("/api/skills")
+    def list_skills():
+        return S.ws.skills(full=False)
+
+    @app.get("/api/skills/{skill_id:path}")
+    def get_skill(skill_id: str):
+        try:
+            item = S.ws.skill(skill_id)
+        except ValueError as e:
+            raise HTTPException(404, str(e)) from None
+        if item is None:
+            raise HTTPException(404, f"技能不存在：{skill_id}")
+        return item
+
+    @app.post("/api/skills")
+    def create_skill(body: dict[str, Any] = Body(...)):
+        raw_id = str(body.get("id") or "").strip()
+        skill_id = raw_id or f"skill-{secrets.token_hex(3)}"
+        try:
+            item = S.ws.create_skill(skill_id, body)
+        except FileExistsError as e:
+            raise HTTPException(409, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        S.store.publish({"type": "skill", "skill_id": item["id"]})
+        return item
+
+    @app.put("/api/skills/{skill_id:path}")
+    def put_skill(skill_id: str, body: dict[str, Any] = Body(...)):
+        try:
+            S.ws.skill_path(skill_id)
+        except ValueError as e:
+            raise HTTPException(404, str(e)) from None
+        try:
+            item = S.ws.update_skill(skill_id, body)
+        except KeyError:
+            raise HTTPException(404, f"技能不存在：{skill_id}") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        S.store.publish({"type": "skill", "skill_id": skill_id})
+        return item
+
+    @app.delete("/api/skills/{skill_id:path}")
+    def delete_skill(skill_id: str):
+        try:
+            S.ws.delete_skill(skill_id)
+        except (KeyError, ValueError):
+            raise HTTPException(404, f"技能不存在：{skill_id}") from None
+        S.store.publish({"type": "skill", "skill_id": skill_id, "deleted": True})
+        return {"ok": True}
 
     # ---- 工具 ----
     @app.get("/api/tools")

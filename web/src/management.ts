@@ -1,12 +1,35 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errText, loadConvs, onEvent, onReconnect, type AgentSummary, type Plugin } from "./core";
+import { api, errText, loadConvs, onEvent, onReconnect, type AgentSummary, type Plugin, type SkillSummary } from "./core";
 
 export const CHANNELS = [
   { id: "web", name: "网页", connected: true },
   { id: "feishu", name: "飞书", connected: false },
+  { id: "wecom", name: "企业微信", connected: false },
   { id: "qq", name: "QQ", connected: false },
   { id: "wechat", name: "微信", connected: false },
 ];
+
+export function useSkills() {
+  const [skills, setSkills] = useState<SkillSummary[]>();
+  const [error, setError] = useState("");
+  const reload = useCallback(async () => {
+    try {
+      setSkills(await api.skills());
+      setError("");
+    } catch (e) {
+      setError(errText(e));
+    }
+  }, []);
+  useEffect(() => {
+    void reload();
+    const onReturn = () => { if (document.visibilityState === "visible") void reload(); };
+    document.addEventListener("visibilitychange", onReturn);
+    const off = onEvent((event) => { if (event.type === "skill") void reload(); });
+    const offReconnect = onReconnect(reload);
+    return () => { document.removeEventListener("visibilitychange", onReturn); off(); offReconnect(); };
+  }, [reload]);
+  return { skills, error, reload };
+}
 
 export function usePlugins() {
   const [plugins, setPlugins] = useState<Plugin[]>();

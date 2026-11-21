@@ -1,14 +1,14 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ArrowLeft, Bot, ChevronDown, ChevronRight, Plus } from "lucide-react";
-import { api, emit, type Agent, type AgentModel, type AgentSummary, type ModelService, type ModelTest, type Plugin } from "../core";
-import { CHANNELS, usePlugins } from "../management";
+import { api, emit, type Agent, type AgentModel, type AgentSummary, type ModelService, type ModelTest, type Plugin, type SkillSummary } from "../core";
+import { CHANNELS, usePlugins, useSkills } from "../management";
 import { Avatar, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast } from "../ui";
 import { Field } from "./Inbox";
 
 const emptyAgent: Agent = {
   id: "", name: "", avatar: "", description: "", enabled: true, default: false,
   model: { provider: null, model: null, lora: null, temperature: null },
-  tools: [], channels: [], persona: "", playbook: "", conversations: 0,
+  tools: [], skills: null, channels: [], persona: "", playbook: "", conversations: 0,
 };
 
 export default function Agents({ routeId, agents, error, refresh }: {
@@ -60,6 +60,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<ModelTest>();
   const pluginData = usePlugins();
+  const skillData = useSkills();
   const dirty = draft !== saved;
 
   const load = () => {
@@ -200,6 +201,12 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
             <Prompt label="接待规则" text={draft.playbook} onChange={(text) => update("playbook", text)} />
           </section>
           <section>
+            <h2>可用技能</h2>
+            {skillData.error ? <p role="alert" className="text-danger">{skillData.error} <button type="button" className="btn-outline" onClick={skillData.reload}>重试</button></p>
+              : !skillData.skills ? <Spinner />
+              : <AvailableSkills skills={skillData.skills} value={draft.skills ?? null} onChange={(v) => update("skills", v)} />}
+          </section>
+          <section>
             <h2>可用插件</h2>
             {pluginData.error ? <p role="alert" className="text-danger">{pluginData.error} <button type="button" className="btn-outline" onClick={pluginData.reload}>重试</button></p>
               : !pluginData.plugins ? <Spinner />
@@ -230,6 +237,49 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
         </div>
       </Modal>
     </div>
+  );
+}
+
+function AvailableSkills({ skills, value, onChange }: { skills: SkillSummary[]; value: string[] | null; onChange: (value: string[] | null) => void }) {
+  const enabledIds = skills.filter((s) => s.enabled).map((s) => s.id);
+  const all = value === null;
+  const selected = all ? enabledIds : value;
+  if (!skills.length) return <p className="text-muted">暂无业务技能，<a className="text-primary underline" href={href("skills", "new")}>去创建</a>。</p>;
+  return (
+    <>
+      <label className="check-row">
+        <input type="checkbox" checked={all} onChange={(e) => onChange(e.target.checked ? null : enabledIds)} />
+        使用所有已启用技能
+      </label>
+      <div className="divide-y divide-line">
+        {skills.map((s) => {
+          const checked = selected.includes(s.id);
+          return (
+            <div key={s.id} className="flex items-start gap-2.5 py-2">
+              <input
+                type="checkbox"
+                id={`agent-skill-${s.id}`}
+                className="mt-1 h-4 w-4 shrink-0"
+                checked={checked}
+                disabled={all || !s.enabled}
+                onChange={(e) => {
+                  const next = e.target.checked ? [...new Set([...selected, s.id])] : selected.filter((x) => x !== s.id);
+                  onChange(next);
+                }}
+              />
+              <label htmlFor={`agent-skill-${s.id}`} className="min-w-0 flex-1 cursor-pointer">
+                <span className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{s.name}</span>
+                  {!s.enabled && <span className="quiet-badge">已停用</span>}
+                </span>
+                {s.description && <span className="mt-0.5 block text-2xs text-muted">{s.description}</span>}
+              </label>
+              <a href={href("skills", s.id)} className="shrink-0 text-2xs text-muted hover:text-primary">查看</a>
+            </div>
+          );
+        })}
+      </div>
+    </>
   );
 }
 

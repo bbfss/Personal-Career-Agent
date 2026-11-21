@@ -28,7 +28,7 @@ DEFAULT_PERSONA = """你是骑手招聘站点的招聘客服，正在微信上�
 - 对方情绪激动、投诉、要谈特殊待遇，或问题超出你能回答的范围时，转人工。
 - 你最后输出的文字会自动发给当前骑手，一般不需要再调 send_message；不要在回复里描述自己做了什么（如“已经发过去了”“已记录”）。"""
 
-FIELDS = ("id", "name", "avatar", "enabled", "description", "default", "model", "tools", "channels")
+FIELDS = ("id", "name", "avatar", "enabled", "description", "default", "model", "tools", "skills", "channels")
 MODEL_KEYS = ("provider", "model", "lora", "temperature")
 _lock = threading.RLock()
 
@@ -65,11 +65,18 @@ def _model(v: Any) -> dict[str, Any]:
     return out
 
 
+def _skills(v: Any) -> list[str] | None:
+    if v is None:
+        return None
+    return _str_list(v, "skills")
+
+
 def _normalize(aid: str, raw: dict[str, Any]) -> dict[str, Any]:
     return {"id": aid, "name": str(raw.get("name") or aid), "avatar": str(raw.get("avatar") or "🤖"),
             "enabled": raw.get("enabled", True) is not False, "description": str(raw.get("description") or ""),
             "default": bool(raw.get("default", False)), "model": _model(raw.get("model")),
-            "tools": _str_list(raw.get("tools"), "tools"), "channels": _str_list(raw.get("channels"), "channels")}
+            "tools": _str_list(raw.get("tools"), "tools"), "skills": _skills(raw.get("skills")),
+            "channels": _str_list(raw.get("channels"), "channels")}
 
 
 class Staff:
@@ -92,7 +99,7 @@ class Staff:
     def _write(self, a: dict[str, Any]) -> None:
         d = self._path(a["id"])
         d.mkdir(parents=True, exist_ok=True)
-        meta = {k: a[k] for k in FIELDS}
+        meta = {k: a[k] for k in FIELDS if k != "skills" or a.get("skills") is not None}
         (d / "agent.yaml").write_text(yaml.safe_dump(meta, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
     def _text(self, aid: str, name: str) -> str:
@@ -154,6 +161,8 @@ class Staff:
                 a["model"] = _model({**a["model"], **(v or {})}) if isinstance(v, dict) or v is None else _model(v)
             elif k in ("tools", "channels"):
                 a[k] = _str_list(v, k)
+            elif k == "skills":
+                a["skills"] = _skills(v)
             elif k in ("enabled", "default"):
                 a[k] = bool(v)
             elif k in ("name", "avatar", "description"):

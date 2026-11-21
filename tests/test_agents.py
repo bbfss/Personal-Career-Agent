@@ -17,7 +17,7 @@ from core.store import Store
 from core.tools import ToolContext
 
 ROOT = Path(__file__).resolve().parent.parent
-AGENT_KEYS = {"id", "name", "avatar", "enabled", "description", "default", "model", "tools", "channels",
+AGENT_KEYS = {"id", "name", "avatar", "enabled", "description", "default", "model", "tools", "skills", "channels",
               "conversations"}
 MODEL_KEYS = {"id", "label", "base_url", "model", "supports_lora", "loras", "key_configured", "key_source"}
 
@@ -139,7 +139,9 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     res = agent.run_turn(ctx_of(client, "demo-r003"), "demo-r003", force=True)
     assert res["ok"] and res["agent_id"] == "laozhan"
     call = seen[-1]
-    assert {t["function"]["name"] for t in call["tools"]} == {"search_wiki", "search_chat_history", "handoff_human"}
+    assert {t["function"]["name"] for t in call["tools"]} == {
+        "search_wiki", "search_chat_history", "handoff_human", "read_skill",
+    }
     assert call["target"].model == "rider-aftersales-v1" and call["target"].base_model == "Qwen/Qwen2.5-7B-Instruct"
     assert call["target"].base_url == "http://127.0.0.1:8000/v1"
     persona = client.get("/api/agents/laozhan").json()["persona"]
@@ -158,7 +160,7 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
 
     # 草稿：白名单 ∩ 只读
     agent.draft_reply(ctx_of(client, "demo-r003"), "demo-r003")
-    assert {t["function"]["name"] for t in seen[-1]["tools"]} == {"search_wiki", "search_chat_history"}
+    assert {t["function"]["name"] for t in seen[-1]["tools"]} == {"search_wiki", "search_chat_history", "read_skill"}
 
     # 员工停用：不自动回复
     client.patch("/api/agents/laozhan", json={"enabled": False})

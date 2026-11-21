@@ -14,7 +14,7 @@ from plugins.messaging.send_message import markdown_issue
 
 from . import llm
 from .agents import DEFAULT_PERSONA, Staff
-from .tools import ToolContext, call_tool, load_tools
+from .tools import READ_SKILL_TOOL, ToolContext, call_tool, load_tools
 
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 6
@@ -22,7 +22,7 @@ log = logging.getLogger(__name__)
 INTERNAL_REPLY = re.compile(
     r"<\s*/?\s*think\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
     r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|contact_profile|search_wiki|"
-    r"send_message|send_map_location|check_job_available)\b", re.I | re.M)
+    r"send_message|send_map_location|check_job_available|read_skill)\b", re.I | re.M)
 
 
 # ---- AI 员工与模型 ----
@@ -46,11 +46,24 @@ def can_auto_reply(ctx: ToolContext, contact_id: str) -> bool:
     return staff["enabled"] and target_of(ctx, staff).usable
 
 
+def skills_for(ctx: ToolContext, staff: dict[str, Any]) -> list[dict[str, Any]]:
+    enabled = ctx.workspace.skills(enabled_only=True, full=False)
+    allow = staff.get("skills")
+    if allow is None:
+        return enabled
+    allow_set = set(allow)
+    return [s for s in enabled if s["id"] in allow_set]
+
+
 def tools_for(ctx: ToolContext, staff: dict[str, Any], read_only: bool = False) -> list[dict[str, Any]]:
     allow = set(staff.get("tools") or [])
-    tools = ctx.plugins.available() if ctx.plugins is not None else load_tools()
-    return [t.schema() for t in tools.values()
-            if (not allow or t.name in allow) and not (read_only and t.writes)]
+    tools = (ctx.plugins.available() if ctx.plugins is not None
+             else {k: v for k, v in load_tools().items() if k != READ_SKILL_TOOL.name})
+    out = [t.schema() for t in tools.values()
+           if (not allow or t.name in allow) and not (read_only and t.writes)]
+    if skills_for(ctx, staff):
+        out.append(READ_SKILL_TOOL.schema())
+    return out
 
 
 def _with_meta(ctx: ToolContext, meta: dict[str, Any]) -> ToolContext:
@@ -84,9 +97,23 @@ def profile_summary(ctx: ToolContext, contact_id: str) -> str:
     return text
 
 
+def skills_prompt(ctx: ToolContext, staff: dict[str, Any]) -> str:
+    items = skills_for(ctx, staff)
+    if not items:
+        return ""
+    lines = [f"- {s['id']}（{s['name']}）：{s['description'] or '按需调用 read_skill 查看详细步骤'}" for s in items]
+    return ("可用业务技能目录（遇到匹配场景时，先调用 read_skill(skill_id) 加载完整 SOP 步骤，再调用底座工具或回复）：\n"
+            + "\n".join(lines))
+
+
 def system_prompt(ctx: ToolContext, contact_id: str, staff: dict[str, Any] | None = None) -> str:
     staff = staff or staff_of(ctx, contact_id)
-    parts = [staff.get("persona") or DEFAULT_PERSONA, staff.get("playbook") or "", profile_summary(ctx, contact_id)]
+    parts = [
+        staff.get("persona") or DEFAULT_PERSONA,
+        staff.get("playbook") or "",
+        skills_prompt(ctx, staff),
+        profile_summary(ctx, contact_id),
+    ]
     return "\n\n".join(p for p in parts if p)
 
 
@@ -256,6 +283,8 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
         if not force and not staff["enabled"]:
             return {"ok": True, "skipped": "agent_disabled", "agent_id": staff["id"]}
         target = target_of(ctx, staff)
+        allowed_skills = {s["id"] for s in skills_for(ctx, staff)}
+        ctx = replace(ctx, config={**ctx.config, "allowed_skills": allowed_skills})
         ctx = _with_meta(ctx, {"agent_id": staff["id"], **target.meta()})
         tools = tools_for(ctx, staff)
         prompt = system_prompt(ctx, contact_id, staff)
@@ -277,8 +306,9 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
 
 def draft_reply(ctx: ToolContext, contact_id: str) -> str:
     """给人工“AI 帮写”：只用只读工具，不写事件、不发送。"""
-    ctx = replace(ctx, contact_id=contact_id, actor="agent")
     staff = staff_of(ctx, contact_id)
+    allowed_skills = {s["id"] for s in skills_for(ctx, staff)}
+    ctx = replace(ctx, contact_id=contact_id, actor="agent", config={**ctx.config, "allowed_skills": allowed_skills})
     sys = (system_prompt(ctx, contact_id, staff)
            + "\n\n现在由人工客服接待，你只负责为人工客服起草下一条回复，直接给出要发的内容，不要解释。")
     messages = [{"role": "system", "content": sys}, *history(ctx, contact_id)]
