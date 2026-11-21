@@ -20,6 +20,29 @@ type ProfileProps = {
   onDelete?: () => void;
 };
 
+export function resolveAgent(agents: readonly AgentSummary[] = [], agentId?: string | null) {
+  return (agentId ? agents.find((a) => a.id === agentId) : undefined) ?? agents.find((a) => a.default);
+}
+
+export function useAssignAgent(id: string | undefined, agents: readonly AgentSummary[], onChange: (c: Contact) => void) {
+  const [assigning, setAssigning] = useState(false);
+  const assign = async (agentId: string) => {
+    const agent = agents.find((candidate) => candidate.id === agentId);
+    if (!id || !agent || assigning) return;
+    setAssigning(true);
+    try {
+      onChange(await api.assignAgent(id, agent.id));
+      emit({ type: "conversation", contact_id: id, agent_id: agent.id });
+      toast(`已改派给${agent.name}`, "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setAssigning(false);
+    }
+  };
+  return { assign, assigning };
+}
+
 export default function Profile({ contact, onChange, onClose, agents = [], onAssign, onStatus, actionBusy, onMessage, onDelete }: ProfileProps) {
   const [pane, setPane] = useState<"profile" | "assistant">("profile");
   const [queriedJobs, setQueriedJobs] = useState(false);
@@ -31,6 +54,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   const [drafting, setDrafting] = useState(false);
   const [draftError, setDraftError] = useState("");
   const [copied, setCopied] = useState(false);
+  const { assign: defaultAssign, assigning } = useAssignAgent(contact?.id, agents, onChange);
   const fields = useRef<HTMLDetailsElement>(null);
   const interview = useRef<HTMLDetailsElement>(null);
   const info = useRef<HTMLDetailsElement>(null);
@@ -43,7 +67,9 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   const interviewLocation = String(meta.interview_location ?? "");
   const tags = contact.schema.find((spec) => spec.name === "tags");
   const fieldGroups = contact.schema.filter((spec) => !PRIMARY_FIELDS.has(spec.name) && !APPOINTMENT_FIELDS.has(spec.name) && spec.name !== "tags");
-  const owner = agents.find((a) => a.id === conversation.agent_id) ?? agents.find((a) => a.default);
+  const owner = resolveAgent(agents, conversation.agent_id);
+  const assignAgent = onAssign ?? defaultAssign;
+  const busy = actionBusy || assigning;
   const show = (target: HTMLDetailsElement | null, focus = false) => {
     if (!target) return;
     target.open = true;
@@ -141,14 +167,14 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
             <GroupTitle>会话操作</GroupTitle>
             <dl className="px-4 pb-3 text-[13px]">
               <Property label="负责员工">
-                {onAssign && agents.length ? <select aria-label="负责的 AI 员工" className="input h-7 cursor-pointer border-transparent bg-transparent px-1.5 hover:border-line" disabled={actionBusy}
-                  value={owner?.id ?? ""} onChange={(event) => onAssign(event.target.value)}>
+                {agents.length ? <select aria-label="负责的 AI 员工" className="input h-7 cursor-pointer border-transparent bg-transparent px-1.5 hover:border-line" disabled={busy}
+                  value={owner?.id ?? ""} onChange={(event) => assignAgent(event.target.value)}>
                   {!owner && <option value="">未分配</option>}
                   {agents.filter((a) => a.enabled || a.id === owner?.id).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                </select> : owner?.name ?? conversation.agent_id ?? "未分配"}
+                </select> : owner?.name ?? "未分配"}
               </Property>
               <Property label="状态">
-                {onStatus ? <select aria-label="状态" className="input h-7 cursor-pointer border-transparent bg-transparent px-1.5 hover:border-line" value={conversation.status} disabled={actionBusy}
+                {onStatus ? <select aria-label="状态" className="input h-7 cursor-pointer border-transparent bg-transparent px-1.5 hover:border-line" value={conversation.status} disabled={busy}
                   onChange={(event) => onStatus(event.target.value as ConvStatus)}>
                   {Object.entries(STATUS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select> : STATUS[conversation.status]}

@@ -35,6 +35,10 @@ export function useContact(id: string) {
     const offReconnect = onReconnect(soon);
     const off = onEvent((e) => {
       if (e.type === "message") return;
+      if (e.type === "agent") {
+        if (e.deleted) soon();
+        return;
+      }
       // 新建或关闭（resolved）转人工都重新拉档案，横幅以服务端的 handoffs 为准
       if (e.type === "handoff") {
         if (handoffContact(e) === id) soon();

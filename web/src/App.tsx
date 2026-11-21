@@ -371,7 +371,7 @@ export default function App() {
               }
             >
               {route.page === "inbox" && <Inbox routeId={route.id} agents={agents} desktopFilters={!collapsed} />}
-              {route.page === "contacts" && <Contacts routeId={route.id} />}
+              {route.page === "contacts" && <Contacts routeId={route.id} agents={agents} />}
               {route.page === "jobs" && <Jobs routeId={route.id} />}
               {route.page === "wiki" && <Wiki routeId={route.id} />}
               {route.page === "agents" && <Agents routeId={route.id} agents={agents} error={agentError} refresh={refresh} />}

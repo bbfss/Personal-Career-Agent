@@ -1,7 +1,7 @@
 // 骑手档案页：全部骑手表格 + 右侧档案；设置页
 import { useEffect, useMemo, useState } from "react";
 import { Search, Users } from "lucide-react";
-import { apiBase, envApiBase, onConn, probeHealth, saveApiBase, storedApiBase, useContact, type ConnState } from "../core";
+import { apiBase, envApiBase, onConn, probeHealth, saveApiBase, storedApiBase, useContact, type AgentSummary, type ConnState } from "../core";
 import { useConvStore, useHealth } from "../core";
 import { setTheme, useTheme, type Theme } from "../theme";
 import { Avatar, ChannelTag, cx, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, useMedia } from "../ui";
@@ -9,7 +9,7 @@ import Profile from "./Profile";
 
 const STATUS_LABEL = { bot: "AI 接待", human: "待人工", resolved: "已解决" } as const;
 
-export default function Contacts({ routeId }: { routeId?: string }) {
+export default function Contacts({ routeId, agents }: { routeId?: string; agents?: AgentSummary[] }) {
   const convs = useConvStore((s) => s.convs);
   const [q, setQ] = useState("");
   const [stage, setStage] = useState("");
@@ -91,19 +91,19 @@ export default function Contacts({ routeId }: { routeId?: string }) {
       </div>
       {routeId && (docked
         ? <aside aria-label="骑手档案详情" className="flex min-h-0 w-[min(360px,50%)] shrink-0 flex-col border-l border-line bg-panel">
-            <ContactDetail key={routeId} id={routeId} onClose={() => go("contacts")} />
+            <ContactDetail key={routeId} id={routeId} agents={agents} onClose={() => go("contacts")} />
           </aside>
         : <Modal open fullScreen title="骑手档案" onClose={() => go("contacts")}>
-            <ContactDetail key={routeId} id={routeId} />
+            <ContactDetail key={routeId} id={routeId} agents={agents} />
           </Modal>)}
     </div>
   );
 }
 
-function ContactDetail({ id, onClose }: { id: string; onClose?: () => void }) {
+function ContactDetail({ id, agents, onClose }: { id: string; agents?: AgentSummary[]; onClose?: () => void }) {
   const { contact, setContact, err, reload } = useContact(id);
   if (err) return <div className="p-4 text-2xs text-danger">{err} <button className="btn-outline" onClick={reload}>重试</button></div>;
-  return <Profile contact={contact} onChange={setContact} onClose={onClose} />;
+  return <Profile contact={contact} onChange={setContact} agents={agents} onClose={onClose} />;
 }
 
 // ---------------------------------------------------------------- 设置

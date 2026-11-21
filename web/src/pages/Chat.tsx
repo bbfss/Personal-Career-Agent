@@ -56,7 +56,7 @@ import {
   Spinner,
   toast,
 } from "../ui";
-import Profile from "./Profile";
+import Profile, { resolveAgent, useAssignAgent } from "./Profile";
 
 const PAGE = 50;
 
@@ -68,19 +68,16 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   onBack: () => void; onShowList?: () => void;
 }) {
   const { contact, setContact, err, reload, setStatus: applyStatus } = useContact(id);
+  const { assign, assigning } = useAssignAgent(id, agents, setContact);
   const profileId = useId();
   const profileDock = useRef<HTMLElement>(null);
   const profileToggle = useRef<HTMLButtonElement>(null);
   const [agentOpen, setAgentOpen] = useState(false);
-  const [assigning, setAssigning] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
   const [statusBusy, setStatusBusy] = useState(false);
   const [showRecords, setShowRecords] = useState(false);
   const [muted, setMuted] = useState(() => isMuted(id));
   const composer = useRef<ComposerActions>(null);
-  useEffect(() => onEvent((event) => {
-    if (event.type === "agent" && event.deleted) void reload();
-  }), [reload]);
 
   const status = contact?.conversation.status ?? "bot";
   const setStatus = async (s: ConvStatus) => {
@@ -91,8 +88,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
     finally { setStatusBusy(false); }
   };
   const name = String(contact?.meta.name ?? fallbackName ?? id);
-  const assignedId = contact?.conversation.agent_id;
-  const owner = agents.find((agent) => assignedId ? agent.id === assignedId : agent.default);
+  const owner = resolveAgent(agents, contact?.conversation.agent_id);
   const channel = contact?.conversation.channel;
   const openHandoffs = contact?.handoffs ?? [];
   const statusLabel = openHandoffs.length ? "待人工" : STATUS_LABEL[status];
@@ -103,21 +99,6 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const closeDock = () => {
     setProfileOpen(false);
     profileToggle.current?.focus();
-  };
-  const assign = async (agentId: string) => {
-    const agent = agents.find((candidate) => candidate.id === agentId);
-    if (!agent) return;
-    if (assigning) return;
-    setAssigning(true);
-    try {
-      setContact(await api.assignAgent(id, agent.id));
-      emit({ type: "conversation", contact_id: id, agent_id: agent.id });
-      toast(`已改派给${agent.name}`, "ok");
-    } catch (e) {
-      toast(errText(e), "error");
-    } finally {
-      setAssigning(false);
-    }
   };
   const profileProps = {
     contact, onChange: setContact, agents, onAssign: assign, onStatus: setStatus,
@@ -170,7 +151,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               disabled={!contact || !agents.length || assigning} aria-expanded={agentOpen} aria-haspopup="menu"
               aria-label={`改派 AI 员工${owner ? `，当前 ${owner.name}` : ""}`} title="改派 AI 员工">
               {assigning ? <Spinner /> : <Bot className="h-4 w-4 shrink-0" />}
-              <span className="hidden max-w-[6rem] truncate sm:inline lg:max-w-[10rem]">{owner?.name ?? (assignedId || "负责人")}</span>
+              <span className="hidden max-w-[6rem] truncate sm:inline lg:max-w-[10rem]">{owner?.name ?? "负责人"}</span>
               <ChevronDown className="hidden h-3 w-3 shrink-0 sm:block" />
             </button>
             <Popover open={agentOpen} onClose={() => setAgentOpen(false)} className="right-0 top-full max-h-64 w-52 overflow-y-auto">
