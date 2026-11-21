@@ -1,0 +1,35 @@
+// Electron 桌面端：仅当 preload 注入了 window.pcaDesktop 时启用通知、角标、下载与通知跳转；浏览器里不生效
+import type { Platform } from "../core";
+
+/** 与 desktop/preload.ts 暴露的 API 保持一致 */
+export interface PcaDesktop {
+  /** 打包版的默认服务器地址（设置页未填写时使用）；开发模式为空串，走 Vite 代理 */
+  defaultApiBase: string;
+  notify(title: string, body: string, contactId?: string): void;
+  setBadge(count: number): void;
+  download(url: string, filename?: string): void;
+  onOpenConversation(cb: (contactId: string) => void): () => void;
+}
+
+declare global {
+  interface Window {
+    pcaDesktop?: PcaDesktop;
+  }
+}
+
+export const desktop: PcaDesktop | undefined = typeof window !== "undefined" ? window.pcaDesktop : undefined;
+export const isDesktop = !!desktop;
+
+/** 在浏览器实现上叠加桌面能力 */
+export function withDesktop(base: Platform): Platform {
+  const d = desktop;
+  if (!d) return base;
+  return {
+    ...base,
+    defaultApiBase: base.defaultApiBase || d.defaultApiBase,
+    notify: (n) => d.notify(n.title, n.body, n.contactId),
+    setBadge: (c) => d.setBadge(c),
+    download: (url, name) => d.download(new URL(url, window.location.href).href, name),
+    onOpenConversation: (cb) => d.onOpenConversation(cb),
+  };
+}

@@ -1,0 +1,9 @@
+// 平台无关的核心层入口：Web、Electron、React Native 共用。边界见 README.md
+export * from "./types";
+export * from "./platform";
+export * from "./api";
+export * from "./events";
+export * from "./store";
+export * from "./contact";
+export * from "./format";
+export * from "./attention";

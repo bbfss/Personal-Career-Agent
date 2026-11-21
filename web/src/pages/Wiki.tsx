@@ -1,0 +1,256 @@
+// 知识库页：左侧文档树 + 右侧 Markdown 阅读，顶部检索
+import { useEffect, useMemo, useState } from "react";
+import { ArrowLeft, BookOpen, ChevronRight, FileText, Folder, Search, X } from "lucide-react";
+import { api, type WikiDoc, type WikiEntry, type WikiHit } from "../core";
+import { cx, Empty, errText, go, href, Markdown, Spinner, useDebounced, useMedia } from "../ui";
+
+const CAT_LABEL: Record<string, string> = { jobs: "岗位", general: "通用文档" };
+export const catLabel = (c: string) => CAT_LABEL[c] ?? (c || "其他");
+
+type Tree = { name: string; path: string; dirs: Map<string, Tree>; docs: WikiEntry[] };
+function buildTree(list: WikiEntry[]): Tree[] {
+  const roots = new Map<string, Tree>();
+  for (const e of list) {
+    const cat = e.category || "other";
+    if (!roots.has(cat)) roots.set(cat, { name: catLabel(cat), path: cat, dirs: new Map(), docs: [] });
+    let node = roots.get(cat)!;
+    const parts = e.path.split("/").slice(0, -1);
+    // 第一层目录通常就是分类本身，跳过
+    const rest = parts[0] === cat ? parts.slice(1) : parts;
+    let acc = cat;
+    for (const p of rest) {
+      acc += `/${p}`;
+      if (!node.dirs.has(p)) node.dirs.set(p, { name: p, path: acc, dirs: new Map(), docs: [] });
+      node = node.dirs.get(p)!;
+    }
+    node.docs.push(e);
+  }
+  const order = ["general", "jobs"];
+  return [...roots.values()].sort((a, b) => (order.indexOf(a.path) + 1 || 99) - (order.indexOf(b.path) + 1 || 99));
+}
+
+export default function Wiki({ routeId }: { routeId?: string }) {
+  const [list, setList] = useState<WikiEntry[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+  const dq = useDebounced(q.trim(), 300);
+  const [hits, setHits] = useState<WikiHit[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const md = useMedia("(min-width: 768px)");
+
+  const load = () => {
+    setErr(null);
+    api
+      .wiki()
+      .then(setList)
+      .catch((e) => {
+        setErr(errText(e));
+        setList((l) => l ?? []);
+      });
+  };
+  useEffect(load, []);
+
+  useEffect(() => {
+    if (!dq) return setHits(null);
+    let alive = true;
+    setSearching(true);
+    api
+      .wikiSearch(dq)
+      .then((r) => alive && setHits(r.ok ? r.result ?? [] : []))
+      .catch(() => alive && setHits([]))
+      .finally(() => alive && setSearching(false));
+    return () => {
+      alive = false;
+    };
+  }, [dq]);
+
+  const tree = useMemo(() => buildTree((list ?? []).filter((item) => item.category !== "jobs")), [list]);
+  const defaultDoc = list?.find((item) => item.category === "general")?.path;
+  const currentDoc = routeId ?? (md ? defaultDoc : undefined);
+  const showTree = md || !routeId;
+
+  return (
+    <div className="flex h-full min-h-0">
+      {showTree && (
+        <aside aria-label="文档目录" className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-72">
+          <div className="px-4 pb-3 pt-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h1 className="text-[16px] font-semibold">通用文档</h1>
+              <a className="btn-ghost" href={href("jobs")}>岗位</a>
+            </div>
+            <label className="relative block">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
+              <input className="input pl-8 pr-7" type="search" name="wiki-search" placeholder="检索知识库…" aria-label="检索知识库" value={q} onChange={(e) => setQ(e.target.value)} />
+              {q && (
+                <button className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-faint hover:text-fg" onClick={() => setQ("")} aria-label="清除检索">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </label>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3">
+            {dq ? (
+              searching && !hits ? (
+                <div className="flex justify-center p-6 text-muted">
+                  <Spinner />
+                </div>
+              ) : !hits?.length ? (
+                <div className="p-4 text-center text-2xs text-faint">没有结果</div>
+              ) : (
+                <ul className="space-y-0.5">
+                  {hits.map((h) => (
+                    <li key={h.path}>
+                      <a
+                        href={href("wiki", h.path)}
+                        aria-current={currentDoc === h.path ? "page" : undefined}
+                        className={cx("block w-full rounded-md px-2.5 py-2 text-left hover:bg-hover", currentDoc === h.path && "bg-primary-soft")}
+                      >
+                        <div className="truncate text-[13px] font-medium">{h.title}</div>
+                        <div className="mt-0.5 line-clamp-2 text-2xs text-muted">{h.snippet}</div>
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              )
+            ) : list === null ? (
+              <div className="flex justify-center p-6 text-muted">
+                <Spinner />
+              </div>
+            ) : err && !list.length ? (
+              <div className="p-4 text-center text-2xs text-danger">
+                {err}
+                <button className="btn-outline mt-2 w-full" onClick={load}>
+                  重试
+                </button>
+              </div>
+            ) : (
+              tree.map((t) => <TreeNode key={t.path} node={t} depth={0} active={currentDoc} defaultOpen flat={tree.length === 1 && t.path === "general"} />)
+            )}
+          </div>
+        </aside>
+      )}
+      {(md || routeId) && (
+        <div className="min-h-0 min-w-0 flex-1 bg-panel">
+          {currentDoc ? <DocView key={currentDoc} path={currentDoc} onBack={!md ? () => go("wiki") : undefined} /> : <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TreeNode({ node, depth, active, defaultOpen, flat }: { node: Tree; depth: number; active?: string; defaultOpen?: boolean; flat?: boolean }) {
+  const containsActive = !!active && (active.startsWith(`${node.path}/`) || node.docs.some((d) => d.path === active));
+  const [open, setOpen] = useState(defaultOpen || containsActive);
+  useEffect(() => {
+    if (containsActive) setOpen(true);
+  }, [containsActive]);
+  const total = useMemo(() => {
+    const count = (n: Tree): number => n.docs.length + [...n.dirs.values()].reduce((a, d) => a + count(d), 0);
+    return count(node);
+  }, [node]);
+  const pad = 8 + depth * 14;
+  return (
+    <div>
+      {!flat && <button
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className={cx(
+          "flex w-full items-center gap-1 rounded-md py-1.5 pr-2 text-left hover:bg-hover",
+          depth === 0 ? "mt-2 text-2xs font-semibold text-faint" : "text-[13px] text-muted",
+        )}
+        style={{ paddingLeft: pad }}
+      >
+        <ChevronRight className={cx("h-3.5 w-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+        {depth > 0 && <Folder className="h-3.5 w-3.5 shrink-0" />}
+        <span className="truncate">{node.name}</span>
+        <span className="ml-auto text-[10.5px] font-normal text-faint">{total}</span>
+      </button>}
+      {(open || flat) && (
+        <div>
+          {[...node.dirs.values()].map((d) => (
+            <TreeNode key={d.path} node={d} depth={flat ? depth : depth + 1} active={active} />
+          ))}
+          {node.docs.map((d) => (
+            <a
+              key={d.path}
+              href={href("wiki", d.path)}
+              aria-current={active === d.path ? "page" : undefined}
+              className={cx(
+                "flex w-full items-center gap-1.5 rounded-md py-1.5 pr-2 text-left text-[13px] transition-colors",
+                active === d.path ? "bg-primary-soft font-medium text-primary" : "text-fg hover:bg-hover",
+              )}
+              style={{ paddingLeft: flat ? pad : pad + 18 }}
+              title={d.path}
+            >
+              <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" />
+              <span className="truncate">{d.title}</span>
+            </a>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DocView({ path, onBack }: { path: string; onBack?: () => void }) {
+  const [doc, setDoc] = useState<WikiDoc | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    setDoc(null);
+    setErr(null);
+    api
+      .wikiDoc(path)
+      .then((d) => alive && setDoc(d))
+      .catch((e) => alive && setErr(errText(e)));
+    return () => {
+      alive = false;
+    };
+  }, [path]);
+  const metaPairs = Object.entries(doc?.meta ?? {}).filter(
+    ([k, v]) => k !== "title" && v !== null && v !== "" && !(Array.isArray(v) && !v.length) && typeof v !== "object",
+  );
+  const listPairs = Object.entries(doc?.meta ?? {}).filter(([, v]) => Array.isArray(v) && v.length);
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto max-w-3xl px-5 py-6 sm:px-8">
+        {onBack && (
+          <button className="btn-ghost -ml-2 mb-3" onClick={onBack}>
+            <ArrowLeft className="h-4 w-4" />
+            目录
+          </button>
+        )}
+
+        {err ? (
+          <p className="text-[13px] text-danger">{err}</p>
+        ) : !doc ? (
+          <div className="flex justify-center py-12 text-muted">
+            <Spinner />
+          </div>
+        ) : (
+          <>
+            {typeof doc.meta.title === "string" && <h1 className="mb-3 text-[20px] font-semibold">{doc.meta.title}</h1>}
+            {(metaPairs.length > 0 || listPairs.length > 0) && (
+              <details className="mb-5 text-muted">
+                <summary className="cursor-pointer text-[13px]">文档属性</summary>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                {metaPairs.map(([k, v]) => (
+                  <span key={k} className="rounded-md border border-line px-2 py-0.5 text-2xs">
+                    <span className="text-faint">{k}</span> <span className="text-fg">{String(v)}</span>
+                  </span>
+                ))}
+                {listPairs.map(([k, v]) => (
+                  <span key={k} className="rounded-md border border-line px-2 py-0.5 text-2xs">
+                    <span className="text-faint">{k}</span> <span className="text-fg">{(v as unknown[]).join("、")}</span>
+                  </span>
+                ))}
+                </div>
+              </details>
+            )}
+            <Markdown text={doc.meta.title && doc.body.trimStart().startsWith(`# ${doc.meta.title}\n`) ? doc.body.trimStart().split("\n").slice(1).join("\n").trimStart() : doc.body} className="text-[14px]" />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
