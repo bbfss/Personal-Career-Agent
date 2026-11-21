@@ -1,0 +1,2 @@
+# 默认启用状态来自 plugins/<id>/plugin.yaml。插件凭据由后端另存。
+plugins: {}

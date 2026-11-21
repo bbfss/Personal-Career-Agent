@@ -1,0 +1,513 @@
+"""工具插件接口：每个插件一个 plugins/<id>/plugin.yaml，用 @tool 声明工具。
+
+工具描述与参数是给模型读的（OpenAI function calling 格式），写清楚“什么时候用 / 什么时候别用”。
+运行时依赖通过 ToolContext 注入，工具本身不直接 import 服务器或渠道。
+"""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import os
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field, replace
+from functools import cache
+from pathlib import Path
+from typing import Any, Callable, Protocol
+from urllib.parse import urlsplit
+
+import yaml
+
+from . import oauth
+from .mcp_client import MCPClient, error_detail
+from .secrets import read_secrets, set_secret
+from .store import Store
+from .workspace import Workspace
+
+
+class Channel(Protocol):
+    """渠道适配器：把消息真正发出去（web 控制台 / 飞书 / QQ …）。"""
+    name: str
+
+    def send_text(self, contact_id: str, text: str) -> None: ...
+
+    def send_file(self, contact_id: str, path: str, caption: str = "") -> None: ...
+
+
+@dataclass
+class ToolContext:
+    workspace: Workspace
+    store: Store
+    channels: dict[str, Channel] = field(default_factory=dict)
+    contact_id: str | None = None          # 当前对话对象；工具参数没给 contact_id 时用它
+    actor: str = "agent"                   # agent（AI）/ human（人工在控制台操作）
+    config: dict[str, Any] = field(default_factory=dict)
+    plugins: PluginRegistry | None = None
+
+    def channel_for(self, contact_id: str) -> Channel:
+        conv = self.store.ensure_conversation(contact_id)
+        ch = self.channels.get(conv["channel"]) or self.channels.get("web")
+        if ch is None:
+            raise RuntimeError(f"没有可用渠道：{conv['channel']}")
+        return ch
+
+
+class PluginConflict(ValueError):
+    pass
+
+
+class ToolError(Exception):
+    """可预期的失败（参数不对、查不到）；内容会原样返回给模型，让它换做法。"""
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict[str, Any]             # JSON Schema（type=object）
+    fn: Callable[..., Any]
+    writes: bool = False                   # 会改数据或对外发送：前端/审批规则据此提示
+
+    def schema(self) -> dict[str, Any]:
+        return {"type": "function", "function": {
+            "name": self.name, "description": self.description, "parameters": self.parameters}}
+
+    def __call__(self, ctx: ToolContext, **kwargs: Any) -> dict[str, Any]:
+        """统一返回 {"ok": bool, "result"|"error": ...}，异常不外抛给 agent 循环。"""
+        try:
+            return {"ok": True, "result": self.fn(ctx, **kwargs)}
+        except ToolError as e:
+            return {"ok": False, "error": str(e)}
+        except (ValueError, KeyError, TypeError) as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins"
+PUBLIC_FIELDS = ("id", "name", "icon", "category", "description", "version", "kind", "auth", "config_schema")
+MCP_FIELDS = ("transport", "command", "args", "url", "env")
+log = logging.getLogger(__name__)
+REGISTRY: dict[str, Tool] = {}
+
+
+def tool(name: str, description: str, parameters: dict[str, Any], writes: bool = False):
+    def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
+        fn.__tool__ = Tool(name, description, parameters, fn, writes)
+        return fn
+    return deco
+
+
+class PluginRegistry:
+    """每个工作区独立维护启停状态和工具。模块导入只声明工具，不直接开放调用。"""
+
+    def __init__(self, root: Path | None = None, secrets_file: Path | None = None,
+                 publish: Callable[[dict], None] | None = None):
+        self.path = root / "plugins.yaml" if root is not None else None
+        self.secrets_file = secrets_file
+        self._publish = publish
+        self._lock = threading.RLock()
+        self._oauth = oauth.OAuth()
+        self._mcp: dict[str, MCPClient] = {}
+        self._tools: dict[str, dict[str, Tool]] = {}
+        self._errors: dict[str, str] = {}
+        state = yaml.safe_load(self.path.read_text(encoding="utf-8")) if self.path and self.path.exists() else {}
+        self._state = (state or {}).get("plugins") or {}
+        self._plugins = {}
+        for path in sorted(PLUGIN_DIR.glob("*/plugin.yaml")):
+            manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if manifest["id"] != path.parent.name:
+                log.error("插件 ID 与目录名不一致：%s", path)
+                continue
+            self._plugins[manifest["id"]] = manifest
+        for pid, entry in self._state.items():
+            if entry.get("kind") == "mcp" and pid not in self._plugins:
+                self._plugins[pid] = self._mcp_manifest(pid, entry["name"])
+
+    def start(self) -> None:
+        if self.path and not self.path.exists():
+            self._save()
+        for plugin in self._plugins.values():
+            if self._enabled(plugin):
+                self._activate(plugin)
+
+    def close(self) -> None:
+        for pid in list(self._mcp):
+            self._stop_mcp(pid)
+
+    @staticmethod
+    def _mcp_manifest(pid: str, name: str) -> dict:
+        return {"id": pid, "name": name, "icon": "🔌", "category": "mcp", "description": "MCP 工具服务器",
+                "version": "1.0", "kind": "mcp", "auth": "none", "config_schema": [], "default_enabled": True}
+
+    def _enabled(self, plugin: dict) -> bool:
+        pid = plugin["id"]
+        return pid == "web-channel" or self._state.get(pid, {}).get("enabled", plugin["default_enabled"])
+
+    def _plugin(self, pid: str) -> dict:
+        if pid not in self._plugins:
+            raise KeyError(pid)
+        return self._plugins[pid]
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".yaml.tmp")
+        tmp.write_text(yaml.safe_dump({"plugins": self._state}, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def _saved_secrets(self, pid: str) -> dict:
+        if self.secrets_file is None:
+            return {}
+        return (read_secrets(self.secrets_file).get("plugins") or {}).get(pid) or {}
+
+    def _write_credentials(self, pid: str, credentials: dict) -> None:
+        if self.secrets_file is not None:
+            set_secret(self.secrets_file, "plugins", pid, credentials)
+
+    def _config(self, pid: str) -> dict:
+        return {**self._state.get(pid, {}).get("config", {}), **self._saved_secrets(pid).get("config", {})}
+
+    def config_for(self, pid: str) -> dict:
+        with self._lock:
+            return self._config(pid) if self._enabled(self._plugin(pid)) else {}
+
+    def enabled(self, pid: str) -> bool:
+        with self._lock:
+            return self._enabled(self._plugin(pid))
+
+    def _status(self, plugin: dict) -> str:
+        pid = plugin["id"]
+        if not self._enabled(plugin):
+            return "disabled"
+        if pid in self._errors:
+            return "error"
+        if plugin["auth"] == "oauth2" and not self._saved_secrets(pid).get("token"):
+            return "needs_auth"
+        if plugin["auth"] == "api_key":
+            config = self._config(pid)
+            if pid == "amap" and os.environ.get("AMAP_KEY"):
+                return "enabled"
+            if any(not config.get(field["name"]) for field in plugin["config_schema"] if field.get("required")):
+                return "needs_auth"
+        if plugin["kind"] == "connector" and not self._tools.get(pid):
+            return "disabled"
+        return "enabled"
+
+    def _active_tools(self, plugin: dict) -> dict[str, Tool]:
+        status = self._status(plugin)
+        # 高德工具仍可说明缺少 API key，维持原有调用行为。
+        if status == "enabled" or (plugin["id"] == "amap" and status == "needs_auth"):
+            return self._tools.get(plugin["id"], {})
+        return {}
+
+    def available(self) -> dict[str, Tool]:
+        with self._lock:
+            return {name: tool for plugin in self._plugins.values()
+                    for name, tool in self._active_tools(plugin).items()}
+
+    def _payload(self, plugin: dict) -> dict:
+        pid = plugin["id"]
+        status = self._status(plugin)
+        config = self._config(pid)
+        secret_fields = [field["name"] for field in plugin["config_schema"] if field.get("secret")]
+        if plugin["kind"] == "mcp":
+            secret_fields.append("env")
+        for name in secret_fields:
+            config[name] = "***" if config.get(name) else None
+        if pid == "amap" and os.environ.get("AMAP_KEY"):
+            config["api_key"] = "***"
+        tools = [{"name": t.name, "description": t.description, "writes": t.writes, "parameters": t.parameters}
+                 for t in self._active_tools(plugin).values()]
+        data = {**{key: plugin[key] for key in PUBLIC_FIELDS}, "status": status, "config": config, "tools": tools}
+        account = self._state.get(pid, {}).get("account")
+        if account:
+            data["account"] = account
+        if status == "error":
+            data["error"] = self._errors[pid]
+        return data
+
+    def list(self) -> list[dict]:
+        with self._lock:
+            return [self._payload(plugin) for plugin in self._plugins.values()]
+
+    def _notify(self, pid: str) -> None:
+        if self._publish is not None:
+            self._publish({"type": "plugin", "id": pid})
+
+    def call(self, ctx: ToolContext, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            for plugin in self._plugins.values():
+                t = self._active_tools(plugin).get(name)
+                if t:
+                    config = self._config(plugin["id"])
+                    break
+            else:
+                return {"ok": False, "error": f"没有这个工具：{name}；可用：{', '.join(self.available())}"}
+        if ctx.plugins is None:
+            config = {**ctx.config, **config}
+        return t(replace(ctx, config=config, plugins=self), **(arguments or {}))
+
+    def _activate(self, plugin: dict) -> None:
+        pid = plugin["id"]
+        self._errors.pop(pid, None)
+        try:
+            if plugin["kind"] == "mcp":
+                self._stop_mcp(pid)
+                client = MCPClient(self._config(pid))
+                self._mcp[pid] = client
+                tools = {t.name: t for t in (self._mcp_tool(pid, client, spec) for spec in client.tools)}
+            elif pid in self._tools:
+                return
+            else:
+                tools = {}
+                for path in sorted((PLUGIN_DIR / pid).glob("*.py")):
+                    if path.name.startswith("_"):
+                        continue
+                    module = importlib.import_module(f"plugins.{pid}.{path.stem}")
+                    for value in vars(module).values():
+                        definition = getattr(value, "__tool__", None)
+                        if isinstance(definition, Tool) and value.__module__ == module.__name__:
+                            tools[definition.name] = definition
+            names = {name for other, definitions in self._tools.items() if other != pid for name in definitions}
+            duplicates = names.intersection(tools)
+            if duplicates:
+                raise ValueError(f"重复的工具名称：{', '.join(sorted(duplicates))}")
+            self._tools[pid] = tools
+        except Exception as e:
+            self._stop_mcp(pid)
+            self._errors[pid] = error_detail(e)
+            log.warning("插件 %s 加载失败：%s", pid, self._errors[pid])
+
+    def set_enabled(self, pid: str, enabled: bool) -> None:
+        with self._lock:
+            plugin = self._plugin(pid)
+            if not enabled and pid == "web-channel":
+                raise PluginConflict("网页会话是内置渠道，不能停用")
+            if enabled and plugin["kind"] == "connector" and plugin["category"] == "channel":
+                raise PluginConflict("该渠道接入开发中")
+            self._state.setdefault(pid, {})["enabled"] = enabled
+            self._save()
+            if enabled:
+                self._activate(plugin)
+            else:
+                self._oauth.cancel(pid)
+                self._stop_mcp(pid)
+            self._notify(pid)
+
+    def patch(self, pid: str, updates: dict) -> None:
+        with self._lock:
+            plugin = self._plugin(pid)
+            if plugin["kind"] == "mcp":
+                self._patch_mcp(pid, updates)
+            else:
+                self._patch_static(plugin, updates)
+            self._notify(pid)
+
+    def _patch_static(self, plugin: dict, updates: dict) -> None:
+        pid = plugin["id"]
+        fields = {field["name"]: field for field in plugin["config_schema"]}
+        for name, value in updates.items():
+            if name not in fields:
+                raise ToolError(f"未知配置项：{name}")
+            if fields[name].get("secret") and not isinstance(value, str):
+                raise ToolError(f"{fields[name]['label']} 需要是文本")
+        entry = self._state.setdefault(pid, {})
+        credentials = self._saved_secrets(pid)
+        config = entry.setdefault("config", {})
+        private = credentials.setdefault("config", {})
+        changed = False
+        for name, value in updates.items():
+            if not fields[name].get("secret"):
+                config[name] = value
+            elif value != "***" and (private.get(name) or "") != value:
+                changed = True
+                if value:
+                    private[name] = value
+                else:
+                    private.pop(name, None)
+        if changed and plugin["auth"] == "oauth2":
+            self._oauth.cancel(pid)
+            self._forget_account(pid, credentials)
+        elif changed:
+            self._write_credentials(pid, credentials)
+        self._save()
+
+    def connect(self, pid: str, redirect_uri: str) -> str:
+        with self._lock:
+            plugin = self._plugin(pid)
+            if not plugin.get("oauth"):
+                raise ToolError("该插件未提供 OAuth 连接")
+            return self._oauth.begin(plugin, self._config(pid), redirect_uri)
+
+    def complete_oauth(self, state: str, code: str, error: str) -> None:
+        with self._lock:
+            grant = self._oauth.consume(state)
+            if error or not code:
+                raise oauth.OAuthError("服务商未完成授权，请返回插件页面重试")
+            pid = grant.plugin_id
+            plugin = self._plugin(pid)
+            token = oauth.exchange(plugin, self._config(pid), grant_type="authorization_code", code=code,
+                                   redirect_uri=grant.redirect_uri, code_verifier=grant.verifier)
+            account = oauth.account_name(plugin, token["access_token"])
+            credentials = self._saved_secrets(pid)
+            credentials["token"] = token
+            self._write_credentials(pid, credentials)
+            self._state.setdefault(pid, {}).update(account=account, enabled=True)
+            self._save()
+            self._activate(plugin)
+            self._oauth.cancel(pid)
+            self._notify(pid)
+
+    def _forget_account(self, pid: str, credentials: dict) -> None:
+        credentials.pop("token", None)
+        self._write_credentials(pid, credentials)
+        self._state.setdefault(pid, {}).pop("account", None)
+
+    def disconnect(self, pid: str) -> None:
+        with self._lock:
+            if not self._plugin(pid).get("oauth"):
+                raise ToolError("该插件未提供 OAuth 连接")
+            self._oauth.cancel(pid)
+            self._forget_account(pid, self._saved_secrets(pid))
+            self._state[pid]["enabled"] = True
+            self._save()
+            self._notify(pid)
+
+    def account_for(self, pid: str) -> str:
+        with self._lock:
+            account = self._state.get(pid, {}).get("account")
+            if not account:
+                raise ToolError("请先连接插件账号")
+            return account
+
+    def access_token(self, pid: str) -> str:
+        with self._lock:
+            plugin = self._plugin(pid)
+            credentials = self._saved_secrets(pid)
+            token = credentials.get("token")
+            if not self._enabled(plugin) or not token:
+                raise ToolError("请先连接插件账号")
+            if token["expires_at"] <= time.time() + 30:
+                if not token.get("refresh_token"):
+                    raise ToolError("访问令牌已过期，请重新连接插件账号")
+                token = oauth.exchange(plugin, self._config(pid), grant_type="refresh_token",
+                                       refresh_token=token["refresh_token"])
+                credentials["token"] = token
+                self._write_credentials(pid, credentials)
+            return token["access_token"]
+
+    @staticmethod
+    def _validate_mcp(config: dict) -> dict:
+        transport = config.get("transport")
+        if transport == "stdio":
+            command = config.get("command")
+            args = config.get("args", [])
+            env = config.get("env", {})
+            if not isinstance(command, str) or not command.strip():
+                raise ToolError("stdio 传输需要启动命令")
+            if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                raise ToolError("args 需要是文本列表")
+            if not isinstance(env, dict) or not all(isinstance(value, str) for value in env.values()):
+                raise ToolError("env 需要是键值均为文本的对象")
+            return {"transport": transport, "command": command.strip(), "args": args, "env": env}
+        if transport == "http":
+            url = config.get("url")
+            parsed = urlsplit(url.strip()) if isinstance(url, str) else None
+            if not parsed or parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
+                raise ToolError("请提供 HTTP 或 HTTPS 的 MCP 服务器 URL")
+            return {"transport": transport, "url": url.strip()}
+        raise ToolError("transport 需要是 stdio 或 http")
+
+    def add_mcp(self, name: str, config: dict) -> dict:
+        with self._lock:
+            if not name.strip():
+                raise ToolError("请输入服务器名称")
+            config = self._validate_mcp(config)
+            pid = f"mcp-{secrets.token_hex(4)}"
+            plugin = self._mcp_manifest(pid, name.strip())
+            self._state[pid] = {"name": name.strip(), "kind": "mcp", "enabled": True}
+            self._plugins[pid] = plugin
+            self._patch_mcp(pid, config)
+            self._notify(pid)
+            return self._payload(plugin)
+
+    def _patch_mcp(self, pid: str, updates: dict) -> None:
+        for name in updates:
+            if name not in MCP_FIELDS:
+                raise ToolError(f"未知配置项：{name}")
+        updates = dict(updates)
+        if "env" in updates:
+            if updates["env"] == "***":
+                del updates["env"]
+            elif updates["env"] == "":
+                updates["env"] = {}
+        config = self._validate_mcp({**self._config(pid), **updates})
+        env = config.pop("env", {})
+        self._write_credentials(pid, {"config": {"env": env}} if env else {})
+        self._state[pid]["config"] = config
+        self._save()
+        if self._enabled(self._plugin(pid)):
+            self._activate(self._plugin(pid))
+
+    def delete_mcp(self, pid: str) -> None:
+        with self._lock:
+            if self._plugin(pid)["kind"] != "mcp":
+                raise PluginConflict("只能删除 MCP 插件")
+            self._stop_mcp(pid)
+            self._tools.pop(pid, None)
+            self._errors.pop(pid, None)
+            del self._plugins[pid]
+            del self._state[pid]
+            self._write_credentials(pid, {})
+            self._save()
+            self._notify(pid)
+
+    def _stop_mcp(self, pid: str) -> None:
+        client = self._mcp.pop(pid, None)
+        if client is not None:
+            self._tools.pop(pid, None)
+            client.close()
+
+    def _mcp_tool(self, pid: str, client: MCPClient, spec) -> Tool:
+        name = f"mcp_{pid}__{spec.name}"
+
+        def invoke(ctx: ToolContext, **arguments):
+            try:
+                result = client.call(spec.name, arguments)
+            except Exception as e:
+                message = error_detail(e)
+                with self._lock:
+                    if self._mcp.get(pid) is client:
+                        self._stop_mcp(pid)
+                        self._errors[pid] = message
+                        self._notify(pid)
+                raise ToolError(f"MCP 工具调用失败：{message}") from None
+            if result.isError:
+                message = "；".join(part.text for part in result.content if part.type == "text")
+                raise ToolError(message or "MCP 工具执行失败")
+            return result.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+        writes = not bool(spec.annotations and spec.annotations.readOnlyHint)
+        return Tool(name, spec.description or spec.name, spec.inputSchema, invoke, writes)
+
+
+@cache
+def _default_plugins() -> PluginRegistry:
+    registry = PluginRegistry()
+    registry.start()
+    REGISTRY.update(registry.available())
+    return registry
+
+
+def load_tools() -> dict[str, Tool]:
+    """载入默认内置工具，供脱离服务的工具调用使用。"""
+    _default_plugins()
+    return REGISTRY
+
+
+def call_tool(ctx: ToolContext, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if ctx.plugins is not None:
+        return ctx.plugins.call(ctx, name, arguments)
+    return _default_plugins().call(ctx, name, arguments)

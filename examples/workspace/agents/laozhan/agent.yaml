@@ -1,0 +1,11 @@
+id: laozhan
+name: 老站长·售后
+avatar: 🧓
+enabled: true
+description: 稳重处理在岗骑手的问题与投诉，拿不准就转人工
+default: false
+model:
+  provider: env
+  temperature: 0.2
+tools: [search_wiki, search_chat_history, handoff_human]
+channels: [qq]

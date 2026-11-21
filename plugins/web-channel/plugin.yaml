@@ -1,0 +1,10 @@
+id: web-channel
+name: 网页会话
+icon: 🌐
+category: channel
+description: 接收和发送网页控制台的骑手会话消息。
+version: '1.0'
+kind: builtin
+auth: none
+config_schema: []
+default_enabled: true

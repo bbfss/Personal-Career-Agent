@@ -1,0 +1,680 @@
+"""招聘客服控制台后端（FastAPI）。启动：.venv/bin/uvicorn core.server:app --port 8787
+
+环境变量：PCA_WORKSPACE（默认 workspace/，不存在时用 examples/workspace 初始化）、PCA_DB（默认 data/console.db）、
+LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
+secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（气泡间隔秒，默认 0.8）、PCA_WEB_DIST（前端构建目录，默认 web/dist）。
+AI 员工见 core/agents.py，模型服务见 core/llm.py。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import secrets
+import shutil
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Literal
+
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from pydantic import BaseModel
+
+from . import agent, llm
+from .agents import Staff
+from .channels import build_channels
+from .store import Store
+from .tools import PluginConflict, PluginRegistry, ToolContext, ToolError, call_tool
+from .workspace import Doc, Workspace, coerce, dump_doc, parse_doc
+
+ROOT = Path(__file__).resolve().parent.parent
+STATUSES = ("bot", "human", "resolved")
+HEARTBEAT = 15.0
+
+
+# ---- 请求体 ----
+class ContactPatch(BaseModel):
+    updates: dict[str, Any]
+
+
+class ContactCreate(BaseModel):
+    name: str
+    phone: str | None = None
+    channel: str = "web"
+    city: str | None = None
+
+
+class TextBody(BaseModel):
+    text: str
+
+
+class StatusBody(BaseModel):
+    status: str
+
+
+class InboundBody(BaseModel):
+    contact_id: str | None = None
+    name: str | None = None
+    text: str
+    channel: str = "web"
+
+
+class ToolCallBody(BaseModel):
+    arguments: dict[str, Any] = {}
+    contact_id: str | None = None
+
+
+class AssignBody(BaseModel):
+    agent_id: str
+
+
+class ModelTestBody(BaseModel):
+    model: str | None = None
+    lora: str | None = None
+
+
+class PluginConfigBody(BaseModel):
+    config: dict[str, Any]
+
+
+class McpBody(BaseModel):
+    name: str
+    transport: Literal["stdio", "http"]
+    command: str | None = None
+    args: list[str] | None = None
+    url: str | None = None
+    env: dict[str, str] | None = None
+
+
+# ---- SSE ----
+def make_subscriber(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue) -> Callable[[dict], None]:
+    """store.publish 可能在工作线程里触发：线程安全地投递到该连接的队列。"""
+    return lambda event: loop.call_soon_threadsafe(queue.put_nowait, event)
+
+
+def sse_format(event: dict) -> str:
+    return f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+
+
+# ---- 初始化 ----
+def init_workspace() -> Workspace:
+    ws = Workspace(os.environ.get("PCA_WORKSPACE") or "workspace")
+    if not ws.root.exists():
+        shutil.copytree(ROOT / "examples" / "workspace", ws.root)
+        print(f"[server] 工作区 {ws.root} 不存在，已用 examples/workspace 的演示数据初始化")
+    for d in (ws.clients_dir, ws.files_dir, ws.wiki_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    return ws
+
+
+def web_dist(ws: Workspace) -> Path | None:
+    for p in (os.environ.get("PCA_WEB_DIST"), ROOT / "web" / "dist", ws.root / "web" / "dist"):
+        if p and (Path(p) / "index.html").exists():
+            return Path(p).resolve()
+    return None
+
+
+def create_app() -> FastAPI:
+    S = SimpleNamespace(ws=None, store=None, config={}, staff=None, models=None, plugins=None)
+    assignment_lock = threading.Lock()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        S.ws = init_workspace()
+        db = os.environ.get("PCA_DB") or "data/console.db"
+        S.store = Store(db)
+        S.config = {"bubble_delay": float(os.environ.get("PCA_BUBBLE_DELAY", 0.8)),
+                    "secrets_path": str(llm.secrets_path(db))}
+        S.staff = Staff(S.ws.root)
+        S.models = llm.Models(S.ws.root, S.config["secrets_path"])
+        S.staff.ensure_default()
+        S.store.assigner = lambda channel: S.staff.for_channel(channel)["id"]
+        for doc in S.ws.clients():
+            S.store.ensure_conversation(doc.id, channel=str(doc.meta.get("channel") or "web"))
+        staff = S.staff.list()
+        agent_ids = {a["id"] for a in staff}
+        default_id = next(a["id"] for a in staff if a["default"])
+        for conv in S.store.conversations():
+            if not conv["agent_id"]:  # 旧库补列后按渠道补分配
+                S.store.assign(conv["contact_id"], S.staff.for_channel(conv["channel"])["id"])
+            elif conv["agent_id"] not in agent_ids:
+                S.store.assign(conv["contact_id"], default_id)
+        S.plugins = PluginRegistry(S.ws.root, Path(S.config["secrets_path"]), S.store.publish)
+        try:
+            await run_in_threadpool(S.plugins.start)
+            print(f"[server] 工作区 {S.ws.root}；工具 {len(S.plugins.available())} 个；"
+                  f"AI 员工 {len(S.staff.list())} 个；模型服务 {'可用' if S.models.any_usable() else '未配置'}")
+            yield
+        finally:
+            await run_in_threadpool(S.plugins.close)
+
+    app = FastAPI(title="骑手招聘客服控制台", lifespan=lifespan)
+    app.state.pca = S
+    app.add_middleware(CORSMiddleware, allow_origin_regex=os.environ.get(
+        # 本地开发 + Tauri 2 桌面/移动壳（tauri://localhost、http(s)://tauri.localhost）；部署时可用 PCA_CORS_ORIGINS 覆盖
+        "PCA_CORS_ORIGINS", r"(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?|tauri://localhost)"),
+                       allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+    # ---- 工具函数 ----
+    def ctx(actor: str = "agent", contact_id: str | None = None) -> ToolContext:
+        return ToolContext(workspace=S.ws, store=S.store, channels=build_channels(S.store, S.ws, S.config, actor),
+                           contact_id=contact_id, actor=actor, config=S.config, plugins=S.plugins)
+
+    def get_doc(cid: str) -> Doc:
+        try:
+            doc = S.ws.client(cid)
+        except ValueError as e:
+            raise HTTPException(404, str(e))
+        if doc is None:
+            raise HTTPException(404, f"骑手不存在：{cid}")
+        return doc
+
+    def contact_payload(cid: str) -> dict:
+        doc = get_doc(cid)
+        conv = S.store.ensure_conversation(cid, channel=str(doc.meta.get("channel") or "web"))
+        return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": S.ws.client_schema(),
+                "conversation": conv,
+                "handoffs": [h for h in S.store.handoffs("open") if h["contact_id"] == cid]}
+
+    def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
+                       cid: str | None = None) -> str:
+        cid = cid or f"r{time.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
+        path = S.ws.client_path(cid)
+        if path.exists():
+            raise HTTPException(409, f"骑手已存在：{cid}")
+        schema = {f["name"]: f for f in S.ws.client_schema()}
+        meta: dict[str, Any] = {"id": cid}
+        for key, value in (("name", name), ("phone", phone), ("channel", channel), ("stage", "新线索"),
+                           ("city", city)):
+            if value in (None, ""):
+                continue
+            try:
+                meta[key] = coerce(schema[key], value) if key in schema else value
+            except ValueError as e:
+                raise HTTPException(422, str(e))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(dump_doc(Doc(path, meta, f"# {name}\n\n")), encoding="utf-8")
+        S.store.ensure_conversation(cid, channel=channel)
+        S.store.publish({"type": "contact", "contact_id": cid})
+        return cid
+
+    # ---- AI 员工 / 模型服务 ----
+    def agent_payload(a: dict, load: dict | None = None) -> dict:
+        load = S.store.agent_load() if load is None else load
+        out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "model", "tools",
+                                 "channels")}
+        out["conversations"] = load.get(a["id"], 0) + (load.get(None, 0) if a["default"] else 0)
+        for k in ("persona", "playbook"):
+            if k in a:
+                out[k] = a[k]
+        return out
+
+    def get_agent_or_404(aid: str, full: bool = False) -> dict:
+        a = S.staff.get(aid, full=full)
+        if a is None:
+            raise HTTPException(404, f"员工不存在：{aid}")
+        return a
+
+    def check_agent_fields(fields: dict, previous_tools: list[str] | None = None) -> None:
+        tools = fields.get("tools") or []
+        if isinstance(tools, str):
+            tools = [t.strip() for t in tools.split(",") if t.strip()]
+        if not isinstance(tools, list) or any(not isinstance(t, str) for t in tools):
+            raise HTTPException(422, "tools 需要是工具名列表")
+        if tools:
+            known = set(S.plugins.available()).union(previous_tools or ())
+            bad = [t for t in tools if t.strip() and t.strip() not in known]
+            if bad:
+                raise HTTPException(422, f"没有这些工具：{', '.join(bad)}；可用：{', '.join(sorted(known))}")
+        m = fields.get("model")
+        if isinstance(m, dict) and m.get("provider"):
+            prov = S.models.get(m["provider"])
+            if prov is None:
+                raise HTTPException(422, f"模型服务不存在：{m['provider']}")
+            if m.get("lora") and not prov["supports_lora"]:
+                raise HTTPException(422, f"模型服务 {prov['id']} 不支持 LoRA")
+
+    def get_model_or_404(mid: str) -> dict:
+        m = S.models.get(mid)
+        if m is None:
+            raise HTTPException(404, f"模型服务不存在：{mid}")
+        return m
+
+    def start_turn(cid: str, force: bool = False) -> None:
+        threading.Thread(target=agent.run_turn, args=(ctx("agent", cid), cid, force), daemon=True).start()
+
+    # ---- 基础 ----
+    @app.get("/api/health")
+    def health():
+        return {"llm": S.models.any_usable(), "amap": bool(S.config.get("amap_key")), "workspace": str(S.ws.root)}
+
+    # ---- 会话 ----
+    @app.get("/api/conversations")
+    def conversations(status: str | None = None, q: str | None = None):
+        if status and status not in STATUSES:
+            raise HTTPException(422, f"status 只能取：{' / '.join(STATUSES)}")
+        docs = {d.id: d.meta for d in S.ws.clients()}
+        open_ids = {h["contact_id"] for h in S.store.handoffs("open")}
+        needle = (q or "").strip().lower()
+        out = []
+        for c in S.store.conversations(status):
+            meta = docs.get(c["contact_id"], {})
+            name = str(meta.get("name") or c["contact_id"])
+            if needle and not any(needle in str(v).lower() for v in
+                                  (name, meta.get("phone") or "", c["last_text"] or "")):
+                continue
+            out.append({"contact_id": c["contact_id"], "name": name, "stage": meta.get("stage"),
+                        "channel": c["channel"], "status": c["status"], "unread": c["unread"],
+                        "updated_at": c["updated_at"], "last_text": c["last_text"], "last_role": c["last_role"],
+                        "last_kind": c["last_kind"], "open_handoff": c["contact_id"] in open_ids,
+                        "agent_id": c.get("agent_id")})
+        return out
+
+    # ---- 骑手档案 ----
+    @app.get("/api/contacts/{cid}")
+    def get_contact(cid: str):
+        return contact_payload(cid)
+
+    @app.patch("/api/contacts/{cid}")
+    def patch_contact(cid: str, body: ContactPatch):
+        get_doc(cid)
+        try:
+            S.ws.update_client(cid, body.updates, actor="human")
+        except (ValueError, KeyError) as e:
+            raise HTTPException(422, str(e).strip("'\""))
+        S.store.publish({"type": "contact", "contact_id": cid})
+        return contact_payload(cid)
+
+    @app.post("/api/contacts")
+    def post_contact(body: ContactCreate):
+        if not body.name.strip():
+            raise HTTPException(422, "称呼不能为空")
+        return contact_payload(create_contact(body.name.strip(), body.phone, body.channel, body.city))
+
+    # ---- 消息 ----
+    @app.get("/api/contacts/{cid}/messages")
+    def get_messages(cid: str, limit: int = Query(200, ge=1, le=1000), before_id: int | None = None):
+        msgs = S.store.messages(cid, limit=limit, before_id=before_id)
+        conv = S.store.conversation(cid)
+        if conv and conv["unread"]:
+            S.store.mark_read(cid)
+            S.store.publish({"type": "conversation", "contact_id": cid, "unread": 0})
+        return msgs
+
+    @app.post("/api/contacts/{cid}/messages")
+    def post_message(cid: str, body: TextBody):
+        get_doc(cid)
+        if not body.text.strip():
+            raise HTTPException(422, "消息不能为空")
+        c = ctx("human", cid)
+        return c.channel_for(cid).send_text(cid, body.text)
+
+    @app.post("/api/contacts/{cid}/files")
+    async def post_file(cid: str, request: Request):
+        get_doc(cid)
+        c = ctx("human", cid)
+        if request.headers.get("content-type", "").startswith("multipart/"):
+            form = await request.form()
+            up = form.get("file")
+            if up is None or not hasattr(up, "read"):
+                raise HTTPException(422, "缺少文件字段 file")
+            name = re.sub(r"[^\w.\-()一-鿿]+", "_", Path(up.filename or "file").name).strip("._") or "file"
+            dest_dir = S.ws.files_dir / "uploads"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / name
+            n = 1
+            while dest.exists():
+                dest = dest_dir / f"{Path(name).stem}-{n}{Path(name).suffix}"
+                n += 1
+            dest.write_bytes(await up.read())
+            rel = dest.relative_to(S.ws.files_dir).as_posix()
+            caption = str(form.get("caption") or "")
+        else:
+            data = await request.json()
+            rel, caption = str(data.get("path") or ""), str(data.get("caption") or "")
+        try:
+            return await run_in_threadpool(c.channel_for(cid).send_file, cid, rel, caption)
+        except ValueError as e:
+            raise HTTPException(404, str(e))
+
+    @app.get("/api/files")
+    def list_files():
+        root = S.ws.files_dir
+        if not root.exists():
+            return []
+        return [{"path": p.relative_to(root).as_posix(), "name": p.name, "size": p.stat().st_size}
+                for p in sorted(root.rglob("*")) if p.is_file()
+                and not any(part.startswith(".") for part in p.relative_to(root).parts)]
+
+    @app.get("/api/files/{path:path}")
+    def get_file(path: str):
+        try:
+            p = S.ws.safe_file(path)
+        except ValueError as e:
+            raise HTTPException(404, str(e))
+        return FileResponse(p, filename=p.name)
+
+    # ---- 会话状态 ----
+    @app.post("/api/contacts/{cid}/status")
+    def set_status(cid: str, body: StatusBody):
+        if body.status not in STATUSES:
+            raise HTTPException(422, f"status 只能取：{' / '.join(STATUSES)}")
+        get_doc(cid)
+        S.store.ensure_conversation(cid)
+        S.store.set_status(cid, body.status)
+        # 人工接手（human）、交回 AI（bot）、已解决（resolved）都意味着转人工请求已被处理
+        S.store.resolve_handoffs(cid)
+        return contact_payload(cid)
+
+    # ---- 入口：骑手消息 ----
+    @app.post("/api/inbound")
+    def inbound(body: InboundBody):
+        if not body.text.strip():
+            raise HTTPException(422, "消息不能为空")
+        cid = body.contact_id
+        if cid:
+            try:
+                exists = S.ws.client(cid) is not None
+            except ValueError as e:
+                raise HTTPException(422, str(e))
+            if not exists:
+                create_contact(body.name or cid, channel=body.channel, cid=cid)
+        else:
+            if not (body.name or "").strip():
+                raise HTTPException(422, "需要 contact_id 或 name")
+            name = body.name.strip()
+            cid = next((d.id for d in S.ws.clients() if str(d.meta.get("name")) == name), None) \
+                or create_contact(name, channel=body.channel)
+        S.store.ensure_conversation(cid, channel=body.channel)
+        msg = S.store.add_message(cid, "customer", body.text)
+        if S.store.conversation(cid)["status"] == "bot" and agent.can_auto_reply(ctx("agent", cid), cid):
+            start_turn(cid)
+        return {"contact_id": cid, "message": msg}
+
+    # ---- AI ----
+    @app.post("/api/contacts/{cid}/agent/reply")
+    def agent_reply(cid: str):
+        get_doc(cid)
+        start_turn(cid, force=True)
+        return {"started": True}
+
+    @app.post("/api/contacts/{cid}/agent/draft")
+    def agent_draft(cid: str):
+        get_doc(cid)
+        c = ctx("agent", cid)
+        if not agent.target_of(c, agent.staff_of(c, cid)).usable:
+            raise HTTPException(503, "LLM 未配置：该员工的模型服务不可用")
+        try:
+            return {"draft": agent.draft_reply(c, cid)}
+        except llm.LLMError as e:
+            raise HTTPException(502, str(e))
+
+    @app.post("/api/contacts/{cid}/assign")
+    def assign(cid: str, body: AssignBody):
+        get_doc(cid)
+        with assignment_lock:
+            get_agent_or_404(body.agent_id)
+            S.store.assign(cid, body.agent_id)
+        return contact_payload(cid)
+
+    # ---- AI 员工 ----
+    @app.get("/api/agents")
+    def list_agents():
+        load = S.store.agent_load()
+        return [agent_payload(a, load) for a in S.staff.list()]
+
+    @app.get("/api/agents/{aid}")
+    def get_agent(aid: str):
+        return agent_payload(get_agent_or_404(aid, full=True))
+
+    @app.post("/api/agents")
+    def create_agent(body: dict[str, Any] = Body(...)):
+        if not str(body.get("name") or "").strip():
+            raise HTTPException(422, "员工名称不能为空")
+        check_agent_fields(body)
+        try:
+            a = S.staff.create(body)
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'\""))
+        except FileExistsError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "agent", "agent_id": a["id"]})
+        return agent_payload(a)
+
+    @app.patch("/api/agents/{aid}")
+    def patch_agent(aid: str, body: dict[str, Any] = Body(...)):
+        cur = get_agent_or_404(aid)
+        if isinstance(body.get("model"), dict):
+            check_agent_fields({**body, "model": {**cur["model"], **body["model"]}}, cur["tools"])
+        else:
+            check_agent_fields(body, cur["tools"])
+        try:
+            a = S.staff.update(aid, body)
+        except KeyError:
+            raise HTTPException(404, f"员工不存在：{aid}") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "agent", "agent_id": aid})
+        return agent_payload(a)
+
+    @app.delete("/api/agents/{aid}")
+    def delete_agent(aid: str):
+        with assignment_lock:
+            try:
+                heir = S.staff.delete(aid)
+            except KeyError:
+                raise HTTPException(404, f"员工不存在：{aid}") from None
+            except PermissionError as e:
+                raise HTTPException(409, str(e))
+            n = S.store.reassign(aid, heir)
+        S.store.publish({"type": "agent", "agent_id": aid, "deleted": True})
+        return {"ok": True, "reassigned_to": heir, "reassigned": n}
+
+    # ---- 模型服务 ----
+    @app.get("/api/models")
+    def list_models():
+        return [S.models.public(m) for m in S.models.list()]
+
+    @app.post("/api/models")
+    def create_model(body: dict[str, Any] = Body(...)):
+        body = {**body, "id": body.get("id") or f"m-{secrets.token_hex(3)}"}
+        try:
+            return S.models.public(S.models.create(body))
+        except FileExistsError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    @app.patch("/api/models/{mid}")
+    def patch_model(mid: str, body: dict[str, Any] = Body(...)):
+        try:
+            return S.models.public(S.models.update(mid, body))
+        except KeyError:
+            raise HTTPException(404, f"模型服务不存在：{mid}") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    @app.delete("/api/models/{mid}")
+    def delete_model(mid: str):
+        get_model_or_404(mid)
+        users = [a["name"] for a in S.staff.list() if a["model"].get("provider") == mid]
+        if users:
+            raise HTTPException(409, f"以下员工在用这个服务：{'、'.join(users)}；先给他们换服务")
+        try:
+            S.models.delete(mid)
+        except KeyError:
+            raise HTTPException(404, f"模型服务不存在：{mid}") from None
+        except PermissionError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True}
+
+    @app.post("/api/models/{mid}/test")
+    def test_model(mid: str, body: ModelTestBody | None = None):
+        get_model_or_404(mid)
+        body = body or ModelTestBody()
+        target = S.models.target(mid, body.model, body.lora, include_disabled=True)
+        t0 = time.perf_counter()
+        try:
+            llm.chat([{"role": "user", "content": "ping，只回复 ok"}], target=target, max_tokens=8)
+            res: dict[str, Any] = {"ok": True}
+        except llm.LLMError as e:
+            res = {"ok": False, "error": str(e)}
+        return {**res, "latency_ms": int((time.perf_counter() - t0) * 1000), "model": target.model}
+
+    # ---- 岗位 / wiki ----
+    @app.get("/api/jobs")
+    def jobs(status: str | None = None):
+        out = []
+        for d in S.ws.jobs():
+            if status and d.meta.get("status") != status:
+                continue
+            try:
+                remaining = int(d.meta.get("headcount")) - int(d.meta.get("filled") or 0)
+            except (TypeError, ValueError):
+                remaining = None
+            out.append({"id": d.id, **d.meta, "remaining": remaining, "body": d.body})
+        return out
+
+    def wiki_title(d: Doc) -> str:
+        if d.meta.get("title"):
+            return str(d.meta["title"])
+        m = re.search(r"^#\s+(.+)$", d.body, re.M)
+        return m.group(1).strip() if m else d.path.stem
+
+    @app.get("/api/wiki")
+    def wiki():
+        root = S.ws.wiki_dir.resolve()
+        out = []
+        for d in S.ws.wiki_docs():
+            rel = d.path.resolve().relative_to(root)
+            out.append({"path": rel.as_posix(), "title": wiki_title(d),
+                        "category": str(d.meta.get("category") or (rel.parts[0] if len(rel.parts) > 1 else ""))})
+        return out
+
+    @app.get("/api/wiki/doc")
+    def wiki_doc(path: str):
+        root = S.ws.wiki_dir.resolve()
+        p = (root / path).resolve()
+        if root not in p.parents or p.suffix != ".md" or not p.is_file():
+            raise HTTPException(404, f"文档不存在：{path}")
+        d = parse_doc(p)
+        return {"path": p.relative_to(root).as_posix(), "meta": d.meta, "body": d.body}
+
+    @app.get("/api/wiki/search")
+    def wiki_search(q: str, top_k: int = Query(5, ge=1, le=20)):
+        return call_tool(ctx("human"), "search_wiki", {"query": q, "top_k": top_k})
+
+    # ---- 工具 ----
+    @app.get("/api/tools")
+    def tools():
+        return [{**t.schema(), "writes": t.writes} for t in S.plugins.available().values()]
+
+    @app.post("/api/tools/{name}")
+    def run_tool(name: str, body: ToolCallBody):
+        try:
+            return call_tool(ctx("human", body.contact_id), name, body.arguments)
+        except Exception as e:
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    # ---- 插件 ----
+    def mutate_plugin(action, *args):
+        try:
+            return action(*args)
+        except KeyError as e:
+            raise HTTPException(404, f"插件不存在：{e.args[0]}") from None
+        except PluginConflict as e:
+            raise HTTPException(409, str(e)) from None
+        except (ToolError, ValueError) as e:
+            raise HTTPException(400, str(e)) from None
+
+    @app.get("/api/plugins")
+    def plugins():
+        return S.plugins.list()
+
+    @app.post("/api/plugins/mcp")
+    def add_mcp(body: McpBody):
+        return mutate_plugin(S.plugins.add_mcp, body.name, body.model_dump(exclude={"name"}, exclude_none=True))
+
+    @app.get("/api/plugins/oauth/callback", response_class=HTMLResponse)
+    def plugin_oauth_callback(state: str = "", code: str = "", error: str = ""):
+        mutate_plugin(S.plugins.complete_oauth, state, code, error)
+        return HTMLResponse('<!doctype html><html lang="zh"><meta charset="utf-8">'
+                            '<title>已连接</title><p>已连接，可以关闭此页。</p></html>',
+                            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+    @app.post("/api/plugins/{pid}/enable")
+    def enable_plugin(pid: str):
+        mutate_plugin(S.plugins.set_enabled, pid, True)
+        return {"ok": True}
+
+    @app.post("/api/plugins/{pid}/disable")
+    def disable_plugin(pid: str):
+        mutate_plugin(S.plugins.set_enabled, pid, False)
+        return {"ok": True}
+
+    @app.patch("/api/plugins/{pid}/config")
+    def patch_plugin(pid: str, body: PluginConfigBody):
+        mutate_plugin(S.plugins.patch, pid, body.config)
+        return {"ok": True}
+
+    @app.post("/api/plugins/{pid}/connect")
+    def connect_plugin(pid: str, request: Request):
+        redirect_uri = os.environ.get("PCA_OAUTH_REDIRECT_URI") or str(request.url_for("plugin_oauth_callback"))
+        return {"auth_url": mutate_plugin(S.plugins.connect, pid, redirect_uri)}
+
+    @app.post("/api/plugins/{pid}/disconnect")
+    def disconnect_plugin(pid: str):
+        mutate_plugin(S.plugins.disconnect, pid)
+        return {"ok": True}
+
+    @app.delete("/api/plugins/{pid}")
+    def delete_plugin(pid: str):
+        mutate_plugin(S.plugins.delete_mcp, pid)
+        return {"ok": True}
+
+    # ---- 实时事件 ----
+    @app.get("/api/events")
+    async def events(request: Request):
+        loop, queue = asyncio.get_running_loop(), asyncio.Queue()
+        unsubscribe = S.store.subscribe(make_subscriber(loop, queue))
+
+        async def stream():
+            try:
+                yield ": connected\n\n"
+                while not await request.is_disconnected():
+                    try:
+                        yield sse_format(await asyncio.wait_for(queue.get(), HEARTBEAT))
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+            finally:
+                unsubscribe()
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    # ---- 前端静态站点（非 /api 路径回落 index.html） ----
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str):
+        if full_path.startswith("api/") or full_path == "api":
+            raise HTTPException(404, "接口不存在")
+        dist = web_dist(S.ws)
+        if dist is None:
+            raise HTTPException(404, "前端尚未构建：运行 scripts/dev.sh")
+        p = (dist / full_path).resolve()
+        if full_path and (dist in p.parents) and p.is_file():
+            return FileResponse(p)
+        return FileResponse(dist / "index.html")
+
+    return app
+
+
+app = create_app()

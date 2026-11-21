@@ -1,0 +1,27 @@
+id: google-calendar
+name: Google Calendar
+icon: 📅
+category: calendar
+description: 查看日程空档并安排面试。
+version: '1.0'
+kind: connector
+auth: oauth2
+oauth:
+  provider: google
+  scopes:
+  - openid
+  - email
+  - https://www.googleapis.com/auth/calendar.events
+  - https://www.googleapis.com/auth/calendar.freebusy
+config_schema:
+- name: client_id
+  label: Client ID
+  type: password
+  secret: true
+  required: true
+- name: client_secret
+  label: Client Secret
+  type: password
+  secret: true
+  required: true
+default_enabled: true

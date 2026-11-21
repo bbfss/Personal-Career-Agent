@@ -1,0 +1,15 @@
+id: amap
+name: 高德地图
+icon: 🗺️
+category: map
+description: 查询地点、附近设施和到站通勤路线。
+version: '1.0'
+kind: builtin
+auth: api_key
+config_schema:
+- name: api_key
+  label: API Key
+  type: password
+  secret: true
+  required: true
+default_enabled: true

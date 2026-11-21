@@ -1,0 +1,10 @@
+id: knowledge
+name: 招聘知识库
+icon: 📚
+category: knowledge
+description: 检索招聘资料、常见问题和岗位文档。
+version: '1.0'
+kind: builtin
+auth: none
+config_schema: []
+default_enabled: true

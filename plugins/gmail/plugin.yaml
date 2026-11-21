@@ -1,0 +1,27 @@
+id: gmail
+name: Gmail
+icon: ✉️
+category: email
+description: 查看 Gmail 邮件列表并发送邮件。
+version: '1.0'
+kind: connector
+auth: oauth2
+oauth:
+  provider: google
+  scopes:
+  - openid
+  - email
+  - https://www.googleapis.com/auth/gmail.readonly
+  - https://www.googleapis.com/auth/gmail.send
+config_schema:
+- name: client_id
+  label: Client ID
+  type: password
+  secret: true
+  required: true
+- name: client_secret
+  label: Client Secret
+  type: password
+  secret: true
+  required: true
+default_enabled: true

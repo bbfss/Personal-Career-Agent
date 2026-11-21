@@ -1,0 +1,23 @@
+id: wecom
+name: 企业微信
+icon: 💼
+category: channel
+description: 企业微信消息渠道。渠道接入开发中。
+version: '1.0'
+kind: connector
+auth: api_key
+config_schema:
+- name: corp_id
+  label: 企业 ID
+  type: string
+  required: true
+- name: secret
+  label: 应用 Secret
+  type: password
+  secret: true
+  required: true
+- name: agent_id
+  label: 应用 Agent ID
+  type: string
+  required: true
+default_enabled: true

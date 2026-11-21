@@ -1,0 +1,11 @@
+id: xiaoqi
+name: 小骑·招聘顾问
+avatar: 🛵
+enabled: true
+description: 热情接待新骑手，推荐岗位、约面试
+default: true
+model:
+  provider: env
+  temperature: 0.5
+tools: []
+channels: [web, wechat, feishu]
