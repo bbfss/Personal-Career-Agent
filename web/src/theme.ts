@@ -9,7 +9,7 @@ const mq = typeof matchMedia !== "undefined" ? matchMedia("(prefers-color-scheme
 function applyTheme() {
   const dark = theme === "dark" || (theme === "system" && !!mq?.matches);
   document.documentElement.classList.toggle("dark", dark);
-  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#16171c" : "#f7f7f9");
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#141517" : "#ffffff");
 }
 /** 平台注入后调用：读取保存的主题并应用 */
 export function initTheme() {

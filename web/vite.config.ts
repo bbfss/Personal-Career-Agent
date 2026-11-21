@@ -3,6 +3,11 @@ import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    alias: {
+      "@": decodeURIComponent(new URL("./src", import.meta.url).pathname),
+    },
+  },
   base: "./", // 相对路径：同源托管、file:// 与 Tauri 自定义协议都能加载
   server: {
     proxy: {
