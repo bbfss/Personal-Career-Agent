@@ -1,6 +1,6 @@
 // 骑手档案与会话操作
 import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { CalendarDays, Check, ChevronDown, Copy, ExternalLink, Info, MessageCircle, Pencil, Send, Sparkles, Trash2, X } from "lucide-react";
+import { CalendarDays, Check, ChevronDown, Copy, ExternalLink, Info, Pencil, Send, Sparkles, Trash2, X } from "lucide-react";
 import { api, ApiError, callTool, emit, platform, type AgentSummary, type Contact, type ConvStatus, type FieldSpec } from "../core";
 import { Avatar, channelLabel, cx, errText, go, href, Markdown, Modal, Spinner, TagInput, toast } from "../ui";
 
@@ -41,6 +41,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   const phone = String(meta.phone ?? "");
   const interviewAt = String(meta.interview_at ?? "");
   const interviewLocation = String(meta.interview_location ?? "");
+  const tags = contact.schema.find((spec) => spec.name === "tags");
   const fieldGroups = contact.schema.filter((spec) => !PRIMARY_FIELDS.has(spec.name) && !APPOINTMENT_FIELDS.has(spec.name) && spec.name !== "tags");
   const owner = agents.find((a) => a.id === conversation.agent_id) ?? agents.find((a) => a.default);
   const show = (target: HTMLDetailsElement | null, focus = false) => {
@@ -84,10 +85,12 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   };
 
   return <div className="flex min-h-0 flex-1 flex-col">
-    <div className="flex items-center gap-2 border-b border-line px-4 py-2">
-      <div className="segment-control flex-1" role="group" aria-label="详情面板">
-        <button aria-pressed={pane === "profile"} onClick={() => setPane("profile")}>档案</button>
-        <button aria-pressed={pane === "assistant"} onClick={() => setPane("assistant")}>AI 助手</button>
+    <div className="flex items-center gap-2 border-b border-line px-4">
+      <div className="flex flex-1 gap-4" role="group" aria-label="详情面板">
+        {([["profile", "档案"], ["assistant", "AI 助手"]] as const).map(([id, label]) => (
+          <button key={id} className="min-h-12 border-b border-transparent text-[13px] text-muted hover:text-fg aria-pressed:border-primary aria-pressed:font-medium aria-pressed:text-primary"
+            aria-pressed={pane === id} onClick={() => setPane(id)}>{label}</button>
+        ))}
       </div>
       {onClose && <button className="icon-btn" onClick={onClose} aria-label="关闭详情"><X className="h-4 w-4" /></button>}
     </div>
@@ -101,7 +104,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
         {draft && <textarea aria-label="回复草稿" className="input min-h-36 resize-y py-2" value={draft} onChange={(e) => setDraft(e.target.value)} />}
         {draft && onMessage && <button className="btn-primary" onClick={() => onMessage(draft)}>放入回复框</button>}
       </section> : <>
-        <div className="flex items-start gap-3 border-b border-line p-4">
+        <div className="flex items-start gap-3 px-4 pt-4">
           <Avatar name={name} size={44} />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-0.5">
@@ -109,7 +112,6 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
               <button className="icon-btn h-7 w-7 shrink-0" onClick={() => show(info.current)} title="会话信息" aria-label="查看会话信息"><Info className="h-4 w-4" /></button>
               {onMessage && <a className="icon-btn h-7 w-7 shrink-0" href={href("contacts", contact.id)} title="打开骑手档案" aria-label="打开骑手档案"><ExternalLink className="h-3.5 w-3.5" /></a>}
             </div>
-            {!!meta.intended_job && <p className="truncate text-2xs text-muted" title={String(meta.intended_job)}>{String(meta.intended_job)}</p>}
             {phone
               ? <button className="group mt-1 flex items-center gap-1 font-mono text-[12.5px] text-muted hover:text-fg" onClick={copy}
                   aria-label={copied ? "已复制手机号" : `复制手机号 ${phone}`}>
@@ -124,57 +126,57 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
           <button className="shrink-0 rounded text-[13px] text-primary hover:underline" onClick={() => show(interview.current, true)}>修改</button>
         </div>}
         <section className="px-4 py-3" aria-label="档案字段">
-          <dl className="space-y-1">{contact.schema.filter((spec) => PRIMARY_FIELDS.has(spec.name)).map(render)}</dl>
+          <dl>
+            {contact.schema.filter((spec) => PRIMARY_FIELDS.has(spec.name)).map(render)}
+            {tags && render(tags)}
+          </dl>
           <div className="mt-2 flex flex-wrap items-center gap-1">
-            <button className="btn-ghost" onClick={() => onMessage ? onMessage() : go("inbox", contact.id)}><MessageCircle className="h-4 w-4" />发消息</button>
+            <button className="btn-ghost" onClick={() => onMessage ? onMessage() : go("inbox", contact.id)}>发消息</button>
             <button className="icon-btn" title="编辑档案" aria-label="编辑档案" onClick={() => show(fields.current, true)}><Pencil className="h-4 w-4" /></button>
             <button className="icon-btn ml-auto text-danger" title="删除档案" aria-label="删除档案" onClick={() => setRemove(true)}><Trash2 className="h-4 w-4" /></button>
           </div>
         </section>
         <div className="pb-4">
-          <details className="group border-t border-line" open>
+          <details className="group" open>
             <GroupTitle>会话操作</GroupTitle>
-            <dl className="space-y-2 px-4 pb-3 text-[13px]">
+            <dl className="px-4 pb-3 text-[13px]">
               <Property label="负责员工">
-                {onAssign && agents.length ? <select aria-label="负责的 AI 员工" className="input h-8" disabled={actionBusy}
+                {onAssign && agents.length ? <select aria-label="负责的 AI 员工" className="input h-7 cursor-pointer border-transparent bg-transparent px-1.5 hover:border-line" disabled={actionBusy}
                   value={owner?.id ?? ""} onChange={(event) => onAssign(event.target.value)}>
                   {!owner && <option value="">未分配</option>}
                   {agents.filter((a) => a.enabled || a.id === owner?.id).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
                 </select> : owner?.name ?? conversation.agent_id ?? "未分配"}
               </Property>
-              <Property label="接待模式">{conversation.status === "resolved" ? "—" : conversation.status === "bot" ? "AI" : "人工"}</Property>
               <Property label="状态">
-                {onStatus ? <select aria-label="状态" className="input h-8" value={conversation.status} disabled={actionBusy}
+                {onStatus ? <select aria-label="状态" className="input h-7 cursor-pointer border-transparent bg-transparent px-1.5 hover:border-line" value={conversation.status} disabled={actionBusy}
                   onChange={(event) => onStatus(event.target.value as ConvStatus)}>
                   {Object.entries(STATUS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                 </select> : STATUS[conversation.status]}
               </Property>
-              {contact.schema.filter((spec) => spec.name === "tags").map(render)}
             </dl>
           </details>
-          <details className="group border-t border-line" ref={interview}>
+          <details className="group" ref={interview}>
             <GroupTitle>面试安排</GroupTitle>
-            <dl className="space-y-1 px-4 pb-3">{contact.schema.filter((spec) => APPOINTMENT_FIELDS.has(spec.name)).map(render)}</dl>
+            <dl className="px-4 pb-3">{contact.schema.filter((spec) => APPOINTMENT_FIELDS.has(spec.name)).map(render)}</dl>
           </details>
-          <details className="group border-t border-line" ref={fields}>
+          <details className="group" ref={fields}>
             <GroupTitle>更多档案字段</GroupTitle>
-            <dl className="space-y-1 px-4 pb-3">{fieldGroups.map(render)}</dl>
+            <dl className="px-4 pb-3">{fieldGroups.map(render)}</dl>
           </details>
-          <details className="group border-t border-line" onToggle={(event) => { if (event.currentTarget.open) setQueriedJobs(true); }}>
+          <details className="group" onToggle={(event) => { if (event.currentTarget.open) setQueriedJobs(true); }}>
             <GroupTitle>推荐岗位</GroupTitle>
             {queriedJobs && <RecommendedJobs contact={contact} />}
           </details>
-          <details className="group border-t border-line" ref={info}>
+          <details className="group" ref={info}>
             <GroupTitle>会话信息</GroupTitle>
-            <dl className="space-y-2 px-4 pb-3 text-[13px]">
+            <dl className="px-4 pb-3 text-[13px]">
               <Property label="渠道">{channelLabel(conversation.channel)}</Property>
               {contact.started_at != null && <Property label="开始时间">{new Date(contact.started_at * 1000).toLocaleString("zh-CN", { hour12: false })}</Property>}
-              {owner && <Property label="负责员工">{owner.name}</Property>}
               {contact.last_ai?.model && <Property label="实际模型">{contact.last_ai.model}</Property>}
               {contact.last_ai?.lora && <Property label="LoRA">{contact.last_ai.lora}</Property>}
             </dl>
           </details>
-          {contact.body.trim() && <details className="group border-t border-line" onToggle={(event) => setShowHistory(event.currentTarget.open)}>
+          {contact.body.trim() && <details className="group" onToggle={(event) => setShowHistory(event.currentTarget.open)}>
             <GroupTitle>沟通摘要与变更记录</GroupTitle>
             {showHistory && <Markdown text={contact.body} className="px-4 pb-4 text-[13px]" />}
           </details>}
@@ -199,8 +201,8 @@ function GroupTitle({ children }: { children: ReactNode }) {
 }
 
 function Property({ label, children }: { label: string; children: ReactNode }) {
-  return <div className="grid grid-cols-[88px_1fr] items-center gap-2">
-    <dt className="text-muted">{label}</dt><dd className="min-w-0 break-words">{children}</dd>
+  return <div className="grid min-h-9 grid-cols-[88px_1fr] items-center gap-2">
+    <dt className="text-[12.5px] text-muted">{label}</dt><dd className="min-w-0 break-words">{children}</dd>
   </div>;
 }
 
@@ -238,9 +240,10 @@ const FieldRow = memo(function FieldRow({
     [onSave, spec.name],
   );
 
+  const tags = spec.name === "tags";
   return (
-    <div className="grid grid-cols-[88px_1fr] items-start gap-2 py-1">
-      <dt className="pt-1.5 text-[12.5px] text-muted">{spec.label}</dt>
+    <div className={cx("grid", tags ? "gap-1 pt-2" : "grid-cols-[88px_1fr] items-start gap-2 py-1")}>
+      <dt className={cx("text-[12.5px] text-muted", !tags && "pt-1.5")}>{spec.label}</dt>
       <dd className="min-w-0">
         <div className="flex items-center gap-1.5">
           <div className="min-w-0 flex-1">
@@ -311,6 +314,7 @@ function Editor({
         label={spec.label}
         value={Array.isArray(value) ? value.map(String) : []}
         onChange={(v) => commit(v)}
+        inline={spec.name === "tags"}
       />
     );
 

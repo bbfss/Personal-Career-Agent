@@ -185,7 +185,7 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
 }
 
 .profile-summary {
-  @apply flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 px-4 text-[13px] font-medium hover:bg-hover [&::-webkit-details-marker]:hidden;
+  @apply flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 px-4 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg focus-visible:-outline-offset-2 [&::-webkit-details-marker]:hidden;
 }
 
 @media (max-width: 767px) {

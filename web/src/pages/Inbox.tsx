@@ -231,7 +231,6 @@ const ConvRow = memo(function ConvRow({
   const note = c.last_kind === "note";
   const who = c.last_role === "agent" ? "AI：" : c.last_role === "human" ? "我：" : "";
   const channel = channelLabel(c.channel);
-  const tags = [...new Set(c.tags)];
   return (
     <li>
       <a
@@ -240,7 +239,7 @@ const ConvRow = memo(function ConvRow({
           if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onSelect();
         }}
         aria-current={active ? "true" : undefined}
-        title={[channel, ...tags].join(" · ")}
+        title={channel}
         className={cx(
           "conversation-row group flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition-colors",
           active ? "bg-primary-soft" : "hover:bg-hover",
@@ -267,9 +266,6 @@ const ConvRow = memo(function ConvRow({
                 : who && <span className="text-faint">{who}</span>}
               {c.last_kind === "location" ? c.last_text.split("\n")[0] || "地点" : c.last_text || " "}
             </span>
-            {!!tags.length && <span className="flex max-w-[45%] shrink-0 gap-1 overflow-hidden text-2xs leading-none">
-              {tags.map((tag) => <span key={tag} className="shrink-0 whitespace-nowrap rounded border border-line bg-panel px-1 py-0.5 text-muted">{tag}</span>)}
-            </span>}
             {c.unread > 0 && (
               <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[10.5px] font-semibold text-primary-fg">
                 {c.unread > 99 ? "99+" : c.unread}

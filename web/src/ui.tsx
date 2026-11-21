@@ -154,12 +154,14 @@ export function TagInput({
   disabled,
   label,
   placeholder = "添加",
+  inline = false,
 }: {
   value: string[];
   onChange: (v: string[]) => void;
   disabled?: boolean;
   label: string;
   placeholder?: string;
+  inline?: boolean;
 }) {
   const [draft, setDraft] = useState("");
   const add = () => {
@@ -170,22 +172,23 @@ export function TagInput({
   return (
     <div
       className={cx(
-        "flex min-h-8 flex-wrap items-center gap-1 rounded-md border border-line bg-panel px-1.5 py-1",
-        "focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-primary/15",
+        "flex min-h-8 flex-wrap items-center gap-1",
+        !inline && "rounded-md border border-line bg-panel px-1.5 py-1 focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-primary/15",
         disabled && "opacity-60",
       )}
     >
       {value.map((t) => (
-        <span key={t} className="inline-flex h-5 items-center gap-0.5 rounded bg-hover pl-1.5 pr-0.5 text-2xs text-fg">
-          {t}
+        <span key={t} className={cx("inline-flex items-center gap-0.5 rounded bg-hover pl-1.5 pr-0.5 text-2xs text-fg",
+          inline ? "min-h-6 max-w-full" : "h-5")}>
+          {inline ? <span className="min-w-0 [overflow-wrap:anywhere]">{t}</span> : t}
           {!disabled && (
             <button
               type="button"
               aria-label={`移除 ${t}`}
-              className="rounded p-0.5 text-faint hover:text-fg"
+              className="shrink-0 rounded p-0.5 text-faint hover:text-fg"
               onClick={() => onChange(value.filter((x) => x !== t))}
             >
-              <X className="h-3 w-3" />
+              <X className="h-3 w-3" aria-hidden />
             </button>
           )}
         </span>
@@ -193,9 +196,10 @@ export function TagInput({
       {!disabled && (
         <input
           aria-label={label}
-          className="h-5 min-w-16 flex-1 bg-transparent px-1 text-[13px] outline-none placeholder:text-faint"
+          className={cx("min-w-16 flex-1 bg-transparent px-1 text-[13px] placeholder:text-faint",
+            inline ? "h-7 rounded-md hover:bg-hover focus:bg-hover" : "h-5 outline-none")}
           value={draft}
-          placeholder={value.length ? "" : placeholder}
+          placeholder={inline || !value.length ? placeholder : ""}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing) return;
