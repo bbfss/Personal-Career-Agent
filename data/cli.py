@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 from collections import Counter
 from pathlib import Path
@@ -23,7 +24,7 @@ from .score import score_all
 
 SFT_SYSTEM = (
     "你是客服，用自己的口吻回复客户。"
-    f"需要分多条消息连发时用 {BUBBLE_SEP} 分隔不同气泡；同一条气泡内的排版换行用普通换行符 \\n。"
+    f"需要分多条消息连发时用 {BUBBLE_SEP} 分隔不同气泡；同一条气泡内的排版换行用普通换行符 \n。"
 )
 
 
@@ -48,6 +49,18 @@ def to_sft(sample: dict) -> dict:
     return {"id": sample["id"], "messages": msgs}
 
 
+def cap_per_conversation(samples: list[dict], cap: int, seed: int = 0) -> list[dict]:
+    """每个会话最多保留 cap 条（按时间均匀随机抽），避免某一个人的聊天主导人设。"""
+    if cap <= 0:
+        return samples
+    by_conv: dict[str, list[dict]] = {}
+    for s in samples:
+        by_conv.setdefault(s["conversation_id"], []).append(s)
+    rng = random.Random(seed)
+    kept = [s for group in by_conv.values() for s in (rng.sample(group, cap) if len(group) > cap else group)]
+    return sorted(kept, key=lambda s: (s["conversation_id"], s["time"]))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", required=True, help="聊天导出文件或目录")
@@ -59,19 +72,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--session-minutes", type=float, default=30)
     ap.add_argument("--sft-min-quality", type=int, default=4)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--text-only", action="store_true", help="丢弃图片、语音、表情包等非文字消息（默认保留为占位符）")
+    ap.add_argument("--max-per-conversation", type=int, default=1000, help="每个会话最多保留的样本数，0 为不限")
     args = ap.parse_args(argv)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    messages = load_messages(args.input)
+    messages = load_messages(args.input, args.text_only)
     if not messages:
         print("没有读到消息，请检查输入格式", file=sys.stderr)
         return 1
     samples = segment(messages, args.merge_minutes, args.session_minutes)
+    segmented = len(samples)
+    samples = cap_per_conversation(samples, args.max_per_conversation)
     redactor = Redactor(_lines(args.names), _lines(args.blocked))
     samples = redactor.apply(samples)
     report = {"messages": len(messages), "conversations": len({m.conversation_id for m in messages}),
-              "samples": len(samples), "redactions": redactor.counts}
+              "segmented": segmented, "samples": len(samples), "redactions": redactor.counts}
 
     llm = None
     if not args.no_llm:
