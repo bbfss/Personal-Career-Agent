@@ -220,6 +220,7 @@ export function Modal({
   description,
   children,
   width = 420,
+  fullScreen = false,
 }: {
   open: boolean;
   onClose: () => void;
@@ -227,6 +228,7 @@ export function Modal({
   description?: string;
   children: ReactNode;
   width?: number;
+  fullScreen?: boolean;
 }) {
   const dialog = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
@@ -266,15 +268,16 @@ export function Modal({
   }, [open]);
   if (!open) return null;
   return createPortal(
-    <div className="dialog-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className={fullScreen ? "fixed inset-0 z-50 flex overscroll-contain" : "dialog-overlay"}
+      onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined} tabIndex={-1}
-        className="anim-in flex max-h-full w-full flex-col rounded-xl border border-line bg-panel shadow-pop"
-        style={{ maxWidth: width }}>
+        className={cx("anim-in flex max-h-full w-full flex-col bg-panel", !fullScreen && "rounded-xl border border-line shadow-pop")}
+        style={fullScreen ? undefined : { maxWidth: width }}>
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-4 py-2">
           <h2 id={titleId} className="break-words text-[15px] font-semibold">{title}</h2>
           <button type="button" className="icon-btn shrink-0" onClick={onClose} aria-label="关闭"><X className="h-4 w-4" /></button>
         </div>
-        <div className="min-h-0 overflow-y-auto overscroll-contain p-4">
+        <div className={cx("min-h-0 overflow-y-auto overscroll-contain", fullScreen ? "flex flex-1 flex-col" : "p-4")}>
           {description && <p id={descriptionId} className="mb-3 text-muted">{description}</p>}
           {children}
         </div>

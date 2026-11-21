@@ -1,5 +1,5 @@
 // 会话页：会话列表 + 聊天区 + 骑手档案
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDownUp, Inbox as InboxIcon, ListFilter, Lock, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
 import { api, emit, type AgentSummary, type Contact, type ConversationItem } from "../core";
 import { countConvs, getQuery, loadConvs, setQuery, setTab, useConvStore, type Tab } from "../core";
@@ -29,6 +29,8 @@ const TABS: { key: Tab; label: string }[] = [
   { key: "all", label: "全部" },
 ];
 
+const PROFILE_DOCK_KEY = "inbox-profile-dock";
+
 export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: string; agents?: AgentSummary[]; desktopFilters: boolean }) {
   const convs = useConvStore((s) => s.convs);
   const matchedIds = useConvStore((s) => s.matchedIds);
@@ -42,7 +44,33 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
   const [simOpen, setSimOpen] = useState(false);
   const [oldest, setOldest] = useState(false);
   const [listHidden, setListHidden] = useState(false);
+  const [listPreview, setListPreview] = useState(false);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [dockPreference, setDockPreference] = useState<boolean | undefined>(() => {
+    try {
+      const saved = localStorage.getItem(PROFILE_DOCK_KEY);
+      if (saved !== null) return saved === "open";
+    } catch { /* 存储不可用 */ }
+  });
   const md = useMedia("(min-width: 768px)");
+  const lg = useMedia("(min-width: 1024px)");
+  const wide = useMedia("(min-width: 1280px)");
+  const compactDock = md && !lg;
+  const profileOpen = md ? (dockPreference ?? wide) && !(compactDock && listPreview) : sheetOpen;
+  const setProfileOpen = (open: boolean) => {
+    if (!md) {
+      setSheetOpen(open);
+      return;
+    }
+    setListPreview(false);
+    setDockPreference(open);
+    try { localStorage.setItem(PROFILE_DOCK_KEY, open ? "open" : "closed"); }
+    catch { /* 存储不可用 */ }
+  };
+  const selectConversation = useCallback(() => {
+    setListPreview(false);
+    setSheetOpen(false);
+  }, []);
 
   useEffect(() => {
     if (dq !== getQuery()) setQuery(dq);
@@ -61,7 +89,8 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
   }, [agents, agentId]);
   const selected = convs?.find((c) => c.contact_id === routeId);
 
-  const showList = !routeId || (md && !listHidden);
+  const listBesideChat = compactDock && profileOpen ? false : !listHidden || (compactDock && listPreview);
+  const showList = !routeId || (md && listBesideChat);
   const showChat = md || !!routeId;
 
   return (
@@ -75,7 +104,10 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
             <h1 className="min-w-0 flex-1 truncate">{tab === "all" ? "会话" : TABS.find((t) => t.key === tab)?.label}</h1>
             <button className={cx("icon-btn", oldest && "bg-primary-soft text-primary")} aria-label={oldest ? "按最新消息排序" : "按最早消息排序"} title={oldest ? "最新优先" : "最早优先"}
               aria-pressed={oldest} onClick={() => setOldest(!oldest)}><ArrowDownUp className="h-4 w-4" /></button>
-            {md && routeId && <button className="icon-btn" aria-label="收起会话列表" title="收起会话列表" onClick={() => setListHidden(true)}><PanelLeftClose className="h-4 w-4" /></button>}
+            {md && routeId && <button className="icon-btn" aria-label="收起会话列表" title="收起会话列表" onClick={() => {
+              setListHidden(true);
+              setListPreview(false);
+            }}><PanelLeftClose className="h-4 w-4" /></button>}
             <div className="relative">
               <button className="icon-btn" onClick={() => setActions((open) => !open)} aria-haspopup="menu" aria-label="会话操作" aria-expanded={actions} title="会话操作">
                 <Plus className="h-[18px] w-[18px]" />
@@ -122,7 +154,7 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
             ) : shown.length === 0 ? (
               <Empty icon={<InboxIcon className="h-6 w-6" />} title={dq || agentId ? "没有匹配的会话" : "暂无会话"} />
             ) : (
-              <ConvList items={shown} selected={routeId} />
+              <ConvList items={shown} selected={routeId} onSelect={selectConversation} />
             )}
           </div>
         </section>
@@ -131,8 +163,13 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
       {showChat && (
         <div className="flex min-h-0 min-w-0 flex-1">
           {routeId ? (
-            <ContactPane key={routeId} id={routeId} fallbackName={selected?.name} agents={agents ?? []} onBack={() => go("inbox")}
-              onShowList={md && listHidden ? () => setListHidden(false) : undefined} />
+            <ContactPane key={routeId} id={routeId} fallbackName={selected?.name} agents={agents ?? []}
+              docked={md} profileOpen={profileOpen} setProfileOpen={setProfileOpen}
+              onBack={() => { selectConversation(); go("inbox"); }}
+              onShowList={md && !showList ? () => {
+                setListHidden(false);
+                if (compactDock && profileOpen) setListPreview(true);
+              } : undefined} />
           ) : (
             <div className="flex-1">
               <Empty icon={<InboxIcon className="h-8 w-8" />} title="选择一个会话" />
@@ -166,15 +203,17 @@ function ListSkeleton() {
 const ConvList = memo(function ConvList({
   items,
   selected,
+  onSelect,
 }: {
   items: ConversationItem[];
   selected?: string;
+  onSelect: () => void;
 }) {
   useMinuteTick();
   return (
     <ul className="space-y-1 p-2.5">
       {items.map((c) => (
-        <ConvRow key={c.contact_id} c={c} active={c.contact_id === selected} />
+        <ConvRow key={c.contact_id} c={c} active={c.contact_id === selected} onSelect={onSelect} />
       ))}
     </ul>
   );
@@ -183,9 +222,11 @@ const ConvList = memo(function ConvList({
 const ConvRow = memo(function ConvRow({
   c,
   active,
+  onSelect,
 }: {
   c: ConversationItem;
   active: boolean;
+  onSelect: () => void;
 }) {
   const note = c.last_kind === "note";
   const who = c.last_role === "agent" ? "AI：" : c.last_role === "human" ? "我：" : "";
@@ -195,6 +236,9 @@ const ConvRow = memo(function ConvRow({
     <li>
       <a
         href={href("inbox", c.contact_id)}
+        onClick={(event) => {
+          if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onSelect();
+        }}
         aria-current={active ? "true" : undefined}
         title={[channel, ...tags].join(" · ")}
         className={cx(

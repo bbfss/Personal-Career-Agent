@@ -1,5 +1,5 @@
 // 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂骑手档案
-import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -55,7 +55,6 @@ import {
   Popover,
   Spinner,
   toast,
-  useMedia,
 } from "../ui";
 import Profile from "./Profile";
 
@@ -63,13 +62,15 @@ const PAGE = 50;
 
 const STATUS_LABEL = { bot: "AI 接待", human: "人工接管", resolved: "已解决" } as const;
 
-export default function ContactPane({ id, fallbackName, agents, onBack, onShowList }: {
-  id: string; fallbackName?: string; agents: AgentSummary[]; onBack: () => void; onShowList?: () => void;
+export default function ContactPane({ id, fallbackName, agents, docked, profileOpen, setProfileOpen, onBack, onShowList }: {
+  id: string; fallbackName?: string; agents: AgentSummary[];
+  docked: boolean; profileOpen: boolean; setProfileOpen: (open: boolean) => void;
+  onBack: () => void; onShowList?: () => void;
 }) {
   const { contact, setContact, err, reload, setStatus: applyStatus } = useContact(id);
-  const wide = useMedia("(min-width: 1200px)");
-  const md = useMedia("(min-width: 768px)");
-  const [profileOpen, setProfileOpen] = useState(false);
+  const profileId = useId();
+  const profileDock = useRef<HTMLElement>(null);
+  const profileToggle = useRef<HTMLButtonElement>(null);
   const [agentOpen, setAgentOpen] = useState(false);
   const [assigning, setAssigning] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
@@ -95,6 +96,14 @@ export default function ContactPane({ id, fallbackName, agents, onBack, onShowLi
   const channel = contact?.conversation.channel;
   const openHandoffs = contact?.handoffs ?? [];
   const statusLabel = openHandoffs.length ? "待人工" : STATUS_LABEL[status];
+  const openProfile = () => {
+    if (!profileOpen) setProfileOpen(true);
+    if (docked) requestAnimationFrame(() => profileDock.current?.focus());
+  };
+  const closeDock = () => {
+    setProfileOpen(false);
+    profileToggle.current?.focus();
+  };
   const assign = async (agentId: string) => {
     const agent = agents.find((candidate) => candidate.id === agentId);
     if (!agent) return;
@@ -114,7 +123,7 @@ export default function ContactPane({ id, fallbackName, agents, onBack, onShowLi
     contact, onChange: setContact, agents, onAssign: assign, onStatus: setStatus,
     actionBusy: assigning || statusBusy, onDelete: onBack,
     onMessage(draft?: string) {
-      if (!wide) setProfileOpen(false);
+      if (!docked) setProfileOpen(false);
       requestAnimationFrame(() => composer.current?.focusReply(draft));
     },
   };
@@ -139,16 +148,23 @@ export default function ContactPane({ id, fallbackName, agents, onBack, onShowLi
     <div className="relative flex min-h-0 min-w-0 flex-1">
       <section aria-label="聊天" className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
         <header className="chat-header">
-          {!md && <button className="icon-btn shrink-0" onClick={onBack} aria-label="返回会话列表"><ArrowLeft className="h-[18px] w-[18px]" /></button>}
+          {!docked && <button className="icon-btn shrink-0" onClick={onBack} aria-label="返回会话列表"><ArrowLeft className="h-[18px] w-[18px]" /></button>}
           {onShowList && <button className="icon-btn shrink-0" onClick={onShowList} aria-label="展开会话列表"><PanelLeftOpen className="h-[18px] w-[18px]" /></button>}
-          <span className="hidden sm:inline-flex"><Avatar name={name} size={34} /></span>
-          <div className="min-w-0 flex-1">
-            <h2 className="flex min-w-0 items-center gap-1.5 text-[15px] font-semibold leading-5">
-              <span className="truncate">{name}</span>
-              {openHandoffs.length > 0 && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" role="img" aria-label="待人工处理" />}
-            </h2>
-            {channel && <div className="mt-0.5 truncate text-2xs text-muted">{channelLabel(channel)}</div>}
-          </div>
+          <h2 className="min-w-0 flex-1">
+            <button type="button" className="flex w-full items-center gap-2.5 rounded text-left" onClick={openProfile}
+              aria-label={`查看 ${name} 的档案${openHandoffs.length > 0 ? "，待人工处理" : ""}`}
+              aria-expanded={profileOpen} aria-controls={docked && profileOpen ? profileId : undefined}
+              aria-haspopup={docked ? undefined : "dialog"}>
+              <span className="hidden sm:inline-flex"><Avatar name={name} size={34} /></span>
+              <span className="min-w-0 flex-1">
+                <span className="flex min-w-0 items-center gap-1.5 text-[15px] font-semibold leading-5">
+                  <span className="truncate">{name}</span>
+                  {openHandoffs.length > 0 && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
+                </span>
+                {channel && <span className="mt-0.5 block truncate text-2xs text-muted">{channelLabel(channel)}</span>}
+              </span>
+            </button>
+          </h2>
           <div className="relative flex min-w-0 shrink items-center">
             <button className="btn-ghost min-w-0 max-w-[13rem]" onClick={() => setAgentOpen((v) => !v)}
               disabled={!contact || !agents.length || assigning} aria-expanded={agentOpen} aria-haspopup="menu"
@@ -195,8 +211,9 @@ export default function ContactPane({ id, fallbackName, agents, onBack, onShowLi
               <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" />导出会话</a>
             </Popover>
           </div>
-          <button className="icon-btn shrink-0" onClick={() => setProfileOpen((v) => !v)}
-            aria-label={profileOpen ? "收起骑手档案" : "展开骑手档案"} aria-expanded={profileOpen} title="骑手档案">
+          <button ref={profileToggle} className="icon-btn shrink-0" onClick={() => setProfileOpen(!profileOpen)}
+            aria-label={profileOpen ? "收起骑手档案" : "展开骑手档案"} aria-expanded={profileOpen} title="骑手档案"
+            aria-controls={docked && profileOpen ? profileId : undefined} aria-haspopup={docked ? undefined : "dialog"}>
             {profileOpen ? <PanelRightClose className="h-[18px] w-[18px]" /> : <PanelRightOpen className="h-[18px] w-[18px]" />}
           </button>
         </header>
@@ -210,13 +227,14 @@ export default function ContactPane({ id, fallbackName, agents, onBack, onShowLi
         <Composer ref={composer} id={id} aiPending={!!contact?.ai_pending && !openHandoffs.length && status === "bot"} />
       </section>
 
-      {profileOpen && (!wide
-        ? <Modal open title="骑手档案" onClose={() => setProfileOpen(false)} width={420}>
-          <div className="flex h-[65dvh] min-h-0 flex-col"><Profile {...profileProps} /></div>
-        </Modal>
-        : <aside aria-label="骑手档案" className="flex w-[320px] shrink-0 flex-col border-l border-line bg-panel">
+      {profileOpen && (docked
+        ? <aside id={profileId} ref={profileDock} tabIndex={-1} aria-label="骑手档案"
+            className="flex min-h-0 w-64 shrink-0 flex-col border-l border-line bg-panel xl:w-[320px]">
+            <Profile {...profileProps} onClose={closeDock} />
+          </aside>
+        : <Modal open fullScreen title="骑手档案" onClose={() => setProfileOpen(false)}>
             <Profile {...profileProps} />
-          </aside>)}
+          </Modal>)}
     </div>
   );
 }

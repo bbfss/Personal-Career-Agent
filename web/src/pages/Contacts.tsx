@@ -13,7 +13,7 @@ export default function Contacts({ routeId }: { routeId?: string }) {
   const convs = useConvStore((s) => s.convs);
   const [q, setQ] = useState("");
   const [stage, setStage] = useState("");
-  const lg = useMedia("(min-width: 1024px)");
+  const docked = useMedia("(min-width: 768px)");
 
   const stages = useMemo(() => [...new Set((convs ?? []).map((c) => c.stage).filter(Boolean))], [convs]);
   const shown = useMemo(() => {
@@ -89,12 +89,12 @@ export default function Contacts({ routeId }: { routeId?: string }) {
           )}
         </div>
       </div>
-      {routeId && (lg
-        ? <aside aria-label="骑手档案详情" className="flex min-h-0 w-[360px] shrink-0 flex-col border-l border-line bg-panel">
+      {routeId && (docked
+        ? <aside aria-label="骑手档案详情" className="flex min-h-0 w-[min(360px,50%)] shrink-0 flex-col border-l border-line bg-panel">
             <ContactDetail key={routeId} id={routeId} onClose={() => go("contacts")} />
           </aside>
-        : <Modal open title="骑手档案" onClose={() => go("contacts")} width={420}>
-            <div className="flex h-[65dvh] min-h-0 flex-col"><ContactDetail key={routeId} id={routeId} /></div>
+        : <Modal open fullScreen title="骑手档案" onClose={() => go("contacts")}>
+            <ContactDetail key={routeId} id={routeId} />
           </Modal>)}
     </div>
   );
