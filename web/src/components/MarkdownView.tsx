@@ -2,7 +2,6 @@ import { memo, useMemo } from "react";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { absUrl } from "../core";
-import { cn } from "@/lib/utils";
 
 marked.setOptions({ gfm: true, breaks: true });
 const embedded = typeof window !== "undefined" && ("__TAURI_INTERNALS__" in window || "__TAURI__" in window);
@@ -28,7 +27,7 @@ function ensureHook() {
 const MarkdownView = memo(function MarkdownView({ text, className }: { text: string; className?: string }) {
   ensureHook();
   const html = useMemo(() => DOMPurify.sanitize(marked.parse(text || "", { async: false }) as string), [text]);
-  return <div className={cn("md", className)} dangerouslySetInnerHTML={{ __html: html }} />;
+  return <div className={className ? `md ${className}` : "md"} dangerouslySetInnerHTML={{ __html: html }} />;
 });
 
 export default MarkdownView;

@@ -1,22 +1,6 @@
 // 会话页：会话列表 + 聊天区 + 骑手档案
 import { memo, useEffect, useMemo, useState } from "react";
-import {
-  AlertCircle,
-  ArrowDownUp,
-  ArrowRightToLine,
-  Briefcase,
-  CornerUpLeft,
-  Globe2,
-  Inbox as InboxIcon,
-  ListFilter,
-  Lock,
-  MessageCircle,
-  MessagesSquare,
-  MessageSquarePlus,
-  Plus,
-  Search,
-  Send,
-} from "lucide-react";
+import { ArrowDownUp, Inbox as InboxIcon, ListFilter, Lock, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
 import { api, emit, type AgentSummary, type Contact, type ConversationItem } from "../core";
 import { countConvs, getQuery, loadConvs, setQuery, setTab, useConvStore, type Tab } from "../core";
 import {
@@ -27,34 +11,16 @@ import {
   errText,
   go,
   href,
+  Popover,
   Modal,
   relTime,
   Spinner,
-  Tip,
   toast,
   useDebounced,
   useMedia,
   useMinuteTick,
 } from "../ui";
 import ContactPane from "./Chat";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Skeleton } from "@/components/ui/skeleton";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 
 const TABS: { key: Tab; label: string }[] = [
   { key: "bot", label: "AI 接待" },
@@ -62,9 +28,8 @@ const TABS: { key: Tab; label: string }[] = [
   { key: "resolved", label: "已解决" },
   { key: "all", label: "全部" },
 ];
-const CHANNEL_ICONS = { web: Globe2, wechat: MessagesSquare, feishu: Send, qq: MessageCircle, wecom: Briefcase };
 
-export default function Inbox({ routeId, agents }: { routeId?: string; agents?: AgentSummary[] }) {
+export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: string; agents?: AgentSummary[]; desktopFilters: boolean }) {
   const convs = useConvStore((s) => s.convs);
   const matchedIds = useConvStore((s) => s.matchedIds);
   const loadErr = useConvStore((s) => s.error);
@@ -72,6 +37,7 @@ export default function Inbox({ routeId, agents }: { routeId?: string; agents?: 
   const [q, setQ] = useState(() => getQuery());
   const dq = useDebounced(q.trim(), 250);
   const [agentId, setAgentId] = useState("");
+  const [actions, setActions] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [simOpen, setSimOpen] = useState(false);
   const [oldest, setOldest] = useState(false);
@@ -85,187 +51,76 @@ export default function Inbox({ routeId, agents }: { routeId?: string; agents?: 
   const counts = useMemo(() => countConvs(convs), [convs]);
   const defaultId = agents?.find((a) => a.default)?.id;
   const shown = useMemo(() => {
-    const items = (convs ?? []).filter(
-      (c) =>
-        (!matchedIds || matchedIds.has(c.contact_id)) &&
-        (tab === "all" || (tab === "human" ? c.open_handoff : c.status === tab)) &&
-        (!agentId || (c.agent_id ?? defaultId) === agentId),
-    );
-    return oldest ? [...items].reverse() : items;
+    const items = (convs ?? []).filter((c) => (!matchedIds || matchedIds.has(c.contact_id)) &&
+      (tab === "all" || (tab === "human" ? c.open_handoff : c.status === tab)) &&
+      (!agentId || (c.agent_id ?? defaultId) === agentId));
+    return oldest ? items.reverse() : items;
   }, [convs, matchedIds, tab, agentId, defaultId, oldest]);
-
   useEffect(() => {
     if (agentId && agents && !agents.some((a) => a.id === agentId)) setAgentId("");
   }, [agents, agentId]);
-
   const selected = convs?.find((c) => c.contact_id === routeId);
+
   const showList = !routeId || (md && !listHidden);
   const showChat = md || !!routeId;
-  const tabLabel = TABS.find((t) => t.key === tab)?.label ?? "全部";
 
   return (
     <div className="flex h-full min-h-0">
       {showList && (
         <section
           aria-label="会话列表"
-          className="flex min-h-0 w-full shrink-0 flex-col border-r border-border bg-background md:w-[308px] xl:w-[344px]"
+          className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-[272px] xl:w-[304px]"
         >
-          {/* Chatwoot 列表顶栏：标题 + 状态胶囊 + 浅灰圆角工具按钮 */}
-          <div className="flex h-14 shrink-0 items-center gap-2 px-4">
-            <h1 className="truncate text-[18px] font-semibold tracking-tight text-foreground">会话</h1>
-            <Badge variant="secondary" className="font-medium">
-              {tabLabel}
-            </Badge>
-            <div className="flex-1" />
-
-            <DropdownMenu>
-              <Tip label="筛选会话" side="bottom">
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant={agentId ? "default" : "ghost"}
-                    size="icon-sm"
-                    aria-label="筛选会话"
-                    className={cx(!agentId && "bg-muted/60 text-muted-foreground hover:bg-secondary hover:text-foreground")}
-                  >
-                    <ListFilter strokeWidth={1.75} />
-                  </Button>
-                </DropdownMenuTrigger>
-              </Tip>
-              <DropdownMenuContent align="end" className="w-52">
-                <DropdownMenuLabel>负责的 AI 员工</DropdownMenuLabel>
-                <DropdownMenuRadioGroup value={agentId || "__all__"} onValueChange={(v) => setAgentId(v === "__all__" ? "" : v)}>
-                  <DropdownMenuRadioItem value="__all__">全部员工</DropdownMenuRadioItem>
-                  {agents?.map((agent) => (
-                    <DropdownMenuRadioItem key={agent.id} value={agent.id}>
-                      {agent.name}
-                    </DropdownMenuRadioItem>
-                  ))}
-                </DropdownMenuRadioGroup>
-                <DropdownMenuSeparator />
-                <DropdownMenuGroup>
-                  <DropdownMenuItem onSelect={() => setTab("resolved")}>
-                    <span>已解决</span>
-                    <span className="ml-auto text-[12px] tabular-nums text-muted-foreground">{counts.resolved}</span>
-                  </DropdownMenuItem>
-                </DropdownMenuGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-
-            <Tip label={oldest ? "最早优先（点击切回最新）" : "最新优先（点击按最早排）"} side="bottom">
-              <Button
-                variant={oldest ? "default" : "ghost"}
-                size="icon-sm"
-                aria-label={oldest ? "按最新消息排序" : "按最早消息排序"}
-                aria-pressed={oldest}
-                onClick={() => setOldest(!oldest)}
-                className={cx(!oldest && "bg-muted/60 text-muted-foreground hover:bg-secondary hover:text-foreground")}
-              >
-                <ArrowDownUp strokeWidth={1.75} />
-              </Button>
-            </Tip>
-
-            <DropdownMenu>
-              <Tip label="新建或模拟消息" side="bottom">
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label="会话操作"
-                    className="bg-muted/60 text-muted-foreground hover:bg-secondary hover:text-foreground"
-                  >
-                    <Plus strokeWidth={1.75} />
-                  </Button>
-                </DropdownMenuTrigger>
-              </Tip>
-              <DropdownMenuContent align="end" className="w-44">
-                <DropdownMenuGroup>
-                  <DropdownMenuItem onSelect={() => setNewOpen(true)}>
-                    <Plus />
-                    新建骑手
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => setSimOpen(true)}>
-                    <MessageSquarePlus />
-                    模拟骑手消息
-                  </DropdownMenuItem>
-                </DropdownMenuGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-
-            {md && routeId && (
-              <Tip label="收起会话列表" side="bottom">
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="收起会话列表"
-                  onClick={() => setListHidden(true)}
-                  className="bg-muted/60 text-muted-foreground hover:bg-secondary hover:text-foreground"
-                >
-                  <ArrowRightToLine strokeWidth={1.75} className="rotate-180" />
-                </Button>
-              </Tip>
-            )}
+          <div className="editor-bar border-b-0">
+            <h1 className="min-w-0 flex-1 truncate">{tab === "all" ? "会话" : TABS.find((t) => t.key === tab)?.label}</h1>
+            <button className={cx("icon-btn", oldest && "bg-primary-soft text-primary")} aria-label={oldest ? "按最新消息排序" : "按最早消息排序"} title={oldest ? "最新优先" : "最早优先"}
+              aria-pressed={oldest} onClick={() => setOldest(!oldest)}><ArrowDownUp className="h-4 w-4" /></button>
+            {md && routeId && <button className="icon-btn" aria-label="收起会话列表" title="收起会话列表" onClick={() => setListHidden(true)}><PanelLeftClose className="h-4 w-4" /></button>}
+            <div className="relative">
+              <button className="icon-btn" onClick={() => setActions((open) => !open)} aria-haspopup="menu" aria-label="会话操作" aria-expanded={actions} title="会话操作">
+                <Plus className="h-[18px] w-[18px]" />
+              </button>
+              <Popover open={actions} onClose={() => setActions(false)} className="right-0 top-full w-44">
+                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setNewOpen(true); }}><Plus className="h-4 w-4" />新建骑手</button>
+                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setSimOpen(true); }}><MessageSquarePlus className="h-4 w-4" />模拟骑手消息</button>
+              </Popover>
+            </div>
           </div>
-
-          {/* 列表内搜索框 */}
-          <div className="px-4 pb-2.5">
-            <label className="relative block">
+          <div className="flex items-center gap-2 px-4 pb-3">
+            <label className="relative min-w-0 flex-1">
               <Search className="search-icon" />
-              <Input
-                type="search"
-                name="conversation-search"
-                className="h-9 bg-muted/45 pl-9"
-                placeholder="搜索姓名、手机号、消息…"
-                aria-label="搜索会话"
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-              />
+              <input type="search" name="conversation-search" className="input pl-8" placeholder="搜索姓名、手机号、消息…" aria-label="搜索会话" value={q} onChange={(e) => setQ(e.target.value)} />
             </label>
+            {agents && agents.length > 0 && <label className={cx("filter-select", agentId && "text-primary")} title="按 AI 员工筛选">
+              <ListFilter className="h-4 w-4" aria-hidden />
+              <select aria-label="按 AI 员工筛选" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+                <option value="">全部员工</option>
+                {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+              </select>
+            </label>}
           </div>
-
-          {/* Chatwoot 风格下划线标签页（Mine / Unassigned / All） */}
-          <Tabs
-            value={tab === "resolved" ? "all" : tab}
-            onValueChange={(v) => setTab(v as Tab)}
-            className="shrink-0"
-          >
-            <TabsList variant="line" aria-label="会话状态">
-              {[TABS[0], TABS[1], TABS[3]].map((t) => {
-                const active = tab === t.key;
-                const urgent = t.key === "human" && counts.human > 0;
-                return (
-                  <TabsTrigger key={t.key} value={t.key} className="gap-1.5 pb-0.5 text-[14px]">
-                    <span>{t.label}</span>
-                    <span
-                      className={cx(
-                        "inline-flex h-5 min-w-5 items-center justify-center rounded-md px-1.5 text-[12px] font-medium tabular-nums",
-                        active
-                          ? "bg-primary-soft text-primary-text"
-                          : urgent
-                            ? "bg-destructive-soft text-destructive-text"
-                            : "bg-secondary text-muted-foreground",
-                      )}
-                    >
-                      {counts[t.key]}
-                    </span>
-                  </TabsTrigger>
-                );
-              })}
-            </TabsList>
-          </Tabs>
-
-          {/* 列表滚动区 */}
+          {(!desktopFilters || !md) && (
+            <div role="group" aria-label="会话状态" className="flex justify-between gap-0.5 border-b border-line px-3 pb-2">
+              {[TABS[3], ...TABS.slice(0, 3)].map((t) => (
+                <button key={t.key} aria-pressed={tab === t.key} onClick={() => setTab(t.key)}
+                  className={cx("filter-button min-w-0 flex-1 whitespace-nowrap px-1", tab === t.key && "filter-active")}>
+                  {t.label}{t.key === "human" && counts.human > 0 && <span className="ml-1 text-danger">{counts.human}</span>}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="min-h-0 flex-1 overflow-y-auto">
             {convs === null ? (
               <ListSkeleton />
             ) : loadErr && !convs.length ? (
-              <Empty icon={<InboxIcon className="size-7" />} title="会话加载失败">
-                <div className="text-[13px] text-faint">{loadErr}</div>
-                <Button variant="outline" size="sm" className="mt-1" onClick={loadConvs}>
+              <Empty icon={<InboxIcon className="h-6 w-6" />} title="会话加载失败">
+                <div className="text-2xs text-faint">{loadErr}</div>
+                <button className="btn-outline mt-1" onClick={loadConvs}>
                   重试
-                </Button>
+                </button>
               </Empty>
             ) : shown.length === 0 ? (
-              <Empty icon={<InboxIcon className="size-7" />} title={dq || agentId ? "没有匹配的会话" : "暂无会话"} />
+              <Empty icon={<InboxIcon className="h-6 w-6" />} title={dq || agentId ? "没有匹配的会话" : "暂无会话"} />
             ) : (
               <ConvList items={shown} selected={routeId} />
             )}
@@ -276,17 +131,11 @@ export default function Inbox({ routeId, agents }: { routeId?: string; agents?: 
       {showChat && (
         <div className="flex min-h-0 min-w-0 flex-1">
           {routeId ? (
-            <ContactPane
-              key={routeId}
-              id={routeId}
-              fallbackName={selected?.name}
-              agents={agents ?? []}
-              onBack={() => go("inbox")}
-              onShowList={md && listHidden ? () => setListHidden(false) : undefined}
-            />
+            <ContactPane key={routeId} id={routeId} fallbackName={selected?.name} agents={agents ?? []} onBack={() => go("inbox")}
+              onShowList={md && listHidden ? () => setListHidden(false) : undefined} />
           ) : (
-            <div className="flex-1 bg-background">
-              <Empty icon={<InboxIcon className="size-8" />} title="选择一个会话" />
+            <div className="flex-1">
+              <Empty icon={<InboxIcon className="h-8 w-8" />} title="选择一个会话" />
             </div>
           )}
         </div>
@@ -300,14 +149,13 @@ export default function Inbox({ routeId, agents }: { routeId?: string; agents?: 
 
 function ListSkeleton() {
   return (
-    <div className="flex flex-col divide-y divide-border/70" aria-busy>
+    <div className="space-y-1 p-2" aria-busy>
       {Array.from({ length: 6 }, (_, i) => (
-        <div key={i} className="flex items-start gap-3 px-4 py-4">
-          <Skeleton className="mt-2 size-10 rounded-full" />
-          <div className="flex flex-1 flex-col gap-2">
-            <Skeleton className="h-3 w-20" />
-            <Skeleton className="h-4 w-32" />
-            <Skeleton className="h-3.5 w-full" />
+        <div key={i} className="flex animate-pulse gap-3 rounded-lg p-2">
+          <div className="h-9 w-9 rounded-full bg-hover" />
+          <div className="flex-1 space-y-2 py-1">
+            <div className="h-3 w-1/3 rounded bg-hover" />
+            <div className="h-3 w-3/4 rounded bg-hover" />
           </div>
         </div>
       ))}
@@ -324,7 +172,7 @@ const ConvList = memo(function ConvList({
 }) {
   useMinuteTick();
   return (
-    <ul className="divide-y divide-border/70">
+    <ul className="space-y-1 p-2.5">
       {items.map((c) => (
         <ConvRow key={c.contact_id} c={c} active={c.contact_id === selected} />
       ))}
@@ -339,74 +187,51 @@ const ConvRow = memo(function ConvRow({
   c: ConversationItem;
   active: boolean;
 }) {
-  const ReplyIcon = c.last_kind === "note" ? Lock : c.last_role === "agent" || c.last_role === "human" ? CornerUpLeft : null;
-  const ChannelIcon = CHANNEL_ICONS[c.channel as keyof typeof CHANNEL_ICONS] ?? Globe2;
+  const note = c.last_kind === "note";
+  const who = c.last_role === "agent" ? "AI：" : c.last_role === "human" ? "我：" : "";
+  const channel = channelLabel(c.channel);
+  const tags = [...new Set(c.tags)];
   return (
     <li>
       <a
         href={href("inbox", c.contact_id)}
         aria-current={active ? "true" : undefined}
+        title={[channel, ...tags].join(" · ")}
         className={cx(
-          "conversation-row group flex w-full items-start gap-3 px-4 py-3.5 text-left transition-colors",
-          active ? "bg-muted/85" : "hover:bg-muted/45",
+          "conversation-row group flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition-colors",
+          active ? "bg-primary-soft" : "hover:bg-hover",
         )}
       >
-        <span className="mt-1.5 shrink-0">
-          <Avatar name={c.name} size={40} />
-        </span>
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          {/* 渠道小字 + 待人工提示 */}
-          <span className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
-            <ChannelIcon className="size-3.5 shrink-0 text-faint" strokeWidth={1.75} aria-hidden />
-            <span className="truncate">{channelLabel(c.channel)}</span>
-            {c.open_handoff && (
-              <span
-                className="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded bg-destructive-soft px-1.5 py-0.5 text-[11px] font-medium leading-none text-destructive-text"
-                aria-label="待人工处理"
-              >
-                <AlertCircle className="size-3" />
-                待人工
-              </span>
-            )}
-          </span>
-          {/* 姓名 + 时间 */}
-          <span className="flex items-baseline gap-2">
-            <span className="truncate text-[15px] font-semibold leading-snug text-foreground">{c.name}</span>
-            <span className="ml-auto shrink-0 text-[12px] tabular-nums text-faint">{relTime(c.updated_at)}</span>
-          </span>
-          {/* 预览 + 未读数 */}
-          <span className="flex items-center gap-2">
+        <span className="relative">
+          <Avatar name={c.name} size={32} />
+          {c.open_handoff && (
             <span
-              className={cx(
-                "flex min-w-0 flex-1 items-center gap-1.5 text-[13.5px] leading-snug",
-                c.unread ? "font-medium text-foreground" : "text-muted-foreground",
-              )}
-            >
-              {ReplyIcon && <ReplyIcon aria-hidden className="size-3.5 shrink-0 text-faint" strokeWidth={1.75} />}
-              <span className="truncate">
-                {c.last_kind === "location" ? c.last_text.split("\n")[0] || "地点" : c.last_text || "\u00a0"}
-              </span>
+              className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-panel bg-danger"
+              aria-label="待人工处理"
+            />
+          )}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="sr-only">{channel}</span>
+          <span className="flex items-center gap-1.5">
+            <span className={cx("truncate text-[13.5px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
+            <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(c.updated_at)}</span>
+          </span>
+          <span className="mt-0.5 flex items-center gap-2">
+            <span className={cx("min-w-0 flex-1 truncate text-[12.5px]", c.unread ? "text-fg" : "text-muted")}>
+              {note ? <><Lock aria-hidden className="mr-1 inline h-3 w-3" /><span className="sr-only">内部备注：</span></>
+                : who && <span className="text-faint">{who}</span>}
+              {c.last_kind === "location" ? c.last_text.split("\n")[0] || "地点" : c.last_text || " "}
             </span>
+            {!!tags.length && <span className="flex max-w-[45%] shrink-0 gap-1 overflow-hidden text-2xs leading-none">
+              {tags.map((tag) => <span key={tag} className="shrink-0 whitespace-nowrap rounded border border-line bg-panel px-1 py-0.5 text-muted">{tag}</span>)}
+            </span>}
             {c.unread > 0 && (
-              <span className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold tabular-nums text-primary-foreground">
+              <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[10.5px] font-semibold text-primary-fg">
                 {c.unread > 99 ? "99+" : c.unread}
               </span>
             )}
           </span>
-          {/* 标签色块（Chatwoot 风格） */}
-          {!!c.tags?.length && (
-            <span className="mt-1 flex flex-wrap gap-1.5">
-              {[...new Set(c.tags)].map((tag) => (
-                <span
-                  key={tag}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-background px-1.5 py-0.5 text-[12px] leading-4 text-muted-foreground"
-                >
-                  <span className="size-2 shrink-0 rounded-[2px] bg-primary" />
-                  <span className="truncate">{tag}</span>
-                </span>
-              ))}
-            </span>
-          )}
         </span>
       </a>
     </li>
@@ -445,46 +270,35 @@ export function NewContactModal({ open, onClose }: { open: boolean; onClose: () 
   };
   return (
     <Modal open={open} onClose={onClose} title="新建骑手">
-      <form onSubmit={submit} className="flex flex-col gap-4">
+      <form onSubmit={submit} className="space-y-3">
         <Field label="称呼" required>
-          <Input autoFocus value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
+          <input className="input" data-autofocus value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
         </Field>
         <Field label="手机号">
-          <Input inputMode="tel" value={f.phone} onChange={(e) => setF({ ...f, phone: e.target.value })} />
+          <input className="input" inputMode="tel" value={f.phone} onChange={(e) => setF({ ...f, phone: e.target.value })} />
         </Field>
         <div className="grid grid-cols-2 gap-3">
           <Field label="渠道">
-            <Select value={f.channel} onValueChange={(channel) => setF({ ...f, channel })}>
-              <SelectTrigger aria-label="渠道">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectGroup>
-                  <SelectItem value="web">网页</SelectItem>
-                  <SelectItem value="wechat">微信</SelectItem>
-                  <SelectItem value="feishu">飞书</SelectItem>
-                  <SelectItem value="qq">QQ</SelectItem>
-                </SelectGroup>
-              </SelectContent>
-            </Select>
+            <select className="input" value={f.channel} onChange={(e) => setF({ ...f, channel: e.target.value })}>
+              <option value="web">网页</option>
+              <option value="wechat">微信</option>
+              <option value="feishu">飞书</option>
+              <option value="qq">QQ</option>
+            </select>
           </Field>
           <Field label="城市">
-            <Input value={f.city} onChange={(e) => setF({ ...f, city: e.target.value })} />
+            <input className="input" value={f.city} onChange={(e) => setF({ ...f, city: e.target.value })} />
           </Field>
         </div>
-        {err && (
-          <p className="text-[13px] text-destructive-text" role="alert">
-            {err}
-          </p>
-        )}
-        <div className="flex justify-end gap-2 pt-2">
-          <Button type="button" variant="ghost" onClick={onClose}>
+        {err && <p className="text-2xs text-danger" role="alert">{err}</p>}
+        <div className="flex justify-end gap-2 pt-1">
+          <button type="button" className="btn-ghost" onClick={onClose}>
             取消
-          </Button>
-          <Button type="submit" disabled={busy}>
-            {busy && <Spinner className="size-3.5" />}
+          </button>
+          <button className="btn-primary" disabled={busy}>
+            {busy && <Spinner className="h-3.5 w-3.5" />}
             创建
-          </Button>
+          </button>
         </div>
       </form>
     </Modal>
@@ -518,9 +332,7 @@ function SimulateModal({
     if (busy || !text.trim()) return;
     setBusy(true);
     try {
-      const { contact_id } = await api.inbound(
-        target ? { contact_id: target, text: text.trim() } : { name: name.trim(), text: text.trim() },
-      );
+      const { contact_id } = await api.inbound(target ? { contact_id: target, text: text.trim() } : { name: name.trim(), text: text.trim() });
       toast("已发送", "ok");
       setText("");
       onClose();
@@ -533,33 +345,26 @@ function SimulateModal({
   };
   return (
     <Modal open={open} onClose={onClose} title="模拟骑手消息">
-      <form onSubmit={submit} className="flex flex-col gap-4">
+      <form onSubmit={submit} className="space-y-3">
         <Field label="发送人">
-          <Select value={target || "__new__"} onValueChange={(v) => setTarget(v === "__new__" ? "" : v)}>
-            <SelectTrigger aria-label="发送人">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                <SelectItem value="__new__">新骑手</SelectItem>
-                {convs.map((c) => (
-                  <SelectItem key={c.contact_id} value={c.contact_id}>
-                    {c.name}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
+          <select className="input" value={target} onChange={(e) => setTarget(e.target.value)}>
+            <option value="">新骑手</option>
+            {convs.map((c) => (
+              <option key={c.contact_id} value={c.contact_id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
         </Field>
         {!target && (
           <Field label="称呼" required>
-            <Input required value={name} onChange={(e) => setName(e.target.value)} placeholder="新骑手" />
+            <input required className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="新骑手" />
           </Field>
         )}
         <Field label="消息" required>
-          <Textarea
-            className="min-h-24 resize-none"
-            autoFocus
+          <textarea
+            className="input h-24 resize-none py-2"
+            data-autofocus
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
@@ -570,14 +375,14 @@ function SimulateModal({
             }}
           />
         </Field>
-        <div className="flex justify-end gap-2 pt-2">
-          <Button type="button" variant="ghost" onClick={onClose}>
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-ghost" onClick={onClose}>
             关闭
-          </Button>
-          <Button type="submit" disabled={busy || !text.trim() || (!target && !name.trim())}>
-            {busy && <Spinner className="size-3.5" />}
+          </button>
+          <button className="btn-primary" disabled={busy || !text.trim() || (!target && !name.trim())}>
+            {busy && <Spinner className="h-3.5 w-3.5" />}
             发送
-          </Button>
+          </button>
         </div>
       </form>
     </Modal>
@@ -586,10 +391,10 @@ function SimulateModal({
 
 export function Field({ label, required, children }: { label: string; required?: boolean; children: React.ReactNode }) {
   return (
-    <label className="flex flex-col gap-1.5">
-      <span className="text-[13.5px] font-medium text-muted-foreground">
+    <label className="block">
+      <span className="mb-1.5 block text-[13px] font-medium text-muted">
         {label}
-        {required && <span className="text-destructive-text"> *</span>}
+        {required && <span className="text-danger"> *</span>}
       </span>
       {children}
     </label>
