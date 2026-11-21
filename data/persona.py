@@ -15,7 +15,9 @@ import re
 from collections import Counter, defaultdict
 from statistics import quantiles
 
+from .ingest import BUBBLE_SEP, split_bubbles
 from .llm import LLM, LLMError
+from .score import render
 
 PARTICLES = ["哈哈", "嗯嗯", "好嘞", "好滴", "哈", "嗯", "呢", "啦", "哦", "噢", "喔", "嘛", "呀", "吧", "哒", "嘞", "咯", "滴", "亲", "哈喽"]
 # AI 腔常见措辞；员工本人确实常用的会自动从禁用表中剔除
@@ -43,27 +45,32 @@ def _share(counter: Counter, total: int, top: int = 8) -> list[list]:
 
 def style_stats(samples: list[dict]) -> dict:
     replies = [s["reply"] for s in samples]
-    bubbles = [b for r in replies for b in r.split("\n") if b.strip()]
+    reply_bubbles = [split_bubbles(r) for r in replies]
+    bubbles = [b for bs in reply_bubbles for b in bs]
     n_turn, n_bubble = len(replies), len(bubbles)
-    ends = Counter(_PUNCT_END.get(b.rstrip()[-1], "无标点") for b in bubbles)
+    ends = Counter(_PUNCT_END.get(b.rstrip()[-1], "无标点") for b in bubbles if b.strip())
     particles = Counter()
-    for r in replies:
+    for bs in reply_bubbles:
+        joined = "\n".join(bs)
         for p in PARTICLES:
-            if p in r:
+            if p in joined:
                 particles[p] += 1
-    openings = Counter(_SPLIT.split(r.strip(), 1)[0][:6] for r in replies if r.strip())
-    closings = Counter(_SPLIT.split(b.strip())[-1][-6:] or b.strip()[-6:] for b in (r.split("\n")[-1] for r in replies))
+    openings = Counter(_SPLIT.split(bs[0].strip(), 1)[0][:6] for bs in reply_bubbles if bs and bs[0].strip())
+    closings = Counter(
+        (_SPLIT.split(bs[-1].strip())[-1][-6:] or bs[-1].strip()[-6:]) for bs in reply_bubbles if bs and bs[-1].strip()
+    )
 
     # 个人惯用语：在 ≥3 个不同会话中出现的 2–6 字片段（只看跨会话复现，避免单次话题词）
     gram_convs: dict[str, set] = defaultdict(set)
     gram_count: Counter = Counter()
     for s in samples:
-        for piece in _SPLIT.split(s["reply"]):
-            for n in range(2, 7):
-                for i in range(len(piece) - n + 1):
-                    g = piece[i:i + n]
-                    gram_convs[g].add(s["conversation_id"])
-                    gram_count[g] += 1
+        for b in split_bubbles(s["reply"]):
+            for piece in _SPLIT.split(b):
+                for n in range(2, 7):
+                    for i in range(len(piece) - n + 1):
+                        g = piece[i:i + n]
+                        gram_convs[g].add(s["conversation_id"])
+                        gram_count[g] += 1
     min_convs = 3 if len({s["conversation_id"] for s in samples}) >= 6 else 2
     # 含数字或占位符的片段多是价格、编号等事实，不算说话习惯
     phrases = [g for g in gram_count if len(gram_convs[g]) >= min_convs and not re.search(r"[\d<>]", g)]
@@ -76,16 +83,17 @@ def style_stats(samples: list[dict]) -> dict:
         if len(signature) >= 15:
             break
 
-    staff_text = "\n".join(replies)
+    staff_text = "\n".join(bubbles)
     return {
         "turns": n_turn,
         "conversations": len({s["conversation_id"] for s in samples}),
-        "turn_length": _pct([len(re.sub(r"\s", "", r)) for r in replies]),
-        "bubble_length": _pct([len(b.strip()) for b in bubbles]),
-        "bubbles_per_turn": _share(Counter(min(len([b for b in r.split("\n") if b.strip()]), 5) for r in replies), n_turn),
+        "turn_length": _pct([len(re.sub(r"\s", "", "".join(bs))) for bs in reply_bubbles if bs]),
+        "bubble_length": _pct([len(re.sub(r"\s", "", b)) for b in bubbles if b.strip()]),
+        "bubbles_per_turn": _share(Counter(min(len(bs), 5) for bs in reply_bubbles if bs), n_turn),
+        "multiline_bubble_rate": round(sum("\n" in b for b in bubbles) / n_bubble, 3) if n_bubble else 0,
         "bubble_end_punct": _share(ends, n_bubble),
         "particles_per_turn": _share(particles, n_turn, top=12),
-        "emoji_turn_rate": round(sum(bool(_EMOJI.search(r)) for r in replies) / n_turn, 3) if n_turn else 0,
+        "emoji_turn_rate": round(sum(bool(_EMOJI.search("\n".join(bs))) for bs in reply_bubbles) / n_turn, 3) if n_turn else 0,
         "address": {"您": round(staff_text.count("您") / max(n_turn, 1), 3), "亲": round(staff_text.count("亲") / max(n_turn, 1), 3)},
         "openings": _share(openings, n_turn),
         "closings": _share(closings, n_turn),
@@ -102,7 +110,15 @@ def stats_rules(st: dict) -> list[str]:
         rules.append(f"一次回复通常 {tl.get('p50', 0):.0f} 字左右，很少超过 {tl.get('p90', tl.get('max', 0)):.0f} 字；不要长篇解释。")
     multi = sum(v for k, v in st.get("bubbles_per_turn", []) if k >= 2)
     if multi >= 0.2 and bl:
-        rules.append(f"习惯把一次回复拆成几条短消息发（约 {multi:.0%} 的回复是多条），每条 {bl.get('p50', 0):.0f} 字左右，用换行分隔每条。")
+        rules.append(
+            f"习惯把一次回复拆成几条短消息连发（约 {multi:.0%} 的回复是多条），"
+            f"每条 {bl.get('p50', 0):.0f} 字左右，不同气泡之间用 {BUBBLE_SEP} 分隔。"
+        )
+    if st.get("multiline_bubble_rate", 0) >= 0.05:
+        rules.append(
+            f"发报价、地址或清单等多行信息时，在同一条气泡内用普通换行排版（约 {st['multiline_bubble_rate']:.0%} 的气泡含内部换行），"
+            f"不要逐行拆成 {BUBBLE_SEP}。"
+        )
     ends = dict(st.get("bubble_end_punct", []))
     if ends.get("无标点", 0) >= 0.4:
         rules.append(f"句末常常不加标点（约 {ends['无标点']:.0%}）。")
@@ -129,7 +145,8 @@ def stats_rules(st: dict) -> list[str]:
 
 
 STYLE_SYSTEM = """你是对话风格分析师。下面是同一位客服员工的真实聊天片段（“员工”就是要被模仿的人）。
-总结他的说话方式，写成另一个模型可以照做的规则。只写可观察、可执行的语言习惯：句长与断句、语气词、口头禅、标点、
+注意片段采用「双符号分离」：`<sep>` 表示同一回合拆成多条气泡连续发出，普通的换行符表示单条气泡内部的排版换行。
+总结他的说话方式，写成另一个模型可以照做的规则。只写可观察、可执行的语言习惯：句长与断句、何时用 `<sep>` 拆多条气泡连发 vs 何时在单条气泡内换行、语气词、口头禅、标点、
 称呼、开场与收尾、被问住或要拒绝时怎么说、是否主动追问、情绪表达。不要写“热情”“专业”这类评价，不要推测性格，
 不要写具体客户信息。输出 JSON：{"rules": ["规则1", ...]}，5–8 条，每条一句话。"""
 
@@ -140,8 +157,7 @@ HANDLING_SYSTEM = """下面是客服员工处理客户问题的记录，每行�
 
 
 def llm_style_rules(llm: LLM, examples: list[dict]) -> list[str]:
-    from .score import render
-    text = "\n\n---\n\n".join(render(e) for e in examples)
+    text = "\n\n---\n\n".join(render(e, target_label="员工") for e in examples)
     r = llm.chat_json([{"role": "system", "content": STYLE_SYSTEM}, {"role": "user", "content": text}], max_tokens=800)
     return [str(x).strip() for x in r.get("rules", []) if str(x).strip()]
 
@@ -157,11 +173,15 @@ def llm_handling_rules(llm: LLM, scored: list[dict], limit: int = 300) -> list[d
     return sorted(rules, key=lambda x: -int(x.get("count", 0)))
 
 
+def _spoken_len(reply: str) -> int:
+    return sum(len(re.sub(r"\s", "", b)) for b in split_bubbles(reply))
+
+
 def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]:
     """示范库：处理质量和风格都好的样本；未打分时退化为按长度过滤。每种情境最多占 10%。"""
     max_len = st.get("turn_length", {}).get("p90", 200) * 1.2
     scored = any("quality" in s for s in samples)
-    pool = [s for s in samples if len(s["reply"]) <= max_len and
+    pool = [s for s in samples if _spoken_len(s["reply"]) <= max_len and
             (not scored or (s.get("quality", 0) >= 4 and s.get("style", 0) >= 3))]
     pool.sort(key=lambda s: -(s.get("quality", 0) + s.get("style", 0)))
     per_situation: Counter = Counter()
@@ -172,13 +192,13 @@ def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]
         if per_situation[key] >= cap:
             continue
         per_situation[key] += 1
-        picked.append({k: s[k] for k in ("id", "context", "reply", "situation", "action", "has_facts") if k in s})
+        picked.append({k: s[k] for k in ("id", "context", "reply", "bubbles", "situation", "action", "has_facts") if k in s})
         if len(picked) >= limit:
             break
     return picked
 
 
-def render_persona(st: dict, style_rules: list[str], base_rules: list[str]) -> str:
+def render_persona(st: dict, style_rules: list[str], base_rules: list[str], demo_examples: list[dict] = ()) -> str:
     banned = [p for p in AI_PHRASES if st.get("ai_phrases_used_by_staff", {}).get(p, 0) < 2]
     tl = st.get("turn_length", {})
     parts = [
@@ -194,16 +214,18 @@ def render_persona(st: dict, style_rules: list[str], base_rules: list[str]) -> s
         "",
         "## 硬性约束",
         "",
-        "- 像真人在聊天软件里回消息：口语、短句，不用 Markdown、列表、加粗或小标题。",
+        "- 像真人在聊天软件里回消息：口语、短句，不用 Markdown 加粗、代码块或小标题。",
         f"- 回复长度跟随客户：客户说得短你也短；单次回复不超过 {max(60, int(tl.get('p90', 80) * 1.5))} 字。",
-        "- 一次回复可拆成几条消息，用换行分隔，每行就是一条。",
+        f"- 双符号分段：需要把一次回复拆成多条气泡连发时，气泡之间用 `{BUBBLE_SEP}` 分隔（单回合最多 2～3 条，避免刷屏）；同一条气泡内部的清单、报价、地址等排版换行直接用普通换行符 `\\n`，不要把气泡内换行写成 `{BUBBLE_SEP}`。",
         "- 不确定的事实（价格、政策、时效）不要编，按知识库回答，查不到就说去确认或转人工。",
         "- 不要使用以下说法：" + "、".join(f"“{p.rstrip('，')}”" for p in banned) + "。",
         "",
         "## 示范",
         "",
-        "运行时从 examples.jsonl 检索与当前问题最相似的真实回复作为示范，模仿其长度、语气和节奏，不照抄内容。",
+        f"运行时优先从 `examples.jsonl` 检索与当前问题最相似的真实回复作为动态示范；未接入检索时参考以下真实片段（模仿长度、语气及 `{BUBBLE_SEP}` 与换行的节奏，不照抄具体事实）：",
     ]
+    if demo_examples:
+        parts += ["", "```text", "\n\n---\n\n".join(render(e, target_label="员工") for e in demo_examples[:5]), "```"]
     if style_rules and base_rules:
         parts += ["", "## 数据依据（统计得出，供核对）", "", *[f"- {r}" for r in base_rules]]
     return "\n".join(parts) + "\n"
@@ -219,6 +241,7 @@ def render_playbook(rules: list[dict]) -> str:
 def build(samples: list[dict], llm: LLM | None, n_style_examples: int = 25) -> dict:
     st = style_stats(samples)
     base = stats_rules(st)
+    examples = pick_examples(samples, st)
     style_rules, handling, notes = [], [], []
     if llm:
         good = sorted(samples, key=lambda s: -(s.get("style", 0) * 2 + s.get("quality", 0)))
@@ -232,8 +255,8 @@ def build(samples: list[dict], llm: LLM | None, n_style_examples: int = 25) -> d
             notes.append(f"处理规则生成失败：{e}")
     return {
         "stats": st,
-        "persona_md": render_persona(st, style_rules, base),
+        "persona_md": render_persona(st, style_rules, base, examples[:5]),
         "playbook_md": render_playbook(handling) if handling else "",
-        "examples": pick_examples(samples, st),
+        "examples": examples,
         "notes": notes,
     }

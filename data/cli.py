@@ -16,12 +16,15 @@ from collections import Counter
 from pathlib import Path
 
 from . import persona
-from .ingest import load_messages, segment
+from .ingest import BUBBLE_SEP, load_messages, segment
 from .llm import LLM, LLMError
 from .redact import Redactor
 from .score import score_all
 
-SFT_SYSTEM = "你是客服，用自己的口吻回复客户。"
+SFT_SYSTEM = (
+    "你是客服，用自己的口吻回复客户。"
+    f"需要分多条消息连发时用 {BUBBLE_SEP} 分隔不同气泡；同一条气泡内的排版换行用普通换行符 \\n。"
+)
 
 
 def _lines(path: str | None) -> list[str]:
