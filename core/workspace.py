@@ -16,6 +16,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
 import yaml
@@ -56,6 +57,17 @@ def dump_doc(doc: Doc) -> str:
     return f"---\n{head}\n---\n{doc.body.lstrip()}"
 
 
+def write_doc(doc: Doc) -> None:
+    with NamedTemporaryFile(dir=doc.path.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+        temporary = Path(tmp.name)
+        try:
+            tmp.write(dump_doc(doc))
+            tmp.close()
+            temporary.replace(doc.path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 class Workspace:
     def __init__(self, root: str | Path | None = None):
         self.root = Path(root or os.environ.get("PCA_WORKSPACE", "workspace")).resolve()
@@ -80,10 +92,12 @@ class Workspace:
 
     # ---- wiki ----
     def wiki_docs(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.wiki_dir.rglob("*.md"))] if self.wiki_dir.exists() else []
+        return [parse_doc(p) for p in sorted(self.wiki_dir.rglob("*.md"))
+                if self.wiki_dir.resolve() in p.resolve().parents]
 
     def jobs(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.jobs_dir.glob("*.md"))] if self.jobs_dir.exists() else []
+        return [parse_doc(p) for p in sorted(self.jobs_dir.glob("*.md"))
+                if self.jobs_dir.resolve() in p.resolve().parents]
 
     # ---- 客户 ----
     def client_schema(self) -> list[dict[str, Any]]:
@@ -94,10 +108,36 @@ class Workspace:
     def client_path(self, client_id: str) -> Path:
         if not re.fullmatch(r"[\w\-.]+", client_id) or client_id.startswith("."):
             raise ValueError(f"非法客户编号：{client_id!r}")
-        return self.clients_dir / f"{client_id}.md"
+        path = self.clients_dir / f"{client_id}.md"
+        if path.is_symlink():
+            raise ValueError(f"非法客户档案路径：{client_id!r}")
+        return path
 
     def clients(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.clients_dir.glob("*.md"))] if self.clients_dir.exists() else []
+        return [parse_doc(p) for p in sorted(self.clients_dir.glob("*.md")) if not p.is_symlink()]
+
+    def create_client(self, client_id: str, meta: dict, body: str) -> bool:
+        path = self.client_path(client_id)
+        with self._lock:
+            if path.exists():
+                return False
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_doc(Doc(path, meta, body))
+            return True
+
+    def delete_client(self, client_id: str, delete_conversation) -> bool:
+        path = self.client_path(client_id)
+        with self._lock:
+            if not path.is_file():
+                return False
+            with TemporaryDirectory(dir=path.parent) as trash:
+                backup = path.replace(Path(trash) / path.name)
+                try:
+                    delete_conversation(client_id)
+                except BaseException:
+                    backup.replace(path)
+                    raise
+            return True
 
     def client(self, client_id: str) -> Doc | None:
         p = self.client_path(client_id)
@@ -129,7 +169,7 @@ class Workspace:
                 log = "\n".join(f"- {stamp} {actor}：{c}" for c in changes)
                 body = doc.body.rstrip()
                 doc.body = (body + ("\n\n## 变更记录\n" if "## 变更记录" not in body else "\n") + log + "\n")
-                doc.path.write_text(dump_doc(doc), encoding="utf-8")
+                write_doc(doc)
             return doc
 
     def safe_file(self, rel: str) -> Path:

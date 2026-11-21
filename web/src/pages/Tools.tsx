@@ -94,7 +94,9 @@ export default function Tools({ routeId, agents }: { routeId?: string; agents: A
           <p className="line-clamp-2 text-[13px] leading-5 text-muted">{p.description}</p>
           <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
             <PluginStatus status={p.status} />
-            <span className="text-2xs text-muted">{p.tools.length} 个工具</span>
+            {p.tools.length > 0 && <span className="text-2xs text-muted">
+              {p.tools.length} 个工具{p.status === "needs_auth" && " · 授权后可用"}
+            </span>}
           </div>
         </li>)}</ul>}
     </div>
@@ -185,6 +187,7 @@ function PluginDetail({ plugin, agents, reload, openTool, directoryOnly }: { plu
         <h2>提供的工具</h2>
         <div className="divide-y divide-line">
           {plugin.tools.map((tool) => {
+            const available = tool.available ?? plugin.status === "enabled";
             const users = agents.filter((a) => a.enabled && (a.tools.includes(tool.name) || a.tools.length === 0));
             return <details className="group" key={tool.name} open={openTool === tool.name ? true : undefined}>
               <summary className="flex cursor-pointer list-none items-start gap-3 py-3 [&::-webkit-details-marker]:hidden">
@@ -192,11 +195,14 @@ function PluginDetail({ plugin, agents, reload, openTool, directoryOnly }: { plu
                   <div className="flex flex-wrap items-center gap-2"><span className="break-all font-mono font-medium" translate="no">{tool.name}</span>
                     {tool.writes && <span className="quiet-badge">写操作</span>}</div>
                   <p className="mt-1 text-[13px] text-muted">{tool.description}</p>
-                  <p className="mt-1 text-2xs text-muted">{users.length ? users.map((a) => a.name).join("、") : "未分配给员工"}</p>
+                  <p className="mt-1 text-2xs text-muted">{!available
+                    ? plugin.status === "needs_auth" ? "授权后可用" : "启用后可用"
+                    : users.length ? users.map((a) => a.name).join("、") : "未分配给员工"}</p>
                 </div>
                 <ChevronDown className="mt-1 h-4 w-4 shrink-0 text-faint group-open:rotate-180" />
               </summary>
-              <ToolRunner tool={tool} enabled={plugin.status === "enabled"} />
+              {available ? <ToolRunner tool={tool} />
+                : <pre aria-label="参数" className="mb-3 max-h-48 overflow-auto rounded-md bg-sunken p-3 text-2xs">{JSON.stringify(tool.parameters, null, 2)}</pre>}
             </details>;
           })}
         </div>
@@ -318,7 +324,7 @@ function initial(schema: JsonSchema): Record<string, unknown> {
   return out;
 }
 
-function ToolRunner({ tool, enabled }: { tool: PluginTool; enabled: boolean }) {
+function ToolRunner({ tool }: { tool: PluginTool }) {
   const params = tool.parameters ?? {};
   const props = Object.entries(params.properties ?? {});
   const required = new Set(params.required ?? []);
@@ -340,7 +346,7 @@ function ToolRunner({ tool, enabled }: { tool: PluginTool; enabled: boolean }) {
 
   const run = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!enabled || busy) return;
+    if (busy) return;
     const args: Record<string, unknown> = { ...vals };
     for (const [k, txt] of Object.entries(raw)) {
       if (!txt.trim()) {
@@ -398,11 +404,10 @@ function ToolRunner({ tool, enabled }: { tool: PluginTool; enabled: boolean }) {
           </ParamRow>
         ))}
         <div className="flex items-center gap-2 pt-1">
-          <button className={tool.writes ? "btn-danger" : "btn-primary"} disabled={busy || !enabled}>
+          <button className={tool.writes ? "btn-danger" : "btn-primary"} disabled={busy}>
             {busy ? <Spinner className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
             试运行
           </button>
-          {!enabled && <span className="text-2xs text-muted">启用插件后可试运行</span>}
           {res && (
             <span role="status" className={cx("text-2xs", res.data?.ok ? "text-ok" : "text-danger")}>
               {res.data ? (res.data.ok ? "成功" : "失败") : "请求出错"} · {res.ms} ms

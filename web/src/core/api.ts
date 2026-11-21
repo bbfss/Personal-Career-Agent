@@ -148,9 +148,13 @@ export const api = {
     req<Contact>("PATCH", `/api/contacts/${enc(id)}`, { updates }),
   createContact: (b: { name: string; phone?: string; channel?: string; city?: string }) =>
     req<Contact>("POST", "/api/contacts", b),
-  messages: (id: string, p: { limit?: number; before_id?: number } = {}) =>
+  messages: (id: string, p: { limit?: number; before_id?: number; after_id?: number } = {}) =>
     req<Message[]>("GET", `/api/contacts/${enc(id)}/messages${qs(p)}`),
-  send: (id: string, text: string) => req<Message[] | Message>("POST", `/api/contacts/${enc(id)}/messages`, { text }),
+  markRead: (id: string, through_id: number) =>
+    req<void>("POST", `/api/contacts/${enc(id)}/read`, { through_id }),
+  send: (id: string, text: string, privateNote = false) =>
+    req<Message[] | Message>("POST", `/api/contacts/${enc(id)}/messages`, { text, private: privateNote }),
+  deleteContact: (id: string) => req<void>("DELETE", `/api/contacts/${enc(id)}`),
   uploadFile: (id: string, file: Upload, caption?: string) => {
     const fd = new FormData();
     fd.append("file", file as Blob);
@@ -159,8 +163,10 @@ export const api = {
   },
   sendExistingFile: (id: string, path: string) => req<Message>("POST", `/api/contacts/${enc(id)}/files`, { path }),
   files: () => req<FileEntry[]>("GET", "/api/files"),
-  setStatus: (id: string, status: ConvStatus) => req<Contact>("POST", `/api/contacts/${enc(id)}/status`, { status }),
-  inbound: (b: { contact_id?: string; name?: string; text: string }) => req<unknown>("POST", "/api/inbound", b),
+  setStatus: (id: string, status: ConvStatus, awaitingHandoff = false) =>
+    req<Contact>("POST", `/api/contacts/${enc(id)}/status`, { status, awaiting_handoff: awaitingHandoff }),
+  inbound: (b: { contact_id?: string; name?: string; text: string }) =>
+    req<{ contact_id: string; message: Message }>("POST", "/api/inbound", b),
   agentReply: (id: string) => req<unknown>("POST", `/api/contacts/${enc(id)}/agent/reply`),
   agentDraft: (id: string) => req<{ draft: string }>("POST", `/api/contacts/${enc(id)}/agent/draft`),
   jobs: (status?: string) => req<Job[]>("GET", `/api/jobs${qs({ status })}`),

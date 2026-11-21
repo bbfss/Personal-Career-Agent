@@ -6,6 +6,7 @@ description: 查看与发送 Outlook 邮件，管理 Microsoft 365 日历。
 version: '1.0'
 kind: connector
 auth: oauth2
+tools: [outlook_list_messages, outlook_send_mail, outlook_list_events, outlook_create_event]
 oauth:
   provider: microsoft
   scopes:

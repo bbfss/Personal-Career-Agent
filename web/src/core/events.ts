@@ -29,7 +29,7 @@ export function onConn(fn: (s: ConnState) => void) {
   return () => void connListeners.delete(fn);
 }
 export function onReconnect(fn: () => void) {
-  let disconnected = false;
+  let disconnected = connState !== "open";
   return onConn((state) => {
     if (state === "down") disconnected = true;
     if (state === "open" && disconnected) {

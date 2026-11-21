@@ -236,6 +236,9 @@ def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = No
     }
     if max_tokens:
         body["max_tokens"] = max_tokens
+    if target.model.rsplit("/", 1)[-1].startswith(("deepseek-v4", "deepseek-flash")):
+        body["thinking"] = {"type": "disabled"}
+        body["reasoning_effort"] = "none"
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"

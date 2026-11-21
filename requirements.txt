@@ -2,5 +2,5 @@ fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9
 pyyaml>=6.0
-httpx>=0.27  # 仅测试（fastapi TestClient）
+httpx2>=2.0  # Starlette TestClient
 mcp>=1.24,<2

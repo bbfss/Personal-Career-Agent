@@ -88,6 +88,8 @@ def test_search_chat_history(ctx):
     cur = ok(call_tool(ctx, "search_chat_history", {"query": "兼职"}))
     assert [r["contact_id"] for r in cur] == ["demo-r001"]
     assert cur[0]["role"] == "customer" and "T" in cur[0]["time"]
+    assert "只能查当前" in err(call_tool(ctx, "search_chat_history", {"query": "兼职", "scope": "all"}))
+    ctx.actor = "human"
     allr = ok(call_tool(ctx, "search_chat_history", {"query": "兼职", "scope": "all"}))
     assert {r["contact_id"] for r in allr} == {"demo-r001", "demo-r002"}
     assert "scope" in err(call_tool(ctx, "search_chat_history", {"query": "兼职", "scope": "x"}))
@@ -218,10 +220,13 @@ def test_contact_profile_read(ctx):
     assert "待面试" in fields["stage"]["options"]
     assert fields["next_followup"]["value"] == "2026-11-22"
     json.dumps(res, ensure_ascii=False)
+    assert "只能操作当前" in err(call_tool(ctx, "contact_profile", {"contact_id": "demo-r002"}))
+    ctx.actor = "human"
     assert "不存在" in err(call_tool(ctx, "contact_profile", {"contact_id": "demo-x999"}))
 
 
 def test_contact_profile_rejects(ctx):
+    ctx.actor = "human"
     path = ctx.workspace.client_path("demo-r002")
     before = path.read_text(encoding="utf-8")
     args = {"contact_id": "demo-r002"}

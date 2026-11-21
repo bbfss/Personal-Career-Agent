@@ -27,6 +27,10 @@
     "typescript": "~5.6.3",
     "wait-on": "^8.0.1"
   },
+  "overrides": {
+    "minimatch@9": "11.0.9",
+    "minimatch@10": "11.0.9"
+  },
   "build": {
     "appId": "com.pca.rider-console",
     "productName": "骑手招聘客服",

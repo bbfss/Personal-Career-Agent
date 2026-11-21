@@ -14,7 +14,7 @@ from ..riders.check_job_available import _parse_loc
 @tool(
     name="send_map_location",
     description=(
-        "骑手需要前往已确认的招聘站点时，按岗位编号发送结构化地图定位。"
+        "向骑手推荐在招站点或骑手问站点位置时，按岗位编号发送结构化地图定位。"
         "先通过 check_job_available 或 search_wiki 核实岗位。查地址或路线用 amap_query，询问骑手位置用 send_message。"
         "有支持定位的渠道时发送原生位置消息，自带的控制台将地址和地图链接写入本地会话。"
         "按返回的 delivery 区分本地记录和渠道发送。"
@@ -69,7 +69,10 @@ def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = No
     message = ctx.store.add_message(
         cid, ctx.actor, text, kind="location",
         meta={**channel_meta, **location, "job_id": job.id, "map_url": map_url, "delivery": "local"},
+        turn_version=ctx.turn_version,
     )
+    if not message:
+        raise ToolError("会话负责人已变更")
     return {**result, "delivery": "local", "message_id": message["id"]}
 
 

@@ -22,6 +22,7 @@ class WebChannel:
         self.config = config or {}
         self.role = role
         self.meta: dict[str, Any] = {}
+        self.turn_version: int | None = None
 
     def send_text(self, contact_id: str, text: str, role: str | None = None) -> list[dict]:
         """按换行拆成多条气泡，气泡间隔 config.bubble_delay 秒（默认 0.8）。返回写入的消息。"""
@@ -31,7 +32,11 @@ class WebChannel:
         for i, line in enumerate(bubbles):
             if i and delay > 0:
                 time.sleep(delay)
-            sent.append(self.store.add_message(contact_id, role or self.role, line, meta=dict(self.meta) or None))
+            message = self.store.add_message(contact_id, role or self.role, line, meta=dict(self.meta) or None,
+                                             turn_version=self.turn_version)
+            if not message:
+                break
+            sent.append(message)
         return sent
 
     def send_file(self, contact_id: str, path: str, caption: str = "", role: str | None = None) -> dict:
@@ -39,7 +44,8 @@ class WebChannel:
         rel = p.relative_to(self.workspace.files_dir.resolve()).as_posix()
         meta = {**self.meta, "path": rel, "name": p.name, "size": p.stat().st_size,
                 "url": "/api/files/" + urllib.parse.quote(rel)}
-        return self.store.add_message(contact_id, role or self.role, caption or p.name, kind="file", meta=meta)
+        return self.store.add_message(contact_id, role or self.role, caption or p.name, kind="file", meta=meta,
+                                      turn_version=self.turn_version)
 
 
 # 渠道注册表：name -> 构造函数(store, workspace, config, role)。飞书、QQ 实现后在这里注册。

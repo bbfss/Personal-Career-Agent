@@ -1,7 +1,7 @@
 // 骑手档案页：全部骑手表格 + 右侧档案；设置页
 import { useEffect, useMemo, useState } from "react";
-import { MessagesSquare, Search, Users } from "lucide-react";
-import { api, apiBase, envApiBase, onConn, probeHealth, saveApiBase, storedApiBase, type ConnState, type Contact } from "../core";
+import { Search, Users } from "lucide-react";
+import { apiBase, envApiBase, onConn, probeHealth, saveApiBase, storedApiBase, useContact, type ConnState } from "../core";
 import { useConvStore, useHealth } from "../core";
 import { setTheme, useTheme, type Theme } from "../theme";
 import { Avatar, ChannelTag, cx, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, useMedia } from "../ui";
@@ -101,23 +101,9 @@ export default function Contacts({ routeId }: { routeId?: string }) {
 }
 
 function ContactDetail({ id, onClose }: { id: string; onClose?: () => void }) {
-  const [c, setC] = useState<Contact | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => {
-    api.contact(id).then(setC).catch((e) => setErr(errText(e)));
-  }, [id]);
-  if (err) return <div className="p-4 text-2xs text-danger">{err}</div>;
-  return (
-    <>
-      <Profile contact={c} onChange={setC} onClose={onClose} />
-      <div className="border-t border-line p-3">
-        <button className="btn-outline w-full" onClick={() => go("inbox", id)}>
-          <MessagesSquare className="h-4 w-4" />
-          打开会话
-        </button>
-      </div>
-    </>
-  );
+  const { contact, setContact, err, reload } = useContact(id);
+  if (err) return <div className="p-4 text-2xs text-danger">{err} <button className="btn-outline" onClick={reload}>重试</button></div>;
+  return <Profile contact={contact} onChange={setContact} onClose={onClose} />;
 }
 
 // ---------------------------------------------------------------- 设置

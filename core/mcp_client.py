@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from os import devnull
 
 import anyio
 from anyio.from_thread import start_blocking_portal
@@ -35,25 +36,26 @@ class MCPClient:
 
     async def _serve(self, *, task_status):
         config = self.config
-        if config["transport"] == "stdio":
-            transport = stdio_client(StdioServerParameters(
-                command=config["command"], args=config.get("args", []), env=config.get("env")))
-        else:
-            transport = streamable_http_client(config["url"])
-        async with transport as (read, write, *_):
-            async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=TIMEOUT)) as session:
-                self.session = session
-                with anyio.fail_after(TIMEOUT):
-                    await session.initialize()
-                    result = await session.list_tools()
-                    tools = list(result.tools)
-                    while result.nextCursor:
-                        result = await session.list_tools(
-                            params=types.PaginatedRequestParams(cursor=result.nextCursor))
-                        tools.extend(result.tools)
-                self._stop = anyio.Event()
-                task_status.started(tools)
-                await self._stop.wait()
+        with open(devnull, "w") as sink:
+            if config["transport"] == "stdio":
+                transport = stdio_client(StdioServerParameters(
+                    command=config["command"], args=config.get("args", []), env=config.get("env")), errlog=sink)
+            else:
+                transport = streamable_http_client(config["url"])
+            async with transport as (read, write, *_):
+                async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=TIMEOUT)) as session:
+                    self.session = session
+                    with anyio.fail_after(TIMEOUT):
+                        await session.initialize()
+                        result = await session.list_tools()
+                        tools = list(result.tools)
+                        while result.nextCursor:
+                            result = await session.list_tools(
+                                params=types.PaginatedRequestParams(cursor=result.nextCursor))
+                            tools.extend(result.tools)
+                    self._stop = anyio.Event()
+                    task_status.started(tools)
+                    await self._stop.wait()
 
     def call(self, name: str, arguments: dict) -> types.CallToolResult:
         if self._task.done():

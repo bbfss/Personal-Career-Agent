@@ -6,6 +6,7 @@ description: 查看日程空档并安排面试。
 version: '1.0'
 kind: connector
 auth: oauth2
+tools: [google_calendar_list_events, google_calendar_create_event, google_calendar_find_free_slots]
 oauth:
   provider: google
   scopes:

@@ -2,7 +2,7 @@
 
 export type ConvStatus = "bot" | "human" | "resolved";
 export type Role = "customer" | "agent" | "human" | "system";
-export type Kind = "text" | "file" | "event" | "location";
+export type Kind = "text" | "file" | "event" | "location" | "note";
 export type FieldType = "string" | "int" | "bool" | "enum" | "list" | "date";
 export type Urgency = "low" | "normal" | "high";
 
@@ -21,6 +21,7 @@ export interface ConversationItem {
   last_role: Role | null;
   last_kind: Kind | null;
   open_handoff: boolean;
+  tags?: string[];
 }
 
 export interface FieldSpec {
@@ -40,6 +41,9 @@ export interface Contact {
   schema: FieldSpec[];
   conversation: Pick<ConversationItem, "contact_id" | "agent_id" | "channel" | "status" | "unread" | "updated_at">;
   handoffs: Handoff[];
+  ai_pending?: boolean;
+  started_at?: number | null;
+  last_ai?: { agent_id?: string; provider?: string; model?: string; lora?: string } | null;
 }
 
 export interface FileMeta { path: string; name: string; size: number; url: string }
@@ -102,11 +106,12 @@ export interface ToolResult { ok: boolean; result?: unknown; error?: string }
 export type ServerEvent =
   | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }
-  | { type: "message"; message: Message; [k: string]: unknown }
+  | { type: "message"; message: Message; unread?: number }
+  | { type: "agent_turn"; contact_id: string; active: boolean }
   | { type: "conversation"; contact_id: string; status?: ConvStatus; unread?: number; agent_id?: string | null; [k: string]: unknown }
   /** 新建转人工带 handoff；人工切换会话状态后后端关闭全部未处理请求，发 resolved: true */
   | { type: "handoff"; contact_id?: string; handoff?: Handoff & { contact_id: string }; resolved?: boolean; [k: string]: unknown }
-  | { type: "contact"; contact_id: string; [k: string]: unknown };
+  | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown };
 
 export interface AgentModel {
   provider: string | null;
@@ -179,6 +184,7 @@ export interface PluginTool {
   description: string;
   writes: boolean;
   parameters: JsonSchema;
+  available?: boolean;
 }
 
 export interface PluginField {

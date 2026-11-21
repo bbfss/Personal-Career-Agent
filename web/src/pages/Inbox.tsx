@@ -1,10 +1,11 @@
 // 会话页：会话列表 + 聊天区 + 骑手档案
 import { memo, useEffect, useMemo, useState } from "react";
-import { Inbox as InboxIcon, ListFilter, MessageSquarePlus, Plus, Search } from "lucide-react";
+import { ArrowDownUp, Briefcase, CornerUpLeft, Filter, Globe2, Inbox as InboxIcon, Lock, MessageCircle, MessagesSquare, MessageSquarePlus, PanelLeftClose, Plus, Search, Send } from "lucide-react";
 import { api, emit, type AgentSummary, type Contact, type ConversationItem } from "../core";
-import { countConvs, getQuery, loadConvs, setQuery, setSelected, setTab, useConvStore, type Tab } from "../core";
+import { countConvs, getQuery, loadConvs, setQuery, setTab, useConvStore, type Tab } from "../core";
 import {
   Avatar,
+  channelLabel,
   cx,
   Empty,
   errText,
@@ -27,9 +28,11 @@ const TABS: { key: Tab; label: string }[] = [
   { key: "resolved", label: "已解决" },
   { key: "all", label: "全部" },
 ];
+const CHANNEL_ICONS = { web: Globe2, wechat: MessagesSquare, feishu: Send, qq: MessageCircle, wecom: Briefcase };
 
-export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: string; agents?: AgentSummary[]; desktopFilters: boolean }) {
+export default function Inbox({ routeId, agents }: { routeId?: string; agents?: AgentSummary[] }) {
   const convs = useConvStore((s) => s.convs);
+  const matchedIds = useConvStore((s) => s.matchedIds);
   const loadErr = useConvStore((s) => s.error);
   const tab = useConvStore((s) => s.tab);
   const [q, setQ] = useState(() => getQuery());
@@ -38,26 +41,29 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
   const [actions, setActions] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [simOpen, setSimOpen] = useState(false);
+  const [filters, setFilters] = useState(false);
+  const [oldest, setOldest] = useState(false);
+  const [listHidden, setListHidden] = useState(false);
   const md = useMedia("(min-width: 768px)");
 
   useEffect(() => {
     if (dq !== getQuery()) setQuery(dq);
   }, [dq]);
-  useEffect(() => {
-    setSelected(routeId);
-    return () => setSelected(undefined);
-  }, [routeId]);
 
   const counts = useMemo(() => countConvs(convs), [convs]);
   const defaultId = agents?.find((a) => a.default)?.id;
-  const shown = useMemo(() => (convs ?? []).filter((c) =>
-    (tab === "all" || c.status === tab) && (!agentId || (c.agent_id ?? defaultId) === agentId)), [convs, tab, agentId, defaultId]);
+  const shown = useMemo(() => {
+    const items = (convs ?? []).filter((c) => (!matchedIds || matchedIds.has(c.contact_id)) &&
+      (tab === "all" || (tab === "human" ? c.open_handoff : c.status === tab)) &&
+      (!agentId || (c.agent_id ?? defaultId) === agentId));
+    return oldest ? items.reverse() : items;
+  }, [convs, matchedIds, tab, agentId, defaultId, oldest]);
   useEffect(() => {
     if (agentId && agents && !agents.some((a) => a.id === agentId)) setAgentId("");
   }, [agents, agentId]);
   const selected = convs?.find((c) => c.contact_id === routeId);
 
-  const showList = md || !routeId;
+  const showList = !routeId || (md && !listHidden);
   const showChat = md || !!routeId;
 
   return (
@@ -68,7 +74,27 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
           className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-[272px] xl:w-[304px]"
         >
           <div className="editor-bar border-b-0">
-            <h1 className="min-w-0 flex-1 truncate">{tab === "all" ? "会话" : TABS.find((t) => t.key === tab)?.label}</h1>
+            <h1 className="truncate">会话</h1>
+            {tab !== "all" && <span className="quiet-badge shrink-0">{TABS.find((t) => t.key === tab)?.label}</span>}
+            <div className="flex-1" />
+            <div className="relative">
+              <button className={cx("icon-btn", agentId && "text-primary")} title="筛选会话" aria-label="筛选会话" aria-expanded={filters} onClick={() => setFilters(!filters)}>
+                <Filter className="h-4 w-4" />
+              </button>
+              <Popover open={filters} onClose={() => setFilters(false)} className="right-0 top-full w-52">
+                <label className="block space-y-1 p-2 text-[13px]">
+                  <span>负责的 AI 员工</span>
+                  <select aria-label="按 AI 员工筛选" className="input" value={agentId} onChange={(e) => { setAgentId(e.target.value); setFilters(false); }}>
+                    <option value="">全部员工</option>
+                    {agents?.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+                  </select>
+                </label>
+                <button className="popover-action" onClick={() => { setTab("resolved"); setFilters(false); }}>已解决 <span className="ml-auto tabular-nums">{counts.resolved}</span></button>
+              </Popover>
+            </div>
+            <button className="icon-btn" aria-label={oldest ? "按最新消息排序" : "按最早消息排序"} title={oldest ? "最新优先" : "最早优先"}
+              aria-pressed={oldest} onClick={() => setOldest(!oldest)}><ArrowDownUp className="h-4 w-4" /></button>
+            {md && routeId && <button className="icon-btn" aria-label="收起会话列表" title="收起会话列表" onClick={() => setListHidden(true)}><PanelLeftClose className="h-4 w-4" /></button>}
             <div className="relative">
               <button className="icon-btn" onClick={() => setActions((open) => !open)} aria-label="会话操作" aria-expanded={actions} title="会话操作">
                 <Plus className="h-[18px] w-[18px]" />
@@ -84,24 +110,15 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
               <Search className="search-icon" />
               <input type="search" name="conversation-search" className="input pl-8" placeholder="搜索姓名、手机号、消息…" aria-label="搜索会话" value={q} onChange={(e) => setQ(e.target.value)} />
             </label>
-            {agents && agents.length > 0 && <label className={cx("filter-select", agentId && "text-primary")} title="按 AI 员工筛选">
-              <ListFilter className="h-4 w-4" aria-hidden />
-              <select aria-label="按 AI 员工筛选" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-                <option value="">全部员工</option>
-                {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-              </select>
-            </label>}
           </div>
-          {(!desktopFilters || !md) && (
-            <div role="group" aria-label="会话状态" className="flex justify-between gap-0.5 border-b border-line px-3 pb-2">
-              {[TABS[3], ...TABS.slice(0, 3)].map((t) => (
+          <div role="group" aria-label="会话状态" className="flex justify-between gap-0.5 border-b border-line px-3 pb-2">
+              {[TABS[0], TABS[1], TABS[3]].map((t) => (
                 <button key={t.key} aria-pressed={tab === t.key} onClick={() => setTab(t.key)}
                   className={cx("filter-button min-w-0 flex-1 whitespace-nowrap px-1", tab === t.key && "filter-active")}>
-                  {t.label}{t.key === "human" && counts.human > 0 && <span className="ml-1 text-danger">{counts.human}</span>}
+                  {t.label}<span className={cx("ml-1 rounded bg-hover px-1 tabular-nums", t.key === "human" && counts.human > 0 && "text-danger")}>{counts[t.key]}</span>
                 </button>
               ))}
-            </div>
-          )}
+          </div>
           <div className="min-h-0 flex-1 overflow-y-auto">
             {convs === null ? (
               <ListSkeleton />
@@ -124,7 +141,8 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
       {showChat && (
         <div className="flex min-h-0 min-w-0 flex-1">
           {routeId ? (
-            <ContactPane key={routeId} id={routeId} fallbackName={selected?.name} agents={agents ?? []} onBack={() => go("inbox")} />
+            <ContactPane key={routeId} id={routeId} fallbackName={selected?.name} agents={agents ?? []} onBack={() => go("inbox")}
+              onShowList={md && listHidden ? () => setListHidden(false) : undefined} />
           ) : (
             <div className="flex-1">
               <Empty icon={<InboxIcon className="h-8 w-8" />} title="选择一个会话" />
@@ -179,7 +197,8 @@ const ConvRow = memo(function ConvRow({
   c: ConversationItem;
   active: boolean;
 }) {
-  const who = c.last_role === "agent" ? "AI：" : c.last_role === "human" ? "我：" : "";
+  const ReplyIcon = c.last_kind === "note" ? Lock : c.last_role === "agent" || c.last_role === "human" ? CornerUpLeft : null;
+  const ChannelIcon = CHANNEL_ICONS[c.channel as keyof typeof CHANNEL_ICONS] ?? Globe2;
   return (
     <li>
       <a
@@ -191,7 +210,7 @@ const ConvRow = memo(function ConvRow({
         )}
       >
         <span className="relative">
-          <Avatar name={c.name} size={32} />
+          <Avatar name={c.name} size={36} />
           {c.open_handoff && (
             <span
               className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-panel bg-danger"
@@ -200,14 +219,15 @@ const ConvRow = memo(function ConvRow({
           )}
         </span>
         <span className="min-w-0 flex-1">
+          <span className="mb-0.5 flex items-center gap-1 text-2xs text-muted"><ChannelIcon className="h-3 w-3 shrink-0" aria-hidden />{channelLabel(c.channel)}</span>
           <span className="flex items-center gap-1.5">
             <span className={cx("truncate text-[13.5px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
             <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(c.updated_at)}</span>
           </span>
           <span className="mt-0.5 flex items-center gap-2">
-            <span className={cx("min-w-0 flex-1 truncate text-[12.5px]", c.unread ? "text-fg" : "text-muted")}>
-              {who && <span className="text-faint">{who}</span>}
-              {c.last_kind === "location" ? c.last_text.split("\n")[0] || "地点" : c.last_text || " "}
+            <span className={cx("flex min-w-0 flex-1 items-center gap-1 text-[12.5px]", c.unread ? "text-fg" : "text-muted")}>
+              {ReplyIcon && <ReplyIcon aria-hidden className="h-3 w-3 shrink-0" />}
+              <span className="truncate">{c.last_kind === "location" ? c.last_text.split("\n")[0] || "地点" : c.last_text || " "}</span>
             </span>
             {c.unread > 0 && (
               <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[10.5px] font-semibold text-primary-fg">
@@ -215,13 +235,18 @@ const ConvRow = memo(function ConvRow({
               </span>
             )}
           </span>
+          {!!c.tags?.length && <span className="mt-1 flex flex-wrap gap-1">
+            {[...new Set(c.tags)].map((tag) => <span key={tag} className="inline-flex max-w-full items-center gap-1 rounded border border-line bg-panel px-1 text-2xs text-muted">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-sm bg-primary" /><span className="truncate">{tag}</span>
+            </span>)}
+          </span>}
         </span>
       </a>
     </li>
   );
 });
 
-function NewContactModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function NewContactModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [f, setF] = useState({ name: "", phone: "", channel: "web", city: "" });
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -312,12 +337,14 @@ function SimulateModal({
   }, [open, current]);
   const submit = async (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!text.trim()) return;
+    if (busy || !text.trim()) return;
     setBusy(true);
     try {
-      await api.inbound(target ? { contact_id: target, text: text.trim() } : { name: name.trim() || undefined, text: text.trim() });
+      const { contact_id } = await api.inbound(target ? { contact_id: target, text: text.trim() } : { name: name.trim(), text: text.trim() });
       toast("已发送", "ok");
       setText("");
+      onClose();
+      go("inbox", contact_id);
     } catch (e) {
       toast(errText(e), "error");
     } finally {
@@ -338,8 +365,8 @@ function SimulateModal({
           </select>
         </Field>
         {!target && (
-          <Field label="称呼">
-            <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="新骑手" />
+          <Field label="称呼" required>
+            <input required className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="新骑手" />
           </Field>
         )}
         <Field label="消息" required>
@@ -360,7 +387,7 @@ function SimulateModal({
           <button type="button" className="btn-ghost" onClick={onClose}>
             关闭
           </button>
-          <button className="btn-primary" disabled={busy || !text.trim()}>
+          <button className="btn-primary" disabled={busy || !text.trim() || (!target && !name.trim())}>
             {busy && <Spinner className="h-3.5 w-3.5" />}
             发送
           </button>

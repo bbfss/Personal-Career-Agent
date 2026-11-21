@@ -12,8 +12,9 @@ from .._common import resolve_cid
     description=(
         "把当前骑手转给人工招聘专员，会话状态变为人工接待，AI 之后不再自动回复。"
         "以下情况使用：骑手明确要找真人；投诉、纠纷、工伤或事故；问到知识库没有、你无法确认的政策（特殊薪资、借支、押金减免等）；"
-        "骑手已确认要面试或入职、需要人工约时间；对话情绪激动。"
+        "需要人工协调且你无法处理的面试或入职安排；对话情绪激动。已确认并成功写入档案的面试不用因此转人工。"
         "普通的岗位、薪资、流程问题能从知识库查到的，不要转人工。转之前先用 send_message 告诉骑手稍后会有专员联系。"
+        "投诉有人要求转账时，提醒先不要付款，交由人工核实。"
     ),
     parameters={
         "type": "object",
@@ -34,8 +35,9 @@ def handoff_human(ctx: ToolContext, reason: str, urgency: str = "normal", contac
     if urgency not in ("low", "normal", "high"):
         raise ToolError("urgency 只能是 low / normal / high")
     cid = resolve_cid(ctx, contact_id)
-    ctx.store.ensure_conversation(cid)  # create_handoff 的 set_status 是 UPDATE，会话不存在时不会生效
-    handoff = ctx.store.create_handoff(cid, reason, urgency)
+    handoff = ctx.store.create_handoff(cid, reason, urgency, turn_version=ctx.turn_version)
+    if not handoff:
+        raise ToolError("会话负责人已变更")
     ctx.store.add_message(cid, "system", f"已转人工：{reason}", kind="event",
                           meta={"event": "handoff", "reason": reason, "urgency": urgency, "actor": ctx.actor})
     return {"handoff_id": handoff["id"], "contact_id": cid, "urgency": urgency,

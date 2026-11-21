@@ -252,6 +252,8 @@ export function Modal({
     )].filter((el) => el.getClientRects().length > 0);
     if (!panel.contains(previous)) (focusable()[0] ?? panel).focus();
     const handleKey = (event: KeyboardEvent) => {
+      const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+      if (dialogs[dialogs.length - 1] !== panel) return;
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         close.current();

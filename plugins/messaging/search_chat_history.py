@@ -14,7 +14,7 @@ from .._common import resolve_cid
     description=(
         "按关键词搜索聊天记录（只搜文字消息，多个关键词用空格分开，需全部命中，结果从新到旧）。"
         "骑手说“之前说过”“上次聊的那个站点”，或你要确认他以前提过的住址、电动车、健康证等情况时用。"
-        "scope=current 只查当前骑手；scope=all 跨所有骑手查（例如找其他人问过的同类问题）。"
+        "scope=current 只查当前骑手；scope=all 仅人工客服可用。"
         "当前对话里最近几条消息已经在上下文中，不必为它们调用；查岗位政策用 search_wiki。"
     ),
     parameters={
@@ -35,6 +35,8 @@ def search_chat_history(ctx: ToolContext, query: str, scope: str = "current",
         raise ToolError("关键词为空")
     if scope not in ("current", "all"):
         raise ToolError("scope 只能是 current 或 all")
+    if scope == "all" and ctx.actor == "agent" and ctx.contact_id:
+        raise ToolError("只能查当前骑手的聊天记录")
     cid = resolve_cid(ctx, contact_id) if scope == "current" else None
     rows = ctx.store.search_messages(query, contact_id=cid, limit=max(1, min(int(limit), 100)))
     return [{

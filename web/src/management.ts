@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errText, loadConvs, onEvent, type AgentSummary, type Plugin } from "./core";
+import { api, errText, loadConvs, onEvent, onReconnect, type AgentSummary, type Plugin } from "./core";
 
 export const CHANNELS = [
   { id: "web", name: "网页", connected: true },
@@ -24,7 +24,8 @@ export function usePlugins() {
     const onReturn = () => { if (document.visibilityState === "visible") void reload(); };
     document.addEventListener("visibilitychange", onReturn);
     const off = onEvent((event) => { if (event.type === "plugin") void reload(); });
-    return () => { document.removeEventListener("visibilitychange", onReturn); off(); };
+    const offReconnect = onReconnect(reload);
+    return () => { document.removeEventListener("visibilitychange", onReturn); off(); offReconnect(); };
   }, [reload]);
   return { plugins, error, reload };
 }
@@ -42,6 +43,7 @@ export function useAgents(reachable: boolean | null) {
   }, []);
   useEffect(() => { void refresh(); }, [refresh, reachable]);
   useEffect(() => {
+    const offReconnect = onReconnect(refresh);
     let timer: ReturnType<typeof setTimeout>;
     let reloadList = false;
     const unsubscribe = onEvent((e) => {
@@ -57,6 +59,7 @@ export function useAgents(reachable: boolean | null) {
     return () => {
       clearTimeout(timer);
       unsubscribe();
+      offReconnect();
     };
   }, [refresh]);
   return { agents, agentError, refresh };

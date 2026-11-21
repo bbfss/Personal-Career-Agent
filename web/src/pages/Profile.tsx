@@ -1,108 +1,217 @@
-// 骑手档案：按 schema 渲染字段、就地编辑、推荐岗位、正文 Markdown
-import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { CalendarDays, Check, ChevronDown, Copy, Send, X } from "lucide-react";
-import { api, ApiError, callTool, emit, platform, type Contact, type FieldSpec } from "../core";
-import { Avatar, channelLabel, cx, errText, Markdown, Spinner, Switch, TagInput, toast } from "../ui";
+// 骑手档案与会话操作
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { CalendarDays, Check, Copy, GitMerge, Globe2, Info, MapPin, MessageCircle, Pencil, Phone, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
+import { api, ApiError, callTool, emit, platform, type AgentSummary, type Contact, type ConvStatus, type FieldSpec } from "../core";
+import { Avatar, channelLabel, cx, errText, go, Markdown, Modal, Spinner, TagInput, toast } from "../ui";
 
-export default function Profile({
-  contact,
-  onChange,
-  onClose,
-}: {
+const STATUS = { bot: "AI 接待", human: "人工接管", resolved: "已解决" } as const;
+const APPOINTMENT_FIELDS = new Set(["interview_at", "interview_location", "next_followup"]);
+
+type ProfileProps = {
   contact: Contact | null;
   onChange: (c: Contact) => void;
   onClose?: () => void;
-}) {
-  const [queriedJobs, setQueriedJobs] = useState(false);
-  const [copied, setCopied] = useState(false);
-  if (!contact)
-    return (
-      <div className="flex h-full items-center justify-center text-muted">
-        <Spinner />
-      </div>
-    );
-  const meta = contact.meta;
-  const name = String(meta.name ?? contact.id);
-  const phone = meta.phone ? String(meta.phone) : "";
-  const interviewAt = typeof meta.interview_at === "string" ? meta.interview_at.replace(/^\d{4}-(\d{2})-(\d{2})/, "$1/$2") : "";
-  const interviewLocation = typeof meta.interview_location === "string" ? meta.interview_location : "";
-  const primaryFields = new Set(["stage", "city", "district", "address", "next_followup"]);
-  const renderField = (spec: FieldSpec) => <FieldRow key={spec.name} spec={spec} value={meta[spec.name]} onSave={save} />;
+  agents?: AgentSummary[];
+  onAssign?: (id: string) => void;
+  onStatus?: (status: ConvStatus) => void;
+  actionBusy?: boolean;
+  onMessage?: (draft?: string) => void;
+  onDelete?: () => void;
+};
 
+export default function Profile({ contact, onChange, onClose, agents = [], onAssign, onStatus, actionBusy, onMessage, onDelete }: ProfileProps) {
+  const [pane, setPane] = useState<"profile" | "assistant">("profile");
+  const [queriedJobs, setQueriedJobs] = useState(false);
+  const [remove, setRemove] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [draft, setDraft] = useState("");
+  const [drafting, setDrafting] = useState(false);
+  const [draftError, setDraftError] = useState("");
+  const [copied, setCopied] = useState(false);
+  const fields = useRef<HTMLDetailsElement>(null);
+  const interview = useRef<HTMLDetailsElement>(null);
+  const info = useRef<HTMLDetailsElement>(null);
+  if (!contact) return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+
+  const { meta, conversation } = contact;
+  const name = String(meta.name ?? contact.id);
+  const phone = String(meta.phone ?? "");
+  const interviewAt = String(meta.interview_at ?? "");
+  const interviewLocation = String(meta.interview_location ?? "");
+  const place = [meta.city, meta.district].filter(Boolean).join(" ");
+  const fieldGroups = contact.schema.filter((spec) => !APPOINTMENT_FIELDS.has(spec.name) && spec.name !== "tags");
+  const owner = agents.find((a) => a.id === conversation.agent_id) ?? agents.find((a) => a.default);
+  const show = (target: HTMLDetailsElement | null, focus = false) => {
+    if (!target) return;
+    target.open = true;
+    target.scrollIntoView({ block: "nearest" });
+    if (focus) target.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+  };
   const save = async (field: string, value: unknown) => {
-    const c = await api.patchContact(contact.id, { [field]: value });
-    onChange(c);
+    onChange(await api.patchContact(contact.id, { [field]: value }));
     emit({ type: "contact", contact_id: contact.id });
   };
-
+  const render = (spec: FieldSpec) => <FieldRow key={spec.name} spec={spec} value={meta[spec.name]} onSave={save} />;
   const copy = async () => {
     try {
       await platform().clipboard.writeText(phone);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
     } catch {
-      return toast("复制失败", "error");
+      toast("复制失败", "error");
     }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+  };
+  const generate = async () => {
+    setDrafting(true);
+    setDraftError("");
+    try { setDraft((await api.agentDraft(contact.id)).draft); }
+    catch (error) { setDraftError(errText(error)); }
+    finally { setDrafting(false); }
+  };
+  const deleteContact = async () => {
+    setRemoving(true);
+    setDeleteError("");
+    try {
+      await api.deleteContact(contact.id);
+      emit({ type: "contact", contact_id: contact.id, deleted: true });
+      toast("档案已删除", "ok");
+      if (onDelete) onDelete();
+      else go("contacts");
+    } catch (error) { setDeleteError(errText(error)); }
+    finally { setRemoving(false); }
   };
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-start gap-3 border-b border-line px-4 pb-4 pt-4">
-        <Avatar name={name} size={44} />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <h2 className="truncate text-[15px] font-semibold">{name}</h2>
-          </div>
-          {phone ? (
-            <button
-              onClick={copy}
-              className="group mt-1 flex items-center gap-1 font-mono text-[12.5px] text-muted hover:text-fg"
-              aria-label={`复制手机号 ${phone}`}
-            >
-              {phone}
-              {copied ? <Check className="h-3 w-3 text-ok" /> : <Copy className="h-3 w-3 opacity-50 group-hover:opacity-100" />}
-            </button>
-          ) : (
-            <div className="mt-1 text-[12.5px] text-faint">无手机号</div>
-          )}
-        </div>
-        {onClose && (
-          <button className="icon-btn -mr-1 -mt-1" onClick={onClose} aria-label="收起骑手档案">
-            <X className="h-4 w-4" />
-          </button>
-        )}
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex items-center gap-2 border-b border-line p-3">
+      <div className="segment-control flex-1" role="group" aria-label="详情面板">
+        <button aria-pressed={pane === "profile"} onClick={() => setPane("profile")}>档案</button>
+        <button aria-pressed={pane === "assistant"} onClick={() => setPane("assistant")}>AI 助手</button>
       </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {(interviewAt || interviewLocation) && <div className="flex items-start gap-2 border-b border-line bg-primary-soft px-4 py-3 text-[13px] text-fg">
-          <CalendarDays className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden />
-          <span className="min-w-0 break-words"><strong className="font-semibold">面试</strong> · {[interviewAt, interviewLocation].filter(Boolean).join(" · ")}</span>
-        </div>}
-        <section className="px-4 py-3" aria-label="档案字段">
-          <dl className="space-y-1">{contact.schema.filter((spec) => primaryFields.has(spec.name)).map(renderField)}</dl>
-        </section>
-
-        {contact.schema.some((spec) => !primaryFields.has(spec.name)) && <details className="group border-t border-line">
-          <summary className="profile-summary">更多档案字段<ChevronDown className="h-4 w-4 text-faint group-open:rotate-180" /></summary>
-          <dl className="space-y-1 px-4 pb-3">{contact.schema.filter((spec) => !primaryFields.has(spec.name)).map(renderField)}</dl>
-        </details>}
-        <details className="group border-t border-line" onToggle={(event) => { if (event.currentTarget.open) setQueriedJobs(true); }}>
-          <summary className="profile-summary">推荐岗位<ChevronDown className="h-4 w-4 text-faint group-open:rotate-180" /></summary>
-          {queriedJobs && <RecommendedJobs contact={contact} />}
-        </details>
-
-        {contact.body.trim() && (
-          <details className="group border-t border-line">
-            <summary className="profile-summary">
-              沟通摘要与变更记录
-              <ChevronDown className="h-4 w-4 text-faint group-open:rotate-180" />
-            </summary>
-            <Markdown text={contact.body} className="px-4 pb-4 text-[13px]" />
-          </details>
-        )}
-      </div>
+      {onClose && <button className="icon-btn" onClick={onClose} aria-label="关闭详情"><X className="h-4 w-4" /></button>}
     </div>
-  );
+    <div className="min-h-0 flex-1 overflow-y-auto">
+      {pane === "assistant" ? <section className="space-y-4 p-4" aria-label="AI 助手">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-semibold">回复草稿</h2>
+          <button className="btn-outline" disabled={drafting} onClick={generate}>{drafting ? <Spinner /> : <Sparkles className="h-4 w-4" />}{draft ? "重新生成" : "AI 帮写"}</button>
+        </div>
+        {draftError && <p className="text-danger" role="alert">{draftError}</p>}
+        {draft && <textarea aria-label="回复草稿" className="input min-h-36 resize-y py-2" value={draft} onChange={(e) => setDraft(e.target.value)} />}
+        {draft && onMessage && <button className="btn-primary" onClick={() => onMessage(draft)}>放入回复框</button>}
+      </section> : <>
+        <div className="space-y-3 px-5 pb-5 pt-5">
+          <Avatar name={name} size={56} />
+          <div>
+            <div className="flex items-center gap-1">
+              <h2 className="min-w-0 break-words text-[16px] font-semibold">{name}</h2>
+              <button className="icon-btn h-7 w-7" onClick={() => show(info.current)} title="会话信息" aria-label="查看会话信息"><Info className="h-4 w-4" /></button>
+              <button className="icon-btn h-7 w-7" onClick={() => show(fields.current, true)} title="编辑档案" aria-label="编辑骑手信息"><Pencil className="h-3.5 w-3.5" /></button>
+            </div>
+            <p className="text-[13px] text-muted">{[meta.stage, meta.intended_job].filter(Boolean).join(" · ")}</p>
+          </div>
+          <dl className="space-y-2 text-[13px] text-muted">
+            {phone && <DetailLine icon={<Phone />} label="手机号"><span className="tabular-nums">{phone}</span>
+              <button className="icon-btn h-6 w-6" onClick={copy} aria-label={copied ? "已复制手机号" : "复制手机号"}>{copied ? <Check className="h-3.5 w-3.5 text-ok" /> : <Copy className="h-3.5 w-3.5" />}</button>
+            </DetailLine>}
+            {place && <DetailLine icon={<MapPin />} label="城市和区县">{place}</DetailLine>}
+            {!!meta.address && <DetailLine icon={<MapPin />} label="常驻位置">{String(meta.address)}</DetailLine>}
+            {conversation.channel && <DetailLine icon={<Globe2 />} label="来源渠道">{channelLabel(conversation.channel)}</DetailLine>}
+          </dl>
+          <div className="flex gap-2">
+            <button className="profile-action" title="发消息" aria-label="发消息" onClick={() => onMessage ? onMessage() : go("inbox", contact.id)}><MessageCircle /></button>
+            <button className="profile-action" title="编辑档案" aria-label="编辑档案" onClick={() => show(fields.current, true)}><Pencil /></button>
+            <button className="profile-action" title="合并档案" aria-label="合并档案" disabled><GitMerge /></button>
+            <button className="profile-action profile-action-danger" title="删除档案" aria-label="删除档案" onClick={() => setRemove(true)}><Trash2 /></button>
+          </div>
+        </div>
+        {(interviewAt || interviewLocation) && <div className="mx-3 mb-3 flex items-start gap-2 rounded-lg border border-line bg-primary-soft p-3 text-[13px]">
+          <CalendarDays className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">面试安排</p>
+            <p className="break-words text-muted">{[interviewAt, interviewLocation].filter(Boolean).join(" · ")}</p>
+          </div>
+          <button className="text-[13px] text-primary hover:underline" onClick={() => show(interview.current, true)}>修改</button>
+        </div>}
+        <div className="space-y-2 px-3 pb-5">
+          <details className="profile-card group" open>
+            <GroupTitle>会话操作</GroupTitle>
+            <dl className="space-y-2 px-3 pb-3 text-[13px]">
+              <Property label="负责员工">
+                {onAssign && agents.length ? <select aria-label="负责的 AI 员工" className="input h-8" disabled={actionBusy}
+                  value={owner?.id ?? ""} onChange={(event) => onAssign(event.target.value)}>
+                  {!owner && <option value="">未分配</option>}
+                  {agents.filter((a) => a.enabled || a.id === owner?.id).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select> : owner?.name ?? conversation.agent_id ?? "未分配"}
+              </Property>
+              <Property label="接待模式">{conversation.status === "resolved" ? "—" : conversation.status === "bot" ? "AI" : "人工"}</Property>
+              <Property label="状态">
+                {onStatus ? <select aria-label="状态" className="input h-8" value={conversation.status} disabled={actionBusy}
+                  onChange={(event) => onStatus(event.target.value as ConvStatus)}>
+                  {Object.entries(STATUS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select> : STATUS[conversation.status]}
+              </Property>
+              {contact.schema.filter((spec) => spec.name === "tags").map(render)}
+            </dl>
+          </details>
+          <details className="profile-card group" ref={interview}>
+            <GroupTitle>面试安排</GroupTitle>
+            <dl className="space-y-1 px-3 pb-3">{contact.schema.filter((spec) => APPOINTMENT_FIELDS.has(spec.name)).map(render)}</dl>
+          </details>
+          <details className="profile-card group" ref={fields}>
+            <GroupTitle>骑手信息</GroupTitle>
+            <dl className="space-y-1 px-3 pb-3">{fieldGroups.map(render)}</dl>
+          </details>
+          <details className="profile-card group" onToggle={(event) => { if (event.currentTarget.open) setQueriedJobs(true); }}>
+            <GroupTitle>推荐岗位</GroupTitle>
+            {queriedJobs && <RecommendedJobs contact={contact} />}
+          </details>
+          <details className="profile-card group" ref={info}>
+            <GroupTitle>会话信息</GroupTitle>
+            <dl className="space-y-2 px-3 pb-3 text-[13px]">
+              <Property label="渠道">{channelLabel(conversation.channel)}</Property>
+              {contact.started_at != null && <Property label="开始时间">{new Date(contact.started_at * 1000).toLocaleString("zh-CN", { hour12: false })}</Property>}
+              {owner && <Property label="负责员工">{owner.name}</Property>}
+              {contact.last_ai?.model && <Property label="实际模型">{contact.last_ai.model}</Property>}
+              {contact.last_ai?.lora && <Property label="LoRA">{contact.last_ai.lora}</Property>}
+            </dl>
+          </details>
+          <details className="profile-card group">
+            <GroupTitle>历史与变更记录</GroupTitle>
+            {contact.body.trim() ? <Markdown text={contact.body} className="px-3 pb-3 text-[13px]" />
+              : <p className="px-3 pb-3 text-[13px] text-muted">暂无记录</p>}
+          </details>
+        </div>
+      </>}
+    </div>
+    <Modal open={remove} onClose={() => !removing && setRemove(false)} title={`删除 ${name} 的档案？`}>
+      <p className="text-muted">该骑手的档案、聊天和内部备注将被永久删除。</p>
+      {deleteError && <p className="mt-2 text-danger" role="alert">{deleteError}</p>}
+      <div className="mt-4 flex justify-end gap-2">
+        <button className="btn-ghost" disabled={removing} onClick={() => setRemove(false)}>取消</button>
+        <button className="btn-danger" disabled={removing} onClick={deleteContact}>{removing && <Spinner />}确认删除</button>
+      </div>
+    </Modal>
+  </div>;
+}
+
+function DetailLine({ icon, label, children }: { icon: ReactNode; label: string; children: ReactNode }) {
+  return <div className="flex items-start gap-2">
+    <dt className="mt-0.5 shrink-0 [&_svg]:h-4 [&_svg]:w-4"><span className="sr-only">{label}</span><span aria-hidden className="contents">{icon}</span></dt>
+    <dd className="flex min-w-0 items-center gap-1 break-words">{children}</dd>
+  </div>;
+}
+
+function GroupTitle({ children }: { children: ReactNode }) {
+  return <summary className="profile-summary">
+    {children}<Plus className="h-4 w-4 shrink-0 text-primary group-open:rotate-45" aria-hidden />
+  </summary>;
+}
+
+function Property({ label, children }: { label: string; children: ReactNode }) {
+  return <div className="grid grid-cols-[78px_1fr] items-center gap-2">
+    <dt className="text-muted">{label}</dt><dd className="min-w-0 break-words">{children}</dd>
+  </div>;
 }
 
 // ---------------------------------------------------------------- 字段
@@ -140,7 +249,7 @@ const FieldRow = memo(function FieldRow({
   );
 
   return (
-    <div className="grid grid-cols-[88px_1fr] items-start gap-2 py-1">
+    <div className="grid grid-cols-[78px_1fr] items-start gap-2 py-1">
       <dt className="pt-1.5 text-[12.5px] text-muted">{spec.label}</dt>
       <dd className="min-w-0">
         <div className="flex items-center gap-1.5">
@@ -183,9 +292,10 @@ function Editor({
 
   if (spec.type === "bool")
     return (
-      <div className="py-1">
-        <Switch checked={!!value} onChange={(v) => commit(v)} label={spec.label} />
-      </div>
+      <select className="input h-7" aria-label={spec.label} value={value == null ? "" : String(value)}
+        onChange={(e) => commit(e.target.value === "" ? null : e.target.value === "true")}>
+        <option value="">未知</option><option value="true">是</option><option value="false">否</option>
+      </select>
     );
 
   if (spec.type === "enum")
@@ -231,12 +341,16 @@ function TextEditor({
   const server = value == null ? "" : String(value);
   const [v, setV] = useState(server);
   const focused = useRef(false);
+  const cancelled = useRef(false);
   useEffect(() => {
     if (!focused.current) setV(server);
   }, [server]);
 
   const done = async () => {
-    if (v === server) return;
+    if (cancelled.current || v === server) {
+      cancelled.current = false;
+      return;
+    }
     let out: unknown = v.trim();
     if (spec.type === "int") out = out === "" ? null : Number.isFinite(Number(out)) ? Number(out) : out;
     if (out === "") out = null;
@@ -264,6 +378,7 @@ function TextEditor({
         if (e.nativeEvent.isComposing) return;
         if (e.key === "Enter") (e.target as HTMLInputElement).blur();
         if (e.key === "Escape") {
+          cancelled.current = true;
           setV(server);
           focused.current = false;
           (e.target as HTMLInputElement).blur();

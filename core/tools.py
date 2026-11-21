@@ -45,6 +45,10 @@ class ToolContext:
     actor: str = "agent"                   # agent（AI）/ human（人工在控制台操作）
     config: dict[str, Any] = field(default_factory=dict)
     plugins: PluginRegistry | None = None
+    turn_version: int | None = None
+
+    def turn_current(self) -> bool:
+        return self.turn_version is None or self.store.turn_version(self.contact_id) == self.turn_version
 
     def channel_for(self, contact_id: str) -> Channel:
         conv = self.store.ensure_conversation(contact_id)
@@ -128,12 +132,13 @@ class PluginRegistry:
         if self.path and not self.path.exists():
             self._save()
         for plugin in self._plugins.values():
-            if self._enabled(plugin):
+            if self._enabled(plugin) or plugin.get("tools"):
                 self._activate(plugin)
 
     def close(self) -> None:
-        for pid in list(self._mcp):
-            self._stop_mcp(pid)
+        with self._lock:
+            for pid in list(self._mcp):
+                self._stop_mcp(pid)
 
     @staticmethod
     def _mcp_manifest(pid: str, name: str) -> dict:
@@ -207,6 +212,11 @@ class PluginRegistry:
             return {name: tool for plugin in self._plugins.values()
                     for name, tool in self._active_tools(plugin).items()}
 
+    def external_tool(self, name: str) -> bool:
+        with self._lock:
+            return any(plugin["kind"] in {"connector", "mcp"} and name in self._tools.get(pid, {})
+                       for pid, plugin in self._plugins.items())
+
     def _payload(self, plugin: dict) -> dict:
         pid = plugin["id"]
         status = self._status(plugin)
@@ -218,8 +228,12 @@ class PluginRegistry:
             config[name] = "***" if config.get(name) else None
         if pid == "amap" and os.environ.get("AMAP_KEY"):
             config["api_key"] = "***"
-        tools = [{"name": t.name, "description": t.description, "writes": t.writes, "parameters": t.parameters}
-                 for t in self._active_tools(plugin).values()]
+        active = self._active_tools(plugin)
+        declared = self._tools.get(pid, {}) if plugin.get("tools") else {}
+        tools = [{"name": t.name, "description": t.description, "writes": t.writes, "parameters": t.parameters,
+                  "available": t.name in active}
+                 for t in {**{name: declared[name] for name in plugin.get("tools", []) if name in declared},
+                            **active}.values()]
         data = {**{key: plugin[key] for key in PUBLIC_FIELDS}, "status": status, "config": config, "tools": tools}
         account = self._state.get(pid, {}).get("account")
         if account:
@@ -273,11 +287,12 @@ class PluginRegistry:
             names = {name for other, definitions in self._tools.items() if other != pid for name in definitions}
             duplicates = names.intersection(tools)
             if duplicates:
-                raise ValueError(f"重复的工具名称：{', '.join(sorted(duplicates))}")
+                raise PluginConflict(f"重复的工具名称：{', '.join(sorted(duplicates))}")
             self._tools[pid] = tools
         except Exception as e:
             self._stop_mcp(pid)
-            self._errors[pid] = error_detail(e)
+            self._errors[pid] = ("MCP 服务器连接失败，请检查启动参数或服务器地址"
+                                 if plugin["kind"] == "mcp" and not isinstance(e, PluginConflict) else error_detail(e))
             log.warning("插件 %s 加载失败：%s", pid, self._errors[pid])
 
     def set_enabled(self, pid: str, enabled: bool) -> None:
@@ -477,7 +492,8 @@ class PluginRegistry:
             try:
                 result = client.call(spec.name, arguments)
             except Exception as e:
-                message = error_detail(e)
+                message = ("连接或响应超时" if error_detail(e) == "连接或响应超时"
+                           else "MCP 连接已断开，请重新启用插件")
                 with self._lock:
                     if self._mcp.get(pid) is client:
                         self._stop_mcp(pid)

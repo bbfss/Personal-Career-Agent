@@ -12,6 +12,7 @@ calls = 0
 class Reply(TypedDict):
     echo: str
     calls: int
+    pid: int
 
 
 @server.tool(annotations={"readOnlyHint": True})
@@ -19,7 +20,7 @@ def echo(message: str) -> Reply:
     """Return the given message."""
     global calls
     calls += 1
-    return {"echo": f"{os.environ.get('ECHO_PREFIX', '')}{message}", "calls": calls}
+    return {"echo": f"{os.environ.get('ECHO_PREFIX', '')}{message}", "calls": calls, "pid": os.getpid()}
 
 
 if __name__ == "__main__":

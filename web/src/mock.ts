@@ -191,6 +191,8 @@ function contactOut(id: string): Contact {
     schema,
     conversation: { contact_id: id, agent_id: assigned(id), channel: c.meta.channel, status: c.status, unread: c.unread, updated_at: c.updated_at },
     handoffs: c.handoffs,
+    started_at: messages.find((m) => m.contact_id === id)?.created_at ?? null,
+    last_ai: [...messages].reverse().find((m) => m.contact_id === id && m.role === "agent")?.meta ?? null,
   };
 }
 
@@ -199,10 +201,10 @@ function push(m: Omit<Message, "id" | "created_at">) {
   messages.push(full);
   const c = contacts.get(m.contact_id);
   if (c) {
-    c.updated_at = full.created_at;
+    if (m.kind !== "event") c.updated_at = full.created_at;
     if (m.role === "customer") c.unread++;
   }
-  emit({ type: "message", message: full });
+  emit({ type: "message", message: full, unread: c?.unread });
   return full;
 }
 
@@ -357,6 +359,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
           last_role: last?.role ?? null,
           last_kind: last?.kind ?? null,
           open_handoff: c.handoffs.length > 0,
+          tags: c.meta.tags,
         };
       })
       .sort((a, b) => b.updated_at - a.updated_at);
@@ -370,6 +373,12 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)$/))) {
     const id = decodeURIComponent(m[1]);
+    if (method === "DELETE") {
+      contacts.delete(id);
+      for (let i = messages.length - 1; i >= 0; i--) if (messages[i].contact_id === id) messages.splice(i, 1);
+      emit({ type: "contact", contact_id: id, deleted: true });
+      return null;
+    }
     if (method === "PATCH") {
       const c = contacts.get(id)!;
       for (const [k, v] of Object.entries(body.updates as Record<string, unknown>)) {
@@ -386,14 +395,30 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/messages$/))) {
     const id = decodeURIComponent(m[1]);
-    if (method === "POST") return String(body.text).split(/\n+/).filter(Boolean).map((t) => push({ contact_id: id, role: "human", kind: "text", text: t, meta: {} }));
+    if (method === "POST") {
+      if (body.private) return push({ contact_id: id, role: "human", kind: "note", text: body.text.trim(), meta: {} });
+      return String(body.text).split(/\n+/).filter(Boolean).map((t) => push({ contact_id: id, role: "human", kind: "text", text: t, meta: {} }));
+    }
     const c = contacts.get(id);
-    if (c && c.unread) {
+    if (c?.unread && !q.has("before_id")) {
       c.unread = 0;
+      emit({ type: "conversation", contact_id: id, unread: 0 });
     }
     const before = Number(q.get("before_id") || Infinity);
+    const after = Number(q.get("after_id") || 0);
     const limit = Number(q.get("limit") || 50);
-    return messages.filter((x) => x.contact_id === id && x.id < before).slice(-limit);
+    const result = messages.filter((x) => x.contact_id === id && x.id < before && x.id > after);
+    return q.has("after_id") ? result.slice(0, limit) : result.slice(-limit);
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/read$/))) {
+    const id = decodeURIComponent(m[1]);
+    const c = contacts.get(id);
+    if (c?.unread) {
+      c.unread = Math.min(c.unread, messages.filter((message) => message.contact_id === id &&
+        message.role === "customer" && message.id > Number(body.through_id)).length);
+      emit({ type: "conversation", contact_id: id, unread: c.unread });
+    }
+    return null;
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/files$/))) {
     const id = decodeURIComponent(m[1]);
@@ -405,7 +430,12 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     const id = decodeURIComponent(m[1]);
     const c = contacts.get(id)!;
     c.status = body.status;
-    // 与后端一致：人工切换任何状态都关闭全部未处理的转人工请求
+    if (body.awaiting_handoff) {
+      const handoff = { id: mid++, contact_id: id, reason: "客服将会话放回待人工", urgency: "normal" as const, created_at: now() };
+      c.handoffs.push(handoff);
+      emit({ type: "handoff", contact_id: id, handoff });
+      return contactOut(id);
+    }
     const hadOpen = c.handoffs.length > 0;
     c.handoffs = [];
     emit({ type: "conversation", contact_id: id, status: c.status });
@@ -429,9 +459,9 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       addContact({ id, name: body.name || "新骑手", channel: "web", stage: "新线索", city: "杭州" }, "bot");
       emit({ type: "contact", contact_id: id });
     }
-    push({ contact_id: id, role: "customer", kind: "text", text: body.text, meta: {} });
+    const message = push({ contact_id: id, role: "customer", kind: "text", text: body.text, meta: {} });
     aiReply(id);
-    return { ok: true, contact_id: id };
+    return { contact_id: id, message };
   }
   if (p === "/api/files") return files;
   if (p === "/api/jobs") {

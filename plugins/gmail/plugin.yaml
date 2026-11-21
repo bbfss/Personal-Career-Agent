@@ -6,6 +6,7 @@ description: 查看 Gmail 邮件列表并发送邮件。
 version: '1.0'
 kind: connector
 auth: oauth2
+tools: [gmail_list_messages, gmail_send_mail]
 oauth:
   provider: google
   scopes:

@@ -12,11 +12,11 @@ export type ConvState = {
   convs: ConversationItem[] | null;
   error: string | null;
   q: string;
+  matchedIds: Set<string> | null;
   tab: Tab;
-  selected?: string;
 };
 
-let state: ConvState = { convs: null, error: null, q: "", tab: "all" };
+let state: ConvState = { convs: null, error: null, q: "", matchedIds: null, tab: "all" };
 const subs = new Set<() => void>();
 const set = (patch: Partial<ConvState> | ((s: ConvState) => Partial<ConvState>)) => {
   state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) };
@@ -37,12 +37,18 @@ export const handoffContact = (e: Extract<ServerEvent, { type: "handoff" }>): st
   e.contact_id ?? e.handoff?.contact_id;
 
 let seq = 0;
+let eventRevision = 0;
 export async function loadConvs() {
   const my = ++seq;
+  const revision = eventRevision;
+  const query = state.q;
   try {
-    const list = await api.conversations(state.q ? { q: state.q } : {});
+    const [list, matches] = await Promise.all([
+      api.conversations(), query ? api.conversations({ q: query }) : null,
+    ]);
     if (my !== seq) return;
-    set({ convs: list.map((c) => (c.contact_id === state.selected ? { ...c, unread: 0 } : c)), error: null });
+    if (eventRevision !== revision) return reloadSoon();
+    set({ convs: list, matchedIds: matches && new Set(matches.map((c) => c.contact_id)), error: null });
   } catch (e) {
     if (my !== seq) return;
     set((s) => ({ error: e instanceof Error ? e.message : String(e), convs: s.convs ?? [] }));
@@ -56,13 +62,6 @@ export function setQuery(q: string) {
   set({ q });
   loadConvs();
 }
-export function setSelected(id?: string) {
-  set((s) => ({
-    selected: id,
-    convs: id ? s.convs?.map((c) => (c.contact_id === id && c.unread ? { ...c, unread: 0 } : c)) ?? s.convs : s.convs,
-  }));
-}
-
 const patch = (id: string, fn: (c: ConversationItem) => ConversationItem) => {
   if (!state.convs?.some((c) => c.contact_id === id)) {
     reloadSoon();
@@ -84,11 +83,14 @@ export function startConvStore() {
   loadConvs();
   onReconnect(reloadSoon);
   onEvent((e) => {
+    if (e.type === "message" && e.message.kind === "event") return;
+    if (e.type !== "message" && e.type !== "contact" && e.type !== "conversation" && e.type !== "handoff") return;
+    eventRevision++;
+    if (state.q) reloadSoon();
     if (e.type === "handoff") {
       const id = handoffContact(e);
       if (!id) return;
-      patch(id, (c) => ({ ...c, open_handoff: !e.resolved }));
-      if (e.resolved) reloadSoon();
+      patch(id, (c) => ({ ...c, open_handoff: !e.resolved, status: e.resolved ? c.status : "human" }));
       return;
     }
     if (!state.convs) {
@@ -100,18 +102,14 @@ export function startConvStore() {
       const i = state.convs.findIndex((c) => c.contact_id === m.contact_id);
       if (i < 0) return reloadSoon();
       const c = state.convs[i];
-      const ts = Math.max(c.updated_at, m.created_at);
-      const next: ConversationItem =
-        m.kind === "event"
-          ? { ...c, updated_at: ts }
-          : {
-              ...c,
-              last_text: previewText(m),
-              last_role: m.role,
-              last_kind: m.kind,
-              updated_at: ts,
-              unread: m.role === "customer" && m.contact_id !== state.selected ? c.unread + 1 : c.unread,
-            };
+      const next: ConversationItem = {
+        ...c,
+        last_text: previewText(m),
+        last_role: m.role,
+        last_kind: m.kind,
+        updated_at: Math.max(c.updated_at, m.created_at),
+        unread: e.unread ?? (m.role === "customer" ? c.unread + 1 : c.unread),
+      };
       set((s) => ({ convs: [next, ...s.convs!.filter((_, j) => j !== i)] }));
     } else if (e.type === "conversation") {
       patch(e.contact_id, (c) => ({
@@ -121,20 +119,8 @@ export function startConvStore() {
         ...(e.agent_id !== undefined ? { agent_id: e.agent_id } : {}),
       }));
     } else if (e.type === "contact") {
-      const id = e.contact_id;
-      if (!state.convs.some((c) => c.contact_id === id)) return reloadSoon();
-      api
-        .contact(id)
-        .then((ct) =>
-          patch(id, (c) => ({
-            ...c,
-            name: String(ct.meta.name ?? c.name),
-            stage: String(ct.meta.stage ?? c.stage ?? ""),
-            status: ct.conversation?.status ?? c.status,
-            open_handoff: ct.handoffs.length > 0,
-          })),
-        )
-        .catch(() => {});
+      if (e.deleted) set((s) => ({ convs: s.convs?.filter((c) => c.contact_id !== e.contact_id) ?? null }));
+      reloadSoon();
     }
   });
 }
@@ -142,7 +128,7 @@ export function startConvStore() {
 export function countConvs(convs: ConversationItem[] | null) {
   const n: Record<Tab, number> = { bot: 0, human: 0, resolved: 0, all: 0 };
   for (const c of convs ?? []) {
-    n[c.status] = (n[c.status] ?? 0) + 1;
+    if (c.status !== "human" || c.open_handoff) n[c.status]++;
     n.all++;
   }
   return n;

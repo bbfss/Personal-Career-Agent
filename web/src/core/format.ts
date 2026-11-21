@@ -61,7 +61,8 @@ export function buildItems(msgs: Message[]): ThreadItem[] {
   const out: ThreadItem[] = [];
   const sameDay = (a: Message, b: Message) => new Date(a.created_at * 1000).toDateString() === new Date(b.created_at * 1000).toDateString();
   const same = (a?: Message, b?: Message) =>
-    !!a && !!b && a.role === b.role && side(a) !== "c" && side(b) !== "c" && Math.abs(b.created_at - a.created_at) < GROUP_GAP;
+    !!a && !!b && a.role === b.role && (a.kind === "note") === (b.kind === "note") &&
+    side(a) !== "c" && side(b) !== "c" && Math.abs(b.created_at - a.created_at) < GROUP_GAP;
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i];
     const p = msgs[i - 1];

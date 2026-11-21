@@ -6,6 +6,13 @@ import { platform } from "./platform";
 import { getConvState, handoffContact, subscribeConvs, totalUnread } from "./store";
 
 let started = false;
+const mutedKey = (contactId: string) => `pca:muted:${contactId}`;
+export const isMuted = (contactId: string) => platform().storage.get(mutedKey(contactId)) === "1";
+export function muteConversation(contactId: string, mute: boolean) {
+  if (mute) platform().storage.set(mutedKey(contactId), "1");
+  else platform().storage.remove(mutedKey(contactId));
+}
+
 /** @param open 用户点击通知或宿主请求打开会话时调用 */
 export function startAttention(open: (contactId: string) => void) {
   if (started) return;
@@ -28,11 +35,11 @@ export function startAttention(open: (contactId: string) => void) {
       if (p.isForeground()) return;
       if (e.type === "message") {
         const m = e.message;
-        if (m.role !== "customer" || m.kind === "event") return;
+        if (m.role !== "customer" || m.kind === "event" || isMuted(m.contact_id)) return;
         p.notify!({ title: nameOf(m.contact_id), body: previewText(m) || "发来一条消息", contactId: m.contact_id });
       } else if (e.type === "handoff" && !e.resolved) {
         const id = handoffContact(e);
-        if (!id) return;
+        if (!id || isMuted(id)) return;
         const urgent = e.handoff?.urgency === "high";
         p.notify!({ title: `${nameOf(id)} · 待人工${urgent ? "（紧急）" : ""}`, body: e.handoff?.reason || "AI 请求人工接手", contactId: id });
       }

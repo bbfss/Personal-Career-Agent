@@ -29,7 +29,9 @@ def _profile(ctx: ToolContext, cid: str) -> dict:
     description=(
         "读取或更新骑手档案。不传 updates：返回全部字段（名称、类型、可选值、是否可改、当前值）和沟通摘要。"
         "传 updates：按字段名写回，只能改 editable 为 true 的字段，枚举字段必须取 options 里的值，日期用 YYYY-MM-DD。"
-        "骑手透露了称呼、手机号、住址、年龄、有无电动车或健康证、跑单经验时及时记下；"
+        "骑手明确透露或更正城市、区县、住址、有无电动车、有无健康证、班次等资料时，"
+        "必须在本轮回复前用一次 updates 写入所有新事实。例：「我在杭州滨江，有电动车，想跑全职」"
+        "写入 city=杭州、district=滨江区、has_ebike=true、shift=全职；没有健康证写 health_cert=false。"
         "推进招聘阶段（stage）、记意向岗位（intended_job，填岗位编号）、约下次跟进时间（next_followup）都用它。"
         "不确定字段名或可选值时先不带 updates 读一次。不要写入骑手没说过的信息。"
     ),

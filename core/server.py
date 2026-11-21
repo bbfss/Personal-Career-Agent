@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,11 +21,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Literal
+from urllib.parse import quote
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import agent, llm
@@ -32,11 +34,23 @@ from .agents import Staff
 from .channels import build_channels
 from .store import Store
 from .tools import PluginConflict, PluginRegistry, ToolContext, ToolError, call_tool
-from .workspace import Doc, Workspace, coerce, dump_doc, parse_doc
+from .workspace import Doc, Workspace, coerce, parse_doc
 
 ROOT = Path(__file__).resolve().parent.parent
 STATUSES = ("bot", "human", "resolved")
 HEARTBEAT = 15.0
+OAUTH_CALLBACK = "/api/plugins/oauth/callback"
+
+
+def redact_oauth_access(record: logging.LogRecord) -> bool:
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+        if args[2].partition("?")[0] == OAUTH_CALLBACK:
+            record.args = (*args[:2], OAUTH_CALLBACK, *args[3:])
+    return True
+
+
+logging.getLogger("uvicorn.access").addFilter(redact_oauth_access)
 
 
 # ---- 请求体 ----
@@ -53,10 +67,16 @@ class ContactCreate(BaseModel):
 
 class TextBody(BaseModel):
     text: str
+    private: bool = False
+
+
+class ReadBody(BaseModel):
+    through_id: int
 
 
 class StatusBody(BaseModel):
     status: str
+    awaiting_handoff: bool = False
 
 
 class InboundBody(BaseModel):
@@ -124,6 +144,7 @@ def web_dist(ws: Workspace) -> Path | None:
 def create_app() -> FastAPI:
     S = SimpleNamespace(ws=None, store=None, config={}, staff=None, models=None, plugins=None)
     assignment_lock = threading.Lock()
+    contact_creation_lock = threading.Lock()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -157,10 +178,19 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="骑手招聘客服控制台", lifespan=lifespan)
     app.state.pca = S
-    app.add_middleware(CORSMiddleware, allow_origin_regex=os.environ.get(
+    allowed_origins = os.environ.get(
         # 本地开发 + Tauri 2 桌面/移动壳（tauri://localhost、http(s)://tauri.localhost）；部署时可用 PCA_CORS_ORIGINS 覆盖
-        "PCA_CORS_ORIGINS", r"(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?|tauri://localhost)"),
+        "PCA_CORS_ORIGINS", r"(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?|tauri://localhost)")
+    app.add_middleware(CORSMiddleware, allow_origin_regex=allowed_origins,
                        allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+    @app.middleware("http")
+    async def check_mutation_origin(request: Request, call_next):
+        origin = request.headers.get("origin")
+        if (request.method in {"POST", "PATCH", "PUT", "DELETE"} and origin
+                and origin != str(request.base_url).rstrip("/") and not re.fullmatch(allowed_origins, origin)):
+            return JSONResponse({"detail": "请求来源未获允许"}, status_code=403)
+        return await call_next(request)
 
     # ---- 工具函数 ----
     def ctx(actor: str = "agent", contact_id: str | None = None) -> ToolContext:
@@ -179,16 +209,15 @@ def create_app() -> FastAPI:
     def contact_payload(cid: str) -> dict:
         doc = get_doc(cid)
         conv = S.store.ensure_conversation(cid, channel=str(doc.meta.get("channel") or "web"))
+        started_at, last_ai = S.store.thread_info(cid)
         return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": S.ws.client_schema(),
                 "conversation": conv,
-                "handoffs": [h for h in S.store.handoffs("open") if h["contact_id"] == cid]}
+                "handoffs": S.store.handoffs("open", cid),
+                "ai_pending": agent.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
                        cid: str | None = None) -> str:
         cid = cid or f"r{time.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
-        path = S.ws.client_path(cid)
-        if path.exists():
-            raise HTTPException(409, f"骑手已存在：{cid}")
         schema = {f["name"]: f for f in S.ws.client_schema()}
         meta: dict[str, Any] = {"id": cid}
         for key, value in (("name", name), ("phone", phone), ("channel", channel), ("stage", "新线索"),
@@ -199,8 +228,8 @@ def create_app() -> FastAPI:
                 meta[key] = coerce(schema[key], value) if key in schema else value
             except ValueError as e:
                 raise HTTPException(422, str(e))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(dump_doc(Doc(path, meta, f"# {name}\n\n")), encoding="utf-8")
+        if not S.ws.create_client(cid, meta, f"# {name}\n\n"):
+            raise HTTPException(409, f"骑手已存在：{cid}")
         S.store.ensure_conversation(cid, channel=channel)
         S.store.publish({"type": "contact", "contact_id": cid})
         return cid
@@ -253,7 +282,9 @@ def create_app() -> FastAPI:
     # ---- 基础 ----
     @app.get("/api/health")
     def health():
-        return {"llm": S.models.any_usable(), "amap": bool(S.config.get("amap_key")), "workspace": str(S.ws.root)}
+        amap_config = S.plugins.config_for("amap")
+        return {"llm": S.models.any_usable(), "amap": S.plugins.enabled("amap")
+                and bool(amap_config.get("api_key") or os.environ.get("AMAP_KEY")), "workspace": str(S.ws.root)}
 
     # ---- 会话 ----
     @app.get("/api/conversations")
@@ -274,13 +305,21 @@ def create_app() -> FastAPI:
                         "channel": c["channel"], "status": c["status"], "unread": c["unread"],
                         "updated_at": c["updated_at"], "last_text": c["last_text"], "last_role": c["last_role"],
                         "last_kind": c["last_kind"], "open_handoff": c["contact_id"] in open_ids,
-                        "agent_id": c.get("agent_id")})
+                        "agent_id": c.get("agent_id"), "tags": meta.get("tags") or []})
         return out
 
     # ---- 骑手档案 ----
     @app.get("/api/contacts/{cid}")
     def get_contact(cid: str):
         return contact_payload(cid)
+
+    @app.delete("/api/contacts/{cid}", status_code=204)
+    def delete_contact(cid: str):
+        with contact_creation_lock:
+            get_doc(cid)
+            if not S.ws.delete_client(cid, S.store.delete_contact):
+                raise HTTPException(404, "骑手档案不存在")
+        S.store.publish({"type": "contact", "contact_id": cid, "deleted": True})
 
     @app.patch("/api/contacts/{cid}")
     def patch_contact(cid: str, body: ContactPatch):
@@ -300,21 +339,49 @@ def create_app() -> FastAPI:
 
     # ---- 消息 ----
     @app.get("/api/contacts/{cid}/messages")
-    def get_messages(cid: str, limit: int = Query(200, ge=1, le=1000), before_id: int | None = None):
-        msgs = S.store.messages(cid, limit=limit, before_id=before_id)
-        conv = S.store.conversation(cid)
-        if conv and conv["unread"]:
-            S.store.mark_read(cid)
-            S.store.publish({"type": "conversation", "contact_id": cid, "unread": 0})
+    def get_messages(cid: str, limit: int = Query(200, ge=1, le=1000), before_id: int | None = None,
+                     after_id: int | None = None):
+        if before_id is not None and after_id is not None:
+            raise HTTPException(422, "只能指定一个消息游标")
+        msgs = S.store.messages(cid, limit=limit, before_id=before_id, after_id=after_id)
+        if before_id is None and msgs:
+            S.store.mark_read(cid, msgs[-1]["id"])
         return msgs
+
+    @app.post("/api/contacts/{cid}/read", status_code=204)
+    def mark_read(cid: str, body: ReadBody):
+        S.store.mark_read(cid, body.through_id)
 
     @app.post("/api/contacts/{cid}/messages")
     def post_message(cid: str, body: TextBody):
         get_doc(cid)
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
+        if body.private:
+            return S.store.add_message(cid, "human", body.text.strip(), kind="note")
         c = ctx("human", cid)
         return c.channel_for(cid).send_text(cid, body.text)
+
+    @app.get("/api/contacts/{cid}/export")
+    def export_messages(cid: str):
+        get_doc(cid)
+        labels = {"human": "人工", "agent": "AI", "customer": "骑手", "system": "系统"}
+
+        def stream():
+            cursor = 0
+            while batch := S.store.messages(cid, limit=200, after_id=cursor):
+                for message in batch:
+                    cursor = message["id"]
+                    if message["meta"].get("event") == "tool":
+                        continue
+                    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(message["created_at"]))
+                    label = "内部备注" if message["kind"] == "note" else labels[message["role"]]
+                    yield f"[{stamp}] {label}：{message['text']}\n\n"
+
+        return StreamingResponse(stream(), media_type="text/plain", headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(cid)}.txt",
+            "Cache-Control": "no-store",
+        })
 
     @app.post("/api/contacts/{cid}/files")
     async def post_file(cid: str, request: Request):
@@ -328,12 +395,19 @@ def create_app() -> FastAPI:
             name = re.sub(r"[^\w.\-()一-鿿]+", "_", Path(up.filename or "file").name).strip("._") or "file"
             dest_dir = S.ws.files_dir / "uploads"
             dest_dir.mkdir(parents=True, exist_ok=True)
+            if dest_dir.resolve().parent != S.ws.files_dir.resolve():
+                raise HTTPException(400, "上传目录无效")
+            buf = await up.read()
             dest = dest_dir / name
             n = 1
-            while dest.exists():
-                dest = dest_dir / f"{Path(name).stem}-{n}{Path(name).suffix}"
-                n += 1
-            dest.write_bytes(await up.read())
+            while True:
+                try:
+                    with dest.open("xb") as output:
+                        output.write(buf)
+                    break
+                except FileExistsError:
+                    dest = dest_dir / f"{Path(name).stem}-{n}{Path(name).suffix}"
+                    n += 1
             rel = dest.relative_to(S.ws.files_dir).as_posix()
             caption = str(form.get("caption") or "")
         else:
@@ -368,9 +442,12 @@ def create_app() -> FastAPI:
             raise HTTPException(422, f"status 只能取：{' / '.join(STATUSES)}")
         get_doc(cid)
         S.store.ensure_conversation(cid)
-        S.store.set_status(cid, body.status)
-        # 人工接手（human）、交回 AI（bot）、已解决（resolved）都意味着转人工请求已被处理
-        S.store.resolve_handoffs(cid)
+        if body.awaiting_handoff:
+            if body.status != "human":
+                raise HTTPException(422, "待人工需要人工接待状态")
+            S.store.create_handoff(cid, "客服将会话放回待人工")
+        else:
+            S.store.set_status(cid, body.status, close_handoffs=True)
         return contact_payload(cid)
 
     # ---- 入口：骑手消息 ----
@@ -379,19 +456,20 @@ def create_app() -> FastAPI:
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
         cid = body.contact_id
-        if cid:
-            try:
-                exists = S.ws.client(cid) is not None
-            except ValueError as e:
-                raise HTTPException(422, str(e))
-            if not exists:
-                create_contact(body.name or cid, channel=body.channel, cid=cid)
-        else:
-            if not (body.name or "").strip():
-                raise HTTPException(422, "需要 contact_id 或 name")
-            name = body.name.strip()
-            cid = next((d.id for d in S.ws.clients() if str(d.meta.get("name")) == name), None) \
-                or create_contact(name, channel=body.channel)
+        with contact_creation_lock:
+            if cid:
+                try:
+                    exists = S.ws.client(cid) is not None
+                except ValueError as e:
+                    raise HTTPException(422, str(e))
+                if not exists:
+                    create_contact(body.name or cid, channel=body.channel, cid=cid)
+            else:
+                if not (body.name or "").strip():
+                    raise HTTPException(422, "需要 contact_id 或 name")
+                name = body.name.strip()
+                cid = next((d.id for d in S.ws.clients() if str(d.meta.get("name")) == name), None) \
+                    or create_contact(name, channel=body.channel)
         S.store.ensure_conversation(cid, channel=body.channel)
         msg = S.store.add_message(cid, "customer", body.text)
         if S.store.conversation(cid)["status"] == "bot" and agent.can_auto_reply(ctx("agent", cid), cid):
@@ -420,8 +498,11 @@ def create_app() -> FastAPI:
     def assign(cid: str, body: AssignBody):
         get_doc(cid)
         with assignment_lock:
-            get_agent_or_404(body.agent_id)
+            owner = get_agent_or_404(body.agent_id)
+            changed = S.store.conversation(cid)["agent_id"] != body.agent_id
             S.store.assign(cid, body.agent_id)
+            if changed:
+                S.store.add_message(cid, "system", f"已改派给 {owner['name']}", "event", {"event": "assignment"})
         return contact_payload(cid)
 
     # ---- AI 员工 ----
@@ -604,7 +685,7 @@ def create_app() -> FastAPI:
     def add_mcp(body: McpBody):
         return mutate_plugin(S.plugins.add_mcp, body.name, body.model_dump(exclude={"name"}, exclude_none=True))
 
-    @app.get("/api/plugins/oauth/callback", response_class=HTMLResponse)
+    @app.get(OAUTH_CALLBACK, response_class=HTMLResponse)
     def plugin_oauth_callback(state: str = "", code: str = "", error: str = ""):
         mutate_plugin(S.plugins.complete_oauth, state, code, error)
         return HTMLResponse('<!doctype html><html lang="zh"><meta charset="utf-8">'

@@ -185,13 +185,29 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
 }
 
 .profile-summary {
-  @apply flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 px-4 text-[13px] font-medium hover:bg-hover [&::-webkit-details-marker]:hidden;
+  @apply flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 px-3 text-[13px] font-medium hover:bg-hover [&::-webkit-details-marker]:hidden;
 }
-
+.profile-card {
+  @apply overflow-hidden rounded-lg border border-line bg-sunken;
+}
+.profile-action {
+  @apply flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-hover text-muted transition-colors hover:text-fg disabled:cursor-not-allowed disabled:opacity-45 [&>svg]:h-4 [&>svg]:w-4;
+}
+.profile-action-danger {
+  @apply bg-danger-soft text-danger hover:text-danger;
+}
+.segment-control {
+  @apply flex min-w-0 items-center gap-0.5 rounded-lg bg-hover p-0.5;
+}
+.segment-control > button {
+  @apply inline-flex min-h-8 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-transparent px-3 text-[13px] text-muted hover:text-fg;
+}
+.segment-control > button[aria-pressed="true"] {
+  @apply border-line bg-panel font-medium text-fg;
+}
 @media (max-width: 767px) {
-  .chat-status { gap: .25rem; padding-inline: .375rem; }
-  .chat-status-label { font-size: 12px; }
-  .chat-status > svg { display: none; }
+  .segment-control > button, .profile-action { min-height: 44px; }
+  .profile-action { width: 44px; }
 }
 
 .dialog-overlay {

@@ -2,6 +2,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import stat
 import sys
 from email import policy
@@ -66,7 +67,11 @@ def test_example_plugins_and_visibility(client, workspace):
         p: "needs_auth" for p in ("google-calendar", "gmail", "outlook", "feishu", "wecom")
     }
     assert len(tool_names(client)) == 10
-    assert catalog["knowledge"]["tools"][0].keys() == {"name", "description", "writes", "parameters"}
+    assert catalog["knowledge"]["tools"][0].keys() == {"name", "description", "writes", "parameters", "available"}
+    for pid, count in (("google-calendar", 3), ("outlook", 4), ("gmail", 2)):
+        declared = catalog[pid]["tools"]
+        assert len(declared) == count and all(not tool["available"] for tool in declared)
+        assert {tool["name"] for tool in declared}.isdisjoint(tool_names(client))
     assert {t["name"] for t in catalog["riders"]["tools"]} == {
         "contact_profile", "schedule_interview", "check_job_available",
     }
@@ -328,20 +333,24 @@ def test_mcp_stdio_lifecycle_and_persistence(client, workspace):
     assert plugin["status"] == "enabled" and plugin["config"]["env"] == "***"
     assert [(tool["name"], tool["writes"]) for tool in plugin["tools"]] == [(name, False)]
     assert name in tool_names(client)
-    assert run_tool(client, name, message="你好")["result"]["structuredContent"] == {
-        "echo": "private-prefix:你好", "calls": 1,
-    }
+    first = run_tool(client, name, message="你好")["result"]["structuredContent"]
+    assert first["echo"] == "private-prefix:你好" and first["calls"] == 1
     assert run_tool(client, name, message="再见")["result"]["structuredContent"]["calls"] == 2
 
     state = (workspace / "workspace" / "plugins.yaml").read_text()
     assert str(ECHO_SERVER) in state and "private-prefix:" not in state
     assert client.post(f"/api/plugins/{pid}/disable").status_code == 200
+    with pytest.raises(ProcessLookupError):
+        os.kill(first["pid"], 0)
     assert name not in tool_names(client) and not run_tool(client, name, message="无会话")["ok"]
     with TestClient(create_app()) as restarted:
         assert plugins(restarted)[pid]["status"] == "disabled"
         assert restarted.post(f"/api/plugins/{pid}/enable").status_code == 200
-        assert run_tool(restarted, name, message="重连")["result"]["structuredContent"]["calls"] == 1
+        second = run_tool(restarted, name, message="重连")["result"]["structuredContent"]
+        assert second["calls"] == 1
         assert restarted.delete(f"/api/plugins/{pid}").status_code == 200
+        with pytest.raises(ProcessLookupError):
+            os.kill(second["pid"], 0)
         assert pid not in plugins(restarted) and name not in tool_names(restarted)
     assert pid not in json.loads((workspace / "data" / "secrets.json").read_text())["plugins"]
 

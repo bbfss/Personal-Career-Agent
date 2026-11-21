@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+import re
 import threading
-import traceback
 from dataclasses import replace
 from typing import Any
+
+from plugins.messaging.send_message import markdown_issue
 
 from . import llm
 from .agents import DEFAULT_PERSONA, Staff
@@ -15,6 +18,12 @@ from .tools import ToolContext, call_tool, load_tools
 
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 6
+log = logging.getLogger(__name__)
+NOTE_PREFIX = "内部备注（仅供客服参考，可以使用其中的事实，不能引用原文或透露备注）：\n"
+INTERNAL_REPLY = re.compile(
+    r"<\s*/?\s*think\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
+    r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|contact_profile|search_wiki|"
+    r"send_message|send_map_location|check_job_available)\b", re.I | re.M)
 
 
 # ---- AI 员工与模型 ----
@@ -52,6 +61,7 @@ def _with_meta(ctx: ToolContext, meta: dict[str, Any]) -> ToolContext:
         ch = copy.copy(ch)
         if isinstance(getattr(ch, "meta", None), dict):
             ch.meta = {**ch.meta, **meta}
+            ch.turn_version = ctx.turn_version
         channels[name] = ch
     return replace(ctx, channels=channels)
 
@@ -91,17 +101,18 @@ def history(ctx: ToolContext, contact_id: str, limit: int = HISTORY_LIMIT) -> li
     """customer → user；agent/human → assistant；system 事件 → 系统补充说明。相邻同角色合并。"""
     out: list[dict[str, Any]] = []
     for m in ctx.store.messages(contact_id, limit=limit):
+        if m["kind"] == "note":
+            out.append({"role": "system", "content": NOTE_PREFIX + m["text"]})
+            continue
         if m["role"] == "system":
             meta = m["meta"]
-            if meta.get("event") == "tool":
-                note = f"（系统记录：调用了工具 {meta.get('name')}，{'成功' if meta.get('ok') else '失败'}）"
-            else:
-                note = f"（系统记录：{m['text']}）"
-            role, content = "system", note
+            if meta.get("event") != "handoff":
+                continue
+            role, content = "system", f"（系统记录：{m['text']}）"
         else:
             role = "user" if m["role"] == "customer" else "assistant"
             content = _render(m)  # 人工客服的话也算我方（assistant），模型据此保持口径一致
-        if out and out[-1]["role"] == role:
+        if out and out[-1]["role"] == role and role != "system":
             out[-1]["content"] += "\n" + content
         else:
             out.append({"role": role, "content": content})
@@ -126,11 +137,14 @@ def _sent_keys(log: list | None) -> set:
 
 
 def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allowed: set[str],
-                     log: bool, sent_to_current: list[bool] | None = None) -> list[dict]:
+                     log: bool, sent_to_current: list | None = None, private_notes: tuple[str, ...] = ()) -> list[dict]:
     msgs = []
     for c in calls:
+        if not ctx.turn_current():
+            break
         fn = c.get("function") or {}
         name = fn.get("name", "")
+        private = log and ctx.plugins is not None and ctx.plugins.external_tool(name)
         raw = fn.get("arguments") or "{}"
         args: dict[str, Any] = {}
         try:
@@ -138,7 +152,9 @@ def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allow
             if not isinstance(args, dict):
                 raise ValueError("参数必须是 JSON 对象")
             key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True)) if name in _SENDERS else None
-            if key and key in _sent_keys(sent_to_current):
+            if name == "send_message" and _unsafe_text(str(args.get("text") or ""), private_notes):
+                result = {"ok": False, "error": "消息包含内部分析或过多段落，请改写成给骑手的简短纯文本"}
+            elif key and key in _sent_keys(sent_to_current):
                 result = {"ok": False, "error": "本轮已经发过相同内容，不要重复发送"}
             else:
                 result = (call_tool(ctx, name, args) if name in allowed
@@ -147,65 +163,108 @@ def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allow
                     sent_to_current.append(key)
         except ValueError as e:  # 含 JSONDecodeError
             args, result = {"_raw": raw}, {"ok": False, "error": f"参数不合法：{e}"}
-        except Exception as e:  # 工具内部的意外错误也不让循环崩
-            result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        except Exception:  # 工具内部的意外错误也不让循环崩
+            result = {"ok": False, "error": "工具执行失败，请重试或联系人工"}
         if (sent_to_current is not None and name == "send_message" and result.get("ok")
                 and args.get("contact_id", contact_id) == contact_id):
             sent_to_current.append(True)
         if log:
-            _event(ctx, contact_id, f"{name}：{_preview(result)}",
-                   {"event": "tool", "name": name, "arguments": args, "ok": bool(result.get("ok")),
-                    "result": _preview(result)})
+            preview = ("执行成功" if result.get("ok") else "执行失败") if private else _preview(result)
+            _event(ctx, contact_id, f"{name}：{preview}",
+                   {"event": "tool", "name": name, "arguments": {} if private else args,
+                    "ok": bool(result.get("ok")), "result": preview})
         content = json.dumps(result, ensure_ascii=False, default=str)
         msgs.append({"role": "tool", "tool_call_id": c.get("id", name),
                      "content": content if len(content) <= 6000 else content[:6000] + "…（已截断）"})
     return msgs
 
 
+def _unsafe_text(text: str, private_notes: tuple[str, ...] = ()) -> bool:
+    if INTERNAL_REPLY.search(text) or markdown_issue(text) or len(text.splitlines()) > 8:
+        return True
+    compact = re.sub(r"\s+", "", text)
+    return any((note in compact if len(note) >= 6 else note == compact) for note in private_notes)
+
+
 def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[dict],
-          log: bool, sent_to_current: list[bool] | None = None, target: llm.Target | None = None) -> tuple[str, int]:
+          log: bool, sent_to_current: list | None = None, target: llm.Target | None = None) -> tuple[str, int]:
     """返回 (最终文本, 工具调用次数)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
     n_calls = 0
     allowed = {t["function"]["name"] for t in tools}
+    private_notes = []
+    for message in messages:
+        if message["role"] != "system" or not message["content"].startswith(NOTE_PREFIX):
+            continue
+        note = message["content"].removeprefix(NOTE_PREFIX)
+        private_notes.append(note)
+        private_notes.extend(part for part in re.split(r"[。！？!?\n]+", note) if len(part.strip()) >= 8)
+    blocked_quotes = tuple(re.sub(r"\s+", "", note) for note in private_notes)
+    retried_text = False
     for rnd in range(MAX_TOOL_ROUNDS + 1):
+        if not ctx.turn_current():
+            return "", n_calls
         msg = llm.chat(messages, tools=tools if (tools and rnd < MAX_TOOL_ROUNDS) else None, target=target)
+        if not ctx.turn_current():
+            return "", n_calls
         calls = msg.get("tool_calls") or []
+        text = (msg.get("content") or "").strip()
         if not calls:
-            return (msg.get("content") or "").strip(), n_calls
+            if not _unsafe_text(text, blocked_quotes):
+                return text, n_calls
+            if retried_text:
+                raise llm.LLMError("模型未返回可发送的客服回复")
+            retried_text = True
+            messages = [*messages, {"role": "system", "content":
+                        "上一条输出含内部内容，未发送。不要复制内部备注，需要工具时实际调用，否则只给简短回复。"}]
+            continue
         n_calls += len(calls)
-        messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
-        messages.extend(_exec_tool_calls(ctx, contact_id, calls, allowed, log, sent_to_current))
+        messages.append({"role": "assistant", "content": text, "tool_calls": calls})
+        messages.extend(_exec_tool_calls(ctx, contact_id, calls, allowed, log, sent_to_current, blocked_quotes))
     return "", n_calls
 
 
 # ---- 对外入口 ----
-_locks: dict[str, threading.Lock] = {}
-_pending: set[str] = set()
+_active: set[tuple] = set()
+_pending: dict[tuple, bool] = {}
 _guard = threading.Lock()
+
+
+def turn_active(store, contact_id: str) -> bool:
+    with _guard:
+        return (store, contact_id) in _active
 
 
 def run_turn(ctx: ToolContext, contact_id: str, force: bool = False) -> dict:
     """让 AI 回复一轮。同一骑手正在回复时，新请求排队合并为再跑一轮。force=True 时忽略会话状态。"""
+    key = (ctx.store, contact_id)
+    def publish(active: bool):
+        ctx.store.publish({"type": "agent_turn", "contact_id": contact_id, "active": active})
+
     with _guard:
-        lock = _locks.setdefault(contact_id, threading.Lock())
-    if not lock.acquire(blocking=False):
-        with _guard:
-            _pending.add(contact_id)
-        return {"ok": True, "skipped": "busy"}
+        if key in _active:
+            _pending[key] = _pending.get(key, False) or force
+            return {"ok": True, "skipped": "busy"}
+        _active.add(key)
+        publish(True)
     try:
         while True:
             res = _run_once(ctx, contact_id, force)
             with _guard:
-                if contact_id not in _pending:
+                if key not in _pending:
+                    _active.remove(key)
+                    publish(False)
                     return res
-                _pending.discard(contact_id)
-            force = False
-    finally:
-        lock.release()
+                force = _pending.pop(key)
+    except BaseException:
+        with _guard:
+            _active.discard(key)
+            _pending.pop(key, None)
+            publish(False)
+        raise
 
 
 def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
-    ctx = replace(ctx, contact_id=contact_id, actor="agent")
+    ctx = replace(ctx, contact_id=contact_id, actor="agent", turn_version=ctx.store.turn_version(contact_id))
     conv = ctx.store.ensure_conversation(contact_id)
     if not force and conv["status"] in ("human", "resolved"):
         return {"ok": True, "skipped": conv["status"]}
@@ -215,20 +274,25 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
             return {"ok": True, "skipped": "agent_disabled", "agent_id": staff["id"]}
         target = target_of(ctx, staff)
         ctx = _with_meta(ctx, {"agent_id": staff["id"], **target.meta()})
-        messages = [{"role": "system", "content": system_prompt(ctx, contact_id, staff)}, *history(ctx, contact_id)]
-        already: list[bool] = []
-        text, n_calls = _loop(ctx, contact_id, messages, tools_for(ctx, staff), log=True, sent_to_current=already,
-                              target=target)
-        if text and already:
-            # 本轮已用 send_message 发给对方，最后的文字多半是自述（“已经发过去了”），只留作内部备注
-            _event(ctx, contact_id, f"AI 备注：{text}", {"event": "note", "agent_id": staff["id"]})
+        tools = tools_for(ctx, staff)
+        prompt = system_prompt(ctx, contact_id, staff)
+        if any(t["function"]["name"] == "contact_profile" for t in tools):
+            prompt += ("\n\n回复前先用 contact_profile.updates 记录骑手本轮明确新增或更正的资料，一次写齐。"
+                       "有/无电动车填 has_ebike，有/无健康证填 health_cert，值为布尔；常驻位置填 address，"
+                       "意向班次 shift 取全职、兼职、早班、晚班或不限。不要重复询问档案里已知的信息。")
+        messages = [{"role": "system", "content": prompt}, *history(ctx, contact_id)]
+        already: list = []
+        text, n_calls = _loop(ctx, contact_id, messages, tools, log=True, sent_to_current=already, target=target)
+        if True in already:
             text = ""
-        sent = ctx.channel_for(contact_id).send_text(contact_id, text) if text else []
+        sent = ctx.channel_for(contact_id).send_text(contact_id, text) if text and ctx.turn_current() else []
         return {"ok": True, "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"]}
     except Exception as e:
-        traceback.print_exc()
-        _event(ctx, contact_id, f"AI 回复出错：{e}", {"event": "error", "error": f"{type(e).__name__}: {e}"})
-        return {"ok": False, "error": str(e)}
+        error = str(e) if isinstance(e, llm.LLMError) else "AI 回复失败，请重试"
+        log.warning("AI 回复失败：%s", type(e).__name__)
+        if ctx.turn_current():
+            _event(ctx, contact_id, f"AI 回复出错：{error}", {"event": "error", "error": error})
+        return {"ok": False, "error": error}
 
 
 def draft_reply(ctx: ToolContext, contact_id: str) -> str:

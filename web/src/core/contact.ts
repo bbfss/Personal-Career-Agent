@@ -1,5 +1,5 @@
 // 单个骑手档案的状态：加载、随 SSE 刷新、切换会话状态（乐观更新，失败回滚）
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errText } from "./api";
 import { emit, onEvent, onReconnect } from "./events";
 import { handoffContact } from "./store";
@@ -8,13 +8,17 @@ import type { Contact, ConvStatus } from "./types";
 export function useContact(id: string) {
   const [contact, setContact] = useState<Contact | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const revision = useRef(0);
 
   const reload = useCallback(async () => {
+    const current = ++revision.current;
     try {
-      setContact(await api.contact(id));
+      const data = await api.contact(id);
+      if (current !== revision.current) return;
+      setContact(data);
       setErr(null);
     } catch (e) {
-      setErr(errText(e));
+      if (current === revision.current) setErr(errText(e));
     }
   }, [id]);
   useEffect(() => {
@@ -24,6 +28,7 @@ export function useContact(id: string) {
   useEffect(() => {
     let t: ReturnType<typeof setTimeout> | undefined;
     const soon = () => {
+      revision.current++;
       clearTimeout(t);
       t = setTimeout(reload, 150);
     };
@@ -36,6 +41,11 @@ export function useContact(id: string) {
         return;
       }
       if (e.contact_id !== id) return;
+      if (e.type === "agent_turn") {
+        setContact((c) => c && ({ ...c, ai_pending: e.active }));
+        soon();
+        return;
+      }
       if (e.type === "conversation") {
         const { status, agent_id } = e;
         if (!status && agent_id === undefined) return; // 仅未读数变化
@@ -62,6 +72,7 @@ export function useContact(id: string) {
   const setStatus = useCallback(
     async (s: ConvStatus) => {
       const prev = prevStatus;
+      revision.current++;
       setContact((c) => (c ? { ...c, conversation: { ...c.conversation, status: s } } : c));
       try {
         const res = await api.setStatus(id, s);

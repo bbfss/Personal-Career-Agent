@@ -79,6 +79,7 @@ function serveStatic(dir: string): Promise<string> {
       "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream",
       "Cache-Control": "no-cache",
       "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self' https: http:; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
     });
     if (req.method === "HEAD") res.end();
     else createReadStream(file).on("error", () => res.destroy()).pipe(res);
@@ -112,18 +113,21 @@ const isApp = (url: string) => {
   }
 };
 const isWeb = (url: string) => /^https?:\/\//i.test(url);
-const isFileUrl = (url: string) => isWeb(url) && URL.parse(url)?.pathname.includes("/api/files/");
+const isDownload = (url: string) => isWeb(url) &&
+  /\/api\/(?:files\/.+|contacts\/[^/]+\/export)$/.test(URL.parse(url)?.pathname ?? "");
 
 function openOutside(url: string) {
   if (!win) return;
-  if (isFileUrl(url)) win.webContents.downloadURL(url);
-  else if (isWeb(url) || /^(mailto|tel):/i.test(url)) {
+  if (isWeb(url) || /^(mailto|tel):/i.test(url)) {
     void shell.openExternal(url).catch((err) => console.error("打开外部链接失败", err));
   }
 }
 
 async function createWindow() {
   const url = DEV ? DEV_URL : await serveStatic(webRoot());
+  if (DEV && (!isWeb(url) || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname))) {
+    throw new Error("开发服务器必须使用本机地址");
+  }
   appOrigin = new URL(url).origin;
 
   win = new BrowserWindow({
@@ -159,7 +163,7 @@ async function createWindow() {
     return { action: "deny" };
   });
   win.webContents.on("will-navigate", (e, target) => {
-    if (isApp(target) && !isFileUrl(target)) return;
+    if (isApp(target)) return;
     e.preventDefault();
     openOutside(target);
   });
@@ -168,6 +172,7 @@ async function createWindow() {
     e.preventDefault();
     openOutside(e.url);
   });
+  win.webContents.on("will-attach-webview", (e) => e.preventDefault());
 
   await win.loadURL(url);
 }
@@ -258,7 +263,7 @@ function setupIpc() {
   ipcMain.on("pca:download", (e, p: { url?: unknown; filename?: unknown }) => {
     if (!trusted(e) || !win) return;
     const url = String(p?.url ?? "");
-    if (!isWeb(url)) return;
+    if (!isDownload(url)) return;
     if (p?.filename) pendingNames.set(url, path.win32.basename(String(p.filename)));
     win.webContents.downloadURL(url);
   });
@@ -267,6 +272,8 @@ function setupIpc() {
 // ---------------------------------------------------------------- 生命周期
 
 async function start() {
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, respond) => respond(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
   setupIpc();
   setupDownloads();
   setupTray();

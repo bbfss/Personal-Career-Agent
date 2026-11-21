@@ -58,6 +58,7 @@ def test_schedule_interview_records_followup_and_body_once(ctx):
     ({"contact_id": "missing-rider"}, "档案不存在"),
 ])
 def test_schedule_interview_rejects_invalid_appointment(ctx, changes, error):
+    ctx.actor = "human"
     path = ctx.workspace.client_path("demo-r001")
     before = path.read_bytes()
     args = {"date": "2026-12-03", "location": "演示站点", **changes}
