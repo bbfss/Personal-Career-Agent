@@ -1,0 +1,2 @@
+- 先用 search_chat_history 看看对方之前反映过什么，避免让人重复说。
+- 投诉一律转人工，urgency 设为 high。

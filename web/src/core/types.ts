@@ -1,0 +1,223 @@
+// 后端 API 契约中的数据类型，字段名与 core/server.py 一一对应
+
+export type ConvStatus = "bot" | "human" | "resolved";
+export type Role = "customer" | "agent" | "human" | "system";
+export type Kind = "text" | "file" | "event" | "location";
+export type FieldType = "string" | "int" | "bool" | "enum" | "list" | "date";
+export type Urgency = "low" | "normal" | "high";
+
+export interface Health { llm: boolean; amap: boolean; workspace: string }
+
+export interface ConversationItem {
+  contact_id: string;
+  agent_id?: string | null;
+  name: string;
+  stage: string;
+  channel: string;
+  status: ConvStatus;
+  unread: number;
+  updated_at: number;
+  last_text: string;
+  last_role: Role | null;
+  last_kind: Kind | null;
+  open_handoff: boolean;
+  tags?: string[];
+}
+
+export interface FieldSpec {
+  name: string;
+  label: string;
+  type: FieldType;
+  options?: string[];
+  editable: boolean;
+}
+
+export interface Handoff { id: string | number; reason: string; urgency: Urgency; created_at: number }
+
+export interface Contact {
+  id: string;
+  meta: Record<string, unknown>;
+  body: string;
+  schema: FieldSpec[];
+  conversation: Pick<ConversationItem, "contact_id" | "agent_id" | "channel" | "status" | "unread" | "updated_at">;
+  handoffs: Handoff[];
+  ai_pending?: boolean;
+  started_at?: number | null;
+  last_ai?: { agent_id?: string; provider?: string; model?: string; lora?: string } | null;
+}
+
+export interface FileMeta { path: string; name: string; size: number; url: string }
+
+export interface Message {
+  id: number;
+  contact_id: string;
+  role: Role;
+  kind: Kind;
+  text: string;
+  meta: Record<string, any>;
+  created_at: number;
+}
+
+export interface FileEntry { path: string; name: string; size: number }
+
+export interface Job {
+  id: string;
+  title: string;
+  company: string;
+  city: string;
+  district: string;
+  address: string;
+  location: string;
+  salary: string;
+  headcount: number | null; // null：名额待确认
+  filled: number | null;
+  remaining: number | null;
+  status: string;
+  requirements: string[];
+  tags: string[];
+  updated: string;
+  body: string;
+}
+
+export interface WikiEntry { path: string; title: string; category: string }
+export interface WikiDoc { path: string; meta: Record<string, unknown>; body: string }
+export interface WikiHit { path: string; title: string; snippet: string; score: number; meta: Record<string, unknown> }
+
+export interface JsonSchema {
+  type?: string | string[];
+  description?: string;
+  enum?: unknown[];
+  default?: unknown;
+  items?: JsonSchema;
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  minimum?: number;
+  maximum?: number;
+}
+
+export interface ToolDef {
+  type: string;
+  function: { name: string; description: string; parameters: JsonSchema };
+  writes: boolean;
+}
+
+export interface ToolResult { ok: boolean; result?: unknown; error?: string }
+
+export type ServerEvent =
+  | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
+  | { type: "plugin"; id: string; contact_id?: never }
+  | { type: "message"; message: Message; unread?: number }
+  | { type: "agent_turn"; contact_id: string; active: boolean }
+  | { type: "conversation"; contact_id: string; status?: ConvStatus; unread?: number; agent_id?: string | null; [k: string]: unknown }
+  /** 新建转人工带 handoff；人工切换会话状态后后端关闭全部未处理请求，发 resolved: true */
+  | { type: "handoff"; contact_id?: string; handoff?: Handoff & { contact_id: string }; resolved?: boolean; [k: string]: unknown }
+  | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown };
+
+export interface AgentModel {
+  provider: string | null;
+  model: string | null;
+  lora: string | null;
+  temperature: number | null;
+}
+
+export interface AgentSettings {
+  name: string;
+  avatar: string;
+  enabled: boolean;
+  description: string;
+  default: boolean;
+  model: AgentModel;
+  tools: string[];
+  channels: string[];
+}
+
+export interface AgentSummary extends AgentSettings {
+  id: string;
+  conversations: number;
+}
+
+export interface Agent extends AgentSummary {
+  persona: string;
+  playbook: string;
+}
+
+export type AgentPatch = Partial<Omit<AgentSettings, "model"> & Pick<Agent, "persona" | "playbook">> & {
+  model?: Partial<AgentModel>;
+};
+export type AgentCreate = AgentPatch & { name: string; id?: string; copy_from?: string };
+
+export interface ModelLora { name: string; label: string; base?: string }
+
+export interface ModelSettings {
+  label: string;
+  base_url: string;
+  model: string;
+  supports_lora: boolean;
+  loras: ModelLora[];
+}
+
+export interface ModelService extends ModelSettings {
+  id: string;
+  key_configured: boolean;
+  key_source: "secrets" | "env" | "none";
+  api_key_env?: string | null;
+  enabled?: boolean;
+  usable?: boolean;
+  virtual?: boolean;
+}
+
+export type ModelPatch = Partial<Omit<ModelSettings, "loras"> & Pick<ModelService, "api_key_env" | "enabled">> & {
+  loras?: (string | { name: string; label?: string; base?: string })[];
+  api_key?: string | null;
+};
+export type ModelCreate = ModelPatch & { id?: string };
+
+export interface ModelTest {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  error?: string;
+}
+
+export interface PluginTool {
+  name: string;
+  description: string;
+  writes: boolean;
+  parameters: JsonSchema;
+  available?: boolean;
+}
+
+export interface PluginField {
+  name: string;
+  label: string;
+  type: string;
+  secret?: boolean;
+  required?: boolean;
+  options?: string[];
+}
+
+export interface Plugin {
+  id: string;
+  name: string;
+  icon: string;
+  category: string;
+  description: string;
+  version: string;
+  kind: "builtin" | "connector" | "mcp";
+  auth: "none" | "api_key" | "oauth2";
+  status: "enabled" | "disabled" | "needs_auth" | "error";
+  account?: string;
+  error?: string;
+  tools: PluginTool[];
+  config_schema: PluginField[];
+  config: Record<string, unknown>;
+}
+
+export interface McpSettings {
+  name: string;
+  transport: "stdio" | "http";
+  command?: string;
+  args?: string[];
+  url?: string;
+  env?: Record<string, string>;
+}

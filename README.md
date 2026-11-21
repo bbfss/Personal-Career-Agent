@@ -11,7 +11,7 @@
 - **短平快、零数据库起步**：全部业务状态、记忆、规则、技能与训练样本均以可读文件（Markdown / JSON / JSONL）落盘，Git 原生可追踪，调试零黑盒。
 - **审批流即数据飞轮（HITL as Data Engine）**：不靠纯聊天窗口交互，而是以 **Inbox Diff 审批流** 为核心；人类的每一次“批准 / 改 Diff / 打回”同时完成业务风控与高质量训练样本采集。
 - **分层自我进化**：按更新成本由轻到重拆为 **规则（Rule）→ 技能（Skill）→ 模型权重（LoRA）** 三层闭环，配合固定评测集防止越改越歪。
-- **万物皆插件**：借鉴 DeepSeek Harness（DSH）的设计，渠道、模型、技能包、工具、知识源、UI 面板、进化器、训练器全部是可热插拔的插件，核心只保留事件总线与插件注册中心。
+- **万物皆插件**：工具统一通过插件注册。内置工具、外部连接器、渠道和 MCP 服务器使用同一插件目录，模型服务在设置中维护。
 
 ---
 
@@ -60,15 +60,63 @@ flowchart TD
 
 ## 核心模块
 
-### 1. 插件内核（借鉴 DSH 的设计，不依赖其运行时）
+### 1. 插件内核
 
-DSH 为 TypeScript 实现且仍处开发者预览期，本项目训练链路为 Python，因此用 Python 自写一个轻量插件内核，只借鉴其设计：
+静态插件的清单位于 `plugins/<id>/plugin.yaml`，工具 Python 文件放在清单同目录。工作区状态写入 `workspace/plugins.yaml`，包括启停、公开配置和已授权账号。API key、OAuth 凭据和令牌、MCP 环境变量与模型密钥共用 `data/secrets.json`，文件权限为 `0600`。示例工作区直接继承清单默认值。
 
-- **内核只做四件事**：事件总线（`message.received` / `reply.drafted` / `review.done` …）、Context（插件注册与卸载）、服务注入（插件间互相提供与依赖能力）、配置合并。
-- **8 类插件**：`channel` 渠道 · `model` 模型 · `skill-pack` 技能包 · `tool` 工具 · `knowledge` 知识源 · `ui-panel` 界面面板 · `evolver` 进化器 · `trainer` 训练器。每个插件用 `plugin.yaml` 声明类型、提供的服务、依赖与配置格式。
-- **生命周期**：`apply(ctx)` 注册，`dispose()` 清理，从而支持热插拔。
-- **三层配置**：Bundle（一组插件）→ Profile（一套部署用哪些 Bundle，如“客服版”“内部助手版”）→ Patch（按 ID 覆盖单项配置）。
-- 参考：DeepSeek Harness 架构、Cordis / Koishi 的 Context 与服务注入、AstrBot 插件机制、pytest 的 pluggy 钩子。
+| 插件 ID | 提供的工具或渠道 |
+|---|---|
+| `knowledge` | `search_wiki` |
+| `riders` | `contact_profile`、`check_job_available`、`schedule_interview` |
+| `messaging` | `send_message`、`send_file`、`send_map_location`、`search_chat_history` |
+| `handoff` | `handoff_human` |
+| `amap` | `amap_query`，优先使用插件 API Key，其次使用 `AMAP_KEY` |
+| `google-calendar` | `google_calendar_list_events`、`google_calendar_create_event`、`google_calendar_find_free_slots` |
+| `outlook` | `outlook_list_messages`、`outlook_send_mail`、`outlook_list_events`、`outlook_create_event` |
+| `gmail` | `gmail_list_messages`、`gmail_send_mail` |
+| `web-channel` | 内置网页会话渠道，始终启用 |
+| `feishu`、`wecom` | 渠道接入开发中，缺少配置时显示需要授权 |
+| `qq-channel`、`wechat-channel` | 渠道接入开发中，默认停用 |
+
+**编写插件。** 新建 `plugins/<id>/plugin.yaml`，填写 `id`、`name`、`icon`、`category`、`description`、`version`、`kind`、`auth`、`config_schema`、`default_enabled`。目录名须与 `id` 一致。类别键为 `knowledge`、`rider`、`communication`、`map`、`workflow`、`calendar`、`email`、`channel`、`mcp`。配置项在 `config_schema` 中声明 `name`、`label`、`type`，可选 `secret`、`required`、`options`。在同目录普通 Python 文件里定义工具并重启后端加载清单。
+
+```python
+from core.tools import ToolContext, tool
+
+
+@tool("count_jobs", "统计工作区中记录的招聘岗位。", {"type": "object", "properties": {}})
+def count_jobs(ctx: ToolContext) -> dict:
+    return {"count": len(list(ctx.workspace.jobs()))}
+```
+
+工具通过 `ctx.config` 读取所属插件配置。设置 `writes=True` 标记写入数据或对外发送的工具，人工草稿模式仅使用只读工具。员工白名单存工具名，留空时可使用全部已启用工具。
+
+**添加 MCP 服务器。** 在「插件」中选择「添加 MCP 服务器」，填写 stdio 启动命令、参数和环境变量，或填写 Streamable HTTP 端点 URL。也可通过 API 添加。
+
+```bash
+curl -X POST http://localhost:8787/api/plugins/mcp \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Echo","transport":"stdio","command":".venv/bin/python","args":["tests/fixtures/echo_mcp.py"]}'
+```
+
+MCP 插件启用后复用同一个连接，通过 `tools/list` 发现工具，通过 `tools/call` 调用。工具名为 `mcp_<插件ID>__<原工具名>`。连接失败会显示错误，可重新启用重连。传入的环境变量保存为凭据，API 配置只返回掩码。stdio 相对路径从后端进程的工作目录解析。
+
+**配置 OAuth。** 本地后端直接访问时，将 Web 应用回调地址登记为 `http://localhost:8787/api/plugins/oauth/callback`，并从相同主机名访问控制台。默认回调 URL 使用后端从连接请求看到的协议和主机名。经反向代理部署时，可设置 `PCA_OAUTH_REDIRECT_URI` 为用户浏览器实际可达的完整地址，路径保留 `/api/plugins/oauth/callback`。服务商应用设置中的地址须与授权请求的 `redirect_uri` 匹配。
+
+- **Google Cloud**。启用 Google Calendar API 和 Gmail API 中需要接入的服务，配置 OAuth 同意屏幕，创建「Web 应用」OAuth 客户端，并登记授权重定向 URI。外部应用处于测试模式时，把授权账号加入测试用户。连接器申请的范围列于各自的 `plugin.yaml`，Google Calendar 和 Gmail 分别授权。 [Google OAuth Web 应用设置](https://developers.google.com/identity/protocols/oauth2/web-server)
+- **Microsoft Entra**。创建应用注册，按需要选择 `/common` 支持的账号类型，在「身份验证」中添加 Web 平台并登记重定向 URI。配置 Microsoft Graph 委托权限 `User.Read`、`Mail.ReadBasic`、`Mail.Send`、`Calendars.ReadWrite` 和 `offline_access`，再创建客户端机密。 [Microsoft 授权码流程](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow)
+
+在对应插件配置填写 Client ID 和 Client Secret，再点击「连接」。OAuth 使用授权码与 PKCE。回调保存账号和令牌并更新插件状态，调用时会刷新过期的访问令牌。「断开」清除本地令牌和账号，保留插件的客户端配置。
+
+| API | 用途 |
+|---|---|
+| `GET /api/plugins` | 插件、状态、工具、配置字段及脱敏后的配置 |
+| `POST /api/plugins/{id}/enable`、`POST /api/plugins/{id}/disable` | 启停插件。网页会话停用请求返回 409 |
+| `PATCH /api/plugins/{id}/config` | 提交 `{"config":{...}}`，向 secret 字段传空字符串可清除 |
+| `POST /api/plugins/{id}/connect`、`POST /api/plugins/{id}/disconnect` | 获取 `auth_url` 或断开 OAuth 账号 |
+| `GET /api/plugins/oauth/callback` | 接收服务商回调，完成后发出 SSE 事件 `{"type":"plugin","id":"..."}` |
+| `POST /api/plugins/mcp`、`DELETE /api/plugins/{id}` | 创建或删除 MCP 插件 |
+| `GET /api/tools`、`POST /api/tools/{name}` | 列出当前可用工具或执行指定工具 |
 
 ### 2. Agent 人格
 
@@ -102,6 +150,35 @@ DSH 为 TypeScript 实现且仍处开发者预览期，本项目训练链路为 
 - 每个会话三种模式：全自动 · AI 草稿人工批准 · 人工接管；“修改后批准”自动产出 DPO 偏好对。
 - 界面只做四页：收件箱、客户、知识与技能、设置；风格参考 Linger 的单页审批流。
 - 不直接部署 Chatwoot：其 Rails + Postgres + Redis 栈过重，且不支持飞书 / QQ。
+
+#### 已实现：骑手招聘客服控制台（首个业务场景）
+
+我们是招聘方，客户是来咨询跑单的骑手候选人。
+
+```bash
+uv venv .venv && uv pip install -p .venv -r requirements.txt
+scripts/dev.sh            # 构建前端并在 :8787 启动；无 workspace/ 时自动用 examples/workspace 演示数据初始化
+scripts/dev.sh --dev      # 前端热更新（:5173）+ 后端 --reload
+# 接模型（OpenAI 兼容）：LLM_BASE_URL / LLM_API_KEY / LLM_MODEL；高德：AMAP_KEY；跨域：PCA_CORS_ORIGINS
+```
+
+| 部分 | 位置 | 说明 |
+|---|---|---|
+| 工作区 | `workspace/`（不入库）· `examples/workspace/`（演示） | 岗位 `wiki/jobs/*.md`、通用知识 `wiki/*.md`、骑手档案 `clients/*.md`（字段由 `clients/_schema.yaml` 定义）、可发文件 `files/` |
+| 内核 | `core/workspace.py` · `core/store.py` · `core/tools.py` | Markdown+YAML 读写与字段校验、SQLite 会话/消息/转人工 + 事件广播、工具注册与调用 |
+| 工具插件 | `plugins/<id>/plugin.yaml` · `workspace/plugins.yaml` | 十个内置工具、Google Calendar、Gmail、Outlook、渠道及 MCP |
+| AI 接待 | `core/agent.py` · `core/llm.py` | 人设 + playbook + 档案摘要 → 最多 6 轮工具调用 → 回复按换行拆气泡发出；已转人工不自动回复 |
+| 接口与渠道 | `core/server.py` · `core/channels.py` | REST + SSE；`POST /api/inbound` 是所有渠道的统一入口 |
+| 控制台 | `web/`（React + TS + Vite + Tailwind） | Chatwoot 式三栏 + Linear 式侧栏；岗位、知识库、骑手档案、插件调试、设置（可配服务器地址） |
+| 多端 | `web/src/core/`（平台无关）· `desktop/`（Electron） | 桌面端 Electron（Win / macOS / Linux），移动端后续用 React Native 复用 `web/src/core/` |
+| AI 员工 | `core/agents.py` · `workspace/agents/<id>/` | 每个员工一个目录：`agent.yaml`（头像、模型/LoRA、工具白名单、认领渠道、是否默认）+ `persona.md` + `playbook.md` |
+| 模型服务 | `core/llm.py` · `workspace/models.yaml` | OpenAI 兼容服务列表；API key 依次取 `data/secrets.json`（0600，Git 忽略）、`api_key_env` 指定的变量、`LLM_API_KEY` |
+
+新会话按渠道分给认领该渠道的员工，未匹配时分给默认员工。控制台可通过 `POST /api/contacts/{id}/assign` 改派。
+员工指定了 `lora` 时，请求里的 `model` 使用 LoRA 名。每条 AI 消息的 `meta` 记录员工、服务及实际模型和 LoRA。
+旧配置仍可用。设置 `LLM_BASE_URL` 和 `LLM_MODEL` 会提供 `env` 服务，缺少 `agents/` 时用旧的 `persona.md` 和 `playbook.md` 生成默认员工。
+
+测试：`.venv/bin/python -m pytest -q tests`。
 
 ### 6. Skill / Rule 持续进化（Linger 管 Rule，Hermes 管 Skill）
 
@@ -153,21 +230,24 @@ python3 -m data.cli --input data/raw/<员工> --out data/out/<员工> --names na
 │   ├── persona.md                # Agent 人格（常驻加载，基本不变）
 │   ├── playbook.md               # 生效中的全局通用业务规则（常驻加载，持续进化）
 │   ├── skills/*/SKILL.md         # 单个业务流程的多步 SOP 技能（目录按需加载）
+│   ├── plugins.yaml              # 启停、公开配置与连接的账号
 │   ├── wiki/*.md                 # 知识库：产品 / 价格 / 流程 / FAQ
 │   ├── clients/*.md              # 客户档案（YAML 头部存阶段/截止日，正文存事实与自动 Change Log）
 │   ├── clues.json                # 隐式信号观察池（待晋升的 Rule 与 Skill 线索）
 │   └── inbox.json                # 待人工拍板的提案队列（草稿 / Diff / 溯源）
 │
-├── core/                         # 插件内核：事件总线 / Context / 服务注入 / 配置合并
-├── plugins/                      # 万物皆插件，每个目录一个 plugin.yaml
-│   ├── channels/                 # api / feishu / qq …（ChannelAdapter）
-│   ├── models/                   # 云端 API / 本地 MLX / vLLM / 自训 LoRA
-│   ├── knowledge/                # wiki 检索
-│   ├── evolvers/                 # review（拍板处理）/ dreaming（Rule）/ curator（Skill）
-│   └── trainers/                 # SFT / DPO
-├── profiles/                     # Bundle / Profile / Patch 配置
+├── core/                         # 插件注册、事件、渠道与工作区
+├── plugins/
+│   ├── knowledge/                # plugin.yaml + search_wiki.py
+│   ├── riders/                   # 骑手档案、岗位与面试
+│   ├── messaging/                # 会话历史与消息发送
+│   ├── handoff/                   # 转人工
+│   ├── amap/                     # 高德地图
+│   ├── google-calendar/          # Google 日历连接器
+│   ├── gmail/ · outlook/          # 邮件连接器，Outlook 也提供日历工具
+│   └── web-channel/ …             # 渠道清单
 │
-├── data/                         # 员工聊天记录清洗、脱敏、打分（原始数据不入库）
+├── data/                         # 本地会话库与凭据，不入库
 ├── trajectories/                 # 训练样本
 │   ├── sft.jsonl                 # 筛选后的员工对话 + 压缩后的批准轨迹
 │   └── dpo.jsonl                 # 人工修改产出的 (rejected, chosen) 偏好对

@@ -3,3 +3,13 @@ data/raw/
 data/out/
 __pycache__/
 *.pyc
+# 真实业务数据（岗位、骑手档案、会话库）不入库；演示数据见 examples/workspace/
+/workspace/
+data/console.db*
+data/secrets.json*
+.venv/
+web/node_modules/
+web/dist/
+
+# 本机代码索引
+.codegraph/

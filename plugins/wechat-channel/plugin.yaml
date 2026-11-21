@@ -1,0 +1,10 @@
+id: wechat-channel
+name: 微信
+icon: 💬
+category: channel
+description: 微信消息渠道。开发中。
+version: '1.0'
+kind: connector
+auth: none
+config_schema: []
+default_enabled: false

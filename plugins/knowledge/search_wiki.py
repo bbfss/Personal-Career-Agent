@@ -1,0 +1,130 @@
+"""search_wiki：在 workspace/wiki 里做中文友好的 BM25 检索（纯 Python，无外部依赖）。"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+
+from core.tools import ToolContext, ToolError, tool
+from core.workspace import Doc
+
+from .._common import jsonable
+
+_CJK = re.compile(r"[㐀-鿿豈-﫿]+")
+_WORD = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
+# 岗位头部里参与检索的字段（标题单独加权）
+_META_KEYS = ("company", "city", "district", "address", "salary", "tags", "requirements", "shift", "category")
+_W_TITLE, _W_META, _W_HEAD, _W_BODY = 3.0, 2.0, 1.0, 1.0  # 正文小标题在正文基础上再加 1 倍
+_K1, _B = 1.5, 0.75
+
+
+def tokenize(text: str) -> list[str]:
+    """中文按字符二元组（单字成段时保留单字），英文和数字按词。"""
+    text = text.lower()
+    tokens: list[str] = []
+    for run in _CJK.findall(text):
+        tokens.extend([run] if len(run) == 1 else (run[i:i + 2] for i in range(len(run) - 1)))
+    tokens.extend(_WORD.findall(text))
+    return tokens
+
+
+def _title(doc: Doc) -> str:
+    if doc.meta.get("title"):
+        return str(doc.meta["title"])
+    m = re.search(r"^#\s+(.+)$", doc.body, re.M)
+    return m.group(1).strip() if m else doc.path.stem
+
+
+def _meta_text(doc: Doc) -> str:
+    parts = []
+    for k in _META_KEYS:
+        v = doc.meta.get(k)
+        if isinstance(v, list):
+            parts.extend(map(str, v))
+        elif v not in (None, ""):
+            parts.append(str(v))
+    return " ".join(parts)
+
+
+def _snippet(body: str, qtokens: list[str], width: int = 120) -> str:
+    flat = re.sub(r"\s+", " ", body).strip()
+    low = flat.lower()
+    hits = [low.find(t) for t in sorted(set(qtokens), key=len, reverse=True)]
+    hits = [h for h in hits if h >= 0]
+    if not hits:
+        return flat[:width]
+    start = max(0, min(hits) - width // 3)
+    piece = flat[start:start + width]
+    return ("…" if start > 0 else "") + piece + ("…" if start + width < len(flat) else "")
+
+
+@tool(
+    name="search_wiki",
+    description=(
+        "检索招聘知识库（岗位详情、招聘 FAQ、入职流程、话术与红线）。"
+        "骑手问到薪资构成、押金、装备、保险、结算、健康证、面试流程、某个站点情况等政策或岗位细节时，先用它查原文再回答，不要凭印象编。"
+        "只想知道哪些岗位还有名额、离骑手多远时用 check_job_available；查以前聊过什么用 search_chat_history。"
+        "返回按相关度排序的文档片段，岗位文档会附带头部字段 meta。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "检索词，可以是一句话或几个关键词，如“押金 退还”“晚班 兼职 上城区”"},
+            "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "返回条数"},
+            "category": {"type": ["string", "null"], "enum": ["jobs", "general", None],
+                         "description": "jobs 只查岗位，general 只查通用文档，不传则全部"},
+        },
+        "required": ["query"],
+    },
+)
+def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | None = None) -> list[dict]:
+    qtokens = list(dict.fromkeys(tokenize(query or "")))
+    if not qtokens:
+        raise ToolError("检索词为空，请给出关键词")
+    if category not in (None, "jobs", "general"):
+        raise ToolError("category 只能是 jobs / general 或不传")
+    wiki = ctx.workspace.wiki_dir
+    jobs_dir = ctx.workspace.jobs_dir
+    docs = []
+    for doc in ctx.workspace.wiki_docs():
+        is_job = jobs_dir in doc.path.parents
+        if (category == "jobs" and not is_job) or (category == "general" and is_job):
+            continue
+        tf: Counter[str] = Counter()
+        heads = " ".join(re.findall(r"^#{1,6}\s+(.+)$", doc.body, re.M))
+        for text, w in ((_title(doc), _W_TITLE), (_meta_text(doc), _W_META), (heads, _W_HEAD), (doc.body, _W_BODY)):
+            for t in tokenize(text):
+                tf[t] += w
+        docs.append((doc, is_job, tf, sum(tf.values())))
+    if not docs:
+        return []
+
+    n = len(docs)
+    avgdl = sum(d[3] for d in docs) / n or 1.0
+    df = Counter(t for _, _, tf, _ in docs for t in qtokens if t in tf)
+    scored = []
+    for doc, is_job, tf, dl in docs:
+        score = 0.0
+        for t in qtokens:
+            f = tf.get(t)
+            if not f:
+                continue
+            idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
+            score += idf * f * (_K1 + 1) / (f + _K1 * (1 - _B + _B * dl / avgdl))
+        if score > 0:
+            scored.append((score, doc, is_job))
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    out = []
+    for score, doc, is_job in scored[:max(1, int(top_k))]:
+        item = {
+            "path": doc.path.relative_to(wiki).as_posix(),
+            "title": _title(doc),
+            "snippet": _snippet(doc.body, qtokens),
+            "score": round(score, 3),
+        }
+        if is_job:
+            item["meta"] = jsonable(doc.meta)
+        out.append(item)
+    return out

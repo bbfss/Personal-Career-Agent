@@ -1,0 +1,10 @@
+id: qq-channel
+name: QQ
+icon: 🐧
+category: channel
+description: QQ 消息渠道。开发中。
+version: '1.0'
+kind: connector
+auth: none
+config_schema: []
+default_enabled: false

@@ -1,0 +1,201 @@
+// API 客户端：服务器地址解析、请求封装、错误处理。只依赖全局 fetch（浏览器、Electron、RN 都有）。
+import { platform } from "./platform";
+import type {
+  Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
+  McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest, Plugin, ToolDef, ToolResult, WikiDoc,
+  WikiEntry, WikiHit,
+} from "./types";
+
+// ---------------------------------------------------------------- 服务器地址
+// 优先级：设置页填写（platform.storage）→ 宿主默认值（platform.defaultApiBase）→ 空串（同源）
+
+const BASE_KEY = "api-base";
+const norm = (u: string) => u.trim().replace(/\/+$/, "");
+export function storedApiBase(): string {
+  try {
+    return norm(platform().storage.get(BASE_KEY) || "");
+  } catch {
+    return "";
+  }
+}
+export const envApiBase = () => norm(platform().defaultApiBase ?? "");
+
+let base: string | null = null;
+/** 当前生效的服务器地址；首次调用时解析并缓存，修改后需重启应用生效 */
+export const apiBase = () => (base ??= storedApiBase() || envApiBase());
+export function saveApiBase(u: string) {
+  try {
+    if (norm(u)) platform().storage.set(BASE_KEY, norm(u));
+    else platform().storage.remove(BASE_KEY);
+  } catch {
+    /* 存储不可用 */
+  }
+}
+/** 相对路径（/api/...）补上 apiBase；绝对地址原样返回 */
+export const absUrl = (u: string) => (u && u.startsWith("/") && !u.startsWith("//") ? apiBase() + u : u);
+
+export class ApiError extends Error {
+  constructor(public status: number, public detail: string) {
+    super(detail);
+  }
+}
+
+/** 测试某个服务器地址能否连通（设置页用，不经过 mock） */
+export async function probeHealth(url: string, timeoutMs = 6000): Promise<Health> {
+  const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const t = setTimeout(() => ctl?.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${norm(url)}/api/health`, { signal: ctl?.signal });
+    if (!res.ok) throw new ApiError(res.status, `${res.status} ${res.statusText}`);
+    const data = await res.json();
+    if (!data || typeof data !== "object" || !("llm" in data)) throw new ApiError(0, "返回内容不是本系统的健康检查");
+    return data as Health;
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
+    if ((e as Error)?.name === "AbortError") throw new ApiError(0, "连接超时");
+    throw new ApiError(0, "无法连接（地址错误、服务未启动或跨域被拒）");
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// ---------------------------------------------------------------- 请求
+
+type MockHandler = (method: string, path: string, body: unknown) => Promise<unknown>;
+let mock: MockHandler | null = null;
+export const isMock = () => mock !== null;
+export function installMock(handler: MockHandler) {
+  mock = handler;
+}
+
+function detailOf(data: unknown, fallback: string): string {
+  if (data && typeof data === "object" && "detail" in data) {
+    const d = (data as { detail: unknown }).detail;
+    if (typeof d === "string") return d;
+    if (Array.isArray(d)) return d.map((x) => (x && typeof x === "object" && "msg" in x ? String(x.msg) : JSON.stringify(x))).join("；");
+    return JSON.stringify(d);
+  }
+  return fallback;
+}
+
+async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  if (mock) return (await mock(method, path, body)) as T;
+  const init: RequestInit = { method, headers: {} };
+  if (typeof FormData !== "undefined" && body instanceof FormData) init.body = body;
+  else if (body !== undefined) {
+    init.body = JSON.stringify(body);
+    (init.headers as Record<string, string>)["Content-Type"] = "application/json";
+  }
+  let res: Response;
+  try {
+    res = await fetch(apiBase() + path, init);
+  } catch {
+    throw new ApiError(0, "无法连接后端");
+  }
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = text;
+    }
+  }
+  if (!res.ok) throw new ApiError(res.status, detailOf(data, `${res.status} ${res.statusText}`));
+  return data as T;
+}
+
+const qs = (p: Record<string, string | number | undefined | null>) => {
+  const s = new URLSearchParams();
+  for (const [k, v] of Object.entries(p)) if (v !== undefined && v !== null && v !== "") s.set(k, String(v));
+  const out = s.toString();
+  return out ? `?${out}` : "";
+};
+const enc = encodeURIComponent;
+
+/** 上传文件：浏览器传 File/Blob；RN 传 { uri, name, type } */
+export type Upload = Blob | { uri: string; name: string; type?: string };
+
+export const api = {
+  plugins: () => req<Plugin[]>("GET", "/api/plugins"),
+  enablePlugin: (id: string) => req<unknown>("POST", `/api/plugins/${enc(id)}/enable`),
+  disablePlugin: (id: string) => req<unknown>("POST", `/api/plugins/${enc(id)}/disable`),
+  patchPlugin: (id: string, config: Record<string, unknown>) =>
+    req<unknown>("PATCH", `/api/plugins/${enc(id)}/config`, { config }),
+  connectPlugin: (id: string) => req<{ auth_url: string }>("POST", `/api/plugins/${enc(id)}/connect`),
+  disconnectPlugin: (id: string) => req<unknown>("POST", `/api/plugins/${enc(id)}/disconnect`),
+  createMcp: (body: McpSettings) => req<Plugin>("POST", "/api/plugins/mcp", body),
+  deletePlugin: (id: string) => req<unknown>("DELETE", `/api/plugins/${enc(id)}`),
+  agents: () => req<AgentSummary[]>("GET", "/api/agents"),
+  agent: (id: string) => req<Agent>("GET", `/api/agents/${enc(id)}`),
+  createAgent: (body: AgentCreate) => req<Agent>("POST", "/api/agents", body),
+  patchAgent: (id: string, body: AgentPatch) => req<Agent>("PATCH", `/api/agents/${enc(id)}`, body),
+  deleteAgent: (id: string) =>
+    req<{ ok: boolean; reassigned_to: string; reassigned: number }>("DELETE", `/api/agents/${enc(id)}`),
+  models: () => req<ModelService[]>("GET", "/api/models"),
+  createModel: (body: ModelCreate) => req<ModelService>("POST", "/api/models", body),
+  patchModel: (id: string, body: ModelPatch) => req<ModelService>("PATCH", `/api/models/${enc(id)}`, body),
+  deleteModel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/models/${enc(id)}`),
+  testModel: (id: string, body: { model?: string | null; lora?: string | null } = {}) =>
+    req<ModelTest>("POST", `/api/models/${enc(id)}/test`, body),
+  assignAgent: (id: string, agent_id: string) =>
+    req<Contact>("POST", `/api/contacts/${enc(id)}/assign`, { agent_id }),
+  health: () => req<Health>("GET", "/api/health"),
+  conversations: (p: { status?: ConvStatus; q?: string } = {}) =>
+    req<ConversationItem[]>("GET", `/api/conversations${qs(p)}`),
+  contact: (id: string) => req<Contact>("GET", `/api/contacts/${enc(id)}`),
+  patchContact: (id: string, updates: Record<string, unknown>) =>
+    req<Contact>("PATCH", `/api/contacts/${enc(id)}`, { updates }),
+  createContact: (b: { name: string; phone?: string; channel?: string; city?: string }) =>
+    req<Contact>("POST", "/api/contacts", b),
+  messages: (id: string, p: { limit?: number; before_id?: number; after_id?: number } = {}) =>
+    req<Message[]>("GET", `/api/contacts/${enc(id)}/messages${qs(p)}`),
+  markRead: (id: string, through_id: number) =>
+    req<void>("POST", `/api/contacts/${enc(id)}/read`, { through_id }),
+  send: (id: string, text: string) =>
+    req<Message[] | Message>("POST", `/api/contacts/${enc(id)}/messages`, { text }),
+  deleteContact: (id: string) => req<void>("DELETE", `/api/contacts/${enc(id)}`),
+  uploadFile: (id: string, file: Upload, caption?: string) => {
+    const fd = new FormData();
+    fd.append("file", file as Blob);
+    if (caption) fd.append("caption", caption);
+    return req<Message>("POST", `/api/contacts/${enc(id)}/files`, fd);
+  },
+  sendExistingFile: (id: string, path: string) => req<Message>("POST", `/api/contacts/${enc(id)}/files`, { path }),
+  files: () => req<FileEntry[]>("GET", "/api/files"),
+  setStatus: (id: string, status: ConvStatus, awaitingHandoff = false) =>
+    req<Contact>("POST", `/api/contacts/${enc(id)}/status`, { status, awaiting_handoff: awaitingHandoff }),
+  inbound: (b: { contact_id?: string; name?: string; text: string }) =>
+    req<{ contact_id: string; message: Message }>("POST", "/api/inbound", b),
+  agentReply: (id: string) => req<unknown>("POST", `/api/contacts/${enc(id)}/agent/reply`),
+  agentDraft: (id: string) => req<{ draft: string }>("POST", `/api/contacts/${enc(id)}/agent/draft`),
+  jobs: (status?: string) => req<Job[]>("GET", `/api/jobs${qs({ status })}`),
+  wiki: () => req<WikiEntry[]>("GET", "/api/wiki"),
+  wikiDoc: (path: string) => req<WikiDoc>("GET", `/api/wiki/doc${qs({ path })}`),
+  wikiSearch: (q: string) => req<{ ok: boolean; result: WikiHit[] }>("GET", `/api/wiki/search${qs({ q })}`),
+  tools: () => req<ToolDef[]>("GET", "/api/tools"),
+  runTool: (name: string, args: Record<string, unknown>, contact_id?: string) =>
+    req<ToolResult>("POST", `/api/tools/${enc(name)}`, { arguments: args, contact_id }),
+};
+
+export const fileUrl = (path: string) => `${apiBase()}/api/files/${path.split("/").map(enc).join("/")}`;
+
+// 工具定义缓存：调用工具前按 schema 决定是否在 arguments 里带 contact_id
+let toolsCache: Promise<ToolDef[]> | null = null;
+export function cachedTools(): Promise<ToolDef[]> {
+  if (!toolsCache) toolsCache = api.tools().catch((e) => ((toolsCache = null), Promise.reject(e)));
+  return toolsCache;
+}
+export async function callTool(name: string, args: Record<string, unknown>, contactId?: string) {
+  let a = args;
+  try {
+    const def = (await cachedTools()).find((t) => t.function.name === name);
+    const props = def?.function.parameters?.properties;
+    if (contactId && props && "contact_id" in props && !("contact_id" in a)) a = { ...a, contact_id: contactId };
+  } catch {
+    /* 拿不到 schema 时照原样调用 */
+  }
+  return api.runTool(name, a, contactId);
+}
+
+export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));

@@ -1,0 +1,10 @@
+id: handoff
+name: 转人工
+icon: 🤝
+category: workflow
+description: 将骑手会话和交接原因提交给人工客服。
+version: '1.0'
+kind: builtin
+auth: none
+config_schema: []
+default_enabled: true

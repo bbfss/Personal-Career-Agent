@@ -1,0 +1,62 @@
+{
+  "name": "rider-console-desktop",
+  "productName": "骑手招聘客服",
+  "version": "0.1.0",
+  "private": true,
+  "description": "骑手招聘客服控制台桌面端（Electron）",
+  "author": { "name": "PCA", "email": "noreply@pca.local" },
+  "homepage": "https://github.com/",
+  "main": "dist/main.js",
+  "scripts": {
+    "dev": "concurrently -k -n web,electron -c blue,green \"npm --prefix ../web run dev -- --host localhost --port 5173 --strictPort\" \"npm run dev:electron\"",
+    "dev:electron": "tsc -p . && wait-on http-get://localhost:5173 && electron . --dev",
+    "build:web": "npm --prefix ../web run build",
+    "build": "npm run build:web && tsc -p .",
+    "start": "npm run build && electron .",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder",
+    "dist:mac": "npm run build && electron-builder --mac",
+    "dist:win": "npm run build && electron-builder --win",
+    "dist:linux": "npm run build && electron-builder --linux"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "concurrently": "^9.1.0",
+    "electron": "45.2.3",
+    "electron-builder": "26.18.1",
+    "typescript": "~5.6.3",
+    "wait-on": "^8.0.1"
+  },
+  "overrides": {
+    "minimatch@9": "11.0.9",
+    "minimatch@10": "11.0.9"
+  },
+  "build": {
+    "appId": "com.pca.rider-console",
+    "productName": "骑手招聘客服",
+    "artifactName": "rider-console-${version}-${os}-${arch}.${ext}",
+    "directories": { "output": "release", "buildResources": "build" },
+    "files": ["dist/**/*", "package.json"],
+    "extraResources": [
+      { "from": "../web/dist", "to": "web", "filter": ["**/*"] },
+      { "from": "build/icon.png", "to": "icon.png" },
+      { "from": "build/tray.png", "to": "tray.png" },
+      { "from": "build/tray@2x.png", "to": "tray@2x.png" }
+    ],
+    "mac": {
+      "category": "public.app-category.business",
+      "icon": "build/icon.png",
+      "target": ["dmg"]
+    },
+    "dmg": { "title": "骑手招聘客服 ${version}" },
+    "win": { "icon": "build/icon.png", "target": ["nsis"] },
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "shortcutName": "骑手招聘客服" },
+    "linux": {
+      "icon": "build/icon.png",
+      "target": ["AppImage", "deb"],
+      "category": "Office",
+      "maintainer": "PCA <noreply@pca.local>",
+      "synopsis": "骑手招聘客服控制台"
+    }
+  }
+}
