@@ -124,6 +124,23 @@ Skill 采用 Anthropic Agent Skills 的 `SKILL.md` 格式，记录调用次数�
 - **上线**：新权重作为新的模型插件，通过评测门后灰度切换。
 - **前提**：若推理只用云端 API，权重训练需服务商提供微调接口，或另行部署可训练的开源模型。
 
+#### 已实现：聊天记录处理与人设形成（`data/`，纯标准库）
+
+```bash
+# 原始导出放 data/raw/（不入库）；不调用模型时加 --no-llm
+export LLM_BASE_URL=https://<OpenAI 兼容服务>/v1 LLM_API_KEY=... LLM_MODEL=...
+python3 -m data.cli --input data/raw/<员工> --out data/out/<员工> --names names.txt
+```
+
+| 步骤 | 文件 | 做法 |
+| :--- | :--- | :--- |
+| 读取与切分 | `data/ingest.py` | 支持微信导出 CSV（WeClone 通用 CSV 同款列，`is_sender=1` 为员工）和通用 CSV / JSONL；图片、语音、表情包、文件、链接、转账等非文字消息保留为 `[图片]` 这类占位符（去掉路径和标题），只有占位符的回复不成样本，加 `--text-only` 则整条丢弃；同一人 2 分钟内连发合并为一个回合（换行分隔，每行≈一条消息），30 分钟无消息切为新会话，每个员工回合带最近 6 个回合上下文成为一条样本；`--max-per-conversation`（默认 1000）限制单个联系人的样本数，避免一个人主导人设 |
+| 脱敏 | `data/redact.py` | 手机、座机、身份证、银行卡、邮箱、链接、微信 / QQ 号、地址、长编号替换为占位符；已知姓名用 `--names` 传入；`--blocked` 命中的回复整条丢弃 |
+| 打分 | `data/score.py` | 一次请求同时给出处理质量、风格价值、情境 → 动作、是否含事实；先看处理对不对，再看像不像 |
+| 人设 | `data/persona.py` | 本地统计（句长、拆条比例、句末标点、语气词、跨会话复现的惯用语、称呼、表情）+ LLM 风格规则；AI 腔禁用表自动剔除员工本人常用的说法 |
+
+产物（`data/out/<员工>/`）：`persona.md`（说话方式与硬性约束，身份部分待人工填写）、`playbook_draft.md`（同类 ≥2 次的处理规则草稿，审核后并入 `playbook.md`）、`examples.jsonl`（动态示范库）、`sft_candidates.jsonl`（质量 ≥4 且不含事实的 SFT 候选）、`style_stats.json`（风格评测基准）、`report.json`（条数、脱敏统计、模型用量）。模型请求按内容缓存，重跑不重复计费。
+
 ---
 
 ## 极简目录骨架
