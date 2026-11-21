@@ -27,7 +27,7 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from . import agent, llm
 from .agents import Staff
@@ -67,7 +67,13 @@ class ContactCreate(BaseModel):
 
 class TextBody(BaseModel):
     text: str
-    private: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_private_message(cls, body: Any) -> Any:
+        if isinstance(body, dict) and body.get("private", False) is not False:
+            raise ValueError("此接口仅用于发送给骑手的消息")
+        return body
 
 
 class ReadBody(BaseModel):
@@ -357,8 +363,6 @@ def create_app() -> FastAPI:
         get_doc(cid)
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
-        if body.private:
-            return S.store.add_message(cid, "human", body.text.strip(), kind="note")
         c = ctx("human", cid)
         return c.channel_for(cid).send_text(cid, body.text)
 
@@ -375,7 +379,7 @@ def create_app() -> FastAPI:
                     if message["meta"].get("event") == "tool":
                         continue
                     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(message["created_at"]))
-                    label = "内部备注" if message["kind"] == "note" else labels[message["role"]]
+                    label = labels[message["role"]]
                     yield f"[{stamp}] {label}：{message['text']}\n\n"
 
         return StreamingResponse(stream(), media_type="text/plain", headers={

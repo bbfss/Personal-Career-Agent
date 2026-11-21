@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS handoffs (
 );
 """
 
+VISIBLE_MESSAGES = "kind != 'note' AND (kind != 'event' OR json_extract(meta, '$.event') IS NOT 'note')"
+
 
 class Store:
     def __init__(self, path: str | Path | None = None):
@@ -99,15 +101,17 @@ class Store:
 
     def conversations(self, status: str | None = None) -> list[dict]:
         """会话列表，附最后一条消息，按更新时间倒序。"""
-        sql = ("SELECT c.*, m.text AS last_text, m.role AS last_role, m.kind AS last_kind FROM conversations c "
+        sql = ("SELECT c.contact_id, c.channel, c.status, c.unread, c.agent_id, "
+               "COALESCE(m.created_at, c.updated_at) AS updated_at, "
+               "m.text AS last_text, m.role AS last_role, m.kind AS last_kind FROM conversations c "
                "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages "
-               "WHERE contact_id=c.contact_id AND kind!='event')")
+               "WHERE contact_id=c.contact_id AND kind NOT IN ('event', 'note'))")
         args: tuple = ()
         if status:
             sql += " WHERE c.status=?"
             args = (status,)
         with self._lock:
-            return [dict(r) for r in self._db.execute(sql + " ORDER BY c.updated_at DESC", args)]
+            return [dict(r) for r in self._db.execute(sql + " ORDER BY updated_at DESC", args)]
 
     def turn_version(self, contact_id: str) -> int:
         with self._lock:
@@ -125,10 +129,12 @@ class Store:
 
     def thread_info(self, contact_id: str) -> tuple[float | None, dict | None]:
         with self._lock:
-            first = self._db.execute("SELECT created_at FROM messages WHERE contact_id=? ORDER BY id LIMIT 1",
-                                     (contact_id,)).fetchone()
-            last_ai = self._db.execute("SELECT meta FROM messages WHERE contact_id=? AND role='agent' ORDER BY id DESC LIMIT 1",
-                                       (contact_id,)).fetchone()
+            first = self._db.execute(
+                f"SELECT created_at FROM messages WHERE contact_id=? AND {VISIBLE_MESSAGES} ORDER BY id LIMIT 1",
+                (contact_id,)).fetchone()
+            last_ai = self._db.execute(
+                f"SELECT meta FROM messages WHERE contact_id=? AND role='agent' AND {VISIBLE_MESSAGES} ORDER BY id DESC LIMIT 1",
+                (contact_id,)).fetchone()
         meta = json.loads(last_ai[0]) if last_ai else {}
         model = {key: meta[key] for key in ("agent_id", "provider", "model", "lora") if meta.get(key)}
         return first[0] if first else None, model or None
@@ -208,7 +214,7 @@ class Store:
 
     def messages(self, contact_id: str, limit: int = 200, before_id: int | None = None,
                  after_id: int | None = None) -> list[dict]:
-        sql, args = "SELECT * FROM messages WHERE contact_id=?", [contact_id]
+        sql, args = f"SELECT * FROM messages WHERE contact_id=? AND {VISIBLE_MESSAGES}", [contact_id]
         if after_id is not None:
             with self._lock:
                 rows = self._db.execute(sql + " AND id>? ORDER BY id LIMIT ?", (*args, after_id, limit)).fetchall()

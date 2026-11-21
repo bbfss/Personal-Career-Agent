@@ -2,7 +2,7 @@
 
 export type ConvStatus = "bot" | "human" | "resolved";
 export type Role = "customer" | "agent" | "human" | "system";
-export type Kind = "text" | "file" | "event" | "location" | "note";
+export type Kind = "text" | "file" | "event" | "location";
 export type FieldType = "string" | "int" | "bool" | "enum" | "list" | "date";
 export type Urgency = "low" | "normal" | "high";
 

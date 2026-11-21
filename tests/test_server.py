@@ -2,7 +2,9 @@ import asyncio
 import json
 import logging
 import shutil
+import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -128,32 +130,46 @@ def test_catchup_preserves_newer_unread_and_ignores_tool_records(client):
     assert client.get(f"{base}/messages", params={"after_id": second["id"]}).json() == [event]
 
 
-def test_private_note_bypasses_channel_and_is_never_quoted(client, monkeypatch):
+def test_legacy_private_request_cannot_send_to_rider(client, monkeypatch):
     cid = "demo-r001"
-    note = "内部登记编号请用星河四号"
     monkeypatch.setattr("core.channels.WebChannel.send_text",
-                        lambda *_: pytest.fail("私密备注不能经过渠道"))
-    response = client.post(f"/api/contacts/{cid}/messages", json={"text": note, "private": True})
-    assert response.status_code == 200
-    saved = response.json()
-    assert (saved["role"], saved["kind"], saved["text"]) == ("human", "note", note)
-    assert client.state.store.conversation(cid)["unread"] == 0
-    assert client.state.store.search_messages(note, contact_id=cid) == []
-    sent = []
-    monkeypatch.setattr("core.channels.WebChannel.send_text", lambda _, cid, text: sent.append(text) or [])
-    client.state.store.add_message(cid, "customer", "有什么安排？")
-    calls = []
-    def unsafe_reply(messages, **kwargs):
-        calls.append(messages)
-        if len(calls) == 1:
-            return {"content": "", "tool_calls": [{"id": "call1", "type": "function", "function": {
-                "name": "send_message", "arguments": json.dumps({"text": note}),
-            }}]}
-        return {"content": f"客服说：{note}" if len(calls) == 2 else "我帮你看下安排。"}
-    monkeypatch.setattr(llm, "chat", unsafe_reply)
-    assert agent.run_turn(_ctx(client, cid), cid)["ok"]
-    assert any(m["role"] == "system" and note in m["content"] for m in calls[0])
-    assert sent == ["我帮你看下安排。"]
+                        lambda *_: pytest.fail("旧版私密请求不能经过渠道"))
+    response = client.post(f"/api/contacts/{cid}/messages", json={"text": "仅内部", "private": True})
+    assert response.status_code == 422
+    assert client.state.store.messages(cid) == []
+
+
+def test_legacy_notes_stay_out_of_history_and_export(client):
+    cid = "demo-r001"
+    base = f"/api/contacts/{cid}"
+    store = client.state.store
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.executemany("INSERT INTO messages(contact_id, role, kind, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?)", [
+            (cid, "human", "note", "旧备注一", "{}", 1),
+            (cid, "customer", "text", "骑手消息", "{}", 2),
+            (cid, "system", "event", "旧旁白", '{"event":"note"}', 3),
+            (cid, "agent", "text", "正常回复", '{"model":"当前模型"}', 4),
+            (cid, "agent", "note", "旧备注二", '{"model":"旧模型"}', 5),
+        ])
+        db.execute("UPDATE conversations SET updated_at=5 WHERE contact_id=?", (cid,))
+
+    customer, reply = client.get(f"{base}/messages").json()
+    assert [m["text"] for m in (customer, reply)] == ["骑手消息", "正常回复"]
+    assert client.get(f"{base}/messages", params={"limit": 1}).json() == [reply]
+    assert client.get(f"{base}/messages", params={"before_id": reply["id"], "limit": 1}).json() == [customer]
+    assert client.get(f"{base}/messages", params={"after_id": customer["id"], "limit": 1}).json() == [reply]
+    assert client.get("/api/conversations", params={"q": "旧备注"}).json() == []
+    row, = client.get("/api/conversations", params={"q": "正常回复"}).json()
+    assert (row["contact_id"], row["last_kind"], row["updated_at"]) == (cid, "text", 4)
+    contact = client.get(base).json()
+    assert contact["started_at"] == 2 and contact["last_ai"] == {"model": "当前模型"}
+    export = client.get(f"{base}/export").text
+    assert "骑手消息" in export and "正常回复" in export
+    assert "旧备注" not in export and "旧旁白" not in export
+    assert agent.history(_ctx(client, cid), cid) == [
+        {"role": "user", "content": "骑手消息"},
+        {"role": "assistant", "content": "正常回复"},
+    ]
 
 
 @pytest.mark.parametrize("mutation", ["takeover", "reassign"])
@@ -187,10 +203,10 @@ def test_contact_deletion_removes_profile_and_conversation(client):
     cid = "demo-r001"
     base = f"/api/contacts/{cid}"
     other = client.state.ws.client_path("demo-r002")
-    client.state.store.add_message(cid, "human", "仅内部", "note")
+    client.state.store.add_message(cid, "human", "到站时间已确认")
     client.state.store.create_handoff(cid, "要转人工")
     export = client.get(f"{base}/export")
-    assert "内部备注：仅内部" in export.text and "attachment;" in export.headers["Content-Disposition"]
+    assert "人工：到站时间已确认" in export.text and "attachment;" in export.headers["Content-Disposition"]
     assert client.delete(base).status_code == 204
     assert client.get(base).status_code == 404
     assert client.state.store.messages(cid) == []
@@ -247,6 +263,42 @@ def test_run_turn_with_fake_llm(client, monkeypatch):
     # 人工接管后不自动回复
     client.post(f"/api/contacts/{cid}/status", json={"status": "human"})
     assert agent.run_turn(_ctx(client, cid), cid)["skipped"] == "human"
+
+
+@pytest.mark.parametrize(("tool_name", "arguments", "kind", "narration"), [
+    ("send_message", {"text": "请下午到站"}, "text", "已经发过去了"),
+    ("send_file", {"path": "测试资料.txt"}, "file", "# 已经发过去了"),
+    ("send_map_location", {"job_id": "hz-sc-002"}, "location", "定位已经发过去了"),
+])
+def test_model_narration_after_send_is_discarded(client, monkeypatch, tool_name, arguments, kind, narration):
+    cid = "demo-r001"
+    store = client.state.store
+    replies = iter([
+        {"tool_calls": [{"id": "send", "function": {"name": tool_name, "arguments": json.dumps(arguments)}}]},
+        {"content": narration},
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: next(replies))
+
+    result = agent.run_turn(_ctx(client, cid), cid)
+
+    assert result["ok"] and result["messages"] == []
+    assert [m["kind"] for m in store.messages(cid) if m["role"] == "agent"] == [kind]
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM messages WHERE contact_id=? AND text LIKE ?",
+                          (cid, f"%{narration}%")).fetchone()[0] == 0
+
+
+def test_listing_files_does_not_suppress_reply(client, monkeypatch):
+    cid = "demo-r001"
+    replies = iter([
+        {"tool_calls": [{"id": "list", "function": {"name": "send_file", "arguments": "{}"}}]},
+        {"content": "你想看哪份资料？"},
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: next(replies))
+
+    result = agent.run_turn(_ctx(client, cid), cid)
+
+    assert [m["text"] for m in result["messages"]] == ["你想看哪份资料？"]
 
 
 

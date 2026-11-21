@@ -152,8 +152,8 @@ export const api = {
     req<Message[]>("GET", `/api/contacts/${enc(id)}/messages${qs(p)}`),
   markRead: (id: string, through_id: number) =>
     req<void>("POST", `/api/contacts/${enc(id)}/read`, { through_id }),
-  send: (id: string, text: string, privateNote = false) =>
-    req<Message[] | Message>("POST", `/api/contacts/${enc(id)}/messages`, { text, private: privateNote }),
+  send: (id: string, text: string) =>
+    req<Message[] | Message>("POST", `/api/contacts/${enc(id)}/messages`, { text }),
   deleteContact: (id: string) => req<void>("DELETE", `/api/contacts/${enc(id)}`),
   uploadFile: (id: string, file: Upload, caption?: string) => {
     const fd = new FormData();

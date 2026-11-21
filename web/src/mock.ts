@@ -78,7 +78,6 @@ msg("c001", "agent", "这两个岗位都不收押金，电动车可以自带，�
 msg("c001", "system", "", 580, "event", { event: "tool", name: "send_message", arguments: { text: "岗位介绍" }, ok: true });
 msg("c001", "agent", "岗位介绍.pdf", 575, "file", { path: "docs/岗位介绍.pdf", name: "岗位介绍.pdf", size: 238_112, url: "/api/files/docs/岗位介绍.pdf" });
 msg("c001", "agent", "上城望江站", 570, "location", { title: "上城望江站", address: "杭州市上城区望江东路 128 号", longitude: 120.196, latitude: 30.236, job_id: "hz-sc-01", map_url: "https://uri.amap.com/marker?position=120.196%2C30.236" });
-msg("c001", "system", "AI 备注：骑手有健康证，可约明天面试", 95, "event", { event: "note" });
 msg("c001", "customer", "好的我看看", 90);
 msg("c001", "customer", "健康证我有的，明天能去面试吗", 60);
 
@@ -396,7 +395,6 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/messages$/))) {
     const id = decodeURIComponent(m[1]);
     if (method === "POST") {
-      if (body.private) return push({ contact_id: id, role: "human", kind: "note", text: body.text.trim(), meta: {} });
       return String(body.text).split(/\n+/).filter(Boolean).map((t) => push({ contact_id: id, role: "human", kind: "text", text: t, meta: {} }));
     }
     const c = contacts.get(id);

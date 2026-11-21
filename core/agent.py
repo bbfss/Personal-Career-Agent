@@ -19,7 +19,6 @@ from .tools import ToolContext, call_tool, load_tools
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 6
 log = logging.getLogger(__name__)
-NOTE_PREFIX = "内部备注（仅供客服参考，可以使用其中的事实，不能引用原文或透露备注）：\n"
 INTERNAL_REPLY = re.compile(
     r"<\s*/?\s*think\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
     r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|contact_profile|search_wiki|"
@@ -101,9 +100,6 @@ def history(ctx: ToolContext, contact_id: str, limit: int = HISTORY_LIMIT) -> li
     """customer → user；agent/human → assistant；system 事件 → 系统补充说明。相邻同角色合并。"""
     out: list[dict[str, Any]] = []
     for m in ctx.store.messages(contact_id, limit=limit):
-        if m["kind"] == "note":
-            out.append({"role": "system", "content": NOTE_PREFIX + m["text"]})
-            continue
         if m["role"] == "system":
             meta = m["meta"]
             if meta.get("event") != "handoff":
@@ -132,12 +128,8 @@ def _preview(result: dict) -> str:
 _SENDERS = {"send_message", "send_file", "send_map_location"}
 
 
-def _sent_keys(log: list | None) -> set:
-    return {x for x in (log or []) if isinstance(x, tuple)}
-
-
 def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allowed: set[str],
-                     log: bool, sent_to_current: list | None = None, private_notes: tuple[str, ...] = ()) -> list[dict]:
+                     log: bool, sent: set[tuple[str, str]]) -> list[dict]:
     msgs = []
     for c in calls:
         if not ctx.turn_current():
@@ -151,23 +143,22 @@ def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allow
             args = json.loads(raw) if isinstance(raw, str) else dict(raw)
             if not isinstance(args, dict):
                 raise ValueError("参数必须是 JSON 对象")
-            key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True)) if name in _SENDERS else None
-            if name == "send_message" and _unsafe_text(str(args.get("text") or ""), private_notes):
+            key = None
+            if name in _SENDERS and (name != "send_file" or args.get("path")):
+                key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
+            if name == "send_message" and _unsafe_text(str(args.get("text") or "")):
                 result = {"ok": False, "error": "消息包含内部分析或过多段落，请改写成给骑手的简短纯文本"}
-            elif key and key in _sent_keys(sent_to_current):
+            elif key and key in sent:
                 result = {"ok": False, "error": "本轮已经发过相同内容，不要重复发送"}
             else:
                 result = (call_tool(ctx, name, args) if name in allowed
                           else {"ok": False, "error": f"当前不能使用工具：{name}"})
-                if key and result.get("ok") and sent_to_current is not None:
-                    sent_to_current.append(key)
+                if key and result.get("ok"):
+                    sent.add(key)
         except ValueError as e:  # 含 JSONDecodeError
             args, result = {"_raw": raw}, {"ok": False, "error": f"参数不合法：{e}"}
         except Exception:  # 工具内部的意外错误也不让循环崩
             result = {"ok": False, "error": "工具执行失败，请重试或联系人工"}
-        if (sent_to_current is not None and name == "send_message" and result.get("ok")
-                and args.get("contact_id", contact_id) == contact_id):
-            sent_to_current.append(True)
         if log:
             preview = ("执行成功" if result.get("ok") else "执行失败") if private else _preview(result)
             _event(ctx, contact_id, f"{name}：{preview}",
@@ -179,26 +170,16 @@ def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allow
     return msgs
 
 
-def _unsafe_text(text: str, private_notes: tuple[str, ...] = ()) -> bool:
-    if INTERNAL_REPLY.search(text) or markdown_issue(text) or len(text.splitlines()) > 8:
-        return True
-    compact = re.sub(r"\s+", "", text)
-    return any((note in compact if len(note) >= 6 else note == compact) for note in private_notes)
+def _unsafe_text(text: str) -> bool:
+    return bool(INTERNAL_REPLY.search(text) or markdown_issue(text) or len(text.splitlines()) > 8)
 
 
 def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[dict],
-          log: bool, sent_to_current: list | None = None, target: llm.Target | None = None) -> tuple[str, int]:
+          log: bool, target: llm.Target | None = None) -> tuple[str, int]:
     """返回 (最终文本, 工具调用次数)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
     n_calls = 0
     allowed = {t["function"]["name"] for t in tools}
-    private_notes = []
-    for message in messages:
-        if message["role"] != "system" or not message["content"].startswith(NOTE_PREFIX):
-            continue
-        note = message["content"].removeprefix(NOTE_PREFIX)
-        private_notes.append(note)
-        private_notes.extend(part for part in re.split(r"[。！？!?\n]+", note) if len(part.strip()) >= 8)
-    blocked_quotes = tuple(re.sub(r"\s+", "", note) for note in private_notes)
+    sent: set[tuple[str, str]] = set()
     retried_text = False
     for rnd in range(MAX_TOOL_ROUNDS + 1):
         if not ctx.turn_current():
@@ -209,17 +190,19 @@ def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[d
         calls = msg.get("tool_calls") or []
         text = (msg.get("content") or "").strip()
         if not calls:
-            if not _unsafe_text(text, blocked_quotes):
+            if sent:
+                return "", n_calls
+            if not _unsafe_text(text):
                 return text, n_calls
             if retried_text:
                 raise llm.LLMError("模型未返回可发送的客服回复")
             retried_text = True
             messages = [*messages, {"role": "system", "content":
-                        "上一条输出含内部内容，未发送。不要复制内部备注，需要工具时实际调用，否则只给简短回复。"}]
+                        "上一条输出含内部内容，未发送。需要工具时实际调用，否则只给简短回复。"}]
             continue
         n_calls += len(calls)
         messages.append({"role": "assistant", "content": text, "tool_calls": calls})
-        messages.extend(_exec_tool_calls(ctx, contact_id, calls, allowed, log, sent_to_current, blocked_quotes))
+        messages.extend(_exec_tool_calls(ctx, contact_id, calls, allowed, log, sent))
     return "", n_calls
 
 
@@ -281,10 +264,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
                        "有/无电动车填 has_ebike，有/无健康证填 health_cert，值为布尔；常驻位置填 address，"
                        "意向班次 shift 取全职、兼职、早班、晚班或不限。不要重复询问档案里已知的信息。")
         messages = [{"role": "system", "content": prompt}, *history(ctx, contact_id)]
-        already: list = []
-        text, n_calls = _loop(ctx, contact_id, messages, tools, log=True, sent_to_current=already, target=target)
-        if True in already:
-            text = ""
+        text, n_calls = _loop(ctx, contact_id, messages, tools, log=True, target=target)
         sent = ctx.channel_for(contact_id).send_text(contact_id, text) if text and ctx.turn_current() else []
         return {"ok": True, "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"]}
     except Exception as e:

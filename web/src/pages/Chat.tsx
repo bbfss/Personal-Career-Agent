@@ -12,7 +12,6 @@ import {
   ChevronRight,
   Download,
   FileText,
-  Lock,
   MapPin,
   Paperclip,
   PanelLeftOpen,
@@ -30,6 +29,7 @@ import {
   buildItems,
   emit,
   fileUrl,
+  isLegacyNote,
   isMuted,
   mergeMessage,
   muteConversation,
@@ -375,7 +375,9 @@ function Thread({ id, name, showRecords }: { id: string; name: string; showRecor
     if (el.scrollTop < 60 && more && !loadingMore) loadEarlier();
   };
 
-  const items = useMemo(() => buildItems((msgs ?? []).filter((m) => showRecords || m.kind !== "event" || m.meta?.event !== "tool")), [msgs, showRecords]);
+  const items = useMemo(() => buildItems((msgs ?? []).filter((m) =>
+    !isLegacyNote(m.kind, m.meta) && (showRecords || m.kind !== "event" || m.meta?.event !== "tool")
+  )), [msgs, showRecords]);
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -391,7 +393,7 @@ function Thread({ id, name, showRecords }: { id: string; name: string; showRecor
               重试
             </button>
           </div>
-        ) : !msgs.length ? (
+        ) : !items.length && !more ? (
           <div className="flex h-full items-center justify-center text-[13px] text-faint">还没有消息</div>
         ) : (
           <div className="mx-auto max-w-[760px]">
@@ -438,8 +440,7 @@ const MessageRow = memo(function MessageRow({ m, first, last, name }: { m: Messa
   const s = side(m);
   if (s === "c") return <SystemRow m={m} />;
   const left = s === "l";
-  const note = m.kind === "note";
-  const tone = note ? "bg-warn-soft text-fg" : left ? "bg-bubble text-fg" : "bg-primary-soft text-fg";
+  const tone = left ? "bg-bubble" : "bg-primary-soft";
   const radius = left
     ? cx("rounded-xl", !first && "rounded-tl-md", !last && "rounded-bl-md")
     : cx("rounded-xl", !first && "rounded-tr-md", !last && "rounded-br-md");
@@ -452,12 +453,11 @@ const MessageRow = memo(function MessageRow({ m, first, last, name }: { m: Messa
         ) : m.kind === "location" ? (
           <LocationCard m={m} />
         ) : (
-          <div className={cx("whitespace-pre-wrap break-words px-3.5 py-2 text-[14px] leading-relaxed", tone, radius)}>{m.text}</div>
+          <div className={cx("whitespace-pre-wrap break-words px-3.5 py-2 text-[14px] leading-relaxed text-fg", tone, radius)}>{m.text}</div>
         )}
         {last && (
           <div className="mt-1 flex items-center gap-1 px-1 text-[10.5px] text-faint">
-            {note ? <><Lock aria-hidden className="h-3 w-3" /><span>内部备注 ·</span></>
-              : !left && <span>{m.role === "agent" ? "AI" : "人工"} ·</span>}
+            {!left && <span>{m.role === "agent" ? "AI" : "人工"} ·</span>}
             {clock(m.created_at)}
           </div>
         )}
@@ -568,7 +568,7 @@ function SystemRow({ m }: { m: Message }) {
       </div>
     );
   }
-  if (!m.text || ev === "note") return null;
+  if (!m.text) return null;
   return (
     <div className="my-2 flex justify-center px-6" title={m.meta?.error ? String(m.meta.error) : undefined}>
       <span className={cx("rounded-full px-3 py-1 text-center text-2xs", ev === "error" ? "bg-danger-soft text-danger" : "bg-hover text-muted")}>{m.text}</span>
@@ -580,10 +580,7 @@ function SystemRow({ m }: { m: Message }) {
 
 type ComposerActions = { focusReply(draft?: string): void };
 const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>(function Composer({ id, aiPending }, ref) {
-  const [mode, setMode] = useState<"reply" | "note">("reply");
-  const [drafts, setDrafts] = useState({ reply: "", note: "" });
-  const text = drafts[mode];
-  const setText = (value: string) => setDrafts((previous) => ({ ...previous, [mode]: value }));
+  const [text, setText] = useState("");
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [busy, setBusy] = useState<null | "send" | "draft" | "reply" | "file">(null);
   const [aiOpen, setAiOpen] = useState(false);
@@ -593,8 +590,7 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
   const fileInput = useRef<HTMLInputElement>(null);
   useImperativeHandle(ref, () => ({
     focusReply(draft) {
-      setMode("reply");
-      if (draft !== undefined) setDrafts((previous) => ({ ...previous, reply: draft }));
+      if (draft !== undefined) setText(draft);
       ta.current?.focus();
     },
   }), []);
@@ -617,7 +613,7 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
     if (!t || busy) return;
     setBusy("send");
     try {
-      pushMsg(await api.send(id, t, mode === "note"));
+      pushMsg(await api.send(id, t));
       setText("");
     } catch (e) {
       toast(`发送失败：${errText(e)}`, "error");
@@ -678,14 +674,7 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
   return (
     <div className="chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6">
       <div className="mx-auto max-w-[760px]">
-        <div className={cx("rounded-xl border border-line transition-shadow focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/10",
-          mode === "note" ? "bg-warn-soft" : "bg-panel")}>
-          <div className="px-2 pt-1.5">
-            <div className="segment-control w-fit" role="group" aria-label="消息类型">
-              <button aria-pressed={mode === "reply"} disabled={!!busy} onClick={() => setMode("reply")}>回复</button>
-              <button aria-pressed={mode === "note"} disabled={!!busy} onClick={() => setMode("note")}><Lock className="h-3 w-3" />内部备注</button>
-            </div>
-          </div>
+        <div className="rounded-xl border border-line bg-panel transition-shadow focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/10">
           <textarea
             ref={ta}
             rows={1}
@@ -697,8 +686,8 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
                 send();
               }
             }}
-            placeholder={mode === "note" ? "添加内部备注…" : "回复骑手…"}
-            aria-label={mode === "note" ? "内部备注内容" : "消息内容"}
+            placeholder="回复骑手…"
+            aria-label="消息内容"
             className="block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14px] leading-relaxed outline-none placeholder:text-faint"
           />
           <div className="flex items-center gap-0.5 px-1.5 pb-1.5">
@@ -715,7 +704,7 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
               </Popover>
             </div>
             <div className="relative">
-              <button className="icon-btn" onClick={openAttach} aria-label="附件" title="附件" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy || mode === "note"}>
+              <button className="icon-btn" onClick={openAttach} aria-label="附件" title="附件" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy}>
                 {busy === "file" ? <Spinner /> : <Paperclip className="h-[18px] w-[18px]" />}
               </button>
               <Popover open={attachOpen} onClose={() => setAttachOpen(false)} className="bottom-10 left-0 w-72">
@@ -764,7 +753,7 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
               />
             </div>
             <div className="relative">
-              <button className="btn-ghost" onClick={() => setAiOpen((v) => !v)} disabled={!!busy || mode === "note"} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 回复操作">
+              <button className="btn-ghost" onClick={() => setAiOpen((v) => !v)} disabled={!!busy} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 回复操作">
                 {busy === "draft" || busy === "reply" ? <Spinner /> : <Sparkles className="h-4 w-4" />}
                 AI <ChevronDown className="h-3 w-3" />
               </button>
@@ -781,10 +770,10 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
               title="Enter 发送 · Shift+Enter 换行"
               onClick={send}
               disabled={!text.trim() || !!busy}
-              aria-label={mode === "note" ? "添加备注" : "发送"}
+              aria-label="发送"
             >
               {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <SendHorizontal className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">{mode === "note" ? "添加备注" : "发送 (↵)"}</span>
+              <span className="hidden sm:inline">发送 (↵)</span>
             </button>
           </div>
         </div>

@@ -202,16 +202,3 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .chat-header .btn-ghost { padding-inline: 4px; }
   .chat-header .btn-ghost span { max-width: 70px; }
 }
-
-.segment-control {
-  @apply flex min-w-0 items-center gap-0.5 rounded-md bg-hover p-0.5;
-}
-.segment-control > button {
-  @apply inline-flex min-h-6 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded border border-transparent px-2 text-2xs text-muted hover:text-fg disabled:opacity-50;
-}
-.segment-control > button[aria-pressed="true"] {
-  @apply border-line bg-panel font-medium text-fg;
-}
-@media (pointer: coarse) {
-  .segment-control > button { min-height: 44px; }
-}

@@ -184,7 +184,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
       </>}
     </div>
     <Modal open={remove} onClose={() => !removing && setRemove(false)} title={`删除 ${name} 的档案？`}
-      description="该骑手的档案、聊天和内部备注将被永久删除。">
+      description="该骑手的档案和所有会话记录将被永久删除。">
       {deleteError && <p className="mt-2 text-danger" role="alert">{deleteError}</p>}
       <div className="mt-4 flex justify-end gap-2">
         <button className="btn-ghost" disabled={removing} onClick={() => setRemove(false)}>取消</button>

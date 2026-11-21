@@ -1,7 +1,7 @@
 // 会话页：会话列表 + 聊天区 + 骑手档案
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowDownUp, Inbox as InboxIcon, ListFilter, Lock, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
-import { api, emit, type AgentSummary, type Contact, type ConversationItem } from "../core";
+import { ArrowDownUp, Inbox as InboxIcon, ListFilter, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
+import { api, emit, isLegacyNote, type AgentSummary, type Contact, type ConversationItem } from "../core";
 import { countConvs, getQuery, loadConvs, setQuery, setTab, useConvStore, type Tab } from "../core";
 import {
   Avatar,
@@ -228,7 +228,7 @@ const ConvRow = memo(function ConvRow({
   active: boolean;
   onSelect: () => void;
 }) {
-  const note = c.last_kind === "note";
+  const lastText = isLegacyNote(c.last_kind) ? "" : c.last_text;
   const who = c.last_role === "agent" ? "AI：" : c.last_role === "human" ? "我：" : "";
   const channel = channelLabel(c.channel);
   return (
@@ -262,9 +262,8 @@ const ConvRow = memo(function ConvRow({
           </span>
           <span className="mt-0.5 flex items-center gap-2">
             <span className={cx("min-w-0 flex-1 truncate text-[12.5px]", c.unread ? "text-fg" : "text-muted")}>
-              {note ? <><Lock aria-hidden className="mr-1 inline h-3 w-3" /><span className="sr-only">内部备注：</span></>
-                : who && <span className="text-faint">{who}</span>}
-              {c.last_kind === "location" ? c.last_text.split("\n")[0] || "地点" : c.last_text || " "}
+              {lastText && who && <span className="text-faint">{who}</span>}
+              {c.last_kind === "location" ? lastText.split("\n")[0] || "地点" : lastText || " "}
             </span>
             {c.unread > 0 && (
               <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[10.5px] font-semibold text-primary-fg">
