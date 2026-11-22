@@ -2,7 +2,8 @@
 
 用法：
   python -m data.cli --input data/raw/<员工> --out data/out/<员工> [--no-llm]
-                     [--names names.txt] [--blocked blocked.txt] [--workers 8]
+                     [--intents data/intents.txt] [--names names.txt]
+                     [--blocked blocked.txt] [--workers 8]
 
 模型配置见 data/llm.py（LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）。
 """
@@ -20,7 +21,7 @@ from . import persona
 from .ingest import BUBBLE_SEP, load_messages, segment
 from .llm import LLM, LLMError
 from .redact import Redactor
-from .score import score_all
+from .score import DEFAULT_INTENTS_PATH, load_intents, score_all, summarize_new_intents
 
 SFT_SYSTEM = (
     "你是客服，用自己的口吻回复客户。"
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--input", required=True, help="聊天导出文件或目录")
     ap.add_argument("--out", required=True, help="输出目录（含个人信息衍生数据，勿提交）")
     ap.add_argument("--no-llm", action="store_true", help="只做切分、脱敏与本地统计")
+    ap.add_argument("--intents", default=str(DEFAULT_INTENTS_PATH), help="已有意图清单，每行一个（默认 data/intents.txt）")
     ap.add_argument("--names", help="需要替换为 <姓名> 的姓名列表，每行一个")
     ap.add_argument("--blocked", help="禁用词列表，回复命中则整条丢弃，每行一个")
     ap.add_argument("--merge-minutes", type=float, default=2)
@@ -97,9 +99,13 @@ def main(argv: list[str] | None = None) -> int:
         except LLMError as e:
             print(e, file=sys.stderr)
             return 2
-        samples = score_all(llm, samples, args.workers)
+        intents = load_intents(args.intents) if args.intents else []
+        samples = score_all(llm, samples, args.workers, intents=intents)
+        new_intents = summarize_new_intents(samples)
+        (out / "new_intents.json").write_text(json.dumps(new_intents, ensure_ascii=False, indent=2), encoding="utf-8")
         report["quality"] = dict(sorted(Counter(s.get("quality", 0) for s in samples).items()))
         report["score_errors"] = sum(1 for s in samples if s.get("error"))
+        report["new_intents"] = new_intents
         sft = [to_sft(s) for s in samples if s.get("quality", 0) >= args.sft_min_quality and not s.get("has_facts")]
         _write_jsonl(out / "sft_candidates.jsonl", sft)
         report["sft_candidates"] = len(sft)
@@ -117,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     print(f"\n产物在 {out}/：persona.md · style_stats.json · examples.jsonl · samples.jsonl"
-          + (" · sft_candidates.jsonl · playbook_draft.md" if llm else ""))
+          + (" · new_intents.json · sft_candidates.jsonl · playbook_draft.md" if llm else ""))
     return 0
 
 
