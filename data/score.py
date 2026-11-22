@@ -25,14 +25,15 @@ SYSTEM = """你在审核客服聊天语料。语料用来教 AI 客服模仿这�
 - has_facts：回复里是否包含价格、政策、时效、规格等事实性信息（true/false）。这类内容可能过时，需要和知识库核对。
 - reason：不超过 30 字的理由。
 
+格式说明：同一回合内若出现 `<sep>`，表示该人把回复拆成多条消息气泡连续发出；普通的换行符表示同一条气泡内部的排版换行。
 不要因为涉及负面情绪或日常琐碎而扣分。只输出 JSON。"""
 
 _ROLE = {"staff": "员工", "customer": "客户"}
 
 
-def render(sample: dict) -> str:
+def render(sample: dict, *, target_label: str = "员工（待评价）") -> str:
     lines = [f"{_ROLE[c['role']]}：{c['text']}" for c in sample["context"]]
-    lines.append(f"员工（待评价）：{sample['reply']}")
+    lines.append(f"{target_label}：{sample['reply']}")
     return "\n".join(lines)
 
 

@@ -10,15 +10,17 @@ from __future__ import annotations
 import re
 from typing import Iterable
 
+from .ingest import BUBBLE_SEP, join_bubbles, split_bubbles
+
 # 顺序有意义：先替换长且具体的模式，避免被更宽泛的数字规则提前吃掉
 _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("<邮箱>", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")),
-    ("<链接>", re.compile(r"https?://[^\s，。！？、]+|www\.[^\s，。！？、]+")),
+    ("<链接>", re.compile(r"https?://[^\s<>，。！？、]+|www\.[^\s<>，。！？、]+")),
     ("<身份证>", re.compile(r"(?<!\d)\d{6}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")),
     ("<银行卡>", re.compile(r"(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)")),
-    ("<手机号>", re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}(?!\d)")),
+    ("<手机号>", re.compile(r"(?<!\d)(?:\+?86[ \t-]?)?1[3-9]\d[ \t-]?\d{4}[ \t-]?\d{4}(?!\d)")),
     ("<电话>", re.compile(r"(?<!\d)0\d{2,3}-?\d{7,8}(?!\d)")),
-    ("<账号>", re.compile(r"(?:微信号?|vx|VX|wx|WX|QQ号?|qq号?)\s*[:：]?\s*[A-Za-z0-9_-]{5,20}")),
+    ("<账号>", re.compile(r"(?:微信号?|vx|VX|wx|WX|QQ号?|qq号?)[ \t]*[:：]?[ \t]*[A-Za-z0-9_-]{5,20}")),
     ("<地址>", re.compile(
         r"[一-龥]{2,}(?:省|市|自治区)?[一-龥]{1,10}(?:区|县|镇)[一-龥\d]{1,20}"
         r"(?:路|街|道|巷|弄|村)[\d一-龥-]{0,15}?(?:号|栋|幢|单元|室|楼)(?:[\d-]*(?:号|栋|幢|单元|室|楼))*")),
@@ -33,7 +35,7 @@ class Redactor:
         self.blocked_words = [w for w in blocked_words if w]
         self.counts: dict[str, int] = {}
 
-    def __call__(self, text: str) -> str:
+    def _redact_bubble(self, text: str) -> str:
         for placeholder, pattern in _PATTERNS:
             text, n = pattern.subn(placeholder, text)
             if n:
@@ -43,6 +45,11 @@ class Redactor:
             if n:
                 self.counts["<姓名>"] = self.counts.get("<姓名>", 0) + n
         return text
+
+    def __call__(self, text: str) -> str:
+        if BUBBLE_SEP not in text:
+            return self._redact_bubble(text)
+        return join_bubbles(self._redact_bubble(b) for b in split_bubbles(text))
 
     def blocked(self, text: str) -> bool:
         return any(w in text for w in self.blocked_words)
