@@ -64,7 +64,8 @@ def main(argv: list[str] | None = None) -> int:
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    messages = load_messages(args.input, args.text_only)
+    dropped_conversations: list[str] = []
+    messages = load_messages(args.input, args.text_only, dropped_conversations=dropped_conversations)
     if not messages:
         print("没有读到消息，请检查输入格式", file=sys.stderr)
         return 1
@@ -73,8 +74,14 @@ def main(argv: list[str] | None = None) -> int:
     samples = cap_per_conversation(samples, args.max_per_conversation)
     redactor = Redactor(_lines(args.names), _lines(args.blocked))
     samples = redactor.apply(samples)
-    report = {"messages": len(messages), "conversations": len({m.conversation_id for m in messages}),
-              "segmented": segmented, "samples": len(samples), "redactions": redactor.counts}
+    report = {
+        "messages": len(messages),
+        "conversations": len({m.conversation_id for m in messages}),
+        "duplicate_conversations": {"count": len(dropped_conversations), "ids": dropped_conversations},
+        "segmented": segmented,
+        "samples": len(samples),
+        "redactions": redactor.counts,
+    }
 
     llm = None
     if not args.no_llm:

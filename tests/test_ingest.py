@@ -9,7 +9,16 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from data.cli import main as cli_main  # noqa: E402
-from data.ingest import BUBBLE_SEP, CUSTOMER, SFT_SYSTEM, STAFF, Message, segment  # noqa: E402
+from data.ingest import (  # noqa: E402
+    BUBBLE_SEP,
+    CUSTOMER,
+    SFT_SYSTEM,
+    STAFF,
+    Message,
+    dedupe_conversations,
+    load_messages,
+    segment,
+)
 from data.redact import Redactor  # noqa: E402
 
 
@@ -188,3 +197,60 @@ def test_cli_supports_max_context_turns_and_drops_session_minutes(tmp_path):
 
     with pytest.raises(SystemExit):
         cli_main(["--input", str(raw), "--out", str(out), "--no-llm", "--session-minutes", "30"])
+
+
+def test_dedupe_conversations_keeps_earliest_identical_and_preserves_one_message_diff(tmp_path):
+    # 1. 完全相同的两段（即便时间不同或传入乱序）只留排序靠前的那个
+    messages = [
+        _msg("card_019", 100, CUSTOMER, "请问海珠站招人吗"),
+        _msg("card_019", 101, STAFF, "招的，有健康证吗"),
+        _msg("card_003", 0, CUSTOMER, "请问海珠站招人吗"),
+        _msg("card_003", 1, STAFF, "招的，有健康证吗"),
+        _msg("card_025", 200, CUSTOMER, "请问海珠站招人吗"),
+        _msg("card_025", 201, STAFF, "招的，有健康证吗"),
+    ]
+    kept, dropped = dedupe_conversations(messages)
+    assert [m.conversation_id for m in kept] == ["card_003", "card_003"]
+    assert dropped == ["card_019", "card_025"]
+
+    # 2. 只差一条消息（多一条或改一条）的两段都保留，不做部分重叠合并
+    diff_messages = [
+        _msg("card_001", 0, CUSTOMER, "请问海珠站招人吗"),
+        _msg("card_001", 1, STAFF, "招的，有健康证吗"),
+        _msg("card_002", 0, CUSTOMER, "请问海珠站招人吗"),
+        _msg("card_002", 1, STAFF, "招的，有健康证吗"),
+        _msg("card_002", 2, CUSTOMER, "有的"),
+        _msg("card_004", 0, CUSTOMER, "请问海珠站招人吗"),
+        _msg("card_004", 1, STAFF, "招的，有电动车吗"),
+    ]
+    kept_diff, dropped_diff = dedupe_conversations(diff_messages)
+    assert sorted({m.conversation_id for m in kept_diff}) == ["card_001", "card_002", "card_004"]
+    assert dropped_diff == []
+
+    # 3. 端到端：load_messages 与 CLI 读取目录，report.json 记录 duplicate_conversations
+    raw_dir = tmp_path / "cards"
+    raw_dir.mkdir()
+    base_rows = [
+        {"time": "2026-11-01 09:00:00", "role": "customer", "text": "单价多少"},
+        {"time": "2026-11-01 09:01:00", "role": "staff", "text": "一单六块左右"},
+    ]
+    for cid, extra in [("card_003", []), ("card_019", []), ("card_005", [{"time": "2026-11-01 09:02:00", "role": "customer", "text": "包住吗"}])]:
+        rows = [{**r, "conversation_id": cid} for r in base_rows + extra]
+        (raw_dir / f"{cid}.jsonl").write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            encoding="utf-8",
+        )
+
+    dropped_from_load: list[str] = []
+    loaded = load_messages(raw_dir, dropped_conversations=dropped_from_load)
+    assert sorted({m.conversation_id for m in loaded}) == ["card_003", "card_005"]
+    assert dropped_from_load == ["card_019"]
+
+    out_dir = tmp_path / "out"
+    rc = cli_main(["--input", str(raw_dir), "--out", str(out_dir), "--no-llm"])
+    assert rc == 0
+    report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["conversations"] == 2
+    assert report["duplicate_conversations"] == {"count": 1, "ids": ["card_019"]}
+    saved = [json.loads(line) for line in (out_dir / "samples.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert all(s["conversation_id"] != "card_019" for s in saved)

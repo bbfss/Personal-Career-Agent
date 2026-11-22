@@ -18,6 +18,7 @@
 ### ① 读取（`data/ingest.py`）
 
 - 读取上述输入并统一为消息流，按 `(conversation_id, time)` 排序。
+- 按 `conversation_id` 做整段去重：若两个会话按顺序的 `(role, text)` 列表完全相同，仅保留排序靠前的会话、丢弃其余（不做部分重叠合并），被丢弃的会话 ID 与数量记入 `report.json` 的 `duplicate_conversations`。
 - 系统消息、撤回消息、拍一拍始终丢弃；图片、语音、视频、表情包、文件、链接、转账等非文字消息默认保留为 `[图片]` 等占位符（去掉路径和标题），传 `--text-only` 则整条丢弃。
 - 单条气泡内部的排版换行保留为普通 `\n`。
 
@@ -111,7 +112,7 @@ with Path("data/out/<名称>/samples.jsonl").open(encoding="utf-8") as f:
 | `examples.jsonl` | 动态示范库（与 `samples.jsonl` 相同结构） |
 | `playbook_draft.md` | 同类出现 ≥2 次的处理规则草稿（启用 LLM 且有规则时生成，人工审核后并入 `playbook.md`） |
 | `new_intents.json` | `add_more_intention == 1` 的新增意图及出现次数汇总（启用 LLM 时生成） |
-| `report.json` | 消息数、会话数、样本数、脱敏统计、打分分布、`sft_ready` 计数、新意图汇总及模型用量 |
+| `report.json` | 消息数、会话数、重复会话去重统计（`duplicate_conversations`）、样本数、脱敏统计、打分分布、`sft_ready` 计数、新意图汇总及模型用量 |
 | `llm_cache/` | 按请求内容哈希的 LLM 响应缓存，重跑不重复计费 |
 
 ## 用法命令

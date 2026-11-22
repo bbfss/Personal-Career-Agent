@@ -162,8 +162,33 @@ def _generic_rows(records: Iterable[dict]) -> Iterator[Message]:
             yield Message(str(row["conversation_id"]), parse_time(row["time"]), role, text, bool(m))
 
 
-def load_messages(path: str | Path, text_only: bool = False) -> list[Message]:
-    """读取文件或目录，返回按会话、时间排序的消息；text_only 丢弃所有非文字消息。"""
+def dedupe_conversations(messages: list[Message]) -> tuple[list[Message], list[str]]:
+    """按 conversation_id 分组做整段去重：若两个会话按顺序的 (role, text) 序列完全相同，
+    只保留 conversation_id 排序靠前的那个，丢弃其余；不做部分重叠合并。
+    """
+    by_conv: dict[str, list[Message]] = {}
+    for m in sorted(messages, key=lambda m: (m.conversation_id, m.time)):
+        by_conv.setdefault(m.conversation_id, []).append(m)
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    kept: list[Message] = []
+    dropped: list[str] = []
+    for conv, conv_msgs in by_conv.items():
+        sig = tuple((m.role, m.text) for m in conv_msgs)
+        if sig in seen:
+            dropped.append(conv)
+        else:
+            seen.add(sig)
+            kept.extend(conv_msgs)
+    return kept, dropped
+
+
+def load_messages(
+    path: str | Path,
+    text_only: bool = False,
+    *,
+    dropped_conversations: list[str] | None = None,
+) -> list[Message]:
+    """读取文件或目录，返回按会话、时间排序且整段去重后的消息；text_only 丢弃所有非文字消息。"""
     path = Path(path)
     files = sorted(p for p in path.rglob("*") if p.suffix in {".csv", ".jsonl"}) if path.is_dir() else [path]
     messages: list[Message] = []
@@ -183,7 +208,9 @@ def load_messages(path: str | Path, text_only: bool = False) -> list[Message]:
                 messages.extend(_generic_rows(csv.DictReader(f)))
     if text_only:
         messages = [m for m in messages if not m.media]
-    messages.sort(key=lambda m: (m.conversation_id, m.time))
+    messages, dropped = dedupe_conversations(messages)
+    if dropped_conversations is not None:
+        dropped_conversations.extend(dropped)
     return messages
 
 
