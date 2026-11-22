@@ -213,7 +213,7 @@ python3 -m data.cli --input data/raw/<员工> --out data/out/<员工> --intents 
 
 | 步骤 | 文件 | 做法 |
 | :--- | :--- | :--- |
-| 读取与切分 | `data/ingest.py` | 支持通用 JSONL / CSV 与微信导出 CSV（WeClone 通用 CSV 同款列，`is_sender=1` 为员工）；非文字消息保留为 `[图片]` 等占位符（加 `--text-only` 整条丢弃），纯媒体回合不成样本；采用**双符号分离**：气泡内保留普通 `\n`，同一人 2 分钟内连发用 `<sep>` 合并为一个回合；不按时间切对话（同一 `conversation_id` 即同一段对话），每个员工回合取最近 6 个回合上下文并直接产出 OpenAI `messages`（`system` + 以 `user` 开头的上下文 + 末尾待评价的 `assistant` 回复）并去重；`--max-per-conversation`（默认 1000）限制单个联系人的样本数 |
+| 读取与切分 | `data/ingest.py` | 支持通用 JSONL / CSV 与微信导出 CSV（WeClone 通用 CSV 同款列，`is_sender=1` 为员工）；会话层采用字符 5-gram + 128 维 MinHash 近似去重（默认阈值 `0.8`，保留消息更多者；样本层同步做回复近似重复统计，暂只统计不删除）；非文字消息保留为 `[图片]` 等占位符（加 `--text-only` 整条丢弃），纯媒体回合不成样本；采用**双符号分离**：气泡内保留普通 `\n`，同一人 2 分钟内连发用 `<sep>` 合并为一个回合；不按时间切对话（同一 `conversation_id` 即同一段对话），每个员工回合取最近 6 个回合上下文并直接产出 OpenAI `messages`（`system` + 以 `user` 开头的上下文 + 末尾待评价的 `assistant` 回复）并去重；`--max-per-conversation`（默认 1000）限制单个联系人的样本数 |
 | 脱敏 | `data/redact.py` | 按气泡独立脱敏（避免跨 `<sep>` 粘连，仅处理 `messages[1:-1]` 和 `messages[-1]`）：手机、座机、身份证、银行卡、邮箱、链接、微信 / QQ 号、地址、长编号替换为占位符；已知姓名用 `--names` 传入；`--blocked` 命中的回复整条丢弃 |
 | 打分 | `data/score.py` · `data/intents.txt` | 一次请求输出 `quality`（1–5）、`style`（1–5）、`situation`（按 `data/intents.txt` 做客户意图识别）、`add_more_intention`（0/1，清单无合适项时新增意图）、`action`、`has_facts`（0/1，标记是否含事实性信息）、`reason`；新增意图汇总到 `new_intents.json` 供人工审核，不自动改写 `data/intents.txt` |
 | 人设 | `data/persona.py` | 本地统计（句长、`<sep>` 拆条比例、气泡内多行比例、句末标点、语气词、跨会话复现的惯用语、称呼、表情）+ LLM 风格规则 + 处理规则草稿 + 动态示范库；AI 腔禁用表自动剔除员工本人常用的说法 |

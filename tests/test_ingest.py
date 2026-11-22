@@ -15,8 +15,12 @@ from data.ingest import (  # noqa: E402
     SFT_SYSTEM,
     STAFF,
     Message,
+    char_ngrams,
     dedupe_conversations,
     load_messages,
+    minhash_jaccard,
+    minhash_signature,
+    near_duplicate_replies_stats,
     segment,
 )
 from data.redact import Redactor  # noqa: E402
@@ -199,9 +203,9 @@ def test_cli_supports_max_context_turns_and_drops_session_minutes(tmp_path):
         cli_main(["--input", str(raw), "--out", str(out), "--no-llm", "--session-minutes", "30"])
 
 
-def test_dedupe_conversations_keeps_earliest_identical_and_preserves_one_message_diff(tmp_path):
-    # 1. 完全相同的两段（即便时间不同或传入乱序）只留排序靠前的那个
-    messages = [
+def test_dedupe_conversations_minhash_exact_near_distinct_and_union_find(tmp_path):
+    # 1. 完全相同的多段（即便时间不同或传入乱序）只留排序靠前的那个
+    identical_messages = [
         _msg("card_019", 100, CUSTOMER, "请问海珠站招人吗"),
         _msg("card_019", 101, STAFF, "招的，有健康证吗"),
         _msg("card_003", 0, CUSTOMER, "请问海珠站招人吗"),
@@ -209,48 +213,138 @@ def test_dedupe_conversations_keeps_earliest_identical_and_preserves_one_message
         _msg("card_025", 200, CUSTOMER, "请问海珠站招人吗"),
         _msg("card_025", 201, STAFF, "招的，有健康证吗"),
     ]
-    kept, dropped = dedupe_conversations(messages)
+    kept, pairs = dedupe_conversations(identical_messages)
     assert [m.conversation_id for m in kept] == ["card_003", "card_003"]
-    assert dropped == ["card_019", "card_025"]
-
-    # 2. 只差一条消息（多一条或改一条）的两段都保留，不做部分重叠合并
-    diff_messages = [
-        _msg("card_001", 0, CUSTOMER, "请问海珠站招人吗"),
-        _msg("card_001", 1, STAFF, "招的，有健康证吗"),
-        _msg("card_002", 0, CUSTOMER, "请问海珠站招人吗"),
-        _msg("card_002", 1, STAFF, "招的，有健康证吗"),
-        _msg("card_002", 2, CUSTOMER, "有的"),
-        _msg("card_004", 0, CUSTOMER, "请问海珠站招人吗"),
-        _msg("card_004", 1, STAFF, "招的，有电动车吗"),
+    assert pairs == [
+        {"kept": "card_003", "dropped": "card_019", "jaccard": 1.0},
+        {"kept": "card_003", "dropped": "card_025", "jaccard": 1.0},
     ]
-    kept_diff, dropped_diff = dedupe_conversations(diff_messages)
-    assert sorted({m.conversation_id for m in kept_diff}) == ["card_001", "card_002", "card_004"]
-    assert dropped_diff == []
 
-    # 3. 端到端：load_messages 与 CLI 读取目录，report.json 记录 duplicate_conversations
+    # 2. 只差一条消息的两段长对话（估计 Jaccard 高于 0.8）合并，且保留消息条数更多的那个（即使 ID 排序靠后）
+    long_base = [
+        (CUSTOMER, "你好请问广州天河区这边现在还招专送骑手吗"),
+        (STAFF, "在招的，天河体育西和珠江新城站点都在招全职骑手"),
+        (CUSTOMER, "一单大概多少钱，有没有保底或者新人补贴"),
+        (STAFF, "基础单价六块到八块不等，新人首月完成单量有五百元补贴"),
+        (CUSTOMER, "需要自己准备电动车和健康证吗，住宿怎么算"),
+        (STAFF, "站点可以协助办理健康证，车辆可以租也可以自带，宿舍四人间有空调"),
+        (CUSTOMER, "每天大概跑多少个小时，一个月能休息几天"),
+        (STAFF, "正常每天在线九到十小时，月休四天排班，高峰期单量很稳"),
+    ]
+    near_messages = [
+        _msg("card_001", idx, role, text) for idx, (role, text) in enumerate(long_base)
+    ] + [
+        _msg("card_009", idx, role, text) for idx, (role, text) in enumerate(long_base + [(CUSTOMER, "好的我明天上午过去面试")])
+    ]
+    kept_near, pairs_near = dedupe_conversations(near_messages, threshold=0.8)
+    assert sorted({m.conversation_id for m in kept_near}) == ["card_009"]
+    assert len(kept_near) == len(long_base) + 1
+    assert len(pairs_near) == 1
+    assert pairs_near[0]["kept"] == "card_009"
+    assert pairs_near[0]["dropped"] == "card_001"
+    assert pairs_near[0]["jaccard"] >= 0.8
+
+    # 2b. 三段链式近似重复（并查集合并为一簇，保留消息最多的那段）
+    chain_extra_1 = [(CUSTOMER, "好的我明天上午九点过去面试"), (STAFF, "可以的带身份证就行")]
+    chain_extra_2 = [(CUSTOMER, "收到请问站点具体门牌号是多少"), (STAFF, "体育西路地铁站出口旁边便利店楼上")]
+    chain_msgs = (
+        [_msg("chain_a", idx, role, text) for idx, (role, text) in enumerate(long_base)]
+        + [_msg("chain_b", idx, role, text) for idx, (role, text) in enumerate(long_base + chain_extra_1)]
+        + [_msg("chain_c", idx, role, text) for idx, (role, text) in enumerate(long_base + chain_extra_1 + chain_extra_2)]
+    )
+    kept_chain, pairs_chain = dedupe_conversations(chain_msgs, threshold=0.8)
+    assert sorted({m.conversation_id for m in kept_chain}) == ["chain_c"]
+    assert [p["dropped"] for p in pairs_chain] == ["chain_a", "chain_b"]
+    assert all(p["kept"] == "chain_c" for p in pairs_chain)
+
+    # 3. 内容完全不同的两段都保留
+    distinct_messages = [
+        _msg("card_a", 0, CUSTOMER, "请问天河站点专送骑手怎么报名面试"),
+        _msg("card_a", 1, STAFF, "带身份证直接到体育西路站点找站长登记就行"),
+        _msg("card_b", 0, CUSTOMER, "电动车电池续航不够换电柜怎么收费"),
+        _msg("card_b", 1, STAFF, "月卡两百九十九不限次数换电，押金随时可退"),
+    ]
+    kept_distinct, pairs_distinct = dedupe_conversations(distinct_messages)
+    assert sorted({m.conversation_id for m in kept_distinct}) == ["card_a", "card_b"]
+    assert pairs_distinct == []
+
+    # 4. 端到端：load_messages 与 CLI 读取目录，report.json 记录 duplicate_conversations 与 near_duplicate_replies
     raw_dir = tmp_path / "cards"
     raw_dir.mkdir()
     base_rows = [
-        {"time": "2026-11-01 09:00:00", "role": "customer", "text": "单价多少"},
-        {"time": "2026-11-01 09:01:00", "role": "staff", "text": "一单六块左右"},
+        {"time": "2026-11-01 09:00:00", "role": "customer", "text": "你好请问海珠区站点单价和补贴政策是什么"},
+        {"time": "2026-11-01 09:01:00", "role": "staff", "text": "一单六块左右，新人首月满单还有五百补贴"},
     ]
-    for cid, extra in [("card_003", []), ("card_019", []), ("card_005", [{"time": "2026-11-01 09:02:00", "role": "customer", "text": "包住吗"}])]:
-        rows = [{**r, "conversation_id": cid} for r in base_rows + extra]
+    other_rows = [
+        {"time": "2026-11-01 10:00:00", "role": "customer", "text": "电动车租赁和换电怎么算"},
+        {"time": "2026-11-01 10:01:00", "role": "staff", "text": "一单六块左右，新人首月满单还有五百补贴！"},
+        {"time": "2026-11-01 10:05:00", "role": "customer", "text": "明白"},
+        {"time": "2026-11-01 10:06:00", "role": "staff", "text": "好的"},
+    ]
+    for cid, rows in [
+        ("card_003", base_rows),
+        ("card_019", base_rows),
+        ("card_005", other_rows),
+    ]:
+        tagged = [{**r, "conversation_id": cid} for r in rows]
         (raw_dir / f"{cid}.jsonl").write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in tagged) + "\n",
             encoding="utf-8",
         )
 
-    dropped_from_load: list[str] = []
-    loaded = load_messages(raw_dir, dropped_conversations=dropped_from_load)
+    pairs_from_load: list[dict] = []
+    loaded = load_messages(raw_dir, duplicate_pairs=pairs_from_load)
     assert sorted({m.conversation_id for m in loaded}) == ["card_003", "card_005"]
-    assert dropped_from_load == ["card_019"]
+    assert pairs_from_load == [{"kept": "card_003", "dropped": "card_019", "jaccard": 1.0}]
 
     out_dir = tmp_path / "out"
-    rc = cli_main(["--input", str(raw_dir), "--out", str(out_dir), "--no-llm"])
+    rc = cli_main(["--input", str(raw_dir), "--out", str(out_dir), "--no-llm", "--dedupe-threshold", "0.8"])
     assert rc == 0
     report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     assert report["conversations"] == 2
-    assert report["duplicate_conversations"] == {"count": 1, "ids": ["card_019"]}
+    assert report["duplicate_conversations"] == {
+        "count": 1,
+        "threshold": 0.8,
+        "pairs": [{"kept": "card_003", "dropped": "card_019", "jaccard": 1.0}],
+    }
+    assert set(report["near_duplicate_replies"]) == {
+        "clusters",
+        "samples_in_clusters",
+        "largest_cluster_sizes",
+        "short_replies_skipped",
+    }
+    assert report["near_duplicate_replies"]["clusters"] == 1
+    assert report["near_duplicate_replies"]["samples_in_clusters"] == 2
+    assert report["near_duplicate_replies"]["largest_cluster_sizes"] == [2]
+    assert report["near_duplicate_replies"]["short_replies_skipped"] == 1
     saved = [json.loads(line) for line in (out_dir / "samples.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert len(saved) == 3  # 样本层只统计不删除
     assert all(s["conversation_id"] != "card_019" for s in saved)
+
+
+def test_minhash_signature_reproducible_and_reply_stats():
+    text = "C:请问白云区站点现在招骑手吗\nS:在招的，带身份证过来面试就行"
+    shingles = char_ngrams(text)
+    sig1 = minhash_signature(shingles)
+    sig2 = minhash_signature(list(shingles))
+    assert len(sig1) == 128
+    assert sig1 == sig2
+    assert minhash_jaccard(sig1, sig2) == 1.0
+
+    # 样本层近似回复统计：只统计不删除、不输出回复文本、短回复跳过并计数
+    samples = [
+        {"messages": [{"role": "user", "content": "1"}, {"role": "assistant", "content": "您好，欢迎咨询广州天河站点专送骑手招聘，满单有新人补贴"}]},
+        {"messages": [{"role": "user", "content": "2"}, {"role": "assistant", "content": "您好，欢迎咨询广州天河站点专送骑手招聘，满单有新人补贴！"}]},
+        {"messages": [{"role": "user", "content": "3"}, {"role": "assistant", "content": "您好，欢迎咨询广州天河站点专送骑手招聘，满单有新人补贴。"}]},
+        {"messages": [{"role": "user", "content": "4"}, {"role": "assistant", "content": "电动车电池月卡两百九十九元无限次换电"}]},
+        {"messages": [{"role": "user", "content": "5"}, {"role": "assistant", "content": "好的"}]},
+        {"messages": [{"role": "user", "content": "6"}, {"role": "assistant", "content": "收到 嗯"}]},
+    ]
+    stats = near_duplicate_replies_stats(samples, threshold=0.8)
+    assert stats == {
+        "clusters": 1,
+        "samples_in_clusters": 3,
+        "largest_cluster_sizes": [3],
+        "short_replies_skipped": 2,
+    }
+    assert "您好" not in json.dumps(stats, ensure_ascii=False)

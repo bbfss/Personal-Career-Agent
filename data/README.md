@@ -18,7 +18,7 @@
 ### ① 读取（`data/ingest.py`）
 
 - 读取上述输入并统一为消息流，按 `(conversation_id, time)` 排序。
-- 按 `conversation_id` 做整段去重：若两个会话按顺序的 `(role, text)` 列表完全相同，仅保留排序靠前的会话、丢弃其余（不做部分重叠合并），被丢弃的会话 ID 与数量记入 `report.json` 的 `duplicate_conversations`。
+- 按 `conversation_id` 做**字符 5-gram + MinHash（128 哈希）近似去重**：将每段会话按顺序拼接带角色前缀（`C:`/`S:`）的消息文本，去掉空白后取字符 5-gram 集合并计算固定种子 128 维 MinHash 签名；估计 Jaccard `>= 0.8`（可通过 `--dedupe-threshold` 调整）视为重复并用并查集合并，每簇保留消息条数最多的会话（条数相同时保留 `conversation_id` 排序靠前者）。去重结果（`count`、`threshold`、`pairs`）记入 `report.json` 的 `duplicate_conversations`。
 - 系统消息、撤回消息、拍一拍始终丢弃；图片、语音、视频、表情包、文件、链接、转账等非文字消息默认保留为 `[图片]` 等占位符（去掉路径和标题），传 `--text-only` 则整条丢弃。
 - 单条气泡内部的排版换行保留为普通 `\n`。
 
@@ -35,7 +35,7 @@
   - `messages[1:-1]` 为上下文（客户=`user`，员工=`assistant`），取同对话内最近 `max_context_turns`（默认 `6`）个回合（不按字数裁剪），去掉 `system` 后开头连续的 `assistant` 轮，保证第二条消息必为 `user`；
   - `messages[-1]` 为待评价的员工回复（`assistant`），同回合多气泡仍用 `<sep>` 连接。
 - **过滤条件**：纯媒体占位回合、前面没有客户发言（或去掉开头员工回合后上下文为空）的回合不生成样本。
-- **去重与限额**：按 `[最后一条上下文文本, 员工回复]` 的 SHA-256 前 16 位去重；随后按 `--max-per-conversation`（默认 `1000`，`0` 为不限）对超限会话随机抽样，避免单个联系人主导人设。
+- **去重与限额**：按 `[最后一条上下文文本, 员工回复]` 的 SHA-256 前 16 位去重；随后按 `--max-per-conversation`（默认 `1000`，`0` 为不限）对超限会话随机抽样，避免单个联系人主导人设。脱敏后对每条样本的最后一条 `assistant` 回复做同样的字符 5-gram + MinHash 128 近似重复聚类统计（暂只统计、不删除，去空白不足 5 字的短回复跳过计数），写入 `report.json` 的 `near_duplicate_replies`。
 
 ### ④ 脱敏（`data/redact.py`）
 
@@ -112,7 +112,7 @@ with Path("data/out/<名称>/samples.jsonl").open(encoding="utf-8") as f:
 | `examples.jsonl` | 动态示范库（与 `samples.jsonl` 相同结构） |
 | `playbook_draft.md` | 同类出现 ≥2 次的处理规则草稿（启用 LLM 且有规则时生成，人工审核后并入 `playbook.md`） |
 | `new_intents.json` | `add_more_intention == 1` 的新增意图及出现次数汇总（启用 LLM 时生成） |
-| `report.json` | 消息数、会话数、重复会话去重统计（`duplicate_conversations`）、样本数、脱敏统计、打分分布、`sft_ready` 计数、新意图汇总及模型用量 |
+| `report.json` | 消息数、会话数、会话层近似去重统计（`duplicate_conversations`：字符 5-gram + MinHash 128，默认阈值 `0.8`，保留消息更多者）、样本数、样本层回复近似重复统计（`near_duplicate_replies`，暂只统计不删除）、脱敏统计、打分分布、`sft_ready` 计数、新意图汇总及模型用量 |
 | `llm_cache/` | 按请求内容哈希的 LLM 响应缓存，重跑不重复计费 |
 
 ## 用法命令
@@ -142,7 +142,7 @@ export LLM_MODEL=<模型名>
   --workers 8
 ```
 
-常用可选参数：`--text-only`（丢弃所有非文字占位消息）。
+常用可选参数：`--text-only`（丢弃所有非文字占位消息）、`--dedupe-threshold`（会话近似去重与回复近似统计的 MinHash Jaccard 阈值，默认 `0.8`）。
 
 ## 隐私约束
 

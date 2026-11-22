@@ -18,7 +18,13 @@ from collections import Counter
 from pathlib import Path
 
 from . import persona
-from .ingest import SFT_SYSTEM, load_messages, segment
+from .ingest import (
+    DEFAULT_DEDUPE_THRESHOLD,
+    SFT_SYSTEM,
+    load_messages,
+    near_duplicate_replies_stats,
+    segment,
+)
 from .llm import LLM, LLMError
 from .redact import Redactor
 from .score import DEFAULT_INTENTS_PATH, load_intents, score_all, summarize_new_intents
@@ -60,12 +66,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--text-only", action="store_true", help="丢弃图片、语音、表情包等非文字消息（默认保留为占位符）")
     ap.add_argument("--max-per-conversation", type=int, default=1000, help="每个会话最多保留的样本数，0 为不限")
+    ap.add_argument(
+        "--dedupe-threshold",
+        type=float,
+        default=DEFAULT_DEDUPE_THRESHOLD,
+        help="会话近似去重与回复近似重复统计的 MinHash Jaccard 阈值（默认 0.8）",
+    )
     args = ap.parse_args(argv)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    dropped_conversations: list[str] = []
-    messages = load_messages(args.input, args.text_only, dropped_conversations=dropped_conversations)
+    duplicate_pairs: list[dict] = []
+    messages = load_messages(
+        args.input,
+        args.text_only,
+        dedupe_threshold=args.dedupe_threshold,
+        duplicate_pairs=duplicate_pairs,
+    )
     if not messages:
         print("没有读到消息，请检查输入格式", file=sys.stderr)
         return 1
@@ -74,12 +91,18 @@ def main(argv: list[str] | None = None) -> int:
     samples = cap_per_conversation(samples, args.max_per_conversation)
     redactor = Redactor(_lines(args.names), _lines(args.blocked))
     samples = redactor.apply(samples)
+    near_duplicate_replies = near_duplicate_replies_stats(samples, threshold=args.dedupe_threshold)
     report = {
         "messages": len(messages),
         "conversations": len({m.conversation_id for m in messages}),
-        "duplicate_conversations": {"count": len(dropped_conversations), "ids": dropped_conversations},
+        "duplicate_conversations": {
+            "count": len(duplicate_pairs),
+            "threshold": args.dedupe_threshold,
+            "pairs": duplicate_pairs,
+        },
         "segmented": segmented,
         "samples": len(samples),
+        "near_duplicate_replies": near_duplicate_replies,
         "redactions": redactor.counts,
     }
 
