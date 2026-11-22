@@ -83,6 +83,21 @@ export interface WikiEntry { path: string; title: string; category: string }
 export interface WikiDoc { path: string; meta: Record<string, unknown>; body: string }
 export interface WikiHit { path: string; title: string; snippet: string; score: number; meta: Record<string, unknown> }
 
+export interface SkillSummary {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  tools: string[];
+}
+
+export interface Skill extends SkillSummary {
+  body: string;
+}
+
+export type SkillPatch = Partial<Omit<Skill, "id">>;
+export type SkillCreate = SkillPatch & { name: string; id?: string };
+
 export interface JsonSchema {
   type?: string | string[];
   description?: string;
@@ -106,6 +121,7 @@ export interface ToolResult { ok: boolean; result?: unknown; error?: string }
 export type ServerEvent =
   | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }
+  | { type: "skill"; skill_id: string; deleted?: boolean; contact_id?: never }
   | { type: "message"; message: Message; unread?: number }
   | { type: "agent_turn"; contact_id: string; active: boolean }
   | { type: "conversation"; contact_id: string; status?: ConvStatus; unread?: number; agent_id?: string | null; [k: string]: unknown }
@@ -128,6 +144,7 @@ export interface AgentSettings {
   default: boolean;
   model: AgentModel;
   tools: string[];
+  skills: string[] | null;
   channels: string[];
 }
 

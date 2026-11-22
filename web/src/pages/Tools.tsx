@@ -1,30 +1,43 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Globe, Mail, MapPin, MessagesSquare, Play, Plug, Plus, Search, Server, Users, type LucideIcon } from "lucide-react";
+import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Globe, Mail, MapPin, MessagesSquare, Play, Plug, Plus, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
 import { absUrl, api, isMock, useConvStore, type AgentSummary, type JsonSchema, type McpSettings, type Plugin, type PluginTool, type ToolResult } from "../core";
 import { usePlugins } from "../management";
 import { cx, Empty, errText, go, href, Modal, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 
-const CATEGORIES = [
+export type ToolSection = "channels" | "mcp" | "plugins";
+
+const PLUGIN_CATEGORIES = [
   ["all", "全部"], ["enabled", "已启用"], ["knowledge", "知识"], ["rider", "骑手"],
-  ["communication", "沟通"], ["map", "地图"], ["calendar", "日历"], ["email", "邮箱"],
-  ["channel", "渠道"], ["mcp", "MCP"],
+  ["communication", "沟通"], ["workflow", "流程"], ["map", "地图"], ["calendar", "日历"], ["email", "邮箱"],
 ] as const;
-const DIRECTORY_ENTRIES: Plugin[] = [
-  ["web-channel", "网页会话", "channel", "接收来自网页的骑手消息。", "enabled"],
-  ["qq-channel", "QQ", "channel", "QQ 消息渠道尚未接入。", "disabled"],
-  ["wechat-channel", "微信", "channel", "微信消息渠道尚未接入。", "disabled"],
-  ["models", "模型服务", "model", "为 AI 员工配置模型与 LoRA。", "enabled"],
+
+const CHANNEL_FALLBACKS: Plugin[] = [
+  ["web-channel", "网页会话", "channel", "接收和发送网页控制台的骑手会话消息。", "enabled"],
+  ["qq-channel", "QQ", "channel", "QQ 消息渠道。开发中。", "disabled"],
+  ["wechat-channel", "微信", "channel", "微信消息渠道。开发中。", "disabled"],
 ].map(([id, name, category, description, status]) => ({
   id, name, category, description, status: status as Plugin["status"],
-  icon: "", version: "", kind: "builtin", auth: "none", config_schema: [], config: {}, tools: [],
+  icon: "", version: "1.0", kind: id === "web-channel" ? "builtin" : "connector", auth: "none", config_schema: [], config: {}, tools: [],
 }));
+
+const SECTION_META: Record<ToolSection, { title: string; empty: string; search: string; icon: LucideIcon }> = {
+  channels: { title: "渠道", empty: "暂无渠道", search: "搜索渠道…", icon: Globe },
+  mcp: { title: "MCP", empty: "尚未添加 MCP 服务器", search: "搜索 MCP 服务器或工具…", icon: Workflow },
+  plugins: { title: "插件", empty: "暂无插件", search: "搜索插件或工具…", icon: Plug },
+};
 
 const ICONS: Record<string, LucideIcon> = {
   knowledge: BookOpen, rider: Users, communication: MessagesSquare, map: MapPin,
-  calendar: CalendarDays, email: Mail, channel: Globe, model: Server, mcp: Plug, workflow: MessagesSquare,
+  calendar: CalendarDays, email: Mail, channel: Globe, model: Server, mcp: Workflow, workflow: MessagesSquare,
 };
 const STATUS = { enabled: "已启用", disabled: "未启用", needs_auth: "需要授权", error: "出错" };
+
+export function sectionOfPlugin(p: Plugin): ToolSection {
+  if (p.kind === "mcp") return "mcp";
+  if (p.category === "channel") return "channels";
+  return "plugins";
+}
 
 const typeOf = (s: JsonSchema): string => {
   const t = Array.isArray(s.type) ? s.type.find((x) => x !== "null") : s.type;
@@ -48,67 +61,169 @@ function PluginStatus({ status }: { status: Plugin["status"] }) {
   </span>;
 }
 
-export default function Tools({ routeId, agents }: { routeId?: string; agents: AgentSummary[] }) {
+export default function Tools({ section = "plugins", routeId, agents }: { section?: ToolSection; routeId?: string; agents: AgentSummary[] }) {
   const { plugins: remote, error, reload } = usePlugins();
-  const supplemental = remote ? DIRECTORY_ENTRIES.filter((p) => !remote.some((other) => other.id === p.id || p.category === "model" && other.category === "model")) : [];
-  const plugins = remote && [...remote, ...supplemental];
+  const supplemental = remote ? CHANNEL_FALLBACKS.filter((p) => !remote.some((other) => other.id === p.id)) : [];
+  const allPlugins = remote && [...remote, ...supplemental];
   const directoryOnly = (plugin: Plugin) => supplemental.some((p) => p.id === plugin.id);
+
   const [filter, setFilter] = useState<string>("all");
   const [q, setQ] = useState("");
   const [add, setAdd] = useState(false);
-  const current = plugins?.find((p) => p.id === routeId) ?? plugins?.find((p) => p.tools.some((t) => t.name === routeId));
-  if (current) return <PluginDetail key={current.id} plugin={current} agents={agents} reload={reload} directoryOnly={directoryOnly(current)} openTool={current.id !== routeId ? routeId : undefined} />;
+
+  const current = allPlugins?.find((p) => p.id === routeId) ?? allPlugins?.find((p) => p.tools.some((t) => t.name === routeId));
+  if (current) {
+    return (
+      <PluginDetail
+        key={current.id}
+        plugin={current}
+        section={sectionOfPlugin(current)}
+        agents={agents}
+        reload={reload}
+        directoryOnly={directoryOnly(current)}
+        openTool={current.id !== routeId ? routeId : undefined}
+      />
+    );
+  }
+
+  const meta = SECTION_META[section];
+  const SectionIcon = meta.icon;
+  const scoped = allPlugins?.filter((p) => p.category !== "model" && sectionOfPlugin(p) === section);
   const keyword = q.trim().toLowerCase();
-  const filtered = plugins?.filter((p) => {
+  const filtered = scoped?.filter((p) => {
     const category = p.category === "mail" ? "email" : p.category === "messaging" ? "communication" : p.category;
-    return (filter === "all" || filter === category || filter === "calendar" && p.id === "outlook" || filter === "mcp" && p.kind === "mcp" || filter === "enabled" && p.status === "enabled") &&
-      (!keyword || [p.name, p.description, ...p.tools.map((t) => t.name)].join(" ").toLowerCase().includes(keyword));
+    const matchCategory = section !== "plugins"
+      || filter === "all"
+      || filter === category
+      || (filter === "calendar" && p.id === "outlook")
+      || (filter === "enabled" && p.status === "enabled");
+    const matchKeyword = !keyword || [p.name, p.description, String(p.config.url ?? ""), String(p.config.command ?? ""), ...p.tools.map((t) => t.name)].join(" ").toLowerCase().includes(keyword);
+    return matchCategory && matchKeyword;
   });
-  return <div className="h-full overflow-y-auto">
-    <div className="page-content page-wide">
-      <header className="page-heading">
-        <h1>插件</h1>
-        <button className="btn-outline" onClick={() => setAdd(true)}><Plus className="h-4 w-4" />添加 MCP 服务器</button>
-      </header>
-      <div className="plugin-toolbar">
-        <label className="relative block w-full sm:w-64">
-          <Search className="search-icon" />
-          <input type="search" name="plugin-search" className="input pl-8" aria-label="搜索插件" placeholder="搜索插件…" value={q} onChange={(e) => setQ(e.target.value)} />
-        </label>
-        <div className="flex flex-wrap gap-1" role="group" aria-label="插件类别">
-          {CATEGORIES.map(([key, label]) => <button className={cx("filter-button", filter === key && "filter-active")} key={key}
-            aria-pressed={filter === key} onClick={() => setFilter(key)}>{label}</button>)}
-        </div>
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="page-content page-wide">
+        <header className="page-heading">
+          <h1>{meta.title}</h1>
+          {section === "mcp" && (
+            <button type="button" className="btn-primary" onClick={() => setAdd(true)}>
+              <Plus className="h-4 w-4" />
+              添加 MCP 服务
+            </button>
+          )}
+        </header>
+
+        {(section === "plugins" || (scoped && scoped.length > 0)) && (
+          <div className="plugin-toolbar">
+            <label className="relative block w-full sm:w-64">
+              <Search className="search-icon" />
+              <input
+                type="search"
+                name={`${section}-search`}
+                className="input pl-8"
+                aria-label={meta.search}
+                placeholder={meta.search}
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+            </label>
+            {section === "plugins" && (
+              <div className="flex flex-wrap gap-1" role="group" aria-label="插件类别">
+                {PLUGIN_CATEGORIES.map(([key, label]) => (
+                  <button
+                    type="button"
+                    className={cx("filter-button", filter === key && "filter-active")}
+                    key={key}
+                    aria-pressed={filter === key}
+                    onClick={() => setFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {error ? (
+          <p role="alert" className="text-danger">{error} <button className="btn-outline" onClick={reload}>重试</button></p>
+        ) : !filtered ? (
+          <Spinner />
+        ) : routeId ? (
+          <Empty title={`未找到${meta.title}`}>
+            <a className="btn-outline" href={href(section)}>返回{meta.title}</a>
+          </Empty>
+        ) : !filtered.length ? (
+          <Empty icon={<SectionIcon className="h-6 w-6" />} title={keyword || (section === "plugins" && filter !== "all") ? `没有匹配的${meta.title}` : meta.empty}>
+            {section === "mcp" && !keyword && (
+              <button type="button" className="btn-primary mt-1" onClick={() => setAdd(true)}>
+                <Plus className="h-4 w-4" />
+                添加 MCP 服务
+              </button>
+            )}
+          </Empty>
+        ) : (
+          <ul className="plugin-grid">
+            {filtered.map((p) => {
+              const mcpMeta = p.kind === "mcp"
+                ? (p.config.transport === "http" ? `HTTP · ${String(p.config.url ?? "")}` : `stdio · ${String(p.config.command ?? "")}`)
+                : "";
+              return (
+                <li key={p.id} className="plugin-card">
+                  <div className="flex items-center gap-3">
+                    <PluginIcon plugin={p} />
+                    <h2 className="min-w-0 flex-1 truncate font-semibold" title={p.name}>
+                      <a className="plugin-card-link" href={href(section, p.id)}>{p.name}</a>
+                    </h2>
+                    {!directoryOnly(p) && <PluginAction plugin={p} section={section} reload={reload} compact />}
+                  </div>
+                  <p className={cx("line-clamp-2 text-[13px] leading-5 text-muted", mcpMeta && "font-mono text-2xs")}>
+                    {mcpMeta || p.description}
+                  </p>
+                  <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
+                    <PluginStatus status={p.status} />
+                    {p.kind === "mcp" ? (
+                      <span className="text-2xs text-muted">{p.tools.length} 个工具</span>
+                    ) : p.tools.length > 0 ? (
+                      <span className="text-2xs text-muted">
+                        {p.tools.length} 个工具{p.status === "needs_auth" && " · 授权后可用"}
+                      </span>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
-      {error ? <p role="alert" className="text-danger">{error} <button className="btn-outline" onClick={reload}>重试</button></p>
-        : !filtered ? <Spinner />
-        : routeId ? <Empty title="未找到插件"><a className="btn-outline" href={href("plugins")}>返回插件</a></Empty>
-        : !filtered.length ? <Empty icon={<Plug />} title={keyword || filter !== "all" ? "没有匹配的插件" : "暂无插件"} />
-        : <ul className="plugin-grid">{filtered.map((p) => <li key={p.id} className="plugin-card">
-          <div className="flex items-center gap-3">
-            <PluginIcon plugin={p} />
-            <h2 className="min-w-0 flex-1 truncate font-semibold" title={p.name}><a className="plugin-card-link" href={href("plugins", p.id)}>{p.name}</a></h2>
-            {p.category === "model" ? <a className="btn-outline relative z-10" href={href("models")}>管理</a>
-              : !directoryOnly(p) && <PluginAction plugin={p} reload={reload} compact />}
-          </div>
-          <p className="line-clamp-2 text-[13px] leading-5 text-muted">{p.description}</p>
-          <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
-            <PluginStatus status={p.status} />
-            {p.tools.length > 0 && <span className="text-2xs text-muted">
-              {p.tools.length} 个工具{p.status === "needs_auth" && " · 授权后可用"}
-            </span>}
-          </div>
-        </li>)}</ul>}
+      {add && <AddMcp onClose={() => setAdd(false)} reload={reload} />}
     </div>
-    {add && <AddMcp onClose={() => setAdd(false)} reload={reload} />}
-  </div>;
+  );
 }
 
-function PluginAction({ plugin, reload, compact }: { plugin: Plugin; reload: () => Promise<void>; compact?: boolean }) {
+function PluginAction({
+  plugin,
+  section,
+  reload,
+  compact,
+}: {
+  plugin: Plugin;
+  section: ToolSection;
+  reload: () => Promise<void>;
+  compact?: boolean;
+}) {
   const [busy, setBusy] = useState(false);
   const [disconnect, setDisconnect] = useState(false);
   const enabled = plugin.status === "enabled";
-  const run = async (action: "enable" | "disable" | "connect" | "disconnect") => {
+  const needsConfig = plugin.auth !== "none" && plugin.config_schema.some((f) => f.required && (plugin.config[f.name] == null || plugin.config[f.name] === ""));
+
+  const openConfig = () => {
+    if (compact) go(section, plugin.id);
+    else document.getElementById("plugin-configuration")?.querySelector<HTMLInputElement>("input")?.focus();
+  };
+
+  const run = async (action: "enable" | "disable" | "connect" | "disconnect" | "reconnect") => {
     if (busy) return;
     setBusy(true);
     try {
@@ -117,7 +232,7 @@ function PluginAction({ plugin, reload, compact }: { plugin: Plugin; reload: () 
         const { auth_url } = await api.connectPlugin(plugin.id);
         if (isMock()) {
           void reload();
-          go("plugins", plugin.id);
+          go(section, plugin.id);
           return;
         }
         const url = new URL(auth_url, location.href);
@@ -126,10 +241,11 @@ function PluginAction({ plugin, reload, compact }: { plugin: Plugin; reload: () 
         else location.assign(url.href);
         return;
       }
-      if (action === "enable") await api.enablePlugin(plugin.id);
+      if (action === "enable" || action === "reconnect") await api.enablePlugin(plugin.id);
       if (action === "disable") await api.disablePlugin(plugin.id);
       if (action === "disconnect") await api.disconnectPlugin(plugin.id);
       await reload();
+      if (action === "reconnect") toast("已重新连接", "ok");
       setDisconnect(false);
     } catch (e) {
       toast(errText(e), "error");
@@ -137,91 +253,344 @@ function PluginAction({ plugin, reload, compact }: { plugin: Plugin; reload: () 
       setBusy(false);
     }
   };
-  const openConfig = () => {
-    if (compact) go("plugins", plugin.id);
-    else document.getElementById("plugin-configuration")?.querySelector<HTMLInputElement>("input")?.focus();
-  };
-  const needsConfig = plugin.auth !== "none" && plugin.config_schema.some((f) => f.required && (plugin.config[f.name] == null || plugin.config[f.name] === ""));
+
   if (plugin.kind === "connector" && plugin.auth === "none" && !enabled) {
-    return <button className="btn-outline relative z-10" disabled title="渠道尚未接入" aria-label={`连接 ${plugin.name}（尚未接入）`}>连接</button>;
+    return <button type="button" className="btn-outline relative z-10" disabled title="渠道尚未接入" aria-label={`连接 ${plugin.name}（尚未接入）`}>开发中</button>;
+  }
+  if (compact && plugin.id === "web-channel") {
+    return <span className="quiet-badge relative z-10">内置</span>;
   }
   if (compact && (plugin.auth === "none" || enabled)) {
-    return <div className="relative z-10"><Switch label={`启用 ${plugin.name}`} checked={enabled} disabled={busy} onChange={(on) => run(on ? "enable" : "disable")} /></div>;
+    return (
+      <div className="relative z-10 flex items-center gap-1.5">
+        {plugin.kind === "mcp" && plugin.status === "error" && (
+          <button
+            type="button"
+            className="icon-btn h-7 w-7"
+            onClick={() => run("reconnect")}
+            disabled={busy}
+            aria-label={`重连 ${plugin.name}`}
+            title="重连"
+          >
+            <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
+          </button>
+        )}
+        <Switch label={`启用 ${plugin.name}`} checked={enabled || plugin.status === "error"} disabled={busy} onChange={(on) => run(on ? "enable" : "disable")} />
+      </div>
+    );
   }
-  return <>
-    {plugin.auth === "oauth2" && enabled
-      ? <button className="btn-outline relative z-10" onClick={() => setDisconnect(true)} disabled={busy}>断开</button>
-      : plugin.auth === "oauth2" && plugin.account
-        ? <button className="btn-outline relative z-10" onClick={() => run("enable")} disabled={busy}>{busy && <Spinner />}启用</button>
-        : plugin.auth === "oauth2"
-          ? <button className="btn-outline relative z-10" onClick={() => run("connect")} disabled={busy} aria-label={`连接 ${plugin.name}`}>{busy && <Spinner />}连接</button>
-          : needsConfig
-            ? <button className="btn-outline relative z-10" onClick={openConfig} aria-label={`连接 ${plugin.name}`}>连接</button>
-            : <button className="btn-outline relative z-10" onClick={() => run(enabled ? "disable" : "enable")} disabled={busy}>{busy && <Spinner />}{enabled ? "停用" : plugin.auth === "api_key" ? "连接" : "启用"}</button>}
-    <Modal open={disconnect} title={`断开「${plugin.name}」？`} onClose={() => !busy && setDisconnect(false)}>
-      <p className="text-muted">断开后，员工将无法使用此账号提供的工具。</p>
-      <div className="mt-4 flex justify-end gap-2"><button className="btn-ghost" onClick={() => setDisconnect(false)} disabled={busy}>取消</button><button className="btn-danger" onClick={() => run("disconnect")} disabled={busy}>{busy && <Spinner />}确认断开</button></div>
-    </Modal>
-  </>;
+  if (plugin.id === "web-channel") {
+    return <span className="quiet-badge">内置常驻</span>;
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {plugin.kind === "mcp" && (enabled || plugin.status === "error") && (
+        <button type="button" className="btn-outline" onClick={() => run("reconnect")} disabled={busy}>
+          <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
+          重连
+        </button>
+      )}
+      {plugin.auth === "oauth2" && enabled ? (
+        <button type="button" className="btn-outline relative z-10" onClick={() => setDisconnect(true)} disabled={busy}>断开</button>
+      ) : plugin.auth === "oauth2" && plugin.account ? (
+        <button type="button" className="btn-outline relative z-10" onClick={() => run("enable")} disabled={busy}>{busy && <Spinner />}启用</button>
+      ) : plugin.auth === "oauth2" ? (
+        <button type="button" className="btn-outline relative z-10" onClick={() => run("connect")} disabled={busy} aria-label={`连接 ${plugin.name}`}>{busy && <Spinner />}连接</button>
+      ) : needsConfig ? (
+        <button type="button" className="btn-outline relative z-10" onClick={openConfig} aria-label={`配置 ${plugin.name}`}>配置</button>
+      ) : (
+        <button type="button" className="btn-outline relative z-10" onClick={() => run(enabled || plugin.status === "error" ? "disable" : "enable")} disabled={busy}>
+          {busy && <Spinner />}
+          {enabled || plugin.status === "error" ? "停用" : plugin.auth === "api_key" ? "启用" : "启用"}
+        </button>
+      )}
+      <Modal open={disconnect} title={`断开「${plugin.name}」？`} onClose={() => !busy && setDisconnect(false)}>
+        <p className="text-muted">断开后，员工将无法使用此账号提供的工具。</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button type="button" className="btn-ghost" onClick={() => setDisconnect(false)} disabled={busy}>取消</button>
+          <button type="button" className="btn-danger" onClick={() => run("disconnect")} disabled={busy}>{busy && <Spinner />}确认断开</button>
+        </div>
+      </Modal>
+    </div>
+  );
 }
 
-function PluginDetail({ plugin, agents, reload, openTool, directoryOnly }: { plugin: Plugin; agents: AgentSummary[]; reload: () => Promise<void>; openTool?: string; directoryOnly: boolean }) {
+function PluginDetail({
+  plugin,
+  section,
+  agents,
+  reload,
+  openTool,
+  directoryOnly,
+}: {
+  plugin: Plugin;
+  section: ToolSection;
+  agents: AgentSummary[];
+  reload: () => Promise<void>;
+  openTool?: string;
+  directoryOnly: boolean;
+}) {
   const [remove, setRemove] = useState(false);
   const [busy, setBusy] = useState(false);
-  return <div className="h-full overflow-y-auto">
-    <div className="page-content settings-form">
-      <a className="btn-ghost -ml-2 self-start" href={href("plugins")}><ArrowLeft className="h-4 w-4" />插件</a>
-      <header className="flex flex-wrap items-start gap-3">
-        <PluginIcon plugin={plugin} />
-        <div className="min-w-0 flex-1">
-          <h1 className="text-2xl font-semibold break-words">{plugin.name}</h1>
-          <p className="mt-1 text-[13px] text-muted">{plugin.description}</p>
-          <div className="mt-2"><PluginStatus status={plugin.status} /></div>
-        </div>
-        {plugin.category === "model" ? <a className="btn-primary" href={href("models")}>管理模型服务</a>  : !directoryOnly && <PluginAction plugin={plugin} reload={reload} />}
-      </header>
-      {plugin.error && <p className="text-danger" role="alert">{plugin.error}</p>}
-      {plugin.auth === "oauth2" && plugin.account && <section><h2>已连接的账号</h2><p className="break-words text-muted">{plugin.account}</p></section>}
-      {plugin.config_schema.length > 0 && <PluginConfiguration plugin={plugin} reload={reload} />}
-      {plugin.tools.length > 0 && <section>
-        <h2>提供的工具</h2>
-        <div className="divide-y divide-line">
-          {plugin.tools.map((tool) => {
-            const available = tool.available ?? plugin.status === "enabled";
-            const users = agents.filter((a) => a.enabled && (a.tools.includes(tool.name) || a.tools.length === 0));
-            return <details className="group" key={tool.name} open={openTool === tool.name ? true : undefined}>
-              <summary className="flex cursor-pointer list-none items-start gap-3 py-3 [&::-webkit-details-marker]:hidden">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2"><span className="break-all font-mono font-medium" translate="no">{tool.name}</span>
-                    {tool.writes && <span className="quiet-badge">写操作</span>}</div>
-                  <p className="mt-1 text-[13px] text-muted">{tool.description}</p>
-                  <p className="mt-1 text-2xs text-muted">{!available
-                    ? plugin.status === "needs_auth" ? "授权后可用" : "启用后可用"
-                    : users.length ? users.map((a) => a.name).join("、") : "未分配给员工"}</p>
-                </div>
-                <ChevronDown className="mt-1 h-4 w-4 shrink-0 text-faint group-open:rotate-180" />
-              </summary>
-              {available ? <ToolRunner tool={tool} />
-                : <pre aria-label="参数" className="mb-3 max-h-48 overflow-auto rounded-md bg-sunken p-3 text-2xs">{JSON.stringify(tool.parameters, null, 2)}</pre>}
-            </details>;
-          })}
-        </div>
-      </section>}
-      {plugin.kind === "mcp" && <section className="flex items-center justify-between gap-3"><h2>删除 MCP 服务器</h2><button className="btn-outline text-danger" onClick={() => setRemove(true)}>删除</button></section>}
-    </div>
-    <Modal open={remove} title={`删除「${plugin.name}」？`} onClose={() => !busy && setRemove(false)}>
-      <p className="text-muted">删除后，此服务器的配置和工具将从插件目录移除。</p>
-      <div className="mt-4 flex justify-end gap-2">
-        <button className="btn-ghost" disabled={busy} onClick={() => setRemove(false)}>取消</button>
-        <button className="btn-danger" disabled={busy} onClick={async () => {
-          setBusy(true);
-          try { await api.deletePlugin(plugin.id); go("plugins"); void reload(); toast("MCP 服务器已删除", "ok"); }
-          catch (e) { toast(errText(e), "error"); }
-          finally { setBusy(false); }
-        }}>{busy && <Spinner />}确认删除</button>
+  const sectionTitle = SECTION_META[section].title;
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="page-content settings-form">
+        <a className="btn-ghost -ml-2 self-start" href={href(section)}>
+          <ArrowLeft className="h-4 w-4" />
+          {sectionTitle}
+        </a>
+        <header className="flex flex-wrap items-start gap-3">
+          <PluginIcon plugin={plugin} />
+          <div className="min-w-0 flex-1">
+            <h1 className="break-words text-2xl font-semibold">{plugin.name}</h1>
+            <p className="mt-1 text-[13px] text-muted">{plugin.description}</p>
+            <div className="mt-2"><PluginStatus status={plugin.status} /></div>
+          </div>
+          {!directoryOnly && <PluginAction plugin={plugin} section={section} reload={reload} />}
+        </header>
+        {plugin.error && <p className="text-danger" role="alert">{plugin.error}</p>}
+        {plugin.auth === "oauth2" && plugin.account && (
+          <section>
+            <h2>已连接账号</h2>
+            <p className="break-words text-muted">{plugin.account}</p>
+          </section>
+        )}
+        {plugin.kind === "mcp" && <McpConfiguration plugin={plugin} reload={reload} />}
+        {plugin.config_schema.length > 0 && <PluginConfiguration plugin={plugin} reload={reload} />}
+        {(plugin.tools.length > 0 || plugin.kind === "mcp") && (
+          <section>
+            <h2>提供的工具</h2>
+            {plugin.tools.length === 0 ? (
+              <p className="text-[13px] text-muted">
+                {plugin.status === "disabled" ? "启用后自动读取服务器暴露的工具。" : "暂未发现可用工具。"}
+              </p>
+            ) : (
+              <div className="divide-y divide-line">
+                {plugin.tools.map((tool) => {
+                  const available = tool.available ?? plugin.status === "enabled";
+                  const users = agents.filter((a) => a.enabled && (a.tools.includes(tool.name) || a.tools.length === 0));
+                  return (
+                    <details className="group" key={tool.name} open={openTool === tool.name ? true : undefined}>
+                      <summary className="flex cursor-pointer list-none items-start gap-3 py-3 [&::-webkit-details-marker]:hidden">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="break-all font-mono font-medium" translate="no">{tool.name}</span>
+                            {tool.writes && <span className="quiet-badge">写操作</span>}
+                          </div>
+                          <p className="mt-1 text-[13px] text-muted">{tool.description}</p>
+                          <p className="mt-1 text-2xs text-muted">
+                            {!available
+                              ? plugin.status === "needs_auth" ? "授权后可用" : "启用后可用"
+                              : users.length ? users.map((a) => a.name).join("、") : "未分配给员工"}
+                          </p>
+                        </div>
+                        <ChevronDown className="mt-1 h-4 w-4 shrink-0 text-faint group-open:rotate-180" />
+                      </summary>
+                      {available ? (
+                        <ToolRunner tool={tool} />
+                      ) : (
+                        <pre aria-label="参数" className="mb-3 max-h-48 overflow-auto rounded-md bg-sunken p-3 text-2xs">
+                          {JSON.stringify(tool.parameters, null, 2)}
+                        </pre>
+                      )}
+                    </details>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+        {plugin.kind === "mcp" && (
+          <section className="flex-row items-center justify-between gap-3">
+            <h2>删除服务器</h2>
+            <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除</button>
+          </section>
+        )}
       </div>
-    </Modal>
-  </div>;
+      <Modal open={remove} title={`删除「${plugin.name}」？`} onClose={() => !busy && setRemove(false)}>
+        <p className="text-muted">删除后，此 MCP 服务器的连接配置和工具将移除。</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button type="button" className="btn-ghost" disabled={busy} onClick={() => setRemove(false)}>取消</button>
+          <button
+            type="button"
+            className="btn-danger"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await api.deletePlugin(plugin.id);
+                go("mcp");
+                void reload();
+                toast("MCP 服务器已删除", "ok");
+              } catch (e) {
+                toast(errText(e), "error");
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy && <Spinner />}
+            确认删除
+          </button>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+function parseEnvLines(raw: string): { env?: Record<string, string>; error?: string } {
+  const env: Record<string, string> = {};
+  for (const line of raw.split("\n").filter((s) => s.trim())) {
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trimStart());
+    if (!match) return { error: "环境变量请每行输入一个 NAME=value" };
+    env[match[1]] = match[2];
+  }
+  return { env };
+}
+
+function McpConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Promise<void> }) {
+  const initialTransport = plugin.config.transport === "http" ? "http" : "stdio";
+  const initialArgs = Array.isArray(plugin.config.args) ? plugin.config.args.map(String).join("\n") : "";
+  const [name, setName] = useState(plugin.name);
+  const [transport, setTransport] = useState<McpSettings["transport"]>(initialTransport);
+  const [url, setUrl] = useState(String(plugin.config.url ?? ""));
+  const [command, setCommand] = useState(String(plugin.config.command ?? ""));
+  const [args, setArgs] = useState(initialArgs);
+  const [envText, setEnvText] = useState("");
+  const [clearEnv, setClearEnv] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const hasSavedEnv = plugin.config.env === "***";
+  const dirty = name.trim() !== plugin.name
+    || transport !== initialTransport
+    || (transport === "http" ? url.trim() !== String(plugin.config.url ?? "") : (command.trim() !== String(plugin.config.command ?? "") || args !== initialArgs || envText.trim() !== "" || clearEnv));
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    if (!name.trim()) return setError("请输入服务器名称");
+    const patch: Record<string, unknown> = { name: name.trim(), transport };
+    if (transport === "http") {
+      if (!url.trim()) return setError("请输入服务器 URL");
+      patch.url = url.trim();
+    } else {
+      if (!command.trim()) return setError("请输入启动命令");
+      patch.command = command.trim();
+      patch.args = args.split("\n").map((s) => s.trim()).filter(Boolean);
+      if (clearEnv) patch.env = "";
+      else if (envText.trim()) {
+        const parsed = parseEnvLines(envText);
+        if (parsed.error) return setError(parsed.error);
+        patch.env = parsed.env;
+      }
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await api.patchPlugin(plugin.id, patch);
+      setEnvText("");
+      setClearEnv(false);
+      await reload();
+      toast("MCP 配置已保存", "ok");
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section id="plugin-configuration">
+      <h2>连接配置</h2>
+      <form className="flex flex-col gap-4" onSubmit={submit}>
+        <div className="grid gap-4 sm:grid-cols-[1fr_200px]">
+          <Field label="名称" required>
+            <input className="input" name="mcp-name" required autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />
+          </Field>
+          <Field label="传输方式">
+            <select className="input" name="transport" value={transport} onChange={(e) => setTransport(e.target.value as McpSettings["transport"])}>
+              <option value="stdio">本地进程（stdio）</option>
+              <option value="http">Streamable HTTP</option>
+            </select>
+          </Field>
+        </div>
+        {transport === "http" ? (
+          <Field label="服务器 URL" required>
+            <input
+              type="url"
+              name="url"
+              required
+              spellCheck={false}
+              autoComplete="off"
+              className="input font-mono"
+              placeholder="https://example.com/mcp"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+            />
+          </Field>
+        ) : (
+          <>
+            <Field label="启动命令" required>
+              <input
+                name="command"
+                required
+                autoComplete="off"
+                spellCheck={false}
+                className="input font-mono"
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+              />
+            </Field>
+            <Field label="参数（每行一个）">
+              <textarea
+                name="args"
+                rows={2}
+                autoComplete="off"
+                spellCheck={false}
+                className="input h-auto py-2 font-mono"
+                value={args}
+                onChange={(e) => setArgs(e.target.value)}
+              />
+            </Field>
+            <Field label={`环境变量（每行 NAME=value）· ${hasSavedEnv ? "已配置" : "未配置"}`}>
+              <textarea
+                name="env"
+                rows={2}
+                autoComplete="off"
+                spellCheck={false}
+                disabled={clearEnv}
+                placeholder={hasSavedEnv ? "留空保持原配置，填写则覆盖" : "KEY=value"}
+                className="input h-auto py-2 font-mono"
+                value={envText}
+                onChange={(e) => setEnvText(e.target.value)}
+              />
+            </Field>
+            {hasSavedEnv && (
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={clearEnv}
+                  onChange={(e) => {
+                    setClearEnv(e.target.checked);
+                    if (e.target.checked) setEnvText("");
+                  }}
+                />
+                保存时清空已配置的环境变量
+              </label>
+            )}
+          </>
+        )}
+        {error && <p className="text-danger" role="alert">{error}</p>}
+        <button className="btn-primary self-start" disabled={busy || !dirty}>
+          {busy && <Spinner />}
+          保存并重连
+        </button>
+      </form>
+    </section>
+  );
 }
 
 function PluginConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Promise<void> }) {
@@ -236,7 +605,7 @@ function PluginConfiguration({ plugin, reload }: { plugin: Plugin; reload: () =>
       await api.patchPlugin(plugin.id, fields);
       setFields({});
       await reload();
-      toast("插件配置已保存", "ok");
+      toast("配置已保存", "ok");
     } catch (e) { setError(errText(e)); }
     finally { setBusy(false); }
   };
@@ -281,13 +650,12 @@ function AddMcp({ onClose, reload }: { onClose: () => void; reload: () => Promis
       config.command = String(data.get("command") ?? "").trim();
       if (!config.command) return setError("请输入启动命令");
       config.args = String(data.get("args") ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
-      const env: Record<string, string> = {};
-      for (const line of String(data.get("env") ?? "").split("\n").filter((s) => s.trim())) {
-        const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trimStart());
-        if (!match) return setError("环境变量请每行输入一个 NAME=value");
-        env[match[1]] = match[2];
+      const rawEnv = String(data.get("env") ?? "");
+      if (rawEnv.trim()) {
+        const parsed = parseEnvLines(rawEnv);
+        if (parsed.error) return setError(parsed.error);
+        if (parsed.env && Object.keys(parsed.env).length) config.env = parsed.env;
       }
-      if (Object.keys(env).length) config.env = env;
     }
     setBusy(true);
     setError("");
@@ -295,25 +663,25 @@ function AddMcp({ onClose, reload }: { onClose: () => void; reload: () => Promis
       const plugin = await api.createMcp(config);
       await reload();
       onClose();
-      if (plugin?.id) go("plugins", plugin.id);
+      if (plugin?.id) go("mcp", plugin.id);
       toast("MCP 服务器已添加", "ok");
     } catch (e) { setError(errText(e)); }
     finally { setBusy(false); }
   };
-  return <Modal open onClose={() => !busy && onClose()} title="添加 MCP 服务器" width={520}>
+  return <Modal open onClose={() => !busy && onClose()} title="添加 MCP 服务" width={520}>
     <form onSubmit={submit} className="space-y-4">
-      <Field label="名称" required><input name="name" autoComplete="off" required className="input" /></Field>
+      <Field label="名称" required><input name="name" data-autofocus autoComplete="off" required className="input" /></Field>
       <Field label="传输方式"><select name="transport" className="input" value={transport} onChange={(e) => setTransport(e.target.value as McpSettings["transport"])}>
-        <option value="stdio">本地命令（stdio）</option><option value="http">HTTP</option>
+        <option value="stdio">本地进程（stdio）</option><option value="http">Streamable HTTP</option>
       </select></Field>
-      {transport === "http" ? <Field label="服务器 URL" required><input type="url" name="url" required spellCheck={false} autoComplete="off" className="input" placeholder="https://example.com/mcp" /></Field>
+      {transport === "http" ? <Field label="服务器 URL" required><input type="url" name="url" required spellCheck={false} autoComplete="off" className="input font-mono" placeholder="https://example.com/mcp" /></Field>
         : <>
           <Field label="启动命令" required><input name="command" required autoComplete="off" spellCheck={false} className="input font-mono" /></Field>
           <Field label="参数（每行一个）"><textarea name="args" rows={2} autoComplete="off" spellCheck={false} className="input h-auto py-2 font-mono" /></Field>
-          <Field label="环境变量（每行一个 NAME=value）"><textarea name="env" rows={2} autoComplete="off" spellCheck={false} className="input h-auto py-2 font-mono" /></Field>
+          <Field label="环境变量（每行 NAME=value）"><textarea name="env" rows={2} autoComplete="off" spellCheck={false} className="input h-auto py-2 font-mono" /></Field>
         </>}
       {error && <p className="text-danger" role="alert">{error}</p>}
-      <div className="flex justify-end gap-2"><button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button><button className="btn-primary" disabled={busy}>{busy && <Spinner />}添加服务器</button></div>
+      <div className="flex justify-end gap-2"><button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button><button className="btn-primary" disabled={busy}>{busy && <Spinner />}添加</button></div>
     </form>
   </Modal>;
 }
@@ -382,7 +750,7 @@ function ToolRunner({ tool }: { tool: PluginTool }) {
   return (
     <div className="mb-4 rounded-lg border border-line bg-sunken p-3 sm:p-4">
       <details className="mb-3">
-        <summary className="cursor-pointer text-[13px] text-muted hover:text-fg">参数 schema</summary>
+        <summary className="cursor-pointer text-[13px] text-muted hover:text-fg">参数 Schema</summary>
         <pre className="mt-2 max-h-56 overflow-auto rounded bg-panel p-3 text-2xs" translate="no">{JSON.stringify(params, null, 2)}</pre>
       </details>
       <form onSubmit={run} className="space-y-3">

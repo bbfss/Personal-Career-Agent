@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, CheckCircle2, ChevronDown, ChevronRight, FileText, Hand, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Users, WifiOff, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, CheckCircle2, ChevronDown, ChevronRight, FileText, Globe, Hand, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 import { countConvs, isMock, onConn, setTab, startAttention, startConvStore, startEvents, useConvStore, useHealth, type AgentSummary, type ConnState, type Tab } from "./core";
 import { useAgents } from "./management";
 import { Avatar, cx, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
@@ -9,21 +9,27 @@ const Agents = lazy(() => import("./pages/Agents"));
 const Models = lazy(() => import("./pages/Models"));
 const Jobs = lazy(() => import("./pages/Jobs"));
 const Wiki = lazy(() => import("./pages/Wiki"));
+const Skills = lazy(() => import("./pages/Skills"));
 const Tools = lazy(() => import("./pages/Tools"));
 const Contacts = lazy(() => import("./pages/Contacts"));
 const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m.Settings })));
 
 // ---------------------------------------------------------------- 路由（hash）
 
-const PAGES = ["inbox", "contacts", "jobs", "wiki", "plugins", "settings", "agents", "models"] as const;
+const PAGES = ["inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "agents", "models"] as const;
 type Page = (typeof PAGES)[number];
 type Route = { page: Page; id?: string };
+const CHANNEL_IDS = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
 function parse(): Route {
   const [, page, ...rest] = location.hash.replace(/^#/, "").split("/");
   let id = rest.join("/") || undefined;
   try { if (id) id = decodeURIComponent(id); } catch { /* 保留原始路由参数 */ }
   if (page === "chat") return { page: "inbox", id };
-  if (page === "tools") return { page: "plugins", id };
+  if (page === "tools") {
+    if (id && CHANNEL_IDS.has(id)) return { page: "channels", id };
+    if (id && (id.startsWith("mcp-") || id.startsWith("mcp_"))) return { page: "mcp", id };
+    return { page: "plugins", id };
+  }
   return (PAGES as readonly string[]).includes(page) ? { page: page as Page, id } : { page: "inbox", id };
 }
 function useRoute() {
@@ -108,6 +114,8 @@ function NavLink({
 const SETTINGS_LINKS = [
   { page: "settings", label: "通用", icon: SettingsIcon },
   { page: "models", label: "模型服务", icon: Server },
+  { page: "channels", label: "渠道", icon: Globe },
+  { page: "mcp", label: "MCP", icon: Workflow },
   { page: "plugins", label: "插件", icon: Plug },
 ] as const;
 
@@ -187,6 +195,7 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
             <NavLink page="jobs" label="岗位" icon={Briefcase} inset active={route.page === "jobs"} />
             <NavLink page="wiki" label="通用文档" icon={FileText} inset active={route.page === "wiki"} />
           </>}
+          <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
         </div>
       </div>
       <div className={cx("flex min-h-6 items-center gap-1.5 px-2.5 text-2xs text-muted", collapsed ? "justify-center" : "mx-2")} role="status" title={`本机客服 · ${connection}`}>
@@ -214,18 +223,23 @@ function MobileNav({ route }: { route: Route }) {
     { page: "agents", label: "AI 员工", icon: Bot, active: route.page === "agents" },
     { page: "contacts", label: "骑手档案", icon: Users, active: route.page === "contacts" },
     { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" || route.page === "jobs" },
+    { page: "skills", label: "技能", icon: Sparkles, active: route.page === "skills" },
     { page: "settings", label: "设置", icon: SettingsIcon, active: SETTINGS_LINKS.some((x) => x.page === route.page) },
-  ];
+  ] as const;
   return (
     <nav aria-label="主导航" className="flex shrink-0 justify-around border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] md:hidden">
-      {items.map(({ page, label, icon: Icon, active, dot }) => (
-        <a key={page} href={href(page)} aria-current={active ? "page" : undefined}
-          className={cx("relative flex h-14 flex-1 flex-col items-center justify-center gap-1 text-[11px]", active ? "font-semibold text-primary" : "text-muted")}>
-          <Icon className="h-[18px] w-[18px]" aria-hidden />
-          {label}
-          {dot && <span className="absolute right-[calc(50%-14px)] top-2 h-1.5 w-1.5 rounded-full bg-danger" />}
-        </a>
-      ))}
+      {items.map((item) => {
+        const Icon = item.icon;
+        const dot = "dot" in item && item.dot;
+        return (
+          <a key={item.page} href={href(item.page)} aria-current={item.active ? "page" : undefined}
+            className={cx("relative flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-1 px-0.5 text-[11px]", item.active ? "font-semibold text-primary" : "text-muted")}>
+            <Icon className="h-[18px] w-[18px] shrink-0" aria-hidden />
+            <span className="max-w-full truncate">{item.label}</span>
+            {dot && <span className="absolute right-[calc(50%-14px)] top-2 h-1.5 w-1.5 rounded-full bg-danger" />}
+          </a>
+        );
+      })}
     </nav>
   );
 }
@@ -255,11 +269,14 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
   const pages: { label: string; run: () => void }[] = [
     { label: "会话", run: () => go("inbox") },
     { label: "AI 员工", run: () => go("agents") },
-    { label: "模型服务", run: () => go("models") },
     { label: "骑手档案", run: () => go("contacts") },
-    { label: "岗位", run: () => go("jobs") },
     { label: "知识库", run: () => go("wiki") },
+    { label: "岗位", run: () => go("jobs") },
+    { label: "技能", run: () => go("skills") },
+    { label: "渠道", run: () => go("channels") },
+    { label: "MCP", run: () => go("mcp") },
     { label: "插件", run: () => go("plugins") },
+    { label: "模型服务", run: () => go("models") },
     { label: "设置", run: () => go("settings") },
   ];
   const kw = q.trim().toLowerCase();
@@ -268,7 +285,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
       .filter((c) => !kw || `${c.name} ${c.contact_id}`.toLowerCase().includes(kw))
       .slice(0, 8)
       .map((c) => ({ key: c.contact_id, label: c.name, sub: c.stage, avatar: true, run: () => go("inbox", c.contact_id) })),
-    ...pages.filter((p) => !kw || p.label.includes(kw)).map((p) => ({ key: p.label, label: p.label, sub: "页面", avatar: false, run: p.run })),
+    ...pages.filter((p) => !kw || p.label.toLowerCase().includes(kw)).map((p) => ({ key: p.label, label: p.label, sub: "页面", avatar: false, run: p.run })),
   ];
   const pick = (k: number) => {
     results[k]?.run();
@@ -374,10 +391,13 @@ export default function App() {
               {route.page === "contacts" && <Contacts routeId={route.id} agents={agents} />}
               {route.page === "jobs" && <Jobs routeId={route.id} />}
               {route.page === "wiki" && <Wiki routeId={route.id} />}
+              {route.page === "skills" && <Skills routeId={route.id} />}
               {route.page === "agents" && <Agents routeId={route.id} agents={agents} error={agentError} refresh={refresh} />}
               {SETTINGS_LINKS.some(({ page }) => page === route.page) && (
                 <SettingsLayout page={route.page} collapsed={collapsed}>
-                  {route.page === "plugins" && <Tools routeId={route.id} agents={agents ?? []} />}
+                  {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
+                    <Tools section={route.page} routeId={route.id} agents={agents ?? []} />
+                  )}
                   {route.page === "settings" && <Settings />}
                   {route.page === "models" && <Models routeId={route.id} />}
                 </SettingsLayout>

@@ -1,0 +1,207 @@
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core import agent, llm
+from core.channels import build_channels
+from core.server import create_app
+from core.tools import ToolContext, call_tool
+from core.workspace import parse_doc
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    ws = tmp_path / "workspace"
+    shutil.copytree(ROOT / "examples" / "workspace", ws)
+    monkeypatch.setenv("PCA_WORKSPACE", str(ws))
+    monkeypatch.setenv("PCA_DB", str(tmp_path / "data" / "console.db"))
+    monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
+    monkeypatch.setenv("LLM_BASE_URL", "http://mock-llm/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    app = create_app()
+    with TestClient(app) as c:
+        c.state = app.state.pca
+        yield c
+
+
+def _ctx(client, cid="demo-r001"):
+    S = client.state
+    return ToolContext(S.ws, S.store, build_channels(S.store, S.ws, S.config), cid, "agent", S.config, S.plugins)
+
+
+def test_builtin_example_skills_and_crud(client):
+    items = client.get("/api/skills").json()
+    by_id = {s["id"]: s for s in items}
+    assert set(by_id) == {"interview-booking", "vehicle-deposit", "complaint-handoff"}
+    assert all(set(s) == {"id", "name", "description", "enabled", "tools"} for s in items)
+    assert by_id["interview-booking"]["enabled"] is True
+    assert "schedule_interview" in by_id["interview-booking"]["tools"]
+
+    detail = client.get("/api/skills/interview-booking").json()
+    assert set(detail) == {"id", "name", "description", "enabled", "tools", "body"}
+    assert "schedule_interview" in detail["body"]
+
+    events = []
+    unsub = client.state.store.subscribe(events.append)
+    created = client.post("/api/skills", json={
+        "id": "night-subsidy",
+        "name": "夜班补贴说明",
+        "description": "骑手咨询夜宵班补贴与排班时间时使用",
+        "enabled": True,
+        "tools": ["search_wiki", "check_job_available"],
+        "body": "# 夜班补贴说明\n\n1. 先查岗位页说明。\n",
+    })
+    assert created.status_code == 200
+    data = created.json()
+    assert data["id"] == "night-subsidy" and data["name"] == "夜班补贴说明"
+    skill_md = client.state.ws.skills_dir / "night-subsidy" / "SKILL.md"
+    assert skill_md.is_file()
+    parsed = parse_doc(skill_md)
+    assert parsed.meta["name"] == "夜班补贴说明" and parsed.meta["tools"] == ["search_wiki", "check_job_available"]
+
+    # 重复 ID 与空名称校验
+    assert client.post("/api/skills", json={"id": "night-subsidy", "name": "重复"}).status_code == 409
+    assert client.post("/api/skills", json={"id": "empty-name", "name": "  "}).status_code == 422
+
+    # 更新字段与启停
+    updated = client.put("/api/skills/night-subsidy", json={
+        "description": "更新后的触发说明",
+        "enabled": False,
+        "body": "# 夜班补贴说明\n\n1. 更新后的步骤。\n",
+    })
+    assert updated.status_code == 200
+    u = updated.json()
+    assert u["enabled"] is False and u["description"] == "更新后的触发说明" and "更新后的步骤" in u["body"]
+    assert u["name"] == "夜班补贴说明"
+    assert client.put("/api/skills/night-subsidy", json={"name": " "}).status_code == 422
+
+    # 删除
+    assert client.delete("/api/skills/night-subsidy").json() == {"ok": True}
+    assert not skill_md.exists()
+    assert client.get("/api/skills/night-subsidy").status_code == 404
+    assert client.delete("/api/skills/night-subsidy").status_code == 404
+    unsub()
+    assert {"type": "skill", "skill_id": "night-subsidy"} in events
+    assert {"type": "skill", "skill_id": "night-subsidy", "deleted": True} in events
+
+
+@pytest.mark.parametrize("bad_id", [
+    "%2e%2e",
+    ".hidden",
+    "-dash",
+    "_under",
+    "a..b$",
+    "bad space",
+    "nested/skill",
+    "..%2Fclients",
+    "..%2F..%2Fsecrets.json",
+])
+def test_skills_reject_invalid_ids_and_path_traversal(client, tmp_path, bad_id):
+    with pytest.raises(ValueError):
+        client.state.ws.skill_path("..")
+    assert client.post("/api/skills", json={"id": "..", "name": "恶意技能"}).status_code == 422
+    assert client.get(f"/api/skills/{bad_id}").status_code == 404
+    assert client.put(f"/api/skills/{bad_id}", json={"name": "x"}).status_code == 404
+    assert client.delete(f"/api/skills/{bad_id}").status_code == 404
+    if "%" not in bad_id:
+        assert client.post("/api/skills", json={"id": bad_id, "name": "恶意技能"}).status_code == 422
+
+    # 符号链接防穿越：既不列出、也不读改删外部文件
+    outside_dir = tmp_path / "outside-skill"
+    outside_dir.mkdir(exist_ok=True)
+    outside_md = outside_dir / "SKILL.md"
+    outside_md.write_text("---\nname: 外部机密\n---\n机密内容", encoding="utf-8")
+
+    link_dir = client.state.ws.skills_dir / "linked-dir"
+    if not link_dir.exists():
+        link_dir.symlink_to(outside_dir, target_is_directory=True)
+
+    nested_dir = client.state.ws.skills_dir / "linked-file"
+    nested_dir.mkdir(exist_ok=True)
+    link_file = nested_dir / "SKILL.md"
+    if not link_file.exists():
+        link_file.symlink_to(outside_md)
+
+    listed_ids = {s["id"] for s in client.get("/api/skills").json()}
+    assert "linked-dir" not in listed_ids and "linked-file" not in listed_ids
+    for sid in ("linked-dir", "linked-file"):
+        assert client.get(f"/api/skills/{sid}").status_code == 404
+        assert client.put(f"/api/skills/{sid}", json={"name": "篡改"}).status_code == 404
+        assert client.delete(f"/api/skills/{sid}").status_code == 404
+        res = call_tool(_ctx(client), "read_skill", {"skill_id": sid})
+        assert res["ok"] is False
+    assert "机密内容" in outside_md.read_text(encoding="utf-8")
+
+
+def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monkeypatch):
+    # xiaoqi 默认绑定 interview-booking 与 vehicle-deposit，不包含 complaint-handoff
+    xiaoqi = client.get("/api/agents/xiaoqi").json()
+    assert xiaoqi["skills"] == ["interview-booking", "vehicle-deposit"]
+    assert client.patch("/api/agents/xiaoqi", json={"skills": ["no-such-skill"]}).status_code == 422
+
+    seen_turns = []
+    replies = iter([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call-skill", "function": {"name": "read_skill", "arguments": '{"skill_id": "interview-booking"}'}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                # 越权读取未分配给 xiaoqi 的技能应被拦截
+                {"id": "call-denied", "function": {"name": "read_skill", "arguments": '{"skill_id": "complaint-handoff"}'}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "好的王师傅，明天上午十点在望江站面试\n记得带上身份证原件哈，全程不收押金",
+        },
+    ])
+
+    def fake_chat(messages, tools=None, target=None, **kwargs):
+        seen_turns.append({"messages": list(messages), "tools": tools})
+        return next(replies)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    res = agent.run_turn(_ctx(client, "demo-r001"), "demo-r001", force=True)
+    assert res["ok"] is True and res["tool_calls"] == 2
+
+    # 1) 系统提示注入可用技能摘要（不含完整 SOP 正文），且不含未分配技能
+    sys_prompt = seen_turns[0]["messages"][0]["content"]
+    assert "可用业务技能目录" in sys_prompt
+    assert "interview-booking（预约站点面试）" in sys_prompt
+    assert "vehicle-deposit（电动车与押金解答）" in sys_prompt
+    assert "complaint-handoff" not in sys_prompt
+    assert "# 预约站点面试流程" not in sys_prompt  # 按需加载：正文不在常驻提示词中
+    assert "read_skill" in {t["function"]["name"] for t in seen_turns[0]["tools"]}
+
+    # 2) 第一轮调用 read_skill 后，模型拿到完整 SOP 正文
+    tool_msg_ok = json.loads(seen_turns[1]["messages"][-1]["content"])
+    assert tool_msg_ok["ok"] is True
+    assert "# 预约站点面试流程" in tool_msg_ok["result"]["body"]
+    assert "schedule_interview" in tool_msg_ok["result"]["tools"]
+
+    # 3) 越权读取未授权给该员工的技能被拒绝
+    tool_msg_denied = json.loads(seen_turns[2]["messages"][-1]["content"])
+    assert tool_msg_denied["ok"] is False and "未启用技能" in tool_msg_denied["error"]
+
+    # 4) 停用技能或将员工 skills 设为空列表后，不再注入目录或暴露 read_skill
+    client.put("/api/skills/interview-booking", json={"enabled": False})
+    prompt_after_disable = agent.system_prompt(_ctx(client, "demo-r001"), "demo-r001")
+    assert "interview-booking" not in prompt_after_disable
+    assert "vehicle-deposit" in prompt_after_disable
+
+    client.patch("/api/agents/xiaoqi", json={"skills": []})
+    staff_empty = client.state.staff.resolve("xiaoqi")
+    assert "可用业务技能目录" not in agent.system_prompt(_ctx(client, "demo-r001"), "demo-r001", staff_empty)
+    assert "read_skill" not in {t["function"]["name"] for t in agent.tools_for(_ctx(client, "demo-r001"), staff_empty)}

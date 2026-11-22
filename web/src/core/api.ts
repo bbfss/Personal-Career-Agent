@@ -2,8 +2,8 @@
 import { platform } from "./platform";
 import type {
   Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
-  McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest, Plugin, ToolDef, ToolResult, WikiDoc,
-  WikiEntry, WikiHit,
+  McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest, Plugin, Skill, SkillCreate, SkillPatch,
+  SkillSummary, ToolDef, ToolResult, WikiDoc, WikiEntry, WikiHit,
 } from "./types";
 
 // ---------------------------------------------------------------- 服务器地址
@@ -173,6 +173,11 @@ export const api = {
   wiki: () => req<WikiEntry[]>("GET", "/api/wiki"),
   wikiDoc: (path: string) => req<WikiDoc>("GET", `/api/wiki/doc${qs({ path })}`),
   wikiSearch: (q: string) => req<{ ok: boolean; result: WikiHit[] }>("GET", `/api/wiki/search${qs({ q })}`),
+  skills: () => req<SkillSummary[]>("GET", "/api/skills"),
+  skill: (id: string) => req<Skill>("GET", `/api/skills/${enc(id)}`),
+  createSkill: (body: SkillCreate) => req<Skill>("POST", "/api/skills", body),
+  putSkill: (id: string, body: SkillPatch) => req<Skill>("PUT", `/api/skills/${enc(id)}`, body),
+  deleteSkill: (id: string) => req<{ ok: boolean }>("DELETE", `/api/skills/${enc(id)}`),
   tools: () => req<ToolDef[]>("GET", "/api/tools"),
   runTool: (name: string, args: Record<string, unknown>, contact_id?: string) =>
     req<ToolResult>("POST", `/api/tools/${enc(name)}`, { arguments: args, contact_id }),

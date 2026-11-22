@@ -102,6 +102,37 @@ def tool(name: str, description: str, parameters: dict[str, Any], writes: bool =
     return deco
 
 
+@tool(
+    "read_skill",
+    "按需读取指定业务技能（SOP）的完整步骤与注意事项。当对话命中系统提示列出的某个技能场景时，先调用本工具读取 SOP 正文，再按步骤调用底座工具或回复。",
+    {
+        "type": "object",
+        "properties": {
+            "skill_id": {"type": "string", "description": "技能目录中的技能 ID，如 interview-booking"},
+        },
+        "required": ["skill_id"],
+    },
+    writes=False,
+)
+def _read_skill(ctx: ToolContext, skill_id: str = "") -> dict[str, Any]:
+    sid = (skill_id or "").strip()
+    if not sid:
+        raise ToolError("请提供 skill_id")
+    allowed = ctx.config.get("allowed_skills")
+    if allowed is not None and sid not in allowed:
+        raise ToolError(f"当前员工未启用技能：{sid}")
+    try:
+        skill = ctx.workspace.skill(sid)
+    except ValueError as e:
+        raise ToolError(str(e)) from None
+    if skill is None or not skill["enabled"]:
+        raise ToolError(f"技能不存在或已停用：{sid}")
+    return skill
+
+
+READ_SKILL_TOOL: Tool = _read_skill.__tool__
+
+
 class PluginRegistry:
     """每个工作区独立维护启停状态和工具。模块导入只声明工具，不直接开放调用。"""
 
@@ -251,6 +282,8 @@ class PluginRegistry:
             self._publish({"type": "plugin", "id": pid})
 
     def call(self, ctx: ToolContext, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == READ_SKILL_TOOL.name:
+            return READ_SKILL_TOOL(replace(ctx, plugins=self), **(arguments or {}))
         with self._lock:
             for plugin in self._plugins.values():
                 t = self._active_tools(plugin).get(name)
@@ -450,15 +483,28 @@ class PluginRegistry:
 
     def _patch_mcp(self, pid: str, updates: dict) -> None:
         for name in updates:
-            if name not in MCP_FIELDS:
+            if name not in (*MCP_FIELDS, "name"):
                 raise ToolError(f"未知配置项：{name}")
         updates = dict(updates)
+        if "name" in updates:
+            clean_name = str(updates.pop("name") or "").strip()
+            if not clean_name:
+                raise ToolError("请输入服务器名称")
+            self._state[pid]["name"] = clean_name
+            self._plugins[pid]["name"] = clean_name
         if "env" in updates:
             if updates["env"] == "***":
                 del updates["env"]
             elif updates["env"] == "":
                 updates["env"] = {}
-        config = self._validate_mcp({**self._config(pid), **updates})
+        current = dict(self._config(pid))
+        if updates.get("transport") == "http":
+            current.pop("command", None)
+            current.pop("args", None)
+            current.pop("env", None)
+        elif updates.get("transport") == "stdio":
+            current.pop("url", None)
+        config = self._validate_mcp({**current, **updates})
         env = config.pop("env", {})
         self._write_credentials(pid, {"config": {"env": env}} if env else {})
         self._state[pid]["config"] = config
@@ -514,6 +560,7 @@ def _default_plugins() -> PluginRegistry:
     registry = PluginRegistry()
     registry.start()
     REGISTRY.update(registry.available())
+    REGISTRY[READ_SKILL_TOOL.name] = READ_SKILL_TOOL
     return registry
 
 

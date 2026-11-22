@@ -1,8 +1,9 @@
-"""工作区：wiki 与客户档案都是带 YAML 头部的 Markdown，人能直接读改，程序按字段读写。
+"""工作区：wiki、技能与客户档案都是带 YAML 头部的 Markdown，人能直接读改，程序按字段读写。
 
 目录约定（真实数据放 workspace/，不入库；演示数据见 examples/workspace/）：
   wiki/*.md                通用知识（招聘政策、FAQ、话术…）
   wiki/jobs/<id>.md        岗位：头部字段见 JOB_FIELDS，正文为岗位详情
+  skills/<id>/SKILL.md     业务技能 SOP：头部含 name/description/enabled/tools，正文为分步流程
   clients/<id>.md          客户（骑手候选人）档案：头部字段由 clients/_schema.yaml 定义
   clients/_schema.yaml     客户字段定义：name/label/type/options/editable
   files/                   可以发给客户的文件（send_file 只允许发这里面的）
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -22,6 +24,7 @@ from typing import Any
 import yaml
 
 _FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
+_SKILL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 # 岗位头部字段（check_job_available 依赖这些名字）
 JOB_FIELDS = {
@@ -90,6 +93,10 @@ class Workspace:
     def files_dir(self) -> Path:
         return self.root / "files"
 
+    @property
+    def skills_dir(self) -> Path:
+        return self.root / "skills"
+
     # ---- wiki ----
     def wiki_docs(self) -> list[Doc]:
         return [parse_doc(p) for p in sorted(self.wiki_dir.rglob("*.md"))
@@ -98,6 +105,123 @@ class Workspace:
     def jobs(self) -> list[Doc]:
         return [parse_doc(p) for p in sorted(self.jobs_dir.glob("*.md"))
                 if self.jobs_dir.resolve() in p.resolve().parents]
+
+    # ---- skills ----
+    def skill_path(self, skill_id: str) -> Path:
+        if not _SKILL_ID.fullmatch(skill_id or ""):
+            raise ValueError(f"非法技能编号：{skill_id!r}")
+        if self.skills_dir.is_symlink():
+            raise ValueError("非法技能目录")
+        root = self.skills_dir.resolve()
+        if self.root.resolve() not in root.parents:
+            raise ValueError("非法技能目录")
+        skill_dir = self.skills_dir / skill_id
+        path = skill_dir / "SKILL.md"
+        if skill_dir.is_symlink() or path.is_symlink():
+            raise ValueError(f"非法技能路径：{skill_id!r}")
+        resolved = path.resolve()
+        if root not in resolved.parents or resolved.parent.parent != root:
+            raise ValueError(f"非法技能路径：{skill_id!r}")
+        return path
+
+    @staticmethod
+    def _skill_tools(raw: Any) -> list[str]:
+        if raw in (None, ""):
+            return []
+        if isinstance(raw, str):
+            raw = [s.strip() for s in raw.split(",")]
+        if not isinstance(raw, list) or any(not isinstance(s, str) for s in raw):
+            raise ValueError("tools 需要是工具名列表")
+        out: list[str] = []
+        for item in raw:
+            t = item.strip()
+            if t and t not in out:
+                out.append(t)
+        return out
+
+    @classmethod
+    def _skill_payload(cls, skill_id: str, doc: Doc, full: bool = True) -> dict[str, Any]:
+        meta = doc.meta or {}
+        raw_tools = meta.get("tools")
+        tools = [str(s).strip() for s in raw_tools if str(s).strip()] if isinstance(raw_tools, list) else []
+        data: dict[str, Any] = {
+            "id": skill_id,
+            "name": str(meta.get("name") or skill_id).strip() or skill_id,
+            "description": str(meta.get("description") or "").strip(),
+            "enabled": meta.get("enabled", True) is not False,
+            "tools": tools,
+        }
+        if full:
+            data["body"] = doc.body
+        return data
+
+    def skills(self, enabled_only: bool = False, full: bool = False) -> list[dict[str, Any]]:
+        if not self.skills_dir.exists() or self.skills_dir.is_symlink():
+            return []
+        root = self.skills_dir.resolve()
+        if self.root.resolve() not in root.parents:
+            return []
+        out: list[dict[str, Any]] = []
+        for d in sorted(self.skills_dir.iterdir()):
+            if not d.is_dir() or d.is_symlink() or not _SKILL_ID.fullmatch(d.name):
+                continue
+            p = d / "SKILL.md"
+            if not p.is_file() or p.is_symlink() or root not in p.resolve().parents:
+                continue
+            item = self._skill_payload(d.name, parse_doc(p), full=full)
+            if not enabled_only or item["enabled"]:
+                out.append(item)
+        return out
+
+    def skill(self, skill_id: str) -> dict[str, Any] | None:
+        p = self.skill_path(skill_id)
+        return self._skill_payload(skill_id, parse_doc(p), full=True) if p.is_file() else None
+
+    def create_skill(self, skill_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        path = self.skill_path(skill_id)
+        name = str(fields.get("name") or "").strip()
+        if not name:
+            raise ValueError("技能名称不能为空")
+        meta = {
+            "name": name,
+            "description": str(fields.get("description") or "").strip(),
+            "enabled": fields.get("enabled", True) is not False,
+            "tools": self._skill_tools(fields.get("tools")),
+        }
+        body = str(fields.get("body") or "")
+        with self._lock:
+            if path.exists():
+                raise FileExistsError(f"技能已存在：{skill_id}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_doc(Doc(path, meta, body))
+        return self._skill_payload(skill_id, parse_doc(path), full=True)
+
+    def update_skill(self, skill_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        path = self.skill_path(skill_id)
+        with self._lock:
+            if not path.is_file():
+                raise KeyError(f"技能不存在：{skill_id}")
+            doc = parse_doc(path)
+            cur = self._skill_payload(skill_id, doc, full=True)
+            name = str(fields["name"]).strip() if "name" in fields and fields["name"] is not None else cur["name"]
+            if not name:
+                raise ValueError("技能名称不能为空")
+            description = (str(fields["description"] or "").strip()
+                           if "description" in fields and fields["description"] is not None else cur["description"])
+            enabled = bool(fields["enabled"]) if "enabled" in fields and fields["enabled"] is not None else cur["enabled"]
+            tools = self._skill_tools(fields["tools"]) if "tools" in fields and fields["tools"] is not None else cur["tools"]
+            body = str(fields["body"]) if "body" in fields and fields["body"] is not None else doc.body
+            extra = {k: v for k, v in (doc.meta or {}).items() if k not in {"name", "description", "enabled", "tools"}}
+            meta = {"name": name, "description": description, "enabled": enabled, "tools": tools, **extra}
+            write_doc(Doc(path, meta, body))
+        return self._skill_payload(skill_id, parse_doc(path), full=True)
+
+    def delete_skill(self, skill_id: str) -> None:
+        path = self.skill_path(skill_id)
+        with self._lock:
+            if not path.is_file():
+                raise KeyError(f"技能不存在：{skill_id}")
+            shutil.rmtree(path.parent)
 
     # ---- 客户 ----
     def client_schema(self) -> list[dict[str, Any]]:

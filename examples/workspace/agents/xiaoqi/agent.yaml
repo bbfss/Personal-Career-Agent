@@ -8,4 +8,5 @@ model:
   provider: env
   temperature: 0.5
 tools: []
+skills: [interview-booking, vehicle-deposit]
 channels: [web, wechat, feishu]
