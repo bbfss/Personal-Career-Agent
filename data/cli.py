@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--names", help="需要替换为 <姓名> 的姓名列表，每行一个")
     ap.add_argument("--blocked", help="禁用词列表，回复命中则整条丢弃，每行一个")
     ap.add_argument("--merge-minutes", type=float, default=2)
-    ap.add_argument("--session-minutes", type=float, default=30)
+    ap.add_argument("--max-context-turns", type=int, default=6, help="每个样本最多往前取的上下文回合数")
     ap.add_argument("--sft-min-quality", type=int, default=4)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--text-only", action="store_true", help="丢弃图片、语音、表情包等非文字消息（默认保留为占位符）")
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     if not messages:
         print("没有读到消息，请检查输入格式", file=sys.stderr)
         return 1
-    samples = segment(messages, args.merge_minutes, args.session_minutes)
+    samples = segment(messages, merge_minutes=args.merge_minutes, max_context_turns=args.max_context_turns)
     segmented = len(samples)
     samples = cap_per_conversation(samples, args.max_per_conversation)
     redactor = Redactor(_lines(args.names), _lines(args.blocked))

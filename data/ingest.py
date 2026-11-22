@@ -7,11 +7,11 @@
 - 通用 CSV / JSONL：conversation_id,time,role,text[,sender]
   role 取 staff/customer（也接受 assistant/user、员工/客户、1/0）。
 
-切分规则（思路参考 WeClone 的时间窗策略，并升级为「双符号分离」独立实现）：
+切分规则（在「双符号分离」基础上按对话人划分会话）：
 1. 单条气泡内部的排版换行保留为普通 `\n`（如报价明细、地址、分步说明）；
 2. 同一人连续发送、间隔不超过 merge_minutes 的多条气泡合并成一个回合，气泡之间用显式分隔符 `<sep>` 连接；
-3. 同一会话内间隔超过 session_minutes 视为新会话；
-4. 每个前面有客户发言的员工回合生成一个样本，上下文取同会话内最近 max_context_turns 个回合。
+3. 不按时间切分对话：同一个 conversation_id 即为同一段对话，不同 conversation_id 彼此独立；
+4. 每个前面有客户发言的员工回合生成一个样本，上下文固定取同对话内最近 max_context_turns 个回合（默认 6，不按字数裁剪；开头若是员工回合则去掉，使上下文从客户开头）。
 
 非文字消息（图片、语音、表情包、文件、链接、转账等）默认保留为占位符，如 "[图片]"，
 路径和标题去掉；只有占位符的员工回合不生成样本。text_only=True 时整条丢弃。
@@ -205,36 +205,31 @@ def build_turns(messages: list[Message], merge_minutes: float) -> dict[str, list
 def segment(
     messages: list[Message],
     merge_minutes: float = 2,
-    session_minutes: float = 30,
     max_context_turns: int = 6,
-    max_context_chars: int = 1500,
 ) -> list[dict]:
     """生成训练/示范样本：{id, conversation_id, time, context:[{role,text}], reply, bubbles}。"""
     samples: list[dict] = []
     seen: set[str] = set()
     for conv, turns in build_turns(messages, merge_minutes).items():
-        session: list[Turn] = []
+        history: list[Turn] = []
         for turn in turns:
-            if session and (turn.start - session[-1].end).total_seconds() > session_minutes * 60:
-                session = []
-            if turn.role == STAFF and not all(turn.media) and any(t.role == CUSTOMER for t in session):
-                context = session[-max_context_turns:]
-                while len(context) > 1 and sum(len(t.text) for t in context) > max_context_chars:
+            if turn.role == STAFF and not all(turn.media) and max_context_turns > 0:
+                context = history[-max_context_turns:]
+                while context and context[0].role == STAFF:  # 上下文以客户开头更自然
                     context = context[1:]
-                if context[0].role == STAFF:  # 上下文以客户开头更自然
-                    context = context[1:] or context
-                ctx = [{"role": t.role, "text": t.text} for t in context]
-                reply = turn.text
-                key = hashlib.sha256(json.dumps([ctx[-1]["text"], reply], ensure_ascii=False).encode()).hexdigest()[:16]
-                if reply and key not in seen:
-                    seen.add(key)
-                    samples.append({
-                        "id": key,
-                        "conversation_id": conv,
-                        "time": turn.start.isoformat(timespec="minutes"),
-                        "context": ctx,
-                        "reply": reply,
-                        "bubbles": len(turn.bubbles),
-                    })
-            session.append(turn)
+                if context:
+                    ctx = [{"role": t.role, "text": t.text} for t in context]
+                    reply = turn.text
+                    key = hashlib.sha256(json.dumps([ctx[-1]["text"], reply], ensure_ascii=False).encode()).hexdigest()[:16]
+                    if reply and key not in seen:
+                        seen.add(key)
+                        samples.append({
+                            "id": key,
+                            "conversation_id": conv,
+                            "time": turn.start.isoformat(timespec="minutes"),
+                            "context": ctx,
+                            "reply": reply,
+                            "bubbles": len(turn.bubbles),
+                        })
+            history.append(turn)
     return samples

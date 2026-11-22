@@ -1,0 +1,138 @@
+import json
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from data.cli import main as cli_main  # noqa: E402
+from data.ingest import BUBBLE_SEP, CUSTOMER, STAFF, Message, segment  # noqa: E402
+
+
+def _msg(conv: str, offset_minutes: float, role: str, text: str, *, media: bool = False) -> Message:
+    base = datetime(2026, 11, 1, 9, 0, 0)
+    return Message(conv, base + timedelta(minutes=offset_minutes), role, text, media=media)
+
+
+def test_long_time_gap_keeps_context_within_same_conversation():
+    messages = [
+        _msg("c1", 0, CUSTOMER, "请问还有骑手岗位吗"),
+        _msg("c1", 60 * 24 * 3, STAFF, "有的，你打算在哪个片区跑"),  # 隔了 3 天才回复
+        _msg("c1", 60 * 24 * 5, CUSTOMER, "海珠区这边"),
+        _msg("c1", 60 * 24 * 10, STAFF, "海珠站点正在招"),  # 又隔了 5 天
+        # 另一个会话的员工单独发言，不能串用 c1 的上下文
+        _msg("c2", 60 * 24 * 10 + 1, STAFF, "你好请问在吗"),
+    ]
+
+    samples = segment(messages)
+
+    assert len(samples) == 2
+    assert samples[0]["conversation_id"] == "c1"
+    assert samples[0]["context"] == [{"role": CUSTOMER, "text": "请问还有骑手岗位吗"}]
+    assert samples[0]["reply"] == "有的，你打算在哪个片区跑"
+
+    assert samples[1]["conversation_id"] == "c1"
+    assert samples[1]["context"] == [
+        {"role": CUSTOMER, "text": "请问还有骑手岗位吗"},
+        {"role": STAFF, "text": "有的，你打算在哪个片区跑"},
+        {"role": CUSTOMER, "text": "海珠区这边"},
+    ]
+    assert samples[1]["reply"] == "海珠站点正在招"
+
+
+def test_context_takes_exact_last_n_turns_without_char_truncation():
+    # 构造超过 N=6 个回合且单条超长（总字数远超旧 1500 字上限）的对话：
+    # 倒数 6 个回合为 [C2, C3, S2, C4, S3, C5]，恰好以客户开头，因此完整保留 6 个回合。
+    long_pad = "详" * 500
+    messages = [
+        _msg("c1", 0, CUSTOMER, f"C1-{long_pad}"),
+        _msg("c1", 10, STAFF, f"S1-{long_pad}"),
+        _msg("c1", 20, CUSTOMER, f"C2-{long_pad}"),
+        _msg("c1", 30, CUSTOMER, f"C3-{long_pad}"),  # 间隔 > 2 分钟，不合并
+        _msg("c1", 40, STAFF, f"S2-{long_pad}"),
+        _msg("c1", 50, CUSTOMER, f"C4-{long_pad}"),
+        _msg("c1", 60, STAFF, f"S3-{long_pad}"),
+        _msg("c1", 70, CUSTOMER, f"C5-{long_pad}"),
+        _msg("c1", 80, STAFF, "S4-最终回复"),
+    ]
+
+    samples = segment(messages, max_context_turns=6)
+    last = samples[-1]
+
+    assert last["reply"] == "S4-最终回复"
+    assert len(last["context"]) == 6
+    assert [c["text"].split("-", 1)[0] for c in last["context"]] == ["C2", "C3", "S2", "C4", "S3", "C5"]
+
+    # 自定义 N=3 时正好取最近 3 个回合（倒数 3 个是 [C4, S3, C5]）
+    samples_n3 = segment(messages, max_context_turns=3)
+    assert len(samples_n3[-1]["context"]) == 3
+    assert [c["text"].split("-", 1)[0] for c in samples_n3[-1]["context"]] == ["C4", "S3", "C5"]
+
+
+def test_context_strips_leading_staff_turns_and_preserves_existing_rules():
+    messages = [
+        _msg("c1", 0, STAFF, "开场白无客户前置"),  # 前面无客户，不生成样本
+        _msg("c1", 5, CUSTOMER, "问一下待遇"),
+        _msg("c1", 6, CUSTOMER, "包住吗"),  # 与上一条间隔 1 分钟，合并为同一回合
+        _msg("c1", 7, STAFF, "[图片]", media=True),  # 纯媒体占位，不生成样本
+        _msg("c1", 12, STAFF, "第一句回复"),
+        _msg("c1", 13, STAFF, "第二句补充"),  # 与上一条间隔 1 分钟，合并
+        _msg("c1", 20, STAFF, "隔了7分钟的追问"),  # 产生连续员工回合
+        _msg("c1", 25, CUSTOMER, "好的我考虑下"),
+        _msg("c1", 26, STAFF, "没问题随时联系"),
+        # 重复的 [最后一条上下文, 回复] 应去重
+        _msg("c2", 0, CUSTOMER, "好的我考虑下"),
+        _msg("c2", 1, STAFF, "没问题随时联系"),
+    ]
+
+    # max_context_turns=3 在 "没问题随时联系" 前看到的 3 个回合是 [S(第一/二句), S(追问), C(好的我考虑下)]
+    # 开头连续的员工回合都应被去掉，只剩客户开头
+    samples = segment(messages, merge_minutes=2, max_context_turns=3)
+
+    assert len(samples) == 3
+    assert samples[0]["context"] == [
+        {"role": CUSTOMER, "text": f"问一下待遇{BUBBLE_SEP}包住吗"},
+        {"role": STAFF, "text": "[图片]"},
+    ]
+    assert samples[0]["reply"] == f"第一句回复{BUBBLE_SEP}第二句补充"
+    assert samples[0]["bubbles"] == 2
+
+    assert samples[1]["reply"] == "隔了7分钟的追问"
+    assert samples[1]["context"][0]["role"] == CUSTOMER
+
+    assert samples[2]["reply"] == "没问题随时联系"
+    assert samples[2]["context"] == [{"role": CUSTOMER, "text": "好的我考虑下"}]
+
+    # 若最近 N 个回合全是员工发言（窗口内无客户），不生成样本
+    staff_only_window = [
+        _msg("c3", 0, CUSTOMER, "在吗"),
+        _msg("c3", 10, STAFF, "在的"),
+        _msg("c3", 20, STAFF, "请问有什么可以帮您"),
+        _msg("c3", 30, STAFF, "还在吗"),
+    ]
+    samples_c3 = segment(staff_only_window, merge_minutes=2, max_context_turns=2)
+    assert [s["reply"] for s in samples_c3] == ["在的", "请问有什么可以帮您"]
+
+
+def test_cli_supports_max_context_turns_and_drops_session_minutes(tmp_path):
+    raw = tmp_path / "chat.jsonl"
+    out = tmp_path / "out"
+    rows = [
+        {"conversation_id": "u1", "time": "2026-11-01 09:00:00", "role": "customer", "text": "问题一"},
+        {"conversation_id": "u1", "time": "2026-11-01 09:10:00", "role": "staff", "text": "回答一"},
+        {"conversation_id": "u1", "time": "2026-11-01 09:20:00", "role": "customer", "text": "问题二"},
+        {"conversation_id": "u1", "time": "2026-11-05 09:30:00", "role": "staff", "text": "回答二"},
+    ]
+    raw.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+    rc = cli_main(["--input", str(raw), "--out", str(out), "--no-llm", "--max-context-turns", "3"])
+    assert rc == 0
+    saved = [json.loads(line) for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert len(saved) == 2
+    assert [c["text"] for c in saved[1]["context"]] == ["问题一", "回答一", "问题二"]
+
+    with pytest.raises(SystemExit):
+        cli_main(["--input", str(raw), "--out", str(out), "--no-llm", "--session-minutes", "30"])
