@@ -55,12 +55,15 @@ class Redactor:
         return any(w in text for w in self.blocked_words)
 
     def apply(self, samples: list[dict]) -> list[dict]:
-        """脱敏上下文和回复；回复命中禁用词的样本整条丢弃。"""
+        """脱敏上下文（messages[1:-1]）和回复（messages[-1]）；回复命中禁用词的样本整条丢弃。"""
         kept = []
         for s in samples:
-            reply = self(s["reply"])
+            msgs = s["messages"]
+            reply_msg = msgs[-1]
+            reply = self(reply_msg["content"])
             if self.blocked(reply):
                 self.counts["丢弃:禁用词"] = self.counts.get("丢弃:禁用词", 0) + 1
                 continue
-            kept.append({**s, "reply": reply, "context": [{**c, "text": self(c["text"])} for c in s["context"]]})
+            context_msgs = [{**m, "content": self(m["content"])} for m in msgs[1:-1]]
+            kept.append({**s, "messages": [msgs[0], *context_msgs, {**reply_msg, "content": reply}]})
         return kept

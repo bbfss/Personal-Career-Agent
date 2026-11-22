@@ -44,7 +44,7 @@ def _share(counter: Counter, total: int, top: int = 8) -> list[list]:
 
 
 def style_stats(samples: list[dict]) -> dict:
-    replies = [s["reply"] for s in samples]
+    replies = [s["messages"][-1]["content"] for s in samples]
     reply_bubbles = [split_bubbles(r) for r in replies]
     bubbles = [b for bs in reply_bubbles for b in bs]
     n_turn, n_bubble = len(replies), len(bubbles)
@@ -64,7 +64,7 @@ def style_stats(samples: list[dict]) -> dict:
     gram_convs: dict[str, set] = defaultdict(set)
     gram_count: Counter = Counter()
     for s in samples:
-        for b in split_bubbles(s["reply"]):
+        for b in split_bubbles(s["messages"][-1]["content"]):
             for piece in _SPLIT.split(b):
                 for n in range(2, 7):
                     for i in range(len(piece) - n + 1):
@@ -181,7 +181,7 @@ def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]
     """示范库：处理质量和风格都好的样本；未打分时退化为按长度过滤。每种情境最多占 10%。"""
     max_len = st.get("turn_length", {}).get("p90", 200) * 1.2
     scored = any("quality" in s for s in samples)
-    pool = [s for s in samples if _spoken_len(s["reply"]) <= max_len and
+    pool = [s for s in samples if _spoken_len(s["messages"][-1]["content"]) <= max_len and
             (not scored or (s.get("quality", 0) >= 4 and s.get("style", 0) >= 3))]
     pool.sort(key=lambda s: -(s.get("quality", 0) + s.get("style", 0)))
     per_situation: Counter = Counter()
@@ -192,7 +192,14 @@ def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]
         if per_situation[key] >= cap:
             continue
         per_situation[key] += 1
-        picked.append({k: s[k] for k in ("id", "context", "reply", "bubbles", "situation", "action", "has_facts") if k in s})
+        picked.append({
+            k: s[k]
+            for k in (
+                "id", "conversation_id", "time", "messages",
+                "quality", "style", "situation", "add_more_intention", "action", "has_facts", "reason",
+            )
+            if k in s
+        })
         if len(picked) >= limit:
             break
     return picked

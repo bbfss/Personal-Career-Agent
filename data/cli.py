@@ -18,15 +18,10 @@ from collections import Counter
 from pathlib import Path
 
 from . import persona
-from .ingest import BUBBLE_SEP, load_messages, segment
+from .ingest import SFT_SYSTEM, load_messages, segment
 from .llm import LLM, LLMError
 from .redact import Redactor
 from .score import DEFAULT_INTENTS_PATH, load_intents, score_all, summarize_new_intents
-
-SFT_SYSTEM = (
-    "你是客服，用自己的口吻回复客户。"
-    f"需要分多条消息连发时用 {BUBBLE_SEP} 分隔不同气泡；同一条气泡内的排版换行用普通换行符 \n。"
-)
 
 
 def _lines(path: str | None) -> list[str]:
@@ -37,17 +32,6 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
     with path.open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
-
-
-def to_sft(sample: dict) -> dict:
-    """转成 messages 格式；连续同角色已在切分时合并，这里保证首条为客户、末条为员工。"""
-    msgs = [{"role": "system", "content": SFT_SYSTEM}]
-    for c in sample["context"]:
-        msgs.append({"role": "assistant" if c["role"] == "staff" else "user", "content": c["text"]})
-    msgs.append({"role": "assistant", "content": sample["reply"]})
-    while len(msgs) > 2 and msgs[1]["role"] == "assistant":
-        msgs.pop(1)
-    return {"id": sample["id"], "messages": msgs}
 
 
 def cap_per_conversation(samples: list[dict], cap: int, seed: int = 0) -> list[dict]:
@@ -72,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--blocked", help="禁用词列表，回复命中则整条丢弃，每行一个")
     ap.add_argument("--merge-minutes", type=float, default=2)
     ap.add_argument("--max-context-turns", type=int, default=6, help="每个样本最多往前取的上下文回合数")
-    ap.add_argument("--sft-min-quality", type=int, default=4)
+    ap.add_argument("--sft-min-quality", type=int, default=4, help="report.json 统计可用于 SFT 样本的最低 quality 分数")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--text-only", action="store_true", help="丢弃图片、语音、表情包等非文字消息（默认保留为占位符）")
     ap.add_argument("--max-per-conversation", type=int, default=1000, help="每个会话最多保留的样本数，0 为不限")
@@ -106,9 +90,10 @@ def main(argv: list[str] | None = None) -> int:
         report["quality"] = dict(sorted(Counter(s.get("quality", 0) for s in samples).items()))
         report["score_errors"] = sum(1 for s in samples if s.get("error"))
         report["new_intents"] = new_intents
-        sft = [to_sft(s) for s in samples if s.get("quality", 0) >= args.sft_min_quality and not s.get("has_facts")]
-        _write_jsonl(out / "sft_candidates.jsonl", sft)
-        report["sft_candidates"] = len(sft)
+        report["sft_ready"] = sum(
+            1 for s in samples
+            if not s.get("error") and s.get("quality", 0) >= args.sft_min_quality and not s.get("has_facts")
+        )
     _write_jsonl(out / "samples.jsonl", samples)
 
     result = persona.build(samples, llm)
@@ -122,8 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         report["llm_usage"] = llm.usage
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    print(f"\n产物在 {out}/：persona.md · style_stats.json · examples.jsonl · samples.jsonl"
-          + (" · new_intents.json · sft_candidates.jsonl · playbook_draft.md" if llm else ""))
+    print(f"\n产物在 {out}/：samples.jsonl · persona.md · style_stats.json · examples.jsonl"
+          + (" · new_intents.json · playbook_draft.md" if llm else ""))
     return 0
 
 

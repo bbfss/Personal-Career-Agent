@@ -29,16 +29,18 @@
 ### ③ 切样本（`data/ingest.py`、`data/cli.py`）
 
 - **不按时间切对话**：同一 `conversation_id` 即为同一段对话，不同 `conversation_id` 彼此独立。
-- **员工回合出样本**：每个员工回合生成一条样本（`id`、`conversation_id`、`time`、`context`、`reply`、`bubbles`）。
-- **固定窗口上下文**：取同对话内最近 `max_context_turns`（默认 `6`）个回合（不按字数裁剪），去掉开头连续的员工回合，使上下文从客户发言开头。
+- **员工回合直接产出 OpenAI `messages`**：每个员工回合在 `ingest` 阶段即生成 `{id, conversation_id, time, messages}`（`--no-llm` 模式下结构完全一致）：
+  - `messages[0]` 为固定的 `system` 提示（`SFT_SYSTEM`）；
+  - `messages[1:-1]` 为上下文（客户=`user`，员工=`assistant`），取同对话内最近 `max_context_turns`（默认 `6`）个回合（不按字数裁剪），去掉 `system` 后开头连续的 `assistant` 轮，保证第二条消息必为 `user`；
+  - `messages[-1]` 为待评价的员工回复（`assistant`），同回合多气泡仍用 `<sep>` 连接。
 - **过滤条件**：纯媒体占位回合、前面没有客户发言（或去掉开头员工回合后上下文为空）的回合不生成样本。
 - **去重与限额**：按 `[最后一条上下文文本, 员工回复]` 的 SHA-256 前 16 位去重；随后按 `--max-per-conversation`（默认 `1000`，`0` 为不限）对超限会话随机抽样，避免单个联系人主导人设。
 
 ### ④ 脱敏（`data/redact.py`）
 
-- 按气泡独立脱敏（不跨 `<sep>` 粘连），依次将邮箱、链接、身份证、银行卡、手机号、座机、微信 / QQ 号、地址、10 位以上长编号替换为 `<手机号>` 等占位符。
+- 仅对上下文（`messages[1:-1]`）与回复（`messages[-1]`）按气泡独立脱敏（不跨 `<sep>` 粘连，保留 `messages[0]` 不变），依次将邮箱、链接、身份证、银行卡、手机号、座机、微信 / QQ 号、地址、10 位以上长编号替换为 `<手机号>` 等占位符。
 - 通过 `--names` 传入已知姓名列表（每行一个，长度 ≥2）替换为 `<姓名>`。
-- 通过 `--blocked` 传入禁用词列表（每行一个），员工回复命中禁用词则整条样本丢弃。
+- 通过 `--blocked` 传入禁用词列表（每行一个），员工回复（`messages[-1]`）命中禁用词则整条样本丢弃。
 
 ### ⑤ 打分（`data/score.py`、`data/intents.txt`）
 
@@ -65,21 +67,51 @@
 - **本地风格统计**（`style_stats`）：统计回合与气泡字数分位、多条连发比例、气泡内多行比例、句末标点、语气词、表情比例、称呼、开场/收尾、跨会话复现的 2–6 字惯用语（会话数 ≥6 时至少出现在 3 个会话，否则至少 2 个，排除数字与占位符），并自动从 AI 腔禁用表中剔除员工本人使用 ≥2 次的说法。
 - **风格规则**（`llm_style_rules`）：按 `style * 2 + quality` 降序取前 25 条样本，交由 LLM 归纳 5–8 条可执行语言习惯写入 `persona.md`；未启用 LLM 或失败时使用本地统计规则（`stats_rules`）。
 - **处理规则**（`llm_handling_rules`）：筛选 `quality >= 4` 且 `situation`、`action` 非空的样本（随机打乱后最多取 300 条），合并同类「意图 → 做法」，仅保留支持记录 `>= 2` 次的规则写入 `playbook_draft.md`。
-- **示范库**（`pick_examples`）：保留回复去空白字数 `<= p90 * 1.2`（无 p90 时默认 `200 * 1.2`）的样本；已打分时额外要求 `quality >= 4` 且 `style >= 3`，按 `quality + style` 降序取最多 300 条，且每种 `situation` 最多占 10%（`max(3, limit // 10)`）。
-- **SFT 候选**（`data/cli.py`）：启用 LLM 打分时，筛选 `quality >= --sft-min-quality`（默认 `4`）且 `has_facts == 0` 的样本转为 OpenAI `messages` 格式写入 `sft_candidates.jsonl`。
+- **示范库**（`pick_examples`）：保留回复（`messages[-1]`）去空白字数 `<= p90 * 1.2`（无 p90 时默认 `200 * 1.2`）的样本；已打分时额外要求 `quality >= 4` 且 `style >= 3`，按 `quality + style` 降序取最多 300 条，且每种 `situation` 最多占 10%（`max(3, limit // 10)`），输出与 `samples.jsonl` 相同的结构。
+- **SFT 可用计数**（`data/cli.py`）：不再单独写 `sft_candidates.jsonl`；启用 LLM 打分时，在 `report.json` 记录 `sft_ready`（满足 `quality >= --sft-min-quality` 且 `has_facts == 0` 且无 `error` 的条数）。
+
+## 训练主文件：`samples.jsonl`
+
+`samples.jsonl` 是唯一的训练主文件，每行采用 OpenAI `messages` 格式存储对话，并把打分字段写在同一行（不再包含 `context` / `reply` / `bubbles`）：
+
+- **基础字段**（`ingest` 即产出，`--no-llm` 模式同样具备）：
+  - `id`：样本唯一 ID（SHA-256 前 16 位）
+  - `conversation_id`：所属会话 ID
+  - `time`：员工回复时间（精确到分钟）
+  - `messages`：OpenAI 对话数组，`messages[0]` 为 `system`，`messages[1:-1]` 为上下文（首条必为 `user`），`messages[-1]` 为待评价的员工回复（`assistant`）
+- **打分字段**（启用 LLM 打分后追加到同一行）：
+  - `quality`、`style`、`situation`、`add_more_intention`、`action`、`has_facts`、`reason`
+  - 打分失败时写入 `quality: 0`、`style: 0`、`error`
+
+### SFT 筛选与 DPO 扩展
+
+直接从 `samples.jsonl` 按需筛选 SFT 数据（例如 `quality >= 4` 且 `has_facts == 0`，只取 `messages`）：
+
+```python
+import json
+from pathlib import Path
+
+with Path("data/out/<名称>/samples.jsonl").open(encoding="utf-8") as f:
+    sft = [
+        {"messages": row["messages"]}
+        for row in map(json.loads, f)
+        if not row.get("error") and row.get("quality", 0) >= 4 and row.get("has_facts") == 0
+    ]
+```
+
+后续如需构造 DPO 偏好数据，也可直接基于同一份 `samples.jsonl`，按 `situation` 将同情境下的高分与低分回复配对。
 
 ## 产物清单（`data/out/<名称>/`）
 
 | 文件 | 用途 |
 | :--- | :--- |
-| `samples.jsonl` | 切分、脱敏（及打分）后的全部样本 |
+| `samples.jsonl` | **唯一训练主文件**：OpenAI `messages` 格式对话 + 同行打分字段 |
 | `persona.md` | 说话方式与硬性约束（身份部分待人工填写） |
 | `style_stats.json` | 本地风格统计数据，兼作风格评测基准 |
-| `examples.jsonl` | 动态示范库（含 `situation`、`action`、`has_facts` 等字段） |
+| `examples.jsonl` | 动态示范库（与 `samples.jsonl` 相同结构） |
 | `playbook_draft.md` | 同类出现 ≥2 次的处理规则草稿（启用 LLM 且有规则时生成，人工审核后并入 `playbook.md`） |
-| `sft_candidates.jsonl` | `quality >= 4` 且 `has_facts == 0` 的 SFT 候选样本（启用 LLM 时生成） |
 | `new_intents.json` | `add_more_intention == 1` 的新增意图及出现次数汇总（启用 LLM 时生成） |
-| `report.json` | 消息数、会话数、样本数、脱敏统计、打分分布、新意图汇总及模型用量 |
+| `report.json` | 消息数、会话数、样本数、脱敏统计、打分分布、`sft_ready` 计数、新意图汇总及模型用量 |
 | `llm_cache/` | 按请求内容哈希的 LLM 响应缓存，重跑不重复计费 |
 
 ## 用法命令

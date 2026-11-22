@@ -9,12 +9,24 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from data.cli import main as cli_main  # noqa: E402
-from data.ingest import BUBBLE_SEP, CUSTOMER, STAFF, Message, segment  # noqa: E402
+from data.ingest import BUBBLE_SEP, CUSTOMER, SFT_SYSTEM, STAFF, Message, segment  # noqa: E402
+from data.redact import Redactor  # noqa: E402
 
 
 def _msg(conv: str, offset_minutes: float, role: str, text: str, *, media: bool = False) -> Message:
     base = datetime(2026, 11, 1, 9, 0, 0)
     return Message(conv, base + timedelta(minutes=offset_minutes), role, text, media=media)
+
+
+def _assert_sample_schema(sample: dict) -> None:
+    for forbidden in ("context", "reply", "bubbles"):
+        assert forbidden not in sample
+    assert {"id", "conversation_id", "time", "messages"}.issubset(sample)
+    msgs = sample["messages"]
+    assert len(msgs) >= 3
+    assert msgs[0] == {"role": "system", "content": SFT_SYSTEM}
+    assert msgs[1]["role"] == "user"
+    assert msgs[-1]["role"] == "assistant"
 
 
 def test_long_time_gap_keeps_context_within_same_conversation():
@@ -30,17 +42,21 @@ def test_long_time_gap_keeps_context_within_same_conversation():
     samples = segment(messages)
 
     assert len(samples) == 2
+    for s in samples:
+        _assert_sample_schema(s)
+        assert set(s) == {"id", "conversation_id", "time", "messages"}
+
     assert samples[0]["conversation_id"] == "c1"
-    assert samples[0]["context"] == [{"role": CUSTOMER, "text": "请问还有骑手岗位吗"}]
-    assert samples[0]["reply"] == "有的，你打算在哪个片区跑"
+    assert samples[0]["messages"][1:-1] == [{"role": "user", "content": "请问还有骑手岗位吗"}]
+    assert samples[0]["messages"][-1] == {"role": "assistant", "content": "有的，你打算在哪个片区跑"}
 
     assert samples[1]["conversation_id"] == "c1"
-    assert samples[1]["context"] == [
-        {"role": CUSTOMER, "text": "请问还有骑手岗位吗"},
-        {"role": STAFF, "text": "有的，你打算在哪个片区跑"},
-        {"role": CUSTOMER, "text": "海珠区这边"},
+    assert samples[1]["messages"][1:-1] == [
+        {"role": "user", "content": "请问还有骑手岗位吗"},
+        {"role": "assistant", "content": "有的，你打算在哪个片区跑"},
+        {"role": "user", "content": "海珠区这边"},
     ]
-    assert samples[1]["reply"] == "海珠站点正在招"
+    assert samples[1]["messages"][-1] == {"role": "assistant", "content": "海珠站点正在招"}
 
 
 def test_context_takes_exact_last_n_turns_without_char_truncation():
@@ -61,15 +77,17 @@ def test_context_takes_exact_last_n_turns_without_char_truncation():
 
     samples = segment(messages, max_context_turns=6)
     last = samples[-1]
+    _assert_sample_schema(last)
 
-    assert last["reply"] == "S4-最终回复"
-    assert len(last["context"]) == 6
-    assert [c["text"].split("-", 1)[0] for c in last["context"]] == ["C2", "C3", "S2", "C4", "S3", "C5"]
+    assert last["messages"][-1]["content"] == "S4-最终回复"
+    assert len(last["messages"][1:-1]) == 6
+    assert [m["content"].split("-", 1)[0] for m in last["messages"][1:-1]] == ["C2", "C3", "S2", "C4", "S3", "C5"]
 
     # 自定义 N=3 时正好取最近 3 个回合（倒数 3 个是 [C4, S3, C5]）
     samples_n3 = segment(messages, max_context_turns=3)
-    assert len(samples_n3[-1]["context"]) == 3
-    assert [c["text"].split("-", 1)[0] for c in samples_n3[-1]["context"]] == ["C4", "S3", "C5"]
+    _assert_sample_schema(samples_n3[-1])
+    assert len(samples_n3[-1]["messages"][1:-1]) == 3
+    assert [m["content"].split("-", 1)[0] for m in samples_n3[-1]["messages"][1:-1]] == ["C4", "S3", "C5"]
 
 
 def test_context_strips_leading_staff_turns_and_preserves_existing_rules():
@@ -93,18 +111,20 @@ def test_context_strips_leading_staff_turns_and_preserves_existing_rules():
     samples = segment(messages, merge_minutes=2, max_context_turns=3)
 
     assert len(samples) == 3
-    assert samples[0]["context"] == [
-        {"role": CUSTOMER, "text": f"问一下待遇{BUBBLE_SEP}包住吗"},
-        {"role": STAFF, "text": "[图片]"},
+    for s in samples:
+        _assert_sample_schema(s)
+
+    assert samples[0]["messages"][1:-1] == [
+        {"role": "user", "content": f"问一下待遇{BUBBLE_SEP}包住吗"},
+        {"role": "assistant", "content": "[图片]"},
     ]
-    assert samples[0]["reply"] == f"第一句回复{BUBBLE_SEP}第二句补充"
-    assert samples[0]["bubbles"] == 2
+    assert samples[0]["messages"][-1]["content"] == f"第一句回复{BUBBLE_SEP}第二句补充"
 
-    assert samples[1]["reply"] == "隔了7分钟的追问"
-    assert samples[1]["context"][0]["role"] == CUSTOMER
+    assert samples[1]["messages"][-1]["content"] == "隔了7分钟的追问"
+    assert samples[1]["messages"][1]["role"] == "user"
 
-    assert samples[2]["reply"] == "没问题随时联系"
-    assert samples[2]["context"] == [{"role": CUSTOMER, "text": "好的我考虑下"}]
+    assert samples[2]["messages"][-1]["content"] == "没问题随时联系"
+    assert samples[2]["messages"][1:-1] == [{"role": "user", "content": "好的我考虑下"}]
 
     # 若最近 N 个回合全是员工发言（窗口内无客户），不生成样本
     staff_only_window = [
@@ -114,7 +134,29 @@ def test_context_strips_leading_staff_turns_and_preserves_existing_rules():
         _msg("c3", 30, STAFF, "还在吗"),
     ]
     samples_c3 = segment(staff_only_window, merge_minutes=2, max_context_turns=2)
-    assert [s["reply"] for s in samples_c3] == ["在的", "请问有什么可以帮您"]
+    assert [s["messages"][-1]["content"] for s in samples_c3] == ["在的", "请问有什么可以帮您"]
+
+
+def test_redactor_applies_to_messages_and_preserves_system():
+    samples = segment([
+        _msg("c1", 0, CUSTOMER, "我叫张三，电话13800138000"),
+        _msg("c1", 1, STAFF, "收到张三，加我微信wx_abc12345"),
+        _msg("c1", 2, STAFF, "我再发你定位"),
+        _msg("c2", 0, CUSTOMER, "有内推吗"),
+        _msg("c2", 1, STAFF, "包含敏感词的回复"),
+    ])
+    redactor = Redactor(names=["张三"], blocked_words=["敏感词"])
+    out = redactor.apply(samples)
+
+    assert len(out) == 1
+    _assert_sample_schema(out[0])
+    assert out[0]["messages"][0] == {"role": "system", "content": SFT_SYSTEM}
+    assert out[0]["messages"][1] == {"role": "user", "content": "我叫<姓名>，电话<手机号>"}
+    assert out[0]["messages"][-1] == {
+        "role": "assistant",
+        "content": f"收到<姓名>，加我<账号>{BUBBLE_SEP}我再发你定位",
+    }
+    assert redactor.counts["丢弃:禁用词"] == 1
 
 
 def test_cli_supports_max_context_turns_and_drops_session_minutes(tmp_path):
@@ -130,9 +172,19 @@ def test_cli_supports_max_context_turns_and_drops_session_minutes(tmp_path):
 
     rc = cli_main(["--input", str(raw), "--out", str(out), "--no-llm", "--max-context-turns", "3"])
     assert rc == 0
+    assert not (out / "sft_candidates.jsonl").exists()
+
     saved = [json.loads(line) for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines() if line]
     assert len(saved) == 2
-    assert [c["text"] for c in saved[1]["context"]] == ["问题一", "回答一", "问题二"]
+    for s in saved:
+        _assert_sample_schema(s)
+    assert [m["content"] for m in saved[1]["messages"][1:-1]] == ["问题一", "回答一", "问题二"]
+    assert saved[1]["messages"][-1]["content"] == "回答二"
+
+    examples = [json.loads(line) for line in (out / "examples.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert examples
+    for e in examples:
+        _assert_sample_schema(e)
 
     with pytest.raises(SystemExit):
         cli_main(["--input", str(raw), "--out", str(out), "--no-llm", "--session-minutes", "30"])

@@ -30,6 +30,10 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 BUBBLE_SEP = "<sep>"
+SFT_SYSTEM = (
+    "你是客服，用自己的口吻回复客户。"
+    f"需要分多条消息连发时用 {BUBBLE_SEP} 分隔不同气泡；同一条气泡内的排版换行用普通换行符 \n。"
+)
 STAFF, CUSTOMER = "staff", "customer"
 _ROLE_ALIASES = {
     "staff": STAFF, "assistant": STAFF, "员工": STAFF, "客服": STAFF, "me": STAFF, "1": STAFF,
@@ -207,7 +211,7 @@ def segment(
     merge_minutes: float = 2,
     max_context_turns: int = 6,
 ) -> list[dict]:
-    """生成训练/示范样本：{id, conversation_id, time, context:[{role,text}], reply, bubbles}。"""
+    """生成训练/示范样本：{id, conversation_id, time, messages}（OpenAI messages 格式）。"""
     samples: list[dict] = []
     seen: set[str] = set()
     for conv, turns in build_turns(messages, merge_minutes).items():
@@ -218,18 +222,21 @@ def segment(
                 while context and context[0].role == STAFF:  # 上下文以客户开头更自然
                     context = context[1:]
                 if context:
-                    ctx = [{"role": t.role, "text": t.text} for t in context]
                     reply = turn.text
-                    key = hashlib.sha256(json.dumps([ctx[-1]["text"], reply], ensure_ascii=False).encode()).hexdigest()[:16]
+                    key = hashlib.sha256(json.dumps([context[-1].text, reply], ensure_ascii=False).encode()).hexdigest()[:16]
                     if reply and key not in seen:
                         seen.add(key)
+                        msgs = [{"role": "system", "content": SFT_SYSTEM}]
+                        for t in context:
+                            msgs.append({"role": "assistant" if t.role == STAFF else "user", "content": t.text})
+                        msgs.append({"role": "assistant", "content": reply})
+                        while len(msgs) > 2 and msgs[1]["role"] == "assistant":
+                            msgs.pop(1)
                         samples.append({
                             "id": key,
                             "conversation_id": conv,
                             "time": turn.start.isoformat(timespec="minutes"),
-                            "context": ctx,
-                            "reply": reply,
-                            "bubbles": len(turn.bubbles),
+                            "messages": msgs,
                         })
             history.append(turn)
     return samples

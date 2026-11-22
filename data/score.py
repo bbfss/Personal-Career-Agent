@@ -34,7 +34,7 @@ _SYSTEM_BASE = """你在审核骑手招聘客服聊天语料（员工是招聘�
 格式说明：同一回合内若出现 `<sep>`，表示该人把回复拆成多条消息气泡连续发出；普通的换行符表示同一条气泡内部的排版换行。
 不要因为涉及负面情绪或日常琐碎而扣分。只输出 JSON。"""
 
-_ROLE = {"staff": "员工", "customer": "客户"}
+_ROLE = {"assistant": "员工", "user": "客户"}
 
 
 def load_intents(path: str | Path = DEFAULT_INTENTS_PATH) -> list[str]:
@@ -54,8 +54,9 @@ SYSTEM = build_system_prompt()
 
 
 def render(sample: dict, *, target_label: str = "员工（待评价）") -> str:
-    lines = [f"{_ROLE[c['role']]}：{c['text']}" for c in sample["context"]]
-    lines.append(f"{target_label}：{sample['reply']}")
+    msgs = sample["messages"]
+    lines = [f"{_ROLE[m['role']]}：{m['content']}" for m in msgs[1:-1]]
+    lines.append(f"{target_label}：{msgs[-1]['content']}")
     return "\n".join(lines)
 
 

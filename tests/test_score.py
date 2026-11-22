@@ -6,11 +6,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from data import cli as data_cli  # noqa: E402
+from data.ingest import SFT_SYSTEM  # noqa: E402
 from data.persona import pick_examples, style_stats  # noqa: E402
 from data.score import (  # noqa: E402
     DEFAULT_INTENTS_PATH,
     build_system_prompt,
     load_intents,
+    render,
     score_one,
     summarize_new_intents,
 )
@@ -34,10 +36,43 @@ def _sample(sid: str = "s1", customer: str = "单价怎么算", reply: str = "�
         "id": sid,
         "conversation_id": "c1",
         "time": "2026-11-22T10:00",
-        "context": [{"role": "customer", "text": customer}],
-        "reply": reply,
-        "bubbles": 1,
+        "messages": [
+            {"role": "system", "content": SFT_SYSTEM},
+            {"role": "user", "content": customer},
+            {"role": "assistant", "content": reply},
+        ],
     }
+
+
+def _assert_messages_sample(row: dict) -> None:
+    for forbidden in ("context", "reply", "bubbles"):
+        assert forbidden not in row
+    msgs = row["messages"]
+    assert msgs[0]["role"] == "system"
+    assert msgs[1]["role"] == "user"
+    assert msgs[-1]["role"] == "assistant"
+
+
+def test_render_reads_messages_in_order():
+    sample = {
+        "id": "m1",
+        "conversation_id": "c1",
+        "time": "2026-11-22T10:00",
+        "messages": [
+            {"role": "system", "content": SFT_SYSTEM},
+            {"role": "user", "content": "请问还招人吗"},
+            {"role": "assistant", "content": "招的，你在哪个区"},
+            {"role": "user", "content": "天河区"},
+            {"role": "assistant", "content": "天河站点有岗位，明天可以过来"},
+        ],
+    }
+    rendered = render(sample)
+    assert rendered == (
+        "客户：请问还招人吗\n"
+        "员工：招的，你在哪个区\n"
+        "客户：天河区\n"
+        "员工（待评价）：天河站点有岗位，明天可以过来"
+    )
 
 
 def test_default_intents_file_and_recruitment_prompt():
@@ -190,6 +225,8 @@ def test_summarize_new_intents_and_persona_examples_with_int_flags():
     examples = pick_examples(samples, st, limit=10)
     assert all(e["id"] != "s5" for e in examples)
     assert {e["id"]: e["has_facts"] for e in examples} == {"s1": 0, "s2": 1, "s3": 0, "s4": 1}
+    for e in examples:
+        _assert_messages_sample(e)
 
 
 def test_cli_writes_new_intents_and_preserves_intents_file(tmp_path, monkeypatch):
@@ -269,12 +306,22 @@ def test_cli_writes_new_intents_and_preserves_intents_file(tmp_path, monkeypatch
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
     assert report["new_intents"] == {"询问兼职或全职": 2, "询问离职结算": 1}
     assert report["score_errors"] == 0
-    assert report["sft_candidates"] == 3  # has_facts=1 的单价样本被排除
+    assert report["sft_ready"] == 3  # has_facts=1 的单价样本不计入 SFT 可用条数
+    assert "sft_candidates" not in report
+    assert not (out / "sft_candidates.jsonl").exists()
 
-    sft_rows = [json.loads(line) for line in (out / "sft_candidates.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    scored_rows = [json.loads(line) for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert len(scored_rows) == 4
+    for r in scored_rows:
+        _assert_messages_sample(r)
+        assert isinstance(r["add_more_intention"], int) and not isinstance(r["add_more_intention"], bool)
+        assert isinstance(r["has_facts"], int) and not isinstance(r["has_facts"], bool)
+
+    sft_rows = [r for r in scored_rows if r.get("quality", 0) >= 4 and r.get("has_facts") == 0]
     assert len(sft_rows) == 3
     assert all("6 元一单" not in r["messages"][-1]["content"] for r in sft_rows)
 
-    scored_rows = [json.loads(line) for line in (out / "samples.jsonl").read_text(encoding="utf-8").splitlines() if line]
-    assert all(isinstance(r["add_more_intention"], int) and not isinstance(r["add_more_intention"], bool) for r in scored_rows)
-    assert all(isinstance(r["has_facts"], int) and not isinstance(r["has_facts"], bool) for r in scored_rows)
+    example_rows = [json.loads(line) for line in (out / "examples.jsonl").read_text(encoding="utf-8").splitlines() if line]
+    assert example_rows
+    for e in example_rows:
+        _assert_messages_sample(e)
