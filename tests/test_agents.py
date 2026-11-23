@@ -223,6 +223,24 @@ def test_tool_messages_keep_model_metadata(client, monkeypatch):
         assert message["meta"]["lora"] is None
 
 
+@pytest.mark.parametrize("url,kind", [
+    ("http://127.0.0.1:8000/v1", "local"), ("http://localhost:11434/v1", "local"), ("http://192.168.1.20:8000/v1", "local"),
+    ("http://172.20.0.5/v1", "local"), ("http://gpu-box.local:8000/v1", "local"), ("https://api.deepseek.com/v1", "remote"),
+    ("https://172.40.0.1/v1", "remote"), ("", "remote"),
+])
+def test_model_kind_guessed_from_base_url(url, kind):
+    assert llm.guess_kind(url) == kind
+
+
+def test_model_kind_explicit_and_validated(client):
+    assert {m["id"]: m["kind"] for m in client.get("/api/models").json()}["vllm-local"] == "local"
+    created = client.post("/api/models", json={"id": "gw", "label": "内网网关", "kind": "remote",
+                                               "base_url": "http://127.0.0.1:9/v1", "model": "m"}).json()
+    assert created["kind"] == "remote"
+    assert client.patch("/api/models/gw", json={"kind": "local"}).json()["kind"] == "local"
+    assert client.patch("/api/models/gw", json={"kind": "cloud"}).status_code == 422
+
+
 def test_models_never_leak_key(client, tmp_path, monkeypatch):
     models = client.get("/api/models").json()
     assert [m["id"] for m in models] == ["env", "vllm-local"]

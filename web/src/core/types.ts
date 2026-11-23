@@ -167,8 +167,11 @@ export type AgentCreate = AgentPatch & { name: string; id?: string; copy_from?: 
 
 export interface ModelLora { name: string; label: string; base?: string }
 
+export type ModelKind = "local" | "remote";
+
 export interface ModelSettings {
   label: string;
+  kind: ModelKind;
   base_url: string;
   model: string;
   supports_lora: boolean;
@@ -191,7 +194,7 @@ export type ModelPatch = Partial<Omit<ModelSettings, "loras"> & Pick<ModelServic
 };
 export type ModelCreate = ModelPatch & { id?: string };
 
-export type EmbeddingKind = "local" | "remote";
+export type EmbeddingKind = ModelKind;
 
 export interface EmbeddingSettings {
   label: string;

@@ -1,6 +1,7 @@
 """模型服务（workspace/models.yaml）与 OpenAI 兼容的 chat.completions 客户端（标准库 urllib）。
 
-models.yaml 每项：id / label / base_url / model / api_key_env / supports_lora / loras[{name,label}] / enabled。
+models.yaml 每项：id / label / kind / base_url / model / api_key_env / supports_lora / loras[{name,label}] / enabled。
+- kind：local（本机或局域网推理服务，如 vLLM、Ollama）或 remote（远程 API）；未填写时按 base_url 的地址推断。
 - LoRA：vLLM 多 LoRA 把请求里的 model 换成 LoRA 名即可；Ollama 等可以把不同模型 tag 当作 LoRA 列出来选。
 - API key 不写进 models.yaml：界面填写的存 data/secrets.json（0600，不入库）。
   优先级：secrets.json → api_key_env 指定的环境变量 → 全局 LLM_API_KEY。
@@ -26,7 +27,7 @@ import yaml
 from .secrets import read_secrets, secrets_path, set_secret
 
 ENV_ID = "env"
-FIELDS = ("id", "label", "base_url", "model", "api_key_env", "supports_lora", "loras", "enabled")
+FIELDS = ("id", "label", "kind", "base_url", "model", "api_key_env", "supports_lora", "loras", "enabled")
 _HEADER = "# 模型服务（OpenAI 兼容）。API key 不写在这里：界面填写的存 data/secrets.json，或用 api_key_env 指定环境变量。\n"
 _lock = threading.RLock()
 
@@ -60,6 +61,17 @@ def _valid_id(mid: str) -> str:
     return mid
 
 
+KINDS = ("local", "remote")
+_LOCAL_HOST = re.compile(r"^(localhost|127\.|0\.0\.0\.0$|\[?::1\]?$|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|.+\.local$)")
+
+
+def guess_kind(base_url: str) -> str:
+    """没有显式 kind 时，按服务地址判断：本机 / 局域网地址视为 local，其余为 remote。"""
+    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", (base_url or "").strip().lower()).split("/")[0].rsplit("@", 1)[-1]
+    host = re.sub(r":\d+$", "", host)
+    return "local" if host and _LOCAL_HOST.match(host) else "remote"
+
+
 def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
     entries = raw.get("loras") or []
     if not isinstance(entries, list):
@@ -73,7 +85,11 @@ def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
         if x.get("name"):
             loras.append({"name": str(x["name"]), "label": str(x.get("label") or x["name"])})
     mid = str(raw.get("id") or "")
-    return {"id": mid, "label": str(raw.get("label") or mid), "base_url": str(raw.get("base_url") or ""),
+    base_url = str(raw.get("base_url") or "")
+    kind = str(raw.get("kind") or "").strip().lower() or guess_kind(base_url)
+    if kind not in KINDS:
+        raise ValueError(f"kind 只能取：{' / '.join(KINDS)}")
+    return {"id": mid, "label": str(raw.get("label") or mid), "kind": kind, "base_url": base_url,
             "model": str(raw.get("model") or ""), "api_key_env": str(raw.get("api_key_env") or "") or None,
             "supports_lora": bool(raw.get("supports_lora", False)), "loras": loras,
             "enabled": raw.get("enabled", True) is not False}
@@ -103,6 +119,8 @@ class Models:
                 m["base_url"] = m["base_url"] or os.environ.get("LLM_BASE_URL", "")
                 m["model"] = m["model"] or os.environ.get("LLM_MODEL", "")
                 m["api_key_env"] = m["api_key_env"] or "LLM_API_KEY"
+                if not raw.get("kind"):
+                    m["kind"] = guess_kind(m["base_url"])
             out.append(m)
         if all(m["id"] != ENV_ID for m in out) and os.environ.get("LLM_BASE_URL") and os.environ.get("LLM_MODEL"):
             out.insert(0, {**_normalize({"id": ENV_ID, "label": "环境变量 LLM_*", "api_key_env": "LLM_API_KEY",

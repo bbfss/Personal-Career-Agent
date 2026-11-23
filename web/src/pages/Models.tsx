@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowLeft, Check, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
 import {
   api, emit, type AgentModel, type AgentSummary, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
-  type EmbeddingTest, type ModelService, type ModelSettings, type ModelTest,
+  type EmbeddingTest, type ModelKind, type ModelService, type ModelSettings, type ModelTest,
 } from "../core";
-import { Avatar, cx, Empty, errText, go, href, Modal, Spinner, Switch, toast } from "../ui";
+import { Avatar, cx, Empty, errText, go, href, Modal, Popover, Spinner, Switch, toast } from "../ui";
 import { ModelFeedback } from "./Agents";
 import { Field } from "./Inbox";
 
@@ -12,7 +12,11 @@ type Tab = "chat" | "embeddings";
 type Tone = "ok" | "warn" | "off";
 
 const SOURCE = { none: "未配置", env: "来自环境变量", secrets: "已配置" } as const;
-const blank: ModelSettings = { label: "", base_url: "", model: "", supports_lora: false, loras: [] };
+const blankModel = (kind: ModelKind): ModelSettings => ({ label: "", kind, base_url: "", model: "", supports_lora: false, loras: [] });
+const KIND_LABEL: Record<ModelKind, string> = { local: "本地", remote: "远程" };
+const KIND_ICON: Record<ModelKind, typeof Cpu> = { local: Cpu, remote: Globe };
+const newKind = (routeId?: string): ModelKind | null =>
+  routeId === "new-local" ? "local" : routeId === "new" || routeId === "new-remote" ? "remote" : null;
 const host = (url: string) => {
   try { return new URL(url).host; } catch { return url; }
 };
@@ -23,15 +27,63 @@ export default function Models({ tab, routeId }: { tab: Tab; routeId?: string })
 
 // ---------------------------------------------------------------- 共用
 
-function ModelsPage({ tab, action, children }: { tab: Tab; action: ReactNode; children: ReactNode }) {
+function ModelsPage({ tab, children }: { tab: Tab; children: ReactNode }) {
   return <div className="h-full overflow-y-auto">
     <div className="page-content">
-      <header className="page-heading mb-4"><h1>模型服务</h1>{action}</header>
+      <header className="page-heading mb-4"><h1>模型服务</h1><AddMenu tab={tab} /></header>
       <nav className="section-tabs" aria-label="模型类型">
         <a href={href("models")} aria-current={tab === "chat" ? "page" : undefined}>对话模型</a>
         <a href={href("embeddings")} aria-current={tab === "embeddings" ? "page" : undefined}>向量模型</a>
       </nav>
       {children}
+    </div>
+  </div>;
+}
+
+const ADD_HINT: Record<Tab, Record<ModelKind, string>> = {
+  chat: { local: "vLLM、Ollama 等本机或内网推理服务", remote: "DeepSeek、通义等 OpenAI 兼容 API" },
+  embeddings: { local: "在本机推理，无需密钥", remote: "OpenAI 兼容的 /embeddings 接口" },
+};
+
+function AddMenu({ tab }: { tab: Tab }) {
+  const [open, setOpen] = useState(false);
+  const page = tab === "chat" ? "models" : "embeddings";
+  return <div className="relative">
+    <button type="button" className="btn-primary" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      <Plus className="h-4 w-4" />添加模型<ChevronDown className="h-3.5 w-3.5 opacity-80" />
+    </button>
+    <Popover open={open} onClose={() => setOpen(false)} className="right-0 top-10 w-72">
+      {(["local", "remote"] as const).map((kind) => {
+        const Icon = KIND_ICON[kind];
+        return <a key={kind} role="menuitem" tabIndex={-1} href={href(page, `new-${kind}`)} onClick={() => setOpen(false)}
+          className="flex items-start gap-3 rounded-md px-2.5 py-2 hover:bg-hover focus:bg-hover focus:outline-none">
+          <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-hover text-muted"><Icon className="h-4 w-4" /></span>
+          <span className="min-w-0">
+            <span className="block text-[13px] font-medium text-fg">{KIND_LABEL[kind]}模型</span>
+            <span className="block text-2xs text-muted">{ADD_HINT[tab][kind]}</span>
+          </span>
+        </a>;
+      })}
+    </Popover>
+  </div>;
+}
+
+function KindGroup({ kind, count, children }: { kind: ModelKind; count: number; children: ReactNode }) {
+  const Icon = KIND_ICON[kind];
+  return <section aria-label={`${KIND_LABEL[kind]}模型`} className="mb-6 last:mb-0">
+    <h3 className="mb-1 flex items-center gap-1.5 text-2xs font-medium text-faint">
+      <Icon className="h-3.5 w-3.5" aria-hidden />{KIND_LABEL[kind]}<span className="tabular-nums">{count}</span>
+    </h3>
+    {children}
+  </section>;
+}
+
+function EmptyKinds({ page, title }: { page: string; title: string }) {
+  return <div className="rounded-lg border border-dashed border-line px-6 py-12 text-center">
+    <p className="font-medium">{title}</p>
+    <div className="mt-5 flex flex-wrap justify-center gap-2">
+      <a className="btn-outline" href={href(page, "new-local")}><Cpu className="h-4 w-4" />添加本地模型</a>
+      <a className="btn-outline" href={href(page, "new-remote")}><Globe className="h-4 w-4" />添加远程模型</a>
     </div>
   </div>;
 }
@@ -91,14 +143,20 @@ function ChatModels({ routeId }: { routeId?: string }) {
   };
   useEffect(load, []);
   const model = models?.find((m) => m.id === routeId);
-  if (routeId === "new" || model) return <ModelEditor key={routeId} model={model} onSave={load} onDelete={load} />;
+  const kind = newKind(routeId);
+  if (kind || model) return <ModelEditor key={routeId} model={model} kind={kind ?? "remote"} onSave={load} onDelete={load} />;
   const usage = (id: string) => agents?.filter((a) => a.model.provider === id).length ?? 0;
-  return <ModelsPage tab="chat" action={<a className="btn-primary" href={href("models", "new")}><Plus className="h-4 w-4" />添加服务</a>}>
+  return <ModelsPage tab="chat">
     <LoadState error={error} retry={load} loading={!models}>
-      {routeId ? <Empty title="未找到模型服务"><a className="btn-outline" href={href("models")}>返回模型服务</a></Empty>
-        : !models?.length ? <Empty icon={<Server />} title="暂无模型服务"><a className="btn-outline" href={href("models", "new")}>添加服务</a></Empty>
+      {routeId ? <Empty icon={<Server />} title="未找到模型服务"><a className="btn-outline" href={href("models")}>返回模型服务</a></Empty>
+        : !models?.length ? <EmptyKinds page="models" title="还没有对话模型" />
         : <>
-          <ul className="row-list">{models.map((m) => <ModelRow key={m.id} model={m} users={usage(m.id)} />)}</ul>
+          {(["local", "remote"] as const).map((k) => {
+            const list = models.filter((m) => m.kind === k);
+            return list.length > 0 && <KindGroup key={k} kind={k} count={list.length}>
+              <ul className="row-list border-t">{list.map((m) => <ModelRow key={m.id} model={m} users={usage(m.id)} />)}</ul>
+            </KindGroup>;
+          })}
           {!!agents?.length && <AgentModels agents={agents} models={models} onChange={(a) => setAgents((all) => all?.map((x) => x.id === a.id ? a : x))} />}
         </>}
     </LoadState>
@@ -203,7 +261,9 @@ function AgentModelRow({ agent, models, onChange }: { agent: AgentSummary; model
           onChange={(e) => { setModelText(""); void save({ provider: e.target.value || null, model: null, lora: null }); }}>
           <option value="">系统默认{!agent.model.provider && provider ? `（${provider.label}）` : ""}</option>
           {agent.model.provider && !models.some((m) => m.id === agent.model.provider) && <option value={agent.model.provider}>{agent.model.provider}</option>}
-          {models.map((m) => <option key={m.id} value={m.id} disabled={m.enabled === false && m.id !== agent.model.provider}>{m.label}{m.enabled === false ? "（已停用）" : ""}</option>)}
+          {(["local", "remote"] as const).map((k) => models.some((m) => m.kind === k) && <optgroup key={k} label={KIND_LABEL[k]}>
+            {models.filter((m) => m.kind === k).map((m) => <option key={m.id} value={m.id} disabled={m.enabled === false && m.id !== agent.model.provider}>{m.label}{m.enabled === false ? "（已停用）" : ""}</option>)}
+          </optgroup>)}
         </select>
       </label>
       <label className="min-w-0">
@@ -234,8 +294,8 @@ function AgentModelRow({ agent, models, onChange }: { agent: AgentSummary; model
   </div>;
 }
 
-function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave: () => void; onDelete: () => void }) {
-  const [draft, setDraft] = useState<ModelSettings>(model ?? blank);
+function ModelEditor({ model, kind, onSave, onDelete }: { model?: ModelService; kind: ModelKind; onSave: () => void; onDelete: () => void }) {
+  const [draft, setDraft] = useState<ModelSettings>(model ?? blankModel(kind));
   const [info, setInfo] = useState(model);
   const [key, setKey] = useState("");
   const [clearKey, setClearKey] = useState(false);
@@ -254,7 +314,7 @@ function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave
       return;
     }
     setBusy(true);
-    const fields = { enabled, label: draft.label.trim(), base_url: draft.base_url.trim(), model: draft.model.trim(), supports_lora: draft.supports_lora, loras,
+    const fields = { enabled, label: draft.label.trim(), kind: draft.kind, base_url: draft.base_url.trim(), model: draft.model.trim(), supports_lora: draft.supports_lora, loras,
       ...(clearKey ? { api_key: "" } : key ? { api_key: key } : {}) };
     try {
       const res = info ? await api.patchModel(info.id, fields) : await api.createModel(fields);
@@ -287,16 +347,24 @@ function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave
     }
   };
 
-  return <EditorShell back={href("models")} backLabel="返回模型服务" title={info?.label || "添加模型服务"} form="model-form" busy={busy} error={error}>
+  const local = draft.kind === "local";
+  return <EditorShell back={href("models")} backLabel="返回模型服务" title={info?.label || `添加${KIND_LABEL[draft.kind]}模型`} form="model-form" busy={busy} error={error}>
     <form id="model-form" className="page-content settings-form" onSubmit={save}>
       <section>
-        <div className="flex items-center justify-between gap-3"><h2>连接</h2><label className="flex items-center gap-2 text-muted">
-          启用服务<Switch checked={enabled} onChange={setEnabled} label="启用服务" />
+        <div className="flex items-center justify-between gap-3"><h2>运行方式</h2><label className="flex items-center gap-2 text-muted">
+          启用<Switch checked={enabled} onChange={setEnabled} label="启用模型服务" />
         </label></div>
-        <Field label="服务名称" required><input className="input" name="label" required autoComplete="off" value={draft.label} onChange={(e) => set("label", e.target.value)} /></Field>
-        <Field label="服务地址" required={enabled}><input className="input font-mono" name="base_url" type="url" required={enabled} autoComplete="off" spellCheck={false} placeholder="https://api.example.com/v1" value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>
-        <Field label="默认模型" required={enabled}><input className="input font-mono" name="model" required={enabled} autoComplete="off" spellCheck={false} value={draft.model} onChange={(e) => set("model", e.target.value)} /></Field>
-        <KeyField source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />
+        <KindPicker value={draft.kind} onChange={(k) => set("kind", k)} hints={ADD_HINT.chat} />
+      </section>
+      <section>
+        <h2>连接</h2>
+        <Field label="名称" required><input className="input" name="label" required autoComplete="off" value={draft.label}
+          placeholder={local ? "例如：本地 Qwen3-8B" : "例如：DeepSeek"} onChange={(e) => set("label", e.target.value)} /></Field>
+        <Field label="服务地址" required={enabled}><input className="input font-mono" name="base_url" type="url" required={enabled} autoComplete="off" spellCheck={false}
+          placeholder={local ? "http://127.0.0.1:8000/v1" : "https://api.deepseek.com/v1"} value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>
+        <Field label="默认模型" required={enabled}><input className="input font-mono" name="model" required={enabled} autoComplete="off" spellCheck={false}
+          placeholder={local ? "Qwen/Qwen3-8B" : "deepseek-chat"} value={draft.model} onChange={(e) => set("model", e.target.value)} /></Field>
+        <KeyField optional={local} source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />
       </section>
       <section>
         <div className="flex items-center justify-between gap-2"><h2>LoRA</h2><label className="flex items-center gap-2 text-muted">支持 LoRA<Switch label="支持 LoRA" checked={draft.supports_lora} onChange={(v) => set("supports_lora", v)} /></label></div>
@@ -314,11 +382,11 @@ function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave
   </EditorShell>;
 }
 
-function KeyField({ source, value, onChange, clear, onClear }: {
-  source?: "secrets" | "env" | "none"; value: string; onChange: (v: string) => void; clear: boolean; onClear: (v: boolean) => void;
+function KeyField({ source, value, onChange, clear, onClear, optional }: {
+  source?: "secrets" | "env" | "none"; value: string; onChange: (v: string) => void; clear: boolean; onClear: (v: boolean) => void; optional?: boolean;
 }) {
   return <>
-    <Field label={`API Key · ${SOURCE[source ?? "none"]}`}>
+    <Field label={`API Key${optional ? "（可选）" : ""} · ${SOURCE[source ?? "none"]}`}>
       <input className="input" type="password" name="api_key" autoComplete="new-password" disabled={clear} value={value}
         placeholder={source && source !== "none" ? "留空则保持不变" : undefined} onChange={(e) => onChange(e.target.value)} />
     </Field>
@@ -352,7 +420,7 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
   };
   useEffect(load, []);
   const item = items?.find((e) => e.id === routeId);
-  const preset = routeId === "new-local" ? "local" : routeId === "new" || routeId === "new-remote" ? "remote" : null;
+  const preset = newKind(routeId);
   if (preset || item) return <EmbeddingEditor key={routeId} item={item} preset={preset ?? "remote"} onSave={load} onDelete={load} />;
 
   const activate = async (e: EmbeddingService) => {
@@ -369,34 +437,25 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
     }
   };
   const active = items?.find((e) => e.active);
-  return <ModelsPage tab="embeddings" action={<AddEmbedding />}>
+  return <ModelsPage tab="embeddings">
     <LoadState error={error} retry={load} loading={!items}>
       {routeId ? <Empty title="未找到向量模型"><a className="btn-outline" href={href("embeddings")}>返回向量模型</a></Empty>
-        : !items?.length ? <div className="rounded-lg border border-dashed border-line px-6 py-12 text-center">
-          <p className="font-medium">还没有向量模型</p>
-          <p className="mt-1 text-[13px] text-muted">示范检索需要一个向量模型。本地模型无需密钥，首次使用时自动下载模型文件。</p>
-          <div className="mt-5 flex flex-wrap justify-center gap-2">
-            <a className="btn-primary" href={href("embeddings", "new-local")}><Cpu className="h-4 w-4" />添加本地模型</a>
-            <a className="btn-outline" href={href("embeddings", "new-remote")}><Globe className="h-4 w-4" />添加在线服务</a>
-          </div>
-        </div>
+        : !items?.length ? <EmptyKinds page="embeddings" title="还没有向量模型" />
         : <>
           <p className="mb-4 text-[13px] text-muted">
             {active ? <>示范检索正在使用 <span className="font-medium text-fg">{active.label}</span>。切换后，示范库会在下一次检索时按新模型重建索引。</> : "选择一个向量模型用于示范检索。"}
           </p>
-          <div role="radiogroup" aria-label="使用中的向量模型" className="choice-list">
-            {items.map((e) => <EmbeddingRow key={e.id} item={e} switching={switching === e.id} onActivate={() => activate(e)} />)}
+          <div role="radiogroup" aria-label="使用中的向量模型">
+            {(["local", "remote"] as const).map((k) => {
+              const list = items.filter((e) => e.kind === k);
+              return list.length > 0 && <KindGroup key={k} kind={k} count={list.length}>
+                <div className="choice-list">{list.map((e) => <EmbeddingRow key={e.id} item={e} switching={switching === e.id} onActivate={() => activate(e)} />)}</div>
+              </KindGroup>;
+            })}
           </div>
         </>}
     </LoadState>
   </ModelsPage>;
-}
-
-function AddEmbedding() {
-  return <div className="flex gap-2">
-    <a className="btn-outline" href={href("embeddings", "new-local")}><Cpu className="h-4 w-4" />本地模型</a>
-    <a className="btn-primary" href={href("embeddings", "new-remote")}><Plus className="h-4 w-4" />在线服务</a>
-  </div>;
 }
 
 function EmbeddingRow({ item, switching, onActivate }: { item: EmbeddingService; switching: boolean; onActivate: () => void }) {
@@ -413,7 +472,6 @@ function EmbeddingRow({ item, switching, onActivate }: { item: EmbeddingService;
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2">
             <span className="truncate font-medium">{item.label}</span>
-            <span className="shrink-0 text-2xs text-faint">{item.kind === "local" ? "本地" : "在线"}</span>
             {item.active && <span className="quiet-badge bg-primary-soft text-primary">使用中</span>}
           </span>
           <span className="row-meta">
@@ -501,24 +559,21 @@ function EmbeddingEditor({ item, preset, onSave, onDelete }: { item?: EmbeddingS
     }
   };
 
-  return <EditorShell back={href("embeddings")} backLabel="返回向量模型" title={info?.label || (local ? "添加本地模型" : "添加在线服务")} form="embedding-form" busy={busy} error={error}>
+  return <EditorShell back={href("embeddings")} backLabel="返回向量模型" title={info?.label || `添加${KIND_LABEL[draft.kind]}向量模型`} form="embedding-form" busy={busy} error={error}>
     <form id="embedding-form" className="page-content settings-form" onSubmit={save}>
       <section>
         <div className="flex items-center justify-between gap-3">
           <h2>运行方式</h2>
           <label className="flex items-center gap-2 text-muted">启用<Switch checked={draft.enabled} onChange={(v) => set("enabled", v)} label="启用向量模型" /></label>
         </div>
-        <div role="radiogroup" aria-label="运行方式" className="grid gap-2 sm:grid-cols-2">
-          <KindOption kind="local" current={draft.kind} onPick={switchKind} icon={<Cpu className="h-4 w-4" />} title="本地运行" detail="在本机推理，无需密钥" />
-          <KindOption kind="remote" current={draft.kind} onPick={switchKind} icon={<Globe className="h-4 w-4" />} title="在线服务" detail="OpenAI 兼容的 /embeddings 接口" />
-        </div>
+        <KindPicker value={draft.kind} onChange={switchKind} hints={ADD_HINT.embeddings} />
         {info && !info.available && info.usable && <p className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">
           本机未安装 {info.backend} 依赖，安装后才能使用：<code className="font-mono">pip install {info.backend}</code>
         </p>}
       </section>
       <section>
         <h2>模型</h2>
-        <Field label="名称"><input className="input" name="label" autoComplete="off" value={draft.label} placeholder={draft.model || "例如：SiliconFlow bge-m3"} onChange={(e) => set("label", e.target.value)} /></Field>
+        <Field label="名称"><input className="input" name="label" autoComplete="off" value={draft.label} placeholder={draft.model || (local ? "例如：本地 bge-small-zh" : "例如：SiliconFlow bge-m3")} onChange={(e) => set("label", e.target.value)} /></Field>
         {!local && <Field label="服务地址" required={draft.enabled}><input className="input font-mono" name="base_url" type="url" required={draft.enabled} autoComplete="off" spellCheck={false} placeholder="https://api.siliconflow.cn/v1" value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>}
         <div className={cx("grid gap-4", !local && "sm:grid-cols-[1fr_160px]")}>
           <Field label="模型" required={draft.enabled}>
@@ -548,16 +603,18 @@ function EmbeddingEditor({ item, preset, onSave, onDelete }: { item?: EmbeddingS
   </EditorShell>;
 }
 
-function KindOption({ kind, current, onPick, icon, title, detail }: {
-  kind: EmbeddingKind; current: EmbeddingKind; onPick: (k: EmbeddingKind) => void; icon: ReactNode; title: string; detail: string;
-}) {
-  const on = kind === current;
-  return <button type="button" role="radio" aria-checked={on} onClick={() => onPick(kind)}
-    className={cx("kind-option", on && "kind-option-on")}>
-    <span className={cx("flex h-8 w-8 shrink-0 items-center justify-center rounded-md", on ? "bg-primary-soft text-primary" : "bg-hover text-muted")}>{icon}</span>
-    <span className="min-w-0">
-      <span className="block font-medium">{title}</span>
-      <span className="block text-2xs text-muted">{detail}</span>
-    </span>
-  </button>;
+function KindPicker({ value, onChange, hints }: { value: ModelKind; onChange: (k: ModelKind) => void; hints: Record<ModelKind, string> }) {
+  return <div role="radiogroup" aria-label="运行方式" className="grid gap-2 sm:grid-cols-2">
+    {(["local", "remote"] as const).map((kind) => {
+      const on = kind === value;
+      const Icon = KIND_ICON[kind];
+      return <button key={kind} type="button" role="radio" aria-checked={on} onClick={() => onChange(kind)} className={cx("kind-option", on && "kind-option-on")}>
+        <span className={cx("flex h-8 w-8 shrink-0 items-center justify-center rounded-md", on ? "bg-primary-soft text-primary" : "bg-hover text-muted")}><Icon className="h-4 w-4" /></span>
+        <span className="min-w-0">
+          <span className="block font-medium">{KIND_LABEL[kind]}{kind === "local" ? "运行" : "服务"}</span>
+          <span className="block text-2xs text-muted">{hints[kind]}</span>
+        </span>
+      </button>;
+    })}
+  </div>;
 }

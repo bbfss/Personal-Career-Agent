@@ -216,8 +216,8 @@ const files = [
 ];
 
 const models: ModelService[] = [
-  { id: "local", label: "招聘模型", base_url: "http://localhost:8080/v1", model: "Qwen3-8B", supports_lora: true, loras: [{ name: "rider-v1", label: "骑手招聘 v1" }], key_configured: false, key_source: "none" },
-  { id: "cloud", label: "云端模型", base_url: "https://api.example.com/v1", model: "qwen-plus", supports_lora: false, loras: [], key_configured: true, key_source: "env" },
+  { id: "local", label: "招聘模型", kind: "local", base_url: "http://localhost:8080/v1", model: "Qwen3-8B", supports_lora: true, loras: [{ name: "rider-v1", label: "骑手招聘 v1" }], key_configured: false, key_source: "none" },
+  { id: "cloud", label: "云端模型", kind: "remote", base_url: "https://api.example.com/v1", model: "qwen-plus", supports_lora: false, loras: [], key_configured: true, key_source: "env" },
 ];
 const embeddingBase = { key_configured: false, key_source: "none" as const, api_key_env: null, active: false, usable: true, available: true, virtual: false, enabled: true };
 const embeddings: EmbeddingService[] = [
