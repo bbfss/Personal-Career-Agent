@@ -2,7 +2,8 @@
 
 目录 workspace/agents/<id>/：
   agent.yaml   id / name / avatar / enabled / description / default / active_version
-               model: {provider: models.yaml 的 id, model?: 覆盖默认模型名, lora?: LoRA 名, temperature?}
+               model: {provider: models.yaml 的 id, model?: 覆盖默认模型名, lora?: LoRA 名, temperature?,
+                       embedding?: embeddings.yaml 的 id，留空用当前使用中的向量模型}
                tools: [允许的工具名]（空 = 全部）；channels: [web, wechat, …]（新会话按渠道自动分给它）
   versions/
     v0/{persona.md, playbook.md}                               手写或旧版自动迁移人设与规则
@@ -32,7 +33,7 @@ DEFAULT_PERSONA = """你是骑手招聘站点的招聘客服，正在微信上�
 
 FIELDS = ("id", "name", "avatar", "enabled", "description", "default", "active_version",
           "model", "tools", "skills", "channels")
-MODEL_KEYS = ("provider", "model", "lora", "temperature")
+MODEL_KEYS = ("provider", "model", "lora", "temperature", "embedding")
 _lock = threading.RLock()
 
 
@@ -78,7 +79,7 @@ def _str_list(v: Any, what: str) -> list[str]:
 def _model(v: Any) -> dict[str, Any]:
     v = v if isinstance(v, dict) else {}
     out: dict[str, Any] = {k: (v.get(k) if v.get(k) not in ("", None) else None) for k in MODEL_KEYS}
-    for k in ("provider", "model", "lora"):
+    for k in ("provider", "model", "lora", "embedding"):
         if out[k] is not None:
             out[k] = str(out[k])
     if out["temperature"] is not None:

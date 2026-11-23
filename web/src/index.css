@@ -138,20 +138,12 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .row-item { @apply flex flex-col gap-1 py-3; }
   .row-link { @apply -mx-2 flex min-w-0 flex-1 items-center gap-3 rounded-md px-2 py-1.5 transition-colors hover:bg-hover; }
   .row-meta { @apply mt-0.5 block truncate text-2xs text-muted; }
-  .agent-model-grid { @apply grid grid-cols-2 items-center gap-x-3 gap-y-2; }
-  .agent-model-grid > :first-child { @apply col-span-2; }
-  .mobile-label { @apply mb-1 block text-2xs text-faint; }
   .choice-row { @apply rounded-lg px-3 py-2.5 transition-colors hover:bg-hover; }
   .choice-active { @apply bg-primary-soft/60 hover:bg-primary-soft/80; }
   .choice-radio { @apply flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-[1.5px] border-faint/60 bg-panel transition-colors; }
   .choice-radio-on { @apply border-[5px] border-primary; }
   .kind-option { @apply flex min-h-14 items-center gap-3 rounded-lg border border-line bg-panel px-3 py-2.5 text-left transition-colors hover:bg-hover; }
   .kind-option-on { @apply border-primary bg-primary-soft/40 hover:bg-primary-soft/60; }
-  @media (min-width: 768px) {
-    .agent-model-grid { grid-template-columns: minmax(140px, 1.1fr) minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 0.9fr) auto; }
-    .agent-model-grid > :first-child { grid-column: auto; }
-    .mobile-label { display: none; }
-  }
   .plugin-toolbar { @apply mb-6 flex flex-col gap-3; }
   .plugin-grid { @apply grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3; }
   .plugin-card { @apply relative flex min-h-[148px] min-w-0 flex-col gap-3 rounded-lg border border-line bg-panel p-4 transition-colors hover:bg-sunken; }

@@ -255,6 +255,7 @@ def retrieve_golden_examples(
     min_score: float = DEFAULT_MIN_SCORE,
     embed_fn: EmbedFn | None = None,
     cache_meta: dict[str, Any] | None = None,
+    embedding_id: str | None = None,
 ) -> str:
     """从员工版本目录的 examples.jsonl 中按骑手问题纯向量检索高分示范。
 
@@ -273,7 +274,7 @@ def retrieve_golden_examples(
         return ""
 
     if embeddings is not None:
-        target = embeddings.target()
+        target = embeddings.target(embedding_id)
         if embed_fn is None and not target.usable:
             return ""
         meta: dict[str, Any] = {
@@ -284,7 +285,7 @@ def retrieve_golden_examples(
         }
         if cache_meta:
             meta.update(cache_meta)
-        do_embed: EmbedFn = embed_fn if embed_fn is not None else embeddings.embed
+        do_embed: EmbedFn = embed_fn if embed_fn is not None else (lambda texts: embeddings.embed(texts, embedding_id))
     else:
         if embed_fn is None:
             return ""

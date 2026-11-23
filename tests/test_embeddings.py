@@ -520,3 +520,34 @@ def test_http_api_embeddings_full_lifecycle(client, tmp_path, monkeypatch):
     assert "custom-openai" not in json.loads(secrets_file.read_text(encoding="utf-8"))["embeddings"]
     assert client.delete(f"/api/embeddings/{auto_id}").json() == {"ok": True}
     assert client.delete("/api/embeddings/no-such").status_code == 404
+
+
+def test_agent_embedding_choice_validated_used_and_protected(client, monkeypatch):
+    client.post("/api/embeddings", json={"id": "emb-a", "kind": "remote", "base_url": "http://127.0.0.1:9/v1", "model": "a"})
+    client.post("/api/embeddings", json={"id": "emb-b", "kind": "remote", "base_url": "http://127.0.0.1:9/v1", "model": "b"})
+    aid = client.get("/api/agents").json()[0]["id"]
+
+    assert client.patch(f"/api/agents/{aid}", json={"model": {"embedding": "no-such"}}).status_code == 422
+    r = client.patch(f"/api/agents/{aid}", json={"model": {"embedding": "emb-b"}})
+    assert r.status_code == 200 and r.json()["model"]["embedding"] == "emb-b"
+    assert client.get("/api/agents").json()[0]["model"]["embedding"] == "emb-b"
+
+    resp = client.delete("/api/embeddings/emb-b")
+    assert resp.status_code == 409 and "在用" in resp.json()["detail"]
+    client.patch(f"/api/agents/{aid}", json={"model": {"embedding": None}})
+    assert client.delete("/api/embeddings/emb-b").status_code == 200
+
+
+def test_retrieve_golden_examples_uses_given_embedding_id(tmp_path):
+    from core.embeddings import Embeddings
+    from core.prompt.per_turn_context.agent_turn_context_builder import retrieve_golden_examples
+    reg = Embeddings(tmp_path, secrets=tmp_path / "secrets.json")
+    reg.create({"id": "emb-a", "kind": "remote", "base_url": "http://127.0.0.1:9/v1", "model": "a"})
+    reg.create({"id": "emb-b", "kind": "remote", "base_url": "http://127.0.0.1:9/v1", "model": "b"})
+    calls: list[str | None] = []
+    reg.embed = lambda texts, eid=None: calls.append(eid) or [[1.0, 0.0] for _ in texts]  # type: ignore[method-assign]
+    ex = tmp_path / "examples.jsonl"
+    row = {"id": "e1", "messages": [{"role": "user", "content": "租车押金多少钱"}, {"role": "assistant", "content": "两百"}]}
+    ex.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    retrieve_golden_examples(ex, "租车押金多少钱", embeddings=reg, embedding_id="emb-b")
+    assert calls and set(calls) == {"emb-b"}

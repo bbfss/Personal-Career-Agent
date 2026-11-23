@@ -134,6 +134,7 @@ export interface AgentModel {
   model: string | null;
   lora: string | null;
   temperature: number | null;
+  embedding?: string | null;
 }
 
 export interface AgentSettings {

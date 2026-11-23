@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowLeft, Check, ChevronDown, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
 import {
-  api, emit, type AgentModel, type AgentSummary, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
+  api, type AgentSummary, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
   type EmbeddingTest, type ModelKind, type ModelService, type ModelSettings, type ModelTest,
 } from "../core";
-import { Avatar, cx, Empty, errText, go, href, Modal, Popover, Spinner, Switch, toast } from "../ui";
+import { cx, Empty, errText, go, href, Modal, Popover, Spinner, Switch, toast } from "../ui";
 import { ModelFeedback } from "./Agents";
 import { Field } from "./Inbox";
 
@@ -157,7 +157,6 @@ function ChatModels({ routeId }: { routeId?: string }) {
               <ul className="row-list border-t">{list.map((m) => <ModelRow key={m.id} model={m} users={usage(m.id)} />)}</ul>
             </KindGroup>;
           })}
-          {!!agents?.length && <AgentModels agents={agents} models={models} onChange={(a) => setAgents((all) => all?.map((x) => x.id === a.id ? a : x))} />}
         </>}
     </LoadState>
   </ModelsPage>;
@@ -191,107 +190,6 @@ function ModelRow({ model, users }: { model: ModelService; users: number }) {
     </div>
     {result && <div className="pl-8"><ModelFeedback result={result} /></div>}
   </li>;
-}
-
-function AgentModels({ agents, models, onChange }: { agents: AgentSummary[]; models: ModelService[]; onChange: (a: AgentSummary) => void }) {
-  return <section className="mt-10" aria-labelledby="agent-models">
-    <h2 id="agent-models" className="mb-1 text-[16px] font-semibold">员工模型</h2>
-    <p className="mb-4 text-[13px] text-muted">更改后立即生效，下一条回复就会使用新模型。</p>
-    <div className="row-list">
-      <div className="agent-model-grid hidden pb-2 text-2xs text-faint md:grid" aria-hidden>
-        <span>员工</span><span>服务</span><span>模型</span><span>LoRA</span><span />
-      </div>
-      {agents.map((a) => <AgentModelRow key={a.id} agent={a} models={models} onChange={onChange} />)}
-    </div>
-  </section>;
-}
-
-function AgentModelRow({ agent, models, onChange }: { agent: AgentSummary; models: ModelService[]; onChange: (a: AgentSummary) => void }) {
-  const [busy, setBusy] = useState(false);
-  const [saved, setSaved] = useState(false);
-  const [modelText, setModelText] = useState(agent.model.model ?? "");
-  const [result, setResult] = useState<ModelTest>();
-  const [testing, setTesting] = useState(false);
-  const timer = useRef<number>();
-  useEffect(() => setModelText(agent.model.model ?? ""), [agent.model.model]);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
-  const provider = models.find((m) => agent.model.provider ? m.id === agent.model.provider : (m.usable ?? m.enabled !== false));
-  const lora = agent.model.lora ?? "";
-  const save = async (patch: Partial<AgentModel>) => {
-    setBusy(true);
-    setResult(undefined);
-    try {
-      const next = await api.patchAgent(agent.id, { model: patch });
-      onChange({ ...agent, model: next.model });
-      emit({ type: "agent", agent_id: agent.id });
-      setSaved(true);
-      window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setSaved(false), 1600);
-    } catch (e) {
-      toast(errText(e), "error");
-      setModelText(agent.model.model ?? "");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const commitModel = () => {
-    const value = modelText.trim();
-    if (value !== (agent.model.model ?? "")) void save({ model: value || null });
-  };
-  const test = async () => {
-    if (!provider) return;
-    setTesting(true);
-    try { setResult(await api.testModel(provider.id, { model: agent.model.model || undefined, lora: lora || undefined })); }
-    catch (e) { setResult({ ok: false, latency_ms: 0, model: "", error: errText(e) }); }
-    finally { setTesting(false); }
-  };
-  const listId = `agent-model-${agent.id}`;
-  return <div className="row-item">
-    <div className="agent-model-grid">
-      <a href={href("agents", agent.id)} className="flex min-w-0 items-center gap-2.5 rounded-md hover:text-primary">
-        <Avatar name={agent.name} image={agent.avatar} size={28} />
-        <span className="min-w-0">
-          <span className="block truncate font-medium">{agent.name}</span>
-          {!agent.enabled && <span className="block text-2xs text-faint">已停用</span>}
-        </span>
-      </a>
-      <label className="min-w-0">
-        <span className="mobile-label">服务</span>
-        <select className="input" value={agent.model.provider ?? ""} disabled={busy} aria-label={`${agent.name}的模型服务`}
-          onChange={(e) => { setModelText(""); void save({ provider: e.target.value || null, model: null, lora: null }); }}>
-          <option value="">系统默认{!agent.model.provider && provider ? `（${provider.label}）` : ""}</option>
-          {agent.model.provider && !models.some((m) => m.id === agent.model.provider) && <option value={agent.model.provider}>{agent.model.provider}</option>}
-          {(["local", "remote"] as const).map((k) => models.some((m) => m.kind === k) && <optgroup key={k} label={KIND_LABEL[k]}>
-            {models.filter((m) => m.kind === k).map((m) => <option key={m.id} value={m.id} disabled={m.enabled === false && m.id !== agent.model.provider}>{m.label}{m.enabled === false ? "（已停用）" : ""}</option>)}
-          </optgroup>)}
-        </select>
-      </label>
-      <label className="min-w-0">
-        <span className="mobile-label">模型</span>
-        <input className="input font-mono" list={listId} value={modelText} disabled={busy} spellCheck={false} autoComplete="off"
-          placeholder={provider?.model || "服务默认"} aria-label={`${agent.name}的模型`}
-          onChange={(e) => setModelText(e.target.value)} onBlur={commitModel}
-          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { setModelText(agent.model.model ?? ""); e.currentTarget.blur(); } }} />
-        <datalist id={listId}>{provider?.model && <option value={provider.model} />}</datalist>
-      </label>
-      <label className="min-w-0">
-        <span className="mobile-label">LoRA</span>
-        <select className="input" value={lora} disabled={busy || !provider?.supports_lora} aria-label={`${agent.name}的 LoRA`}
-          onChange={(e) => void save({ lora: e.target.value || null })}>
-          <option value="">{provider?.supports_lora ? "不使用" : "不支持"}</option>
-          {lora && !provider?.loras.some((x) => x.name === lora) && <option value={lora}>{lora}</option>}
-          {provider?.loras.map((x) => <option key={x.name} value={x.name}>{x.label}</option>)}
-        </select>
-      </label>
-      <div className="flex items-center justify-end gap-1 self-end md:self-auto">
-        <span className="flex h-8 w-5 items-center justify-center" role="status" aria-live="polite">
-          {busy ? <Spinner /> : saved ? <Check className="h-4 w-4 text-ok anim-in" aria-label="已保存" /> : null}
-        </span>
-        <button type="button" className="btn-ghost" disabled={!provider || testing} onClick={test}>{testing && <Spinner />}测试<span className="sr-only"> {agent.name}</span></button>
-      </div>
-    </div>
-    {result && <div className="pl-[38px] pt-1"><ModelFeedback result={result} /></div>}
-  </div>;
 }
 
 function ModelEditor({ model, kind, onSave, onDelete }: { model?: ModelService; kind: ModelKind; onSave: () => void; onDelete: () => void }) {
@@ -412,12 +310,14 @@ function testText(r: EmbeddingTest) {
 
 function EmbeddingModels({ routeId }: { routeId?: string }) {
   const [items, setItems] = useState<EmbeddingService[]>();
+  const [agents, setAgents] = useState<AgentSummary[]>();
   const [error, setError] = useState("");
   const [switching, setSwitching] = useState<string>();
   const load = () => {
     setError("");
-    api.embeddings().then(setItems).catch((e) => setError(errText(e)));
+    Promise.all([api.embeddings(), api.agents()]).then(([e, a]) => { setItems(e); setAgents(a); }).catch((e) => setError(errText(e)));
   };
+  const usage = (id: string) => agents?.filter((a) => a.model.embedding === id).length ?? 0;
   useEffect(load, []);
   const item = items?.find((e) => e.id === routeId);
   const preset = newKind(routeId);
@@ -429,7 +329,7 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
     try {
       await api.activateEmbedding(e.id);
       setItems((all) => all?.map((x) => ({ ...x, active: x.id === e.id })));
-      toast(`已切换到「${e.label}」`, "ok");
+      toast(`默认向量模型已切换为「${e.label}」`, "ok");
     } catch (err) {
       toast(errText(err), "error");
     } finally {
@@ -443,13 +343,13 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
         : !items?.length ? <EmptyKinds page="embeddings" title="还没有向量模型" />
         : <>
           <p className="mb-4 text-[13px] text-muted">
-            {active ? <>示范检索正在使用 <span className="font-medium text-fg">{active.label}</span>。切换后，示范库会在下一次检索时按新模型重建索引。</> : "选择一个向量模型用于示范检索。"}
+            {active ? <>未单独指定向量模型的员工使用 <span className="font-medium text-fg">{active.label}</span>。切换后，示范库会在下一次检索时按新模型重建索引。</> : "选择一个默认向量模型用于示范检索。"}
           </p>
-          <div role="radiogroup" aria-label="使用中的向量模型">
+          <div role="radiogroup" aria-label="默认向量模型">
             {(["local", "remote"] as const).map((k) => {
               const list = items.filter((e) => e.kind === k);
               return list.length > 0 && <KindGroup key={k} kind={k} count={list.length}>
-                <div className="choice-list">{list.map((e) => <EmbeddingRow key={e.id} item={e} switching={switching === e.id} onActivate={() => activate(e)} />)}</div>
+                <div className="choice-list">{list.map((e) => <EmbeddingRow key={e.id} item={e} users={usage(e.id)} switching={switching === e.id} onActivate={() => activate(e)} />)}</div>
               </KindGroup>;
             })}
           </div>
@@ -458,7 +358,7 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
   </ModelsPage>;
 }
 
-function EmbeddingRow({ item, switching, onActivate }: { item: EmbeddingService; switching: boolean; onActivate: () => void }) {
+function EmbeddingRow({ item, users, switching, onActivate }: { item: EmbeddingService; users: number; switching: boolean; onActivate: () => void }) {
   const [result, setResult] = useState<EmbeddingTest>();
   const [testing, setTesting] = useState(false);
   const [tone, label] = embeddingTone(item);
@@ -467,12 +367,12 @@ function EmbeddingRow({ item, switching, onActivate }: { item: EmbeddingService;
     <div className="flex items-center gap-3">
       <button type="button" role="radio" aria-checked={item.active} disabled={!selectable || switching} onClick={onActivate}
         className="flex min-w-0 flex-1 items-center gap-3 rounded-md py-1 text-left disabled:cursor-not-allowed"
-        title={selectable ? undefined : "已停用，启用后才能使用"}>
+        title={selectable ? undefined : "已停用，启用后才能设为默认"}>
         <span className={cx("choice-radio", item.active && "choice-radio-on")} aria-hidden>{switching && <Spinner className="h-3 w-3" />}</span>
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2">
             <span className="truncate font-medium">{item.label}</span>
-            {item.active && <span className="quiet-badge bg-primary-soft text-primary">使用中</span>}
+            {item.active && <span className="quiet-badge bg-primary-soft text-primary">默认</span>}
           </span>
           <span className="row-meta">
             <span className="font-mono">{item.model || "未设置模型"}</span>
@@ -482,6 +382,7 @@ function EmbeddingRow({ item, switching, onActivate }: { item: EmbeddingService;
         </span>
       </button>
       {tone !== "ok" && <span className="hidden items-center gap-1.5 text-2xs text-muted sm:flex"><StatusDot tone={tone} label={label} />{label}</span>}
+      {users > 0 && <span className="hidden shrink-0 text-2xs tabular-nums text-faint sm:inline">{users} 位员工在用</span>}
       <button type="button" className="btn-ghost" disabled={testing} onClick={async () => {
         setTesting(true);
         try { setResult(await api.testEmbedding(item.id)); }

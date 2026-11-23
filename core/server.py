@@ -296,6 +296,8 @@ def create_app() -> FastAPI:
                 raise HTTPException(422, f"模型服务不存在：{m['provider']}")
             if m.get("lora") and not prov["supports_lora"]:
                 raise HTTPException(422, f"模型服务 {prov['id']} 不支持 LoRA")
+        if isinstance(m, dict) and m.get("embedding") and S.embeddings.get(m["embedding"]) is None:
+            raise HTTPException(422, f"向量模型不存在：{m['embedding']}")
 
     def get_model_or_404(mid: str) -> dict:
         m = S.models.get(mid)
@@ -670,6 +672,9 @@ def create_app() -> FastAPI:
     @app.delete("/api/embeddings/{eid}")
     def delete_embedding(eid: str):
         get_embedding_or_404(eid)
+        users = [a["name"] for a in S.staff.list() if a["model"].get("embedding") == eid]
+        if users:
+            raise HTTPException(409, f"以下员工在用这个向量模型：{'、'.join(users)}；先给他们换模型")
         try:
             S.embeddings.delete(eid)
         except KeyError:

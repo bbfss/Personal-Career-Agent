@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ArrowLeft, Bot, ChevronDown, ChevronRight, Plus } from "lucide-react";
-import { api, emit, type Agent, type AgentModel, type AgentSummary, type ModelService, type ModelTest, type Plugin, type SkillSummary } from "../core";
+import { api, emit, type Agent, type AgentModel, type AgentSummary, type EmbeddingService, type ModelKind, type ModelService, type ModelTest, type Plugin, type SkillSummary } from "../core";
 import { CHANNELS, usePlugins, useSkills } from "../management";
 import { Avatar, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast } from "../ui";
 import { Field } from "./Inbox";
@@ -8,7 +8,7 @@ import { Field } from "./Inbox";
 const emptyAgent: Agent = {
   id: "", name: "", avatar: "", description: "", enabled: true, default: false,
   active_version: "v0", versions: ["v0"],
-  model: { provider: null, model: null, lora: null, temperature: null },
+  model: { provider: null, model: null, lora: null, temperature: null, embedding: null },
   tools: [], skills: null, channels: [], persona: "", playbook: "", conversations: 0,
 };
 
@@ -54,6 +54,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   const [saved, setSaved] = useState<Agent | null>(isNew ? emptyAgent : null);
   const [draft, setDraft] = useState<Agent | null>(saved);
   const [models, setModels] = useState<ModelService[]>();
+  const [embeddings, setEmbeddings] = useState<EmbeddingService[]>();
   const [loadError, setLoadError] = useState("");
   const [modelError, setModelError] = useState("");
   const [error, setError] = useState("");
@@ -72,7 +73,9 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   };
   const loadModels = () => {
     setModelError("");
-    api.models().then(setModels).catch((e) => setModelError(errText(e)));
+    Promise.all([api.models(), api.embeddings()])
+      .then(([m, e]) => { setModels(m); setEmbeddings(e); })
+      .catch((e) => setModelError(errText(e)));
   };
   useEffect(load, [id]);
   useEffect(loadModels, []);
@@ -93,6 +96,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   };
   const provider = models?.find((m) => draft.model.provider ? m.id === draft.model.provider : m.usable ?? (m.enabled !== false && !!m.model && !!m.base_url));
   const selectedLora = draft.model.lora || "";
+  const activeEmbedding = embeddings?.find((e) => e.active);
   const setTools = (value: string[]) => update("tools", value);
   const switchVersion = async (nextVer: string) => {
     if (isNew || nextVer === draft.active_version) return;
@@ -185,19 +189,28 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
             </div>
           </section>
           <section>
-            <h2>模型</h2>
+            <h2>人格与模型</h2>
             {modelError && <p role="alert" className="text-danger">{modelError} <button type="button" className="btn-outline" onClick={loadModels}>重试</button></p>}
+            <Field label="人设版本">
+              <select className="input sm:max-w-[240px]" name="active_version" value={draft.active_version} disabled={isNew}
+                onChange={(e) => void switchVersion(e.target.value)}>
+                {draft.versions.map((ver) => (
+                  <option key={ver} value={ver}>
+                    {ver}{ver === saved?.active_version && draft.versions.length > 1 ? "（当前生效）" : ""}
+                  </option>
+                ))}
+              </select>
+            </Field>
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="模型服务">
+              <Field label="对话模型">
                 <select className="input" name="provider" value={draft.model.provider ?? ""} disabled={!models}
                   onChange={(e) => updateModel({ provider: e.target.value || null, model: null, lora: null })}>
-                  <option value="">系统默认</option>
-                  {draft.model.provider && !provider && <option value={draft.model.provider}>{draft.model.provider}</option>}
-                  {models?.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                  <option value="">系统默认{!draft.model.provider && provider ? `（${provider.label}）` : ""}</option>
+                  <KindOptions items={models} current={draft.model.provider} />
                 </select>
               </Field>
-              <Field label="模型">
-                <input className="input" name="model" list="agent-models" autoComplete="off" value={draft.model.model ?? ""} placeholder={provider?.model || "服务默认模型"} onChange={(e) => updateModel({ model: e.target.value || null })} />
+              <Field label="模型名">
+                <input className="input font-mono" name="model" list="agent-models" autoComplete="off" spellCheck={false} value={draft.model.model ?? ""} placeholder={provider?.model || "服务默认模型"} onChange={(e) => updateModel({ model: e.target.value || null })} />
                 <datalist id="agent-models">{provider?.model && <option value={provider.model} />}</datalist>
               </Field>
               {provider?.supports_lora && <Field label="LoRA"><select className="input" name="lora" value={selectedLora} onChange={(e) => updateModel({ lora: e.target.value || null })}>
@@ -208,24 +221,19 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
               <Field label="采样温度"><input className="input" name="temperature" type="number" min={0} max={2} step="any" value={draft.model.temperature ?? ""} placeholder="系统默认" onChange={(e) => updateModel({ temperature: e.target.value === "" ? null : e.target.valueAsNumber })} /></Field>
             </div>
             <div className="flex flex-wrap items-center gap-3">
-              <button type="button" className="btn-outline" onClick={test} disabled={!provider || testing}>{testing && <Spinner />}测试连接</button>
+              <button type="button" className="btn-outline" onClick={test} disabled={!provider || testing}>{testing && <Spinner />}测试对话模型</button>
               <ModelFeedback result={result} />
             </div>
+            <Field label="向量模型">
+              <select className="input sm:max-w-[calc(50%-0.5rem)]" name="embedding" value={draft.model.embedding ?? ""} disabled={!embeddings}
+                onChange={(e) => updateModel({ embedding: e.target.value || null })}>
+                <option value="">系统默认{activeEmbedding ? `（${activeEmbedding.label}）` : ""}</option>
+                <KindOptions items={embeddings} current={draft.model.embedding} />
+              </select>
+            </Field>
           </section>
           <section>
             <h2>人设和规则</h2>
-            {!isNew && draft.versions.length > 0 && (
-              <Field label="人设版本">
-                <select className="input sm:max-w-[200px]" name="active_version" value={draft.active_version}
-                  onChange={(e) => void switchVersion(e.target.value)}>
-                  {draft.versions.map((ver) => (
-                    <option key={ver} value={ver}>
-                      {ver}{ver === saved?.active_version ? "（当前生效）" : ""}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-            )}
             <Prompt label="人设" text={draft.persona} onChange={(text) => update("persona", text)} />
             <Prompt label="接待规则" text={draft.playbook} onChange={(text) => update("playbook", text)} />
           </section>
@@ -368,6 +376,22 @@ function Prompt({ label, text, onChange }: { label: string; text: string; onChan
         : <textarea className="block min-h-24 w-full resize-y bg-transparent p-3 text-[13px] leading-relaxed" aria-label={label} name={label} value={text} onChange={(e) => onChange(e.target.value)} />}
     </div>
   );
+}
+
+const KIND_GROUP: Record<ModelKind, string> = { local: "本地", remote: "远程" };
+
+// 只列出已启用的模型；当前已选但已停用的保留一项，避免下拉框静默改值。
+function KindOptions({ items, current }: { items?: { id: string; label: string; kind: ModelKind; enabled?: boolean }[]; current?: string | null }) {
+  if (!items) return current ? <option value={current}>{current}</option> : null;
+  const selected = current ? items.find((x) => x.id === current) : undefined;
+  return <>
+    {current && !selected && <option value={current}>{current}（不存在）</option>}
+    {selected && selected.enabled === false && <option value={selected.id}>{selected.label}（已停用）</option>}
+    {(["local", "remote"] as const).map((k) => {
+      const list = items.filter((x) => x.kind === k && x.enabled !== false);
+      return list.length > 0 && <optgroup key={k} label={KIND_GROUP[k]}>{list.map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}</optgroup>;
+    })}
+  </>;
 }
 
 export function ModelFeedback({ result }: { result?: ModelTest }) {

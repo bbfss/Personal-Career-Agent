@@ -175,7 +175,8 @@ def turn_context(
         _, contact_profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
     examples_file = Staff(ctx.workspace.root).examples_path(staff["id"], version=staff.get("active_version"))
     examples = (
-        retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx))
+        retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx),
+                                 embedding_id=(staff.get("model") or {}).get("embedding"))
         if (examples_file and query.strip())
         else ""
     )

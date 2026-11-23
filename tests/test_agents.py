@@ -56,7 +56,7 @@ def test_agents_crud_and_single_default(client):
     assert {a["id"] for a in agents} == {"xiaoqi", "laozhan"}
     assert all(set(a) == AGENT_KEYS for a in agents)
     assert [a["id"] for a in agents if a["default"]] == ["xiaoqi"]
-    assert set(agents[0]["model"]) == {"provider", "model", "lora", "temperature"}
+    assert set(agents[0]["model"]) == {"provider", "model", "lora", "temperature", "embedding"}
 
     one = client.get("/api/agents/laozhan").json()
     assert set(one) == AGENT_KEYS | {"persona", "playbook"} and "老站长" in one["persona"]
