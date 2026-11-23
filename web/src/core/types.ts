@@ -120,6 +120,7 @@ export interface ToolResult { ok: boolean; result?: unknown; error?: string }
 
 export type ServerEvent =
   | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
+  | { type: "persona"; persona_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }
   | { type: "skill"; skill_id: string; deleted?: boolean; contact_id?: never }
   | { type: "message"; message: Message; unread?: number }
@@ -143,7 +144,9 @@ export interface AgentSettings {
   enabled: boolean;
   description: string;
   default: boolean;
-  active_version: string;
+  /** 引用人格库中的人格与固定版本 */
+  persona_id: string | null;
+  persona_version: string | null;
   model: AgentModel;
   tools: string[];
   skills: string[] | null;
@@ -152,9 +155,27 @@ export interface AgentSettings {
 
 export interface AgentSummary extends AgentSettings {
   id: string;
-  versions: string[];
+  persona_name: string | null;
   conversations: number;
 }
+
+export interface PersonaUser { id: string; name: string; avatar: string; version: string | null }
+
+export interface PersonaSummary {
+  id: string;
+  name: string;
+  description: string;
+  versions: string[];
+  users: PersonaUser[];
+}
+
+export interface Persona extends PersonaSummary {
+  version: string;
+  persona: string;
+  playbook: string;
+}
+
+export type PersonaCreate = { name: string; description?: string; id?: string; from?: { id: string; version?: string }; persona?: string; playbook?: string };
 
 export interface Agent extends AgentSummary {
   persona: string;

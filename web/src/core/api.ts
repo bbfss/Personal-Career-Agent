@@ -3,7 +3,7 @@ import { platform } from "./platform";
 import type {
   Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
-  EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Plugin, Skill, SkillCreate, SkillPatch,
+  EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
   SkillSummary, ToolDef, ToolResult, WikiDoc, WikiEntry, WikiHit,
 } from "./types";
 
@@ -139,6 +139,14 @@ export const api = {
   deleteModel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/models/${enc(id)}`),
   testModel: (id: string, body: { model?: string | null; lora?: string | null } = {}) =>
     req<ModelTest>("POST", `/api/models/${enc(id)}/test`, body),
+  personas: () => req<PersonaSummary[]>("GET", "/api/personas"),
+  persona: (id: string, version?: string) => req<Persona>("GET", `/api/personas/${enc(id)}${qs({ version })}`),
+  createPersona: (body: PersonaCreate) => req<Persona>("POST", "/api/personas", body),
+  patchPersona: (id: string, body: { name?: string; description?: string }) => req<Persona>("PATCH", `/api/personas/${enc(id)}`, body),
+  savePersonaVersion: (id: string, version: string, body: { persona?: string; playbook?: string }) =>
+    req<Persona>("PUT", `/api/personas/${enc(id)}/versions/${enc(version)}`, body),
+  newPersonaVersion: (id: string, fromVersion?: string) => req<Persona>("POST", `/api/personas/${enc(id)}/versions`, fromVersion ? { from_version: fromVersion } : {}),
+  deletePersona: (id: string) => req<{ ok: boolean }>("DELETE", `/api/personas/${enc(id)}`),
   embeddings: () => req<EmbeddingService[]>("GET", "/api/embeddings"),
   createEmbedding: (body: EmbeddingCreate) => req<EmbeddingService>("POST", "/api/embeddings", body),
   patchEmbedding: (id: string, body: EmbeddingPatch) => req<EmbeddingService>("PATCH", `/api/embeddings/${enc(id)}`, body),

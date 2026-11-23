@@ -155,6 +155,12 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .persona-item-on { @apply bg-primary-soft text-primary hover:bg-primary-soft; }
   .persona-preview { @apply max-h-[480px] w-[min(440px,calc(100vw-2rem))] overflow-y-auto rounded-lg border border-line bg-panel p-4 shadow-pop; }
   .persona-preview-title { @apply mb-1.5 text-2xs font-medium text-faint; }
+  .version-tabs { @apply flex flex-wrap gap-1.5; }
+  .version-tab { @apply inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg; }
+  .version-tab-on { @apply border-primary bg-primary-soft text-primary hover:bg-primary-soft hover:text-primary; }
+  .version-users { @apply inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-hover px-1 text-[11px] tabular-nums text-muted; }
+  .version-tab-on .version-users { @apply bg-panel text-primary; }
+  .user-chip { @apply inline-flex h-7 items-center gap-1.5 rounded-full border border-line pl-1 pr-2.5 text-[13px] text-fg transition-colors hover:bg-hover; }
   .plugin-toolbar { @apply mb-6 flex flex-col gap-3; }
   .plugin-grid { @apply grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3; }
   .plugin-card { @apply relative flex min-h-[148px] min-w-0 flex-col gap-3 rounded-lg border border-line bg-panel p-4 transition-colors hover:bg-sunken; }

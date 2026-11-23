@@ -226,10 +226,27 @@ const embeddings: EmbeddingService[] = [
   { ...embeddingBase, id: "openai", label: "OpenAI text-embedding-3-small", kind: "remote", backend: "openai", base_url: "https://api.openai.com/v1", model: "text-embedding-3-small", dimensions: null, usable: true, available: true, enabled: false },
 ];
 const agents: Agent[] = [
-  { id: "recruiter", name: "招聘接待", avatar: "招", enabled: true, default: true, active_version: "v0", versions: ["v0"], description: "解答入职问题，推荐附近在招岗位。", channels: ["web"], model: { provider: "local", model: "Qwen3-8B", lora: "rider-v1", temperature: 0.4, embedding: null }, tools: tools.map((t) => t.function.name), skills: ["interview-booking", "vehicle-deposit"], conversations: 0, persona: "你是骑手招聘顾问。先询问常驻区县，再推荐合适的岗位。", playbook: "## 转人工\n\n- 合同、预支工资等问题交给站点负责人。\n- 确认骑手同意后，再提供面试安排。" },
-  { id: "followup", name: "面试跟进", avatar: "面", enabled: true, default: false, active_version: "v0", versions: ["v0"], description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["contact_profile", "send_message"], skills: ["interview-booking"], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
-  { id: "trial", name: "岗前答疑", avatar: "岗", enabled: false, default: false, active_version: "v0", versions: ["v0"], description: "回答健康证和装备相关问题。", channels: [], model: { provider: "local", model: "Qwen3-8B", lora: null, temperature: 0.4 }, tools: ["search_wiki"], skills: null, conversations: 0, persona: "", playbook: "" },
+  { id: "recruiter", name: "招聘接待", persona_id: "recruiter", persona_version: "v0", persona_name: "招聘接待", avatar: "招", enabled: true, default: true, description: "解答入职问题，推荐附近在招岗位。", channels: ["web"], model: { provider: "local", model: "Qwen3-8B", lora: "rider-v1", temperature: 0.4, embedding: null }, tools: tools.map((t) => t.function.name), skills: ["interview-booking", "vehicle-deposit"], conversations: 0, persona: "你是骑手招聘顾问。先询问常驻区县，再推荐合适的岗位。", playbook: "## 转人工\n\n- 合同、预支工资等问题交给站点负责人。\n- 确认骑手同意后，再提供面试安排。" },
+  { id: "followup", name: "面试跟进", persona_id: "followup", persona_version: "v0", persona_name: "面试跟进", avatar: "面", enabled: true, default: false, description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["contact_profile", "send_message"], skills: ["interview-booking"], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
+  { id: "trial", name: "岗前答疑", persona_id: "trial", persona_version: "v0", persona_name: "岗前答疑", avatar: "岗", enabled: false, default: false, description: "回答健康证和装备相关问题。", channels: [], model: { provider: "local", model: "Qwen3-8B", lora: null, temperature: 0.4 }, tools: ["search_wiki"], skills: null, conversations: 0, persona: "", playbook: "" },
 ];
+type MockPersona = { name: string; description: string; versions: Record<string, { persona: string; playbook: string }> };
+const personas = new Map<string, MockPersona>(agents.map((a) => [a.id, { name: a.name, description: "", versions: { v0: { persona: a.persona, playbook: a.playbook } } }]));
+const personaVersions = (p: MockPersona) => Object.keys(p.versions).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+const personaOut = (id: string, version?: string) => {
+  const p = personas.get(id);
+  if (!p) throw new ApiError(404, "人格不存在");
+  const versions = personaVersions(p);
+  const ver = version || versions[versions.length - 1];
+  if (!p.versions[ver]) throw new ApiError(422, "人格版本不存在");
+  const users = agents.filter((a) => a.persona_id === id).map((a) => ({ id: a.id, name: a.name, avatar: a.avatar, version: a.persona_version }));
+  return { id, name: p.name, description: p.description, versions, users, version: ver, ...p.versions[ver] };
+};
+const withPersona = (a: Agent): Agent => {
+  const p = a.persona_id ? personas.get(a.persona_id) : undefined;
+  const text = p && a.persona_version ? p.versions[a.persona_version] : undefined;
+  return { ...a, persona_name: p?.name ?? null, persona: text?.persona ?? "", playbook: text?.playbook ?? "" };
+};
 const assignments = new Map([["c002", "followup"], ["c004", "followup"]]);
 const defaultAgent = () => agents.find((a) => a.default)!;
 const assigned = (id: string) => assignments.get(id) ?? defaultAgent().id;
@@ -405,7 +422,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     return { ok: true };
   }
   if (p === "/api/agents") {
-    if (method === "GET") return agents.map(({ persona, playbook, ...a }) => ({ ...a, conversations: withCount({ ...a, persona, playbook }).conversations }));
+    if (method === "GET") return agents.map((x) => { const { persona, playbook, ...a } = withPersona(x); return { ...a, conversations: withCount({ ...a, persona, playbook }).conversations }; });
     const template = agents.find((a) => a.id === body.copy_from);
     const { copy_from, ...fields } = body;
     const fresh: Agent = {
@@ -416,9 +433,14 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       id: `agent-${crypto.randomUUID().slice(0, 8)}`,
       default: body.default === true, conversations: 0,
     };
+    if (!fresh.persona_id || !template && !body.persona_id) {
+      personas.set(fresh.id, { name: fresh.name, description: "", versions: { v0: { persona: "", playbook: "" } } });
+      fresh.persona_id = fresh.id;
+      fresh.persona_version = "v0";
+    }
     if (fresh.default) agents.forEach((a) => { a.default = false; });
     agents.push(fresh);
-    return fresh;
+    return withPersona(fresh);
   }
   if ((m = p.match(/^\/api\/agents\/([^/]+)$/))) {
     const index = agents.findIndex((a) => a.id === decodeURIComponent(m![1]));
@@ -434,7 +456,38 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       if (body.default) agents.forEach((a) => { a.default = false; });
       agents[index] = { ...agent, ...body };
     }
-    return withCount(agents[index]);
+    return withPersona(withCount(agents[index]));
+  }
+  if (p === "/api/personas") {
+    if (method === "GET") return [...personas.keys()].map((id) => { const { version: _v, persona: _p, playbook: _b, ...rest } = personaOut(id); return rest; });
+    const id = `p-${crypto.randomUUID().slice(0, 6)}`;
+    const src = body.from ? personaOut(body.from.id, body.from.version) : null;
+    personas.set(id, { name: body.name, description: body.description ?? "", versions: { v0: { persona: src?.persona ?? body.persona ?? "", playbook: src?.playbook ?? body.playbook ?? "" } } });
+    return personaOut(id);
+  }
+  if ((m = p.match(/^\/api\/personas\/([^/]+)(?:\/versions(?:\/([^/]+))?)?$/))) {
+    const id = decodeURIComponent(m[1]);
+    const persona = personas.get(id);
+    if (!persona) throw new ApiError(404, "人格不存在");
+    if (p.endsWith("/versions") && method === "POST") {
+      const vers = personaVersions(persona);
+      const from = body.from_version || vers[vers.length - 1];
+      const next = `v${Number(vers[vers.length - 1].slice(1)) + 1}`;
+      persona.versions[next] = { ...persona.versions[from] };
+      return personaOut(id, next);
+    }
+    if (m[2] && method === "PUT") {
+      const ver = decodeURIComponent(m[2]);
+      persona.versions[ver] = { ...persona.versions[ver], ...body };
+      return personaOut(id, ver);
+    }
+    if (method === "PATCH") Object.assign(persona, body);
+    if (method === "DELETE") {
+      if (agents.some((a) => a.persona_id === id)) throw new ApiError(409, "有员工在用这个人格");
+      personas.delete(id);
+      return { ok: true };
+    }
+    return personaOut(id, q.get("version") ?? undefined);
   }
   if (p === "/api/models") {
     if (method === "GET") return models;
