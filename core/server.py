@@ -3,7 +3,7 @@
 环境变量：PCA_WORKSPACE（默认 workspace/，不存在时用 examples/workspace 初始化）、PCA_DB（默认 data/console.db）、
 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
 secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（气泡间隔秒，默认 0.8）、PCA_WEB_DIST（前端构建目录，默认 web/dist）。
-AI 员工见 core/agents.py，模型服务见 core/llm.py。
+AI 员工见 core/agent_registry.py，模型服务见 core/llm.py。
 """
 
 from __future__ import annotations
@@ -29,9 +29,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
-from . import agent, llm
-from .agents import Staff
-from .channels import build_channels
+from . import agent_loop, llm
+from .channels_adapter import build_channels
+from .embeddings import Embeddings
+from .agent_registry import Staff
 from .store import Store
 from .tools import PluginConflict, PluginRegistry, ToolContext, ToolError, call_tool
 from .workspace import Doc, Workspace, coerce, parse_doc
@@ -106,6 +107,10 @@ class ModelTestBody(BaseModel):
     lora: str | None = None
 
 
+class EmbeddingTestBody(BaseModel):
+    text: str | None = None
+
+
 class PluginConfigBody(BaseModel):
     config: dict[str, Any]
 
@@ -148,7 +153,7 @@ def web_dist(ws: Workspace) -> Path | None:
 
 
 def create_app() -> FastAPI:
-    S = SimpleNamespace(ws=None, store=None, config={}, staff=None, models=None, plugins=None)
+    S = SimpleNamespace(ws=None, store=None, config={}, staff=None, models=None, embeddings=None, plugins=None)
     assignment_lock = threading.Lock()
     contact_creation_lock = threading.Lock()
 
@@ -161,6 +166,7 @@ def create_app() -> FastAPI:
                     "secrets_path": str(llm.secrets_path(db))}
         S.staff = Staff(S.ws.root)
         S.models = llm.Models(S.ws.root, S.config["secrets_path"])
+        S.embeddings = Embeddings(S.ws.root, S.config["secrets_path"])
         S.staff.ensure_default()
         S.store.assigner = lambda channel: S.staff.for_channel(channel)["id"]
         for doc in S.ws.clients():
@@ -219,7 +225,7 @@ def create_app() -> FastAPI:
         return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": S.ws.client_schema(),
                 "conversation": conv,
                 "handoffs": S.store.handoffs("open", cid),
-                "ai_pending": agent.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
+                "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
                        cid: str | None = None) -> str:
@@ -243,16 +249,19 @@ def create_app() -> FastAPI:
     # ---- AI 员工 / 模型服务 ----
     def agent_payload(a: dict, load: dict | None = None) -> dict:
         load = S.store.agent_load() if load is None else load
-        out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "model", "tools",
-                                 "skills", "channels")}
+        out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "active_version",
+                                 "versions", "model", "tools", "skills", "channels")}
         out["conversations"] = load.get(a["id"], 0) + (load.get(None, 0) if a["default"] else 0)
         for k in ("persona", "playbook"):
             if k in a:
                 out[k] = a[k]
         return out
 
-    def get_agent_or_404(aid: str, full: bool = False) -> dict:
-        a = S.staff.get(aid, full=full)
+    def get_agent_or_404(aid: str, full: bool = False, version: str | None = None) -> dict:
+        try:
+            a = S.staff.get(aid, full=full, version=version)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
         if a is None:
             raise HTTPException(404, f"员工不存在：{aid}")
         return a
@@ -294,8 +303,14 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"模型服务不存在：{mid}")
         return m
 
+    def get_embedding_or_404(eid: str) -> dict:
+        e = S.embeddings.get(eid)
+        if e is None:
+            raise HTTPException(404, f"Embedding 服务不存在：{eid}")
+        return e
+
     def start_turn(cid: str, force: bool = False) -> None:
-        threading.Thread(target=agent.run_turn, args=(ctx("agent", cid), cid, force), daemon=True).start()
+        threading.Thread(target=agent_loop.run_turn, args=(ctx("agent", cid), cid, force), daemon=True).start()
 
     # ---- 基础 ----
     @app.get("/api/health")
@@ -488,7 +503,7 @@ def create_app() -> FastAPI:
                     or create_contact(name, channel=body.channel)
         S.store.ensure_conversation(cid, channel=body.channel)
         msg = S.store.add_message(cid, "customer", body.text)
-        if S.store.conversation(cid)["status"] == "bot" and agent.can_auto_reply(ctx("agent", cid), cid):
+        if S.store.conversation(cid)["status"] == "bot" and agent_loop.can_auto_reply(ctx("agent", cid), cid):
             start_turn(cid)
         return {"contact_id": cid, "message": msg}
 
@@ -503,10 +518,10 @@ def create_app() -> FastAPI:
     def agent_draft(cid: str):
         get_doc(cid)
         c = ctx("agent", cid)
-        if not agent.target_of(c, agent.staff_of(c, cid)).usable:
+        if not agent_loop.target_of(c, agent_loop.staff_of(c, cid)).usable:
             raise HTTPException(503, "LLM 未配置：该员工的模型服务不可用")
         try:
-            return {"draft": agent.draft_reply(c, cid)}
+            return {"draft": agent_loop.draft_reply(c, cid)}
         except llm.LLMError as e:
             raise HTTPException(502, str(e))
 
@@ -528,8 +543,8 @@ def create_app() -> FastAPI:
         return [agent_payload(a, load) for a in S.staff.list()]
 
     @app.get("/api/agents/{aid}")
-    def get_agent(aid: str):
-        return agent_payload(get_agent_or_404(aid, full=True))
+    def get_agent(aid: str, version: str | None = None):
+        return agent_payload(get_agent_or_404(aid, full=True, version=version))
 
     @app.post("/api/agents")
     def create_agent(body: dict[str, Any] = Body(...)):
@@ -626,6 +641,58 @@ def create_app() -> FastAPI:
         except llm.LLMError as e:
             res = {"ok": False, "error": str(e)}
         return {**res, "latency_ms": int((time.perf_counter() - t0) * 1000), "model": target.model}
+
+    # ---- Embedding 服务 ----
+    @app.get("/api/embeddings")
+    def list_embeddings():
+        active = S.embeddings.active_id()
+        return [S.embeddings.public(e, active_id=active) for e in S.embeddings.list()]
+
+    @app.post("/api/embeddings")
+    def create_embedding(body: dict[str, Any] = Body(...)):
+        body = {**body, "id": body.get("id") or f"e-{secrets.token_hex(3)}"}
+        try:
+            return S.embeddings.public(S.embeddings.create(body))
+        except FileExistsError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    @app.patch("/api/embeddings/{eid}")
+    def patch_embedding(eid: str, body: dict[str, Any] = Body(...)):
+        try:
+            return S.embeddings.public(S.embeddings.update(eid, body))
+        except KeyError:
+            raise HTTPException(404, f"Embedding 服务不存在：{eid}") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    @app.delete("/api/embeddings/{eid}")
+    def delete_embedding(eid: str):
+        get_embedding_or_404(eid)
+        try:
+            S.embeddings.delete(eid)
+        except KeyError:
+            raise HTTPException(404, f"Embedding 服务不存在：{eid}") from None
+        except PermissionError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True}
+
+    @app.post("/api/embeddings/{eid}/activate")
+    def activate_embedding(eid: str):
+        try:
+            item = S.embeddings.set_active(eid)
+        except KeyError:
+            raise HTTPException(404, f"Embedding 服务不存在：{eid}") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        return S.embeddings.public(item)
+
+    @app.post("/api/embeddings/{eid}/test")
+    def test_embedding(eid: str, body: EmbeddingTestBody | None = None):
+        get_embedding_or_404(eid)
+        text = (body.text or "").strip() if body else ""
+        return S.embeddings.test(eid, text=text or "测试连通性 ping")
 
     # ---- 岗位 / wiki ----
     @app.get("/api/jobs")

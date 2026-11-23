@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from core import agent, llm
+from core import agent_loop, llm
 from core.server import create_app, make_subscriber, redact_oauth_access, sse_format
 from core.tools import tool
 
@@ -132,7 +132,7 @@ def test_catchup_preserves_newer_unread_and_ignores_tool_records(client):
 
 def test_legacy_private_request_cannot_send_to_rider(client, monkeypatch):
     cid = "demo-r001"
-    monkeypatch.setattr("core.channels.WebChannel.send_text",
+    monkeypatch.setattr("core.channels_adapter.WebChannel.send_text",
                         lambda *_: pytest.fail("旧版私密请求不能经过渠道"))
     response = client.post(f"/api/contacts/{cid}/messages", json={"text": "仅内部", "private": True})
     assert response.status_code == 422
@@ -166,7 +166,7 @@ def test_legacy_notes_stay_out_of_history_and_export(client):
     export = client.get(f"{base}/export").text
     assert "骑手消息" in export and "正常回复" in export
     assert "旧备注" not in export and "旧旁白" not in export
-    assert agent.history(_ctx(client, cid), cid) == [
+    assert agent_loop.history(_ctx(client, cid), cid) == [
         {"role": "user", "content": "骑手消息"},
         {"role": "assistant", "content": "正常回复"},
     ]
@@ -183,7 +183,7 @@ def test_inflight_ai_does_not_reply_after_ownership_changes(client, monkeypatch,
         return {"content": "旧员工的回复"}
 
     monkeypatch.setattr(llm, "chat", chat)
-    job = threading.Thread(target=agent.run_turn, args=(_ctx(client, cid), cid))
+    job = threading.Thread(target=agent_loop.run_turn, args=(_ctx(client, cid), cid))
     job.start()
     try:
         assert started.wait(3)
@@ -248,7 +248,7 @@ def test_run_turn_with_fake_llm(client, monkeypatch):
     monkeypatch.setattr(llm, "configured", lambda: True)
     monkeypatch.setattr(llm, "chat", lambda messages, tools=None, **kw: seen.append(list(messages)) or next(replies))
 
-    res = agent.run_turn(_ctx(client, cid), cid)
+    res = agent_loop.run_turn(_ctx(client, cid), cid)
     assert res["ok"] and res["tool_calls"] == 1
     msgs = client.get(f"/api/contacts/{cid}/messages").json()
     ev = [m for m in msgs if m["kind"] == "event"]
@@ -256,13 +256,15 @@ def test_run_turn_with_fake_llm(client, monkeypatch):
     assert ev[0]["meta"]["name"] == "fake_lookup" and ev[0]["meta"]["arguments"] == {"q": "押金"}
     assert ev[0]["meta"]["ok"] is True
     assert [m["text"] for m in msgs if m["role"] == "agent"] == ["不用押金哈", "直接来面试就行"]
-    assert seen[0][0]["role"] == "system" and "测试老李" in seen[0][0]["content"]
-    assert seen[0][-1] == {"role": "user", "content": "押金多少"}
+    assert seen[0][0]["role"] == "system" and "测试老李" not in seen[0][0]["content"]
+    assert seen[0][-1]["role"] == "user" and seen[0][-1]["content"].startswith("押金多少")
+    assert "<contact-profile>" in seen[0][-1]["content"] and "测试老李" in seen[0][-1]["content"]
+    assert [m["text"] for m in msgs if m["role"] == "customer"] == ["押金多少"]
     assert json.loads(seen[1][-1]["content"])["result"] == {"answer": "查到：押金"}
 
     # 人工接管后不自动回复
     client.post(f"/api/contacts/{cid}/status", json={"status": "human"})
-    assert agent.run_turn(_ctx(client, cid), cid)["skipped"] == "human"
+    assert agent_loop.run_turn(_ctx(client, cid), cid)["skipped"] == "human"
 
 
 @pytest.mark.parametrize(("tool_name", "arguments", "kind", "narration"), [
@@ -279,7 +281,7 @@ def test_model_narration_after_send_is_discarded(client, monkeypatch, tool_name,
     ])
     monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: next(replies))
 
-    result = agent.run_turn(_ctx(client, cid), cid)
+    result = agent_loop.run_turn(_ctx(client, cid), cid)
 
     assert result["ok"] and result["messages"] == []
     assert [m["kind"] for m in store.messages(cid) if m["role"] == "agent"] == [kind]
@@ -296,14 +298,14 @@ def test_listing_files_does_not_suppress_reply(client, monkeypatch):
     ])
     monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: next(replies))
 
-    result = agent.run_turn(_ctx(client, cid), cid)
+    result = agent_loop.run_turn(_ctx(client, cid), cid)
 
     assert [m["text"] for m in result["messages"]] == ["你想看哪份资料？"]
 
 
 
 def _ctx(client, cid):
-    from core.channels import build_channels
+    from core.channels_adapter import build_channels
     from core.tools import ToolContext
     S = client.state
     return ToolContext(S.ws, S.store, build_channels(S.store, S.ws, S.config), cid, "agent", S.config, S.plugins)

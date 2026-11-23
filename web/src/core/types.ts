@@ -142,6 +142,7 @@ export interface AgentSettings {
   enabled: boolean;
   description: string;
   default: boolean;
+  active_version: string;
   model: AgentModel;
   tools: string[];
   skills: string[] | null;
@@ -150,6 +151,7 @@ export interface AgentSettings {
 
 export interface AgentSummary extends AgentSettings {
   id: string;
+  versions: string[];
   conversations: number;
 }
 

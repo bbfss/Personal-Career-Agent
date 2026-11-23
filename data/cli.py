@@ -1,9 +1,13 @@
-"""员工聊天记录 → 脱敏样本 → 打分 → 人设。
+"""员工聊天记录 → 脱敏样本 → 打分 → 版本化人设包。
 
-用法：
-  python -m data.cli --input data/raw/<员工> --out data/out/<员工> [--no-llm]
+用法（推荐：按员工版本化输出，训练重数据落 data/out/<员工>/vN/，轻量人格包同步发布到 workspace/agents/<员工>/versions/vN/）：
+  python -m data.cli --input data/raw/xiaoqi [--agent xiaoqi] [--agent-name 小骑]
+                     [--workspace workspace] [--out-root data/out] [--no-llm]
                      [--intents data/intents.txt] [--names names.txt]
                      [--blocked blocked.txt] [--workers 8]
+
+兼容平铺单目录输出（不绑定 workspace 员工时传 --out 且不传 --agent）：
+  python -m data.cli --input data/raw/chat.jsonl --out data/out/tmp [--no-llm]
 
 模型配置见 data/llm.py（LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）。
 """
@@ -12,15 +16,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
+import re
 import sys
 from collections import Counter
 from pathlib import Path
 
+from core.agent_registry import Staff, next_version, valid_agent_id
+
 from . import persona
 from .ingest import (
     DEFAULT_DEDUPE_THRESHOLD,
-    SFT_SYSTEM,
     load_messages,
     near_duplicate_replies_stats,
     segment,
@@ -40,6 +47,14 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
+def _infer_agent_id(input_path: str) -> str:
+    stem = Path(input_path).stem or "agent"
+    cleaned = re.sub(r"[^\w\-]", "_", stem).strip("_") or "agent"
+    if not re.match(r"[A-Za-z0-9]", cleaned):
+        cleaned = f"agent_{cleaned}"
+    return valid_agent_id(cleaned)
+
+
 def cap_per_conversation(samples: list[dict], cap: int, seed: int = 0) -> list[dict]:
     """每个会话最多保留 cap 条（按时间均匀随机抽），避免某一个人的聊天主导人设。"""
     if cap <= 0:
@@ -55,7 +70,12 @@ def cap_per_conversation(samples: list[dict], cap: int, seed: int = 0) -> list[d
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", required=True, help="聊天导出文件或目录")
-    ap.add_argument("--out", required=True, help="输出目录（含个人信息衍生数据，勿提交）")
+    ap.add_argument("--agent", help="绑定的 AI 员工 ID（传入或省略 --out 时启用 vN 版本化双目录发布）")
+    ap.add_argument("--agent-name", help="新建 AI 员工时的显示名称（默认取 --agent）")
+    ap.add_argument("--workspace", default=os.environ.get("PCA_WORKSPACE", "workspace"),
+                    help="绑定的工作区目录（默认读 PCA_WORKSPACE 或 workspace）")
+    ap.add_argument("--out-root", default="data/out", help="版本化模式下离线训练产物根目录（默认 data/out）")
+    ap.add_argument("--out", help="单目录平铺输出路径（与 --agent 同传时作为该员工的离线根目录）")
     ap.add_argument("--no-llm", action="store_true", help="只做切分、脱敏与本地统计")
     ap.add_argument("--intents", default=str(DEFAULT_INTENTS_PATH), help="已有意图清单，每行一个（默认 data/intents.txt）")
     ap.add_argument("--names", help="需要替换为 <姓名> 的姓名列表，每行一个")
@@ -74,8 +94,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
+    versioned = bool(args.agent or not args.out)
+    agent_id = valid_agent_id(args.agent) if args.agent else (_infer_agent_id(args.input) if versioned else None)
+    ws_root = Path(args.workspace)
+
+    if versioned and agent_id:
+        agent_out_base = Path(args.out) if args.out else (Path(args.out_root) / agent_id)
+        version = next_version(agent_out_base, ws_root / "agents" / agent_id / "versions")
+        out = agent_out_base / version
+        cache_dir = agent_out_base / "llm_cache"
+    else:
+        out = Path(args.out)
+        version = None
+        cache_dir = out / "llm_cache"
+
     duplicate_pairs: list[dict] = []
     messages = load_messages(
         args.input,
@@ -86,13 +118,15 @@ def main(argv: list[str] | None = None) -> int:
     if not messages:
         print("没有读到消息，请检查输入格式", file=sys.stderr)
         return 1
+
+    out.mkdir(parents=True, exist_ok=True)
     samples = segment(messages, merge_minutes=args.merge_minutes, max_context_turns=args.max_context_turns)
     segmented = len(samples)
     samples = cap_per_conversation(samples, args.max_per_conversation)
     redactor = Redactor(_lines(args.names), _lines(args.blocked))
     samples = redactor.apply(samples)
     near_duplicate_replies = near_duplicate_replies_stats(samples, threshold=args.dedupe_threshold)
-    report = {
+    report: dict = {
         "messages": len(messages),
         "conversations": len({m.conversation_id for m in messages}),
         "duplicate_conversations": {
@@ -105,11 +139,14 @@ def main(argv: list[str] | None = None) -> int:
         "near_duplicate_replies": near_duplicate_replies,
         "redactions": redactor.counts,
     }
+    if agent_id and version:
+        report["agent_id"] = agent_id
+        report["version"] = version
 
     llm = None
     if not args.no_llm:
         try:
-            llm = LLM(out / "llm_cache")
+            llm = LLM(cache_dir)
         except LLMError as e:
             print(e, file=sys.stderr)
             return 2
@@ -126,19 +163,51 @@ def main(argv: list[str] | None = None) -> int:
         )
     _write_jsonl(out / "samples.jsonl", samples)
 
-    result = persona.build(samples, llm)
-    (out / "persona.md").write_text(result["persona_md"], encoding="utf-8")
-    (out / "style_stats.json").write_text(json.dumps(result["stats"], ensure_ascii=False, indent=2), encoding="utf-8")
-    _write_jsonl(out / "examples.jsonl", result["examples"])
-    if result["playbook_md"]:
-        (out / "playbook_draft.md").write_text(result["playbook_md"], encoding="utf-8")
-    report.update(examples=len(result["examples"]), notes=result["notes"])
+    prev_clues, prev_rules = Staff(ws_root).latest_dream_state(agent_id) if (versioned and agent_id) else ([], [])
+    result = persona.build(samples, llm, prev_clues=prev_clues, prev_rules=prev_rules)
+    report.update(
+        examples=len(result["examples"]),
+        playbook_rules=len(result["playbook_rules"]),
+        clues=len(result["clues"]),
+        notes=result["notes"],
+    )
     if llm:
         report["llm_usage"] = llm.usage
-    (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    print(f"\n产物在 {out}/：samples.jsonl · persona.md · style_stats.json · examples.jsonl"
-          + (" · new_intents.json · playbook_draft.md" if llm else ""))
+
+    if versioned and agent_id and version:
+        staff = Staff(ws_root)
+        existed = staff.get(agent_id) is not None
+        published = staff.publish_version(
+            agent_id,
+            version=version,
+            persona_md=result["persona_md"],
+            playbook_md=result["playbook_md"],
+            playbook_rules=result["playbook_rules"],
+            clues=result["clues"],
+            examples=result["examples"],
+            stats=result["stats"],
+            name=args.agent_name or agent_id,
+        )
+        ws_ver_dir = ws_root / "agents" / agent_id / "versions" / version
+        report["workspace_version_dir"] = str(ws_ver_dir)
+        report["active_version"] = published["active_version"]
+        report["enabled"] = published["enabled"]
+        (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        state_tip = ("新建员工默认已停用，请在控制台检查并开启" if not existed
+                     else f"线上仍保持 {published['active_version']}，可在控制台切换到 {version}")
+        print(f"\n离线训练产物：{out}/（samples.jsonl · report.json；共享缓存 {cache_dir}/）")
+        print(f"在线人格版本：{ws_ver_dir}/（style_stats.json · persona.md · playbook.md · clues.json · examples.jsonl；{state_tip}）")
+    else:
+        (out / "persona.md").write_text(result["persona_md"], encoding="utf-8")
+        (out / "playbook.md").write_text(result["playbook_md"], encoding="utf-8")
+        (out / "clues.json").write_text(json.dumps(result["clues"], ensure_ascii=False, indent=2), encoding="utf-8")
+        (out / "style_stats.json").write_text(json.dumps(result["stats"], ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_jsonl(out / "examples.jsonl", result["examples"])
+        (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        print(f"\n产物在 {out}/：samples.jsonl · style_stats.json · persona.md · playbook.md · clues.json · examples.jsonl"
+              + (" · new_intents.json" if llm else ""))
     return 0
 
 

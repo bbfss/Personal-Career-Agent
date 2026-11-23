@@ -7,6 +7,7 @@ import { Field } from "./Inbox";
 
 const emptyAgent: Agent = {
   id: "", name: "", avatar: "", description: "", enabled: true, default: false,
+  active_version: "v0", versions: ["v0"],
   model: { provider: null, model: null, lora: null, temperature: null },
   tools: [], skills: null, channels: [], persona: "", playbook: "", conversations: 0,
 };
@@ -32,6 +33,7 @@ export default function Agents({ routeId, agents, error, refresh }: {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <span className="font-semibold">{a.name}</span>
+                    <span className="quiet-badge">{a.active_version}</span>
                     {a.default && <span className="quiet-badge">默认员工</span>}
                   </div>
                   {a.description && <p className="mt-0.5 truncate text-[13px] text-muted">{a.description}</p>}
@@ -92,12 +94,27 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   const provider = models?.find((m) => draft.model.provider ? m.id === draft.model.provider : m.usable ?? (m.enabled !== false && !!m.model && !!m.base_url));
   const selectedLora = draft.model.lora || "";
   const setTools = (value: string[]) => update("tools", value);
+  const switchVersion = async (nextVer: string) => {
+    if (isNew || nextVer === draft.active_version) return;
+    setError("");
+    try {
+      const target = await api.agent(id, nextVer);
+      setDraft((prev) => prev && {
+        ...prev,
+        active_version: nextVer,
+        persona: target.persona,
+        playbook: target.playbook,
+      });
+    } catch (e) {
+      setError(errText(e));
+    }
+  };
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (busy) return;
     setError("");
     setBusy(true);
-    const { id: _id, conversations: _count, ...fields } = draft;
+    const { id: _id, conversations: _count, versions: _vers, ...fields } = draft;
     try {
       const a = isNew ? await api.createAgent({ ...fields, name: fields.name.trim() })
         : await api.patchAgent(id, { ...fields, name: fields.name.trim() });
@@ -197,6 +214,18 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
           </section>
           <section>
             <h2>人设和规则</h2>
+            {!isNew && draft.versions.length > 0 && (
+              <Field label="人设版本">
+                <select className="input sm:max-w-[200px]" name="active_version" value={draft.active_version}
+                  onChange={(e) => void switchVersion(e.target.value)}>
+                  {draft.versions.map((ver) => (
+                    <option key={ver} value={ver}>
+                      {ver}{ver === saved?.active_version ? "（当前生效）" : ""}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            )}
             <Prompt label="人设" text={draft.persona} onChange={(text) => update("persona", text)} />
             <Prompt label="接待规则" text={draft.playbook} onChange={(text) => update("playbook", text)} />
           </section>

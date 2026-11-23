@@ -1,11 +1,11 @@
-"""渠道适配器。web 渠道把消息写进 Store（控制台通过 SSE 看到）；飞书 / QQ 以后在 CHANNELS 注册。"""
+"""渠道适配器。web 渠道把单条消息写进 Store（控制台通过 SSE 看到）；飞书 / QQ 以后在 CHANNELS 注册。"""
 
 from __future__ import annotations
 
-import time
 import urllib.parse
 from typing import Any
 
+from .reply_delivery import deliver_text
 from .store import Store
 from .workspace import Workspace
 
@@ -24,20 +24,20 @@ class WebChannel:
         self.meta: dict[str, Any] = {}
         self.turn_version: int | None = None
 
+    def send_one_text(self, contact_id: str, text: str, role: str | None = None) -> dict | None:
+        """纯单条发送原语：只写单条消息到 Store 并检查 turn_version，不含拆气泡与停顿。"""
+        message = self.store.add_message(
+            contact_id,
+            role or self.role,
+            str(text),
+            meta=dict(self.meta) or None,
+            turn_version=self.turn_version,
+        )
+        return message or None
+
     def send_text(self, contact_id: str, text: str, role: str | None = None) -> list[dict]:
-        """按换行拆成多条气泡，气泡间隔 config.bubble_delay 秒（默认 0.8）。返回写入的消息。"""
-        delay = float(self.config.get("bubble_delay", 0.8))
-        bubbles = [line.strip() for line in str(text).splitlines() if line.strip()]
-        sent = []
-        for i, line in enumerate(bubbles):
-            if i and delay > 0:
-                time.sleep(delay)
-            message = self.store.add_message(contact_id, role or self.role, line, meta=dict(self.meta) or None,
-                                             turn_version=self.turn_version)
-            if not message:
-                break
-            sent.append(message)
-        return sent
+        """薄兼容入口：委托统一出站投递层拆气泡并逐条发送。"""
+        return deliver_text(self, contact_id, text, role=role)
 
     def send_file(self, contact_id: str, path: str, caption: str = "", role: str | None = None) -> dict:
         p = self.workspace.safe_file(path)

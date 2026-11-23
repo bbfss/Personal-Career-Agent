@@ -1,4 +1,4 @@
-"""AI 接待：按会话所属 AI 员工拼系统提示 + 最近消息 → 该员工的模型/LoRA（可多轮调工具）→ 通过渠道发出回复。"""
+"""AI 接待循环：静态会话系统头 + 最近消息 + 单轮动态尾 → 员工模型/LoRA（可多轮调工具）→ 统一投递层发出回复。"""
 
 from __future__ import annotations
 
@@ -7,13 +7,22 @@ import json
 import logging
 import re
 import threading
+import time
 from dataclasses import replace
 from typing import Any
 
 from plugins.messaging.send_message import markdown_issue
 
 from . import llm
-from .agents import DEFAULT_PERSONA, Staff
+from .embeddings import Embeddings
+from .prompt import (
+    attach_turn_context,
+    render_agent_instruction,
+    render_turn_context,
+    retrieve_golden_examples,
+)
+from .reply_delivery import deliver_text
+from .agent_registry import DEFAULT_PERSONA, Staff
 from .tools import READ_SKILL_TOOL, ToolContext, call_tool, load_tools
 
 HISTORY_LIMIT = 30
@@ -23,11 +32,18 @@ INTERNAL_REPLY = re.compile(
     r"<\s*/?\s*think\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
     r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|contact_profile|search_wiki|"
     r"send_message|send_map_location|check_job_available|read_skill)\b", re.I | re.M)
+DRAFT_TURN_INSTRUCTION = (
+    "现在由人工客服接待，你只负责为人工客服起草下一条回复，直接给出要发的内容，不要解释。"
+)
 
 
 # ---- AI 员工与模型 ----
 def models(ctx: ToolContext) -> llm.Models:
     return llm.Models(ctx.workspace.root, ctx.config.get("secrets_path"))
+
+
+def embeddings_of(ctx: ToolContext) -> Embeddings:
+    return Embeddings(ctx.workspace.root, ctx.config.get("secrets_path"))
 
 
 def staff_of(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
@@ -106,15 +122,52 @@ def skills_prompt(ctx: ToolContext, staff: dict[str, Any]) -> str:
             + "\n".join(lines))
 
 
-def system_prompt(ctx: ToolContext, contact_id: str, staff: dict[str, Any] | None = None) -> str:
+def system_prompt(
+    ctx: ToolContext,
+    contact_id: str,
+    staff: dict[str, Any] | None = None,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    read_only: bool = False,
+) -> str:
+    """只拼纯静态会话级 System Prompt（messages[0]），不含任何单轮动态字段。"""
     staff = staff or staff_of(ctx, contact_id)
-    parts = [
-        staff.get("persona") or DEFAULT_PERSONA,
-        staff.get("playbook") or "",
-        skills_prompt(ctx, staff),
-        profile_summary(ctx, contact_id),
-    ]
-    return "\n\n".join(p for p in parts if p)
+    tool_list = tools if tools is not None else tools_for(ctx, staff, read_only=read_only)
+    tool_names = {t["function"]["name"] for t in tool_list}
+    return render_agent_instruction(
+        "external",
+        staff.get("name") or staff["id"],
+        has_knowledge_tools="search_wiki" in tool_names,
+        has_contact_profile_tool="contact_profile" in tool_names,
+        configured_instructions=staff.get("persona") or DEFAULT_PERSONA,
+        playbook=staff.get("playbook") or "",
+        skills_catalog=skills_prompt(ctx, staff),
+    )
+
+
+def turn_context(
+    ctx: ToolContext,
+    contact_id: str,
+    staff: dict[str, Any],
+    *,
+    query: str = "",
+    current_time: str = "",
+    turn_instruction: str = "",
+) -> str:
+    """拼装贴在最后一条 user 尾部的单轮临时动态上下文，绝不入库。"""
+    examples_file = Staff(ctx.workspace.root).examples_path(staff["id"], version=staff.get("active_version"))
+    examples = (
+        retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx))
+        if (examples_file and query.strip())
+        else ""
+    )
+    return render_turn_context(
+        "external",
+        current_time=current_time or time.strftime("%Y-%m-%d %H:%M"),
+        contact_profile=profile_summary(ctx, contact_id),
+        golden_examples=examples,
+        turn_instruction=turn_instruction,
+    )
 
 
 def _render(m: dict) -> str:
@@ -198,7 +251,8 @@ def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allow
 
 
 def _unsafe_text(text: str) -> bool:
-    return bool(INTERNAL_REPLY.search(text) or markdown_issue(text) or len(text.splitlines()) > 8)
+    line_cap = 16 if "<sep>" in text else 8
+    return bool(INTERNAL_REPLY.search(text) or markdown_issue(text) or len(text.splitlines()) > line_cap)
 
 
 def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[dict],
@@ -287,14 +341,13 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
         ctx = replace(ctx, config={**ctx.config, "allowed_skills": allowed_skills})
         ctx = _with_meta(ctx, {"agent_id": staff["id"], **target.meta()})
         tools = tools_for(ctx, staff)
-        prompt = system_prompt(ctx, contact_id, staff)
-        if any(t["function"]["name"] == "contact_profile" for t in tools):
-            prompt += ("\n\n回复前先用 contact_profile.updates 记录骑手本轮明确新增或更正的资料，一次写齐。"
-                       "有/无电动车填 has_ebike，有/无健康证填 health_cert，值为布尔；常驻位置填 address，"
-                       "意向班次 shift 取全职、兼职、早班、晚班或不限。不要重复询问档案里已知的信息。")
-        messages = [{"role": "system", "content": prompt}, *history(ctx, contact_id)]
+        hist = history(ctx, contact_id)
+        last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
+        prompt = system_prompt(ctx, contact_id, staff, tools=tools)
+        dynamic_ctx = turn_context(ctx, contact_id, staff, query=last_user)
+        messages = attach_turn_context([{"role": "system", "content": prompt}, *hist], dynamic_ctx)
         text, n_calls = _loop(ctx, contact_id, messages, tools, log=True, target=target)
-        sent = ctx.channel_for(contact_id).send_text(contact_id, text) if text and ctx.turn_current() else []
+        sent = deliver_text(ctx.channel_for(contact_id), contact_id, text) if text and ctx.turn_current() else []
         return {"ok": True, "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"]}
     except Exception as e:
         error = str(e) if isinstance(e, llm.LLMError) else "AI 回复失败，请重试"
@@ -309,9 +362,11 @@ def draft_reply(ctx: ToolContext, contact_id: str) -> str:
     staff = staff_of(ctx, contact_id)
     allowed_skills = {s["id"] for s in skills_for(ctx, staff)}
     ctx = replace(ctx, contact_id=contact_id, actor="agent", config={**ctx.config, "allowed_skills": allowed_skills})
-    sys = (system_prompt(ctx, contact_id, staff)
-           + "\n\n现在由人工客服接待，你只负责为人工客服起草下一条回复，直接给出要发的内容，不要解释。")
-    messages = [{"role": "system", "content": sys}, *history(ctx, contact_id)]
-    text, _ = _loop(ctx, contact_id, messages, tools_for(ctx, staff, read_only=True), log=False,
-                    target=target_of(ctx, staff))
+    tools = tools_for(ctx, staff, read_only=True)
+    hist = history(ctx, contact_id)
+    last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
+    prompt = system_prompt(ctx, contact_id, staff, tools=tools)
+    dynamic_ctx = turn_context(ctx, contact_id, staff, query=last_user, turn_instruction=DRAFT_TURN_INSTRUCTION)
+    messages = attach_turn_context([{"role": "system", "content": prompt}, *hist], dynamic_ctx)
+    text, _ = _loop(ctx, contact_id, messages, tools, log=False, target=target_of(ctx, staff))
     return text

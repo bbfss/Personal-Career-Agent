@@ -1,0 +1,371 @@
+"""单轮动态上下文构建与纯向量黄金示范检索（只贴在最后一条 user 尾部，绝不入库、不污染 messages[0]）。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import threading
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from core.embeddings import EmbeddingError, Embeddings, cosine_similarity
+
+from ..system_prompt import ConversationScope
+
+log = logging.getLogger(__name__)
+
+DEFAULT_MIN_SCORE = 0.45
+VECTORS_CACHE_NAME = "examples_vectors.json"
+EMBED_BATCH_SIZE = 64
+
+GOLDEN_EXAMPLES_HEADER = (
+    "<golden-examples>\n"
+    "以下是与当前问题相似的脱敏高分示范，仅用于模仿说话语气、长度和 `<sep>` 拆气泡节奏，"
+    "绝不要照抄里面的薪资、押金、站名、地址或旧政策；所有真实事实仍以知识库和实时工具为准。"
+)
+GOLDEN_EXAMPLES_FOOTER = "</golden-examples>"
+
+_PUNCT_STRIP = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘’()（）\[\]【】<>《》\-—_]+")
+_TRIVIAL_QUERIES = frozenset({
+    "你好", "您好", "哈喽", "嗨", "hi", "hello", "hey",
+    "在吗", "在不在", "在么", "有人吗", "有人在吗",
+    "好的", "好", "好呀", "好啊", "好嘞", "好滴", "好的呀", "好的呢",
+    "嗯", "嗯嗯", "哦", "哦哦", "噢", "喔",
+    "行", "行吧", "可以", "收到", "了解", "知道了", "明白了",
+    "谢谢", "感谢", "多谢", "谢谢你", "谢谢哈", "好的谢谢",
+    "ok", "okay", "okk", "拜拜", "再见", "没事", "不用了",
+})
+_cache_lock = threading.RLock()
+
+EmbedFn = Callable[[Sequence[str]], list[list[float]]]
+
+
+def _normalize_question(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "").replace("<sep>", " ")).strip()
+
+
+def _is_trivial_query(query: str) -> bool:
+    """空查询、纯标点或常见寒暄/应答短句直接跳过检索，避免注入无关噪音。"""
+    cleaned = _PUNCT_STRIP.sub("", _normalize_question(query)).lower()
+    if len(cleaned) <= 1:
+        return True
+    return cleaned in _TRIVIAL_QUERIES
+
+
+def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
+    """从 examples.jsonl 单条记录提取 (骑手问题文本索引键, 示范片段)。"""
+    msgs = [m for m in (row.get("messages") or []) if m.get("role") in ("user", "assistant")]
+    if not msgs or msgs[-1].get("role") != "assistant":
+        return "", ""
+
+    # 定位最终员工回复之前最后一段连续骑手发言，只以骑手问题文本作为唯一检索键
+    idx = len(msgs) - 1
+    while idx >= 0 and msgs[idx].get("role") == "assistant":
+        idx -= 1
+    user_chunks: list[str] = []
+    while idx >= 0 and msgs[idx].get("role") == "user":
+        chunk = _normalize_question(msgs[idx].get("content") or "")
+        if chunk:
+            user_chunks.append(chunk)
+        idx -= 1
+    user_chunks.reverse()
+    question = " ".join(user_chunks).strip()
+    if not question:
+        return "", ""
+
+    tail = msgs[-4:]
+    lines = [
+        ("客户" if m["role"] == "user" else "员工") + f"：{str(m.get('content') or '').strip()}"
+        for m in tail
+    ]
+    return question, "\n".join(lines)
+
+
+def _parse_examples(raw_bytes: bytes) -> list[tuple[str, str]]:
+    parsed: list[tuple[str, str]] = []
+    for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        question, rendered = _extract_example(row)
+        if question and rendered:
+            parsed.append((question, rendered))
+    return parsed
+
+
+def _embed_batched(do_embed: EmbedFn, texts: list[str]) -> list[list[float]]:
+    if not texts:
+        return []
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), EMBED_BATCH_SIZE):
+        chunk = texts[start:start + EMBED_BATCH_SIZE]
+        batch_vecs = do_embed(chunk)
+        if not isinstance(batch_vecs, list) or len(batch_vecs) != len(chunk):
+            raise EmbeddingError("Embedding 返回的向量数量与输入不匹配")
+        for vec in batch_vecs:
+            vals = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+            if not vals:
+                raise EmbeddingError("Embedding 返回了空向量")
+            vectors.append([float(v) for v in vals])
+    return vectors
+
+
+def _load_valid_cache(
+    cache_path: Path,
+    *,
+    source_hash: str,
+    meta: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int | None] | None:
+    if not cache_path.is_file():
+        return None
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cached, dict):
+        return None
+    if (
+        cached.get("source_hash") != source_hash
+        or cached.get("provider") != meta["provider"]
+        or cached.get("backend") != meta["backend"]
+        or cached.get("model") != meta["model"]
+        or cached.get("config_dimensions") != meta["dimensions"]
+    ):
+        return None
+
+    dims = cached.get("dimensions")
+    if meta["dimensions"] is not None and dims != meta["dimensions"]:
+        return None
+
+    items = cached.get("items")
+    if not isinstance(items, list):
+        return None
+    if not items:
+        return [], dims if isinstance(dims, int) and dims > 0 else None
+
+    if not isinstance(dims, int) or dims <= 0:
+        return None
+    validated: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        rendered = item.get("rendered")
+        vec = item.get("vector")
+        if not isinstance(rendered, str) or not isinstance(vec, list) or len(vec) != dims:
+            return None
+        try:
+            fvec = [float(v) for v in vec]
+        except (TypeError, ValueError):
+            return None
+        validated.append({
+            "question": str(item.get("question") or ""),
+            "rendered": rendered,
+            "vector": fvec,
+        })
+    return validated, dims
+
+
+def _save_cache(
+    cache_path: Path,
+    *,
+    source_hash: str,
+    meta: dict[str, Any],
+    dims: int | None,
+    items: list[dict[str, Any]],
+) -> None:
+    payload = {
+        "provider": meta["provider"],
+        "backend": meta["backend"],
+        "model": meta["model"],
+        "dimensions": dims,
+        "config_dimensions": meta["dimensions"],
+        "source_hash": source_hash,
+        "items": items,
+    }
+    tmp = cache_path.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(cache_path)
+    except OSError as e:
+        log.debug("写入黄金示范向量缓存失败：%s", type(e).__name__)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _build_cache(
+    cache_path: Path,
+    raw_bytes: bytes,
+    *,
+    source_hash: str,
+    meta: dict[str, Any],
+    do_embed: EmbedFn,
+) -> tuple[list[dict[str, Any]], int | None]:
+    parsed = _parse_examples(raw_bytes)
+    if not parsed:
+        _save_cache(cache_path, source_hash=source_hash, meta=meta, dims=meta["dimensions"], items=[])
+        return [], meta["dimensions"]
+
+    questions = [question for question, _ in parsed]
+    vectors = _embed_batched(do_embed, questions)
+    dims = len(vectors[0])
+    if any(len(v) != dims for v in vectors):
+        raise EmbeddingError("Embedding 返回的向量维度不一致")
+    items = [
+        {"question": question, "rendered": rendered, "vector": vec}
+        for (question, rendered), vec in zip(parsed, vectors)
+    ]
+    _save_cache(cache_path, source_hash=source_hash, meta=meta, dims=dims, items=items)
+    return items, dims
+
+
+def retrieve_golden_examples(
+    examples_path: str | Path | None,
+    query: str,
+    *,
+    embeddings: Embeddings | None = None,
+    top_k: int = 3,
+    min_score: float = DEFAULT_MIN_SCORE,
+    embed_fn: EmbedFn | None = None,
+    cache_meta: dict[str, Any] | None = None,
+) -> str:
+    """从员工版本目录的 examples.jsonl 中按骑手问题纯向量检索高分示范。
+
+    - 只建一种向量索引，以骑手问题文本作为索引键；
+    - 向量缓存落盘于同目录 examples_vectors.json，内容哈希或激活 Embedding 变更时自动重建；
+    - 空查询、寒暄短句、最高相似度低于 min_score 或遇到 EmbeddingError 时静默返回 ""。
+    """
+    if not examples_path:
+        return ""
+    path = Path(examples_path)
+    if not path.is_file():
+        return ""
+
+    q = _normalize_question(query)
+    if _is_trivial_query(q):
+        return ""
+
+    if embeddings is not None:
+        target = embeddings.target()
+        if embed_fn is None and not target.usable:
+            return ""
+        meta: dict[str, Any] = {
+            "provider": target.provider or "",
+            "backend": target.backend or "",
+            "model": target.model or "",
+            "dimensions": target.dimensions,
+        }
+        if cache_meta:
+            meta.update(cache_meta)
+        do_embed: EmbedFn = embed_fn if embed_fn is not None else embeddings.embed
+    else:
+        if embed_fn is None:
+            return ""
+        cm = cache_meta or {}
+        meta = {
+            "provider": str(cm.get("provider") or "custom"),
+            "backend": str(cm.get("backend") or "custom"),
+            "model": str(cm.get("model") or "custom"),
+            "dimensions": cm.get("dimensions"),
+        }
+        do_embed = embed_fn
+
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return ""
+    source_hash = hashlib.sha256(raw_bytes).hexdigest()
+    cache_path = path.parent / VECTORS_CACHE_NAME
+
+    try:
+        with _cache_lock:
+            loaded = _load_valid_cache(cache_path, source_hash=source_hash, meta=meta)
+            if loaded is None:
+                items, dims = _build_cache(
+                    cache_path, raw_bytes, source_hash=source_hash, meta=meta, do_embed=do_embed
+                )
+            else:
+                items, dims = loaded
+            if not items:
+                return ""
+
+            q_vec = _embed_batched(do_embed, [q])[0]
+            if dims is not None and len(q_vec) != dims:
+                items, dims = _build_cache(
+                    cache_path, raw_bytes, source_hash=source_hash, meta=meta, do_embed=do_embed
+                )
+                if not items or (dims is not None and len(q_vec) != dims):
+                    return ""
+    except EmbeddingError as e:
+        log.debug("黄金示范向量检索降级跳过：%s", e)
+        return ""
+
+    scored: list[tuple[float, str]] = []
+    for item in items:
+        try:
+            score = cosine_similarity(q_vec, item["vector"])
+        except ValueError:
+            continue
+        scored.append((score, item["rendered"]))
+
+    if not scored:
+        return ""
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if scored[0][0] < min_score:
+        return ""
+    kept = [rendered for score, rendered in scored if score >= min_score][:max(1, int(top_k))]
+    return "\n\n---\n\n".join(kept)
+
+
+def render_turn_context(
+    scope: ConversationScope = "external",
+    *,
+    current_time: str = "",
+    contact_profile: str = "",
+    golden_examples: str = "",
+    reply_rhythm: str = "",
+    turn_instruction: str = "",
+) -> str:
+    """拼装贴在最后一条 user 尾部的单轮临时动态上下文（全空时返回 ""）。"""
+    is_internal = scope == "internal"
+    now = current_time.strip()
+    profile = contact_profile.strip()
+    examples = golden_examples.strip()
+    rhythm = reply_rhythm.strip()
+    instruction = turn_instruction.strip()
+
+    parts = [
+        f"<turn-context>\n当前时间：{now}\n</turn-context>" if now else "",
+        f"<contact-profile>\n{profile}\n</contact-profile>" if (not is_internal and profile) else "",
+        f"{GOLDEN_EXAMPLES_HEADER}\n{examples}\n{GOLDEN_EXAMPLES_FOOTER}" if (not is_internal and examples) else "",
+        f"<reply-rhythm>\n{rhythm}\n</reply-rhythm>" if rhythm else "",
+        f"<turn-instruction>\n{instruction}\n</turn-instruction>" if instruction else "",
+    ]
+
+    return "\n\n".join(p for p in parts if p)
+
+
+def attach_turn_context(
+    messages: Sequence[dict[str, Any]],
+    turn_context: str,
+) -> list[dict[str, Any]]:
+    """无副作用返回新消息列表：把单轮动态上下文贴到最后一条 user 消息尾，不改 messages[0] 与历史消息。"""
+    out = [dict(m) for m in messages]
+    ctx = (turn_context or "").strip()
+    if not ctx:
+        return out
+    for i in range(len(out) - 1, -1, -1):
+        if out[i].get("role") == "user":
+            content = str(out[i].get("content") or "")
+            out[i] = {**out[i], "content": f"{content}\n\n{ctx}" if content else ctx}
+            return out
+    out.append({"role": "user", "content": ctx})
+    return out

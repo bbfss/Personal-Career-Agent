@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from core.reply_delivery import split_bubbles
 from core.tools import ToolContext, ToolError, tool
 
 from .._common import resolve_cid
@@ -53,5 +54,5 @@ def send_message(ctx: ToolContext, text: str, contact_id: str | None = None) -> 
     cid = resolve_cid(ctx, contact_id)
     channel = ctx.channel_for(cid)
     channel.send_text(cid, text)
-    bubbles = [line for line in text.splitlines() if line.strip()]
+    bubbles = split_bubbles(text)
     return {"sent": True, "contact_id": cid, "channel": getattr(channel, "name", None), "bubbles": len(bubbles)}

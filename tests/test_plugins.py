@@ -15,7 +15,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from core import oauth
-from core.agent import tools_for
+from core.agent_loop import tools_for
 from core.server import create_app
 from core.tools import ToolContext
 
