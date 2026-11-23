@@ -256,9 +256,10 @@ def test_run_turn_with_fake_llm(client, monkeypatch):
     assert ev[0]["meta"]["name"] == "fake_lookup" and ev[0]["meta"]["arguments"] == {"q": "押金"}
     assert ev[0]["meta"]["ok"] is True
     assert [m["text"] for m in msgs if m["role"] == "agent"] == ["不用押金哈", "直接来面试就行"]
-    assert seen[0][0]["role"] == "system" and "测试老李" not in seen[0][0]["content"]
+    assert seen[0][0]["role"] == "system"
+    assert "<contact-profile>" in seen[0][0]["content"] and "测试老李" in seen[0][0]["content"]
     assert seen[0][-1]["role"] == "user" and seen[0][-1]["content"].startswith("押金多少")
-    assert "<contact-profile>" in seen[0][-1]["content"] and "测试老李" in seen[0][-1]["content"]
+    assert "<contact-profile-update>" not in seen[0][-1]["content"]
     assert [m["text"] for m in msgs if m["role"] == "customer"] == ["押金多少"]
     assert json.loads(seen[1][-1]["content"])["result"] == {"answer": "查到：押金"}
 

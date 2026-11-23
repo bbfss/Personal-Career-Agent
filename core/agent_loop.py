@@ -17,7 +17,11 @@ from . import llm
 from .embeddings import Embeddings
 from .prompt import (
     attach_turn_context,
+    build_profile_snapshot,
+    build_reply_rhythm,
+    diff_profile_snapshot,
     render_agent_instruction,
+    render_profile_snapshot,
     render_turn_context,
     retrieve_golden_examples,
 )
@@ -35,6 +39,7 @@ INTERNAL_REPLY = re.compile(
 DRAFT_TURN_INSTRUCTION = (
     "现在由人工客服接待，你只负责为人工客服起草下一条回复，直接给出要发的内容，不要解释。"
 )
+EMPTY_REPLY_REMINDER = "你还没有输出给骑手的回复文字。请直接给出简短口语的回复内容，不要只调用工具不说话。"
 
 
 # ---- AI 员工与模型 ----
@@ -96,21 +101,26 @@ def _with_meta(ctx: ToolContext, meta: dict[str, Any]) -> ToolContext:
 
 # ---- 提示词与历史 ----
 
+def profile_snapshot(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
+    return build_profile_snapshot(contact_id, ctx.workspace.client(contact_id), ctx.workspace.client_schema())
+
+
 def profile_summary(ctx: ToolContext, contact_id: str) -> str:
-    doc = ctx.workspace.client(contact_id)
-    if doc is None:
-        return f"当前骑手：{contact_id}（还没有档案）"
-    lines = []
-    for f in ctx.workspace.client_schema():
-        v = doc.meta.get(f["name"])
-        if v not in (None, "", []):
-            lines.append(f"- {f.get('label', f['name'])}（{f['name']}）：{', '.join(map(str, v)) if isinstance(v, list) else v}")
-    empty = [f["name"] for f in ctx.workspace.client_schema()
-             if f.get("editable") and doc.meta.get(f["name"]) in (None, "", [])]
-    text = f"当前骑手档案（编号 {doc.id}）：\n" + ("\n".join(lines) or "- 暂无信息")
-    if empty:
-        text += f"\n尚未了解的字段：{', '.join(empty)}"
-    return text
+    return render_profile_snapshot(profile_snapshot(ctx, contact_id))
+
+
+def _resolve_profile_prompt_parts(ctx: ToolContext, contact_id: str) -> tuple[str, str]:
+    """冻结会话首次骑手档案作静态基线，仅把相对基线的新增/变更字段送入单轮动态尾。"""
+    live = profile_snapshot(ctx, contact_id)
+    baseline = ctx.store.ensure_prompt_baseline(contact_id, "contact_profile", live)
+    return render_profile_snapshot(baseline), diff_profile_snapshot(baseline, live)
+
+
+def _last_customer_message_id(ctx: ToolContext, contact_id: str) -> int | None:
+    for m in reversed(ctx.store.messages(contact_id, limit=HISTORY_LIMIT)):
+        if m["role"] == "customer":
+            return m["id"]
+    return None
 
 
 def skills_prompt(ctx: ToolContext, staff: dict[str, Any]) -> str:
@@ -129,14 +139,18 @@ def system_prompt(
     *,
     tools: list[dict[str, Any]] | None = None,
     read_only: bool = False,
+    contact_profile: str | None = None,
 ) -> str:
-    """只拼纯静态会话级 System Prompt（messages[0]），不含任何单轮动态字段。"""
+    """只拼会话级静态 System Prompt（messages[0]），含冻结骑手基线，不含任何单轮动态字段。"""
     staff = staff or staff_of(ctx, contact_id)
     tool_list = tools if tools is not None else tools_for(ctx, staff, read_only=read_only)
     tool_names = {t["function"]["name"] for t in tool_list}
+    if contact_profile is None:
+        contact_profile, _ = _resolve_profile_prompt_parts(ctx, contact_id)
     return render_agent_instruction(
         "external",
         staff.get("name") or staff["id"],
+        contact_profile=contact_profile,
         has_knowledge_tools="search_wiki" in tool_names,
         has_contact_profile_tool="contact_profile" in tool_names,
         configured_instructions=staff.get("persona") or DEFAULT_PERSONA,
@@ -152,9 +166,13 @@ def turn_context(
     *,
     query: str = "",
     current_time: str = "",
+    contact_profile_update: str | None = None,
+    reply_rhythm: str = "",
     turn_instruction: str = "",
 ) -> str:
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文，绝不入库。"""
+    if contact_profile_update is None:
+        _, contact_profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
     examples_file = Staff(ctx.workspace.root).examples_path(staff["id"], version=staff.get("active_version"))
     examples = (
         retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx))
@@ -164,8 +182,9 @@ def turn_context(
     return render_turn_context(
         "external",
         current_time=current_time or time.strftime("%Y-%m-%d %H:%M"),
-        contact_profile=profile_summary(ctx, contact_id),
+        contact_profile_update=contact_profile_update,
         golden_examples=examples,
+        reply_rhythm=reply_rhythm,
         turn_instruction=turn_instruction,
     )
 
@@ -259,13 +278,17 @@ def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[d
           log: bool, target: llm.Target | None = None) -> tuple[str, int]:
     """返回 (最终文本, 工具调用次数)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
     n_calls = 0
+    tool_rounds = 0
     allowed = {t["function"]["name"] for t in tools}
     sent: set[tuple[str, str]] = set()
+    retried_empty = False
     retried_text = False
-    for rnd in range(MAX_TOOL_ROUNDS + 1):
+    msgs = list(messages)
+    for _ in range(MAX_TOOL_ROUNDS + 3):
         if not ctx.turn_current():
             return "", n_calls
-        msg = llm.chat(messages, tools=tools if (tools and rnd < MAX_TOOL_ROUNDS) else None, target=target)
+        offer_tools = tools if (tools and tool_rounds < MAX_TOOL_ROUNDS and not retried_empty) else None
+        msg = llm.chat(msgs, tools=offer_tools, target=target)
         if not ctx.turn_current():
             return "", n_calls
         calls = msg.get("tool_calls") or []
@@ -273,17 +296,26 @@ def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[d
         if not calls:
             if sent:
                 return "", n_calls
+            if not text:
+                if retried_empty:
+                    return "", n_calls
+                retried_empty = True
+                msgs = [*msgs, {"role": "system", "content": EMPTY_REPLY_REMINDER}]
+                continue
             if not _unsafe_text(text):
                 return text, n_calls
             if retried_text:
                 raise llm.LLMError("模型未返回可发送的客服回复")
             retried_text = True
-            messages = [*messages, {"role": "system", "content":
-                        "上一条输出含内部内容，未发送。需要工具时实际调用，否则只给简短回复。"}]
+            msgs = [*msgs, {"role": "system", "content":
+                    "上一条输出含内部内容，未发送。需要工具时实际调用，否则只给简短回复。"}]
             continue
+        if tool_rounds >= MAX_TOOL_ROUNDS:
+            return "", n_calls
+        tool_rounds += 1
         n_calls += len(calls)
-        messages.append({"role": "assistant", "content": text, "tool_calls": calls})
-        messages.extend(_exec_tool_calls(ctx, contact_id, calls, allowed, log, sent))
+        msgs.append({"role": "assistant", "content": text, "tool_calls": calls})
+        msgs.extend(_exec_tool_calls(ctx, contact_id, calls, allowed, log, sent))
     return "", n_calls
 
 
@@ -343,8 +375,24 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
         tools = tools_for(ctx, staff)
         hist = history(ctx, contact_id)
         last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
-        prompt = system_prompt(ctx, contact_id, staff, tools=tools)
-        dynamic_ctx = turn_context(ctx, contact_id, staff, query=last_user)
+        last_msg_id = _last_customer_message_id(ctx, contact_id)
+        turn_key = str(last_msg_id) if last_msg_id is not None else ""
+        baseline_profile, profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
+        rhythm = build_reply_rhythm(
+            agent_id=staff["id"],
+            contact_id=contact_id,
+            turn_key=turn_key,
+            query=last_user,
+        )
+        prompt = system_prompt(ctx, contact_id, staff, tools=tools, contact_profile=baseline_profile)
+        dynamic_ctx = turn_context(
+            ctx,
+            contact_id,
+            staff,
+            query=last_user,
+            contact_profile_update=profile_update,
+            reply_rhythm=rhythm,
+        )
         messages = attach_turn_context([{"role": "system", "content": prompt}, *hist], dynamic_ctx)
         text, n_calls = _loop(ctx, contact_id, messages, tools, log=True, target=target)
         sent = deliver_text(ctx.channel_for(contact_id), contact_id, text) if text and ctx.turn_current() else []
@@ -365,8 +413,16 @@ def draft_reply(ctx: ToolContext, contact_id: str) -> str:
     tools = tools_for(ctx, staff, read_only=True)
     hist = history(ctx, contact_id)
     last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
-    prompt = system_prompt(ctx, contact_id, staff, tools=tools)
-    dynamic_ctx = turn_context(ctx, contact_id, staff, query=last_user, turn_instruction=DRAFT_TURN_INSTRUCTION)
+    baseline_profile, profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
+    prompt = system_prompt(ctx, contact_id, staff, tools=tools, contact_profile=baseline_profile)
+    dynamic_ctx = turn_context(
+        ctx,
+        contact_id,
+        staff,
+        query=last_user,
+        contact_profile_update=profile_update,
+        turn_instruction=DRAFT_TURN_INSTRUCTION,
+    )
     messages = attach_turn_context([{"role": "system", "content": prompt}, *hist], dynamic_ctx)
     text, _ = _loop(ctx, contact_id, messages, tools, log=False, target=target_of(ctx, staff))
     return text

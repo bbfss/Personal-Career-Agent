@@ -12,6 +12,7 @@ from typing import Any, Callable, Sequence
 
 from core.embeddings import EmbeddingError, Embeddings, cosine_similarity
 
+from ..prompt_data import UNTRUSTED_DATA_NOTICE, escape_prompt_text
 from ..system_prompt import ConversationScope
 
 log = logging.getLogger(__name__)
@@ -20,8 +21,23 @@ DEFAULT_MIN_SCORE = 0.45
 VECTORS_CACHE_NAME = "examples_vectors.json"
 EMBED_BATCH_SIZE = 64
 
+CONTACT_PROFILE_UPDATE_HEADER = (
+    "<contact-profile-update>\n"
+    f"{UNTRUSTED_DATA_NOTICE}\n"
+    "以下是当前骑手档案相对会话初始基线的新增或变更内容，请覆盖旧基线中的对应字段："
+)
+CONTACT_PROFILE_UPDATE_FOOTER = "</contact-profile-update>"
+
+BOSS_MEMORY_UPDATE_HEADER = (
+    "<boss-memory-update>\n"
+    f"{UNTRUSTED_DATA_NOTICE}\n"
+    "以下是老板长期记忆相对会话初始基线的新增或变更内容，请覆盖旧基线中的对应段落："
+)
+BOSS_MEMORY_UPDATE_FOOTER = "</boss-memory-update>"
+
 GOLDEN_EXAMPLES_HEADER = (
     "<golden-examples>\n"
+    f"{UNTRUSTED_DATA_NOTICE}\n"
     "以下是与当前问题相似的脱敏高分示范，仅用于模仿说话语气、长度和 `<sep>` 拆气泡节奏，"
     "绝不要照抄里面的薪资、押金、站名、地址或旧政策；所有真实事实仍以知识库和实时工具为准。"
 )
@@ -46,12 +62,15 @@ def _normalize_question(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").replace("<sep>", " ")).strip()
 
 
-def _is_trivial_query(query: str) -> bool:
-    """空查询、纯标点或常见寒暄/应答短句直接跳过检索，避免注入无关噪音。"""
+def is_trivial_query(query: str) -> bool:
+    """空查询、纯标点或常见寒暄/应答短句直接判定为无需触发检索/多气泡节奏。"""
     cleaned = _PUNCT_STRIP.sub("", _normalize_question(query)).lower()
     if len(cleaned) <= 1:
         return True
     return cleaned in _TRIVIAL_QUERIES
+
+
+_is_trivial_query = is_trivial_query
 
 
 def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
@@ -329,7 +348,8 @@ def render_turn_context(
     scope: ConversationScope = "external",
     *,
     current_time: str = "",
-    contact_profile: str = "",
+    contact_profile_update: str = "",
+    boss_memory_update: str = "",
     golden_examples: str = "",
     reply_rhythm: str = "",
     turn_instruction: str = "",
@@ -337,15 +357,29 @@ def render_turn_context(
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文（全空时返回 ""）。"""
     is_internal = scope == "internal"
     now = current_time.strip()
-    profile = contact_profile.strip()
+    profile_update = contact_profile_update.strip()
+    memory_update = boss_memory_update.strip()
     examples = golden_examples.strip()
     rhythm = reply_rhythm.strip()
     instruction = turn_instruction.strip()
 
     parts = [
-        f"<turn-context>\n当前时间：{now}\n</turn-context>" if now else "",
-        f"<contact-profile>\n{profile}\n</contact-profile>" if (not is_internal and profile) else "",
-        f"{GOLDEN_EXAMPLES_HEADER}\n{examples}\n{GOLDEN_EXAMPLES_FOOTER}" if (not is_internal and examples) else "",
+        f"<turn-context>\n当前时间：{escape_prompt_text(now)}\n</turn-context>" if now else "",
+        (
+            f"{CONTACT_PROFILE_UPDATE_HEADER}\n{escape_prompt_text(profile_update)}\n{CONTACT_PROFILE_UPDATE_FOOTER}"
+            if (not is_internal and profile_update)
+            else ""
+        ),
+        (
+            f"{BOSS_MEMORY_UPDATE_HEADER}\n{escape_prompt_text(memory_update)}\n{BOSS_MEMORY_UPDATE_FOOTER}"
+            if (is_internal and memory_update)
+            else ""
+        ),
+        (
+            f"{GOLDEN_EXAMPLES_HEADER}\n{escape_prompt_text(examples)}\n{GOLDEN_EXAMPLES_FOOTER}"
+            if (not is_internal and examples)
+            else ""
+        ),
         f"<reply-rhythm>\n{rhythm}\n</reply-rhythm>" if rhythm else "",
         f"<turn-instruction>\n{instruction}\n</turn-instruction>" if instruction else "",
     ]

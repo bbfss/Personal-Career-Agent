@@ -147,9 +147,10 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     assert call["target"].base_url == "http://127.0.0.1:8000/v1"
     persona = client.get("/api/agents/laozhan").json()["persona"]
     sys_prompt = call["messages"][0]["content"]
-    assert persona in sys_prompt and "投诉一律转人工" in sys_prompt and "demo-r003" not in sys_prompt
+    assert persona in sys_prompt and "投诉一律转人工" in sys_prompt
+    assert "<contact-profile>" in sys_prompt and "demo-r003" in sys_prompt
     assert call["messages"][-1]["role"] == "user"
-    assert "<contact-profile>" in call["messages"][-1]["content"] and "demo-r003" in call["messages"][-1]["content"]
+    assert "<contact-profile-update>" not in call["messages"][-1]["content"]
     ai = [m for m in client.get("/api/contacts/demo-r003/messages").json() if m["role"] == "agent"]
     assert [m["text"] for m in ai] == ["收到", "我帮你查一下"]
     assert ai[0]["meta"] == {"agent_id": "laozhan", "provider": "vllm-local", "model": "rider-aftersales-v1",
@@ -313,8 +314,10 @@ def test_old_db_gets_agent_id_column(tmp_path, monkeypatch):
     con.close()
 
     store = Store(db)
-    assert "agent_id" in {r["name"] for r in store._db.execute("PRAGMA table_info(conversations)")}
+    cols = {r["name"] for r in store._db.execute("PRAGMA table_info(conversations)")}
+    assert {"agent_id", "prompt_baselines"} <= cols
     assert store.conversation("old-1")["agent_id"] is None
+    assert store.get_prompt_baseline("old-1", "contact_profile") is None
     store._db.close()
 
     # 服务器启动时按渠道补分配
@@ -447,3 +450,87 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
     assert "遇到「无健康证处理」：告知可先面试入职再协助补办" in r2["playbook_md"]
     assert "遇到「询问住宿」：说明提供四人间空调宿舍" in r2["playbook_md"]
     assert r2["clues"] == []
+
+
+def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "http://env/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+
+    # 场景 1：调完 contact_profile 后返回空文本 -> 触发一次空回复提醒并禁用工具，重试后成功输出
+    cid1 = client.post("/api/contacts", json={"name": "空回测试一"}).json()["id"]
+    client.state.store.add_message(cid1, "customer", "我在杭州上城区，有电动车")
+    calls1: list[dict] = []
+    replies1 = iter([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "cp-1", "function": {"name": "contact_profile", "arguments": '{"updates": {"city": "杭州", "has_ebike": true}}'}}
+            ],
+        },
+        {"role": "assistant", "content": "   "},
+        {"role": "assistant", "content": "好的记下来了，上城这边晚班岗位正好合适"},
+    ])
+
+    def fake_chat1(messages, tools=None, **kw):
+        calls1.append({"messages": [dict(m) for m in messages], "tools": tools})
+        return next(replies1)
+
+    monkeypatch.setattr(llm, "chat", fake_chat1)
+    res1 = agent_loop.run_turn(ctx_of(client, cid1), cid1, force=True)
+    assert res1["ok"] is True and res1["tool_calls"] == 1
+    assert [m["text"] for m in res1["messages"]] == ["好的记下来了，上城这边晚班岗位正好合适"]
+    assert len(calls1) == 3
+    assert calls1[2]["tools"] is None
+    assert calls1[2]["messages"][-1] == {"role": "system", "content": agent_loop.EMPTY_REPLY_REMINDER}
+
+    # 场景 2：连续两次空回复 -> 仅提醒一次后正常退出，不死循环也不抛错
+    cid2 = client.post("/api/contacts", json={"name": "空回测试二"}).json()["id"]
+    client.state.store.add_message(cid2, "customer", "在吗请问晚班几点")
+    calls2: list[dict] = []
+    replies2 = iter([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "w-1", "function": {"name": "search_wiki", "arguments": '{"query": "晚班"}'}}],
+        },
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": ""},
+    ])
+
+    def fake_chat2(messages, tools=None, **kw):
+        calls2.append({"messages": [dict(m) for m in messages], "tools": tools})
+        return next(replies2)
+
+    monkeypatch.setattr(llm, "chat", fake_chat2)
+    res2 = agent_loop.run_turn(ctx_of(client, cid2), cid2, force=True)
+    assert res2["ok"] is True and res2["tool_calls"] == 1 and res2["messages"] == []
+    assert len(calls2) == 3
+    reminder_hits = [
+        m for m in calls2[2]["messages"]
+        if m.get("role") == "system" and m.get("content") == agent_loop.EMPTY_REPLY_REMINDER
+    ]
+    assert len(reminder_hits) == 1
+
+    # 场景 3：已通过 send_message 发过回复后返回空文本 -> 不触发空回复提醒
+    cid3 = client.post("/api/contacts", json={"name": "空回测试三"}).json()["id"]
+    client.state.store.add_message(cid3, "customer", "帮我发个消息")
+    calls3: list[dict] = []
+    replies3 = iter([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "s-1", "function": {"name": "send_message", "arguments": '{"text": "已收到"}'}}],
+        },
+        {"role": "assistant", "content": ""},
+    ])
+
+    def fake_chat3(messages, tools=None, **kw):
+        calls3.append({"messages": [dict(m) for m in messages], "tools": tools})
+        return next(replies3)
+
+    monkeypatch.setattr(llm, "chat", fake_chat3)
+    res3 = agent_loop.run_turn(ctx_of(client, cid3), cid3, force=True)
+    assert res3["ok"] is True and res3["tool_calls"] == 1 and res3["messages"] == []
+    assert len(calls3) == 2
+    assert all(m.get("content") != agent_loop.EMPTY_REPLY_REMINDER for m in calls3[-1]["messages"])

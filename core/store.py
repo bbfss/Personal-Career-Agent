@@ -15,12 +15,13 @@ from typing import Any, Callable
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
-  contact_id   TEXT PRIMARY KEY,           -- = workspace/clients/<id>.md 的 id
-  channel      TEXT NOT NULL DEFAULT 'web',-- web / feishu / qq / wechat …
-  status       TEXT NOT NULL DEFAULT 'bot',-- bot（AI 接待）/ human（已转人工）/ resolved
-  unread       INTEGER NOT NULL DEFAULT 0,
-  updated_at   REAL NOT NULL,
-  agent_id     TEXT                        -- 负责的 AI 员工（workspace/agents/<id>）；NULL = default 员工
+  contact_id       TEXT PRIMARY KEY,           -- = workspace/clients/<id>.md 的 id
+  channel          TEXT NOT NULL DEFAULT 'web',-- web / feishu / qq / wechat …
+  status           TEXT NOT NULL DEFAULT 'bot',-- bot（AI 接待）/ human（已转人工）/ resolved
+  unread           INTEGER NOT NULL DEFAULT 0,
+  updated_at       REAL NOT NULL,
+  agent_id         TEXT,                       -- 负责的 AI 员工（workspace/agents/<id>）；NULL = default 员工
+  prompt_baselines TEXT                        -- JSON：{key: frozen_snapshot}，供静态头基线与增量更新复用
 );
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,8 +66,14 @@ class Store:
     def _migrate(self) -> None:
         """旧库补列：CREATE TABLE IF NOT EXISTS 不会给已有表加列。"""
         cols = {r["name"] for r in self._db.execute("PRAGMA table_info(conversations)")}
+        changed = False
         if "agent_id" not in cols:
             self._db.execute("ALTER TABLE conversations ADD COLUMN agent_id TEXT")
+            changed = True
+        if "prompt_baselines" not in cols:
+            self._db.execute("ALTER TABLE conversations ADD COLUMN prompt_baselines TEXT")
+            changed = True
+        if changed:
             self._db.commit()
 
     # ---- 事件 ----
@@ -126,6 +133,40 @@ class Store:
             self._db.execute("DELETE FROM handoffs WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM messages WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM conversations WHERE contact_id=?", (contact_id,))
+
+    # ---- Prompt 静态基线（会话级冻结快照，绝不覆写） ----
+    def _read_baselines_unlocked(self, contact_id: str) -> dict[str, Any]:
+        row = self._db.execute(
+            "SELECT prompt_baselines FROM conversations WHERE contact_id=?",
+            (contact_id,),
+        ).fetchone()
+        if not row or not row["prompt_baselines"]:
+            return {}
+        try:
+            data = json.loads(row["prompt_baselines"])
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def get_prompt_baseline(self, contact_id: str, key: str) -> Any:
+        with self._lock:
+            return self._read_baselines_unlocked(contact_id).get(key)
+
+    def ensure_prompt_baseline(self, contact_id: str, key: str, snapshot: Any) -> Any:
+        """原子冻结会话首个 baseline 快照；若该 key 已有基线则直接返回旧基线，绝不覆盖。"""
+        with self._lock:
+            self.ensure_conversation(contact_id)
+            data = self._read_baselines_unlocked(contact_id)
+            if key in data:
+                return data[key]
+            frozen = json.loads(json.dumps(snapshot, ensure_ascii=False, default=str))
+            data[key] = frozen
+            self._db.execute(
+                "UPDATE conversations SET prompt_baselines=? WHERE contact_id=?",
+                (json.dumps(data, ensure_ascii=False), contact_id),
+            )
+            self._db.commit()
+            return frozen
 
     def thread_info(self, contact_id: str) -> tuple[float | None, dict | None]:
         with self._lock:
