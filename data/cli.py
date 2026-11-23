@@ -1,6 +1,6 @@
 """员工聊天记录 → 脱敏样本 → 打分 → 版本化人设包。
 
-用法（推荐：按员工版本化输出，训练重数据落 data/out/<员工>/vN/，轻量人格包同步发布到 workspace/agents/<员工>/versions/vN/）：
+用法（推荐：按员工版本化输出，训练重数据落 data/out/<员工>/vN/，轻量人格包同步发布到员工所引用的人格 workspace/personas/<人格>/versions/vN/）：
   python -m data.cli --input data/raw/xiaoqi [--agent xiaoqi] [--agent-name 小骑]
                      [--workspace workspace] [--out-root data/out] [--no-llm]
                      [--intents data/intents.txt] [--names names.txt]
@@ -100,7 +100,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if versioned and agent_id:
         agent_out_base = Path(args.out) if args.out else (Path(args.out_root) / agent_id)
-        version = next_version(agent_out_base, ws_root / "agents" / agent_id / "versions")
+        cur = Staff(ws_root).get(agent_id)
+        persona_id = cur["persona_id"] if cur and cur["persona_id"] else agent_id
+        version = next_version(agent_out_base, ws_root / "personas" / persona_id / "versions")
         out = agent_out_base / version
         cache_dir = agent_out_base / "llm_cache"
     else:
@@ -188,14 +190,15 @@ def main(argv: list[str] | None = None) -> int:
             stats=result["stats"],
             name=args.agent_name or agent_id,
         )
-        ws_ver_dir = ws_root / "agents" / agent_id / "versions" / version
+        ws_ver_dir = ws_root / "personas" / published["persona_id"] / "versions" / version
         report["workspace_version_dir"] = str(ws_ver_dir)
-        report["active_version"] = published["active_version"]
+        report["persona_id"] = published["persona_id"]
+        report["persona_version"] = published["persona_version"]
         report["enabled"] = published["enabled"]
         (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(report, ensure_ascii=False, indent=2))
         state_tip = ("新建员工默认已停用，请在控制台检查并开启" if not existed
-                     else f"线上仍保持 {published['active_version']}，可在控制台切换到 {version}")
+                     else f"线上仍保持 {published['persona_version']}，可在控制台切换到 {version}")
         print(f"\n离线训练产物：{out}/（samples.jsonl · report.json；共享缓存 {cache_dir}/）")
         print(f"在线人格版本：{ws_ver_dir}/（style_stats.json · persona.md · playbook.md · clues.json · examples.jsonl；{state_tip}）")
     else:

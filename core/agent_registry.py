@@ -1,18 +1,16 @@
-"""AI 员工：一个底座模型 + 不同 LoRA / 版本化人设 / 规则 / 工具白名单，在控制台里选。
+"""AI 员工：一个底座模型 + 引用人格库中的某个人格版本 + 工具白名单，在控制台里选。
 
-目录 workspace/agents/<id>/：
-  agent.yaml   id / name / avatar / enabled / description / default / active_version
-               model: {provider: models.yaml 的 id, model?: 覆盖默认模型名, lora?: LoRA 名, temperature?,
-                       embedding?: embeddings.yaml 的 id，留空用当前使用中的向量模型}
-               tools: [允许的工具名]（空 = 全部）；channels: [web, wechat, …]（新会话按渠道自动分给它）
-  versions/
-    v0/{persona.md, playbook.md}                               手写或旧版自动迁移人设与规则
-    v1/{style_stats.json, persona.md, playbook.md, clues.json, examples.jsonl}  数据管线产出的人格版本包
+目录 workspace/agents/<id>/agent.yaml：
+  id / name / avatar / enabled / description / default
+  persona_id / persona_version   引用 workspace/personas/<persona_id>/versions/<persona_version>/（见 persona_registry）
+  model: {provider: models.yaml 的 id, model?: 覆盖默认模型名, lora?: LoRA 名, temperature?,
+          embedding?: embeddings.yaml 的 id，留空用默认向量模型}
+  tools: [允许的工具名]（空 = 全部）；channels: [web, wechat, …]（新会话按渠道自动分给它）
+旧结构 agents/<id>/versions/ 与外层 persona.md / playbook.md 读取时自动迁移进同名人格。
 """
 
 from __future__ import annotations
 
-import json
 import re
 import secrets
 import shutil
@@ -21,6 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from .persona_registry import Personas, next_version, valid_version
+
+__all__ = ["DEFAULT_PERSONA", "Staff", "next_version", "valid_agent_id", "valid_version"]
 
 DEFAULT_PERSONA = """你是骑手招聘站点的招聘客服，正在微信上和来咨询跑单的骑手聊天。我们是招聘方，对方是求职的骑手。
 说话要求：
@@ -31,7 +33,7 @@ DEFAULT_PERSONA = """你是骑手招聘站点的招聘客服，正在微信上�
 - 对方情绪激动、投诉、要谈特殊待遇，或问题超出你能回答的范围时，转人工。
 - 你最后输出的文字会自动发给当前骑手，一般不需要再调 send_message；不要在回复里描述自己做了什么（如“已经发过去了”“已记录”）。"""
 
-FIELDS = ("id", "name", "avatar", "enabled", "description", "default", "active_version",
+FIELDS = ("id", "name", "avatar", "enabled", "description", "default", "persona_id", "persona_version",
           "model", "tools", "skills", "channels")
 MODEL_KEYS = ("provider", "model", "lora", "temperature", "embedding")
 _lock = threading.RLock()
@@ -41,29 +43,6 @@ def valid_agent_id(aid: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9][\w\-]*", aid or ""):
         raise ValueError(f"非法员工编号：{aid!r}（只能用字母、数字、下划线和 -）")
     return aid
-
-
-def valid_version(ver: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9][\w\-]*", ver or ""):
-        raise ValueError(f"非法版本号：{ver!r}")
-    return ver
-
-
-def _version_sort_key(ver: str) -> tuple[int, int | str]:
-    m = re.fullmatch(r"v(\d+)", ver)
-    return (0, int(m.group(1))) if m else (1, ver)
-
-
-def next_version(*dirs: Path) -> str:
-    """扫描一个或多个版本目录（如 data/out/<id> 与 workspace/agents/<id>/versions），返回下一个 vN（从 v1 起）。"""
-    max_n = 0
-    for d in dirs:
-        if not d.is_dir():
-            continue
-        for p in d.iterdir():
-            if p.is_dir() and (m := re.fullmatch(r"v(\d+)", p.name)):
-                max_n = max(max_n, int(m.group(1)))
-    return f"v{max_n + 1}"
 
 
 def _str_list(v: Any, what: str) -> list[str]:
@@ -99,65 +78,73 @@ def _skills(v: Any) -> list[str] | None:
 
 
 def _normalize(aid: str, raw: dict[str, Any]) -> dict[str, Any]:
-    ver = str(raw.get("active_version") or "v0").strip() or "v0"
+    pid = str(raw.get("persona_id") or "").strip() or None
+    ver = str(raw.get("persona_version") or raw.get("active_version") or "").strip() or None
     return {"id": aid, "name": str(raw.get("name") or aid), "avatar": str(raw.get("avatar") or "🤖"),
             "enabled": raw.get("enabled", True) is not False, "description": str(raw.get("description") or ""),
-            "default": bool(raw.get("default", False)), "active_version": valid_version(ver),
+            "default": bool(raw.get("default", False)), "persona_id": pid,
+            "persona_version": valid_version(ver) if ver else None,
             "model": _model(raw.get("model")), "tools": _str_list(raw.get("tools"), "tools"),
             "skills": _skills(raw.get("skills")), "channels": _str_list(raw.get("channels"), "channels")}
 
 
 class Staff:
-    """AI 员工注册表（文件即数据，每次读盘；人设唯一存放在 versions/<ver>/ 下）。"""
+    """AI 员工注册表（文件即数据，每次读盘）；人设与接待规则只存在人格库里。"""
 
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self.dir = self.root / "agents"
+        self.personas = Personas(self.root)
 
     def _path(self, aid: str) -> Path:
         return self.dir / valid_agent_id(aid)
 
-    def _version_dir(self, aid: str, ver: str) -> Path:
-        return self._path(aid) / "versions" / valid_version(ver)
-
-    def _migrate_legacy(self, d: Path) -> None:
-        """把旧结构外层的 persona.md / playbook.md 自动收编进 versions/v0/，消除双份文件。"""
-        for name in ("persona.md", "playbook.md"):
-            legacy = d / name
-            if not legacy.is_file():
-                continue
+    # ---- 迁移 ----
+    def _migrate(self, d: Path, raw: dict[str, Any]) -> dict[str, Any]:
+        """旧结构：外层 persona.md / playbook.md → versions/v0/；agents/<id>/versions/ → 同名人格。"""
+        legacy = [n for n in ("persona.md", "playbook.md") if (d / n).is_file()]
+        if raw.get("persona_id") and not legacy and not (d / "versions").exists():
+            return raw
+        for name in legacy:
             v0 = d / "versions" / "v0" / name
             v0.parent.mkdir(parents=True, exist_ok=True)
             if not v0.exists():
-                legacy.replace(v0)
+                (d / name).replace(v0)
             else:
-                legacy.unlink()
-
-    def _versions(self, d: Path) -> list[str]:
-        vdir = d / "versions"
-        if not vdir.is_dir():
-            return []
-        return sorted(
-            (p.name for p in vdir.iterdir() if p.is_dir() and re.fullmatch(r"[A-Za-z0-9][\w\-]*", p.name)),
-            key=_version_sort_key,
-        )
+                (d / name).unlink()
+        if raw.get("persona_id"):
+            # 已迁移但又出现旧版本目录（例如旧版数据管线写入）：并入引用的人格
+            if (d / "versions").is_dir() and self.personas.get(raw["persona_id"]):
+                for v in (d / "versions").iterdir():
+                    dst = self.personas.version_dir(raw["persona_id"], v.name)
+                    if v.is_dir() and not dst.exists():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        v.replace(dst)
+                shutil.rmtree(d / "versions", ignore_errors=True)
+            return raw
+        if not (d / "versions").is_dir():
+            v0 = d / "versions" / "v0" / "persona.md"
+            v0.parent.mkdir(parents=True, exist_ok=True)
+            v0.write_text(DEFAULT_PERSONA, encoding="utf-8")
+        old_ver = str(raw.get("active_version") or "").strip()
+        pid = self.personas.migrate_agent(d, str(raw.get("name") or d.name))
+        vers = self.personas.get(pid)["versions"]
+        raw = {k: v for k, v in raw.items() if k != "active_version"}
+        raw.update(persona_id=pid, persona_version=old_ver if old_ver in vers else vers[0])
+        (d / "agent.yaml").write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        return raw
 
     def _read(self, d: Path) -> dict[str, Any] | None:
         p = d / "agent.yaml"
         if not p.is_file():
             return None
-        self._migrate_legacy(d)
-        vers = self._versions(d)
-        if not vers:
-            v0 = d / "versions" / "v0" / "persona.md"
-            v0.parent.mkdir(parents=True, exist_ok=True)
-            v0.write_text(DEFAULT_PERSONA, encoding="utf-8")
-            vers = ["v0"]
         raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-        a = _normalize(d.name, raw if isinstance(raw, dict) else {})
-        if a["active_version"] not in vers:
-            a["active_version"] = vers[0]
-        a["versions"] = vers
+        raw = self._migrate(d, raw if isinstance(raw, dict) else {})
+        a = _normalize(d.name, raw)
+        persona = self.personas.get(a["persona_id"])
+        if persona and a["persona_version"] not in persona["versions"]:
+            a["persona_version"] = persona["versions"][-1]
+        a["persona_name"] = persona["name"] if persona else None
         return a
 
     def _write(self, a: dict[str, Any]) -> None:
@@ -166,34 +153,29 @@ class Staff:
         meta = {k: a[k] for k in FIELDS if k != "skills" or a.get("skills") is not None}
         (d / "agent.yaml").write_text(yaml.safe_dump(meta, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
-    def _text(self, aid: str, name: str) -> str:
-        p = self._path(aid) / name
-        return p.read_text(encoding="utf-8") if p.exists() else ""
-
-    def _version_text(self, aid: str, ver: str, name: str) -> str:
-        p = self._version_dir(aid, ver) / name
-        if p.exists():
-            return p.read_text(encoding="utf-8")
-        return self._text(aid, name) if name == "playbook.md" else ""
-
-    def _write_version_text(self, aid: str, ver: str, name: str, text: str) -> None:
-        vdir = self._version_dir(aid, ver)
-        vdir.mkdir(parents=True, exist_ok=True)
-        (vdir / name).write_text(str(text), encoding="utf-8")
+    def _check_persona(self, pid: str | None, ver: str | None) -> tuple[str, str]:
+        persona = self.personas.get(pid)
+        if persona is None:
+            raise KeyError(f"人格不存在：{pid}")
+        ver = valid_version(ver) if ver else persona["versions"][-1]
+        if ver not in persona["versions"]:
+            raise ValueError(f"人格版本不存在：{persona['name']} {ver}")
+        return persona["id"], ver
 
     # ---- 读 ----
     def ensure_default(self) -> None:
-        """一个员工都没有时，用旧的 persona.md / playbook.md（或内置人设）生成 default 员工（v0）。"""
+        """一个员工都没有时，用旧的 persona.md / playbook.md（或内置人设）生成 default 员工与同名人格。"""
         with _lock:
             if self.dir.exists() and any((d / "agent.yaml").is_file() for d in self.dir.iterdir() if d.is_dir()):
                 return
             legacy = {n: (self.root / n).read_text(encoding="utf-8") if (self.root / n).exists() else ""
                       for n in ("persona.md", "playbook.md")}
-            a = _normalize("default", {"name": "AI 招聘客服", "avatar": "🤖", "default": True,
-                                       "active_version": "v0", "description": "默认接待所有渠道的新会话"})
-            self._write(a)
-            self._write_version_text("default", "v0", "persona.md", legacy["persona.md"] or DEFAULT_PERSONA)
-            self._write_version_text("default", "v0", "playbook.md", legacy["playbook.md"])
+            persona = self.personas.get("default") or self.personas.create(
+                {"id": "default", "name": "AI 招聘客服", "persona": legacy["persona.md"] or DEFAULT_PERSONA,
+                 "playbook": legacy["playbook.md"]})
+            self._write(_normalize("default", {"name": "AI 招聘客服", "avatar": "🤖", "default": True,
+                                               "persona_id": persona["id"], "persona_version": persona["versions"][-1],
+                                               "description": "默认接待所有渠道的新会话"}))
 
     def list(self) -> list[dict[str, Any]]:
         with _lock:
@@ -206,19 +188,14 @@ class Staff:
         return items
 
     def get(self, aid: str | None, full: bool = False, version: str | None = None) -> dict[str, Any] | None:
+        """full=True 时附带所引用人格版本（或 version 指定的同一人格其他版本）的人设与接待规则。"""
         if not aid:
             return None
         with _lock:
             a = next((x for x in self.list() if x["id"] == aid), None)
             if a and full:
-                ver = valid_version(version) if version else a["active_version"]
-                if ver not in a["versions"]:
-                    raise ValueError(f"人格版本不存在：{ver}")
-                a = {
-                    **a,
-                    "persona": self._version_text(aid, ver, "persona.md"),
-                    "playbook": self._version_text(aid, ver, "playbook.md"),
-                }
+                persona = self.personas.get(a["persona_id"], version or a["persona_version"], full=True) if a["persona_id"] else None
+                a = {**a, "persona": persona["persona"] if persona else "", "playbook": persona["playbook"] if persona else ""}
             return a
 
     def default(self, full: bool = False) -> dict[str, Any]:
@@ -227,7 +204,7 @@ class Staff:
             return self.get(a["id"], full) if full else a
 
     def resolve(self, aid: str | None) -> dict[str, Any]:
-        """会话所属员工（含当前激活版本的 persona + playbook）；不存在则用 default。"""
+        """会话所属员工（含引用人格版本的 persona + playbook）；不存在则用 default。"""
         return self.get(aid, full=True) or self.default(full=True)
 
     def for_channel(self, channel: str | None) -> dict[str, Any]:
@@ -236,13 +213,14 @@ class Staff:
                     next(a for a in items if a["default"]))
 
     def examples_path(self, aid: str, version: str | None = None) -> Path | None:
-        """返回员工指定（或当前激活）版本目录下的 examples.jsonl 路径；不存在时返回 None。"""
+        """返回员工所引用人格版本（或同一人格的 version）下的 examples.jsonl；不存在时返回 None。"""
         cur = self.get(aid)
         if not cur:
             return None
-        ver = valid_version(version) if version else cur["active_version"]
-        p = self._version_dir(aid, ver) / "examples.jsonl"
-        return p if p.is_file() else None
+        return self.personas.examples_path(cur["persona_id"], version or cur["persona_version"])
+
+    def users_of(self, pid: str) -> list[dict[str, Any]]:
+        return [a for a in self.list() if a["persona_id"] == pid]
 
     # ---- 写 ----
     def _apply(self, a: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
@@ -255,8 +233,6 @@ class Staff:
                 a["skills"] = _skills(v)
             elif k in ("enabled", "default"):
                 a[k] = bool(v)
-            elif k == "active_version" and v not in (None, ""):
-                a["active_version"] = valid_version(str(v).strip())
             elif k in ("name", "avatar", "description"):
                 a[k] = str(v or "").strip()
         if not a["name"]:
@@ -264,11 +240,11 @@ class Staff:
         a["avatar"] = a["avatar"] or "🤖"
         return a
 
-    def _texts(self, aid: str, ver: str, fields: dict[str, Any]) -> None:
-        if "persona" in fields and fields["persona"] is not None:
-            self._write_version_text(aid, ver, "persona.md", str(fields["persona"]))
-        if "playbook" in fields and fields["playbook"] is not None:
-            self._write_version_text(aid, ver, "playbook.md", str(fields["playbook"]))
+    def _persona_fields(self, fields: dict[str, Any]) -> tuple[str | None, str | None]:
+        """兼容旧接口：active_version 视为 persona_version。"""
+        pid = fields.get("persona_id") or None
+        ver = fields.get("persona_version") or fields.get("active_version") or None
+        return (str(pid) if pid else None), (str(ver).strip() if ver else None)
 
     def _make_default(self, aid: str) -> None:
         for d in self.dir.iterdir():
@@ -276,107 +252,86 @@ class Staff:
                 self._write({**other, "default": False})
 
     def create(self, fields: dict[str, Any]) -> dict[str, Any]:
-        src = self.get(fields.get("copy_from"), full=True) if fields.get("copy_from") else None
+        """新建员工。指定 persona_id 时引用该人格；copy_from 时沿用被复制员工的人格引用；
+        都没有时新建一个同名人格（v0 = persona / playbook 文本或内置人设）。"""
+        src = self.get(fields.get("copy_from")) if fields.get("copy_from") else None
         if fields.get("copy_from") and src is None:
             raise KeyError(f"要复制的员工不存在：{fields['copy_from']}")
         aid = valid_agent_id(str(fields.get("id") or f"agent-{secrets.token_hex(3)}"))
-        ver = valid_version(str(fields.get("active_version") or "v0"))
+        pid, ver = self._persona_fields(fields)
         with _lock:
             if self._path(aid).exists():
                 raise FileExistsError(f"员工已存在：{aid}")
             base = {k: v for k, v in (src or {}).items() if k in FIELDS}
-            a = self._apply(_normalize(aid, {**base, "default": False, "active_version": ver}),
+            a = self._apply(_normalize(aid, {**base, "default": False}),
                             {k: v for k, v in fields.items() if k in FIELDS and k != "id"})
+            if pid:
+                a["persona_id"], a["persona_version"] = self._check_persona(pid, ver)
+            elif not src:
+                persona = self.personas.create({"id": self.personas._unique_id(aid), "name": a["name"],
+                                                "persona": fields.get("persona") or DEFAULT_PERSONA,
+                                                "playbook": fields.get("playbook") or ""})
+                a["persona_id"], a["persona_version"] = persona["id"], persona["version"]
+            if src and (fields.get("persona") is not None or fields.get("playbook") is not None):
+                raise ValueError("复制员工时请到人格页修改人设，或先新建人格再引用")
             self._write(a)
-            self._texts(aid, a["active_version"], {
-                "persona": (src or {}).get("persona", DEFAULT_PERSONA),
-                "playbook": (src or {}).get("playbook", ""),
-            })
-            self._texts(aid, a["active_version"], fields)
             if a["default"]:
                 self._make_default(aid)
         return self.get(aid, full=True)
 
     def update(self, aid: str, fields: dict[str, Any]) -> dict[str, Any]:
+        """更新员工；persona / playbook 文本会写入所引用的人格版本（共用该版本的员工一起生效）。"""
         with _lock:
             cur = self.get(aid)
             if cur is None:
                 raise KeyError(f"员工不存在：{aid}")
             if "default" in fields and not fields["default"] and cur["default"]:
                 raise ValueError("必须有一个默认员工：请把另一个员工设为默认")
-            if fields.get("active_version") not in (None, ""):
-                target_ver = valid_version(str(fields["active_version"]).strip())
-                if target_ver not in cur["versions"]:
-                    raise ValueError(f"人格版本不存在：{target_ver}")
             a = self._apply(dict(cur), {k: v for k, v in fields.items() if k in FIELDS and k != "id"})
+            pid, ver = self._persona_fields(fields)
+            if pid or ver:
+                try:
+                    a["persona_id"], a["persona_version"] = self._check_persona(pid or cur["persona_id"], ver)
+                except KeyError as e:
+                    raise ValueError(str(e).strip("'\"")) from None
             self._write(a)
-            self._texts(aid, a["active_version"], fields)
+            if a["persona_id"]:
+                self.personas.write_texts(a["persona_id"], a["persona_version"], fields)
             if a["default"]:
                 self._make_default(aid)
         return self.get(aid, full=True)
 
     def latest_dream_state(self, aid: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """读取该员工最新版本的待观察线索 clues.json 与已晋升规则 playbook_rules.json，供下一版跨版本累计晋升。"""
+        """员工所引用人格的最新版本线索与规则（数据管线按员工 id 调用，人格 id 与员工 id 同名时直接命中）。"""
         cur = self.get(aid)
-        if not cur or not cur["versions"]:
-            return [], []
-        latest_ver = cur["versions"][-1]
-        vdir = self._version_dir(aid, latest_ver)
-        clues_path = vdir / "clues.json"
-        rules_path = vdir / "playbook_rules.json"
-        clues = json.loads(clues_path.read_text(encoding="utf-8")) if clues_path.is_file() else []
-        rules = json.loads(rules_path.read_text(encoding="utf-8")) if rules_path.is_file() else []
-        return (clues if isinstance(clues, list) else []), (rules if isinstance(rules, list) else [])
+        return self.personas.latest_dream_state(cur["persona_id"] if cur and cur["persona_id"] else aid)
 
-    def publish_version(
-        self,
-        aid: str,
-        *,
-        version: str,
-        persona_md: str,
-        playbook_md: str = "",
-        playbook_rules: list[dict[str, Any]] = (),
-        clues: list[dict[str, Any]] = (),
-        examples: list[dict[str, Any]] = (),
-        stats: dict[str, Any] | None = None,
-        name: str | None = None,
-        description: str = "",
-    ) -> dict[str, Any]:
-        """发布数据管线生成的版本化人格资产（versions/<ver>/）：
-        - 说话风格（style_stats.json）、浓缩人设（persona.md）、满 ≥2 次正式启用的 playbook.md、仅 1 次待确认 clues.json；
-        - 全新员工：创建 agent.yaml（enabled=False, active_version=ver），在控制台可见但默认停用，需手动开启；
-        - 已有员工：只新增 versions/<ver>/，不抢占当前线上 active_version 与 enabled 状态。
-        """
+    def publish_version(self, aid: str, *, version: str, persona_md: str, playbook_md: str = "",
+                        playbook_rules: list[dict[str, Any]] = (), clues: list[dict[str, Any]] = (),
+                        examples: list[dict[str, Any]] = (), stats: dict[str, Any] | None = None,
+                        name: str | None = None, description: str = "") -> dict[str, Any]:
+        """发布数据管线生成的人格版本包到人格库：
+        - 已有员工：写入它所引用的人格，新增 <version>，不改员工当前引用的版本与启用状态；
+        - 全新员工：新建同名人格与员工（enabled=False，引用这个新版本），需在控制台手动开启。"""
         aid = valid_agent_id(aid)
         ver = valid_version(version)
         with _lock:
             self.ensure_default()
             existing = self.get(aid)
-            vdir = self._version_dir(aid, ver)
-            vdir.mkdir(parents=True, exist_ok=True)
-            (vdir / "persona.md").write_text(persona_md, encoding="utf-8")
-            (vdir / "playbook.md").write_text(playbook_md, encoding="utf-8")
-            (vdir / "style_stats.json").write_text(json.dumps(stats or {}, ensure_ascii=False, indent=2), encoding="utf-8")
-            (vdir / "clues.json").write_text(json.dumps(list(clues), ensure_ascii=False, indent=2), encoding="utf-8")
-            (vdir / "playbook_rules.json").write_text(
-                json.dumps(list(playbook_rules), ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            with (vdir / "examples.jsonl").open("w", encoding="utf-8") as f:
-                for r in examples:
-                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            pid = existing["persona_id"] if existing and existing["persona_id"] else aid
+            self.personas.publish_version(pid, version=ver, name=(name or aid).strip() or aid, persona_md=persona_md,
+                                          playbook_md=playbook_md, playbook_rules=playbook_rules, clues=clues,
+                                          examples=examples, stats=stats, description=description)
             if existing is None:
-                a = _normalize(aid, {
-                    "name": (name or aid).strip() or aid,
-                    "enabled": False,
-                    "default": False,
-                    "active_version": ver,
+                self._write(_normalize(aid, {
+                    "name": (name or aid).strip() or aid, "enabled": False, "default": False,
+                    "persona_id": pid, "persona_version": ver,
                     "description": description or f"从聊天记录提炼生成（{ver}）",
-                })
-                self._write(a)
+                }))
         return self.get(aid, full=True)
 
     def delete(self, aid: str) -> str:
-        """删除员工，返回接手其会话的 default 员工 id。"""
+        """删除员工，返回接手其会话的 default 员工 id。人格保留在人格库。"""
         with _lock:
             cur = self.get(aid)
             if cur is None:

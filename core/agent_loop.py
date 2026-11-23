@@ -173,7 +173,7 @@ def turn_context(
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文，绝不入库。"""
     if contact_profile_update is None:
         _, contact_profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
-    examples_file = Staff(ctx.workspace.root).examples_path(staff["id"], version=staff.get("active_version"))
+    examples_file = Staff(ctx.workspace.root).personas.examples_path(staff.get("persona_id"), staff.get("persona_version"))
     examples = (
         retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx),
                                  embedding_id=(staff.get("model") or {}).get("embedding"))

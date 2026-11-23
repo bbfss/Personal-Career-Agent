@@ -18,7 +18,7 @@ from core.store import Store
 from core.tools import ToolContext
 
 ROOT = Path(__file__).resolve().parent.parent
-AGENT_KEYS = {"id", "name", "avatar", "enabled", "description", "default", "active_version", "versions", "model",
+AGENT_KEYS = {"id", "name", "avatar", "enabled", "description", "default", "persona_id", "persona_version", "persona_name", "model",
               "tools", "skills", "channels", "conversations"}
 MODEL_KEYS = {"id", "label", "base_url", "model", "supports_lora", "loras", "key_configured", "key_source"}
 
@@ -66,6 +66,7 @@ def test_agents_crud_and_single_default(client):
     new = client.post("/api/agents", json={"name": "夜班小助手", "copy_from": "laozhan", "channels": []}).json()
     assert new["name"] == "夜班小助手" and new["default"] is False and new["channels"] == []
     assert new["tools"] == one["tools"] and new["persona"] == one["persona"]
+    assert (new["persona_id"], new["persona_version"]) == (one["persona_id"], one["persona_version"])  # 复制 = 引用同一人格
     aid = new["id"]
     plain = client.post("/api/agents", json={"name": "空白", "id": "blank"}).json()
     assert plain["persona"] == DEFAULT_PERSONA and plain["tools"] == []
@@ -78,6 +79,7 @@ def test_agents_crud_and_single_default(client):
                                                 "model": {"temperature": 0.9}, "enabled": False}).json()
     assert p["persona"] == persona and p["playbook"] == "新规则" and p["avatar"] == "🌙" and p["enabled"] is False
     assert p["model"]["temperature"] == 0.9 and p["model"]["provider"] == "env"  # model 按键合并
+    assert client.get("/api/agents/laozhan").json()["persona"] == persona  # 共用人格：改一处，引用者一起生效
     assert client.patch(f"/api/agents/{aid}", json={"model": {"provider": "nope"}}).status_code == 422
     assert client.patch(f"/api/agents/{aid}", json={"model": {"lora": "x"}}).status_code == 422  # env 不支持 LoRA
 
@@ -350,11 +352,13 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
     from data import cli as data_cli
 
     ws = client.state.ws.root
-    # 1) 外层不再保留重复的 persona.md / playbook.md，全部落在 versions/v0/
+    # 1) 旧结构自动迁移：员工目录只剩 agent.yaml，人设落在同名人格 personas/xiaoqi/versions/v0/
     assert not (ws / "agents" / "xiaoqi" / "persona.md").exists()
-    assert not (ws / "agents" / "xiaoqi" / "playbook.md").exists()
-    assert (ws / "agents" / "xiaoqi" / "versions" / "v0" / "persona.md").is_file()
-    assert (ws / "agents" / "xiaoqi" / "versions" / "v0" / "playbook.md").is_file()
+    assert not (ws / "agents" / "xiaoqi" / "versions").exists()
+    assert (ws / "personas" / "xiaoqi" / "versions" / "v0" / "persona.md").is_file()
+    assert (ws / "personas" / "xiaoqi" / "versions" / "v0" / "playbook.md").is_file()
+    meta = yaml.safe_load((ws / "agents" / "xiaoqi" / "agent.yaml").read_text(encoding="utf-8"))
+    assert meta["persona_id"] == "xiaoqi" and meta["persona_version"] == "v0" and "active_version" not in meta
 
     out_root = tmp_path / "data_out"
     raw = tmp_path / "xiaoli.jsonl"
@@ -379,13 +383,13 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
     assert rc == 0
     assert (out_root / "xiaoli" / "v1" / "samples.jsonl").is_file()
     assert not (ws / "agents" / "xiaoli" / "persona.md").exists()
-    v1_persona = (ws / "agents" / "xiaoli" / "versions" / "v1" / "persona.md").read_text(encoding="utf-8")
+    v1_persona = (ws / "personas" / "xiaoli" / "versions" / "v1" / "persona.md").read_text(encoding="utf-8")
     assert "## 说话规律" in v1_persona and "## 示范" not in v1_persona and "## 身份" not in v1_persona
-    assert (ws / "agents" / "xiaoli" / "versions" / "v1" / "examples.jsonl").is_file()
+    assert (ws / "personas" / "xiaoli" / "versions" / "v1" / "examples.jsonl").is_file()
 
     xiaoli = client.get("/api/agents/xiaoli").json()
     assert xiaoli["enabled"] is False and xiaoli["default"] is False
-    assert xiaoli["active_version"] == "v1" and xiaoli["versions"] == ["v1"]
+    assert (xiaoli["persona_id"], xiaoli["persona_version"], xiaoli["persona_name"]) == ("xiaoli", "v1", "小李")
 
     # 3) 已有线上员工 xiaoqi 连跑两次：依次生成 v1、v2，不抢占正在生效的 v0，且共享 llm_cache
     for expected_ver in ("v1", "v2"):
@@ -397,20 +401,20 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
             "--no-llm",
         ]) == 0
         assert (out_root / "xiaoqi" / expected_ver / "samples.jsonl").is_file()
-        assert (ws / "agents" / "xiaoqi" / "versions" / expected_ver / "persona.md").is_file()
+        assert (ws / "personas" / "xiaoqi" / "versions" / expected_ver / "persona.md").is_file()
 
     xiaoqi_v0 = client.get("/api/agents/xiaoqi").json()
-    assert xiaoqi_v0["enabled"] is True and xiaoqi_v0["active_version"] == "v0"
-    assert xiaoqi_v0["versions"] == ["v0", "v1", "v2"]
+    assert xiaoqi_v0["enabled"] is True and xiaoqi_v0["persona_version"] == "v0"
+    assert client.get("/api/personas/xiaoqi").json()["versions"] == ["v0", "v1", "v2"]
     v0_text = xiaoqi_v0["persona"]
 
     # 预览 v1 并手动切换到 v1，修改 v1 不影响 v0
     preview_v1 = client.get("/api/agents/xiaoqi?version=v1").json()
-    assert preview_v1["active_version"] == "v0" and "## 说话规律" in preview_v1["persona"]
+    assert preview_v1["persona_version"] == "v0" and "## 说话规律" in preview_v1["persona"]
     assert client.get("/api/agents/xiaoqi?version=v99").status_code == 422
 
-    switched = client.patch("/api/agents/xiaoqi", json={"active_version": "v1", "persona": preview_v1["persona"] + "\n- 补充口癖\n"}).json()
-    assert switched["active_version"] == "v1" and "补充口癖" in switched["persona"]
+    switched = client.patch("/api/agents/xiaoqi", json={"persona_version": "v1", "persona": preview_v1["persona"] + "\n- 补充口癖\n"}).json()
+    assert switched["persona_version"] == "v1" and "补充口癖" in switched["persona"]
     assert client.get("/api/agents/xiaoqi?version=v0").json()["persona"] == v0_text
 
     # 4) 运行时自动按客户问题纯向量检索 v1 的 examples.jsonl（贴在最后一条 user 尾，不污染 [0] system），支持 <sep> 拆气泡 + 保留气泡内换行
@@ -436,7 +440,7 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
     last_user_msg = seen[0][-1]["content"]
     assert "<golden-examples>" not in sys_prompt and "自备车不用押金哈" not in sys_prompt
     assert "<golden-examples>" in last_user_msg and "自备车不用押金哈" in last_user_msg
-    assert (ws / "agents" / "xiaoqi" / "versions" / "v1" / "examples_vectors.json").is_file()
+    assert (ws / "personas" / "xiaoqi" / "versions" / "v1" / "examples_vectors.json").is_file()
     bubbles = [m["text"] for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "agent"]
     assert bubbles == ["自备车免押金哈", "站点租车清单：\n车架押金可退\n头盔免费发"]
 
@@ -552,3 +556,59 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
     assert res3["ok"] is True and res3["tool_calls"] == 1 and res3["messages"] == []
     assert len(calls3) == 2
     assert all(m.get("content") != agent_loop.EMPTY_REPLY_REMINDER for m in calls3[-1]["messages"])
+
+
+def test_personas_shared_by_agents_versions_and_protection(client):
+    ps = {p["id"]: p for p in client.get("/api/personas").json()}
+    assert set(ps) == {"xiaoqi", "laozhan"}  # 旧员工自动迁移出同名人格
+    assert [u["id"] for u in ps["laozhan"]["users"]] == ["laozhan"]
+
+    # 以老站长 v0 为底稿新建独立人格，名字与员工无关
+    calm = client.post("/api/personas", json={"name": "沉稳老手", "from": {"id": "laozhan", "version": "v0"}}).json()
+    assert calm["versions"] == ["v0"] and "老站长" in calm["persona"] and calm["users"] == []
+    assert client.post("/api/personas", json={"name": " "}).status_code == 422
+    assert client.post("/api/personas", json={"name": "x", "from": {"id": "nope"}}).status_code == 404
+
+    # 两个员工引用同一人格；改版本内容，两人一起生效
+    for aid in ("xiaoqi", "laozhan"):
+        r = client.patch(f"/api/agents/{aid}", json={"persona_id": calm["id"], "persona_version": "v0"})
+        assert r.status_code == 200 and r.json()["persona_name"] == "沉稳老手"
+    client.put(f"/api/personas/{calm['id']}/versions/v0", json={"persona": "共用人设", "playbook": "共用规则"})
+    assert {client.get(f"/api/agents/{a}").json()["persona"] for a in ("xiaoqi", "laozhan")} == {"共用人设"}
+
+    # 新版本从 v0 复制；员工固定在 v0，不会自动跟随
+    v1 = client.post(f"/api/personas/{calm['id']}/versions", json={}).json()
+    assert v1["version"] == "v1" and v1["persona"] == "共用人设" and v1["versions"] == ["v0", "v1"]
+    client.put(f"/api/personas/{calm['id']}/versions/v1", json={"persona": "新版人设"})
+    assert client.get("/api/agents/xiaoqi").json()["persona"] == "共用人设"
+    assert client.get(f"/api/personas/{calm['id']}?version=v1").json()["persona"] == "新版人设"
+    assert client.patch("/api/agents/xiaoqi", json={"persona_version": "v9"}).status_code == 422
+    assert client.patch("/api/agents/xiaoqi", json={"persona_id": "nope"}).status_code == 422
+
+    # 改名不影响引用；在用的人格不能删
+    client.patch(f"/api/personas/{calm['id']}", json={"name": "沉稳老手 Pro"})
+    assert client.get("/api/agents/laozhan").json()["persona_name"] == "沉稳老手 Pro"
+    r = client.delete(f"/api/personas/{calm['id']}")
+    assert r.status_code == 409 and "小骑" in r.json()["detail"]
+    for aid in ("xiaoqi", "laozhan"):
+        client.patch(f"/api/agents/{aid}", json={"persona_id": aid, "persona_version": "v0"})
+    assert client.delete(f"/api/personas/{calm['id']}").json()["ok"] is True
+
+    # 新建员工引用已有人格；不指定时生成同名人格
+    hired = client.post("/api/agents", json={"name": "夜班", "persona_id": "laozhan"}).json()
+    assert (hired["persona_id"], hired["persona_version"]) == ("laozhan", "v0")
+    fresh = client.post("/api/agents", json={"name": "新人", "id": "rookie"}).json()
+    assert fresh["persona_id"] == "rookie" and fresh["persona"] == DEFAULT_PERSONA
+
+
+def test_persona_migration_avoids_id_clash(tmp_path):
+    root = tmp_path / "ws"
+    (root / "personas" / "bob").mkdir(parents=True)
+    (root / "personas" / "bob" / "persona.yaml").write_text("name: 别人的人格\n", encoding="utf-8")
+    agent = root / "agents" / "bob"
+    (agent / "versions" / "v0").mkdir(parents=True)
+    (agent / "versions" / "v0" / "persona.md").write_text("鲍勃人设", encoding="utf-8")
+    (agent / "agent.yaml").write_text("name: 鲍勃\nactive_version: v0\ndefault: true\n", encoding="utf-8")
+    bob = Staff(root).get("bob", full=True)
+    assert bob["persona_id"] == "bob-2" and bob["persona"] == "鲍勃人设" and bob["persona_name"] == "鲍勃"
+    assert yaml.safe_load((root / "personas" / "bob" / "persona.yaml").read_text())["name"] == "别人的人格"

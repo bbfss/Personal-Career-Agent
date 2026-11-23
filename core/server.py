@@ -249,8 +249,8 @@ def create_app() -> FastAPI:
     # ---- AI 员工 / 模型服务 ----
     def agent_payload(a: dict, load: dict | None = None) -> dict:
         load = S.store.agent_load() if load is None else load
-        out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "active_version",
-                                 "versions", "model", "tools", "skills", "channels")}
+        out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "persona_id",
+                                 "persona_version", "persona_name", "model", "tools", "skills", "channels")}
         out["conversations"] = load.get(a["id"], 0) + (load.get(None, 0) if a["default"] else 0)
         for k in ("persona", "playbook"):
             if k in a:
@@ -592,6 +592,87 @@ def create_app() -> FastAPI:
             n = S.store.reassign(aid, heir)
         S.store.publish({"type": "agent", "agent_id": aid, "deleted": True})
         return {"ok": True, "reassigned_to": heir, "reassigned": n}
+
+    # ---- 人格库 ----
+    def persona_payload(p: dict, users: list[dict] | None = None) -> dict:
+        users = S.staff.users_of(p["id"]) if users is None else users
+        out = {k: p[k] for k in ("id", "name", "description", "versions")}
+        out["users"] = [{"id": a["id"], "name": a["name"], "avatar": a["avatar"], "version": a["persona_version"]} for a in users]
+        for k in ("version", "persona", "playbook"):
+            if k in p:
+                out[k] = p[k]
+        return out
+
+    def get_persona_or_404(pid: str, version: str | None = None) -> dict:
+        try:
+            p = S.staff.personas.get(pid, version, full=True)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        if p is None:
+            raise HTTPException(404, f"人格不存在：{pid}")
+        return p
+
+    @app.get("/api/personas")
+    def list_personas():
+        agents = S.staff.list()
+        return [persona_payload(p, [a for a in agents if a["persona_id"] == p["id"]]) for p in S.staff.personas.list()]
+
+    @app.get("/api/personas/{pid}")
+    def get_persona(pid: str, version: str | None = None):
+        return persona_payload(get_persona_or_404(pid, version))
+
+    @app.post("/api/personas")
+    def create_persona(body: dict[str, Any] = Body(...)):
+        try:
+            p = S.staff.personas.create(body)
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'\""))
+        except FileExistsError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "persona", "persona_id": p["id"]})
+        return persona_payload(p)
+
+    @app.patch("/api/personas/{pid}")
+    def patch_persona(pid: str, body: dict[str, Any] = Body(...)):
+        get_persona_or_404(pid)
+        try:
+            p = S.staff.personas.update(pid, body)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "persona", "persona_id": pid})
+        return persona_payload(p)
+
+    @app.put("/api/personas/{pid}/versions/{ver}")
+    def save_persona_version(pid: str, ver: str, body: dict[str, Any] = Body(...)):
+        get_persona_or_404(pid)
+        try:
+            p = S.staff.personas.save_version(pid, ver, body)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "persona", "persona_id": pid})
+        return persona_payload(p)
+
+    @app.post("/api/personas/{pid}/versions")
+    def new_persona_version(pid: str, body: dict[str, Any] | None = Body(None)):
+        get_persona_or_404(pid)
+        try:
+            p = S.staff.personas.new_version(pid, (body or {}).get("from_version"))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "persona", "persona_id": pid})
+        return persona_payload(p)
+
+    @app.delete("/api/personas/{pid}")
+    def delete_persona(pid: str):
+        get_persona_or_404(pid)
+        users = S.staff.users_of(pid)
+        if users:
+            raise HTTPException(409, f"以下员工在用这个人格：{'、'.join(a['name'] for a in users)}；先给他们换人格")
+        S.staff.personas.delete(pid)
+        S.store.publish({"type": "persona", "persona_id": pid, "deleted": True})
+        return {"ok": True}
 
     # ---- 模型服务 ----
     @app.get("/api/models")
