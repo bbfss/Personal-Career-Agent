@@ -6,6 +6,7 @@ import {
   type Contact,
   type Agent,
   type ModelService,
+  type EmbeddingService,
   type Plugin,
   type Skill,
   type ConvStatus,
@@ -217,6 +218,12 @@ const files = [
 const models: ModelService[] = [
   { id: "local", label: "招聘模型", base_url: "http://localhost:8080/v1", model: "Qwen3-8B", supports_lora: true, loras: [{ name: "rider-v1", label: "骑手招聘 v1" }], key_configured: false, key_source: "none" },
   { id: "cloud", label: "云端模型", base_url: "https://api.example.com/v1", model: "qwen-plus", supports_lora: false, loras: [], key_configured: true, key_source: "env" },
+];
+const embeddingBase = { key_configured: false, key_source: "none" as const, api_key_env: null, active: false, usable: true, available: true, virtual: false, enabled: true };
+const embeddings: EmbeddingService[] = [
+  { ...embeddingBase, id: "bge-local", label: "本地 bge-small-zh", kind: "local", backend: "fastembed", base_url: "", model: "BAAI/bge-small-zh-v1.5", dimensions: 512, active: true },
+  { ...embeddingBase, id: "siliconflow", label: "SiliconFlow bge-m3", kind: "remote", backend: "openai", base_url: "https://api.siliconflow.cn/v1", model: "BAAI/bge-m3", dimensions: 1024, key_configured: true, key_source: "secrets" },
+  { ...embeddingBase, id: "openai", label: "OpenAI text-embedding-3-small", kind: "remote", backend: "openai", base_url: "https://api.openai.com/v1", model: "text-embedding-3-small", dimensions: null, usable: true, available: true, enabled: false },
 ];
 const agents: Agent[] = [
   { id: "recruiter", name: "招聘接待", avatar: "招", enabled: true, default: true, active_version: "v0", versions: ["v0"], description: "解答入职问题，推荐附近在招岗位。", channels: ["web"], model: { provider: "local", model: "Qwen3-8B", lora: "rider-v1", temperature: 0.4 }, tools: tools.map((t) => t.function.name), skills: ["interview-booking", "vehicle-deposit"], conversations: 0, persona: "你是骑手招聘顾问。先询问常驻区县，再推荐合适的岗位。", playbook: "## 转人工\n\n- 合同、预支工资等问题交给站点负责人。\n- 确认骑手同意后，再提供面试安排。" },
@@ -450,6 +457,36 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     const key_source = api_key === undefined ? model.key_source : api_key ? "secrets" : "none";
     models[index] = { ...model, ...fields, key_source, key_configured: key_source !== "none" };
     return models[index];
+  }
+  if (p === "/api/embeddings") {
+    if (method === "GET") return embeddings;
+    const { api_key, ...fields } = body;
+    const item: EmbeddingService = { ...embeddingBase, backend: fields.kind === "local" ? "fastembed" : "openai", base_url: "", dimensions: null, ...fields,
+      id: `e-${crypto.randomUUID().slice(0, 6)}`, key_configured: !!api_key, key_source: api_key ? "secrets" : "none", active: !embeddings.some((e) => e.active) };
+    embeddings.push(item);
+    return item;
+  }
+  if ((m = p.match(/^\/api\/embeddings\/([^/]+)(\/test|\/activate)?$/))) {
+    const index = embeddings.findIndex((e) => e.id === decodeURIComponent(m![1]));
+    if (index < 0) throw new ApiError(404, "Embedding 服务不存在");
+    const item = embeddings[index];
+    if (m[2] === "/test") return item.kind === "remote" && !item.key_configured
+      ? { ok: false, latency_ms: 412, model: item.model, backend: item.backend, dimensions: item.dimensions, error: "401 Unauthorized：请检查 API Key" }
+      : { ok: true, latency_ms: item.kind === "local" ? 36 : 284, model: item.model, backend: item.backend, dimensions: item.dimensions ?? 1536 };
+    if (m[2] === "/activate") {
+      if (!item.enabled) throw new ApiError(422, "服务已停用，先启用再设为使用中");
+      embeddings.forEach((e) => { e.active = e.id === item.id; });
+      return item;
+    }
+    if (method === "DELETE") {
+      embeddings.splice(index, 1);
+      if (item.active && embeddings[0]) embeddings[0].active = true;
+      return { ok: true };
+    }
+    const { api_key, ...fields } = body;
+    const key_source = api_key === undefined ? item.key_source : api_key ? "secrets" : "none";
+    embeddings[index] = { ...item, ...fields, key_source, key_configured: key_source !== "none" };
+    return embeddings[index];
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/assign$/))) {
     const id = decodeURIComponent(m[1]);

@@ -1,86 +1,259 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { ArrowLeft, ChevronRight, Plus, Server, X } from "lucide-react";
-import { api, type ModelService, type ModelSettings, type ModelTest } from "../core";
-import { Empty, errText, go, href, Modal, Spinner, Switch, toast } from "../ui";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ArrowLeft, Check, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
+import {
+  api, emit, type AgentModel, type AgentSummary, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
+  type EmbeddingTest, type ModelService, type ModelSettings, type ModelTest,
+} from "../core";
+import { Avatar, cx, Empty, errText, go, href, Modal, Spinner, Switch, toast } from "../ui";
 import { ModelFeedback } from "./Agents";
 import { Field } from "./Inbox";
 
+type Tab = "chat" | "embeddings";
+type Tone = "ok" | "warn" | "off";
+
 const SOURCE = { none: "未配置", env: "来自环境变量", secrets: "已配置" } as const;
 const blank: ModelSettings = { label: "", base_url: "", model: "", supports_lora: false, loras: [] };
+const host = (url: string) => {
+  try { return new URL(url).host; } catch { return url; }
+};
 
-export default function Models({ routeId }: { routeId?: string }) {
-  const [models, setModels] = useState<ModelService[]>();
-  const [error, setError] = useState("");
-  const load = () => {
-    setError("");
-    api.models().then(setModels).catch((e) => setError(errText(e)));
-  };
-  useEffect(load, []);
-  const model = models?.find((m) => m.id === routeId);
-  if (routeId === "new" || model) return <ModelEditor key={routeId} model={model} onSave={(saved) => {
-    setModels((items) => items?.some((entry) => entry.id === saved.id) ? items.map((entry) => entry.id === saved.id ? saved : entry) : [...(items ?? []), saved]);
-    void load();
-  }} onDelete={load} />;
+export default function Models({ tab, routeId }: { tab: Tab; routeId?: string }) {
+  return tab === "chat" ? <ChatModels routeId={routeId} /> : <EmbeddingModels routeId={routeId} />;
+}
+
+// ---------------------------------------------------------------- 共用
+
+function ModelsPage({ tab, action, children }: { tab: Tab; action: ReactNode; children: ReactNode }) {
   return <div className="h-full overflow-y-auto">
     <div className="page-content">
-      <header className="page-heading"><h1>模型服务</h1><a className="btn-primary" href={href("models", "new")}><Plus className="h-4 w-4" />添加服务</a></header>
-      {error ? <p role="alert" className="text-danger">{error} <button className="btn-outline" onClick={load}>重试</button></p>
-        : !models ? <Spinner />
-        : routeId ? <Empty title="未找到模型服务"><a className="btn-outline" href={href("models")}>返回模型服务</a></Empty>
-        : !models.length ? <Empty icon={<Server />} title="暂无模型服务" />
-        : <ul className="divide-y divide-line border-t border-line">{models.map((m) => <ModelRow key={m.id} model={m} />)}</ul>}
+      <header className="page-heading mb-4"><h1>模型服务</h1>{action}</header>
+      <nav className="section-tabs" aria-label="模型类型">
+        <a href={href("models")} aria-current={tab === "chat" ? "page" : undefined}>对话模型</a>
+        <a href={href("embeddings")} aria-current={tab === "embeddings" ? "page" : undefined}>向量模型</a>
+      </nav>
+      {children}
     </div>
   </div>;
 }
 
-function ModelRow({ model }: { model: ModelService }) {
+function StatusDot({ tone, label }: { tone: Tone; label: string }) {
+  return <span role="img" aria-label={label} title={label}
+    className={cx("h-2 w-2 shrink-0 rounded-full", tone === "ok" ? "bg-ok" : tone === "warn" ? "bg-warn" : "bg-line")} />;
+}
+
+function LoadState({ error, retry, loading, children }: { error: string; retry: () => void; loading: boolean; children: ReactNode }) {
+  if (error) return <p role="alert" className="flex flex-wrap items-center gap-3 text-danger">{error}<button className="btn-outline" onClick={retry}>重试</button></p>;
+  if (loading) return <div className="py-10 text-center text-muted"><Spinner /></div>;
+  return <>{children}</>;
+}
+
+function EditorShell({ back, backLabel, title, form, busy, error, children }: {
+  back: string; backLabel: string; title: string; form: string; busy: boolean; error: string; children: ReactNode;
+}) {
+  return <div className="flex h-full min-h-0 flex-col">
+    <header className="editor-bar">
+      <a href={back} className="icon-btn" aria-label={backLabel}><ArrowLeft className="h-4 w-4" /></a>
+      <h1 className="min-w-0 flex-1 truncate">{title}</h1>
+      <button form={form} className="btn-primary" disabled={busy}>{busy && <Spinner />}保存</button>
+    </header>
+    {error && <p role="alert" className="bg-danger-soft px-5 py-2 text-danger">{error}</p>}
+    <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+  </div>;
+}
+
+function DangerZone({ title, busy, onConfirm, name, detail }: { title: string; busy: boolean; onConfirm: () => Promise<void>; name: string; detail: string }) {
+  const [open, setOpen] = useState(false);
+  return <section className="flex-row flex-wrap items-center justify-between gap-3">
+    <h2>{title}</h2>
+    <button type="button" className="btn-outline text-danger" disabled={busy} onClick={() => setOpen(true)}>{title}</button>
+    <Modal open={open} onClose={() => !busy && setOpen(false)} title={`删除「${name}」？`}>
+      <p className="text-muted">{detail}</p>
+      <div className="mt-4 flex justify-end gap-2">
+        <button type="button" className="btn-ghost" onClick={() => setOpen(false)} disabled={busy}>取消</button>
+        <button type="button" className="btn-danger" disabled={busy} onClick={() => onConfirm().finally(() => setOpen(false))}>{busy && <Spinner />}确认删除</button>
+      </div>
+    </Modal>
+  </section>;
+}
+
+// ---------------------------------------------------------------- 对话模型
+
+const modelTone = (m: ModelService): [Tone, string] =>
+  m.enabled === false ? ["off", "已停用"] : (m.usable ?? (!!m.base_url && !!m.model)) ? ["ok", "可用"] : ["warn", "配置不完整"];
+
+function ChatModels({ routeId }: { routeId?: string }) {
+  const [models, setModels] = useState<ModelService[]>();
+  const [agents, setAgents] = useState<AgentSummary[]>();
+  const [error, setError] = useState("");
+  const load = () => {
+    setError("");
+    Promise.all([api.models(), api.agents()]).then(([m, a]) => { setModels(m); setAgents(a); }).catch((e) => setError(errText(e)));
+  };
+  useEffect(load, []);
+  const model = models?.find((m) => m.id === routeId);
+  if (routeId === "new" || model) return <ModelEditor key={routeId} model={model} onSave={load} onDelete={load} />;
+  const usage = (id: string) => agents?.filter((a) => a.model.provider === id).length ?? 0;
+  return <ModelsPage tab="chat" action={<a className="btn-primary" href={href("models", "new")}><Plus className="h-4 w-4" />添加服务</a>}>
+    <LoadState error={error} retry={load} loading={!models}>
+      {routeId ? <Empty title="未找到模型服务"><a className="btn-outline" href={href("models")}>返回模型服务</a></Empty>
+        : !models?.length ? <Empty icon={<Server />} title="暂无模型服务"><a className="btn-outline" href={href("models", "new")}>添加服务</a></Empty>
+        : <>
+          <ul className="row-list">{models.map((m) => <ModelRow key={m.id} model={m} users={usage(m.id)} />)}</ul>
+          {!!agents?.length && <AgentModels agents={agents} models={models} onChange={(a) => setAgents((all) => all?.map((x) => x.id === a.id ? a : x))} />}
+        </>}
+    </LoadState>
+  </ModelsPage>;
+}
+
+function ModelRow({ model, users }: { model: ModelService; users: number }) {
   const [result, setResult] = useState<ModelTest>();
   const [testing, setTesting] = useState(false);
-  return <li className="py-3">
-    <div className="flex flex-wrap items-center gap-2">
-      <a href={href("models", model.id)} className="data-row min-w-0 flex-1">
-        <Server className="h-4 w-4 shrink-0 text-muted" />
+  const [tone, label] = modelTone(model);
+  return <li className="row-item">
+    <div className="flex items-center gap-3">
+      <a href={href("models", model.id)} className="row-link">
+        <StatusDot tone={tone} label={label} />
         <span className="min-w-0 flex-1">
-          <span className="block truncate font-semibold">{model.label}</span>
-          <span className="block truncate text-2xs text-muted">{model.model || "未设置默认模型"} · {model.base_url || "未设置服务地址"}</span>
+          <span className="flex items-center gap-2">
+            <span className="truncate font-medium">{model.label}</span>
+            {model.supports_lora && <span className="quiet-badge">LoRA</span>}
+            {model.enabled === false && <span className="quiet-badge">已停用</span>}
+          </span>
+          <span className="row-meta"><span className="font-mono">{model.model || "未设置默认模型"}</span>{model.base_url && <> · {host(model.base_url)}</>}</span>
         </span>
-        {model.supports_lora && <span className="quiet-badge">LoRA</span>}
-        {model.enabled === false && <span className="quiet-badge">已停用</span>}
+        <span className="hidden shrink-0 text-2xs tabular-nums text-faint sm:inline">{users ? `${users} 位员工在用` : "未被使用"}</span>
         <ChevronRight className="h-4 w-4 shrink-0 text-faint" />
       </a>
-      <button type="button" className="btn-outline" disabled={testing} onClick={async () => {
+      <button type="button" className="btn-ghost" disabled={testing} onClick={async () => {
         setTesting(true);
         try { setResult(await api.testModel(model.id)); }
         catch (e) { setResult({ ok: false, latency_ms: 0, model: "", error: errText(e) }); }
         finally { setTesting(false); }
-      }}>{testing && <Spinner />}测试连接<span className="sr-only"> {model.label}</span></button>
+      }}>{testing && <Spinner />}测试<span className="sr-only"> {model.label}</span></button>
     </div>
-    <div className="px-3"><ModelFeedback result={result} /></div>
+    {result && <div className="pl-8"><ModelFeedback result={result} /></div>}
   </li>;
 }
 
-function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave: (model: ModelService) => void; onDelete: () => void }) {
+function AgentModels({ agents, models, onChange }: { agents: AgentSummary[]; models: ModelService[]; onChange: (a: AgentSummary) => void }) {
+  return <section className="mt-10" aria-labelledby="agent-models">
+    <h2 id="agent-models" className="mb-1 text-[16px] font-semibold">员工模型</h2>
+    <p className="mb-4 text-[13px] text-muted">更改后立即生效，下一条回复就会使用新模型。</p>
+    <div className="row-list">
+      <div className="agent-model-grid hidden pb-2 text-2xs text-faint md:grid" aria-hidden>
+        <span>员工</span><span>服务</span><span>模型</span><span>LoRA</span><span />
+      </div>
+      {agents.map((a) => <AgentModelRow key={a.id} agent={a} models={models} onChange={onChange} />)}
+    </div>
+  </section>;
+}
+
+function AgentModelRow({ agent, models, onChange }: { agent: AgentSummary; models: ModelService[]; onChange: (a: AgentSummary) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [modelText, setModelText] = useState(agent.model.model ?? "");
+  const [result, setResult] = useState<ModelTest>();
+  const [testing, setTesting] = useState(false);
+  const timer = useRef<number>();
+  useEffect(() => setModelText(agent.model.model ?? ""), [agent.model.model]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  const provider = models.find((m) => agent.model.provider ? m.id === agent.model.provider : (m.usable ?? m.enabled !== false));
+  const lora = agent.model.lora ?? "";
+  const save = async (patch: Partial<AgentModel>) => {
+    setBusy(true);
+    setResult(undefined);
+    try {
+      const next = await api.patchAgent(agent.id, { model: patch });
+      onChange({ ...agent, model: next.model });
+      emit({ type: "agent", agent_id: agent.id });
+      setSaved(true);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setSaved(false), 1600);
+    } catch (e) {
+      toast(errText(e), "error");
+      setModelText(agent.model.model ?? "");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const commitModel = () => {
+    const value = modelText.trim();
+    if (value !== (agent.model.model ?? "")) void save({ model: value || null });
+  };
+  const test = async () => {
+    if (!provider) return;
+    setTesting(true);
+    try { setResult(await api.testModel(provider.id, { model: agent.model.model || undefined, lora: lora || undefined })); }
+    catch (e) { setResult({ ok: false, latency_ms: 0, model: "", error: errText(e) }); }
+    finally { setTesting(false); }
+  };
+  const listId = `agent-model-${agent.id}`;
+  return <div className="row-item">
+    <div className="agent-model-grid">
+      <a href={href("agents", agent.id)} className="flex min-w-0 items-center gap-2.5 rounded-md hover:text-primary">
+        <Avatar name={agent.name} image={agent.avatar} size={28} />
+        <span className="min-w-0">
+          <span className="block truncate font-medium">{agent.name}</span>
+          {!agent.enabled && <span className="block text-2xs text-faint">已停用</span>}
+        </span>
+      </a>
+      <label className="min-w-0">
+        <span className="mobile-label">服务</span>
+        <select className="input" value={agent.model.provider ?? ""} disabled={busy} aria-label={`${agent.name}的模型服务`}
+          onChange={(e) => { setModelText(""); void save({ provider: e.target.value || null, model: null, lora: null }); }}>
+          <option value="">系统默认{!agent.model.provider && provider ? `（${provider.label}）` : ""}</option>
+          {agent.model.provider && !models.some((m) => m.id === agent.model.provider) && <option value={agent.model.provider}>{agent.model.provider}</option>}
+          {models.map((m) => <option key={m.id} value={m.id} disabled={m.enabled === false && m.id !== agent.model.provider}>{m.label}{m.enabled === false ? "（已停用）" : ""}</option>)}
+        </select>
+      </label>
+      <label className="min-w-0">
+        <span className="mobile-label">模型</span>
+        <input className="input font-mono" list={listId} value={modelText} disabled={busy} spellCheck={false} autoComplete="off"
+          placeholder={provider?.model || "服务默认"} aria-label={`${agent.name}的模型`}
+          onChange={(e) => setModelText(e.target.value)} onBlur={commitModel}
+          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); if (e.key === "Escape") { setModelText(agent.model.model ?? ""); e.currentTarget.blur(); } }} />
+        <datalist id={listId}>{provider?.model && <option value={provider.model} />}</datalist>
+      </label>
+      <label className="min-w-0">
+        <span className="mobile-label">LoRA</span>
+        <select className="input" value={lora} disabled={busy || !provider?.supports_lora} aria-label={`${agent.name}的 LoRA`}
+          onChange={(e) => void save({ lora: e.target.value || null })}>
+          <option value="">{provider?.supports_lora ? "不使用" : "不支持"}</option>
+          {lora && !provider?.loras.some((x) => x.name === lora) && <option value={lora}>{lora}</option>}
+          {provider?.loras.map((x) => <option key={x.name} value={x.name}>{x.label}</option>)}
+        </select>
+      </label>
+      <div className="flex items-center justify-end gap-1 self-end md:self-auto">
+        <span className="flex h-8 w-5 items-center justify-center" role="status" aria-live="polite">
+          {busy ? <Spinner /> : saved ? <Check className="h-4 w-4 text-ok anim-in" aria-label="已保存" /> : null}
+        </span>
+        <button type="button" className="btn-ghost" disabled={!provider || testing} onClick={test}>{testing && <Spinner />}测试<span className="sr-only"> {agent.name}</span></button>
+      </div>
+    </div>
+    {result && <div className="pl-[38px] pt-1"><ModelFeedback result={result} /></div>}
+  </div>;
+}
+
+function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave: () => void; onDelete: () => void }) {
   const [draft, setDraft] = useState<ModelSettings>(model ?? blank);
   const [info, setInfo] = useState(model);
   const [key, setKey] = useState("");
   const [clearKey, setClearKey] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [remove, setRemove] = useState(false);
   const [enabled, setEnabled] = useState(model?.enabled ?? true);
   const set = <K extends keyof ModelSettings,>(k: K, value: ModelSettings[K]) => setDraft((d) => ({ ...d, [k]: value }));
   const changeLora = (i: number, value: Partial<ModelSettings["loras"][number]>) => set("loras", draft.loras.map((l, index) => i === index ? { ...l, ...value } : l));
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (busy) return;
-    setBusy(true);
     setError("");
     const loras = draft.loras.map((l) => ({ ...l, name: l.name.trim(), label: l.label.trim() || l.name.trim() }));
     if (draft.supports_lora && (loras.some((l) => !l.name) || new Set(loras.map((l) => l.name)).size !== loras.length)) {
       setError("请为每个 LoRA 填写唯一的名称");
-      setBusy(false);
       return;
     }
+    setBusy(true);
     const fields = { enabled, label: draft.label.trim(), base_url: draft.base_url.trim(), model: draft.model.trim(), supports_lora: draft.supports_lora, loras,
       ...(clearKey ? { api_key: "" } : key ? { api_key: key } : {}) };
     try {
@@ -90,7 +263,7 @@ function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave
       setInfo(res);
       setDraft(res);
       setEnabled(res.enabled ?? true);
-      onSave(res);
+      onSave();
       if (!model) go("models", res.id);
       toast("模型服务已保存", "ok");
     } catch (e) {
@@ -99,7 +272,7 @@ function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave
       setBusy(false);
     }
   };
-  const deleteModel = async () => {
+  const remove = async () => {
     if (!info) return;
     setBusy(true);
     try {
@@ -109,52 +282,282 @@ function ModelEditor({ model, onSave, onDelete }: { model?: ModelService; onSave
       toast("模型服务已删除", "ok");
     } catch (e) {
       toast(errText(e), "error");
-      setRemove(false);
     } finally {
       setBusy(false);
     }
   };
 
-  return <div className="flex h-full min-h-0 flex-col">
-    <header className="editor-bar">
-      <a href={href("models")} className="icon-btn" aria-label="返回模型服务"><ArrowLeft className="h-4 w-4" /></a>
-      <h1 className="min-w-0 flex-1 truncate">{info?.label || "添加模型服务"}</h1>
-      <button form="model-form" className="btn-primary" disabled={busy}>{busy && <Spinner />}保存</button>
-    </header>
-    {error && <p role="alert" className="bg-danger-soft px-5 py-2 text-danger">{error}</p>}
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <form id="model-form" className="page-content settings-form" onSubmit={save}>
-        <section>
-          <div className="flex items-center justify-between gap-3"><h2>连接</h2><div className="flex items-center gap-2">
-            <span className="text-muted">启用服务</span><Switch checked={enabled} onChange={setEnabled} label="启用服务" />
-          </div></div>
-          <Field label="服务名称" required><input className="input" name="label" required autoComplete="off" value={draft.label} onChange={(e) => set("label", e.target.value)} /></Field>
-          <Field label="服务地址" required={enabled}><input className="input" name="base_url" type="url" required={enabled} autoComplete="off" spellCheck={false} placeholder="https://api.example.com/v1" value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>
-          <Field label="默认模型" required={enabled}><input className="input" name="model" required={enabled} autoComplete="off" spellCheck={false} value={draft.model} onChange={(e) => set("model", e.target.value)} /></Field>
-          <Field label={`API Key · ${SOURCE[info?.key_source ?? "none"]}`}>
-            <input className="input" type="password" name="api_key" autoComplete="new-password" disabled={clearKey} value={key} onChange={(e) => setKey(e.target.value)} />
-          </Field>
-          {info?.key_source === "secrets" && <label className="check-row"><input type="checkbox" checked={clearKey} onChange={(e) => { setClearKey(e.target.checked); if (e.target.checked) setKey(""); }} />保存时清除已写入的密钥</label>}
-        </section>
-        <section>
-          <div className="flex items-center justify-between gap-2"><h2>LoRA</h2><div className="flex items-center gap-2"><span className="text-muted">支持 LoRA</span><Switch label="支持 LoRA" checked={draft.supports_lora} onChange={(v) => set("supports_lora", v)} /></div></div>
-          {draft.supports_lora && <>
-            {draft.loras.map((lora, i) => <div className="grid grid-cols-[1fr_1fr_auto] items-end gap-2" key={i}>
-              <Field label="名称" required><input className="input" name={`lora-name-${i}`} required value={lora.name} onChange={(e) => changeLora(i, { name: e.target.value })} /></Field>
-              <Field label="显示名称"><input className="input" name={`lora-label-${i}`} value={lora.label} onChange={(e) => changeLora(i, { label: e.target.value })} /></Field>
-              <button type="button" className="icon-btn" aria-label={`移除 LoRA ${i + 1}`} onClick={() => set("loras", draft.loras.filter((_, index) => index !== i))}><X className="h-4 w-4" /></button>
-            </div>)}
-            <button type="button" className="btn-outline self-start" onClick={() => set("loras", [...draft.loras, { name: "", label: "" }])}><Plus className="h-4 w-4" />添加 LoRA</button>
-          </>}
-        </section>
-        {info && !info.virtual && <section className="flex-row flex-wrap items-center justify-between gap-3">
-          <h2>删除服务</h2><button type="button" className="btn-outline text-danger" disabled={busy} onClick={() => setRemove(true)}>删除服务</button>
-        </section>}
-      </form>
-    </div>
-    <Modal open={remove} onClose={() => !busy && setRemove(false)} title={`删除「${info?.label ?? ""}」？`}>
-      <p className="text-muted">删除后，此服务的连接配置和密钥将移除。</p>
-      <div className="mt-4 flex justify-end gap-2"><button className="btn-ghost" onClick={() => setRemove(false)} disabled={busy}>取消</button><button className="btn-danger" disabled={busy} onClick={deleteModel}>{busy && <Spinner />}确认删除</button></div>
-    </Modal>
+  return <EditorShell back={href("models")} backLabel="返回模型服务" title={info?.label || "添加模型服务"} form="model-form" busy={busy} error={error}>
+    <form id="model-form" className="page-content settings-form" onSubmit={save}>
+      <section>
+        <div className="flex items-center justify-between gap-3"><h2>连接</h2><label className="flex items-center gap-2 text-muted">
+          启用服务<Switch checked={enabled} onChange={setEnabled} label="启用服务" />
+        </label></div>
+        <Field label="服务名称" required><input className="input" name="label" required autoComplete="off" value={draft.label} onChange={(e) => set("label", e.target.value)} /></Field>
+        <Field label="服务地址" required={enabled}><input className="input font-mono" name="base_url" type="url" required={enabled} autoComplete="off" spellCheck={false} placeholder="https://api.example.com/v1" value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>
+        <Field label="默认模型" required={enabled}><input className="input font-mono" name="model" required={enabled} autoComplete="off" spellCheck={false} value={draft.model} onChange={(e) => set("model", e.target.value)} /></Field>
+        <KeyField source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />
+      </section>
+      <section>
+        <div className="flex items-center justify-between gap-2"><h2>LoRA</h2><label className="flex items-center gap-2 text-muted">支持 LoRA<Switch label="支持 LoRA" checked={draft.supports_lora} onChange={(v) => set("supports_lora", v)} /></label></div>
+        {draft.supports_lora && <>
+          {draft.loras.map((lora, i) => <div className="grid grid-cols-[1fr_1fr_auto] items-end gap-2" key={i}>
+            <Field label="名称" required><input className="input font-mono" name={`lora-name-${i}`} required value={lora.name} onChange={(e) => changeLora(i, { name: e.target.value })} /></Field>
+            <Field label="显示名称"><input className="input" name={`lora-label-${i}`} value={lora.label} onChange={(e) => changeLora(i, { label: e.target.value })} /></Field>
+            <button type="button" className="icon-btn" aria-label={`移除 LoRA ${i + 1}`} onClick={() => set("loras", draft.loras.filter((_, index) => index !== i))}><X className="h-4 w-4" /></button>
+          </div>)}
+          <button type="button" className="btn-outline self-start" onClick={() => set("loras", [...draft.loras, { name: "", label: "" }])}><Plus className="h-4 w-4" />添加 LoRA</button>
+        </>}
+      </section>
+      {info && !info.virtual && <DangerZone title="删除服务" busy={busy} onConfirm={remove} name={info.label} detail="删除后，此服务的连接配置和密钥将移除。" />}
+    </form>
+  </EditorShell>;
+}
+
+function KeyField({ source, value, onChange, clear, onClear }: {
+  source?: "secrets" | "env" | "none"; value: string; onChange: (v: string) => void; clear: boolean; onClear: (v: boolean) => void;
+}) {
+  return <>
+    <Field label={`API Key · ${SOURCE[source ?? "none"]}`}>
+      <input className="input" type="password" name="api_key" autoComplete="new-password" disabled={clear} value={value}
+        placeholder={source && source !== "none" ? "留空则保持不变" : undefined} onChange={(e) => onChange(e.target.value)} />
+    </Field>
+    {source === "secrets" && <label className="check-row"><input type="checkbox" checked={clear} onChange={(e) => { onClear(e.target.checked); if (e.target.checked) onChange(""); }} />保存时清除已写入的密钥</label>}
+  </>;
+}
+
+// ---------------------------------------------------------------- 向量模型
+
+const PRESETS: Record<EmbeddingKind, EmbeddingSettings> = {
+  local: { label: "本地 bge-small-zh", kind: "local", backend: "fastembed", base_url: "", model: "BAAI/bge-small-zh-v1.5", dimensions: null, enabled: true },
+  remote: { label: "", kind: "remote", backend: "openai", base_url: "", model: "", dimensions: null, enabled: true },
+};
+const REMOTE_MODELS = ["BAAI/bge-m3", "text-embedding-3-small", "text-embedding-3-large", "text-embedding-v3"];
+const LOCAL_MODELS = ["BAAI/bge-small-zh-v1.5", "BAAI/bge-base-zh-v1.5", "BAAI/bge-small-en-v1.5"];
+
+const embeddingTone = (e: EmbeddingService): [Tone, string] =>
+  !e.enabled ? ["off", "已停用"] : !e.usable ? ["warn", "配置不完整"] : !e.available ? ["warn", `缺少 ${e.backend} 依赖`] : ["ok", "可用"];
+
+function testText(r: EmbeddingTest) {
+  return r.ok ? `连接成功 · ${r.dimensions ?? "?"} 维 · ${r.latency_ms} ms` : r.error || "连接失败";
+}
+
+function EmbeddingModels({ routeId }: { routeId?: string }) {
+  const [items, setItems] = useState<EmbeddingService[]>();
+  const [error, setError] = useState("");
+  const [switching, setSwitching] = useState<string>();
+  const load = () => {
+    setError("");
+    api.embeddings().then(setItems).catch((e) => setError(errText(e)));
+  };
+  useEffect(load, []);
+  const item = items?.find((e) => e.id === routeId);
+  const preset = routeId === "new-local" ? "local" : routeId === "new" || routeId === "new-remote" ? "remote" : null;
+  if (preset || item) return <EmbeddingEditor key={routeId} item={item} preset={preset ?? "remote"} onSave={load} onDelete={load} />;
+
+  const activate = async (e: EmbeddingService) => {
+    if (e.active || switching) return;
+    setSwitching(e.id);
+    try {
+      await api.activateEmbedding(e.id);
+      setItems((all) => all?.map((x) => ({ ...x, active: x.id === e.id })));
+      toast(`已切换到「${e.label}」`, "ok");
+    } catch (err) {
+      toast(errText(err), "error");
+    } finally {
+      setSwitching(undefined);
+    }
+  };
+  const active = items?.find((e) => e.active);
+  return <ModelsPage tab="embeddings" action={<AddEmbedding />}>
+    <LoadState error={error} retry={load} loading={!items}>
+      {routeId ? <Empty title="未找到向量模型"><a className="btn-outline" href={href("embeddings")}>返回向量模型</a></Empty>
+        : !items?.length ? <div className="rounded-lg border border-dashed border-line px-6 py-12 text-center">
+          <p className="font-medium">还没有向量模型</p>
+          <p className="mt-1 text-[13px] text-muted">示范检索需要一个向量模型。本地模型无需密钥，首次使用时自动下载模型文件。</p>
+          <div className="mt-5 flex flex-wrap justify-center gap-2">
+            <a className="btn-primary" href={href("embeddings", "new-local")}><Cpu className="h-4 w-4" />添加本地模型</a>
+            <a className="btn-outline" href={href("embeddings", "new-remote")}><Globe className="h-4 w-4" />添加在线服务</a>
+          </div>
+        </div>
+        : <>
+          <p className="mb-4 text-[13px] text-muted">
+            {active ? <>示范检索正在使用 <span className="font-medium text-fg">{active.label}</span>。切换后，示范库会在下一次检索时按新模型重建索引。</> : "选择一个向量模型用于示范检索。"}
+          </p>
+          <div role="radiogroup" aria-label="使用中的向量模型" className="choice-list">
+            {items.map((e) => <EmbeddingRow key={e.id} item={e} switching={switching === e.id} onActivate={() => activate(e)} />)}
+          </div>
+        </>}
+    </LoadState>
+  </ModelsPage>;
+}
+
+function AddEmbedding() {
+  return <div className="flex gap-2">
+    <a className="btn-outline" href={href("embeddings", "new-local")}><Cpu className="h-4 w-4" />本地模型</a>
+    <a className="btn-primary" href={href("embeddings", "new-remote")}><Plus className="h-4 w-4" />在线服务</a>
   </div>;
+}
+
+function EmbeddingRow({ item, switching, onActivate }: { item: EmbeddingService; switching: boolean; onActivate: () => void }) {
+  const [result, setResult] = useState<EmbeddingTest>();
+  const [testing, setTesting] = useState(false);
+  const [tone, label] = embeddingTone(item);
+  const selectable = item.enabled;
+  return <div className={cx("flex flex-col gap-1 choice-row", item.active && "choice-active")}>
+    <div className="flex items-center gap-3">
+      <button type="button" role="radio" aria-checked={item.active} disabled={!selectable || switching} onClick={onActivate}
+        className="flex min-w-0 flex-1 items-center gap-3 rounded-md py-1 text-left disabled:cursor-not-allowed"
+        title={selectable ? undefined : "已停用，启用后才能使用"}>
+        <span className={cx("choice-radio", item.active && "choice-radio-on")} aria-hidden>{switching && <Spinner className="h-3 w-3" />}</span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-2">
+            <span className="truncate font-medium">{item.label}</span>
+            <span className="shrink-0 text-2xs text-faint">{item.kind === "local" ? "本地" : "在线"}</span>
+            {item.active && <span className="quiet-badge bg-primary-soft text-primary">使用中</span>}
+          </span>
+          <span className="row-meta">
+            <span className="font-mono">{item.model || "未设置模型"}</span>
+            {item.dimensions && <> · {item.dimensions} 维</>}
+            {item.kind === "remote" && item.base_url && <> · {host(item.base_url)}</>}
+          </span>
+        </span>
+      </button>
+      {tone !== "ok" && <span className="hidden items-center gap-1.5 text-2xs text-muted sm:flex"><StatusDot tone={tone} label={label} />{label}</span>}
+      <button type="button" className="btn-ghost" disabled={testing} onClick={async () => {
+        setTesting(true);
+        try { setResult(await api.testEmbedding(item.id)); }
+        catch (e) { setResult({ ok: false, latency_ms: 0, model: "", backend: "", dimensions: null, error: errText(e) }); }
+        finally { setTesting(false); }
+      }}>{testing && <Spinner />}测试<span className="sr-only"> {item.label}</span></button>
+      <a href={href("embeddings", item.id)} className="icon-btn" aria-label={`编辑 ${item.label}`}><ChevronRight className="h-4 w-4" /></a>
+    </div>
+    {result && <p role="status" className={cx("pl-8 text-2xs", result.ok ? "text-ok" : "text-danger")}>{testText(result)}</p>}
+  </div>;
+}
+
+function EmbeddingEditor({ item, preset, onSave, onDelete }: { item?: EmbeddingService; preset: EmbeddingKind; onSave: () => void; onDelete: () => void }) {
+  const [info, setInfo] = useState(item);
+  const [draft, setDraft] = useState<EmbeddingSettings>(item ?? PRESETS[preset]);
+  const [key, setKey] = useState("");
+  const [clearKey, setClearKey] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [sample, setSample] = useState("");
+  const [result, setResult] = useState<EmbeddingTest>();
+  const [testing, setTesting] = useState(false);
+  const set = <K extends keyof EmbeddingSettings,>(k: K, value: EmbeddingSettings[K]) => setDraft((d) => ({ ...d, [k]: value }));
+  const local = draft.kind === "local";
+  const builtin = draft.backend === "fastembed" || draft.backend === "openai";
+  const switchKind = (kind: EmbeddingKind) => setDraft((d) => d.kind === kind ? d : {
+    ...d, kind, backend: builtin ? (kind === "local" ? "fastembed" : "openai") : d.backend,
+    model: kind === "local" && !d.model ? PRESETS.local.model : d.model,
+  });
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    const fields = {
+      label: draft.label.trim() || draft.model.trim(), kind: draft.kind, backend: draft.backend, model: draft.model.trim(),
+      base_url: local ? "" : draft.base_url.trim(), dimensions: local ? null : draft.dimensions, enabled: draft.enabled,
+      ...(local ? {} : clearKey ? { api_key: "" } : key ? { api_key: key } : {}),
+    };
+    try {
+      const res = info ? await api.patchEmbedding(info.id, fields) : await api.createEmbedding(fields);
+      setInfo(res);
+      setDraft(res);
+      setKey("");
+      setClearKey(false);
+      onSave();
+      if (!item) go("embeddings", res.id);
+      toast("向量模型已保存", "ok");
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const test = async () => {
+    if (!info) return;
+    setTesting(true);
+    try { setResult(await api.testEmbedding(info.id, sample.trim() || undefined)); }
+    catch (e) { setResult({ ok: false, latency_ms: 0, model: "", backend: "", dimensions: null, error: errText(e) }); }
+    finally { setTesting(false); }
+  };
+  const remove = async () => {
+    if (!info) return;
+    setBusy(true);
+    try {
+      await api.deleteEmbedding(info.id);
+      onDelete();
+      go("embeddings");
+      toast("向量模型已删除", "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <EditorShell back={href("embeddings")} backLabel="返回向量模型" title={info?.label || (local ? "添加本地模型" : "添加在线服务")} form="embedding-form" busy={busy} error={error}>
+    <form id="embedding-form" className="page-content settings-form" onSubmit={save}>
+      <section>
+        <div className="flex items-center justify-between gap-3">
+          <h2>运行方式</h2>
+          <label className="flex items-center gap-2 text-muted">启用<Switch checked={draft.enabled} onChange={(v) => set("enabled", v)} label="启用向量模型" /></label>
+        </div>
+        <div role="radiogroup" aria-label="运行方式" className="grid gap-2 sm:grid-cols-2">
+          <KindOption kind="local" current={draft.kind} onPick={switchKind} icon={<Cpu className="h-4 w-4" />} title="本地运行" detail="在本机推理，无需密钥" />
+          <KindOption kind="remote" current={draft.kind} onPick={switchKind} icon={<Globe className="h-4 w-4" />} title="在线服务" detail="OpenAI 兼容的 /embeddings 接口" />
+        </div>
+        {info && !info.available && info.usable && <p className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">
+          本机未安装 {info.backend} 依赖，安装后才能使用：<code className="font-mono">pip install {info.backend}</code>
+        </p>}
+      </section>
+      <section>
+        <h2>模型</h2>
+        <Field label="名称"><input className="input" name="label" autoComplete="off" value={draft.label} placeholder={draft.model || "例如：SiliconFlow bge-m3"} onChange={(e) => set("label", e.target.value)} /></Field>
+        {!local && <Field label="服务地址" required={draft.enabled}><input className="input font-mono" name="base_url" type="url" required={draft.enabled} autoComplete="off" spellCheck={false} placeholder="https://api.siliconflow.cn/v1" value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>}
+        <div className={cx("grid gap-4", !local && "sm:grid-cols-[1fr_160px]")}>
+          <Field label="模型" required={draft.enabled}>
+            <input className="input font-mono" name="model" list="embedding-models" required={draft.enabled} autoComplete="off" spellCheck={false} value={draft.model} onChange={(e) => set("model", e.target.value)} />
+            <datalist id="embedding-models">{(local ? LOCAL_MODELS : REMOTE_MODELS).map((m) => <option key={m} value={m} />)}</datalist>
+          </Field>
+          {!local && <Field label="输出维度">
+            <input className="input tabular-nums" name="dimensions" type="number" min={1} step={1} inputMode="numeric" placeholder="模型默认" value={draft.dimensions ?? ""}
+              onChange={(e) => set("dimensions", e.target.value === "" ? null : Math.max(1, Math.trunc(e.target.valueAsNumber)) || null)} />
+          </Field>}
+        </div>
+        {!builtin && <p className="text-2xs text-faint">后端：<span className="font-mono">{draft.backend}</span></p>}
+        {!local && <KeyField source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />}
+      </section>
+      {info && <section>
+        <h2>测试</h2>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <input className="input flex-1" aria-label="测试文本" value={sample} placeholder="测试连通性 ping" onChange={(e) => setSample(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void test(); } }} />
+          <button type="button" className="btn-outline h-9" disabled={testing} onClick={test}>{testing && <Spinner />}测试已保存的配置</button>
+        </div>
+        {result && <p role="status" className={cx("text-[13px]", result.ok ? "text-ok" : "text-danger")}>{testText(result)}{result.ok && <span className="text-muted"> · <span className="font-mono">{result.model}</span></span>}</p>}
+      </section>}
+      {info && !info.virtual && <DangerZone title="删除模型" busy={busy} onConfirm={remove} name={info.label}
+        detail={info.active ? "这是正在使用的向量模型，删除后会自动换用其他可用模型。" : "删除后，此模型的配置和密钥将移除。"} />}
+    </form>
+  </EditorShell>;
+}
+
+function KindOption({ kind, current, onPick, icon, title, detail }: {
+  kind: EmbeddingKind; current: EmbeddingKind; onPick: (k: EmbeddingKind) => void; icon: ReactNode; title: string; detail: string;
+}) {
+  const on = kind === current;
+  return <button type="button" role="radio" aria-checked={on} onClick={() => onPick(kind)}
+    className={cx("kind-option", on && "kind-option-on")}>
+    <span className={cx("flex h-8 w-8 shrink-0 items-center justify-center rounded-md", on ? "bg-primary-soft text-primary" : "bg-hover text-muted")}>{icon}</span>
+    <span className="min-w-0">
+      <span className="block font-medium">{title}</span>
+      <span className="block text-2xs text-muted">{detail}</span>
+    </span>
+  </button>;
 }

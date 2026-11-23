@@ -191,6 +191,41 @@ export type ModelPatch = Partial<Omit<ModelSettings, "loras"> & Pick<ModelServic
 };
 export type ModelCreate = ModelPatch & { id?: string };
 
+export type EmbeddingKind = "local" | "remote";
+
+export interface EmbeddingSettings {
+  label: string;
+  kind: EmbeddingKind;
+  backend: string;
+  base_url: string;
+  model: string;
+  dimensions: number | null;
+  api_key_env?: string | null;
+  enabled: boolean;
+}
+
+export interface EmbeddingService extends EmbeddingSettings {
+  id: string;
+  key_configured: boolean;
+  key_source: "secrets" | "env" | "none";
+  active: boolean;
+  usable: boolean;
+  available: boolean;
+  virtual: boolean;
+}
+
+export type EmbeddingPatch = Partial<EmbeddingSettings> & { api_key?: string | null };
+export type EmbeddingCreate = EmbeddingPatch & { id?: string };
+
+export interface EmbeddingTest {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  backend: string;
+  dimensions: number | null;
+  error?: string;
+}
+
 export interface ModelTest {
   ok: boolean;
   latency_ms: number;

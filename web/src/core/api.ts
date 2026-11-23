@@ -2,7 +2,8 @@
 import { platform } from "./platform";
 import type {
   Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
-  McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest, Plugin, Skill, SkillCreate, SkillPatch,
+  McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
+  EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Plugin, Skill, SkillCreate, SkillPatch,
   SkillSummary, ToolDef, ToolResult, WikiDoc, WikiEntry, WikiHit,
 } from "./types";
 
@@ -138,6 +139,12 @@ export const api = {
   deleteModel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/models/${enc(id)}`),
   testModel: (id: string, body: { model?: string | null; lora?: string | null } = {}) =>
     req<ModelTest>("POST", `/api/models/${enc(id)}/test`, body),
+  embeddings: () => req<EmbeddingService[]>("GET", "/api/embeddings"),
+  createEmbedding: (body: EmbeddingCreate) => req<EmbeddingService>("POST", "/api/embeddings", body),
+  patchEmbedding: (id: string, body: EmbeddingPatch) => req<EmbeddingService>("PATCH", `/api/embeddings/${enc(id)}`, body),
+  deleteEmbedding: (id: string) => req<{ ok: boolean }>("DELETE", `/api/embeddings/${enc(id)}`),
+  activateEmbedding: (id: string) => req<EmbeddingService>("POST", `/api/embeddings/${enc(id)}/activate`),
+  testEmbedding: (id: string, text?: string) => req<EmbeddingTest>("POST", `/api/embeddings/${enc(id)}/test`, text ? { text } : {}),
   assignAgent: (id: string, agent_id: string) =>
     req<Contact>("POST", `/api/contacts/${enc(id)}/assign`, { agent_id }),
   health: () => req<Health>("GET", "/api/health"),
