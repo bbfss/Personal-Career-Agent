@@ -42,7 +42,6 @@ from core.prompt import (
     should_activate_reply_rhythm,
 )
 from core.prompt.pre_turn_context import VECTORS_CACHE_NAME
-from core.prompt.system_prompt import CONTACT_PROFILE_TOOL_PROMPT
 from core.server import create_app
 from core.store import Store
 from core.tools import ToolContext
@@ -68,53 +67,58 @@ def _keyword_vec(text: str, dim: int = 3) -> list[float]:
 
 def test_render_agent_instruction_is_pure_static_and_scope_isolated():
     sig = inspect.signature(render_agent_instruction)
-    for dynamic_param in ("current_time", "golden_examples", "contact_profile_update", "boss_memory_update", "reply_rhythm"):
+    for dynamic_param in (
+        "current_time", "golden_examples", "contact_profile_update",
+        "boss_memory_update", "reply_rhythm", "has_contact_profile_tool",
+    ):
         assert dynamic_param not in sig.parameters
-    assert {"has_contact_profile_tool", "contact_profile", "boss_memory"} <= set(sig.parameters)
+    assert {"has_fact_verification_policy", "has_wiki_search_tool", "contact_profile", "boss_memory"} <= set(sig.parameters)
 
-    # external：绝不泄漏 boss_memory；contact_profile 说明仅在 has_contact_profile_tool=True 时出现
-    ext_without_cp = render_agent_instruction(
+    # external：绝不泄漏 boss_memory；结构化标签清晰且 contact_profile 置底于 persona/playbook/skills 之后
+    ext_prompt = render_agent_instruction(
         "external",
         "小骑",
         boss_name="张总",
         boss_memory="内部机密底线：押金绝不松口",
         contact_profile="当前骑手档案（编号 r001）：\n- 城市（city）：杭州",
-        has_contact_profile_tool=False,
         configured_instructions="人设正文",
         playbook="接待规则",
         skills_catalog="技能目录",
     )
-    assert '"小骑"' in ext_without_cp
-    assert "内部机密底线" not in ext_without_cp
-    assert "<boss-memory>" not in ext_without_cp
-    assert "张总" not in ext_without_cp
-    assert "<contact-profile>" in ext_without_cp and "杭州" in ext_without_cp
-    assert UNTRUSTED_DATA_NOTICE in ext_without_cp
-    assert CONTACT_PROFILE_TOOL_PROMPT not in ext_without_cp
+    assert '"小骑"' in ext_prompt
+    assert "内部机密底线" not in ext_prompt
+    assert "<boss-memory>" not in ext_prompt
+    assert "张总" not in ext_prompt
+    assert "<fact-verification-policy>" in ext_prompt and "<wiki-search-policy>" in ext_prompt
+    assert "<persona>" in ext_prompt and "人设正文" in ext_prompt
+    assert "<playbook>" in ext_prompt and "接待规则" in ext_prompt
+    assert "<skills>" in ext_prompt and "技能目录" in ext_prompt
+    assert "<contact-profile>" in ext_prompt and "杭州" in ext_prompt
+    assert UNTRUSTED_DATA_NOTICE in ext_prompt
+    # 跨骑手 KV Cache 顺序：persona -> playbook -> skills -> contact-profile（置底）
+    assert ext_prompt.index("<persona>") < ext_prompt.index("<playbook>") < ext_prompt.index("<skills>") < ext_prompt.index("<contact-profile>")
 
-    ext_with_cp = render_agent_instruction(
+    ext_minimal = render_agent_instruction(
         "external",
         "小骑",
-        has_contact_profile_tool=True,
         configured_instructions="人设正文",
     )
-    assert CONTACT_PROFILE_TOOL_PROMPT in ext_with_cp
-    assert "<contact-profile>" not in ext_with_cp
+    assert "<persona>" in ext_minimal
+    assert "<playbook>" not in ext_minimal and "<skills>" not in ext_minimal
+    assert "<contact-profile>" not in ext_minimal
 
-    # internal：注入 boss_memory，且绝不注入外部骑手 contact_profile 与档案工具规则
+    # internal：注入 boss_memory，且绝不注入外部骑手 contact_profile
     internal_prompt = render_agent_instruction(
         "internal",
         "老板助理",
         boss_name="张总",
         boss_memory="汇报先给数字",
         contact_profile="外部骑手隐私不应出现",
-        has_contact_profile_tool=True,
     )
     assert '"张总"' in internal_prompt
     assert "<boss-memory>" in internal_prompt and "汇报先给数字" in internal_prompt
     assert UNTRUSTED_DATA_NOTICE in internal_prompt
     assert "<contact-profile>" not in internal_prompt and "外部骑手隐私不应出现" not in internal_prompt
-    assert CONTACT_PROFILE_TOOL_PROMPT not in internal_prompt
 
 
 def test_prompt_data_escaping_and_untrusted_data_notice():
@@ -615,7 +619,7 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
         # 1) 三轮 messages[0]（静态 System Prompt + 冻结骑手基线）字节级完全一致，不含任何单轮动态内容
         assert turn1_msgs[0] == turn2_msgs[0] == turn3_msgs[0]
         sys_text = turn1_msgs[0]["content"]
-        assert CONTACT_PROFILE_TOOL_PROMPT in sys_text
+        assert "<persona>" in sys_text and "<playbook>" in sys_text
         assert "<contact-profile>" in sys_text and UNTRUSTED_DATA_NOTICE in sys_text
         assert "缓存测试骑手" in sys_text and "杭州" in sys_text
         for forbidden in (
@@ -664,7 +668,7 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
         draft_msgs = seen[3]
         assert "<turn-instruction>" not in draft_msgs[0]["content"]
         assert "<contact-profile>" in draft_msgs[0]["content"] and "杭州" in draft_msgs[0]["content"]
-        assert CONTACT_PROFILE_TOOL_PROMPT not in draft_msgs[0]["content"]  # read_only 工具集不含 contact_profile
+        assert draft_msgs[0] == turn1_msgs[0]  # 帮写与自动回复共享完全一致的 messages[0] 静态前缀缓存
         last_draft_user = next(m for m in reversed(draft_msgs) if m["role"] == "user")
         assert "<turn-instruction>" in last_draft_user["content"]
         assert "起草下一条回复" in last_draft_user["content"]

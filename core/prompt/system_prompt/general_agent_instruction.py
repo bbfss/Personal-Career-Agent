@@ -74,13 +74,20 @@ ENVIRONMENT_INTERNAL_PROMPT = """## 环境与工具
 - 工具协同：当前挂载的工具清单即为你的全部可用能力；查不到的记录如实说明，不替工具脑补结果。"""
 
 
-# ==================== 6. 静态工具写入规范与老板长期记忆块 ====================
+# ==================== 6. 结构化分段容器（人设 / 行为策略 / 技能目录 / 冻结记忆基线） ====================
 
-CONTACT_PROFILE_TOOL_PROMPT = (
-    "回复前先用 contact_profile.updates 记录骑手本轮明确新增或更正的资料，一次写齐。"
-    "有/无电动车填 has_ebike，有/无健康证填 health_cert，值为布尔；常驻位置填 address，"
-    "意向班次 shift 取全职、兼职、早班、晚班或不限。不要重复询问档案里已知的信息。"
+PERSONA_HEADER = "<persona>\n以下是当前 AI 员工的人设与口吻设定（怎么说话）："
+PERSONA_FOOTER = "</persona>"
+
+PLAYBOOK_HEADER = (
+    "<playbook>\n"
+    "以下是从实战纠偏中沉淀的业务应对规则与行为策略（遇到具体场景怎么做），"
+    "具体业务场景下优先遵循，但不得违背上方通用底线与安全红线："
 )
+PLAYBOOK_FOOTER = "</playbook>"
+
+SKILLS_HEADER = "<skills>\n以下是按需加载的多步骤业务流程 SOP 目录（命中场景先调用 read_skill）："
+SKILLS_FOOTER = "</skills>"
 
 BOSS_MEMORY_HEADER = (
     "<boss-memory>\n"
