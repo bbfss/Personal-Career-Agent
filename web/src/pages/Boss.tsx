@@ -1,7 +1,7 @@
 // 老板台：左侧按「要不要老板管」排序的会话，中间老板助理对话 / 招聘看板，右侧全局状态。
 // 老板助理的后端尚未接入：对话区先用现有数据生成简报和待处理卡片，输入框禁用。
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { AlignLeft, Banknote, Briefcase, CalendarDays, Check, ChevronRight, Circle, CircleChevronDown, CircleDot, Clock3, Crown, Hand, Loader2, MapPin, MessageSquare, Search, SquareCheck, Table2, Type, UserRound, type LucideIcon } from "lucide-react";
+import { AlignLeft, Briefcase, CalendarDays, Check, ChevronRight, Circle, CircleChevronDown, CircleDot, Clock3, Crown, Hand, Loader2, MapPin, MessageSquare, Search, SquareCheck, Table2, Type, UserRound, type LucideIcon } from "lucide-react";
 import { api, useConvStore, type AgentSummary, type Board as BoardData, type BoardRow, type ConversationItem } from "../core";
 import { Avatar, cx, errText, go, href, relTime, toast, useMinuteTick } from "../ui";
 
@@ -214,7 +214,6 @@ function Board({ agents, nameOf }: { agents?: AgentSummary[]; nameOf: (c: Conver
     { key: "stage", label: label("stage", "阶段"), icon: CircleChevronDown, w: 112, cell: (r) => <Pill text={txt(r.stage)} tone={STAGE_PILL[txt(r.stage)]} /> },
     { key: "place", label: "申请地点", icon: MapPin, w: 132, cell: (r) => [txt(r.meta.city), txt(r.meta.district)].filter(Boolean).join(" ") },
     { key: "job", label: label("intended_job", "意向岗位"), icon: Briefcase, w: 150, cell: (r) => txt(r.meta.intended_job) },
-    { key: "salary", label: "薪资", icon: Banknote, w: 150, cell: (r) => txt(r.salary) },
     { key: "shift", label: "班次", icon: Clock3, w: 96, cell: (r) => <Pill text={txt(r.meta.shift)} /> },
     { key: "iv", label: "面试时间", icon: CalendarDays, w: 150, cell: (r) => txt(r.meta.interview_at) },
     { key: "ivloc", label: "面试地点", icon: MapPin, w: 140, cell: (r) => txt(r.meta.interview_location) },

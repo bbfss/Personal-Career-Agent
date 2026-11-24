@@ -579,13 +579,11 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       .sort((a, b) => b.updated_at - a.updated_at);
   }
   if (p === "/api/board") {
-    const salaryFor = (want: string) => (want && jobs.find((j) => j.id === want || j.title === want || j.title.includes(want))?.salary) || null;
     return {
       schema,
       rows: [...contacts.entries()].map(([id, c]) => {
         const h = c.handoffs[c.handoffs.length - 1];
-        return { ...convRow(id, c), meta: c.meta, handoff: h ? { reason: h.reason, urgency: h.urgency, created_at: h.created_at } : null,
-          salary: salaryFor(String(c.meta.intended_job ?? "")) };
+        return { ...convRow(id, c), meta: c.meta, handoff: h ? { reason: h.reason, urgency: h.urgency, created_at: h.created_at } : null };
       }).sort((a, b) => b.updated_at - a.updated_at),
     };
   }

@@ -348,25 +348,17 @@ def create_app() -> FastAPI:
 
     @app.get("/api/board")
     def board():
-        """老板台总表：每位骑手一行，带会话状态、档案字段、最新未处理的转人工及意向岗位薪资。"""
+        """老板台总表：每位骑手一行，带会话状态、档案字段与最新未处理的转人工。"""
         docs = {d.id: d.meta for d in S.ws.clients()}
         handoffs: dict[str, dict] = {}
         for h in S.store.handoffs("open"):  # 按 id 倒序，保留每人最新一条
             handoffs.setdefault(h["contact_id"], h)
-        salary: dict[str, str] = {}
-        for d in S.ws.jobs():
-            for key in (d.id, d.meta.get("title")):
-                if key and d.meta.get("salary"):
-                    salary.setdefault(str(key), str(d.meta["salary"]))
         rows = []
         for c in S.store.conversations(None):
             meta = docs.get(c["contact_id"], {})
             h = handoffs.get(c["contact_id"])
-            want = str(meta.get("intended_job") or "")
-            pay = salary.get(want) or next((v for k, v in salary.items() if want and want in k), None)
             rows.append({**conv_item(c, meta, h is not None), "meta": meta,
-                         "handoff": {k: h[k] for k in ("reason", "urgency", "created_at")} if h else None,
-                         "salary": pay})
+                         "handoff": {k: h[k] for k in ("reason", "urgency", "created_at")} if h else None})
         return {"schema": S.ws.client_schema(), "rows": rows}
 
     # ---- 骑手档案 ----

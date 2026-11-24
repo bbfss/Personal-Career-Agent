@@ -49,7 +49,6 @@ export interface Contact {
 export interface BoardRow extends ConversationItem {
   meta: Record<string, unknown>;
   handoff: Pick<Handoff, "reason" | "urgency" | "created_at"> | null;
-  salary: string | null;
 }
 
 export interface Board { schema: FieldSpec[]; rows: BoardRow[] }
