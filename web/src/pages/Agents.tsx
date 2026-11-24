@@ -459,16 +459,17 @@ export function PersonaPicker({ value, onPick, placeholder = "选择人格" }: {
           })}
         </div>
       </div>
-      {hover && <PersonaPreview key={`${hover.id}@${hover.version}`} pick={hover} name={personas?.find((p) => p.id === hover.id)?.name ?? hover.id} />}
+      {hover && <PersonaPreview key={`${hover.id}@${hover.version}`} pick={hover} name={personas?.find((p) => p.id === hover.id)?.name ?? hover.id}
+        width={Math.min(440, window.innerWidth - (root.current?.getBoundingClientRect().left ?? 0) - 384 - 8 - 16)} />}
     </div>}
   </div>;
 }
 
-function PersonaPreview({ pick, name }: { pick: PersonaPick; name: string }) {
+function PersonaPreview({ pick, name, width }: { pick: PersonaPick; name: string; width: number }) {
   const [text, setText] = useState<PersonaText>();
   const [error, setError] = useState("");
   useEffect(() => { loadPersona(pick.id, pick.version).then(setText).catch((e) => setError(errText(e))); }, [pick.id, pick.version]);
-  return <aside className="persona-preview" aria-label={`${name} ${pick.version} 预览`}>
+  return <aside className="persona-preview" style={{ width }} aria-label={`${name} ${pick.version} 预览`}>
     <p className="mb-3 flex items-center gap-2 font-medium">{name}<span className="version-chip">{pick.version}</span></p>
     {error ? <p className="text-danger">{error}</p> : !text ? <Spinner /> : <>
       <h4 className="persona-preview-title">人设</h4>
