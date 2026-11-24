@@ -1,9 +1,9 @@
 // 老板台：左侧按「要不要老板管」排序的会话，中间老板助理对话 / 招聘看板，右侧全局状态。
 // 老板助理的后端尚未接入：对话区先用现有数据生成简报和待处理卡片，输入框禁用。
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { AlignLeft, Briefcase, CalendarDays, Check, ChevronRight, Circle, CircleChevronDown, CircleDot, Clock3, Crown, Hand, Loader2, MapPin, MessageSquare, Search, SquareCheck, Table2, Type, UserRound, type LucideIcon } from "lucide-react";
-import { api, useConvStore, type AgentSummary, type Board as BoardData, type BoardRow, type ConversationItem } from "../core";
-import { Avatar, cx, errText, go, href, relTime, toast, useMinuteTick } from "../ui";
+import { AlignLeft, CalendarDays, Check, ChevronRight, Circle, CircleChevronDown, CircleDot, Clock3, Crown, Hand, Hash, Loader2, MessageSquare, Search, SquareCheck, Table2, Tags, Type, UserRound, type LucideIcon } from "lucide-react";
+import { api, useConvStore, type AgentSummary, type Board as BoardData, type BoardRow, type ConversationItem, type FieldSpec } from "../core";
+import { Avatar, channelLabel, cx, errText, go, href, relTime, toast, useMinuteTick } from "../ui";
 
 const STAGES = ["新线索", "沟通中", "已推荐岗位", "待面试", "已入职", "不合适", "流失"];
 const DONE_STAGES = new Set(["不合适", "流失"]);
@@ -187,6 +187,26 @@ const Tick = ({ v }: { v: unknown }) => v === true || v === false
 
 type Col = { key: string; label: string; icon: LucideIcon; w: number; cell: (r: BoardRow) => ReactNode; title?: (r: BoardRow) => string };
 
+// 档案字段自动成列：_schema.yaml 加字段，表里就多一列。编号和称呼已在首列。
+const HIDDEN_FIELDS = new Set(["id", "name"]);
+const FIELD_LOOK: Record<FieldSpec["type"], { icon: LucideIcon; w: number }> = {
+  string: { icon: AlignLeft, w: 140 }, int: { icon: Hash, w: 72 }, bool: { icon: SquareCheck, w: 96 },
+  enum: { icon: CircleChevronDown, w: 112 }, list: { icon: Tags, w: 160 }, date: { icon: CalendarDays, w: 120 },
+};
+const FIELD_W: Record<string, number> = { address: 180, phone: 128, interview_at: 150, interview_location: 150, intended_job: 150 };
+function fieldCol(f: FieldSpec): Col {
+  const look = FIELD_LOOK[f.type] ?? FIELD_LOOK.string;
+  const val = (r: BoardRow) => (f.name === "stage" ? r.stage || r.meta.stage : f.name === "channel" ? channelLabel(r.channel) : r.meta[f.name]);
+  const cell = (r: BoardRow): ReactNode => {
+    const v = val(r);
+    if (f.type === "bool") return <Tick v={v} />;
+    if (f.type === "enum") return <Pill text={txt(v)} tone={f.name === "stage" ? STAGE_PILL[txt(v)] : undefined} />;
+    if (f.type === "list" && Array.isArray(v)) return <span className="flex gap-1">{v.map((t) => <Pill key={String(t)} text={String(t)} />)}</span>;
+    return txt(v);
+  };
+  return { key: f.name, label: f.label, icon: look.icon, w: FIELD_W[f.name] ?? look.w, cell, title: f.type === "string" ? (r) => txt(val(r)) : undefined };
+}
+
 function Board({ agents, nameOf }: { agents?: AgentSummary[]; nameOf: (c: ConversationItem) => string }) {
   const convs = useConvStore((s) => s.convs);
   const [data, setData] = useState<BoardData>();
@@ -195,7 +215,6 @@ function Board({ agents, nameOf }: { agents?: AgentSummary[]; nameOf: (c: Conver
   const [agent, setAgent] = useState<string | null>(null);
   const [q, setQ] = useState("");
   useEffect(() => { api.board().then((d) => { setData(d); setError(""); }).catch((e) => setError(errText(e))); }, [convs]);
-  const label = (name: string, fallback: string) => data?.schema.find((f) => f.name === name)?.label ?? fallback;
   const avatarOf = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a.avatar])), [agents]);
   const rows = useMemo(() => {
     const kw = q.trim().toLowerCase();
@@ -211,17 +230,8 @@ function Board({ agents, nameOf }: { agents?: AgentSummary[]; nameOf: (c: Conver
     { key: "note", label: "说明", icon: AlignLeft, w: 300, title: (r) => r.handoff?.reason ?? r.last_text,
       cell: (r) => r.handoff ? <>{r.handoff.urgency === "high" && <span className="mr-1.5 font-medium text-danger">紧急</span>}{r.handoff.reason}</>
         : <span className="text-muted">{r.last_role === "agent" ? "AI：" : r.last_role === "customer" ? "骑手：" : ""}{r.last_text}</span> },
-    { key: "stage", label: label("stage", "阶段"), icon: CircleChevronDown, w: 112, cell: (r) => <Pill text={txt(r.stage)} tone={STAGE_PILL[txt(r.stage)]} /> },
-    { key: "place", label: "申请地点", icon: MapPin, w: 132, cell: (r) => [txt(r.meta.city), txt(r.meta.district)].filter(Boolean).join(" ") },
-    { key: "job", label: label("intended_job", "意向岗位"), icon: Briefcase, w: 150, cell: (r) => txt(r.meta.intended_job) },
-    { key: "shift", label: "班次", icon: Clock3, w: 96, cell: (r) => <Pill text={txt(r.meta.shift)} /> },
-    { key: "iv", label: "面试时间", icon: CalendarDays, w: 150, cell: (r) => txt(r.meta.interview_at) },
-    { key: "ivloc", label: "面试地点", icon: MapPin, w: 140, cell: (r) => txt(r.meta.interview_location) },
-    { key: "ebike", label: "电动车", icon: SquareCheck, w: 84, cell: (r) => <Tick v={r.meta.has_ebike} /> },
-    { key: "cert", label: "健康证", icon: SquareCheck, w: 84, cell: (r) => <Tick v={r.meta.health_cert} /> },
-    { key: "exp", label: label("experience", "跑单经验"), icon: AlignLeft, w: 140, cell: (r) => txt(r.meta.experience) },
+    ...(data?.schema ?? []).filter((f) => !HIDDEN_FIELDS.has(f.name)).map(fieldCol),
     { key: "agent", label: "负责员工", icon: UserRound, w: 140, cell: (r) => <span className="flex items-center gap-1.5"><Avatar name={nameOf(r)} image={avatarOf.get(r.agent_id ?? "default")} size={18} /><span className="truncate">{nameOf(r)}</span></span> },
-    { key: "next", label: label("next_followup", "下次跟进"), icon: CalendarDays, w: 120, cell: (r) => txt(r.meta.next_followup) },
     { key: "at", label: "更新时间", icon: Clock3, w: 112, cell: (r) => <span className="text-muted">{relTime(r.updated_at)}</span> },
   ];
   const views = [["all", "全部", data?.rows.length], ["need", "需要你", need], ["active", "AI 处理中"], ["done", "已解决"]] as const;
