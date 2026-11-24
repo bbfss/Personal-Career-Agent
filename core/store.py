@@ -20,8 +20,10 @@ CREATE TABLE IF NOT EXISTS conversations (
   status           TEXT NOT NULL DEFAULT 'bot',-- bot（AI 接待）/ human（已转人工）/ resolved
   unread           INTEGER NOT NULL DEFAULT 0,
   updated_at       REAL NOT NULL,
-  agent_id         TEXT,                       -- 负责的 AI 员工（workspace/agents/<id>）；NULL = default 员工
-  prompt_baselines TEXT                        -- JSON：{key: frozen_snapshot}，供静态头基线与增量更新复用
+  agent_id           TEXT,                       -- 负责的 AI 员工（workspace/agents/<id>）；NULL = default 员工
+  prompt_baselines   TEXT,                       -- JSON：{key: frozen_snapshot}，供静态头基线与增量更新复用
+  compacted_summary  TEXT,                       -- 长会话锚定式滚动压缩摘要（供 messages[1] 注入）
+  compacted_until_id INTEGER NOT NULL DEFAULT 0  -- 已纳入压缩摘要的最后一条消息 id
 );
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +74,12 @@ class Store:
             changed = True
         if "prompt_baselines" not in cols:
             self._db.execute("ALTER TABLE conversations ADD COLUMN prompt_baselines TEXT")
+            changed = True
+        if "compacted_summary" not in cols:
+            self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_summary TEXT")
+            changed = True
+        if "compacted_until_id" not in cols:
+            self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_until_id INTEGER NOT NULL DEFAULT 0")
             changed = True
         if changed:
             self._db.commit()
@@ -167,6 +175,40 @@ class Store:
             )
             self._db.commit()
             return frozen
+
+    def set_prompt_baseline(self, contact_id: str, key: str, snapshot: Any) -> Any:
+        """显式覆盖刷新会话 baseline 快照（如长会话压缩成功后将累积增量吸收进新基线）。"""
+        with self._lock:
+            self.ensure_conversation(contact_id)
+            data = self._read_baselines_unlocked(contact_id)
+            frozen = json.loads(json.dumps(snapshot, ensure_ascii=False, default=str))
+            data[key] = frozen
+            self._db.execute(
+                "UPDATE conversations SET prompt_baselines=? WHERE contact_id=?",
+                (json.dumps(data, ensure_ascii=False), contact_id),
+            )
+            self._db.commit()
+            return frozen
+
+    # ---- 长会话压缩摘要持久化 ----
+    def get_compaction(self, contact_id: str) -> tuple[str, int]:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT compacted_summary, compacted_until_id FROM conversations WHERE contact_id=?",
+                (contact_id,),
+            ).fetchone()
+        if not row:
+            return "", 0
+        return (row["compacted_summary"] or ""), int(row["compacted_until_id"] or 0)
+
+    def save_compaction(self, contact_id: str, summary: str, until_id: int) -> None:
+        with self._lock:
+            self.ensure_conversation(contact_id)
+            self._db.execute(
+                "UPDATE conversations SET compacted_summary=?, compacted_until_id=? WHERE contact_id=?",
+                (str(summary), int(until_id), contact_id),
+            )
+            self._db.commit()
 
     def thread_info(self, contact_id: str) -> tuple[float | None, dict | None]:
         with self._lock:
@@ -266,6 +308,19 @@ class Store:
         with self._lock:
             rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
         return [self._row(r) for r in reversed(rows)]
+
+    def messages_after(self, contact_id: str, after_id: int = 0, limit: int | None = None) -> list[dict]:
+        """按 id ASC 返回 id > after_id 的可见消息；若传入 limit 则取最新 limit 条并保持升序。"""
+        sql = f"SELECT * FROM messages WHERE contact_id=? AND {VISIBLE_MESSAGES} AND id>?"
+        args: tuple[Any, ...] = (contact_id, int(after_id or 0))
+        with self._lock:
+            if limit is None:
+                rows = self._db.execute(sql + " ORDER BY id ASC", args).fetchall()
+                return [self._row(r) for r in rows]
+            if limit <= 0:
+                return []
+            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, int(limit))).fetchall()
+            return [self._row(r) for r in reversed(rows)]
 
     def search_messages(self, query: str, contact_id: str | None = None, limit: int = 20) -> list[dict]:
         """按关键词（空格分隔，全部命中）搜索文字消息，新到旧。"""
