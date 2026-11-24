@@ -45,10 +45,6 @@ export const channelLabel = (c: string) => CHANNEL[c] ?? c;
 export const previewText = (m: { kind: string; text: string; meta: Record<string, any> }) =>
   m.kind === "file" ? `[文件] ${m.meta?.name ?? m.text}` : m.text;
 
-/** 桌面端可先于后端更新，忽略旧服务返回的备注记录。 */
-export const isLegacyNote = (kind: string | null, meta?: Message["meta"]) =>
-  kind === "note" || (kind === "event" && meta?.event === "note");
-
 // ---------------------------------------------------------------- 气泡分组
 
 export type ThreadItem =

@@ -46,6 +46,13 @@ export interface Contact {
   last_ai?: { agent_id?: string; provider?: string; model?: string; lora?: string } | null;
 }
 
+export interface BoardRow extends ConversationItem {
+  meta: Record<string, unknown>;
+  handoff: Pick<Handoff, "reason" | "urgency" | "created_at"> | null;
+}
+
+export interface Board { schema: FieldSpec[]; rows: BoardRow[] }
+
 export interface FileMeta { path: string; name: string; size: number; url: string }
 
 export interface Message {
@@ -118,22 +125,207 @@ export interface ToolDef {
 
 export interface ToolResult { ok: boolean; result?: unknown; error?: string }
 
+export type DpoFormat = "trl" | "llamafactory" | "mlx";
+export type AnnotationSource = "selection" | "message" | "draft_edit";
+
+export interface AnnotationSpanEdit {
+  message_id: number;
+  start: number;
+  end: number;
+  quote: string;
+  replacement: string | null;
+  comment?: string | null;
+}
+
+export interface AnnotationTurnEdit {
+  message_id: null;
+  bubbles: string[];
+  comment?: string | null;
+}
+
+export type AnnotationEdit = AnnotationSpanEdit | AnnotationTurnEdit;
+
+export interface AnnotationSample {
+  v: number;
+  context: { role: string; content: string }[];
+  rejected: string;
+  chosen: string | null;
+  comment?: string;
+  edit_ratio: number;
+  tool_trace: { name: string; arguments: Record<string, unknown>; ok: boolean; result?: unknown }[];
+  redaction: Record<string, number>;
+}
+
+export interface Annotation {
+  id: number;
+  contact_id: string;
+  turn_key: string;
+  message_ids: number[];
+  source: AnnotationSource;
+  edits: AnnotationEdit[];
+  comment: string;
+  has_rewrite: boolean;
+  dpo_eligible: boolean;
+  ineligible_reason: string | null;
+  sample: AnnotationSample;
+  sample_sha: string;
+  agent_id: string | null;
+  persona_id: string | null;
+  persona_version: string | null;
+  provider: string | null;
+  model: string | null;
+  base_model: string | null;
+  lora: string | null;
+  prompt_sha: string | null;
+  dream_status: string;
+  dream_run_id: number | null;
+  attribution: Record<string, unknown> | null;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
 export type ServerEvent =
   | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
+  | { type: "persona"; persona_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }
   | { type: "skill"; skill_id: string; deleted?: boolean; contact_id?: never }
   | { type: "message"; message: Message; unread?: number }
+  | { type: "annotation"; contact_id: string; annotation?: Annotation; deleted?: number }
   | { type: "agent_turn"; contact_id: string; active: boolean }
   | { type: "conversation"; contact_id: string; status?: ConvStatus; unread?: number; agent_id?: string | null; [k: string]: unknown }
   /** 新建转人工带 handoff；人工切换会话状态后后端关闭全部未处理请求，发 resolved: true */
   | { type: "handoff"; contact_id?: string; handoff?: Handoff & { contact_id: string }; resolved?: boolean; [k: string]: unknown }
-  | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown };
+  | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown }
+  | { type: "dream"; persona_id: string; run_id: number; status: string; proposal_id?: number; contact_id?: never }
+  | { type: "boss_alert"; proposal_id: number; persona_id: string; acked?: boolean; contact_id?: never };
+
+// ---------------------------------------------------------------- Dreaming 标注整理
+
+export interface DreamSettings {
+  provider: string | null;
+  model: string | null;
+  temperature: number;
+  effective: { provider: string | null; model: string | null; usable: boolean };
+}
+export type DreamSettingsPatch = { provider?: string | null; model?: string | null; temperature?: number | null };
+
+export type DreamRunStatus = "queued" | "attributing" | "merging" | "done" | "no_change" | "failed";
+export interface DreamRunCounts {
+  total: number; attributed: number; unattributable: number; covered: number; clues: number; expired: number;
+  proposals: number; feedback_proposals: number; example_proposals: number; boss_alerts: number;
+}
+export interface DreamRun {
+  id: number;
+  persona_id: string;
+  base_version: string;
+  status: DreamRunStatus;
+  trigger: string;
+  annotation_ids: number[];
+  counts: DreamRunCounts;
+  provider: string | null;
+  model: string | null;
+  error: string | null;
+  started_at: number;
+  finished_at: number | null;
+}
+
+export type DreamTarget = "persona_style" | "playbook_rule" | "skill_sop" | "wiki_fact" | "example";
+export interface DreamEvidence { from: "rejected" | "chosen" | "comment"; quote: string }
+export interface DreamAttribution {
+  verdict: string;
+  target: DreamTarget | null;
+  reason_code: string | null;
+  confidence: number | null;
+  observed_error: string;
+  evidence: DreamEvidence[];
+  gate_failed: string | null;
+  gate_note: string | null;
+  sensitive: boolean;
+  data_source_issue: boolean;
+  explicit: boolean;
+  payload: Record<string, unknown>;
+}
+export interface DreamRunItem {
+  annotation_id: number;
+  contact_id: string;
+  contact_hash: string;
+  source: AnnotationSource;
+  rejected: string;
+  chosen: string | null;
+  comment: string;
+  edit_ratio: number;
+  dream_status: string;
+  attribution: DreamAttribution | null;
+  proposal_ids: number[];
+}
+export interface DreamRunDetail extends DreamRun { items: DreamRunItem[] }
+
+export type DreamCategory = "feedback" | "example";
+export type DreamProposalStatus = "open" | "accepted" | "reverted" | "rejected" | "stale";
+export interface DreamProposal {
+  id: number;
+  run_id: number;
+  persona_id: string;
+  persona_version: string;
+  category: DreamCategory;
+  target: DreamTarget;
+  target_ref: string | null;
+  title: string;
+  rationale: string;
+  base_sha: string | null;
+  before_text: string | null;
+  after_text: string | null;
+  payload: Record<string, unknown>;
+  applied_patch: Record<string, unknown> | null;
+  signature: string;
+  sensitive: boolean;
+  source_annotation_ids: number[];
+  status: DreamProposalStatus;
+  decided_at: number | null;
+  decision_note: string | null;
+  applied_ref: string | null;
+  reverted_at: number | null;
+  revert_note: string | null;
+  boss_notified: boolean;
+  boss_ack_at: number | null;
+  created_at: number;
+}
+export interface DreamAcceptAll {
+  accepted: DreamProposal[];
+  skipped: { proposal_id: number; title: string; target: DreamTarget; reason: "sensitive" | "manual_required" }[];
+  failed: { proposal_id: number; title: string; target: DreamTarget; error: string }[];
+}
+
+export interface BossAlert {
+  id: number;
+  proposal_id: number;
+  run_id: number;
+  persona_id: string;
+  persona_name: string;
+  persona_version: string;
+  target: DreamTarget;
+  target_ref: string | null;
+  title: string;
+  rationale: string;
+  data_source_issue: boolean;
+  tool_name: string | null;
+  sensitive: boolean;
+  before_text: string | null;
+  after_text: string | null;
+  status: DreamProposalStatus;
+  boss_ack_at: number | null;
+  source_annotation_ids: number[];
+  created_at: number;
+}
 
 export interface AgentModel {
   provider: string | null;
   model: string | null;
   lora: string | null;
   temperature: number | null;
+  embedding?: string | null;
 }
 
 export interface AgentSettings {
@@ -142,6 +334,9 @@ export interface AgentSettings {
   enabled: boolean;
   description: string;
   default: boolean;
+  /** 引用人格库中的人格与固定版本 */
+  persona_id: string | null;
+  persona_version: string | null;
   model: AgentModel;
   tools: string[];
   skills: string[] | null;
@@ -150,8 +345,27 @@ export interface AgentSettings {
 
 export interface AgentSummary extends AgentSettings {
   id: string;
+  persona_name: string | null;
   conversations: number;
 }
+
+export interface PersonaUser { id: string; name: string; avatar: string; version: string | null }
+
+export interface PersonaSummary {
+  id: string;
+  name: string;
+  description: string;
+  versions: string[];
+  users: PersonaUser[];
+}
+
+export interface Persona extends PersonaSummary {
+  version: string;
+  persona: string;
+  playbook: string;
+}
+
+export type PersonaCreate = { name: string; description?: string; id?: string; from?: { id: string; version?: string }; persona?: string; playbook?: string };
 
 export interface Agent extends AgentSummary {
   persona: string;
@@ -165,8 +379,11 @@ export type AgentCreate = AgentPatch & { name: string; id?: string; copy_from?: 
 
 export interface ModelLora { name: string; label: string; base?: string }
 
+export type ModelKind = "local" | "remote";
+
 export interface ModelSettings {
   label: string;
+  kind: ModelKind;
   base_url: string;
   model: string;
   supports_lora: boolean;
@@ -188,6 +405,41 @@ export type ModelPatch = Partial<Omit<ModelSettings, "loras"> & Pick<ModelServic
   api_key?: string | null;
 };
 export type ModelCreate = ModelPatch & { id?: string };
+
+export type EmbeddingKind = ModelKind;
+
+export interface EmbeddingSettings {
+  label: string;
+  kind: EmbeddingKind;
+  backend: string;
+  base_url: string;
+  model: string;
+  dimensions: number | null;
+  api_key_env?: string | null;
+  enabled: boolean;
+}
+
+export interface EmbeddingService extends EmbeddingSettings {
+  id: string;
+  key_configured: boolean;
+  key_source: "secrets" | "env" | "none";
+  active: boolean;
+  usable: boolean;
+  available: boolean;
+  virtual: boolean;
+}
+
+export type EmbeddingPatch = Partial<EmbeddingSettings> & { api_key?: string | null };
+export type EmbeddingCreate = EmbeddingPatch & { id?: string };
+
+export interface EmbeddingTest {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  backend: string;
+  dimensions: number | null;
+  error?: string;
+}
 
 export interface ModelTest {
   ok: boolean;

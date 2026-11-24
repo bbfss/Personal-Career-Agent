@@ -1,4 +1,4 @@
-# 骑手候选人（客户）字段定义：控制台右侧栏按这里渲染，contact_profile 工具按这里校验修改。
+# 骑手候选人（客户）字段定义：控制台右侧栏按这里渲染，update_rider_profile 工具按这里校验修改。
 # type: string / int / bool / enum / list / date；editable=false 的字段只读（AI 和人工都不能通过工具改）。
 fields:
   - {name: id, label: 编号, type: string, editable: false}

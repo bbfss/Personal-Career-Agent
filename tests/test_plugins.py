@@ -15,7 +15,7 @@ import yaml
 from fastapi.testclient import TestClient
 
 from core import oauth
-from core.agent import tools_for
+from core.agent_loop import tools_for
 from core.server import create_app
 from core.tools import ToolContext
 
@@ -66,14 +66,14 @@ def test_example_plugins_and_visibility(client, workspace):
     assert {p: catalog[p]["status"] for p in ("google-calendar", "gmail", "outlook", "feishu", "wecom")} == {
         p: "needs_auth" for p in ("google-calendar", "gmail", "outlook", "feishu", "wecom")
     }
-    assert len(tool_names(client)) == 10
+    assert len(tool_names(client)) == 11
     assert catalog["knowledge"]["tools"][0].keys() == {"name", "description", "writes", "parameters", "available"}
     for pid, count in (("google-calendar", 3), ("outlook", 4), ("gmail", 2)):
         declared = catalog[pid]["tools"]
         assert len(declared) == count and all(not tool["available"] for tool in declared)
         assert {tool["name"] for tool in declared}.isdisjoint(tool_names(client))
     assert {t["name"] for t in catalog["riders"]["tools"]} == {
-        "contact_profile", "schedule_interview", "check_job_available",
+        "get_rider_profile", "update_rider_profile", "schedule_interview", "check_job_available",
     }
     assert {t["name"] for t in catalog["messaging"]["tools"]} == {
         "send_message", "send_file", "send_map_location", "search_chat_history",

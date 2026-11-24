@@ -1,0 +1,33 @@
+# Embedding 向量服务（支持本地与在线模型自由切换）。API key 不写在这里：界面填写的存 data/secrets.json，或用 api_key_env 指定环境变量。
+active: local-bge-small-zh
+embeddings:
+  # 本地 ONNX CPU 轻量推理（需安装 fastembed：pip install fastembed）
+  - id: local-bge-small-zh
+    label: 本地 ONNX（BGE Small 中文）
+    kind: local
+    backend: fastembed
+    base_url: ''
+    model: BAAI/bge-small-zh-v1.5
+    api_key_env: null
+    dimensions: null
+    enabled: true
+  # id=env：base_url / model 留空时取环境变量 EMBEDDING_BASE_URL / EMBEDDING_MODEL
+  - id: env
+    label: 环境变量 EMBEDDING_*
+    kind: remote
+    backend: openai
+    base_url: ''
+    model: ''
+    api_key_env: EMBEDDING_API_KEY
+    dimensions: null
+    enabled: true
+  # 在线 OpenAI 兼容服务示例（SiliconFlow BGE-M3）；配置好 API key 后把 enabled 设为 true 或直接激活切换
+  - id: siliconflow-bge-m3
+    label: SiliconFlow（BGE-M3）
+    kind: remote
+    backend: openai
+    base_url: https://api.siliconflow.cn/v1
+    model: BAAI/bge-m3
+    api_key_env: SILICONFLOW_API_KEY
+    dimensions: null
+    enabled: false

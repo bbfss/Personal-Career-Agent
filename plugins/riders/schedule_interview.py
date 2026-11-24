@@ -16,7 +16,7 @@ from .._common import resolve_cid
         "双方已确认面试、到站或到店办理入职的日期和地点时，用来登记或改约。"
         "日期和时段按站点当地时间，具体时间未知时可留空。"
         "目前只写入本地骑手档案的预约时间、地点、下次跟进日期和正文变更记录。"
-        "还在询问空档或等待确认时先沟通，通知骑手用 send_message，单纯设置提醒用 contact_profile。"
+        "还在询问空档或等待确认时先沟通，通知骑手用 send_message，单纯设置提醒用 update_rider_profile。"
     ),
     parameters={
         "type": "object",

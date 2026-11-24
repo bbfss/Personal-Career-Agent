@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -13,20 +14,30 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+log = logging.getLogger(__name__)
+
+
+class RevisionConflictError(RuntimeError):
+    """乐观锁版本号冲突。"""
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
-  contact_id   TEXT PRIMARY KEY,           -- = workspace/clients/<id>.md 的 id
-  channel      TEXT NOT NULL DEFAULT 'web',-- web / feishu / qq / wechat …
-  status       TEXT NOT NULL DEFAULT 'bot',-- bot（AI 接待）/ human（已转人工）/ resolved
-  unread       INTEGER NOT NULL DEFAULT 0,
-  updated_at   REAL NOT NULL,
-  agent_id     TEXT                        -- 负责的 AI 员工（workspace/agents/<id>）；NULL = default 员工
+  contact_id       TEXT PRIMARY KEY,           -- = workspace/clients/<id>.md 的 id
+  channel          TEXT NOT NULL DEFAULT 'web',-- web / feishu / qq / wechat …
+  status           TEXT NOT NULL DEFAULT 'bot',-- bot（AI 接待）/ human（已转人工）/ resolved
+  unread           INTEGER NOT NULL DEFAULT 0,
+  updated_at       REAL NOT NULL,
+  agent_id           TEXT,                       -- 负责的 AI 员工（workspace/agents/<id>）；NULL = default 员工
+  prompt_baselines   TEXT,                       -- JSON：{key: frozen_snapshot}，供静态头基线与增量更新复用
+  compacted_summary  TEXT,                       -- 长会话锚定式滚动压缩摘要（供 messages[1] 注入）
+  compacted_until_id INTEGER NOT NULL DEFAULT 0  -- 已纳入压缩摘要的最后一条消息 id
 );
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id  TEXT NOT NULL,
   role        TEXT NOT NULL,               -- customer / agent（AI）/ human（人工客服）/ system
-  kind        TEXT NOT NULL DEFAULT 'text',-- text / file / event
+  kind        TEXT NOT NULL DEFAULT 'text',-- text / file / location / event
   text        TEXT NOT NULL DEFAULT '',
   meta        TEXT NOT NULL DEFAULT '{}',  -- JSON：file 路径、工具调用、handoff 原因等
   created_at  REAL NOT NULL
@@ -41,9 +52,83 @@ CREATE TABLE IF NOT EXISTS handoffs (
   created_at  REAL NOT NULL,
   resolved_at REAL
 );
+CREATE TABLE IF NOT EXISTS annotations (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  contact_id      TEXT NOT NULL,
+  turn_key        TEXT NOT NULL,             -- meta.turn_id | legacy:<首条id> | draft:<draft_id>
+  message_ids     TEXT NOT NULL,             -- JSON [int]：本轮气泡（draft_edit 时为人工发出的消息）
+  source          TEXT NOT NULL,             -- selection | message | draft_edit
+  edits           TEXT NOT NULL DEFAULT '[]',-- JSON：人工原始输入（可编辑，未脱敏）
+  comment         TEXT NOT NULL DEFAULT '',  -- 整轮批注
+  has_rewrite     INTEGER NOT NULL DEFAULT 0,
+  dpo_eligible    INTEGER NOT NULL DEFAULT 0,
+  ineligible_reason TEXT,                    -- no_rewrite | same_as_rejected | context_not_user_last | unsafe_text | turn_incomplete
+  sample          TEXT NOT NULL,             -- JSON：脱敏冻结快照，每次编辑时重新生成
+  sample_sha      TEXT NOT NULL,             -- sha(context+chosen)，导出去重用
+  agent_id TEXT, persona_id TEXT, persona_version TEXT,
+  provider TEXT, model TEXT, base_model TEXT, lora TEXT, prompt_sha TEXT,
+  dream_status    TEXT NOT NULL DEFAULT 'pending',
+  dream_run_id    INTEGER,
+  attribution     TEXT,
+  revision        INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL, updated_at REAL NOT NULL, deleted_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_annotation_turn
+  ON annotations(contact_id, turn_key) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_annotation_dream ON annotations(persona_id, dream_status);
+CREATE TABLE IF NOT EXISTS ai_drafts (
+  id TEXT PRIMARY KEY, contact_id TEXT NOT NULL, text TEXT NOT NULL,
+  sample TEXT NOT NULL, last_customer_id INTEGER, meta TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL, consumed_at REAL
+);
+CREATE TABLE IF NOT EXISTS dream_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  persona_id TEXT NOT NULL,
+  base_version TEXT NOT NULL,
+  status TEXT NOT NULL,      -- queued|attributing|merging|done|no_change|failed
+  trigger TEXT NOT NULL,     -- manual | nightly
+  annotation_ids TEXT NOT NULL DEFAULT '[]',
+  counts TEXT NOT NULL DEFAULT '{}',
+  provider TEXT,
+  model TEXT,
+  error TEXT,
+  started_at REAL NOT NULL,
+  finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_dream_runs_persona ON dream_runs(persona_id, id DESC);
+CREATE TABLE IF NOT EXISTS dream_proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  persona_id TEXT NOT NULL,
+  persona_version TEXT NOT NULL,
+  category TEXT NOT NULL,    -- feedback | example
+  target TEXT NOT NULL,      -- persona_style | playbook_rule | skill_sop | wiki_fact | example
+  target_ref TEXT,
+  title TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  base_sha TEXT,
+  before_text TEXT,
+  after_text TEXT,
+  payload TEXT NOT NULL DEFAULT '{}',
+  applied_patch TEXT,
+  signature TEXT NOT NULL,
+  sensitive INTEGER NOT NULL DEFAULT 0,
+  source_annotation_ids TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'open', -- open|accepted|reverted|rejected|stale
+  decided_at REAL,
+  decision_note TEXT,
+  applied_ref TEXT,
+  reverted_at REAL,
+  revert_note TEXT,
+  boss_notified INTEGER NOT NULL DEFAULT 0,
+  boss_ack_at REAL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dream_proposals_persona ON dream_proposals(persona_id, category, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_dream_proposals_run ON dream_proposals(run_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_dream_proposals_sig ON dream_proposals(persona_id, signature);
+CREATE INDEX IF NOT EXISTS idx_dream_proposals_boss ON dream_proposals(boss_notified, boss_ack_at, status);
 """
-
-VISIBLE_MESSAGES = "kind != 'note' AND (kind != 'event' OR json_extract(meta, '$.event') IS NOT 'note')"
 
 
 class Store:
@@ -63,10 +148,40 @@ class Store:
             self._migrate()
 
     def _migrate(self) -> None:
-        """旧库补列：CREATE TABLE IF NOT EXISTS 不会给已有表加列。"""
+        """旧库补列与按 PRAGMA user_version 执行一次性版本迁移。"""
         cols = {r["name"] for r in self._db.execute("PRAGMA table_info(conversations)")}
+        changed = False
         if "agent_id" not in cols:
             self._db.execute("ALTER TABLE conversations ADD COLUMN agent_id TEXT")
+            changed = True
+        if "prompt_baselines" not in cols:
+            self._db.execute("ALTER TABLE conversations ADD COLUMN prompt_baselines TEXT")
+            changed = True
+        if "compacted_summary" not in cols:
+            self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_summary TEXT")
+            changed = True
+        if "compacted_until_id" not in cols:
+            self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_until_id INTEGER NOT NULL DEFAULT 0")
+            changed = True
+        if changed:
+            self._db.commit()
+
+        ver = int(self._db.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if ver < 1:
+            cur = self._db.execute(
+                "DELETE FROM messages WHERE kind='note' OR (kind='event' AND json_extract(meta, '$.event')='note')"
+            )
+            if cur.rowcount:
+                log.info("迁移清理旧内部备注消息 %d 条", cur.rowcount)
+            self._db.execute("PRAGMA user_version = 1")
+            self._db.commit()
+            ver = 1
+        if ver < 2:
+            self._db.execute("PRAGMA user_version = 2")
+            self._db.commit()
+            ver = 2
+        if ver < 3:
+            self._db.execute("PRAGMA user_version = 3")
             self._db.commit()
 
     # ---- 事件 ----
@@ -105,7 +220,7 @@ class Store:
                "COALESCE(m.created_at, c.updated_at) AS updated_at, "
                "m.text AS last_text, m.role AS last_role, m.kind AS last_kind FROM conversations c "
                "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages "
-               "WHERE contact_id=c.contact_id AND kind NOT IN ('event', 'note'))")
+               "WHERE contact_id=c.contact_id AND kind != 'event')")
         args: tuple = ()
         if status:
             sql += " WHERE c.status=?"
@@ -121,19 +236,89 @@ class Store:
         self._control_versions[contact_id] = self.turn_version(contact_id) + 1
 
     def delete_contact(self, contact_id: str) -> None:
+        # 保留已脱敏冻结的 annotations 样本供 DPO 与 Dreaming 溯源，仅清理未使用的临时 ai_drafts
         with self._lock, self._db:
             self._invalidate_turn(contact_id)
             self._db.execute("DELETE FROM handoffs WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM messages WHERE contact_id=?", (contact_id,))
+            self._db.execute("DELETE FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL", (contact_id,))
             self._db.execute("DELETE FROM conversations WHERE contact_id=?", (contact_id,))
+
+    # ---- Prompt 静态基线（会话级冻结快照，绝不覆写） ----
+    def _read_baselines_unlocked(self, contact_id: str) -> dict[str, Any]:
+        row = self._db.execute(
+            "SELECT prompt_baselines FROM conversations WHERE contact_id=?",
+            (contact_id,),
+        ).fetchone()
+        if not row or not row["prompt_baselines"]:
+            return {}
+        try:
+            data = json.loads(row["prompt_baselines"])
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def get_prompt_baseline(self, contact_id: str, key: str) -> Any:
+        with self._lock:
+            return self._read_baselines_unlocked(contact_id).get(key)
+
+    def ensure_prompt_baseline(self, contact_id: str, key: str, snapshot: Any) -> Any:
+        """原子冻结会话首个 baseline 快照；若该 key 已有基线则直接返回旧基线，绝不覆盖。"""
+        with self._lock:
+            self.ensure_conversation(contact_id)
+            data = self._read_baselines_unlocked(contact_id)
+            if key in data:
+                return data[key]
+            frozen = json.loads(json.dumps(snapshot, ensure_ascii=False, default=str))
+            data[key] = frozen
+            self._db.execute(
+                "UPDATE conversations SET prompt_baselines=? WHERE contact_id=?",
+                (json.dumps(data, ensure_ascii=False), contact_id),
+            )
+            self._db.commit()
+            return frozen
+
+    def set_prompt_baseline(self, contact_id: str, key: str, snapshot: Any) -> Any:
+        """显式覆盖刷新会话 baseline 快照（如长会话压缩成功后将累积增量吸收进新基线）。"""
+        with self._lock:
+            self.ensure_conversation(contact_id)
+            data = self._read_baselines_unlocked(contact_id)
+            frozen = json.loads(json.dumps(snapshot, ensure_ascii=False, default=str))
+            data[key] = frozen
+            self._db.execute(
+                "UPDATE conversations SET prompt_baselines=? WHERE contact_id=?",
+                (json.dumps(data, ensure_ascii=False), contact_id),
+            )
+            self._db.commit()
+            return frozen
+
+    # ---- 长会话压缩摘要持久化 ----
+    def get_compaction(self, contact_id: str) -> tuple[str, int]:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT compacted_summary, compacted_until_id FROM conversations WHERE contact_id=?",
+                (contact_id,),
+            ).fetchone()
+        if not row:
+            return "", 0
+        return (row["compacted_summary"] or ""), int(row["compacted_until_id"] or 0)
+
+    def save_compaction(self, contact_id: str, summary: str, until_id: int) -> None:
+        with self._lock:
+            self.ensure_conversation(contact_id)
+            self._db.execute(
+                "UPDATE conversations SET compacted_summary=?, compacted_until_id=? WHERE contact_id=?",
+                (str(summary), int(until_id), contact_id),
+            )
+            self._db.commit()
 
     def thread_info(self, contact_id: str) -> tuple[float | None, dict | None]:
         with self._lock:
             first = self._db.execute(
-                f"SELECT created_at FROM messages WHERE contact_id=? AND {VISIBLE_MESSAGES} ORDER BY id LIMIT 1",
+                "SELECT created_at FROM messages WHERE contact_id=? ORDER BY id LIMIT 1",
                 (contact_id,)).fetchone()
             last_ai = self._db.execute(
-                f"SELECT meta FROM messages WHERE contact_id=? AND role='agent' AND {VISIBLE_MESSAGES} ORDER BY id DESC LIMIT 1",
+                "SELECT meta FROM messages WHERE contact_id=? AND role='agent' ORDER BY id DESC LIMIT 1",
                 (contact_id,)).fetchone()
         meta = json.loads(last_ai[0]) if last_ai else {}
         model = {key: meta[key] for key in ("agent_id", "provider", "model", "lora") if meta.get(key)}
@@ -214,7 +399,7 @@ class Store:
 
     def messages(self, contact_id: str, limit: int = 200, before_id: int | None = None,
                  after_id: int | None = None) -> list[dict]:
-        sql, args = f"SELECT * FROM messages WHERE contact_id=? AND {VISIBLE_MESSAGES}", [contact_id]
+        sql, args = "SELECT * FROM messages WHERE contact_id=?", [contact_id]
         if after_id is not None:
             with self._lock:
                 rows = self._db.execute(sql + " AND id>? ORDER BY id LIMIT ?", (*args, after_id, limit)).fetchall()
@@ -225,6 +410,58 @@ class Store:
         with self._lock:
             rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
         return [self._row(r) for r in reversed(rows)]
+
+    def messages_after(self, contact_id: str, after_id: int = 0, limit: int | None = None) -> list[dict]:
+        """按 id ASC 返回 id > after_id 的消息；若传入 limit 则取最新 limit 条并保持升序。"""
+        sql = "SELECT * FROM messages WHERE contact_id=? AND id>?"
+        args: tuple[Any, ...] = (contact_id, int(after_id or 0))
+        with self._lock:
+            if limit is None:
+                rows = self._db.execute(sql + " ORDER BY id ASC", args).fetchall()
+                return [self._row(r) for r in rows]
+            if limit <= 0:
+                return []
+            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, int(limit))).fetchall()
+            return [self._row(r) for r in reversed(rows)]
+
+    def message(self, message_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM messages WHERE id=?", (int(message_id),)).fetchone()
+        return self._row(row) if row else None
+
+    def all_messages(self, contact_id: str, *, before_id: int | None = None) -> list[dict]:
+        sql = "SELECT * FROM messages WHERE contact_id=?"
+        args: list[Any] = [contact_id]
+        if before_id is not None:
+            sql += " AND id<?"
+            args.append(int(before_id))
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id ASC", args).fetchall()
+        return [self._row(r) for r in rows]
+
+    def messages_by_turn(self, contact_id: str, turn_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM messages WHERE contact_id=? AND json_extract(meta, '$.turn_id')=? ORDER BY id ASC",
+                (contact_id, turn_id),
+            ).fetchall()
+        return [self._row(r) for r in rows]
+
+    def latest_customer_message_id(self, contact_id: str) -> int | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT MAX(id) FROM messages WHERE contact_id=? AND role='customer'",
+                (contact_id,),
+            ).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def latest_agent_text_message(self, contact_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM messages WHERE contact_id=? AND role='agent' AND kind='text' ORDER BY id DESC LIMIT 1",
+                (contact_id,),
+            ).fetchone()
+        return self._row(row) if row else None
 
     def search_messages(self, query: str, contact_id: str | None = None, limit: int = 20) -> list[dict]:
         """按关键词（空格分隔，全部命中）搜索文字消息，新到旧。"""
@@ -277,6 +514,538 @@ class Store:
             self._db.commit()
             if n:
                 self.publish({"type": "handoff", "contact_id": contact_id, "resolved": True})
+
+    # ---- 标注与 AI 草稿 ----
+    @staticmethod
+    def _annotation_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["message_ids"] = json.loads(d.get("message_ids") or "[]")
+        d["edits"] = json.loads(d.get("edits") or "[]")
+        d["sample"] = json.loads(d.get("sample") or "{}")
+        d["attribution"] = json.loads(d["attribution"]) if d.get("attribution") else None
+        d["has_rewrite"] = bool(d.get("has_rewrite"))
+        d["dpo_eligible"] = bool(d.get("dpo_eligible"))
+        return d
+
+    def annotations(self, contact_id: str, *, include_deleted: bool = False) -> list[dict]:
+        sql = "SELECT * FROM annotations WHERE contact_id=?"
+        if not include_deleted:
+            sql += " AND deleted_at IS NULL"
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id ASC", (contact_id,)).fetchall()
+        return [self._annotation_row(r) for r in rows]
+
+    def annotation(self, annotation_id: int, *, include_deleted: bool = False) -> dict | None:
+        sql = "SELECT * FROM annotations WHERE id=?"
+        if not include_deleted:
+            sql += " AND deleted_at IS NULL"
+        with self._lock:
+            row = self._db.execute(sql, (int(annotation_id),)).fetchone()
+        return self._annotation_row(row) if row else None
+
+    def annotation_by_turn(self, contact_id: str, turn_key: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM annotations WHERE contact_id=? AND turn_key=? AND deleted_at IS NULL",
+                (contact_id, turn_key),
+            ).fetchone()
+        return self._annotation_row(row) if row else None
+
+    def upsert_annotation(self, data: dict[str, Any], *, expected_revision: int | None = None) -> dict:
+        now = time.time()
+        message_ids_json = json.dumps(data["message_ids"], ensure_ascii=False)
+        edits_json = json.dumps(data.get("edits") or [], ensure_ascii=False)
+        sample_json = json.dumps(data["sample"], ensure_ascii=False)
+        comment = str(data.get("comment") or "")
+        has_rewrite = 1 if data.get("has_rewrite") else 0
+        dpo_eligible = 1 if data.get("dpo_eligible") else 0
+        ineligible_reason = data.get("ineligible_reason")
+        with self._lock:
+            existing_row = self._db.execute(
+                "SELECT * FROM annotations WHERE contact_id=? AND turn_key=? AND deleted_at IS NULL",
+                (data["contact_id"], data["turn_key"]),
+            ).fetchone()
+            if existing_row is not None:
+                existing = self._annotation_row(existing_row)
+                if expected_revision is not None and existing["revision"] != expected_revision:
+                    raise RevisionConflictError("标注已被更新，请刷新后重试")
+                content_changed = (
+                    existing["edits"] != (data.get("edits") or [])
+                    or existing["comment"] != comment
+                    or existing["sample_sha"] != data["sample_sha"]
+                    or existing["has_rewrite"] != bool(has_rewrite)
+                    or existing["dpo_eligible"] != bool(dpo_eligible)
+                )
+                dream_status = "pending" if content_changed else existing["dream_status"]
+                dream_run_id = None if content_changed else existing["dream_run_id"]
+                attribution = None if content_changed else existing_row["attribution"]
+                new_rev = existing["revision"] + 1
+                self._db.execute(
+                    """UPDATE annotations SET
+                        message_ids=?, source=?, edits=?, comment=?, has_rewrite=?,
+                        dpo_eligible=?, ineligible_reason=?, sample=?, sample_sha=?,
+                        agent_id=?, persona_id=?, persona_version=?, provider=?,
+                        model=?, base_model=?, lora=?, prompt_sha=?,
+                        dream_status=?, dream_run_id=?, attribution=?,
+                        revision=?, updated_at=?
+                       WHERE id=?""",
+                    (
+                        message_ids_json, data["source"], edits_json, comment, has_rewrite,
+                        dpo_eligible, ineligible_reason, sample_json, data["sample_sha"],
+                        data.get("agent_id"), data.get("persona_id"), data.get("persona_version"),
+                        data.get("provider"), data.get("model"), data.get("base_model"),
+                        data.get("lora"), data.get("prompt_sha"),
+                        dream_status, dream_run_id, attribution,
+                        new_rev, now, existing["id"],
+                    ),
+                )
+                self._db.commit()
+                row = self._db.execute("SELECT * FROM annotations WHERE id=?", (existing["id"],)).fetchone()
+                return self._annotation_row(row)
+
+            if expected_revision is not None and expected_revision != 0:
+                raise RevisionConflictError("标注已被更新或删除，请刷新后重试")
+            cur = self._db.execute(
+                """INSERT INTO annotations(
+                    contact_id, turn_key, message_ids, source, edits, comment,
+                    has_rewrite, dpo_eligible, ineligible_reason, sample, sample_sha,
+                    agent_id, persona_id, persona_version, provider, model, base_model, lora, prompt_sha,
+                    dream_status, revision, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,?,?)""",
+                (
+                    data["contact_id"], data["turn_key"], message_ids_json, data["source"],
+                    edits_json, comment, has_rewrite, dpo_eligible, ineligible_reason,
+                    sample_json, data["sample_sha"],
+                    data.get("agent_id"), data.get("persona_id"), data.get("persona_version"),
+                    data.get("provider"), data.get("model"), data.get("base_model"),
+                    data.get("lora"), data.get("prompt_sha"), now, now,
+                ),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
+            return self._annotation_row(row)
+
+    def delete_annotation(self, annotation_id: int) -> dict | None:
+        now = time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM annotations WHERE id=? AND deleted_at IS NULL",
+                (int(annotation_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            self._db.execute(
+                "UPDATE annotations SET deleted_at=?, updated_at=? WHERE id=?",
+                (now, now, int(annotation_id)),
+            )
+            self._db.commit()
+            updated = self._db.execute("SELECT * FROM annotations WHERE id=?", (int(annotation_id),)).fetchone()
+            return self._annotation_row(updated)
+
+    def query_dpo_annotations(
+        self,
+        *,
+        agent_id: str | None = None,
+        persona_id: str | None = None,
+        persona_version: str | None = None,
+        model: str | None = None,
+        lora: str | None = None,
+        source: str | None = None,
+        since: float | None = None,
+        until: float | None = None,
+    ) -> list[dict]:
+        sql = "SELECT * FROM annotations WHERE dpo_eligible=1 AND deleted_at IS NULL"
+        args: list[Any] = []
+        for col, val in (
+            ("agent_id", agent_id),
+            ("persona_id", persona_id),
+            ("persona_version", persona_version),
+            ("model", model),
+            ("lora", lora),
+            ("source", source),
+        ):
+            if val:
+                sql += f" AND {col}=?"
+                args.append(val)
+        if since is not None:
+            sql += " AND updated_at>=?"
+            args.append(float(since))
+        if until is not None:
+            sql += " AND updated_at<=?"
+            args.append(float(until))
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id ASC", args).fetchall()
+        return [self._annotation_row(r) for r in rows]
+
+    def save_draft(
+        self,
+        draft_id: str,
+        contact_id: str,
+        text: str,
+        sample: dict[str, Any],
+        last_customer_id: int | None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict:
+        now = time.time()
+        expire_before = now - 7 * 86400
+        with self._lock:
+            self._db.execute("DELETE FROM ai_drafts WHERE consumed_at IS NULL AND created_at<?", (expire_before,))
+            self._db.execute(
+                "INSERT INTO ai_drafts(id, contact_id, text, sample, last_customer_id, meta, created_at) VALUES (?,?,?,?,?,?,?)",
+                (
+                    draft_id, contact_id, text,
+                    json.dumps(sample, ensure_ascii=False),
+                    last_customer_id,
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row)
+
+    def get_draft(self, draft_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row) if row else None
+
+    def consume_draft(self, draft_id: str, contact_id: str) -> dict | None:
+        now = time.time()
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE ai_drafts SET consumed_at=? WHERE id=? AND contact_id=? AND consumed_at IS NULL",
+                (now, draft_id, contact_id),
+            )
+            if cur.rowcount != 1:
+                self._db.commit()
+                return None
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row) if row else None
+
+    @staticmethod
+    def _draft_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["sample"] = json.loads(d.get("sample") or "{}")
+        d["meta"] = json.loads(d.get("meta") or "{}")
+        return d
+
+    # ---- Dreaming 运行与提案 ----
+    @staticmethod
+    def _dream_run_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["annotation_ids"] = json.loads(d.get("annotation_ids") or "[]")
+        d["counts"] = json.loads(d.get("counts") or "{}")
+        return d
+
+    @staticmethod
+    def _dream_proposal_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["payload"] = json.loads(d.get("payload") or "{}")
+        d["applied_patch"] = json.loads(d["applied_patch"]) if d.get("applied_patch") else None
+        d["source_annotation_ids"] = json.loads(d.get("source_annotation_ids") or "[]")
+        d["sensitive"] = bool(d.get("sensitive"))
+        d["boss_notified"] = bool(d.get("boss_notified"))
+        return d
+
+    def create_dream_run(
+        self,
+        persona_id: str,
+        base_version: str,
+        *,
+        trigger: str = "manual",
+        status: str = "queued",
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> dict:
+        now = time.time()
+        with self._lock:
+            cur = self._db.execute(
+                """INSERT INTO dream_runs(
+                    persona_id, base_version, status, trigger, annotation_ids, counts,
+                    provider, model, error, started_at, finished_at
+                ) VALUES (?,?,?,?,'[]','{}',?,?,NULL,?,NULL)""",
+                (persona_id, base_version, status, trigger, provider, model, now),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM dream_runs WHERE id=?", (cur.lastrowid,)).fetchone()
+        return self._dream_run_row(row)
+
+    def update_dream_run(self, run_id: int, **fields: Any) -> dict | None:
+        allowed = {"status", "annotation_ids", "counts", "provider", "model", "error", "finished_at"}
+        updates: list[str] = []
+        args: list[Any] = []
+        for key, val in fields.items():
+            if key not in allowed:
+                raise ValueError(f"不支持更新 dream_runs 字段：{key}")
+            if key in ("annotation_ids", "counts") and not isinstance(val, str):
+                val = json.dumps(val, ensure_ascii=False)
+            updates.append(f"{key}=?")
+            args.append(val)
+        if not updates:
+            return self.get_dream_run(run_id)
+        args.append(int(run_id))
+        with self._lock:
+            self._db.execute(f"UPDATE dream_runs SET {', '.join(updates)} WHERE id=?", args)
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM dream_runs WHERE id=?", (int(run_id),)).fetchone()
+        return self._dream_run_row(row) if row else None
+
+    def get_dream_run(self, run_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM dream_runs WHERE id=?", (int(run_id),)).fetchone()
+        return self._dream_run_row(row) if row else None
+
+    def list_dream_runs(self, persona_id: str | None = None, limit: int = 50) -> list[dict]:
+        sql = "SELECT * FROM dream_runs"
+        args: list[Any] = []
+        if persona_id:
+            sql += " WHERE persona_id=?"
+            args.append(persona_id)
+        args.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", args).fetchall()
+        return [self._dream_run_row(r) for r in rows]
+
+    def has_active_dream_run(self, persona_id: str) -> bool:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM dream_runs WHERE persona_id=? AND status IN ('queued','attributing','merging') LIMIT 1",
+                (persona_id,),
+            ).fetchone()
+        return row is not None
+
+    def lease_pending_annotations(self, persona_id: str, run_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM annotations WHERE persona_id=? AND dream_status='pending' AND deleted_at IS NULL ORDER BY id ASC",
+                (persona_id,),
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [int(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            self._db.execute(
+                f"UPDATE annotations SET dream_status='leased', dream_run_id=? WHERE id IN ({placeholders})",
+                (int(run_id), *ids),
+            )
+            self._db.commit()
+            leased = self._db.execute(
+                f"SELECT * FROM annotations WHERE id IN ({placeholders}) ORDER BY id ASC",
+                ids,
+            ).fetchall()
+        return [self._annotation_row(r) for r in leased]
+
+    def release_leased_annotations(self, run_id: int) -> int:
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE annotations SET dream_status='pending', dream_run_id=NULL WHERE dream_run_id=? AND dream_status='leased'",
+                (int(run_id),),
+            )
+            self._db.commit()
+            return cur.rowcount
+
+    def set_annotation_dream(
+        self,
+        annotation_id: int,
+        status: str,
+        attribution: dict[str, Any] | None,
+        run_id: int,
+    ) -> dict | None:
+        attr_json = json.dumps(attribution, ensure_ascii=False) if attribution is not None else None
+        with self._lock:
+            self._db.execute(
+                "UPDATE annotations SET dream_status=?, attribution=?, dream_run_id=? WHERE id=?",
+                (status, attr_json, int(run_id), int(annotation_id)),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM annotations WHERE id=?", (int(annotation_id),)).fetchone()
+        return self._annotation_row(row) if row else None
+
+    def annotations_by_ids(self, ids: list[int], *, include_deleted: bool = True) -> list[dict]:
+        clean_ids = [int(i) for i in ids]
+        if not clean_ids:
+            return []
+        placeholders = ",".join("?" for _ in clean_ids)
+        sql = f"SELECT * FROM annotations WHERE id IN ({placeholders})"
+        if not include_deleted:
+            sql += " AND deleted_at IS NULL"
+        with self._lock:
+            rows = self._db.execute(sql, clean_ids).fetchall()
+        by_id = {int(r["id"]): self._annotation_row(r) for r in rows}
+        return [by_id[i] for i in clean_ids if i in by_id]
+
+    def create_dream_proposal(self, data: dict[str, Any]) -> dict:
+        now = float(data.get("created_at") or time.time())
+        payload_json = (
+            data["payload"] if isinstance(data.get("payload"), str)
+            else json.dumps(data.get("payload") or {}, ensure_ascii=False)
+        )
+        source_ids_json = (
+            data["source_annotation_ids"] if isinstance(data.get("source_annotation_ids"), str)
+            else json.dumps([int(i) for i in (data.get("source_annotation_ids") or [])], ensure_ascii=False)
+        )
+        applied_patch = data.get("applied_patch")
+        patch_json = (
+            applied_patch if isinstance(applied_patch, (str, type(None)))
+            else json.dumps(applied_patch, ensure_ascii=False)
+        )
+        with self._lock:
+            cur = self._db.execute(
+                """INSERT INTO dream_proposals(
+                    run_id, persona_id, persona_version, category, target, target_ref,
+                    title, rationale, base_sha, before_text, after_text, payload, applied_patch,
+                    signature, sensitive, source_annotation_ids, status,
+                    decided_at, decision_note, applied_ref, reverted_at, revert_note,
+                    boss_notified, boss_ack_at, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    int(data["run_id"]),
+                    str(data["persona_id"]),
+                    str(data["persona_version"]),
+                    str(data["category"]),
+                    str(data["target"]),
+                    data.get("target_ref"),
+                    str(data["title"]),
+                    str(data["rationale"]),
+                    data.get("base_sha"),
+                    data.get("before_text"),
+                    data.get("after_text"),
+                    payload_json,
+                    patch_json,
+                    str(data["signature"]),
+                    1 if data.get("sensitive") else 0,
+                    source_ids_json,
+                    str(data.get("status") or "open"),
+                    data.get("decided_at"),
+                    data.get("decision_note"),
+                    data.get("applied_ref"),
+                    data.get("reverted_at"),
+                    data.get("revert_note"),
+                    1 if data.get("boss_notified") else 0,
+                    data.get("boss_ack_at"),
+                    now,
+                ),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM dream_proposals WHERE id=?", (cur.lastrowid,)).fetchone()
+        return self._dream_proposal_row(row)
+
+    def get_dream_proposal(self, proposal_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM dream_proposals WHERE id=?", (int(proposal_id),)).fetchone()
+        return self._dream_proposal_row(row) if row else None
+
+    def list_dream_proposals(
+        self,
+        *,
+        persona_id: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        run_id: int | None = None,
+        limit: int = 200,
+        order: str = "desc",
+    ) -> list[dict]:
+        sql = "SELECT * FROM dream_proposals WHERE 1=1"
+        args: list[Any] = []
+        if persona_id:
+            sql += " AND persona_id=?"
+            args.append(persona_id)
+        if category:
+            sql += " AND category=?"
+            args.append(category)
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        if run_id is not None:
+            sql += " AND run_id=?"
+            args.append(int(run_id))
+        direction = "ASC" if str(order).lower() == "asc" else "DESC"
+        args.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._db.execute(f"{sql} ORDER BY id {direction} LIMIT ?", args).fetchall()
+        return [self._dream_proposal_row(r) for r in rows]
+
+    def update_dream_proposal(self, proposal_id: int, **fields: Any) -> dict | None:
+        allowed = {
+            "status", "decided_at", "decision_note", "applied_ref", "applied_patch",
+            "reverted_at", "revert_note", "boss_notified", "boss_ack_at",
+            "base_sha", "before_text", "after_text", "payload", "title", "rationale", "sensitive",
+        }
+        updates: list[str] = []
+        args: list[Any] = []
+        for key, val in fields.items():
+            if key not in allowed:
+                raise ValueError(f"不支持更新 dream_proposals 字段：{key}")
+            if key in ("payload", "applied_patch") and val is not None and not isinstance(val, str):
+                val = json.dumps(val, ensure_ascii=False)
+            elif key in ("sensitive", "boss_notified"):
+                val = 1 if val else 0
+            updates.append(f"{key}=?")
+            args.append(val)
+        if not updates:
+            return self.get_dream_proposal(proposal_id)
+        args.append(int(proposal_id))
+        with self._lock:
+            self._db.execute(f"UPDATE dream_proposals SET {', '.join(updates)} WHERE id=?", args)
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM dream_proposals WHERE id=?", (int(proposal_id),)).fetchone()
+        return self._dream_proposal_row(row) if row else None
+
+    def find_proposal_by_signature(
+        self,
+        persona_id: str,
+        signature: str,
+        *,
+        statuses: tuple[str, ...] | list[str] | None = None,
+    ) -> dict | None:
+        sql = "SELECT * FROM dream_proposals WHERE persona_id=? AND signature=?"
+        args: list[Any] = [persona_id, signature]
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            sql += f" AND status IN ({placeholders})"
+            args.extend(statuses)
+        with self._lock:
+            row = self._db.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
+        return self._dream_proposal_row(row) if row else None
+
+    def list_boss_alerts(
+        self,
+        *,
+        include_acked: bool = False,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        sql = "SELECT * FROM dream_proposals WHERE boss_notified=1"
+        if status == "all":
+            pass
+        elif status == "open":
+            sql += " AND status='open'"
+            if not include_acked:
+                sql += " AND boss_ack_at IS NULL"
+        else:
+            if not include_acked:
+                sql += " AND boss_ack_at IS NULL AND status='open'"
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
+        return [self._dream_proposal_row(r) for r in rows]
+
+    def ack_boss_alert(self, proposal_id: int) -> dict | None:
+        now = time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM dream_proposals WHERE id=? AND boss_notified=1",
+                (int(proposal_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            self._db.execute(
+                "UPDATE dream_proposals SET boss_ack_at=COALESCE(boss_ack_at, ?) WHERE id=?",
+                (now, int(proposal_id)),
+            )
+            self._db.commit()
+            updated = self._db.execute("SELECT * FROM dream_proposals WHERE id=?", (int(proposal_id),)).fetchone()
+        return self._dream_proposal_row(updated) if updated else None
 
     @staticmethod
     def _row(row: sqlite3.Row) -> dict:

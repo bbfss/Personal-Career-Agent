@@ -130,6 +130,75 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .data-row { @apply flex min-h-12 items-center gap-3 rounded-lg px-3 py-2 transition-colors hover:bg-hover; }
   .check-row { @apply inline-flex min-h-8 items-center gap-2 text-[13px] text-fg; }
   .check-row input { @apply h-4 w-4 shrink-0; }
+  .section-tabs { @apply mb-6 flex gap-6 border-b border-line; }
+  .section-tabs a { @apply -mb-px flex h-10 items-center border-b-2 border-transparent text-[13px] font-medium text-muted transition-colors hover:text-fg; }
+  .section-tabs a[aria-current] { @apply border-primary text-fg; }
+  .row-list { @apply flex flex-col divide-y divide-line border-b border-line; }
+  .choice-list { @apply -mx-3 flex flex-col gap-1; }
+  .row-item { @apply flex flex-col gap-1 py-3; }
+  .row-link { @apply -mx-2 flex min-w-0 flex-1 items-center gap-3 rounded-md px-2 py-1.5 transition-colors hover:bg-hover; }
+  .row-meta { @apply mt-0.5 block truncate text-2xs text-muted; }
+  .choice-row { @apply rounded-lg px-3 py-2.5 transition-colors hover:bg-hover; }
+  .choice-active { @apply bg-primary-soft/60 hover:bg-primary-soft/80; }
+  .choice-radio { @apply flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-[1.5px] border-faint/60 bg-panel transition-colors; }
+  .choice-radio-on { @apply border-[5px] border-primary; }
+  .kind-option { @apply flex min-h-14 items-center gap-3 rounded-lg border border-line bg-panel px-3 py-2.5 text-left transition-colors hover:bg-hover; }
+  .kind-option-on { @apply border-primary bg-primary-soft/40 hover:bg-primary-soft/60; }
+  .boss-head { @apply flex items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-hover; }
+  .boss-head-on { @apply bg-panel shadow-[0_0_0_1px_rgb(var(--line))] hover:bg-panel; }
+  .boss-mark { @apply flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-fg text-panel; }
+  .boss-sub { @apply flex h-8 items-center gap-2 rounded-md px-2 text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-fg; }
+  .boss-sub-on { @apply bg-primary-soft text-primary hover:bg-primary-soft hover:text-primary; }
+  .boss-section { @apply flex items-center gap-1.5 px-2.5 pb-1 pt-1.5 text-2xs font-medium text-faint; }
+  .boss-row { @apply flex gap-2.5 rounded-md px-2.5 py-2 transition-colors hover:bg-hover; }
+  .boss-stats { @apply mt-3 grid grid-cols-4 divide-x divide-line rounded-lg border border-line; }
+  .boss-stats div { @apply flex flex-col-reverse px-3 py-2.5; }
+  .boss-stats dd { @apply text-[18px] font-semibold leading-6 tabular-nums; }
+  .boss-stats dt { @apply text-2xs text-faint; }
+  .boss-ask { @apply mt-2 rounded-lg border border-line p-3; }
+  .boss-quote { @apply mb-3 line-clamp-3 border-l-2 border-line pl-2.5 text-[13px] text-muted; }
+  .boss-chip { @apply h-7 rounded-full border border-line px-2.5 text-[12px] text-muted transition-colors hover:bg-hover hover:text-fg; }
+  .boss-chip-on { @apply border-fg bg-fg text-panel hover:bg-fg hover:text-panel; }
+  .view-tab { @apply -mb-px flex h-9 items-center gap-1.5 border-b-2 border-transparent px-2 text-[13px] text-muted transition-colors hover:text-fg; }
+  .view-tab-on { @apply border-fg font-medium text-fg; }
+  .tool-btn { @apply flex h-7 items-center rounded-md px-2 text-[12.5px] text-muted transition-colors hover:bg-hover focus-within:bg-hover; }
+  select.tool-btn { @apply cursor-pointer bg-transparent pr-6; }
+  .db-table { @apply table-fixed border-separate border-spacing-0 text-[13px]; }
+  .db-table th { @apply sticky top-0 z-10 h-9 border-b border-r border-line bg-panel px-2 text-left font-normal text-faint last:border-r-0; }
+  .db-th { @apply flex items-center gap-1.5 truncate text-[12.5px]; }
+  .db-th svg { @apply shrink-0 opacity-70; }
+  .db-table td { @apply h-[38px] max-w-0 truncate whitespace-nowrap border-b border-r border-line bg-panel px-2 last:border-r-0; }
+  .db-table tbody tr { @apply cursor-pointer; }
+  .db-table tbody tr:hover td { @apply bg-app; }
+  .db-tr-done td { @apply text-muted; }
+  .db-tr-need td:first-child { box-shadow: inset 2px 0 0 rgb(var(--warn)); }
+  .db-open { @apply invisible ml-auto shrink-0 rounded border border-line bg-panel px-1.5 text-2xs leading-5 text-muted hover:bg-hover; }
+  .db-table tr:hover .db-open { @apply visible; }
+  .pill { @apply inline-flex h-[22px] max-w-full items-center truncate rounded px-1.5 text-[12px] leading-none; }
+  .pill-gray { @apply bg-hover text-muted; }
+  .pill-blue { @apply bg-primary-soft text-primary; }
+  .pill-warn { @apply bg-warn-soft text-warn; }
+  .pill-ok { @apply bg-ok-soft text-ok; }
+  .pill-red { @apply bg-danger-soft text-danger; }
+  .tick { @apply inline-flex h-4 w-4 items-center justify-center rounded-[4px] border border-line bg-panel; }
+  .tick-on { @apply border-primary bg-primary text-primary-fg; }
+  .persona-trigger { @apply flex h-9 w-full items-center gap-2 rounded-md border border-line bg-panel px-2.5 text-left text-[13px] transition-colors hover:bg-hover sm:max-w-[320px]; }
+  .persona-trigger[aria-expanded="true"] { @apply border-primary/60 ring-2 ring-primary/15; }
+  .version-chip { @apply shrink-0 rounded bg-hover px-1.5 py-px font-mono text-2xs text-muted; }
+  .persona-panel { @apply absolute left-0 top-11 z-40 flex flex-row items-start gap-2; }
+  .persona-cols { @apply flex max-h-[360px] rounded-lg border border-line bg-panel shadow-pop; }
+  .persona-col { @apply flex flex-col gap-0.5 overflow-y-auto p-1; }
+  .persona-col-title { @apply px-2 pb-1 pt-1.5 text-2xs font-medium text-faint; }
+  .persona-item { @apply flex min-h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-fg transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none; }
+  .persona-item-on { @apply bg-primary-soft text-primary hover:bg-primary-soft; }
+  .persona-preview { @apply max-h-[480px] w-[440px] min-w-[240px] shrink-0 overflow-y-auto rounded-lg border border-line bg-panel p-4 shadow-pop; }
+  .persona-preview-title { @apply mb-1.5 text-2xs font-medium text-faint; }
+  .version-tabs { @apply flex flex-wrap gap-1.5; }
+  .version-tab { @apply inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg; }
+  .version-tab-on { @apply border-primary bg-primary-soft text-primary hover:bg-primary-soft hover:text-primary; }
+  .version-users { @apply inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-hover px-1 text-[11px] tabular-nums text-muted; }
+  .version-tab-on .version-users { @apply bg-panel text-primary; }
+  .user-chip { @apply inline-flex h-7 items-center gap-1.5 rounded-full border border-line pl-1 pr-2.5 text-[13px] text-fg transition-colors hover:bg-hover; }
   .plugin-toolbar { @apply mb-6 flex flex-col gap-3; }
   .plugin-grid { @apply grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3; }
   .plugin-card { @apply relative flex min-h-[148px] min-w-0 flex-col gap-3 rounded-lg border border-line bg-panel p-4 transition-colors hover:bg-sunken; }
@@ -201,4 +270,20 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
 @media (max-width: 359px) {
   .chat-header .btn-ghost { padding-inline: 4px; }
   .chat-header .btn-ghost span { max-width: 70px; }
+}
+
+/* 划词批注高亮（CSS Custom Highlight API + 降级虚线下划线） */
+::highlight(annot) {
+  background-color: rgb(var(--primary) / 0.14);
+  text-decoration: underline;
+  text-decoration-color: rgb(var(--primary) / 0.72);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+::highlight(annot-active) {
+  background-color: rgb(var(--primary) / 0.22);
+}
+.annot-fallback {
+  text-decoration: underline dashed rgb(var(--primary) / 0.65);
+  text-underline-offset: 3px;
 }

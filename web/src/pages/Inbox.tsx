@@ -1,7 +1,7 @@
 // 会话页：会话列表 + 聊天区 + 骑手档案
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDownUp, Inbox as InboxIcon, ListFilter, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
-import { api, emit, isLegacyNote, type AgentSummary, type Contact, type ConversationItem } from "../core";
+import { api, emit, type AgentSummary, type Contact, type ConversationItem } from "../core";
 import { countConvs, getQuery, loadConvs, setQuery, setTab, useConvStore, type Tab } from "../core";
 import {
   Avatar,
@@ -228,7 +228,7 @@ const ConvRow = memo(function ConvRow({
   active: boolean;
   onSelect: () => void;
 }) {
-  const lastText = isLegacyNote(c.last_kind) ? "" : c.last_text;
+  const lastText = c.last_text;
   const who = c.last_role === "agent" ? "AI：" : c.last_role === "human" ? "我：" : "";
   const channel = channelLabel(c.channel);
   return (

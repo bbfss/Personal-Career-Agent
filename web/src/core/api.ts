@@ -1,9 +1,12 @@
 // API 客户端：服务器地址解析、请求封装、错误处理。只依赖全局 fetch（浏览器、Electron、RN 都有）。
 import { platform } from "./platform";
 import type {
+  Annotation, AnnotationEdit, AnnotationSource, Board, DpoFormat,
   Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
-  McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest, Plugin, Skill, SkillCreate, SkillPatch,
+  McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
+  EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
   SkillSummary, ToolDef, ToolResult, WikiDoc, WikiEntry, WikiHit,
+  BossAlert, DreamAcceptAll, DreamCategory, DreamProposal, DreamProposalStatus, DreamRun, DreamRunDetail, DreamSettings, DreamSettingsPatch,
 } from "./types";
 
 // ---------------------------------------------------------------- 服务器地址
@@ -127,7 +130,7 @@ export const api = {
   createMcp: (body: McpSettings) => req<Plugin>("POST", "/api/plugins/mcp", body),
   deletePlugin: (id: string) => req<unknown>("DELETE", `/api/plugins/${enc(id)}`),
   agents: () => req<AgentSummary[]>("GET", "/api/agents"),
-  agent: (id: string) => req<Agent>("GET", `/api/agents/${enc(id)}`),
+  agent: (id: string, version?: string) => req<Agent>("GET", `/api/agents/${enc(id)}${qs({ version })}`),
   createAgent: (body: AgentCreate) => req<Agent>("POST", "/api/agents", body),
   patchAgent: (id: string, body: AgentPatch) => req<Agent>("PATCH", `/api/agents/${enc(id)}`, body),
   deleteAgent: (id: string) =>
@@ -138,11 +141,26 @@ export const api = {
   deleteModel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/models/${enc(id)}`),
   testModel: (id: string, body: { model?: string | null; lora?: string | null } = {}) =>
     req<ModelTest>("POST", `/api/models/${enc(id)}/test`, body),
+  personas: () => req<PersonaSummary[]>("GET", "/api/personas"),
+  persona: (id: string, version?: string) => req<Persona>("GET", `/api/personas/${enc(id)}${qs({ version })}`),
+  createPersona: (body: PersonaCreate) => req<Persona>("POST", "/api/personas", body),
+  patchPersona: (id: string, body: { name?: string; description?: string }) => req<Persona>("PATCH", `/api/personas/${enc(id)}`, body),
+  savePersonaVersion: (id: string, version: string, body: { persona?: string; playbook?: string }) =>
+    req<Persona>("PUT", `/api/personas/${enc(id)}/versions/${enc(version)}`, body),
+  newPersonaVersion: (id: string, fromVersion?: string) => req<Persona>("POST", `/api/personas/${enc(id)}/versions`, fromVersion ? { from_version: fromVersion } : {}),
+  deletePersona: (id: string) => req<{ ok: boolean }>("DELETE", `/api/personas/${enc(id)}`),
+  embeddings: () => req<EmbeddingService[]>("GET", "/api/embeddings"),
+  createEmbedding: (body: EmbeddingCreate) => req<EmbeddingService>("POST", "/api/embeddings", body),
+  patchEmbedding: (id: string, body: EmbeddingPatch) => req<EmbeddingService>("PATCH", `/api/embeddings/${enc(id)}`, body),
+  deleteEmbedding: (id: string) => req<{ ok: boolean }>("DELETE", `/api/embeddings/${enc(id)}`),
+  activateEmbedding: (id: string) => req<EmbeddingService>("POST", `/api/embeddings/${enc(id)}/activate`),
+  testEmbedding: (id: string, text?: string) => req<EmbeddingTest>("POST", `/api/embeddings/${enc(id)}/test`, text ? { text } : {}),
   assignAgent: (id: string, agent_id: string) =>
     req<Contact>("POST", `/api/contacts/${enc(id)}/assign`, { agent_id }),
   health: () => req<Health>("GET", "/api/health"),
   conversations: (p: { status?: ConvStatus; q?: string } = {}) =>
     req<ConversationItem[]>("GET", `/api/conversations${qs(p)}`),
+  board: () => req<Board>("GET", "/api/board"),
   contact: (id: string) => req<Contact>("GET", `/api/contacts/${enc(id)}`),
   patchContact: (id: string, updates: Record<string, unknown>) =>
     req<Contact>("PATCH", `/api/contacts/${enc(id)}`, { updates }),
@@ -152,9 +170,16 @@ export const api = {
     req<Message[]>("GET", `/api/contacts/${enc(id)}/messages${qs(p)}`),
   markRead: (id: string, through_id: number) =>
     req<void>("POST", `/api/contacts/${enc(id)}/read`, { through_id }),
-  send: (id: string, text: string) =>
-    req<Message[] | Message>("POST", `/api/contacts/${enc(id)}/messages`, { text }),
+  send: (id: string, text: string, draft_id?: string | null) =>
+    req<Message[] | Message>("POST", `/api/contacts/${enc(id)}/messages`, draft_id ? { text, draft_id } : { text }),
   deleteContact: (id: string) => req<void>("DELETE", `/api/contacts/${enc(id)}`),
+  annotations: (id: string) => req<Annotation[]>("GET", `/api/contacts/${enc(id)}/annotations`),
+  saveAnnotation: (
+    cid: string,
+    mid: number,
+    body: { edits: AnnotationEdit[]; comment: string; revision?: number },
+  ) => req<Annotation>("PUT", `/api/contacts/${enc(cid)}/messages/${mid}/annotation`, body),
+  deleteAnnotation: (id: number) => req<void>("DELETE", `/api/annotations/${id}`),
   uploadFile: (id: string, file: Upload, caption?: string) => {
     const fd = new FormData();
     fd.append("file", file as Blob);
@@ -168,7 +193,7 @@ export const api = {
   inbound: (b: { contact_id?: string; name?: string; text: string }) =>
     req<{ contact_id: string; message: Message }>("POST", "/api/inbound", b),
   agentReply: (id: string) => req<unknown>("POST", `/api/contacts/${enc(id)}/agent/reply`),
-  agentDraft: (id: string) => req<{ draft: string }>("POST", `/api/contacts/${enc(id)}/agent/draft`),
+  agentDraft: (id: string) => req<{ draft: string; draft_id?: string | null }>("POST", `/api/contacts/${enc(id)}/agent/draft`),
   jobs: (status?: string) => req<Job[]>("GET", `/api/jobs${qs({ status })}`),
   wiki: () => req<WikiEntry[]>("GET", "/api/wiki"),
   wikiDoc: (path: string) => req<WikiDoc>("GET", `/api/wiki/doc${qs({ path })}`),
@@ -181,9 +206,40 @@ export const api = {
   tools: () => req<ToolDef[]>("GET", "/api/tools"),
   runTool: (name: string, args: Record<string, unknown>, contact_id?: string) =>
     req<ToolResult>("POST", `/api/tools/${enc(name)}`, { arguments: args, contact_id }),
+  dreamSettings: () => req<DreamSettings>("GET", "/api/dream/settings"),
+  putDreamSettings: (body: DreamSettingsPatch) => req<DreamSettings>("PUT", "/api/dream/settings", body),
+  triggerDream: (pid: string, body: { version?: string; sync?: boolean } = {}) => req<DreamRun>("POST", `/api/personas/${enc(pid)}/dream`, body),
+  dreamRuns: (p: { persona_id?: string; limit?: number } = {}) => req<DreamRun[]>("GET", `/api/dream/runs${qs(p)}`),
+  dreamRun: (id: number) => req<DreamRunDetail>("GET", `/api/dream/runs/${id}`),
+  dreamProposals: (p: { persona_id?: string; category?: DreamCategory; status?: DreamProposalStatus; run_id?: number; limit?: number } = {}) =>
+    req<DreamProposal[]>("GET", `/api/dream/proposals${qs(p)}`),
+  acceptDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/accept`, note ? { note } : {}),
+  rejectDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/reject`, note ? { note } : {}),
+  revertDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/revert`, note ? { note } : {}),
+  acceptAllDreamProposals: (body: { persona_id: string; category: DreamCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
+    req<DreamAcceptAll>("POST", "/api/dream/proposals/accept-all", body),
+  bossAlerts: (p: { status?: "open" | "all"; include_acked?: boolean; limit?: number } = {}) =>
+    req<BossAlert[]>("GET", `/api/boss/alerts${qs({ ...p, include_acked: p.include_acked === undefined ? undefined : String(p.include_acked) })}`),
+  ackBossAlert: (proposalId: number) => req<BossAlert>("POST", `/api/boss/alerts/${proposalId}/ack`),
 };
 
 export const fileUrl = (path: string) => `${apiBase()}/api/files/${path.split("/").map(enc).join("/")}`;
+
+export interface DpoExportParams {
+  format?: DpoFormat;
+  agent_id?: string;
+  persona_id?: string;
+  persona_version?: string;
+  model?: string;
+  lora?: string;
+  source?: AnnotationSource;
+  split?: "all" | "train" | "eval";
+  system?: "sft" | "none";
+  meta?: 0 | 1;
+}
+
+export const dpoExportUrl = (p: DpoExportParams = {}) =>
+  `${apiBase()}/api/annotations/export.jsonl${qs(p as Record<string, string | number | undefined | null>)}`;
 
 // 工具定义缓存：调用工具前按 schema 决定是否在 arguments 里带 contact_id
 let toolsCache: Promise<ToolDef[]> | null = null;

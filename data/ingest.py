@@ -7,11 +7,11 @@
 - 通用 CSV / JSONL：conversation_id,time,role,text[,sender]
   role 取 staff/customer（也接受 assistant/user、员工/客户、1/0）。
 
-切分规则（思路参考 WeClone 的时间窗策略，并升级为「双符号分离」独立实现）：
+切分规则（在「双符号分离」基础上按对话人划分会话）：
 1. 单条气泡内部的排版换行保留为普通 `\n`（如报价明细、地址、分步说明）；
 2. 同一人连续发送、间隔不超过 merge_minutes 的多条气泡合并成一个回合，气泡之间用显式分隔符 `<sep>` 连接；
-3. 同一会话内间隔超过 session_minutes 视为新会话；
-4. 每个前面有客户发言的员工回合生成一个样本，上下文取同会话内最近 max_context_turns 个回合。
+3. 不按时间切分对话：同一个 conversation_id 即为同一段对话，不同 conversation_id 彼此独立；
+4. 每个前面有客户发言的员工回合生成一个样本，上下文固定取同对话内最近 max_context_turns 个回合（默认 6，不按字数裁剪；开头若是员工回合则去掉，使上下文从客户开头）。
 
 非文字消息（图片、语音、表情包、文件、链接、转账等）默认保留为占位符，如 "[图片]"，
 路径和标题去掉；只有占位符的员工回合不生成样本。text_only=True 时整条丢弃。
@@ -23,13 +23,26 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import random
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
+from operator import eq
 from pathlib import Path
 from typing import Iterable, Iterator
 
 BUBBLE_SEP = "<sep>"
+DEFAULT_NGRAM_SIZE = 5
+DEFAULT_NUM_PERM = 128
+DEFAULT_MINHASH_SEED = 42
+DEFAULT_DEDUPE_THRESHOLD = 0.8
+_MINHASH_PRIME = (1 << 61) - 1
+_WHITESPACE = re.compile(r"\s+")
+SFT_SYSTEM = (
+    "你是客服，用自己的口吻回复客户。"
+    f"需要分多条消息连发时用 {BUBBLE_SEP} 分隔不同气泡；同一条气泡内的排版换行用普通换行符 \n。"
+)
 STAFF, CUSTOMER = "staff", "customer"
 _ROLE_ALIASES = {
     "staff": STAFF, "assistant": STAFF, "员工": STAFF, "客服": STAFF, "me": STAFF, "1": STAFF,
@@ -158,8 +171,205 @@ def _generic_rows(records: Iterable[dict]) -> Iterator[Message]:
             yield Message(str(row["conversation_id"]), parse_time(row["time"]), role, text, bool(m))
 
 
-def load_messages(path: str | Path, text_only: bool = False) -> list[Message]:
-    """读取文件或目录，返回按会话、时间排序的消息；text_only 丢弃所有非文字消息。"""
+class _UnionFind:
+    def __init__(self, n: int) -> None:
+        self.parent = list(range(n))
+
+    def find(self, x: int) -> int:
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]
+            x = self.parent[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+
+
+@lru_cache(maxsize=16)
+def _minhash_params(
+    num_perm: int = DEFAULT_NUM_PERM,
+    seed: int = DEFAULT_MINHASH_SEED,
+) -> tuple[tuple[int, int], ...]:
+    rng = random.Random(seed)
+    return tuple((rng.randrange(1, _MINHASH_PRIME), rng.randrange(0, _MINHASH_PRIME)) for _ in range(num_perm))
+
+
+def _shingle_hash(shingle: str) -> int:
+    digest = hashlib.blake2b(shingle.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") % _MINHASH_PRIME
+
+
+def char_ngrams(text: str, n: int = DEFAULT_NGRAM_SIZE) -> set[str]:
+    """去掉空白字符后提取字符 n-gram（shingle）集合；长度不足 n 时返回空集合。"""
+    compact = _WHITESPACE.sub("", text)
+    if len(compact) < n:
+        return set()
+    return {compact[i : i + n] for i in range(len(compact) - n + 1)}
+
+
+def minhash_signature(
+    shingles: Iterable[str],
+    num_perm: int = DEFAULT_NUM_PERM,
+    seed: int = DEFAULT_MINHASH_SEED,
+) -> tuple[int, ...]:
+    """基于固定种子 (a*x + b) mod p 哈希族计算 MinHash 签名；shingles 为空返回空元组。"""
+    unique = shingles if isinstance(shingles, (set, frozenset)) else set(shingles)
+    if not unique:
+        return ()
+    xs = tuple(_shingle_hash(s) for s in unique)
+    p = _MINHASH_PRIME
+    return tuple(min((a * x + b) % p for x in xs) for a, b in _minhash_params(num_perm, seed))
+
+
+def minhash_jaccard(sig_a: tuple[int, ...], sig_b: tuple[int, ...]) -> float:
+    """用两条 MinHash 签名估计 Jaccard 相似度。"""
+    if not sig_a or not sig_b:
+        return 0.0
+    if len(sig_a) != len(sig_b):
+        raise ValueError("MinHash 签名长度不一致")
+    return sum(map(eq, sig_a, sig_b)) / len(sig_a)
+
+
+def _conversation_text(conv_msgs: list[Message]) -> str:
+    return "\n".join(f"{'S' if m.role == STAFF else 'C'}:{m.text}" for m in conv_msgs)
+
+
+def _pair_jaccard(sig_a: tuple[int, ...], compact_a: str, sig_b: tuple[int, ...], compact_b: str) -> float:
+    if sig_a and sig_b:
+        return minhash_jaccard(sig_a, sig_b)
+    if not sig_a and not sig_b and compact_a and compact_a == compact_b:
+        return 1.0
+    return 0.0
+
+
+def dedupe_conversations(
+    messages: list[Message],
+    threshold: float = DEFAULT_DEDUPE_THRESHOLD,
+    *,
+    num_perm: int = DEFAULT_NUM_PERM,
+    ngram_size: int = DEFAULT_NGRAM_SIZE,
+    seed: int = DEFAULT_MINHASH_SEED,
+) -> tuple[list[Message], list[dict]]:
+    """按 conversation_id 分组做字符 n-gram + MinHash 近似去重。
+
+    估计 Jaccard >= threshold 视为重复并用并查集合并；每簇保留消息条数最多的会话，
+    条数相同时保留 conversation_id 排序靠前的那个。
+    """
+    by_conv: dict[str, list[Message]] = {}
+    for m in sorted(messages, key=lambda m: (m.conversation_id, m.time)):
+        by_conv.setdefault(m.conversation_id, []).append(m)
+
+    conv_ids = list(by_conv)
+    n = len(conv_ids)
+    compacts: list[str] = []
+    sigs: list[tuple[int, ...]] = []
+    for cid in conv_ids:
+        text = _conversation_text(by_conv[cid])
+        compact = _WHITESPACE.sub("", text)
+        compacts.append(compact)
+        shingles = {compact[i : i + ngram_size] for i in range(len(compact) - ngram_size + 1)} if len(compact) >= ngram_size else set()
+        sigs.append(minhash_signature(shingles, num_perm=num_perm, seed=seed))
+
+    uf = _UnionFind(n)
+    for i in range(n):
+        for j in range(i + 1, n):
+            if uf.find(i) == uf.find(j):
+                continue
+            if _pair_jaccard(sigs[i], compacts[i], sigs[j], compacts[j]) >= threshold:
+                uf.union(i, j)
+
+    clusters: dict[int, list[int]] = {}
+    for idx in range(n):
+        clusters.setdefault(uf.find(idx), []).append(idx)
+
+    kept_set: set[int] = set()
+    pairs: list[dict] = []
+    for members in clusters.values():
+        kept_idx = min(members, key=lambda idx: (-len(by_conv[conv_ids[idx]]), conv_ids[idx]))
+        kept_set.add(kept_idx)
+        for dropped_idx in members:
+            if dropped_idx == kept_idx:
+                continue
+            sim = _pair_jaccard(sigs[kept_idx], compacts[kept_idx], sigs[dropped_idx], compacts[dropped_idx])
+            pairs.append({
+                "kept": conv_ids[kept_idx],
+                "dropped": conv_ids[dropped_idx],
+                "jaccard": round(sim, 3),
+            })
+
+    pairs.sort(key=lambda p: (p["kept"], p["dropped"]))
+    kept = [m for idx, cid in enumerate(conv_ids) if idx in kept_set for m in by_conv[cid]]
+    return kept, pairs
+
+
+def near_duplicate_replies_stats(
+    samples: list[dict],
+    threshold: float = DEFAULT_DEDUPE_THRESHOLD,
+    *,
+    num_perm: int = DEFAULT_NUM_PERM,
+    ngram_size: int = DEFAULT_NGRAM_SIZE,
+    seed: int = DEFAULT_MINHASH_SEED,
+) -> dict:
+    """统计样本最后一条 assistant 回复的字符 n-gram + MinHash 近似重复簇（只统计、不删除、不输出文本）。"""
+    sig_cache: dict[str, tuple[int, ...]] = {}
+    sig_counts: dict[tuple[int, ...], int] = {}
+    short_replies_skipped = 0
+
+    for sample in samples:
+        reply = ""
+        for msg in reversed(sample.get("messages") or []):
+            if msg.get("role") == "assistant":
+                reply = str(msg.get("content") or "")
+                break
+        compact = _WHITESPACE.sub("", reply)
+        if len(compact) < ngram_size:
+            short_replies_skipped += 1
+            continue
+        sig = sig_cache.get(compact)
+        if sig is None:
+            shingles = {compact[i : i + ngram_size] for i in range(len(compact) - ngram_size + 1)}
+            sig = minhash_signature(shingles, num_perm=num_perm, seed=seed)
+            sig_cache[compact] = sig
+        sig_counts[sig] = sig_counts.get(sig, 0) + 1
+
+    unique_sigs = list(sig_counts)
+    counts = [sig_counts[s] for s in unique_sigs]
+    u = len(unique_sigs)
+    uf = _UnionFind(u)
+    if threshold <= 1.0:
+        for i in range(u):
+            sig_i = unique_sigs[i]
+            for j in range(i + 1, u):
+                if uf.find(i) == uf.find(j):
+                    continue
+                if sum(map(eq, sig_i, unique_sigs[j])) / num_perm >= threshold:
+                    uf.union(i, j)
+        cluster_sizes: dict[int, int] = {}
+        for idx, cnt in enumerate(counts):
+            root = uf.find(idx)
+            cluster_sizes[root] = cluster_sizes.get(root, 0) + cnt
+        dup_sizes = sorted((sz for sz in cluster_sizes.values() if sz >= 2), reverse=True)
+    else:
+        dup_sizes = []
+
+    return {
+        "clusters": len(dup_sizes),
+        "samples_in_clusters": sum(dup_sizes),
+        "largest_cluster_sizes": dup_sizes[:10],
+        "short_replies_skipped": short_replies_skipped,
+    }
+
+
+def load_messages(
+    path: str | Path,
+    text_only: bool = False,
+    *,
+    dedupe_threshold: float = DEFAULT_DEDUPE_THRESHOLD,
+    duplicate_pairs: list[dict] | None = None,
+) -> list[Message]:
+    """读取文件或目录，返回按会话、时间排序且近似去重后的消息；text_only 丢弃所有非文字消息。"""
     path = Path(path)
     files = sorted(p for p in path.rglob("*") if p.suffix in {".csv", ".jsonl"}) if path.is_dir() else [path]
     messages: list[Message] = []
@@ -179,7 +389,9 @@ def load_messages(path: str | Path, text_only: bool = False) -> list[Message]:
                 messages.extend(_generic_rows(csv.DictReader(f)))
     if text_only:
         messages = [m for m in messages if not m.media]
-    messages.sort(key=lambda m: (m.conversation_id, m.time))
+    messages, pairs = dedupe_conversations(messages, threshold=dedupe_threshold)
+    if duplicate_pairs is not None:
+        duplicate_pairs.extend(pairs)
     return messages
 
 
@@ -205,36 +417,34 @@ def build_turns(messages: list[Message], merge_minutes: float) -> dict[str, list
 def segment(
     messages: list[Message],
     merge_minutes: float = 2,
-    session_minutes: float = 30,
     max_context_turns: int = 6,
-    max_context_chars: int = 1500,
 ) -> list[dict]:
-    """生成训练/示范样本：{id, conversation_id, time, context:[{role,text}], reply, bubbles}。"""
+    """生成训练/示范样本：{id, conversation_id, time, messages}（OpenAI messages 格式）。"""
     samples: list[dict] = []
     seen: set[str] = set()
     for conv, turns in build_turns(messages, merge_minutes).items():
-        session: list[Turn] = []
+        history: list[Turn] = []
         for turn in turns:
-            if session and (turn.start - session[-1].end).total_seconds() > session_minutes * 60:
-                session = []
-            if turn.role == STAFF and not all(turn.media) and any(t.role == CUSTOMER for t in session):
-                context = session[-max_context_turns:]
-                while len(context) > 1 and sum(len(t.text) for t in context) > max_context_chars:
+            if turn.role == STAFF and not all(turn.media) and max_context_turns > 0:
+                context = history[-max_context_turns:]
+                while context and context[0].role == STAFF:  # 上下文以客户开头更自然
                     context = context[1:]
-                if context[0].role == STAFF:  # 上下文以客户开头更自然
-                    context = context[1:] or context
-                ctx = [{"role": t.role, "text": t.text} for t in context]
-                reply = turn.text
-                key = hashlib.sha256(json.dumps([ctx[-1]["text"], reply], ensure_ascii=False).encode()).hexdigest()[:16]
-                if reply and key not in seen:
-                    seen.add(key)
-                    samples.append({
-                        "id": key,
-                        "conversation_id": conv,
-                        "time": turn.start.isoformat(timespec="minutes"),
-                        "context": ctx,
-                        "reply": reply,
-                        "bubbles": len(turn.bubbles),
-                    })
-            session.append(turn)
+                if context:
+                    reply = turn.text
+                    key = hashlib.sha256(json.dumps([context[-1].text, reply], ensure_ascii=False).encode()).hexdigest()[:16]
+                    if reply and key not in seen:
+                        seen.add(key)
+                        msgs = [{"role": "system", "content": SFT_SYSTEM}]
+                        for t in context:
+                            msgs.append({"role": "assistant" if t.role == STAFF else "user", "content": t.text})
+                        msgs.append({"role": "assistant", "content": reply})
+                        while len(msgs) > 2 and msgs[1]["role"] == "assistant":
+                            msgs.pop(1)
+                        samples.append({
+                            "id": key,
+                            "conversation_id": conv,
+                            "time": turn.start.isoformat(timespec="minutes"),
+                            "messages": msgs,
+                        })
+            history.append(turn)
     return samples

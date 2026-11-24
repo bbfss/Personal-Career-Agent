@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from core import agent, llm
-from core.channels import build_channels
+from core import agent_loop, llm
+from core.channels_adapter import build_channels
 from core.server import create_app
 from core.tools import ToolContext, call_tool
 from core.workspace import parse_doc
@@ -173,7 +173,7 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
         return next(replies)
 
     monkeypatch.setattr(llm, "chat", fake_chat)
-    res = agent.run_turn(_ctx(client, "demo-r001"), "demo-r001", force=True)
+    res = agent_loop.run_turn(_ctx(client, "demo-r001"), "demo-r001", force=True)
     assert res["ok"] is True and res["tool_calls"] == 2
 
     # 1) 系统提示注入可用技能摘要（不含完整 SOP 正文），且不含未分配技能
@@ -197,11 +197,11 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
 
     # 4) 停用技能或将员工 skills 设为空列表后，不再注入目录或暴露 read_skill
     client.put("/api/skills/interview-booking", json={"enabled": False})
-    prompt_after_disable = agent.system_prompt(_ctx(client, "demo-r001"), "demo-r001")
+    prompt_after_disable = agent_loop.system_prompt(_ctx(client, "demo-r001"), "demo-r001")
     assert "interview-booking" not in prompt_after_disable
     assert "vehicle-deposit" in prompt_after_disable
 
     client.patch("/api/agents/xiaoqi", json={"skills": []})
     staff_empty = client.state.staff.resolve("xiaoqi")
-    assert "可用业务技能目录" not in agent.system_prompt(_ctx(client, "demo-r001"), "demo-r001", staff_empty)
-    assert "read_skill" not in {t["function"]["name"] for t in agent.tools_for(_ctx(client, "demo-r001"), staff_empty)}
+    assert "可用业务技能目录" not in agent_loop.system_prompt(_ctx(client, "demo-r001"), "demo-r001", staff_empty)
+    assert "read_skill" not in {t["function"]["name"] for t in agent_loop.tools_for(_ctx(client, "demo-r001"), staff_empty)}

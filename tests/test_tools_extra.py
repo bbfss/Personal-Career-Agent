@@ -8,7 +8,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from core.channels import WebChannel  # noqa: E402
+from core.channels_adapter import WebChannel  # noqa: E402
 from core.store import Store  # noqa: E402
 from core.tools import ToolContext, call_tool, load_tools  # noqa: E402
 from core.workspace import Workspace  # noqa: E402

@@ -1,23 +1,38 @@
-"""从员工回复中形成人设：本地风格统计 + LLM 风格规则 + 处理方式规则 + 动态示范库。
+"""从员工回复中形成版本化人格资产：说话风格统计 + 浓缩 persona.md + 满 ≥2 次自动启用的 playbook.md + 待确认线索池 clues.json。
 
-产物：
-- persona.md：说话方式与硬性约束（身份部分由人填写）
-- playbook_draft.md：从「情境 → 动作」归纳的处理规则草稿，同类出现 ≥2 次才收录，需人工审核后再并入 playbook.md
-- examples.jsonl：高分样本，运行时按当前问题检索相似情境作为示范
-- style_stats.json：统计依据，后续也作为风格评测的基准
+参考 Linger Dreaming（proactive-dreaming.ts）的晋升机制：
+- 同类「客户情境 → 员工做法」独立出现 ≥2 次（或与上一版未过期的 1 次线索合并后满 ≥2 次），正式晋升写入 playbook.md；
+- 仅出现 1 次的做法不进入 playbook.md，记入 clues.json（保留 14 天，最多 20 条）供下一版继续累计。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
 from collections import Counter, defaultdict
+from datetime import date
 from statistics import quantiles
 
 from .ingest import BUBBLE_SEP, split_bubbles
 from .llm import LLM, LLMError
 from .score import render
+
+MAX_PLAYBOOK_RULES = 20
+MAX_CLUES = 20
+CLUE_RETENTION_DAYS = 14
+DREAM_BEGIN = "<!-- dreaming:begin -->"
+DREAM_END = "<!-- dreaming:end -->"
+STYLE_PROPOSAL_WINDOW_DAYS = 30
+STYLE_PROPOSAL_MIN_CONTACTS = 2
+MAX_RULES_PER_DREAM_RUN = 5
+
+_SIG_STRIP = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘’()（）\[\]【】<>《》\-—_]+")
+_MANAGED_RULE_RE = re.compile(r"^\s*[-*]\s*遇到「([^」]+)」[:：]\s*(.+?)\s*$")
+_SPEAKING_HEADING_RE = re.compile(r"^##\s+说话规律\s*$", re.M)
+_NEXT_HEADING_RE = re.compile(r"^#{1,2}\s+", re.M)
+_BULLET_LINE_RE = re.compile(r"^(\s*[-*]\s+)(.+?)\s*$")
 
 PARTICLES = ["哈哈", "嗯嗯", "好嘞", "好滴", "哈", "嗯", "呢", "啦", "哦", "噢", "喔", "嘛", "呀", "吧", "哒", "嘞", "咯", "滴", "亲", "哈喽"]
 # AI 腔常见措辞；员工本人确实常用的会自动从禁用表中剔除
@@ -44,7 +59,7 @@ def _share(counter: Counter, total: int, top: int = 8) -> list[list]:
 
 
 def style_stats(samples: list[dict]) -> dict:
-    replies = [s["reply"] for s in samples]
+    replies = [s["messages"][-1]["content"] for s in samples]
     reply_bubbles = [split_bubbles(r) for r in replies]
     bubbles = [b for bs in reply_bubbles for b in bs]
     n_turn, n_bubble = len(replies), len(bubbles)
@@ -64,7 +79,7 @@ def style_stats(samples: list[dict]) -> dict:
     gram_convs: dict[str, set] = defaultdict(set)
     gram_count: Counter = Counter()
     for s in samples:
-        for b in split_bubbles(s["reply"]):
+        for b in split_bubbles(s["messages"][-1]["content"]):
             for piece in _SPLIT.split(b):
                 for n in range(2, 7):
                     for i in range(len(piece) - n + 1):
@@ -150,8 +165,8 @@ STYLE_SYSTEM = """你是对话风格分析师。下面是同一位客服员工�
 称呼、开场与收尾、被问住或要拒绝时怎么说、是否主动追问、情绪表达。不要写“热情”“专业”这类评价，不要推测性格，
 不要写具体客户信息。输出 JSON：{"rules": ["规则1", ...]}，5–8 条，每条一句话。"""
 
-HANDLING_SYSTEM = """下面是客服员工处理客户问题的记录，每行是「客户情境 → 员工做法」。
-把同类情境合并，归纳成处理规则。只收录在记录中出现 2 次及以上的做法，忽略一次性的特例。
+HANDLING_SYSTEM = """下面是客服员工处理客户问题的记录（每行是「客户情境 → 员工做法」），以及可选的历史待确认线索。
+把同类情境合并，归纳成可执行的处理规则，并如实统计每个归纳项总共由多少条记录支持（含仅出现 1 次的观察项，供后续累计）。
 不要写具体价格、日期、人名。输出 JSON：
 {"rules": [{"situation": "情境类别", "action": "该怎么做（具体到先做什么后做什么）", "count": 支持的记录条数}]}"""
 
@@ -162,15 +177,110 @@ def llm_style_rules(llm: LLM, examples: list[dict]) -> list[str]:
     return [str(x).strip() for x in r.get("rules", []) if str(x).strip()]
 
 
-def llm_handling_rules(llm: LLM, scored: list[dict], limit: int = 300) -> list[dict]:
-    items = [s for s in scored if s.get("quality", 0) >= 4 and s.get("situation") and s.get("action")]
-    random.Random(42).shuffle(items)
-    lines = "\n".join(f"{s['situation']} → {s['action']}" for s in items[:limit])
-    if not lines:
+def _parse_iso_day(value: str) -> date | None:
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def _active_clues(prev_clues: list[dict] | None, ref_day: str) -> list[dict]:
+    if not prev_clues:
         return []
-    r = llm.chat_json([{"role": "system", "content": HANDLING_SYSTEM}, {"role": "user", "content": lines}], max_tokens=1500)
-    rules = [x for x in r.get("rules", []) if isinstance(x, dict) and int(x.get("count", 0) or 0) >= 2]
-    return sorted(rules, key=lambda x: -int(x.get("count", 0)))
+    ref = _parse_iso_day(ref_day)
+    kept = []
+    for c in prev_clues:
+        if not isinstance(c, dict):
+            continue
+        sit = str(c.get("situation") or "").strip()
+        act = str(c.get("action") or "").strip()
+        if not (sit and act):
+            continue
+        seen_day = _parse_iso_day(str(c.get("last_seen") or ""))
+        if ref and seen_day and (ref - seen_day).days > CLUE_RETENTION_DAYS:
+            continue
+        kept.append({"situation": sit, "action": act, "seen": max(1, int(c.get("seen", 1) or 1)),
+                     "last_seen": str(c.get("last_seen") or ref_day)[:10]})
+    return kept
+
+
+def _split_rules_and_clues(
+    merged: list[dict],
+    today: str,
+    prev_rules: list[dict] | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Linger Dreaming 同款分流：count >= 2 正式晋升进 playbook，count == 1 留在 clues 观察池。"""
+    promoted: list[dict] = []
+    clues: list[dict] = []
+    seen_situations: set[str] = set()
+    for item in sorted(merged, key=lambda x: -int(x.get("count", 0) or 0)):
+        sit = str(item.get("situation") or "").strip()
+        act = str(item.get("action") or "").strip()
+        cnt = int(item.get("count", 0) or 0)
+        if not (sit and act) or cnt <= 0:
+            continue
+        if cnt >= 2:
+            if len(promoted) < MAX_PLAYBOOK_RULES and sit not in seen_situations:
+                promoted.append({"situation": sit, "action": act, "count": cnt})
+                seen_situations.add(sit)
+        elif len(clues) < MAX_CLUES and sit not in seen_situations:
+            clues.append({"situation": sit, "action": act, "seen": 1, "last_seen": today})
+    for old in prev_rules or ():
+        if len(promoted) >= MAX_PLAYBOOK_RULES:
+            break
+        sit = str(old.get("situation") or "").strip()
+        act = str(old.get("action") or "").strip()
+        if sit and act and sit not in seen_situations:
+            promoted.append({"situation": sit, "action": act, "count": max(2, int(old.get("count", 2) or 2))})
+            seen_situations.add(sit)
+    return promoted, clues
+
+
+def extract_playbook_and_clues(
+    llm: LLM | None,
+    scored: list[dict],
+    *,
+    prev_clues: list[dict] | None = None,
+    prev_rules: list[dict] | None = None,
+    limit: int = 300,
+) -> tuple[list[dict], list[dict]]:
+    """归纳接待规则与待观察线索：返回 (满 >=2 次正式生效规则, 仅 1 次待确认线索)。"""
+    days = sorted(str(s.get("time") or "")[:10] for s in scored if len(str(s.get("time") or "")) >= 10)
+    today = days[-1] if days else date.today().isoformat()
+    clues_in = _active_clues(prev_clues, today)
+    items = [s for s in scored if s.get("quality", 0) >= 4 and s.get("situation") and s.get("action")]
+
+    if llm and (items or clues_in):
+        shuffled = list(items)
+        random.Random(42).shuffle(shuffled)
+        lines = [f"{s['situation']} → {s['action']}" for s in shuffled[:limit]]
+        for c in clues_in:
+            for _ in range(c["seen"]):
+                lines.append(f"{c['situation']} → {c['action']}")
+        r = llm.chat_json(
+            [{"role": "system", "content": HANDLING_SYSTEM}, {"role": "user", "content": "\n".join(lines)}],
+            max_tokens=1500,
+        )
+        raw_rules = [x for x in r.get("rules", []) if isinstance(x, dict)]
+        return _split_rules_and_clues(raw_rules, today, prev_rules=prev_rules)
+
+    # 无 LLM 时若样本或历史线索已带 situation + action，按相同情境累计独立出现次数做确定性晋升
+    grouped: dict[str, dict] = {}
+    for c in clues_in:
+        g = grouped.setdefault(c["situation"], {"situation": c["situation"], "actions": Counter(), "count": 0})
+        g["actions"][c["action"]] += c["seen"]
+        g["count"] += c["seen"]
+    for s in items:
+        sit, act = str(s["situation"]).strip(), str(s["action"]).strip()
+        g = grouped.setdefault(sit, {"situation": sit, "actions": Counter(), "count": 0})
+        g["actions"][act] += 1
+        g["count"] += 1
+    merged = [
+        {"situation": g["situation"], "action": g["actions"].most_common(1)[0][0], "count": g["count"]}
+        for g in grouped.values()
+        if g["actions"]
+    ]
+    return _split_rules_and_clues(merged, today, prev_rules=prev_rules)
 
 
 def _spoken_len(reply: str) -> int:
@@ -178,11 +288,13 @@ def _spoken_len(reply: str) -> int:
 
 
 def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]:
-    """示范库：处理质量和风格都好的样本；未打分时退化为按长度过滤。每种情境最多占 10%。"""
+    """示范库：处理质量和风格都好且不含事实（has_facts=0）的样本；未打分时退化为按长度过滤。每种情境最多占 10%。
+
+    含事实的样本会把旧薪资、站点、政策带进运行时提示，事实一律以知识库与工具为准，故不进示范库。"""
     max_len = st.get("turn_length", {}).get("p90", 200) * 1.2
     scored = any("quality" in s for s in samples)
-    pool = [s for s in samples if _spoken_len(s["reply"]) <= max_len and
-            (not scored or (s.get("quality", 0) >= 4 and s.get("style", 0) >= 3))]
+    pool = [s for s in samples if _spoken_len(s["messages"][-1]["content"]) <= max_len and
+            (not scored or (s.get("quality", 0) >= 4 and s.get("style", 0) >= 3 and not s.get("has_facts")))]
     pool.sort(key=lambda s: -(s.get("quality", 0) + s.get("style", 0)))
     per_situation: Counter = Counter()
     cap = max(3, limit // 10)
@@ -192,71 +304,319 @@ def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]
         if per_situation[key] >= cap:
             continue
         per_situation[key] += 1
-        picked.append({k: s[k] for k in ("id", "context", "reply", "bubbles", "situation", "action", "has_facts") if k in s})
+        picked.append({
+            k: s[k]
+            for k in (
+                "id", "conversation_id", "time", "messages",
+                "quality", "style", "situation", "add_more_intention", "action", "has_facts", "reason",
+            )
+            if k in s
+        })
         if len(picked) >= limit:
             break
     return picked
 
 
-def render_persona(st: dict, style_rules: list[str], base_rules: list[str], demo_examples: list[dict] = ()) -> str:
+def render_persona(st: dict, style_rules: list[str], base_rules: list[str]) -> str:
     banned = [p for p in AI_PHRASES if st.get("ai_phrases_used_by_staff", {}).get(p, 0) < 2]
     tl = st.get("turn_length", {})
     parts = [
-        "# 人设",
+        "# 个人表达习惯",
         "",
-        "## 身份",
-        "",
-        "<!-- 待填写：你是谁、负责什么业务、对客户的立场、红线、什么情况转人工 -->",
-        "",
-        "## 说话方式",
+        "## 说话规律",
         "",
         *[f"- {r}" for r in (style_rules or base_rules)],
         "",
-        "## 硬性约束",
+        "## 个人字数与禁用词约束",
         "",
-        "- 像真人在聊天软件里回消息：口语、短句，不用 Markdown 加粗、代码块或小标题。",
-        f"- 回复长度跟随客户：客户说得短你也短；单次回复不超过 {max(60, int(tl.get('p90', 80) * 1.5))} 字。",
-        f"- 双符号分段：需要把一次回复拆成多条气泡连发时，气泡之间用 `{BUBBLE_SEP}` 分隔（单回合最多 2～3 条，避免刷屏）；同一条气泡内部的清单、报价、地址等排版换行直接用普通换行符 `\\n`，不要把气泡内换行写成 `{BUBBLE_SEP}`。",
-        "- 不确定的事实（价格、政策、时效）不要编，按知识库回答，查不到就说去确认或转人工。",
-        "- 不要使用以下说法：" + "、".join(f"“{p.rstrip('，')}”" for p in banned) + "。",
-        "",
-        "## 示范",
-        "",
-        f"运行时优先从 `examples.jsonl` 检索与当前问题最相似的真实回复作为动态示范；未接入检索时参考以下真实片段（模仿长度、语气及 `{BUBBLE_SEP}` 与换行的节奏，不照抄具体事实）：",
+        f"- 回复长度跟随对方，单次回复一般不超过 {max(60, int(tl.get('p90', 80) * 1.5))} 字。",
+        "- 不要使用本人不说的套话：" + "、".join(f"“{p.rstrip('，')}”" for p in banned) + "。",
     ]
-    if demo_examples:
-        parts += ["", "```text", "\n\n---\n\n".join(render(e, target_label="员工") for e in demo_examples[:5]), "```"]
     if style_rules and base_rules:
         parts += ["", "## 数据依据（统计得出，供核对）", "", *[f"- {r}" for r in base_rules]]
     return "\n".join(parts) + "\n"
 
 
 def render_playbook(rules: list[dict]) -> str:
-    lines = ["# 处理规则草稿", "", "从员工历史对话归纳，同类出现 ≥2 次才收录。审核后再并入 workspace/playbook.md 或写成 skill。", ""]
-    for r in rules:
-        lines.append(f"- **{r.get('situation', '').strip()}**：{r.get('action', '').strip()}（{int(r.get('count', 0))} 次）")
-    return "\n".join(lines) + "\n"
+    if not rules:
+        return ""
+    lines = ["## 接待处理规则", ""]
+    for r in rules[:MAX_PLAYBOOK_RULES]:
+        sit = str(r.get("situation") or "").strip()
+        act = str(r.get("action") or "").strip()
+        if sit and act:
+            lines.append(f"- 遇到「{sit}」：{act}")
+    return ("\n".join(lines) + "\n") if len(lines) > 2 else ""
 
 
-def build(samples: list[dict], llm: LLM | None, n_style_examples: int = 25) -> dict:
+def _clean_bullet_text(text: str) -> str:
+    s = str(text or "").strip()
+    s = re.sub(r"^[-*•]\s+", "", s).strip()
+    return s
+
+
+def normalize_rule_signature(text: str, *, target: str = "playbook_rule") -> str:
+    """将目标与规范化情境/习惯哈希为稳定签名，用于去重与忽略/撤回墓碑。"""
+    norm = _SIG_STRIP.sub("", str(text or "")).lower()
+    raw = f"{str(target or 'playbook_rule').strip().lower()}:{norm}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def render_playbook_managed_block(rules: list[dict]) -> str:
+    """渲染 playbook.md 的 Dreaming 托管块（无有效规则时返回空字符串）。"""
+    items: list[str] = []
+    for r in (rules or [])[:MAX_PLAYBOOK_RULES]:
+        sit = str(r.get("situation") or "").strip()
+        act = str(r.get("action") or "").strip()
+        if sit and act:
+            items.append(f"- 遇到「{sit}」：{act}")
+    if not items:
+        return ""
+    body = "\n".join(["## 接待处理规则", "", *items])
+    return f"{DREAM_BEGIN}\n{body}\n{DREAM_END}"
+
+
+def apply_playbook_managed_block(playbook_md: str, rules: list[dict]) -> str:
+    """仅重写 playbook.md 中 <!-- dreaming:begin -->…<!-- dreaming:end --> 托管块，块外手写内容一字不改。"""
+    text = str(playbook_md or "")
+    block = render_playbook_managed_block(rules)
+    begin_idx = text.find(DREAM_BEGIN)
+    end_idx = text.find(DREAM_END, begin_idx + len(DREAM_BEGIN)) if begin_idx != -1 else -1
+
+    if begin_idx != -1 and end_idx != -1:
+        prefix = text[:begin_idx]
+        suffix = text[end_idx + len(DREAM_END):]
+        if block:
+            return prefix + block + suffix
+        if not prefix.strip() and not suffix.strip():
+            return ""
+        if not suffix.strip():
+            return prefix.rstrip("\n") + "\n"
+        if not prefix.strip():
+            return suffix.lstrip("\n")
+        return prefix.rstrip("\n") + "\n\n" + suffix.lstrip("\n")
+
+    if not block:
+        return text
+    if not text.strip():
+        return block + "\n"
+    if text.endswith("\n\n"):
+        sep = ""
+    elif text.endswith("\n"):
+        sep = "\n"
+    else:
+        sep = "\n\n"
+    return text + sep + block + "\n"
+
+
+def extract_managed_rule_situations(playbook_md: str) -> list[str]:
+    """解析 playbook.md 托管块内现存规则的 situation 列表（无托管块返回空列表）。"""
+    text = str(playbook_md or "")
+    begin_idx = text.find(DREAM_BEGIN)
+    if begin_idx == -1:
+        return []
+    end_idx = text.find(DREAM_END, begin_idx + len(DREAM_BEGIN))
+    if end_idx == -1:
+        return []
+    block = text[begin_idx + len(DREAM_BEGIN) : end_idx]
+    out: list[str] = []
+    for line in block.splitlines():
+        m = _MANAGED_RULE_RE.match(line)
+        if m:
+            sit = m.group(1).strip()
+            if sit:
+                out.append(sit)
+    return out
+
+
+def _find_speaking_section_bounds(persona_md: str) -> tuple[int, int] | None:
+    text = str(persona_md or "")
+    m = _SPEAKING_HEADING_RE.search(text)
+    if not m:
+        return None
+    start = m.start()
+    nxt = _NEXT_HEADING_RE.search(text, m.end())
+    end = nxt.start() if nxt else len(text)
+    return start, end
+
+
+def extract_persona_speaking_section(persona_md: str) -> str:
+    """提取 persona.md 中的「## 说话规律」段落文本（不含后续章节；不存在时返回空字符串）。"""
+    bounds = _find_speaking_section_bounds(persona_md)
+    if bounds is None:
+        return ""
+    start, end = bounds
+    return str(persona_md or "")[start:end].rstrip("\n")
+
+
+def extract_persona_speaking_bullets(persona_md: str) -> list[str]:
+    """提取 persona.md「## 说话规律」段内的全部条目文本（去掉前导 - ）。"""
+    section = extract_persona_speaking_section(persona_md)
+    if not section:
+        return []
+    bullets: list[str] = []
+    for line in section.splitlines()[1:]:
+        m = _BULLET_LINE_RE.match(line)
+        if m:
+            bullets.append(m.group(2).strip())
+    return bullets
+
+
+def update_persona_speaking_section(
+    persona_md: str,
+    new_bullets: list[str],
+    *,
+    replace_bullets: list[dict[str, str]] | None = None,
+) -> str:
+    """仅更新 persona.md 的「## 说话规律」段（新增或替换条目），段外内容原样保留；若无此段则在文末创建。"""
+    text = str(persona_md or "")
+    cleaned_new = [_clean_bullet_text(b) for b in (new_bullets or []) if _clean_bullet_text(b)]
+    cleaned_replace = [
+        {"old": _clean_bullet_text(r.get("old", "")), "new": _clean_bullet_text(r.get("new", ""))}
+        for r in (replace_bullets or [])
+        if isinstance(r, dict) and _clean_bullet_text(r.get("old", "")) and _clean_bullet_text(r.get("new", ""))
+    ]
+    if not cleaned_new and not cleaned_replace:
+        return text
+
+    bounds = _find_speaking_section_bounds(text)
+    if bounds is None:
+        items = [*[r["new"] for r in cleaned_replace], *cleaned_new]
+        section = "## 说话规律\n\n" + "\n".join(f"- {b}" for b in items)
+        if not text.strip():
+            return section + "\n"
+        if text.endswith("\n\n"):
+            return text + section + "\n"
+        if text.endswith("\n"):
+            return text + "\n" + section + "\n"
+        return text + "\n\n" + section + "\n"
+
+    start, end = bounds
+    prefix = text[:start]
+    raw_section = text[start:end]
+    suffix = text[end:]
+    trailing_newlines = raw_section[len(raw_section.rstrip("\n")):]
+    lines = raw_section.rstrip("\n").splitlines()
+
+    # 替换已有条目
+    for rep in cleaned_replace:
+        replaced = False
+        for i in range(1, len(lines)):
+            m = _BULLET_LINE_RE.match(lines[i])
+            if m and m.group(2).strip() == rep["old"]:
+                lines[i] = f"{m.group(1)}{rep['new']}"
+                replaced = True
+                break
+        if not replaced:
+            raise ValueError(f"说话规律中未找到待替换条目：{rep['old']}")
+
+    existing_bullets = {
+        m.group(2).strip()
+        for line in lines[1:]
+        if (m := _BULLET_LINE_RE.match(line)) is not None
+    }
+    for b in cleaned_new:
+        if b not in existing_bullets:
+            if len(lines) == 1:
+                lines.append("")
+            lines.append(f"- {b}")
+            existing_bullets.add(b)
+
+    if not trailing_newlines:
+        trailing_newlines = "\n\n" if suffix else "\n"
+    return prefix + "\n".join(lines) + trailing_newlines + suffix
+
+
+def revert_persona_speaking_bullets(
+    persona_md: str,
+    added_bullets: list[str],
+    replaced_bullets: list[dict[str, str]] | None = None,
+) -> str:
+    """精准撤回 persona.md「## 说话规律」中的单条新增/替换条目，不破坏后续其它条目；无法定位时抛出 ValueError。"""
+    text = str(persona_md or "")
+    bounds = _find_speaking_section_bounds(text)
+    if bounds is None:
+        raise ValueError("persona.md 中已不存在「## 说话规律」段落")
+
+    start, end = bounds
+    prefix = text[:start]
+    raw_section = text[start:end]
+    suffix = text[end:]
+    trailing_newlines = raw_section[len(raw_section.rstrip("\n")):]
+    lines = raw_section.rstrip("\n").splitlines()
+
+    for b in (added_bullets or []):
+        target = _clean_bullet_text(b)
+        if not target:
+            continue
+        found_idx = None
+        for i in range(1, len(lines)):
+            m = _BULLET_LINE_RE.match(lines[i])
+            if m and m.group(2).strip() == target:
+                found_idx = i
+                break
+        if found_idx is None:
+            raise ValueError(f"未在「## 说话规律」中找到待撤回条目：{target}")
+        del lines[found_idx]
+
+    for rep in (replaced_bullets or []):
+        if not isinstance(rep, dict):
+            continue
+        old_b = _clean_bullet_text(rep.get("old", ""))
+        new_b = _clean_bullet_text(rep.get("new", ""))
+        if not (old_b and new_b):
+            continue
+        found_idx = None
+        for i in range(1, len(lines)):
+            m = _BULLET_LINE_RE.match(lines[i])
+            if m and m.group(2).strip() == new_b:
+                found_idx = i
+                lines[i] = f"{m.group(1)}{old_b}"
+                break
+        if found_idx is None:
+            raise ValueError(f"未在「## 说话规律」中找到待还原条目：{new_b}")
+
+    # 清理段尾多余空行
+    while len(lines) > 1 and not lines[-1].strip():
+        lines.pop()
+
+    # 若段落已无任何条目且原本没有后续内容，保留干净结构（调用方按 had_section 可整段还原）
+    has_any_content = any(line.strip() for line in lines[1:])
+    if not has_any_content and not suffix.strip() and not prefix.strip():
+        return ""
+    return prefix + "\n".join(lines) + (trailing_newlines or ("\n\n" if suffix else "\n")) + suffix
+
+
+def build(
+    samples: list[dict],
+    llm: LLM | None,
+    *,
+    prev_clues: list[dict] | None = None,
+    prev_rules: list[dict] | None = None,
+    n_style_examples: int = 25,
+) -> dict:
     st = style_stats(samples)
     base = stats_rules(st)
     examples = pick_examples(samples, st)
-    style_rules, handling, notes = [], [], []
+    style_rules, promoted_rules, clues, notes = [], [], [], []
     if llm:
         good = sorted(samples, key=lambda s: -(s.get("style", 0) * 2 + s.get("quality", 0)))
         try:
             style_rules = llm_style_rules(llm, good[:n_style_examples])
         except LLMError as e:
             notes.append(f"风格规则生成失败，改用统计规则：{e}")
-        try:
-            handling = llm_handling_rules(llm, samples)
-        except LLMError as e:
-            notes.append(f"处理规则生成失败：{e}")
+    try:
+        promoted_rules, clues = extract_playbook_and_clues(
+            llm, samples, prev_clues=prev_clues, prev_rules=prev_rules
+        )
+    except LLMError as e:
+        notes.append(f"处理规则生成失败：{e}")
     return {
         "stats": st,
-        "persona_md": render_persona(st, style_rules, base, examples[:5]),
-        "playbook_md": render_playbook(handling) if handling else "",
+        "persona_md": render_persona(st, style_rules, base),
+        "playbook_md": render_playbook(promoted_rules),
+        "playbook_rules": promoted_rules,
+        "clues": clues,
         "examples": examples,
         "notes": notes,
     }

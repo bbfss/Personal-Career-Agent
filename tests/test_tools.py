@@ -54,12 +54,12 @@ def err(res):
 
 def test_all_tools_registered():
     expected = {"search_wiki", "search_chat_history", "check_job_available", "handoff_human",
-                "send_message", "send_file", "amap_query", "contact_profile"}
+                "send_message", "send_file", "amap_query", "get_rider_profile", "update_rider_profile"}
     assert expected <= set(TOOLS)
     for name in expected:
         s = TOOLS[name].schema()["function"]
         assert s["parameters"]["type"] == "object" and s["description"]
-    assert {n for n in expected if TOOLS[n].writes} == {"handoff_human", "send_message", "send_file", "contact_profile"}
+    assert {n for n in expected if TOOLS[n].writes} == {"handoff_human", "send_message", "send_file", "update_rider_profile"}
 
 
 # ---- search_wiki ----
@@ -211,36 +211,38 @@ def test_amap_geocode_and_distance(ctx, monkeypatch):
     assert "action" in err(call_tool(ctx, "amap_query", {"action": "teleport"}))
 
 
-# ---- contact_profile ----
-def test_contact_profile_read(ctx):
-    res = ok(call_tool(ctx, "contact_profile", {}))
+# ---- get_rider_profile / update_rider_profile ----
+def test_rider_profile_read(ctx):
+    res = ok(call_tool(ctx, "get_rider_profile", {}))
     fields = {f["name"]: f for f in res["fields"]}
     assert res["id"] == "demo-r001" and "沟通摘要" in res["body"]
     assert fields["id"]["editable"] is False and fields["stage"]["value"] == "新线索"
     assert "待面试" in fields["stage"]["options"]
     assert fields["next_followup"]["value"] == "2026-11-22"
     json.dumps(res, ensure_ascii=False)
-    assert "只能操作当前" in err(call_tool(ctx, "contact_profile", {"contact_id": "demo-r002"}))
+    assert "只能操作当前" in err(call_tool(ctx, "get_rider_profile", {"contact_id": "demo-r002"}))
     ctx.actor = "human"
-    assert "不存在" in err(call_tool(ctx, "contact_profile", {"contact_id": "demo-x999"}))
+    assert "不存在" in err(call_tool(ctx, "get_rider_profile", {"contact_id": "demo-x999"}))
 
 
-def test_contact_profile_rejects(ctx):
+def test_rider_profile_rejects(ctx):
     ctx.actor = "human"
     path = ctx.workspace.client_path("demo-r002")
     before = path.read_text(encoding="utf-8")
     args = {"contact_id": "demo-r002"}
-    assert "不可修改" in err(call_tool(ctx, "contact_profile", {**args, "updates": {"channel": "qq"}}))
-    assert "只能取" in err(call_tool(ctx, "contact_profile", {**args, "updates": {"stage": "已录用"}}))
-    assert "未知字段" in err(call_tool(ctx, "contact_profile", {**args, "updates": {"salary": 1}}))
-    assert "日期" in err(call_tool(ctx, "contact_profile", {**args, "updates": {"next_followup": "下周"}}))
+    assert "非空" in err(call_tool(ctx, "update_rider_profile", args))
+    assert "非空" in err(call_tool(ctx, "update_rider_profile", {**args, "updates": {}}))
+    assert "不可修改" in err(call_tool(ctx, "update_rider_profile", {**args, "updates": {"channel": "qq"}}))
+    assert "只能取" in err(call_tool(ctx, "update_rider_profile", {**args, "updates": {"stage": "已录用"}}))
+    assert "未知字段" in err(call_tool(ctx, "update_rider_profile", {**args, "updates": {"salary": 1}}))
+    assert "日期" in err(call_tool(ctx, "update_rider_profile", {**args, "updates": {"next_followup": "下周"}}))
     assert path.read_text(encoding="utf-8") == before
 
 
-def test_contact_profile_update(ctx):
+def test_rider_profile_update(ctx):
     events = []
     ctx.store.subscribe(events.append)
-    res = ok(call_tool(ctx, "contact_profile", {"updates": {
+    res = ok(call_tool(ctx, "update_rider_profile", {"updates": {
         "stage": "已推荐岗位", "intended_job": "hz-sc-002", "next_followup": "2026-11-25", "health_cert": "是"}}))
     assert res["updated"] == {"stage": "已推荐岗位", "intended_job": "hz-sc-002",
                               "next_followup": "2026-11-25", "health_cert": True}

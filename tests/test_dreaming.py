@@ -1,0 +1,1259 @@
+"""P1-后端：Dreaming 全提案归因引擎、立即生效与单条撤回、反思模型设置、Boss Bot 告警与 CLI 单测。"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core import annotations, dreaming, llm
+from core.persona_registry import Personas
+from core.server import create_app
+from core.store import Store
+from data import cli as data_cli
+from data.persona import (
+    DREAM_BEGIN,
+    DREAM_END,
+    apply_playbook_managed_block,
+    extract_managed_rule_situations,
+    extract_persona_speaking_bullets,
+    extract_persona_speaking_section,
+    normalize_rule_signature,
+    render_playbook_managed_block,
+    revert_persona_speaking_bullets,
+    update_persona_speaking_section,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    ws = tmp_path / "workspace"
+    shutil.copytree(ROOT / "examples" / "workspace", ws)
+    (ws / "files").mkdir(exist_ok=True)
+    monkeypatch.setenv("PCA_WORKSPACE", str(ws))
+    monkeypatch.setenv("PCA_DB", str(tmp_path / "console.db"))
+    monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
+    monkeypatch.setenv("LLM_BASE_URL", "http://mock-llm/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    app = create_app()
+    with TestClient(app) as c:
+        c.state = app.state.pca
+        yield c
+
+
+def _seed_annotation(
+    store: Store,
+    ws,
+    *,
+    contact_id: str,
+    persona_id: str = "xiaoqi",
+    persona_version: str = "v0",
+    user_text: str = "上城站现在还有名额吗",
+    rejected: str = "上城站还剩5个名额，随时来就行",
+    chosen: str | None = "我帮你实时查下上城站目前还有没有名额",
+    comment: str = "",
+    tool_trace: list[dict[str, Any]] | None = None,
+    created_at: float | None = None,
+) -> dict[str, Any]:
+    """写入一条可直接参与 Dreaming 的标注记录（复用真实 Store 表结构）。"""
+    turn_id = f"turn-{contact_id}-{time.time_ns()}"
+    store.ensure_conversation(contact_id)
+    store.add_message(contact_id, "customer", user_text)
+    if tool_trace:
+        for ev in tool_trace:
+            store.add_message(
+                contact_id,
+                "system",
+                ev.get("name", "tool"),
+                kind="event",
+                meta={
+                    "event": "tool",
+                    "turn_id": turn_id,
+                    "name": ev.get("name"),
+                    "arguments": ev.get("arguments") or {},
+                    "ok": ev.get("ok", True),
+                    "result": ev.get("result"),
+                },
+            )
+    msg = store.add_message(
+        contact_id,
+        "agent",
+        rejected,
+        meta={
+            "turn_id": turn_id,
+            "agent_id": persona_id,
+            "persona_id": persona_id,
+            "persona_version": persona_version,
+            "provider": "env",
+            "model": "demo-model",
+        },
+    )
+    edits = [{"message_id": None, "bubbles": [chosen], "comment": None}] if chosen is not None else []
+    ann = annotations.save_annotation(
+        store,
+        ws,
+        contact_id,
+        msg["id"],
+        edits=edits,
+        comment=comment,
+    )
+    if created_at is not None:
+        with store._lock:
+            store._db.execute(
+                "UPDATE annotations SET created_at=?, updated_at=? WHERE id=?",
+                (created_at, created_at, ann["id"]),
+            )
+            store._db.commit()
+        ann = store.annotation(ann["id"])
+    return ann
+
+
+def _mock_llm_response(items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"role": "assistant", "content": json.dumps({"items": items}, ensure_ascii=False)}
+
+
+# ---- 1. SQLite user_version 2 -> 3 迁移与 CRUD ----
+
+def test_store_migration_v2_to_v3_and_crud(tmp_path):
+    db_path = tmp_path / "v2.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE conversations (
+              contact_id TEXT PRIMARY KEY, channel TEXT NOT NULL DEFAULT 'web',
+              status TEXT NOT NULL DEFAULT 'bot', unread INTEGER NOT NULL DEFAULT 0,
+              updated_at REAL NOT NULL, agent_id TEXT, prompt_baselines TEXT,
+              compacted_summary TEXT, compacted_until_id INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id TEXT NOT NULL,
+              role TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text',
+              text TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT '{}',
+              created_at REAL NOT NULL
+            );
+            CREATE TABLE handoffs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id TEXT NOT NULL,
+              reason TEXT NOT NULL, urgency TEXT NOT NULL DEFAULT 'normal',
+              status TEXT NOT NULL DEFAULT 'open', created_at REAL NOT NULL, resolved_at REAL
+            );
+            CREATE TABLE annotations (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id TEXT NOT NULL,
+              turn_key TEXT NOT NULL, message_ids TEXT NOT NULL, source TEXT NOT NULL,
+              edits TEXT NOT NULL DEFAULT '[]', comment TEXT NOT NULL DEFAULT '',
+              has_rewrite INTEGER NOT NULL DEFAULT 0, dpo_eligible INTEGER NOT NULL DEFAULT 0,
+              ineligible_reason TEXT, sample TEXT NOT NULL, sample_sha TEXT NOT NULL,
+              agent_id TEXT, persona_id TEXT, persona_version TEXT,
+              provider TEXT, model TEXT, base_model TEXT, lora TEXT, prompt_sha TEXT,
+              dream_status TEXT NOT NULL DEFAULT 'pending', dream_run_id INTEGER,
+              attribution TEXT, revision INTEGER NOT NULL DEFAULT 1,
+              created_at REAL NOT NULL, updated_at REAL NOT NULL, deleted_at REAL
+            );
+            CREATE TABLE ai_drafts (
+              id TEXT PRIMARY KEY, contact_id TEXT NOT NULL, text TEXT NOT NULL,
+              sample TEXT NOT NULL, last_customer_id INTEGER, meta TEXT NOT NULL DEFAULT '{}',
+              created_at REAL NOT NULL, consumed_at REAL
+            );
+            PRAGMA user_version = 2;
+            """
+        )
+        db.execute(
+            """INSERT INTO annotations(
+                contact_id, turn_key, message_ids, source, edits, comment,
+                has_rewrite, dpo_eligible, sample, sample_sha, persona_id, persona_version,
+                dream_status, revision, created_at, updated_at
+            ) VALUES ('c1', 't1', '[1]', 'message', '[]', '批注', 0, 0, '{}', 'sha1', 'xiaoqi', 'v0', 'pending', 1, 100, 100)"""
+        )
+
+    store = Store(db_path)
+    try:
+        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 3
+        tables = {r[0] for r in store._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert {"dream_runs", "dream_proposals"} <= tables
+
+        run = store.create_dream_run("xiaoqi", "v0", trigger="manual")
+        assert run["status"] == "queued"
+        assert store.has_active_dream_run("xiaoqi") is True
+
+        leased = store.lease_pending_annotations("xiaoqi", run["id"])
+        assert len(leased) == 1
+        assert leased[0]["dream_status"] == "leased"
+        assert leased[0]["dream_run_id"] == run["id"]
+
+        released = store.release_leased_annotations(run["id"])
+        assert released == 1
+        assert store.annotation(leased[0]["id"])["dream_status"] == "pending"
+
+        store.update_dream_run(run["id"], status="done", finished_at=time.time())
+        assert store.has_active_dream_run("xiaoqi") is False
+    finally:
+        store._db.close()
+
+
+# ---- 2. dreaming.yaml 读写与反思模型设置 API ----
+
+def test_dream_settings_yaml_and_api(client):
+    r = client.get("/api/dream/settings")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["provider"] is None
+    assert data["model"] is None
+    assert data["temperature"] == 0.2
+    assert data["effective"] == {"provider": "env", "model": "demo-model", "usable": True}
+
+    # 新增一个模型服务供反思模型选择
+    created = client.post(
+        "/api/models",
+        json={
+            "id": "reflect-srv",
+            "label": "反思服务",
+            "base_url": "http://127.0.0.1:9999/v1",
+            "model": "qwen-reflect",
+            "enabled": True,
+        },
+    )
+    assert created.status_code == 200
+
+    upd = client.put(
+        "/api/dream/settings",
+        json={"provider": "reflect-srv", "model": "qwen-reflect-32b", "temperature": 0.15},
+    )
+    assert upd.status_code == 200
+    body = upd.json()
+    assert body["provider"] == "reflect-srv"
+    assert body["model"] == "qwen-reflect-32b"
+    assert body["temperature"] == 0.15
+    assert body["effective"] == {"provider": "reflect-srv", "model": "qwen-reflect-32b", "usable": True}
+
+    yaml_path = client.state.ws.root / "dreaming.yaml"
+    assert yaml_path.is_file()
+    raw_yaml = yaml_path.read_text(encoding="utf-8")
+    assert "api_key" not in raw_yaml
+    assert "reflect-srv" in raw_yaml
+
+    # 校验错误
+    assert client.put("/api/dream/settings", json={"provider": "no-such-provider"}).status_code == 422
+    assert client.put("/api/dream/settings", json={"temperature": 2.5}).status_code == 422
+    assert client.put("/api/dream/settings", json={"temperature": -0.1}).status_code == 422
+
+    # 恢复缺省 provider=None
+    reset = client.put("/api/dream/settings", json={"provider": None, "model": None, "temperature": 0.2})
+    assert reset.status_code == 200
+    assert reset.json()["effective"]["provider"] == "env"
+
+
+# ---- 3. 状态机：no_change / failed 租约释放 / 同人格并发 409 / 404 / 503 / 202 异步 ----
+
+def test_dream_state_machine_no_change_failed_busy_and_async(client, monkeypatch):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+
+    # 404 人格不存在
+    assert client.post("/api/personas/no-such-persona/dream", json={"sync": True}).status_code == 404
+
+    # 0 条待处理标注 → no_change 且不调 LLM
+    calls = []
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: calls.append(1) or _mock_llm_response([]))
+    r = client.post(f"/api/personas/{pid}/dream", json={"sync": True})
+    assert r.status_code == 200
+    assert r.json()["status"] == "no_change"
+    assert r.json()["counts"]["total"] == 0
+    assert calls == []
+
+    # 异常 → failed + 租约释放回 pending
+    ann = _seed_annotation(S.store, S.ws, contact_id="r-fail-1", persona_id=pid)
+
+    def _boom(*a, **kw):
+        raise llm.LLMError("模拟反思模型超时")
+
+    monkeypatch.setattr(llm, "chat", _boom)
+    r_fail = client.post(f"/api/personas/{pid}/dream", json={"sync": True})
+    assert r_fail.status_code == 200
+    assert r_fail.json()["status"] == "failed"
+    assert "模拟反思模型超时" in r_fail.json()["error"]
+    assert S.store.annotation(ann["id"])["dream_status"] == "pending"
+    assert S.store.annotation(ann["id"])["dream_run_id"] is None
+
+    # 并发 409 + 异步 202
+    started = threading.Event()
+    release = threading.Event()
+
+    def _slow_llm(*a, **kw):
+        started.set()
+        release.wait(timeout=5)
+        return _mock_llm_response([])
+
+    monkeypatch.setattr(llm, "chat", _slow_llm)
+    r_async = client.post(f"/api/personas/{pid}/dream")
+    assert r_async.status_code == 202
+    run_id = r_async.json()["id"]
+    assert started.wait(timeout=3)
+
+    # 同人格并发触发应返回 409
+    r_busy = client.post(f"/api/personas/{pid}/dream", json={"sync": True})
+    assert r_busy.status_code == 409
+
+    release.set()
+    # 等待后台线程结束
+    for _ in range(50):
+        detail = client.get(f"/api/dream/runs/{run_id}").json()
+        if detail["status"] in ("done", "no_change", "failed"):
+            break
+        time.sleep(0.05)
+    assert detail["status"] == "no_change"
+
+    # 反思模型不可用 → 503
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    r_503 = client.post(f"/api/personas/{pid}/dream", json={"sync": True})
+    assert r_503.status_code == 503
+
+
+# ---- 4. 只读保证：运行 Dreaming 绝不改动磁盘实时资产文件或新建版本 ----
+
+def test_dream_readonly_never_modifies_live_files_or_versions(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    personas = Personas(S.ws.root)
+    ver = personas.get(pid)["versions"][-1]
+    vdir = personas.version_dir(pid, ver)
+    (vdir / "playbook.md").write_text("# 手写铁律\n- 严禁虚假承诺\n", encoding="utf-8")
+
+    # 记录运行前文件快照
+    watched = {
+        "persona": (vdir / "persona.md").read_text(encoding="utf-8"),
+        "playbook": (vdir / "playbook.md").read_text(encoding="utf-8"),
+        "examples_exists": (vdir / "examples.jsonl").exists(),
+        "skill": (S.ws.skills_dir / "interview-booking" / "SKILL.md").read_text(encoding="utf-8"),
+        "wiki": (S.ws.wiki_dir / "入职流程.md").read_text(encoding="utf-8"),
+        "versions": list(personas.get(pid)["versions"]),
+    }
+
+    a1 = _seed_annotation(
+        S.store, S.ws, contact_id="ro-1", persona_id=pid,
+        rejected="上城站还剩5个名额", chosen="我先帮你查下上城站还有没有名额",
+        comment="规则：推荐岗位前必须先查名额",
+    )
+    a2 = _seed_annotation(
+        S.store, S.ws, contact_id="ro-2", persona_id=pid,
+        rejected="安全培训：半天", chosen="安全培训：一天",
+        comment="入职流程文档过时了",
+    )
+
+    def _fake_llm(messages):
+        return {
+            "items": [
+                {
+                    "annotation_id": a1["id"],
+                    "verdict": "attributed",
+                    "confidence": 0.9,
+                    "observed_error": "未先查名额就报数字",
+                    "evidence": [{"from": "comment", "quote": "推荐岗位前必须先查名额"}],
+                    "target": "playbook_rule",
+                    "explicit": True,
+                    "payload": {"situation": "骑手询问岗位名额", "action": "先调用 check_job_available 核实再回复"},
+                },
+                {
+                    "annotation_id": a2["id"],
+                    "verdict": "attributed",
+                    "confidence": 0.9,
+                    "observed_error": "入职流程安全培训时长过时",
+                    "evidence": [{"from": "rejected", "quote": "安全培训：半天"}],
+                    "target": "wiki_fact",
+                    "explicit": False,
+                    "payload": {
+                        "wiki_path": "入职流程.md",
+                        "stale_quote": "5. 安全培训：半天",
+                        "correction": "5. 安全培训：一天",
+                    },
+                },
+            ]
+        }
+
+    run = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_fake_llm)
+    assert run["status"] == "done"
+    assert run["counts"]["proposals"] >= 2
+
+    # 确认磁盘上任何生效文件均原封不动，且未自动新建版本
+    assert (vdir / "persona.md").read_text(encoding="utf-8") == watched["persona"]
+    assert (vdir / "playbook.md").read_text(encoding="utf-8") == watched["playbook"]
+    assert (vdir / "examples.jsonl").exists() == watched["examples_exists"]
+    assert (S.ws.skills_dir / "interview-booking" / "SKILL.md").read_text(encoding="utf-8") == watched["skill"]
+    assert (S.ws.wiki_dir / "入职流程.md").read_text(encoding="utf-8") == watched["wiki"]
+    assert personas.get(pid)["versions"] == watched["versions"]
+
+
+# ---- 5. G1–G8 确定性门禁逐条验证 ----
+
+def test_deterministic_gates_g1_to_g8(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+
+    # G1: 拒绝独立 tool_policy 桶
+    a_g1 = _seed_annotation(S.store, S.ws, contact_id="g1", persona_id=pid, rejected="有岗位", chosen="我帮你查下岗位", comment="先查工具")
+    # G2: 编造不在 sample 中的证据
+    a_g2 = _seed_annotation(S.store, S.ws, contact_id="g2", persona_id=pid, rejected="你好欢迎咨询", chosen="哈喽想跑哪个区", comment="直接问区")
+    # G3: 置信度 < 0.7
+    a_g3 = _seed_annotation(S.store, S.ws, contact_id="g3", persona_id=pid, rejected="先看下", chosen="先确认区县再推岗", comment="先问区县")
+    # G4a: 含脱敏占位符
+    a_g4a = _seed_annotation(S.store, S.ws, contact_id="g4a", persona_id=pid, rejected="联系13800138000", chosen="不要留电话", comment="联系 <手机号>")
+    # G4b: 含 >=4 位数字
+    a_g4b = _seed_annotation(S.store, S.ws, contact_id="g4b", persona_id=pid, rejected="补贴2026元", chosen="看站点通知", comment="不要提具体数字")
+    # G5: persona_style 无批注且 edit_ratio < 0.2
+    a_g5 = _seed_annotation(
+        S.store, S.ws, contact_id="g5", persona_id=pid,
+        rejected="你好，请问你想在哪个区跑单呀？今天天气挺不错的",
+        chosen="你好，请问你想在哪个区跑单哈？今天天气挺不错的",
+        comment="",
+    )
+    # G6: 涉钱敏感词 + 数字/元（通过门禁但 sensitive=True）
+    a_g6 = _seed_annotation(
+        S.store, S.ws, contact_id="g6", persona_id=pid,
+        rejected="车辆押金500元", chosen="车辆押金300元", comment="押金降到300元了",
+    )
+    # G7a: 不存在的 skill_id
+    a_g7_skill = _seed_annotation(S.store, S.ws, contact_id="g7s", persona_id=pid, rejected="直接来", chosen="先预约", comment="改SOP")
+    # G7b: wiki stale_quote 不在文档中
+    a_g7_wiki = _seed_annotation(S.store, S.ws, contact_id="g7w", persona_id=pid, rejected="周日休息", chosen="全年无休", comment="wiki错了")
+    # G7c: 尝试改 .py 源码
+    a_g7_py = _seed_annotation(S.store, S.ws, contact_id="g7p", persona_id=pid, rejected="报错了", chosen="稍后再试", comment="改代码")
+    # G8: tool_trace 显示错误来自工具返回 → 转为 data_source_issue=True 告警，且 boss_notified=True
+    a_g8 = _seed_annotation(
+        S.store, S.ws, contact_id="g8", persona_id=pid,
+        user_text="上城站还剩几个名额？",
+        rejected="上城站还剩5个名额",
+        chosen="我再和站长核实下名额，系统显示有误",
+        comment="工具查出来5个名额是错的，实际已满",
+        tool_trace=[{"name": "check_job_available", "arguments": {"site": "上城站"}, "ok": True, "result": {"site": "上城站", "remaining": 5}}],
+    )
+
+    canned = {
+        a_g1["id"]: {
+            "annotation_id": a_g1["id"], "verdict": "attributed", "confidence": 0.9,
+            "observed_error": "没调用工具", "evidence": [{"from": "comment", "quote": "先查工具"}],
+            "target": "tool_policy", "explicit": True, "payload": {"situation": "问岗位", "action": "查工具"},
+        },
+        a_g2["id"]: {
+            "annotation_id": a_g2["id"], "verdict": "attributed", "confidence": 0.9,
+            "observed_error": "编造证据", "evidence": [{"from": "rejected", "quote": "完全不存在的一句话"}],
+            "target": "playbook_rule", "explicit": True, "payload": {"situation": "开场", "action": "直接问区"},
+        },
+        a_g3["id"]: {
+            "annotation_id": a_g3["id"], "verdict": "attributed", "confidence": 0.65,
+            "observed_error": "低置信度", "evidence": [{"from": "comment", "quote": "先问区县"}],
+            "target": "playbook_rule", "explicit": True, "payload": {"situation": "咨询", "action": "先问区县"},
+        },
+        a_g4a["id"]: {
+            "annotation_id": a_g4a["id"], "verdict": "attributed", "confidence": 0.9,
+            "observed_error": "含占位符", "evidence": [{"from": "chosen", "quote": "不要留电话"}],
+            "target": "playbook_rule", "explicit": True, "payload": {"situation": "联系 <手机号>", "action": "不要给私人电话"},
+        },
+        a_g4b["id"]: {
+            "annotation_id": a_g4b["id"], "verdict": "attributed", "confidence": 0.9,
+            "observed_error": "含4位数字", "evidence": [{"from": "comment", "quote": "不要提具体数字"}],
+            "target": "playbook_rule", "explicit": True, "payload": {"situation": "问补贴", "action": "不要承诺 2026 元补贴"},
+        },
+        a_g5["id"]: {
+            "annotation_id": a_g5["id"], "verdict": "attributed", "confidence": 0.85,
+            "observed_error": "语气词微调", "evidence": [{"from": "chosen", "quote": "跑单哈"}],
+            "target": "persona_style", "explicit": False, "payload": {"habit": "句末多用哈不用呀"},
+        },
+        a_g6["id"]: {
+            "annotation_id": a_g6["id"], "verdict": "attributed", "confidence": 0.95,
+            "observed_error": "车辆押金金额过时", "evidence": [{"from": "comment", "quote": "押金降到300元了"}],
+            "target": "wiki_fact", "explicit": False,
+            "payload": {"wiki_path": "骑手招聘FAQ.md", "stale_quote": "车辆押金 500 元", "correction": "车辆押金 300 元"},
+        },
+        a_g7_skill["id"]: {
+            "annotation_id": a_g7_skill["id"], "verdict": "attributed", "confidence": 0.9,
+            "observed_error": "技能不存在", "evidence": [{"from": "comment", "quote": "改SOP"}],
+            "target": "skill_sop", "explicit": False,
+            "payload": {"skill_id": "nonexistent-skill", "action": "update", "after_text": "新步骤"},
+        },
+        a_g7_wiki["id"]: {
+            "annotation_id": a_g7_wiki["id"], "verdict": "attributed", "confidence": 0.9,
+            "observed_error": "引用不存在", "evidence": [{"from": "comment", "quote": "wiki错了"}],
+            "target": "wiki_fact", "explicit": False,
+            "payload": {"wiki_path": "入职流程.md", "stale_quote": "文档里根本没有这句", "correction": "全年无休"},
+        },
+        a_g7_py["id"]: {
+            "annotation_id": a_g7_py["id"], "verdict": "attributed", "confidence": 0.9,
+            "observed_error": "改源码", "evidence": [{"from": "comment", "quote": "改代码"}],
+            "target": "wiki_fact", "explicit": False,
+            "payload": {"wiki_path": "../../core/tools.py", "stale_quote": "def ", "correction": "pass"},
+        },
+        a_g8["id"]: {
+            "annotation_id": a_g8["id"], "verdict": "attributed", "confidence": 0.92,
+            "observed_error": "工具返回的剩余名额 5 与实际不符",
+            "evidence": [{"from": "rejected", "quote": "上城站还剩5个名额"}],
+            "target": "wiki_fact", "explicit": False,
+            "payload": {"wiki_path": "jobs/hz-sc-002.md", "stale_quote": "还剩5个名额", "correction": "已满"},
+        },
+    }
+
+    def _batch_llm(messages):
+        req = json.loads(messages[1]["content"])
+        return {"items": [canned[a["annotation_id"]] for a in req["annotations"]]}
+
+    sse_events: list[dict[str, Any]] = []
+    unsub = S.store.subscribe(sse_events.append)
+    try:
+        run = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_batch_llm)
+    finally:
+        unsub()
+
+    assert run["status"] == "done"
+    detail = dreaming.get_run_detail(S.store, run["id"])
+    by_id = {item["annotation_id"]: item for item in detail["items"]}
+
+    assert by_id[a_g1["id"]]["attribution"]["verdict"] == "unattributable"
+    assert by_id[a_g1["id"]]["attribution"]["gate_failed"].startswith("G1:invalid_target:tool_policy")
+    assert by_id[a_g2["id"]]["attribution"]["gate_failed"].startswith("G2:")
+    assert by_id[a_g3["id"]]["attribution"]["gate_failed"] == "G3:low_confidence"
+    assert by_id[a_g4a["id"]]["attribution"]["gate_failed"] == "G4:redaction_or_digits"
+    assert by_id[a_g4b["id"]]["attribution"]["gate_failed"] == "G4:redaction_or_digits"
+    assert by_id[a_g5["id"]]["attribution"]["gate_failed"] == "G5:style_nuance"
+    assert by_id[a_g5["id"]]["attribution"]["reason_code"] == "style_nuance"
+    assert by_id[a_g7_skill["id"]]["attribution"]["gate_failed"] == "G7:skill_not_found"
+    assert by_id[a_g7_wiki["id"]]["attribution"]["gate_failed"] == "G7:stale_quote_not_found"
+    assert by_id[a_g7_py["id"]]["attribution"]["gate_failed"] == "G7:invalid_wiki_path"
+
+    # G6 涉钱敏感通过并标红
+    assert by_id[a_g6["id"]]["attribution"]["verdict"] == "attributed"
+    assert by_id[a_g6["id"]]["attribution"]["sensitive"] is True
+    # G8 自动转为工具数据源异常告警
+    assert by_id[a_g8["id"]]["attribution"]["verdict"] == "attributed"
+    assert by_id[a_g8["id"]]["attribution"]["data_source_issue"] is True
+
+    feedback_props = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run["id"])
+    assert len(feedback_props) == 2
+    g8_prop = next(p for p in feedback_props if p["payload"].get("data_source_issue"))
+    assert g8_prop["target"] == "wiki_fact"
+    assert g8_prop["target_ref"] == "tool:check_job_available"
+    assert g8_prop["boss_notified"] is True
+    assert any(ev.get("type") == "boss_alert" and ev.get("proposal_id") == g8_prop["id"] for ev in sse_events)
+
+
+# ---- 6. persona_style：30天内 >=2 不同骑手、单次最多1条、接受与精准单条撤回、stale ----
+
+def test_persona_style_threshold_accept_revert_and_stale(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    personas = Personas(S.ws.root)
+    ver = personas.get(pid)["versions"][-1]
+    personas.save_version(
+        pid,
+        ver,
+        {"persona": "# 个人表达习惯\n\n## 说话规律\n\n- 说话简短直接。\n\n## 约束\n\n- 不承诺保底。\n"},
+    )
+
+    t0 = 1_760_000_000.0
+    # 同一骑手 2 次 → 不应出提案
+    s1 = _seed_annotation(S.store, S.ws, contact_id="same-rider", persona_id=pid, rejected="您好欢迎", chosen="你好欢迎来咨询", comment="称呼用你不用您")
+    s2 = _seed_annotation(S.store, S.ws, contact_id="same-rider", persona_id=pid, rejected="您好请问", chosen="你好请问看哪块", comment="称呼用你不用您")
+
+    def _style_llm(habit: str):
+        def _fn(messages):
+            req = json.loads(messages[1]["content"])
+            return {
+                "items": [
+                    {
+                        "annotation_id": a["annotation_id"],
+                        "verdict": "attributed",
+                        "confidence": 0.9,
+                        "observed_error": "称呼偏官方",
+                        "evidence": [{"from": "comment", "quote": a["comment"]}],
+                        "target": "persona_style",
+                        "explicit": False,
+                        "payload": {"habit": habit},
+                    }
+                    for a in req["annotations"]
+                ]
+            }
+        return _fn
+
+    r1 = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_style_llm("称呼骑手用你不用您。"), now=t0)
+    assert r1["counts"]["feedback_proposals"] == 0
+    assert S.store.list_dream_proposals(persona_id=pid, category="feedback") == []
+    assert S.store.annotation(s1["id"])["dream_status"] == "clue"
+
+    # 跨 31 天第 2 个不同骑手 → 第 1 个线索已过期，仍不出 feedback 提案
+    s3 = _seed_annotation(S.store, S.ws, contact_id="rider-day31", persona_id=pid, rejected="您好找工作吗", chosen="你好找工作吗", comment="称呼用你不用您")
+    r2 = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_style_llm("称呼骑手用你不用您。"), now=t0 + 31 * 86400)
+    assert r2["counts"]["feedback_proposals"] == 0
+    assert S.store.list_dream_proposals(persona_id=pid, category="feedback") == []
+    assert S.store.annotation(s3["id"])["dream_status"] == "clue"
+
+    # 第 35 天（距 day31 仅 4 天，在 30 天内）第 3 个不同骑手 → 满足 >=2 不同骑手，出 1 条提案！
+    _seed_annotation(S.store, S.ws, contact_id="rider-day35", persona_id=pid, rejected="您好在吗", chosen="你好在吗", comment="称呼用你不用您")
+    r3 = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_style_llm("称呼骑手用你不用您。"), now=t0 + 35 * 86400)
+    assert r3["status"] == "done"
+    props_a = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=r3["id"])
+    assert len(props_a) == 1
+    prop_a = props_a[0]
+    assert prop_a["target"] == "persona_style"
+
+    # 接受提案 A → 立即更新 ## 说话规律 且保留 ## 约束
+    acc_a = client.post(f"/api/dream/proposals/{prop_a['id']}/accept", json={"note": "同意"}).json()
+    assert acc_a["status"] == "accepted"
+    assert acc_a["applied_patch"]["added_bullets"] == ["称呼骑手用你不用您。"]
+    md_after_a = personas.get(pid, ver, full=True)["persona"]
+    assert extract_persona_speaking_bullets(md_after_a) == ["说话简短直接。", "称呼骑手用你不用您。"]
+    assert "## 约束\n\n- 不承诺保底。" in md_after_a
+
+    # 再生成并接受第 2 条风格提案 B（单次最多 1 条也一起测：同时给 2 组 >=2 骑手，仅出 1 条）
+    for cid in ("b-r1", "b-r2"):
+        _seed_annotation(S.store, S.ws, contact_id=cid, persona_id=pid, rejected="好的收到。", chosen="好嘞收到哈", comment="常用好嘞收尾")
+    for cid in ("c-r1", "c-r2"):
+        _seed_annotation(S.store, S.ws, contact_id=cid, persona_id=pid, rejected="请问方便吗。", chosen="方便聊两句不", comment="少用句号")
+
+    def _two_habits_llm(messages):
+        req = json.loads(messages[1]["content"])
+        items = []
+        for a in req["annotations"]:
+            habit = "确认时常用好嘞收尾。" if "好嘞" in a["comment"] else "句末尽量少用句号。"
+            items.append({
+                "annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.9,
+                "observed_error": a["comment"], "evidence": [{"from": "comment", "quote": a["comment"]}],
+                "target": "persona_style", "explicit": False, "payload": {"habit": habit},
+            })
+        return {"items": items}
+
+    r4 = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_two_habits_llm, now=t0 + 36 * 86400)
+    props_b = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=r4["id"])
+    assert len(props_b) == 1  # 单次最多 1 条 persona_style
+    prop_b = props_b[0]
+    b_habit = prop_b["payload"]["habit"]
+    assert client.post(f"/api/dream/proposals/{prop_b['id']}/accept").status_code == 200
+
+    # Git 式单条撤回 A → 只移除 A，保留原有条目与后接受的 B！
+    rev_a = client.post(f"/api/dream/proposals/{prop_a['id']}/revert", json={"note": "撤回A"})
+    assert rev_a.status_code == 200
+    assert rev_a.json()["status"] == "reverted"
+    md_after_rev_a = personas.get(pid, ver, full=True)["persona"]
+    assert extract_persona_speaking_bullets(md_after_rev_a) == ["说话简短直接。", b_habit]
+
+    # 人工改掉 B 的条目后再撤回 B → 409 冲突、绝不盲目覆盖
+    tampered = md_after_rev_a.replace(b_habit, "手工改过的表达习惯。")
+    personas.save_version(pid, ver, {"persona": tampered})
+    rev_b = client.post(f"/api/dream/proposals/{prop_b['id']}/revert")
+    assert rev_b.status_code == 409
+    assert "手工改过的表达习惯。" in personas.get(pid, ver, full=True)["persona"]
+
+
+# ---- 7. playbook_rule：跨骑手/explicit 门槛、托管块保留手写、连续接受 A/B 单条撤回 A、墓碑与人工删除检测 ----
+
+def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    personas = Personas(S.ws.root)
+    ver = personas.get(pid)["versions"][-1]
+    handwritten_top = "# 站点人工铁律\n- 严禁夸大薪资\n"
+    personas.save_version(pid, ver, {"playbook": handwritten_top})
+
+    # 1) 非 explicit 单骑手 → 留线索
+    p1 = _seed_annotation(S.store, S.ws, contact_id="pb-r1", persona_id=pid, rejected="有车就行", chosen="先问有没有电动车和健康证", comment="了解骑手条件")
+    # 2) explicit 单骑手 → 直接出提案
+    p2 = _seed_annotation(S.store, S.ws, contact_id="pb-r2", persona_id=pid, rejected="还剩5个名额", chosen="先查名额再报", comment="明确规则：推荐岗位前先查名额")
+
+    def _pb_llm_1(messages):
+        req = json.loads(messages[1]["content"])
+        out = []
+        for a in req["annotations"]:
+            if a["annotation_id"] == p1["id"]:
+                out.append({
+                    "annotation_id": p1["id"], "verdict": "attributed", "confidence": 0.9,
+                    "observed_error": "漏问条件", "evidence": [{"from": "comment", "quote": "了解骑手条件"}],
+                    "target": "playbook_rule", "explicit": False,
+                    "payload": {"situation": "新骑手初次咨询", "action": "先询问意向区县与是否有车"},
+                })
+            else:
+                out.append({
+                    "annotation_id": p2["id"], "verdict": "attributed", "confidence": 0.95,
+                    "observed_error": "未查名额", "evidence": [{"from": "comment", "quote": "推荐岗位前先查名额"}],
+                    "target": "playbook_rule", "explicit": True,
+                    "payload": {"situation": "推荐岗位", "action": "先调用 check_job_available 核实名额"},
+                })
+        return {"items": out}
+
+    run1 = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_pb_llm_1)
+    assert run1["status"] == "done"
+    assert S.store.annotation(p1["id"])["dream_status"] == "clue"
+    props1 = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run1["id"])
+    assert len(props1) == 1
+    prop_a = props1[0]
+    assert prop_a["payload"]["situation"] == "推荐岗位"
+
+    # 3) 第 2 位不同骑手命中「新骑手初次咨询」→ 合并线索满足 >=2 出提案 B
+    p3 = _seed_annotation(S.store, S.ws, contact_id="pb-r3", persona_id=pid, rejected="直接来", chosen="先问在哪一块以及有没有电动车", comment="了解骑手条件")
+    run2 = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [{
+                "annotation_id": p3["id"], "verdict": "attributed", "confidence": 0.9,
+                "observed_error": "漏问条件", "evidence": [{"from": "comment", "quote": "了解骑手条件"}],
+                "target": "playbook_rule", "explicit": False,
+                "payload": {"situation": "新骑手初次咨询", "action": "先询问意向区县与是否有车"},
+            }]
+        },
+    )
+    assert run2["status"] == "done"
+    prop_b = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run2["id"])[0]
+
+    # 连续接受 A 和 B → 托管块包含 A、B，块外手写铁律一字不改
+    assert client.post(f"/api/dream/proposals/{prop_a['id']}/accept").status_code == 200
+    assert client.post(f"/api/dream/proposals/{prop_b['id']}/accept").status_code == 200
+    pb_ab = personas.get(pid, ver, full=True)["playbook"]
+    assert pb_ab.startswith(handwritten_top)
+    assert DREAM_BEGIN in pb_ab and DREAM_END in pb_ab
+    assert extract_managed_rule_situations(pb_ab) == ["推荐岗位", "新骑手初次咨询"]
+
+    # 单条撤回 A → 不影响 B 且保留块外手写内容，同时 A 写入 removed_rules.json 墓碑
+    rev_a = client.post(f"/api/dream/proposals/{prop_a['id']}/revert", json={"note": "先不强制查"})
+    assert rev_a.status_code == 200
+    pb_after_rev_a = personas.get(pid, ver, full=True)["playbook"]
+    assert pb_after_rev_a.startswith(handwritten_top)
+    assert extract_managed_rule_situations(pb_after_rev_a) == ["新骑手初次咨询"]
+    removed = personas.read_json(pid, ver, "removed_rules.json", default=[])
+    assert any(x["signature"] == prop_a["signature"] for x in removed)
+
+    # 再次出现「推荐岗位」标注 → 因已进墓碑，绝不再重复提出
+    p4 = _seed_annotation(S.store, S.ws, contact_id="pb-r4", persona_id=pid, rejected="还剩2个名额", chosen="我先帮你查下", comment="推荐岗位前先查名额")
+    run3 = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [{
+                "annotation_id": p4["id"], "verdict": "attributed", "confidence": 0.95,
+                "observed_error": "未查名额", "evidence": [{"from": "comment", "quote": "推荐岗位前先查名额"}],
+                "target": "playbook_rule", "explicit": True,
+                "payload": {"situation": "推荐岗位", "action": "先调用 check_job_available 核实名额"},
+            }]
+        },
+    )
+    assert S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run3["id"]) == []
+    assert S.store.annotation(p4["id"])["dream_status"] == "expired"
+
+    # 人工从托管块手工删除 B，再运行 Dreaming → 自动识别并写入墓碑，不再重提 B
+    pb_manual = apply_playbook_managed_block(pb_after_rev_a, [])
+    personas.save_version(pid, ver, {"playbook": pb_manual})
+    p5 = _seed_annotation(S.store, S.ws, contact_id="pb-r5", persona_id=pid, rejected="你好", chosen="先问你在哪个区", comment="明确规则：先问区县")
+    run4 = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [{
+                "annotation_id": p5["id"], "verdict": "attributed", "confidence": 0.9,
+                "observed_error": "漏问条件", "evidence": [{"from": "comment", "quote": "先问区县"}],
+                "target": "playbook_rule", "explicit": True,
+                "payload": {"situation": "新骑手初次咨询", "action": "先询问意向区县与是否有车"},
+            }]
+        },
+    )
+    assert S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run4["id"]) == []
+    removed2 = personas.read_json(pid, ver, "removed_rules.json", default=[])
+    assert any(x["signature"] == prop_b["signature"] and x["reason"] == "manual_delete_from_playbook" for x in removed2)
+
+
+# ---- 8. example 栏目：生成、去重、同情境占比、连续接受 2 条后单条撤回第 1 条 ----
+
+def test_example_proposals_accept_and_git_revert(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    personas = Personas(S.ws.root)
+    ver = personas.get(pid)["versions"][-1]
+    vdir = personas.version_dir(pid, ver)
+
+    # 放一个假的向量缓存文件，验收接受示范后会触发失效清理
+    cache_file = vdir / "examples_vectors.json"
+    cache_file.write_text("{}", encoding="utf-8")
+
+    e1 = _seed_annotation(
+        S.store, S.ws, contact_id="ex-1", persona_id=pid,
+        user_text="新手没经验能跑吗",
+        rejected="可以的没问题",
+        chosen="可以的哈，入职有安全培训和老骑手带跑一天",
+        comment="明确说明有培训带跑",
+    )
+    e2 = _seed_annotation(
+        S.store, S.ws, contact_id="ex-2", persona_id=pid,
+        user_text="面试要带什么材料",
+        rejected="带东西就行",
+        chosen="带身份证原件就行，有健康证的话一并带上",
+        comment="说清楚面试材料",
+    )
+
+    def _ex_llm(messages):
+        req = json.loads(messages[1]["content"])
+        return {
+            "items": [
+                {
+                    "annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.9,
+                    "observed_error": a["comment"], "evidence": [{"from": "comment", "quote": a["comment"]}],
+                    "target": "playbook_rule", "explicit": False,
+                    "payload": {"situation": f"情境-{a['annotation_id']}", "action": a["comment"]},
+                }
+                for a in req["annotations"]
+            ]
+        }
+
+    run = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_ex_llm)
+    assert run["status"] == "done"
+    ex_props = S.store.list_dream_proposals(persona_id=pid, category="example", run_id=run["id"], order="asc")
+    assert len(ex_props) == 2
+
+    acc1 = client.post(f"/api/dream/proposals/{ex_props[0]['id']}/accept").json()
+    acc2 = client.post(f"/api/dream/proposals/{ex_props[1]['id']}/accept").json()
+    assert acc1["status"] == "accepted"
+    assert acc2["status"] == "accepted"
+    assert not cache_file.exists()  # 向量缓存已失效
+
+    rows = personas.read_examples(pid, ver)
+    assert len(rows) == 2
+    assert rows[0]["id"] == acc1["applied_patch"]["example_id"]
+    assert rows[1]["id"] == acc2["applied_patch"]["example_id"]
+
+    # 单条撤回第 1 条 → 保留第 2 条不受影响
+    rev1 = client.post(f"/api/dream/proposals/{ex_props[0]['id']}/revert")
+    assert rev1.status_code == 200
+    rows_after = personas.read_examples(pid, ver)
+    assert len(rows_after) == 1
+    assert rows_after[0]["id"] == acc2["applied_patch"]["example_id"]
+
+
+# ---- 9. skill_sop：base_sha 校验（并发修改 409 stale）、修改与新建、单条精准撤回 ----
+
+def test_skill_sop_base_sha_stale_accept_create_and_revert(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    skill_path = S.ws.skills_dir / "interview-booking" / "SKILL.md"
+    orig_skill_text = skill_path.read_text(encoding="utf-8")
+
+    # 9a) 修改已有技能 + 正常接受与撤回
+    a1 = _seed_annotation(
+        S.store, S.ws, contact_id="sk-1", persona_id=pid,
+        rejected="直接来站点", chosen="请带身份证原件和健康证（如有），提前10分钟到站",
+        comment="面试提醒加上提前10分钟",
+    )
+    run1 = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [{
+                "annotation_id": a1["id"], "verdict": "attributed", "confidence": 0.92,
+                "observed_error": "行前提醒缺少提前到站说明",
+                "evidence": [{"from": "comment", "quote": "面试提醒加上提前10分钟"}],
+                "target": "skill_sop", "explicit": False,
+                "payload": {
+                    "skill_id": "interview-booking",
+                    "action": "update",
+                    "before_text": "口头提醒携带身份证原件",
+                    "after_text": "口头提醒提前10分钟到站并携带身份证原件",
+                },
+            }]
+        },
+    )
+    sp1 = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run1["id"])[0]
+    assert sp1["target"] == "skill_sop"
+    assert client.post(f"/api/dream/proposals/{sp1['id']}/accept").status_code == 200
+    assert "提前10分钟到站并携带身份证原件" in skill_path.read_text(encoding="utf-8")
+
+    # 撤回恢复原样
+    assert client.post(f"/api/dream/proposals/{sp1['id']}/revert").status_code == 200
+    assert skill_path.read_text(encoding="utf-8") == orig_skill_text
+
+    # 9b) 接受前外部并发修改 SKILL.md → 409 且标 stale
+    a2 = _seed_annotation(
+        S.store, S.ws, contact_id="sk-2", persona_id=pid,
+        rejected="来吧", chosen="请带身份证原件并提前确认到站时间", comment="补充确认到站时间",
+    )
+    run2 = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [{
+                "annotation_id": a2["id"], "verdict": "attributed", "confidence": 0.9,
+                "observed_error": "缺少到站确认",
+                "evidence": [{"from": "comment", "quote": "补充确认到站时间"}],
+                "target": "skill_sop", "explicit": False,
+                "payload": {
+                    "skill_id": "interview-booking",
+                    "action": "update",
+                    "before_text": "口头提醒携带身份证原件",
+                    "after_text": "口头提醒提前确认到站时间并携带身份证原件",
+                },
+            }]
+        },
+    )
+    sp2 = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run2["id"])[0]
+    # 模拟并发修改 SKILL.md
+    skill_path.write_text(orig_skill_text + "\n<!-- external edit -->\n", encoding="utf-8")
+    res_stale = client.post(f"/api/dream/proposals/{sp2['id']}/accept")
+    assert res_stale.status_code == 409
+    assert S.store.get_dream_proposal(sp2["id"])["status"] == "stale"
+
+    # 9c) 新建技能需 >=2 不同骑手；接受创建，撤回删除
+    c1 = _seed_annotation(S.store, S.ws, contact_id="sk-new-1", persona_id=pid, rejected="自己办", chosen="按健康证办理流程走", comment="沉淀健康证SOP")
+    c2 = _seed_annotation(S.store, S.ws, contact_id="sk-new-2", persona_id=pid, rejected="去医院", chosen="先看是否允许先上岗后补办", comment="沉淀健康证SOP")
+    run3 = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [
+                {
+                    "annotation_id": aid, "verdict": "attributed", "confidence": 0.9,
+                    "observed_error": "缺少健康证指引SOP",
+                    "evidence": [{"from": "comment", "quote": "沉淀健康证SOP"}],
+                    "target": "skill_sop", "explicit": False,
+                    "payload": {
+                        "skill_id": "health-cert-guide",
+                        "action": "create",
+                        "name": "健康证办理指引",
+                        "description": "骑手询问健康证办理流程时使用",
+                        "after_text": "# 健康证办理\n\n1. 先确认岗位是否支持一周内补交。\n",
+                    },
+                }
+                for aid in (c1["id"], c2["id"])
+            ]
+        },
+    )
+    sp_new = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run3["id"])[0]
+    new_skill_file = S.ws.skills_dir / "health-cert-guide" / "SKILL.md"
+    assert not new_skill_file.exists()
+    assert client.post(f"/api/dream/proposals/{sp_new['id']}/accept").status_code == 200
+    assert new_skill_file.is_file()
+    assert client.post(f"/api/dream/proposals/{sp_new['id']}/revert").status_code == 200
+    assert not new_skill_file.exists()
+
+
+# ---- 10. wiki_fact + Boss Bot 告警 + 涉钱/G8 手动确认 + accept-all 一键全部接受 ----
+
+def test_wiki_boss_alerts_and_accept_all_skipping(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    onboarding_path = S.ws.wiki_dir / "入职流程.md"
+    faq_path = S.ws.wiki_dir / "骑手招聘FAQ.md"
+    orig_onboarding = onboarding_path.read_text(encoding="utf-8")
+    orig_faq = faq_path.read_text(encoding="utf-8")
+
+    # 4 类反馈提案：
+    # 1) 非敏感 playbook_rule（可自动接受）
+    a_pb = _seed_annotation(S.store, S.ws, contact_id="aa-1", persona_id=pid, rejected="直接去", chosen="先确认面试时间", comment="规则：必须先约面试时间")
+    # 2) 非敏感 wiki_fact（可自动原地替换 + Boss 告警）
+    a_wiki_ok = _seed_annotation(S.store, S.ws, contact_id="aa-2", persona_id=pid, rejected="安全培训：半天", chosen="安全培训：一天", comment="安全培训已改为一天")
+    # 3) 涉钱敏感 wiki_fact（G6：accept-all 跳过，单独接受仅标 manual 不改文件 + Boss 告警）
+    a_wiki_money = _seed_annotation(S.store, S.ws, contact_id="aa-3", persona_id=pid, rejected="车辆押金 500 元", chosen="车辆押金 300 元", comment="押金调整为 300 元")
+    # 4) G8 工具数据源异常（accept-all 跳过 manual_required，单独接受仅标 manual + Boss 告警）
+    a_g8 = _seed_annotation(
+        S.store, S.ws, contact_id="aa-4", persona_id=pid,
+        rejected="上城站还剩5个名额", chosen="我核实下实际名额", comment="工具查错名额",
+        tool_trace=[{"name": "check_job_available", "arguments": {"site": "上城站"}, "ok": True, "result": {"remaining": 5}}],
+    )
+
+    canned = {
+        a_pb["id"]: {
+            "annotation_id": a_pb["id"], "verdict": "attributed", "confidence": 0.92,
+            "observed_error": "未先约时间", "evidence": [{"from": "comment", "quote": "必须先约面试时间"}],
+            "target": "playbook_rule", "explicit": True,
+            "payload": {"situation": "骑手想到站面试", "action": "先敲定具体日期与时段再登记"},
+        },
+        a_wiki_ok["id"]: {
+            "annotation_id": a_wiki_ok["id"], "verdict": "attributed", "confidence": 0.92,
+            "observed_error": "培训时长过时", "evidence": [{"from": "comment", "quote": "安全培训已改为一天"}],
+            "target": "wiki_fact", "explicit": False,
+            "payload": {"wiki_path": "入职流程.md", "stale_quote": "5. 安全培训：半天", "correction": "5. 安全培训：一天"},
+        },
+        a_wiki_money["id"]: {
+            "annotation_id": a_wiki_money["id"], "verdict": "attributed", "confidence": 0.92,
+            "observed_error": "押金金额过时", "evidence": [{"from": "comment", "quote": "押金调整为 300 元"}],
+            "target": "wiki_fact", "explicit": False,
+            "payload": {"wiki_path": "骑手招聘FAQ.md", "stale_quote": "车辆押金 500 元", "correction": "车辆押金 300 元"},
+        },
+        a_g8["id"]: {
+            "annotation_id": a_g8["id"], "verdict": "attributed", "confidence": 0.92,
+            "observed_error": "工具名额脏数据", "evidence": [{"from": "comment", "quote": "工具查错名额"}],
+            "target": "wiki_fact", "explicit": False,
+            "payload": {"wiki_path": "jobs/hz-sc-002.md", "stale_quote": "还剩5个名额", "correction": "名额已满"},
+        },
+    }
+
+    run = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {"items": [canned[a["annotation_id"]] for a in json.loads(m[1]["content"])["annotations"]]},
+    )
+    assert run["status"] == "done"
+
+    # Boss Bot 应收到 3 条告警（3 条 wiki_fact）
+    alerts = client.get("/api/boss/alerts").json()
+    assert len(alerts) == 3
+    assert all(a["persona_name"] for a in alerts)
+    g8_alert = next(a for a in alerts if a["data_source_issue"])
+    money_alert = next(a for a in alerts if a["sensitive"] and not a["data_source_issue"])
+    ok_wiki_alert = next(a for a in alerts if not a["sensitive"] and not a["data_source_issue"])
+
+    # 老板标记 G8 告警已阅
+    ack_res = client.post(f"/api/boss/alerts/{g8_alert['proposal_id']}/ack")
+    assert ack_res.status_code == 200
+    assert ack_res.json()["boss_ack_at"] is not None
+    # 默认未阅列表只剩 2 条，status=all 仍能看到 3 条
+    assert len(client.get("/api/boss/alerts").json()) == 2
+    assert len(client.get("/api/boss/alerts?status=all").json()) == 3
+    assert len(client.get("/api/boss/alerts?include_acked=true").json()) == 3
+
+    # 一键全部接受 feedback：接受 playbook_rule + 非敏感 wiki_fact；跳过涉钱（sensitive）与 G8（manual_required）
+    res_all = client.post(
+        "/api/dream/proposals/accept-all",
+        json={"persona_id": pid, "category": "feedback", "run_id": run["id"]},
+    )
+    assert res_all.status_code == 200
+    body = res_all.json()
+    assert len(body["accepted"]) == 2
+    assert len(body["skipped"]) == 2
+    assert body["failed"] == []
+    skip_reasons = {s["proposal_id"]: s["reason"] for s in body["skipped"]}
+    assert skip_reasons[money_alert["proposal_id"]] == "sensitive"
+    assert skip_reasons[g8_alert["proposal_id"]] == "manual_required"
+
+    # 非敏感 wiki 已原地替换，涉钱 FAQ 未被改动
+    assert "5. 安全培训：一天" in onboarding_path.read_text(encoding="utf-8")
+    assert faq_path.read_text(encoding="utf-8") == orig_faq
+
+    # 撤回非敏感 wiki_fact → 恢复原文档
+    assert client.post(f"/api/dream/proposals/{ok_wiki_alert['proposal_id']}/revert").status_code == 200
+    assert onboarding_path.read_text(encoding="utf-8") == orig_onboarding
+
+    # 单独接受涉钱敏感 wiki_fact 与 G8 告警 → 仅人工确认（applied_ref="manual"），绝不改涉钱数字或源码
+    acc_money = client.post(f"/api/dream/proposals/{money_alert['proposal_id']}/accept").json()
+    assert acc_money["status"] == "accepted"
+    assert acc_money["applied_ref"] == "manual"
+    assert acc_money["boss_ack_at"] is not None
+    assert faq_path.read_text(encoding="utf-8") == orig_faq
+
+    acc_g8 = client.post(f"/api/dream/proposals/{g8_alert['proposal_id']}/accept").json()
+    assert acc_g8["status"] == "accepted"
+    assert acc_g8["applied_ref"] == "manual"
+    assert client.post(f"/api/dream/proposals/{g8_alert['proposal_id']}/revert").json()["status"] == "reverted"
+
+    # 一键全部接受 example 栏目：自动跳过涉钱示范样本
+    ex_all = client.post(
+        "/api/dream/proposals/accept-all",
+        json={"persona_id": pid, "category": "example", "run_id": run["id"]},
+    ).json()
+    assert len(ex_all["accepted"]) >= 2
+    assert any(s["reason"] == "sensitive" for s in ex_all["skipped"])
+
+
+# ---- 11. 逐条归因明细 GET /api/dream/runs/{id} 与 CLI `python -m data.cli dream` ----
+
+def test_run_detail_api_and_cli_dream(client, monkeypatch, capsys):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    a1 = _seed_annotation(
+        S.store, S.ws, contact_id="cli-1", persona_id=pid,
+        rejected="直接去站里问吧", chosen="我先帮你查下站点的剩余名额和班次",
+        comment="明确规则：不能让骑手白跑一趟",
+    )
+    a2 = _seed_annotation(
+        S.store, S.ws, contact_id="cli-2", persona_id=pid,
+        rejected="你好呀请问看哪个区域", chosen="你好哈请问看哪个区域",
+        comment="",
+    )
+
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda messages, **kw: _mock_llm_response([
+            {
+                "annotation_id": a1["id"], "verdict": "attributed", "confidence": 0.91,
+                "observed_error": "未查信息就让骑手直接到站",
+                "evidence": [{"from": "comment", "quote": "不能让骑手白跑一趟"}],
+                "target": "playbook_rule", "explicit": True,
+                "payload": {"situation": "骑手咨询到站事宜", "action": "先查名额与班次确认后再约到站"},
+            },
+            {
+                "annotation_id": a2["id"], "verdict": "unattributable", "reason_code": "style_nuance",
+                "confidence": 0.4, "observed_error": "仅语气词微调",
+                "evidence": [], "target": None, "explicit": False, "payload": {},
+            },
+        ]),
+    )
+
+    rc = data_cli.main([
+        "dream",
+        "--persona", pid,
+        "--db", str(S.store.path),
+        "--workspace", str(S.ws.root),
+    ])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    run_id = out["run"]["id"]
+    assert out["run"]["status"] == "done"
+    assert out["items_count"] == 2
+    assert len(out["proposals"]) == 2  # 1 feedback + 1 example
+
+    # 验证 GET /api/dream/runs 与 GET /api/dream/runs/{id} 全透明明细
+    runs = client.get(f"/api/dream/runs?persona_id={pid}").json()
+    assert runs and runs[0]["id"] == run_id
+
+    detail = client.get(f"/api/dream/runs/{run_id}").json()
+    assert len(detail["items"]) == 2
+    it1 = next(x for x in detail["items"] if x["annotation_id"] == a1["id"])
+    it2 = next(x for x in detail["items"] if x["annotation_id"] == a2["id"])
+    assert it1["contact_id"] != "cli-1"  # 脱敏哈希，不裸露原始骑手 ID
+    assert it1["dream_status"] == "proposed"
+    assert it1["attribution"]["target"] == "playbook_rule"
+    assert len(it1["proposal_ids"]) == 2  # 同时关联到 feedback 提案和 example 提案
+    assert it2["dream_status"] == "unattributable"
+    assert it2["attribution"]["reason_code"] == "style_nuance"
+    assert it2["proposal_ids"] == []
+
+
+# ---- 12. 边界补充：reject 墓碑、单次5条/总数20条上限、example 去重与 10% 占比、accept-all 部分失败、文本工具 ----
+
+def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    personas = Personas(S.ws.root)
+    ver = personas.get(pid)["versions"][-1]
+
+    # 12a) 文本确定性工具：托管块保留前后手写内容 + persona.md 新建/撤回 ## 说话规律
+    pb_raw = "# 上半段手写\n- A\n\n# 下半段手写\n- B\n"
+    pb1 = apply_playbook_managed_block(pb_raw, [{"situation": "S1", "action": "A1"}])
+    assert "# 上半段手写\n- A\n" in pb1 and "# 下半段手写\n- B\n" in pb1
+    pb2 = apply_playbook_managed_block(pb1, [])
+    assert pb2 == pb_raw
+    assert normalize_rule_signature("推荐岗位！") == normalize_rule_signature("推荐 岗位")
+
+    pm_raw = "你是招聘客服。\n"
+    pm1 = update_persona_speaking_section(pm_raw, ["习惯一。", "习惯二。"])
+    assert extract_persona_speaking_bullets(pm1) == ["习惯一。", "习惯二。"]
+    pm2 = revert_persona_speaking_bullets(pm1, ["习惯一。"])
+    assert extract_persona_speaking_bullets(pm2) == ["习惯二。"]
+    assert extract_persona_speaking_section(pm2).startswith("## 说话规律")
+
+    # 12b) 单次最多 5 条 playbook_rule，超出部分留线索
+    anns = [
+        _seed_annotation(
+            S.store, S.ws, contact_id=f"cap-{i}", persona_id=pid,
+            rejected=f"旧回复{i}", chosen=f"新回复{i}", comment=f"明确规则{i}",
+        )
+        for i in range(7)
+    ]
+    run_cap = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [
+                {
+                    "annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.92,
+                    "observed_error": f"问题{a['annotation_id']}",
+                    "evidence": [{"from": "comment", "quote": a["comment"]}],
+                    "target": "playbook_rule", "explicit": True,
+                    "payload": {"situation": f"独立情境{a['annotation_id']}", "action": f"执行动作{a['annotation_id']}"},
+                }
+                for a in json.loads(m[1]["content"])["annotations"]
+            ]
+        },
+    )
+    fb_props = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run_cap["id"], order="asc")
+    assert len(fb_props) == 5
+
+    # reject 第 1 条 → 写入墓碑且不能再次 reject/accept/revert (409)
+    rej = client.post(f"/api/dream/proposals/{fb_props[0]['id']}/reject", json={"note": "不需要"})
+    assert rej.status_code == 200
+    assert rej.json()["status"] == "rejected"
+    assert client.post(f"/api/dream/proposals/{fb_props[0]['id']}/accept").status_code == 409
+    assert client.post(f"/api/dream/proposals/{fb_props[0]['id']}/revert").status_code == 409
+    tombstones = personas.read_json(pid, ver, "removed_rules.json", default=[])
+    assert any(t["signature"] == fb_props[0]["signature"] and t["reason"] == "rejected" for t in tombstones)
+
+    # 12c) example 同情境 <= 10% 占比与 sample_sha 去重
+    seed_examples = [
+        {"id": f"seed-{i}", "sample_sha": f"seed-sha-{i}", "situation": "已满情境" if i == 0 else f"其他情境-{i}",
+         "messages": [{"role": "user", "content": f"问题{i}"}, {"role": "assistant", "content": f"回答{i}"}]}
+        for i in range(10)
+    ]
+    personas.write_examples(pid, ver, seed_examples)
+    dup_ex = _seed_annotation(
+        S.store, S.ws, contact_id="ratio-1", persona_id=pid,
+        user_text="问满占比情境", rejected="旧答", chosen="新答内容", comment="已满情境批注",
+    )
+    run_ratio = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [{
+                "annotation_id": dup_ex["id"], "verdict": "attributed", "confidence": 0.9,
+                "observed_error": "测试占比", "evidence": [{"from": "comment", "quote": "已满情境批注"}],
+                "target": "playbook_rule", "explicit": False,
+                "payload": {"situation": "已满情境", "action": "测试动作"},
+            }]
+        },
+    )
+    # 已满情境占 1/10 = 10% → 不再生成该情境的 example 提案
+    assert S.store.list_dream_proposals(persona_id=pid, category="example", run_id=run_ratio["id"]) == []
+
+    # 12d) accept-all 遇到部分 stale 时记录到 failed 且不中断其余条目
+    skill_path = S.ws.skills_dir / "vehicle-deposit" / "SKILL.md"
+    orig_skill = skill_path.read_text(encoding="utf-8")
+    sk_ann = _seed_annotation(
+        S.store, S.ws, contact_id="stale-sk", persona_id=pid,
+        rejected="直接租车", chosen="先说明押金与退还规则", comment="更新租车技能",
+    )
+    ok_ann = _seed_annotation(
+        S.store, S.ws, contact_id="ok-pb", persona_id=pid,
+        rejected="随时来", chosen="先查班次再约", comment="规则：先确认班次",
+    )
+    run_part = dreaming.run_dream(
+        S.store,
+        S.ws,
+        pid,
+        llm_fn=lambda m: {
+            "items": [
+                {
+                    "annotation_id": sk_ann["id"], "verdict": "attributed", "confidence": 0.9,
+                    "observed_error": "补充租车说明", "evidence": [{"from": "comment", "quote": "更新租车技能"}],
+                    "target": "skill_sop", "explicit": False,
+                    "payload": {"skill_id": "vehicle-deposit", "action": "update", "after_text": "# 租车押金说明\n\n已更新。\n"},
+                },
+                {
+                    "annotation_id": ok_ann["id"], "verdict": "attributed", "confidence": 0.9,
+                    "observed_error": "漏问班次", "evidence": [{"from": "comment", "quote": "先确认班次"}],
+                    "target": "playbook_rule", "explicit": True,
+                    "payload": {"situation": "骑手询问排班", "action": "先确认期望早晚班或全职兼职"},
+                },
+            ]
+        },
+    )
+    # 制造 skill_sop 并发修改 → stale
+    skill_path.write_text(orig_skill + "\n<!-- concurrent change -->\n", encoding="utf-8")
+    res_part = client.post(
+        "/api/dream/proposals/accept-all",
+        json={"persona_id": pid, "category": "feedback", "run_id": run_part["id"]},
+    ).json()
+    assert len(res_part["accepted"]) == 1
+    assert res_part["accepted"][0]["target"] == "playbook_rule"
+    assert len(res_part["failed"]) == 1
+    assert res_part["failed"][0]["target"] == "skill_sop"
+

@@ -1,0 +1,58 @@
+"""Agent Prompt 模板与拼装模块：彻底分离会话级静态头与单轮动态尾。"""
+
+from .context_compaction import (
+    COMPACTION_SECTIONS,
+    COMPACTION_SYSTEM_PROMPT,
+    COMPACT_KEEP_RECENT,
+    COMPACT_TRIGGER_COUNT,
+    build_compaction_messages,
+    format_messages_for_compaction,
+    is_dialog_message,
+    maybe_compact_conversation,
+    render_compacted_history_message,
+)
+from .memory_delta import (
+    build_profile_snapshot,
+    diff_markdown_memory,
+    diff_profile_snapshot,
+    render_profile_snapshot,
+)
+from .pre_turn_context import (
+    ReplyRhythmSettings,
+    attach_turn_context,
+    build_reply_rhythm,
+    render_reply_rhythm_directive,
+    render_turn_context,
+    retrieve_golden_examples,
+    should_activate_reply_rhythm,
+)
+from .prompt_data import UNTRUSTED_DATA_NOTICE, escape_prompt_text, serialize_prompt_data
+from .system_prompt import ConversationScope, render_agent_instruction
+
+__all__ = [
+    "COMPACTION_SECTIONS",
+    "COMPACTION_SYSTEM_PROMPT",
+    "COMPACT_KEEP_RECENT",
+    "COMPACT_TRIGGER_COUNT",
+    "ConversationScope",
+    "ReplyRhythmSettings",
+    "UNTRUSTED_DATA_NOTICE",
+    "attach_turn_context",
+    "build_compaction_messages",
+    "build_profile_snapshot",
+    "build_reply_rhythm",
+    "diff_markdown_memory",
+    "diff_profile_snapshot",
+    "escape_prompt_text",
+    "format_messages_for_compaction",
+    "is_dialog_message",
+    "maybe_compact_conversation",
+    "render_agent_instruction",
+    "render_compacted_history_message",
+    "render_profile_snapshot",
+    "render_reply_rhythm_directive",
+    "render_turn_context",
+    "retrieve_golden_examples",
+    "serialize_prompt_data",
+    "should_activate_reply_rhythm",
+]

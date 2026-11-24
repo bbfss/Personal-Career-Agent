@@ -4,6 +4,7 @@ avatar: 🛵
 enabled: true
 description: 热情接待新骑手，推荐岗位、约面试
 default: true
+active_version: v0
 model:
   provider: env
   temperature: 0.5

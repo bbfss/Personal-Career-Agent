@@ -1,13 +1,15 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { ArrowLeft, Bot, ChevronDown, ChevronRight, Plus } from "lucide-react";
-import { api, emit, type Agent, type AgentModel, type AgentSummary, type ModelService, type ModelTest, type Plugin, type SkillSummary } from "../core";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Drama, Plus } from "lucide-react";
+import { api, emit, type Agent, type AgentModel, type AgentSummary, type EmbeddingService, type ModelKind, type ModelService, type ModelTest, type Persona, type PersonaSummary, type Plugin, type SkillSummary } from "../core";
 import { CHANNELS, usePlugins, useSkills } from "../management";
-import { Avatar, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast } from "../ui";
+import { Avatar, cx, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast } from "../ui";
+import { DpoExportControl } from "./Annotate";
 import { Field } from "./Inbox";
 
 const emptyAgent: Agent = {
   id: "", name: "", avatar: "", description: "", enabled: true, default: false,
-  model: { provider: null, model: null, lora: null, temperature: null },
+  persona_id: null, persona_version: null, persona_name: null,
+  model: { provider: null, model: null, lora: null, temperature: null, embedding: null },
   tools: [], skills: null, channels: [], persona: "", playbook: "", conversations: 0,
 };
 
@@ -32,6 +34,7 @@ export default function Agents({ routeId, agents, error, refresh }: {
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <span className="font-semibold">{a.name}</span>
+                    {a.persona_name && <span className="text-2xs text-muted">{a.persona_name} <span className="font-mono">{a.persona_version}</span></span>}
                     {a.default && <span className="quiet-badge">默认员工</span>}
                   </div>
                   {a.description && <p className="mt-0.5 truncate text-[13px] text-muted">{a.description}</p>}
@@ -52,6 +55,9 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   const [saved, setSaved] = useState<Agent | null>(isNew ? emptyAgent : null);
   const [draft, setDraft] = useState<Agent | null>(saved);
   const [models, setModels] = useState<ModelService[]>();
+  const [embeddings, setEmbeddings] = useState<EmbeddingService[]>();
+  const [personaInfo, setPersonaInfo] = useState<Persona | null>(null);
+  const [personaError, setPersonaError] = useState("");
   const [loadError, setLoadError] = useState("");
   const [modelError, setModelError] = useState("");
   const [error, setError] = useState("");
@@ -70,10 +76,21 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   };
   const loadModels = () => {
     setModelError("");
-    api.models().then(setModels).catch((e) => setModelError(errText(e)));
+    Promise.all([api.models(), api.embeddings()])
+      .then(([m, e]) => { setModels(m); setEmbeddings(e); })
+      .catch((e) => setModelError(errText(e)));
   };
   useEffect(load, [id]);
   useEffect(loadModels, []);
+  useEffect(() => {
+    const p = draft?.persona_id, v = draft?.persona_version;
+    setPersonaInfo(null);
+    setPersonaError("");
+    if (!p || !v) return;
+    let live = true;
+    api.persona(p, v).then((x) => live && setPersonaInfo(x)).catch((e) => live && setPersonaError(errText(e)));
+    return () => { live = false; };
+  }, [draft?.persona_id, draft?.persona_version]);
   useEffect(() => {
     if (!dirty) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
@@ -91,17 +108,22 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   };
   const provider = models?.find((m) => draft.model.provider ? m.id === draft.model.provider : m.usable ?? (m.enabled !== false && !!m.model && !!m.base_url));
   const selectedLora = draft.model.lora || "";
+  const activeEmbedding = embeddings?.find((e) => e.active);
   const setTools = (value: string[]) => update("tools", value);
+  // 员工只引用人格的某个版本；人设内容在人格页编辑，这里载入用于预览。
+  const pid = draft.persona_id, pver = draft.persona_version;
+  const pickPersona = (pick: PersonaPick) => setDraft((prev) => prev && { ...prev, persona_id: pick.id, persona_version: pick.version });
+  const changedPersona = !isNew && saved && (saved.persona_id !== pid || saved.persona_version !== pver);
   const save = async (event: FormEvent) => {
     event.preventDefault();
     if (busy) return;
     setError("");
     setBusy(true);
-    const { id: _id, conversations: _count, ...fields } = draft;
+    const { id: _id, conversations: _count, persona: _p, playbook: _pb, persona_name: _pn, ...fields } = draft;
     try {
       const a = isNew ? await api.createAgent({ ...fields, name: fields.name.trim() })
         : await api.patchAgent(id, { ...fields, name: fields.name.trim() });
-      const next = { ...a, persona: a.persona ?? fields.persona, playbook: a.playbook ?? fields.playbook };
+      const next = a;
       setDraft(next);
       setSaved(next);
       void refresh();
@@ -168,19 +190,26 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
             </div>
           </section>
           <section>
-            <h2>模型</h2>
+            <h2>人格与模型</h2>
             {modelError && <p role="alert" className="text-danger">{modelError} <button type="button" className="btn-outline" onClick={loadModels}>重试</button></p>}
+            <div>
+              <span className="mb-1.5 block text-[13px] font-medium text-muted">人格</span>
+              <PersonaPicker value={pid && pver ? { id: pid, version: pver } : null} onPick={pickPersona} placeholder={isNew ? "不选则新建同名人格" : "选择人格"} />
+              {changedPersona && saved && <p className="mt-1.5 text-2xs text-muted">
+                原为「{saved.persona_name} {saved.persona_version}」，保存后生效。
+                <button type="button" className="ml-1 text-primary hover:underline" onClick={() => pickPersona({ id: saved.persona_id!, version: saved.persona_version! })}>撤销</button>
+              </p>}
+            </div>
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="模型服务">
+              <Field label="对话模型">
                 <select className="input" name="provider" value={draft.model.provider ?? ""} disabled={!models}
                   onChange={(e) => updateModel({ provider: e.target.value || null, model: null, lora: null })}>
-                  <option value="">系统默认</option>
-                  {draft.model.provider && !provider && <option value={draft.model.provider}>{draft.model.provider}</option>}
-                  {models?.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                  <option value="">系统默认{!draft.model.provider && provider ? `（${provider.label}）` : ""}</option>
+                  <KindOptions items={models} current={draft.model.provider} />
                 </select>
               </Field>
-              <Field label="模型">
-                <input className="input" name="model" list="agent-models" autoComplete="off" value={draft.model.model ?? ""} placeholder={provider?.model || "服务默认模型"} onChange={(e) => updateModel({ model: e.target.value || null })} />
+              <Field label="模型名">
+                <input className="input font-mono" name="model" list="agent-models" autoComplete="off" spellCheck={false} value={draft.model.model ?? ""} placeholder={provider?.model || "服务默认模型"} onChange={(e) => updateModel({ model: e.target.value || null })} />
                 <datalist id="agent-models">{provider?.model && <option value={provider.model} />}</datalist>
               </Field>
               {provider?.supports_lora && <Field label="LoRA"><select className="input" name="lora" value={selectedLora} onChange={(e) => updateModel({ lora: e.target.value || null })}>
@@ -191,15 +220,32 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
               <Field label="采样温度"><input className="input" name="temperature" type="number" min={0} max={2} step="any" value={draft.model.temperature ?? ""} placeholder="系统默认" onChange={(e) => updateModel({ temperature: e.target.value === "" ? null : e.target.valueAsNumber })} /></Field>
             </div>
             <div className="flex flex-wrap items-center gap-3">
-              <button type="button" className="btn-outline" onClick={test} disabled={!provider || testing}>{testing && <Spinner />}测试连接</button>
+              <button type="button" className="btn-outline" onClick={test} disabled={!provider || testing}>{testing && <Spinner />}测试对话模型</button>
               <ModelFeedback result={result} />
             </div>
+            <Field label="向量模型">
+              <select className="input sm:max-w-[calc(50%-0.5rem)]" name="embedding" value={draft.model.embedding ?? ""} disabled={!embeddings}
+                onChange={(e) => updateModel({ embedding: e.target.value || null })}>
+                <option value="">系统默认{activeEmbedding ? `（${activeEmbedding.label}）` : ""}</option>
+                <KindOptions items={embeddings} current={draft.model.embedding} />
+              </select>
+            </Field>
           </section>
-          <section>
-            <h2>人设和规则</h2>
-            <Prompt label="人设" text={draft.persona} onChange={(text) => update("persona", text)} />
-            <Prompt label="接待规则" text={draft.playbook} onChange={(text) => update("playbook", text)} />
-          </section>
+          {pid && pver && <section>
+            <div className="flex items-center justify-between gap-3">
+              <h2>人设和规则</h2>
+              <a className="btn-ghost" href={href("personas", `${pid}@${pver}`)}>在人格页编辑<ChevronRight className="h-3.5 w-3.5" /></a>
+            </div>
+            {personaError ? <p role="alert" className="text-danger">{personaError}</p>
+              : !personaInfo ? <Spinner />
+              : <>
+                {personaInfo.users.filter((u) => u.version === pver && u.id !== id).length > 0 && <p className="text-2xs text-muted">
+                  与 {personaInfo.users.filter((u) => u.version === pver && u.id !== id).map((u) => u.name).join("、")} 共用此版本，修改会一起生效。
+                </p>}
+                <ReadOnlyText label="人设" text={personaInfo.persona} />
+                <ReadOnlyText label="接待规则" text={personaInfo.playbook} />
+              </>}
+          </section>}
           <section>
             <h2>可用技能</h2>
             {skillData.error ? <p role="alert" className="text-danger">{skillData.error} <button type="button" className="btn-outline" onClick={skillData.reload}>重试</button></p>
@@ -223,6 +269,10 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
               ))}
             </div>
           </section>
+          {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
+            <h2>DPO 偏好数据</h2>
+            <DpoExportControl agentId={id} />
+          </section>}
           {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
             <h2>删除员工</h2>
             <button type="button" className="btn-outline text-danger" disabled={busy || !!saved?.default} onClick={() => setRemove(true)}>{saved?.default ? "默认员工不可删除" : "删除员工"}</button>
@@ -327,18 +377,135 @@ function AvailablePlugins({ plugins, value, onChange }: { plugins: Plugin[]; val
   );
 }
 
-function Prompt({ label, text, onChange }: { label: string; text: string; onChange: (text: string) => void }) {
-  const [preview, setPreview] = useState(false);
-  return (
-    <div className="rounded-lg border border-line">
-      <div className="flex items-center justify-between border-b border-line px-3 py-1">
-        <span className="font-medium">{label}</span>
-        <button type="button" className="btn-ghost" aria-label={`${preview ? "编辑" : "预览"}${label}`} onClick={() => setPreview((v) => !v)}>{preview ? "编辑" : "预览"}</button>
+type PersonaPick = { id: string; version: string };
+type PersonaText = { persona: string; playbook: string };
+const personaCache = new Map<string, Promise<PersonaText>>();
+const loadPersona = (id: string, version: string) => {
+  const key = `${id}@${version}`;
+  if (!personaCache.has(key)) {
+    personaCache.set(key, api.persona(id, version).then((p) => ({ persona: p.persona, playbook: p.playbook })).catch((e) => {
+      personaCache.delete(key);
+      throw e;
+    }));
+  }
+  return personaCache.get(key)!;
+};
+
+export function PersonaPicker({ value, onPick, placeholder = "选择人格" }: { value: PersonaPick | null; onPick: (p: PersonaPick) => void; placeholder?: string }) {
+  const [open, setOpen] = useState(false);
+  const [personas, setPersonas] = useState<PersonaSummary[]>();
+  const [error, setError] = useState("");
+  const [focus, setFocus] = useState<string | null>(value?.id ?? null);
+  const [hover, setHover] = useState<PersonaPick | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const load = () => {
+    setError("");
+    api.personas().then((list) => {
+      setPersonas(list);
+      setFocus((f) => f ?? list[0]?.id ?? null);
+    }).catch((e) => setError(errText(e)));
+  };
+  useEffect(() => { load(); }, []);
+  useEffect(() => {
+    if (!open) return;
+    personaCache.clear();
+    load();
+    setFocus(value?.id ?? focus);
+    const down = (e: PointerEvent) => { if (!root.current?.contains(e.target as Node)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); setOpen(false); } };
+    document.addEventListener("pointerdown", down);
+    document.addEventListener("keydown", key);
+    return () => { document.removeEventListener("pointerdown", down); document.removeEventListener("keydown", key); };
+  }, [open]);
+  const current = personas?.find((p) => p.id === value?.id);
+  const chosen = personas?.find((p) => p.id === focus);
+  const pick = (p: PersonaPick) => { onPick(p); setOpen(false); setHover(null); };
+  return <div ref={root} className="relative">
+    <button type="button" className="persona-trigger" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      {value ? <>
+        <Drama className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+        <span className="min-w-0 truncate">{current?.name ?? value.id}</span>
+        <span className="version-chip">{value.version}</span>
+      </> : <span className="text-faint">{placeholder}</span>}
+      <ChevronDown className="ml-auto h-4 w-4 shrink-0 text-faint" />
+    </button>
+    {open && <div role="dialog" aria-label="选择人格" className="persona-panel anim-in">
+      <div className="persona-cols">
+        <div className="persona-col w-[224px]" role="listbox" aria-label="人格">
+          <p className="persona-col-title">人格</p>
+          {error ? <p className="px-2 text-2xs text-danger">{error} <button type="button" className="underline" onClick={load}>重试</button></p>
+            : !personas ? <div className="p-3"><Spinner /></div>
+            : personas.map((p) => <button key={p.id} type="button" role="option" aria-selected={p.id === focus}
+              className={cx("persona-item", p.id === focus && "persona-item-on")}
+              onMouseEnter={() => setFocus(p.id)} onFocus={() => setFocus(p.id)} onClick={() => setFocus(p.id)}>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">{p.name}</span>
+                <span className="block truncate text-2xs text-faint">{p.users.length ? `${p.users.length} 位员工在用` : "未被使用"}</span>
+              </span>
+              <span className="text-2xs tabular-nums text-faint">{p.versions.length}</span>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-faint" />
+            </button>)}
+          <a href={href("personas", "new")} className="persona-item mt-1 border-t border-line pt-1 text-muted"><Plus className="h-3.5 w-3.5" />新建人格</a>
+        </div>
+        <div className="persona-col w-[160px] border-l border-line" role="listbox" aria-label="版本">
+          <p className="persona-col-title">版本</p>
+          {[...(chosen?.versions ?? [])].reverse().map((ver) => {
+            const on = value?.id === chosen!.id && value.version === ver;
+            const n = chosen!.users.filter((u) => u.version === ver).length;
+            return <button key={ver} type="button" role="option" aria-selected={on}
+              className={cx("persona-item", on && "persona-item-on", hover?.id === chosen!.id && hover.version === ver && !on && "bg-hover")}
+              onMouseEnter={() => setHover({ id: chosen!.id, version: ver })} onFocus={() => setHover({ id: chosen!.id, version: ver })}
+              onClick={() => pick({ id: chosen!.id, version: ver })}>
+              <span className="font-mono">{ver}</span>
+              {ver === chosen!.versions[chosen!.versions.length - 1] && <span className="text-2xs text-faint">最新</span>}
+              {n > 0 && !on && <span className="ml-auto text-2xs tabular-nums text-faint">{n} 人</span>}
+              {on && <Check className="ml-auto h-3.5 w-3.5 text-primary" />}
+            </button>;
+          })}
+        </div>
       </div>
-      {preview ? <div className="min-h-24 p-3">{text.trim() ? <Markdown text={text} /> : <p className="text-muted">暂无内容</p>}</div>
-        : <textarea className="block min-h-24 w-full resize-y bg-transparent p-3 text-[13px] leading-relaxed" aria-label={label} name={label} value={text} onChange={(e) => onChange(e.target.value)} />}
-    </div>
-  );
+      {hover && <PersonaPreview key={`${hover.id}@${hover.version}`} pick={hover} name={personas?.find((p) => p.id === hover.id)?.name ?? hover.id}
+        width={Math.min(440, window.innerWidth - (root.current?.getBoundingClientRect().left ?? 0) - 384 - 8 - 16)} />}
+    </div>}
+  </div>;
+}
+
+function PersonaPreview({ pick, name, width }: { pick: PersonaPick; name: string; width: number }) {
+  const [text, setText] = useState<PersonaText>();
+  const [error, setError] = useState("");
+  useEffect(() => { loadPersona(pick.id, pick.version).then(setText).catch((e) => setError(errText(e))); }, [pick.id, pick.version]);
+  return <aside className="persona-preview" style={{ width }} aria-label={`${name} ${pick.version} 预览`}>
+    <p className="mb-3 flex items-center gap-2 font-medium">{name}<span className="version-chip">{pick.version}</span></p>
+    {error ? <p className="text-danger">{error}</p> : !text ? <Spinner /> : <>
+      <h4 className="persona-preview-title">人设</h4>
+      {text.persona.trim() ? <Markdown className="text-[13px]" text={text.persona} /> : <p className="text-muted">暂无内容</p>}
+      <h4 className="persona-preview-title mt-4">接待规则</h4>
+      {text.playbook.trim() ? <Markdown className="text-[13px]" text={text.playbook} /> : <p className="text-muted">暂无内容</p>}
+    </>}
+  </aside>;
+}
+
+function ReadOnlyText({ label, text }: { label: string; text: string }) {
+  return <div className="rounded-lg border border-line">
+    <div className="border-b border-line px-3 py-2 font-medium">{label}</div>
+    <div className="max-h-64 overflow-y-auto p-3 text-[13px]">{text.trim() ? <Markdown text={text} /> : <p className="text-muted">暂无内容</p>}</div>
+  </div>;
+}
+
+const KIND_GROUP: Record<ModelKind, string> = { local: "本地", remote: "远程" };
+
+// 只列出已启用的模型；当前已选但已停用的保留一项，避免下拉框静默改值。
+export function KindOptions({ items, current }: { items?: { id: string; label: string; kind: ModelKind; enabled?: boolean }[]; current?: string | null }) {
+  if (!items) return current ? <option value={current}>{current}</option> : null;
+  const selected = current ? items.find((x) => x.id === current) : undefined;
+  return <>
+    {current && !selected && <option value={current}>{current}（不存在）</option>}
+    {selected && selected.enabled === false && <option value={selected.id}>{selected.label}（已停用）</option>}
+    {(["local", "remote"] as const).map((k) => {
+      const list = items.filter((x) => x.kind === k && x.enabled !== false);
+      return list.length > 0 && <optgroup key={k} label={KIND_GROUP[k]}>{list.map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}</optgroup>;
+    })}
+  </>;
 }
 
 export function ModelFeedback({ result }: { result?: ModelTest }) {

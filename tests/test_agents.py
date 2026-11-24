@@ -9,16 +9,17 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from core import agent, llm
-from core.agents import DEFAULT_PERSONA, Staff
-from core.channels import build_channels
+from core import agent_loop, llm
+from core.channels_adapter import build_channels
+from core.embeddings import Embeddings
 from core.server import create_app
+from core.agent_registry import DEFAULT_PERSONA, Staff
 from core.store import Store
 from core.tools import ToolContext
 
 ROOT = Path(__file__).resolve().parent.parent
-AGENT_KEYS = {"id", "name", "avatar", "enabled", "description", "default", "model", "tools", "skills", "channels",
-              "conversations"}
+AGENT_KEYS = {"id", "name", "avatar", "enabled", "description", "default", "persona_id", "persona_version", "persona_name", "model",
+              "tools", "skills", "channels", "conversations"}
 MODEL_KEYS = {"id", "label", "base_url", "model", "supports_lora", "loras", "key_configured", "key_source"}
 
 
@@ -55,7 +56,7 @@ def test_agents_crud_and_single_default(client):
     assert {a["id"] for a in agents} == {"xiaoqi", "laozhan"}
     assert all(set(a) == AGENT_KEYS for a in agents)
     assert [a["id"] for a in agents if a["default"]] == ["xiaoqi"]
-    assert set(agents[0]["model"]) == {"provider", "model", "lora", "temperature"}
+    assert set(agents[0]["model"]) == {"provider", "model", "lora", "temperature", "embedding"}
 
     one = client.get("/api/agents/laozhan").json()
     assert set(one) == AGENT_KEYS | {"persona", "playbook"} and "老站长" in one["persona"]
@@ -65,6 +66,7 @@ def test_agents_crud_and_single_default(client):
     new = client.post("/api/agents", json={"name": "夜班小助手", "copy_from": "laozhan", "channels": []}).json()
     assert new["name"] == "夜班小助手" and new["default"] is False and new["channels"] == []
     assert new["tools"] == one["tools"] and new["persona"] == one["persona"]
+    assert (new["persona_id"], new["persona_version"]) == (one["persona_id"], one["persona_version"])  # 复制 = 引用同一人格
     aid = new["id"]
     plain = client.post("/api/agents", json={"name": "空白", "id": "blank"}).json()
     assert plain["persona"] == DEFAULT_PERSONA and plain["tools"] == []
@@ -77,6 +79,7 @@ def test_agents_crud_and_single_default(client):
                                                 "model": {"temperature": 0.9}, "enabled": False}).json()
     assert p["persona"] == persona and p["playbook"] == "新规则" and p["avatar"] == "🌙" and p["enabled"] is False
     assert p["model"]["temperature"] == 0.9 and p["model"]["provider"] == "env"  # model 按键合并
+    assert client.get("/api/agents/laozhan").json()["persona"] == persona  # 共用人格：改一处，引用者一起生效
     assert client.patch(f"/api/agents/{aid}", json={"model": {"provider": "nope"}}).status_code == 422
     assert client.patch(f"/api/agents/{aid}", json={"model": {"lora": "x"}}).status_code == 422  # env 不支持 LoRA
 
@@ -136,7 +139,7 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
         return {"role": "assistant", "content": "收到\n我帮你查一下"}
 
     monkeypatch.setattr(llm, "chat", fake_chat)
-    res = agent.run_turn(ctx_of(client, "demo-r003"), "demo-r003", force=True)
+    res = agent_loop.run_turn(ctx_of(client, "demo-r003"), "demo-r003", force=True)
     assert res["ok"] and res["agent_id"] == "laozhan"
     call = seen[-1]
     assert {t["function"]["name"] for t in call["tools"]} == {
@@ -146,26 +149,38 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     assert call["target"].base_url == "http://127.0.0.1:8000/v1"
     persona = client.get("/api/agents/laozhan").json()["persona"]
     sys_prompt = call["messages"][0]["content"]
-    assert persona in sys_prompt and "投诉一律转人工" in sys_prompt and "demo-r003" in sys_prompt
+    assert persona in sys_prompt and "投诉一律转人工" in sys_prompt
+    assert "<contact-profile>" in sys_prompt and "demo-r003" in sys_prompt
+    assert call["messages"][-1]["role"] == "user"
+    assert "<contact-profile-update>" not in call["messages"][-1]["content"]
     ai = [m for m in client.get("/api/contacts/demo-r003/messages").json() if m["role"] == "agent"]
     assert [m["text"] for m in ai] == ["收到", "我帮你查一下"]
-    assert ai[0]["meta"] == {"agent_id": "laozhan", "provider": "vllm-local", "model": "rider-aftersales-v1",
-                             "base_model": "Qwen/Qwen2.5-7B-Instruct", "lora": "rider-aftersales-v1"}
+    assert ai[0]["meta"]["turn_id"] == res["turn_id"] == ai[1]["meta"]["turn_id"]
+    assert len(ai[0]["meta"]["prompt_sha"]) == 12
+    assert {k: ai[0]["meta"][k] for k in ("agent_id", "persona_id", "persona_version", "provider", "model", "base_model", "lora")} == {
+        "agent_id": "laozhan",
+        "persona_id": "laozhan",
+        "persona_version": "v0",
+        "provider": "vllm-local",
+        "model": "rider-aftersales-v1",
+        "base_model": "Qwen/Qwen2.5-7B-Instruct",
+        "lora": "rider-aftersales-v1",
+    }
 
     # 小骑：工具不限
-    agent.run_turn(ctx_of(client, "demo-r001"), "demo-r001", force=True)
+    agent_loop.run_turn(ctx_of(client, "demo-r001"), "demo-r001", force=True)
     names = {t["function"]["name"] for t in seen[-1]["tools"]}
-    assert {"send_message", "check_job_available", "contact_profile"} <= names
+    assert {"send_message", "check_job_available", "get_rider_profile", "update_rider_profile"} <= names
     assert "小骑" in seen[-1]["messages"][0]["content"]
 
     # 草稿：白名单 ∩ 只读
-    agent.draft_reply(ctx_of(client, "demo-r003"), "demo-r003")
+    agent_loop.draft_reply(ctx_of(client, "demo-r003"), "demo-r003")
     assert {t["function"]["name"] for t in seen[-1]["tools"]} == {"search_wiki", "search_chat_history", "read_skill"}
 
     # 员工停用：不自动回复
     client.patch("/api/agents/laozhan", json={"enabled": False})
     n = len(seen)
-    assert agent.run_turn(ctx_of(client, "demo-r003"), "demo-r003")["skipped"] == "agent_disabled"
+    assert agent_loop.run_turn(ctx_of(client, "demo-r003"), "demo-r003")["skipped"] == "agent_disabled"
     assert len(seen) == n
 
 
@@ -210,13 +225,31 @@ def test_tool_messages_keep_model_metadata(client, monkeypatch):
     ])
     monkeypatch.setattr(llm, "chat", lambda messages, **kwargs: next(replies))
     cid = "demo-r001"
-    assert agent.run_turn(ctx_of(client, cid), cid, force=True)["ok"]
+    assert agent_loop.run_turn(ctx_of(client, cid), cid, force=True)["ok"]
     messages = [m for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "agent"]
     assert [m["kind"] for m in messages] == ["text", "file"]
     for message in messages:
         assert message["meta"]["agent_id"] == "xiaoqi"
         assert message["meta"]["model"] == "demo-model"
         assert message["meta"]["lora"] is None
+
+
+@pytest.mark.parametrize("url,kind", [
+    ("http://127.0.0.1:8000/v1", "local"), ("http://localhost:11434/v1", "local"), ("http://192.168.1.20:8000/v1", "local"),
+    ("http://172.20.0.5/v1", "local"), ("http://gpu-box.local:8000/v1", "local"), ("https://api.deepseek.com/v1", "remote"),
+    ("https://172.40.0.1/v1", "remote"), ("", "remote"),
+])
+def test_model_kind_guessed_from_base_url(url, kind):
+    assert llm.guess_kind(url) == kind
+
+
+def test_model_kind_explicit_and_validated(client):
+    assert {m["id"]: m["kind"] for m in client.get("/api/models").json()}["vllm-local"] == "local"
+    created = client.post("/api/models", json={"id": "gw", "label": "内网网关", "kind": "remote",
+                                               "base_url": "http://127.0.0.1:9/v1", "model": "m"}).json()
+    assert created["kind"] == "remote"
+    assert client.patch("/api/models/gw", json={"kind": "local"}).json()["kind"] == "local"
+    assert client.patch("/api/models/gw", json={"kind": "cloud"}).status_code == 422
 
 
 def test_models_never_leak_key(client, tmp_path, monkeypatch):
@@ -310,8 +343,10 @@ def test_old_db_gets_agent_id_column(tmp_path, monkeypatch):
     con.close()
 
     store = Store(db)
-    assert "agent_id" in {r["name"] for r in store._db.execute("PRAGMA table_info(conversations)")}
+    cols = {r["name"] for r in store._db.execute("PRAGMA table_info(conversations)")}
+    assert {"agent_id", "prompt_baselines"} <= cols
     assert store.conversation("old-1")["agent_id"] is None
+    assert store.get_prompt_baseline("old-1", "contact_profile") is None
     store._db.close()
 
     # 服务器启动时按渠道补分配
@@ -320,3 +355,304 @@ def test_old_db_gets_agent_id_column(tmp_path, monkeypatch):
         assert c.state.store.conversation("old-1")["agent_id"] == "laozhan"
     finally:
         c.__exit__(None, None, None)
+
+
+def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, monkeypatch):
+    from data import cli as data_cli
+
+    ws = client.state.ws.root
+    # 1) 旧结构自动迁移：员工目录只剩 agent.yaml，人设落在同名人格 personas/xiaoqi/versions/v0/
+    assert not (ws / "agents" / "xiaoqi" / "persona.md").exists()
+    assert not (ws / "agents" / "xiaoqi" / "versions").exists()
+    assert (ws / "personas" / "xiaoqi" / "versions" / "v0" / "persona.md").is_file()
+    assert (ws / "personas" / "xiaoqi" / "versions" / "v0" / "playbook.md").is_file()
+    meta = yaml.safe_load((ws / "agents" / "xiaoqi" / "agent.yaml").read_text(encoding="utf-8"))
+    assert meta["persona_id"] == "xiaoqi" and meta["persona_version"] == "v0" and "active_version" not in meta
+
+    out_root = tmp_path / "data_out"
+    raw = tmp_path / "xiaoli.jsonl"
+    rows = [
+        {"conversation_id": "c1", "time": "2026-11-01 09:00:00", "role": "customer", "text": "站点租电动车押金多少钱"},
+        {"conversation_id": "c1", "time": "2026-11-01 09:01:00", "role": "staff", "text": "自备车不用押金哈"},
+        {"conversation_id": "c1", "time": "2026-11-01 09:01:30", "role": "staff", "text": "站里租车押金按政策退"},
+        {"conversation_id": "c2", "time": "2026-11-01 10:00:00", "role": "customer", "text": "晚班兼职几点到几点"},
+        {"conversation_id": "c2", "time": "2026-11-01 10:01:00", "role": "staff", "text": "晚高峰五点到九点就行"},
+    ]
+    raw.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+    # 2) 全新员工跑 data.cli：落盘 data_out/xiaoli/v1 + workspace/agents/xiaoli/versions/v1，默认停用
+    rc = data_cli.main([
+        "--input", str(raw),
+        "--agent", "xiaoli",
+        "--agent-name", "小李",
+        "--workspace", str(ws),
+        "--out-root", str(out_root),
+        "--no-llm",
+    ])
+    assert rc == 0
+    assert (out_root / "xiaoli" / "v1" / "samples.jsonl").is_file()
+    assert not (ws / "agents" / "xiaoli" / "persona.md").exists()
+    v1_persona = (ws / "personas" / "xiaoli" / "versions" / "v1" / "persona.md").read_text(encoding="utf-8")
+    assert "## 说话规律" in v1_persona and "## 示范" not in v1_persona and "## 身份" not in v1_persona
+    assert (ws / "personas" / "xiaoli" / "versions" / "v1" / "examples.jsonl").is_file()
+
+    xiaoli = client.get("/api/agents/xiaoli").json()
+    assert xiaoli["enabled"] is False and xiaoli["default"] is False
+    assert (xiaoli["persona_id"], xiaoli["persona_version"], xiaoli["persona_name"]) == ("xiaoli", "v1", "小李")
+
+    # 3) 已有线上员工 xiaoqi 连跑两次：依次生成 v1、v2，不抢占正在生效的 v0，且共享 llm_cache
+    for expected_ver in ("v1", "v2"):
+        assert data_cli.main([
+            "--input", str(raw),
+            "--agent", "xiaoqi",
+            "--workspace", str(ws),
+            "--out-root", str(out_root),
+            "--no-llm",
+        ]) == 0
+        assert (out_root / "xiaoqi" / expected_ver / "samples.jsonl").is_file()
+        assert (ws / "personas" / "xiaoqi" / "versions" / expected_ver / "persona.md").is_file()
+
+    xiaoqi_v0 = client.get("/api/agents/xiaoqi").json()
+    assert xiaoqi_v0["enabled"] is True and xiaoqi_v0["persona_version"] == "v0"
+    assert client.get("/api/personas/xiaoqi").json()["versions"] == ["v0", "v1", "v2"]
+    v0_text = xiaoqi_v0["persona"]
+
+    # 预览 v1 并手动切换到 v1，修改 v1 不影响 v0
+    preview_v1 = client.get("/api/agents/xiaoqi?version=v1").json()
+    assert preview_v1["persona_version"] == "v0" and "## 说话规律" in preview_v1["persona"]
+    assert client.get("/api/agents/xiaoqi?version=v99").status_code == 422
+
+    switched = client.patch("/api/agents/xiaoqi", json={"persona_version": "v1", "persona": preview_v1["persona"] + "\n- 补充口癖\n"}).json()
+    assert switched["persona_version"] == "v1" and "补充口癖" in switched["persona"]
+    assert client.get("/api/agents/xiaoqi?version=v0").json()["persona"] == v0_text
+
+    # 4) 运行时自动按客户问题纯向量检索 v1 的 examples.jsonl（贴在最后一条 user 尾，不污染 [0] system），支持 <sep> 拆气泡 + 保留气泡内换行
+    def fake_embed(self, texts, eid=None):
+        def vec(t: str) -> list[float]:
+            return [
+                1.0 if ("押金" in t or "电动车" in t or "租" in t) else 0.0,
+                1.0 if ("晚班" in t or "兼职" in t or "几点" in t) else 0.0,
+                0.05,
+            ]
+        return [vec(str(t)) for t in texts]
+
+    monkeypatch.setattr(Embeddings, "embed", fake_embed)
+    cid = client.post("/api/inbound", json={"name": "骑手小陈", "text": "请问租电动车要交押金吗"}).json()["contact_id"]
+    seen = []
+    monkeypatch.setattr(llm, "chat", lambda messages, **kw: seen.append(list(messages)) or {
+        "role": "assistant",
+        "content": "自备车免押金哈<sep>站点租车清单：\n车架押金可退\n头盔免费发",
+    })
+    res = agent_loop.run_turn(ctx_of(client, cid), cid, force=True)
+    assert res["ok"] is True
+    sys_prompt = seen[0][0]["content"]
+    last_user_msg = seen[0][-1]["content"]
+    assert "<golden-examples>" not in sys_prompt and "自备车不用押金哈" not in sys_prompt
+    assert "<golden-examples>" in last_user_msg and "自备车不用押金哈<sep>站里租车押金按政策退" in last_user_msg
+    assert (ws / "personas" / "xiaoqi" / "versions" / "v1" / "examples_vectors.json").is_file()
+    bubbles = [m["text"] for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "agent"]
+    assert bubbles == ["自备车免押金哈", "站点租车清单：\n车架押金可退\n头盔免费发"]
+
+    # 5) Linger Dreaming 式 playbook 晋升：同类 ≥2 次直接进 playbook.md，仅 1 次留 clues.json 并在下一版累加满 2 次后晋升
+    from data.persona import build as build_persona
+
+    batch1 = [
+        {"id": "1", "conversation_id": "a", "time": "2026-11-10 10:00:00",
+         "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "有宿舍吗"}, {"role": "assistant", "content": "有四人间宿舍"}],
+         "quality": 5, "style": 4, "situation": "询问住宿", "action": "说明提供四人间空调宿舍"},
+        {"id": "2", "conversation_id": "b", "time": "2026-11-10 11:00:00",
+         "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "包住吗"}, {"role": "assistant", "content": "站点有四人间"}],
+         "quality": 4, "style": 4, "situation": "询问住宿", "action": "说明提供四人间空调宿舍"},
+        {"id": "3", "conversation_id": "c", "time": "2026-11-10 12:00:00",
+         "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "没健康证咋办"}, {"role": "assistant", "content": "先面试后补办就行"}],
+         "quality": 5, "style": 5, "situation": "无健康证处理", "action": "告知可先面试入职再协助补办"},
+    ]
+    r1 = build_persona(batch1, llm=None)
+    assert "遇到「询问住宿」：说明提供四人间空调宿舍" in r1["playbook_md"]
+    assert "无健康证处理" not in r1["playbook_md"]
+    assert [c["situation"] for c in r1["clues"]] == ["无健康证处理"]
+
+    batch2 = [
+        {"id": "4", "conversation_id": "d", "time": "2026-11-15 09:00:00",
+         "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "健康证还没办下来"}, {"role": "assistant", "content": "没事可以边跑边办"}],
+         "quality": 5, "style": 4, "situation": "无健康证处理", "action": "告知可先面试入职再协助补办"},
+    ]
+    r2 = build_persona(batch2, llm=None, prev_clues=r1["clues"], prev_rules=r1["playbook_rules"])
+    assert "遇到「无健康证处理」：告知可先面试入职再协助补办" in r2["playbook_md"]
+    assert "遇到「询问住宿」：说明提供四人间空调宿舍" in r2["playbook_md"]
+    assert r2["clues"] == []
+
+
+def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "http://env/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+
+    # 场景 1：调完 update_rider_profile 后返回空文本 -> 触发一次空回复提醒并禁用工具，重试后成功输出
+    cid1 = client.post("/api/contacts", json={"name": "空回测试一"}).json()["id"]
+    client.state.store.add_message(cid1, "customer", "我在杭州上城区，有电动车")
+    calls1: list[dict] = []
+    replies1 = iter([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "cp-1", "function": {"name": "update_rider_profile", "arguments": '{"updates": {"city": "杭州", "has_ebike": true}}'}}
+            ],
+        },
+        {"role": "assistant", "content": "   "},
+        {"role": "assistant", "content": "好的记下来了，上城这边晚班岗位正好合适"},
+    ])
+
+    def fake_chat1(messages, tools=None, **kw):
+        calls1.append({"messages": [dict(m) for m in messages], "tools": tools})
+        return next(replies1)
+
+    monkeypatch.setattr(llm, "chat", fake_chat1)
+    res1 = agent_loop.run_turn(ctx_of(client, cid1), cid1, force=True)
+    assert res1["ok"] is True and res1["tool_calls"] == 1
+    assert [m["text"] for m in res1["messages"]] == ["好的记下来了，上城这边晚班岗位正好合适"]
+    assert len(calls1) == 3
+    assert calls1[2]["tools"] is None
+    assert calls1[2]["messages"][-1] == {"role": "system", "content": agent_loop.EMPTY_REPLY_REMINDER}
+
+    # 场景 2：连续两次空回复 -> 仅提醒一次后正常退出，不死循环也不抛错
+    cid2 = client.post("/api/contacts", json={"name": "空回测试二"}).json()["id"]
+    client.state.store.add_message(cid2, "customer", "在吗请问晚班几点")
+    calls2: list[dict] = []
+    replies2 = iter([
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "w-1", "function": {"name": "search_wiki", "arguments": '{"query": "晚班"}'}}],
+        },
+        {"role": "assistant", "content": ""},
+        {"role": "assistant", "content": ""},
+    ])
+
+    def fake_chat2(messages, tools=None, **kw):
+        calls2.append({"messages": [dict(m) for m in messages], "tools": tools})
+        return next(replies2)
+
+    monkeypatch.setattr(llm, "chat", fake_chat2)
+    res2 = agent_loop.run_turn(ctx_of(client, cid2), cid2, force=True)
+    assert res2["ok"] is True and res2["tool_calls"] == 1 and res2["messages"] == []
+    assert len(calls2) == 3
+    reminder_hits = [
+        m for m in calls2[2]["messages"]
+        if m.get("role") == "system" and m.get("content") == agent_loop.EMPTY_REPLY_REMINDER
+    ]
+    assert len(reminder_hits) == 1
+
+    # 场景 3：已通过 send_message 发过回复后返回空文本 -> 不触发空回复提醒
+    cid3 = client.post("/api/contacts", json={"name": "空回测试三"}).json()["id"]
+    client.state.store.add_message(cid3, "customer", "帮我发个消息")
+    calls3: list[dict] = []
+    replies3 = iter([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "s-1", "function": {"name": "send_message", "arguments": '{"text": "已收到"}'}}],
+        },
+        {"role": "assistant", "content": ""},
+    ])
+
+    def fake_chat3(messages, tools=None, **kw):
+        calls3.append({"messages": [dict(m) for m in messages], "tools": tools})
+        return next(replies3)
+
+    monkeypatch.setattr(llm, "chat", fake_chat3)
+    res3 = agent_loop.run_turn(ctx_of(client, cid3), cid3, force=True)
+    assert res3["ok"] is True and res3["tool_calls"] == 1 and res3["messages"] == []
+    assert len(calls3) == 2
+    assert all(m.get("content") != agent_loop.EMPTY_REPLY_REMINDER for m in calls3[-1]["messages"])
+
+
+def test_personas_shared_by_agents_versions_and_protection(client):
+    ps = {p["id"]: p for p in client.get("/api/personas").json()}
+    assert set(ps) == {"xiaoqi", "laozhan"}  # 旧员工自动迁移出同名人格
+    assert [u["id"] for u in ps["laozhan"]["users"]] == ["laozhan"]
+
+    # 以老站长 v0 为底稿新建独立人格，名字与员工无关
+    calm = client.post("/api/personas", json={"name": "沉稳老手", "from": {"id": "laozhan", "version": "v0"}}).json()
+    assert calm["versions"] == ["v0"] and "老站长" in calm["persona"] and calm["users"] == []
+    assert client.post("/api/personas", json={"name": " "}).status_code == 422
+    assert client.post("/api/personas", json={"name": "x", "from": {"id": "nope"}}).status_code == 404
+
+    # 两个员工引用同一人格；改版本内容，两人一起生效
+    for aid in ("xiaoqi", "laozhan"):
+        r = client.patch(f"/api/agents/{aid}", json={"persona_id": calm["id"], "persona_version": "v0"})
+        assert r.status_code == 200 and r.json()["persona_name"] == "沉稳老手"
+    client.put(f"/api/personas/{calm['id']}/versions/v0", json={"persona": "共用人设", "playbook": "共用规则"})
+    assert {client.get(f"/api/agents/{a}").json()["persona"] for a in ("xiaoqi", "laozhan")} == {"共用人设"}
+
+    # 新版本从 v0 复制；员工固定在 v0，不会自动跟随
+    v1 = client.post(f"/api/personas/{calm['id']}/versions", json={}).json()
+    assert v1["version"] == "v1" and v1["persona"] == "共用人设" and v1["versions"] == ["v0", "v1"]
+    client.put(f"/api/personas/{calm['id']}/versions/v1", json={"persona": "新版人设"})
+    assert client.get("/api/agents/xiaoqi").json()["persona"] == "共用人设"
+    assert client.get(f"/api/personas/{calm['id']}?version=v1").json()["persona"] == "新版人设"
+    assert client.patch("/api/agents/xiaoqi", json={"persona_version": "v9"}).status_code == 422
+    assert client.patch("/api/agents/xiaoqi", json={"persona_id": "nope"}).status_code == 422
+
+    # 改名不影响引用；在用的人格不能删
+    client.patch(f"/api/personas/{calm['id']}", json={"name": "沉稳老手 Pro"})
+    assert client.get("/api/agents/laozhan").json()["persona_name"] == "沉稳老手 Pro"
+    r = client.delete(f"/api/personas/{calm['id']}")
+    assert r.status_code == 409 and "小骑" in r.json()["detail"]
+    for aid in ("xiaoqi", "laozhan"):
+        client.patch(f"/api/agents/{aid}", json={"persona_id": aid, "persona_version": "v0"})
+    assert client.delete(f"/api/personas/{calm['id']}").json()["ok"] is True
+
+    # 新建员工引用已有人格；不指定时生成同名人格
+    hired = client.post("/api/agents", json={"name": "夜班", "persona_id": "laozhan"}).json()
+    assert (hired["persona_id"], hired["persona_version"]) == ("laozhan", "v0")
+    fresh = client.post("/api/agents", json={"name": "新人", "id": "rookie"}).json()
+    assert fresh["persona_id"] == "rookie" and fresh["persona"] == DEFAULT_PERSONA
+
+
+def test_persona_migration_avoids_id_clash(tmp_path):
+    root = tmp_path / "ws"
+    (root / "personas" / "bob").mkdir(parents=True)
+    (root / "personas" / "bob" / "persona.yaml").write_text("name: 别人的人格\n", encoding="utf-8")
+    agent = root / "agents" / "bob"
+    (agent / "versions" / "v0").mkdir(parents=True)
+    (agent / "versions" / "v0" / "persona.md").write_text("鲍勃人设", encoding="utf-8")
+    (agent / "agent.yaml").write_text("name: 鲍勃\nactive_version: v0\ndefault: true\n", encoding="utf-8")
+    bob = Staff(root).get("bob", full=True)
+    assert bob["persona_id"] == "bob-2" and bob["persona"] == "鲍勃人设" and bob["persona_name"] == "鲍勃"
+    assert yaml.safe_load((root / "personas" / "bob" / "persona.yaml").read_text())["name"] == "别人的人格"
+
+
+def test_rows_to_history_merges_adjacent_bubbles_with_sep(client):
+    rows = [
+        {"role": "customer", "kind": "text", "text": "在吗", "meta": {}},
+        {"role": "customer", "kind": "text", "text": "押金怎么算", "meta": {}},
+        {"role": "agent", "kind": "text", "text": "a", "meta": {}},
+        {"role": "system", "kind": "event", "text": "search_wiki：ok", "meta": {"event": "tool"}},
+        {"role": "agent", "kind": "text", "text": "b", "meta": {}},
+        {"role": "customer", "kind": "text", "text": "那租车清单发下", "meta": {}},
+        {"role": "agent", "kind": "text", "text": "清单：\n1. 身份证\n2. 电动车", "meta": {}},
+        {"role": "human", "kind": "text", "text": "今天来免押金", "meta": {}},
+        {"role": "system", "kind": "event", "text": "已转人工", "meta": {"event": "handoff"}},
+        {"role": "system", "kind": "event", "text": "班长接手", "meta": {"event": "handoff"}},
+        {"role": "human", "kind": "text", "text": "我这边继续跟进", "meta": {}},
+    ]
+    assert agent_loop._rows_to_history(rows) == [
+        {"role": "user", "content": "在吗<sep>押金怎么算"},
+        {"role": "assistant", "content": "a<sep>b"},
+        {"role": "user", "content": "那租车清单发下"},
+        {"role": "assistant", "content": "清单：\n1. 身份证\n2. 电动车<sep>今天来免押金"},
+        {"role": "system", "content": "（系统记录：已转人工）"},
+        {"role": "system", "content": "（系统记录：班长接手）"},
+        {"role": "assistant", "content": "我这边继续跟进"},
+    ]
+
+    # 端到端验证：reply_delivery 按 <sep> 拆多条入库后，history 还原为 <sep> 分隔并保留气泡内换行
+    cid = client.post("/api/contacts", json={"name": "多气泡历史测试"}).json()["id"]
+    ctx = ctx_of(client, cid)
+    ctx.store.add_message(cid, "customer", "请问带什么材料")
+    agent_loop.deliver_text(ctx.channel_for(cid), cid, "带身份证就行<sep>清单：\n1. 身份证\n2. 手机")
+    assert agent_loop.history(ctx, cid) == [
+        {"role": "user", "content": "请问带什么材料"},
+        {"role": "assistant", "content": "带身份证就行<sep>清单：\n1. 身份证\n2. 手机"},
+    ]

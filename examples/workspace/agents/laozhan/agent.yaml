@@ -4,6 +4,7 @@ avatar: 🧓
 enabled: true
 description: 稳重处理在岗骑手的问题与投诉，拿不准就转人工
 default: false
+active_version: v0
 model:
   provider: env
   temperature: 0.2

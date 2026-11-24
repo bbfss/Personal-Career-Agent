@@ -3,7 +3,7 @@
 环境变量：PCA_WORKSPACE（默认 workspace/，不存在时用 examples/workspace 初始化）、PCA_DB（默认 data/console.db）、
 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
 secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（气泡间隔秒，默认 0.8）、PCA_WEB_DIST（前端构建目录，默认 web/dist）。
-AI 员工见 core/agents.py，模型服务见 core/llm.py。
+AI 员工见 core/agent_registry.py，模型服务见 core/llm.py。
 """
 
 from __future__ import annotations
@@ -29,10 +29,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
-from . import agent, llm
-from .agents import Staff
-from .channels import build_channels
-from .store import Store
+from . import agent_loop, annotations, dreaming, llm
+from .channels_adapter import build_channels
+from .embeddings import Embeddings
+from .agent_registry import Staff
+from .store import RevisionConflictError, Store
 from .tools import PluginConflict, PluginRegistry, ToolContext, ToolError, call_tool
 from .workspace import Doc, Workspace, coerce, parse_doc
 
@@ -67,13 +68,44 @@ class ContactCreate(BaseModel):
 
 class TextBody(BaseModel):
     text: str
+    draft_id: str | None = None
 
     @model_validator(mode="before")
     @classmethod
     def reject_private_message(cls, body: Any) -> Any:
+        # 拒绝旧版私密请求，防止旧客户端带 private:true 时误发给骑手
         if isinstance(body, dict) and body.get("private", False) is not False:
             raise ValueError("此接口仅用于发送给骑手的消息")
         return body
+
+
+class AnnotationPutBody(BaseModel):
+    edits: list[dict[str, Any]] = []
+    comment: str = ""
+    revision: int | None = None
+
+
+class DreamSettingsBody(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+    temperature: float | None = None
+
+
+class DreamRunBody(BaseModel):
+    version: str | None = None
+    sync: bool = False
+
+
+class DreamDecisionBody(BaseModel):
+    note: str = ""
+
+
+class DreamAcceptAllBody(BaseModel):
+    persona_id: str
+    category: Literal["feedback", "example"]
+    run_id: int | None = None
+    include_sensitive: bool = False
+    note: str = ""
 
 
 class ReadBody(BaseModel):
@@ -104,6 +136,10 @@ class AssignBody(BaseModel):
 class ModelTestBody(BaseModel):
     model: str | None = None
     lora: str | None = None
+
+
+class EmbeddingTestBody(BaseModel):
+    text: str | None = None
 
 
 class PluginConfigBody(BaseModel):
@@ -148,7 +184,7 @@ def web_dist(ws: Workspace) -> Path | None:
 
 
 def create_app() -> FastAPI:
-    S = SimpleNamespace(ws=None, store=None, config={}, staff=None, models=None, plugins=None)
+    S = SimpleNamespace(ws=None, store=None, config={}, staff=None, models=None, embeddings=None, plugins=None)
     assignment_lock = threading.Lock()
     contact_creation_lock = threading.Lock()
 
@@ -161,6 +197,7 @@ def create_app() -> FastAPI:
                     "secrets_path": str(llm.secrets_path(db))}
         S.staff = Staff(S.ws.root)
         S.models = llm.Models(S.ws.root, S.config["secrets_path"])
+        S.embeddings = Embeddings(S.ws.root, S.config["secrets_path"])
         S.staff.ensure_default()
         S.store.assigner = lambda channel: S.staff.for_channel(channel)["id"]
         for doc in S.ws.clients():
@@ -219,7 +256,7 @@ def create_app() -> FastAPI:
         return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": S.ws.client_schema(),
                 "conversation": conv,
                 "handoffs": S.store.handoffs("open", cid),
-                "ai_pending": agent.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
+                "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
                        cid: str | None = None) -> str:
@@ -243,16 +280,19 @@ def create_app() -> FastAPI:
     # ---- AI 员工 / 模型服务 ----
     def agent_payload(a: dict, load: dict | None = None) -> dict:
         load = S.store.agent_load() if load is None else load
-        out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "model", "tools",
-                                 "skills", "channels")}
+        out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "persona_id",
+                                 "persona_version", "persona_name", "model", "tools", "skills", "channels")}
         out["conversations"] = load.get(a["id"], 0) + (load.get(None, 0) if a["default"] else 0)
         for k in ("persona", "playbook"):
             if k in a:
                 out[k] = a[k]
         return out
 
-    def get_agent_or_404(aid: str, full: bool = False) -> dict:
-        a = S.staff.get(aid, full=full)
+    def get_agent_or_404(aid: str, full: bool = False, version: str | None = None) -> dict:
+        try:
+            a = S.staff.get(aid, full=full, version=version)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
         if a is None:
             raise HTTPException(404, f"员工不存在：{aid}")
         return a
@@ -287,6 +327,8 @@ def create_app() -> FastAPI:
                 raise HTTPException(422, f"模型服务不存在：{m['provider']}")
             if m.get("lora") and not prov["supports_lora"]:
                 raise HTTPException(422, f"模型服务 {prov['id']} 不支持 LoRA")
+        if isinstance(m, dict) and m.get("embedding") and S.embeddings.get(m["embedding"]) is None:
+            raise HTTPException(422, f"向量模型不存在：{m['embedding']}")
 
     def get_model_or_404(mid: str) -> dict:
         m = S.models.get(mid)
@@ -294,8 +336,14 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"模型服务不存在：{mid}")
         return m
 
+    def get_embedding_or_404(eid: str) -> dict:
+        e = S.embeddings.get(eid)
+        if e is None:
+            raise HTTPException(404, f"Embedding 服务不存在：{eid}")
+        return e
+
     def start_turn(cid: str, force: bool = False) -> None:
-        threading.Thread(target=agent.run_turn, args=(ctx("agent", cid), cid, force), daemon=True).start()
+        threading.Thread(target=agent_loop.run_turn, args=(ctx("agent", cid), cid, force), daemon=True).start()
 
     # ---- 基础 ----
     @app.get("/api/health")
@@ -305,6 +353,13 @@ def create_app() -> FastAPI:
                 and bool(amap_config.get("api_key") or os.environ.get("AMAP_KEY")), "workspace": str(S.ws.root)}
 
     # ---- 会话 ----
+    def conv_item(c: dict, meta: dict, open_handoff: bool) -> dict:
+        return {"contact_id": c["contact_id"], "name": str(meta.get("name") or c["contact_id"]), "stage": meta.get("stage"),
+                "channel": c["channel"], "status": c["status"], "unread": c["unread"],
+                "updated_at": c["updated_at"], "last_text": c["last_text"], "last_role": c["last_role"],
+                "last_kind": c["last_kind"], "open_handoff": open_handoff,
+                "agent_id": c.get("agent_id"), "tags": meta.get("tags") or []}
+
     @app.get("/api/conversations")
     def conversations(status: str | None = None, q: str | None = None):
         if status and status not in STATUSES:
@@ -319,12 +374,23 @@ def create_app() -> FastAPI:
             if needle and not any(needle in str(v).lower() for v in
                                   (name, meta.get("phone") or "", c["last_text"] or "")):
                 continue
-            out.append({"contact_id": c["contact_id"], "name": name, "stage": meta.get("stage"),
-                        "channel": c["channel"], "status": c["status"], "unread": c["unread"],
-                        "updated_at": c["updated_at"], "last_text": c["last_text"], "last_role": c["last_role"],
-                        "last_kind": c["last_kind"], "open_handoff": c["contact_id"] in open_ids,
-                        "agent_id": c.get("agent_id"), "tags": meta.get("tags") or []})
+            out.append(conv_item(c, meta, c["contact_id"] in open_ids))
         return out
+
+    @app.get("/api/board")
+    def board():
+        """老板台总表：每位骑手一行，带会话状态、档案字段与最新未处理的转人工。"""
+        docs = {d.id: d.meta for d in S.ws.clients()}
+        handoffs: dict[str, dict] = {}
+        for h in S.store.handoffs("open"):  # 按 id 倒序，保留每人最新一条
+            handoffs.setdefault(h["contact_id"], h)
+        rows = []
+        for c in S.store.conversations(None):
+            meta = docs.get(c["contact_id"], {})
+            h = handoffs.get(c["contact_id"])
+            rows.append({**conv_item(c, meta, h is not None), "meta": meta,
+                         "handoff": {k: h[k] for k in ("reason", "urgency", "created_at")} if h else None})
+        return {"schema": S.ws.client_schema(), "rows": rows}
 
     # ---- 骑手档案 ----
     @app.get("/api/contacts/{cid}")
@@ -376,7 +442,15 @@ def create_app() -> FastAPI:
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
         c = ctx("human", cid)
-        return c.channel_for(cid).send_text(cid, body.text)
+        sent = c.channel_for(cid).send_text(cid, body.text)
+        if body.draft_id:
+            try:
+                ann = annotations.record_draft_edit(S.store, S.ws, cid, body.draft_id, sent, config=S.config)
+                if ann is not None:
+                    S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+            except Exception:
+                logging.getLogger(__name__).warning("记录草稿改写标注失败（contact_id=%s）", cid, exc_info=True)
+        return sent
 
     @app.get("/api/contacts/{cid}/export")
     def export_messages(cid: str):
@@ -488,7 +562,7 @@ def create_app() -> FastAPI:
                     or create_contact(name, channel=body.channel)
         S.store.ensure_conversation(cid, channel=body.channel)
         msg = S.store.add_message(cid, "customer", body.text)
-        if S.store.conversation(cid)["status"] == "bot" and agent.can_auto_reply(ctx("agent", cid), cid):
+        if S.store.conversation(cid)["status"] == "bot" and agent_loop.can_auto_reply(ctx("agent", cid), cid):
             start_turn(cid)
         return {"contact_id": cid, "message": msg}
 
@@ -503,12 +577,102 @@ def create_app() -> FastAPI:
     def agent_draft(cid: str):
         get_doc(cid)
         c = ctx("agent", cid)
-        if not agent.target_of(c, agent.staff_of(c, cid)).usable:
+        if not agent_loop.target_of(c, agent_loop.staff_of(c, cid)).usable:
             raise HTTPException(503, "LLM 未配置：该员工的模型服务不可用")
         try:
-            return {"draft": agent.draft_reply(c, cid)}
+            draft_res = agent_loop.draft_reply_with_meta(c, cid)
         except llm.LLMError as e:
             raise HTTPException(502, str(e))
+        text = str(draft_res["text"] or "")
+        saved = annotations.create_draft(S.store, S.ws, cid, text, meta=draft_res.get("meta"), config=S.config) if text.strip() else None
+        return {"draft": text, "draft_id": saved["id"] if saved else None}
+
+    # ---- 划词批注与 DPO 导出 ----
+    @app.get("/api/contacts/{cid}/annotations")
+    def list_annotations(cid: str):
+        get_doc(cid)
+        return S.store.annotations(cid)
+
+    @app.put("/api/contacts/{cid}/messages/{mid}/annotation")
+    def put_annotation(cid: str, mid: int, body: AnnotationPutBody):
+        get_doc(cid)
+        try:
+            ann = annotations.save_annotation(
+                S.store,
+                S.ws,
+                cid,
+                mid,
+                edits=body.edits,
+                comment=body.comment,
+                expected_revision=body.revision,
+                config=S.config,
+            )
+        except annotations.AnnotationNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except (annotations.TurnActiveError, RevisionConflictError) as e:
+            raise HTTPException(409, str(e)) from None
+        except annotations.AnnotationValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+        return ann
+
+    @app.delete("/api/annotations/{aid}", status_code=204)
+    def delete_annotation(aid: int):
+        deleted = S.store.delete_annotation(aid)
+        if deleted is None:
+            raise HTTPException(404, f"标注不存在：{aid}")
+        S.store.publish({"type": "annotation", "contact_id": deleted["contact_id"], "deleted": aid})
+
+    @app.get("/api/annotations/export.jsonl")
+    def export_annotations(
+        format: str = Query("trl"),
+        agent_id: str | None = None,
+        persona_id: str | None = None,
+        persona_version: str | None = None,
+        model: str | None = None,
+        lora: str | None = None,
+        source: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        split: str = Query("all"),
+        system: str = Query("sft"),
+        meta: bool = Query(False),
+    ):
+        try:
+            fmt_norm, split_norm, _, _, _, _ = annotations.validate_export_params(
+                fmt=format, split=split, system=system, source=source, since=since, until=until,
+            )
+            records = list(annotations.iter_dpo_records(
+                S.store,
+                fmt=format,
+                agent_id=agent_id,
+                persona_id=persona_id,
+                persona_version=persona_version,
+                model=model,
+                lora=lora,
+                source=source,
+                since=since,
+                until=until,
+                split=split,
+                system=system,
+                include_meta=meta,
+            ))
+        except annotations.AnnotationValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+        def stream():
+            for rec in records:
+                yield json.dumps(rec, ensure_ascii=False) + "\n"
+
+        filename = f"dpo-{fmt_norm}-{split_norm}.jsonl"
+        return StreamingResponse(
+            stream(),
+            media_type="application/x-ndjson",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post("/api/contacts/{cid}/assign")
     def assign(cid: str, body: AssignBody):
@@ -528,8 +692,8 @@ def create_app() -> FastAPI:
         return [agent_payload(a, load) for a in S.staff.list()]
 
     @app.get("/api/agents/{aid}")
-    def get_agent(aid: str):
-        return agent_payload(get_agent_or_404(aid, full=True))
+    def get_agent(aid: str, version: str | None = None):
+        return agent_payload(get_agent_or_404(aid, full=True, version=version))
 
     @app.post("/api/agents")
     def create_agent(body: dict[str, Any] = Body(...)):
@@ -575,6 +739,229 @@ def create_app() -> FastAPI:
             n = S.store.reassign(aid, heir)
         S.store.publish({"type": "agent", "agent_id": aid, "deleted": True})
         return {"ok": True, "reassigned_to": heir, "reassigned": n}
+
+    # ---- 人格库 ----
+    def persona_payload(p: dict, users: list[dict] | None = None) -> dict:
+        users = S.staff.users_of(p["id"]) if users is None else users
+        out = {k: p[k] for k in ("id", "name", "description", "versions")}
+        out["users"] = [{"id": a["id"], "name": a["name"], "avatar": a["avatar"], "version": a["persona_version"]} for a in users]
+        for k in ("version", "persona", "playbook"):
+            if k in p:
+                out[k] = p[k]
+        return out
+
+    def get_persona_or_404(pid: str, version: str | None = None) -> dict:
+        try:
+            p = S.staff.personas.get(pid, version, full=True)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        if p is None:
+            raise HTTPException(404, f"人格不存在：{pid}")
+        return p
+
+    @app.get("/api/personas")
+    def list_personas():
+        agents = S.staff.list()
+        return [persona_payload(p, [a for a in agents if a["persona_id"] == p["id"]]) for p in S.staff.personas.list()]
+
+    @app.get("/api/personas/{pid}")
+    def get_persona(pid: str, version: str | None = None):
+        return persona_payload(get_persona_or_404(pid, version))
+
+    @app.post("/api/personas")
+    def create_persona(body: dict[str, Any] = Body(...)):
+        try:
+            p = S.staff.personas.create(body)
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'\""))
+        except FileExistsError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "persona", "persona_id": p["id"]})
+        return persona_payload(p)
+
+    @app.patch("/api/personas/{pid}")
+    def patch_persona(pid: str, body: dict[str, Any] = Body(...)):
+        get_persona_or_404(pid)
+        try:
+            p = S.staff.personas.update(pid, body)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "persona", "persona_id": pid})
+        return persona_payload(p)
+
+    @app.put("/api/personas/{pid}/versions/{ver}")
+    def save_persona_version(pid: str, ver: str, body: dict[str, Any] = Body(...)):
+        get_persona_or_404(pid)
+        try:
+            p = S.staff.personas.save_version(pid, ver, body)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "persona", "persona_id": pid})
+        return persona_payload(p)
+
+    @app.post("/api/personas/{pid}/versions")
+    def new_persona_version(pid: str, body: dict[str, Any] | None = Body(None)):
+        get_persona_or_404(pid)
+        try:
+            p = S.staff.personas.new_version(pid, (body or {}).get("from_version"))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        S.store.publish({"type": "persona", "persona_id": pid})
+        return persona_payload(p)
+
+    @app.delete("/api/personas/{pid}")
+    def delete_persona(pid: str):
+        get_persona_or_404(pid)
+        users = S.staff.users_of(pid)
+        if users:
+            raise HTTPException(409, f"以下员工在用这个人格：{'、'.join(a['name'] for a in users)}；先给他们换人格")
+        S.staff.personas.delete(pid)
+        S.store.publish({"type": "persona", "persona_id": pid, "deleted": True})
+        return {"ok": True}
+
+    # ---- Dreaming 归因引擎与 Boss Bot 错误汇报 ----
+    def dream_settings_store() -> dreaming.DreamSettings:
+        return dreaming.DreamSettings(S.ws.root, S.config.get("secrets_path"))
+
+    @app.get("/api/dream/settings")
+    def get_dream_settings():
+        return dream_settings_store().public(S.models)
+
+    @app.put("/api/dream/settings")
+    def put_dream_settings(body: DreamSettingsBody):
+        try:
+            return dream_settings_store().update(body.model_dump(exclude_unset=True), S.models)
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/personas/{pid}/dream")
+    def trigger_persona_dream(pid: str, body: DreamRunBody | None = None):
+        req = body or DreamRunBody()
+        try:
+            run, target = dreaming.start_dream_run(
+                S.store,
+                S.ws,
+                pid,
+                version=req.version,
+                trigger="manual",
+                config=S.config,
+            )
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        except dreaming.DreamBusyError as e:
+            raise HTTPException(409, str(e)) from None
+        except dreaming.DreamModelUnavailableError as e:
+            raise HTTPException(503, str(e)) from None
+
+        if req.sync:
+            return dreaming.execute_dream_run(S.store, S.ws, run["id"], target=target)
+
+        threading.Thread(
+            target=dreaming.execute_dream_run,
+            args=(S.store, S.ws, run["id"]),
+            kwargs={"target": target},
+            daemon=True,
+        ).start()
+        return JSONResponse(run, status_code=202)
+
+    @app.get("/api/dream/runs")
+    def list_dream_runs(persona_id: str | None = None, limit: int = Query(50, ge=1, le=200)):
+        return S.store.list_dream_runs(persona_id=persona_id, limit=limit)
+
+    @app.get("/api/dream/runs/{run_id}")
+    def get_dream_run(run_id: int):
+        try:
+            return dreaming.get_run_detail(S.store, run_id)
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+
+    @app.get("/api/dream/proposals")
+    def list_dream_proposals(
+        persona_id: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        run_id: int | None = None,
+        limit: int = Query(200, ge=1, le=500),
+    ):
+        if category and category not in dreaming.VALID_CATEGORIES:
+            raise HTTPException(422, f"category 只能取：{' / '.join(dreaming.VALID_CATEGORIES)}")
+        if status and status not in dreaming.VALID_PROPOSAL_STATUSES:
+            raise HTTPException(422, f"status 只能取：{' / '.join(dreaming.VALID_PROPOSAL_STATUSES)}")
+        return S.store.list_dream_proposals(
+            persona_id=persona_id,
+            category=category,
+            status=status,
+            run_id=run_id,
+            limit=limit,
+        )
+
+    @app.post("/api/dream/proposals/accept-all")
+    def accept_all_dream_proposals(body: DreamAcceptAllBody):
+        try:
+            return dreaming.accept_all_proposals(
+                S.store,
+                S.ws,
+                persona_id=body.persona_id,
+                category=body.category,
+                run_id=body.run_id,
+                include_sensitive=body.include_sensitive,
+                note=body.note,
+            )
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/dream/proposals/{proposal_id}/accept")
+    def accept_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+        try:
+            return dreaming.accept_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamConflictError as e:
+            raise HTTPException(409, str(e)) from None
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/dream/proposals/{proposal_id}/reject")
+    def reject_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+        try:
+            return dreaming.reject_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamConflictError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/dream/proposals/{proposal_id}/revert")
+    def revert_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+        try:
+            return dreaming.revert_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamConflictError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.get("/api/boss/alerts")
+    def get_boss_alerts(
+        status: str | None = None,
+        include_acked: bool = Query(False),
+        limit: int = Query(100, ge=1, le=500),
+    ):
+        try:
+            return dreaming.list_boss_alerts(S.store, S.ws, status=status, include_acked=include_acked, limit=limit)
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/boss/alerts/{proposal_id}/ack")
+    def ack_boss_alert(proposal_id: int):
+        try:
+            return dreaming.ack_boss_alert(S.store, S.ws, proposal_id)
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
 
     # ---- 模型服务 ----
     @app.get("/api/models")
@@ -626,6 +1013,61 @@ def create_app() -> FastAPI:
         except llm.LLMError as e:
             res = {"ok": False, "error": str(e)}
         return {**res, "latency_ms": int((time.perf_counter() - t0) * 1000), "model": target.model}
+
+    # ---- Embedding 服务 ----
+    @app.get("/api/embeddings")
+    def list_embeddings():
+        active = S.embeddings.active_id()
+        return [S.embeddings.public(e, active_id=active) for e in S.embeddings.list()]
+
+    @app.post("/api/embeddings")
+    def create_embedding(body: dict[str, Any] = Body(...)):
+        body = {**body, "id": body.get("id") or f"e-{secrets.token_hex(3)}"}
+        try:
+            return S.embeddings.public(S.embeddings.create(body))
+        except FileExistsError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    @app.patch("/api/embeddings/{eid}")
+    def patch_embedding(eid: str, body: dict[str, Any] = Body(...)):
+        try:
+            return S.embeddings.public(S.embeddings.update(eid, body))
+        except KeyError:
+            raise HTTPException(404, f"Embedding 服务不存在：{eid}") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+
+    @app.delete("/api/embeddings/{eid}")
+    def delete_embedding(eid: str):
+        get_embedding_or_404(eid)
+        users = [a["name"] for a in S.staff.list() if a["model"].get("embedding") == eid]
+        if users:
+            raise HTTPException(409, f"以下员工在用这个向量模型：{'、'.join(users)}；先给他们换模型")
+        try:
+            S.embeddings.delete(eid)
+        except KeyError:
+            raise HTTPException(404, f"Embedding 服务不存在：{eid}") from None
+        except PermissionError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True}
+
+    @app.post("/api/embeddings/{eid}/activate")
+    def activate_embedding(eid: str):
+        try:
+            item = S.embeddings.set_active(eid)
+        except KeyError:
+            raise HTTPException(404, f"Embedding 服务不存在：{eid}") from None
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        return S.embeddings.public(item)
+
+    @app.post("/api/embeddings/{eid}/test")
+    def test_embedding(eid: str, body: EmbeddingTestBody | None = None):
+        get_embedding_or_404(eid)
+        text = (body.text or "").strip() if body else ""
+        return S.embeddings.test(eid, text=text or "测试连通性 ping")
 
     # ---- 岗位 / wiki ----
     @app.get("/api/jobs")

@@ -1,0 +1,2682 @@
+"""Dreaming 全提案归因引擎：专用反思模型配置 + 逐条归因与 G1–G8 门禁 + 跨骑手合并 + 立即生效与单条撤回 + Boss Bot 告警。
+
+核心原则：
+1. 100% 全提案起步：运行 Dreaming 只读分析脱敏 sample，绝不自动改 persona.md / playbook.md / examples.jsonl / SKILL.md / wiki/*.md，也不新建版本。
+2. 唯一源头 4 桶（feedback）：persona_style / playbook_rule / skill_sop / wiki_fact（严禁独立 tool_policy 桶）；
+   加上独立栏目 example（示范样本 Examples → examples.jsonl）。
+3. 接受即刻生效 + Git 式单条精准撤回（applied_patch）+ 墓碑去重（removed_rules.json + DB 签名）。
+4. 涉钱敏感项（G6）与工具数据源异常（G8）绝不自动改涉钱数字或 .py 源码；wiki_fact / 工具异常自动通过 Boss Bot 向老板汇报。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from collections import Counter
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from data.persona import (
+    CLUE_RETENTION_DAYS,
+    DREAM_BEGIN,
+    DREAM_END,
+    MAX_CLUES,
+    MAX_PLAYBOOK_RULES,
+    MAX_RULES_PER_DREAM_RUN,
+    STYLE_PROPOSAL_MIN_CONTACTS,
+    STYLE_PROPOSAL_WINDOW_DAYS,
+    apply_playbook_managed_block,
+    extract_managed_rule_situations,
+    extract_persona_speaking_bullets,
+    extract_persona_speaking_section,
+    normalize_rule_signature,
+    revert_persona_speaking_bullets,
+    update_persona_speaking_section,
+)
+
+from . import agent_loop, llm
+from .persona_registry import Personas
+from .store import Store
+from .workspace import Workspace, parse_doc
+
+log = logging.getLogger(__name__)
+
+VALID_CATEGORIES = ("feedback", "example")
+VALID_FEEDBACK_TARGETS = ("persona_style", "playbook_rule", "skill_sop", "wiki_fact")
+VALID_TARGETS = (*VALID_FEEDBACK_TARGETS, "example")
+VALID_PROPOSAL_STATUSES = ("open", "accepted", "reverted", "rejected", "stale")
+VALID_REASON_CODES = (
+    "style_nuance",
+    "insufficient_evidence",
+    "one_off_fact",
+    "client_state",
+    "contradictory",
+    "other",
+)
+VALID_EVIDENCE_SOURCES = ("rejected", "chosen", "comment")
+
+ATTRIBUTION_BATCH_SIZE = 8
+MIN_CONFIDENCE = 0.7
+MAX_STYLE_PROPOSALS_PER_RUN = 1
+SKILL_CREATE_WINDOW_DAYS = 30
+SKILL_CREATE_MIN_CONTACTS = 2
+DEFAULT_TEMPERATURE = 0.2
+
+_SETTINGS_HEADER = (
+    "# Dreaming 反思模型配置（明文，不含 API key；密钥仍走 models.yaml + data/secrets.json）。\n"
+)
+_WS_RE = re.compile(r"\s+")
+_REDACT_PLACEHOLDER_RE = re.compile(r"<(?:邮箱|链接|身份证|银行卡|手机号|电话|账号|地址|编号|姓名)>")
+_LONG_DIGITS_RE = re.compile(r"\d{4,}")
+_MONEY_KEYWORD_RE = re.compile(r"(?:薪资|工资|补贴|押金|借支|奖励|结算)")
+_MONEY_AMOUNT_RE = re.compile(r"(?:\d|元)")
+_NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
+_CJK_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+
+_settings_lock = threading.RLock()
+_apply_lock = threading.RLock()
+_active_lock = threading.Lock()
+_active_personas: set[str] = set()
+
+
+class DreamError(RuntimeError):
+    """Dreaming 基础异常。"""
+
+
+class DreamNotFoundError(LookupError):
+    """目标人格、运行记录、提案或告警不存在。"""
+
+
+class DreamValidationError(ValueError):
+    """Dreaming 参数或配置不合法。"""
+
+
+class DreamBusyError(RuntimeError):
+    """同一人格已有运行中的 Dreaming 任务。"""
+
+
+class DreamConflictError(RuntimeError):
+    """提案状态冲突、文件基线已变化（stale）或撤回冲突。"""
+
+
+class DreamModelUnavailableError(RuntimeError):
+    """未配置可用的 Dreaming 反思模型。"""
+
+
+# ---- 专用反思模型配置（workspace/dreaming.yaml） ----
+
+class DreamSettings:
+    """Dreaming 反思模型配置（workspace/dreaming.yaml），每次读盘、不含 API key。"""
+
+    def __init__(self, root: str | Path, secrets: str | Path | None = None):
+        self.root = Path(root)
+        self.path = self.root / "dreaming.yaml"
+        self.secrets_file = Path(secrets) if secrets else llm.secrets_path()
+
+    @staticmethod
+    def _parse_temperature(raw: Any, *, default: float = DEFAULT_TEMPERATURE) -> float:
+        if raw in (None, ""):
+            return default
+        if isinstance(raw, bool):
+            raise DreamValidationError("temperature 必须是数字")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise DreamValidationError("temperature 必须是数字") from None
+        if not 0.0 <= value <= 2.0:
+            raise DreamValidationError("temperature 需在 0 到 2 之间")
+        return round(value, 4)
+
+    def read(self) -> dict[str, Any]:
+        with _settings_lock:
+            if not self.path.is_file():
+                return {"provider": None, "model": None, "temperature": DEFAULT_TEMPERATURE}
+            try:
+                raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+            except (OSError, yaml.YAMLError):
+                return {"provider": None, "model": None, "temperature": DEFAULT_TEMPERATURE}
+        if not isinstance(raw, dict):
+            return {"provider": None, "model": None, "temperature": DEFAULT_TEMPERATURE}
+        provider = str(raw.get("provider") or "").strip() or None
+        model = str(raw.get("model") or "").strip() or None
+        try:
+            temp = self._parse_temperature(raw.get("temperature"), default=DEFAULT_TEMPERATURE)
+        except DreamValidationError:
+            temp = DEFAULT_TEMPERATURE
+        return {"provider": provider, "model": model, "temperature": temp}
+
+    def resolve(
+        self,
+        models: llm.Models | None = None,
+        *,
+        provider_override: str | None = None,
+        model_override: str | None = None,
+        temperature_override: float | None = None,
+    ) -> tuple[dict[str, Any], llm.Target]:
+        cfg = self.read()
+        provider = (str(provider_override).strip() or None) if provider_override is not None else cfg["provider"]
+        model = (str(model_override).strip() or None) if model_override is not None else cfg["model"]
+        temp = (
+            self._parse_temperature(temperature_override, default=cfg["temperature"])
+            if temperature_override is not None
+            else cfg["temperature"]
+        )
+        registry = models or llm.Models(self.root, self.secrets_file)
+        target = registry.target(provider, model, temperature=temp)
+        return {"provider": provider, "model": model, "temperature": temp}, target
+
+    def public(self, models: llm.Models | None = None) -> dict[str, Any]:
+        cfg, target = self.resolve(models)
+        return {
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "temperature": cfg["temperature"],
+            "effective": {
+                "provider": target.provider,
+                "model": target.model or None,
+                "usable": target.usable,
+            },
+        }
+
+    def update(self, fields: dict[str, Any], models: llm.Models | None = None) -> dict[str, Any]:
+        if not isinstance(fields, dict):
+            raise DreamValidationError("配置体必须是对象")
+        registry = models or llm.Models(self.root, self.secrets_file)
+        cur = self.read()
+
+        provider = cur["provider"]
+        if "provider" in fields:
+            raw_provider = fields.get("provider")
+            provider = str(raw_provider or "").strip() or None
+            if provider is not None and registry.get(provider) is None:
+                raise DreamValidationError(f"模型服务不存在：{provider}")
+
+        model = cur["model"]
+        if "model" in fields:
+            model = str(fields.get("model") or "").strip() or None
+
+        temp = cur["temperature"]
+        if "temperature" in fields:
+            temp = self._parse_temperature(fields.get("temperature"), default=DEFAULT_TEMPERATURE)
+
+        data = {"provider": provider, "model": model, "temperature": temp}
+        with _settings_lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            body = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+            tmp = self.path.with_suffix(".yaml.tmp")
+            tmp.write_text(_SETTINGS_HEADER + body, encoding="utf-8")
+            tmp.replace(self.path)
+        return self.public(registry)
+
+
+# ---- 内部基础工具 ----
+
+def _compact_ws(text: str) -> str:
+    return _WS_RE.sub("", str(text or ""))
+
+
+def _text_sha(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _contact_hash(contact_id: str) -> str:
+    return hashlib.sha256(str(contact_id or "").encode("utf-8")).hexdigest()[:12]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _safe_wiki_path(ws: Workspace, rel_path: str) -> tuple[str, Path]:
+    raw = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
+    if not raw or raw.endswith(".py") or not raw.endswith(".md") or ".." in Path(raw).parts:
+        raise DreamValidationError(f"非法 Wiki 路径：{rel_path!r}")
+    root = ws.wiki_dir.resolve()
+    candidates = [raw]
+    if raw.startswith("wiki/"):
+        candidates.append(raw[len("wiki/"):])
+    for cand in candidates:
+        p = (ws.wiki_dir / cand)
+        if p.is_symlink():
+            continue
+        resolved = p.resolve()
+        if root not in resolved.parents:
+            continue
+        if resolved.is_file():
+            return resolved.relative_to(root).as_posix(), resolved
+    # 文件不存在时返回规范化后的第一个合法路径（由调用方检查 is_file）
+    p = (ws.wiki_dir / raw).resolve()
+    if root not in p.parents:
+        raise DreamValidationError(f"Wiki 路径越界：{rel_path!r}")
+    return p.relative_to(root).as_posix(), p
+
+
+def _check_sensitive(*values: Any) -> bool:
+    chunks: list[str] = []
+
+    def _collect(v: Any) -> None:
+        if isinstance(v, str) and v.strip():
+            chunks.append(v)
+        elif isinstance(v, dict):
+            for item in v.values():
+                _collect(item)
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                _collect(item)
+
+    for v in values:
+        _collect(v)
+    joined = "\n".join(chunks)
+    return bool(_MONEY_KEYWORD_RE.search(joined) and _MONEY_AMOUNT_RE.search(joined))
+
+
+def _has_redaction_placeholder(*texts: str) -> bool:
+    return any(_REDACT_PLACEHOLDER_RE.search(str(t or "")) for t in texts)
+
+
+def _has_long_digits(*texts: str) -> bool:
+    return any(_LONG_DIGITS_RE.search(str(t or "")) for t in texts)
+
+
+def _parse_llm_json(raw: Any) -> dict[str, Any]:
+    """健壮解析反思模型返回的 JSON（兼容 dict/list/Markdown fenced JSON/带前后解释文本）。"""
+    if isinstance(raw, dict):
+        if "items" in raw and isinstance(raw["items"], list):
+            return raw
+        if "content" in raw:
+            return _parse_llm_json(raw.get("content"))
+        return raw
+    if isinstance(raw, list):
+        return {"items": raw}
+    text = str(raw or "").strip()
+    if not text:
+        return {"items": []}
+
+    # 尝试提取 ```json ... ``` 或 ``` ... ```
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.I)
+    candidates = [fence.group(1).strip()] if fence else []
+    candidates.append(text)
+
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return {"items": parsed}
+        except ValueError:
+            pass
+
+    # 从文本中扫描最外层 JSON 对象或数组
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch not in "{[":
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(text[idx:])
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return {"items": parsed}
+        except ValueError:
+            continue
+    return {"items": []}
+
+
+def _parse_iso_day(value: str) -> date | None:
+    try:
+        return date.fromisoformat(str(value or "")[:10])
+    except ValueError:
+        return None
+
+
+def _annotation_seen_at(ann: dict[str, Any], *, now_ts: float, now_override: bool, real_now: float) -> float:
+    ann_ts = float(ann.get("updated_at") or ann.get("created_at") or now_ts)
+    if now_override and abs(real_now - ann_ts) < 300.0:
+        return now_ts
+    return ann_ts
+
+
+# ---- Stage 1：逐条归因 Prompt 与 G1–G8 确定性门禁 ----
+
+ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（Dreaming 引擎第一阶段）。
+请逐条分析经过脱敏的客服标注快照，并输出严格 JSON。
+
+核心铁律：
+1. **默认答案是 `unattributable`**！只有当你能从 `rejected / chosen / comment` 中逐字引用证据，指出一个可观察、可复现、与具体骑手无关的 AI 错误行为时，才判为 `attributed`。
+2. 仅涉及语感、语气词、措辞润色或语序微调且没有批注说明可复用规律的，一律判为 `unattributable`（`reason_code="style_nuance"`），绝不强行编造规则。
+3. 严禁输出 `tool_policy` 或任何规定以外的 target！唯一允许的 4 个目标桶为：
+   - `persona_style`：可复现的表达习惯 / 说话规律（归入 persona.md 的「## 说话规律」）。payload: `{"habit": "...", "replace_old": "可选，需替换的旧条目原文"}`
+   - `playbook_rule`：业务处理打法与场景级工具用法（例如“推荐岗位前先查名额”）（归入 playbook.md 托管块）。payload: `{"situation": "客户情境", "action": "具体处理步骤或工具用法"}`
+   - `skill_sop`：多步业务 SOP 修改或新建（归入 workspace/skills/<id>/SKILL.md）。payload: `{"skill_id": "...", "action": "update|create", "before_text": "可选待替换原文片段", "after_text": "修改后的片段或正文", "name": "新建时必填", "description": "新建时选填", "tools": []}`
+   - `wiki_fact`：知识库过时事实修订，或工具返回错误数据告警（归入 workspace/wiki/*.md 或工具数据源告警，绝不修改源码）。
+     - 若是 Wiki 过时事实：payload: `{"wiki_path": "相对 wiki/ 的 .md 路径", "stale_quote": "文档中原文片段", "correction": "修订后表述", "data_source_issue": false}`
+     - 若 tool_trace 显示错误事实来自工具返回：payload: `{"data_source_issue": true, "tool_name": "工具名", "stale_quote": "错误数据片段", "correction": "实际正确信息（如有）"}`
+4. `evidence` 中的每一条 `quote` 必须逐字出自对应字段（`rejected` / `chosen` / `comment`），禁止改写或臆造。
+5. `situation / habit / action` 不得包含脱敏占位符（如 `<手机号>`、`<姓名>`）或 ≥4 位数字串。
+
+输出严格 JSON（不要附加解释文字）：
+{
+  "items": [
+    {
+      "annotation_id": 1,
+      "verdict": "attributed | unattributable",
+      "reason_code": "style_nuance | insufficient_evidence | one_off_fact | client_state | contradictory | other | null",
+      "confidence": 0.85,
+      "observed_error": "简洁描述可观察的错误行为",
+      "evidence": [{"from": "rejected | chosen | comment", "quote": "逐字引用子串"}],
+      "target": "persona_style | playbook_rule | skill_sop | wiki_fact | null",
+      "explicit": false,
+      "payload": {}
+    }
+  ]
+}"""
+
+
+def _build_attribution_messages(
+    batch: list[dict[str, Any]],
+    *,
+    persona_speaking_bullets: list[str],
+    playbook_rules: list[dict[str, Any]],
+    skills: list[dict[str, Any]],
+    wiki_paths: list[str],
+) -> list[dict[str, str]]:
+    inventory = {
+        "existing_speaking_habits": persona_speaking_bullets[:20],
+        "existing_playbook_rules": [
+            {"situation": r.get("situation"), "action": r.get("action")}
+            for r in playbook_rules[:MAX_PLAYBOOK_RULES]
+        ],
+        "available_skills": [
+            {"id": s["id"], "name": s["name"], "description": s.get("description", "")}
+            for s in skills
+        ],
+        "available_wiki_paths": wiki_paths[:60],
+    }
+    annotations_payload = []
+    for ann in batch:
+        sample = ann.get("sample") or {}
+        annotations_payload.append({
+            "annotation_id": ann["id"],
+            "source": ann.get("source"),
+            "context": (sample.get("context") or [])[-6:],
+            "rejected": sample.get("rejected") or "",
+            "chosen": sample.get("chosen"),
+            "comment": sample.get("comment") or "",
+            "edit_ratio": float(sample.get("edit_ratio") or 0.0),
+            "tool_trace": sample.get("tool_trace") or [],
+        })
+    user_content = json.dumps(
+        {"workspace_inventory": inventory, "annotations": annotations_payload},
+        ensure_ascii=False,
+        indent=2,
+    )
+    return [
+        {"role": "system", "content": ATTRIBUTION_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+
+def _detect_tool_data_source_issue(
+    sample: dict[str, Any],
+    payload: dict[str, Any],
+    observed_error: str,
+    evidence: list[dict[str, str]],
+    ws: Workspace,
+) -> tuple[bool, str | None, str | None]:
+    """G8：检测错误事实是否源自 tool_trace 中的工具返回。"""
+    tool_trace = [ev for ev in (sample.get("tool_trace") or []) if isinstance(ev, dict)]
+    stale_quote = str(payload.get("stale_quote") or "").strip()
+    correction = str(payload.get("correction") or payload.get("after_text") or "").strip()
+    rejected = str(sample.get("rejected") or "")
+    chosen = str(sample.get("chosen") or "")
+
+    # 情形 1：LLM 显式标记 data_source_issue=True
+    if payload.get("data_source_issue") is True:
+        tool_name = str(payload.get("tool_name") or "").strip()
+        if not tool_name:
+            non_wiki = [ev for ev in tool_trace if str(ev.get("name") or "") not in ("search_wiki", "read_skill")]
+            pick = non_wiki[0] if non_wiki else (tool_trace[0] if tool_trace else None)
+            tool_name = str(pick.get("name") or "").strip() if pick else ""
+        if not tool_name:
+            return False, None, None
+        matched_ev = next((ev for ev in tool_trace if str(ev.get("name") or "") == tool_name), None)
+        excerpt = ""
+        if matched_ev is not None:
+            excerpt = json.dumps(matched_ev.get("result"), ensure_ascii=False, default=str)[:300]
+        return True, tool_name, excerpt
+
+    if not tool_trace:
+        return False, None, None
+
+    # 判断 wiki_path 里是否真的存在 stale_quote
+    wiki_has_quote = False
+    wiki_path_raw = str(payload.get("wiki_path") or "").strip()
+    if wiki_path_raw and stale_quote:
+        try:
+            _, wp = _safe_wiki_path(ws, wiki_path_raw)
+            if wp.is_file():
+                wiki_text = wp.read_text(encoding="utf-8")
+                wiki_has_quote = stale_quote in wiki_text or _compact_ws(stale_quote) in _compact_ws(wiki_text)
+        except DreamValidationError:
+            wiki_has_quote = False
+
+    # 收集错误事实中的“差异数字”与关键词（出现在 stale_quote/rejected 但不在 correction/chosen）
+    chosen_nums = set(_NUM_TOKEN_RE.findall(correction or chosen))
+    wrong_nums = set(_NUM_TOKEN_RE.findall(stale_quote or rejected)) - chosen_nums
+    rejected_quotes = [str(ev.get("quote") or "").strip() for ev in evidence if ev.get("from") == "rejected"]
+    entity_tokens = set(_CJK_TOKEN_RE.findall(stale_quote + " " + rejected))
+
+    for ev in tool_trace:
+        tname = str(ev.get("name") or "").strip()
+        if not tname:
+            continue
+        is_wiki_tool = tname in ("search_wiki", "read_skill")
+        if is_wiki_tool and ev.get("ok", True):
+            continue
+        res_str = json.dumps(ev.get("result"), ensure_ascii=False, default=str)
+        args_str = json.dumps(ev.get("arguments") or {}, ensure_ascii=False, default=str)
+        compact_res = _compact_ws(res_str)
+        combined_tool_str = res_str + " " + args_str
+
+        # 命中条件 A：工具调用失败（ok=False）且本条归因为事实错误
+        if ev.get("ok") is False:
+            return True, tname, res_str[:300]
+
+        # 命中条件 B：stale_quote 或 rejected 引用逐字命中非 wiki 工具返回
+        if len(_compact_ws(stale_quote)) >= 2 and _compact_ws(stale_quote) in compact_res:
+            return True, tname, res_str[:300]
+        if any(len(_compact_ws(q)) >= 3 and _compact_ws(q) in compact_res for q in rejected_quotes):
+            return True, tname, res_str[:300]
+
+        # 命中条件 C：错误数字出现在工具返回里，且 wiki 未命中 stale_quote（或同实体词也在工具入参/结果中）
+        if wrong_nums and any(num in res_str for num in wrong_nums):
+            if (not wiki_has_quote) or any(tok in combined_tool_str for tok in entity_tokens):
+                return True, tname, res_str[:300]
+
+        # 命中条件 D：observed_error / payload 明确提到该工具名且非 wiki_has_quote
+        if not wiki_has_quote and tname in (observed_error + " " + str(payload.get("tool_name") or "")):
+            return True, tname, res_str[:300]
+
+    return False, None, None
+
+
+def _demote(
+    ann_id: int,
+    *,
+    reason_code: str,
+    gate_failed: str,
+    confidence: float,
+    observed_error: str,
+    evidence: list[dict[str, str]],
+    explicit: bool = False,
+    payload: dict[str, Any] | None = None,
+    gate_note: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "annotation_id": ann_id,
+        "verdict": "unattributable",
+        "target": None,
+        "reason_code": reason_code if reason_code in VALID_REASON_CODES else "other",
+        "confidence": confidence,
+        "observed_error": observed_error,
+        "evidence": evidence,
+        "explicit": bool(explicit),
+        "payload": payload if isinstance(payload, dict) else {},
+        "gate_failed": gate_failed,
+        "gate_note": gate_note,
+        "sensitive": False,
+        "data_source_issue": False,
+    }
+
+
+def _apply_gates(raw_item: dict[str, Any] | None, ann: dict[str, Any], ws: Workspace) -> dict[str, Any]:
+    """服务端确定性门禁 G1–G8：任一阻断性门禁不通过即改判 unattributable。"""
+    ann_id = int(ann["id"])
+    sample = ann.get("sample") or {}
+
+    if not isinstance(raw_item, dict):
+        return _demote(
+            ann_id,
+            reason_code="insufficient_evidence",
+            gate_failed="G1:missing_item",
+            confidence=0.0,
+            observed_error="",
+            evidence=[],
+        )
+
+    verdict = str(raw_item.get("verdict") or "unattributable").strip().lower()
+    raw_conf = raw_item.get("confidence", 0.0)
+    if isinstance(raw_conf, bool):
+        conf = -1.0
+    else:
+        try:
+            conf = float(raw_conf)
+        except (TypeError, ValueError):
+            conf = -1.0
+
+    observed_error = str(raw_item.get("observed_error") or "").strip()
+    raw_reason = str(raw_item.get("reason_code") or "").strip()
+    explicit = bool(raw_item.get("explicit", False))
+    raw_evidence = raw_item.get("evidence")
+    evidence: list[dict[str, str]] = []
+    if isinstance(raw_evidence, list):
+        for ev in raw_evidence:
+            if isinstance(ev, dict):
+                evidence.append({
+                    "from": str(ev.get("from") or "").strip(),
+                    "quote": str(ev.get("quote") or "").strip(),
+                })
+
+    if verdict != "attributed":
+        return {
+            "annotation_id": ann_id,
+            "verdict": "unattributable",
+            "target": None,
+            "reason_code": raw_reason if raw_reason in VALID_REASON_CODES else "other",
+            "confidence": max(0.0, min(1.0, conf)) if conf >= 0 else 0.0,
+            "observed_error": observed_error,
+            "evidence": evidence,
+            "explicit": explicit,
+            "payload": raw_item.get("payload") if isinstance(raw_item.get("payload"), dict) else {},
+            "gate_failed": None,
+            "gate_note": None,
+            "sensitive": False,
+            "data_source_issue": False,
+        }
+
+    # ---- G1：schema 合法性 + 严格 4 桶（严禁 tool_policy）+ payload 匹配 ----
+    target = str(raw_item.get("target") or "").strip()
+    payload = raw_item.get("payload")
+    if target not in VALID_FEEDBACK_TARGETS:
+        return _demote(
+            ann_id,
+            reason_code="other",
+            gate_failed=f"G1:invalid_target:{target or 'empty'}",
+            confidence=max(0.0, min(1.0, conf)) if conf >= 0 else 0.0,
+            observed_error=observed_error,
+            evidence=evidence,
+            explicit=explicit,
+        )
+    if not isinstance(payload, dict):
+        return _demote(
+            ann_id,
+            reason_code="other",
+            gate_failed="G1:invalid_payload",
+            confidence=max(0.0, min(1.0, conf)) if conf >= 0 else 0.0,
+            observed_error=observed_error,
+            evidence=evidence,
+            explicit=explicit,
+        )
+    if conf < 0.0 or conf > 1.0:
+        return _demote(
+            ann_id,
+            reason_code="other",
+            gate_failed="G1:invalid_confidence",
+            confidence=0.0,
+            observed_error=observed_error,
+            evidence=evidence,
+            explicit=explicit,
+            payload=payload,
+        )
+    if not evidence or any(ev["from"] not in VALID_EVIDENCE_SOURCES or not ev["quote"] for ev in evidence):
+        return _demote(
+            ann_id,
+            reason_code="insufficient_evidence",
+            gate_failed="G1:invalid_evidence",
+            confidence=conf,
+            observed_error=observed_error,
+            evidence=evidence,
+            explicit=explicit,
+            payload=payload,
+        )
+
+    payload = dict(payload)
+    if target == "persona_style":
+        habit = str(payload.get("habit") or "").strip()
+        if not habit:
+            return _demote(
+                ann_id, reason_code="other", gate_failed="G1:missing_habit",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+        payload["habit"] = habit
+        if payload.get("replace_old"):
+            payload["replace_old"] = str(payload["replace_old"]).strip()
+    elif target == "playbook_rule":
+        sit = str(payload.get("situation") or "").strip()
+        act = str(payload.get("action") or "").strip()
+        if not (sit and act):
+            return _demote(
+                ann_id, reason_code="other", gate_failed="G1:missing_situation_or_action",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+        payload["situation"] = sit
+        payload["action"] = act
+    elif target == "skill_sop":
+        sid = str(payload.get("skill_id") or "").strip()
+        s_action = str(payload.get("action") or "update").strip().lower()
+        after_text = str(payload.get("after_text") or payload.get("body") or "").strip()
+        if not sid or s_action not in ("update", "create") or not after_text:
+            return _demote(
+                ann_id, reason_code="other", gate_failed="G1:invalid_skill_payload",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+        payload["skill_id"] = sid
+        payload["action"] = s_action
+        payload["after_text"] = after_text
+        if payload.get("before_text") is not None:
+            payload["before_text"] = str(payload["before_text"])
+    elif target == "wiki_fact":
+        is_ds = payload.get("data_source_issue") is True
+        wiki_path = str(payload.get("wiki_path") or "").strip()
+        stale_quote = str(payload.get("stale_quote") or "").strip()
+        tool_name = str(payload.get("tool_name") or "").strip()
+        if is_ds:
+            if not tool_name and not (sample.get("tool_trace") or []):
+                return _demote(
+                    ann_id, reason_code="other", gate_failed="G1:missing_tool_name",
+                    confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+                )
+        else:
+            if not (wiki_path and stale_quote):
+                return _demote(
+                    ann_id, reason_code="other", gate_failed="G1:missing_wiki_path_or_quote",
+                    confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+                )
+
+    # ---- G2：逐字引用证据校验（去空白比对，防编造证据） ----
+    field_map = {
+        "rejected": str(sample.get("rejected") or ""),
+        "chosen": str(sample.get("chosen") or ""),
+        "comment": str(sample.get("comment") or ""),
+    }
+    for ev in evidence:
+        q_compact = _compact_ws(ev["quote"])
+        src_text = field_map[ev["from"]]
+        src_compact = _compact_ws(src_text)
+        src_no_sep = _compact_ws(src_text.replace("<sep>", ""))
+        if not q_compact or (q_compact not in src_compact and q_compact not in src_no_sep):
+            return _demote(
+                ann_id,
+                reason_code="insufficient_evidence",
+                gate_failed=f"G2:evidence_not_found:{ev['from']}",
+                confidence=conf,
+                observed_error=observed_error,
+                evidence=evidence,
+                explicit=explicit,
+                payload=payload,
+            )
+
+    # ---- G3：置信度门槛 >= 0.7 ----
+    if conf < MIN_CONFIDENCE:
+        return _demote(
+            ann_id,
+            reason_code="insufficient_evidence",
+            gate_failed="G3:low_confidence",
+            confidence=conf,
+            observed_error=observed_error,
+            evidence=evidence,
+            explicit=explicit,
+            payload=payload,
+        )
+
+    # ---- G4：去个人化（不含脱敏占位符，不含 >=4 位数字串；wiki_fact 除外） ----
+    if target == "persona_style":
+        checked = [payload["habit"], str(payload.get("replace_old") or "")]
+        if _has_redaction_placeholder(*checked) or _has_long_digits(*checked):
+            return _demote(
+                ann_id, reason_code="one_off_fact", gate_failed="G4:redaction_or_digits",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+    elif target == "playbook_rule":
+        checked = [payload["situation"], payload["action"]]
+        if _has_redaction_placeholder(*checked) or _has_long_digits(*checked):
+            return _demote(
+                ann_id, reason_code="one_off_fact", gate_failed="G4:redaction_or_digits",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+    elif target == "skill_sop":
+        checked = [str(payload.get("name") or ""), str(payload.get("description") or ""), payload["after_text"]]
+        if _has_redaction_placeholder(*checked):
+            return _demote(
+                ann_id, reason_code="one_off_fact", gate_failed="G4:redaction_placeholder",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+
+    # ---- G5：persona_style 且无批注且 edit_ratio < 0.2 → style_nuance ----
+    has_comment = bool(str(sample.get("comment") or "").strip())
+    edit_ratio = float(sample.get("edit_ratio") or 0.0)
+    if target == "persona_style" and not has_comment and edit_ratio < 0.2:
+        return _demote(
+            ann_id,
+            reason_code="style_nuance",
+            gate_failed="G5:style_nuance",
+            confidence=conf,
+            observed_error=observed_error,
+            evidence=evidence,
+            explicit=explicit,
+            payload=payload,
+        )
+
+    # ---- G8（先于 G7 检查 wiki_fact 是否来自工具返回脏数据） ----
+    data_source_issue = False
+    gate_note: str | None = None
+    if target == "wiki_fact":
+        is_ds, tool_name, excerpt = _detect_tool_data_source_issue(sample, payload, observed_error, evidence, ws)
+        if is_ds and tool_name:
+            data_source_issue = True
+            payload["data_source_issue"] = True
+            payload["tool_name"] = tool_name
+            if excerpt:
+                payload["tool_result_excerpt"] = excerpt
+            if payload.get("wiki_path"):
+                payload["original_wiki_path"] = payload.pop("wiki_path")
+            gate_note = "G8:tool_data_source_issue"
+
+    # ---- G7：skill_id / wiki_path 存在性与原文命中校验 ----
+    if target == "skill_sop":
+        sid = payload["skill_id"]
+        try:
+            spath = ws.skill_path(sid)
+        except ValueError:
+            return _demote(
+                ann_id, reason_code="insufficient_evidence", gate_failed="G7:invalid_skill_id",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+        exists = spath.is_file()
+        if payload["action"] == "update":
+            if not exists:
+                return _demote(
+                    ann_id, reason_code="insufficient_evidence", gate_failed="G7:skill_not_found",
+                    confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+                )
+            before_text = str(payload.get("before_text") or "")
+            if before_text:
+                raw_skill = spath.read_text(encoding="utf-8")
+                if before_text not in raw_skill:
+                    return _demote(
+                        ann_id, reason_code="insufficient_evidence", gate_failed="G7:skill_quote_not_found",
+                        confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+                    )
+        else:  # create
+            if exists:
+                return _demote(
+                    ann_id, reason_code="other", gate_failed="G7:skill_already_exists",
+                    confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+                )
+    elif target == "wiki_fact" and not data_source_issue:
+        try:
+            norm_rel, wpath = _safe_wiki_path(ws, str(payload.get("wiki_path") or ""))
+        except DreamValidationError:
+            return _demote(
+                ann_id, reason_code="insufficient_evidence", gate_failed="G7:invalid_wiki_path",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+        if not wpath.is_file():
+            return _demote(
+                ann_id, reason_code="insufficient_evidence", gate_failed="G7:wiki_not_found",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+        wiki_raw = wpath.read_text(encoding="utf-8")
+        stale_quote = str(payload.get("stale_quote") or "").strip()
+        if not stale_quote or stale_quote not in wiki_raw:
+            return _demote(
+                ann_id, reason_code="insufficient_evidence", gate_failed="G7:stale_quote_not_found",
+                confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
+            )
+        payload["wiki_path"] = norm_rel
+        payload["data_source_issue"] = False
+
+    # ---- G6：涉钱敏感项标记（不拒收，但显著标红且一键全部接受默认跳过） ----
+    sensitive = _check_sensitive(payload, observed_error)
+
+    return {
+        "annotation_id": ann_id,
+        "verdict": "attributed",
+        "target": target,
+        "reason_code": None,
+        "confidence": round(conf, 4),
+        "observed_error": observed_error,
+        "evidence": evidence,
+        "explicit": explicit,
+        "payload": payload,
+        "gate_failed": None,
+        "gate_note": gate_note,
+        "sensitive": sensitive,
+        "data_source_issue": data_source_issue,
+    }
+
+
+# ---- 墓碑与线索辅助 ----
+
+def _load_tombstones(personas: Personas, pid: str, ver: str) -> list[dict[str, Any]]:
+    raw = personas.read_json(pid, ver, "removed_rules.json", default=[])
+    return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+
+
+def _append_tombstone(
+    personas: Personas,
+    pid: str,
+    ver: str,
+    *,
+    signature: str,
+    target: str,
+    label: str = "",
+    reason: str = "",
+    now_ts: float | None = None,
+) -> None:
+    items = _load_tombstones(personas, pid, ver)
+    if any(str(x.get("signature") or "") == signature for x in items):
+        return
+    ts = float(now_ts if now_ts is not None else time.time())
+    items.append({
+        "signature": signature,
+        "target": target,
+        "label": label,
+        "reason": reason,
+        "removed_at": date.fromtimestamp(ts).isoformat(),
+        "timestamp": ts,
+    })
+    personas.write_json(pid, ver, "removed_rules.json", items)
+
+
+def _sync_manual_playbook_deletions(
+    personas: Personas,
+    pid: str,
+    ver: str,
+    playbook_md: str,
+    rules: list[dict[str, Any]],
+    now_ts: float,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """检测人工从 playbook.md 托管块删掉的规则并自动记入 removed_rules.json 墓碑。"""
+    has_managed_block = DREAM_BEGIN in playbook_md and DREAM_END in playbook_md
+    managed_sigs = {
+        normalize_rule_signature(sit, target="playbook_rule")
+        for sit in extract_managed_rule_situations(playbook_md)
+    }
+    kept: list[dict[str, Any]] = []
+    newly_tombstoned: set[str] = set()
+    for r in rules:
+        if not isinstance(r, dict) or not str(r.get("situation") or "").strip():
+            continue
+        sit = str(r["situation"]).strip()
+        sig = str(r.get("signature") or normalize_rule_signature(sit, target="playbook_rule"))
+        should_check = has_managed_block or r.get("source") == "dreaming"
+        if should_check and sig not in managed_sigs:
+            newly_tombstoned.add(sig)
+            _append_tombstone(
+                personas,
+                pid,
+                ver,
+                signature=sig,
+                target="playbook_rule",
+                label=sit,
+                reason="manual_delete_from_playbook",
+                now_ts=now_ts,
+            )
+            continue
+        kept.append(r)
+    return kept, newly_tombstoned
+
+
+def _clue_contacts(clue: dict[str, Any], window_days: int, now_ts: float) -> list[dict[str, Any]]:
+    cutoff = now_ts - window_days * 86400.0
+    raw_contacts = clue.get("contacts")
+    out: list[dict[str, Any]] = []
+    if isinstance(raw_contacts, list):
+        for entry in raw_contacts:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("contact_id") or "").strip()
+            seen_at = float(entry.get("seen_at") or 0.0)
+            if cid and seen_at >= cutoff:
+                out.append({
+                    "contact_id": cid,
+                    "seen_at": seen_at,
+                    "annotation_id": entry.get("annotation_id"),
+                })
+        return out
+    # 兼容旧版 data/persona.py 产出的 clues.json（仅含 last_seen + seen）
+    seen_day = _parse_iso_day(str(clue.get("last_seen") or ""))
+    if seen_day is None:
+        return []
+    seen_ts = datetime.combine(seen_day, datetime.min.time()).timestamp()
+    if seen_ts < cutoff:
+        return []
+    n = max(1, int(clue.get("seen", 1) or 1))
+    return [{"contact_id": f"legacy:{i}", "seen_at": seen_ts, "annotation_id": None} for i in range(n)]
+
+
+def _merge_contact_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按 (contact_id, annotation_id) 去重并按时间升序排列。"""
+    seen: set[tuple[str, Any]] = set()
+    out: list[dict[str, Any]] = []
+    for e in sorted(entries, key=lambda x: float(x.get("seen_at") or 0.0)):
+        key = (str(e["contact_id"]), e.get("annotation_id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(e)
+    return out
+
+
+# ---- 核心状态机：start_dream_run / execute_dream_run / run_dream ----
+
+def start_dream_run(
+    store: Store,
+    ws: Workspace,
+    persona_id: str,
+    *,
+    version: str | None = None,
+    trigger: str = "manual",
+    llm_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    target: llm.Target | None = None,
+    config: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], llm.Target | None]:
+    """校验人格/模型/并发并同步创建 queued 状态 dream_run（供异步 HTTP 202 与同步执行复用）。"""
+    personas = Personas(ws.root)
+    try:
+        persona = personas.get(persona_id, version, full=True)
+    except ValueError as e:
+        raise DreamValidationError(str(e)) from None
+    if persona is None:
+        raise DreamNotFoundError(f"人格不存在：{persona_id}")
+    base_version = str(persona["version"])
+
+    resolved_target = target
+    if llm_fn is None and resolved_target is None:
+        secrets_file = (config or {}).get("secrets_path")
+        settings = DreamSettings(ws.root, secrets_file)
+        _, resolved_target = settings.resolve(llm.Models(ws.root, secrets_file))
+    if llm_fn is None and (resolved_target is None or not resolved_target.usable):
+        raise DreamModelUnavailableError("反思模型未配置或不可用，请在模型服务中配置反思模型")
+
+    with _active_lock:
+        if persona_id in _active_personas or store.has_active_dream_run(persona_id):
+            raise DreamBusyError(f"人格 {persona_id} 正在运行 Dreaming，请等待当前任务完成")
+        _active_personas.add(persona_id)
+
+    try:
+        run = store.create_dream_run(
+            persona_id,
+            base_version,
+            trigger=trigger,
+            status="queued",
+            provider=resolved_target.provider if resolved_target else None,
+            model=resolved_target.model if resolved_target else None,
+        )
+    except BaseException:
+        with _active_lock:
+            _active_personas.discard(persona_id)
+        raise
+
+    store.publish({"type": "dream", "persona_id": persona_id, "run_id": run["id"], "status": "queued"})
+    return run, resolved_target
+
+
+def execute_dream_run(
+    store: Store,
+    ws: Workspace,
+    run_id: int,
+    *,
+    llm_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    target: llm.Target | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """执行已创建的 Dreaming run（状态机：queued → attributing → merging → done | no_change | failed）。"""
+    run = store.get_dream_run(run_id)
+    if run is None:
+        raise DreamNotFoundError(f"Dreaming 运行记录不存在：{run_id}")
+    persona_id = str(run["persona_id"])
+    base_version = str(run["base_version"])
+    real_now = time.time()
+    now_override = now is not None
+    now_ts = float(now if now is not None else real_now)
+    today_str = date.fromtimestamp(now_ts).isoformat()
+
+    try:
+        leased = store.lease_pending_annotations(persona_id, run_id)
+        leased_ids = [int(a["id"]) for a in leased]
+        if not leased:
+            finished = store.update_dream_run(
+                run_id,
+                status="no_change",
+                annotation_ids=[],
+                counts={
+                    "total": 0, "attributed": 0, "unattributable": 0,
+                    "covered": 0, "clues": 0, "expired": 0,
+                    "proposals": 0, "feedback_proposals": 0, "example_proposals": 0, "boss_alerts": 0,
+                },
+                finished_at=time.time(),
+            )
+            store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "no_change"})
+            return finished
+
+        store.update_dream_run(run_id, status="attributing", annotation_ids=leased_ids)
+        store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "attributing"})
+
+        personas = Personas(ws.root)
+        persona = personas.get(persona_id, base_version, full=True)
+        if persona is None:
+            raise DreamNotFoundError(f"人格不存在：{persona_id}")
+        cur_persona_md = str(persona.get("persona") or "")
+        cur_playbook_md = str(persona.get("playbook") or "")
+        speaking_bullets = extract_persona_speaking_bullets(cur_persona_md)
+        raw_rules = personas.read_json(persona_id, base_version, "playbook_rules.json", default=[])
+        raw_rules = [r for r in raw_rules if isinstance(r, dict)] if isinstance(raw_rules, list) else []
+        skills_list = ws.skills(enabled_only=False, full=False)
+        wiki_root = ws.wiki_dir.resolve()
+        wiki_paths = [d.path.resolve().relative_to(wiki_root).as_posix() for d in ws.wiki_docs()]
+
+        # ---- Stage 1：按 ≤8 条分批归因 + G1–G8 确定性门禁 ----
+        def _invoke_llm(messages: list[dict[str, str]]) -> Any:
+            if llm_fn is not None:
+                return llm_fn(messages)
+            return llm.chat(
+                messages,
+                target=target,
+                temperature=target.temperature if target else DEFAULT_TEMPERATURE,
+                max_tokens=2000,
+            )
+
+        attributions: dict[int, dict[str, Any]] = {}
+        for i in range(0, len(leased), ATTRIBUTION_BATCH_SIZE):
+            batch = leased[i : i + ATTRIBUTION_BATCH_SIZE]
+            msgs = _build_attribution_messages(
+                batch,
+                persona_speaking_bullets=speaking_bullets,
+                playbook_rules=raw_rules,
+                skills=skills_list,
+                wiki_paths=wiki_paths,
+            )
+            parsed = _parse_llm_json(_invoke_llm(msgs))
+            raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
+            by_ann_id: dict[int, dict[str, Any]] = {}
+            for item in raw_items:
+                if isinstance(item, dict) and item.get("annotation_id") is not None:
+                    try:
+                        by_ann_id[int(item["annotation_id"])] = item
+                    except (TypeError, ValueError):
+                        continue
+            for ann in batch:
+                aid = int(ann["id"])
+                attributions[aid] = _apply_gates(by_ann_id.get(aid), ann, ws)
+
+        # ---- Stage 2：合并、跨骑手独立计数、墓碑去重、线索池维护 ----
+        store.update_dream_run(run_id, status="merging")
+        store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "merging"})
+
+        active_rules, newly_tombstoned = _sync_manual_playbook_deletions(
+            personas, persona_id, base_version, cur_playbook_md, raw_rules, now_ts,
+        )
+        tombstone_sigs = {str(x.get("signature") or "") for x in _load_tombstones(personas, persona_id, base_version)}
+        tombstone_sigs.update(newly_tombstoned)
+        # 历史已忽略/已撤回提案签名同样视为墓碑
+        for prev_prop in store.list_dream_proposals(persona_id=persona_id, limit=1000):
+            if prev_prop["status"] in ("rejected", "reverted"):
+                tombstone_sigs.add(prev_prop["signature"])
+
+        open_proposals = store.list_dream_proposals(persona_id=persona_id, status="open", limit=500)
+        open_sigs = {p["signature"] for p in open_proposals}
+        open_new_playbook_count = sum(
+            1 for p in open_proposals
+            if p["target"] == "playbook_rule" and not (p.get("payload") or {}).get("prev_rule")
+        )
+
+        raw_clues = personas.read_json(persona_id, base_version, "clues.json", default=[])
+        raw_clues = [c for c in raw_clues if isinstance(c, dict)] if isinstance(raw_clues, list) else []
+
+        # 按类型拆出未过期线索
+        style_clues: dict[str, dict[str, Any]] = {}
+        playbook_clues: dict[str, dict[str, Any]] = {}
+        skill_create_clues: dict[str, dict[str, Any]] = {}
+        for c in raw_clues:
+            ctarget = str(c.get("target") or ("playbook_rule" if c.get("situation") else "")).strip()
+            if ctarget == "persona_style":
+                habit = str(c.get("habit") or "").strip()
+                if not habit:
+                    continue
+                contacts = _clue_contacts(c, STYLE_PROPOSAL_WINDOW_DAYS, now_ts)
+                if not contacts:
+                    continue
+                sig = str(c.get("signature") or normalize_rule_signature(habit, target="persona_style"))
+                style_clues[sig] = {
+                    "target": "persona_style",
+                    "signature": sig,
+                    "habit": habit,
+                    "replace_old": c.get("replace_old"),
+                    "contacts": contacts,
+                    "last_seen": date.fromtimestamp(max(x["seen_at"] for x in contacts)).isoformat(),
+                }
+            elif ctarget == "playbook_rule":
+                sit = str(c.get("situation") or "").strip()
+                act = str(c.get("action") or "").strip()
+                if not (sit and act):
+                    continue
+                contacts = _clue_contacts(c, CLUE_RETENTION_DAYS, now_ts)
+                if not contacts:
+                    continue
+                sig = str(c.get("signature") or normalize_rule_signature(sit, target="playbook_rule"))
+                playbook_clues[sig] = {
+                    "target": "playbook_rule",
+                    "signature": sig,
+                    "situation": sit,
+                    "action": act,
+                    "contacts": contacts,
+                    "last_seen": date.fromtimestamp(max(x["seen_at"] for x in contacts)).isoformat(),
+                }
+            elif ctarget == "skill_sop":
+                sid = str(c.get("skill_id") or "").strip()
+                if not sid:
+                    continue
+                contacts = _clue_contacts(c, SKILL_CREATE_WINDOW_DAYS, now_ts)
+                if not contacts:
+                    continue
+                sig = str(c.get("signature") or normalize_rule_signature(f"create:{sid}", target="skill_sop"))
+                skill_create_clues[sig] = {
+                    "target": "skill_sop",
+                    "signature": sig,
+                    "skill_id": sid,
+                    "payload": dict(c.get("payload") or {}),
+                    "contacts": contacts,
+                    "last_seen": date.fromtimestamp(max(x["seen_at"] for x in contacts)).isoformat(),
+                }
+
+        ann_final_status: dict[int, str] = {}
+        created_proposals: list[dict[str, Any]] = []
+
+        # 先记录未通过归因的标注
+        attributed_anns: list[dict[str, Any]] = []
+        for ann in leased:
+            aid = int(ann["id"])
+            attr = attributions[aid]
+            if attr["verdict"] != "attributed":
+                ann_final_status[aid] = "unattributable"
+            else:
+                attributed_anns.append(ann)
+
+        # ---- 2.1 Bucket ①：persona_style（30 天内 >=2 个不同骑手，单次最多 1 条） ----
+        existing_style_sigs = {
+            normalize_rule_signature(b, target="persona_style") for b in speaking_bullets
+        }
+        style_groups: dict[str, dict[str, Any]] = {}
+        for ann in attributed_anns:
+            aid = int(ann["id"])
+            attr = attributions[aid]
+            if attr["target"] != "persona_style":
+                continue
+            habit = attr["payload"]["habit"]
+            sig = normalize_rule_signature(habit, target="persona_style")
+            if sig in existing_style_sigs:
+                ann_final_status[aid] = "covered"
+                continue
+            if sig in tombstone_sigs:
+                attr["gate_note"] = "tombstoned"
+                ann_final_status[aid] = "expired"
+                continue
+            if sig in open_sigs:
+                ann_final_status[aid] = "proposed"
+                continue
+            grp = style_groups.setdefault(sig, {
+                "signature": sig,
+                "habit": habit,
+                "replace_old": attr["payload"].get("replace_old"),
+                "contacts": list(style_clues.get(sig, {}).get("contacts") or []),
+                "anns": [],
+                "sensitive": False,
+                "rationales": [],
+            })
+            seen_at = _annotation_seen_at(ann, now_ts=now_ts, now_override=now_override, real_now=real_now)
+            if now_ts - seen_at <= STYLE_PROPOSAL_WINDOW_DAYS * 86400.0:
+                grp["contacts"].append({"contact_id": ann["contact_id"], "seen_at": seen_at, "annotation_id": aid})
+            grp["anns"].append(ann)
+            grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
+            if attr["observed_error"]:
+                grp["rationales"].append(attr["observed_error"])
+
+        eligible_styles: list[tuple[int, float, dict[str, Any]]] = []
+        for sig, grp in style_groups.items():
+            grp["contacts"] = _merge_contact_entries(grp["contacts"])
+            distinct_cnt = len({c["contact_id"] for c in grp["contacts"]})
+            latest_ts = max((c["seen_at"] for c in grp["contacts"]), default=now_ts)
+            if distinct_cnt >= STYLE_PROPOSAL_MIN_CONTACTS:
+                eligible_styles.append((distinct_cnt, latest_ts, grp))
+            else:
+                if grp["contacts"]:
+                    style_clues[sig] = {
+                        "target": "persona_style",
+                        "signature": sig,
+                        "habit": grp["habit"],
+                        "replace_old": grp["replace_old"],
+                        "contacts": grp["contacts"],
+                        "seen": distinct_cnt,
+                        "last_seen": date.fromtimestamp(latest_ts).isoformat(),
+                    }
+                for a in grp["anns"]:
+                    ann_final_status[int(a["id"])] = "clue"
+
+        eligible_styles.sort(key=lambda x: (-x[0], -x[1]))
+        style_proposed_count = 0
+        for distinct_cnt, latest_ts, grp in eligible_styles:
+            sig = grp["signature"]
+            if style_proposed_count >= MAX_STYLE_PROPOSALS_PER_RUN:
+                style_clues[sig] = {
+                    "target": "persona_style",
+                    "signature": sig,
+                    "habit": grp["habit"],
+                    "replace_old": grp["replace_old"],
+                    "contacts": grp["contacts"],
+                    "seen": distinct_cnt,
+                    "last_seen": date.fromtimestamp(latest_ts).isoformat(),
+                }
+                for a in grp["anns"]:
+                    ann_final_status[int(a["id"])] = "clue"
+                continue
+            habit = grp["habit"]
+            replace_old = grp.get("replace_old") if grp.get("replace_old") in speaking_bullets else None
+            added_preview = [] if replace_old else [habit]
+            replaced_preview = [{"old": replace_old, "new": habit}] if replace_old else []
+            before_section = extract_persona_speaking_section(cur_persona_md)
+            after_md_preview = update_persona_speaking_section(
+                cur_persona_md, added_preview, replace_bullets=replaced_preview,
+            )
+            after_section = extract_persona_speaking_section(after_md_preview)
+            source_ids = sorted({
+                int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
+            } | {int(a["id"]) for a in grp["anns"]})
+            rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"30 天内 {distinct_cnt} 位不同骑手指向同一表达习惯"
+            prop = store.create_dream_proposal({
+                "run_id": run_id,
+                "persona_id": persona_id,
+                "persona_version": base_version,
+                "category": "feedback",
+                "target": "persona_style",
+                "target_ref": "persona.md",
+                "title": f"更新说话规律：{habit[:36]}",
+                "rationale": f"{rationale}（{distinct_cnt} 位不同骑手）",
+                "base_sha": _text_sha(cur_persona_md),
+                "before_text": before_section,
+                "after_text": after_section,
+                "payload": {
+                    "habit": habit,
+                    "replace_old": replace_old,
+                    "distinct_contacts": distinct_cnt,
+                },
+                "signature": sig,
+                "sensitive": grp["sensitive"],
+                "source_annotation_ids": source_ids,
+                "boss_notified": False,
+            })
+            created_proposals.append(prop)
+            open_sigs.add(sig)
+            style_clues.pop(sig, None)
+            style_proposed_count += 1
+            for a in grp["anns"]:
+                ann_final_status[int(a["id"])] = "proposed"
+
+        # ---- 2.2 Bucket ②：playbook_rule（>=2 不同骑手或 explicit=True，单次 <=5、总数 <=20） ----
+        active_rule_by_sig: dict[str, dict[str, Any]] = {}
+        for r in active_rules:
+            sit = str(r.get("situation") or "").strip()
+            if sit:
+                rsig = str(r.get("signature") or normalize_rule_signature(sit, target="playbook_rule"))
+                active_rule_by_sig[rsig] = r
+
+        playbook_groups: dict[str, dict[str, Any]] = {}
+        for ann in attributed_anns:
+            aid = int(ann["id"])
+            attr = attributions[aid]
+            if attr["target"] != "playbook_rule":
+                continue
+            sit = attr["payload"]["situation"]
+            act = attr["payload"]["action"]
+            sig = normalize_rule_signature(sit, target="playbook_rule")
+            existing_rule = active_rule_by_sig.get(sig)
+            if existing_rule and normalize_rule_signature(existing_rule.get("action", ""), target="act") == normalize_rule_signature(act, target="act"):
+                ann_final_status[aid] = "covered"
+                continue
+            if sig in tombstone_sigs:
+                attr["gate_note"] = "tombstoned"
+                ann_final_status[aid] = "expired"
+                continue
+            if sig in open_sigs:
+                ann_final_status[aid] = "proposed"
+                continue
+            grp = playbook_groups.setdefault(sig, {
+                "signature": sig,
+                "situation": sit,
+                "actions": Counter(),
+                "latest_action": act,
+                "prev_rule": dict(existing_rule) if existing_rule else None,
+                "contacts": list(playbook_clues.get(sig, {}).get("contacts") or []),
+                "anns": [],
+                "explicit": False,
+                "sensitive": False,
+                "rationales": [],
+            })
+            seen_at = _annotation_seen_at(ann, now_ts=now_ts, now_override=now_override, real_now=real_now)
+            if now_ts - seen_at <= CLUE_RETENTION_DAYS * 86400.0:
+                grp["contacts"].append({"contact_id": ann["contact_id"], "seen_at": seen_at, "annotation_id": aid})
+            grp["actions"][act] += 1
+            grp["latest_action"] = act
+            grp["anns"].append(ann)
+            grp["explicit"] = grp["explicit"] or bool(attr.get("explicit"))
+            grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
+            if attr["observed_error"]:
+                grp["rationales"].append(attr["observed_error"])
+
+        eligible_playbook: list[tuple[int, int, float, dict[str, Any]]] = []
+        for sig, grp in playbook_groups.items():
+            grp["contacts"] = _merge_contact_entries(grp["contacts"])
+            distinct_cnt = len({c["contact_id"] for c in grp["contacts"]})
+            latest_ts = max((c["seen_at"] for c in grp["contacts"]), default=now_ts)
+            chosen_action = grp["actions"].most_common(1)[0][0] if grp["actions"] else grp["latest_action"]
+            grp["chosen_action"] = chosen_action
+            if distinct_cnt >= 2 or grp["explicit"]:
+                eligible_playbook.append((distinct_cnt, 1 if grp["explicit"] else 0, latest_ts, grp))
+            else:
+                if grp["contacts"]:
+                    playbook_clues[sig] = {
+                        "target": "playbook_rule",
+                        "signature": sig,
+                        "situation": grp["situation"],
+                        "action": chosen_action,
+                        "contacts": grp["contacts"],
+                        "seen": distinct_cnt,
+                        "last_seen": date.fromtimestamp(latest_ts).isoformat(),
+                    }
+                for a in grp["anns"]:
+                    ann_final_status[int(a["id"])] = "clue"
+
+        eligible_playbook.sort(key=lambda x: (-x[0], -x[1], -x[2]))
+        pb_proposed_count = 0
+        pb_new_projected = len(active_rules) + open_new_playbook_count
+        pb_base_sha = _text_sha(cur_playbook_md)
+        for distinct_cnt, _, latest_ts, grp in eligible_playbook:
+            sig = grp["signature"]
+            is_update = grp["prev_rule"] is not None
+            over_run_cap = pb_proposed_count >= MAX_RULES_PER_DREAM_RUN
+            over_total_cap = (not is_update) and (pb_new_projected >= MAX_PLAYBOOK_RULES)
+            if over_run_cap or over_total_cap:
+                playbook_clues[sig] = {
+                    "target": "playbook_rule",
+                    "signature": sig,
+                    "situation": grp["situation"],
+                    "action": grp["chosen_action"],
+                    "contacts": grp["contacts"],
+                    "seen": distinct_cnt,
+                    "last_seen": date.fromtimestamp(latest_ts).isoformat(),
+                }
+                for a in grp["anns"]:
+                    ann_final_status[int(a["id"])] = "clue"
+                continue
+            sit = grp["situation"]
+            act = grp["chosen_action"]
+            prev_rule = grp["prev_rule"]
+            before_line = f"- 遇到「{prev_rule['situation']}」：{prev_rule['action']}" if prev_rule else ""
+            after_line = f"- 遇到「{sit}」：{act}"
+            source_ids = sorted({
+                int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
+            } | {int(a["id"]) for a in grp["anns"]})
+            rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"遇到「{sit}」需要统一业务打法"
+            reason_suffix = (
+                f"（{distinct_cnt} 位不同骑手，含明确规则批注）" if grp["explicit"]
+                else f"（{distinct_cnt} 位不同骑手）"
+            )
+            prop = store.create_dream_proposal({
+                "run_id": run_id,
+                "persona_id": persona_id,
+                "persona_version": base_version,
+                "category": "feedback",
+                "target": "playbook_rule",
+                "target_ref": "playbook.md",
+                "title": f"{'更新' if is_update else '新增'}接待规则：{sit[:32]}",
+                "rationale": f"{rationale}{reason_suffix}",
+                "base_sha": pb_base_sha,
+                "before_text": before_line,
+                "after_text": after_line,
+                "payload": {
+                    "situation": sit,
+                    "action": act,
+                    "count": max(distinct_cnt, 2 if grp["explicit"] else distinct_cnt),
+                    "explicit": grp["explicit"],
+                    "prev_rule": prev_rule,
+                },
+                "signature": sig,
+                "sensitive": grp["sensitive"],
+                "source_annotation_ids": source_ids,
+                "boss_notified": False,
+            })
+            created_proposals.append(prop)
+            open_sigs.add(sig)
+            playbook_clues.pop(sig, None)
+            pb_proposed_count += 1
+            if not is_update:
+                pb_new_projected += 1
+            for a in grp["anns"]:
+                ann_final_status[int(a["id"])] = "proposed"
+
+        # ---- 2.3 Bucket ③：skill_sop（修改已有技能校验存在；新建需 >=2 不同骑手） ----
+        skill_update_groups: dict[str, dict[str, Any]] = {}
+        skill_create_groups: dict[str, dict[str, Any]] = {}
+        for ann in attributed_anns:
+            aid = int(ann["id"])
+            attr = attributions[aid]
+            if attr["target"] != "skill_sop":
+                continue
+            p = attr["payload"]
+            sid = p["skill_id"]
+            if p["action"] == "create":
+                sig = normalize_rule_signature(f"create:{sid}", target="skill_sop")
+                if sig in tombstone_sigs:
+                    attr["gate_note"] = "tombstoned"
+                    ann_final_status[aid] = "expired"
+                    continue
+                if sig in open_sigs:
+                    ann_final_status[aid] = "proposed"
+                    continue
+                grp = skill_create_groups.setdefault(sig, {
+                    "signature": sig,
+                    "skill_id": sid,
+                    "payload": dict(p),
+                    "contacts": list(skill_create_clues.get(sig, {}).get("contacts") or []),
+                    "anns": [],
+                    "sensitive": False,
+                    "rationales": [],
+                })
+                seen_at = _annotation_seen_at(ann, now_ts=now_ts, now_override=now_override, real_now=real_now)
+                if now_ts - seen_at <= SKILL_CREATE_WINDOW_DAYS * 86400.0:
+                    grp["contacts"].append({"contact_id": ann["contact_id"], "seen_at": seen_at, "annotation_id": aid})
+                grp["payload"] = dict(p)
+                grp["anns"].append(ann)
+                grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
+                if attr["observed_error"]:
+                    grp["rationales"].append(attr["observed_error"])
+            else:
+                sig = normalize_rule_signature(f"update:{sid}:{p['after_text'][:120]}", target="skill_sop")
+                if sig in tombstone_sigs:
+                    attr["gate_note"] = "tombstoned"
+                    ann_final_status[aid] = "expired"
+                    continue
+                if sig in open_sigs:
+                    ann_final_status[aid] = "proposed"
+                    continue
+                grp = skill_update_groups.setdefault(sig, {
+                    "signature": sig,
+                    "skill_id": sid,
+                    "payload": dict(p),
+                    "anns": [],
+                    "sensitive": False,
+                    "rationales": [],
+                })
+                grp["anns"].append(ann)
+                grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
+                if attr["observed_error"]:
+                    grp["rationales"].append(attr["observed_error"])
+
+        for sig, grp in skill_update_groups.items():
+            sid = grp["skill_id"]
+            p = grp["payload"]
+            spath = ws.skill_path(sid)
+            raw_skill = spath.read_text(encoding="utf-8")
+            doc = parse_doc(spath)
+            before_text = str(p.get("before_text") or "")
+            if before_text and before_text in raw_skill:
+                prop_before = before_text
+                prop_after = p["after_text"]
+                mode = "snippet"
+            else:
+                prop_before = doc.body
+                prop_after = p["after_text"]
+                mode = "full"
+            rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"优化技能 {sid} 的执行步骤"
+            prop = store.create_dream_proposal({
+                "run_id": run_id,
+                "persona_id": persona_id,
+                "persona_version": base_version,
+                "category": "feedback",
+                "target": "skill_sop",
+                "target_ref": sid,
+                "title": f"修订技能 SOP：{sid}",
+                "rationale": rationale,
+                "base_sha": _text_sha(raw_skill),
+                "before_text": prop_before,
+                "after_text": prop_after,
+                "payload": {
+                    "action": "update",
+                    "skill_id": sid,
+                    "mode": mode,
+                    "before_text": prop_before,
+                    "after_text": prop_after,
+                },
+                "signature": sig,
+                "sensitive": grp["sensitive"],
+                "source_annotation_ids": [int(a["id"]) for a in grp["anns"]],
+                "boss_notified": False,
+            })
+            created_proposals.append(prop)
+            open_sigs.add(sig)
+            for a in grp["anns"]:
+                ann_final_status[int(a["id"])] = "proposed"
+
+        for sig, grp in skill_create_groups.items():
+            grp["contacts"] = _merge_contact_entries(grp["contacts"])
+            distinct_cnt = len({c["contact_id"] for c in grp["contacts"]})
+            latest_ts = max((c["seen_at"] for c in grp["contacts"]), default=now_ts)
+            if distinct_cnt < SKILL_CREATE_MIN_CONTACTS:
+                if grp["contacts"]:
+                    skill_create_clues[sig] = {
+                        "target": "skill_sop",
+                        "signature": sig,
+                        "skill_id": grp["skill_id"],
+                        "payload": grp["payload"],
+                        "contacts": grp["contacts"],
+                        "seen": distinct_cnt,
+                        "last_seen": date.fromtimestamp(latest_ts).isoformat(),
+                    }
+                for a in grp["anns"]:
+                    ann_final_status[int(a["id"])] = "clue"
+                continue
+            p = grp["payload"]
+            sid = grp["skill_id"]
+            source_ids = sorted({
+                int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
+            } | {int(a["id"]) for a in grp["anns"]})
+            rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"多个骑手触发同类多步流程，建议新建技能 {sid}"
+            prop = store.create_dream_proposal({
+                "run_id": run_id,
+                "persona_id": persona_id,
+                "persona_version": base_version,
+                "category": "feedback",
+                "target": "skill_sop",
+                "target_ref": sid,
+                "title": f"新建技能 SOP：{p.get('name') or sid}",
+                "rationale": f"{rationale}（{distinct_cnt} 位不同骑手）",
+                "base_sha": None,
+                "before_text": "",
+                "after_text": p["after_text"],
+                "payload": {
+                    "action": "create",
+                    "skill_id": sid,
+                    "name": str(p.get("name") or sid),
+                    "description": str(p.get("description") or ""),
+                    "tools": p.get("tools") if isinstance(p.get("tools"), list) else [],
+                    "body": p["after_text"],
+                },
+                "signature": sig,
+                "sensitive": grp["sensitive"],
+                "source_annotation_ids": source_ids,
+                "boss_notified": False,
+            })
+            created_proposals.append(prop)
+            open_sigs.add(sig)
+            skill_create_clues.pop(sig, None)
+            for a in grp["anns"]:
+                ann_final_status[int(a["id"])] = "proposed"
+
+        # ---- 2.4 Bucket ④：wiki_fact（Wiki 事实修订 & G8 工具数据源告警 → Boss Bot 汇报） ----
+        wiki_groups: dict[str, dict[str, Any]] = {}
+        for ann in attributed_anns:
+            aid = int(ann["id"])
+            attr = attributions[aid]
+            if attr["target"] != "wiki_fact":
+                continue
+            p = attr["payload"]
+            is_ds = bool(attr.get("data_source_issue") or p.get("data_source_issue"))
+            if is_ds:
+                tname = str(p.get("tool_name") or "unknown").strip()
+                key_text = f"tool:{tname}:{p.get('stale_quote') or attr['observed_error'][:80]}"
+            else:
+                key_text = f"wiki:{p['wiki_path']}:{p['stale_quote']}"
+            sig = normalize_rule_signature(key_text, target="wiki_fact")
+            if sig in tombstone_sigs:
+                attr["gate_note"] = "tombstoned"
+                ann_final_status[aid] = "expired"
+                continue
+            if sig in open_sigs:
+                ann_final_status[aid] = "proposed"
+                continue
+            grp = wiki_groups.setdefault(sig, {
+                "signature": sig,
+                "data_source_issue": is_ds,
+                "payload": dict(p),
+                "anns": [],
+                "sensitive": False,
+                "rationales": [],
+            })
+            grp["anns"].append(ann)
+            grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
+            if attr["observed_error"]:
+                grp["rationales"].append(attr["observed_error"])
+
+        for sig, grp in wiki_groups.items():
+            p = grp["payload"]
+            is_ds = grp["data_source_issue"]
+            rationale = "；".join(dict.fromkeys(grp["rationales"]))
+            if is_ds:
+                tname = str(p.get("tool_name") or "unknown").strip()
+                target_ref = f"tool:{tname}"
+                title = f"工具数据源异常：{tname}"
+                rationale = rationale or f"工具 {tname} 返回了疑似错误数据，需人工排查数据源"
+                base_sha = None
+                before_text = str(p.get("stale_quote") or p.get("tool_result_excerpt") or "")
+                after_text = str(p.get("correction") or p.get("after_text") or "")
+                prop_payload = {
+                    "data_source_issue": True,
+                    "tool_name": tname,
+                    "tool_result_excerpt": p.get("tool_result_excerpt"),
+                    "stale_quote": before_text,
+                    "correction": after_text,
+                }
+            else:
+                wiki_rel = str(p["wiki_path"])
+                _, wpath = _safe_wiki_path(ws, wiki_rel)
+                wiki_raw = wpath.read_text(encoding="utf-8")
+                target_ref = wiki_rel
+                title = f"Wiki 事实修订：{wiki_rel}"
+                rationale = rationale or f"Wiki 文档 {wiki_rel} 中存在过时事实"
+                base_sha = _text_sha(wiki_raw)
+                before_text = str(p["stale_quote"])
+                after_text = str(p.get("correction") or p.get("after_text") or "").strip()
+                prop_payload = {
+                    "data_source_issue": False,
+                    "wiki_path": wiki_rel,
+                    "stale_quote": before_text,
+                    "correction": after_text,
+                }
+            prop = store.create_dream_proposal({
+                "run_id": run_id,
+                "persona_id": persona_id,
+                "persona_version": base_version,
+                "category": "feedback",
+                "target": "wiki_fact",
+                "target_ref": target_ref,
+                "title": title,
+                "rationale": rationale,
+                "base_sha": base_sha,
+                "before_text": before_text,
+                "after_text": after_text,
+                "payload": prop_payload,
+                "signature": sig,
+                "sensitive": grp["sensitive"],
+                "source_annotation_ids": [int(a["id"]) for a in grp["anns"]],
+                "boss_notified": True,
+            })
+            created_proposals.append(prop)
+            open_sigs.add(sig)
+            store.publish({
+                "type": "boss_alert",
+                "proposal_id": prop["id"],
+                "persona_id": persona_id,
+            })
+            for a in grp["anns"]:
+                ann_final_status[int(a["id"])] = "proposed"
+
+        # ---- Stage 3：栏目二 示范样本 Examples（category="example"） ----
+        existing_examples = personas.read_examples(persona_id, base_version)
+        existing_example_shas: set[str] = set()
+        situation_counts: Counter[str] = Counter()
+        for row in existing_examples:
+            if row.get("sample_sha"):
+                existing_example_shas.add(str(row["sample_sha"]))
+            if row.get("situation"):
+                situation_counts[normalize_rule_signature(str(row["situation"]), target="ex_sit")] += 1
+        open_example_props = [p for p in open_proposals if p["category"] == "example"]
+        for p in open_example_props:
+            ex_sha = str((p.get("payload") or {}).get("sample_sha") or "")
+            if ex_sha:
+                existing_example_shas.add(ex_sha)
+            ex_sit = str((p.get("payload") or {}).get("situation") or "")
+            if ex_sit:
+                situation_counts[normalize_rule_signature(ex_sit, target="ex_sit")] += 1
+
+        seen_example_shas: set[str] = set()
+        example_added_in_run = 0
+        existing_pool_size = len(existing_examples) + len(open_example_props)
+        for ann in attributed_anns:
+            aid = int(ann["id"])
+            attr = attributions[aid]
+            sample = ann.get("sample") or {}
+            chosen = str(sample.get("chosen") or "").strip()
+            rejected = str(sample.get("rejected") or "").strip()
+            if not chosen or _compact_ws(chosen) == _compact_ws(rejected):
+                continue
+            if agent_loop._unsafe_text(chosen):
+                continue
+            ctx_msgs = [
+                {"role": m["role"], "content": str(m.get("content") or "")}
+                for m in (sample.get("context") or [])
+                if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+            ]
+            if not ctx_msgs or ctx_msgs[-1]["role"] != "user":
+                continue
+
+            sample_sha = str(ann.get("sample_sha") or "")
+            if not sample_sha:
+                sample_sha = hashlib.sha256(
+                    json.dumps({"context": ctx_msgs, "chosen": chosen}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest()[:24]
+            sig = normalize_rule_signature(sample_sha, target="example")
+            if (
+                sample_sha in existing_example_shas
+                or sample_sha in seen_example_shas
+                or sig in tombstone_sigs
+                or sig in open_sigs
+            ):
+                continue
+
+            # 同情境占比控制：已有样本池 >=10 条时严格 <=10%（至少 1 条），小池单情境上限 3 条
+            p = attr.get("payload") or {}
+            sit_label = str(
+                p.get("situation")
+                or p.get("habit")
+                or p.get("skill_id")
+                or p.get("wiki_path")
+                or p.get("tool_name")
+                or f"ann-{aid}"
+            ).strip()
+            sit_key = normalize_rule_signature(sit_label, target="ex_sit")
+            total_pool = existing_pool_size + example_added_in_run
+            cap = max(1, total_pool // 10) if existing_pool_size >= 10 else 3
+            if situation_counts[sit_key] >= cap:
+                continue
+
+            example_id = f"ex-{uuid.uuid4().hex[:10]}"
+            example_row = {
+                "id": example_id,
+                "source": "dreaming",
+                "annotation_id": aid,
+                "sample_sha": sample_sha,
+                "situation": sit_label,
+                "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+                "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": chosen}],
+            }
+            user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
+            ex_sensitive = bool(attr.get("sensitive")) or _check_sensitive(chosen)
+            prop = store.create_dream_proposal({
+                "run_id": run_id,
+                "persona_id": persona_id,
+                "persona_version": base_version,
+                "category": "example",
+                "target": "example",
+                "target_ref": "examples.jsonl",
+                "title": f"新增示范样本：{user_q[:28]}",
+                "rationale": attr.get("observed_error") or f"优质人工改写示范（情境：{sit_label}）",
+                "base_sha": None,
+                "before_text": rejected,
+                "after_text": chosen,
+                "payload": {
+                    "example_id": example_id,
+                    "sample_sha": sample_sha,
+                    "situation": sit_label,
+                    "example": example_row,
+                },
+                "signature": sig,
+                "sensitive": ex_sensitive,
+                "source_annotation_ids": [aid],
+                "boss_notified": False,
+            })
+            created_proposals.append(prop)
+            seen_example_shas.add(sample_sha)
+            open_sigs.add(sig)
+            situation_counts[sit_key] += 1
+            example_added_in_run += 1
+
+        # 持久化未满门槛的观察线索池（仅写 clues.json，绝不改 persona.md/playbook.md/examples.jsonl/SKILL.md/wiki）
+        merged_clues: list[dict[str, Any]] = []
+        for bucket_clues in (playbook_clues, style_clues, skill_create_clues):
+            ranked = sorted(
+                bucket_clues.values(),
+                key=lambda c: (-len({x["contact_id"] for x in c["contacts"]}), str(c.get("last_seen") or "")),
+            )
+            for item in ranked[:MAX_CLUES]:
+                merged_clues.append({
+                    **item,
+                    "seen": len({x["contact_id"] for x in item["contacts"]}),
+                    "last_seen": str(item.get("last_seen") or today_str)[:10],
+                })
+        if merged_clues or raw_clues:
+            personas.write_json(persona_id, base_version, "clues.json", merged_clues)
+
+        # 回写每条标注的最终归因结果与状态
+        for ann in leased:
+            aid = int(ann["id"])
+            status_val = ann_final_status.get(aid, "unattributable")
+            store.set_annotation_dream(aid, status_val, attributions[aid], run_id)
+
+        counts = {
+            "total": len(leased),
+            "attributed": len(attributed_anns),
+            "unattributable": sum(1 for v in ann_final_status.values() if v == "unattributable"),
+            "covered": sum(1 for v in ann_final_status.values() if v == "covered"),
+            "clues": sum(1 for v in ann_final_status.values() if v == "clue"),
+            "expired": sum(1 for v in ann_final_status.values() if v == "expired"),
+            "proposals": len(created_proposals),
+            "feedback_proposals": sum(1 for p in created_proposals if p["category"] == "feedback"),
+            "example_proposals": sum(1 for p in created_proposals if p["category"] == "example"),
+            "boss_alerts": sum(1 for p in created_proposals if p["boss_notified"]),
+        }
+        final_status = "done" if created_proposals else "no_change"
+        finished = store.update_dream_run(
+            run_id,
+            status=final_status,
+            counts=counts,
+            finished_at=time.time(),
+        )
+        store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": final_status})
+        return finished
+    except Exception as exc:
+        log.exception("Dreaming 运行失败（persona_id=%s, run_id=%s）", persona_id, run_id)
+        try:
+            store.release_leased_annotations(run_id)
+        except Exception:
+            log.warning("释放 Dreaming 租约失败（run_id=%s）", run_id, exc_info=True)
+        failed = store.update_dream_run(
+            run_id,
+            status="failed",
+            error=f"{type(exc).__name__}: {exc}",
+            finished_at=time.time(),
+        )
+        store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "failed"})
+        return failed
+    finally:
+        with _active_lock:
+            _active_personas.discard(persona_id)
+
+
+def run_dream(
+    store: Store,
+    ws: Workspace,
+    persona_id: str,
+    *,
+    version: str | None = None,
+    trigger: str = "manual",
+    llm_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    target: llm.Target | None = None,
+    config: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """同步运行一次完整 Dreaming 归因流程，返回最终 dream_run 记录。"""
+    run, resolved_target = start_dream_run(
+        store,
+        ws,
+        persona_id,
+        version=version,
+        trigger=trigger,
+        llm_fn=llm_fn,
+        target=target,
+        config=config,
+    )
+    return execute_dream_run(store, ws, run["id"], llm_fn=llm_fn, target=resolved_target, now=now)
+
+
+# ---- 提案审阅操作：接受 / 忽略 / 单条精准撤回 / 一键全部接受 ----
+
+def accept_proposal(
+    store: Store,
+    ws: Workspace,
+    proposal_id: int,
+    *,
+    note: str = "",
+) -> dict[str, Any]:
+    """接受一条 open 提案：直接写入当前目标版本/文件立刻生效，保留记录并落盘结构化 applied_patch。"""
+    with _apply_lock:
+        prop = store.get_dream_proposal(proposal_id)
+        if prop is None:
+            raise DreamNotFoundError(f"提案不存在：{proposal_id}")
+        if prop["status"] != "open":
+            raise DreamConflictError(f"提案当前状态为 {prop['status']}，仅待审阅（open）提案可接受")
+
+        pid = prop["persona_id"]
+        ver = prop["persona_version"]
+        target = prop["target"]
+        payload = prop.get("payload") or {}
+        personas = Personas(ws.root)
+        now = time.time()
+        applied_ref: str
+        applied_patch: dict[str, Any]
+        extra_updates: dict[str, Any] = {}
+        sse_events: list[dict[str, Any]] = []
+
+        if target == "persona_style":
+            persona = personas.get(pid, ver, full=True)
+            if persona is None:
+                raise DreamNotFoundError(f"人格不存在：{pid}")
+            cur_md = str(persona.get("persona") or "")
+            cur_sha = _text_sha(cur_md)
+            if prop.get("base_sha") and cur_sha != prop["base_sha"]:
+                store.update_dream_proposal(proposal_id, status="stale")
+                store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                raise DreamConflictError("persona.md 已被修改，该提案已过期（stale）")
+            before_section = extract_persona_speaking_section(cur_md)
+            habit = str(payload.get("habit") or "").strip()
+            replace_old = str(payload.get("replace_old") or "").strip() or None
+            cur_bullets = extract_persona_speaking_bullets(cur_md)
+            if replace_old and replace_old in cur_bullets:
+                added_bullets: list[str] = []
+                replaced_bullets = [{"old": replace_old, "new": habit}]
+            else:
+                added_bullets = [habit]
+                replaced_bullets = []
+            new_md = update_persona_speaking_section(cur_md, added_bullets, replace_bullets=replaced_bullets)
+            personas.save_version(pid, ver, {"persona": new_md})
+            after_sha = _text_sha(new_md)
+            after_section = extract_persona_speaking_section(new_md)
+            applied_ref = f"{ver}/persona.md"
+            applied_patch = {
+                "ver": ver,
+                "before_sha": cur_sha,
+                "after_sha": after_sha,
+                "added_bullets": added_bullets,
+                "replaced_bullets": replaced_bullets,
+                "before_section": before_section,
+                "after_section": after_section,
+                "had_section": bool(before_section),
+                "before_md_prefix_created": not bool(before_section),
+            }
+            sse_events.append({"type": "persona", "persona_id": pid})
+
+        elif target == "playbook_rule":
+            persona = personas.get(pid, ver, full=True)
+            if persona is None:
+                raise DreamNotFoundError(f"人格不存在：{pid}")
+            cur_pb = str(persona.get("playbook") or "")
+            raw_rules = personas.read_json(pid, ver, "playbook_rules.json", default=[])
+            raw_rules = [r for r in raw_rules if isinstance(r, dict)] if isinstance(raw_rules, list) else []
+            rules, _ = _sync_manual_playbook_deletions(personas, pid, ver, cur_pb, raw_rules, now)
+            tomb_sigs = {str(x.get("signature") or "") for x in _load_tombstones(personas, pid, ver)}
+            rules = [
+                r for r in rules
+                if str(r.get("signature") or normalize_rule_signature(str(r.get("situation") or ""), target="playbook_rule")) not in tomb_sigs
+            ]
+
+            sit = str(payload.get("situation") or "").strip()
+            act = str(payload.get("action") or "").strip()
+            sig = prop["signature"]
+            existing_idx = next(
+                (
+                    idx for idx, r in enumerate(rules)
+                    if str(r.get("signature") or normalize_rule_signature(str(r.get("situation") or ""), target="playbook_rule")) == sig
+                ),
+                None,
+            )
+            if existing_idx is not None:
+                prev_rule = dict(rules[existing_idx])
+                rule_id = str(prev_rule.get("id") or f"rule-{uuid.uuid4().hex[:10]}")
+                new_rule = {
+                    **prev_rule,
+                    "id": rule_id,
+                    "situation": sit,
+                    "action": act,
+                    "count": max(int(prev_rule.get("count", 2) or 2), int(payload.get("count", 2) or 2)),
+                    "signature": sig,
+                    "source": "dreaming",
+                    "proposal_id": proposal_id,
+                    "updated_at": now,
+                }
+                rules[existing_idx] = new_rule
+            else:
+                if len(rules) >= MAX_PLAYBOOK_RULES:
+                    raise DreamConflictError(f"当前版本接待规则已达上限 {MAX_PLAYBOOK_RULES} 条，无法继续新增")
+                prev_rule = None
+                rule_id = f"rule-{uuid.uuid4().hex[:10]}"
+                new_rule = {
+                    "id": rule_id,
+                    "situation": sit,
+                    "action": act,
+                    "count": max(1, int(payload.get("count", 2) or 2)),
+                    "signature": sig,
+                    "source": "dreaming",
+                    "proposal_id": proposal_id,
+                    "created_at": now,
+                }
+                rules.append(new_rule)
+
+            new_pb = apply_playbook_managed_block(cur_pb, rules)
+            personas.write_json(pid, ver, "playbook_rules.json", rules)
+            personas.save_version(pid, ver, {"playbook": new_pb})
+            applied_ref = f"{ver}/playbook.md#{rule_id}"
+            applied_patch = {
+                "ver": ver,
+                "rule_id": rule_id,
+                "prev_rule": prev_rule,
+                "rule": new_rule,
+            }
+            sse_events.append({"type": "persona", "persona_id": pid})
+
+        elif target == "example":
+            persona = personas.get(pid, ver, full=True)
+            if persona is None:
+                raise DreamNotFoundError(f"人格不存在：{pid}")
+            examples = personas.read_examples(pid, ver)
+            row = dict(payload.get("example") or {})
+            sample_sha = str(row.get("sample_sha") or payload.get("sample_sha") or "")
+            if sample_sha and any(str(r.get("sample_sha") or "") == sample_sha for r in examples):
+                raise DreamConflictError("该示范样本已存在于 examples.jsonl 中")
+            example_id = str(row.get("id") or payload.get("example_id") or f"ex-{uuid.uuid4().hex[:10]}")
+            row["id"] = example_id
+            row["proposal_id"] = proposal_id
+            if sample_sha:
+                row["sample_sha"] = sample_sha
+            examples.append(row)
+            personas.write_examples(pid, ver, examples)
+            applied_ref = f"{ver}/examples.jsonl#{example_id}"
+            applied_patch = {
+                "ver": ver,
+                "example_id": example_id,
+                "sample_sha": sample_sha,
+            }
+            sse_events.append({"type": "persona", "persona_id": pid})
+
+        elif target == "skill_sop":
+            sid = str(payload.get("skill_id") or prop.get("target_ref") or "").strip()
+            action = str(payload.get("action") or "update").strip()
+            try:
+                spath = ws.skill_path(sid)
+            except ValueError as e:
+                raise DreamConflictError(str(e)) from None
+
+            if action == "create":
+                if spath.exists():
+                    store.update_dream_proposal(proposal_id, status="stale")
+                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise DreamConflictError(f"技能 {sid} 已存在，该新建提案已过期（stale）")
+                ws.create_skill(sid, {
+                    "name": payload.get("name") or sid,
+                    "description": payload.get("description") or "",
+                    "enabled": payload.get("enabled", True),
+                    "tools": payload.get("tools") or [],
+                    "body": payload.get("body") or prop.get("after_text") or "",
+                })
+                after_raw = spath.read_text(encoding="utf-8")
+                applied_ref = f"skills/{sid}/SKILL.md"
+                applied_patch = {
+                    "skill_id": sid,
+                    "created": True,
+                    "before_sha": None,
+                    "after_sha": _text_sha(after_raw),
+                    "before_text": "",
+                    "after_text": after_raw,
+                }
+            else:
+                if not spath.is_file():
+                    store.update_dream_proposal(proposal_id, status="stale")
+                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise DreamConflictError(f"技能 {sid} 不存在，该提案已过期（stale）")
+                cur_raw = spath.read_text(encoding="utf-8")
+                cur_sha = _text_sha(cur_raw)
+                if prop.get("base_sha") and cur_sha != prop["base_sha"]:
+                    store.update_dream_proposal(proposal_id, status="stale")
+                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise DreamConflictError(f"技能 {sid} 已被修改，该提案已过期（stale）")
+                mode = str(payload.get("mode") or "snippet")
+                before_text = str(prop.get("before_text") or payload.get("before_text") or "")
+                after_text = str(prop.get("after_text") or payload.get("after_text") or "")
+                if mode == "snippet" and before_text and cur_raw.count(before_text) == 1:
+                    new_raw = cur_raw.replace(before_text, after_text, 1)
+                    _atomic_write_text(spath, new_raw)
+                    patch_before, patch_after = before_text, after_text
+                else:
+                    ws.update_skill(sid, {"body": after_text})
+                    new_raw = spath.read_text(encoding="utf-8")
+                    patch_before, patch_after = cur_raw, new_raw
+                    mode = "full"
+                applied_ref = f"skills/{sid}/SKILL.md"
+                applied_patch = {
+                    "skill_id": sid,
+                    "created": False,
+                    "mode": mode,
+                    "before_sha": cur_sha,
+                    "after_sha": _text_sha(new_raw),
+                    "before_text": patch_before,
+                    "after_text": patch_after,
+                }
+            sse_events.append({"type": "skill", "skill_id": sid})
+
+        elif target == "wiki_fact":
+            is_ds = bool(payload.get("data_source_issue"))
+            is_sensitive = bool(prop.get("sensitive"))
+            wiki_rel = str(payload.get("wiki_path") or "").strip()
+            before_text = str(prop.get("before_text") or "")
+            after_text = str(prop.get("after_text") or "")
+
+            # 涉钱敏感（G6）或工具数据源异常（G8）或无明确替换文案：仅人工确认，绝不自动改文件或 .py
+            if is_ds or is_sensitive or not (wiki_rel and before_text and after_text):
+                applied_ref = "manual"
+                applied_patch = {
+                    "manual": True,
+                    "data_source_issue": is_ds,
+                    "sensitive": is_sensitive,
+                }
+                extra_updates["boss_ack_at"] = prop.get("boss_ack_at") or now
+            else:
+                try:
+                    norm_rel, wpath = _safe_wiki_path(ws, wiki_rel)
+                except DreamValidationError as e:
+                    raise DreamConflictError(str(e)) from None
+                if not wpath.is_file():
+                    store.update_dream_proposal(proposal_id, status="stale")
+                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise DreamConflictError(f"Wiki 文档 {norm_rel} 不存在，该提案已过期（stale）")
+                cur_raw = wpath.read_text(encoding="utf-8")
+                cur_sha = _text_sha(cur_raw)
+                if prop.get("base_sha") and cur_sha != prop["base_sha"]:
+                    store.update_dream_proposal(proposal_id, status="stale")
+                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise DreamConflictError(f"Wiki 文档 {norm_rel} 已被修改，该提案已过期（stale）")
+                if cur_raw.count(before_text) != 1:
+                    store.update_dream_proposal(proposal_id, status="stale")
+                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise DreamConflictError(f"Wiki 文档 {norm_rel} 中无法唯一匹配待替换片段，该提案已过期（stale）")
+                new_raw = cur_raw.replace(before_text, after_text, 1)
+                _atomic_write_text(wpath, new_raw)
+                applied_ref = f"wiki/{norm_rel}"
+                applied_patch = {
+                    "wiki_path": norm_rel,
+                    "before_sha": cur_sha,
+                    "after_sha": _text_sha(new_raw),
+                    "before_text": before_text,
+                    "after_text": after_text,
+                }
+                extra_updates["boss_ack_at"] = prop.get("boss_ack_at") or now
+            sse_events.append({"type": "boss_alert", "proposal_id": proposal_id, "persona_id": pid})
+
+        else:
+            raise DreamConflictError(f"不支持的提案目标类型：{target}")
+
+        updated = store.update_dream_proposal(
+            proposal_id,
+            status="accepted",
+            decided_at=now,
+            decision_note=str(note or ""),
+            applied_ref=applied_ref,
+            applied_patch=applied_patch,
+            **extra_updates,
+        )
+        for ev in sse_events:
+            store.publish(ev)
+        store.publish({
+            "type": "dream",
+            "persona_id": pid,
+            "run_id": prop["run_id"],
+            "proposal_id": proposal_id,
+            "status": "accepted",
+        })
+        return updated
+
+
+def revert_proposal(
+    store: Store,
+    ws: Workspace,
+    proposal_id: int,
+    *,
+    note: str = "",
+) -> dict[str, Any]:
+    """Git 式单条精准撤回已接受提案：不破坏后续其它提案改动；冲突时抛 DreamConflictError（409）。"""
+    with _apply_lock:
+        prop = store.get_dream_proposal(proposal_id)
+        if prop is None:
+            raise DreamNotFoundError(f"提案不存在：{proposal_id}")
+        if prop["status"] != "accepted":
+            raise DreamConflictError(f"提案当前状态为 {prop['status']}，仅已接受（accepted）提案可撤回")
+
+        pid = prop["persona_id"]
+        patch = prop.get("applied_patch") or {}
+        ver = str(patch.get("ver") or prop["persona_version"])
+        target = prop["target"]
+        personas = Personas(ws.root)
+        now = time.time()
+        sse_events: list[dict[str, Any]] = []
+
+        if target == "playbook_rule":
+            persona = personas.get(pid, ver, full=True)
+            if persona is None:
+                raise DreamNotFoundError(f"人格不存在：{pid}")
+            cur_pb = str(persona.get("playbook") or "")
+            rules = personas.read_json(pid, ver, "playbook_rules.json", default=[])
+            rules = [r for r in rules if isinstance(r, dict)] if isinstance(rules, list) else []
+
+            rule_id = str(patch.get("rule_id") or "")
+            sig = prop["signature"]
+            idx = next(
+                (
+                    i for i, r in enumerate(rules)
+                    if (rule_id and str(r.get("id") or "") == rule_id)
+                    or str(r.get("signature") or normalize_rule_signature(str(r.get("situation") or ""), target="playbook_rule")) == sig
+                ),
+                None,
+            )
+            if idx is None:
+                raise DreamConflictError("目标规则已不在 playbook_rules.json 中，无法撤回")
+            applied_rule = patch.get("rule") or {}
+            if applied_rule.get("action") and rules[idx].get("action") != applied_rule.get("action"):
+                raise DreamConflictError("该条规则已被后续修改，无法安全撤回")
+            prev_rule = patch.get("prev_rule")
+            if isinstance(prev_rule, dict):
+                rules[idx] = prev_rule
+            else:
+                del rules[idx]
+
+            new_pb = apply_playbook_managed_block(cur_pb, rules)
+            personas.write_json(pid, ver, "playbook_rules.json", rules)
+            personas.save_version(pid, ver, {"playbook": new_pb})
+            _append_tombstone(
+                personas,
+                pid,
+                ver,
+                signature=sig,
+                target="playbook_rule",
+                label=str((prop.get("payload") or {}).get("situation") or prop["title"]),
+                reason="reverted",
+                now_ts=now,
+            )
+            sse_events.append({"type": "persona", "persona_id": pid})
+
+        elif target == "example":
+            persona = personas.get(pid, ver, full=True)
+            if persona is None:
+                raise DreamNotFoundError(f"人格不存在：{pid}")
+            examples = personas.read_examples(pid, ver)
+            example_id = str(patch.get("example_id") or "")
+            remaining = [r for r in examples if str(r.get("id") or "") != example_id]
+            if len(remaining) == len(examples):
+                raise DreamConflictError("目标示范样本已不在 examples.jsonl 中，无法撤回")
+            personas.write_examples(pid, ver, remaining)
+            _append_tombstone(
+                personas,
+                pid,
+                ver,
+                signature=prop["signature"],
+                target="example",
+                label=prop["title"],
+                reason="reverted",
+                now_ts=now,
+            )
+            sse_events.append({"type": "persona", "persona_id": pid})
+
+        elif target == "persona_style":
+            persona = personas.get(pid, ver, full=True)
+            if persona is None:
+                raise DreamNotFoundError(f"人格不存在：{pid}")
+            cur_md = str(persona.get("persona") or "")
+            cur_sha = _text_sha(cur_md)
+            if patch.get("after_sha") and cur_sha == patch["after_sha"]:
+                if not patch.get("had_section"):
+                    # 该提案是从零新建了「## 说话规律」段落，整段干净移回
+                    after_section = str(patch.get("after_section") or "")
+                    idx = cur_md.rfind(after_section) if after_section else -1
+                    if idx != -1:
+                        restored_md = cur_md[:idx].rstrip("\n")
+                        restored_md = (restored_md + "\n") if restored_md else ""
+                    else:
+                        restored_md = revert_persona_speaking_bullets(
+                            cur_md, patch.get("added_bullets") or [], patch.get("replaced_bullets") or [],
+                        )
+                else:
+                    before_section = str(patch.get("before_section") or "")
+                    after_section = str(patch.get("after_section") or "")
+                    if after_section and cur_md.count(after_section) == 1:
+                        restored_md = cur_md.replace(after_section, before_section, 1)
+                    else:
+                        restored_md = revert_persona_speaking_bullets(
+                            cur_md, patch.get("added_bullets") or [], patch.get("replaced_bullets") or [],
+                        )
+            else:
+                try:
+                    restored_md = revert_persona_speaking_bullets(
+                        cur_md, patch.get("added_bullets") or [], patch.get("replaced_bullets") or [],
+                    )
+                except ValueError as e:
+                    raise DreamConflictError(f"persona.md 中的目标习惯已被手工改动，无法安全撤回：{e}") from None
+            personas.save_version(pid, ver, {"persona": restored_md})
+            _append_tombstone(
+                personas,
+                pid,
+                ver,
+                signature=prop["signature"],
+                target="persona_style",
+                label=str((prop.get("payload") or {}).get("habit") or prop["title"]),
+                reason="reverted",
+                now_ts=now,
+            )
+            sse_events.append({"type": "persona", "persona_id": pid})
+
+        elif target == "skill_sop":
+            if prop.get("applied_ref") == "manual" or patch.get("manual"):
+                pass
+            else:
+                sid = str(patch.get("skill_id") or prop.get("target_ref") or "").strip()
+                try:
+                    spath = ws.skill_path(sid)
+                except ValueError as e:
+                    raise DreamConflictError(str(e)) from None
+                if patch.get("created"):
+                    if not spath.is_file():
+                        raise DreamConflictError(f"新建技能 {sid} 已不存在，无法撤回")
+                    cur_sha = _text_sha(spath.read_text(encoding="utf-8"))
+                    if patch.get("after_sha") and cur_sha != patch["after_sha"]:
+                        raise DreamConflictError(f"技能 {sid} 已被手工修改，无法安全删除撤回")
+                    ws.delete_skill(sid)
+                else:
+                    if not spath.is_file():
+                        raise DreamConflictError(f"技能 {sid} 已不存在，无法撤回")
+                    cur_raw = spath.read_text(encoding="utf-8")
+                    cur_sha = _text_sha(cur_raw)
+                    before_text = str(patch.get("before_text") or "")
+                    after_text = str(patch.get("after_text") or "")
+                    if patch.get("after_sha") and cur_sha == patch["after_sha"]:
+                        if patch.get("mode") == "full":
+                            restored = before_text
+                        elif after_text and after_text in cur_raw:
+                            restored = cur_raw.replace(after_text, before_text, 1)
+                        else:
+                            raise DreamConflictError(f"技能 {sid} 无法匹配撤回片段")
+                    elif after_text and cur_raw.count(after_text) == 1:
+                        restored = cur_raw.replace(after_text, before_text, 1)
+                    else:
+                        raise DreamConflictError(f"技能 {sid} 已被手工修改，目标片段无法唯一匹配，拒绝盲目覆盖")
+                    _atomic_write_text(spath, restored)
+                sse_events.append({"type": "skill", "skill_id": sid})
+
+        elif target == "wiki_fact":
+            if prop.get("applied_ref") == "manual" or patch.get("manual"):
+                pass
+            else:
+                wiki_rel = str(patch.get("wiki_path") or prop.get("target_ref") or "").strip()
+                try:
+                    _, wpath = _safe_wiki_path(ws, wiki_rel)
+                except DreamValidationError as e:
+                    raise DreamConflictError(str(e)) from None
+                if not wpath.is_file():
+                    raise DreamConflictError(f"Wiki 文档 {wiki_rel} 已不存在，无法撤回")
+                cur_raw = wpath.read_text(encoding="utf-8")
+                cur_sha = _text_sha(cur_raw)
+                before_text = str(patch.get("before_text") or "")
+                after_text = str(patch.get("after_text") or "")
+                if (patch.get("after_sha") and cur_sha == patch["after_sha"] and after_text in cur_raw) or (
+                    after_text and cur_raw.count(after_text) == 1
+                ):
+                    restored = cur_raw.replace(after_text, before_text, 1)
+                    _atomic_write_text(wpath, restored)
+                else:
+                    raise DreamConflictError(f"Wiki 文档 {wiki_rel} 已被手工修改，目标片段无法唯一匹配，拒绝盲目覆盖")
+            sse_events.append({"type": "boss_alert", "proposal_id": proposal_id, "persona_id": pid})
+
+        else:
+            raise DreamConflictError(f"不支持撤回的提案类型：{target}")
+
+        updated = store.update_dream_proposal(
+            proposal_id,
+            status="reverted",
+            reverted_at=now,
+            revert_note=str(note or ""),
+        )
+        for ev in sse_events:
+            store.publish(ev)
+        store.publish({
+            "type": "dream",
+            "persona_id": pid,
+            "run_id": prop["run_id"],
+            "proposal_id": proposal_id,
+            "status": "reverted",
+        })
+        return updated
+
+
+def reject_proposal(
+    store: Store,
+    ws: Workspace,
+    proposal_id: int,
+    *,
+    note: str = "",
+) -> dict[str, Any]:
+    """忽略一条 open 提案；playbook_rule 同步写入 removed_rules.json 墓碑防止重复提出。"""
+    with _apply_lock:
+        prop = store.get_dream_proposal(proposal_id)
+        if prop is None:
+            raise DreamNotFoundError(f"提案不存在：{proposal_id}")
+        if prop["status"] != "open":
+            raise DreamConflictError(f"提案当前状态为 {prop['status']}，仅待审阅（open）提案可忽略")
+        now = time.time()
+        if prop["target"] == "playbook_rule":
+            personas = Personas(ws.root)
+            if personas.get(prop["persona_id"]):
+                _append_tombstone(
+                    personas,
+                    prop["persona_id"],
+                    prop["persona_version"],
+                    signature=prop["signature"],
+                    target="playbook_rule",
+                    label=str((prop.get("payload") or {}).get("situation") or prop["title"]),
+                    reason="rejected",
+                    now_ts=now,
+                )
+        updated = store.update_dream_proposal(
+            proposal_id,
+            status="rejected",
+            decided_at=now,
+            decision_note=str(note or ""),
+        )
+        store.publish({
+            "type": "dream",
+            "persona_id": prop["persona_id"],
+            "run_id": prop["run_id"],
+            "proposal_id": proposal_id,
+            "status": "rejected",
+        })
+        return updated
+
+
+def accept_all_proposals(
+    store: Store,
+    ws: Workspace,
+    *,
+    persona_id: str,
+    category: str,
+    run_id: int | None = None,
+    include_sensitive: bool = False,
+    note: str = "",
+) -> dict[str, list[dict[str, Any]]]:
+    """一键全部接受指定栏目下的 open 提案：默认跳过涉钱敏感项与 G8 人工排查单。"""
+    if category not in VALID_CATEGORIES:
+        raise DreamValidationError(f"category 只能取：{' / '.join(VALID_CATEGORIES)}")
+    if Personas(ws.root).get(persona_id) is None:
+        raise DreamNotFoundError(f"人格不存在：{persona_id}")
+
+    pending = store.list_dream_proposals(
+        persona_id=persona_id,
+        category=category,
+        status="open",
+        run_id=run_id,
+        limit=500,
+        order="asc",
+    )
+    accepted: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    for prop in pending:
+        payload = prop.get("payload") or {}
+        if prop["target"] == "wiki_fact" and (
+            payload.get("data_source_issue") or not (payload.get("wiki_path") and prop.get("before_text") and prop.get("after_text"))
+        ):
+            skipped.append({
+                "proposal_id": prop["id"],
+                "title": prop["title"],
+                "target": prop["target"],
+                "reason": "manual_required",
+            })
+            continue
+        if prop["sensitive"] and not include_sensitive:
+            skipped.append({
+                "proposal_id": prop["id"],
+                "title": prop["title"],
+                "target": prop["target"],
+                "reason": "sensitive",
+            })
+            continue
+        try:
+            res = accept_proposal(store, ws, prop["id"], note=note)
+            accepted.append(res)
+        except (DreamConflictError, DreamValidationError, DreamNotFoundError, OSError, ValueError) as exc:
+            failed.append({
+                "proposal_id": prop["id"],
+                "title": prop["title"],
+                "target": prop["target"],
+                "error": str(exc),
+            })
+
+    return {"accepted": accepted, "skipped": skipped, "failed": failed}
+
+
+# ---- 逐条透明归因明细 & Boss Bot 告警 ----
+
+def get_run_detail(store: Store, run_id: int) -> dict[str, Any]:
+    """返回 dream_run 详情 + 该次运行处理过的每一条标注的脱敏归因明细 items。"""
+    run = store.get_dream_run(run_id)
+    if run is None:
+        raise DreamNotFoundError(f"Dreaming 运行记录不存在：{run_id}")
+
+    anns = store.annotations_by_ids(run.get("annotation_ids") or [], include_deleted=True)
+    proposals = store.list_dream_proposals(run_id=run_id, limit=500, order="asc")
+    ann_to_proposals: dict[int, list[int]] = {}
+    for prop in proposals:
+        for aid in prop.get("source_annotation_ids") or []:
+            ann_to_proposals.setdefault(int(aid), []).append(int(prop["id"]))
+
+    items: list[dict[str, Any]] = []
+    for ann in anns:
+        sample = ann.get("sample") or {}
+        raw_attr = ann.get("attribution")
+        attr: dict[str, Any] | None = None
+        if isinstance(raw_attr, dict):
+            attr = {
+                "verdict": raw_attr.get("verdict"),
+                "target": raw_attr.get("target"),
+                "reason_code": raw_attr.get("reason_code"),
+                "confidence": raw_attr.get("confidence"),
+                "observed_error": raw_attr.get("observed_error") or "",
+                "evidence": raw_attr.get("evidence") or [],
+                "gate_failed": raw_attr.get("gate_failed"),
+                "gate_note": raw_attr.get("gate_note"),
+                "sensitive": bool(raw_attr.get("sensitive")),
+                "data_source_issue": bool(raw_attr.get("data_source_issue")),
+                "explicit": bool(raw_attr.get("explicit")),
+                "payload": raw_attr.get("payload") or {},
+            }
+        chash = _contact_hash(ann["contact_id"])
+        items.append({
+            "annotation_id": ann["id"],
+            "contact_id": chash,
+            "contact_hash": chash,
+            "source": ann["source"],
+            "rejected": str(sample.get("rejected") or ""),
+            "chosen": sample.get("chosen"),
+            "comment": str(sample.get("comment") or ""),
+            "edit_ratio": float(sample.get("edit_ratio") or 0.0),
+            "dream_status": ann["dream_status"],
+            "attribution": attr,
+            "proposal_ids": sorted(set(ann_to_proposals.get(int(ann["id"]), []))),
+        })
+
+    return {**run, "items": items}
+
+
+def format_boss_alert(prop: dict[str, Any], persona_names: dict[str, str]) -> dict[str, Any]:
+    payload = prop.get("payload") or {}
+    pid = prop["persona_id"]
+    return {
+        "id": prop["id"],
+        "proposal_id": prop["id"],
+        "run_id": prop["run_id"],
+        "persona_id": pid,
+        "persona_name": persona_names.get(pid, pid),
+        "persona_version": prop["persona_version"],
+        "target": prop["target"],
+        "target_ref": prop.get("target_ref"),
+        "title": prop["title"],
+        "rationale": prop["rationale"],
+        "data_source_issue": bool(payload.get("data_source_issue")),
+        "tool_name": payload.get("tool_name"),
+        "sensitive": bool(prop.get("sensitive")),
+        "before_text": prop.get("before_text"),
+        "after_text": prop.get("after_text"),
+        "status": prop["status"],
+        "boss_ack_at": prop.get("boss_ack_at"),
+        "source_annotation_ids": prop.get("source_annotation_ids") or [],
+        "created_at": prop["created_at"],
+    }
+
+
+def list_boss_alerts(
+    store: Store,
+    ws: Workspace,
+    *,
+    status: str | None = None,
+    include_acked: bool = False,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    if status is not None and status not in ("open", "all"):
+        raise DreamValidationError("status 只能取：open / all")
+    rows = store.list_boss_alerts(include_acked=include_acked, status=status, limit=limit)
+    names = {p["id"]: p["name"] for p in Personas(ws.root).list()}
+    return [format_boss_alert(r, names) for r in rows]
+
+
+def ack_boss_alert(store: Store, ws: Workspace, proposal_id: int) -> dict[str, Any]:
+    updated = store.ack_boss_alert(proposal_id)
+    if updated is None:
+        raise DreamNotFoundError(f"Boss 告警不存在：{proposal_id}")
+    store.publish({
+        "type": "boss_alert",
+        "proposal_id": proposal_id,
+        "persona_id": updated["persona_id"],
+        "acked": True,
+    })
+    names = {p["id"]: p["name"] for p in Personas(ws.root).list()}
+    return format_boss_alert(updated, names)
+
+
+__all__ = [
+    "ATTRIBUTION_BATCH_SIZE",
+    "DEFAULT_TEMPERATURE",
+    "MAX_STYLE_PROPOSALS_PER_RUN",
+    "MIN_CONFIDENCE",
+    "VALID_CATEGORIES",
+    "VALID_FEEDBACK_TARGETS",
+    "VALID_PROPOSAL_STATUSES",
+    "VALID_REASON_CODES",
+    "VALID_TARGETS",
+    "DreamBusyError",
+    "DreamConflictError",
+    "DreamError",
+    "DreamModelUnavailableError",
+    "DreamNotFoundError",
+    "DreamSettings",
+    "DreamValidationError",
+    "accept_all_proposals",
+    "accept_proposal",
+    "ack_boss_alert",
+    "execute_dream_run",
+    "format_boss_alert",
+    "get_run_detail",
+    "list_boss_alerts",
+    "reject_proposal",
+    "revert_proposal",
+    "run_dream",
+    "start_dream_run",
+]
