@@ -139,11 +139,42 @@ def test_legacy_private_request_cannot_send_to_rider(client, monkeypatch):
     assert client.state.store.messages(cid) == []
 
 
-def test_legacy_notes_stay_out_of_history_and_export(client):
+def test_legacy_notes_removed_on_migration(tmp_path, monkeypatch):
+    ws = tmp_path / "workspace"
+    shutil.copytree(ROOT / "examples" / "workspace", ws)
+    db_path = tmp_path / "legacy.db"
     cid = "demo-r001"
-    base = f"/api/contacts/{cid}"
-    store = client.state.store
-    with closing(sqlite3.connect(store.path)) as db, db:
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE conversations (
+              contact_id TEXT PRIMARY KEY,
+              channel TEXT NOT NULL DEFAULT 'web',
+              status TEXT NOT NULL DEFAULT 'bot',
+              unread INTEGER NOT NULL DEFAULT 0,
+              updated_at REAL NOT NULL
+            );
+            CREATE TABLE messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              contact_id TEXT NOT NULL,
+              role TEXT NOT NULL,
+              kind TEXT NOT NULL DEFAULT 'text',
+              text TEXT NOT NULL DEFAULT '',
+              meta TEXT NOT NULL DEFAULT '{}',
+              created_at REAL NOT NULL
+            );
+            CREATE TABLE handoffs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              contact_id TEXT NOT NULL,
+              reason TEXT NOT NULL,
+              urgency TEXT NOT NULL DEFAULT 'normal',
+              status TEXT NOT NULL DEFAULT 'open',
+              created_at REAL NOT NULL,
+              resolved_at REAL
+            );
+            """
+        )
+        db.execute("INSERT INTO conversations(contact_id, channel, status, unread, updated_at) VALUES (?, 'web', 'bot', 0, 5)", (cid,))
         db.executemany("INSERT INTO messages(contact_id, role, kind, text, meta, created_at) VALUES (?, ?, ?, ?, ?, ?)", [
             (cid, "human", "note", "旧备注一", "{}", 1),
             (cid, "customer", "text", "骑手消息", "{}", 2),
@@ -151,25 +182,40 @@ def test_legacy_notes_stay_out_of_history_and_export(client):
             (cid, "agent", "text", "正常回复", '{"model":"当前模型"}', 4),
             (cid, "agent", "note", "旧备注二", '{"model":"旧模型"}', 5),
         ])
-        db.execute("UPDATE conversations SET updated_at=5 WHERE contact_id=?", (cid,))
 
-    customer, reply = client.get(f"{base}/messages").json()
-    assert [m["text"] for m in (customer, reply)] == ["骑手消息", "正常回复"]
-    assert client.get(f"{base}/messages", params={"limit": 1}).json() == [reply]
-    assert client.get(f"{base}/messages", params={"before_id": reply["id"], "limit": 1}).json() == [customer]
-    assert client.get(f"{base}/messages", params={"after_id": customer["id"], "limit": 1}).json() == [reply]
-    assert client.get("/api/conversations", params={"q": "旧备注"}).json() == []
-    row, = client.get("/api/conversations", params={"q": "正常回复"}).json()
-    assert (row["contact_id"], row["last_kind"], row["updated_at"]) == (cid, "text", 4)
-    contact = client.get(base).json()
-    assert contact["started_at"] == 2 and contact["last_ai"] == {"model": "当前模型"}
-    export = client.get(f"{base}/export").text
-    assert "骑手消息" in export and "正常回复" in export
-    assert "旧备注" not in export and "旧旁白" not in export
-    assert agent_loop.history(_ctx(client, cid), cid) == [
-        {"role": "user", "content": "骑手消息"},
-        {"role": "assistant", "content": "正常回复"},
-    ]
+    monkeypatch.setenv("PCA_WORKSPACE", str(ws))
+    monkeypatch.setenv("PCA_DB", str(db_path))
+    monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
+    for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+
+    app = create_app()
+    with TestClient(app) as client:
+        client.state = app.state.pca
+        with closing(sqlite3.connect(db_path)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert db.execute(
+                "SELECT COUNT(*) FROM messages WHERE kind='note' OR (kind='event' AND json_extract(meta,'$.event')='note')"
+            ).fetchone()[0] == 0
+
+        base = f"/api/contacts/{cid}"
+        customer, reply = client.get(f"{base}/messages").json()
+        assert [m["text"] for m in (customer, reply)] == ["骑手消息", "正常回复"]
+        assert client.get(f"{base}/messages", params={"limit": 1}).json() == [reply]
+        assert client.get(f"{base}/messages", params={"before_id": reply["id"], "limit": 1}).json() == [customer]
+        assert client.get(f"{base}/messages", params={"after_id": customer["id"], "limit": 1}).json() == [reply]
+        assert client.get("/api/conversations", params={"q": "旧备注"}).json() == []
+        row, = client.get("/api/conversations", params={"q": "正常回复"}).json()
+        assert (row["contact_id"], row["last_kind"], row["updated_at"]) == (cid, "text", 4)
+        contact = client.get(base).json()
+        assert contact["started_at"] == 2 and contact["last_ai"] == {"model": "当前模型"}
+        export = client.get(f"{base}/export").text
+        assert "骑手消息" in export and "正常回复" in export
+        assert "旧备注" not in export and "旧旁白" not in export
+        assert agent_loop.history(_ctx(client, cid), cid) == [
+            {"role": "user", "content": "骑手消息"},
+            {"role": "assistant", "content": "正常回复"},
+        ]
 
 
 @pytest.mark.parametrize("mutation", ["takeover", "reassign"])

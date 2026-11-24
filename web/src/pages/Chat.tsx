@@ -17,6 +17,7 @@ import {
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  PenLine,
   SendHorizontal,
   Smile,
   Sparkles,
@@ -29,7 +30,6 @@ import {
   buildItems,
   emit,
   fileUrl,
-  isLegacyNote,
   isMuted,
   mergeMessage,
   muteConversation,
@@ -39,6 +39,7 @@ import {
   side,
   useContact,
   type AgentSummary,
+  type Annotation,
   type ConvStatus,
   type FileEntry,
   type Handoff,
@@ -55,7 +56,17 @@ import {
   Popover,
   Spinner,
   toast,
+  useMedia,
 } from "../ui";
+import {
+  AnnotationPopover,
+  clearHighlights,
+  paintHighlights,
+  supportsHighlightApi,
+  useAnnotations,
+  useBubbleSelection,
+  type AnnotationAnchor,
+} from "./Annotate";
 import Profile, { resolveAgent, useAssignAgent } from "./Profile";
 
 const PAGE = 50;
@@ -204,7 +215,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
           档案加载失败：{err} <button className="btn-outline" onClick={reload}>重试</button>
         </div>}
 
-        <Thread id={id} name={name} showRecords={showRecords} />
+        <Thread id={id} name={name} showRecords={showRecords} aiPending={!!contact?.ai_pending} />
         <Composer ref={composer} id={id} aiPending={!!contact?.ai_pending && !openHandoffs.length && status === "bot"} />
       </section>
 
@@ -250,18 +261,22 @@ function HandoffBanner({ list: raw, onTake, busy }: { list: Handoff[]; onTake: (
 
 // ---------------------------------------------------------------- 消息流
 
-function Thread({ id, name, showRecords }: { id: string; name: string; showRecords: boolean }) {
+function Thread({ id, name, showRecords, aiPending }: { id: string; name: string; showRecords: boolean; aiPending: boolean }) {
   const [msgs, setMsgs] = useState<Message[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [more, setMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [unseen, setUnseen] = useState(0);
+  const [anchor, setAnchor] = useState<AnnotationAnchor | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const pendingScroll = useRef<"bottom" | { prevHeight: number } | null>("bottom");
   const seen = useRef(new Set<number>());
   // 使用上次 HTTP 同步的游标，避免重连时较新的 SSE 消息掩盖断线期间的记录。
   const syncedThrough = useRef<number | null>(null);
+  const mobile = useMedia("(max-width: 639px)");
+  const { list: annotations, byMessageId, reload: reloadAnnotations, save: saveAnnotation, remove: removeAnnotation } = useAnnotations(id);
+  const fallbackHighlight = !supportsHighlightApi();
 
   const load = useCallback(async () => {
     const initial = syncedThrough.current === null;
@@ -357,8 +372,30 @@ function Thread({ id, name, showRecords }: { id: string; name: string; showRecor
   };
 
   const items = useMemo(() => buildItems((msgs ?? []).filter((m) =>
-    !isLegacyNote(m.kind, m.meta) && (showRecords || m.kind !== "event" || m.meta?.event !== "tool")
+    showRecords || m.kind !== "event" || m.meta?.event !== "tool"
   )), [msgs, showRecords]);
+
+  const { mobilePending, clearMobilePending } = useBubbleSelection(box, {
+    msgs: msgs ?? [],
+    byMessageId,
+    open: anchor !== null,
+    mobile,
+    onAnchor: setAnchor,
+  });
+
+  useEffect(() => {
+    paintHighlights(
+      box.current,
+      annotations,
+      anchor?.mode === "span" ? { mid: anchor.mid, start: anchor.start, end: anchor.end } : null,
+    );
+  }, [items, annotations, anchor]);
+
+  useEffect(() => () => clearHighlights(), []);
+
+  const openTurnAnnot = useCallback((mid: number) => {
+    setAnchor({ mode: "turn", mid });
+  }, []);
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -394,12 +431,36 @@ function Thread({ id, name, showRecords }: { id: string; name: string; showRecor
                   <div className="h-px flex-1 bg-line" />
                 </div>
               ) : (
-                <MessageRow key={it.key} m={it.m} first={it.first} last={it.last} name={name} />
+                <MessageRow
+                  key={it.key}
+                  m={it.m}
+                  first={it.first}
+                  last={it.last}
+                  name={name}
+                  annotation={byMessageId.get(it.m.id)}
+                  fallbackHighlight={fallbackHighlight}
+                  onAnnotate={openTurnAnnot}
+                />
               ),
             )}
           </div>
         )}
       </div>
+      {mobile && mobilePending && !anchor && (
+        <button
+          type="button"
+          className="anim-in absolute bottom-3 right-4 flex items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
+          onClick={() => {
+            const next = mobilePending;
+            clearMobilePending();
+            window.getSelection()?.removeAllRanges();
+            setAnchor(next);
+          }}
+        >
+          <PenLine className="h-3.5 w-3.5" />
+          标注
+        </button>
+      )}
       {unseen > 0 && (
         <button
           className="anim-in absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
@@ -413,20 +474,49 @@ function Thread({ id, name, showRecords }: { id: string; name: string; showRecor
           {unseen} 条新消息
         </button>
       )}
+      <AnnotationPopover
+        anchor={anchor}
+        threadRef={box}
+        msgs={msgs ?? []}
+        annotation={anchor ? byMessageId.get(anchor.mid) : undefined}
+        aiPending={aiPending}
+        mobile={mobile}
+        onSave={saveAnnotation}
+        onDelete={removeAnnotation}
+        onReload={reloadAnnotations}
+        onClose={() => setAnchor(null)}
+      />
     </div>
   );
 }
 
-const MessageRow = memo(function MessageRow({ m, first, last, name }: { m: Message; first: boolean; last: boolean; name: string }) {
+const MessageRow = memo(function MessageRow({
+  m,
+  first,
+  last,
+  name,
+  annotation,
+  fallbackHighlight,
+  onAnnotate,
+}: {
+  m: Message;
+  first: boolean;
+  last: boolean;
+  name: string;
+  annotation?: Annotation;
+  fallbackHighlight?: boolean;
+  onAnnotate?: (mid: number) => void;
+}) {
   const s = side(m);
   if (s === "c") return <SystemRow m={m} />;
   const left = s === "l";
+  const isAiText = m.role === "agent" && m.kind === "text";
   const tone = left ? "bg-bubble" : "bg-primary-soft";
   const radius = left
     ? cx("rounded-xl", !first && "rounded-tl-md", !last && "rounded-bl-md")
     : cx("rounded-xl", !first && "rounded-tr-md", !last && "rounded-br-md");
   return (
-    <div className={cx("flex gap-2", left ? "justify-start" : "justify-end", first ? "mt-3" : "mt-0.5")}>
+    <div className={cx("group flex gap-2", left ? "justify-start" : "justify-end", first ? "mt-3" : "mt-0.5")}>
       {left && <div className="w-7 shrink-0 self-end">{last && <Avatar name={name} size={28} />}</div>}
       <div className={cx("flex max-w-[78%] flex-col sm:max-w-[68%]", left ? "items-start" : "items-end")}>
         {m.kind === "file" ? (
@@ -434,12 +524,57 @@ const MessageRow = memo(function MessageRow({ m, first, last, name }: { m: Messa
         ) : m.kind === "location" ? (
           <LocationCard m={m} />
         ) : (
-          <div className={cx("whitespace-pre-wrap break-words px-3.5 py-2 text-[14px] leading-relaxed text-fg", tone, radius)}>{m.text}</div>
+          <div className="flex max-w-full items-center gap-1">
+            {isAiText && onAnnotate && (
+              <button
+                type="button"
+                data-annot-trigger={m.id}
+                aria-label="标注这条回复"
+                title="标注这条回复"
+                onClick={() => onAnnotate(m.id)}
+                className={cx(
+                  "icon-btn h-6 w-6 shrink-0 text-faint transition-opacity hover:text-primary focus-visible:opacity-100",
+                  annotation ? "opacity-75 group-hover:opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                )}
+              >
+                <PenLine className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <div
+              data-mid={m.id}
+              data-role={m.role}
+              className={cx(
+                "whitespace-pre-wrap break-words px-3.5 py-2 text-[14px] leading-relaxed text-fg",
+                tone,
+                radius,
+                isAiText && annotation && fallbackHighlight && "annot-fallback",
+              )}
+            >
+              {m.text}
+            </div>
+          </div>
         )}
         {last && (
           <div className="mt-1 flex items-center gap-1 px-1 text-[10.5px] text-faint">
             {!left && <span>{m.role === "agent" ? "AI" : "人工"} ·</span>}
             {clock(m.created_at)}
+            {isAiText && annotation && onAnnotate && (
+              <>
+                <span>·</span>
+                <button
+                  type="button"
+                  onClick={() => onAnnotate(m.id)}
+                  aria-label={annotation.has_rewrite ? "已改写标注" : "已批注"}
+                  title={annotation.has_rewrite ? "已改写标注" : "仅批注"}
+                  className={cx(
+                    "inline-flex items-center rounded px-0.5 leading-none hover:text-primary",
+                    annotation.has_rewrite ? "font-semibold text-primary" : "text-muted opacity-80",
+                  )}
+                >
+                  ✎
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -562,6 +697,7 @@ function SystemRow({ m }: { m: Message }) {
 type ComposerActions = { focusReply(draft?: string): void };
 const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>(function Composer({ id, aiPending }, ref) {
   const [text, setText] = useState("");
+  const draftIdRef = useRef<string | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [busy, setBusy] = useState<null | "send" | "draft" | "reply" | "file">(null);
   const [aiOpen, setAiOpen] = useState(false);
@@ -571,7 +707,10 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
   const fileInput = useRef<HTMLInputElement>(null);
   useImperativeHandle(ref, () => ({
     focusReply(draft) {
-      if (draft !== undefined) setText(draft);
+      if (draft !== undefined) {
+        draftIdRef.current = null;
+        setText(draft);
+      }
       ta.current?.focus();
     },
   }), []);
@@ -593,8 +732,10 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
     const t = text.trim();
     if (!t || busy) return;
     setBusy("send");
+    const activeDraftId = draftIdRef.current;
     try {
-      pushMsg(await api.send(id, t));
+      pushMsg(await api.send(id, t, activeDraftId));
+      draftIdRef.current = null;
       setText("");
     } catch (e) {
       toast(`发送失败：${errText(e)}`, "error");
@@ -606,8 +747,9 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
   const draft = async () => {
     setBusy("draft");
     try {
-      const { draft } = await api.agentDraft(id);
-      setText(draft || "");
+      const { draft: draftText, draft_id } = await api.agentDraft(id);
+      draftIdRef.current = draft_id ?? null;
+      setText(draftText || "");
       ta.current?.focus();
     } catch (e) {
       toast(`生成失败：${errText(e)}`, "error");
@@ -660,7 +802,11 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
             ref={ta}
             rows={1}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              if (!v.trim()) draftIdRef.current = null;
+              setText(v);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();

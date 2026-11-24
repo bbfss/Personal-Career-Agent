@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import re
 import threading
 import time
+import uuid
 from dataclasses import replace
 from typing import Any
 
@@ -328,9 +330,16 @@ def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allow
             result = {"ok": False, "error": "工具执行失败，请重试或联系人工"}
         if log:
             preview = ("执行成功" if result.get("ok") else "执行失败") if private else _preview(result)
-            _event(ctx, contact_id, f"{name}：{preview}",
-                   {"event": "tool", "name": name, "arguments": {} if private else args,
-                    "ok": bool(result.get("ok")), "result": preview})
+            tool_meta: dict[str, Any] = {
+                "event": "tool",
+                "name": name,
+                "arguments": {} if private else args,
+                "ok": bool(result.get("ok")),
+                "result": preview,
+            }
+            if ctx.config.get("turn_id"):
+                tool_meta["turn_id"] = ctx.config["turn_id"]
+            _event(ctx, contact_id, f"{name}：{preview}", tool_meta)
         content = json.dumps(result, ensure_ascii=False, default=str)
         msgs.append({"role": "tool", "tool_call_id": c.get("id", name),
                      "content": content if len(content) <= 6000 else content[:6000] + "…（已截断）"})
@@ -389,6 +398,7 @@ def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[d
 
 # ---- 对外入口 ----
 _active: set[tuple] = set()
+_active_turns: dict[tuple, str] = {}
 _pending: dict[tuple, bool] = {}
 _guard = threading.Lock()
 
@@ -396,6 +406,31 @@ _guard = threading.Lock()
 def turn_active(store, contact_id: str) -> bool:
     with _guard:
         return (store, contact_id) in _active
+
+
+def active_turn_id(store, contact_id: str) -> str | None:
+    with _guard:
+        return _active_turns.get((store, contact_id))
+
+
+def is_turn_active(store, contact_id: str, turn_key: str, message_ids: list[int] | None = None) -> bool:
+    """判断指定轮次是否仍在生成或逐条投递气泡中。"""
+    tid = active_turn_id(store, contact_id)
+    if tid is not None:
+        return tid == turn_key
+    if not turn_active(store, contact_id):
+        return False
+    latest = store.latest_agent_text_message(contact_id) if hasattr(store, "latest_agent_text_message") else None
+    if latest is None:
+        return True
+    if message_ids:
+        return latest["id"] in message_ids
+    return latest.get("meta", {}).get("turn_id") == turn_key
+
+
+def _prompt_sha(messages: list[dict[str, Any]]) -> str:
+    content = str(messages[0].get("content") or "") if messages else ""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
 
 
 def run_turn(ctx: ToolContext, contact_id: str, force: bool = False) -> dict:
@@ -432,14 +467,16 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
     conv = ctx.store.ensure_conversation(contact_id)
     if not force and conv["status"] in ("human", "resolved"):
         return {"ok": True, "skipped": conv["status"]}
+    turn_id = uuid.uuid4().hex[:12]
+    key = (ctx.store, contact_id)
+    with _guard:
+        _active_turns[key] = turn_id
     try:
         staff = staff_of(ctx, contact_id)
         if not force and not staff["enabled"]:
             return {"ok": True, "skipped": "agent_disabled", "agent_id": staff["id"]}
         target = target_of(ctx, staff)
         allowed_skills = {s["id"] for s in skills_for(ctx, staff)}
-        ctx = replace(ctx, config={**ctx.config, "allowed_skills": allowed_skills})
-        ctx = _with_meta(ctx, {"agent_id": staff["id"], **target.meta()})
         tools = tools_for(ctx, staff)
         compacted_summary, compacted_until_id, compacted = _maybe_compact_for_turn(ctx, contact_id, target)
         live_snapshot = profile_snapshot(ctx, contact_id)
@@ -474,20 +511,36 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
             reply_rhythm=rhythm,
         )
         messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
+        prompt_sha = _prompt_sha(messages)
+        turn_meta = {
+            "turn_id": turn_id,
+            "agent_id": staff["id"],
+            "persona_id": staff.get("persona_id"),
+            "persona_version": staff.get("persona_version"),
+            "prompt_sha": prompt_sha,
+            **target.meta(),
+        }
+        ctx = replace(ctx, config={**ctx.config, "allowed_skills": allowed_skills, "turn_id": turn_id})
+        ctx = _with_meta(ctx, turn_meta)
         text, n_calls = _loop(ctx, contact_id, messages, tools, log=True, target=target)
         sent = deliver_text(ctx.channel_for(contact_id), contact_id, text) if text and ctx.turn_current() else []
-        return {"ok": True, "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"]}
+        return {"ok": True, "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"], "turn_id": turn_id}
     except Exception as e:
         error = str(e) if isinstance(e, llm.LLMError) else "AI 回复失败，请重试"
         log.warning("AI 回复失败：%s", type(e).__name__)
         if ctx.turn_current():
             _event(ctx, contact_id, f"AI 回复出错：{error}", {"event": "error", "error": error})
         return {"ok": False, "error": error}
+    finally:
+        with _guard:
+            if _active_turns.get(key) == turn_id:
+                _active_turns.pop(key, None)
 
 
-def draft_reply(ctx: ToolContext, contact_id: str) -> str:
-    """给人工“AI 帮写”：只用只读工具，不写事件、不发送、不触发压缩写库。"""
+def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
+    """给人工“AI 帮写”：只用只读工具，不写事件、不发送、不触发压缩写库；附带模型与人格元数据。"""
     staff = staff_of(ctx, contact_id)
+    target = target_of(ctx, staff)
     allowed_skills = {s["id"] for s in skills_for(ctx, staff)}
     ctx = replace(ctx, contact_id=contact_id, actor="agent", config={**ctx.config, "allowed_skills": allowed_skills})
     tools = tools_for(ctx, staff, read_only=True)
@@ -510,5 +563,19 @@ def draft_reply(ctx: ToolContext, contact_id: str) -> str:
         turn_instruction=DRAFT_TURN_INSTRUCTION,
     )
     messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
-    text, _ = _loop(ctx, contact_id, messages, tools, log=False, target=target_of(ctx, staff))
-    return text
+    text, _ = _loop(ctx, contact_id, messages, tools, log=False, target=target)
+    return {
+        "text": text,
+        "meta": {
+            "agent_id": staff["id"],
+            "persona_id": staff.get("persona_id"),
+            "persona_version": staff.get("persona_version"),
+            "prompt_sha": _prompt_sha(messages),
+            **target.meta(),
+        },
+    }
+
+
+def draft_reply(ctx: ToolContext, contact_id: str) -> str:
+    """给人工“AI 帮写”：只用只读工具，不写事件、不发送、不触发压缩写库。"""
+    return str(draft_reply_with_meta(ctx, contact_id)["text"])

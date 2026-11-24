@@ -29,11 +29,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
-from . import agent_loop, llm
+from . import agent_loop, annotations, llm
 from .channels_adapter import build_channels
 from .embeddings import Embeddings
 from .agent_registry import Staff
-from .store import Store
+from .store import RevisionConflictError, Store
 from .tools import PluginConflict, PluginRegistry, ToolContext, ToolError, call_tool
 from .workspace import Doc, Workspace, coerce, parse_doc
 
@@ -68,13 +68,21 @@ class ContactCreate(BaseModel):
 
 class TextBody(BaseModel):
     text: str
+    draft_id: str | None = None
 
     @model_validator(mode="before")
     @classmethod
     def reject_private_message(cls, body: Any) -> Any:
+        # 拒绝旧版私密请求，防止旧客户端带 private:true 时误发给骑手
         if isinstance(body, dict) and body.get("private", False) is not False:
             raise ValueError("此接口仅用于发送给骑手的消息")
         return body
+
+
+class AnnotationPutBody(BaseModel):
+    edits: list[dict[str, Any]] = []
+    comment: str = ""
+    revision: int | None = None
 
 
 class ReadBody(BaseModel):
@@ -411,7 +419,15 @@ def create_app() -> FastAPI:
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
         c = ctx("human", cid)
-        return c.channel_for(cid).send_text(cid, body.text)
+        sent = c.channel_for(cid).send_text(cid, body.text)
+        if body.draft_id:
+            try:
+                ann = annotations.record_draft_edit(S.store, S.ws, cid, body.draft_id, sent, config=S.config)
+                if ann is not None:
+                    S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+            except Exception:
+                logging.getLogger(__name__).warning("记录草稿改写标注失败（contact_id=%s）", cid, exc_info=True)
+        return sent
 
     @app.get("/api/contacts/{cid}/export")
     def export_messages(cid: str):
@@ -541,9 +557,99 @@ def create_app() -> FastAPI:
         if not agent_loop.target_of(c, agent_loop.staff_of(c, cid)).usable:
             raise HTTPException(503, "LLM 未配置：该员工的模型服务不可用")
         try:
-            return {"draft": agent_loop.draft_reply(c, cid)}
+            draft_res = agent_loop.draft_reply_with_meta(c, cid)
         except llm.LLMError as e:
             raise HTTPException(502, str(e))
+        text = str(draft_res["text"] or "")
+        saved = annotations.create_draft(S.store, S.ws, cid, text, meta=draft_res.get("meta"), config=S.config) if text.strip() else None
+        return {"draft": text, "draft_id": saved["id"] if saved else None}
+
+    # ---- 划词批注与 DPO 导出 ----
+    @app.get("/api/contacts/{cid}/annotations")
+    def list_annotations(cid: str):
+        get_doc(cid)
+        return S.store.annotations(cid)
+
+    @app.put("/api/contacts/{cid}/messages/{mid}/annotation")
+    def put_annotation(cid: str, mid: int, body: AnnotationPutBody):
+        get_doc(cid)
+        try:
+            ann = annotations.save_annotation(
+                S.store,
+                S.ws,
+                cid,
+                mid,
+                edits=body.edits,
+                comment=body.comment,
+                expected_revision=body.revision,
+                config=S.config,
+            )
+        except annotations.AnnotationNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except (annotations.TurnActiveError, RevisionConflictError) as e:
+            raise HTTPException(409, str(e)) from None
+        except annotations.AnnotationValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+        return ann
+
+    @app.delete("/api/annotations/{aid}", status_code=204)
+    def delete_annotation(aid: int):
+        deleted = S.store.delete_annotation(aid)
+        if deleted is None:
+            raise HTTPException(404, f"标注不存在：{aid}")
+        S.store.publish({"type": "annotation", "contact_id": deleted["contact_id"], "deleted": aid})
+
+    @app.get("/api/annotations/export.jsonl")
+    def export_annotations(
+        format: str = Query("trl"),
+        agent_id: str | None = None,
+        persona_id: str | None = None,
+        persona_version: str | None = None,
+        model: str | None = None,
+        lora: str | None = None,
+        source: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        split: str = Query("all"),
+        system: str = Query("sft"),
+        meta: bool = Query(False),
+    ):
+        try:
+            fmt_norm, split_norm, _, _, _, _ = annotations.validate_export_params(
+                fmt=format, split=split, system=system, source=source, since=since, until=until,
+            )
+            records = list(annotations.iter_dpo_records(
+                S.store,
+                fmt=format,
+                agent_id=agent_id,
+                persona_id=persona_id,
+                persona_version=persona_version,
+                model=model,
+                lora=lora,
+                source=source,
+                since=since,
+                until=until,
+                split=split,
+                system=system,
+                include_meta=meta,
+            ))
+        except annotations.AnnotationValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+        def stream():
+            for rec in records:
+                yield json.dumps(rec, ensure_ascii=False) + "\n"
+
+        filename = f"dpo-{fmt_norm}-{split_norm}.jsonl"
+        return StreamingResponse(
+            stream(),
+            media_type="application/x-ndjson",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post("/api/contacts/{cid}/assign")
     def assign(cid: str, body: AssignBody):

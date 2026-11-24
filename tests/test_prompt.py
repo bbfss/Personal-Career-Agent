@@ -746,7 +746,6 @@ def test_store_compaction_migration_and_messages_after(tmp_path):
             "INSERT INTO messages(contact_id, role, kind, text, meta, created_at) VALUES (?,?,?,?,?,?)",
             [
                 ("old-r1", "customer", "text", "老消息1", "{}", 101.0),
-                ("old-r1", "agent", "note", "旧隐藏备注", "{}", 102.0),
                 ("old-r1", "agent", "text", "老消息2", "{}", 103.0),
                 ("old-r1", "customer", "text", "老消息3", "{}", 104.0),
             ],
@@ -817,8 +816,6 @@ def test_context_compaction_helpers_and_injection_guards(tmp_path):
     assert is_dialog_message({"role": "system", "kind": "event", "text": "转人工", "meta": {"event": "handoff"}}) is True
     assert is_dialog_message({"role": "system", "kind": "event", "text": "tool", "meta": {"event": "tool"}}) is False
     assert is_dialog_message({"role": "system", "kind": "event", "text": "err", "meta": {"event": "error"}}) is False
-    assert is_dialog_message({"role": "system", "kind": "event", "text": "note", "meta": {"event": "note"}}) is False
-    assert is_dialog_message({"role": "agent", "kind": "note", "text": "旧备注"}) is False
 
     # 规则预清洗、文件格式、角色标注与超长截断
     long_text = "超长详情" * 150
@@ -982,8 +979,6 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
             if idx <= 12:
                 S.store.add_message(cid, "system", f"tool_{idx}", kind="event", meta={"event": "tool"})
         S.store.add_message(cid, "system", "err_1", kind="event", meta={"event": "error"})
-        S.store.add_message(cid, "system", "note_1", kind="event", meta={"event": "note"})
-        S.store.add_message(cid, "agent", "legacy_note", kind="note")
 
         # 第 28 条对话入库并 run_turn：未满 30 条，0 次压缩调用，动态尾仍带 <contact-profile-update>
         msg28 = S.store.add_message(cid, "customer", "对话28：请问还有名额吗")
@@ -1028,7 +1023,7 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
         assert "对话18：客服解答细节18" in c1_user
         assert "对话19：客服解答细节19" not in c1_user
         assert "对话30" not in c1_user
-        assert "tool_3" not in c1_user and "err_1" not in c1_user and "legacy_note" not in c1_user
+        assert "tool_3" not in c1_user and "err_1" not in c1_user
 
         # 校验 SQLite 持久化状态与 messages 原表一条未删
         cutoff_id_1 = dialog_rows[17]["id"]  # 第 18 条对话

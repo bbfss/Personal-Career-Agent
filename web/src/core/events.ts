@@ -1,6 +1,5 @@
 // SSE 事件总线：订阅 /api/events，断线指数退避重连，回到前台立即重连
 import { apiBase, isMock } from "./api";
-import { isLegacyNote } from "./format";
 import { platform } from "./platform";
 import type { ServerEvent } from "./types";
 
@@ -16,7 +15,6 @@ export function onEvent(fn: Listener) {
 }
 /** 广播一个事件（SSE 到达或本地乐观更新） */
 export function emit(e: ServerEvent) {
-  if (e.type === "message" && isLegacyNote(e.message.kind, e.message.meta)) return;
   listeners.forEach((fn) => {
     try {
       fn(e);

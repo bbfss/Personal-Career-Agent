@@ -6,12 +6,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
+
+log = logging.getLogger(__name__)
+
+
+class RevisionConflictError(RuntimeError):
+    """乐观锁版本号冲突。"""
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
@@ -29,7 +37,7 @@ CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id  TEXT NOT NULL,
   role        TEXT NOT NULL,               -- customer / agent（AI）/ human（人工客服）/ system
-  kind        TEXT NOT NULL DEFAULT 'text',-- text / file / event
+  kind        TEXT NOT NULL DEFAULT 'text',-- text / file / location / event
   text        TEXT NOT NULL DEFAULT '',
   meta        TEXT NOT NULL DEFAULT '{}',  -- JSON：file 路径、工具调用、handoff 原因等
   created_at  REAL NOT NULL
@@ -44,9 +52,36 @@ CREATE TABLE IF NOT EXISTS handoffs (
   created_at  REAL NOT NULL,
   resolved_at REAL
 );
+CREATE TABLE IF NOT EXISTS annotations (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  contact_id      TEXT NOT NULL,
+  turn_key        TEXT NOT NULL,             -- meta.turn_id | legacy:<首条id> | draft:<draft_id>
+  message_ids     TEXT NOT NULL,             -- JSON [int]：本轮气泡（draft_edit 时为人工发出的消息）
+  source          TEXT NOT NULL,             -- selection | message | draft_edit
+  edits           TEXT NOT NULL DEFAULT '[]',-- JSON：人工原始输入（可编辑，未脱敏）
+  comment         TEXT NOT NULL DEFAULT '',  -- 整轮批注
+  has_rewrite     INTEGER NOT NULL DEFAULT 0,
+  dpo_eligible    INTEGER NOT NULL DEFAULT 0,
+  ineligible_reason TEXT,                    -- no_rewrite | same_as_rejected | context_not_user_last | unsafe_text | turn_incomplete
+  sample          TEXT NOT NULL,             -- JSON：脱敏冻结快照，每次编辑时重新生成
+  sample_sha      TEXT NOT NULL,             -- sha(context+chosen)，导出去重用
+  agent_id TEXT, persona_id TEXT, persona_version TEXT,
+  provider TEXT, model TEXT, base_model TEXT, lora TEXT, prompt_sha TEXT,
+  dream_status    TEXT NOT NULL DEFAULT 'pending',
+  dream_run_id    INTEGER,
+  attribution     TEXT,
+  revision        INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL, updated_at REAL NOT NULL, deleted_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_annotation_turn
+  ON annotations(contact_id, turn_key) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_annotation_dream ON annotations(persona_id, dream_status);
+CREATE TABLE IF NOT EXISTS ai_drafts (
+  id TEXT PRIMARY KEY, contact_id TEXT NOT NULL, text TEXT NOT NULL,
+  sample TEXT NOT NULL, last_customer_id INTEGER, meta TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL, consumed_at REAL
+);
 """
-
-VISIBLE_MESSAGES = "kind != 'note' AND (kind != 'event' OR json_extract(meta, '$.event') IS NOT 'note')"
 
 
 class Store:
@@ -66,7 +101,7 @@ class Store:
             self._migrate()
 
     def _migrate(self) -> None:
-        """旧库补列：CREATE TABLE IF NOT EXISTS 不会给已有表加列。"""
+        """旧库补列与按 PRAGMA user_version 执行一次性版本迁移。"""
         cols = {r["name"] for r in self._db.execute("PRAGMA table_info(conversations)")}
         changed = False
         if "agent_id" not in cols:
@@ -82,6 +117,20 @@ class Store:
             self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_until_id INTEGER NOT NULL DEFAULT 0")
             changed = True
         if changed:
+            self._db.commit()
+
+        ver = int(self._db.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if ver < 1:
+            cur = self._db.execute(
+                "DELETE FROM messages WHERE kind='note' OR (kind='event' AND json_extract(meta, '$.event')='note')"
+            )
+            if cur.rowcount:
+                log.info("迁移清理旧内部备注消息 %d 条", cur.rowcount)
+            self._db.execute("PRAGMA user_version = 1")
+            self._db.commit()
+            ver = 1
+        if ver < 2:
+            self._db.execute("PRAGMA user_version = 2")
             self._db.commit()
 
     # ---- 事件 ----
@@ -120,7 +169,7 @@ class Store:
                "COALESCE(m.created_at, c.updated_at) AS updated_at, "
                "m.text AS last_text, m.role AS last_role, m.kind AS last_kind FROM conversations c "
                "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages "
-               "WHERE contact_id=c.contact_id AND kind NOT IN ('event', 'note'))")
+               "WHERE contact_id=c.contact_id AND kind != 'event')")
         args: tuple = ()
         if status:
             sql += " WHERE c.status=?"
@@ -136,10 +185,12 @@ class Store:
         self._control_versions[contact_id] = self.turn_version(contact_id) + 1
 
     def delete_contact(self, contact_id: str) -> None:
+        # 保留已脱敏冻结的 annotations 样本供 DPO 与 Dreaming 溯源，仅清理未使用的临时 ai_drafts
         with self._lock, self._db:
             self._invalidate_turn(contact_id)
             self._db.execute("DELETE FROM handoffs WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM messages WHERE contact_id=?", (contact_id,))
+            self._db.execute("DELETE FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL", (contact_id,))
             self._db.execute("DELETE FROM conversations WHERE contact_id=?", (contact_id,))
 
     # ---- Prompt 静态基线（会话级冻结快照，绝不覆写） ----
@@ -213,10 +264,10 @@ class Store:
     def thread_info(self, contact_id: str) -> tuple[float | None, dict | None]:
         with self._lock:
             first = self._db.execute(
-                f"SELECT created_at FROM messages WHERE contact_id=? AND {VISIBLE_MESSAGES} ORDER BY id LIMIT 1",
+                "SELECT created_at FROM messages WHERE contact_id=? ORDER BY id LIMIT 1",
                 (contact_id,)).fetchone()
             last_ai = self._db.execute(
-                f"SELECT meta FROM messages WHERE contact_id=? AND role='agent' AND {VISIBLE_MESSAGES} ORDER BY id DESC LIMIT 1",
+                "SELECT meta FROM messages WHERE contact_id=? AND role='agent' ORDER BY id DESC LIMIT 1",
                 (contact_id,)).fetchone()
         meta = json.loads(last_ai[0]) if last_ai else {}
         model = {key: meta[key] for key in ("agent_id", "provider", "model", "lora") if meta.get(key)}
@@ -297,7 +348,7 @@ class Store:
 
     def messages(self, contact_id: str, limit: int = 200, before_id: int | None = None,
                  after_id: int | None = None) -> list[dict]:
-        sql, args = f"SELECT * FROM messages WHERE contact_id=? AND {VISIBLE_MESSAGES}", [contact_id]
+        sql, args = "SELECT * FROM messages WHERE contact_id=?", [contact_id]
         if after_id is not None:
             with self._lock:
                 rows = self._db.execute(sql + " AND id>? ORDER BY id LIMIT ?", (*args, after_id, limit)).fetchall()
@@ -310,8 +361,8 @@ class Store:
         return [self._row(r) for r in reversed(rows)]
 
     def messages_after(self, contact_id: str, after_id: int = 0, limit: int | None = None) -> list[dict]:
-        """按 id ASC 返回 id > after_id 的可见消息；若传入 limit 则取最新 limit 条并保持升序。"""
-        sql = f"SELECT * FROM messages WHERE contact_id=? AND {VISIBLE_MESSAGES} AND id>?"
+        """按 id ASC 返回 id > after_id 的消息；若传入 limit 则取最新 limit 条并保持升序。"""
+        sql = "SELECT * FROM messages WHERE contact_id=? AND id>?"
         args: tuple[Any, ...] = (contact_id, int(after_id or 0))
         with self._lock:
             if limit is None:
@@ -321,6 +372,45 @@ class Store:
                 return []
             rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, int(limit))).fetchall()
             return [self._row(r) for r in reversed(rows)]
+
+    def message(self, message_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM messages WHERE id=?", (int(message_id),)).fetchone()
+        return self._row(row) if row else None
+
+    def all_messages(self, contact_id: str, *, before_id: int | None = None) -> list[dict]:
+        sql = "SELECT * FROM messages WHERE contact_id=?"
+        args: list[Any] = [contact_id]
+        if before_id is not None:
+            sql += " AND id<?"
+            args.append(int(before_id))
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id ASC", args).fetchall()
+        return [self._row(r) for r in rows]
+
+    def messages_by_turn(self, contact_id: str, turn_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM messages WHERE contact_id=? AND json_extract(meta, '$.turn_id')=? ORDER BY id ASC",
+                (contact_id, turn_id),
+            ).fetchall()
+        return [self._row(r) for r in rows]
+
+    def latest_customer_message_id(self, contact_id: str) -> int | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT MAX(id) FROM messages WHERE contact_id=? AND role='customer'",
+                (contact_id,),
+            ).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+
+    def latest_agent_text_message(self, contact_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM messages WHERE contact_id=? AND role='agent' AND kind='text' ORDER BY id DESC LIMIT 1",
+                (contact_id,),
+            ).fetchone()
+        return self._row(row) if row else None
 
     def search_messages(self, query: str, contact_id: str | None = None, limit: int = 20) -> list[dict]:
         """按关键词（空格分隔，全部命中）搜索文字消息，新到旧。"""
@@ -373,6 +463,221 @@ class Store:
             self._db.commit()
             if n:
                 self.publish({"type": "handoff", "contact_id": contact_id, "resolved": True})
+
+    # ---- 标注与 AI 草稿 ----
+    @staticmethod
+    def _annotation_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["message_ids"] = json.loads(d.get("message_ids") or "[]")
+        d["edits"] = json.loads(d.get("edits") or "[]")
+        d["sample"] = json.loads(d.get("sample") or "{}")
+        d["attribution"] = json.loads(d["attribution"]) if d.get("attribution") else None
+        d["has_rewrite"] = bool(d.get("has_rewrite"))
+        d["dpo_eligible"] = bool(d.get("dpo_eligible"))
+        return d
+
+    def annotations(self, contact_id: str, *, include_deleted: bool = False) -> list[dict]:
+        sql = "SELECT * FROM annotations WHERE contact_id=?"
+        if not include_deleted:
+            sql += " AND deleted_at IS NULL"
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id ASC", (contact_id,)).fetchall()
+        return [self._annotation_row(r) for r in rows]
+
+    def annotation(self, annotation_id: int, *, include_deleted: bool = False) -> dict | None:
+        sql = "SELECT * FROM annotations WHERE id=?"
+        if not include_deleted:
+            sql += " AND deleted_at IS NULL"
+        with self._lock:
+            row = self._db.execute(sql, (int(annotation_id),)).fetchone()
+        return self._annotation_row(row) if row else None
+
+    def annotation_by_turn(self, contact_id: str, turn_key: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM annotations WHERE contact_id=? AND turn_key=? AND deleted_at IS NULL",
+                (contact_id, turn_key),
+            ).fetchone()
+        return self._annotation_row(row) if row else None
+
+    def upsert_annotation(self, data: dict[str, Any], *, expected_revision: int | None = None) -> dict:
+        now = time.time()
+        message_ids_json = json.dumps(data["message_ids"], ensure_ascii=False)
+        edits_json = json.dumps(data.get("edits") or [], ensure_ascii=False)
+        sample_json = json.dumps(data["sample"], ensure_ascii=False)
+        comment = str(data.get("comment") or "")
+        has_rewrite = 1 if data.get("has_rewrite") else 0
+        dpo_eligible = 1 if data.get("dpo_eligible") else 0
+        ineligible_reason = data.get("ineligible_reason")
+        with self._lock:
+            existing_row = self._db.execute(
+                "SELECT * FROM annotations WHERE contact_id=? AND turn_key=? AND deleted_at IS NULL",
+                (data["contact_id"], data["turn_key"]),
+            ).fetchone()
+            if existing_row is not None:
+                existing = self._annotation_row(existing_row)
+                if expected_revision is not None and existing["revision"] != expected_revision:
+                    raise RevisionConflictError("标注已被更新，请刷新后重试")
+                content_changed = (
+                    existing["edits"] != (data.get("edits") or [])
+                    or existing["comment"] != comment
+                    or existing["sample_sha"] != data["sample_sha"]
+                    or existing["has_rewrite"] != bool(has_rewrite)
+                    or existing["dpo_eligible"] != bool(dpo_eligible)
+                )
+                dream_status = "pending" if content_changed else existing["dream_status"]
+                dream_run_id = None if content_changed else existing["dream_run_id"]
+                attribution = None if content_changed else existing_row["attribution"]
+                new_rev = existing["revision"] + 1
+                self._db.execute(
+                    """UPDATE annotations SET
+                        message_ids=?, source=?, edits=?, comment=?, has_rewrite=?,
+                        dpo_eligible=?, ineligible_reason=?, sample=?, sample_sha=?,
+                        agent_id=?, persona_id=?, persona_version=?, provider=?,
+                        model=?, base_model=?, lora=?, prompt_sha=?,
+                        dream_status=?, dream_run_id=?, attribution=?,
+                        revision=?, updated_at=?
+                       WHERE id=?""",
+                    (
+                        message_ids_json, data["source"], edits_json, comment, has_rewrite,
+                        dpo_eligible, ineligible_reason, sample_json, data["sample_sha"],
+                        data.get("agent_id"), data.get("persona_id"), data.get("persona_version"),
+                        data.get("provider"), data.get("model"), data.get("base_model"),
+                        data.get("lora"), data.get("prompt_sha"),
+                        dream_status, dream_run_id, attribution,
+                        new_rev, now, existing["id"],
+                    ),
+                )
+                self._db.commit()
+                row = self._db.execute("SELECT * FROM annotations WHERE id=?", (existing["id"],)).fetchone()
+                return self._annotation_row(row)
+
+            if expected_revision is not None and expected_revision != 0:
+                raise RevisionConflictError("标注已被更新或删除，请刷新后重试")
+            cur = self._db.execute(
+                """INSERT INTO annotations(
+                    contact_id, turn_key, message_ids, source, edits, comment,
+                    has_rewrite, dpo_eligible, ineligible_reason, sample, sample_sha,
+                    agent_id, persona_id, persona_version, provider, model, base_model, lora, prompt_sha,
+                    dream_status, revision, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,?,?)""",
+                (
+                    data["contact_id"], data["turn_key"], message_ids_json, data["source"],
+                    edits_json, comment, has_rewrite, dpo_eligible, ineligible_reason,
+                    sample_json, data["sample_sha"],
+                    data.get("agent_id"), data.get("persona_id"), data.get("persona_version"),
+                    data.get("provider"), data.get("model"), data.get("base_model"),
+                    data.get("lora"), data.get("prompt_sha"), now, now,
+                ),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
+            return self._annotation_row(row)
+
+    def delete_annotation(self, annotation_id: int) -> dict | None:
+        now = time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM annotations WHERE id=? AND deleted_at IS NULL",
+                (int(annotation_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            self._db.execute(
+                "UPDATE annotations SET deleted_at=?, updated_at=? WHERE id=?",
+                (now, now, int(annotation_id)),
+            )
+            self._db.commit()
+            updated = self._db.execute("SELECT * FROM annotations WHERE id=?", (int(annotation_id),)).fetchone()
+            return self._annotation_row(updated)
+
+    def query_dpo_annotations(
+        self,
+        *,
+        agent_id: str | None = None,
+        persona_id: str | None = None,
+        persona_version: str | None = None,
+        model: str | None = None,
+        lora: str | None = None,
+        source: str | None = None,
+        since: float | None = None,
+        until: float | None = None,
+    ) -> list[dict]:
+        sql = "SELECT * FROM annotations WHERE dpo_eligible=1 AND deleted_at IS NULL"
+        args: list[Any] = []
+        for col, val in (
+            ("agent_id", agent_id),
+            ("persona_id", persona_id),
+            ("persona_version", persona_version),
+            ("model", model),
+            ("lora", lora),
+            ("source", source),
+        ):
+            if val:
+                sql += f" AND {col}=?"
+                args.append(val)
+        if since is not None:
+            sql += " AND updated_at>=?"
+            args.append(float(since))
+        if until is not None:
+            sql += " AND updated_at<=?"
+            args.append(float(until))
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id ASC", args).fetchall()
+        return [self._annotation_row(r) for r in rows]
+
+    def save_draft(
+        self,
+        draft_id: str,
+        contact_id: str,
+        text: str,
+        sample: dict[str, Any],
+        last_customer_id: int | None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict:
+        now = time.time()
+        expire_before = now - 7 * 86400
+        with self._lock:
+            self._db.execute("DELETE FROM ai_drafts WHERE consumed_at IS NULL AND created_at<?", (expire_before,))
+            self._db.execute(
+                "INSERT INTO ai_drafts(id, contact_id, text, sample, last_customer_id, meta, created_at) VALUES (?,?,?,?,?,?,?)",
+                (
+                    draft_id, contact_id, text,
+                    json.dumps(sample, ensure_ascii=False),
+                    last_customer_id,
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row)
+
+    def get_draft(self, draft_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row) if row else None
+
+    def consume_draft(self, draft_id: str, contact_id: str) -> dict | None:
+        now = time.time()
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE ai_drafts SET consumed_at=? WHERE id=? AND contact_id=? AND consumed_at IS NULL",
+                (now, draft_id, contact_id),
+            )
+            if cur.rowcount != 1:
+                self._db.commit()
+                return None
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row) if row else None
+
+    @staticmethod
+    def _draft_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["sample"] = json.loads(d.get("sample") or "{}")
+        d["meta"] = json.loads(d.get("meta") or "{}")
+        return d
 
     @staticmethod
     def _row(row: sqlite3.Row) -> dict:

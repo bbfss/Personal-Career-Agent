@@ -271,3 +271,19 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .chat-header .btn-ghost { padding-inline: 4px; }
   .chat-header .btn-ghost span { max-width: 70px; }
 }
+
+/* 划词批注高亮（CSS Custom Highlight API + 降级虚线下划线） */
+::highlight(annot) {
+  background-color: rgb(var(--primary) / 0.14);
+  text-decoration: underline;
+  text-decoration-color: rgb(var(--primary) / 0.72);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+::highlight(annot-active) {
+  background-color: rgb(var(--primary) / 0.22);
+}
+.annot-fallback {
+  text-decoration: underline dashed rgb(var(--primary) / 0.65);
+  text-underline-offset: 3px;
+}

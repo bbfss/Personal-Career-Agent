@@ -125,12 +125,74 @@ export interface ToolDef {
 
 export interface ToolResult { ok: boolean; result?: unknown; error?: string }
 
+export type DpoFormat = "trl" | "llamafactory" | "mlx";
+export type AnnotationSource = "selection" | "message" | "draft_edit";
+
+export interface AnnotationSpanEdit {
+  message_id: number;
+  start: number;
+  end: number;
+  quote: string;
+  replacement: string | null;
+  comment?: string | null;
+}
+
+export interface AnnotationTurnEdit {
+  message_id: null;
+  bubbles: string[];
+  comment?: string | null;
+}
+
+export type AnnotationEdit = AnnotationSpanEdit | AnnotationTurnEdit;
+
+export interface AnnotationSample {
+  v: number;
+  context: { role: string; content: string }[];
+  rejected: string;
+  chosen: string | null;
+  comment?: string;
+  edit_ratio: number;
+  tool_trace: { name: string; arguments: Record<string, unknown>; ok: boolean; result?: unknown }[];
+  redaction: Record<string, number>;
+}
+
+export interface Annotation {
+  id: number;
+  contact_id: string;
+  turn_key: string;
+  message_ids: number[];
+  source: AnnotationSource;
+  edits: AnnotationEdit[];
+  comment: string;
+  has_rewrite: boolean;
+  dpo_eligible: boolean;
+  ineligible_reason: string | null;
+  sample: AnnotationSample;
+  sample_sha: string;
+  agent_id: string | null;
+  persona_id: string | null;
+  persona_version: string | null;
+  provider: string | null;
+  model: string | null;
+  base_model: string | null;
+  lora: string | null;
+  prompt_sha: string | null;
+  dream_status: string;
+  dream_run_id: number | null;
+  attribution: Record<string, unknown> | null;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
 export type ServerEvent =
   | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
   | { type: "persona"; persona_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }
   | { type: "skill"; skill_id: string; deleted?: boolean; contact_id?: never }
   | { type: "message"; message: Message; unread?: number }
+  | { type: "annotation"; contact_id: string; annotation?: Annotation; deleted?: number }
   | { type: "agent_turn"; contact_id: string; active: boolean }
   | { type: "conversation"; contact_id: string; status?: ConvStatus; unread?: number; agent_id?: string | null; [k: string]: unknown }
   /** 新建转人工带 handoff；人工切换会话状态后后端关闭全部未处理请求，发 resolved: true */

@@ -3,6 +3,8 @@ import {
   ApiError,
   emit,
   installMock,
+  type Annotation,
+  type AnnotationEdit,
   type Contact,
   type Agent,
   type ModelService,
@@ -43,8 +45,11 @@ const schema: FieldSpec[] = [
 type Rec = { meta: Record<string, any>; body: string; status: ConvStatus; unread: number; updated_at: number; handoffs: Contact["handoffs"] };
 const contacts = new Map<string, Rec>();
 const messages: Message[] = [];
+const mockAnnotations: Annotation[] = [];
+const mockDrafts = new Map<string, { id: string; contact_id: string; text: string; consumed: boolean }>();
 let mid = 1;
 let hid = 1;
+let annId = 1;
 
 function convRow(id: string, c: Rec) {
   const last = [...messages].reverse().find((x) => x.contact_id === id && x.kind !== "event");
@@ -620,7 +625,46 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/messages$/))) {
     const id = decodeURIComponent(m[1]);
     if (method === "POST") {
-      return String(body.text).split(/\n+/).filter(Boolean).map((t) => push({ contact_id: id, role: "human", kind: "text", text: t, meta: {} }));
+      const sent = String(body.text).split(/\n+/).filter(Boolean).map((t) => push({ contact_id: id, role: "human", kind: "text", text: t, meta: {} }));
+      if (body.draft_id) {
+        const d = mockDrafts.get(String(body.draft_id));
+        if (d && !d.consumed && d.contact_id === id && d.text.trim() !== String(body.text).trim()) {
+          d.consumed = true;
+          const ts = now();
+          const ann: Annotation = {
+            id: annId++,
+            contact_id: id,
+            turn_key: `draft:${d.id}`,
+            message_ids: sent.map((x) => x.id),
+            source: "draft_edit",
+            edits: [{ message_id: null, bubbles: sent.map((x) => x.text), comment: null }],
+            comment: "",
+            has_rewrite: true,
+            dpo_eligible: true,
+            ineligible_reason: null,
+            sample: { v: 1, context: [], rejected: d.text, chosen: sent.map((x) => x.text).join("<sep>"), edit_ratio: 0.3, tool_trace: [], redaction: {} },
+            sample_sha: `mock-${d.id}`,
+            agent_id: assigned(id),
+            persona_id: assigned(id),
+            persona_version: "v0",
+            provider: "local",
+            model: "Qwen3-8B",
+            base_model: "Qwen3-8B",
+            lora: null,
+            prompt_sha: "mock00000000",
+            dream_status: "pending",
+            dream_run_id: null,
+            attribution: null,
+            revision: 1,
+            created_at: ts,
+            updated_at: ts,
+            deleted_at: null,
+          };
+          mockAnnotations.push(ann);
+          emit({ type: "annotation", contact_id: id, annotation: structuredClone(ann) });
+        }
+      }
+      return sent;
     }
     const c = contacts.get(id);
     if (c?.unread && !q.has("before_id")) {
@@ -671,9 +715,90 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     if (c.status !== "bot") setTimeout(() => push({ contact_id: decodeURIComponent(m![1]), role: "agent", kind: "text", text: "您好，我是招聘助手，有什么可以帮您？", meta: {} }), 400);
     return { ok: true };
   }
-  if (p.match(/\/agent\/draft$/)) {
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/annotations$/)) && method === "GET") {
+    const id = decodeURIComponent(m[1]);
+    return structuredClone(mockAnnotations.filter((a) => a.contact_id === id && !a.deleted_at));
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/messages\/(\d+)\/annotation$/)) && method === "PUT") {
+    const cid = decodeURIComponent(m[1]);
+    const targetId = Number(m[2]);
+    const msgObj = messages.find((x) => x.id === targetId && x.contact_id === cid);
+    if (!msgObj) throw new ApiError(404, "消息不存在");
+    if (msgObj.role !== "agent" || msgObj.kind !== "text") throw new ApiError(422, "只能标注 AI 的文字回复");
+    const turnKey = String(msgObj.meta?.turn_id || `legacy:${msgObj.id}`);
+    const edits: AnnotationEdit[] = Array.isArray(body.edits) ? body.edits : [];
+    const comment = String(body.comment || "").trim();
+    const hasRewrite = edits.some((e) => e.message_id === null || e.replacement !== null);
+    const ts = now();
+    const idx = mockAnnotations.findIndex((a) => a.contact_id === cid && a.turn_key === turnKey && !a.deleted_at);
+    if (idx >= 0) {
+      const cur = mockAnnotations[idx];
+      if (body.revision !== undefined && body.revision !== null && cur.revision !== body.revision) {
+        throw new ApiError(409, "标注已被更新，请刷新后重试");
+      }
+      const updated: Annotation = {
+        ...cur,
+        source: edits.some((e) => e.message_id !== null) ? "selection" : "message",
+        edits,
+        comment,
+        has_rewrite: hasRewrite,
+        dpo_eligible: hasRewrite,
+        ineligible_reason: hasRewrite ? null : "no_rewrite",
+        revision: cur.revision + 1,
+        updated_at: ts,
+      };
+      mockAnnotations[idx] = updated;
+      emit({ type: "annotation", contact_id: cid, annotation: structuredClone(updated) });
+      return structuredClone(updated);
+    }
+    const created: Annotation = {
+      id: annId++,
+      contact_id: cid,
+      turn_key: turnKey,
+      message_ids: [msgObj.id],
+      source: edits.some((e) => e.message_id !== null) ? "selection" : "message",
+      edits,
+      comment,
+      has_rewrite: hasRewrite,
+      dpo_eligible: hasRewrite,
+      ineligible_reason: hasRewrite ? null : "no_rewrite",
+      sample: { v: 1, context: [], rejected: msgObj.text, chosen: hasRewrite ? msgObj.text : null, edit_ratio: hasRewrite ? 0.2 : 0, tool_trace: [], redaction: {} },
+      sample_sha: `mock-${turnKey}`,
+      agent_id: assigned(cid),
+      persona_id: assigned(cid),
+      persona_version: "v0",
+      provider: "local",
+      model: "Qwen3-8B",
+      base_model: "Qwen3-8B",
+      lora: null,
+      prompt_sha: "mock00000000",
+      dream_status: "pending",
+      dream_run_id: null,
+      attribution: null,
+      revision: 1,
+      created_at: ts,
+      updated_at: ts,
+      deleted_at: null,
+    };
+    mockAnnotations.push(created);
+    emit({ type: "annotation", contact_id: cid, annotation: structuredClone(created) });
+    return structuredClone(created);
+  }
+  if ((m = p.match(/^\/api\/annotations\/(\d+)$/)) && method === "DELETE") {
+    const aid = Number(m[1]);
+    const item = mockAnnotations.find((a) => a.id === aid && !a.deleted_at);
+    if (!item) throw new ApiError(404, "标注不存在");
+    item.deleted_at = now();
+    emit({ type: "annotation", contact_id: item.contact_id, deleted: aid });
+    return null;
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/agent\/draft$/))) {
     await wait(500);
-    return { draft: "您好！这边预支工资需要站长审批，我已经帮您转给站长，稍后会有专人联系您，请保持电话畅通。" };
+    const cid = decodeURIComponent(m[1]);
+    const draft = "您好！这边预支工资需要站长审批，我已经帮您转给站长，稍后会有专人联系您，请保持电话畅通。";
+    const draftId = `d-${crypto.randomUUID().slice(0, 8)}`;
+    mockDrafts.set(draftId, { id: draftId, contact_id: cid, text: draft, consumed: false });
+    return { draft, draft_id: draftId };
   }
   if (p === "/api/inbound") {
     let id = body.contact_id;

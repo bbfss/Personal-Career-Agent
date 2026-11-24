@@ -29,13 +29,28 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 
 class Redactor:
-    def __init__(self, names: Iterable[str] = (), blocked_words: Iterable[str] = ()):
+    def __init__(
+        self,
+        names: Iterable[str] = (),
+        blocked_words: Iterable[str] = (),
+        allow: Iterable[str] = (),
+    ):
         names = sorted({n.strip() for n in names if n and len(n.strip()) >= 2}, key=len, reverse=True)
         self._names = re.compile("|".join(map(re.escape, names))) if names else None
+        allow_list = sorted({a.strip() for a in allow if a and a.strip()}, key=len, reverse=True)
+        self._allow = re.compile("|".join(map(re.escape, allow_list))) if allow_list else None
         self.blocked_words = [w for w in blocked_words if w]
         self.counts: dict[str, int] = {}
 
     def _redact_bubble(self, text: str) -> str:
+        protected: list[str] = []
+        if self._allow:
+            def _stash(match: re.Match[str]) -> str:
+                token = f"\ue000{len(protected)}\ue001"
+                protected.append(match.group(0))
+                return token
+
+            text = self._allow.sub(_stash, text)
         for placeholder, pattern in _PATTERNS:
             text, n = pattern.subn(placeholder, text)
             if n:
@@ -44,6 +59,9 @@ class Redactor:
             text, n = self._names.subn("<姓名>", text)
             if n:
                 self.counts["<姓名>"] = self.counts.get("<姓名>", 0) + n
+        if protected:
+            for idx, original in enumerate(protected):
+                text = text.replace(f"\ue000{idx}\ue001", original)
         return text
 
     def __call__(self, text: str) -> str:

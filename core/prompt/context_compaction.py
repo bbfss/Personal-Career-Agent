@@ -75,19 +75,17 @@ def is_dialog_message(row: dict[str, Any]) -> bool:
     """与 agent_loop.history() 同口径判定消息是否计入对话条数。
 
     计入：customer / agent / human 消息，以及 role == "system" 且 meta.event == "handoff" 的转人工记录；
-    过滤：tool / error / note 事件与 kind == "note" 旧备注，避免工具调用等系统事件误抬高条数。
+    过滤：tool / error 等系统事件，避免工具调用等系统事件误抬高条数。
     """
     if not isinstance(row, dict):
         return False
     kind = row.get("kind") or "text"
-    if kind == "note":
-        return False
     role = row.get("role")
     meta = _row_meta(row)
     if role == "system":
         return meta.get("event") == "handoff"
     if role in ("customer", "agent", "human"):
-        if kind == "event" and meta.get("event") in ("tool", "error", "note"):
+        if kind == "event" and meta.get("event") in ("tool", "error"):
             return False
         return True
     return False

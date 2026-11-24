@@ -3,6 +3,7 @@ import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Drama, Plus } from "l
 import { api, emit, type Agent, type AgentModel, type AgentSummary, type EmbeddingService, type ModelKind, type ModelService, type ModelTest, type Persona, type PersonaSummary, type Plugin, type SkillSummary } from "../core";
 import { CHANNELS, usePlugins, useSkills } from "../management";
 import { Avatar, cx, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast } from "../ui";
+import { DpoExportControl } from "./Annotate";
 import { Field } from "./Inbox";
 
 const emptyAgent: Agent = {
@@ -268,6 +269,10 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
               ))}
             </div>
           </section>
+          {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
+            <h2>DPO 偏好数据</h2>
+            <DpoExportControl agentId={id} />
+          </section>}
           {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
             <h2>删除员工</h2>
             <button type="button" className="btn-outline text-danger" disabled={busy || !!saved?.default} onClick={() => setRemove(true)}>{saved?.default ? "默认员工不可删除" : "删除员工"}</button>

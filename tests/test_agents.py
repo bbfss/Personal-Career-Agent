@@ -155,8 +155,17 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     assert "<contact-profile-update>" not in call["messages"][-1]["content"]
     ai = [m for m in client.get("/api/contacts/demo-r003/messages").json() if m["role"] == "agent"]
     assert [m["text"] for m in ai] == ["收到", "我帮你查一下"]
-    assert ai[0]["meta"] == {"agent_id": "laozhan", "provider": "vllm-local", "model": "rider-aftersales-v1",
-                             "base_model": "Qwen/Qwen2.5-7B-Instruct", "lora": "rider-aftersales-v1"}
+    assert ai[0]["meta"]["turn_id"] == res["turn_id"] == ai[1]["meta"]["turn_id"]
+    assert len(ai[0]["meta"]["prompt_sha"]) == 12
+    assert {k: ai[0]["meta"][k] for k in ("agent_id", "persona_id", "persona_version", "provider", "model", "base_model", "lora")} == {
+        "agent_id": "laozhan",
+        "persona_id": "laozhan",
+        "persona_version": "v0",
+        "provider": "vllm-local",
+        "model": "rider-aftersales-v1",
+        "base_model": "Qwen/Qwen2.5-7B-Instruct",
+        "lora": "rider-aftersales-v1",
+    }
 
     # 小骑：工具不限
     agent_loop.run_turn(ctx_of(client, "demo-r001"), "demo-r001", force=True)

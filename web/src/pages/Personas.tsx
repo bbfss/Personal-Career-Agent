@@ -3,6 +3,7 @@ import { ArrowLeft, Drama, Plus, Search, X } from "lucide-react";
 import { api, emit, type Persona, type PersonaSummary } from "../core";
 import { Avatar, cx, Empty, errText, go, href, Markdown, Modal, Spinner, toast, useMedia } from "../ui";
 import { PersonaPicker } from "./Agents";
+import { DpoExportControl } from "./Annotate";
 import { Field } from "./Inbox";
 
 // 路由：#/personas/<id> 或 #/personas/<id>@<版本>，#/personas/new 新建
@@ -244,6 +245,10 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
           <h2>人设和规则 · <span className="font-mono">{ver}</span></h2>
           <PromptEditor label="人设" text={draft.persona} onChange={(t) => setDraft((d) => ({ ...d, persona: t }))} />
           <PromptEditor label="接待规则" text={draft.playbook} onChange={(t) => setDraft((d) => ({ ...d, playbook: t }))} />
+        </section>
+        <section className="flex-row flex-wrap items-center justify-between gap-3">
+          <h2>DPO 偏好数据</h2>
+          <DpoExportControl personaId={id} />
         </section>
         <section className="flex-row flex-wrap items-center justify-between gap-3">
           <h2>删除人格</h2>

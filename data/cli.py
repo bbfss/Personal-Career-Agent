@@ -24,6 +24,15 @@ from collections import Counter
 from pathlib import Path
 
 from core.agent_registry import Staff, next_version, valid_agent_id
+from core.annotations import (
+    ANNOTATION_SOURCES,
+    DPO_FORMATS,
+    DPO_SPLITS,
+    DPO_SYSTEMS,
+    AnnotationValidationError,
+    iter_dpo_records,
+)
+from core.store import Store
 
 from . import persona
 from .ingest import (
@@ -67,7 +76,66 @@ def cap_per_conversation(samples: list[dict], cap: int, seed: int = 0) -> list[d
     return sorted(kept, key=lambda s: (s["conversation_id"], s["time"]))
 
 
+def _main_export_dpo(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python -m data.cli export-dpo",
+        description="从会话库导出已脱敏且通过门禁的 DPO 偏好对 JSONL（支持 TRL / LLaMA-Factory / MLX）。",
+    )
+    ap.add_argument("--db", default=os.environ.get("PCA_DB", "data/console.db"), help="SQLite 会话库路径")
+    ap.add_argument("--out", "-o", help="输出 .jsonl 文件路径（省略或传 - 则输出到标准输出）")
+    ap.add_argument("--format", dest="fmt", choices=DPO_FORMATS, default="trl", help="导出格式（默认 trl）")
+    ap.add_argument("--split", choices=DPO_SPLITS, default="all", help="数据集切分（默认 all）")
+    ap.add_argument("--system", choices=DPO_SYSTEMS, default="sft", help="是否注入 SFT system 提示词（默认 sft）")
+    ap.add_argument("--meta", action="store_true", help="每条记录附加旁路元信息 meta")
+    ap.add_argument("--agent", "--agent-id", dest="agent_id", help="按 AI 员工 ID 筛选")
+    ap.add_argument("--persona", "--persona-id", dest="persona_id", help="按人格 ID 筛选")
+    ap.add_argument("--persona-version", help="按人格版本筛选")
+    ap.add_argument("--model", help="按模型名筛选")
+    ap.add_argument("--lora", help="按 LoRA 名筛选")
+    ap.add_argument("--source", choices=ANNOTATION_SOURCES, help="按标注来源筛选")
+    ap.add_argument("--since", help="起始时间（Unix 时间戳或 ISO 日期时间）")
+    ap.add_argument("--until", help="截止时间（Unix 时间戳或 ISO 日期时间）")
+    args = ap.parse_args(argv)
+
+    store = Store(args.db)
+    try:
+        rows = list(iter_dpo_records(
+            store,
+            fmt=args.fmt,
+            agent_id=args.agent_id,
+            persona_id=args.persona_id,
+            persona_version=args.persona_version,
+            model=args.model,
+            lora=args.lora,
+            source=args.source,
+            since=args.since,
+            until=args.until,
+            split=args.split,
+            system=args.system,
+            include_meta=args.meta,
+        ))
+    except AnnotationValidationError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    finally:
+        store._db.close()
+
+    if not args.out or args.out == "-":
+        for r in rows:
+            sys.stdout.write(json.dumps(r, ensure_ascii=False) + "\n")
+    else:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_jsonl(out_path, rows)
+        print(f"已导出 {len(rows)} 条 DPO 样本（format={args.fmt}, split={args.split}）→ {out_path}", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "export-dpo":
+        return _main_export_dpo(raw_argv[1:])
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", required=True, help="聊天导出文件或目录")
     ap.add_argument("--agent", help="绑定的 AI 员工 ID（传入或省略 --out 时启用 vN 版本化双目录发布）")
