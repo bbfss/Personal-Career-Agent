@@ -46,6 +46,14 @@ export interface Contact {
   last_ai?: { agent_id?: string; provider?: string; model?: string; lora?: string } | null;
 }
 
+export interface BoardRow extends ConversationItem {
+  meta: Record<string, unknown>;
+  handoff: Pick<Handoff, "reason" | "urgency" | "created_at"> | null;
+  salary: string | null;
+}
+
+export interface Board { schema: FieldSpec[]; rows: BoardRow[] }
+
 export interface FileMeta { path: string; name: string; size: number; url: string }
 
 export interface Message {

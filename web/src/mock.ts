@@ -46,6 +46,25 @@ const messages: Message[] = [];
 let mid = 1;
 let hid = 1;
 
+function convRow(id: string, c: Rec) {
+  const last = [...messages].reverse().find((x) => x.contact_id === id && x.kind !== "event");
+  return {
+    contact_id: id,
+    agent_id: assigned(id),
+    name: c.meta.name,
+    stage: c.meta.stage,
+    channel: c.meta.channel,
+    status: c.status,
+    unread: c.unread,
+    updated_at: c.updated_at,
+    last_text: last?.kind === "file" ? `[文件] ${last.meta.name}` : last?.text ?? "",
+    last_role: last?.role ?? null,
+    last_kind: last?.kind ?? null,
+    open_handoff: c.handoffs.length > 0,
+    tags: c.meta.tags,
+  };
+}
+
 function addContact(meta: Record<string, any>, status: ConvStatus, unread = 0) {
   contacts.set(meta.id, {
     meta: { tags: [], has_ebike: false, health_cert: false, ...meta },
@@ -556,25 +575,19 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     return [...contacts.entries()]
       .filter(([, c]) => !st || c.status === st)
       .filter(([, c]) => !kw || JSON.stringify(c.meta).includes(kw))
-      .map(([id, c]) => {
-        const last = [...messages].reverse().find((x) => x.contact_id === id && x.kind !== "event");
-        return {
-          contact_id: id,
-          agent_id: assigned(id),
-          name: c.meta.name,
-          stage: c.meta.stage,
-          channel: c.meta.channel,
-          status: c.status,
-          unread: c.unread,
-          updated_at: c.updated_at,
-          last_text: last?.kind === "file" ? `[文件] ${last.meta.name}` : last?.text ?? "",
-          last_role: last?.role ?? null,
-          last_kind: last?.kind ?? null,
-          open_handoff: c.handoffs.length > 0,
-          tags: c.meta.tags,
-        };
-      })
+      .map(([id, c]) => convRow(id, c))
       .sort((a, b) => b.updated_at - a.updated_at);
+  }
+  if (p === "/api/board") {
+    const salaryFor = (want: string) => (want && jobs.find((j) => j.id === want || j.title === want || j.title.includes(want))?.salary) || null;
+    return {
+      schema,
+      rows: [...contacts.entries()].map(([id, c]) => {
+        const h = c.handoffs[c.handoffs.length - 1];
+        return { ...convRow(id, c), meta: c.meta, handoff: h ? { reason: h.reason, urgency: h.urgency, created_at: h.created_at } : null,
+          salary: salaryFor(String(c.meta.intended_job ?? "")) };
+      }).sort((a, b) => b.updated_at - a.updated_at),
+    };
   }
   if (p === "/api/contacts" && method === "POST") {
     const id = `c${String(contacts.size + 1).padStart(3, "0")}`;

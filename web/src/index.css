@@ -159,8 +159,29 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .boss-quote { @apply mb-3 line-clamp-3 border-l-2 border-line pl-2.5 text-[13px] text-muted; }
   .boss-chip { @apply h-7 rounded-full border border-line px-2.5 text-[12px] text-muted transition-colors hover:bg-hover hover:text-fg; }
   .boss-chip-on { @apply border-fg bg-fg text-panel hover:bg-fg hover:text-panel; }
-  .boss-card { @apply flex flex-col gap-1 rounded-lg border border-line bg-panel px-3 py-2.5 transition-colors hover:border-faint/50; }
-  .boss-card-warn { @apply border-warn/40; }
+  .view-tab { @apply -mb-px flex h-9 items-center gap-1.5 border-b-2 border-transparent px-2 text-[13px] text-muted transition-colors hover:text-fg; }
+  .view-tab-on { @apply border-fg font-medium text-fg; }
+  .tool-btn { @apply flex h-7 items-center rounded-md px-2 text-[12.5px] text-muted transition-colors hover:bg-hover focus-within:bg-hover; }
+  select.tool-btn { @apply cursor-pointer bg-transparent pr-6; }
+  .db-table { @apply table-fixed border-separate border-spacing-0 text-[13px]; }
+  .db-table th { @apply sticky top-0 z-10 h-9 border-b border-r border-line bg-panel px-2 text-left font-normal text-faint last:border-r-0; }
+  .db-th { @apply flex items-center gap-1.5 truncate text-[12.5px]; }
+  .db-th svg { @apply shrink-0 opacity-70; }
+  .db-table td { @apply h-[38px] max-w-0 truncate whitespace-nowrap border-b border-r border-line bg-panel px-2 last:border-r-0; }
+  .db-table tbody tr { @apply cursor-pointer; }
+  .db-table tbody tr:hover td { @apply bg-app; }
+  .db-tr-done td { @apply text-muted; }
+  .db-tr-need td:first-child { box-shadow: inset 2px 0 0 rgb(var(--warn)); }
+  .db-open { @apply invisible ml-auto shrink-0 rounded border border-line bg-panel px-1.5 text-2xs leading-5 text-muted hover:bg-hover; }
+  .db-table tr:hover .db-open { @apply visible; }
+  .pill { @apply inline-flex h-[22px] max-w-full items-center truncate rounded px-1.5 text-[12px] leading-none; }
+  .pill-gray { @apply bg-hover text-muted; }
+  .pill-blue { @apply bg-primary-soft text-primary; }
+  .pill-warn { @apply bg-warn-soft text-warn; }
+  .pill-ok { @apply bg-ok-soft text-ok; }
+  .pill-red { @apply bg-danger-soft text-danger; }
+  .tick { @apply inline-flex h-4 w-4 items-center justify-center rounded-[4px] border border-line bg-panel; }
+  .tick-on { @apply border-primary bg-primary text-primary-fg; }
   .persona-trigger { @apply flex h-9 w-full items-center gap-2 rounded-md border border-line bg-panel px-2.5 text-left text-[13px] transition-colors hover:bg-hover sm:max-w-[320px]; }
   .persona-trigger[aria-expanded="true"] { @apply border-primary/60 ring-2 ring-primary/15; }
   .version-chip { @apply shrink-0 rounded bg-hover px-1.5 py-px font-mono text-2xs text-muted; }

@@ -322,6 +322,13 @@ def create_app() -> FastAPI:
                 and bool(amap_config.get("api_key") or os.environ.get("AMAP_KEY")), "workspace": str(S.ws.root)}
 
     # ---- 会话 ----
+    def conv_item(c: dict, meta: dict, open_handoff: bool) -> dict:
+        return {"contact_id": c["contact_id"], "name": str(meta.get("name") or c["contact_id"]), "stage": meta.get("stage"),
+                "channel": c["channel"], "status": c["status"], "unread": c["unread"],
+                "updated_at": c["updated_at"], "last_text": c["last_text"], "last_role": c["last_role"],
+                "last_kind": c["last_kind"], "open_handoff": open_handoff,
+                "agent_id": c.get("agent_id"), "tags": meta.get("tags") or []}
+
     @app.get("/api/conversations")
     def conversations(status: str | None = None, q: str | None = None):
         if status and status not in STATUSES:
@@ -336,12 +343,31 @@ def create_app() -> FastAPI:
             if needle and not any(needle in str(v).lower() for v in
                                   (name, meta.get("phone") or "", c["last_text"] or "")):
                 continue
-            out.append({"contact_id": c["contact_id"], "name": name, "stage": meta.get("stage"),
-                        "channel": c["channel"], "status": c["status"], "unread": c["unread"],
-                        "updated_at": c["updated_at"], "last_text": c["last_text"], "last_role": c["last_role"],
-                        "last_kind": c["last_kind"], "open_handoff": c["contact_id"] in open_ids,
-                        "agent_id": c.get("agent_id"), "tags": meta.get("tags") or []})
+            out.append(conv_item(c, meta, c["contact_id"] in open_ids))
         return out
+
+    @app.get("/api/board")
+    def board():
+        """老板台总表：每位骑手一行，带会话状态、档案字段、最新未处理的转人工及意向岗位薪资。"""
+        docs = {d.id: d.meta for d in S.ws.clients()}
+        handoffs: dict[str, dict] = {}
+        for h in S.store.handoffs("open"):  # 按 id 倒序，保留每人最新一条
+            handoffs.setdefault(h["contact_id"], h)
+        salary: dict[str, str] = {}
+        for d in S.ws.jobs():
+            for key in (d.id, d.meta.get("title")):
+                if key and d.meta.get("salary"):
+                    salary.setdefault(str(key), str(d.meta["salary"]))
+        rows = []
+        for c in S.store.conversations(None):
+            meta = docs.get(c["contact_id"], {})
+            h = handoffs.get(c["contact_id"])
+            want = str(meta.get("intended_job") or "")
+            pay = salary.get(want) or next((v for k, v in salary.items() if want and want in k), None)
+            rows.append({**conv_item(c, meta, h is not None), "meta": meta,
+                         "handoff": {k: h[k] for k in ("reason", "urgency", "created_at")} if h else None,
+                         "salary": pay})
+        return {"schema": S.ws.client_schema(), "rows": rows}
 
     # ---- 骑手档案 ----
     @app.get("/api/contacts/{cid}")

@@ -331,3 +331,16 @@ def test_operator_can_return_a_conversation_to_the_handoff_queue(client):
     assert taken["conversation"]["status"] == "human" and taken["handoffs"] == []
     r = client.patch(f"/api/contacts/{cid}", json={"updates": {"age": "二十"}})
     assert r.status_code == 422 and "整数" in r.json()["detail"]
+
+
+def test_board_rows_include_profile_handoff_and_salary(client):
+    title, salary = next((j["title"], j["salary"]) for j in client.get("/api/jobs").json() if j.get("salary"))
+    cid = client.post("/api/inbound", json={"name": "总表小李", "text": "想做晚班"}).json()["contact_id"]
+    client.patch(f"/api/contacts/{cid}", json={"updates": {"city": "长沙", "intended_job": title}}).raise_for_status()
+    client.state.store.create_handoff(cid, "想预支路费", "high")
+
+    out = client.get("/api/board").json()
+    assert any(f["name"] == "intended_job" for f in out["schema"])
+    row = next(r for r in out["rows"] if r["contact_id"] == cid)
+    assert row["meta"]["city"] == "长沙" and row["salary"] == salary
+    assert row["open_handoff"] is True and row["handoff"]["reason"] == "想预支路费" and row["handoff"]["urgency"] == "high"

@@ -1,6 +1,7 @@
 // API 客户端：服务器地址解析、请求封装、错误处理。只依赖全局 fetch（浏览器、Electron、RN 都有）。
 import { platform } from "./platform";
 import type {
+  Board,
   Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
@@ -158,6 +159,7 @@ export const api = {
   health: () => req<Health>("GET", "/api/health"),
   conversations: (p: { status?: ConvStatus; q?: string } = {}) =>
     req<ConversationItem[]>("GET", `/api/conversations${qs(p)}`),
+  board: () => req<Board>("GET", "/api/board"),
   contact: (id: string) => req<Contact>("GET", `/api/contacts/${enc(id)}`),
   patchContact: (id: string, updates: Record<string, unknown>) =>
     req<Contact>("PATCH", `/api/contacts/${enc(id)}`, { updates }),

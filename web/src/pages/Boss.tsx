@@ -1,8 +1,8 @@
 // 老板台：左侧按「要不要老板管」排序的会话，中间老板助理对话 / 招聘看板，右侧全局状态。
 // 老板助理的后端尚未接入：对话区先用现有数据生成简报和待处理卡片，输入框禁用。
-import { useMemo, useState, type ReactNode } from "react";
-import { Check, ChevronRight, Circle, Crown, Hand, KanbanSquare, Loader2, MessageSquare } from "lucide-react";
-import { api, useConvStore, type AgentSummary, type ConversationItem } from "../core";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { AlignLeft, Banknote, Briefcase, CalendarDays, Check, ChevronRight, Circle, CircleChevronDown, CircleDot, Clock3, Crown, Hand, Loader2, MapPin, MessageSquare, Search, SquareCheck, Table2, Type, UserRound, type LucideIcon } from "lucide-react";
+import { api, useConvStore, type AgentSummary, type Board as BoardData, type BoardRow, type ConversationItem } from "../core";
 import { Avatar, cx, errText, go, href, relTime, toast, useMinuteTick } from "../ui";
 
 const STAGES = ["新线索", "沟通中", "已推荐岗位", "待面试", "已入职", "不合适", "流失"];
@@ -36,7 +36,7 @@ export default function Boss({ routeId, agents }: { routeId?: string; agents?: A
     <div className="flex h-full min-h-0 bg-panel">
       <BossList view={view} g={g} nameOf={nameOf} />
       <section className="flex min-w-0 flex-1 flex-col">
-        {view === "board" ? <Board all={g.all} agents={agents} nameOf={nameOf} /> : <BossChat g={g} nameOf={nameOf} />}
+        {view === "board" ? <Board agents={agents} nameOf={nameOf} /> : <BossChat g={g} nameOf={nameOf} />}
       </section>
       {view === "chat" && <StatusPanel all={g.all} agents={agents} />}
     </div>
@@ -60,7 +60,7 @@ function BossList({ view, g, nameOf }: { view: string; g: ReturnType<typeof useG
         </a>
         <div className="ml-[22px] mt-1 border-l border-line pl-2">
           <a href={href("boss")} className={cx("boss-sub", view === "chat" && "boss-sub-on")}><MessageSquare className="h-3.5 w-3.5" aria-hidden />对话</a>
-          <a href={href("boss", "board")} className={cx("boss-sub", view === "board" && "boss-sub-on")}><KanbanSquare className="h-3.5 w-3.5" aria-hidden />招聘看板
+          <a href={href("boss", "board")} className={cx("boss-sub", view === "board" && "boss-sub-on")}><Table2 className="h-3.5 w-3.5" aria-hidden />骑手总表
             <span className="ml-auto tabular-nums text-faint">{g.all.length}</span></a>
         </div>
 
@@ -167,40 +167,100 @@ function Ask({ c, agent }: { c: ConversationItem; agent: string }) {
   </Bubble>;
 }
 
-// ---------------------------------------------------------------- 中间：招聘看板
+// ---------------------------------------------------------------- 中间：骑手总表
 
-function Board({ all, agents, nameOf }: { all: ConversationItem[]; agents?: AgentSummary[]; nameOf: (c: ConversationItem) => string }) {
+type Situation = { key: "need" | "human" | "ai" | "wait" | "done"; label: string; pill: string };
+function situation(r: BoardRow): Situation {
+  if (r.open_handoff) return { key: "need", label: "需要接手", pill: "pill-warn" };
+  if (r.status === "human") return { key: "human", label: "人工处理中", pill: "pill-gray" };
+  if (r.status === "resolved") return { key: "done", label: "已解决", pill: "pill-ok" };
+  if (r.last_role === "customer") return { key: "ai", label: "AI 回复中", pill: "pill-blue" };
+  return { key: "wait", label: "等骑手回复", pill: "pill-gray" };
+}
+const ORDER = { need: 0, human: 1, ai: 2, wait: 3, done: 4 };
+const STAGE_PILL: Record<string, string> = { 沟通中: "pill-blue", 已推荐岗位: "pill-blue", 待面试: "pill-warn", 已入职: "pill-ok", 不合适: "pill-red", 流失: "pill-red" };
+
+const txt = (v: unknown) => (v === null || v === undefined || v === "" ? "" : Array.isArray(v) ? v.join("、") : String(v));
+const Pill = ({ text, tone = "pill-gray" }: { text: string; tone?: string }) => (text ? <span className={cx("pill", tone)}>{text}</span> : null);
+const Tick = ({ v }: { v: unknown }) => v === true || v === false
+  ? <span className={cx("tick", v && "tick-on")} role="img" aria-label={v ? "有" : "无"}>{v && <Check className="h-3 w-3" strokeWidth={3} aria-hidden />}</span> : null;
+
+type Col = { key: string; label: string; icon: LucideIcon; w: number; cell: (r: BoardRow) => ReactNode; title?: (r: BoardRow) => string };
+
+function Board({ agents, nameOf }: { agents?: AgentSummary[]; nameOf: (c: ConversationItem) => string }) {
+  const convs = useConvStore((s) => s.convs);
+  const [data, setData] = useState<BoardData>();
+  const [error, setError] = useState("");
+  const [filter, setFilter] = useState<"all" | "need" | "active" | "done">("all");
   const [agent, setAgent] = useState<string | null>(null);
-  const [stuck, setStuck] = useState(false);
-  const list = all.filter((c) => (!agent || (c.agent_id ?? "default") === agent) && (!stuck || needsBoss(c)));
-  const cols = [...STAGES, ...new Set(all.map((c) => c.stage).filter((s) => s && !STAGES.includes(s)))];
+  const [q, setQ] = useState("");
+  useEffect(() => { api.board().then((d) => { setData(d); setError(""); }).catch((e) => setError(errText(e))); }, [convs]);
+  const label = (name: string, fallback: string) => data?.schema.find((f) => f.name === name)?.label ?? fallback;
+  const avatarOf = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a.avatar])), [agents]);
+  const rows = useMemo(() => {
+    const kw = q.trim().toLowerCase();
+    return (data?.rows ?? []).map((r) => ({ r, s: situation(r) }))
+      .filter(({ r, s }) => (filter === "all" || (filter === "need" ? s.key === "need" || s.key === "human" : filter === "done" ? s.key === "done" : s.key === "ai" || s.key === "wait"))
+        && (!agent || (r.agent_id ?? "default") === agent)
+        && (!kw || `${r.name} ${JSON.stringify(r.meta)}`.toLowerCase().includes(kw)))
+      .sort((a, b) => ORDER[a.s.key] - ORDER[b.s.key] || b.r.updated_at - a.r.updated_at);
+  }, [data, filter, agent, q]);
+  const need = data?.rows.filter((r) => r.status !== "resolved" && (r.open_handoff || r.status === "human")).length ?? 0;
+  const cols: Col[] = [
+    { key: "sit", label: "状况", icon: CircleDot, w: 116, cell: (r) => { const s = situation(r); return <Pill text={s.label} tone={s.pill} />; } },
+    { key: "note", label: "说明", icon: AlignLeft, w: 300, title: (r) => r.handoff?.reason ?? r.last_text,
+      cell: (r) => r.handoff ? <>{r.handoff.urgency === "high" && <span className="mr-1.5 font-medium text-danger">紧急</span>}{r.handoff.reason}</>
+        : <span className="text-muted">{r.last_role === "agent" ? "AI：" : r.last_role === "customer" ? "骑手：" : ""}{r.last_text}</span> },
+    { key: "stage", label: label("stage", "阶段"), icon: CircleChevronDown, w: 112, cell: (r) => <Pill text={txt(r.stage)} tone={STAGE_PILL[txt(r.stage)]} /> },
+    { key: "place", label: "申请地点", icon: MapPin, w: 132, cell: (r) => [txt(r.meta.city), txt(r.meta.district)].filter(Boolean).join(" ") },
+    { key: "job", label: label("intended_job", "意向岗位"), icon: Briefcase, w: 150, cell: (r) => txt(r.meta.intended_job) },
+    { key: "salary", label: "薪资", icon: Banknote, w: 150, cell: (r) => txt(r.salary) },
+    { key: "shift", label: "班次", icon: Clock3, w: 96, cell: (r) => <Pill text={txt(r.meta.shift)} /> },
+    { key: "iv", label: "面试时间", icon: CalendarDays, w: 150, cell: (r) => txt(r.meta.interview_at) },
+    { key: "ivloc", label: "面试地点", icon: MapPin, w: 140, cell: (r) => txt(r.meta.interview_location) },
+    { key: "ebike", label: "电动车", icon: SquareCheck, w: 84, cell: (r) => <Tick v={r.meta.has_ebike} /> },
+    { key: "cert", label: "健康证", icon: SquareCheck, w: 84, cell: (r) => <Tick v={r.meta.health_cert} /> },
+    { key: "exp", label: label("experience", "跑单经验"), icon: AlignLeft, w: 140, cell: (r) => txt(r.meta.experience) },
+    { key: "agent", label: "负责员工", icon: UserRound, w: 140, cell: (r) => <span className="flex items-center gap-1.5"><Avatar name={nameOf(r)} image={avatarOf.get(r.agent_id ?? "default")} size={18} /><span className="truncate">{nameOf(r)}</span></span> },
+    { key: "next", label: label("next_followup", "下次跟进"), icon: CalendarDays, w: 120, cell: (r) => txt(r.meta.next_followup) },
+    { key: "at", label: "更新时间", icon: Clock3, w: 112, cell: (r) => <span className="text-muted">{relTime(r.updated_at)}</span> },
+  ];
+  const views = [["all", "全部", data?.rows.length], ["need", "需要你", need], ["active", "AI 处理中"], ["done", "已解决"]] as const;
   return <>
-    <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-5">
-      <h1 className="text-[14px] font-semibold">招聘看板</h1>
-      <div className="flex gap-1.5" role="group" aria-label="筛选">
-        <button type="button" className={cx("boss-chip", !agent && "boss-chip-on")} onClick={() => setAgent(null)}>全部员工</button>
-        {agents?.filter((a) => a.enabled).map((a) => <button key={a.id} type="button" className={cx("boss-chip", agent === a.id && "boss-chip-on")} onClick={() => setAgent(a.id)}>{a.name}</button>)}
-        <button type="button" className={cx("boss-chip", stuck && "boss-chip-on")} aria-pressed={stuck} onClick={() => setStuck((v) => !v)}>只看需要你</button>
+    <header className="shrink-0 px-6 pt-5">
+      <h1 className="text-[20px] font-semibold leading-7">骑手总表</h1>
+      <div className="mt-3 flex items-center gap-1 border-b border-line">
+        {views.map(([k, l, n]) => <button key={k} type="button" aria-pressed={filter === k} onClick={() => setFilter(k)}
+          className={cx("view-tab", filter === k && "view-tab-on")}>{l}{n !== undefined && n > 0 && <span className={cx("tabular-nums", k === "need" ? "text-warn" : "text-faint")}>{n}</span>}</button>)}
+        <div className="ml-auto flex items-center gap-1.5 pb-1.5">
+          <select className="tool-btn" aria-label="负责员工" value={agent ?? ""} onChange={(e) => setAgent(e.target.value || null)}>
+            <option value="">全部员工</option>
+            {agents?.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+          <label className="tool-btn w-44 gap-1.5"><Search className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+            <input className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-faint" placeholder="搜索" aria-label="搜索骑手" value={q} onChange={(e) => setQ(e.target.value)} /></label>
+        </div>
       </div>
     </header>
-    <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto bg-app p-4">
-      {cols.map((s) => {
-        const cards = list.filter((c) => (c.stage || "新线索") === s);
-        if (DONE_STAGES.has(s) && !cards.length) return null;
-        return <div key={s} className={cx("flex w-[208px] shrink-0 flex-col gap-2", DONE_STAGES.has(s) && "opacity-70")}>
-          <div className="flex items-center gap-1.5 px-1 text-[12.5px] font-medium">{s}<span className="tabular-nums text-faint">{cards.length}</span></div>
-          <div className="flex min-h-0 flex-col gap-2 overflow-y-auto pb-2">
-            {cards.map((c) => <a key={c.contact_id} href={href("inbox", c.contact_id)} className={cx("boss-card", needsBoss(c) && "boss-card-warn")}>
-              <span className="flex items-center gap-2">
-                <span className="truncate text-[13px] font-medium">{c.name}</span>
-                {needsBoss(c) ? <span className="ml-auto shrink-0 text-2xs text-warn">需要你</span> : <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(c.updated_at)}</span>}
-              </span>
-              <span className="line-clamp-2 text-[12px] leading-[17px] text-muted">{c.last_text || " "}</span>
-              <span className="text-2xs text-faint">{nameOf(c)}</span>
-            </a>)}
-          </div>
-        </div>;
-      })}
+    <div className="min-h-0 flex-1 overflow-auto px-6 pb-6">
+      {error ? <p className="py-6 text-[13px] text-danger">{error}</p> : !data ? <div className="py-6"><Loader2 className="h-4 w-4 animate-spin text-faint" /></div> :
+      <table className="db-table" style={{ width: 180 + cols.reduce((n, c) => n + c.w, 0) }}>
+        <colgroup><col style={{ width: 180 }} />{cols.map((c) => <col key={c.key} style={{ width: c.w }} />)}</colgroup>
+        <thead><tr>
+          <th className="sticky left-0 z-20"><span className="db-th"><Type className="h-3.5 w-3.5" aria-hidden />骑手</span></th>
+          {cols.map(({ key, label: l, icon: Icon }) => <th key={key}><span className="db-th"><Icon className="h-3.5 w-3.5" aria-hidden />{l}</span></th>)}
+        </tr></thead>
+        <tbody>
+          {rows.map(({ r, s }) => <tr key={r.contact_id} onClick={() => go("inbox", r.contact_id)} className={cx(s.key === "need" && "db-tr-need", s.key === "done" && "db-tr-done")}>
+            <td className="sticky left-0 z-10"><span className="flex items-center gap-2">
+              <Avatar name={r.name} size={20} /><span className="truncate font-medium">{r.name}</span>
+              <a href={href("inbox", r.contact_id)} onClick={(e) => e.stopPropagation()} className="db-open">打开</a></span></td>
+            {cols.map((c) => { const v = c.cell(r); return <td key={c.key} title={c.title?.(r)}>{v === "" || v === null ? null : v}</td>; })}
+          </tr>)}
+          {!rows.length && <tr><td colSpan={cols.length + 1} className="py-10 text-center text-faint">没有符合条件的骑手</td></tr>}
+        </tbody>
+      </table>}
+      {data && <p className="mt-2 px-2 text-2xs text-faint">共 {rows.length} 位</p>}
     </div>
   </>;
 }
