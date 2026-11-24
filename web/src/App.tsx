@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, CheckCircle2, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 import { countConvs, isMock, onConn, setTab, startAttention, startConvStore, startEvents, useConvStore, useHealth, type AgentSummary, type ConnState, type Tab } from "./core";
 import { useAgents } from "./management";
 import { Avatar, cx, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
@@ -11,13 +11,14 @@ const Jobs = lazy(() => import("./pages/Jobs"));
 const Wiki = lazy(() => import("./pages/Wiki"));
 const Skills = lazy(() => import("./pages/Skills"));
 const Personas = lazy(() => import("./pages/Personas"));
+const Boss = lazy(() => import("./pages/Boss"));
 const Tools = lazy(() => import("./pages/Tools"));
 const Contacts = lazy(() => import("./pages/Contacts"));
 const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m.Settings })));
 
 // ---------------------------------------------------------------- 路由（hash）
 
-const PAGES = ["inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "agents", "models", "embeddings", "personas"] as const;
+const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "agents", "models", "embeddings", "personas"] as const;
 type Page = (typeof PAGES)[number];
 type Route = { page: Page; id?: string };
 const CHANNEL_IDS = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
@@ -163,6 +164,7 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
       </div>
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2.5 pb-4">
         {collapsed && <button className="nav-link nav-collapsed" onClick={onSearch} aria-label="快速跳转" title="快速跳转 ⌘K"><Search className="h-4 w-4" /></button>}
+        <NavLink page="boss" label="老板台" icon={Crown} collapsed={collapsed} active={route.page === "boss"} />
         <div>
           <div className="relative flex items-center gap-0.5">
             <NavLink page="inbox" id={inbox ? route.id : undefined} label="会话" icon={MessagesSquare} collapsed={collapsed} active={inbox && (collapsed ? tab !== "human" : tab === "all")} urgent={collapsed && counts.human > 0} onClick={() => setTab("all")} />
@@ -269,6 +271,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     }
   }, [open]);
   const pages: { label: string; run: () => void }[] = [
+    { label: "老板台", run: () => go("boss") },
     { label: "会话", run: () => go("inbox") },
     { label: "AI 员工", run: () => go("agents") },
     { label: "骑手档案", run: () => go("contacts") },
@@ -390,6 +393,7 @@ export default function App() {
                 </div>
               }
             >
+              {route.page === "boss" && <Boss routeId={route.id} agents={agents} />}
               {route.page === "inbox" && <Inbox routeId={route.id} agents={agents} desktopFilters={!collapsed} />}
               {route.page === "contacts" && <Contacts routeId={route.id} agents={agents} />}
               {route.page === "jobs" && <Jobs routeId={route.id} />}

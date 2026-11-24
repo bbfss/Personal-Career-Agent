@@ -144,6 +144,23 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .choice-radio-on { @apply border-[5px] border-primary; }
   .kind-option { @apply flex min-h-14 items-center gap-3 rounded-lg border border-line bg-panel px-3 py-2.5 text-left transition-colors hover:bg-hover; }
   .kind-option-on { @apply border-primary bg-primary-soft/40 hover:bg-primary-soft/60; }
+  .boss-head { @apply flex items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-hover; }
+  .boss-head-on { @apply bg-panel shadow-[0_0_0_1px_rgb(var(--line))] hover:bg-panel; }
+  .boss-mark { @apply flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-fg text-panel; }
+  .boss-sub { @apply flex h-8 items-center gap-2 rounded-md px-2 text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-fg; }
+  .boss-sub-on { @apply bg-primary-soft text-primary hover:bg-primary-soft hover:text-primary; }
+  .boss-section { @apply flex items-center gap-1.5 px-2.5 pb-1 pt-1.5 text-2xs font-medium text-faint; }
+  .boss-row { @apply flex gap-2.5 rounded-md px-2.5 py-2 transition-colors hover:bg-hover; }
+  .boss-stats { @apply mt-3 grid grid-cols-4 divide-x divide-line rounded-lg border border-line; }
+  .boss-stats div { @apply flex flex-col-reverse px-3 py-2.5; }
+  .boss-stats dd { @apply text-[18px] font-semibold leading-6 tabular-nums; }
+  .boss-stats dt { @apply text-2xs text-faint; }
+  .boss-ask { @apply mt-2 rounded-lg border border-line p-3; }
+  .boss-quote { @apply mb-3 line-clamp-3 border-l-2 border-line pl-2.5 text-[13px] text-muted; }
+  .boss-chip { @apply h-7 rounded-full border border-line px-2.5 text-[12px] text-muted transition-colors hover:bg-hover hover:text-fg; }
+  .boss-chip-on { @apply border-fg bg-fg text-panel hover:bg-fg hover:text-panel; }
+  .boss-card { @apply flex flex-col gap-1 rounded-lg border border-line bg-panel px-3 py-2.5 transition-colors hover:border-faint/50; }
+  .boss-card-warn { @apply border-warn/40; }
   .persona-trigger { @apply flex h-9 w-full items-center gap-2 rounded-md border border-line bg-panel px-2.5 text-left text-[13px] transition-colors hover:bg-hover sm:max-w-[320px]; }
   .persona-trigger[aria-expanded="true"] { @apply border-primary/60 ring-2 ring-primary/15; }
   .version-chip { @apply shrink-0 rounded bg-hover px-1.5 py-px font-mono text-2xs text-muted; }
