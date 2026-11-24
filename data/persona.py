@@ -276,11 +276,13 @@ def _spoken_len(reply: str) -> int:
 
 
 def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]:
-    """示范库：处理质量和风格都好的样本；未打分时退化为按长度过滤。每种情境最多占 10%。"""
+    """示范库：处理质量和风格都好且不含事实（has_facts=0）的样本；未打分时退化为按长度过滤。每种情境最多占 10%。
+
+    含事实的样本会把旧薪资、站点、政策带进运行时提示，事实一律以知识库与工具为准，故不进示范库。"""
     max_len = st.get("turn_length", {}).get("p90", 200) * 1.2
     scored = any("quality" in s for s in samples)
     pool = [s for s in samples if _spoken_len(s["messages"][-1]["content"]) <= max_len and
-            (not scored or (s.get("quality", 0) >= 4 and s.get("style", 0) >= 3))]
+            (not scored or (s.get("quality", 0) >= 4 and s.get("style", 0) >= 3 and not s.get("has_facts")))]
     pool.sort(key=lambda s: -(s.get("quality", 0) + s.get("style", 0)))
     per_situation: Counter = Counter()
     cap = max(3, limit // 10)

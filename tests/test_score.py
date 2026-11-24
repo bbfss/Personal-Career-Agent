@@ -224,7 +224,7 @@ def test_summarize_new_intents_and_persona_examples_with_int_flags():
     st = style_stats(samples)
     examples = pick_examples(samples, st, limit=10)
     assert all(e["id"] != "s5" for e in examples)
-    assert {e["id"]: e["has_facts"] for e in examples} == {"s1": 0, "s2": 1, "s3": 0, "s4": 1}
+    assert {e["id"]: e["has_facts"] for e in examples} == {"s1": 0, "s3": 0}  # 含事实样本不进示范库
     for e in examples:
         _assert_messages_sample(e)
 

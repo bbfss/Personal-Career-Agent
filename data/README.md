@@ -109,7 +109,7 @@ with Path("data/out/<名称>/samples.jsonl").open(encoding="utf-8") as f:
 | `samples.jsonl` | **唯一训练主文件**：OpenAI `messages` 格式对话 + 同行打分字段 |
 | `persona.md` | 说话方式与硬性约束（身份部分待人工填写） |
 | `style_stats.json` | 本地风格统计数据，兼作风格评测基准 |
-| `examples.jsonl` | 动态示范库（与 `samples.jsonl` 相同结构） |
+| `examples.jsonl` | 动态示范库（与 `samples.jsonl` 相同结构；打分后只收 quality≥4、style≥3 且 has_facts=0 的样本，含事实的样本不进示范库） |
 | `playbook_draft.md` | 同类出现 ≥2 次的处理规则草稿（启用 LLM 且有规则时生成，人工审核后并入 `playbook.md`） |
 | `new_intents.json` | `add_more_intention == 1` 的新增意图及出现次数汇总（启用 LLM 时生成） |
 | `report.json` | 消息数、会话数、会话层近似去重统计（`duplicate_conversations`：字符 5-gram + MinHash 128，默认阈值 `0.8`，保留消息更多者）、样本数、样本层回复近似重复统计（`near_duplicate_replies`，暂只统计不删除）、脱敏统计、打分分布、`sft_ready` 计数、新意图汇总及模型用量 |
