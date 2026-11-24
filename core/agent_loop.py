@@ -37,7 +37,7 @@ MAX_TOOL_ROUNDS = 6
 log = logging.getLogger(__name__)
 INTERNAL_REPLY = re.compile(
     r"<\s*/?\s*think\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
-    r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|contact_profile|search_wiki|"
+    r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|get_rider_profile|update_rider_profile|contact_profile|search_wiki|"
     r"send_message|send_map_location|check_job_available|read_skill)\b", re.I | re.M)
 DRAFT_TURN_INSTRUCTION = (
     "现在由人工客服接待，你只负责为人工客服起草下一条回复，直接给出要发的内容，不要解释。"

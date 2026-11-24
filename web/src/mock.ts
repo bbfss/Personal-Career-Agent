@@ -152,7 +152,8 @@ const tools: ToolDef[] = [
   { type: "function", writes: false, function: { name: "check_job_available", description: "按骑手住址查询附近在招岗位，返回剩余名额与距离。", parameters: params({ job_id: { type: "string", description: "只查这个岗位编号" }, city: { type: "string", description: "城市" }, near: { type: "string", description: "骑手的住址或常驻位置" }, max_km: { type: "number" }, shift: { type: "string", description: "全职 / 兼职 / 早班 / 晚班 / 不限" }, limit: { type: "integer", default: 5, minimum: 1, maximum: 50 } }) } },
   { type: "function", writes: false, function: { name: "search_wiki", description: "检索知识库。", parameters: params({ query: { type: "string" }, top_k: { type: "integer", default: 5 }, category: { type: ["string", "null"], enum: ["jobs", "general", null] } }, ["query"]) } },
   { type: "function", writes: true, function: { name: "send_message", description: "给当前骑手发送一条消息。", parameters: params({ text: { type: "string", description: "纯文本内容，换行会拆成多条气泡" }, contact_id: { type: "string", description: "骑手编号，省略则为当前对话骑手" } }, ["text"]) } },
-  { type: "function", writes: true, function: { name: "contact_profile", description: "读取或修改骑手档案字段。", parameters: params({ updates: { type: "object", description: "要修改的字段" } }) } },
+  { type: "function", writes: false, function: { name: "get_rider_profile", description: "读取骑手完整档案字段与沟通摘要。", parameters: params({ contact_id: { type: "string", description: "骑手编号，省略则为当前对话骑手" } }) } },
+  { type: "function", writes: true, function: { name: "update_rider_profile", description: "更新骑手档案字段。", parameters: params({ updates: { type: "object", description: "要修改的字段" }, contact_id: { type: "string", description: "骑手编号，省略则为当前对话骑手" } }, ["updates"]) } },
   { type: "function", writes: false, function: { name: "amap_query", description: "查询地图位置和通勤距离。", parameters: params({ query: { type: "string" }, city: { type: "string" } }, ["query"]) } },
   { type: "function", writes: true, function: { name: "send_map_location", description: "发送包含高德链接的站点地点卡片。", parameters: params({ job_id: { type: "string" } }, ["job_id"]) } },
   { type: "function", writes: true, function: { name: "schedule_interview", description: "登记面试或到站安排。", parameters: params({ date: { type: "string" }, time: { type: "string" }, location: { type: "string" } }, ["date", "location"]) } },
@@ -167,15 +168,15 @@ const skills: Skill[] = [
     name: "预约站点面试",
     description: "骑手确认岗位意向、询问怎么去站点或希望预约到站面试时使用",
     enabled: true,
-    tools: ["check_job_available", "send_map_location", "schedule_interview", "contact_profile"],
-    body: "# 预约站点面试流程\n\n1. **核对基本条件**：确认骑手所在城市、常驻区县与意向班次，若有新增信息先调用 `contact_profile` 写入档案。\n2. **核实岗位名额**：调用 `check_job_available` 确认目标站点仍在招且有剩余名额。\n3. **发送站点定位**：确定具体岗位后，调用 `send_map_location` 发送站点地图卡片。\n4. **确认到站时间并登记**：商定具体日期与时段后，调用 `schedule_interview` 登记并将阶段更新为 `待面试`。\n5. **行前提醒**：提醒携带身份证原件，说明全程不收押金或报名费。\n",
+    tools: ["check_job_available", "send_map_location", "schedule_interview", "update_rider_profile"],
+    body: "# 预约站点面试流程\n\n1. **核对基本条件**：确认骑手所在城市、常驻区县与意向班次，若有新增信息先调用 `update_rider_profile` 写入档案。\n2. **核实岗位名额**：调用 `check_job_available` 确认目标站点仍在招且有剩余名额。\n3. **发送站点定位**：确定具体岗位后，调用 `send_map_location` 发送站点地图卡片。\n4. **确认到站时间并登记**：商定具体日期与时段后，调用 `schedule_interview` 登记并将阶段更新为 `待面试`。\n5. **行前提醒**：提醒携带身份证原件，说明全程不收押金或报名费。\n",
   },
   {
     id: "vehicle-deposit",
     name: "电动车与押金解答",
     description: "骑手询问自备车要求、站点租车费用、押金退还规则或遇到收费质疑时使用",
     enabled: true,
-    tools: ["search_wiki", "contact_profile", "handoff_human"],
+    tools: ["search_wiki", "update_rider_profile", "handoff_human"],
     body: "# 电动车与押金解答流程\n\n1. **先给明确定心丸**：直接说明正式入职不收报名费、保证金或培训费，装备由站点免费配发。\n2. **查询政策细则**：调用 `search_wiki`（关键词 `押金` 或 `电动车`）核对最新 FAQ。\n3. **区分自备车与租车**：自备车无车辆押金（记 `has_ebike=true`）；站点租车按政策说明月租与可退车辆押金（记 `has_ebike=false`）。\n4. **收费异常升级**：遇到疑似私下收费或要求转账，提醒切勿转账并调用 `handoff_human`（`urgency=\"high\"`）。\n",
   },
   {
@@ -197,7 +198,7 @@ const connector = (id: string, name: string, category: string, description: stri
     config_schema: config_schema ?? (auth === "api_key" ? [{ name: "api_key", label: "API Key", type: "password", secret: true, required: true }] : []) });
 const plugins: Plugin[] = [
   plugin({ id: "knowledge", name: "招聘知识库", category: "knowledge", description: "检索通用文档和附近在招岗位。", tools: pluginTools("search_wiki") }),
-  plugin({ id: "riders", name: "骑手管理", category: "rider", description: "维护骑手档案、查看岗位名额并登记面试。", tools: pluginTools("contact_profile", "check_job_available", "schedule_interview") }),
+  plugin({ id: "riders", name: "骑手管理", category: "rider", description: "维护骑手档案、查看岗位名额并登记面试。", tools: pluginTools("get_rider_profile", "update_rider_profile", "check_job_available", "schedule_interview") }),
   plugin({ id: "messaging", name: "会话助手", category: "communication", description: "发送消息、定位卡片与检索历史沟通记录。", tools: pluginTools("send_message", "search_chat_history", "send_map_location") }),
   plugin({ id: "handoff", name: "转人工", category: "workflow", description: "提交会话和交接原因给人工客服。", tools: pluginTools("handoff_human") }),
   plugin({ id: "amap", name: "高德地图", category: "map", description: "查询地址与骑手到站点的距离。", status: "needs_auth", auth: "api_key", tools: pluginTools("amap_query"),
@@ -246,7 +247,7 @@ const embeddings: EmbeddingService[] = [
 ];
 const agents: Agent[] = [
   { id: "recruiter", name: "招聘接待", persona_id: "recruiter", persona_version: "v0", persona_name: "招聘接待", avatar: "招", enabled: true, default: true, description: "解答入职问题，推荐附近在招岗位。", channels: ["web"], model: { provider: "local", model: "Qwen3-8B", lora: "rider-v1", temperature: 0.4, embedding: null }, tools: tools.map((t) => t.function.name), skills: ["interview-booking", "vehicle-deposit"], conversations: 0, persona: "你是骑手招聘顾问。先询问常驻区县，再推荐合适的岗位。", playbook: "## 转人工\n\n- 合同、预支工资等问题交给站点负责人。\n- 确认骑手同意后，再提供面试安排。" },
-  { id: "followup", name: "面试跟进", persona_id: "followup", persona_version: "v0", persona_name: "面试跟进", avatar: "面", enabled: true, default: false, description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["contact_profile", "send_message"], skills: ["interview-booking"], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
+  { id: "followup", name: "面试跟进", persona_id: "followup", persona_version: "v0", persona_name: "面试跟进", avatar: "面", enabled: true, default: false, description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["get_rider_profile", "update_rider_profile", "send_message"], skills: ["interview-booking"], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
   { id: "trial", name: "岗前答疑", persona_id: "trial", persona_version: "v0", persona_name: "岗前答疑", avatar: "岗", enabled: false, default: false, description: "回答健康证和装备相关问题。", channels: [], model: { provider: "local", model: "Qwen3-8B", lora: null, temperature: 0.4 }, tools: ["search_wiki"], skills: null, conversations: 0, persona: "", playbook: "" },
 ];
 type MockPersona = { name: string; description: string; versions: Record<string, { persona: string; playbook: string }> };

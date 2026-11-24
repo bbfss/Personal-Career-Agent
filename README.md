@@ -67,7 +67,7 @@ flowchart TD
 | 插件 ID | 提供的工具或渠道 |
 |---|---|
 | `knowledge` | `search_wiki` |
-| `riders` | `contact_profile`、`check_job_available`、`schedule_interview` |
+| `riders` | `get_rider_profile`、`update_rider_profile`、`check_job_available`、`schedule_interview` |
 | `messaging` | `send_message`、`send_file`、`send_map_location`、`search_chat_history` |
 | `handoff` | `handoff_human` |
 | `amap` | `amap_query`，优先使用插件 API Key，其次使用 `AMAP_KEY` |

@@ -161,7 +161,7 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     # 小骑：工具不限
     agent_loop.run_turn(ctx_of(client, "demo-r001"), "demo-r001", force=True)
     names = {t["function"]["name"] for t in seen[-1]["tools"]}
-    assert {"send_message", "check_job_available", "contact_profile"} <= names
+    assert {"send_message", "check_job_available", "get_rider_profile", "update_rider_profile"} <= names
     assert "小骑" in seen[-1]["messages"][0]["content"]
 
     # 草稿：白名单 ∩ 只读
@@ -478,7 +478,7 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
     monkeypatch.setenv("LLM_BASE_URL", "http://env/v1")
     monkeypatch.setenv("LLM_MODEL", "demo-model")
 
-    # 场景 1：调完 contact_profile 后返回空文本 -> 触发一次空回复提醒并禁用工具，重试后成功输出
+    # 场景 1：调完 update_rider_profile 后返回空文本 -> 触发一次空回复提醒并禁用工具，重试后成功输出
     cid1 = client.post("/api/contacts", json={"name": "空回测试一"}).json()["id"]
     client.state.store.add_message(cid1, "customer", "我在杭州上城区，有电动车")
     calls1: list[dict] = []
@@ -487,7 +487,7 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
             "role": "assistant",
             "content": "",
             "tool_calls": [
-                {"id": "cp-1", "function": {"name": "contact_profile", "arguments": '{"updates": {"city": "杭州", "has_ebike": true}}'}}
+                {"id": "cp-1", "function": {"name": "update_rider_profile", "arguments": '{"updates": {"city": "杭州", "has_ebike": true}}'}}
             ],
         },
         {"role": "assistant", "content": "   "},
