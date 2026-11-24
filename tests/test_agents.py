@@ -448,7 +448,7 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
     sys_prompt = seen[0][0]["content"]
     last_user_msg = seen[0][-1]["content"]
     assert "<golden-examples>" not in sys_prompt and "自备车不用押金哈" not in sys_prompt
-    assert "<golden-examples>" in last_user_msg and "自备车不用押金哈" in last_user_msg
+    assert "<golden-examples>" in last_user_msg and "自备车不用押金哈<sep>站里租车押金按政策退" in last_user_msg
     assert (ws / "personas" / "xiaoqi" / "versions" / "v1" / "examples_vectors.json").is_file()
     bubbles = [m["text"] for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "agent"]
     assert bubbles == ["自备车免押金哈", "站点租车清单：\n车架押金可退\n头盔免费发"]
@@ -621,3 +621,38 @@ def test_persona_migration_avoids_id_clash(tmp_path):
     bob = Staff(root).get("bob", full=True)
     assert bob["persona_id"] == "bob-2" and bob["persona"] == "鲍勃人设" and bob["persona_name"] == "鲍勃"
     assert yaml.safe_load((root / "personas" / "bob" / "persona.yaml").read_text())["name"] == "别人的人格"
+
+
+def test_rows_to_history_merges_adjacent_bubbles_with_sep(client):
+    rows = [
+        {"role": "customer", "kind": "text", "text": "在吗", "meta": {}},
+        {"role": "customer", "kind": "text", "text": "押金怎么算", "meta": {}},
+        {"role": "agent", "kind": "text", "text": "a", "meta": {}},
+        {"role": "system", "kind": "event", "text": "search_wiki：ok", "meta": {"event": "tool"}},
+        {"role": "agent", "kind": "text", "text": "b", "meta": {}},
+        {"role": "customer", "kind": "text", "text": "那租车清单发下", "meta": {}},
+        {"role": "agent", "kind": "text", "text": "清单：\n1. 身份证\n2. 电动车", "meta": {}},
+        {"role": "human", "kind": "text", "text": "今天来免押金", "meta": {}},
+        {"role": "system", "kind": "event", "text": "已转人工", "meta": {"event": "handoff"}},
+        {"role": "system", "kind": "event", "text": "班长接手", "meta": {"event": "handoff"}},
+        {"role": "human", "kind": "text", "text": "我这边继续跟进", "meta": {}},
+    ]
+    assert agent_loop._rows_to_history(rows) == [
+        {"role": "user", "content": "在吗<sep>押金怎么算"},
+        {"role": "assistant", "content": "a<sep>b"},
+        {"role": "user", "content": "那租车清单发下"},
+        {"role": "assistant", "content": "清单：\n1. 身份证\n2. 电动车<sep>今天来免押金"},
+        {"role": "system", "content": "（系统记录：已转人工）"},
+        {"role": "system", "content": "（系统记录：班长接手）"},
+        {"role": "assistant", "content": "我这边继续跟进"},
+    ]
+
+    # 端到端验证：reply_delivery 按 <sep> 拆多条入库后，history 还原为 <sep> 分隔并保留气泡内换行
+    cid = client.post("/api/contacts", json={"name": "多气泡历史测试"}).json()["id"]
+    ctx = ctx_of(client, cid)
+    ctx.store.add_message(cid, "customer", "请问带什么材料")
+    agent_loop.deliver_text(ctx.channel_for(cid), cid, "带身份证就行<sep>清单：\n1. 身份证\n2. 手机")
+    assert agent_loop.history(ctx, cid) == [
+        {"role": "user", "content": "请问带什么材料"},
+        {"role": "assistant", "content": "带身份证就行<sep>清单：\n1. 身份证\n2. 手机"},
+    ]

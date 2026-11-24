@@ -21,8 +21,14 @@ def serialize_prompt_data(value: Any) -> str:
     )
 
 
-def escape_prompt_text(text: str) -> str:
-    """对多行可读外部文本转义 < / >，保持可读且绝无法闭合或伪造 Prompt 标签。"""
+def escape_prompt_text(text: str, *, keep_sep: bool = False) -> str:
+    """对多行可读外部文本转义 < / >，保持可读且绝无法闭合或伪造 Prompt 标签。
+
+    keep_sep=True 时仅原样保留精确的 `<sep>` 气泡分隔符，其余 `<` / `>`（含 `< sep >`、`</sep>`、`<sep x>` 等变体）一律转义。
+    """
     if text is None:
         return ""
-    return str(text).replace("<", "&lt;").replace(">", "&gt;")
+    raw = str(text)
+    if not keep_sep or "<sep>" not in raw:
+        return raw.replace("<", "&lt;").replace(">", "&gt;")
+    return "<sep>".join(part.replace("<", "&lt;").replace(">", "&gt;") for part in raw.split("<sep>"))

@@ -30,7 +30,7 @@ from .prompt import (
     render_turn_context,
     retrieve_golden_examples,
 )
-from .reply_delivery import deliver_text
+from .reply_delivery import BUBBLE_SEP, deliver_text
 from .agent_registry import DEFAULT_PERSONA, Staff
 from .tools import READ_SKILL_TOOL, ToolContext, call_tool, load_tools
 
@@ -201,7 +201,7 @@ def _render(m: dict) -> str:
 
 
 def _rows_to_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """customer → user；agent/human → assistant；system 事件 → 系统补充说明。相邻同角色合并。"""
+    """customer → user；agent/human → assistant；system 事件 → 系统补充说明。相邻同角色用 <sep> 合并。"""
     out: list[dict[str, Any]] = []
     for m in rows:
         if m["role"] == "system":
@@ -213,7 +213,7 @@ def _rows_to_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             role = "user" if m["role"] == "customer" else "assistant"
             content = _render(m)  # 人工客服的话也算我方（assistant），模型据此保持口径一致
         if out and out[-1]["role"] == role and role != "system":
-            out[-1]["content"] += "\n" + content
+            out[-1]["content"] += BUBBLE_SEP + content
         else:
             out.append({"role": role, "content": content})
     return out
@@ -226,7 +226,7 @@ def history(
     *,
     after_id: int | None = None,
 ) -> list[dict[str, Any]]:
-    """customer → user；agent/human → assistant；system 事件 → 系统补充说明。相邻同角色合并。"""
+    """customer → user；agent/human → assistant；system 事件 → 系统补充说明。相邻同角色用 <sep> 合并。"""
     if after_id is not None and after_id > 0:
         dialog_rows = [m for m in ctx.store.messages_after(contact_id, after_id=after_id) if is_dialog_message(m)]
         rows = dialog_rows[-limit:] if limit > 0 else []

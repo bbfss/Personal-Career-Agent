@@ -377,7 +377,7 @@ def render_turn_context(
             else ""
         ),
         (
-            f"{GOLDEN_EXAMPLES_HEADER}\n{escape_prompt_text(examples)}\n{GOLDEN_EXAMPLES_FOOTER}"
+            f"{GOLDEN_EXAMPLES_HEADER}\n{escape_prompt_text(examples, keep_sep=True)}\n{GOLDEN_EXAMPLES_FOOTER}"
             if (not is_internal and examples)
             else ""
         ),
