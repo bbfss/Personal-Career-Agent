@@ -20,7 +20,10 @@ from .prompt import (
     build_profile_snapshot,
     build_reply_rhythm,
     diff_profile_snapshot,
+    is_dialog_message,
+    maybe_compact_conversation,
     render_agent_instruction,
+    render_compacted_history_message,
     render_profile_snapshot,
     render_turn_context,
     retrieve_golden_examples,
@@ -195,10 +198,10 @@ def _render(m: dict) -> str:
     return m["text"]
 
 
-def history(ctx: ToolContext, contact_id: str, limit: int = HISTORY_LIMIT) -> list[dict[str, Any]]:
+def _rows_to_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """customer → user；agent/human → assistant；system 事件 → 系统补充说明。相邻同角色合并。"""
     out: list[dict[str, Any]] = []
-    for m in ctx.store.messages(contact_id, limit=limit):
+    for m in rows:
         if m["role"] == "system":
             meta = m["meta"]
             if meta.get("event") != "handoff":
@@ -212,6 +215,71 @@ def history(ctx: ToolContext, contact_id: str, limit: int = HISTORY_LIMIT) -> li
         else:
             out.append({"role": role, "content": content})
     return out
+
+
+def history(
+    ctx: ToolContext,
+    contact_id: str,
+    limit: int = HISTORY_LIMIT,
+    *,
+    after_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """customer → user；agent/human → assistant；system 事件 → 系统补充说明。相邻同角色合并。"""
+    if after_id is not None and after_id > 0:
+        dialog_rows = [m for m in ctx.store.messages_after(contact_id, after_id=after_id) if is_dialog_message(m)]
+        rows = dialog_rows[-limit:] if limit > 0 else []
+    else:
+        rows = ctx.store.messages(contact_id, limit=limit)
+    return _rows_to_history(rows)
+
+
+def _build_history_context(
+    ctx: ToolContext,
+    contact_id: str,
+    *,
+    summary: str = "",
+    until_id: int = 0,
+    limit: int = HISTORY_LIMIT,
+) -> tuple[dict[str, str] | None, list[dict[str, Any]]]:
+    """返回 (独立压缩摘要消息或 None, 未压缩的真实历史消息列表)。"""
+    cleaned = (summary or "").strip()
+    if cleaned and until_id > 0:
+        return (
+            render_compacted_history_message(cleaned),
+            history(ctx, contact_id, limit=limit, after_id=until_id),
+        )
+    return None, history(ctx, contact_id, limit=limit)
+
+
+def _assemble_messages(
+    prompt: str,
+    hist: list[dict[str, Any]],
+    dynamic_ctx: str,
+    compacted_msg: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """组装最终发给模型的 messages，保证动态尾只贴在真实 user 尾，绝不污染 messages[0] 与 messages[1]。"""
+    hist_with_ctx = attach_turn_context(hist, dynamic_ctx)
+    if compacted_msg is not None:
+        return [{"role": "system", "content": prompt}, compacted_msg, *hist_with_ctx]
+    return [{"role": "system", "content": prompt}, *hist_with_ctx]
+
+
+def _maybe_compact_for_turn(
+    ctx: ToolContext,
+    contact_id: str,
+    target: llm.Target,
+) -> tuple[str, int, bool]:
+    """主对话前检查并执行长会话滚动压缩；模型不可用或异常时静默降级返回旧压缩状态。"""
+    if not target.usable:
+        summary, until_id = ctx.store.get_compaction(contact_id)
+        return summary, until_id, False
+    compact_target = replace(target, temperature=0.1)
+
+    def _summarize(msgs: list[dict[str, str]]) -> str:
+        resp = llm.chat(msgs, tools=None, target=compact_target)
+        return (resp.get("content") or "") if isinstance(resp, dict) else ""
+
+    return maybe_compact_conversation(ctx.store, contact_id, summarize_fn=_summarize)
 
 
 # ---- 事件 ----
@@ -373,11 +441,23 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
         ctx = replace(ctx, config={**ctx.config, "allowed_skills": allowed_skills})
         ctx = _with_meta(ctx, {"agent_id": staff["id"], **target.meta()})
         tools = tools_for(ctx, staff)
-        hist = history(ctx, contact_id)
+        compacted_summary, compacted_until_id, compacted = _maybe_compact_for_turn(ctx, contact_id, target)
+        live_snapshot = profile_snapshot(ctx, contact_id)
+        if compacted:
+            baseline_snapshot = ctx.store.set_prompt_baseline(contact_id, "contact_profile", live_snapshot)
+        else:
+            baseline_snapshot = ctx.store.ensure_prompt_baseline(contact_id, "contact_profile", live_snapshot)
+        baseline_profile = render_profile_snapshot(baseline_snapshot)
+        profile_update = diff_profile_snapshot(baseline_snapshot, live_snapshot)
+        compacted_msg, hist = _build_history_context(
+            ctx,
+            contact_id,
+            summary=compacted_summary,
+            until_id=compacted_until_id,
+        )
         last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
         last_msg_id = _last_customer_message_id(ctx, contact_id)
         turn_key = str(last_msg_id) if last_msg_id is not None else ""
-        baseline_profile, profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
         rhythm = build_reply_rhythm(
             agent_id=staff["id"],
             contact_id=contact_id,
@@ -393,7 +473,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
             contact_profile_update=profile_update,
             reply_rhythm=rhythm,
         )
-        messages = attach_turn_context([{"role": "system", "content": prompt}, *hist], dynamic_ctx)
+        messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
         text, n_calls = _loop(ctx, contact_id, messages, tools, log=True, target=target)
         sent = deliver_text(ctx.channel_for(contact_id), contact_id, text) if text and ctx.turn_current() else []
         return {"ok": True, "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"]}
@@ -406,12 +486,18 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
 
 
 def draft_reply(ctx: ToolContext, contact_id: str) -> str:
-    """给人工“AI 帮写”：只用只读工具，不写事件、不发送。"""
+    """给人工“AI 帮写”：只用只读工具，不写事件、不发送、不触发压缩写库。"""
     staff = staff_of(ctx, contact_id)
     allowed_skills = {s["id"] for s in skills_for(ctx, staff)}
     ctx = replace(ctx, contact_id=contact_id, actor="agent", config={**ctx.config, "allowed_skills": allowed_skills})
     tools = tools_for(ctx, staff, read_only=True)
-    hist = history(ctx, contact_id)
+    compacted_summary, compacted_until_id = ctx.store.get_compaction(contact_id)
+    compacted_msg, hist = _build_history_context(
+        ctx,
+        contact_id,
+        summary=compacted_summary,
+        until_id=compacted_until_id,
+    )
     last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
     baseline_profile, profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
     prompt = system_prompt(ctx, contact_id, staff, tools=tools, contact_profile=baseline_profile)
@@ -423,6 +509,6 @@ def draft_reply(ctx: ToolContext, contact_id: str) -> str:
         contact_profile_update=profile_update,
         turn_instruction=DRAFT_TURN_INSTRUCTION,
     )
-    messages = attach_turn_context([{"role": "system", "content": prompt}, *hist], dynamic_ctx)
+    messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
     text, _ = _loop(ctx, contact_id, messages, tools, log=False, target=target_of(ctx, staff))
     return text
