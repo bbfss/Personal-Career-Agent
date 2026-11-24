@@ -23,8 +23,8 @@ from .meta_instructions import (
     TALK_INTERNAL_PROMPT,
     TURN_AND_VOICE_PROMPT,
 )
-from .personal_context_method import PERSONAL_CONTEXT_METHOD_PROMPT
-from .personal_knowledge_policy import PERSONAL_KNOWLEDGE_POLICY_PROMPT
+from .fact_verification_policy import FACT_VERIFICATION_POLICY_PROMPT
+from .wiki_search_policy import WIKI_SEARCH_POLICY_PROMPT
 
 ConversationScope = Literal["internal", "external"]
 
@@ -36,8 +36,8 @@ def render_agent_instruction(
     boss_name: str = "",
     boss_memory: str = "",
     contact_profile: str = "",
-    has_context_method: bool = True,
-    has_knowledge_tools: bool = True,
+    has_fact_verification_policy: bool = True,
+    has_wiki_search_tool: bool = True,
     has_contact_profile_tool: bool = False,
     configured_instructions: str = "",
     playbook: str = "",
@@ -80,17 +80,19 @@ def render_agent_instruction(
         # 5. ENVIRONMENT_AND_COMMANDS（当前场景、跨会话隔离与工具协同）
         ENVIRONMENT_INTERNAL_PROMPT if is_internal else ENVIRONMENT_EXTERNAL_PROMPT,
 
-        # 6. 查事实顺序 + 知识库检索纪律 + 档案工具写入规范
-        PERSONAL_CONTEXT_METHOD_PROMPT if has_context_method else "",
-        PERSONAL_KNOWLEDGE_POLICY_PROMPT if has_knowledge_tools else "",
+        # 6. 多源事实核查策略 + 知识库检索策略 + 档案工具写入规范
+        FACT_VERIFICATION_POLICY_PROMPT if has_fact_verification_policy else "",
+        WIKI_SEARCH_POLICY_PROMPT if has_wiki_search_tool else "",
         CONTACT_PROFILE_TOOL_PROMPT if (not is_internal and has_contact_profile_tool) else "",
 
-        # 7. 会话级静态配置（对内注老板长期记忆基线，对外注骑手档案冻结基线；员工人设、playbook 与技能目录）
-        boss_memory_block,
-        contact_profile_block,
+        # 7. 跨会话共享的员工配置（同一 AI 员工的所有骑手共享此段 KV Cache 前缀）
         configured_instructions.strip(),
         playbook.strip(),
         skills_catalog.strip(),
+
+        # 8. 会话级冻结基线置底（仅在压缩刷新基线时重算最末尾一小段）
+        boss_memory_block,
+        contact_profile_block,
     ]
 
     return "\n\n".join(p for p in parts if p)

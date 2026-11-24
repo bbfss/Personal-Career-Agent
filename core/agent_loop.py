@@ -154,7 +154,7 @@ def system_prompt(
         "external",
         staff.get("name") or staff["id"],
         contact_profile=contact_profile,
-        has_knowledge_tools="search_wiki" in tool_names,
+        has_wiki_search_tool="search_wiki" in tool_names,
         has_contact_profile_tool="contact_profile" in tool_names,
         configured_instructions=staff.get("persona") or DEFAULT_PERSONA,
         playbook=staff.get("playbook") or "",
