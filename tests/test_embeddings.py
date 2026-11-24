@@ -540,7 +540,7 @@ def test_agent_embedding_choice_validated_used_and_protected(client, monkeypatch
 
 def test_retrieve_golden_examples_uses_given_embedding_id(tmp_path):
     from core.embeddings import Embeddings
-    from core.prompt.per_turn_context.agent_turn_context_builder import retrieve_golden_examples
+    from core.prompt.pre_turn_context.agent_turn_context_builder import retrieve_golden_examples
     reg = Embeddings(tmp_path, secrets=tmp_path / "secrets.json")
     reg.create({"id": "emb-a", "kind": "remote", "base_url": "http://127.0.0.1:9/v1", "model": "a"})
     reg.create({"id": "emb-b", "kind": "remote", "base_url": "http://127.0.0.1:9/v1", "model": "b"})
