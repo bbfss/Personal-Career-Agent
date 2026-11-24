@@ -197,7 +197,128 @@ export type ServerEvent =
   | { type: "conversation"; contact_id: string; status?: ConvStatus; unread?: number; agent_id?: string | null; [k: string]: unknown }
   /** 新建转人工带 handoff；人工切换会话状态后后端关闭全部未处理请求，发 resolved: true */
   | { type: "handoff"; contact_id?: string; handoff?: Handoff & { contact_id: string }; resolved?: boolean; [k: string]: unknown }
-  | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown };
+  | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown }
+  | { type: "dream"; persona_id: string; run_id: number; status: string; proposal_id?: number; contact_id?: never }
+  | { type: "boss_alert"; proposal_id: number; persona_id: string; acked?: boolean; contact_id?: never };
+
+// ---------------------------------------------------------------- Dreaming 标注整理
+
+export interface DreamSettings {
+  provider: string | null;
+  model: string | null;
+  temperature: number;
+  effective: { provider: string | null; model: string | null; usable: boolean };
+}
+export type DreamSettingsPatch = { provider?: string | null; model?: string | null; temperature?: number | null };
+
+export type DreamRunStatus = "queued" | "attributing" | "merging" | "done" | "no_change" | "failed";
+export interface DreamRunCounts {
+  total: number; attributed: number; unattributable: number; covered: number; clues: number; expired: number;
+  proposals: number; feedback_proposals: number; example_proposals: number; boss_alerts: number;
+}
+export interface DreamRun {
+  id: number;
+  persona_id: string;
+  base_version: string;
+  status: DreamRunStatus;
+  trigger: string;
+  annotation_ids: number[];
+  counts: DreamRunCounts;
+  provider: string | null;
+  model: string | null;
+  error: string | null;
+  started_at: number;
+  finished_at: number | null;
+}
+
+export type DreamTarget = "persona_style" | "playbook_rule" | "skill_sop" | "wiki_fact" | "example";
+export interface DreamEvidence { from: "rejected" | "chosen" | "comment"; quote: string }
+export interface DreamAttribution {
+  verdict: string;
+  target: DreamTarget | null;
+  reason_code: string | null;
+  confidence: number | null;
+  observed_error: string;
+  evidence: DreamEvidence[];
+  gate_failed: string | null;
+  gate_note: string | null;
+  sensitive: boolean;
+  data_source_issue: boolean;
+  explicit: boolean;
+  payload: Record<string, unknown>;
+}
+export interface DreamRunItem {
+  annotation_id: number;
+  contact_id: string;
+  contact_hash: string;
+  source: AnnotationSource;
+  rejected: string;
+  chosen: string | null;
+  comment: string;
+  edit_ratio: number;
+  dream_status: string;
+  attribution: DreamAttribution | null;
+  proposal_ids: number[];
+}
+export interface DreamRunDetail extends DreamRun { items: DreamRunItem[] }
+
+export type DreamCategory = "feedback" | "example";
+export type DreamProposalStatus = "open" | "accepted" | "reverted" | "rejected" | "stale";
+export interface DreamProposal {
+  id: number;
+  run_id: number;
+  persona_id: string;
+  persona_version: string;
+  category: DreamCategory;
+  target: DreamTarget;
+  target_ref: string | null;
+  title: string;
+  rationale: string;
+  base_sha: string | null;
+  before_text: string | null;
+  after_text: string | null;
+  payload: Record<string, unknown>;
+  applied_patch: Record<string, unknown> | null;
+  signature: string;
+  sensitive: boolean;
+  source_annotation_ids: number[];
+  status: DreamProposalStatus;
+  decided_at: number | null;
+  decision_note: string | null;
+  applied_ref: string | null;
+  reverted_at: number | null;
+  revert_note: string | null;
+  boss_notified: boolean;
+  boss_ack_at: number | null;
+  created_at: number;
+}
+export interface DreamAcceptAll {
+  accepted: DreamProposal[];
+  skipped: { proposal_id: number; title: string; target: DreamTarget; reason: "sensitive" | "manual_required" }[];
+  failed: { proposal_id: number; title: string; target: DreamTarget; error: string }[];
+}
+
+export interface BossAlert {
+  id: number;
+  proposal_id: number;
+  run_id: number;
+  persona_id: string;
+  persona_name: string;
+  persona_version: string;
+  target: DreamTarget;
+  target_ref: string | null;
+  title: string;
+  rationale: string;
+  data_source_issue: boolean;
+  tool_name: string | null;
+  sensitive: boolean;
+  before_text: string | null;
+  after_text: string | null;
+  status: DreamProposalStatus;
+  boss_ack_at: number | null;
+  source_annotation_ids: number[];
+  created_at: number;
+}
 
 export interface AgentModel {
   provider: string | null;

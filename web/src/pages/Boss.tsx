@@ -1,8 +1,8 @@
 // 老板台：左侧按「要不要老板管」排序的会话，中间老板助理对话 / 招聘看板，右侧全局状态。
 // 老板助理的后端尚未接入：对话区先用现有数据生成简报和待处理卡片，输入框禁用。
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlignLeft, CalendarDays, Check, ChevronRight, Circle, CircleChevronDown, CircleDot, Clock3, Crown, Hand, Hash, Loader2, MessageSquare, Search, SquareCheck, Table2, Tags, Type, UserRound, type LucideIcon } from "lucide-react";
-import { api, useConvStore, type AgentSummary, type Board as BoardData, type BoardRow, type ConversationItem, type FieldSpec } from "../core";
+import { api, onEvent, onReconnect, useConvStore, type AgentSummary, type Board as BoardData, type BoardRow, type BossAlert, type ConversationItem, type FieldSpec } from "../core";
 import { Avatar, channelLabel, cx, errText, go, href, relTime, toast, useMinuteTick } from "../ui";
 
 const STAGES = ["新线索", "沟通中", "已推荐岗位", "待面试", "已入职", "不合适", "流失"];
@@ -26,17 +26,34 @@ function useGroups() {
   }, [convs]);
 }
 
+// 标注整理发现的知识 / 工具错误（第 4 类），未阅的进老板助理简报
+function useBossAlerts() {
+  const [alerts, setAlerts] = useState<BossAlert[]>([]);
+  const load = useCallback(() => api.bossAlerts().then(setAlerts).catch(() => { /* 告警加载失败不影响简报 */ }), []);
+  useEffect(() => {
+    void load();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void load(), 150); };
+    const offEvent = onEvent((e) => { if (e.type === "boss_alert" || e.type === "dream") schedule(); });
+    const offReconnect = onReconnect(schedule);
+    return () => { clearTimeout(timer); offEvent(); offReconnect(); };
+  }, [load]);
+  const ack = (id: number) => setAlerts((list) => list.filter((a) => a.proposal_id !== id));
+  return { alerts, ack };
+}
+
 export default function Boss({ routeId, agents }: { routeId?: string; agents?: AgentSummary[] }) {
   useMinuteTick();
   const g = useGroups();
+  const { alerts, ack } = useBossAlerts();
   const view = routeId === "board" ? "board" : "chat";
   const agentName = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a.name])), [agents]);
   const nameOf = (c: ConversationItem) => agentName.get(c.agent_id ?? "") ?? agentName.get("default") ?? "AI";
   return (
     <div className="flex h-full min-h-0 bg-panel">
-      <BossList view={view} g={g} nameOf={nameOf} />
+      <BossList view={view} g={g} nameOf={nameOf} alerts={alerts.length} />
       <section className="flex min-w-0 flex-1 flex-col">
-        {view === "board" ? <Board agents={agents} nameOf={nameOf} /> : <BossChat g={g} nameOf={nameOf} />}
+        {view === "board" ? <Board agents={agents} nameOf={nameOf} /> : <BossChat g={g} nameOf={nameOf} alerts={alerts} onAck={ack} />}
       </section>
       {view === "chat" && <StatusPanel all={g.all} agents={agents} />}
     </div>
@@ -45,8 +62,9 @@ export default function Boss({ routeId, agents }: { routeId?: string; agents?: A
 
 // ---------------------------------------------------------------- 左栏
 
-function BossList({ view, g, nameOf }: { view: string; g: ReturnType<typeof useGroups>; nameOf: (c: ConversationItem) => string }) {
+function BossList({ view, g, nameOf, alerts }: { view: string; g: ReturnType<typeof useGroups>; nameOf: (c: ConversationItem) => string; alerts: number }) {
   const [showSettled, setShowSettled] = useState(false);
+  const total = g.need.length + alerts;
   return (
     <aside className="hidden w-[288px] shrink-0 flex-col border-r border-line bg-sunken lg:flex">
       <div className="flex h-14 shrink-0 items-center px-4 text-[14px] font-semibold">老板台</div>
@@ -55,7 +73,7 @@ function BossList({ view, g, nameOf }: { view: string; g: ReturnType<typeof useG
           <span className="boss-mark"><Crown className="h-3.5 w-3.5" aria-hidden /></span>
           <span className="min-w-0 flex-1">
             <span className="block text-[13.5px] font-medium">老板助理</span>
-            <span className="block truncate text-2xs text-faint">{g.need.length ? `${g.need.length} 件事等你处理` : "一切正常"}</span>
+            <span className="block truncate text-2xs text-faint">{total ? `${total} 件事等你处理` : "一切正常"}</span>
           </span>
         </a>
         <div className="ml-[22px] mt-1 border-l border-line pl-2">
@@ -111,9 +129,10 @@ function Row({ c, icon, sub, subTone }: { c: ConversationItem; icon: ReactNode; 
 
 // ---------------------------------------------------------------- 中间：老板助理
 
-function BossChat({ g, nameOf }: { g: ReturnType<typeof useGroups>; nameOf: (c: ConversationItem) => string }) {
+function BossChat({ g, nameOf, alerts, onAck }: { g: ReturnType<typeof useGroups>; nameOf: (c: ConversationItem) => string; alerts: BossAlert[]; onAck: (id: number) => void }) {
   const stages = countStages(g.all);
   const shown = g.need.slice(0, 6);
+  const total = g.need.length + alerts.length;
   return <>
     <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-line px-5">
       <span className="boss-mark"><Crown className="h-3.5 w-3.5" aria-hidden /></span>
@@ -123,11 +142,12 @@ function BossChat({ g, nameOf }: { g: ReturnType<typeof useGroups>; nameOf: (c: 
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex max-w-[680px] flex-col gap-6 px-6 py-6">
         <Bubble>
-          <p className="font-medium">{g.need.length ? `有 ${g.need.length} 件事等你处理。` : "目前没有需要你处理的事。"}</p>
+          <p className="font-medium">{total ? `有 ${total} 件事等你处理。` : "目前没有需要你处理的事。"}</p>
           <dl className="boss-stats">
             {["新线索", "沟通中", "待面试", "已入职"].map((s) => <div key={s}><dd>{stages.get(s) ?? 0}</dd><dt>{s}</dt></div>)}
           </dl>
         </Bubble>
+        {alerts.map((a) => <AlertCard key={a.proposal_id} a={a} onAck={onAck} />)}
         {shown.map((c) => <Ask key={c.contact_id} c={c} agent={nameOf(c)} />)}
         {g.need.length > shown.length && <p className="pl-10 text-2xs text-faint">还有 {g.need.length - shown.length} 件在左侧「需要你」</p>}
       </div>
@@ -162,6 +182,37 @@ function Ask({ c, agent }: { c: ConversationItem; agent: string }) {
         <button type="button" className="btn-primary h-7 px-3 text-[12.5px]" onClick={() => go("inbox", c.contact_id)}>我来接手</button>
         <button type="button" className="btn-outline h-7 px-3 text-[12.5px]" disabled={busy} onClick={() => act("bot", `已交还 ${agent}`)}>交还 AI</button>
         <button type="button" className="btn-ghost h-7 px-3 text-[12.5px]" disabled={busy} onClick={() => act("resolved", "已标记解决")}>标记解决</button>
+      </div>
+    </div>
+  </Bubble>;
+}
+
+function AlertCard({ a, onAck }: { a: BossAlert; onAck: (id: number) => void }) {
+  const [busy, setBusy] = useState(false);
+  const kind = a.data_source_issue ? `工具数据源异常 · ${a.tool_name ?? "未知工具"}` : `知识库事实有误 · ${a.target_ref ?? "未知文档"}`;
+  const ack = () => {
+    setBusy(true);
+    api.ackBossAlert(a.proposal_id).then(() => { onAck(a.proposal_id); toast("已标记已阅", "ok"); })
+      .catch((e) => { toast(errText(e), "error"); setBusy(false); });
+  };
+  const show = (t: string) => t.replace(/<sep>/g, " ");
+  return <Bubble>
+    <p><span className="font-medium">{a.persona_name || a.persona_id}</span> 的标注整理<span className="ml-2 text-2xs text-faint">{relTime(a.created_at)}</span></p>
+    <div className="boss-ask" role="group" aria-label={kind}>
+      <div className="mb-2 flex flex-wrap items-center gap-1.5">
+        <span className={cx("pill", a.data_source_issue ? "pill-warn" : "pill-red")}>{kind}</span>
+        {a.sensitive && <span className="pill pill-red">敏感</span>}
+      </div>
+      <p className="font-medium">{a.title}</p>
+      {a.rationale && <p className="mt-0.5 text-[13px] text-muted">{a.rationale}</p>}
+      {(a.before_text || a.after_text) && <p className="boss-quote mt-2">
+        {a.before_text && <del className="text-faint">{show(a.before_text)}</del>}
+        {a.before_text && a.after_text && <span aria-hidden> → </span>}
+        {a.after_text && <ins className="text-fg no-underline">{show(a.after_text)}</ins>}
+      </p>}
+      <div className={cx("flex flex-wrap gap-1.5", !(a.before_text || a.after_text) && "mt-3")}>
+        <button type="button" className="btn-primary h-7 px-3 text-[12.5px]" onClick={() => go("personas", `${a.persona_id}@${a.persona_version}`)}>去人格页处理</button>
+        <button type="button" className="btn-ghost h-7 px-3 text-[12.5px]" disabled={busy} onClick={ack}>标记已阅</button>
       </div>
     </div>
   </Bubble>;

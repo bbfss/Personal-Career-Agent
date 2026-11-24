@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
@@ -21,6 +22,17 @@ from .score import render
 MAX_PLAYBOOK_RULES = 20
 MAX_CLUES = 20
 CLUE_RETENTION_DAYS = 14
+DREAM_BEGIN = "<!-- dreaming:begin -->"
+DREAM_END = "<!-- dreaming:end -->"
+STYLE_PROPOSAL_WINDOW_DAYS = 30
+STYLE_PROPOSAL_MIN_CONTACTS = 2
+MAX_RULES_PER_DREAM_RUN = 5
+
+_SIG_STRIP = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘’()（）\[\]【】<>《》\-—_]+")
+_MANAGED_RULE_RE = re.compile(r"^\s*[-*]\s*遇到「([^」]+)」[:：]\s*(.+?)\s*$")
+_SPEAKING_HEADING_RE = re.compile(r"^##\s+说话规律\s*$", re.M)
+_NEXT_HEADING_RE = re.compile(r"^#{1,2}\s+", re.M)
+_BULLET_LINE_RE = re.compile(r"^(\s*[-*]\s+)(.+?)\s*$")
 
 PARTICLES = ["哈哈", "嗯嗯", "好嘞", "好滴", "哈", "嗯", "呢", "啦", "哦", "噢", "喔", "嘛", "呀", "吧", "哒", "嘞", "咯", "滴", "亲", "哈喽"]
 # AI 腔常见措辞；员工本人确实常用的会自动从禁用表中剔除
@@ -335,6 +347,244 @@ def render_playbook(rules: list[dict]) -> str:
         if sit and act:
             lines.append(f"- 遇到「{sit}」：{act}")
     return ("\n".join(lines) + "\n") if len(lines) > 2 else ""
+
+
+def _clean_bullet_text(text: str) -> str:
+    s = str(text or "").strip()
+    s = re.sub(r"^[-*•]\s+", "", s).strip()
+    return s
+
+
+def normalize_rule_signature(text: str, *, target: str = "playbook_rule") -> str:
+    """将目标与规范化情境/习惯哈希为稳定签名，用于去重与忽略/撤回墓碑。"""
+    norm = _SIG_STRIP.sub("", str(text or "")).lower()
+    raw = f"{str(target or 'playbook_rule').strip().lower()}:{norm}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def render_playbook_managed_block(rules: list[dict]) -> str:
+    """渲染 playbook.md 的 Dreaming 托管块（无有效规则时返回空字符串）。"""
+    items: list[str] = []
+    for r in (rules or [])[:MAX_PLAYBOOK_RULES]:
+        sit = str(r.get("situation") or "").strip()
+        act = str(r.get("action") or "").strip()
+        if sit and act:
+            items.append(f"- 遇到「{sit}」：{act}")
+    if not items:
+        return ""
+    body = "\n".join(["## 接待处理规则", "", *items])
+    return f"{DREAM_BEGIN}\n{body}\n{DREAM_END}"
+
+
+def apply_playbook_managed_block(playbook_md: str, rules: list[dict]) -> str:
+    """仅重写 playbook.md 中 <!-- dreaming:begin -->…<!-- dreaming:end --> 托管块，块外手写内容一字不改。"""
+    text = str(playbook_md or "")
+    block = render_playbook_managed_block(rules)
+    begin_idx = text.find(DREAM_BEGIN)
+    end_idx = text.find(DREAM_END, begin_idx + len(DREAM_BEGIN)) if begin_idx != -1 else -1
+
+    if begin_idx != -1 and end_idx != -1:
+        prefix = text[:begin_idx]
+        suffix = text[end_idx + len(DREAM_END):]
+        if block:
+            return prefix + block + suffix
+        if not prefix.strip() and not suffix.strip():
+            return ""
+        if not suffix.strip():
+            return prefix.rstrip("\n") + "\n"
+        if not prefix.strip():
+            return suffix.lstrip("\n")
+        return prefix.rstrip("\n") + "\n\n" + suffix.lstrip("\n")
+
+    if not block:
+        return text
+    if not text.strip():
+        return block + "\n"
+    if text.endswith("\n\n"):
+        sep = ""
+    elif text.endswith("\n"):
+        sep = "\n"
+    else:
+        sep = "\n\n"
+    return text + sep + block + "\n"
+
+
+def extract_managed_rule_situations(playbook_md: str) -> list[str]:
+    """解析 playbook.md 托管块内现存规则的 situation 列表（无托管块返回空列表）。"""
+    text = str(playbook_md or "")
+    begin_idx = text.find(DREAM_BEGIN)
+    if begin_idx == -1:
+        return []
+    end_idx = text.find(DREAM_END, begin_idx + len(DREAM_BEGIN))
+    if end_idx == -1:
+        return []
+    block = text[begin_idx + len(DREAM_BEGIN) : end_idx]
+    out: list[str] = []
+    for line in block.splitlines():
+        m = _MANAGED_RULE_RE.match(line)
+        if m:
+            sit = m.group(1).strip()
+            if sit:
+                out.append(sit)
+    return out
+
+
+def _find_speaking_section_bounds(persona_md: str) -> tuple[int, int] | None:
+    text = str(persona_md or "")
+    m = _SPEAKING_HEADING_RE.search(text)
+    if not m:
+        return None
+    start = m.start()
+    nxt = _NEXT_HEADING_RE.search(text, m.end())
+    end = nxt.start() if nxt else len(text)
+    return start, end
+
+
+def extract_persona_speaking_section(persona_md: str) -> str:
+    """提取 persona.md 中的「## 说话规律」段落文本（不含后续章节；不存在时返回空字符串）。"""
+    bounds = _find_speaking_section_bounds(persona_md)
+    if bounds is None:
+        return ""
+    start, end = bounds
+    return str(persona_md or "")[start:end].rstrip("\n")
+
+
+def extract_persona_speaking_bullets(persona_md: str) -> list[str]:
+    """提取 persona.md「## 说话规律」段内的全部条目文本（去掉前导 - ）。"""
+    section = extract_persona_speaking_section(persona_md)
+    if not section:
+        return []
+    bullets: list[str] = []
+    for line in section.splitlines()[1:]:
+        m = _BULLET_LINE_RE.match(line)
+        if m:
+            bullets.append(m.group(2).strip())
+    return bullets
+
+
+def update_persona_speaking_section(
+    persona_md: str,
+    new_bullets: list[str],
+    *,
+    replace_bullets: list[dict[str, str]] | None = None,
+) -> str:
+    """仅更新 persona.md 的「## 说话规律」段（新增或替换条目），段外内容原样保留；若无此段则在文末创建。"""
+    text = str(persona_md or "")
+    cleaned_new = [_clean_bullet_text(b) for b in (new_bullets or []) if _clean_bullet_text(b)]
+    cleaned_replace = [
+        {"old": _clean_bullet_text(r.get("old", "")), "new": _clean_bullet_text(r.get("new", ""))}
+        for r in (replace_bullets or [])
+        if isinstance(r, dict) and _clean_bullet_text(r.get("old", "")) and _clean_bullet_text(r.get("new", ""))
+    ]
+    if not cleaned_new and not cleaned_replace:
+        return text
+
+    bounds = _find_speaking_section_bounds(text)
+    if bounds is None:
+        items = [*[r["new"] for r in cleaned_replace], *cleaned_new]
+        section = "## 说话规律\n\n" + "\n".join(f"- {b}" for b in items)
+        if not text.strip():
+            return section + "\n"
+        if text.endswith("\n\n"):
+            return text + section + "\n"
+        if text.endswith("\n"):
+            return text + "\n" + section + "\n"
+        return text + "\n\n" + section + "\n"
+
+    start, end = bounds
+    prefix = text[:start]
+    raw_section = text[start:end]
+    suffix = text[end:]
+    trailing_newlines = raw_section[len(raw_section.rstrip("\n")):]
+    lines = raw_section.rstrip("\n").splitlines()
+
+    # 替换已有条目
+    for rep in cleaned_replace:
+        replaced = False
+        for i in range(1, len(lines)):
+            m = _BULLET_LINE_RE.match(lines[i])
+            if m and m.group(2).strip() == rep["old"]:
+                lines[i] = f"{m.group(1)}{rep['new']}"
+                replaced = True
+                break
+        if not replaced:
+            raise ValueError(f"说话规律中未找到待替换条目：{rep['old']}")
+
+    existing_bullets = {
+        m.group(2).strip()
+        for line in lines[1:]
+        if (m := _BULLET_LINE_RE.match(line)) is not None
+    }
+    for b in cleaned_new:
+        if b not in existing_bullets:
+            if len(lines) == 1:
+                lines.append("")
+            lines.append(f"- {b}")
+            existing_bullets.add(b)
+
+    if not trailing_newlines:
+        trailing_newlines = "\n\n" if suffix else "\n"
+    return prefix + "\n".join(lines) + trailing_newlines + suffix
+
+
+def revert_persona_speaking_bullets(
+    persona_md: str,
+    added_bullets: list[str],
+    replaced_bullets: list[dict[str, str]] | None = None,
+) -> str:
+    """精准撤回 persona.md「## 说话规律」中的单条新增/替换条目，不破坏后续其它条目；无法定位时抛出 ValueError。"""
+    text = str(persona_md or "")
+    bounds = _find_speaking_section_bounds(text)
+    if bounds is None:
+        raise ValueError("persona.md 中已不存在「## 说话规律」段落")
+
+    start, end = bounds
+    prefix = text[:start]
+    raw_section = text[start:end]
+    suffix = text[end:]
+    trailing_newlines = raw_section[len(raw_section.rstrip("\n")):]
+    lines = raw_section.rstrip("\n").splitlines()
+
+    for b in (added_bullets or []):
+        target = _clean_bullet_text(b)
+        if not target:
+            continue
+        found_idx = None
+        for i in range(1, len(lines)):
+            m = _BULLET_LINE_RE.match(lines[i])
+            if m and m.group(2).strip() == target:
+                found_idx = i
+                break
+        if found_idx is None:
+            raise ValueError(f"未在「## 说话规律」中找到待撤回条目：{target}")
+        del lines[found_idx]
+
+    for rep in (replaced_bullets or []):
+        if not isinstance(rep, dict):
+            continue
+        old_b = _clean_bullet_text(rep.get("old", ""))
+        new_b = _clean_bullet_text(rep.get("new", ""))
+        if not (old_b and new_b):
+            continue
+        found_idx = None
+        for i in range(1, len(lines)):
+            m = _BULLET_LINE_RE.match(lines[i])
+            if m and m.group(2).strip() == new_b:
+                found_idx = i
+                lines[i] = f"{m.group(1)}{old_b}"
+                break
+        if found_idx is None:
+            raise ValueError(f"未在「## 说话规律」中找到待还原条目：{new_b}")
+
+    # 清理段尾多余空行
+    while len(lines) > 1 and not lines[-1].strip():
+        lines.pop()
+
+    # 若段落已无任何条目且原本没有后续内容，保留干净结构（调用方按 had_section 可整段还原）
+    has_any_content = any(line.strip() for line in lines[1:])
+    if not has_any_content and not suffix.strip() and not prefix.strip():
+        return ""
+    return prefix + "\n".join(lines) + (trailing_newlines or ("\n\n" if suffix else "\n")) + suffix
 
 
 def build(

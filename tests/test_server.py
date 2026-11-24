@@ -193,7 +193,7 @@ def test_legacy_notes_removed_on_migration(tmp_path, monkeypatch):
     with TestClient(app) as client:
         client.state = app.state.pca
         with closing(sqlite3.connect(db_path)) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
             assert db.execute(
                 "SELECT COUNT(*) FROM messages WHERE kind='note' OR (kind='event' AND json_extract(meta,'$.event')='note')"
             ).fetchone()[0] == 0

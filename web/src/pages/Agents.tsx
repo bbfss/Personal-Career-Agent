@@ -495,7 +495,7 @@ function ReadOnlyText({ label, text }: { label: string; text: string }) {
 const KIND_GROUP: Record<ModelKind, string> = { local: "本地", remote: "远程" };
 
 // 只列出已启用的模型；当前已选但已停用的保留一项，避免下拉框静默改值。
-function KindOptions({ items, current }: { items?: { id: string; label: string; kind: ModelKind; enabled?: boolean }[]; current?: string | null }) {
+export function KindOptions({ items, current }: { items?: { id: string; label: string; kind: ModelKind; enabled?: boolean }[]; current?: string | null }) {
   if (!items) return current ? <option value={current}>{current}</option> : null;
   const selected = current ? items.find((x) => x.id === current) : undefined;
   return <>

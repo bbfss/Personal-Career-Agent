@@ -23,6 +23,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from core import dreaming, llm as core_llm
 from core.agent_registry import Staff, next_version, valid_agent_id
 from core.annotations import (
     ANNOTATION_SOURCES,
@@ -33,6 +34,7 @@ from core.annotations import (
     iter_dpo_records,
 )
 from core.store import Store
+from core.workspace import Workspace
 
 from . import persona
 from .ingest import (
@@ -131,10 +133,84 @@ def _main_export_dpo(argv: list[str]) -> int:
     return 0
 
 
+def _main_dream(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python -m data.cli dream",
+        description="对指定人格运行 Dreaming 全提案归因分析（只读分析，绝不自动改文件）。",
+    )
+    ap.add_argument("--persona", "--persona-id", dest="persona_id", required=True, help="目标人格 ID")
+    ap.add_argument("--version", help="目标人格版本（默认最新）")
+    ap.add_argument("--db", default=os.environ.get("PCA_DB", "data/console.db"), help="SQLite 会话库路径")
+    ap.add_argument("--workspace", default=os.environ.get("PCA_WORKSPACE", "workspace"), help="工作区目录")
+    ap.add_argument("--provider", help="覆盖反思模型服务 ID（models.yaml）")
+    ap.add_argument("--model", help="覆盖反思模型名")
+    ap.add_argument("--temperature", type=float, default=None, help="覆盖反思模型温度（0–2）")
+    ap.add_argument("--trigger", choices=("manual", "nightly"), default="manual", help="触发来源（默认 manual）")
+    args = ap.parse_args(argv)
+
+    ws = Workspace(args.workspace)
+    store = Store(args.db)
+    secrets_file = core_llm.secrets_path(args.db)
+    try:
+        settings = dreaming.DreamSettings(ws.root, secrets_file)
+        models = core_llm.Models(ws.root, secrets_file)
+        if args.provider and models.get(args.provider) is None:
+            raise dreaming.DreamValidationError(f"模型服务不存在：{args.provider}")
+        _, target = settings.resolve(
+            models,
+            provider_override=args.provider,
+            model_override=args.model,
+            temperature_override=args.temperature,
+        )
+        run = dreaming.run_dream(
+            store,
+            ws,
+            args.persona_id,
+            version=args.version,
+            trigger=args.trigger,
+            target=target,
+            config={"secrets_path": str(secrets_file)},
+        )
+        detail = dreaming.get_run_detail(store, run["id"])
+        proposals = store.list_dream_proposals(run_id=run["id"], order="asc")
+    except (
+        dreaming.DreamNotFoundError,
+        dreaming.DreamValidationError,
+        dreaming.DreamBusyError,
+        dreaming.DreamModelUnavailableError,
+    ) as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    finally:
+        store._db.close()
+
+    summary = {
+        "run": run,
+        "items_count": len(detail.get("items") or []),
+        "proposals": [
+            {
+                "id": p["id"],
+                "category": p["category"],
+                "target": p["target"],
+                "target_ref": p.get("target_ref"),
+                "title": p["title"],
+                "sensitive": p["sensitive"],
+                "boss_notified": p["boss_notified"],
+                "status": p["status"],
+            }
+            for p in proposals
+        ],
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 1 if run.get("status") == "failed" else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "export-dpo":
         return _main_export_dpo(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "dream":
+        return _main_dream(raw_argv[1:])
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", required=True, help="聊天导出文件或目录")

@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
-from . import agent_loop, annotations, llm
+from . import agent_loop, annotations, dreaming, llm
 from .channels_adapter import build_channels
 from .embeddings import Embeddings
 from .agent_registry import Staff
@@ -83,6 +83,29 @@ class AnnotationPutBody(BaseModel):
     edits: list[dict[str, Any]] = []
     comment: str = ""
     revision: int | None = None
+
+
+class DreamSettingsBody(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+    temperature: float | None = None
+
+
+class DreamRunBody(BaseModel):
+    version: str | None = None
+    sync: bool = False
+
+
+class DreamDecisionBody(BaseModel):
+    note: str = ""
+
+
+class DreamAcceptAllBody(BaseModel):
+    persona_id: str
+    category: Literal["feedback", "example"]
+    run_id: int | None = None
+    include_sensitive: bool = False
+    note: str = ""
 
 
 class ReadBody(BaseModel):
@@ -797,6 +820,148 @@ def create_app() -> FastAPI:
         S.staff.personas.delete(pid)
         S.store.publish({"type": "persona", "persona_id": pid, "deleted": True})
         return {"ok": True}
+
+    # ---- Dreaming 归因引擎与 Boss Bot 错误汇报 ----
+    def dream_settings_store() -> dreaming.DreamSettings:
+        return dreaming.DreamSettings(S.ws.root, S.config.get("secrets_path"))
+
+    @app.get("/api/dream/settings")
+    def get_dream_settings():
+        return dream_settings_store().public(S.models)
+
+    @app.put("/api/dream/settings")
+    def put_dream_settings(body: DreamSettingsBody):
+        try:
+            return dream_settings_store().update(body.model_dump(exclude_unset=True), S.models)
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/personas/{pid}/dream")
+    def trigger_persona_dream(pid: str, body: DreamRunBody | None = None):
+        req = body or DreamRunBody()
+        try:
+            run, target = dreaming.start_dream_run(
+                S.store,
+                S.ws,
+                pid,
+                version=req.version,
+                trigger="manual",
+                config=S.config,
+            )
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        except dreaming.DreamBusyError as e:
+            raise HTTPException(409, str(e)) from None
+        except dreaming.DreamModelUnavailableError as e:
+            raise HTTPException(503, str(e)) from None
+
+        if req.sync:
+            return dreaming.execute_dream_run(S.store, S.ws, run["id"], target=target)
+
+        threading.Thread(
+            target=dreaming.execute_dream_run,
+            args=(S.store, S.ws, run["id"]),
+            kwargs={"target": target},
+            daemon=True,
+        ).start()
+        return JSONResponse(run, status_code=202)
+
+    @app.get("/api/dream/runs")
+    def list_dream_runs(persona_id: str | None = None, limit: int = Query(50, ge=1, le=200)):
+        return S.store.list_dream_runs(persona_id=persona_id, limit=limit)
+
+    @app.get("/api/dream/runs/{run_id}")
+    def get_dream_run(run_id: int):
+        try:
+            return dreaming.get_run_detail(S.store, run_id)
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+
+    @app.get("/api/dream/proposals")
+    def list_dream_proposals(
+        persona_id: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        run_id: int | None = None,
+        limit: int = Query(200, ge=1, le=500),
+    ):
+        if category and category not in dreaming.VALID_CATEGORIES:
+            raise HTTPException(422, f"category 只能取：{' / '.join(dreaming.VALID_CATEGORIES)}")
+        if status and status not in dreaming.VALID_PROPOSAL_STATUSES:
+            raise HTTPException(422, f"status 只能取：{' / '.join(dreaming.VALID_PROPOSAL_STATUSES)}")
+        return S.store.list_dream_proposals(
+            persona_id=persona_id,
+            category=category,
+            status=status,
+            run_id=run_id,
+            limit=limit,
+        )
+
+    @app.post("/api/dream/proposals/accept-all")
+    def accept_all_dream_proposals(body: DreamAcceptAllBody):
+        try:
+            return dreaming.accept_all_proposals(
+                S.store,
+                S.ws,
+                persona_id=body.persona_id,
+                category=body.category,
+                run_id=body.run_id,
+                include_sensitive=body.include_sensitive,
+                note=body.note,
+            )
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/dream/proposals/{proposal_id}/accept")
+    def accept_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+        try:
+            return dreaming.accept_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamConflictError as e:
+            raise HTTPException(409, str(e)) from None
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/dream/proposals/{proposal_id}/reject")
+    def reject_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+        try:
+            return dreaming.reject_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamConflictError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.post("/api/dream/proposals/{proposal_id}/revert")
+    def revert_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+        try:
+            return dreaming.revert_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except dreaming.DreamConflictError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @app.get("/api/boss/alerts")
+    def get_boss_alerts(
+        status: str | None = None,
+        include_acked: bool = Query(False),
+        limit: int = Query(100, ge=1, le=500),
+    ):
+        try:
+            return dreaming.list_boss_alerts(S.store, S.ws, status=status, include_acked=include_acked, limit=limit)
+        except dreaming.DreamValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/boss/alerts/{proposal_id}/ack")
+    def ack_boss_alert(proposal_id: int):
+        try:
+            return dreaming.ack_boss_alert(S.store, S.ws, proposal_id)
+        except dreaming.DreamNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
 
     # ---- 模型服务 ----
     @app.get("/api/models")

@@ -81,6 +81,53 @@ CREATE TABLE IF NOT EXISTS ai_drafts (
   sample TEXT NOT NULL, last_customer_id INTEGER, meta TEXT NOT NULL DEFAULT '{}',
   created_at REAL NOT NULL, consumed_at REAL
 );
+CREATE TABLE IF NOT EXISTS dream_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  persona_id TEXT NOT NULL,
+  base_version TEXT NOT NULL,
+  status TEXT NOT NULL,      -- queued|attributing|merging|done|no_change|failed
+  trigger TEXT NOT NULL,     -- manual | nightly
+  annotation_ids TEXT NOT NULL DEFAULT '[]',
+  counts TEXT NOT NULL DEFAULT '{}',
+  provider TEXT,
+  model TEXT,
+  error TEXT,
+  started_at REAL NOT NULL,
+  finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_dream_runs_persona ON dream_runs(persona_id, id DESC);
+CREATE TABLE IF NOT EXISTS dream_proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id INTEGER NOT NULL,
+  persona_id TEXT NOT NULL,
+  persona_version TEXT NOT NULL,
+  category TEXT NOT NULL,    -- feedback | example
+  target TEXT NOT NULL,      -- persona_style | playbook_rule | skill_sop | wiki_fact | example
+  target_ref TEXT,
+  title TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  base_sha TEXT,
+  before_text TEXT,
+  after_text TEXT,
+  payload TEXT NOT NULL DEFAULT '{}',
+  applied_patch TEXT,
+  signature TEXT NOT NULL,
+  sensitive INTEGER NOT NULL DEFAULT 0,
+  source_annotation_ids TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'open', -- open|accepted|reverted|rejected|stale
+  decided_at REAL,
+  decision_note TEXT,
+  applied_ref TEXT,
+  reverted_at REAL,
+  revert_note TEXT,
+  boss_notified INTEGER NOT NULL DEFAULT 0,
+  boss_ack_at REAL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dream_proposals_persona ON dream_proposals(persona_id, category, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_dream_proposals_run ON dream_proposals(run_id, id ASC);
+CREATE INDEX IF NOT EXISTS idx_dream_proposals_sig ON dream_proposals(persona_id, signature);
+CREATE INDEX IF NOT EXISTS idx_dream_proposals_boss ON dream_proposals(boss_notified, boss_ack_at, status);
 """
 
 
@@ -131,6 +178,10 @@ class Store:
             ver = 1
         if ver < 2:
             self._db.execute("PRAGMA user_version = 2")
+            self._db.commit()
+            ver = 2
+        if ver < 3:
+            self._db.execute("PRAGMA user_version = 3")
             self._db.commit()
 
     # ---- 事件 ----
@@ -678,6 +729,323 @@ class Store:
         d["sample"] = json.loads(d.get("sample") or "{}")
         d["meta"] = json.loads(d.get("meta") or "{}")
         return d
+
+    # ---- Dreaming 运行与提案 ----
+    @staticmethod
+    def _dream_run_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["annotation_ids"] = json.loads(d.get("annotation_ids") or "[]")
+        d["counts"] = json.loads(d.get("counts") or "{}")
+        return d
+
+    @staticmethod
+    def _dream_proposal_row(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        d["payload"] = json.loads(d.get("payload") or "{}")
+        d["applied_patch"] = json.loads(d["applied_patch"]) if d.get("applied_patch") else None
+        d["source_annotation_ids"] = json.loads(d.get("source_annotation_ids") or "[]")
+        d["sensitive"] = bool(d.get("sensitive"))
+        d["boss_notified"] = bool(d.get("boss_notified"))
+        return d
+
+    def create_dream_run(
+        self,
+        persona_id: str,
+        base_version: str,
+        *,
+        trigger: str = "manual",
+        status: str = "queued",
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> dict:
+        now = time.time()
+        with self._lock:
+            cur = self._db.execute(
+                """INSERT INTO dream_runs(
+                    persona_id, base_version, status, trigger, annotation_ids, counts,
+                    provider, model, error, started_at, finished_at
+                ) VALUES (?,?,?,?,'[]','{}',?,?,NULL,?,NULL)""",
+                (persona_id, base_version, status, trigger, provider, model, now),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM dream_runs WHERE id=?", (cur.lastrowid,)).fetchone()
+        return self._dream_run_row(row)
+
+    def update_dream_run(self, run_id: int, **fields: Any) -> dict | None:
+        allowed = {"status", "annotation_ids", "counts", "provider", "model", "error", "finished_at"}
+        updates: list[str] = []
+        args: list[Any] = []
+        for key, val in fields.items():
+            if key not in allowed:
+                raise ValueError(f"不支持更新 dream_runs 字段：{key}")
+            if key in ("annotation_ids", "counts") and not isinstance(val, str):
+                val = json.dumps(val, ensure_ascii=False)
+            updates.append(f"{key}=?")
+            args.append(val)
+        if not updates:
+            return self.get_dream_run(run_id)
+        args.append(int(run_id))
+        with self._lock:
+            self._db.execute(f"UPDATE dream_runs SET {', '.join(updates)} WHERE id=?", args)
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM dream_runs WHERE id=?", (int(run_id),)).fetchone()
+        return self._dream_run_row(row) if row else None
+
+    def get_dream_run(self, run_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM dream_runs WHERE id=?", (int(run_id),)).fetchone()
+        return self._dream_run_row(row) if row else None
+
+    def list_dream_runs(self, persona_id: str | None = None, limit: int = 50) -> list[dict]:
+        sql = "SELECT * FROM dream_runs"
+        args: list[Any] = []
+        if persona_id:
+            sql += " WHERE persona_id=?"
+            args.append(persona_id)
+        args.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", args).fetchall()
+        return [self._dream_run_row(r) for r in rows]
+
+    def has_active_dream_run(self, persona_id: str) -> bool:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM dream_runs WHERE persona_id=? AND status IN ('queued','attributing','merging') LIMIT 1",
+                (persona_id,),
+            ).fetchone()
+        return row is not None
+
+    def lease_pending_annotations(self, persona_id: str, run_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM annotations WHERE persona_id=? AND dream_status='pending' AND deleted_at IS NULL ORDER BY id ASC",
+                (persona_id,),
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [int(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            self._db.execute(
+                f"UPDATE annotations SET dream_status='leased', dream_run_id=? WHERE id IN ({placeholders})",
+                (int(run_id), *ids),
+            )
+            self._db.commit()
+            leased = self._db.execute(
+                f"SELECT * FROM annotations WHERE id IN ({placeholders}) ORDER BY id ASC",
+                ids,
+            ).fetchall()
+        return [self._annotation_row(r) for r in leased]
+
+    def release_leased_annotations(self, run_id: int) -> int:
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE annotations SET dream_status='pending', dream_run_id=NULL WHERE dream_run_id=? AND dream_status='leased'",
+                (int(run_id),),
+            )
+            self._db.commit()
+            return cur.rowcount
+
+    def set_annotation_dream(
+        self,
+        annotation_id: int,
+        status: str,
+        attribution: dict[str, Any] | None,
+        run_id: int,
+    ) -> dict | None:
+        attr_json = json.dumps(attribution, ensure_ascii=False) if attribution is not None else None
+        with self._lock:
+            self._db.execute(
+                "UPDATE annotations SET dream_status=?, attribution=?, dream_run_id=? WHERE id=?",
+                (status, attr_json, int(run_id), int(annotation_id)),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM annotations WHERE id=?", (int(annotation_id),)).fetchone()
+        return self._annotation_row(row) if row else None
+
+    def annotations_by_ids(self, ids: list[int], *, include_deleted: bool = True) -> list[dict]:
+        clean_ids = [int(i) for i in ids]
+        if not clean_ids:
+            return []
+        placeholders = ",".join("?" for _ in clean_ids)
+        sql = f"SELECT * FROM annotations WHERE id IN ({placeholders})"
+        if not include_deleted:
+            sql += " AND deleted_at IS NULL"
+        with self._lock:
+            rows = self._db.execute(sql, clean_ids).fetchall()
+        by_id = {int(r["id"]): self._annotation_row(r) for r in rows}
+        return [by_id[i] for i in clean_ids if i in by_id]
+
+    def create_dream_proposal(self, data: dict[str, Any]) -> dict:
+        now = float(data.get("created_at") or time.time())
+        payload_json = (
+            data["payload"] if isinstance(data.get("payload"), str)
+            else json.dumps(data.get("payload") or {}, ensure_ascii=False)
+        )
+        source_ids_json = (
+            data["source_annotation_ids"] if isinstance(data.get("source_annotation_ids"), str)
+            else json.dumps([int(i) for i in (data.get("source_annotation_ids") or [])], ensure_ascii=False)
+        )
+        applied_patch = data.get("applied_patch")
+        patch_json = (
+            applied_patch if isinstance(applied_patch, (str, type(None)))
+            else json.dumps(applied_patch, ensure_ascii=False)
+        )
+        with self._lock:
+            cur = self._db.execute(
+                """INSERT INTO dream_proposals(
+                    run_id, persona_id, persona_version, category, target, target_ref,
+                    title, rationale, base_sha, before_text, after_text, payload, applied_patch,
+                    signature, sensitive, source_annotation_ids, status,
+                    decided_at, decision_note, applied_ref, reverted_at, revert_note,
+                    boss_notified, boss_ack_at, created_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    int(data["run_id"]),
+                    str(data["persona_id"]),
+                    str(data["persona_version"]),
+                    str(data["category"]),
+                    str(data["target"]),
+                    data.get("target_ref"),
+                    str(data["title"]),
+                    str(data["rationale"]),
+                    data.get("base_sha"),
+                    data.get("before_text"),
+                    data.get("after_text"),
+                    payload_json,
+                    patch_json,
+                    str(data["signature"]),
+                    1 if data.get("sensitive") else 0,
+                    source_ids_json,
+                    str(data.get("status") or "open"),
+                    data.get("decided_at"),
+                    data.get("decision_note"),
+                    data.get("applied_ref"),
+                    data.get("reverted_at"),
+                    data.get("revert_note"),
+                    1 if data.get("boss_notified") else 0,
+                    data.get("boss_ack_at"),
+                    now,
+                ),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM dream_proposals WHERE id=?", (cur.lastrowid,)).fetchone()
+        return self._dream_proposal_row(row)
+
+    def get_dream_proposal(self, proposal_id: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM dream_proposals WHERE id=?", (int(proposal_id),)).fetchone()
+        return self._dream_proposal_row(row) if row else None
+
+    def list_dream_proposals(
+        self,
+        *,
+        persona_id: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        run_id: int | None = None,
+        limit: int = 200,
+        order: str = "desc",
+    ) -> list[dict]:
+        sql = "SELECT * FROM dream_proposals WHERE 1=1"
+        args: list[Any] = []
+        if persona_id:
+            sql += " AND persona_id=?"
+            args.append(persona_id)
+        if category:
+            sql += " AND category=?"
+            args.append(category)
+        if status:
+            sql += " AND status=?"
+            args.append(status)
+        if run_id is not None:
+            sql += " AND run_id=?"
+            args.append(int(run_id))
+        direction = "ASC" if str(order).lower() == "asc" else "DESC"
+        args.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._db.execute(f"{sql} ORDER BY id {direction} LIMIT ?", args).fetchall()
+        return [self._dream_proposal_row(r) for r in rows]
+
+    def update_dream_proposal(self, proposal_id: int, **fields: Any) -> dict | None:
+        allowed = {
+            "status", "decided_at", "decision_note", "applied_ref", "applied_patch",
+            "reverted_at", "revert_note", "boss_notified", "boss_ack_at",
+            "base_sha", "before_text", "after_text", "payload", "title", "rationale", "sensitive",
+        }
+        updates: list[str] = []
+        args: list[Any] = []
+        for key, val in fields.items():
+            if key not in allowed:
+                raise ValueError(f"不支持更新 dream_proposals 字段：{key}")
+            if key in ("payload", "applied_patch") and val is not None and not isinstance(val, str):
+                val = json.dumps(val, ensure_ascii=False)
+            elif key in ("sensitive", "boss_notified"):
+                val = 1 if val else 0
+            updates.append(f"{key}=?")
+            args.append(val)
+        if not updates:
+            return self.get_dream_proposal(proposal_id)
+        args.append(int(proposal_id))
+        with self._lock:
+            self._db.execute(f"UPDATE dream_proposals SET {', '.join(updates)} WHERE id=?", args)
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM dream_proposals WHERE id=?", (int(proposal_id),)).fetchone()
+        return self._dream_proposal_row(row) if row else None
+
+    def find_proposal_by_signature(
+        self,
+        persona_id: str,
+        signature: str,
+        *,
+        statuses: tuple[str, ...] | list[str] | None = None,
+    ) -> dict | None:
+        sql = "SELECT * FROM dream_proposals WHERE persona_id=? AND signature=?"
+        args: list[Any] = [persona_id, signature]
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            sql += f" AND status IN ({placeholders})"
+            args.extend(statuses)
+        with self._lock:
+            row = self._db.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
+        return self._dream_proposal_row(row) if row else None
+
+    def list_boss_alerts(
+        self,
+        *,
+        include_acked: bool = False,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        sql = "SELECT * FROM dream_proposals WHERE boss_notified=1"
+        if status == "all":
+            pass
+        elif status == "open":
+            sql += " AND status='open'"
+            if not include_acked:
+                sql += " AND boss_ack_at IS NULL"
+        else:
+            if not include_acked:
+                sql += " AND boss_ack_at IS NULL AND status='open'"
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
+        return [self._dream_proposal_row(r) for r in rows]
+
+    def ack_boss_alert(self, proposal_id: int) -> dict | None:
+        now = time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM dream_proposals WHERE id=? AND boss_notified=1",
+                (int(proposal_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            self._db.execute(
+                "UPDATE dream_proposals SET boss_ack_at=COALESCE(boss_ack_at, ?) WHERE id=?",
+                (now, int(proposal_id)),
+            )
+            self._db.commit()
+            updated = self._db.execute("SELECT * FROM dream_proposals WHERE id=?", (int(proposal_id),)).fetchone()
+        return self._dream_proposal_row(updated) if updated else None
 
     @staticmethod
     def _row(row: sqlite3.Row) -> dict:

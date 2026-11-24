@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import secrets
@@ -139,6 +140,68 @@ class Personas:
             out.append(data if isinstance(data, list) else [])
         return out[0], out[1]
 
+    @staticmethod
+    def _safe_asset_name(filename: str) -> str:
+        name = str(filename or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in name or name.startswith("."):
+            raise ValueError(f"非法版本资产文件名：{filename!r}")
+        return name
+
+    def read_json(self, pid: str, ver: str, filename: str, default: Any = None) -> Any:
+        """读取指定版本目录下的 JSON 资产，文件缺失或损坏时返回 default 深拷贝。"""
+        name = self._safe_asset_name(filename)
+        with _lock:
+            path = self.version_dir(pid, ver) / name
+            if not path.is_file():
+                return copy.deepcopy(default)
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return copy.deepcopy(default)
+
+    def write_json(self, pid: str, ver: str, filename: str, data: Any) -> Path:
+        """原子写入指定版本目录下的 JSON 资产。"""
+        name = self._safe_asset_name(filename)
+        with _lock:
+            vdir = self.version_dir(pid, ver)
+            vdir.mkdir(parents=True, exist_ok=True)
+            path = vdir / name
+            tmp = path.with_name(f".{name}.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(path)
+            return path
+
+    def read_examples(self, pid: str, ver: str) -> list[dict[str, Any]]:
+        """读取指定版本的 examples.jsonl，跳过空行与损坏行。"""
+        with _lock:
+            path = self.version_dir(pid, ver) / "examples.jsonl"
+            if not path.is_file():
+                return []
+            rows: list[dict[str, Any]] = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict):
+                    rows.append(item)
+            return rows
+
+    def write_examples(self, pid: str, ver: str, rows: list[dict[str, Any]]) -> Path:
+        """原子重写指定版本的 examples.jsonl，并清理旧向量缓存以便下次检索重建。"""
+        with _lock:
+            vdir = self.version_dir(pid, ver)
+            vdir.mkdir(parents=True, exist_ok=True)
+            path = vdir / "examples.jsonl"
+            tmp = path.with_name(".examples.jsonl.tmp")
+            content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+            tmp.write_text(content, encoding="utf-8")
+            tmp.replace(path)
+            (vdir / "examples_vectors.json").unlink(missing_ok=True)
+            return path
+
     # ---- 写 ----
     def write_texts(self, pid: str, ver: str, fields: dict[str, Any]) -> None:
         vdir = self.version_dir(pid, ver)
@@ -211,7 +274,10 @@ class Personas:
             ver = next_version(self._path(pid) / "versions")
             src_dir, dst = self.version_dir(pid, src), self.version_dir(pid, ver)
             dst.mkdir(parents=True)
-            for name in ("persona.md", "playbook.md", "examples.jsonl", "style_stats.json", "clues.json", "playbook_rules.json"):
+            for name in (
+                "persona.md", "playbook.md", "examples.jsonl", "style_stats.json",
+                "clues.json", "playbook_rules.json", "removed_rules.json",
+            ):
                 if (src_dir / name).is_file():
                     shutil.copy2(src_dir / name, dst / name)
             return self.get(pid, ver, full=True)

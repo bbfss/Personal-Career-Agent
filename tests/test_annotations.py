@@ -101,19 +101,18 @@ def test_migration_deletes_legacy_notes_and_sets_user_version(tmp_path):
 
     store = Store(db_path)
     try:
-        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 3
         texts = [m["text"] for m in store.messages("c1")]
         assert texts == ["你好", "你好呀"]
         tables = {r[0] for r in store._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert {"annotations", "ai_drafts"} <= tables
-        assert "dream_runs" not in tables and "dream_proposals" not in tables
+        assert {"annotations", "ai_drafts", "dream_runs", "dream_proposals"} <= tables
     finally:
         store._db.close()
 
     # 幂等重开
     reopened = Store(db_path)
     try:
-        assert reopened._db.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert reopened._db.execute("PRAGMA user_version").fetchone()[0] == 3
         assert [m["text"] for m in reopened.messages("c1")] == ["你好", "你好呀"]
     finally:
         reopened._db.close()

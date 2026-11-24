@@ -1,14 +1,14 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
 import {
-  api, type AgentSummary, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
+  api, type AgentSummary, type DreamSettings, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
   type EmbeddingTest, type ModelKind, type ModelService, type ModelSettings, type ModelTest,
 } from "../core";
 import { cx, Empty, errText, go, href, Modal, Popover, Spinner, Switch, toast } from "../ui";
-import { ModelFeedback } from "./Agents";
+import { KindOptions, ModelFeedback } from "./Agents";
 import { Field } from "./Inbox";
 
-type Tab = "chat" | "embeddings";
+type Tab = "chat" | "embeddings" | "dreaming";
 type Tone = "ok" | "warn" | "off";
 
 const SOURCE = { none: "未配置", env: "来自环境变量", secrets: "已配置" } as const;
@@ -22,6 +22,7 @@ const host = (url: string) => {
 };
 
 export default function Models({ tab, routeId }: { tab: Tab; routeId?: string }) {
+  if (tab === "dreaming") return <DreamingModel />;
   return tab === "chat" ? <ChatModels routeId={routeId} /> : <EmbeddingModels routeId={routeId} />;
 }
 
@@ -30,22 +31,23 @@ export default function Models({ tab, routeId }: { tab: Tab; routeId?: string })
 function ModelsPage({ tab, children }: { tab: Tab; children: ReactNode }) {
   return <div className="h-full overflow-y-auto">
     <div className="page-content">
-      <header className="page-heading mb-4"><h1>模型服务</h1><AddMenu tab={tab} /></header>
+      <header className="page-heading mb-4"><h1>模型服务</h1>{tab !== "dreaming" && <AddMenu tab={tab} />}</header>
       <nav className="section-tabs" aria-label="模型类型">
         <a href={href("models")} aria-current={tab === "chat" ? "page" : undefined}>对话模型</a>
         <a href={href("embeddings")} aria-current={tab === "embeddings" ? "page" : undefined}>向量模型</a>
+        <a href={href("dreaming")} aria-current={tab === "dreaming" ? "page" : undefined}>反思模型</a>
       </nav>
       {children}
     </div>
   </div>;
 }
 
-const ADD_HINT: Record<Tab, Record<ModelKind, string>> = {
+const ADD_HINT: Record<Exclude<Tab, "dreaming">, Record<ModelKind, string>> = {
   chat: { local: "vLLM、Ollama 等本机或内网推理服务", remote: "DeepSeek、通义等 OpenAI 兼容 API" },
   embeddings: { local: "在本机推理，无需密钥", remote: "OpenAI 兼容的 /embeddings 接口" },
 };
 
-function AddMenu({ tab }: { tab: Tab }) {
+function AddMenu({ tab }: { tab: Exclude<Tab, "dreaming"> }) {
   const [open, setOpen] = useState(false);
   const page = tab === "chat" ? "models" : "embeddings";
   return <div className="relative">
@@ -290,6 +292,96 @@ function KeyField({ source, value, onChange, clear, onClear, optional }: {
     </Field>
     {source === "secrets" && <label className="check-row"><input type="checkbox" checked={clear} onChange={(e) => { onClear(e.target.checked); if (e.target.checked) onChange(""); }} />保存时清除已写入的密钥</label>}
   </>;
+}
+
+// ---------------------------------------------------------------- 反思模型（Dreaming）
+
+type DreamDraft = { provider: string; model: string; temperature: string };
+const dreamDraft = (s: DreamSettings): DreamDraft => ({ provider: s.provider ?? "", model: s.model ?? "", temperature: String(s.temperature) });
+
+function DreamingModel() {
+  const [models, setModels] = useState<ModelService[]>();
+  const [saved, setSaved] = useState<DreamSettings>();
+  const [draft, setDraft] = useState<DreamDraft>({ provider: "", model: "", temperature: "0.2" });
+  const [loadError, setLoadError] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<ModelTest>();
+  const load = () => {
+    setLoadError("");
+    Promise.all([api.models(), api.dreamSettings()]).then(([m, s]) => { setModels(m); setSaved(s); setDraft(dreamDraft(s)); }).catch((e) => setLoadError(errText(e)));
+  };
+  useEffect(load, []);
+  const set = (k: keyof DreamDraft, v: string) => { setDraft((d) => ({ ...d, [k]: v })); setResult(undefined); };
+  // 系统默认取第一个可用服务（与后端 Models.target(None) 口径一致）
+  const defaultService =
+    (saved && !saved.provider ? models?.find((m) => m.id === saved.effective.provider) : undefined) ??
+    models?.find((m) => m.enabled !== false && (m.usable ?? (!!m.base_url && !!m.model)));
+  const service = draft.provider ? models?.find((m) => m.id === draft.provider) : defaultService;
+  const temp = draft.temperature.trim() === "" ? null : Number(draft.temperature);
+  const tempInvalid = temp !== null && (!Number.isFinite(temp) || temp < 0 || temp > 2);
+  const dirty = !!saved && (draft.provider !== (saved.provider ?? "") || draft.model.trim() !== (saved.model ?? "") || (temp ?? 0.2) !== saved.temperature);
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy || !dirty || tempInvalid) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await api.putDreamSettings({ provider: draft.provider || null, model: draft.model.trim() || null, temperature: temp });
+      setSaved(res);
+      setDraft(dreamDraft(res));
+      toast("反思模型已保存", "ok");
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const test = async () => {
+    if (!service) return;
+    setTesting(true);
+    setResult(undefined);
+    try { setResult(await api.testModel(service.id, { model: draft.model.trim() || undefined })); }
+    catch (e) { setResult({ ok: false, latency_ms: 0, model: "", error: errText(e) }); }
+    finally { setTesting(false); }
+  };
+
+  return <ModelsPage tab="dreaming">
+    <LoadState error={loadError} retry={load} loading={!saved || !models}>
+      <form className="settings-form" onSubmit={save} aria-label="反思模型">
+        <section>
+          <p className="text-[13px] text-muted">整理标注时用于归因与生成提案，复用已启用的对话模型服务。</p>
+          <div className="grid gap-4 sm:grid-cols-[1fr_1fr_120px]">
+            <Field label="模型服务">
+              <select className="input" name="provider" value={draft.provider} onChange={(e) => { set("provider", e.target.value); set("model", ""); }}>
+                <option value="">系统默认{defaultService ? `（${defaultService.label}）` : saved && !saved.provider && saved.effective.provider ? `（${saved.effective.provider}）` : ""}</option>
+                <KindOptions items={models} current={draft.provider || null} />
+              </select>
+            </Field>
+            <Field label="模型名">
+              <input className="input font-mono" name="model" list="dream-models" autoComplete="off" spellCheck={false} value={draft.model}
+                placeholder={service?.model || "服务默认模型"} onChange={(e) => set("model", e.target.value)} />
+              <datalist id="dream-models">{service?.model && <option value={service.model} />}</datalist>
+            </Field>
+            <Field label="采样温度">
+              <input className="input tabular-nums" name="temperature" type="number" min={0} max={2} step={0.1} inputMode="decimal" value={draft.temperature}
+                placeholder="0.2" aria-invalid={tempInvalid || undefined} onChange={(e) => set("temperature", e.target.value)} />
+            </Field>
+          </div>
+          {tempInvalid && <p role="alert" className="text-2xs text-danger">采样温度需在 0–2 之间</p>}
+          {saved && !saved.effective.usable && <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">没有可用的对话模型，整理标注无法运行。先在「对话模型」中启用一个服务。</p>}
+          {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="submit" className="btn-primary" disabled={busy || !dirty || tempInvalid}>{busy && <Spinner />}保存</button>
+            <button type="button" className="btn-outline" disabled={!service || testing} onClick={test}>{testing && <Spinner />}测试连接</button>
+            <ModelFeedback result={result} />
+          </div>
+        </section>
+      </form>
+    </LoadState>
+  </ModelsPage>;
 }
 
 // ---------------------------------------------------------------- 向量模型

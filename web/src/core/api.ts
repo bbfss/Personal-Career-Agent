@@ -6,6 +6,7 @@ import type {
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
   SkillSummary, ToolDef, ToolResult, WikiDoc, WikiEntry, WikiHit,
+  BossAlert, DreamAcceptAll, DreamCategory, DreamProposal, DreamProposalStatus, DreamRun, DreamRunDetail, DreamSettings, DreamSettingsPatch,
 } from "./types";
 
 // ---------------------------------------------------------------- 服务器地址
@@ -205,6 +206,21 @@ export const api = {
   tools: () => req<ToolDef[]>("GET", "/api/tools"),
   runTool: (name: string, args: Record<string, unknown>, contact_id?: string) =>
     req<ToolResult>("POST", `/api/tools/${enc(name)}`, { arguments: args, contact_id }),
+  dreamSettings: () => req<DreamSettings>("GET", "/api/dream/settings"),
+  putDreamSettings: (body: DreamSettingsPatch) => req<DreamSettings>("PUT", "/api/dream/settings", body),
+  triggerDream: (pid: string, body: { version?: string; sync?: boolean } = {}) => req<DreamRun>("POST", `/api/personas/${enc(pid)}/dream`, body),
+  dreamRuns: (p: { persona_id?: string; limit?: number } = {}) => req<DreamRun[]>("GET", `/api/dream/runs${qs(p)}`),
+  dreamRun: (id: number) => req<DreamRunDetail>("GET", `/api/dream/runs/${id}`),
+  dreamProposals: (p: { persona_id?: string; category?: DreamCategory; status?: DreamProposalStatus; run_id?: number; limit?: number } = {}) =>
+    req<DreamProposal[]>("GET", `/api/dream/proposals${qs(p)}`),
+  acceptDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/accept`, note ? { note } : {}),
+  rejectDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/reject`, note ? { note } : {}),
+  revertDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/revert`, note ? { note } : {}),
+  acceptAllDreamProposals: (body: { persona_id: string; category: DreamCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
+    req<DreamAcceptAll>("POST", "/api/dream/proposals/accept-all", body),
+  bossAlerts: (p: { status?: "open" | "all"; include_acked?: boolean; limit?: number } = {}) =>
+    req<BossAlert[]>("GET", `/api/boss/alerts${qs({ ...p, include_acked: p.include_acked === undefined ? undefined : String(p.include_acked) })}`),
+  ackBossAlert: (proposalId: number) => req<BossAlert>("POST", `/api/boss/alerts/${proposalId}/ack`),
 };
 
 export const fileUrl = (path: string) => `${apiBase()}/api/files/${path.split("/").map(enc).join("/")}`;
