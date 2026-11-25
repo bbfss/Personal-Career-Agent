@@ -12,10 +12,9 @@ DEFAULT_BUBBLE_JITTER = 0.35
 
 
 def split_bubbles(text: str) -> list[str]:
-    """双符号分段：含 `<sep>` 按 `<sep>` 拆气泡（保留气泡内换行），否则兼容按 `splitlines()` 拆，去掉空白项。"""
-    raw = str(text or "")
-    parts = raw.split(BUBBLE_SEP) if BUBBLE_SEP in raw else raw.splitlines()
-    return [b.strip() for b in parts if b.strip()]
+    """严格按 `<sep>` 拆气泡，保留每条气泡内部的普通换行符 `\\n`，去掉空白项。"""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return [b.strip() for b in raw.split(BUBBLE_SEP) if b.strip()]
 
 
 def compute_bubble_delay(

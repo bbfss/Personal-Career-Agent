@@ -136,7 +136,7 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
 
     def fake_chat(messages, tools=None, target=None, **kw):
         seen.append({"messages": list(messages), "tools": tools, "target": target})
-        return {"role": "assistant", "content": "收到\n我帮你查一下"}
+        return {"role": "assistant", "content": "收到<sep>我帮你查一下"}
 
     monkeypatch.setattr(llm, "chat", fake_chat)
     res = agent_loop.run_turn(ctx_of(client, "demo-r003"), "demo-r003", force=True)

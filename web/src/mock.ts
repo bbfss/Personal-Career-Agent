@@ -159,7 +159,7 @@ const params = (props: Record<string, any>, required: string[] = []) => ({ type:
 const tools: ToolDef[] = [
   { type: "function", writes: false, function: { name: "check_job_available", description: "按骑手住址查询附近在招岗位，返回剩余名额与距离。", parameters: params({ job_id: { type: "string", description: "只查这个岗位编号" }, city: { type: "string", description: "城市" }, near: { type: "string", description: "骑手的住址或常驻位置" }, max_km: { type: "number" }, shift: { type: "string", description: "全职 / 兼职 / 早班 / 晚班 / 不限" }, limit: { type: "integer", default: 5, minimum: 1, maximum: 50 } }) } },
   { type: "function", writes: false, function: { name: "search_wiki", description: "检索知识库。", parameters: params({ query: { type: "string" }, top_k: { type: "integer", default: 5 }, category: { type: ["string", "null"], enum: ["jobs", "general", null] } }, ["query"]) } },
-  { type: "function", writes: true, function: { name: "send_message", description: "给当前骑手发送一条消息。", parameters: params({ text: { type: "string", description: "纯文本内容，换行会拆成多条气泡" }, contact_id: { type: "string", description: "骑手编号，省略则为当前对话骑手" } }, ["text"]) } },
+  { type: "function", writes: true, function: { name: "send_message", description: "给当前骑手发送一条消息。", parameters: params({ text: { type: "string", description: "纯文本内容；仅按 <sep> 拆分成多条气泡，普通换行符保留在单条气泡内部" }, contact_id: { type: "string", description: "骑手编号，省略则为当前对话骑手" } }, ["text"]) } },
   { type: "function", writes: false, function: { name: "get_rider_profile", description: "读取骑手完整档案字段与沟通摘要。", parameters: params({ contact_id: { type: "string", description: "骑手编号，省略则为当前对话骑手" } }) } },
   { type: "function", writes: true, function: { name: "update_rider_profile", description: "更新骑手档案字段。", parameters: params({ updates: { type: "object", description: "要修改的字段" }, contact_id: { type: "string", description: "骑手编号，省略则为当前对话骑手" } }, ["updates"]) } },
   { type: "function", writes: false, function: { name: "amap_query", description: "查询地图位置和通勤距离。", parameters: params({ query: { type: "string" }, city: { type: "string" } }, ["query"]) } },
@@ -923,43 +923,49 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/messages$/))) {
     const id = decodeURIComponent(m[1]);
     if (method === "POST") {
-      const sent = String(body.text).split(/\n+/).filter(Boolean).map((t) => push({ contact_id: id, role: "human", kind: "text", text: t, meta: {} }));
+      const sent = splitBubbles(body.text).map((t) =>
+        push({ contact_id: id, role: "human", kind: "text", text: t, meta: {} }),
+      );
       if (body.draft_id) {
         const d = mockDrafts.get(String(body.draft_id));
-        if (d && !d.consumed && d.contact_id === id && d.text.trim() !== String(body.text).trim()) {
+        if (d && !d.consumed && d.contact_id === id) {
           d.consumed = true;
-          const ts = now();
-          const ann: Annotation = {
-            id: annId++,
-            contact_id: id,
-            turn_key: `draft:${d.id}`,
-            message_ids: sent.map((x) => x.id),
-            source: "draft_edit",
-            edits: [{ message_id: null, bubbles: sent.map((x) => x.text), comment: null }],
-            comment: "",
-            has_rewrite: true,
-            dpo_eligible: true,
-            ineligible_reason: null,
-            sample: { v: 1, context: [], rejected: d.text, chosen: sent.map((x) => x.text).join("<sep>"), edit_ratio: 0.3, tool_trace: [], redaction: {} },
-            sample_sha: `mock-${d.id}`,
-            agent_id: assigned(id),
-            persona_id: assigned(id),
-            persona_version: "v0",
-            provider: "local",
-            model: "Qwen3-8B",
-            base_model: "Qwen3-8B",
-            lora: null,
-            prompt_sha: "mock00000000",
-            dream_status: "pending",
-            dream_run_id: null,
-            attribution: null,
-            revision: 1,
-            created_at: ts,
-            updated_at: ts,
-            deleted_at: null,
-          };
-          mockAnnotations.push(ann);
-          emit({ type: "annotation", contact_id: id, annotation: structuredClone(ann) });
+          const rejected = splitBubbles(d.text).join("<sep>");
+          const chosen = sent.map((x) => x.text).join("<sep>");
+          if (sent.length > 0 && rejected && chosen && rejected.replace(/\s+/g, "") !== chosen.replace(/\s+/g, "")) {
+            const ts = now();
+            const ann: Annotation = {
+              id: annId++,
+              contact_id: id,
+              turn_key: `draft:${d.id}`,
+              message_ids: sent.map((x) => x.id),
+              source: "draft_edit",
+              edits: [{ message_id: null, bubbles: sent.map((x) => x.text), comment: null }],
+              comment: "",
+              has_rewrite: true,
+              dpo_eligible: true,
+              ineligible_reason: null,
+              sample: { v: 1, context: [], rejected, chosen, edit_ratio: 0.3, tool_trace: [], redaction: {} },
+              sample_sha: `mock-${d.id}`,
+              agent_id: assigned(id),
+              persona_id: assigned(id),
+              persona_version: "v0",
+              provider: "local",
+              model: "Qwen3-8B",
+              base_model: "Qwen3-8B",
+              lora: null,
+              prompt_sha: "mock00000000",
+              dream_status: "pending",
+              dream_run_id: null,
+              attribution: null,
+              revision: 1,
+              created_at: ts,
+              updated_at: ts,
+              deleted_at: null,
+            };
+            mockAnnotations.push(ann);
+            emit({ type: "annotation", contact_id: id, annotation: structuredClone(ann) });
+          }
         }
       }
       return sent;
@@ -1162,9 +1168,10 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     if (name === "send_message") {
       const cid = args.contact_id ?? body.contact_id;
       if (!cid) return { ok: false, error: "需要 contact_id" };
-      const parts = String(args.text).split(/\n+/).filter(Boolean);
+      const parts = splitBubbles(args.text);
+      if (!parts.length) return { ok: false, error: "消息为空，不能发送" };
       parts.forEach((t) => push({ contact_id: cid, role: "human", kind: "text", text: t, meta: {} }));
-      return { ok: true, result: { sent: true, contact_id: cid, bubbles: parts.length } };
+      return { ok: true, result: { sent: true, contact_id: cid, bubbles: parts.length, delivered: parts.length, interrupted: false } };
     }
     if (name === "read_skill") {
       const s = skills.find((x) => x.id === args.skill_id && x.enabled);
@@ -1174,6 +1181,14 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     return { ok: true, result: { echo: args, contact_id: body.contact_id ?? null } };
   }
   throw new ApiError(404, `mock 未实现：${method} ${p}`);
+}
+
+function splitBubbles(text: unknown): string[] {
+  return String(text ?? "")
+    .replace(/\r\n?/g, "\n")
+    .split("<sep>")
+    .map((t) => t.trim())
+    .filter(Boolean);
 }
 
 export function enableMock() {

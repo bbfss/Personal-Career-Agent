@@ -54,9 +54,13 @@ def test_console_flow(client):
     assert len(msgs) == 2
     assert client.get("/api/conversations", params={"q": "小王"}).json()[0]["unread"] == 0
 
-    sent = client.post(f"/api/contacts/{cid}/messages", json={"text": "在的\n\n你在哪个区？"}).json()
+    sent = client.post(f"/api/contacts/{cid}/messages", json={"text": "在的<sep>你在哪个区？"}).json()
     assert [m["text"] for m in sent] == ["在的", "你在哪个区？"]
     assert all(m["role"] == "human" for m in sent)
+
+    single = client.post(f"/api/contacts/{cid}/messages", json={"text": "地址如下：\n杭州东站西广场"}).json()
+    assert [m["text"] for m in single] == ["地址如下：\n杭州东站西广场"]
+    assert single[0]["role"] == "human"
 
     contact = client.patch(f"/api/contacts/{cid}", json={"updates": {"stage": "沟通中"}}).json()
     assert contact["meta"]["stage"] == "沟通中" and "变更记录" in contact["body"]
@@ -288,7 +292,7 @@ def test_run_turn_with_fake_llm(client, monkeypatch):
     replies = iter([
         {"role": "assistant", "content": None, "tool_calls": [
             {"id": "c1", "type": "function", "function": {"name": "fake_lookup", "arguments": '{"q": "押金"}'}}]},
-        {"role": "assistant", "content": "不用押金哈\n直接来面试就行"},
+        {"role": "assistant", "content": "不用押金哈<sep>直接来面试就行"},
     ])
     seen = []
     monkeypatch.setattr(llm, "configured", lambda: True)
