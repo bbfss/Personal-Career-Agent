@@ -1017,3 +1017,257 @@ def test_realtime_draft_tool_trace_triggers_dreaming_g8_boss_alert(client, monke
         assert alerts[0]["tool_name"] == "mock_quota_source"
     finally:
         S.plugins._tools.get("riders", {}).pop("mock_quota_source", None)
+
+
+def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monkeypatch):
+    """验证人机交互拒稿重试谱系、三大 DPO 护栏及含工具轨迹（include_tools=1）导出。"""
+    S = client.state
+    cid = "demo-r001"
+    monkeypatch.setenv("LLM_BASE_URL", "http://mock/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+    S.store.add_message(cid, "customer", "我想问下附近还有没有早班岗位，押金怎么算？")
+
+    # ---- 场景 A：tool_path 分歧（d1 没查工具且乱转人工 -> 拒稿重试 d2 查了工具 -> 再拒稿重试 d3 -> 同意发送） ----
+    llm_calls: list[list[dict]] = []
+    scripted = iter([
+        # d1：未查工具，直接暂存 handoff_human + 错误话术
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "c1", "function": {"name": "handoff_human", "arguments": '{"reason": "询问押金"}'}},
+            ],
+        },
+        {"role": "assistant", "content": "押金 300 元，我帮您转人工"},
+        # d2（第 1 次重试）：调用只读工具 get_rider_profile 后给出新话术
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "c2", "function": {"name": "get_rider_profile", "arguments": "{}"}},
+            ],
+        },
+        {"role": "assistant", "content": "您好，合作站点不收押金，有早班岗位"},
+        # d3（第 2 次重试）：再次查工具并给出更完整口语回复
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "c3", "function": {"name": "get_rider_profile", "arguments": "{}"}},
+            ],
+        },
+        {"role": "assistant", "content": "不收押金，自带车直接来就行<sep>近江早班还剩名额，明天上午方便过来吗？"},
+    ])
+
+    def fake_chat(messages, tools=None, target=None, **kw):
+        llm_calls.append(list(messages))
+        return next(scripted)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    # 1) 生成首版 d1
+    d1_res = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    d1_id = d1_res["draft_id"]
+    assert d1_res["draft_obj"]["attempt"] == 1
+    assert len(d1_res["pending_actions"]) == 1
+    handoff_act_id = d1_res["pending_actions"][0]["id"]
+
+    # 空拒绝原因必须拦截（422）
+    assert client.post(f"/api/contacts/{cid}/drafts/{d1_id}/retry", json={"reason": "   "}).status_code == 422
+
+    # 2) 拒绝 d1 的写工具与回复，要求 AI 重试生成 d2
+    r2 = client.post(
+        f"/api/contacts/{cid}/drafts/{d1_id}/retry",
+        json={"reason": "不要转人工，先查骑手档案再回答不收押金", "rejected_action_ids": [handoff_act_id]},
+    )
+    assert r2.status_code == 200
+    d2 = r2.json()["draft"]
+    assert d2["attempt"] == 2
+    assert d2["parent_draft_id"] == d1_id
+    assert d2["root_draft_id"] == d1_id
+    assert len(d2["lineage_reasons"]) == 1
+    assert "不要转人工" in d2["lineage_reasons"][0]["reason"]
+
+    # 护栏 3：重试提示词必须含“未发给骑手/严禁道歉”，且只在临时调用里出现
+    retry_call_msgs = llm_calls[2]
+    assert "<human-review-feedback>" in retry_call_msgs[-1]["content"]
+    assert "严禁向骑手道歉" in retry_call_msgs[-1]["content"]
+    assert "不要转人工" in retry_call_msgs[-1]["content"]
+
+    # d1 在库中被完整保留为 status='rejected'，没有被覆盖销毁
+    d1_row = S.store.get_draft(d1_id)
+    assert d1_row["status"] == "rejected"
+    assert d1_row["reject_reason"] == "不要转人工，先查骑手档案再回答不收押金"
+    assert d1_row["rejected_action_ids"] == [handoff_act_id]
+
+    # 3) 再次拒绝 d2，重试生成 d3
+    r3 = client.post(
+        f"/api/contacts/{cid}/drafts/{d2['id']}/retry",
+        json={"reason": "语气再口语一点，主动约面试时间"},
+    )
+    assert r3.status_code == 200
+    d3 = r3.json()["draft"]
+    assert d3["attempt"] == 3
+    assert d3["parent_draft_id"] == d2["id"]
+    assert d3["root_draft_id"] == d1_id
+    assert len(d3["lineage_reasons"]) == 2
+
+    # 4) 人工对 d3 直接点【同意发送】（一字未改），系统仍自动以 d1 为 rejected、d3 为 chosen 沉淀 1 条主 DPO 对！
+    send_res = client.post(
+        f"/api/contacts/{cid}/drafts/{d3['id']}/send",
+        json={"bubbles": d3["bubbles"]},
+    )
+    assert send_res.status_code == 200
+    ann = send_res.json()["annotation"]
+    assert ann is not None
+    assert ann["turn_key"] == f"draft:{d1_id}"
+    assert ann["source"] == "draft_edit"
+    assert ann["has_rewrite"] is True
+    assert ann["dpo_eligible"] is True
+    # 护栏 3：rejected 来自根草稿 d1，chosen 来自最终发出的 d3
+    assert ann["sample"]["rejected"] == "押金 300 元，我帮您转人工"
+    assert ann["sample"]["chosen"] == "不收押金，自带车直接来就行<sep>近江早班还剩名额，明天上午方便过来吗？"
+    assert ann["sample"]["retry_count"] == 2
+    assert ann["sample"]["divergence"] == "tool_path"
+    assert len(ann["sample"]["rejected_trajectory"]) >= 2
+    assert len(ann["sample"]["chosen_trajectory"]) >= 3
+    # 两次拒稿原因和被拒工具全部沉淀到 comment / tool_feedback 供 Dreaming 使用
+    assert "不要转人工" in ann["comment"]
+    assert "语气再口语一点" in ann["comment"]
+    assert any(tf["tool_name"] == "handoff_human" for tf in ann["tool_feedback"])
+    # 护栏 1：DPO context 零泄漏 <human-review-feedback>
+    ctx_blob = json.dumps(ann["sample"]["context"], ensure_ascii=False)
+    assert "human-review-feedback" not in ctx_blob
+    assert "不要转人工" not in ctx_blob
+
+    # 5) 工具型 DPO 导出（include_tools=1）覆盖 trl / llamafactory / mlx，且仅 1 条去重主样本
+    trl_tools = [
+        json.loads(l)
+        for l in client.get("/api/annotations/export.jsonl", params={"format": "trl", "include_tools": 1, "meta": 1}).text.splitlines()
+        if l
+    ]
+    assert len(trl_tools) == 1
+    assert trl_tools[0]["meta"]["divergence"] == "tool_path"
+    assert trl_tools[0]["meta"]["retry_count"] == 2
+    assert "human-review-feedback" not in json.dumps(trl_tools[0]["prompt"], ensure_ascii=False)
+    # tool_path 分歧点在第一步：chosen 含 get_rider_profile 轨迹，rejected 含 handoff_human 轨迹
+    assert trl_tools[0]["chosen"][0]["tool_calls"][0]["function"]["name"] == "get_rider_profile"
+    assert trl_tools[0]["rejected"][0]["tool_calls"][0]["function"]["name"] == "handoff_human"
+
+    lf_tools = [
+        json.loads(l)
+        for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "include_tools": 1}).text.splitlines()
+        if l
+    ]
+    assert len(lf_tools) == 1
+    assert isinstance(lf_tools[0]["chosen"], list)
+    assert lf_tools[0]["chosen"][0]["from"] == "function_call"
+
+    mlx_tools = [
+        json.loads(l)
+        for l in client.get("/api/annotations/export.jsonl", params={"format": "mlx", "include_tools": 1}).text.splitlines()
+        if l
+    ]
+    assert len(mlx_tools) == 1
+    assert any(m.get("role") == "tool" for m in mlx_tools[0]["chosen"]["messages"])
+
+    # ---- 场景 B：shared_readonly_prefix（d1 与改稿/重试共享相同只读工具 -> include_tools=1 将只读工具放入共享 prompt） ----
+    S.store.add_message(cid, "customer", "那我明天带什么证件去？")
+    shared_replies = iter([
+        {
+            "role": "assistant",
+            "tool_calls": [{"id": "s1", "function": {"name": "get_rider_profile", "arguments": "{}"}}],
+        },
+        {"role": "assistant", "content": "带着身份证过来就行"},
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(shared_replies))
+    ds = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    send_s = client.post(
+        f"/api/contacts/{cid}/drafts/{ds['draft_id']}/send",
+        json={"bubbles": ["带身份证原件和健康证就行，现场免费配装备"]},
+    ).json()
+    ann_s = send_s["annotation"]
+    assert ann_s["sample"]["divergence"] == "shared_readonly_prefix"
+
+    trl_all = [
+        json.loads(l)
+        for l in client.get("/api/annotations/export.jsonl", params={"format": "trl", "include_tools": 1, "meta": 1}).text.splitlines()
+        if l
+    ]
+    assert len(trl_all) == 2
+    shared_rec = next(r for r in trl_all if r["meta"]["annotation_id"] == ann_s["id"])
+    # 只读工具调用与结果作为共享前缀放进 prompt，chosen/rejected 为单条最终回复
+    assert any(m.get("role") == "tool" and m.get("name") == "get_rider_profile" for m in shared_rec["prompt"])
+    assert len(shared_rec["chosen"]) == 1 and len(shared_rec["rejected"]) == 1
+
+
+def test_historical_tool_feedback_annotation_and_dreaming(client):
+    """验证人机交互模式下对历史工具调用单独标错，持久化 tool_feedback 并馈入 Dreaming。"""
+    S = client.state
+    cid = "demo-r001"
+    S.store.add_message(cid, "customer", "上城区还有岗位吗")
+    S.store.add_message(
+        cid,
+        "system",
+        "check_job_available：找到 3 个名额",
+        kind="event",
+        meta={"event": "tool", "name": "check_job_available", "arguments": {"city": "杭州"}, "ok": True, "result": "找到 3 个名额", "turn_id": "turn-hist-1"},
+    )
+    ai_msg = S.store.add_message(
+        cid,
+        "agent",
+        "上城区还有 3 个名额，明天可以来面试",
+        meta={"turn_id": "turn-hist-1", "agent_id": "xiaoqi", "persona_id": "xiaoqi", "persona_version": "v0"},
+    )
+
+    # 1) 仅提交 tool_feedback（edits 与 comment 均为空）也允许保存，供 Dreaming 学习
+    put_res = client.put(
+        f"/api/contacts/{cid}/messages/{ai_msg['id']}/annotation",
+        json={
+            "edits": [],
+            "comment": "",
+            "tool_feedback": [
+                {"step_index": 0, "tool_name": "check_job_available", "verdict": "issue", "reason": "没传区县参数导致查出满员站点"},
+            ],
+        },
+    )
+    assert put_res.status_code == 200
+    ann = put_res.json()
+    assert len(ann["tool_feedback"]) == 1
+    assert ann["tool_feedback"][0]["tool_name"] == "check_job_available"
+    assert "[工具 check_job_available] 没传区县参数导致查出满员站点" in ann["sample"]["comment"]
+    assert ann["sample"]["tool_feedback"][0]["reason"] == "没传区县参数导致查出满员站点"
+
+    # 2) Dreaming 收到 tool_feedback 并在归因明细中报告 tool_feedback_count
+    seen_payloads: list[dict] = []
+
+    def fake_dream_llm(messages):
+        seen_payloads.append(json.loads(messages[1]["content"]))
+        return {
+            "role": "assistant",
+            "content": json.dumps(
+                {
+                    "items": [
+                        {
+                            "annotation_id": ann["id"],
+                            "verdict": "attributed",
+                            "reason_code": None,
+                            "confidence": 0.9,
+                            "observed_error": "调用 check_job_available 时未传区县参数",
+                            "evidence": [{"from": "comment", "quote": "没传区县参数导致查出满员站点"}],
+                            "target": "playbook_rule",
+                            "explicit": True,
+                            "payload": {
+                                "situation": "骑手询问特定区县在招岗位",
+                                "action": "调用 check_job_available 时必须传入具体区县参数，避免返回其他区满员站点",
+                            },
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    run = dreaming.run_dream(S.store, S.ws, "xiaoqi", llm_fn=fake_dream_llm)
+    assert run["status"] == "done"
+    assert seen_payloads[0]["annotations"][0]["tool_feedback"][0]["tool_name"] == "check_job_available"
+    detail = dreaming.get_run_detail(S.store, run["id"])
+    assert detail["items"][0]["tool_feedback_count"] == 1
+    assert detail["items"][0]["attribution"]["target"] == "playbook_rule"

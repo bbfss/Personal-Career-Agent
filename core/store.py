@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS annotations (
   source          TEXT NOT NULL,             -- selection | message | draft_edit
   edits           TEXT NOT NULL DEFAULT '[]',-- JSON：人工原始输入（可编辑，未脱敏）
   comment         TEXT NOT NULL DEFAULT '',  -- 整轮批注
+  tool_feedback   TEXT NOT NULL DEFAULT '[]',-- JSON：对本轮工具调用的拒绝/标错反馈
   has_rewrite     INTEGER NOT NULL DEFAULT 0,
   dpo_eligible    INTEGER NOT NULL DEFAULT 0,
   ineligible_reason TEXT,                    -- no_rewrite | same_as_rejected | context_not_user_last | unsafe_text | turn_incomplete
@@ -83,6 +84,12 @@ CREATE TABLE IF NOT EXISTS ai_drafts (
   tool_trace TEXT NOT NULL DEFAULT '[]',
   pending_actions TEXT NOT NULL DEFAULT '[]',
   turn_id TEXT,
+  parent_draft_id TEXT,
+  root_draft_id TEXT,
+  reject_reason TEXT NOT NULL DEFAULT '',
+  rejected_action_ids TEXT NOT NULL DEFAULT '[]',
+  attempt INTEGER NOT NULL DEFAULT 1,
+  trajectory TEXT NOT NULL DEFAULT '[]',
   created_at REAL NOT NULL, updated_at REAL, consumed_at REAL
 );
 CREATE TABLE IF NOT EXISTS dream_runs (
@@ -170,7 +177,13 @@ class Store:
         if changed:
             self._db.commit()
 
+        ann_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(annotations)")}
+        if "tool_feedback" not in ann_cols:
+            self._db.execute("ALTER TABLE annotations ADD COLUMN tool_feedback TEXT NOT NULL DEFAULT '[]'")
+            self._db.commit()
+
         draft_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(ai_drafts)")}
+        legacy_draft_status_added = "status" not in draft_cols
         draft_changed = False
         if "status" not in draft_cols:
             self._db.execute("ALTER TABLE ai_drafts ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
@@ -187,11 +200,30 @@ class Store:
         if "updated_at" not in draft_cols:
             self._db.execute("ALTER TABLE ai_drafts ADD COLUMN updated_at REAL")
             draft_changed = True
-        if draft_changed:
+        if "parent_draft_id" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN parent_draft_id TEXT")
+            draft_changed = True
+        if "root_draft_id" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN root_draft_id TEXT")
+            draft_changed = True
+        if "reject_reason" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN reject_reason TEXT NOT NULL DEFAULT ''")
+            draft_changed = True
+        if "rejected_action_ids" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN rejected_action_ids TEXT NOT NULL DEFAULT '[]'")
+            draft_changed = True
+        if "attempt" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")
+            draft_changed = True
+        if "trajectory" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN trajectory TEXT NOT NULL DEFAULT '[]'")
+            draft_changed = True
+        if legacy_draft_status_added:
             self._db.execute(
                 "UPDATE ai_drafts SET status=CASE WHEN consumed_at IS NOT NULL THEN 'sent' ELSE 'open' END, "
                 "updated_at=COALESCE(updated_at, consumed_at, created_at)"
             )
+        if draft_changed:
             self._db.commit()
         self._db.execute(
             "CREATE INDEX IF NOT EXISTS idx_ai_drafts_contact_status ON ai_drafts(contact_id, status, created_at DESC)"
@@ -561,6 +593,7 @@ class Store:
         d = dict(row)
         d["message_ids"] = json.loads(d.get("message_ids") or "[]")
         d["edits"] = json.loads(d.get("edits") or "[]")
+        d["tool_feedback"] = json.loads(d.get("tool_feedback") or "[]")
         d["sample"] = json.loads(d.get("sample") or "{}")
         d["attribution"] = json.loads(d["attribution"]) if d.get("attribution") else None
         d["has_rewrite"] = bool(d.get("has_rewrite"))
@@ -595,6 +628,8 @@ class Store:
         now = time.time()
         message_ids_json = json.dumps(data["message_ids"], ensure_ascii=False)
         edits_json = json.dumps(data.get("edits") or [], ensure_ascii=False)
+        tool_feedback_list = data.get("tool_feedback") or []
+        tool_feedback_json = json.dumps(tool_feedback_list, ensure_ascii=False)
         sample_json = json.dumps(data["sample"], ensure_ascii=False)
         comment = str(data.get("comment") or "")
         has_rewrite = 1 if data.get("has_rewrite") else 0
@@ -612,6 +647,7 @@ class Store:
                 content_changed = (
                     existing["edits"] != (data.get("edits") or [])
                     or existing["comment"] != comment
+                    or existing["tool_feedback"] != tool_feedback_list
                     or existing["sample_sha"] != data["sample_sha"]
                     or existing["has_rewrite"] != bool(has_rewrite)
                     or existing["dpo_eligible"] != bool(dpo_eligible)
@@ -622,7 +658,7 @@ class Store:
                 new_rev = existing["revision"] + 1
                 self._db.execute(
                     """UPDATE annotations SET
-                        message_ids=?, source=?, edits=?, comment=?, has_rewrite=?,
+                        message_ids=?, source=?, edits=?, comment=?, tool_feedback=?, has_rewrite=?,
                         dpo_eligible=?, ineligible_reason=?, sample=?, sample_sha=?,
                         agent_id=?, persona_id=?, persona_version=?, provider=?,
                         model=?, base_model=?, lora=?, prompt_sha=?,
@@ -630,7 +666,7 @@ class Store:
                         revision=?, updated_at=?
                        WHERE id=?""",
                     (
-                        message_ids_json, data["source"], edits_json, comment, has_rewrite,
+                        message_ids_json, data["source"], edits_json, comment, tool_feedback_json, has_rewrite,
                         dpo_eligible, ineligible_reason, sample_json, data["sample_sha"],
                         data.get("agent_id"), data.get("persona_id"), data.get("persona_version"),
                         data.get("provider"), data.get("model"), data.get("base_model"),
@@ -647,14 +683,14 @@ class Store:
                 raise RevisionConflictError("标注已被更新或删除，请刷新后重试")
             cur = self._db.execute(
                 """INSERT INTO annotations(
-                    contact_id, turn_key, message_ids, source, edits, comment,
+                    contact_id, turn_key, message_ids, source, edits, comment, tool_feedback,
                     has_rewrite, dpo_eligible, ineligible_reason, sample, sample_sha,
                     agent_id, persona_id, persona_version, provider, model, base_model, lora, prompt_sha,
                     dream_status, revision, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,?,?)""",
                 (
                     data["contact_id"], data["turn_key"], message_ids_json, data["source"],
-                    edits_json, comment, has_rewrite, dpo_eligible, ineligible_reason,
+                    edits_json, comment, tool_feedback_json, has_rewrite, dpo_eligible, ineligible_reason,
                     sample_json, data["sample_sha"],
                     data.get("agent_id"), data.get("persona_id"), data.get("persona_version"),
                     data.get("provider"), data.get("model"), data.get("base_model"),
@@ -730,6 +766,8 @@ class Store:
     ) -> dict | None:
         now = time.time()
         edits_json = json.dumps(data.get("edits") or [], ensure_ascii=False)
+        tool_feedback_list = data.get("tool_feedback") or []
+        tool_feedback_json = json.dumps(tool_feedback_list, ensure_ascii=False)
         sample_json = json.dumps(data["sample"], ensure_ascii=False)
         comment = str(data.get("comment") or "")
         has_rewrite = 1 if data.get("has_rewrite") else 0
@@ -748,6 +786,7 @@ class Store:
             content_changed = (
                 existing["edits"] != (data.get("edits") or [])
                 or existing["comment"] != comment
+                or existing["tool_feedback"] != tool_feedback_list
                 or existing["sample_sha"] != data["sample_sha"]
                 or existing["has_rewrite"] != bool(has_rewrite)
                 or existing["dpo_eligible"] != bool(dpo_eligible)
@@ -758,12 +797,12 @@ class Store:
             new_rev = existing["revision"] + 1
             self._db.execute(
                 """UPDATE annotations SET
-                    edits=?, comment=?, has_rewrite=?, dpo_eligible=?, ineligible_reason=?,
+                    edits=?, comment=?, tool_feedback=?, has_rewrite=?, dpo_eligible=?, ineligible_reason=?,
                     sample=?, sample_sha=?, dream_status=?, dream_run_id=?, attribution=?,
                     revision=?, updated_at=?
                    WHERE id=?""",
                 (
-                    edits_json, comment, has_rewrite, dpo_eligible, ineligible_reason,
+                    edits_json, comment, tool_feedback_json, has_rewrite, dpo_eligible, ineligible_reason,
                     sample_json, data["sample_sha"], dream_status, dream_run_id, attribution,
                     new_rev, now, existing["id"],
                 ),
@@ -784,10 +823,15 @@ class Store:
         tool_trace: list[dict[str, Any]] | None = None,
         pending_actions: list[dict[str, Any]] | None = None,
         turn_id: str | None = None,
+        parent_draft_id: str | None = None,
+        root_draft_id: str | None = None,
+        attempt: int = 1,
+        trajectory: list[dict[str, Any]] | None = None,
         supersede_open: bool = True,
     ) -> dict:
         now = time.time()
         expire_before = now - 7 * 86400
+        effective_root = root_draft_id or draft_id
         with self._lock:
             self._db.execute("DELETE FROM ai_drafts WHERE consumed_at IS NULL AND created_at<?", (expire_before,))
             if supersede_open:
@@ -799,8 +843,10 @@ class Store:
             self._db.execute(
                 """INSERT INTO ai_drafts(
                     id, contact_id, text, sample, last_customer_id, meta,
-                    status, tool_trace, pending_actions, turn_id, created_at, updated_at
-                ) VALUES (?,?,?,?,?,?,'open',?,?,?,?,?)""",
+                    status, tool_trace, pending_actions, turn_id,
+                    parent_draft_id, root_draft_id, reject_reason, rejected_action_ids, attempt, trajectory,
+                    created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,'open',?,?,?,?,?,'','[]',?,?,?,?)""",
                 (
                     draft_id, contact_id, text,
                     json.dumps(sample, ensure_ascii=False),
@@ -809,6 +855,10 @@ class Store:
                     json.dumps(tool_trace or [], ensure_ascii=False),
                     json.dumps(pending_actions or [], ensure_ascii=False),
                     turn_id,
+                    parent_draft_id,
+                    effective_root,
+                    max(1, int(attempt or 1)),
+                    json.dumps(trajectory or [], ensure_ascii=False),
                     now,
                     now,
                 ),
@@ -853,6 +903,46 @@ class Store:
             row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
         return self._draft_row(row) if row else None
 
+    def mark_draft_rejected(
+        self,
+        draft_id: str,
+        contact_id: str,
+        *,
+        reason: str,
+        rejected_action_ids: list[str] | None = None,
+    ) -> dict | None:
+        now = time.time()
+        rej_ids = [str(x) for x in (rejected_action_ids or []) if str(x)]
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE ai_drafts SET consumed_at=?, status='rejected', reject_reason=?, rejected_action_ids=?, updated_at=? "
+                "WHERE id=? AND contact_id=? AND consumed_at IS NULL AND status='open'",
+                (now, str(reason or "").strip(), json.dumps(rej_ids, ensure_ascii=False), now, draft_id, contact_id),
+            )
+            if cur.rowcount != 1:
+                self._db.commit()
+                return None
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row) if row else None
+
+    def draft_lineage(self, draft_id: str) -> list[dict]:
+        """按时间先后返回从根草稿 d1 到当前草稿 dN 的完整重试谱系。"""
+        chain: list[dict] = []
+        seen: set[str] = set()
+        cur_id: str | None = draft_id
+        with self._lock:
+            while cur_id and cur_id not in seen and len(chain) < 32:
+                seen.add(cur_id)
+                row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (cur_id,)).fetchone()
+                if row is None:
+                    break
+                d = self._draft_row(row)
+                chain.append(d)
+                cur_id = d.get("parent_draft_id")
+        chain.reverse()
+        return chain
+
     def discard_draft(self, draft_id: str, contact_id: str) -> dict | None:
         return self.consume_draft(draft_id, contact_id, status="discarded")
 
@@ -863,6 +953,10 @@ class Store:
         d["meta"] = json.loads(d.get("meta") or "{}")
         d["tool_trace"] = json.loads(d.get("tool_trace") or "[]")
         d["pending_actions"] = json.loads(d.get("pending_actions") or "[]")
+        d["rejected_action_ids"] = json.loads(d.get("rejected_action_ids") or "[]")
+        d["trajectory"] = json.loads(d.get("trajectory") or "[]")
+        d["reject_reason"] = str(d.get("reject_reason") or "")
+        d["attempt"] = int(d.get("attempt") or 1)
         d["status"] = d.get("status") or ("sent" if d.get("consumed_at") else "open")
         d["updated_at"] = d.get("updated_at") or d.get("created_at")
         return d

@@ -1101,6 +1101,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     const turnKey = String(msgObj.meta?.turn_id || `legacy:${msgObj.id}`);
     const edits: AnnotationEdit[] = Array.isArray(body.edits) ? body.edits : [];
     const comment = String(body.comment || "").trim();
+    const toolFeedback = Array.isArray(body.tool_feedback) ? body.tool_feedback : [];
     const hasRewrite = edits.some((e) => e.message_id === null || e.replacement !== null);
     const ts = now();
     const idx = mockAnnotations.findIndex((a) => a.contact_id === cid && a.turn_key === turnKey && !a.deleted_at);
@@ -1114,9 +1115,11 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
         source: edits.some((e) => e.message_id !== null) ? "selection" : "message",
         edits,
         comment,
+        tool_feedback: toolFeedback,
         has_rewrite: hasRewrite,
         dpo_eligible: hasRewrite,
         ineligible_reason: hasRewrite ? null : "no_rewrite",
+        sample: { ...cur.sample, comment, tool_feedback: toolFeedback },
         revision: cur.revision + 1,
         updated_at: ts,
       };
@@ -1132,10 +1135,11 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       source: edits.some((e) => e.message_id !== null) ? "selection" : "message",
       edits,
       comment,
+      tool_feedback: toolFeedback,
       has_rewrite: hasRewrite,
       dpo_eligible: hasRewrite,
       ineligible_reason: hasRewrite ? null : "no_rewrite",
-      sample: { v: 1, context: [], rejected: msgObj.text, chosen: hasRewrite ? msgObj.text : null, edit_ratio: hasRewrite ? 0.2 : 0, tool_trace: [], redaction: {} },
+      sample: { v: 1, context: [], rejected: msgObj.text, chosen: hasRewrite ? msgObj.text : null, comment, edit_ratio: hasRewrite ? 0.2 : 0, tool_trace: [], tool_feedback: toolFeedback, redaction: {} },
       sample_sha: `mock-${turnKey}`,
       agent_id: assigned(cid),
       persona_id: assigned(cid),
@@ -1167,6 +1171,10 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     if (body.comment !== undefined) {
       item.comment = String(body.comment || "").trim();
       item.sample.comment = item.comment;
+    }
+    if (Array.isArray(body.tool_feedback)) {
+      item.tool_feedback = body.tool_feedback;
+      item.sample.tool_feedback = body.tool_feedback;
     }
     if (Array.isArray(body.chosen_bubbles)) {
       const cleaned = body.chosen_bubbles.map((s: unknown) => String(s || "").trim()).filter(Boolean);
@@ -1245,6 +1253,28 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     }
     emit({ type: "draft", contact_id: cid, draft: null, cleared_id: did });
     return { messages: sent, action_results: [], annotation: ann ? structuredClone(ann) : null };
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/drafts\/([^/]+)\/retry$/)) && method === "POST") {
+    await wait(350);
+    const cid = decodeURIComponent(m[1]);
+    const did = decodeURIComponent(m[2]);
+    const prev = mockDrafts.get(did);
+    if (!prev || prev.consumed || prev.contact_id !== cid) throw new ApiError(404, "待审批方案不存在或已处理");
+    const reason = String(body.reason || "").trim();
+    if (!reason) throw new ApiError(422, "请填写拒绝原因后再让 AI 重试");
+    prev.consumed = true;
+    prev.status = "rejected";
+    const nextAttempt = (prev.attempt ?? 1) + 1;
+    const rootId = prev.root_draft_id ?? prev.id;
+    const nextDraft = createMockDraft(cid, `好的，已按您要求调整方案（第 ${nextAttempt} 版）。<sep>您看明天上午 10 点方便到站聊聊吗？`);
+    const stored = mockDrafts.get(nextDraft.id)!;
+    stored.parent_draft_id = prev.id;
+    stored.root_draft_id = rootId;
+    stored.attempt = nextAttempt;
+    stored.lineage_reasons = [...(prev.lineage_reasons ?? []), { draft_id: prev.id, attempt: prev.attempt ?? 1, reason }];
+    const { consumed: _c, ...pub } = stored;
+    emit({ type: "draft", contact_id: cid, draft: structuredClone(pub) });
+    return { draft: structuredClone(pub), rejected_draft_id: did };
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/drafts\/([^/]+)\/discard$/)) && method === "POST") {
     const cid = decodeURIComponent(m[1]);

@@ -232,10 +232,55 @@ def resolve_turn(store: Store, contact_id: str, message_id: int) -> ResolvedTurn
     )
 
 
+def _normalize_tool_feedback(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """校验并规范化工具调用的拒绝/标错反馈列表。"""
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise AnnotationValidationError("tool_feedback 必须是列表")
+    by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    for idx, entry in enumerate(items):
+        if not isinstance(entry, dict):
+            raise AnnotationValidationError("tool_feedback 项必须是对象")
+        raw_step = entry.get("step_index", idx)
+        if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
+            raise AnnotationValidationError(f"tool_feedback.step_index 无效：{raw_step!r}")
+        tool_name = str(entry.get("tool_name") or "").strip()
+        if not tool_name:
+            raise AnnotationValidationError("tool_feedback.tool_name 不能为空")
+        verdict = str(entry.get("verdict") or "reject").strip().lower()
+        if verdict not in ("reject", "issue"):
+            raise AnnotationValidationError(f"tool_feedback.verdict 无效：{verdict!r}")
+        reason = str(entry.get("reason") or "").strip()
+        if not reason:
+            raise AnnotationValidationError(f"工具 {tool_name} 的标错/拒绝原因不能为空")
+        by_key[(raw_step, tool_name)] = {
+            "step_index": raw_step,
+            "tool_name": tool_name,
+            "verdict": verdict,
+            "reason": reason,
+        }
+    return sorted(by_key.values(), key=lambda x: (x["step_index"], x["tool_name"]))
+
+
+def _format_tool_feedback_lines(items: list[dict[str, Any]] | None) -> list[str]:
+    out: list[str] = []
+    for it in items or []:
+        tname = str(it.get("tool_name") or "").strip()
+        reason = str(it.get("reason") or "").strip()
+        if tname and reason:
+            line = f"[工具 {tname}] {reason}"
+            if line not in out:
+                out.append(line)
+    return out
+
+
 def _normalize_and_apply_edits(
     bubbles: list[dict[str, Any]],
     edits: list[dict[str, Any]],
     comment: str,
+    *,
+    has_tool_feedback: bool = False,
 ) -> tuple[list[dict[str, Any]], str, str | None, bool]:
     """校验并合成整轮改写文本，返回 (normalized_edits, source, raw_chosen_or_none, has_rewrite_input)。"""
     if not isinstance(edits, list):
@@ -244,8 +289,8 @@ def _normalize_and_apply_edits(
     raw_rejected = join_bubbles(m["text"] for m in bubbles)
 
     if not edits:
-        if not top_comment:
-            raise AnnotationValidationError("请填写改写内容或批注")
+        if not top_comment and not has_tool_feedback:
+            raise AnnotationValidationError("请填写改写内容、工具标错或批注")
         return [], "message", None, False
 
     if any(not isinstance(e, dict) for e in edits):
@@ -264,7 +309,7 @@ def _normalize_and_apply_edits(
             raise AnnotationValidationError("改写后的回复不能为空")
         entry_comment = str(entry.get("comment") or "").strip() or None
         raw_chosen = join_bubbles(cleaned_bubbles)
-        if _compact_ws(raw_chosen) == _compact_ws(raw_rejected) and not top_comment and not entry_comment:
+        if _compact_ws(raw_chosen) == _compact_ws(raw_rejected) and not top_comment and not entry_comment and not has_tool_feedback:
             raise AnnotationValidationError("改写内容与原文相同且批注为空")
         norm = [{"message_id": None, "bubbles": cleaned_bubbles, "comment": entry_comment}]
         return norm, "message", raw_chosen, True
@@ -273,7 +318,7 @@ def _normalize_and_apply_edits(
     bubble_by_id = {int(m["id"]): m for m in bubbles}
     by_mid: dict[int, list[dict[str, Any]]] = {}
     has_any_replacement = False
-    has_any_comment = bool(top_comment)
+    has_any_comment = bool(top_comment) or has_tool_feedback
 
     for entry in edits:
         mid = entry.get("message_id")
@@ -352,9 +397,17 @@ def _normalize_and_apply_edits(
     return norm_edits, "selection", raw_chosen, True
 
 
-def _combined_comment(top_comment: str, edits: list[dict[str, Any]]) -> str:
+def _combined_comment(
+    top_comment: str,
+    edits: list[dict[str, Any]],
+    tool_feedback: list[dict[str, Any]] | None = None,
+) -> str:
     parts: list[str] = []
-    for text in [top_comment, *(str(e.get("comment") or "") for e in edits)]:
+    for text in [
+        top_comment,
+        *(str(e.get("comment") or "") for e in edits),
+        *_format_tool_feedback_lines(tool_feedback),
+    ]:
         s = text.strip()
         if s and s not in parts:
             parts.append(s)
@@ -401,6 +454,7 @@ def freeze(
     raw_chosen: str | None = None,
     has_rewrite_input: bool = False,
     comment: str = "",
+    tool_feedback: list[dict[str, Any]] | None = None,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
     turn_incomplete: bool = False,
@@ -431,6 +485,7 @@ def freeze(
     redacted_rejected = redactor(raw_rejected)
     redacted_chosen = redactor(raw_chosen) if raw_chosen is not None else None
     redacted_tool_trace = _redact_value(redactor, raw_tool_trace)
+    redacted_tool_feedback = _redact_value(redactor, list(tool_feedback or []))
     redacted_comment = redactor(comment) if comment else ""
 
     has_rewrite, dpo_eligible, ineligible_reason = _evaluate_dpo(
@@ -453,6 +508,7 @@ def freeze(
         "comment": redacted_comment,
         "edit_ratio": edit_ratio,
         "tool_trace": redacted_tool_trace,
+        "tool_feedback": redacted_tool_feedback,
         "redaction": dict(redactor.counts),
     }
     sha = _sample_sha(redacted_context, stored_chosen, redacted_rejected, redacted_comment)
@@ -467,17 +523,21 @@ def save_annotation(
     *,
     edits: list[dict[str, Any]],
     comment: str = "",
+    tool_feedback: list[dict[str, Any]] | None = None,
     expected_revision: int | None = None,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """解析轮次、校验并写入/更新一条轮次级标注。"""
+    """解析轮次、校验并写入/更新一条轮次级标注（支持文本划词/改写与工具标错）。"""
     turn = resolve_turn(store, contact_id, message_id)
     if agent_loop.is_turn_active(store, contact_id, turn.turn_key, turn.message_ids):
         raise TurnActiveError("AI 还在回复，请等本轮完成后再标注")
 
-    norm_edits, source, raw_chosen, has_rewrite_input = _normalize_and_apply_edits(turn.bubbles, edits, comment)
-    combined = _combined_comment(comment, norm_edits)
+    norm_tool_feedback = _normalize_tool_feedback(tool_feedback)
+    norm_edits, source, raw_chosen, has_rewrite_input = _normalize_and_apply_edits(
+        turn.bubbles, edits, comment, has_tool_feedback=bool(norm_tool_feedback)
+    )
+    combined = _combined_comment(comment, norm_edits, norm_tool_feedback)
     sample, sha, has_rewrite, dpo_eligible, ineligible_reason = freeze(
         store,
         contact_id,
@@ -486,6 +546,7 @@ def save_annotation(
         raw_chosen=raw_chosen,
         has_rewrite_input=has_rewrite_input,
         comment=combined,
+        tool_feedback=norm_tool_feedback,
         redact_allow=redact_allow,
         config=config,
     )
@@ -497,6 +558,7 @@ def save_annotation(
             "source": source,
             "edits": norm_edits,
             "comment": str(comment or "").strip(),
+            "tool_feedback": norm_tool_feedback,
             "has_rewrite": has_rewrite,
             "dpo_eligible": dpo_eligible,
             "ineligible_reason": ineligible_reason,
@@ -525,8 +587,52 @@ def _normalize_tool_trace(tool_trace: list[dict[str, Any]] | None) -> list[dict[
     return out
 
 
+def _readonly_tool_signature(tool_trace: list[dict[str, Any]] | None) -> list[tuple[str, str]]:
+    """提取只读工具调用的签名序列，用于判断拒稿重试是否走上了不同的工具路径（护栏 2）。"""
+    sig: list[tuple[str, str]] = []
+    for ev in tool_trace or []:
+        if not isinstance(ev, dict) or ev.get("staged"):
+            continue
+        name = str(ev.get("name") or "").strip()
+        if not name:
+            continue
+        args_str = json.dumps(ev.get("arguments") or {}, ensure_ascii=False, sort_keys=True)
+        sig.append((name, args_str))
+    return sig
+
+
+def _finalize_trajectory(
+    trajectory: list[dict[str, Any]] | None,
+    final_text: str | None,
+) -> list[dict[str, Any]]:
+    """生成干净的轨迹副本，并将最终给骑手的 assistant 文本对齐为定稿文本。"""
+    out: list[dict[str, Any]] = []
+    for step in trajectory or []:
+        if not isinstance(step, dict):
+            continue
+        role = str(step.get("role") or "")
+        if role == "assistant":
+            item: dict[str, Any] = {"role": "assistant", "content": str(step.get("content") or "")}
+            if step.get("tool_calls"):
+                item["tool_calls"] = [dict(tc) for tc in step["tool_calls"] if isinstance(tc, dict)]
+            out.append(item)
+        elif role == "tool":
+            out.append({
+                "role": "tool",
+                "tool_call_id": str(step.get("tool_call_id") or step.get("name") or ""),
+                "name": str(step.get("name") or ""),
+                "content": str(step.get("content") or ""),
+            })
+    if final_text is not None:
+        if out and out[-1].get("role") == "assistant" and not out[-1].get("tool_calls"):
+            out[-1] = {"role": "assistant", "content": final_text}
+        elif final_text:
+            out.append({"role": "assistant", "content": final_text})
+    return out
+
+
 def format_public_draft(store: Store, draft: dict[str, Any]) -> dict[str, Any]:
-    """格式化返回给前端和 SSE 的待审批实时草稿对象（外接工具参数脱敏）。"""
+    """格式化返回给前端和 SSE 的待审批实时方案对象（外接工具参数脱敏）。"""
     cid = str(draft["contact_id"])
     latest_customer_id = store.latest_customer_message_id(cid)
     actions = [
@@ -539,6 +645,16 @@ def format_public_draft(store: Store, draft: dict[str, Any]) -> dict[str, Any]:
         for a in (draft.get("pending_actions") or [])
         if isinstance(a, dict) and a.get("name")
     ]
+    attempt = int(draft.get("attempt") or 1)
+    lineage_reasons: list[dict[str, Any]] = []
+    if attempt > 1 or draft.get("parent_draft_id"):
+        for prev in store.draft_lineage(str(draft["id"]))[:-1]:
+            if prev.get("reject_reason"):
+                lineage_reasons.append({
+                    "draft_id": prev["id"],
+                    "attempt": int(prev.get("attempt") or 1),
+                    "reason": prev["reject_reason"],
+                })
     return {
         "id": draft["id"],
         "contact_id": cid,
@@ -547,6 +663,10 @@ def format_public_draft(store: Store, draft: dict[str, Any]) -> dict[str, Any]:
         "tool_trace": draft.get("tool_trace") or [],
         "pending_actions": actions,
         "turn_id": draft.get("turn_id"),
+        "parent_draft_id": draft.get("parent_draft_id"),
+        "root_draft_id": draft.get("root_draft_id") or draft["id"],
+        "attempt": attempt,
+        "lineage_reasons": lineage_reasons,
         "status": draft.get("status") or "open",
         "last_customer_id": draft.get("last_customer_id"),
         "stale": draft.get("last_customer_id") != latest_customer_id,
@@ -565,12 +685,16 @@ def create_draft(
     meta: dict[str, Any] | None = None,
     tool_trace: list[dict[str, Any]] | None = None,
     pending_actions: list[dict[str, Any]] | None = None,
+    trajectory: list[dict[str, Any]] | None = None,
     turn_id: str | None = None,
+    parent_draft_id: str | None = None,
+    root_draft_id: str | None = None,
+    attempt: int = 1,
     supersede_open: bool = True,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """冻结当前上下文与工具轨迹并将 AI 实时草稿写入 ai_drafts。"""
+    """冻结当前干净上下文与工具轨迹，并将人机交互待审批方案写入 ai_drafts。"""
     cleaned = join_bubbles(split_bubbles(text))
     actions = [a for a in (pending_actions or []) if isinstance(a, dict) and a.get("name")]
     if not cleaned and not actions:
@@ -580,6 +704,7 @@ def create_draft(
     raw_context = build_context(all_rows, limit=CONTEXT_LIMIT)
     last_customer_id = store.latest_customer_message_id(contact_id)
     norm_trace = _normalize_tool_trace(tool_trace)
+    norm_traj = _finalize_trajectory(trajectory, cleaned if cleaned else None)
 
     redactor = Redactor(
         names=_collect_redact_names(ws, contact_id),
@@ -588,6 +713,7 @@ def create_draft(
     redacted_context = [{"role": m["role"], "content": redactor(m["content"])} for m in raw_context]
     redacted_rejected = redactor(cleaned) if cleaned else ""
     redacted_tool_trace = _redact_value(redactor, norm_trace)
+    redacted_trajectory = _redact_value(redactor, norm_traj)
     frozen_sample = {
         "v": 1,
         "context": redacted_context,
@@ -596,6 +722,7 @@ def create_draft(
         "comment": "",
         "edit_ratio": 0.0,
         "tool_trace": redacted_tool_trace,
+        "trajectory": redacted_trajectory,
         "redaction": dict(redactor.counts),
     }
     return store.save_draft(
@@ -608,6 +735,10 @@ def create_draft(
         tool_trace=norm_trace,
         pending_actions=actions,
         turn_id=turn_id,
+        parent_draft_id=parent_draft_id,
+        root_draft_id=root_draft_id or draft_id,
+        attempt=attempt,
+        trajectory=norm_traj,
         supersede_open=supersede_open,
     )
 
@@ -621,13 +752,15 @@ def record_draft_edit(
     *,
     comment: str = "",
     draft: dict[str, Any] | None = None,
+    lineage: list[dict[str, Any]] | None = None,
     max_edit_ratio: float | None = DRAFT_MAX_EDIT_RATIO,
     allow_comment_only: bool = False,
     rejected_actions: list[dict[str, Any]] | None = None,
+    rejected_action_reasons: dict[str, str] | None = None,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """人工审阅/改写实时草稿并发送后自动生成 draft_edit 标注（保留完整 tool_trace 与批注）。"""
+    """人工审阅/改写/拒稿重试并发送后自动生成 draft_edit 标注（保留根草稿 d1 谱系、tool_feedback 与 DPO 分歧对齐）。"""
     if not draft_id:
         return None
     if draft is None:
@@ -635,30 +768,82 @@ def record_draft_edit(
     if draft is None:
         return None
 
-    # 期间有新骑手消息进来则上下文已变，不记录为 DPO 偏好对（但显式批注仍可留作 Dreaming 参考时走注释）
-    stale = store.latest_customer_message_id(contact_id) != draft.get("last_customer_id")
+    chain = [d for d in (lineage or [draft]) if isinstance(d, dict)] or [draft]
+    root = chain[0]
+    is_retry_chain = len(chain) >= 2
+
+    # 期间有新骑手消息进来则上下文已变，不记录为 DPO 偏好对（但显式批注/拒稿原因仍留作 Dreaming 参考）
+    stale = store.latest_customer_message_id(contact_id) != root.get("last_customer_id")
     if stale and not allow_comment_only:
         return None
 
     sent_list = sent_messages if isinstance(sent_messages, list) else ([sent_messages] if sent_messages else [])
     sent_texts = [str(m.get("text") or "") for m in sent_list if m and str(m.get("text") or "").strip()]
 
-    raw_rejected = join_bubbles(split_bubbles(draft["text"]))
+    # 护栏 3：多轮重试链始终以首版无提示草稿 d1 为 rejected、最终发给骑手的内容为 chosen，每轮仅产 1 条主 DPO 偏好对
+    raw_rejected = join_bubbles(split_bubbles(root.get("text") or ""))
     raw_chosen = join_bubbles(sent_texts) if sent_texts else ""
+
+    tool_feedback_raw: list[dict[str, Any]] = []
+    prior_reason_lines: list[str] = []
+    for prev in chain[:-1]:
+        prev_reason = str(prev.get("reject_reason") or "").strip()
+        if prev_reason:
+            if len(chain) > 2:
+                prior_reason_lines.append(f"第{int(prev.get('attempt') or 1)}版：{prev_reason}")
+            else:
+                prior_reason_lines.append(prev_reason)
+        prev_rej_ids = set(str(x) for x in (prev.get("rejected_action_ids") or []))
+        for idx, act in enumerate(prev.get("pending_actions") or []):
+            if isinstance(act, dict) and str(act.get("id") or "") in prev_rej_ids and act.get("name"):
+                tool_feedback_raw.append({
+                    "step_index": idx,
+                    "tool_name": str(act["name"]),
+                    "verdict": "reject",
+                    "reason": prev_reason or "已驳回",
+                })
+
+    reason_map = {str(k): str(v or "").strip() for k, v in (rejected_action_reasons or {}).items()}
+    rej_names: list[str] = []
+    for idx, act in enumerate(rejected_actions or []):
+        if not isinstance(act, dict) or not act.get("name"):
+            continue
+        aname = str(act["name"]).strip()
+        aid = str(act.get("id") or "")
+        rej_names.append(aname)
+        areason = reason_map.get(aid) or "已取消待执行操作"
+        tool_feedback_raw.append({
+            "step_index": idx,
+            "tool_name": aname,
+            "verdict": "reject",
+            "reason": areason,
+        })
+    norm_tool_feedback = _normalize_tool_feedback(tool_feedback_raw) if tool_feedback_raw else []
+
     user_comment = str(comment or "").strip()
-    rej_names = [str(a.get("name") or "").strip() for a in (rejected_actions or []) if isinstance(a, dict) and a.get("name")]
-    comment_parts = [p for p in (user_comment, (f"已取消待执行操作：{'、'.join(rej_names)}" if rej_names else "")) if p]
+    comment_parts: list[str] = []
+    for part in [
+        *prior_reason_lines,
+        user_comment,
+        (f"已取消待执行操作：{'、'.join(rej_names)}" if rej_names else ""),
+        *_format_tool_feedback_lines(norm_tool_feedback),
+    ]:
+        s = part.strip()
+        if s and s not in comment_parts:
+            comment_parts.append(s)
     combined_comment = "\n".join(comment_parts)
 
     text_changed = bool(raw_rejected and raw_chosen and _compact_ws(raw_chosen) != _compact_ws(raw_rejected))
     if stale:
         text_changed = False
-    if not text_changed and not (allow_comment_only and combined_comment):
+    if not text_changed and not (allow_comment_only and (combined_comment or norm_tool_feedback)):
         return None
 
-    base_sample = draft.get("sample") or {}
-    redacted_context = list(base_sample.get("context") or [])
-    redacted_rejected = str(base_sample.get("rejected") or "")
+    root_sample = root.get("sample") or {}
+    final_sample = draft.get("sample") or {}
+    # 护栏 1：DPO prompt/context 严格使用首版干净对话上下文，零泄漏人工拒绝提示词
+    redacted_context = list(root_sample.get("context") or final_sample.get("context") or [])
+    redacted_rejected = str(root_sample.get("rejected") or "")
 
     redactor = Redactor(
         names=_collect_redact_names(ws, contact_id),
@@ -666,15 +851,16 @@ def record_draft_edit(
     )
     redacted_chosen = redactor(raw_chosen) if text_changed else None
     redacted_comment = redactor(combined_comment) if combined_comment else ""
+    redacted_tool_feedback = _redact_value(redactor, norm_tool_feedback)
     if redacted_chosen is not None and _compact_ws(redacted_chosen) == _compact_ws(redacted_rejected):
         text_changed = False
         redacted_chosen = None
-        if not (allow_comment_only and redacted_comment):
+        if not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
             return None
 
     edit_ratio = normalized_edit_distance(redacted_rejected, redacted_chosen) if redacted_chosen is not None else 0.0
     if text_changed and max_edit_ratio is not None and edit_ratio > max_edit_ratio:
-        if not (allow_comment_only and redacted_comment):
+        if not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
             return None
         text_changed = False
         redacted_chosen = None
@@ -688,14 +874,23 @@ def record_draft_edit(
         redacted_chosen=redacted_chosen,
         has_rewrite_input=text_changed,
     )
-    if not has_rewrite and not (allow_comment_only and redacted_comment):
+    if not has_rewrite and not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
         return None
 
-    merged_redaction = dict(base_sample.get("redaction") or {})
+    merged_redaction = dict(root_sample.get("redaction") or {})
+    for k, v in (final_sample.get("redaction") or {}).items():
+        if is_retry_chain:
+            merged_redaction[k] = max(merged_redaction.get(k, 0), int(v))
     for k, v in redactor.counts.items():
         merged_redaction[k] = merged_redaction.get(k, 0) + v
 
     stored_chosen = redacted_chosen if has_rewrite else None
+
+    # 护栏 2：对比根草稿 d1 与最终版 d_final 的只读工具路径，精确标注首次分歧点
+    root_ro_sig = _readonly_tool_signature(root_sample.get("tool_trace"))
+    final_ro_sig = _readonly_tool_signature(final_sample.get("tool_trace"))
+    divergence = "tool_path" if (is_retry_chain and root_ro_sig != final_ro_sig) else "shared_readonly_prefix"
+
     sample: dict[str, Any] = {
         "v": 1,
         "context": redacted_context,
@@ -703,13 +898,23 @@ def record_draft_edit(
         "chosen": stored_chosen,
         "comment": redacted_comment,
         "edit_ratio": edit_ratio if has_rewrite else 0.0,
-        "tool_trace": list(base_sample.get("tool_trace") or []),
+        "tool_trace": list(final_sample.get("tool_trace") or root_sample.get("tool_trace") or []),
+        "tool_feedback": redacted_tool_feedback,
+        "divergence": divergence,
+        "retry_count": max(0, len(chain) - 1),
         "redaction": merged_redaction,
     }
+    if is_retry_chain:
+        sample["lineage_draft_ids"] = [str(d["id"]) for d in chain]
+        sample["root_tool_trace"] = list(root_sample.get("tool_trace") or [])
+    if divergence == "tool_path" and stored_chosen is not None:
+        sample["rejected_trajectory"] = _finalize_trajectory(root_sample.get("trajectory"), redacted_rejected)
+        sample["chosen_trajectory"] = _finalize_trajectory(final_sample.get("trajectory"), stored_chosen)
     if rej_names:
         sample["rejected_actions"] = rej_names
+
     sha = _sample_sha(redacted_context, stored_chosen, redacted_rejected, redacted_comment)
-    draft_meta = draft.get("meta") or {}
+    draft_meta = root.get("meta") or draft.get("meta") or {}
     meta_fields = {k: draft_meta.get(k) for k in _META_KEYS}
 
     edits_payload = (
@@ -720,11 +925,12 @@ def record_draft_edit(
     return store.upsert_annotation(
         {
             "contact_id": contact_id,
-            "turn_key": f"draft:{draft_id}",
+            "turn_key": f"draft:{root['id']}",
             "message_ids": [int(m["id"]) for m in sent_list if m and m.get("id") is not None],
             "source": "draft_edit",
             "edits": edits_payload,
             "comment": combined_comment,
+            "tool_feedback": norm_tool_feedback,
             "has_rewrite": has_rewrite,
             "dpo_eligible": dpo_eligible,
             "ineligible_reason": ineligible_reason,
@@ -742,14 +948,24 @@ def record_draft_discard(
     draft: dict[str, Any],
     *,
     comment: str = "",
+    lineage: list[dict[str, Any]] | None = None,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """丢弃实时草稿时若人工填写了原因批注，生成仅批注 draft_edit 记录供 Dreaming 归因。"""
-    clean_comment = str(comment or "").strip()
+    """丢弃待审批方案时若人工填写了原因或此前有过拒稿重试，生成仅批注 draft_edit 记录供 Dreaming 归因。"""
+    chain = [d for d in (lineage or [draft]) if isinstance(d, dict)] or [draft]
+    root = chain[0]
+    parts: list[str] = []
+    for prev in chain[:-1]:
+        r = str(prev.get("reject_reason") or "").strip()
+        if r and r not in parts:
+            parts.append(r)
+    if str(comment or "").strip():
+        parts.append(str(comment).strip())
+    clean_comment = "\n".join(parts)
     if not clean_comment:
         return None
-    base_sample = draft.get("sample") or {}
+    base_sample = root.get("sample") or draft.get("sample") or {}
     redacted_context = list(base_sample.get("context") or [])
     redacted_rejected = str(base_sample.get("rejected") or "")
     redactor = Redactor(
@@ -768,20 +984,23 @@ def record_draft_discard(
         "comment": redacted_comment,
         "edit_ratio": 0.0,
         "tool_trace": list(base_sample.get("tool_trace") or []),
+        "tool_feedback": [],
+        "retry_count": max(0, len(chain) - 1),
         "redaction": merged_redaction,
         "discarded": True,
     }
     sha = _sample_sha(redacted_context, None, redacted_rejected, redacted_comment)
-    draft_meta = draft.get("meta") or {}
+    draft_meta = root.get("meta") or draft.get("meta") or {}
     meta_fields = {k: draft_meta.get(k) for k in _META_KEYS}
     return store.upsert_annotation(
         {
             "contact_id": contact_id,
-            "turn_key": f"draft:{draft['id']}",
+            "turn_key": f"draft:{root['id']}",
             "message_ids": [],
             "source": "draft_edit",
             "edits": [],
             "comment": clean_comment,
+            "tool_feedback": [],
             "has_rewrite": False,
             "dpo_eligible": False,
             "ineligible_reason": "no_rewrite",
@@ -799,11 +1018,12 @@ def update_annotation_feedback(
     *,
     comment: str | None = None,
     chosen_bubbles: list[str] | None = None,
+    tool_feedback: list[dict[str, Any]] | None = None,
     expected_revision: int | None = None,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """复盘编辑已有标注（尤其是实时草稿 draft_edit 的批注与改写定稿），重新脱敏并重置 Dreaming 状态。"""
+    """复盘编辑已有标注（含实时审批 draft_edit 的批注、工具标错与改写定稿），重新脱敏并重置 Dreaming 状态。"""
     existing = store.annotation(annotation_id)
     if existing is None:
         raise AnnotationNotFoundError(f"标注不存在：{annotation_id}")
@@ -818,6 +1038,11 @@ def update_annotation_feedback(
     )
 
     next_comment = existing["comment"] if comment is None else str(comment).strip()
+    next_tool_feedback = (
+        list(existing.get("tool_feedback") or [])
+        if tool_feedback is None
+        else _normalize_tool_feedback(tool_feedback)
+    )
     next_edits = list(existing.get("edits") or [])
     has_rewrite = bool(existing["has_rewrite"])
     dpo_eligible = bool(existing["dpo_eligible"])
@@ -830,8 +1055,8 @@ def update_annotation_feedback(
             raise AnnotationValidationError("chosen_bubbles 必须是字符串列表")
         cleaned = [clean_bubble_text(b) for b in chosen_bubbles if clean_bubble_text(b)]
         if not cleaned:
-            if not next_comment:
-                raise AnnotationValidationError("改写内容与批注不能同时为空")
+            if not next_comment and not next_tool_feedback:
+                raise AnnotationValidationError("改写内容、工具标错与批注不能同时为空")
             next_edits = []
             stored_chosen = None
             has_rewrite = False
@@ -849,15 +1074,17 @@ def update_annotation_feedback(
                 redacted_chosen=redacted_chosen,
                 has_rewrite_input=True,
             )
-            if not has_rewrite and not next_comment:
+            if not has_rewrite and not next_comment and not next_tool_feedback:
                 raise AnnotationValidationError("改写内容与原文相同且批注为空")
             stored_chosen = redacted_chosen if has_rewrite else None
             edit_ratio = normalized_edit_distance(redacted_rejected, stored_chosen) if stored_chosen is not None else 0.0
             next_edits = [{"message_id": None, "bubbles": cleaned, "comment": None}] if has_rewrite else []
-    elif not has_rewrite and not next_comment:
-        raise AnnotationValidationError("改写内容与批注不能同时为空")
+    elif not has_rewrite and not next_comment and not next_tool_feedback:
+        raise AnnotationValidationError("改写内容、工具标错与批注不能同时为空")
 
-    redacted_comment = redactor(next_comment) if next_comment else ""
+    combined_for_sample = _combined_comment(next_comment, [], next_tool_feedback)
+    redacted_comment = redactor(combined_for_sample) if combined_for_sample else ""
+    redacted_tool_feedback = _redact_value(redactor, next_tool_feedback)
     merged_redaction = dict(base_sample.get("redaction") or {})
     for k, v in redactor.counts.items():
         merged_redaction[k] = merged_redaction.get(k, 0) + v
@@ -866,15 +1093,20 @@ def update_annotation_feedback(
         **base_sample,
         "chosen": stored_chosen,
         "comment": redacted_comment,
+        "tool_feedback": redacted_tool_feedback,
         "edit_ratio": edit_ratio,
         "redaction": merged_redaction,
     }
+    if next_sample.get("divergence") == "tool_path" and stored_chosen is not None and base_sample.get("chosen_trajectory"):
+        next_sample["chosen_trajectory"] = _finalize_trajectory(base_sample.get("chosen_trajectory"), stored_chosen)
+
     sha = _sample_sha(redacted_context, stored_chosen, redacted_rejected, redacted_comment)
     updated = store.update_annotation_by_id(
         annotation_id,
         {
             "edits": next_edits,
             "comment": next_comment,
+            "tool_feedback": next_tool_feedback,
             "has_rewrite": has_rewrite,
             "dpo_eligible": dpo_eligible,
             "ineligible_reason": ineligible_reason,
@@ -938,44 +1170,145 @@ def validate_export_params(
     return fmt_norm, split_norm, system_norm, source_norm, since_ts, until_ts
 
 
+def _readonly_trace_to_openai_messages(tool_trace: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """将只读 tool_trace 转为 OpenAI 格式的 assistant(tool_calls) + tool 消息对，供工具型 DPO 前缀注入。"""
+    msgs: list[dict[str, Any]] = []
+    for idx, ev in enumerate(tool_trace or []):
+        if not isinstance(ev, dict) or ev.get("staged"):
+            continue
+        name = str(ev.get("name") or "").strip()
+        if not name:
+            continue
+        call_id = f"call_{idx + 1}"
+        args_json = json.dumps(ev.get("arguments") or {}, ensure_ascii=False)
+        res_val = ev.get("result")
+        res_content = res_val if isinstance(res_val, str) else json.dumps(res_val, ensure_ascii=False, default=str)
+        msgs.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args_json},
+            }],
+        })
+        msgs.append({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "name": name,
+            "content": res_content,
+        })
+    return msgs
+
+
+def _trajectory_to_sharegpt(traj: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """将 OpenAI 消息轨迹转为 LLaMA-Factory ShareGPT（function_call / observation / gpt）序列。"""
+    turns: list[dict[str, str]] = []
+    for m in traj:
+        role = m.get("role")
+        if role == "assistant":
+            tcs = m.get("tool_calls") or []
+            if tcs:
+                for tc in tcs:
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments")
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                    except ValueError:
+                        parsed_args = {"_raw": raw_args}
+                    turns.append({
+                        "from": "function_call",
+                        "value": json.dumps(
+                            {"name": fn.get("name") or "", "arguments": parsed_args},
+                            ensure_ascii=False,
+                        ),
+                    })
+            elif str(m.get("content") or ""):
+                turns.append({"from": "gpt", "value": str(m["content"])})
+        elif role == "tool":
+            turns.append({"from": "observation", "value": str(m.get("content") or "")})
+    return turns
+
+
 def format_dpo_record(
     ann: dict[str, Any],
     *,
     fmt: str = "trl",
     system: str = "sft",
     include_meta: bool = False,
+    include_tools: bool = False,
 ) -> dict[str, Any]:
-    """将单条 dpo_eligible 标注转为 TRL / LLaMA-Factory / MLX 偏好对记录。"""
+    """将单条 dpo_eligible 标注转为 TRL / LLaMA-Factory / MLX 偏好对记录（可选含工具轨迹与分歧点对齐）。"""
     sample = ann["sample"]
     context = [dict(m) for m in (sample.get("context") or [])]
     chosen_text = str(sample["chosen"])
     rejected_text = str(sample["rejected"])
 
-    prompt_msgs = [{"role": "system", "content": SFT_SYSTEM}, *context] if system == "sft" else list(context)
+    base_prompt_msgs = [{"role": "system", "content": SFT_SYSTEM}, *context] if system == "sft" else list(context)
+
+    divergence = str(sample.get("divergence") or "shared_readonly_prefix")
+    has_tool_path_trajs = (
+        include_tools
+        and divergence == "tool_path"
+        and bool(sample.get("chosen_trajectory"))
+        and bool(sample.get("rejected_trajectory"))
+    )
+
+    if include_tools and not has_tool_path_trajs:
+        ro_msgs = _readonly_trace_to_openai_messages(sample.get("tool_trace"))
+        prompt_msgs = [*base_prompt_msgs, *ro_msgs]
+    else:
+        ro_msgs = []
+        prompt_msgs = base_prompt_msgs
 
     if fmt == "trl":
-        record: dict[str, Any] = {
-            "prompt": prompt_msgs,
-            "chosen": [{"role": "assistant", "content": chosen_text}],
-            "rejected": [{"role": "assistant", "content": rejected_text}],
-        }
+        if has_tool_path_trajs:
+            record: dict[str, Any] = {
+                "prompt": base_prompt_msgs,
+                "chosen": [dict(m) for m in sample["chosen_trajectory"]],
+                "rejected": [dict(m) for m in sample["rejected_trajectory"]],
+            }
+        else:
+            record = {
+                "prompt": prompt_msgs,
+                "chosen": [{"role": "assistant", "content": chosen_text}],
+                "rejected": [{"role": "assistant", "content": rejected_text}],
+            }
     elif fmt == "llamafactory":
         role_map = {"user": "human", "assistant": "gpt", "system": "system"}
         convs = [{"from": role_map.get(m["role"], m["role"]), "value": m["content"]} for m in context]
-        record = {
-            "conversations": convs,
-            "chosen": {"from": "gpt", "value": chosen_text},
-            "rejected": {"from": "gpt", "value": rejected_text},
-        }
+        if has_tool_path_trajs:
+            c_turns = _trajectory_to_sharegpt(sample["chosen_trajectory"])
+            r_turns = _trajectory_to_sharegpt(sample["rejected_trajectory"])
+            record = {
+                "conversations": convs,
+                "chosen": c_turns[0] if len(c_turns) == 1 else c_turns,
+                "rejected": r_turns[0] if len(r_turns) == 1 else r_turns,
+            }
+        else:
+            if ro_msgs:
+                convs.extend(_trajectory_to_sharegpt(ro_msgs))
+            record = {
+                "conversations": convs,
+                "chosen": {"from": "gpt", "value": chosen_text},
+                "rejected": {"from": "gpt", "value": rejected_text},
+            }
         if system == "sft":
             record["system"] = SFT_SYSTEM
     elif fmt == "mlx":
         last_user = next((m["content"] for m in reversed(context) if m.get("role") == "user"), "")
-        record = {
-            "prompt": last_user,
-            "chosen": {"messages": [*prompt_msgs, {"role": "assistant", "content": chosen_text}]},
-            "rejected": {"messages": [*prompt_msgs, {"role": "assistant", "content": rejected_text}]},
-        }
+        if has_tool_path_trajs:
+            record = {
+                "prompt": last_user,
+                "chosen": {"messages": [*base_prompt_msgs, *[dict(m) for m in sample["chosen_trajectory"]]]},
+                "rejected": {"messages": [*base_prompt_msgs, *[dict(m) for m in sample["rejected_trajectory"]]]},
+            }
+        else:
+            record = {
+                "prompt": last_user,
+                "chosen": {"messages": [*prompt_msgs, {"role": "assistant", "content": chosen_text}]},
+                "rejected": {"messages": [*prompt_msgs, {"role": "assistant", "content": rejected_text}]},
+            }
     else:
         raise AnnotationValidationError(f"不支持的导出格式：{fmt}")
 
@@ -991,6 +1324,9 @@ def format_dpo_record(
             "edit_ratio": sample.get("edit_ratio", 0.0),
             "comment": sample.get("comment") or "",
             "tool_trace": list(sample.get("tool_trace") or []),
+            "tool_feedback": list(sample.get("tool_feedback") or []),
+            "divergence": divergence,
+            "retry_count": int(sample.get("retry_count") or 0),
             "contact_hash": hashlib.sha256(str(ann["contact_id"]).encode("utf-8")).hexdigest()[:12],
             "agent_id": ann.get("agent_id"),
             "persona_id": ann.get("persona_id"),
@@ -1021,6 +1357,7 @@ def iter_dpo_records(
     split: str = "all",
     system: str = "sft",
     include_meta: bool = False,
+    include_tools: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """按筛选条件、sample_sha 去重与按骑手 eval 划分流式产出 DPO 偏好对。"""
     fmt_norm, split_norm, system_norm, source_norm, since_ts, until_ts = validate_export_params(
@@ -1051,7 +1388,13 @@ def iter_dpo_records(
             continue
         if sha:
             seen_sha.add(sha)
-        yield format_dpo_record(ann, fmt=fmt_norm, system=system_norm, include_meta=include_meta)
+        yield format_dpo_record(
+            ann,
+            fmt=fmt_norm,
+            system=system_norm,
+            include_meta=include_meta,
+            include_tools=include_tools,
+        )
 
 
 __all__ = [

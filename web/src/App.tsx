@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, MessagesSquare, PanelLeftClose, PanelLeftOpen, PenLine, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 import { countConvs, isMock, onConn, setTab, startAttention, startConvStore, startEvents, useConvStore, useHealth, type AgentSummary, type ConnState, type Tab } from "./core";
 import { useAgents } from "./management";
 import { Avatar, cx, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
@@ -136,7 +136,7 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
   const settings = SETTINGS_LINKS.some((item) => item.page === route.page) || MODEL_PAGES.has(route.page);
   const filters: { key: Tab; label: string; icon: LucideIcon }[] = [
     { key: "bot", label: "AI 接待", icon: Bot },
-    { key: "draft", label: "草稿模式", icon: PenLine },
+    { key: "draft", label: "人机交互", icon: Handshake },
     { key: "human", label: "待人工", icon: Hand },
     { key: "resolved", label: "已解决", icon: CheckCircle2 },
   ];

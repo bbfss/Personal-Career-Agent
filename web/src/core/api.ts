@@ -1,7 +1,7 @@
 // API 客户端：服务器地址解析、请求封装、错误处理。只依赖全局 fetch（浏览器、Electron、RN 都有）。
 import { platform } from "./platform";
 import type {
-  ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace,
+  ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
   Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
@@ -181,11 +181,11 @@ export const api = {
   saveAnnotation: (
     cid: string,
     mid: number,
-    body: { edits: AnnotationEdit[]; comment: string; revision?: number },
+    body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number },
   ) => req<Annotation>("PUT", `/api/contacts/${enc(cid)}/messages/${mid}/annotation`, body),
   patchAnnotation: (
     id: number,
-    body: { comment?: string; chosen_bubbles?: string[]; revision?: number },
+    body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number },
   ) => req<Annotation>("PATCH", `/api/annotations/${id}`, body),
   deleteAnnotation: (id: number) => req<void>("DELETE", `/api/annotations/${id}`),
   uploadFile: (id: string, file: Upload, caption?: string) => {
@@ -213,11 +213,27 @@ export const api = {
   sendDraft: (
     id: string,
     draftId: string,
-    body: { text?: string; bubbles?: string[]; comment?: string; approved_action_ids?: string[] },
+    body: {
+      text?: string;
+      bubbles?: string[];
+      comment?: string;
+      approved_action_ids?: string[];
+      rejected_action_reasons?: Record<string, string>;
+    },
   ) =>
     req<{ messages: Message[]; action_results: Record<string, unknown>[]; annotation: Annotation | null }>(
       "POST",
       `/api/contacts/${enc(id)}/drafts/${enc(draftId)}/send`,
+      body,
+    ),
+  retryDraft: (
+    id: string,
+    draftId: string,
+    body: { reason: string; rejected_action_ids?: string[] },
+  ) =>
+    req<{ draft: ActiveDraft | null; rejected_draft_id: string }>(
+      "POST",
+      `/api/contacts/${enc(id)}/drafts/${enc(draftId)}/retry`,
       body,
     ),
   discardDraft: (id: string, draftId: string, comment?: string) =>
@@ -268,6 +284,7 @@ export interface DpoExportParams {
   split?: "all" | "train" | "eval";
   system?: "sft" | "none";
   meta?: 0 | 1;
+  include_tools?: 0 | 1;
 }
 
 export const dpoExportUrl = (p: DpoExportParams = {}) =>

@@ -355,7 +355,7 @@ def _annotation_seen_at(ann: dict[str, Any], *, now_ts: float, now_override: boo
 
 ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（Dreaming 引擎第一阶段）。
 请逐条分析经过脱敏的客服标注快照，并输出严格 JSON。
-说明：`source="draft_edit"` 为发前实时草稿人工改稿/批注，`source="selection"` 或 `"message"` 为发后聊天记录复盘标注，两者均为同等效力的人工监督信号且均附带 `tool_trace`（含只读查询结果与暂存写操作）。
+说明：`source="draft_edit"` 为人机交互模式发前实时审批/改稿/拒稿重试沉淀，`source="selection"` 或 `"message"` 为人机交互模式历史消息复盘标注，两者均为同等效力的人工监督信号；均附带 `tool_trace`（含只读查询结果与暂存写操作）以及人工对工具调用的拒绝/标错明细 `tool_feedback`（原因同时已汇总至 `comment` 供逐字引用）。
 
 核心铁律：
 1. **默认答案是 `unattributable`**！只有当你能从 `rejected / chosen / comment` 中逐字引用证据，指出一个可观察、可复现、与具体骑手无关的 AI 错误行为时，才判为 `attributed`。
@@ -366,7 +366,7 @@ ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（Dreaming �
    - `skill_sop`：多步业务 SOP 修改或新建（归入 workspace/skills/<id>/SKILL.md）。payload: `{"skill_id": "...", "action": "update|create", "before_text": "可选待替换原文片段", "after_text": "修改后的片段或正文", "name": "新建时必填", "description": "新建时选填", "tools": []}`
    - `wiki_fact`：知识库过时事实修订，或工具返回错误数据告警（归入 workspace/wiki/*.md 或工具数据源告警，绝不修改源码）。
      - 若是 Wiki 过时事实：payload: `{"wiki_path": "相对 wiki/ 的 .md 路径", "stale_quote": "文档中原文片段", "correction": "修订后表述", "data_source_issue": false}`
-     - 若 tool_trace 显示错误事实来自工具返回：payload: `{"data_source_issue": true, "tool_name": "工具名", "stale_quote": "错误数据片段", "correction": "实际正确信息（如有）"}`
+     - 若 tool_trace / tool_feedback 显示错误事实来自工具返回：payload: `{"data_source_issue": true, "tool_name": "工具名", "stale_quote": "错误数据片段", "correction": "实际正确信息（如有）"}`
 4. `evidence` 中的每一条 `quote` 必须逐字出自对应字段（`rejected` / `chosen` / `comment`），禁止改写或臆造。
 5. `situation / habit / action` 不得包含脱敏占位符（如 `<手机号>`、`<姓名>`）或 ≥4 位数字串。
 
@@ -420,6 +420,7 @@ def _build_attribution_messages(
             "comment": sample.get("comment") or "",
             "edit_ratio": float(sample.get("edit_ratio") or 0.0),
             "tool_trace": sample.get("tool_trace") or [],
+            "tool_feedback": sample.get("tool_feedback") or [],
         })
     user_content = json.dumps(
         {"workspace_inventory": inventory, "annotations": annotations_payload},
@@ -2590,6 +2591,7 @@ def get_run_detail(store: Store, run_id: int) -> dict[str, Any]:
             "comment": str(sample.get("comment") or ""),
             "edit_ratio": float(sample.get("edit_ratio") or 0.0),
             "tool_trace_count": len(sample.get("tool_trace") or []),
+            "tool_feedback_count": len(sample.get("tool_feedback") or []),
             "dream_status": ann["dream_status"],
             "attribution": attr,
             "proposal_ids": sorted(set(ann_to_proposals.get(int(ann["id"]), []))),

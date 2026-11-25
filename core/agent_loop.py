@@ -316,6 +316,7 @@ def _exec_tool_calls(
     tool_trace: list[dict[str, Any]] | None = None,
     pending_actions: list[dict[str, Any]] | None = None,
     staged_messages: list[str] | None = None,
+    trajectory_out: list[dict[str, Any]] | None = None,
 ) -> list[dict]:
     msgs = []
     for c in calls:
@@ -397,7 +398,21 @@ def _exec_tool_calls(
                 tool_meta["turn_id"] = ctx.config["turn_id"]
             _event(ctx, contact_id, f"{name}：{preview}", tool_meta)
         content = json.dumps(result, ensure_ascii=False, default=str)
-        msgs.append({"role": "tool", "tool_call_id": c.get("id", name),
+        call_id = str(c.get("id") or name)
+        if trajectory_out is not None:
+            traj_content = (
+                json.dumps({"ok": bool(result.get("ok")), "result": preview}, ensure_ascii=False)
+                if private
+                else (content if len(content) <= 2000 else content[:2000] + "…（已截断）")
+            )
+            trajectory_out.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": name,
+                "content": traj_content,
+                "staged": staged,
+            })
+        msgs.append({"role": "tool", "tool_call_id": call_id,
                      "content": content if len(content) <= 6000 else content[:6000] + "…（已截断）"})
     return msgs
 
@@ -416,8 +431,8 @@ def _loop(
     target: llm.Target | None = None,
     *,
     stage_writes: bool = False,
-) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]]]:
-    """返回 (最终文本, 工具调用次数, 工具轨迹, 待确认写操作)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
+) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """返回 (最终文本, 工具调用次数, 工具轨迹, 待确认写操作, 完整消息轨迹)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
     n_calls = 0
     tool_rounds = 0
     allowed = {t["function"]["name"] for t in tools}
@@ -425,30 +440,37 @@ def _loop(
     tool_trace: list[dict[str, Any]] = []
     pending_actions: list[dict[str, Any]] = []
     staged_messages: list[str] = []
+    trajectory: list[dict[str, Any]] = []
     retried_empty = False
     retried_text = False
     msgs = list(messages)
+
+    def _finish(final_text: str) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        if final_text:
+            trajectory.append({"role": "assistant", "content": final_text})
+        return final_text, n_calls, tool_trace, pending_actions, trajectory
+
     for _ in range(MAX_TOOL_ROUNDS + 3):
         if not ctx.turn_current():
-            return "", n_calls, tool_trace, pending_actions
+            return "", n_calls, tool_trace, pending_actions, trajectory
         offer_tools = tools if (tools and tool_rounds < MAX_TOOL_ROUNDS and not retried_empty) else None
         msg = llm.chat(msgs, tools=offer_tools, target=target)
         if not ctx.turn_current():
-            return "", n_calls, tool_trace, pending_actions
+            return "", n_calls, tool_trace, pending_actions, trajectory
         calls = msg.get("tool_calls") or []
         text = (msg.get("content") or "").strip()
         if not calls:
             if sent:
                 draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
-                return draft_text, n_calls, tool_trace, pending_actions
+                return _finish(draft_text)
             if not text:
                 if retried_empty:
-                    return "", n_calls, tool_trace, pending_actions
+                    return _finish("")
                 retried_empty = True
                 msgs = [*msgs, {"role": "system", "content": EMPTY_REPLY_REMINDER}]
                 continue
             if not _unsafe_text(text):
-                return text, n_calls, tool_trace, pending_actions
+                return _finish(text)
             if retried_text:
                 raise llm.LLMError("模型未返回可发送的客服回复")
             retried_text = True
@@ -457,9 +479,24 @@ def _loop(
             continue
         if tool_rounds >= MAX_TOOL_ROUNDS:
             draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
-            return draft_text, n_calls, tool_trace, pending_actions
+            return _finish(draft_text)
         tool_rounds += 1
         n_calls += len(calls)
+        sanitized_calls: list[dict[str, Any]] = []
+        for idx, c in enumerate(calls):
+            fn = c.get("function") or {}
+            cname = str(fn.get("name") or "")
+            is_priv = ctx.plugins is not None and ctx.plugins.external_tool(cname)
+            raw_arg = fn.get("arguments")
+            arg_str = "{}" if is_priv else (
+                raw_arg if isinstance(raw_arg, str) else json.dumps(raw_arg or {}, ensure_ascii=False)
+            )
+            sanitized_calls.append({
+                "id": str(c.get("id") or f"{cname}_{tool_rounds}_{idx}"),
+                "type": "function",
+                "function": {"name": cname, "arguments": arg_str},
+            })
+        trajectory.append({"role": "assistant", "content": text, "tool_calls": sanitized_calls})
         msgs.append({"role": "assistant", "content": text, "tool_calls": calls})
         msgs.extend(_exec_tool_calls(
             ctx,
@@ -472,9 +509,10 @@ def _loop(
             tool_trace=tool_trace,
             pending_actions=pending_actions,
             staged_messages=staged_messages,
+            trajectory_out=trajectory,
         ))
     draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
-    return draft_text, n_calls, tool_trace, pending_actions
+    return _finish(draft_text)
 
 
 # ---- 对外入口 ----
@@ -628,7 +666,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
         ctx = _with_meta(ctx, turn_meta)
 
         if effective_mode == "draft":
-            text, n_calls, tool_trace, pending_actions = _loop(
+            text, n_calls, tool_trace, pending_actions, trajectory = _loop(
                 ctx, contact_id, prepared["messages"], prepared["tools"], log=False, target=target, stage_writes=True
             )
             saved = None
@@ -642,6 +680,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
                     meta=turn_meta,
                     tool_trace=tool_trace,
                     pending_actions=pending_actions,
+                    trajectory=trajectory,
                     turn_id=turn_id,
                     config=ctx.config,
                 )
@@ -659,11 +698,12 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
                 "draft": saved,
                 "tool_trace": tool_trace,
                 "pending_actions": pending_actions,
+                "trajectory": trajectory,
                 "agent_id": staff["id"],
                 "turn_id": turn_id,
             }
 
-        text, n_calls, _, _ = _loop(
+        text, n_calls, _, _, _ = _loop(
             ctx, contact_id, prepared["messages"], prepared["tools"], log=True, target=target, stage_writes=False
         )
         sent = deliver_text(ctx.channel_for(contact_id), contact_id, text) if text and ctx.turn_current() else []
@@ -681,7 +721,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
 
 
 def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
-    """统一草稿流程：与自动回复共用完整 System Prompt + History + 全量工具 Schema，执行只读工具并暂存写操作，保留 tool_trace。"""
+    """统一草稿流程：与自动回复共用完整 System Prompt + History + 全量工具 Schema，执行只读工具并暂存写操作，保留 tool_trace 与 trajectory。"""
     staff = staff_of(ctx, contact_id)
     target = target_of(ctx, staff)
     turn_id = uuid.uuid4().hex[:12]
@@ -692,7 +732,7 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
         actor="agent",
         config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id},
     )
-    text, n_calls, tool_trace, pending_actions = _loop(
+    text, n_calls, tool_trace, pending_actions, trajectory = _loop(
         ctx, contact_id, prepared["messages"], prepared["tools"], log=False, target=target, stage_writes=True
     )
     return {
@@ -700,6 +740,74 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
         "tool_calls": n_calls,
         "tool_trace": tool_trace,
         "pending_actions": pending_actions,
+        "trajectory": trajectory,
+        "turn_id": turn_id,
+        "meta": {
+            "turn_id": turn_id,
+            "agent_id": staff["id"],
+            "persona_id": staff.get("persona_id"),
+            "persona_version": staff.get("persona_version"),
+            "prompt_sha": prepared["prompt_sha"],
+            **target.meta(),
+        },
+    }
+
+
+def draft_retry_with_meta(
+    ctx: ToolContext,
+    contact_id: str,
+    parent_draft: dict[str, Any],
+    *,
+    reason: str,
+    rejected_actions: list[dict[str, Any]] | None = None,
+    prior_reasons: list[str] | None = None,
+) -> dict[str, Any]:
+    """人机交互模式拒稿重试：仅在本次临时推理尾部注入人工拒绝原因（不写入聊天记录或 DPO prompt），要求生成独立新方案。"""
+    staff = staff_of(ctx, contact_id)
+    target = target_of(ctx, staff)
+    turn_id = uuid.uuid4().hex[:12]
+    prepared = _prepare_turn(ctx, contact_id, staff=staff, target=target, allow_compaction=False)
+
+    lines = [
+        "<human-review-feedback>",
+        "重要约束：你上一版待审批的拟发送回复与暂存写操作均未发给骑手、也未实际执行，骑手完全不知道上一版的存在。",
+        "严禁向骑手道歉或提及“抱歉刚才说错了 / 上一版 / 重新说明”等字样；直接按下面的人工审批反馈，生成面向骑手的新一版完整方案（如需补查工具或修正写操作，直接重新调用）。",
+    ]
+    prev_text = str(parent_draft.get("text") or "").strip()
+    if prev_text:
+        lines.append(f"上一版被拒绝的拟发送回复：{prev_text}")
+    rej_list = [a for a in (rejected_actions or []) if isinstance(a, dict) and a.get("name")]
+    if rej_list:
+        parts = []
+        for a in rej_list:
+            aname = str(a["name"])
+            if a.get("private"):
+                parts.append(f"{aname}({{}})")
+            else:
+                parts.append(f"{aname}({json.dumps(a.get('arguments') or {}, ensure_ascii=False)})")
+        lines.append("上一版被拒绝的写操作：" + "；".join(parts))
+    cleaned_prior = [str(r).strip() for r in (prior_reasons or []) if str(r).strip()]
+    if cleaned_prior:
+        lines.append("此前审批驳回记录：" + " | ".join(cleaned_prior))
+    lines.append(f"本次人工拒绝原因：{str(reason or '').strip()}")
+    lines.append("</human-review-feedback>")
+
+    retry_messages = [*prepared["messages"], {"role": "system", "content": "\n".join(lines)}]
+    ctx = replace(
+        ctx,
+        contact_id=contact_id,
+        actor="agent",
+        config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id},
+    )
+    text, n_calls, tool_trace, pending_actions, trajectory = _loop(
+        ctx, contact_id, retry_messages, prepared["tools"], log=False, target=target, stage_writes=True
+    )
+    return {
+        "text": text,
+        "tool_calls": n_calls,
+        "tool_trace": tool_trace,
+        "pending_actions": pending_actions,
+        "trajectory": trajectory,
         "turn_id": turn_id,
         "meta": {
             "turn_id": turn_id,

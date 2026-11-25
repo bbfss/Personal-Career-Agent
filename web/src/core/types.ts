@@ -50,6 +50,12 @@ export interface DraftPendingAction {
   writes: boolean;
 }
 
+export interface DraftLineageReason {
+  draft_id: string;
+  attempt: number;
+  reason: string;
+}
+
 export interface ActiveDraft {
   id: string;
   contact_id: string;
@@ -58,6 +64,10 @@ export interface ActiveDraft {
   tool_trace: DraftToolTrace[];
   pending_actions: DraftPendingAction[];
   turn_id?: string | null;
+  parent_draft_id?: string | null;
+  root_draft_id?: string | null;
+  attempt?: number;
+  lineage_reasons?: DraftLineageReason[];
   status: string;
   last_customer_id?: number | null;
   stale?: boolean;
@@ -179,6 +189,13 @@ export interface AnnotationTurnEdit {
 
 export type AnnotationEdit = AnnotationSpanEdit | AnnotationTurnEdit;
 
+export interface ToolFeedbackItem {
+  step_index: number;
+  tool_name: string;
+  verdict: "reject" | "issue";
+  reason: string;
+}
+
 export interface AnnotationSample {
   v: number;
   context: { role: string; content: string }[];
@@ -186,7 +203,10 @@ export interface AnnotationSample {
   chosen: string | null;
   comment?: string;
   edit_ratio: number;
-  tool_trace: { name: string; arguments: Record<string, unknown>; ok: boolean; result?: unknown }[];
+  tool_trace: { name: string; arguments: Record<string, unknown>; ok: boolean; result?: unknown; staged?: boolean }[];
+  tool_feedback?: ToolFeedbackItem[];
+  divergence?: "shared_readonly_prefix" | "tool_path";
+  retry_count?: number;
   redaction: Record<string, number>;
 }
 
@@ -198,6 +218,7 @@ export interface Annotation {
   source: AnnotationSource;
   edits: AnnotationEdit[];
   comment: string;
+  tool_feedback?: ToolFeedbackItem[];
   has_rewrite: boolean;
   dpo_eligible: boolean;
   ineligible_reason: string | null;
@@ -292,6 +313,7 @@ export interface DreamRunItem {
   comment: string;
   edit_ratio: number;
   tool_trace_count?: number;
+  tool_feedback_count?: number;
   dream_status: string;
   attribution: DreamAttribution | null;
   proposal_ids: number[];

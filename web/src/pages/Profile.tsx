@@ -4,7 +4,7 @@ import { CalendarDays, Check, ChevronDown, Copy, ExternalLink, Info, Pencil, Sen
 import { api, ApiError, callTool, emit, platform, type AgentSummary, type Contact, type ConvStatus, type FieldSpec } from "../core";
 import { Avatar, channelLabel, cx, errText, go, href, Markdown, Modal, Spinner, TagInput, toast } from "../ui";
 
-const STATUS = { bot: "AI 接待", draft: "草稿模式", human: "人工接管", resolved: "已解决" } as const;
+const STATUS = { bot: "AI 接待", draft: "人机交互", human: "人工接管", resolved: "已解决" } as const;
 const APPOINTMENT_FIELDS = new Set(["interview_at", "interview_location"]);
 const PRIMARY_FIELDS = new Set(["stage", "city", "district", "address", "next_followup"]);
 
@@ -129,25 +129,25 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
     <div className="min-h-0 flex-1 overflow-y-auto">
       {pane === "assistant" ? <section className="space-y-4 p-4" aria-label="AI 助手">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-semibold">实时草稿</h2>
-          <button className="btn-outline" disabled={drafting} onClick={generate}>{drafting ? <Spinner /> : <Sparkles className="h-4 w-4" />}{activeDraft ? "重新生成" : "生成草稿"}</button>
+          <h2 className="font-semibold">待审批方案</h2>
+          <button className="btn-outline" disabled={drafting} onClick={generate}>{drafting ? <Spinner /> : <Sparkles className="h-4 w-4" />}{activeDraft ? "重新生成" : "生成方案"}</button>
         </div>
         {draftError && <p className="text-danger" role="alert">{draftError}</p>}
         {activeDraft ? (
           <div className="space-y-3">
             <div className="whitespace-pre-wrap break-words rounded-lg border border-line bg-sunken p-3 text-[13px] leading-relaxed">
-              {activeDraft.text ? activeDraft.text.replace(/<sep>/g, "\n\n") : "（仅含待执行操作）"}
+              {activeDraft.text ? activeDraft.text.replace(/<sep>/g, "\n\n") : "（仅含待审批操作）"}
             </div>
             {(activeDraft.tool_trace.length > 0 || activeDraft.pending_actions.length > 0) && (
               <div className="flex flex-wrap gap-1.5">
                 {activeDraft.tool_trace.length > 0 && <span className="pill pill-gray">工具 {activeDraft.tool_trace.length}</span>}
-                {activeDraft.pending_actions.length > 0 && <span className="pill pill-blue">待执行操作 {activeDraft.pending_actions.length}</span>}
+                {activeDraft.pending_actions.length > 0 && <span className="pill pill-blue">待审批写操作 {activeDraft.pending_actions.length}</span>}
               </div>
             )}
-            {onMessage && <button className="btn-primary" onClick={() => onMessage()}>在聊天区编辑发送</button>}
+            {onMessage && <button className="btn-primary" onClick={() => onMessage()}>去聊天区审批</button>}
           </div>
         ) : (
-          <p className="text-[13px] text-muted">暂无待发送草稿</p>
+          <p className="text-[13px] text-muted">暂无待审批方案</p>
         )}
       </section> : <>
         <div className="flex items-start gap-3 px-4 pt-4">

@@ -7,7 +7,7 @@ import { setTheme, useTheme, type Theme } from "../theme";
 import { Avatar, ChannelTag, cx, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, useMedia } from "../ui";
 import Profile from "./Profile";
 
-const STATUS_LABEL = { bot: "AI 接待", draft: "草稿模式", human: "待人工", resolved: "已解决" } as const;
+const STATUS_LABEL = { bot: "AI 接待", draft: "人机交互", human: "待人工", resolved: "已解决" } as const;
 
 export default function Contacts({ routeId, agents }: { routeId?: string; agents?: AgentSummary[] }) {
   const convs = useConvStore((s) => s.convs);

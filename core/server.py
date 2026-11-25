@@ -88,6 +88,12 @@ class DraftSendBody(BaseModel):
     bubbles: list[str] | None = None
     comment: str = ""
     approved_action_ids: list[str] | None = None
+    rejected_action_reasons: dict[str, str] = {}
+
+
+class DraftRetryBody(BaseModel):
+    reason: str
+    rejected_action_ids: list[str] = []
 
 
 class DraftDiscardBody(BaseModel):
@@ -97,12 +103,14 @@ class DraftDiscardBody(BaseModel):
 class AnnotationPutBody(BaseModel):
     edits: list[dict[str, Any]] = []
     comment: str = ""
+    tool_feedback: list[dict[str, Any]] | None = None
     revision: int | None = None
 
 
 class AnnotationPatchBody(BaseModel):
     comment: str | None = None
     chosen_bubbles: list[str] | None = None
+    tool_feedback: list[dict[str, Any]] | None = None
     revision: int | None = None
 
 
@@ -639,6 +647,7 @@ def create_app() -> FastAPI:
             meta=draft_res.get("meta"),
             tool_trace=tool_trace,
             pending_actions=pending_actions,
+            trajectory=draft_res.get("trajectory"),
             turn_id=draft_res.get("turn_id"),
             config=S.config,
         ) if (text.strip() or pending_actions) else None
@@ -784,8 +793,11 @@ def create_app() -> FastAPI:
         for act in handoff_actions:
             _run_staged_action(act)
 
+        lineage = S.store.draft_lineage(draft_id)
+        has_lineage = len(lineage) >= 2
+
         ann = None
-        if is_modified:
+        if is_modified or has_lineage:
             try:
                 ann = annotations.record_draft_edit(
                     S.store,
@@ -795,18 +807,84 @@ def create_app() -> FastAPI:
                     sent_messages,
                     comment=body.comment,
                     draft=draft,
+                    lineage=lineage,
                     max_edit_ratio=None,
                     allow_comment_only=True,
                     rejected_actions=rejected_actions,
+                    rejected_action_reasons=body.rejected_action_reasons,
                     config=S.config,
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
             except Exception:
-                logging.getLogger(__name__).warning("记录实时草稿标注失败（contact_id=%s）", cid, exc_info=True)
+                logging.getLogger(__name__).warning("记录人机交互审批标注失败（contact_id=%s）", cid, exc_info=True)
 
         S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
         return {"messages": sent_messages, "action_results": action_results, "annotation": ann}
+
+    @app.post("/api/contacts/{cid}/drafts/{draft_id}/retry")
+    def retry_draft(cid: str, draft_id: str, body: DraftRetryBody):
+        get_doc(cid)
+        reason = str(body.reason or "").strip()
+        if not reason:
+            raise HTTPException(422, "请填写拒绝原因后再让 AI 重试")
+        peek = S.store.get_draft(draft_id)
+        if peek is None or peek["contact_id"] != cid or peek.get("consumed_at") is not None or peek.get("status") != "open":
+            raise HTTPException(404, "待审批方案不存在或已处理")
+
+        c = ctx("agent", cid)
+        if not agent_loop.target_of(c, agent_loop.staff_of(c, cid)).usable:
+            raise HTTPException(503, "LLM 未配置：该员工的模型服务不可用")
+
+        all_actions = [a for a in (peek.get("pending_actions") or []) if isinstance(a, dict) and a.get("name")]
+        rej_ids = {str(aid) for aid in body.rejected_action_ids if str(aid)}
+        rejected_actions = [a for a in all_actions if str(a.get("id") or "") in rej_ids] if rej_ids else []
+        prior_lineage = S.store.draft_lineage(draft_id)
+        prior_reasons = [str(d.get("reject_reason") or "").strip() for d in prior_lineage[:-1] if str(d.get("reject_reason") or "").strip()]
+
+        try:
+            retry_res = agent_loop.draft_retry_with_meta(
+                c,
+                cid,
+                peek,
+                reason=reason,
+                rejected_actions=rejected_actions,
+                prior_reasons=prior_reasons,
+            )
+        except llm.LLMError as e:
+            raise HTTPException(502, str(e)) from None
+
+        rejected = S.store.mark_draft_rejected(
+            draft_id,
+            cid,
+            reason=reason,
+            rejected_action_ids=list(rej_ids),
+        )
+        if rejected is None:
+            raise HTTPException(409, "待审批方案已被其他操作处理，请刷新")
+
+        text = str(retry_res.get("text") or "")
+        tool_trace = retry_res.get("tool_trace") or []
+        pending_actions = retry_res.get("pending_actions") or []
+        next_draft = annotations.create_draft(
+            S.store,
+            S.ws,
+            cid,
+            text,
+            meta=retry_res.get("meta"),
+            tool_trace=tool_trace,
+            pending_actions=pending_actions,
+            trajectory=retry_res.get("trajectory"),
+            turn_id=retry_res.get("turn_id"),
+            parent_draft_id=draft_id,
+            root_draft_id=rejected.get("root_draft_id") or draft_id,
+            attempt=int(rejected.get("attempt") or 1) + 1,
+            supersede_open=True,
+            config=S.config,
+        )
+        pub = annotations.format_public_draft(S.store, next_draft) if next_draft else None
+        S.store.publish({"type": "draft", "contact_id": cid, "draft": pub, "rejected_id": draft_id})
+        return {"draft": pub, "rejected_draft_id": draft_id}
 
     @app.post("/api/contacts/{cid}/drafts/{draft_id}/discard")
     def discard_draft(cid: str, draft_id: str, body: DraftDiscardBody = Body(default_factory=DraftDiscardBody)):
@@ -814,11 +892,12 @@ def create_app() -> FastAPI:
         draft = S.store.discard_draft(draft_id, cid)
         if draft is None:
             raise HTTPException(404, "草稿不存在或已处理")
+        lineage = S.store.draft_lineage(draft_id)
         ann = None
-        if (body.comment or "").strip():
+        if (body.comment or "").strip() or len(lineage) >= 2:
             try:
                 ann = annotations.record_draft_discard(
-                    S.store, S.ws, cid, draft, comment=body.comment, config=S.config
+                    S.store, S.ws, cid, draft, comment=body.comment, lineage=lineage, config=S.config
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
@@ -844,6 +923,7 @@ def create_app() -> FastAPI:
                 mid,
                 edits=body.edits,
                 comment=body.comment,
+                tool_feedback=body.tool_feedback,
                 expected_revision=body.revision,
                 config=S.config,
             )
@@ -865,6 +945,7 @@ def create_app() -> FastAPI:
                 aid,
                 comment=body.comment,
                 chosen_bubbles=body.chosen_bubbles,
+                tool_feedback=body.tool_feedback,
                 expected_revision=body.revision,
                 config=S.config,
             )
@@ -898,6 +979,7 @@ def create_app() -> FastAPI:
         split: str = Query("all"),
         system: str = Query("sft"),
         meta: bool = Query(False),
+        include_tools: bool = Query(False),
     ):
         try:
             fmt_norm, split_norm, _, _, _, _ = annotations.validate_export_params(
@@ -917,6 +999,7 @@ def create_app() -> FastAPI:
                 split=split,
                 system=system,
                 include_meta=meta,
+                include_tools=include_tools,
             ))
         except annotations.AnnotationValidationError as e:
             raise HTTPException(422, str(e)) from None

@@ -25,6 +25,7 @@ import {
   type DpoFormat,
   type DpoSourceFilter,
   type Message,
+  type ToolFeedbackItem,
 } from "../core";
 import { cx, errText, Spinner } from "../ui";
 
@@ -188,7 +189,7 @@ export function useAnnotations(cid: string) {
   }, [list]);
 
   const save = useCallback(
-    async (mid: number, body: { edits: AnnotationEdit[]; comment: string; revision?: number }) => {
+    async (mid: number, body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => {
       const saved = await api.saveAnnotation(cid, mid, body);
       setList((prev) => {
         const idx = prev.findIndex((a) => a.id === saved.id || a.turn_key === saved.turn_key);
@@ -203,7 +204,7 @@ export function useAnnotations(cid: string) {
   );
 
   const patch = useCallback(
-    async (aid: number, body: { comment?: string; chosen_bubbles?: string[]; revision?: number }) => {
+    async (aid: number, body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => {
       const saved = await api.patchAnnotation(aid, body);
       setList((prev) => {
         const idx = prev.findIndex((a) => a.id === saved.id || a.turn_key === saved.turn_key);
@@ -562,8 +563,8 @@ export function AnnotationPopover({
   annotation?: Annotation;
   aiPending: boolean;
   mobile: boolean;
-  onSave: (mid: number, body: { edits: AnnotationEdit[]; comment: string; revision?: number }) => Promise<Annotation>;
-  onPatch?: (aid: number, body: { comment?: string; chosen_bubbles?: string[]; revision?: number }) => Promise<Annotation>;
+  onSave: (mid: number, body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => Promise<Annotation>;
+  onPatch?: (aid: number, body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => Promise<Annotation>;
   onDelete: (aid: number) => Promise<void>;
   onReload: () => Promise<void>;
   onClose: () => void;
@@ -680,7 +681,8 @@ export function AnnotationPopover({
     return cleanedTurnBubbles.length > 0 && a !== b;
   }, [anchor, spanText, cleanedTurnBubbles, origBubbles]);
 
-  const canSave = !saving && !turnBusy && (hasRewrite || comment.trim().length > 0);
+  const existingToolFeedback = annotation?.tool_feedback ?? [];
+  const canSave = !saving && !turnBusy && (hasRewrite || comment.trim().length > 0 || existingToolFeedback.length > 0);
   const canDelete = Boolean(
     anchor && (anchor.mode === "span" ? liveExistingEdit && annotation : annotation),
   );
@@ -804,18 +806,21 @@ export function AnnotationPopover({
         await onSave(anchor.mid, {
           edits: [...otherSpans, entry],
           comment: annotation?.comment ?? "",
+          tool_feedback: existingToolFeedback,
           revision,
         });
       } else if (hasRewrite) {
         await onSave(anchor.mid, {
           edits: [{ message_id: null, bubbles: cleanedTurnBubbles, comment: null }],
           comment: comment.trim(),
+          tool_feedback: existingToolFeedback,
           revision,
         });
       } else {
         await onSave(anchor.mid, {
           edits: [],
           comment: comment.trim(),
+          tool_feedback: existingToolFeedback,
           revision,
         });
       }
@@ -847,10 +852,11 @@ export function AnnotationPopover({
               e.end === liveExistingEdit.end
             ),
         );
-        if (remaining.length > 0 || annotation.comment.trim()) {
+        if (remaining.length > 0 || annotation.comment.trim() || existingToolFeedback.length > 0) {
           await onSave(anchor.mid, {
             edits: remaining,
             comment: annotation.comment,
+            tool_feedback: existingToolFeedback,
             revision: annotation.revision,
           });
           onClose();
@@ -903,10 +909,22 @@ export function AnnotationPopover({
       <div className="space-y-2.5">
         {anchor.mode === "draft_edit" && annotation?.sample.rejected && (
           <div>
-            <span className="mb-1 block text-2xs text-muted">AI 原稿</span>
+            <span className="mb-1 block text-2xs text-muted">AI 初稿</span>
             <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-sunken px-2.5 py-1.5 text-[13px] leading-relaxed text-muted">
               {annotation.sample.rejected.replace(/<sep>/g, "\n")}
             </p>
+          </div>
+        )}
+        {existingToolFeedback.length > 0 && (
+          <div className="space-y-1">
+            <span className="block text-2xs text-muted">工具标错</span>
+            <ul className="space-y-1">
+              {existingToolFeedback.map((tf, i) => (
+                <li key={`${tf.step_index}-${tf.tool_name}-${i}`} className="rounded bg-warn-soft px-2 py-1 text-2xs text-fg">
+                  <span className="font-mono font-medium">{tf.tool_name}</span>：{tf.reason}
+                </li>
+              ))}
+            </ul>
           </div>
         )}
         <div>
@@ -1021,8 +1039,8 @@ const DPO_FORMAT_OPTIONS: { value: DpoFormat; label: string }[] = [
 
 const DPO_SOURCE_OPTIONS: { value: "" | DpoSourceFilter; label: string }[] = [
   { value: "", label: "全部来源" },
-  { value: "draft_edit", label: "实时草稿" },
-  { value: "review", label: "复盘标注" },
+  { value: "draft_edit", label: "人机交互审批" },
+  { value: "review", label: "历史标注" },
 ];
 
 export function DpoExportControl({
@@ -1036,14 +1054,16 @@ export function DpoExportControl({
 }) {
   const [format, setFormat] = useState<DpoFormat>("trl");
   const [source, setSource] = useState<"" | DpoSourceFilter>("");
+  const [includeTools, setIncludeTools] = useState(false);
   const url = dpoExportUrl({
     format,
     ...(source ? { source } : {}),
+    ...(includeTools ? { include_tools: 1 } : {}),
     ...(agentId ? { agent_id: agentId } : {}),
     ...(personaId ? { persona_id: personaId } : {}),
     ...(personaVersion ? { persona_version: personaVersion } : {}),
   });
-  const filename = `dpo-${agentId || personaId || "all"}-${source || "all"}-${format}.jsonl`;
+  const filename = `dpo-${agentId || personaId || "all"}-${source || "all"}${includeTools ? "-tools" : ""}-${format}.jsonl`;
 
   const onDownload = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (isMock()) {
@@ -1067,7 +1087,7 @@ export function DpoExportControl({
   return (
     <div className="flex flex-wrap items-center gap-2">
       <select
-        className="input h-8 w-auto min-w-[104px] py-0 text-[13px]"
+        className="input h-8 w-auto min-w-[116px] py-0 text-[13px]"
         aria-label="DPO 数据来源"
         value={source}
         onChange={(e) => setSource(e.target.value as "" | DpoSourceFilter)}
@@ -1090,6 +1110,14 @@ export function DpoExportControl({
           </option>
         ))}
       </select>
+      <label className="check-row cursor-pointer text-[13px] text-muted">
+        <input
+          type="checkbox"
+          checked={includeTools}
+          onChange={(e) => setIncludeTools(e.target.checked)}
+        />
+        含工具轨迹
+      </label>
       <a className="btn-outline" href={url} download={filename} onClick={onDownload}>
         <Download className="h-3.5 w-3.5" />
         导出 JSONL
