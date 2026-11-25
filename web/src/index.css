@@ -137,7 +137,6 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .flag-trigger { @apply inline-flex h-5 shrink-0 items-center rounded px-1.5 text-2xs transition-[opacity,color,background-color] duration-100; }
   .note-input { @apply block max-h-32 min-h-[60px] w-full resize-none rounded-lg border border-line bg-sunken/60 px-2.5 py-1.5 text-[13px] leading-5 text-fg outline-none transition-colors placeholder:text-faint focus:border-primary/50 focus:bg-panel focus-visible:outline-none; }
   .draft-bubble { @apply whitespace-pre-wrap break-words rounded-xl border border-dashed border-primary/35 bg-primary-soft/45 px-3.5 py-2 text-[14px] leading-relaxed text-fg; }
-  .retry-chip { @apply inline-flex items-center rounded-md bg-hover text-2xs text-muted; }
   .select-trigger { @apply inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-[13px] text-fg transition-colors duration-100 hover:bg-hover; }
   .select-trigger[aria-expanded="true"] { @apply bg-hover; }
   .filter-button { @apply h-8 rounded-md px-2.5 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg; }
