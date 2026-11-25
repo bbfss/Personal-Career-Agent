@@ -12,7 +12,6 @@ import {
   ChevronRight,
   Download,
   FileText,
-  Handshake,
   MapPin,
   Paperclip,
   PanelLeftOpen,
@@ -25,7 +24,6 @@ import {
   Smile,
   Sparkles,
   Upload,
-  Wrench,
   X,
 } from "lucide-react";
 import {
@@ -96,6 +94,14 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const [muted, setMuted] = useState(() => isMuted(id));
   const composer = useRef<ComposerActions>(null);
   const draftCardRef = useRef<HTMLDivElement>(null);
+  // 底部只保留一个工作区：有待审批草稿时显示草稿，客服可临时切到手写回复（两者保持挂载以保留输入）
+  const [manualReply, setManualReply] = useState(false);
+  const activeDraftId = contact?.active_draft?.id ?? null;
+  useEffect(() => {
+    if (!activeDraftId) setManualReply(false);
+  }, [activeDraftId]);
+  const hasDraft = !!contact?.active_draft;
+  const showDraftDock = hasDraft && !manualReply;
 
   const status = contact?.conversation.status ?? "bot";
   const collabMode = status === "draft";
@@ -145,8 +151,10 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
     actionBusy: assigning || statusBusy, onDelete: onBack,
     onMessage(draft?: string) {
       if (!docked) setProfileOpen(false);
+      const toDraft = !draft && showDraftDock;
+      if (!toDraft && hasDraft) setManualReply(true);
       requestAnimationFrame(() => {
-        if (!draft && contact?.active_draft) {
+        if (toDraft) {
           draftCardRef.current?.querySelector<HTMLElement>("textarea, button")?.focus();
         } else {
           composer.current?.focusReply(draft);
@@ -154,6 +162,17 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
       });
     },
   };
+  const startManualReply = () => {
+    setManualReply(true);
+    requestAnimationFrame(() => composer.current?.focusReply());
+  };
+  const returnToDraft = () => {
+    setManualReply(false);
+    requestAnimationFrame(() => draftCardRef.current?.querySelector<HTMLElement>("textarea, button")?.focus());
+  };
+  const statusDot = openHandoffs.length || status === "human"
+    ? "bg-warn"
+    : status === "resolved" ? "bg-ok" : isCollab ? "bg-primary" : "bg-faint";
   const exportUrl = absUrl(`/api/contacts/${encodeURIComponent(id)}/export`);
   const triggerExport = (event: React.MouseEvent) => {
     setStatusOpen(false);
@@ -211,34 +230,26 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               ))}
             </Popover>
           </div>
+          <button type="button" className={cx("icon-btn shrink-0", status === "resolved" && "text-ok hover:text-ok")} disabled={!contact || statusBusy}
+            aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
+            aria-pressed={status === "resolved"}
+            onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
+            <Check aria-hidden className="h-4 w-4" />
+          </button>
           <div className="relative shrink-0">
-            <div className={cx("flex items-center rounded-md border transition-colors", isCollab ? "border-primary/40 bg-primary-soft/50" : "border-line")}>
-              <button type="button" className={cx("icon-btn w-7 rounded-r-none border-r", isCollab ? "border-primary/25" : "border-line")} disabled={!contact || statusBusy}
-                aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
-                onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
-                <Check aria-hidden className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                className={cx(
-                  "btn-ghost chat-status rounded-l-none px-2",
-                  isCollab && "text-primary hover:bg-primary-soft hover:text-primary",
-                )}
-                aria-expanded={statusOpen}
-                aria-haspopup="menu"
-                aria-label={`会话状态，当前${statusLabel}`}
-                onClick={() => setStatusOpen((v) => !v)}
-                disabled={!contact || statusBusy}
-              >
-                {isCollab ? (
-                  <Handshake className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
-                ) : (
-                  <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", openHandoffs.length || status === "human" ? "bg-warn" : status === "resolved" ? "bg-ok" : "bg-primary")} />
-                )}
-                <span className="chat-status-label">{statusLabel}</span>
-                <ChevronDown className="h-3 w-3 shrink-0" aria-hidden />
-              </button>
-            </div>
+            <button
+              type="button"
+              className="btn-ghost chat-status px-2"
+              aria-expanded={statusOpen}
+              aria-haspopup="menu"
+              aria-label={`会话状态，当前${statusLabel}`}
+              onClick={() => setStatusOpen((v) => !v)}
+              disabled={!contact || statusBusy}
+            >
+              <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", statusDot)} aria-hidden />
+              <span className="chat-status-label">{statusLabel}</span>
+              <ChevronDown className="hidden h-3 w-3 shrink-0 sm:block" aria-hidden />
+            </button>
             <Popover open={statusOpen} onClose={() => setStatusOpen(false)} className="right-0 top-full w-44">
               {([["bot", "AI 接待"], ["draft", "人机交互"], ["human", "人工接管"]] as const).map(([key, label]) => (
                 <button key={key} className="popover-action" role="menuitemradio" aria-checked={status === key && !openHandoffs.length} tabIndex={-1}
@@ -287,6 +298,8 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
             draft={contact.active_draft}
             ownerName={owner?.name}
             cardRef={draftCardRef}
+            hidden={!showDraftDock}
+            onManualReply={startManualReply}
             onCleared={clearActiveDraft}
             onRegenerated={setActiveDraft}
           />
@@ -296,6 +309,8 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
           id={id}
           status={status}
           aiPending={!!contact?.ai_pending && !openHandoffs.length && (status === "bot" || status === "draft")}
+          hidden={showDraftDock}
+          onReturnToDraft={hasDraft && manualReply ? returnToDraft : undefined}
           onDraftCreated={setActiveDraft}
         />
       </section>
@@ -783,9 +798,9 @@ const MessageRow = memo(function MessageRow({
                 className={cx(
                   "icon-btn h-6 w-6 shrink-0 text-faint transition-opacity hover:text-primary focus-visible:opacity-100",
                   annotation
-                    ? "opacity-80 group-hover:opacity-100"
+                    ? "opacity-60 group-hover:opacity-100"
                     : collabMode
-                      ? "opacity-55 group-hover:opacity-100"
+                      ? "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-40"
                       : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
                 )}
               >
@@ -836,9 +851,9 @@ const MessageRow = memo(function MessageRow({
                   onClick={() => onOpenDraftAnnot(m.id, annotation.id)}
                   aria-label="查看或编辑人机交互审批记录"
                   title="查看或编辑人机交互审批记录"
-                  className="inline-flex items-center gap-0.5 rounded px-0.5 font-medium text-primary hover:underline"
+                  className="inline-flex items-center rounded px-0.5 text-muted transition-colors hover:text-fg"
                 >
-                  人机交互 ✎
+                  人机交互
                 </button>
               </>
             )}
@@ -961,33 +976,33 @@ function SystemRow({
     };
 
     return (
-      <div className="my-1.5 flex justify-end">
-        <div className="w-full max-w-[78%] overflow-hidden rounded-md border border-line bg-panel text-2xs sm:max-w-[68%]">
-          <div className="flex items-center gap-2 px-2.5 py-1.5">
+      <div className="group/tool my-1 flex justify-end">
+        <div className="w-full max-w-[78%] text-2xs sm:max-w-[68%]">
+          <div className="flex min-h-6 items-center gap-1.5">
             <button
               type="button"
               onClick={() => setOpen((v) => !v)}
               aria-expanded={open}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-fg hover:text-primary"
+              aria-label={`${toolName} 调用详情`}
+              className="flex min-w-0 flex-1 items-center gap-1 rounded text-left text-faint transition-colors hover:text-fg"
             >
-              <ChevronRight className={cx("h-3 w-3 shrink-0 text-faint transition-transform", open && "rotate-90")} aria-hidden />
-              <Wrench className="h-3 w-3 shrink-0 text-faint" aria-hidden />
-              <span className="max-w-[65%] shrink-0 truncate font-mono font-medium">{toolName}</span>
-              {argsBrief && <span className="min-w-0 truncate font-mono text-faint">{argsBrief}</span>}
+              <ChevronRight className={cx("h-3 w-3 shrink-0 transition-transform", open && "rotate-90")} aria-hidden />
+              <span className="max-w-[60%] shrink-0 truncate font-mono text-muted">{toolName}</span>
+              {argsBrief && <span className="min-w-0 truncate font-mono">{argsBrief}</span>}
             </button>
-            <span className={cx("shrink-0", ok ? "text-faint" : "font-medium text-danger")}>
-              {ok ? "成功" : "失败"}
-            </span>
+            {!ok && <span className="shrink-0 text-danger">失败</span>}
             {canFlag && (
               <button
                 type="button"
                 onClick={() => setFlagOpen((v) => !v)}
                 aria-expanded={flagOpen}
+                aria-label={toolFeedback ? `编辑 ${toolName} 的标错` : `标记 ${toolName} 有误`}
                 className={cx(
-                  "shrink-0 rounded px-1.5 py-0.5 transition-colors",
+                  "text-action h-5 px-1",
                   toolFeedback
-                    ? "font-medium text-warn hover:bg-hover"
-                    : "text-muted hover:bg-hover hover:text-fg",
+                    ? "text-warn hover:text-warn"
+                    : "text-faint opacity-0 focus-visible:opacity-100 group-hover/tool:opacity-100 group-focus-within/tool:opacity-100 [@media(hover:none)]:opacity-100",
+                  flagOpen && "opacity-100",
                 )}
               >
                 {toolFeedback ? "已标错" : "标错"}
@@ -996,32 +1011,32 @@ function SystemRow({
           </div>
 
           {toolFeedback && !flagOpen && (
-            <div className="border-t border-line px-2.5 py-1 text-warn">
-              <span className="block break-words">{toolFeedback.reason}</span>
-            </div>
+            <p className="ml-4 break-words text-warn">{toolFeedback.reason}</p>
           )}
 
           {open && (
-            <div className="anim-in border-t border-line bg-sunken/40 px-2.5 py-2">
-              <div className="label mb-0.5">参数</div>
-              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
-                {JSON.stringify(argsObj, null, 2)}
-              </pre>
+            <div className="anim-in mb-1.5 ml-1.5 mt-0.5 space-y-1.5 border-l border-line pl-3">
+              <div>
+                <div className="text-faint">参数</div>
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
+                  {JSON.stringify(argsObj, null, 2)}
+                </pre>
+              </div>
               {(m.meta.result !== undefined || m.meta.error !== undefined) && (
-                <>
-                  <div className="label mb-0.5 mt-2">{m.meta.error !== undefined ? "错误" : "结果"}</div>
+                <div>
+                  <div className="text-faint">{m.meta.error !== undefined ? "错误" : "结果"}</div>
                   <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
                     {typeof (m.meta.error ?? m.meta.result) === "string"
                       ? String(m.meta.error ?? m.meta.result)
                       : JSON.stringify(m.meta.error ?? m.meta.result, null, 2)}
                   </pre>
-                </>
+                </div>
               )}
             </div>
           )}
 
           {flagOpen && canFlag && (
-            <div className="anim-in flex flex-wrap items-center gap-1.5 border-t border-line px-2.5 py-2">
+            <div className="anim-in ml-4 flex items-center gap-0.5 border-b border-line transition-colors focus-within:border-primary/50">
               <input
                 type="text"
                 autoFocus
@@ -1036,33 +1051,23 @@ function SystemRow({
                     setFlagOpen(false);
                   }
                 }}
-                placeholder={`说明 ${toolName} 有误之处…`}
+                placeholder={`${toolName} 哪里有误…`}
                 aria-label={`${toolName} 标错原因`}
-                className="input h-7 min-w-[160px] flex-1 bg-panel text-2xs"
+                className="dock-input h-7 flex-1 text-2xs"
               />
               {toolFeedback && (
-                <button
-                  type="button"
-                  disabled={savingFlag}
-                  onClick={() => void removeFlag()}
-                  className="btn-ghost h-7 px-2 text-2xs text-danger hover:text-danger"
-                >
+                <button type="button" disabled={savingFlag} onClick={() => void removeFlag()} className="text-action hover:text-danger">
                   移除
                 </button>
               )}
-              <button
-                type="button"
-                disabled={savingFlag}
-                onClick={() => setFlagOpen(false)}
-                className="btn-ghost h-7 px-2 text-2xs"
-              >
+              <button type="button" disabled={savingFlag} onClick={() => setFlagOpen(false)} className="text-action">
                 取消
               </button>
               <button
                 type="button"
                 disabled={savingFlag || !flagReason.trim()}
                 onClick={() => void submitFlag()}
-                className="btn-primary h-7 px-2.5 text-2xs"
+                className="text-action font-medium text-primary hover:text-primary"
               >
                 {savingFlag && <Spinner className="h-3 w-3" />}
                 保存
@@ -1100,6 +1105,8 @@ function CollabApprovalCard({
   draft,
   ownerName,
   cardRef,
+  hidden,
+  onManualReply,
   onCleared,
   onRegenerated,
 }: {
@@ -1107,6 +1114,8 @@ function CollabApprovalCard({
   draft: ActiveDraft;
   ownerName?: string;
   cardRef?: RefObject<HTMLDivElement>;
+  hidden?: boolean;
+  onManualReply: () => void;
   onCleared: (clearedId: string) => void;
   onRegenerated: (d: ActiveDraft | null) => void;
 }) {
@@ -1293,30 +1302,34 @@ function CollabApprovalCard({
     : null;
 
   return (
-    <div ref={cardRef} onKeyDown={onKeyDown} className="shrink-0 bg-panel px-3 pt-2 sm:px-6" role="region" aria-label="人机交互审批">
-      <div className="anim-in mx-auto max-w-[760px] overflow-hidden rounded-lg border border-line bg-panel">
-        <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
-          <Handshake className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
-          <span className="text-[13px] font-medium text-fg">待审批</span>
-          {ownerName && <span className="text-2xs text-muted">{ownerName}</span>}
-          {(draft.attempt ?? 1) > 1 && <span className="text-2xs tabular-nums text-primary">第 {draft.attempt} 版</span>}
-          {draft.stale && <span className="text-2xs font-medium text-warn">有新消息</span>}
-          <div className="ml-auto flex items-center gap-1">
+    <div
+      ref={cardRef}
+      onKeyDown={onKeyDown}
+      className={cx("chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6", hidden && "hidden")}
+      role="region"
+      aria-label="人机交互审批"
+    >
+      <div className="dock anim-in mx-auto max-w-[760px]">
+        <div className="flex min-h-9 items-center gap-1.5 pl-3 pr-1.5 pt-0.5 text-2xs">
+          <span className="font-medium text-fg">待审批</span>
+          {ownerName && <span className="min-w-0 truncate text-faint">{ownerName}</span>}
+          {(draft.attempt ?? 1) > 1 && <span className="shrink-0 tabular-nums text-faint">· 第 {draft.attempt} 版</span>}
+          {draft.stale && <span className="shrink-0 text-warn">· 有新消息</span>}
+          <div className="ml-auto flex shrink-0 items-center gap-0.5">
             {readonlyTrace.length > 0 && (
               <button
                 type="button"
                 aria-expanded={traceOpen}
                 onClick={() => setTraceOpen((v) => !v)}
-                className="btn-ghost h-6 gap-1 px-1.5 text-2xs"
+                className="text-action text-faint"
               >
-                <Wrench className="h-3 w-3" aria-hidden />
-                已查工具 <span className="tabular-nums">{readonlyTrace.length}</span>
+                已查 <span className="tabular-nums">{readonlyTrace.length}</span> 项工具
                 <ChevronDown className={cx("h-3 w-3 transition-transform", traceOpen && "rotate-180")} aria-hidden />
               </button>
             )}
             <button
               type="button"
-              className="icon-btn h-6 w-6"
+              className="icon-btn h-7 w-7"
               aria-label="重新生成"
               title="重新生成"
               disabled={!!busy}
@@ -1326,38 +1339,36 @@ function CollabApprovalCard({
             </button>
             <button
               type="button"
-              className="icon-btn h-6 w-6"
+              className="icon-btn h-7 w-7"
               aria-label="放弃草稿"
               title="放弃草稿"
               disabled={!!busy}
               onClick={() => void discard()}
             >
-              <X className="h-3.5 w-3.5" aria-hidden />
+              {busy === "discard" ? <Spinner className="h-3 w-3" /> : <X className="h-3.5 w-3.5" aria-hidden />}
             </button>
           </div>
         </div>
 
         {lastPriorReason && (
-          <div className="border-t border-line bg-sunken/50 px-3.5 py-1.5 text-2xs text-muted">
+          <p className="truncate px-3 pb-1.5 text-2xs text-faint" title={lastPriorReason.reason}>
             上次驳回：{lastPriorReason.reason}
-          </div>
+          </p>
         )}
 
         {traceOpen && readonlyTrace.length > 0 && (
-          <ul className="max-h-36 divide-y divide-line overflow-y-auto border-t border-line bg-sunken/40 text-2xs" aria-label="只读工具记录">
+          <ul className="anim-in mx-3 mb-2 max-h-36 space-y-1.5 overflow-y-auto border-l border-line pl-3 text-2xs" aria-label="只读工具记录">
             {readonlyTrace.map((ev, idx) => (
-              <li key={idx} className="px-3.5 py-2">
-                <div className="flex items-center gap-2">
-                  <span className="shrink-0 font-mono font-medium text-fg">{ev.name}</span>
+              <li key={idx} className="min-w-0">
+                <div className="flex items-baseline gap-2">
+                  <span className="shrink-0 font-mono text-muted">{ev.name}</span>
                   {Object.keys(ev.arguments ?? {}).length > 0 && (
                     <span className="min-w-0 flex-1 truncate font-mono text-faint">{formatActionArgs(ev.arguments)}</span>
                   )}
-                  <span className={cx("ml-auto shrink-0", ev.ok ? "text-faint" : "font-medium text-danger")}>
-                    {ev.ok ? "已查询" : "失败"}
-                  </span>
+                  {!ev.ok && <span className="ml-auto shrink-0 text-danger">失败</span>}
                 </div>
                 {ev.result !== undefined && ev.result !== null && (
-                  <div className="mt-0.5 line-clamp-2 break-all text-muted">
+                  <div className="mt-0.5 line-clamp-2 break-all text-faint">
                     {typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result)}
                   </div>
                 )}
@@ -1367,36 +1378,34 @@ function CollabApprovalCard({
         )}
 
         {draft.pending_actions.length > 0 && (
-          <ul className="divide-y divide-line border-t border-line" aria-label="待审批写操作">
+          <ul className="border-t border-line py-1" aria-label="待审批写操作">
             {draft.pending_actions.map((act) => {
               const rejected = actionDecisions[act.id] === "rejected";
               const reasonVal = actionReasons[act.id] ?? "";
               return (
-                <li key={act.id} className="px-3.5 py-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
-                      <Wrench className={cx("h-3.5 w-3.5 shrink-0", rejected ? "text-danger" : "text-muted")} aria-hidden />
-                      <span className={cx("max-w-[65%] shrink-0 truncate font-mono text-[12.5px] font-medium", rejected ? "text-muted line-through" : "text-fg")}>
-                        {act.name}
-                      </span>
-                      {Object.keys(act.arguments ?? {}).length > 0 && (
-                        <span className="min-w-0 flex-1 truncate font-mono text-2xs text-muted" title={JSON.stringify(act.arguments)}>
-                          {formatActionArgs(act.arguments)}
-                        </span>
+                <li key={act.id} className="px-3">
+                  <div className="flex min-h-8 items-center gap-2">
+                    <span
+                      className={cx(
+                        "min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[12.5px]",
+                        rejected ? "text-faint line-through" : "text-fg",
                       )}
-                    </div>
-                    <div className="ml-auto flex shrink-0 items-center gap-1">
+                    >
+                      {act.name}
+                    </span>
+                    {Object.keys(act.arguments ?? {}).length > 0 && (
+                      <span className="min-w-0 flex-1 truncate font-mono text-2xs text-faint" title={JSON.stringify(act.arguments)}>
+                        {formatActionArgs(act.arguments)}
+                      </span>
+                    )}
+                    <div className="seg ml-auto" role="group" aria-label={`${act.name} 是否执行`}>
                       <button
                         type="button"
                         disabled={!!busy}
                         aria-pressed={!rejected}
                         onClick={() => setActionDecisions((prev) => ({ ...prev, [act.id]: "approved" }))}
-                        className={cx(
-                          "inline-flex h-6 items-center gap-1 rounded px-2 text-2xs font-medium transition-colors disabled:opacity-50",
-                          !rejected ? "bg-ok-soft text-ok" : "text-muted hover:bg-hover hover:text-fg",
-                        )}
+                        className={cx("seg-item", !rejected && "seg-on")}
                       >
-                        <Check className="h-3 w-3" aria-hidden />
                         同意
                       </button>
                       <button
@@ -1404,30 +1413,24 @@ function CollabApprovalCard({
                         disabled={!!busy}
                         aria-pressed={rejected}
                         onClick={() => setActionDecisions((prev) => ({ ...prev, [act.id]: "rejected" }))}
-                        className={cx(
-                          "inline-flex h-6 items-center gap-1 rounded px-2 text-2xs font-medium transition-colors disabled:opacity-50",
-                          rejected ? "bg-danger-soft text-danger" : "text-muted hover:bg-hover hover:text-danger",
-                        )}
+                        className={cx("seg-item", rejected && "seg-on text-danger hover:text-danger")}
                       >
-                        <X className="h-3 w-3" aria-hidden />
                         拒绝
                       </button>
                     </div>
                   </div>
                   {rejected && (
-                    <div className="anim-in mt-2">
-                      <input
-                        type="text"
-                        autoFocus
-                        data-reason-input="true"
-                        value={reasonVal}
-                        onChange={(e) => setActionReasons((prev) => ({ ...prev, [act.id]: e.target.value }))}
-                        onKeyDown={onReasonKeyDown}
-                        placeholder={`拒绝 ${act.name} 的原因…`}
-                        aria-label={`拒绝 ${act.name} 的原因`}
-                        className="input h-8 bg-panel text-[13px]"
-                      />
-                    </div>
+                    <input
+                      type="text"
+                      autoFocus
+                      data-reason-input="true"
+                      value={reasonVal}
+                      onChange={(e) => setActionReasons((prev) => ({ ...prev, [act.id]: e.target.value }))}
+                      onKeyDown={onReasonKeyDown}
+                      placeholder={`拒绝原因（选填，重试时会告诉 AI）`}
+                      aria-label={`拒绝 ${act.name} 的原因`}
+                      className="dock-input anim-in mb-1 border-b border-line transition-colors focus:border-primary/50"
+                    />
                   )}
                 </li>
               );
@@ -1436,9 +1439,9 @@ function CollabApprovalCard({
         )}
 
         {(hasReply || replyRejected) && (
-          <div className="border-t border-line px-3.5 py-3">
+          <div className="border-t border-line px-3 py-2.5">
             {!replyRejected ? (
-              <div className="space-y-2">
+              <div className="space-y-1.5">
                 {origBubbles.map((b, idx) => (
                   <p key={idx} className="whitespace-pre-wrap break-words text-[14px] leading-[22px] text-fg">
                     {b}
@@ -1446,142 +1449,139 @@ function CollabApprovalCard({
                 ))}
               </div>
             ) : (
-              <div className="anim-in space-y-2.5">
-                <div className="space-y-1.5">
-                  {bubbles.map((text, idx) => (
-                    <div key={idx} className="flex items-start gap-1">
-                      <textarea
-                        autoFocus={idx === 0}
-                        rows={Math.min(5, Math.max(1, text.split("\n").length))}
-                        value={text}
-                        onChange={(e) => setBubbles((prev) => prev.map((x, i) => (i === idx ? e.target.value : x)))}
-                        placeholder="输入改写后的回复…"
-                        aria-label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "改写回复内容"}
-                        className="block w-full resize-y rounded-md border border-line bg-panel px-2.5 py-1.5 text-[14px] leading-[22px] text-fg outline-none placeholder:text-faint focus:border-primary/60 focus:ring-2 focus:ring-primary/15"
-                      />
-                      {bubbles.length > 1 && (
-                        <button
-                          type="button"
-                          className="icon-btn mt-0.5 h-7 w-7 shrink-0"
-                          aria-label={`删除第 ${idx + 1} 条气泡`}
-                          onClick={() => setBubbles((prev) => prev.filter((_, i) => i !== idx))}
-                        >
-                          <X className="h-3.5 w-3.5" aria-hidden />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                  <div className="flex flex-wrap items-center gap-3 text-2xs text-muted">
-                    <button
-                      type="button"
-                      className="inline-flex items-center gap-1 hover:text-fg"
-                      onClick={() => setBubbles((prev) => [...prev, ""])}
-                    >
-                      <Plus className="h-3 w-3" aria-hidden />
-                      气泡
-                    </button>
-                    <button
-                      type="button"
-                      className="hover:text-fg"
-                      onClick={() => setBubbles([""])}
-                    >
-                      清空
-                    </button>
-                    {isTextEdited && (
+              <div className="anim-in space-y-1">
+                {bubbles.map((text, idx) => (
+                  <div key={idx} className="group/bubble relative">
+                    <DraftBubbleInput
+                      autoFocus={idx === 0}
+                      value={text}
+                      onChange={(v) => setBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
+                      label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "改写回复内容"}
+                    />
+                    {bubbles.length > 1 && (
                       <button
                         type="button"
-                        className="hover:text-fg"
-                        onClick={() => setBubbles(origBubbles.length ? origBubbles : [""])}
+                        className="icon-btn absolute -right-1 top-0 h-6 w-6 opacity-0 focus-visible:opacity-100 group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100 [@media(hover:none)]:opacity-100"
+                        aria-label={`删除第 ${idx + 1} 条气泡`}
+                        onClick={() => setBubbles((prev) => prev.filter((_, i) => i !== idx))}
                       >
-                        还原
+                        <X className="h-3 w-3" aria-hidden />
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="ml-auto hover:text-fg"
-                      onClick={() => setReplyRejected(false)}
-                    >
-                      取消拒绝
-                    </button>
                   </div>
-                </div>
-
-                <input
-                  type="text"
-                  data-reason-input="true"
-                  value={replyReason}
-                  onChange={(e) => setReplyReason(e.target.value)}
-                  onKeyDown={onReasonKeyDown}
-                  placeholder="拒绝原因（重试必填，改稿选填）"
-                  aria-label="拒绝原因或批注"
-                  className="input h-8 bg-panel text-[13px]"
-                />
+                ))}
               </div>
             )}
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-3.5 py-2">
+        {replyRejected && (
+          <div className="border-t border-line px-3 transition-colors focus-within:bg-sunken/60">
+            <input
+              type="text"
+              data-reason-input="true"
+              value={replyReason}
+              onChange={(e) => setReplyReason(e.target.value)}
+              onKeyDown={onReasonKeyDown}
+              placeholder="拒绝原因：按原因重试时必填，改稿发送时选填"
+              aria-label="拒绝原因或批注"
+              className="dock-input h-9"
+            />
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-1 px-1.5 pb-1.5 pt-1">
           {!hasAnyRejection ? (
             <>
-              {hasReply && (
+              <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={onManualReply}>
+                <PenLine className="h-3.5 w-3.5" aria-hidden />
+                手写回复
+              </button>
+              <div className="ml-auto flex items-center gap-1.5">
+                {hasReply && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    disabled={!!busy}
+                    onClick={() => setReplyRejected(true)}
+                  >
+                    拒绝
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="btn-outline text-muted hover:border-danger/40 hover:text-danger"
-                  disabled={!!busy}
-                  onClick={() => setReplyRejected(true)}
+                  className="btn-primary"
+                  disabled={!canSend}
+                  title="⌘/Ctrl+Enter 发送"
+                  onClick={() => void send()}
                 >
-                  拒绝
+                  {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" aria-hidden />}
+                  {hasReply ? "同意发送" : "确认执行"}
                 </button>
-              )}
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={!canSend}
-                title="⌘/Ctrl+Enter 发送"
-                onClick={() => void send()}
-              >
-                {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" aria-hidden />}
-                {hasReply ? "同意发送" : "确认执行"}
-              </button>
+              </div>
             </>
           ) : (
             <>
-              {hasReply && !replyRejected && (
-                <button
-                  type="button"
-                  className="btn-ghost mr-auto text-muted hover:text-danger"
-                  disabled={!!busy}
-                  onClick={() => setReplyRejected(true)}
-                >
-                  拒稿修改
+              {replyRejected ? (
+                <>
+                  <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={() => setReplyRejected(false)}>
+                    取消
+                  </button>
+                  <button type="button" className="text-action" onClick={() => setBubbles((prev) => [...prev, ""])}>
+                    <Plus className="h-3 w-3" aria-hidden />
+                    分段
+                  </button>
+                  {isTextEdited && (
+                    <button
+                      type="button"
+                      className="text-action"
+                      onClick={() => setBubbles(origBubbles.length ? origBubbles : [""])}
+                    >
+                      还原
+                    </button>
+                  )}
+                </>
+              ) : hasReply ? (
+                <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={() => setReplyRejected(true)}>
+                  修改回复
+                </button>
+              ) : (
+                <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={onManualReply}>
+                  <PenLine className="h-3.5 w-3.5" aria-hidden />
+                  手写回复
                 </button>
               )}
-              <button
-                type="button"
-                className="btn-outline"
-                disabled={!!busy || !combinedRetryReason}
-                onClick={() => void retryWithFeedback()}
-              >
-                {busy === "retry" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
-                按原因重试
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={!canSend}
-                title={canSend ? "⌘/Ctrl+Enter 发送" : replyRejected ? "请先改写回复或取消拒绝" : undefined}
-                onClick={() => void send()}
-              >
-                {busy === "send" ? (
-                  <Spinner className="h-3.5 w-3.5" />
-                ) : replyRejected ? (
-                  <SendHorizontal className="h-3.5 w-3.5" aria-hidden />
-                ) : (
-                  <Check className="h-3.5 w-3.5" aria-hidden />
+              <div className="ml-auto flex items-center gap-1.5">
+                {replyRejected && !isTextEdited && (
+                  <span className="hidden px-1 text-2xs text-faint md:inline">改写后可发送</span>
                 )}
-                {replyRejected ? (activeBubbles.length > 0 ? "改稿发送" : "确认执行") : hasReply ? "确认发送" : "确认执行"}
-              </button>
+                <button
+                  type="button"
+                  className="btn-outline"
+                  disabled={!!busy || !combinedRetryReason}
+                  title={combinedRetryReason ? undefined : "先填写拒绝原因"}
+                  onClick={() => void retryWithFeedback()}
+                >
+                  {busy === "retry" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
+                  按原因重试
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!canSend}
+                  title={canSend ? "⌘/Ctrl+Enter 发送" : replyRejected ? "请先改写回复或取消拒绝" : undefined}
+                  onClick={() => void send()}
+                >
+                  {busy === "send" ? (
+                    <Spinner className="h-3.5 w-3.5" />
+                  ) : replyRejected ? (
+                    <SendHorizontal className="h-3.5 w-3.5" aria-hidden />
+                  ) : (
+                    <Check className="h-3.5 w-3.5" aria-hidden />
+                  )}
+                  {replyRejected ? (activeBubbles.length > 0 ? "改稿发送" : "确认执行") : hasReply ? "确认发送" : "确认执行"}
+                </button>
+              </div>
             </>
           )}
         </div>
@@ -1590,13 +1590,53 @@ function CollabApprovalCard({
   );
 }
 
+// 改稿气泡：无边框、随内容增高，聚焦时仅以浅底提示可编辑区域
+function DraftBubbleInput({
+  value,
+  onChange,
+  autoFocus,
+  label,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  autoFocus?: boolean;
+  label: string;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 176)}px`;
+  }, [value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      autoFocus={autoFocus}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder="输入改写后的回复…"
+      aria-label={label}
+      className="-mx-1.5 block w-[calc(100%+0.75rem)] resize-none rounded-md bg-transparent px-1.5 py-0.5 pr-7 text-[14px] leading-[22px] text-fg outline-none transition-colors placeholder:text-faint hover:bg-hover/60 focus:bg-sunken focus-visible:outline-none"
+    />
+  );
+}
+
 // ---------------------------------------------------------------- 输入框
 
 type ComposerActions = { focusReply(draft?: string): void };
 const Composer = forwardRef<
   ComposerActions,
-  { id: string; status: ConvStatus; aiPending: boolean; onDraftCreated: (d: ActiveDraft | null) => void }
->(function Composer({ id, status, aiPending, onDraftCreated }, ref) {
+  {
+    id: string;
+    status: ConvStatus;
+    aiPending: boolean;
+    hidden?: boolean;
+    onReturnToDraft?: () => void;
+    onDraftCreated: (d: ActiveDraft | null) => void;
+  }
+>(function Composer({ id, status, aiPending, hidden, onReturnToDraft, onDraftCreated }, ref) {
   const [text, setText] = useState("");
   const draftIdRef = useRef<string | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -1702,9 +1742,17 @@ const Composer = forwardRef<
   };
 
   return (
-    <div className="chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6">
+    <div className={cx("chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6", hidden && "hidden")}>
       <div className="mx-auto max-w-[760px]">
-        <div className="rounded-xl border border-line bg-panel transition-shadow focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/10">
+        <div className="dock">
+          {onReturnToDraft && (
+            <div className="flex items-center gap-2 px-3 pt-2 text-2xs text-faint">
+              <span className="min-w-0 truncate">AI 草稿待审批</span>
+              <button type="button" className="shrink-0 rounded font-medium text-primary hover:underline" onClick={onReturnToDraft}>
+                返回审批
+              </button>
+            </div>
+          )}
           <textarea
             ref={ta}
             rows={1}
@@ -1722,7 +1770,7 @@ const Composer = forwardRef<
             }}
             placeholder="回复骑手…"
             aria-label="消息内容"
-            className="block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14px] leading-relaxed outline-none placeholder:text-faint"
+            className="block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14px] leading-relaxed outline-none placeholder:text-faint focus-visible:outline-none"
           />
           <div className="flex items-center gap-0.5 px-1.5 pb-1.5">
             <div className="relative">

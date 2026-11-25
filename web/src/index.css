@@ -77,7 +77,9 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
 ::-webkit-scrollbar-thumb { background: rgb(var(--line)); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }
 ::-webkit-scrollbar-track { background: transparent; }
 
-:focus-visible { outline: 2px solid rgb(var(--primary) / 0.6); outline-offset: 1px; }
+@layer base {
+  :focus-visible { outline: 2px solid rgb(var(--primary) / 0.6); outline-offset: 1px; }
+}
 
 @layer components {
   .btn {
@@ -120,7 +122,16 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .settings-form > section:first-child { @apply border-t-0 pt-0; }
   .settings-form > section.flex-row { flex-direction: row; }
   .settings-form h2 { @apply text-[16px] font-semibold; }
-  .popover-action { @apply flex min-h-9 w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[13px] text-fg hover:bg-hover disabled:opacity-60; }
+  .popover-action { @apply flex min-h-9 w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[13px] text-fg hover:bg-hover focus-visible:bg-hover focus-visible:outline-none disabled:opacity-60; }
+  /* 人机交互：底部唯一工作区（输入框与 AI 草稿共用同一外壳） */
+  .dock { @apply rounded-xl border border-line bg-panel transition-colors duration-100 focus-within:border-primary/40; }
+  .dock-input { @apply h-8 w-full min-w-0 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint focus-visible:outline-none; }
+  .seg { @apply inline-flex shrink-0 items-center rounded-md border border-line p-px; }
+  .seg-item { @apply inline-flex h-6 items-center rounded-[5px] px-2 text-2xs text-muted transition-colors duration-100 hover:text-fg disabled:opacity-50; }
+  .seg-on { @apply bg-hover font-medium text-fg; }
+  .text-action { @apply inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-2xs text-muted transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-50 disabled:hover:bg-transparent; }
+  .select-trigger { @apply inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-[13px] text-fg transition-colors duration-100 hover:bg-hover; }
+  .select-trigger[aria-expanded="true"] { @apply bg-hover; }
   .filter-button { @apply h-8 rounded-md px-2.5 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg; }
   .filter-button.filter-active { @apply bg-hover text-fg; }
   .filter-select { @apply relative flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-line text-muted hover:bg-hover focus-within:ring-2 focus-within:ring-primary/50; }
@@ -240,7 +251,8 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .icon-btn { min-height: 44px; min-width: 44px; }
   .input, select.input { min-height: 44px; font-size: 16px; }
   textarea { font-size: 16px !important; }
-  nav button, .nav-link, .check-row, .filter-button, .filter-select, .popover-action { min-height: 44px; }
+  nav button, .nav-link, .check-row, .filter-button, .filter-select, .popover-action, .select-trigger { min-height: 44px; }
+  .seg-item, .text-action { min-height: 36px; }
   /* 视觉尺寸较小的控件：用伪元素扩大可点区域 */
   [role="tab"], [role="radio"], [role="switch"] { position: relative; }
   [role="switch"]::after { content: ""; position: absolute; inset: -10px; }

@@ -259,7 +259,7 @@ const ConvRow = memo(function ConvRow({
           <span className="sr-only">{channel}</span>
           <span className="flex items-center gap-1.5">
             <span className={cx("truncate text-[13.5px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
-            {c.has_draft && <span className="shrink-0 rounded bg-primary-soft px-1 py-px text-[10.5px] font-medium text-primary">待审批</span>}
+            {c.has_draft && <span className="shrink-0 text-[11px] leading-4 text-primary">待审批</span>}
             <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(c.updated_at)}</span>
           </span>
           <span className="mt-0.5 flex items-center gap-2">

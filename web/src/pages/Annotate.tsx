@@ -10,7 +10,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { autoUpdate, computePosition, flip, offset, shift, type VirtualElement } from "@floating-ui/dom";
-import { Download, Plus, X } from "lucide-react";
+import { Check, ChevronDown, Download, Plus, X } from "lucide-react";
 import {
   ApiError,
   api,
@@ -27,7 +27,7 @@ import {
   type Message,
   type ToolFeedbackItem,
 } from "../core";
-import { cx, errText, Spinner } from "../ui";
+import { cx, errText, Popover, Spinner } from "../ui";
 
 // ---------------------------------------------------------------- CSS Custom Highlight API 适配
 
@@ -515,7 +515,7 @@ function AutoTextarea({
       placeholder={placeholder}
       aria-label={ariaLabel}
       className={cx(
-        "block w-full resize-none rounded-md border border-line bg-panel px-2.5 py-1.5 text-[14px] leading-[22px] text-fg placeholder:text-faint outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/15",
+        "block w-full resize-none rounded-md border border-line bg-panel px-2.5 py-1.5 text-[14px] leading-[22px] text-fg placeholder:text-faint outline-none transition-colors focus:border-primary/50 focus-visible:outline-none",
         className,
       )}
     />
@@ -919,26 +919,28 @@ export function AnnotationPopover({
       <div className="space-y-2.5">
         {anchor.mode === "draft_edit" && annotation?.sample.rejected && (
           <div>
-            <span className="mb-1 block text-2xs text-muted">AI 初稿</span>
-            <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-sunken px-2.5 py-1.5 text-[13px] leading-relaxed text-muted">
+            <span className="mb-1 block text-2xs text-faint">AI 初稿</span>
+            <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words border-l border-line pl-2.5 text-[13px] leading-5 text-muted">
               {annotation.sample.rejected.replace(/<sep>/g, "\n")}
             </p>
           </div>
         )}
         {existingToolFeedback.length > 0 && (
           <div className="space-y-1">
-            <span className="block text-2xs text-muted">工具标错</span>
-            <ul className="space-y-1">
+            <span className="block text-2xs text-faint">工具标错</span>
+            <ul className="space-y-0.5 border-l border-line pl-2.5">
               {existingToolFeedback.map((tf, i) => (
-                <li key={`${tf.step_index}-${tf.tool_name}-${i}`} className="border-l-2 border-warn/60 pl-2 text-2xs text-muted">
-                  <span className="font-mono font-medium text-fg">{tf.tool_name}</span>：{tf.reason}
+                <li key={`${tf.step_index}-${tf.tool_name}-${i}`} className="break-words text-2xs text-muted">
+                  <span className="font-mono text-fg">{tf.tool_name}</span>
+                  <span className="text-faint"> · </span>
+                  <span className="text-warn">{tf.reason}</span>
                 </li>
               ))}
             </ul>
           </div>
         )}
         <div>
-          <label className="mb-1 block text-2xs text-muted">{anchor.mode === "draft_edit" ? "改稿定稿" : "改成"}</label>
+          <label className="mb-1 block text-2xs text-faint">{anchor.mode === "draft_edit" ? "改稿定稿" : "改成"}</label>
           {anchor.mode === "span" ? (
             <AutoTextarea
               value={spanText}
@@ -972,18 +974,18 @@ export function AnnotationPopover({
               ))}
               <button
                 type="button"
-                className="inline-flex items-center gap-1 text-2xs text-muted hover:text-fg"
+                className="text-action -ml-1.5"
                 onClick={() => setTurnBubbles((prev) => [...prev, ""])}
               >
                 <Plus className="h-3 w-3" />
-                加一条气泡
+                分段
               </button>
             </div>
           )}
         </div>
 
         <div>
-          <label className="mb-1 block text-2xs text-muted">批注（选填）</label>
+          <label className="mb-1 block text-2xs text-faint">批注（选填）</label>
           <AutoTextarea
             value={comment}
             onChange={setComment}
@@ -1065,6 +1067,9 @@ export function DpoExportControl({
   const [format, setFormat] = useState<DpoFormat>("trl");
   const [source, setSource] = useState<"" | DpoSourceFilter>("");
   const [includeTools, setIncludeTools] = useState(false);
+  const [menu, setMenu] = useState<null | "source" | "format">(null);
+  const sourceLabel = DPO_SOURCE_OPTIONS.find((o) => o.value === source)?.label ?? "全部来源";
+  const formatLabel = DPO_FORMAT_OPTIONS.find((o) => o.value === format)?.label ?? "TRL";
   const url = dpoExportUrl({
     format,
     ...(source ? { source } : {}),
@@ -1096,40 +1101,78 @@ export function DpoExportControl({
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <select
-        className="input h-8 w-auto min-w-[116px] py-0 text-[13px]"
-        aria-label="DPO 数据来源"
-        value={source}
-        onChange={(e) => setSource(e.target.value as "" | DpoSourceFilter)}
+      <div className="relative">
+        <button
+          type="button"
+          className="select-trigger"
+          aria-haspopup="menu"
+          aria-expanded={menu === "source"}
+          aria-label={`DPO 数据来源：${sourceLabel}`}
+          onClick={() => setMenu((m) => (m === "source" ? null : "source"))}
+        >
+          {sourceLabel}
+          <ChevronDown className="h-3.5 w-3.5 text-faint" aria-hidden />
+        </button>
+        <Popover open={menu === "source"} onClose={() => setMenu(null)} className="left-0 top-full mt-1 w-40">
+          {DPO_SOURCE_OPTIONS.map((opt) => (
+            <button
+              key={opt.value || "all"}
+              type="button"
+              role="menuitemradio"
+              aria-checked={source === opt.value}
+              tabIndex={-1}
+              className="popover-action"
+              onClick={() => { setSource(opt.value); setMenu(null); }}
+            >
+              <span className="flex-1">{opt.label}</span>
+              {source === opt.value && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
+            </button>
+          ))}
+        </Popover>
+      </div>
+      <div className="relative">
+        <button
+          type="button"
+          className="select-trigger"
+          aria-haspopup="menu"
+          aria-expanded={menu === "format"}
+          aria-label={`DPO 导出格式：${formatLabel}`}
+          onClick={() => setMenu((m) => (m === "format" ? null : "format"))}
+        >
+          {formatLabel}
+          <ChevronDown className="h-3.5 w-3.5 text-faint" aria-hidden />
+        </button>
+        <Popover open={menu === "format"} onClose={() => setMenu(null)} className="left-0 top-full mt-1 w-40">
+          {DPO_FORMAT_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              role="menuitemradio"
+              aria-checked={format === opt.value}
+              tabIndex={-1}
+              className="popover-action"
+              onClick={() => { setFormat(opt.value); setMenu(null); }}
+            >
+              <span className="flex-1">{opt.label}</span>
+              {format === opt.value && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
+            </button>
+          ))}
+        </Popover>
+      </div>
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={includeTools}
+        onClick={() => setIncludeTools((v) => !v)}
+        className="inline-flex h-8 items-center gap-2 rounded-md px-1.5 text-[13px] text-muted transition-colors hover:text-fg"
       >
-        {DPO_SOURCE_OPTIONS.map((opt) => (
-          <option key={opt.value || "all"} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
-      <select
-        className="input h-8 w-auto min-w-[132px] py-0 text-[13px]"
-        aria-label="DPO 导出格式"
-        value={format}
-        onChange={(e) => setFormat(e.target.value as DpoFormat)}
-      >
-        {DPO_FORMAT_OPTIONS.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
-      <label className="check-row cursor-pointer text-[13px] text-muted">
-        <input
-          type="checkbox"
-          checked={includeTools}
-          onChange={(e) => setIncludeTools(e.target.checked)}
-        />
+        <span className={cx("tick transition-colors", includeTools && "tick-on")} aria-hidden>
+          {includeTools && <Check className="h-3 w-3" strokeWidth={3} />}
+        </span>
         含工具轨迹
-      </label>
+      </button>
       <a className="btn-outline" href={url} download={filename} onClick={onDownload}>
-        <Download className="h-3.5 w-3.5" />
+        <Download className="h-3.5 w-3.5" aria-hidden />
         导出 JSONL
       </a>
     </div>
