@@ -6,10 +6,12 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import replace
 from typing import Any
 
@@ -30,12 +32,13 @@ from .prompt import (
     render_turn_context,
     retrieve_golden_examples,
 )
-from .reply_delivery import BUBBLE_SEP, deliver_text
+from .reply_delivery import BUBBLE_SEP, deliver_text, split_bubbles
 from .agent_registry import DEFAULT_PERSONA, Staff
 from .tools import READ_SKILL_TOOL, ToolContext, call_tool, load_tools
 
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 6
+DEFAULT_MAX_BUBBLES = 4
 log = logging.getLogger(__name__)
 FEEDBACK_TAG_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
 INTERNAL_REPLY = re.compile(
@@ -318,6 +321,7 @@ def _exec_tool_calls(
     pending_actions: list[dict[str, Any]] | None = None,
     staged_messages: list[str] | None = None,
     trajectory_out: list[dict[str, Any]] | None = None,
+    max_bubbles: int | None = None,
 ) -> list[dict]:
     msgs = []
     for c in calls:
@@ -342,8 +346,10 @@ def _exec_tool_calls(
             if FEEDBACK_TAG_RE.search(args_blob) or (isinstance(raw, str) and FEEDBACK_TAG_RE.search(raw)):
                 feedback_leak = True
                 result = {"ok": False, "error": "工具参数包含内部评审标签，禁止执行或暂存"}
-            elif name == "send_message" and _unsafe_text(str(args.get("text") or "")):
-                result = {"ok": False, "error": "消息包含内部分析或过多段落，请改写成给骑手的简短纯文本"}
+            elif name == "send_message" and (
+                err := _reject_reason(str(args.get("text") or ""), max_bubbles=max_bubbles)
+            ):
+                result = {"ok": False, "error": f"消息未发送：{err}。请修改后重新发送"}
             elif key and key in sent:
                 result = {"ok": False, "error": "本轮已经发过相同内容，不要重复发送"}
             elif name not in allowed:
@@ -430,9 +436,40 @@ def _exec_tool_calls(
     return msgs
 
 
+def _max_bubbles_of(ctx: ToolContext) -> int | None:
+    """解析单轮最大气泡数上限；默认 4，设为 <= 0 时关闭气泡条数限制。"""
+    raw = ctx.config.get("max_bubbles")
+    if raw is None:
+        raw = os.environ.get("PCA_MAX_BUBBLES")
+    if raw in (None, "") or isinstance(raw, bool):
+        return DEFAULT_MAX_BUBBLES
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_BUBBLES
+    return val if val > 0 else None
+
+
+def _reject_reason(text: str, *, max_bubbles: int | None = None) -> str | None:
+    """校验待发送回复；无问题返回 None，否则返回可直接作为纠偏补充提示的具体错误说明。"""
+    reasons: list[str] = []
+    if INTERNAL_REPLY.search(text):
+        reasons.append("包含内部思考、工具名或内部指令（不要描述内部过程，需要工具时请直接调用）")
+    if md := markdown_issue(text):
+        reasons.append(f"包含微信不渲染的 Markdown（{md}），请改成纯文本")
+    line_cap = 16 if BUBBLE_SEP in text else 8
+    line_count = len(text.splitlines())
+    if line_count > line_cap:
+        reasons.append(f"回复行数过多（共 {line_count} 行，超过 {line_cap} 行上限），请精简成简短口语")
+    if max_bubbles is not None and max_bubbles > 0:
+        bubbles = split_bubbles(text)
+        if len(bubbles) > max_bubbles:
+            reasons.append(f"单轮拆出了 {len(bubbles)} 条气泡，超过最多 {max_bubbles} 条上限，请合并意思相近的内容")
+    return "；".join(reasons) if reasons else None
+
+
 def _unsafe_text(text: str) -> bool:
-    line_cap = 16 if "<sep>" in text else 8
-    return bool(INTERNAL_REPLY.search(text) or markdown_issue(text) or len(text.splitlines()) > line_cap)
+    return _reject_reason(text) is not None
 
 
 def _loop(
@@ -444,6 +481,7 @@ def _loop(
     target: llm.Target | None = None,
     *,
     stage_writes: bool = False,
+    max_bubbles: int | None = None,
 ) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """返回 (最终文本, 工具调用次数, 工具轨迹, 待确认写操作, 完整消息轨迹)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
     n_calls = 0
@@ -494,13 +532,23 @@ def _loop(
                 retried_empty = True
                 msgs = [*msgs, {"role": "system", "content": EMPTY_REPLY_REMINDER}]
                 continue
-            if not _unsafe_text(text):
+            err = _reject_reason(text, max_bubbles=max_bubbles)
+            if not err:
                 return _finish(text)
             if retried_text:
-                raise llm.LLMError("模型未返回可发送的客服回复")
+                raise llm.LLMError(f"模型未返回可发送的客服回复：{err}")
             retried_text = True
-            msgs = [*msgs, {"role": "system", "content":
-                    "上一条输出含内部内容，未发送。需要工具时实际调用，否则只给简短回复。"}]
+            msgs = [
+                *msgs,
+                {"role": "assistant", "content": text},
+                {
+                    "role": "system",
+                    "content": (
+                        f"上一条回复未发送，触发校验错误：{err}。"
+                        "请结合上一条内容直接修正上述问题后重新回复（不要解释或道歉）。"
+                    ),
+                },
+            ]
             continue
         if tool_rounds >= MAX_TOOL_ROUNDS:
             draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
@@ -543,6 +591,7 @@ def _loop(
             pending_actions=pending_actions,
             staged_messages=staged_messages,
             trajectory_out=trajectory,
+            max_bubbles=max_bubbles,
         ))
     draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
     return _finish(draft_text)
@@ -551,6 +600,7 @@ def _loop(
 # ---- 对外入口 ----
 _active: set[tuple] = set()
 _active_turns: dict[tuple, str] = {}
+_started_versions: weakref.WeakKeyDictionary[Any, dict[str, int]] = weakref.WeakKeyDictionary()
 _pending: dict[tuple, tuple[bool, str | None]] = {}
 _guard = threading.Lock()
 
@@ -563,6 +613,12 @@ def turn_active(store, contact_id: str) -> bool:
 def active_turn_id(store, contact_id: str) -> str | None:
     with _guard:
         return _active_turns.get((store, contact_id))
+
+
+def last_started_version(store, contact_id: str) -> int | None:
+    with _guard:
+        versions = _started_versions.get(store)
+        return versions.get(contact_id) if versions else None
 
 
 def is_turn_active(store, contact_id: str, turn_key: str, message_ids: list[int] | None = None) -> bool:
@@ -695,6 +751,10 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
         staff = staff_of(ctx, contact_id)
         if not force and not staff["enabled"]:
             return {"ok": True, "skipped": "agent_disabled", "agent_id": staff["id"]}
+        with _guard:
+            if ctx.turn_version is not None:
+                versions = _started_versions.setdefault(ctx.store, {})
+                versions[contact_id] = max(versions.get(contact_id, -1), ctx.turn_version)
         target = target_of(ctx, staff)
         prepared = _prepare_turn(ctx, contact_id, staff=staff, target=target, allow_compaction=True)
         turn_meta = {
@@ -707,10 +767,16 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
         }
         ctx = replace(ctx, config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id})
         ctx = _with_meta(ctx, turn_meta)
-
         if effective_mode == "draft":
             text, n_calls, tool_trace, pending_actions, trajectory = _loop(
-                ctx, contact_id, prepared["messages"], prepared["tools"], log=False, target=target, stage_writes=True
+                ctx,
+                contact_id,
+                prepared["messages"],
+                prepared["tools"],
+                log=False,
+                target=target,
+                stage_writes=True,
+                max_bubbles=_max_bubbles_of(ctx),
             )
             saved = None
             if (text.strip() or pending_actions) and ctx.turn_current():
@@ -750,7 +816,14 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
             }
 
         text, n_calls, _, _, _ = _loop(
-            ctx, contact_id, prepared["messages"], prepared["tools"], log=True, target=target, stage_writes=False
+            ctx,
+            contact_id,
+            prepared["messages"],
+            prepared["tools"],
+            log=True,
+            target=target,
+            stage_writes=False,
+            max_bubbles=_max_bubbles_of(ctx),
         )
         sent = deliver_text(ctx.channel_for(contact_id), contact_id, text) if text and ctx.turn_current() else []
         return {"ok": True, "mode": "bot", "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"], "turn_id": turn_id}
@@ -771,17 +844,25 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
     staff = staff_of(ctx, contact_id)
     target = target_of(ctx, staff)
     turn_id = uuid.uuid4().hex[:12]
-    tv = ctx.store.turn_version(contact_id)
+    cv = ctx.store.control_version(contact_id)
     prepared = _prepare_turn(ctx, contact_id, staff=staff, target=target, allow_compaction=False)
     ctx = replace(
         ctx,
         contact_id=contact_id,
         actor="agent",
-        turn_version=tv,
+        turn_version=None,
+        control_version=cv,
         config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id},
     )
     text, n_calls, tool_trace, pending_actions, trajectory = _loop(
-        ctx, contact_id, prepared["messages"], prepared["tools"], log=False, target=target, stage_writes=True
+        ctx,
+        contact_id,
+        prepared["messages"],
+        prepared["tools"],
+        log=False,
+        target=target,
+        stage_writes=True,
+        max_bubbles=_max_bubbles_of(ctx),
     )
     superseded = not ctx.turn_current()
     return {
@@ -791,7 +872,7 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
         "pending_actions": [] if superseded else pending_actions,
         "trajectory": trajectory,
         "turn_id": turn_id,
-        "turn_version": tv,
+        "control_version": cv,
         "superseded": superseded,
         "raw_context": prepared["raw_context"],
         "last_customer_id": prepared["last_customer_id"],
@@ -820,7 +901,7 @@ def draft_retry_with_meta(
     staff = staff_of(ctx, contact_id)
     target = target_of(ctx, staff)
     turn_id = uuid.uuid4().hex[:12]
-    tv = ctx.store.turn_version(contact_id)
+    cv = ctx.store.control_version(contact_id)
     prepared = _prepare_turn(ctx, contact_id, staff=staff, target=target, allow_compaction=False)
 
     lines = [
@@ -852,11 +933,19 @@ def draft_retry_with_meta(
         ctx,
         contact_id=contact_id,
         actor="agent",
-        turn_version=tv,
+        turn_version=None,
+        control_version=cv,
         config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id},
     )
     text, n_calls, tool_trace, pending_actions, trajectory = _loop(
-        ctx, contact_id, retry_messages, prepared["tools"], log=False, target=target, stage_writes=True
+        ctx,
+        contact_id,
+        retry_messages,
+        prepared["tools"],
+        log=False,
+        target=target,
+        stage_writes=True,
+        max_bubbles=_max_bubbles_of(ctx),
     )
     superseded = not ctx.turn_current()
     return {
@@ -866,7 +955,7 @@ def draft_retry_with_meta(
         "pending_actions": [] if superseded else pending_actions,
         "trajectory": trajectory,
         "turn_id": turn_id,
-        "turn_version": tv,
+        "control_version": cv,
         "superseded": superseded,
         "raw_context": prepared["raw_context"],
         "last_customer_id": prepared["last_customer_id"],

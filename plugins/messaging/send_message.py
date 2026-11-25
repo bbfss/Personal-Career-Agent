@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from core.reply_delivery import deliver_with_receipt
+from core.reply_delivery import BUBBLE_SEP, deliver_with_receipt, split_bubbles
 from core.tools import ToolContext, ToolError, tool
 
 from .._common import resolve_cid
@@ -20,9 +20,11 @@ _MARKDOWN = [
 
 
 def markdown_issue(text: str) -> str | None:
-    for pat, what in _MARKDOWN:
-        if pat.search(text):
-            return what
+    chunks = [text, *split_bubbles(text)] if BUBBLE_SEP in text else [text]
+    for chunk in chunks:
+        for pat, what in _MARKDOWN:
+            if pat.search(chunk):
+                return what
     return None
 
 
@@ -30,14 +32,18 @@ def markdown_issue(text: str) -> str | None:
     name="send_message",
     description=(
         "给骑手发送必须立即发出的文字，例如转人工前的告知。普通回复直接输出文字即可。"
-        "必须是纯文本：微信、QQ 不渲染 Markdown，不要用 **、#、```、表格或 [文字](链接)；列要点就用“1. 2. 3.”或换行。"
-        "像真人聊天一样口语、简短；想分成几个气泡发就用换行分开，每行一条。"
+        "必须是纯文本：微信、QQ 不渲染 Markdown，不要用 **、#、```、表格或 [文字](链接)。"
+        f"像真人聊天一样口语、简短；需要拆成多条气泡连发时用 {BUBBLE_SEP} 分隔（通常 1 到 3 条，避免刷屏），"
+        "同一条气泡内的排版换行（如地址、清单）直接用普通换行符，普通换行不会拆成多条气泡。"
         "薪资只说政策里写明的区间和构成，不承诺具体收入。发文件用 send_file。"
     ),
     parameters={
         "type": "object",
         "properties": {
-            "text": {"type": "string", "description": "纯文本内容，换行会拆成多条气泡"},
+            "text": {
+                "type": "string",
+                "description": f"纯文本内容；仅按 {BUBBLE_SEP} 拆分成多条气泡，普通换行符保留在单条气泡内部",
+            },
             "contact_id": {"type": "string", "description": "骑手编号，省略则为当前对话骑手"},
         },
         "required": ["text"],
@@ -46,7 +52,8 @@ def markdown_issue(text: str) -> str | None:
 )
 def send_message(ctx: ToolContext, text: str, contact_id: str | None = None) -> dict:
     text = (text or "").strip()
-    if not text:
+    bubbles = split_bubbles(text)
+    if not bubbles:
         raise ToolError("消息为空，不能发送")
     issue = markdown_issue(text)
     if issue:
@@ -67,7 +74,7 @@ def send_message(ctx: ToolContext, text: str, contact_id: str | None = None) -> 
             delivered = 0
         interrupted = bool(receipt["interrupted"]) or not ctx.turn_current()
     return {
-        "sent": delivered > 0,
+        "sent": not interrupted and delivered > 0,
         "delivered": delivered,
         "bubbles": total,
         "interrupted": interrupted,

@@ -46,9 +46,14 @@ class ToolContext:
     config: dict[str, Any] = field(default_factory=dict)
     plugins: PluginRegistry | None = None
     turn_version: int | None = None
+    control_version: int | None = None
 
     def turn_current(self) -> bool:
-        return self.turn_version is None or self.store.turn_version(self.contact_id) == self.turn_version
+        if self.turn_version is not None and self.store.turn_version(self.contact_id) != self.turn_version:
+            return False
+        if self.control_version is not None and self.store.control_version(self.contact_id) != self.control_version:
+            return False
+        return True
 
     def channel_for(self, contact_id: str) -> Channel:
         conv = self.store.ensure_conversation(contact_id)

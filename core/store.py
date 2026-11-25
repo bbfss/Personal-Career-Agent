@@ -153,6 +153,7 @@ class Store:
         self._lock = threading.RLock()
         self._subscribers: list[Callable[[dict], None]] = []
         self._control_versions: dict[str, int] = {}
+        self._state_versions: dict[str, int] = {}
         # 新会话按渠道分配 AI 员工：channel -> agent_id（由服务器注入；不注入时 agent_id 为 NULL）
         self.assigner: Callable[[str], str | None] | None = None
         with self._lock:
@@ -297,8 +298,15 @@ class Store:
         with self._lock:
             return self._control_versions.get(contact_id, 0)
 
-    def _invalidate_turn(self, contact_id: str) -> None:
+    def control_version(self, contact_id: str) -> int:
+        """会话控制态版本号（仅随状态切换、改派、转人工、删除变化；不随骑手新消息变化）。"""
+        with self._lock:
+            return self._state_versions.get(contact_id, 0)
+
+    def _invalidate_turn(self, contact_id: str, *, control: bool = True) -> None:
         self._control_versions[contact_id] = self.turn_version(contact_id) + 1
+        if control:
+            self._state_versions[contact_id] = self.control_version(contact_id) + 1
 
     def delete_contact(self, contact_id: str) -> None:
         # 保留已脱敏冻结的 annotations 样本供 DPO 与 Dreaming 溯源，仅清理未使用的临时 ai_drafts
@@ -458,6 +466,8 @@ class Store:
                     "UPDATE conversations SET updated_at=?, unread=unread+? WHERE contact_id=?",
                     (now, 1 if role == "customer" else 0, contact_id))
             self._db.commit()
+            if role == "customer" and kind != "event":
+                self._invalidate_turn(contact_id, control=False)
             msg = self._row(self._db.execute("SELECT * FROM messages WHERE id=?", (cur.lastrowid,)).fetchone())
             self.publish({"type": "message", "message": msg, "unread": self.conversation(contact_id)["unread"]})
         return msg
@@ -998,16 +1008,22 @@ class Store:
         turn_id: str | None,
         trajectory: list[dict[str, Any]] | None,
         expected_turn_version: int | None = None,
+        expected_control_version: int | None = None,
     ) -> tuple[dict, dict] | None:
-        """原子完成拒稿重试迁移：校验 turn_version 与父稿 open 状态 -> 父稿标 rejected -> 插入子稿，任一步失败整体回滚。"""
+        """原子完成拒稿重试迁移：校验版本与父稿 open 状态 -> 父稿标 rejected -> 插入子稿，任一步失败整体回滚。"""
         now = time.time()
         rej_ids = [str(x) for x in (rejected_action_ids or []) if str(x)]
         with self._lock:
             if expected_turn_version is not None and self.turn_version(contact_id) != expected_turn_version:
                 return None
+            if expected_control_version is not None and self.control_version(contact_id) != expected_control_version:
+                return None
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 if expected_turn_version is not None and self.turn_version(contact_id) != expected_turn_version:
+                    self._db.rollback()
+                    return None
+                if expected_control_version is not None and self.control_version(contact_id) != expected_control_version:
                     self._db.rollback()
                     return None
                 parent_row = self._db.execute(

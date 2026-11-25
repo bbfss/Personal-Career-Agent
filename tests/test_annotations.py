@@ -34,6 +34,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("PCA_WORKSPACE", str(ws))
     monkeypatch.setenv("PCA_DB", str(tmp_path / "console.db"))
     monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
+    monkeypatch.setenv("PCA_INBOUND_DEBOUNCE", "0")
     monkeypatch.setenv("LLM_BASE_URL", "http://mock-llm/v1")
     monkeypatch.setenv("LLM_MODEL", "demo-model")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
@@ -436,10 +437,21 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
         client.post(f"/api/contacts/{cid}/messages", json={"text": "再发一条", "draft_id": d1["draft_id"]}).raise_for_status()
         assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
 
-        # 3) 草稿内容未改直接发送 → 不记录
+        # 3) 草稿内容未改直接发送（含无 <sep> 单气泡多行草稿）→ 不拆成多条且不误记录
         d2 = client.post(f"/api/contacts/{cid}/agent/draft").json()
         client.post(f"/api/contacts/{cid}/messages", json={"text": d2["draft"], "draft_id": d2["draft_id"]}).raise_for_status()
         assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
+
+        multiline_draft = "站点地址：  \r\n\r\n\r\n文三路88号\n带身份证原件就行"
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": multiline_draft})
+        d2_ml = client.post(f"/api/contacts/{cid}/agent/draft").json()
+        sent_ml = client.post(
+            f"/api/contacts/{cid}/messages",
+            json={"text": d2_ml["draft"], "draft_id": d2_ml["draft_id"]},
+        ).json()
+        assert [m["text"] for m in sent_ml] == ["站点地址：  \n\n\n文三路88号\n带身份证原件就行"]
+        assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "健康证需要入职前办好，去疾控中心体检就行"})
 
         # 4) 期间有新骑手消息 → 不记录
         d3 = client.post(f"/api/contacts/{cid}/agent/draft").json()

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from core import reply_delivery
 from core.channels_adapter import CHANNELS, WebChannel, build_channels, register_channel
-from core.reply_delivery import deliver_text, deliver_with_receipt, split_bubbles
+from core.reply_delivery import compute_bubble_delay, deliver_text, deliver_with_receipt, split_bubbles
 from core.agent_registry import Staff
 from core.store import Store
 from core.tools import ToolContext, call_tool
@@ -22,14 +22,50 @@ def _workspace(tmp_path: Path) -> Workspace:
     return Workspace(ws_root)
 
 
-def test_split_bubbles_sep_and_newline_fallback():
+def test_split_bubbles_strict_sep_preserves_newlines():
+    from data.ingest import split_bubbles as ingest_split_bubbles
+
     assert split_bubbles("第一条<sep>第二条第一行\n第二条第二行<sep>  \n  <sep>第三条") == [
         "第一条",
         "第二条第一行\n第二条第二行",
         "第三条",
     ]
-    assert split_bubbles("你好\n\n我在东站\n  ") == ["你好", "我在东站"]
+    # 无 <sep> 时普通换行保留在单条气泡内，不拆成多条气泡
+    assert split_bubbles("你好\n\n我在东站\n  ") == ["你好\n\n我在东站"]
+    assert split_bubbles("西湖站信息：\r\n地址：文三路88号\r\n带身份证就行") == [
+        "西湖站信息：\n地址：文三路88号\n带身份证就行"
+    ]
     assert split_bubbles("   \n\t ") == []
+    assert split_bubbles("<sep> \n <sep>") == []
+
+    # 与 data.ingest.split_bubbles 对常规输入完全一致；对行尾空格与多余空行保持气泡边界一致（投递保留排版，数据侧规整排版）
+    for sample in (
+        "地址：\n文三路88号\n明天10点面试",
+        "好嘞<sep>地址：\n文三路88号<sep>带身份证就行",
+    ):
+        assert split_bubbles(sample) == ingest_split_bubbles(sample)
+
+    spaced = "站点地址：  \r\n\r\n\r\n文三路88号"
+    assert split_bubbles(spaced) == ["站点地址：  \n\n\n文三路88号"]
+    assert ingest_split_bubbles(spaced) == ["站点地址：\n\n文三路88号"]
+
+
+def test_compute_bubble_delay_random_and_length_bounds(monkeypatch):
+    assert compute_bubble_delay(0, "你好") == 0.0
+    assert compute_bubble_delay(-1, "你好") == 0.0
+
+    # 固定随机因子时，长气泡停顿长于短气泡，且落在边界内
+    monkeypatch.setattr(reply_delivery.random, "uniform", lambda lo, hi: (lo + hi) / 2)
+    short_d = compute_bubble_delay(0.8, "好嘞")
+    long_d = compute_bubble_delay(0.8, "这边东站目前晚班还有两个名额，今天下午三点后都可以过来面试")
+    assert 0.8 * 0.4 <= short_d < long_d <= 0.8 * 2.4
+
+    # 随机抖动生效：不同随机数得到不同停顿，且支持自定义 min/max
+    samples = iter([0.7, 1.3])
+    monkeypatch.setattr(reply_delivery.random, "uniform", lambda _lo, _hi: next(samples))
+    d1 = compute_bubble_delay(1.0, "一二三四五六七八九十十一十二十三十四", min_delay=0.5, max_delay=1.2)
+    d2 = compute_bubble_delay(1.0, "一二三四五六七八九十十一十二十三十四", min_delay=0.5, max_delay=1.2)
+    assert 0.5 <= d1 < d2 <= 1.2
 
 
 def test_deliver_with_receipt_sleep_and_turn_version_interruption(tmp_path, monkeypatch):
@@ -40,20 +76,25 @@ def test_deliver_with_receipt_sleep_and_turn_version_interruption(tmp_path, monk
     ch.turn_version = store.turn_version(cid)
 
     sleeps: list[float] = []
+    factors = iter([0.75, 1.25])
+    monkeypatch.setattr(reply_delivery.random, "uniform", lambda _lo, _hi: next(factors))
     monkeypatch.setattr(reply_delivery.time, "sleep", sleeps.append)
 
-    # 1) 正常连发 3 条气泡：停顿 2 次，回执完整
+    # 1) 正常连发 3 条气泡：停顿 2 次，按随机抖动生效且回执完整
     receipt = deliver_with_receipt(ch, cid, "第一条<sep>第二条\n明细<sep>第三条")
     assert receipt["total"] == 3
     assert receipt["interrupted"] is False
     assert [m["text"] for m in receipt["sent"]] == ["第一条", "第二条\n明细", "第三条"]
-    assert sleeps == [0.6, 0.6]
+    assert len(sleeps) == 2
+    assert all(0.6 * 0.4 <= s <= 0.6 * 2.4 for s in sleeps)
+    assert sleeps[0] != sleeps[1]
 
     # 2) 中途被骑手插话 / 人工接管改变 turn_version：第 1 条后立刻截断停发
     cid2 = "demo-r002"
     ch2 = WebChannel(store, ws, config={"bubble_delay": 0.5})
     ch2.turn_version = store.turn_version(cid2)
     sleeps2: list[float] = []
+    monkeypatch.setattr(reply_delivery.random, "uniform", lambda lo, hi: (lo + hi) / 2)
 
     def interrupt_during_pause(sec: float) -> None:
         sleeps2.append(sec)
@@ -65,17 +106,21 @@ def test_deliver_with_receipt_sleep_and_turn_version_interruption(tmp_path, monk
     assert receipt2["total"] == 3
     assert receipt2["interrupted"] is True
     assert [m["text"] for m in receipt2["sent"]] == ["气泡1"]
-    assert sleeps2 == [0.5]  # 第 2 条被拒绝后立即 break，绝不继续停顿发第 3 条
+    assert len(sleeps2) == 1 and 0.5 * 0.4 <= sleeps2[0] <= 0.5 * 2.4  # 第 2 条被拒绝后立即 break，绝不继续停顿发第 3 条
     assert [m["text"] for m in store.messages(cid2) if m["role"] == "agent"] == ["气泡1"]
 
-    # 3) 显式 delay=0 覆盖配置，deliver_text 返回 sent 列表
+    # 3) 显式 delay=0 覆盖配置，deliver_text 按 <sep> 拆条、保留无 <sep> 的单条多行气泡
     cid3 = "demo-r003"
     ch3 = WebChannel(store, ws, config={"bubble_delay": 2.0})
     sleeps3: list[float] = []
     monkeypatch.setattr(reply_delivery.time, "sleep", sleeps3.append)
-    sent3 = deliver_text(ch3, cid3, "快发一\n快发二", role="human", delay=0)
+    sent3 = deliver_text(ch3, cid3, "快发一<sep>快发二", role="human", delay=0)
     assert [m["text"] for m in sent3] == ["快发一", "快发二"]
     assert all(m["role"] == "human" for m in sent3)
+    assert sleeps3 == []
+
+    single_multiline = deliver_text(ch3, cid3, "站点地址：\n杭州东站西广场", role="human")
+    assert [m["text"] for m in single_multiline] == ["站点地址：\n杭州东站西广场"]
     assert sleeps3 == []
 
 
@@ -168,3 +213,25 @@ def test_staff_examples_path_and_bm25_removed(tmp_path):
 
     staff.update("xiaoqi", {"active_version": "v1"})
     assert staff.examples_path("xiaoqi") == v1_path
+
+
+def test_persona_and_prompt_sep_alignment():
+    from core.agent_registry import DEFAULT_PERSONA
+    from core.prompt.system_prompt.general_agent_instruction import ENVIRONMENT_EXTERNAL_PROMPT
+    from core.tools import load_tools
+
+    xiaoqi_persona = (ROOT / "examples" / "workspace" / "agents" / "xiaoqi" / "versions" / "v0" / "persona.md").read_text(encoding="utf-8")
+    laozhan_persona = (ROOT / "examples" / "workspace" / "agents" / "laozhan" / "versions" / "v0" / "persona.md").read_text(encoding="utf-8")
+    send_tool = load_tools()["send_message"]
+
+    for text in (
+        DEFAULT_PERSONA,
+        xiaoqi_persona,
+        laozhan_persona,
+        ENVIRONMENT_EXTERNAL_PROMPT,
+        send_tool.description,
+        send_tool.parameters["properties"]["text"]["description"],
+    ):
+        assert "<sep>" in text
+        for legacy_phrase in ("分几行", "每行会作为", "一行一件事", "兼容按换行"):
+            assert legacy_phrase not in text

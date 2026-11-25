@@ -2,7 +2,9 @@
 
 环境变量：PCA_WORKSPACE（默认 workspace/，不存在时用 examples/workspace 初始化）、PCA_DB（默认 data/console.db）、
 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
-secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（气泡间隔秒，默认 0.8）、PCA_WEB_DIST（前端构建目录，默认 web/dist）。
+secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（基准气泡间隔秒，默认 0.8，实际按字数与随机抖动发送；设 0 关闭）、
+PCA_INBOUND_DEBOUNCE（入站防抖合并窗口秒，默认 3.0；设 0 关闭）、PCA_INBOUND_MAX_WAIT（入站合并最长等待秒，默认 10.0）、
+PCA_WEB_DIST（前端构建目录，默认 web/dist）。
 AI 员工见 core/agent_registry.py，模型服务见 core/llm.py。
 """
 
@@ -11,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -46,6 +49,123 @@ ROOT = Path(__file__).resolve().parent.parent
 STATUSES = ("bot", "draft", "human", "resolved")
 HEARTBEAT = 15.0
 OAUTH_CALLBACK = "/api/plugins/oauth/callback"
+DEFAULT_INBOUND_DEBOUNCE = 3.0
+DEFAULT_INBOUND_MAX_WAIT = 10.0
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw in (None, ""):
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val):
+        return default
+    return max(0.0, val)
+
+
+class InboundDebouncer:
+    """按 contact_id 合并连续入站骑手消息：窗口内重置计时器，达 max_wait 上限准时触发。"""
+
+    def __init__(
+        self,
+        on_fire: Callable[[str, int | None], None],
+        *,
+        debounce: float = DEFAULT_INBOUND_DEBOUNCE,
+        max_wait: float = DEFAULT_INBOUND_MAX_WAIT,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._on_fire = on_fire
+        self.debounce = max(0.0, float(debounce))
+        self.max_wait = max(0.0, float(max_wait))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, Any]] = {}
+        self._seq = 0
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def schedule(self, contact_id: str, version: int | None = None) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            if self.debounce <= 0:
+                old = self._entries.pop(contact_id, None)
+                if old is not None:
+                    old["timer"].cancel()
+                fire_now = True
+            else:
+                fire_now = False
+                now = self._clock()
+                entry = self._entries.get(contact_id)
+                if entry is not None:
+                    entry["timer"].cancel()
+                    first_at = entry["first_at"]
+                    prev_ver = entry.get("version")
+                    if prev_ver is not None and version is not None:
+                        version = max(prev_ver, version)
+                    elif prev_ver is not None and version is None:
+                        version = prev_ver
+                else:
+                    first_at = now
+                if self.max_wait > 0:
+                    remaining = max(0.0, (first_at + self.max_wait) - now)
+                    delay = min(self.debounce, remaining)
+                else:
+                    delay = self.debounce
+                if delay <= 0:
+                    self._entries.pop(contact_id, None)
+                    fire_now = True
+                else:
+                    self._seq += 1
+                    token = self._seq
+                    timer = threading.Timer(delay, self._on_timeout, args=(contact_id, token, version))
+                    timer.daemon = True
+                    self._entries[contact_id] = {
+                        "timer": timer,
+                        "first_at": first_at,
+                        "token": token,
+                        "version": version,
+                    }
+                    timer.start()
+        if fire_now:
+            self._on_fire(contact_id, version)
+
+    def _on_timeout(self, contact_id: str, token: int, version: int | None) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            entry = self._entries.get(contact_id)
+            if entry is None or entry["token"] != token:
+                return
+            self._entries.pop(contact_id, None)
+        self._on_fire(contact_id, version)
+
+    def cancel(self, contact_id: str) -> bool:
+        with self._lock:
+            entry = self._entries.pop(contact_id, None)
+            if entry is None:
+                return False
+            entry["timer"].cancel()
+            return True
+
+    def pending(self, contact_id: str) -> bool:
+        with self._lock:
+            return contact_id in self._entries
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            entries = list(self._entries.values())
+            self._entries.clear()
+        for entry in entries:
+            entry["timer"].cancel()
 
 
 def redact_oauth_access(record: logging.LogRecord) -> bool:
@@ -215,7 +335,16 @@ def web_dist(ws: Workspace) -> Path | None:
 
 
 def create_app() -> FastAPI:
-    S = SimpleNamespace(ws=None, store=None, config={}, staff=None, models=None, embeddings=None, plugins=None)
+    S = SimpleNamespace(
+        ws=None,
+        store=None,
+        config={},
+        staff=None,
+        models=None,
+        embeddings=None,
+        plugins=None,
+        debouncer=None,
+    )
     assignment_lock = threading.Lock()
     contact_creation_lock = threading.Lock()
 
@@ -224,8 +353,12 @@ def create_app() -> FastAPI:
         S.ws = init_workspace()
         db = os.environ.get("PCA_DB") or "data/console.db"
         S.store = Store(db)
-        S.config = {"bubble_delay": float(os.environ.get("PCA_BUBBLE_DELAY", 0.8)),
-                    "secrets_path": str(llm.secrets_path(db))}
+        S.config = {
+            "bubble_delay": _env_float("PCA_BUBBLE_DELAY", 0.8),
+            "inbound_debounce": _env_float("PCA_INBOUND_DEBOUNCE", DEFAULT_INBOUND_DEBOUNCE),
+            "inbound_max_wait": _env_float("PCA_INBOUND_MAX_WAIT", DEFAULT_INBOUND_MAX_WAIT),
+            "secrets_path": str(llm.secrets_path(db)),
+        }
         S.staff = Staff(S.ws.root)
         S.models = llm.Models(S.ws.root, S.config["secrets_path"])
         S.embeddings = Embeddings(S.ws.root, S.config["secrets_path"])
@@ -242,12 +375,19 @@ def create_app() -> FastAPI:
             elif conv["agent_id"] not in agent_ids:
                 S.store.assign(conv["contact_id"], default_id)
         S.plugins = PluginRegistry(S.ws.root, Path(S.config["secrets_path"]), S.store.publish)
+        S.debouncer = InboundDebouncer(
+            fire_debounced_turn,
+            debounce=S.config["inbound_debounce"],
+            max_wait=S.config["inbound_max_wait"],
+        )
         try:
             await run_in_threadpool(S.plugins.start)
             print(f"[server] 工作区 {S.ws.root}；工具 {len(S.plugins.available())} 个；"
                   f"AI 员工 {len(S.staff.list())} 个；模型服务 {'可用' if S.models.any_usable() else '未配置'}")
             yield
         finally:
+            if S.debouncer is not None:
+                S.debouncer.close()
             await run_in_threadpool(S.plugins.close)
 
     app = FastAPI(title="骑手招聘客服控制台", lifespan=lifespan)
@@ -383,6 +523,28 @@ def create_app() -> FastAPI:
             daemon=True,
         ).start()
 
+    def cancel_debounce(cid: str) -> None:
+        if S.debouncer is not None:
+            S.debouncer.cancel(cid)
+
+    def fire_debounced_turn(cid: str, version: int | None = None) -> None:
+        if S.debouncer is not None and S.debouncer.closed:
+            return
+        if version is not None:
+            started_ver = agent_loop.last_started_version(S.store, cid)
+            if started_ver is not None and started_ver >= version:
+                return
+        try:
+            if S.ws.client(cid) is None:
+                return
+        except ValueError:
+            return
+        conv = S.store.conversation(cid)
+        if not conv or conv["status"] not in ("bot", "draft"):
+            return
+        if agent_loop.can_auto_reply(ctx("agent", cid), cid):
+            start_turn(cid)
+
     # ---- 基础 ----
     @app.get("/api/health")
     def health():
@@ -441,6 +603,7 @@ def create_app() -> FastAPI:
     def delete_contact(cid: str):
         with contact_creation_lock:
             get_doc(cid)
+            cancel_debounce(cid)
             if not S.ws.delete_client(cid, S.store.delete_contact):
                 raise HTTPException(404, "骑手档案不存在")
         S.store.publish({"type": "contact", "contact_id": cid, "deleted": True})
@@ -481,6 +644,7 @@ def create_app() -> FastAPI:
         get_doc(cid)
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
+        cancel_debounce(cid)
         c = ctx("human", cid)
         claimed_draft: dict[str, Any] | None = None
         if body.draft_id:
@@ -626,6 +790,7 @@ def create_app() -> FastAPI:
         if body.status == "resolved" or (prev_status == "draft" and body.status != "draft"):
             for cleared_id in S.store.supersede_open_drafts(cid):
                 S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
+        cancel_debounce(cid)
         return contact_payload(cid)
 
     # ---- 入口：骑手消息 ----
@@ -650,14 +815,16 @@ def create_app() -> FastAPI:
                     or create_contact(name, channel=body.channel)
         S.store.ensure_conversation(cid, channel=body.channel)
         msg = S.store.add_message(cid, "customer", body.text)
+        ver = S.store.turn_version(cid)
         if S.store.conversation(cid)["status"] in ("bot", "draft") and agent_loop.can_auto_reply(ctx("agent", cid), cid):
-            start_turn(cid)
+            S.debouncer.schedule(cid, version=ver)
         return {"contact_id": cid, "message": msg}
 
     # ---- AI 与实时草稿 ----
     @app.post("/api/contacts/{cid}/agent/reply")
     def agent_reply(cid: str):
         get_doc(cid)
+        cancel_debounce(cid)
         start_turn(cid, force=True, mode="bot")
         return {"started": True}
 
@@ -670,6 +837,7 @@ def create_app() -> FastAPI:
     @app.post("/api/contacts/{cid}/agent/draft")
     def agent_draft(cid: str):
         get_doc(cid)
+        cancel_debounce(cid)
         c = ctx("agent", cid)
         if not agent_loop.target_of(c, agent_loop.staff_of(c, cid)).usable:
             raise HTTPException(503, "LLM 未配置：该员工的模型服务不可用")
@@ -677,7 +845,7 @@ def create_app() -> FastAPI:
             draft_res = agent_loop.draft_reply_with_meta(c, cid)
         except llm.LLMError as e:
             raise HTTPException(502, str(e))
-        if draft_res.get("superseded") or S.store.turn_version(cid) != draft_res.get("turn_version"):
+        if draft_res.get("superseded") or S.store.control_version(cid) != draft_res.get("control_version"):
             raise HTTPException(409, "会话状态已变更，本次草稿已取消")
         text = str(draft_res["text"] or "")
         tool_trace = draft_res.get("tool_trace") or []
@@ -711,6 +879,7 @@ def create_app() -> FastAPI:
     @app.post("/api/contacts/{cid}/drafts/{draft_id}/send")
     def send_draft(cid: str, draft_id: str, body: DraftSendBody):
         get_doc(cid)
+        cancel_debounce(cid)
         peek = S.store.get_draft(draft_id)
         if peek is None or peek["contact_id"] != cid:
             raise HTTPException(404, "草稿不存在或已处理")
@@ -930,6 +1099,7 @@ def create_app() -> FastAPI:
     @app.post("/api/contacts/{cid}/drafts/{draft_id}/retry")
     def retry_draft(cid: str, draft_id: str, body: DraftRetryBody):
         get_doc(cid)
+        cancel_debounce(cid)
         reason = str(body.reason or "").strip()
         if not reason:
             raise HTTPException(422, "请填写拒绝原因后再让 AI 重试")
@@ -959,7 +1129,7 @@ def create_app() -> FastAPI:
         except llm.LLMError as e:
             raise HTTPException(502, str(e)) from None
 
-        if retry_res.get("superseded") or S.store.turn_version(cid) != retry_res.get("turn_version"):
+        if retry_res.get("superseded") or S.store.control_version(cid) != retry_res.get("control_version"):
             raise HTTPException(409, "会话状态已变更，请刷新后重试")
 
         text = str(retry_res.get("text") or "")
@@ -998,7 +1168,7 @@ def create_app() -> FastAPI:
             pending_actions=prepared["pending_actions"],
             turn_id=retry_res.get("turn_id"),
             trajectory=prepared["trajectory"],
-            expected_turn_version=retry_res.get("turn_version"),
+            expected_control_version=retry_res.get("control_version"),
         )
         if transition is None:
             raise HTTPException(409, "待审批方案已被其他操作处理，请刷新")
@@ -1010,6 +1180,7 @@ def create_app() -> FastAPI:
     @app.post("/api/contacts/{cid}/drafts/{draft_id}/discard")
     def discard_draft(cid: str, draft_id: str, body: DraftDiscardBody = Body(default_factory=DraftDiscardBody)):
         get_doc(cid)
+        cancel_debounce(cid)
         draft = S.store.discard_draft(draft_id, cid)
         if draft is None:
             raise HTTPException(404, "草稿不存在或已处理")
@@ -1146,6 +1317,7 @@ def create_app() -> FastAPI:
             owner = get_agent_or_404(body.agent_id)
             changed = S.store.conversation(cid)["agent_id"] != body.agent_id
             S.store.assign(cid, body.agent_id)
+            cancel_debounce(cid)
             if changed:
                 S.store.add_message(cid, "system", f"已改派给 {owner['name']}", "event", {"event": "assignment"})
         return contact_payload(cid)
@@ -1201,7 +1373,10 @@ def create_app() -> FastAPI:
                 raise HTTPException(404, f"员工不存在：{aid}") from None
             except PermissionError as e:
                 raise HTTPException(409, str(e))
+            affected = [c["contact_id"] for c in S.store.conversations() if c.get("agent_id") == aid]
             n = S.store.reassign(aid, heir)
+            for cid in affected:
+                cancel_debounce(cid)
         S.store.publish({"type": "agent", "agent_id": aid, "deleted": True})
         return {"ok": True, "reassigned_to": heir, "reassigned": n}
 
@@ -1637,7 +1812,12 @@ def create_app() -> FastAPI:
     @app.post("/api/tools/{name}")
     def run_tool(name: str, body: ToolCallBody):
         try:
-            return call_tool(ctx("human", body.contact_id), name, body.arguments)
+            res = call_tool(ctx("human", body.contact_id), name, body.arguments)
+            if res.get("ok") and name in ("handoff_human", "send_message"):
+                target_cid = (body.arguments or {}).get("contact_id") or body.contact_id
+                if target_cid:
+                    cancel_debounce(str(target_cid))
+            return res
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
