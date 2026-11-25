@@ -17,7 +17,9 @@ import secrets
 import shutil
 import threading
 import time
+from collections import Counter
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Literal
@@ -480,11 +482,46 @@ def create_app() -> FastAPI:
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
         c = ctx("human", cid)
-        sent = c.channel_for(cid).send_text(cid, body.text)
+        claimed_draft: dict[str, Any] | None = None
         if body.draft_id:
+            peek = S.store.get_draft(body.draft_id)
+            if peek is not None and peek.get("consumed_at") is None:
+                if peek["contact_id"] != cid:
+                    raise HTTPException(404, "草稿不存在或不属于当前会话")
+                if peek.get("status") == "sending":
+                    raise HTTPException(409, "草稿正在发送中，请稍候")
+                if peek.get("status") == "open":
+                    actions = [a for a in (peek.get("pending_actions") or []) if isinstance(a, dict) and a.get("name")]
+                    if actions:
+                        raise HTTPException(409, "该草稿包含待审批写操作，请通过审批发送接口提交")
+                    claimed_draft = S.store.claim_draft_for_send(body.draft_id, cid)
+                    if claimed_draft is None:
+                        raise HTTPException(409, "草稿已被其他操作处理，请刷新")
+
+        try:
+            sent = c.channel_for(cid).send_text(cid, body.text)
+        except Exception:
+            if claimed_draft is not None:
+                reopened = S.store.reopen_draft(body.draft_id, cid)
+                pub = annotations.format_public_draft(S.store, reopened) if reopened else None
+                S.store.publish({"type": "draft", "contact_id": cid, "draft": pub})
+                return JSONResponse(status_code=502, content={"detail": "消息发送失败，已保留审批方案", "draft": pub})
+            raise
+
+        if claimed_draft is not None:
+            finalized = S.store.finalize_draft_sent(body.draft_id, cid) or claimed_draft
             try:
+                lineage = S.store.draft_lineage(body.draft_id)
                 ann = annotations.record_draft_edit(
-                    S.store, S.ws, cid, body.draft_id, sent, comment=body.comment, config=S.config
+                    S.store,
+                    S.ws,
+                    cid,
+                    body.draft_id,
+                    sent,
+                    comment=body.comment,
+                    draft=finalized,
+                    lineage=lineage,
+                    config=S.config,
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
@@ -578,13 +615,17 @@ def create_app() -> FastAPI:
         if body.status not in STATUSES:
             raise HTTPException(422, f"status 只能取：{' / '.join(STATUSES)}")
         get_doc(cid)
-        S.store.ensure_conversation(cid)
+        prev_conv = S.store.ensure_conversation(cid)
+        prev_status = prev_conv.get("status")
         if body.awaiting_handoff:
             if body.status != "human":
                 raise HTTPException(422, "待人工需要人工接待状态")
             S.store.create_handoff(cid, "客服将会话放回待人工")
         else:
             S.store.set_status(cid, body.status, close_handoffs=True)
+        if body.status == "resolved" or (prev_status == "draft" and body.status != "draft"):
+            for cleared_id in S.store.supersede_open_drafts(cid):
+                S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
         return contact_payload(cid)
 
     # ---- 入口：骑手消息 ----
@@ -636,6 +677,8 @@ def create_app() -> FastAPI:
             draft_res = agent_loop.draft_reply_with_meta(c, cid)
         except llm.LLMError as e:
             raise HTTPException(502, str(e))
+        if draft_res.get("superseded") or S.store.turn_version(cid) != draft_res.get("turn_version"):
+            raise HTTPException(409, "会话状态已变更，本次草稿已取消")
         text = str(draft_res["text"] or "")
         tool_trace = draft_res.get("tool_trace") or []
         pending_actions = draft_res.get("pending_actions") or []
@@ -649,6 +692,9 @@ def create_app() -> FastAPI:
             pending_actions=pending_actions,
             trajectory=draft_res.get("trajectory"),
             turn_id=draft_res.get("turn_id"),
+            raw_context=draft_res.get("raw_context"),
+            last_customer_id=draft_res.get("last_customer_id"),
+            tools=draft_res.get("tools"),
             config=S.config,
         ) if (text.strip() or pending_actions) else None
         pub = annotations.format_public_draft(S.store, saved) if saved else None
@@ -666,7 +712,11 @@ def create_app() -> FastAPI:
     def send_draft(cid: str, draft_id: str, body: DraftSendBody):
         get_doc(cid)
         peek = S.store.get_draft(draft_id)
-        if peek is None or peek["contact_id"] != cid or peek.get("consumed_at") is not None or peek.get("status") != "open":
+        if peek is None or peek["contact_id"] != cid:
+            raise HTTPException(404, "草稿不存在或已处理")
+        if peek.get("status") == "sending":
+            raise HTTPException(409, "草稿正在发送中，请稍候")
+        if peek.get("consumed_at") is not None or peek.get("status") != "open":
             raise HTTPException(404, "草稿不存在或已处理")
 
         if body.bubbles is not None:
@@ -686,9 +736,9 @@ def create_app() -> FastAPI:
         if not final_text and not approved_actions:
             raise HTTPException(422, "回复内容和待执行操作不能同时为空")
 
-        draft = S.store.consume_draft(draft_id, cid, status="sent")
+        draft = S.store.claim_draft_for_send(draft_id, cid)
         if draft is None:
-            raise HTTPException(404, "草稿不存在或已处理")
+            raise HTTPException(409, "草稿已被其他操作处理，请刷新")
 
         raw_rejected = join_bubbles(split_bubbles(draft.get("text") or ""))
         is_text_edited = bool(final_text) and annotations._compact_ws(final_text) != annotations._compact_ws(raw_rejected)
@@ -700,12 +750,26 @@ def create_app() -> FastAPI:
         draft_meta = dict(draft.get("meta") or {})
         turn_id = str(draft.get("turn_id") or draft_meta.get("turn_id") or f"draft:{draft_id}")
 
-        # 将起草阶段已执行的只读工具事件落入消息流，保持与自动回复一致的完整插件记录
+        # 将起草阶段已执行的只读工具事件落入消息流（重试时按 turn_id 下同名同参去重，避免重复写入）
+        existing_turn_msgs = S.store.messages_by_turn(cid, turn_id)
+        existing_tool_counts: Counter[tuple[str, str]] = Counter(
+            (
+                str((m.get("meta") or {}).get("name") or ""),
+                json.dumps((m.get("meta") or {}).get("arguments") or {}, ensure_ascii=False, sort_keys=True),
+            )
+            for m in existing_turn_msgs
+            if m.get("kind") == "event" and (m.get("meta") or {}).get("event") == "tool"
+        )
         for ev in draft.get("tool_trace") or []:
             if not isinstance(ev, dict) or ev.get("staged"):
                 continue
             name = str(ev.get("name") or "")
             if not name:
+                continue
+            ev_args = ev.get("arguments") if isinstance(ev.get("arguments"), dict) else {}
+            ev_key = (name, json.dumps(ev_args, ensure_ascii=False, sort_keys=True))
+            if existing_tool_counts[ev_key] > 0:
+                existing_tool_counts[ev_key] -= 1
                 continue
             preview = str(ev.get("result") or "")
             S.store.add_message(
@@ -716,27 +780,28 @@ def create_app() -> FastAPI:
                 meta={
                     "event": "tool",
                     "name": name,
-                    "arguments": ev.get("arguments") if isinstance(ev.get("arguments"), dict) else {},
+                    "arguments": ev_args,
                     "ok": bool(ev.get("ok", True)),
                     "result": preview,
                     "turn_id": turn_id,
                 },
             )
 
-        # 执行人工批准的待执行写操作（handoff_human 放到发完消息后再执行，避免提前截断气泡）
-        action_actor = "human" if is_modified else "agent"
-        action_ctx = ctx(action_actor, cid)
+        # 执行人工批准的待执行写操作：始终以 agent 边界 + enforce_contact_scope=True 执行，绝不因改稿降级为 human 绕过跨会话校验
+        base_action_ctx = replace(ctx("agent", cid), config={**S.config, "enforce_contact_scope": True})
         if not is_modified:
             action_ctx = agent_loop._with_meta(
-                action_ctx,
+                base_action_ctx,
                 {**draft_meta, "turn_id": turn_id, "draft_id": draft_id, "approved_by": "human"},
             )
         else:
             action_ctx = agent_loop._with_meta(
-                action_ctx,
+                base_action_ctx,
                 {
+                    "turn_id": turn_id,
                     "draft_id": draft_id,
                     "from_draft": True,
+                    "approved_by": "human",
                     **{k: draft_meta.get(k) for k in ("agent_id", "persona_id", "persona_version") if draft_meta.get(k)},
                 },
             )
@@ -744,13 +809,27 @@ def create_app() -> FastAPI:
         normal_actions = [a for a in approved_actions if a.get("name") != "handoff_human"]
         handoff_actions = [a for a in approved_actions if a.get("name") == "handoff_human"]
         action_results: list[dict[str, Any]] = []
+        completed_ids: list[str] = []
 
-        def _run_staged_action(act: dict[str, Any]) -> None:
+        def _reopen_and_502(detail: str) -> JSONResponse:
+            reopened = S.store.reopen_draft(draft_id, cid, completed_action_ids=completed_ids)
+            pub = annotations.format_public_draft(S.store, reopened) if reopened else None
+            S.store.publish({"type": "draft", "contact_id": cid, "draft": pub})
+            return JSONResponse(
+                status_code=502,
+                content={"detail": detail, "action_results": action_results, "draft": pub},
+            )
+
+        def _run_staged_action(act: dict[str, Any]) -> bool:
             aname = str(act["name"])
             aargs = act.get("arguments") if isinstance(act.get("arguments"), dict) else {}
             private = bool(act.get("private")) or (S.plugins is not None and S.plugins.external_tool(aname))
-            res = call_tool(action_ctx, aname, aargs)
-            preview = ("执行成功" if res.get("ok") else "执行失败") if private else agent_loop._preview(res)
+            try:
+                res = call_tool(action_ctx, aname, aargs)
+            except Exception:
+                res = {"ok": False, "error": "工具执行异常"}
+            ok = bool(isinstance(res, dict) and res.get("ok"))
+            preview = ("执行成功" if ok else "执行失败") if private else agent_loop._preview(res)
             S.store.add_message(
                 cid,
                 "system",
@@ -760,39 +839,65 @@ def create_app() -> FastAPI:
                     "event": "tool",
                     "name": aname,
                     "arguments": {} if private else aargs,
-                    "ok": bool(res.get("ok")),
+                    "ok": ok,
                     "result": preview,
                     "turn_id": turn_id,
                 },
             )
-            action_results.append({"id": act.get("id"), "name": aname, "ok": bool(res.get("ok")), "result": res.get("result"), "error": res.get("error")})
+            if private:
+                action_results.append({
+                    "id": act.get("id"),
+                    "name": aname,
+                    "ok": ok,
+                    "result": preview,
+                    "error": None if ok else "执行失败",
+                })
+            else:
+                action_results.append({
+                    "id": act.get("id"),
+                    "name": aname,
+                    "ok": ok,
+                    "result": res.get("result") if isinstance(res, dict) else None,
+                    "error": res.get("error") if isinstance(res, dict) else "工具执行异常",
+                })
+            if ok and act.get("id"):
+                completed_ids.append(str(act["id"]))
+            return ok
 
         for act in normal_actions:
-            _run_staged_action(act)
+            if not _run_staged_action(act):
+                return _reopen_and_502(f"操作 {act['name']} 执行失败，已保留审批方案")
 
         sent_messages: list[dict[str, Any]] = []
         if final_text:
-            if is_modified:
-                send_ctx = agent_loop._with_meta(
-                    ctx("human", cid),
-                    {
-                        "draft_id": draft_id,
-                        "from_draft": True,
-                        "edited": is_text_edited,
-                        **{k: draft_meta.get(k) for k in ("agent_id", "persona_id", "persona_version") if draft_meta.get(k)},
-                    },
-                )
-                sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="human", delay=0)
-            else:
-                send_ctx = agent_loop._with_meta(
-                    ctx("agent", cid),
-                    {**draft_meta, "turn_id": turn_id, "draft_id": draft_id, "approved_by": "human"},
-                )
-                sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="agent", delay=0)
+            try:
+                if is_modified:
+                    send_ctx = agent_loop._with_meta(
+                        ctx("human", cid),
+                        {
+                            "turn_id": turn_id,
+                            "draft_id": draft_id,
+                            "from_draft": True,
+                            "edited": is_text_edited,
+                            **{k: draft_meta.get(k) for k in ("agent_id", "persona_id", "persona_version") if draft_meta.get(k)},
+                        },
+                    )
+                    sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="human", delay=0)
+                else:
+                    send_ctx = agent_loop._with_meta(
+                        ctx("agent", cid),
+                        {**draft_meta, "turn_id": turn_id, "draft_id": draft_id, "approved_by": "human"},
+                    )
+                    sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="agent", delay=0)
+            except Exception:
+                return _reopen_and_502("消息发送失败，已保留审批方案")
 
         for act in handoff_actions:
-            _run_staged_action(act)
+            if not _run_staged_action(act):
+                if not final_text:
+                    return _reopen_and_502(f"操作 {act['name']} 执行失败，已保留审批方案")
 
+        finalized = S.store.finalize_draft_sent(draft_id, cid) or draft
         lineage = S.store.draft_lineage(draft_id)
         has_lineage = len(lineage) >= 2
 
@@ -806,7 +911,7 @@ def create_app() -> FastAPI:
                     draft_id,
                     sent_messages,
                     comment=body.comment,
-                    draft=draft,
+                    draft=finalized,
                     lineage=lineage,
                     max_edit_ratio=None,
                     allow_comment_only=True,
@@ -854,35 +959,51 @@ def create_app() -> FastAPI:
         except llm.LLMError as e:
             raise HTTPException(502, str(e)) from None
 
-        rejected = S.store.mark_draft_rejected(
-            draft_id,
-            cid,
-            reason=reason,
-            rejected_action_ids=list(rej_ids),
-        )
-        if rejected is None:
-            raise HTTPException(409, "待审批方案已被其他操作处理，请刷新")
+        if retry_res.get("superseded") or S.store.turn_version(cid) != retry_res.get("turn_version"):
+            raise HTTPException(409, "会话状态已变更，请刷新后重试")
 
         text = str(retry_res.get("text") or "")
         tool_trace = retry_res.get("tool_trace") or []
-        pending_actions = retry_res.get("pending_actions") or []
-        next_draft = annotations.create_draft(
+        pending_actions = [a for a in (retry_res.get("pending_actions") or []) if isinstance(a, dict) and a.get("name")]
+        if not text.strip() and not pending_actions:
+            raise HTTPException(502, "重试未生成有效回复或操作，已保留当前待审批方案")
+
+        prepared = annotations.prepare_draft_record(
             S.store,
             S.ws,
             cid,
             text,
-            meta=retry_res.get("meta"),
             tool_trace=tool_trace,
             pending_actions=pending_actions,
             trajectory=retry_res.get("trajectory"),
-            turn_id=retry_res.get("turn_id"),
-            parent_draft_id=draft_id,
-            root_draft_id=rejected.get("root_draft_id") or draft_id,
-            attempt=int(rejected.get("attempt") or 1) + 1,
-            supersede_open=True,
+            raw_context=retry_res.get("raw_context"),
+            last_customer_id=retry_res.get("last_customer_id"),
+            tools=retry_res.get("tools"),
             config=S.config,
         )
-        pub = annotations.format_public_draft(S.store, next_draft) if next_draft else None
+        if prepared is None:
+            raise HTTPException(502, "重试未生成有效回复或操作，已保留当前待审批方案")
+
+        transition = S.store.transition_draft_retry(
+            draft_id,
+            cid,
+            reason=reason,
+            rejected_action_ids=list(rej_ids),
+            new_draft_id=prepared["draft_id"],
+            text=prepared["text"],
+            sample=prepared["sample"],
+            last_customer_id=prepared["last_customer_id"],
+            meta=retry_res.get("meta"),
+            tool_trace=prepared["tool_trace"],
+            pending_actions=prepared["pending_actions"],
+            turn_id=retry_res.get("turn_id"),
+            trajectory=prepared["trajectory"],
+            expected_turn_version=retry_res.get("turn_version"),
+        )
+        if transition is None:
+            raise HTTPException(409, "待审批方案已被其他操作处理，请刷新")
+        _, next_draft = transition
+        pub = annotations.format_public_draft(S.store, next_draft)
         S.store.publish({"type": "draft", "contact_id": cid, "draft": pub, "rejected_id": draft_id})
         return {"draft": pub, "rejected_draft_id": draft_id}
 

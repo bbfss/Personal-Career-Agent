@@ -221,7 +221,12 @@ export const api = {
       rejected_action_reasons?: Record<string, string>;
     },
   ) =>
-    req<{ messages: Message[]; action_results: Record<string, unknown>[]; annotation: Annotation | null }>(
+    req<{
+      messages: Message[];
+      action_results: ({ id?: string; name?: string; ok?: boolean; result?: unknown; error?: unknown } & Record<string, unknown>)[];
+      annotation: Annotation | null;
+      draft?: ActiveDraft | null;
+    }>(
       "POST",
       `/api/contacts/${enc(id)}/drafts/${enc(draftId)}/send`,
       body,

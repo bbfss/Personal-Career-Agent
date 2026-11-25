@@ -222,10 +222,10 @@ function AlertCard({ a, onAck }: { a: BossAlert; onAck: (id: number) => void }) 
 
 type Situation = { key: "need" | "human" | "ai" | "wait" | "done"; label: string; pill: string };
 function situation(r: BoardRow): Situation {
+  if (r.status === "resolved") return { key: "done", label: "已解决", pill: "pill-ok" };
   if (r.open_handoff) return { key: "need", label: "需要接手", pill: "pill-warn" };
   if (r.has_draft) return { key: "need", label: "待审批", pill: "pill-blue" };
   if (r.status === "human") return { key: "human", label: "人工处理中", pill: "pill-gray" };
-  if (r.status === "resolved") return { key: "done", label: "已解决", pill: "pill-ok" };
   if (r.status === "draft") return { key: "wait", label: "人机交互", pill: "pill-blue" };
   if (r.last_role === "customer") return { key: "ai", label: "AI 回复中", pill: "pill-blue" };
   return { key: "wait", label: "等骑手回复", pill: "pill-gray" };

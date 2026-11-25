@@ -37,8 +37,9 @@ from .tools import READ_SKILL_TOOL, ToolContext, call_tool, load_tools
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 6
 log = logging.getLogger(__name__)
+FEEDBACK_TAG_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
 INTERNAL_REPLY = re.compile(
-    r"<\s*/?\s*think\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
+    r"<\s*/?\s*think\b|<\s*/?\s*human-review-feedback\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
     r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|get_rider_profile|update_rider_profile|contact_profile|search_wiki|"
     r"send_message|send_map_location|check_job_available|read_skill)\b", re.I | re.M)
 EMPTY_REPLY_REMINDER = "你还没有输出给骑手的回复文字。请直接给出简短口语的回复内容，不要只调用工具不说话。"
@@ -324,51 +325,63 @@ def _exec_tool_calls(
             break
         fn = c.get("function") or {}
         name = fn.get("name", "")
+        call_id = str(c.get("id") or "").strip() or name
         private = ctx.plugins is not None and ctx.plugins.external_tool(name)
         raw = fn.get("arguments") or "{}"
         args: dict[str, Any] = {}
         staged = False
+        feedback_leak = False
         try:
             args = json.loads(raw) if isinstance(raw, str) else dict(raw)
             if not isinstance(args, dict):
                 raise ValueError("参数必须是 JSON 对象")
+            args_blob = json.dumps(args, ensure_ascii=False, default=str)
             key = None
             if name in _SENDERS and (name != "send_file" or args.get("path")):
                 key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
-            if name == "send_message" and _unsafe_text(str(args.get("text") or "")):
+            if FEEDBACK_TAG_RE.search(args_blob) or (isinstance(raw, str) and FEEDBACK_TAG_RE.search(raw)):
+                feedback_leak = True
+                result = {"ok": False, "error": "工具参数包含内部评审标签，禁止执行或暂存"}
+            elif name == "send_message" and _unsafe_text(str(args.get("text") or "")):
                 result = {"ok": False, "error": "消息包含内部分析或过多段落，请改写成给骑手的简短纯文本"}
             elif key and key in sent:
                 result = {"ok": False, "error": "本轮已经发过相同内容，不要重复发送"}
             elif name not in allowed:
                 result = {"ok": False, "error": f"当前不能使用工具：{name}"}
             elif stage_writes and _tool_is_write(ctx, name):
-                staged = True
-                if name == "send_message":
-                    msg_text = str(args.get("text") or "").strip()
-                    if not msg_text:
-                        result = {"ok": False, "error": "消息内容不能为空"}
+                target_cid = str(args.get("contact_id") or "").strip()
+                if target_cid and target_cid != contact_id:
+                    result = {"ok": False, "error": "当前只能操作本会话骑手，不能跨会话修改或发送"}
+                else:
+                    staged = True
+                    if name == "send_message":
+                        msg_text = str(args.get("text") or "").strip()
+                        if not msg_text:
+                            staged = False
+                            result = {"ok": False, "error": "消息内容不能为空"}
+                        else:
+                            if staged_messages is not None:
+                                staged_messages.append(msg_text)
+                            if key:
+                                sent.add(key)
+                            result = {"ok": True, "result": {"staged": True, "note": "已暂存到草稿，待人工确认发送"}}
                     else:
-                        if staged_messages is not None:
-                            staged_messages.append(msg_text)
+                        action_id = f"act-{uuid.uuid4().hex[:8]}"
+                        if pending_actions is not None:
+                            pending_actions.append({
+                                "id": action_id,
+                                "tool_call_id": call_id,
+                                "name": name,
+                                "arguments": args,
+                                "writes": True,
+                                "private": private,
+                            })
                         if key:
                             sent.add(key)
-                        result = {"ok": True, "result": {"staged": True, "note": "已暂存到草稿，待人工确认发送"}}
-                else:
-                    action_id = f"act-{uuid.uuid4().hex[:8]}"
-                    if pending_actions is not None:
-                        pending_actions.append({
-                            "id": action_id,
-                            "name": name,
-                            "arguments": args,
-                            "writes": True,
-                            "private": private,
-                        })
-                    if key:
-                        sent.add(key)
-                    result = {
-                        "ok": True,
-                        "result": {"staged": True, "action_id": action_id, "tool": name, "note": "已暂存待人工确认后执行"},
-                    }
+                        result = {
+                            "ok": True,
+                            "result": {"staged": True, "action_id": action_id, "tool": name, "note": "已暂存待人工确认后执行"},
+                        }
             else:
                 result = call_tool(ctx, name, args)
                 if key and result.get("ok"):
@@ -380,8 +393,9 @@ def _exec_tool_calls(
         preview = (("已暂存待确认" if staged else "执行成功") if result.get("ok") else "执行失败") if private else _preview(result)
         if tool_trace is not None:
             tool_trace.append({
+                "tool_call_id": call_id,
                 "name": name,
-                "arguments": {} if private else args,
+                "arguments": {} if (private or feedback_leak) else args,
                 "ok": bool(result.get("ok")),
                 "result": preview,
                 "staged": staged,
@@ -390,7 +404,7 @@ def _exec_tool_calls(
             tool_meta: dict[str, Any] = {
                 "event": "tool",
                 "name": name,
-                "arguments": {} if private else args,
+                "arguments": {} if (private or feedback_leak) else args,
                 "ok": bool(result.get("ok")),
                 "result": preview,
             }
@@ -398,7 +412,6 @@ def _exec_tool_calls(
                 tool_meta["turn_id"] = ctx.config["turn_id"]
             _event(ctx, contact_id, f"{name}：{preview}", tool_meta)
         content = json.dumps(result, ensure_ascii=False, default=str)
-        call_id = str(c.get("id") or name)
         if trajectory_out is not None:
             traj_content = (
                 json.dumps({"ok": bool(result.get("ok")), "result": preview}, ensure_ascii=False)
@@ -457,12 +470,24 @@ def _loop(
         msg = llm.chat(msgs, tools=offer_tools, target=target)
         if not ctx.turn_current():
             return "", n_calls, tool_trace, pending_actions, trajectory
-        calls = msg.get("tool_calls") or []
+        raw_calls = msg.get("tool_calls")
+        if raw_calls is not None:
+            if not isinstance(raw_calls, list):
+                raise llm.LLMError("模型返回了无效的工具调用结构")
+            for c in raw_calls:
+                if not isinstance(c, dict):
+                    raise llm.LLMError("模型返回了无效的工具调用结构")
+                fn = c.get("function")
+                if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+                    raise llm.LLMError("模型返回了无效的工具调用结构")
+        calls = raw_calls or []
         text = (msg.get("content") or "").strip()
         if not calls:
-            if sent:
-                draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
-                return _finish(draft_text)
+            if stage_writes:
+                if staged_messages:
+                    return _finish(BUBBLE_SEP.join(staged_messages))
+            elif sent:
+                return _finish("")
             if not text:
                 if retried_empty:
                     return _finish("")
@@ -482,26 +507,34 @@ def _loop(
             return _finish(draft_text)
         tool_rounds += 1
         n_calls += len(calls)
+        normalized_calls: list[dict[str, Any]] = []
         sanitized_calls: list[dict[str, Any]] = []
         for idx, c in enumerate(calls):
-            fn = c.get("function") or {}
-            cname = str(fn.get("name") or "")
-            is_priv = ctx.plugins is not None and ctx.plugins.external_tool(cname)
+            fn = c["function"]
+            cname = fn["name"].strip()
+            call_id = str(c.get("id") or "").strip() or f"call_{tool_rounds}_{idx}_{uuid.uuid4().hex[:6]}"
             raw_arg = fn.get("arguments")
-            arg_str = "{}" if is_priv else (
-                raw_arg if isinstance(raw_arg, str) else json.dumps(raw_arg or {}, ensure_ascii=False)
-            )
+            raw_arg_str = raw_arg if isinstance(raw_arg, str) else json.dumps(raw_arg if raw_arg is not None else {}, ensure_ascii=False)
+            normalized_calls.append({
+                **c,
+                "id": call_id,
+                "type": str(c.get("type") or "function"),
+                "function": {"name": cname, "arguments": raw_arg_str},
+            })
+            is_priv = ctx.plugins is not None and ctx.plugins.external_tool(cname)
+            arg_str = "{}" if is_priv else raw_arg_str
             sanitized_calls.append({
-                "id": str(c.get("id") or f"{cname}_{tool_rounds}_{idx}"),
+                "id": call_id,
                 "type": "function",
                 "function": {"name": cname, "arguments": arg_str},
             })
-        trajectory.append({"role": "assistant", "content": text, "tool_calls": sanitized_calls})
-        msgs.append({"role": "assistant", "content": text, "tool_calls": calls})
+        traj_text = "" if (text and (_unsafe_text(text) or FEEDBACK_TAG_RE.search(text))) else text
+        trajectory.append({"role": "assistant", "content": traj_text, "tool_calls": sanitized_calls})
+        msgs.append({"role": "assistant", "content": text, "tool_calls": normalized_calls})
         msgs.extend(_exec_tool_calls(
             ctx,
             contact_id,
-            calls,
+            normalized_calls,
             allowed,
             log,
             sent,
@@ -575,14 +608,22 @@ def _prepare_turn(
     else:
         compacted_summary, compacted_until_id = ctx.store.get_compaction(contact_id)
         baseline_profile, profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
-    compacted_msg, hist = _build_history_context(
-        ctx,
-        contact_id,
-        summary=compacted_summary,
-        until_id=compacted_until_id,
-    )
+    snapshot_rows = ctx.store.all_messages(contact_id)
+    cleaned_summary = (compacted_summary or "").strip()
+    if cleaned_summary and compacted_until_id > 0:
+        compacted_msg = render_compacted_history_message(cleaned_summary)
+        dialog_after = [
+            m for m in snapshot_rows
+            if int(m["id"]) > compacted_until_id and is_dialog_message(m)
+        ]
+        hist = _rows_to_history(dialog_after[-HISTORY_LIMIT:] if HISTORY_LIMIT > 0 else [])
+    else:
+        compacted_msg = None
+        hist = _rows_to_history(snapshot_rows[-HISTORY_LIMIT:] if HISTORY_LIMIT > 0 else [])
+    from . import annotations
+    raw_context = annotations.build_context(snapshot_rows, limit=annotations.CONTEXT_LIMIT)
+    last_msg_id = next((int(m["id"]) for m in reversed(snapshot_rows) if m.get("role") == "customer"), None)
     last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
-    last_msg_id = _last_customer_message_id(ctx, contact_id)
     turn_key = str(last_msg_id) if last_msg_id is not None else ""
     rhythm = build_reply_rhythm(
         agent_id=staff["id"],
@@ -605,6 +646,8 @@ def _prepare_turn(
         "allowed_skills": allowed_skills,
         "messages": messages,
         "prompt_sha": _prompt_sha(messages),
+        "raw_context": raw_context,
+        "last_customer_id": last_msg_id,
     }
 
 
@@ -682,6 +725,9 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
                     pending_actions=pending_actions,
                     trajectory=trajectory,
                     turn_id=turn_id,
+                    raw_context=prepared["raw_context"],
+                    last_customer_id=prepared["last_customer_id"],
+                    tools=prepared["tools"],
                     config=ctx.config,
                 )
                 if saved is not None:
@@ -725,23 +771,31 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
     staff = staff_of(ctx, contact_id)
     target = target_of(ctx, staff)
     turn_id = uuid.uuid4().hex[:12]
+    tv = ctx.store.turn_version(contact_id)
     prepared = _prepare_turn(ctx, contact_id, staff=staff, target=target, allow_compaction=False)
     ctx = replace(
         ctx,
         contact_id=contact_id,
         actor="agent",
+        turn_version=tv,
         config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id},
     )
     text, n_calls, tool_trace, pending_actions, trajectory = _loop(
         ctx, contact_id, prepared["messages"], prepared["tools"], log=False, target=target, stage_writes=True
     )
+    superseded = not ctx.turn_current()
     return {
-        "text": text,
+        "text": "" if superseded else text,
         "tool_calls": n_calls,
         "tool_trace": tool_trace,
-        "pending_actions": pending_actions,
+        "pending_actions": [] if superseded else pending_actions,
         "trajectory": trajectory,
         "turn_id": turn_id,
+        "turn_version": tv,
+        "superseded": superseded,
+        "raw_context": prepared["raw_context"],
+        "last_customer_id": prepared["last_customer_id"],
+        "tools": prepared["tools"],
         "meta": {
             "turn_id": turn_id,
             "agent_id": staff["id"],
@@ -766,6 +820,7 @@ def draft_retry_with_meta(
     staff = staff_of(ctx, contact_id)
     target = target_of(ctx, staff)
     turn_id = uuid.uuid4().hex[:12]
+    tv = ctx.store.turn_version(contact_id)
     prepared = _prepare_turn(ctx, contact_id, staff=staff, target=target, allow_compaction=False)
 
     lines = [
@@ -797,18 +852,25 @@ def draft_retry_with_meta(
         ctx,
         contact_id=contact_id,
         actor="agent",
+        turn_version=tv,
         config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id},
     )
     text, n_calls, tool_trace, pending_actions, trajectory = _loop(
         ctx, contact_id, retry_messages, prepared["tools"], log=False, target=target, stage_writes=True
     )
+    superseded = not ctx.turn_current()
     return {
-        "text": text,
+        "text": "" if superseded else text,
         "tool_calls": n_calls,
         "tool_trace": tool_trace,
-        "pending_actions": pending_actions,
+        "pending_actions": [] if superseded else pending_actions,
         "trajectory": trajectory,
         "turn_id": turn_id,
+        "turn_version": tv,
+        "superseded": superseded,
+        "raw_context": prepared["raw_context"],
+        "last_customer_id": prepared["last_customer_id"],
+        "tools": prepared["tools"],
         "meta": {
             "turn_id": turn_id,
             "agent_id": staff["id"],

@@ -673,6 +673,13 @@ export function AnnotationPopover({
   }, [anchor?.mode, annotation?.sample.rejected, turn.bubbles]);
   const cleanedTurnBubbles = useMemo(() => turnBubbles.map((b) => b.trim()).filter(Boolean), [turnBubbles]);
 
+  const bubblesChanged = useMemo(() => {
+    if (!anchor || anchor.mode === "span") return false;
+    const initCleaned = initState.bubbles.map((b) => b.trim()).filter(Boolean);
+    if (cleanedTurnBubbles.length !== initCleaned.length) return true;
+    return cleanedTurnBubbles.some((b, i) => b !== initCleaned[i]);
+  }, [anchor, cleanedTurnBubbles, initState.bubbles]);
+
   const hasRewrite = useMemo(() => {
     if (!anchor) return false;
     if (anchor.mode === "span") return spanText.replace(/\s+/g, "") !== anchor.quote.replace(/\s+/g, "");
@@ -682,7 +689,10 @@ export function AnnotationPopover({
   }, [anchor, spanText, cleanedTurnBubbles, origBubbles]);
 
   const existingToolFeedback = annotation?.tool_feedback ?? [];
-  const canSave = !saving && !turnBusy && (hasRewrite || comment.trim().length > 0 || existingToolFeedback.length > 0);
+  const effectiveHasRewrite = anchor?.mode === "draft_edit" && !bubblesChanged
+    ? Boolean(annotation?.has_rewrite)
+    : hasRewrite;
+  const canSave = !saving && !turnBusy && (effectiveHasRewrite || comment.trim().length > 0 || existingToolFeedback.length > 0);
   const canDelete = Boolean(
     anchor && (anchor.mode === "span" ? liveExistingEdit && annotation : annotation),
   );
@@ -780,7 +790,7 @@ export function AnnotationPopover({
       if (anchor.mode === "draft_edit") {
         if (!annotation || !onPatch) return;
         await onPatch(annotation.id, {
-          chosen_bubbles: hasRewrite ? cleanedTurnBubbles : [],
+          ...(bubblesChanged ? { chosen_bubbles: hasRewrite ? cleanedTurnBubbles : [] } : {}),
           comment: comment.trim(),
           revision: annotation.revision,
         });
@@ -920,8 +930,8 @@ export function AnnotationPopover({
             <span className="block text-2xs text-muted">工具标错</span>
             <ul className="space-y-1">
               {existingToolFeedback.map((tf, i) => (
-                <li key={`${tf.step_index}-${tf.tool_name}-${i}`} className="rounded bg-warn-soft px-2 py-1 text-2xs text-fg">
-                  <span className="font-mono font-medium">{tf.tool_name}</span>：{tf.reason}
+                <li key={`${tf.step_index}-${tf.tool_name}-${i}`} className="border-l-2 border-warn/60 pl-2 text-2xs text-muted">
+                  <span className="font-mono font-medium text-fg">{tf.tool_name}</span>：{tf.reason}
                 </li>
               ))}
             </ul>

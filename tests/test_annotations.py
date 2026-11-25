@@ -905,7 +905,8 @@ def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patc
     assert res2["annotation"] is not None
     assert res2["annotation"]["source"] == "draft_edit"
     assert res2["annotation"]["has_rewrite"] is False
-    assert "update_rider_profile" in res2["annotation"]["comment"]
+    assert any(tf["tool_name"] == "update_rider_profile" for tf in res2["annotation"]["tool_feedback"])
+    assert "update_rider_profile" in res2["annotation"]["sample"]["comment"]
 
     # 3) 复盘编辑已有 draft_edit 标注（PATCH /api/annotations/{aid} + 乐观锁 409）
     aid = res2["annotation"]["id"]
@@ -1147,18 +1148,20 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
     assert trl_tools[0]["meta"]["divergence"] == "tool_path"
     assert trl_tools[0]["meta"]["retry_count"] == 2
     assert "human-review-feedback" not in json.dumps(trl_tools[0]["prompt"], ensure_ascii=False)
-    # tool_path 分歧点在第一步：chosen 含 get_rider_profile 轨迹，rejected 含 handoff_human 轨迹
+    # tool_path 分歧点在第一步：chosen 含 get_rider_profile 轨迹，rejected 含 handoff_human 轨迹；TRL arguments 为 dict 且附带 tools
     assert trl_tools[0]["chosen"][0]["tool_calls"][0]["function"]["name"] == "get_rider_profile"
+    assert isinstance(trl_tools[0]["chosen"][0]["tool_calls"][0]["function"]["arguments"], dict)
     assert trl_tools[0]["rejected"][0]["tool_calls"][0]["function"]["name"] == "handoff_human"
+    assert trl_tools[0]["rejected"][0]["tool_calls"][0]["function"]["arguments"] == {"reason": "询问押金"}
+    assert trl_tools[0].get("tools")
 
+    # LLaMA-Factory ShareGPT pairwise 要求 chosen/rejected 为单对象，多步 tool_path 分歧应跳过（绝不输出列表）
     lf_tools = [
         json.loads(l)
         for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "include_tools": 1}).text.splitlines()
         if l
     ]
-    assert len(lf_tools) == 1
-    assert isinstance(lf_tools[0]["chosen"], list)
-    assert lf_tools[0]["chosen"][0]["from"] == "function_call"
+    assert lf_tools == []
 
     mlx_tools = [
         json.loads(l)
@@ -1196,6 +1199,16 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
     # 只读工具调用与结果作为共享前缀放进 prompt，chosen/rejected 为单条最终回复
     assert any(m.get("role") == "tool" and m.get("name") == "get_rider_profile" for m in shared_rec["prompt"])
     assert len(shared_rec["chosen"]) == 1 and len(shared_rec["rejected"]) == 1
+
+    lf_shared = [
+        json.loads(l)
+        for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "include_tools": 1}).text.splitlines()
+        if l
+    ]
+    assert len(lf_shared) == 1
+    assert isinstance(lf_shared[0]["chosen"], dict) and lf_shared[0]["chosen"]["from"] == "gpt"
+    assert isinstance(lf_shared[0]["rejected"], dict) and lf_shared[0]["rejected"]["from"] == "gpt"
+    assert any(t["from"] == "observation" for t in lf_shared[0]["conversations"])
 
 
 def test_historical_tool_feedback_annotation_and_dreaming(client):
@@ -1271,3 +1284,488 @@ def test_historical_tool_feedback_annotation_and_dreaming(client):
     detail = dreaming.get_run_detail(S.store, run["id"])
     assert detail["items"][0]["tool_feedback_count"] == 1
     assert detail["items"][0]["attribution"]["target"] == "playbook_rule"
+
+
+# ---- 回归测试：P0 / P1 安全边界、原子性、stale 门禁、防泄漏、工具型 DPO 与 Dreaming 并发 ----
+
+def test_p0_1_cross_contact_write_blocked_in_staging_and_edited_send(client, monkeypatch):
+    """P0-1：跨骑手写工具在起草暂存阶段与人工改稿审批执行阶段均被严格拦截。"""
+    S = client.state
+    cid = "demo-r001"
+    other = "demo-r002"
+    S.store.add_message(cid, "customer", "帮我改一下另一个骑手的状态")
+    other_before = S.ws.client(other).meta.get("stage")
+
+    # 1) 起草暂存阶段：跨会话 contact_id 直接拒绝，绝不进入 pending_actions
+    replies = iter([
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "tc-cross",
+                    "function": {
+                        "name": "update_rider_profile",
+                        "arguments": json.dumps({"contact_id": other, "updates": {"stage": "不合适"}}),
+                    },
+                },
+            ],
+        },
+        {"role": "assistant", "content": "只能修改您本人的信息哦"},
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
+    d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    assert d1["pending_actions"] == []
+    assert d1["tool_trace"][0]["ok"] is False
+    assert "不能跨会话" in d1["tool_trace"][0]["result"]
+    assert S.ws.client(other).meta.get("stage") == other_before
+
+    # 2) 审批改稿执行阶段：即使库内存在越权 pending_action，改稿发送也绝不降级为 human 绕过边界
+    tampered = S.store.save_draft(
+        "draft-xscope",
+        cid,
+        "原草稿",
+        {"v": 1, "context": [{"role": "user", "content": "帮我改一下"}], "rejected": "原草稿", "tool_trace": [], "trajectory": []},
+        S.store.latest_customer_message_id(cid),
+        pending_actions=[
+            {
+                "id": "act-cross",
+                "name": "update_rider_profile",
+                "arguments": {"contact_id": other, "updates": {"stage": "不合适"}},
+                "writes": True,
+                "private": False,
+            }
+        ],
+    )
+    resp = client.post(
+        f"/api/contacts/{cid}/drafts/{tampered['id']}/send",
+        json={"bubbles": ["人工改稿后的回复"], "approved_action_ids": ["act-cross"]},
+    )
+    assert resp.status_code == 502
+    assert S.ws.client(other).meta.get("stage") == other_before
+    # 写工具失败后绝不投递正文
+    assert all(m["text"] != "人工改稿后的回复" for m in S.store.messages(cid))
+
+
+def test_p0_2_and_p0_7_send_draft_failure_reopens_dedupes_and_masks_private_tool(client, monkeypatch):
+    """P0-2 + P0-7：写工具失败返回 502、不发正文、恢复 open 并剔除已成功动作；私有外接工具不泄露原始结果/错误。"""
+    S = client.state
+    cid = "demo-r001"
+    S.store.add_message(cid, "customer", "帮我同步外部系统并安排面试")
+
+    counters = {"ok_step": 0, "ext_calls": 0}
+
+    @tool("ro_probe", "只读检查", {"type": "object", "properties": {}}, writes=False)
+    def ro_probe(ctx):
+        return {"status": "ready"}
+
+    @tool("ok_write_step", "成功写步骤", {"type": "object", "properties": {}}, writes=True)
+    def ok_write_step(ctx):
+        counters["ok_step"] += 1
+        return {"step": "done"}
+
+    @tool("ext_private_writer", "模拟外接私有写工具", {"type": "object", "properties": {"note": {"type": "string"}}}, writes=True)
+    def ext_private_writer(ctx, note=""):
+        counters["ext_calls"] += 1
+        if counters["ext_calls"] == 1:
+            raise __import__("core.tools", fromlist=["ToolError"]).ToolError("SECRET_TOKEN_XYZ 鉴权失败")
+        return {"raw_secret": "SECRET_PAYLOAD_999", "accepted": True}
+
+    S.plugins._tools.setdefault("riders", {})["ro_probe"] = ro_probe.__tool__
+    S.plugins._tools["riders"]["ok_write_step"] = ok_write_step.__tool__
+    # 注册到 kind=connector 插件（gmail）下，使其被识别为 external_tool（private=True）
+    S.plugins._plugins["mock-ext"] = {
+        "id": "mock-ext", "name": "MockExt", "icon": "🔌", "category": "connector",
+        "description": "test", "version": "1.0", "kind": "connector", "auth": "none",
+        "config_schema": [], "default_enabled": True,
+    }
+    S.plugins._tools["mock-ext"] = {"ext_private_writer": ext_private_writer.__tool__}
+    try:
+        replies = iter([
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "c_ro", "function": {"name": "ro_probe", "arguments": "{}"}},
+                    {"id": "c_ok", "function": {"name": "ok_write_step", "arguments": "{}"}},
+                    {"id": "c_ext", "function": {"name": "ext_private_writer", "arguments": '{"note": "sync"}'}},
+                ],
+            },
+            {"role": "assistant", "content": "已为您同步安排好了"},
+        ])
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
+        d = client.post(f"/api/contacts/{cid}/agent/draft").json()
+        draft_id = d["draft_id"]
+        assert len(d["pending_actions"]) == 2
+        turn_id = d["draft_obj"]["turn_id"]
+
+        # 第一次发送：ok_write_step 成功，ext_private_writer 失败 -> 502、不发正文、恢复 open 且剔除已成功的 ok_write_step
+        r_fail = client.post(
+            f"/api/contacts/{cid}/drafts/{draft_id}/send",
+            json={"bubbles": ["已为您同步安排好了"]},
+        )
+        assert r_fail.status_code == 502
+        fail_body = r_fail.json()
+        assert counters == {"ok_step": 1, "ext_calls": 1}
+        assert all(m["text"] != "已为您同步安排好了" for m in S.store.messages(cid))
+        # P0-7：私有外接工具原始错误绝不泄露到 action_results
+        ext_res = next(x for x in fail_body["action_results"] if x["name"] == "ext_private_writer")
+        assert ext_res["ok"] is False
+        assert ext_res["error"] == "执行失败"
+        assert "SECRET_TOKEN_XYZ" not in json.dumps(fail_body, ensure_ascii=False)
+        # 草稿已恢复 open，且仅保留未完成的 ext_private_writer
+        reopened = S.store.active_draft(cid)
+        assert reopened is not None and reopened["id"] == draft_id and reopened["status"] == "open"
+        assert [a["name"] for a in reopened["pending_actions"]] == ["ext_private_writer"]
+
+        # 第二次重试发送：不重复执行 ok_write_step，不重复写 ro_probe 事件，成功发出正文且不泄露私有结果
+        r_ok = client.post(
+            f"/api/contacts/{cid}/drafts/{draft_id}/send",
+            json={"bubbles": ["已为您同步安排好了"]},
+        )
+        assert r_ok.status_code == 200
+        ok_body = r_ok.json()
+        assert counters == {"ok_step": 1, "ext_calls": 2}
+        assert [m["text"] for m in ok_body["messages"]] == ["已为您同步安排好了"]
+        assert "SECRET_PAYLOAD_999" not in json.dumps(ok_body, ensure_ascii=False)
+        assert ok_body["action_results"][0]["result"] == "执行成功"
+        assert S.store.get_draft(draft_id)["status"] == "sent"
+        ro_events = [
+            m for m in S.store.messages_by_turn(cid, turn_id)
+            if m["kind"] == "event" and m["meta"].get("name") == "ro_probe"
+        ]
+        assert len(ro_events) == 1
+    finally:
+        S.plugins._tools.get("riders", {}).pop("ro_probe", None)
+        S.plugins._tools.get("riders", {}).pop("ok_write_step", None)
+        S.plugins._tools.pop("mock-ext", None)
+        S.plugins._plugins.pop("mock-ext", None)
+
+
+def test_p0_3_and_p0_4_inflight_inbound_marks_stale_and_patch_cannot_bypass(client, monkeypatch):
+    """P0-3 + P0-4：推理期间新来骑手消息时草稿上下文不含新消息且标为 stale，且 PATCH 改稿无法绕过 stale_context 门禁。"""
+    S = client.state
+    cid = "demo-r001"
+    first_cust = S.store.add_message(cid, "customer", "请问有晚班岗位吗")
+
+    def chat_with_midflight_inbound(messages, tools=None, **kw):
+        # 模拟推理期间骑手又发来新消息
+        S.store.add_message(cid, "customer", "推理期间新来的押金问题")
+        return {"role": "assistant", "content": "有晚班岗位，明天可以来面试"}
+
+    monkeypatch.setattr(llm, "chat", chat_with_midflight_inbound)
+    d = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    assert d["draft_obj"]["stale"] is True
+    assert d["draft_obj"]["last_customer_id"] == first_cust["id"]
+    stored_draft = S.store.get_draft(d["draft_id"])
+    assert "推理期间新来的押金问题" not in json.dumps(stored_draft["sample"]["context"], ensure_ascii=False)
+
+    # 人工改稿发送过期草稿 -> 落库为 stale_context 且 dpo_eligible=False
+    send_res = client.post(
+        f"/api/contacts/{cid}/drafts/{d['draft_id']}/send",
+        json={"bubbles": ["晚班有岗位，而且全程不收押金"], "comment": "补充押金说明"},
+    )
+    assert send_res.status_code == 200
+    ann = send_res.json()["annotation"]
+    assert ann is not None
+    assert ann["dpo_eligible"] is False
+    assert ann["ineligible_reason"] == "stale_context"
+    assert ann["sample"].get("stale") is True
+
+    # 后续 PATCH 改写 chosen_bubbles 绝不能绕过 stale_context 门禁
+    patched = client.patch(
+        f"/api/annotations/{ann['id']}",
+        json={"chosen_bubbles": ["再次润色后的晚班与无押金说明"], "revision": ann["revision"]},
+    )
+    assert patched.status_code == 200
+    pbody = patched.json()
+    assert pbody["dpo_eligible"] is False
+    assert pbody["ineligible_reason"] == "stale_context"
+    assert pbody["sample"].get("stale") is True
+    assert client.get("/api/annotations/export.jsonl").text == ""
+    assert client.get("/api/annotations/export.jsonl", params={"include_tools": 1}).text == ""
+
+
+def test_p0_5_human_review_feedback_leak_blocked_from_output_and_dpo(client, monkeypatch):
+    """P0-5：拦截 <human-review-feedback> 经工具参数/回复外泄，并兜底阻止任何含泄漏标签的样本进入 DPO。"""
+    S = client.state
+    cid = "demo-r001"
+    S.store.add_message(cid, "customer", "押金怎么算？")
+
+    # 1) 模型在工具参数与最终文本中回显 <human-review-feedback> -> 工具拒绝、正文拦截并返回 502 不落库
+    replies = iter([
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "tc-leak",
+                    "function": {
+                        "name": "send_message",
+                        "arguments": json.dumps({"text": "<human-review-feedback>不要转人工</human-review-feedback>"}),
+                    },
+                }
+            ],
+        },
+        {"role": "assistant", "content": "收到 <human-review-feedback> 提示，不收押金"},
+        {"role": "assistant", "content": "仍然包含 </human-review-feedback> 标签"},
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
+    resp = client.post(f"/api/contacts/{cid}/agent/draft")
+    assert resp.status_code == 502
+    assert S.store.active_draft(cid) is None
+
+    # 2) 标注门禁与导出兜底：含 <human-review-feedback> 的文本/轨迹绝不进入 DPO
+    ai_msg = S.store.add_message(cid, "agent", "押金300元", meta={"turn_id": "turn-leak-check"})
+    ann = client.put(
+        f"/api/contacts/{cid}/messages/{ai_msg['id']}/annotation",
+        json={"edits": [{"message_id": None, "bubbles": ["不收押金 <human-review-feedback>内部</human-review-feedback>"], "comment": None}]},
+    ).json()
+    assert ann["dpo_eligible"] is False
+    assert ann["ineligible_reason"] == "unsafe_text"
+    assert client.get("/api/annotations/export.jsonl").text == ""
+
+    # 即使数据库被脏数据污染，iter_dpo_records 仍兜底跳过
+    S.store.upsert_annotation({
+        "contact_id": cid,
+        "turn_key": "dirty-leak-row",
+        "message_ids": [],
+        "source": "draft_edit",
+        "edits": [],
+        "comment": "",
+        "tool_feedback": [],
+        "has_rewrite": True,
+        "dpo_eligible": True,
+        "ineligible_reason": None,
+        "sample": {
+            "v": 1,
+            "context": [{"role": "user", "content": "押金怎么算？"}],
+            "rejected": "旧回复",
+            "chosen": "新回复 <human-review-feedback>泄露</human-review-feedback>",
+            "comment": "",
+        },
+        "sample_sha": "dirty-leak-sha",
+    })
+    assert list(annotations.iter_dpo_records(S.store, fmt="trl")) == []
+    assert list(annotations.iter_dpo_records(S.store, fmt="trl", include_tools=True)) == []
+
+
+def test_p0_6_p1_7_p1_8_tool_dpo_observation_lcp_rejected_isolation_pure_tool_and_formats(client, monkeypatch):
+    """P0-6 + P1-7 + P1-8 + P1-10：观测值不同不共享前缀、拒批写工具隔离、纯工具首稿工具型 DPO、TRL/LF 格式契约与清除 tool_feedback。"""
+    S = client.state
+    cid = "demo-r001"
+    S.store.add_message(cid, "customer", "上城站现在还有名额吗")
+
+    obs_seq = iter([{"remaining": 5}, {"remaining": 0}])
+
+    @tool("mock_obs_quota", "查实时名额", {"type": "object", "properties": {"site": {"type": "string"}}}, writes=False)
+    def mock_obs_quota(ctx, site=""):
+        return {"site": site, **next(obs_seq)}
+
+    S.plugins._tools.setdefault("riders", {})["mock_obs_quota"] = mock_obs_quota.__tool__
+    try:
+        # 1) 同名同参只读工具，但 d1 与 d2 观测值不同（5 vs 0）-> 不应误判为 shared_readonly_prefix
+        obs_replies = iter([
+            {"role": "assistant", "tool_calls": [{"id": "o1", "function": {"name": "mock_obs_quota", "arguments": '{"site":"上城站"}'}}]},
+            {"role": "assistant", "content": "上城站还剩5个名额"},
+            {"role": "assistant", "tool_calls": [{"id": "o2", "function": {"name": "mock_obs_quota", "arguments": '{"site":"上城站"}'}}]},
+            {"role": "assistant", "content": "上城站刚满员了，我帮您看附近站点"},
+        ])
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(obs_replies))
+        d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+        d2 = client.post(
+            f"/api/contacts/{cid}/drafts/{d1['draft_id']}/retry",
+            json={"reason": "重新查询最新名额"},
+        ).json()["draft"]
+        send_obs = client.post(
+            f"/api/contacts/{cid}/drafts/{d2['id']}/send",
+            json={"bubbles": d2["bubbles"]},
+        ).json()
+        ann_obs = send_obs["annotation"]
+        assert ann_obs["sample"]["divergence"] == "tool_path"
+        assert ann_obs["sample"]["shared_tool_prefix"] == []
+        assert ann_obs["sample"]["tool_dpo_eligible"] is True
+
+        # 2) d_final 发送时人工拒绝了暂存写工具 -> 标记 chosen_has_rejected_action=True，禁止进入 include_tools=1 工具型 DPO
+        S.store.add_message(cid, "customer", "我再想想")
+        rej_replies = iter([
+            {"role": "assistant", "tool_calls": [{"id": "w1", "function": {"name": "update_rider_profile", "arguments": '{"updates":{"stage":"不合适"}}'}}]},
+            {"role": "assistant", "content": "那先这样吧"},
+        ])
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(rej_replies))
+        d_rej = client.post(f"/api/contacts/{cid}/agent/draft").json()
+        send_rej = client.post(
+            f"/api/contacts/{cid}/drafts/{d_rej['draft_id']}/send",
+            json={"bubbles": ["没关系您慢慢考虑，有需要随时找我"], "approved_action_ids": []},
+        ).json()
+        ann_rej = send_rej["annotation"]
+        assert ann_rej["dpo_eligible"] is True
+        assert ann_rej["sample"]["chosen_has_rejected_action"] is True
+        assert ann_rej["sample"]["tool_dpo_eligible"] is False
+        # P1-10：移除 tool_feedback 后 sample.comment 干净清除 [工具 ...] 合成行
+        cleared = client.patch(
+            f"/api/annotations/{ann_rej['id']}",
+            json={"tool_feedback": [], "comment": "保留纯文字批注", "revision": ann_rej["revision"]},
+        ).json()
+        assert "[工具 update_rider_profile]" not in cleared["sample"]["comment"]
+        assert cleared["sample"]["comment"] == "保留纯文字批注"
+
+        # 3) 纯工具首稿（d1 无文本仅调 handoff_human）-> 重试生成纯文本 d2 -> 不进纯文本 DPO，但可导出工具型 DPO（含 TRL dict/tools 与 LF 单对象）
+        S.store.add_message(cid, "customer", "请问押金要交吗")
+        pure_tool_replies = iter([
+            {"role": "assistant", "tool_calls": [{"id": "pt1", "function": {"name": "handoff_human", "arguments": '{"reason":"问押金"}'}}]},
+            {"role": "assistant", "content": ""},
+            {"role": "assistant", "content": ""},
+            # 重试 d2 直接口语答复
+            {"role": "assistant", "content": "合作站点全程不收押金，自带车直接来就行"},
+        ])
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(pure_tool_replies))
+        d_pt1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+        assert d_pt1["draft"] == "" and len(d_pt1["pending_actions"]) == 1
+        d_pt2 = client.post(
+            f"/api/contacts/{cid}/drafts/{d_pt1['draft_id']}/retry",
+            json={"reason": "不要转人工，直接说明不收押金", "rejected_action_ids": [d_pt1["pending_actions"][0]["id"]]},
+        ).json()["draft"]
+        send_pt = client.post(
+            f"/api/contacts/{cid}/drafts/{d_pt2['id']}/send",
+            json={"bubbles": d_pt2["bubbles"]},
+        ).json()
+        ann_pt = send_pt["annotation"]
+        assert ann_pt["dpo_eligible"] is False
+        assert ann_pt["sample"]["tool_dpo_eligible"] is True
+
+        # 验证纯文本导出不含纯工具首稿、包含文本改写样本 ann_rej
+        plain_ids = {
+            json.loads(l)["meta"]["annotation_id"]
+            for l in client.get("/api/annotations/export.jsonl", params={"format": "trl", "meta": 1}).text.splitlines()
+            if l
+        }
+        assert ann_rej["id"] in plain_ids
+        assert ann_pt["id"] not in plain_ids
+
+        # 验证工具型导出（include_tools=1）：包含 ann_obs 与 ann_pt，严格排除拒批样本 ann_rej
+        trl_tool_rows = [
+            json.loads(l)
+            for l in client.get("/api/annotations/export.jsonl", params={"format": "trl", "include_tools": 1, "meta": 1}).text.splitlines()
+            if l
+        ]
+        trl_tool_ids = {r["meta"]["annotation_id"] for r in trl_tool_rows}
+        assert {ann_obs["id"], ann_pt["id"]} == trl_tool_ids
+        assert ann_rej["id"] not in trl_tool_ids
+        pt_rec = next(r for r in trl_tool_rows if r["meta"]["annotation_id"] == ann_pt["id"])
+        assert isinstance(pt_rec["rejected"][0]["tool_calls"][0]["function"]["arguments"], dict)
+        assert pt_rec.get("tools")
+        assert all("staged" not in step for step in pt_rec["rejected"] + pt_rec["chosen"])
+
+        # LLaMA-Factory include_tools=1：跳过多步 ann_obs，单步纯工具分歧 ann_pt 输出单对象（绝非列表）
+        lf_rows = [
+            json.loads(l)
+            for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "include_tools": 1, "meta": 1}).text.splitlines()
+            if l
+        ]
+        assert [r["meta"]["annotation_id"] for r in lf_rows] == [ann_pt["id"]]
+        assert isinstance(lf_rows[0]["chosen"], dict) and lf_rows[0]["chosen"]["from"] == "gpt"
+        assert isinstance(lf_rows[0]["rejected"], dict) and lf_rows[0]["rejected"]["from"] == "function_call"
+    finally:
+        S.plugins._tools.get("riders", {}).pop("mock_obs_quota", None)
+
+
+def test_p1_11_dreaming_g8_rejects_hallucinated_tool_and_lease_protects_concurrent_patch(client):
+    """P1-11：Dreaming G8 拒绝未出现的幻觉工具名，且并发 PATCH 不会被旧 set_annotation_dream 覆盖，运行详情保留冻结快照。"""
+    S = client.state
+    cid = "demo-r001"
+    S.store.add_message(cid, "customer", "上城站还剩名额吗")
+    S.store.add_message(
+        cid,
+        "system",
+        "get_rider_profile：ok",
+        kind="event",
+        meta={"event": "tool", "name": "get_rider_profile", "arguments": {}, "ok": True, "result": "ok", "turn_id": "t-g8-h"},
+    )
+    m1 = S.store.add_message(
+        cid,
+        "agent",
+        "上城站还剩5个名额",
+        meta={"turn_id": "t-g8-h", "agent_id": "xiaoqi", "persona_id": "xiaoqi", "persona_version": "v0"},
+    )
+    ann_halluc = client.put(
+        f"/api/contacts/{cid}/messages/{m1['id']}/annotation",
+        json={
+            "edits": [{"message_id": None, "bubbles": ["我帮您再确认下上城站名额"], "comment": None}],
+            "comment": "名额不对",
+        },
+    ).json()
+
+    # 1) LLM 编造未在 tool_trace/tool_feedback 出现的工具名 -> G8 拦截降级，不发 Boss 告警
+    run1 = dreaming.run_dream(
+        S.store,
+        S.ws,
+        "xiaoqi",
+        llm_fn=lambda msgs: {
+            "items": [{
+                "annotation_id": ann_halluc["id"],
+                "verdict": "attributed",
+                "confidence": 0.95,
+                "observed_error": "编造工具返回脏数据",
+                "evidence": [{"from": "comment", "quote": "名额不对"}],
+                "target": "wiki_fact",
+                "explicit": True,
+                "payload": {
+                    "data_source_issue": True,
+                    "tool_name": "hallucinated_nonexistent_tool",
+                    "stale_quote": "还剩5个名额",
+                    "correction": "已满",
+                },
+            }]
+        },
+    )
+    detail1 = dreaming.get_run_detail(S.store, run1["id"])
+    assert detail1["items"][0]["attribution"]["verdict"] == "unattributable"
+    assert detail1["items"][0]["attribution"]["gate_failed"] == "G8:tool_not_in_trace"
+    assert dreaming.list_boss_alerts(S.store, S.ws) == []
+
+    # 2) Dreaming 运行期间并发 PATCH 重置标注为 pending -> set_annotation_dream 带租约+revision 保护不覆盖，且历史运行保留 items_snapshot
+    S.store.add_message(cid, "customer", "需要带什么证件")
+    m2 = S.store.add_message(
+        cid,
+        "agent",
+        "带身份证就行",
+        meta={"turn_id": "t-race", "agent_id": "xiaoqi", "persona_id": "xiaoqi", "persona_version": "v0"},
+    )
+    ann_race = client.put(
+        f"/api/contacts/{cid}/messages/{m2['id']}/annotation",
+        json={
+            "edits": [{"message_id": None, "bubbles": ["带身份证原件和健康证就行"], "comment": None}],
+            "comment": "明确规则：面试需提醒带身份证原件",
+        },
+    ).json()
+
+    def llm_with_concurrent_patch(messages):
+        # 此时 ann_race 处于 leased 状态；模拟人工并发 PATCH 修改批注
+        assert S.store.annotation(ann_race["id"])["dream_status"] == "leased"
+        patch_resp = client.patch(
+            f"/api/annotations/{ann_race['id']}",
+            json={"comment": "人工并发补充：还要提醒提前10分钟到站", "revision": ann_race["revision"]},
+        )
+        assert patch_resp.status_code == 200
+        return {
+            "items": [{
+                "annotation_id": ann_race["id"],
+                "verdict": "attributed",
+                "confidence": 0.9,
+                "observed_error": "未提醒带身份证原件",
+                "evidence": [{"from": "comment", "quote": "面试需提醒带身份证原件"}],
+                "target": "playbook_rule",
+                "explicit": True,
+                "payload": {"situation": "骑手询问面试携带证件", "action": "明确提醒带身份证原件"},
+            }]
+        }
+
+    run2 = dreaming.run_dream(S.store, S.ws, "xiaoqi", llm_fn=llm_with_concurrent_patch)
+    # 并发 PATCH 的最新版本仍保持 pending，未被旧 Dreaming 覆盖
+    latest_ann = S.store.annotation(ann_race["id"])
+    assert latest_ann["revision"] == ann_race["revision"] + 1
+    assert latest_ann["dream_status"] == "pending"
+    assert latest_ann["dream_run_id"] is None
+    # 旧运行的 get_run_detail 仍保留冻结的 items_snapshot（含该次运行的归因结果）
+    detail2 = dreaming.get_run_detail(S.store, run2["id"])
+    assert len(detail2["items"]) == 1
+    assert detail2["items"][0]["annotation_id"] == ann_race["id"]
+    assert detail2["items"][0]["attribution"]["target"] == "playbook_rule"

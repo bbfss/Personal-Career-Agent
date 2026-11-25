@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS dream_runs (
   provider TEXT,
   model TEXT,
   error TEXT,
+  items_snapshot TEXT,
   started_at REAL NOT NULL,
   finished_at REAL
 );
@@ -159,102 +160,94 @@ class Store:
             self._migrate()
 
     def _migrate(self) -> None:
-        """旧库补列与按 PRAGMA user_version 执行一次性版本迁移。"""
-        cols = {r["name"] for r in self._db.execute("PRAGMA table_info(conversations)")}
-        changed = False
-        if "agent_id" not in cols:
-            self._db.execute("ALTER TABLE conversations ADD COLUMN agent_id TEXT")
-            changed = True
-        if "prompt_baselines" not in cols:
-            self._db.execute("ALTER TABLE conversations ADD COLUMN prompt_baselines TEXT")
-            changed = True
-        if "compacted_summary" not in cols:
-            self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_summary TEXT")
-            changed = True
-        if "compacted_until_id" not in cols:
-            self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_until_id INTEGER NOT NULL DEFAULT 0")
-            changed = True
-        if changed:
-            self._db.commit()
+        """旧库补列、事务化版本迁移（保持 PRAGMA user_version = 4）与启动自愈。"""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            cols = {r["name"] for r in self._db.execute("PRAGMA table_info(conversations)")}
+            if "agent_id" not in cols:
+                self._db.execute("ALTER TABLE conversations ADD COLUMN agent_id TEXT")
+            if "prompt_baselines" not in cols:
+                self._db.execute("ALTER TABLE conversations ADD COLUMN prompt_baselines TEXT")
+            if "compacted_summary" not in cols:
+                self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_summary TEXT")
+            if "compacted_until_id" not in cols:
+                self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_until_id INTEGER NOT NULL DEFAULT 0")
 
-        ann_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(annotations)")}
-        if "tool_feedback" not in ann_cols:
-            self._db.execute("ALTER TABLE annotations ADD COLUMN tool_feedback TEXT NOT NULL DEFAULT '[]'")
-            self._db.commit()
+            ann_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(annotations)")}
+            if "tool_feedback" not in ann_cols:
+                self._db.execute("ALTER TABLE annotations ADD COLUMN tool_feedback TEXT NOT NULL DEFAULT '[]'")
 
-        draft_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(ai_drafts)")}
-        legacy_draft_status_added = "status" not in draft_cols
-        draft_changed = False
-        if "status" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
-            draft_changed = True
-        if "tool_trace" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN tool_trace TEXT NOT NULL DEFAULT '[]'")
-            draft_changed = True
-        if "pending_actions" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN pending_actions TEXT NOT NULL DEFAULT '[]'")
-            draft_changed = True
-        if "turn_id" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN turn_id TEXT")
-            draft_changed = True
-        if "updated_at" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN updated_at REAL")
-            draft_changed = True
-        if "parent_draft_id" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN parent_draft_id TEXT")
-            draft_changed = True
-        if "root_draft_id" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN root_draft_id TEXT")
-            draft_changed = True
-        if "reject_reason" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN reject_reason TEXT NOT NULL DEFAULT ''")
-            draft_changed = True
-        if "rejected_action_ids" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN rejected_action_ids TEXT NOT NULL DEFAULT '[]'")
-            draft_changed = True
-        if "attempt" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")
-            draft_changed = True
-        if "trajectory" not in draft_cols:
-            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN trajectory TEXT NOT NULL DEFAULT '[]'")
-            draft_changed = True
-        if legacy_draft_status_added:
+            dream_run_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(dream_runs)")}
+            if "items_snapshot" not in dream_run_cols:
+                self._db.execute("ALTER TABLE dream_runs ADD COLUMN items_snapshot TEXT")
+
+            draft_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(ai_drafts)")}
+            legacy_draft_status_added = "status" not in draft_cols
+            if "status" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
+            if "tool_trace" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN tool_trace TEXT NOT NULL DEFAULT '[]'")
+            if "pending_actions" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN pending_actions TEXT NOT NULL DEFAULT '[]'")
+            if "turn_id" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN turn_id TEXT")
+            if "updated_at" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN updated_at REAL")
+            if "parent_draft_id" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN parent_draft_id TEXT")
+            if "root_draft_id" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN root_draft_id TEXT")
+            if "reject_reason" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN reject_reason TEXT NOT NULL DEFAULT ''")
+            if "rejected_action_ids" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN rejected_action_ids TEXT NOT NULL DEFAULT '[]'")
+            if "attempt" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1")
+            if "trajectory" not in draft_cols:
+                self._db.execute("ALTER TABLE ai_drafts ADD COLUMN trajectory TEXT NOT NULL DEFAULT '[]'")
+            if legacy_draft_status_added:
+                self._db.execute(
+                    "UPDATE ai_drafts SET status=CASE WHEN consumed_at IS NOT NULL THEN 'sent' ELSE 'open' END, "
+                    "updated_at=COALESCE(updated_at, consumed_at, created_at)"
+                )
             self._db.execute(
-                "UPDATE ai_drafts SET status=CASE WHEN consumed_at IS NOT NULL THEN 'sent' ELSE 'open' END, "
-                "updated_at=COALESCE(updated_at, consumed_at, created_at)"
+                "CREATE INDEX IF NOT EXISTS idx_ai_drafts_contact_status ON ai_drafts(contact_id, status, created_at DESC)"
             )
-        if draft_changed:
-            self._db.commit()
-        self._db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_ai_drafts_contact_status ON ai_drafts(contact_id, status, created_at DESC)"
-        )
-        self._db.commit()
 
-        ver = int(self._db.execute("PRAGMA user_version").fetchone()[0] or 0)
-        if ver < 1:
-            cur = self._db.execute(
-                "DELETE FROM messages WHERE kind='note' OR (kind='event' AND json_extract(meta, '$.event')='note')"
-            )
-            if cur.rowcount:
-                log.info("迁移清理旧内部备注消息 %d 条", cur.rowcount)
-            self._db.execute("PRAGMA user_version = 1")
-            self._db.commit()
-            ver = 1
-        if ver < 2:
-            self._db.execute("PRAGMA user_version = 2")
-            self._db.commit()
-            ver = 2
-        if ver < 3:
-            self._db.execute("PRAGMA user_version = 3")
-            self._db.commit()
-            ver = 3
-        if ver < 4:
+            ver = int(self._db.execute("PRAGMA user_version").fetchone()[0] or 0)
+            if ver < 1:
+                cur = self._db.execute(
+                    "DELETE FROM messages WHERE kind='note' OR (kind='event' AND json_extract(meta, '$.event')='note')"
+                )
+                if cur.rowcount:
+                    log.info("迁移清理旧内部备注消息 %d 条", cur.rowcount)
+                self._db.execute("PRAGMA user_version = 1")
+                ver = 1
+            if ver < 2:
+                self._db.execute("PRAGMA user_version = 2")
+                ver = 2
+            if ver < 3:
+                self._db.execute("PRAGMA user_version = 3")
+                ver = 3
+            if ver < 4:
+                self._db.execute(
+                    "UPDATE ai_drafts SET status=CASE WHEN consumed_at IS NOT NULL THEN 'sent' ELSE 'open' END, "
+                    "updated_at=COALESCE(updated_at, consumed_at, created_at) WHERE updated_at IS NULL"
+                )
+                self._db.execute("PRAGMA user_version = 4")
+
+            # 启动自愈：修复已消费仍标 open 或进程崩溃遗留 sending 的草稿
             self._db.execute(
-                "UPDATE ai_drafts SET status=CASE WHEN consumed_at IS NOT NULL THEN 'sent' ELSE 'open' END, "
-                "updated_at=COALESCE(updated_at, consumed_at, created_at) WHERE updated_at IS NULL"
+                "UPDATE ai_drafts SET status='sent', updated_at=COALESCE(updated_at, consumed_at, created_at) "
+                "WHERE consumed_at IS NOT NULL AND status='open'"
             )
-            self._db.execute("PRAGMA user_version = 4")
+            self._db.execute(
+                "UPDATE ai_drafts SET status='open' WHERE consumed_at IS NULL AND status='sending'"
+            )
             self._db.commit()
+        except BaseException:
+            self._db.rollback()
+            raise
 
     # ---- 事件 ----
     def subscribe(self, fn: Callable[[dict], None]) -> Callable[[], None]:
@@ -729,8 +722,16 @@ class Store:
         source: str | None = None,
         since: float | None = None,
         until: float | None = None,
+        include_tools: bool = False,
     ) -> list[dict]:
-        sql = "SELECT * FROM annotations WHERE dpo_eligible=1 AND deleted_at IS NULL"
+        if include_tools:
+            sql = (
+                "SELECT * FROM annotations "
+                "WHERE (dpo_eligible=1 OR json_extract(sample, '$.tool_dpo_eligible')=1) "
+                "AND deleted_at IS NULL"
+            )
+        else:
+            sql = "SELECT * FROM annotations WHERE dpo_eligible=1 AND deleted_at IS NULL"
         args: list[Any] = []
         for col, val in (
             ("agent_id", agent_id),
@@ -888,6 +889,83 @@ class Store:
             ).fetchall()
         return {str(r[0]) for r in rows}
 
+    def claim_draft_for_send(self, draft_id: str, contact_id: str) -> dict | None:
+        now = time.time()
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE ai_drafts SET status='sending', updated_at=? "
+                "WHERE id=? AND contact_id=? AND consumed_at IS NULL AND status='open'",
+                (now, draft_id, contact_id),
+            )
+            if cur.rowcount != 1:
+                self._db.commit()
+                return None
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row) if row else None
+
+    def finalize_draft_sent(self, draft_id: str, contact_id: str) -> dict | None:
+        now = time.time()
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE ai_drafts SET status='sent', consumed_at=?, updated_at=? "
+                "WHERE id=? AND contact_id=? AND status='sending'",
+                (now, now, draft_id, contact_id),
+            )
+            if cur.rowcount != 1:
+                self._db.commit()
+                return None
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(row) if row else None
+
+    def reopen_draft(
+        self,
+        draft_id: str,
+        contact_id: str,
+        *,
+        completed_action_ids: Iterable[str] = (),
+    ) -> dict | None:
+        now = time.time()
+        done_ids = {str(x) for x in (completed_action_ids or ()) if str(x)}
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM ai_drafts WHERE id=? AND contact_id=? AND status='sending'",
+                (draft_id, contact_id),
+            ).fetchone()
+            if row is None:
+                return None
+            draft = self._draft_row(row)
+            remaining_actions = [
+                a for a in (draft.get("pending_actions") or [])
+                if not (isinstance(a, dict) and str(a.get("id") or "") in done_ids)
+            ]
+            self._db.execute(
+                "UPDATE ai_drafts SET status='open', consumed_at=NULL, pending_actions=?, updated_at=? "
+                "WHERE id=? AND contact_id=? AND status='sending'",
+                (json.dumps(remaining_actions, ensure_ascii=False), now, draft_id, contact_id),
+            )
+            self._db.commit()
+            updated = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
+        return self._draft_row(updated) if updated else None
+
+    def supersede_open_drafts(self, contact_id: str) -> list[str]:
+        now = time.time()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL AND status='open'",
+                (contact_id,),
+            ).fetchall()
+            ids = [str(r["id"]) for r in rows]
+            if ids:
+                self._db.execute(
+                    "UPDATE ai_drafts SET status='superseded', consumed_at=?, updated_at=? "
+                    "WHERE contact_id=? AND consumed_at IS NULL AND status='open'",
+                    (now, now, contact_id),
+                )
+                self._db.commit()
+        return ids
+
     def consume_draft(self, draft_id: str, contact_id: str, *, status: str = "sent") -> dict | None:
         now = time.time()
         with self._lock:
@@ -902,6 +980,84 @@ class Store:
             self._db.commit()
             row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
         return self._draft_row(row) if row else None
+
+    def transition_draft_retry(
+        self,
+        parent_draft_id: str,
+        contact_id: str,
+        *,
+        reason: str,
+        rejected_action_ids: list[str] | None,
+        new_draft_id: str,
+        text: str,
+        sample: dict[str, Any],
+        last_customer_id: int | None,
+        meta: dict[str, Any] | None,
+        tool_trace: list[dict[str, Any]] | None,
+        pending_actions: list[dict[str, Any]] | None,
+        turn_id: str | None,
+        trajectory: list[dict[str, Any]] | None,
+        expected_turn_version: int | None = None,
+    ) -> tuple[dict, dict] | None:
+        """原子完成拒稿重试迁移：校验 turn_version 与父稿 open 状态 -> 父稿标 rejected -> 插入子稿，任一步失败整体回滚。"""
+        now = time.time()
+        rej_ids = [str(x) for x in (rejected_action_ids or []) if str(x)]
+        with self._lock:
+            if expected_turn_version is not None and self.turn_version(contact_id) != expected_turn_version:
+                return None
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                if expected_turn_version is not None and self.turn_version(contact_id) != expected_turn_version:
+                    self._db.rollback()
+                    return None
+                parent_row = self._db.execute(
+                    "SELECT * FROM ai_drafts WHERE id=? AND contact_id=? AND consumed_at IS NULL AND status='open'",
+                    (parent_draft_id, contact_id),
+                ).fetchone()
+                if parent_row is None:
+                    self._db.rollback()
+                    return None
+                parent = self._draft_row(parent_row)
+                cur = self._db.execute(
+                    "UPDATE ai_drafts SET consumed_at=?, status='rejected', reject_reason=?, rejected_action_ids=?, updated_at=? "
+                    "WHERE id=? AND contact_id=? AND consumed_at IS NULL AND status='open'",
+                    (now, str(reason or "").strip(), json.dumps(rej_ids, ensure_ascii=False), now, parent_draft_id, contact_id),
+                )
+                if cur.rowcount != 1:
+                    self._db.rollback()
+                    return None
+                root_draft_id = parent.get("root_draft_id") or parent_draft_id
+                attempt = int(parent.get("attempt") or 1) + 1
+                self._db.execute(
+                    """INSERT INTO ai_drafts(
+                        id, contact_id, text, sample, last_customer_id, meta,
+                        status, tool_trace, pending_actions, turn_id,
+                        parent_draft_id, root_draft_id, reject_reason, rejected_action_ids, attempt, trajectory,
+                        created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,'open',?,?,?,?,?,'','[]',?,?,?,?)""",
+                    (
+                        new_draft_id, contact_id, text,
+                        json.dumps(sample, ensure_ascii=False),
+                        last_customer_id,
+                        json.dumps(meta or {}, ensure_ascii=False),
+                        json.dumps(tool_trace or [], ensure_ascii=False),
+                        json.dumps(pending_actions or [], ensure_ascii=False),
+                        turn_id,
+                        parent_draft_id,
+                        root_draft_id,
+                        attempt,
+                        json.dumps(trajectory or [], ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                self._db.commit()
+                rejected_row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (parent_draft_id,)).fetchone()
+                child_row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (new_draft_id,)).fetchone()
+            except BaseException:
+                self._db.rollback()
+                raise
+        return self._draft_row(rejected_row), self._draft_row(child_row)
 
     def mark_draft_rejected(
         self,
@@ -932,7 +1088,7 @@ class Store:
         seen: set[str] = set()
         cur_id: str | None = draft_id
         with self._lock:
-            while cur_id and cur_id not in seen and len(chain) < 32:
+            while cur_id and cur_id not in seen:
                 seen.add(cur_id)
                 row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (cur_id,)).fetchone()
                 if row is None:
@@ -967,6 +1123,8 @@ class Store:
         d = dict(row)
         d["annotation_ids"] = json.loads(d.get("annotation_ids") or "[]")
         d["counts"] = json.loads(d.get("counts") or "{}")
+        raw_snap = d.get("items_snapshot")
+        d["items_snapshot"] = json.loads(raw_snap) if raw_snap else None
         return d
 
     @staticmethod
@@ -1003,13 +1161,13 @@ class Store:
         return self._dream_run_row(row)
 
     def update_dream_run(self, run_id: int, **fields: Any) -> dict | None:
-        allowed = {"status", "annotation_ids", "counts", "provider", "model", "error", "finished_at"}
+        allowed = {"status", "annotation_ids", "counts", "provider", "model", "error", "items_snapshot", "finished_at"}
         updates: list[str] = []
         args: list[Any] = []
         for key, val in fields.items():
             if key not in allowed:
                 raise ValueError(f"不支持更新 dream_runs 字段：{key}")
-            if key in ("annotation_ids", "counts") and not isinstance(val, str):
+            if key in ("annotation_ids", "counts", "items_snapshot") and val is not None and not isinstance(val, str):
                 val = json.dumps(val, ensure_ascii=False)
             updates.append(f"{key}=?")
             args.append(val)
@@ -1082,14 +1240,23 @@ class Store:
         status: str,
         attribution: dict[str, Any] | None,
         run_id: int,
+        *,
+        expected_revision: int | None = None,
     ) -> dict | None:
         attr_json = json.dumps(attribution, ensure_ascii=False) if attribution is not None else None
+        sql = (
+            "UPDATE annotations SET dream_status=?, attribution=?, dream_run_id=? "
+            "WHERE id=? AND dream_status='leased' AND dream_run_id=?"
+        )
+        args: list[Any] = [status, attr_json, int(run_id), int(annotation_id), int(run_id)]
+        if expected_revision is not None:
+            sql += " AND revision=?"
+            args.append(int(expected_revision))
         with self._lock:
-            self._db.execute(
-                "UPDATE annotations SET dream_status=?, attribution=?, dream_run_id=? WHERE id=?",
-                (status, attr_json, int(run_id), int(annotation_id)),
-            )
+            cur = self._db.execute(sql, args)
             self._db.commit()
+            if cur.rowcount != 1:
+                return None
             row = self._db.execute("SELECT * FROM annotations WHERE id=?", (int(annotation_id),)).fetchone()
         return self._annotation_row(row) if row else None
 

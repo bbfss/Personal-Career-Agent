@@ -93,39 +93,26 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const [statusOpen, setStatusOpen] = useState(false);
   const [statusBusy, setStatusBusy] = useState(false);
   const [showRecords, setShowRecords] = useState(false);
-  const [reviewOverlay, setReviewOverlay] = useState(false);
   const [muted, setMuted] = useState(() => isMuted(id));
   const composer = useRef<ComposerActions>(null);
   const draftCardRef = useRef<HTMLDivElement>(null);
 
   const status = contact?.conversation.status ?? "bot";
-  const collabMode = status === "draft" || reviewOverlay;
+  const collabMode = status === "draft";
   const setStatus = async (s: ConvStatus) => {
     if (statusBusy) return;
     setStatusBusy(true);
     try {
       await applyStatus(s);
-      if (s === "bot" || s === "draft") setReviewOverlay(false);
     }
     catch (e) { toast(errText(e), "error"); }
     finally { setStatusBusy(false); }
-  };
-  const toggleCollabMode = () => {
-    if (!contact || statusBusy) return;
-    if (status === "bot") {
-      setReviewOverlay(false);
-      void setStatus("draft");
-    } else if (status === "draft") {
-      setReviewOverlay(false);
-      void setStatus("bot");
-    } else {
-      setReviewOverlay((v) => !v);
-    }
   };
   const name = String(contact?.meta.name ?? fallbackName ?? id);
   const owner = resolveAgent(agents, contact?.conversation.agent_id);
   const channel = contact?.conversation.channel;
   const openHandoffs = contact?.handoffs ?? [];
+  const isCollab = collabMode && !openHandoffs.length;
   const statusLabel = openHandoffs.length ? "待人工" : STATUS_LABEL[status];
   const openProfile = () => {
     if (!profileOpen) setProfileOpen(true);
@@ -139,6 +126,17 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
     (d: ActiveDraft | null) => {
       setContact((c) => (c ? { ...c, active_draft: d } : c));
       emit({ type: "draft", contact_id: id, draft: d });
+    },
+    [id, setContact],
+  );
+  const clearActiveDraft = useCallback(
+    (clearedId: string) => {
+      setContact((c) => {
+        if (!c) return c;
+        if (c.active_draft && c.active_draft.id !== clearedId) return c;
+        return { ...c, active_draft: null };
+      });
+      emit({ type: "draft", contact_id: id, draft: null, cleared_id: clearedId });
     },
     [id, setContact],
   );
@@ -214,16 +212,31 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
             </Popover>
           </div>
           <div className="relative shrink-0">
-            <div className="flex items-center rounded-md border border-line">
-              <button type="button" className="icon-btn w-7 rounded-r-none border-r border-line" disabled={!contact || statusBusy}
+            <div className={cx("flex items-center rounded-md border transition-colors", isCollab ? "border-primary/40 bg-primary-soft/50" : "border-line")}>
+              <button type="button" className={cx("icon-btn w-7 rounded-r-none border-r", isCollab ? "border-primary/25" : "border-line")} disabled={!contact || statusBusy}
                 aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
                 onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
                 <Check aria-hidden className="h-3.5 w-3.5" />
               </button>
-              <button type="button" className="btn-ghost chat-status rounded-l-none px-2" aria-expanded={statusOpen} aria-haspopup="menu"
-                aria-label={`会话状态，当前${statusLabel}`} onClick={() => setStatusOpen((v) => !v)} disabled={!contact || statusBusy}>
-                <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", status === "human" ? "bg-warn" : status === "resolved" ? "bg-ok" : "bg-primary")} />
-                <span className="chat-status-label">{statusLabel}</span><ChevronDown className="h-3 w-3" />
+              <button
+                type="button"
+                className={cx(
+                  "btn-ghost chat-status rounded-l-none px-2",
+                  isCollab && "text-primary hover:bg-primary-soft hover:text-primary",
+                )}
+                aria-expanded={statusOpen}
+                aria-haspopup="menu"
+                aria-label={`会话状态，当前${statusLabel}`}
+                onClick={() => setStatusOpen((v) => !v)}
+                disabled={!contact || statusBusy}
+              >
+                {isCollab ? (
+                  <Handshake className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
+                ) : (
+                  <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", openHandoffs.length || status === "human" ? "bg-warn" : status === "resolved" ? "bg-ok" : "bg-primary")} />
+                )}
+                <span className="chat-status-label">{statusLabel}</span>
+                <ChevronDown className="h-3 w-3 shrink-0" aria-hidden />
               </button>
             </div>
             <Popover open={statusOpen} onClose={() => setStatusOpen(false)} className="right-0 top-full w-44">
@@ -231,43 +244,34 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
                 <button key={key} className="popover-action" role="menuitemradio" aria-checked={status === key && !openHandoffs.length} tabIndex={-1}
                   onClick={() => { setStatusOpen(false); void setStatus(key); }}>
                   <span className="flex-1">{label}</span>
-                  {status === key && !openHandoffs.length && <Check className="h-3.5 w-3.5 text-primary" />}
+                  {status === key && !openHandoffs.length && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
                 </button>
               ))}
               {!openHandoffs.length && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void queueForHuman(); }}>待人工</button>}
               <div className="my-1 border-t border-line" />
-              <button className="popover-action" role="menuitemcheckbox" tabIndex={-1} aria-checked={showRecords || collabMode} onClick={() => { setShowRecords(!showRecords); setStatusOpen(false); }}>
-                {showRecords ? "隐藏插件记录" : "显示插件记录"}
+              <button
+                className="popover-action"
+                role="menuitemcheckbox"
+                tabIndex={-1}
+                aria-checked={showRecords || collabMode}
+                disabled={collabMode}
+                onClick={() => { setShowRecords((v) => !v); setStatusOpen(false); }}
+              >
+                <span className="flex-1">显示插件记录</span>
+                {(showRecords || collabMode) && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
               </button>
               <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => {
                 muteConversation(id, !muted);
                 setMuted(!muted);
                 setStatusOpen(false);
-              }}>{muted ? <BellOff className="h-4 w-4" /> : <Bell className="h-4 w-4" />}{muted ? "取消静音" : "静音会话"}</button>
-              <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" />导出会话</a>
+              }}>{muted ? <BellOff className="h-4 w-4" aria-hidden /> : <Bell className="h-4 w-4" aria-hidden />}{muted ? "取消静音" : "静音会话"}</button>
+              <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
             </Popover>
           </div>
           <button ref={profileToggle} className="icon-btn shrink-0" onClick={() => setProfileOpen(!profileOpen)}
             aria-label={profileOpen ? "收起骑手档案" : "展开骑手档案"} aria-expanded={profileOpen} title="骑手档案"
             aria-controls={docked && profileOpen ? profileId : undefined} aria-haspopup={docked ? undefined : "dialog"}>
             {profileOpen ? <PanelRightClose className="h-[18px] w-[18px]" /> : <PanelRightOpen className="h-[18px] w-[18px]" />}
-          </button>
-          <button
-            type="button"
-            aria-pressed={collabMode}
-            disabled={!contact || statusBusy}
-            onClick={toggleCollabMode}
-            aria-label={collabMode ? "退出人机交互模式" : "开启人机交互模式"}
-            title={collabMode ? "人机交互模式已开启" : "开启人机交互模式"}
-            className={cx(
-              "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[12.5px] font-medium transition-colors disabled:opacity-50",
-              collabMode
-                ? "border-primary bg-primary-soft text-primary"
-                : "border-line bg-panel text-muted hover:bg-hover hover:text-fg",
-            )}
-          >
-            <Handshake className="h-4 w-4 shrink-0" aria-hidden />
-            <span className="hidden sm:inline">人机交互</span>
           </button>
         </header>
 
@@ -283,7 +287,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
             draft={contact.active_draft}
             ownerName={owner?.name}
             cardRef={draftCardRef}
-            onCleared={() => setActiveDraft(null)}
+            onCleared={clearActiveDraft}
             onRegenerated={setActiveDraft}
           />
         )}
@@ -465,7 +469,7 @@ function Thread({
     displayTools || m.kind !== "event" || m.meta?.event !== "tool"
   )), [msgs, displayTools]);
 
-  // 将历史工具事件映射到对应 AI 轮次及步骤序号，供人机交互模式下直接对每条工具卡片标错
+  // 将历史工具事件映射到对应 AI 轮次及步骤序号：带 turn_id 时仅精确匹配，无 turn_id 的历史事件按后端边界绑定
   const toolTurnMap = useMemo(() => {
     const map = new Map<number, { anchorMid: number; stepIndex: number; toolName: string }>();
     const all = msgs ?? [];
@@ -479,11 +483,26 @@ function Thread({
       if (m.role === "human" && m.meta?.draft_id) {
         const ann = byMessageId.get(m.id);
         if (ann?.source === "draft_edit") {
-          const dtid = typeof m.meta?.turn_id === "string" ? m.meta.turn_id.trim() : "";
-          if (dtid && !anchorByTurn.has(dtid)) anchorByTurn.set(dtid, m.id);
+          if (tid && !anchorByTurn.has(tid)) anchorByTurn.set(tid, m.id);
+          const did = typeof m.meta.draft_id === "string" ? m.meta.draft_id.trim() : "";
+          if (did && !anchorByTurn.has(`draft:${did}`)) anchorByTurn.set(`draft:${did}`, m.id);
         }
       }
     }
+    const isLegacyBoundary = (x: Message) => {
+      if (x.role === "customer" || x.role === "human") return true;
+      if (x.role === "system" && x.kind === "event" && x.meta?.event === "handoff") return true;
+      if (x.role === "agent" && typeof x.meta?.turn_id === "string" && x.meta.turn_id.trim()) return true;
+      return false;
+    };
+    const firstLegacyAnchorFrom = (idx: number) => {
+      let anchor = all[idx].id;
+      for (let k = idx - 1; k >= 0; k--) {
+        if (isLegacyBoundary(all[k])) break;
+        if (all[k].kind === "text" && all[k].role === "agent") anchor = all[k].id;
+      }
+      return anchor;
+    };
     const stepByTurn = new Map<string, number>();
     for (let i = 0; i < all.length; i++) {
       const m = all[i];
@@ -491,14 +510,24 @@ function Thread({
       const toolName = String(m.meta?.name || "").trim();
       if (!toolName) continue;
       const tid = typeof m.meta?.turn_id === "string" ? m.meta.turn_id.trim() : "";
-      let anchorMid = tid ? anchorByTurn.get(tid) : undefined;
-      if (anchorMid === undefined) {
+      let anchorMid: number | undefined;
+      if (tid) {
+        anchorMid = anchorByTurn.get(tid);
+      } else {
         for (let j = i + 1; j < all.length; j++) {
-          const next = all[j];
-          if (next.role === "customer") break;
-          if (next.kind === "text" && (next.role === "agent" || (next.role === "human" && byMessageId.get(next.id)?.source === "draft_edit"))) {
-            anchorMid = next.id;
+          if (isLegacyBoundary(all[j])) break;
+          if (all[j].kind === "text" && all[j].role === "agent") {
+            anchorMid = firstLegacyAnchorFrom(j);
             break;
+          }
+        }
+        if (anchorMid === undefined) {
+          for (let j = i - 1; j >= 0; j--) {
+            if (isLegacyBoundary(all[j])) break;
+            if (all[j].kind === "text" && all[j].role === "agent") {
+              anchorMid = firstLegacyAnchorFrom(j);
+              break;
+            }
           }
         }
       }
@@ -721,7 +750,6 @@ const MessageRow = memo(function MessageRow({
     return (
       <SystemRow
         m={m}
-        collabMode={collabMode}
         toolBind={toolBind}
         toolFeedback={existingToolFb}
         onToolFeedback={onToolFeedback}
@@ -872,13 +900,11 @@ function FileCard({ m, right }: { m: Message; right: boolean }) {
 
 function SystemRow({
   m,
-  collabMode,
   toolBind,
   toolFeedback,
   onToolFeedback,
 }: {
   m: Message;
-  collabMode?: boolean;
   toolBind?: { anchorMid: number; stepIndex: number; toolName: string };
   toolFeedback?: ToolFeedbackItem;
   onToolFeedback?: (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => Promise<void>;
@@ -897,7 +923,7 @@ function SystemRow({
     return (
       <div className="my-3 flex justify-center">
         <div className="flex max-w-[90%] items-center gap-2 rounded-full bg-hover px-3 py-1 text-2xs text-muted">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
           <span className="shrink-0 whitespace-nowrap font-semibold">已转人工</span>
           {m.meta.reason && <span className="min-w-0 truncate text-fg/80" title={String(m.meta.reason)}>{String(m.meta.reason)}</span>}
           <span className="shrink-0 text-faint">{clock(m.created_at)}</span>
@@ -910,7 +936,7 @@ function SystemRow({
     const toolName = String(m.meta.name ?? "tool");
     const argsObj = (m.meta.arguments && typeof m.meta.arguments === "object" ? m.meta.arguments : {}) as Record<string, unknown>;
     const argsBrief = formatActionArgs(argsObj);
-    const canFlag = Boolean(collabMode && toolBind && onToolFeedback);
+    const canFlag = Boolean(toolBind && onToolFeedback);
 
     const submitFlag = async () => {
       if (!toolBind || !onToolFeedback || !flagReason.trim() || savingFlag) return;
@@ -934,157 +960,116 @@ function SystemRow({
       }
     };
 
-    if (collabMode) {
-      return (
-        <div className="my-1.5 flex justify-end">
-          <div
-            className={cx(
-              "w-full max-w-[78%] rounded-lg border bg-sunken/70 px-2.5 py-1.5 text-2xs sm:max-w-[68%]",
-              toolFeedback ? "border-warn/50 bg-warn-soft/35" : "border-line",
-            )}
-          >
-            <div className="flex flex-wrap items-center gap-1.5">
+    return (
+      <div className="my-1.5 flex justify-end">
+        <div className="w-full max-w-[78%] overflow-hidden rounded-md border border-line bg-panel text-2xs sm:max-w-[68%]">
+          <div className="flex items-center gap-2 px-2.5 py-1.5">
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              aria-expanded={open}
+              className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-fg hover:text-primary"
+            >
+              <ChevronRight className={cx("h-3 w-3 shrink-0 text-faint transition-transform", open && "rotate-90")} aria-hidden />
+              <Wrench className="h-3 w-3 shrink-0 text-faint" aria-hidden />
+              <span className="max-w-[65%] shrink-0 truncate font-mono font-medium">{toolName}</span>
+              {argsBrief && <span className="min-w-0 truncate font-mono text-faint">{argsBrief}</span>}
+            </button>
+            <span className={cx("shrink-0", ok ? "text-faint" : "font-medium text-danger")}>
+              {ok ? "成功" : "失败"}
+            </span>
+            {canFlag && (
               <button
                 type="button"
-                onClick={() => setOpen((v) => !v)}
-                aria-expanded={open}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-mono text-[11.5px] text-fg hover:text-primary"
+                onClick={() => setFlagOpen((v) => !v)}
+                aria-expanded={flagOpen}
+                className={cx(
+                  "shrink-0 rounded px-1.5 py-0.5 transition-colors",
+                  toolFeedback
+                    ? "font-medium text-warn hover:bg-hover"
+                    : "text-muted hover:bg-hover hover:text-fg",
+                )}
               >
-                <ChevronRight className={cx("h-3 w-3 shrink-0 text-faint transition-transform", open && "rotate-90")} />
-                <Wrench className="h-3 w-3 shrink-0 text-muted" />
-                <span className="shrink-0 font-medium">{toolName}</span>
-                {argsBrief && <span className="min-w-0 truncate text-faint">{argsBrief}</span>}
+                {toolFeedback ? "已标错" : "标错"}
               </button>
-              <span className={cx("shrink-0 rounded px-1.5 py-px text-[10.5px] font-medium", ok ? "bg-ok-soft text-ok" : "bg-danger-soft text-danger")}>
-                {ok ? "成功" : "失败"}
-              </span>
-              {canFlag && (
-                <button
-                  type="button"
-                  onClick={() => setFlagOpen((v) => !v)}
-                  className={cx(
-                    "shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors",
-                    toolFeedback
-                      ? "bg-warn-soft text-warn hover:bg-warn/20"
-                      : "text-muted hover:bg-hover hover:text-danger",
-                  )}
-                >
-                  {toolFeedback ? "已标错" : "标错"}
-                </button>
+            )}
+          </div>
+
+          {toolFeedback && !flagOpen && (
+            <div className="border-t border-line px-2.5 py-1 text-warn">
+              <span className="block break-words">{toolFeedback.reason}</span>
+            </div>
+          )}
+
+          {open && (
+            <div className="anim-in border-t border-line bg-sunken/40 px-2.5 py-2">
+              <div className="label mb-0.5">参数</div>
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
+                {JSON.stringify(argsObj, null, 2)}
+              </pre>
+              {(m.meta.result !== undefined || m.meta.error !== undefined) && (
+                <>
+                  <div className="label mb-0.5 mt-2">{m.meta.error !== undefined ? "错误" : "结果"}</div>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
+                    {typeof (m.meta.error ?? m.meta.result) === "string"
+                      ? String(m.meta.error ?? m.meta.result)
+                      : JSON.stringify(m.meta.error ?? m.meta.result, null, 2)}
+                  </pre>
+                </>
               )}
             </div>
+          )}
 
-            {toolFeedback && !flagOpen && (
-              <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-warn">
-                <span className="truncate">{toolFeedback.reason}</span>
-              </div>
-            )}
-
-            {open && (
-              <div className="anim-in mt-1.5 border-t border-line pt-1.5">
-                <div className="label mb-0.5">参数</div>
-                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted">
-                  {JSON.stringify(argsObj, null, 2)}
-                </pre>
-                {(m.meta.result !== undefined || m.meta.error !== undefined) && (
-                  <>
-                    <div className="label mb-0.5 mt-1.5">{m.meta.error !== undefined ? "错误" : "结果"}</div>
-                    <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted">
-                      {typeof (m.meta.error ?? m.meta.result) === "string"
-                        ? String(m.meta.error ?? m.meta.result)
-                        : JSON.stringify(m.meta.error ?? m.meta.result, null, 2)}
-                    </pre>
-                  </>
-                )}
-              </div>
-            )}
-
-            {flagOpen && canFlag && (
-              <div className="anim-in mt-2 flex flex-wrap items-center gap-1.5 border-t border-line pt-2">
-                <input
-                  type="text"
-                  autoFocus
-                  value={flagReason}
-                  onChange={(e) => setFlagReason(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void submitFlag();
-                    } else if (e.key === "Escape") {
-                      setFlagOpen(false);
-                    }
-                  }}
-                  placeholder={`说明 ${toolName} 哪里有误…`}
-                  aria-label={`${toolName} 标错原因`}
-                  className="input h-7 min-w-[160px] flex-1 bg-panel text-[12px]"
-                />
-                {toolFeedback && (
-                  <button
-                    type="button"
-                    disabled={savingFlag}
-                    onClick={() => void removeFlag()}
-                    className="btn-ghost h-7 px-2 text-2xs text-danger"
-                  >
-                    移除
-                  </button>
-                )}
+          {flagOpen && canFlag && (
+            <div className="anim-in flex flex-wrap items-center gap-1.5 border-t border-line px-2.5 py-2">
+              <input
+                type="text"
+                autoFocus
+                value={flagReason}
+                onChange={(e) => setFlagReason(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void submitFlag();
+                  } else if (e.key === "Escape") {
+                    setFlagOpen(false);
+                  }
+                }}
+                placeholder={`说明 ${toolName} 有误之处…`}
+                aria-label={`${toolName} 标错原因`}
+                className="input h-7 min-w-[160px] flex-1 bg-panel text-2xs"
+              />
+              {toolFeedback && (
                 <button
                   type="button"
                   disabled={savingFlag}
-                  onClick={() => setFlagOpen(false)}
-                  className="btn-ghost h-7 px-2 text-2xs"
+                  onClick={() => void removeFlag()}
+                  className="btn-ghost h-7 px-2 text-2xs text-danger hover:text-danger"
                 >
-                  取消
+                  移除
                 </button>
-                <button
-                  type="button"
-                  disabled={savingFlag || !flagReason.trim()}
-                  onClick={() => void submitFlag()}
-                  className="btn-primary h-7 px-2.5 text-2xs"
-                >
-                  {savingFlag && <Spinner className="h-3 w-3" />}
-                  保存
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    return (
-      <div className="my-1 flex flex-col items-center">
-        <button
-          onClick={() => setOpen((v) => !v)}
-          aria-expanded={open}
-          className="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] text-faint hover:bg-hover hover:text-muted"
-        >
-          <ChevronRight className={cx("h-3 w-3 transition-transform", open && "rotate-90")} />
-          <Wrench className="h-3 w-3" />
-          {toolName}
-          {!ok && <span className="text-danger">失败</span>}
-        </button>
-        {open && (
-          <div className="anim-in mt-1 w-full max-w-lg rounded-lg border border-line bg-panel p-2.5 text-2xs">
-            <div className="mb-1 flex items-center gap-2">
-              <span className="label">参数</span>
-              <span className={cx("ml-auto rounded px-1.5 font-medium", ok ? "bg-ok-soft text-ok" : "bg-danger-soft text-danger")}>
-                {ok ? "成功" : "失败"}
-              </span>
+              )}
+              <button
+                type="button"
+                disabled={savingFlag}
+                onClick={() => setFlagOpen(false)}
+                className="btn-ghost h-7 px-2 text-2xs"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={savingFlag || !flagReason.trim()}
+                onClick={() => void submitFlag()}
+                className="btn-primary h-7 px-2.5 text-2xs"
+              >
+                {savingFlag && <Spinner className="h-3 w-3" />}
+                保存
+              </button>
             </div>
-            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted">
-              {JSON.stringify(argsObj, null, 2)}
-            </pre>
-            {(m.meta.result !== undefined || m.meta.error !== undefined) && (
-              <>
-                <div className="label mb-1 mt-2">{m.meta.error !== undefined ? "错误" : "结果"}</div>
-                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted">
-                  {typeof (m.meta.error ?? m.meta.result) === "string" ? String(m.meta.error ?? m.meta.result) : JSON.stringify(m.meta.error ?? m.meta.result, null, 2)}
-                </pre>
-              </>
-            )}
-          </div>
-        )}
+          )}
+        </div>
       </div>
     );
   }
@@ -1105,6 +1090,11 @@ function formatActionArgs(args: Record<string, unknown>): string {
   return text.length > 90 ? `${text.slice(0, 90)}…` : text;
 }
 
+function parseDraftBubbles(d: ActiveDraft): string[] {
+  if (d.bubbles.length) return d.bubbles;
+  return d.text ? d.text.split("<sep>").map((s) => s.trim()).filter(Boolean) : [];
+}
+
 function CollabApprovalCard({
   id,
   draft,
@@ -1117,14 +1107,10 @@ function CollabApprovalCard({
   draft: ActiveDraft;
   ownerName?: string;
   cardRef?: RefObject<HTMLDivElement>;
-  onCleared: () => void;
+  onCleared: (clearedId: string) => void;
   onRegenerated: (d: ActiveDraft | null) => void;
 }) {
-  const origBubbles = useMemo(() => {
-    if (draft.bubbles.length) return draft.bubbles;
-    return draft.text ? draft.text.split("<sep>").map((s) => s.trim()).filter(Boolean) : [];
-  }, [draft.bubbles, draft.text]);
-
+  const origBubbles = useMemo(() => parseDraftBubbles(draft), [draft.bubbles, draft.text]);
   const readonlyTrace = useMemo(
     () => (draft.tool_trace ?? []).filter((ev) => !ev.staged),
     [draft.tool_trace],
@@ -1140,14 +1126,19 @@ function CollabApprovalCard({
   const [traceOpen, setTraceOpen] = useState(false);
   const [busy, setBusy] = useState<null | "send" | "retry" | "regen" | "discard">(null);
 
+  const latestDraftRef = useRef(draft);
+  latestDraftRef.current = draft;
+
   useEffect(() => {
-    setActionDecisions(Object.fromEntries(draft.pending_actions.map((a) => [a.id, "approved" as const])));
+    const d = latestDraftRef.current;
+    const nextOrig = parseDraftBubbles(d);
+    setActionDecisions(Object.fromEntries(d.pending_actions.map((a) => [a.id, "approved" as const])));
     setActionReasons({});
     setReplyRejected(false);
-    setBubbles(origBubbles.length ? origBubbles : [""]);
+    setBubbles(nextOrig.length ? nextOrig : [""]);
     setReplyReason("");
     setTraceOpen(false);
-  }, [draft.id, origBubbles, draft.pending_actions]);
+  }, [draft.id]);
 
   const approvedIds = useMemo(
     () => draft.pending_actions.filter((a) => actionDecisions[a.id] !== "rejected").map((a) => a.id),
@@ -1168,7 +1159,11 @@ function CollabApprovalCard({
     const orig = origBubbles.join("<sep>").replace(/\s+/g, "");
     return cur !== orig;
   }, [replyRejected, activeBubbles, origBubbles]);
-  const canSend = !busy && (activeBubbles.length > 0 || approvedIds.length > 0);
+  const hasReply = origBubbles.length > 0;
+  const hasAnyRejection = replyRejected || rejectedActionIds.length > 0;
+  const canSend = !busy
+    && (activeBubbles.length > 0 || approvedIds.length > 0)
+    && (!replyRejected || isTextEdited);
 
   const combinedRetryReason = useMemo(() => {
     const parts: string[] = [];
@@ -1178,9 +1173,9 @@ function CollabApprovalCard({
         if (r) parts.push(`[${act.name}] ${r}`);
       }
     }
-    if (replyReason.trim()) parts.push(replyReason.trim());
+    if (replyRejected && replyReason.trim()) parts.push(replyReason.trim());
     return parts.join("；");
-  }, [draft.pending_actions, actionDecisions, actionReasons, replyReason]);
+  }, [draft.pending_actions, actionDecisions, actionReasons, replyRejected, replyReason]);
 
   const send = async () => {
     if (!canSend) return;
@@ -1193,13 +1188,28 @@ function CollabApprovalCard({
     try {
       const res = await api.sendDraft(id, draft.id, {
         bubbles: activeBubbles,
-        comment: replyReason.trim(),
+        comment: replyRejected ? replyReason.trim() : "",
         approved_action_ids: approvedIds,
         ...(Object.keys(rejReasonMap).length ? { rejected_action_reasons: rejReasonMap } : {}),
       });
       for (const m of res.messages ?? []) emit({ type: "message", message: m });
       if (res.annotation) emit({ type: "annotation", contact_id: id, annotation: res.annotation });
-      onCleared();
+      const failedActions = (res.action_results ?? []).filter((r) => r && r.ok === false);
+      if (failedActions.length > 0) {
+        const detail = failedActions
+          .map((r) => {
+            const tool = typeof r.name === "string" && r.name ? r.name : "工具";
+            const msg = typeof r.error === "string" && r.error.trim() ? `（${r.error.trim()}）` : "";
+            return `${tool}${msg}`;
+          })
+          .join("、");
+        toast(`部分操作执行失败：${detail}`, "error");
+      }
+      if (res.draft) {
+        onRegenerated(res.draft);
+      } else {
+        onCleared(draft.id);
+      }
     } catch (e) {
       toast(`发送失败：${errText(e)}`, "error");
     } finally {
@@ -1207,17 +1217,20 @@ function CollabApprovalCard({
     }
   };
 
-  const retryWithFeedback = async (explicitReason?: string, extraRejectedIds?: string[]) => {
-    const reason = (explicitReason ?? combinedRetryReason).trim();
+  const retryWithFeedback = async () => {
+    const reason = combinedRetryReason.trim();
     if (!reason || busy) return;
     setBusy("retry");
-    const ids = [...new Set([...rejectedActionIds, ...(extraRejectedIds ?? [])])];
     try {
       const res = await api.retryDraft(id, draft.id, {
         reason,
-        rejected_action_ids: ids,
+        rejected_action_ids: rejectedActionIds,
       });
-      onRegenerated(res.draft ?? null);
+      if (res.draft) {
+        onRegenerated(res.draft);
+      } else {
+        toast("重试未生成新方案", "error");
+      }
     } catch (e) {
       toast(`重试失败：${errText(e)}`, "error");
     } finally {
@@ -1230,7 +1243,11 @@ function CollabApprovalCard({
     setBusy("regen");
     try {
       const res = await api.agentDraft(id);
-      onRegenerated(res.draft_obj ?? null);
+      if (res.draft_obj) {
+        onRegenerated(res.draft_obj);
+      } else {
+        toast("未生成新的待审批方案", "error");
+      }
     } catch (e) {
       toast(`生成失败：${errText(e)}`, "error");
     } finally {
@@ -1244,7 +1261,7 @@ function CollabApprovalCard({
     try {
       const res = await api.discardDraft(id, draft.id, combinedRetryReason || undefined);
       if (res.annotation) emit({ type: "annotation", contact_id: id, annotation: res.annotation });
-      onCleared();
+      onCleared(draft.id);
     } catch (e) {
       toast(`操作失败：${errText(e)}`, "error");
     } finally {
@@ -1252,8 +1269,20 @@ function CollabApprovalCard({
     }
   };
 
+  const onReasonKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (combinedRetryReason && !busy) void retryWithFeedback();
+    }
+  };
+
   const onKeyDown = (e: React.KeyboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("[data-reason-input]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+      if (!canSend) return;
       e.preventDefault();
       void send();
     }
@@ -1265,26 +1294,26 @@ function CollabApprovalCard({
 
   return (
     <div ref={cardRef} onKeyDown={onKeyDown} className="shrink-0 bg-panel px-3 pt-2 sm:px-6" role="region" aria-label="人机交互审批">
-      <div className="anim-in mx-auto max-w-[760px] overflow-hidden rounded-xl border border-primary/35 bg-panel">
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-primary-soft/45 px-3 py-1.5">
+      <div className="anim-in mx-auto max-w-[760px] overflow-hidden rounded-lg border border-line bg-panel">
+        <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
           <Handshake className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
-          <span className="text-[12.5px] font-semibold text-fg">待审批</span>
-          {ownerName && <span className="text-2xs text-muted">· {ownerName}</span>}
-          {(draft.attempt ?? 1) > 1 && <span className="pill pill-blue">第 {draft.attempt} 版</span>}
-          {draft.stale && <span className="pill pill-warn">有新消息</span>}
-          {readonlyTrace.length > 0 && (
-            <button
-              type="button"
-              aria-expanded={traceOpen}
-              onClick={() => setTraceOpen((v) => !v)}
-              className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-2xs text-muted hover:bg-hover hover:text-fg"
-            >
-              <Wrench className="h-3 w-3" aria-hidden />
-              已查工具 {readonlyTrace.length}
-              <ChevronDown className={cx("h-3 w-3 transition-transform", traceOpen && "rotate-180")} aria-hidden />
-            </button>
-          )}
-          <div className="ml-auto flex items-center gap-0.5">
+          <span className="text-[13px] font-medium text-fg">待审批</span>
+          {ownerName && <span className="text-2xs text-muted">{ownerName}</span>}
+          {(draft.attempt ?? 1) > 1 && <span className="text-2xs tabular-nums text-primary">第 {draft.attempt} 版</span>}
+          {draft.stale && <span className="text-2xs font-medium text-warn">有新消息</span>}
+          <div className="ml-auto flex items-center gap-1">
+            {readonlyTrace.length > 0 && (
+              <button
+                type="button"
+                aria-expanded={traceOpen}
+                onClick={() => setTraceOpen((v) => !v)}
+                className="btn-ghost h-6 gap-1 px-1.5 text-2xs"
+              >
+                <Wrench className="h-3 w-3" aria-hidden />
+                已查工具 <span className="tabular-nums">{readonlyTrace.length}</span>
+                <ChevronDown className={cx("h-3 w-3 transition-transform", traceOpen && "rotate-180")} aria-hidden />
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn h-6 w-6"
@@ -1293,169 +1322,131 @@ function CollabApprovalCard({
               disabled={!!busy}
               onClick={() => void regen()}
             >
-              {busy === "regen" ? <Spinner className="h-3 w-3" /> : <RotateCcw className="h-3.5 w-3.5" />}
+              {busy === "regen" ? <Spinner className="h-3 w-3" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
             </button>
             <button
               type="button"
               className="icon-btn h-6 w-6"
-              aria-label="放弃"
-              title="放弃"
+              aria-label="放弃草稿"
+              title="放弃草稿"
               disabled={!!busy}
               onClick={() => void discard()}
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-3.5 w-3.5" aria-hidden />
             </button>
           </div>
         </div>
 
         {lastPriorReason && (
-          <div className="border-b border-line bg-sunken/60 px-3 py-1 text-2xs text-muted">
+          <div className="border-t border-line bg-sunken/50 px-3.5 py-1.5 text-2xs text-muted">
             上次驳回：{lastPriorReason.reason}
           </div>
         )}
 
         {traceOpen && readonlyTrace.length > 0 && (
-          <ul className="max-h-36 space-y-1.5 overflow-y-auto border-b border-line bg-sunken px-3 py-2 text-2xs" aria-label="只读工具记录">
+          <ul className="max-h-36 divide-y divide-line overflow-y-auto border-t border-line bg-sunken/40 text-2xs" aria-label="只读工具记录">
             {readonlyTrace.map((ev, idx) => (
-              <li key={idx} className="rounded border border-line bg-panel px-2 py-1.5">
-                <div className="flex items-center gap-1.5 font-mono">
-                  <span className="font-medium text-fg">{ev.name}</span>
-                  <span className={cx("pill", ev.ok ? "pill-ok" : "pill-red")}>{ev.ok ? "已查询" : "失败"}</span>
+              <li key={idx} className="px-3.5 py-2">
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 font-mono font-medium text-fg">{ev.name}</span>
+                  {Object.keys(ev.arguments ?? {}).length > 0 && (
+                    <span className="min-w-0 flex-1 truncate font-mono text-faint">{formatActionArgs(ev.arguments)}</span>
+                  )}
+                  <span className={cx("ml-auto shrink-0", ev.ok ? "text-faint" : "font-medium text-danger")}>
+                    {ev.ok ? "已查询" : "失败"}
+                  </span>
                 </div>
-                {Object.keys(ev.arguments ?? {}).length > 0 && (
-                  <div className="mt-1 truncate font-mono text-[11px] text-faint">{formatActionArgs(ev.arguments)}</div>
-                )}
                 {ev.result !== undefined && ev.result !== null && (
-                  <div className="mt-0.5 line-clamp-2 break-all text-muted">{typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result)}</div>
+                  <div className="mt-0.5 line-clamp-2 break-all text-muted">
+                    {typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result)}
+                  </div>
                 )}
               </li>
             ))}
           </ul>
         )}
 
-        <div className="space-y-2.5 p-3">
-          {draft.pending_actions.length > 0 && (
-            <div className="space-y-1.5">
-              {draft.pending_actions.map((act) => {
-                const rejected = actionDecisions[act.id] === "rejected";
-                const reasonVal = actionReasons[act.id] ?? "";
-                return (
-                  <div
-                    key={act.id}
-                    className={cx(
-                      "rounded-lg border px-2.5 py-2",
-                      rejected ? "border-danger/40 bg-danger-soft/30" : "border-line bg-sunken/60",
-                    )}
-                  >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Wrench className={cx("h-3.5 w-3.5 shrink-0", rejected ? "text-danger" : "text-primary")} aria-hidden />
-                      <span className="font-mono text-[12.5px] font-medium text-fg">{act.name}</span>
+        {draft.pending_actions.length > 0 && (
+          <ul className="divide-y divide-line border-t border-line" aria-label="待审批写操作">
+            {draft.pending_actions.map((act) => {
+              const rejected = actionDecisions[act.id] === "rejected";
+              const reasonVal = actionReasons[act.id] ?? "";
+              return (
+                <li key={act.id} className="px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <Wrench className={cx("h-3.5 w-3.5 shrink-0", rejected ? "text-danger" : "text-muted")} aria-hidden />
+                      <span className={cx("max-w-[65%] shrink-0 truncate font-mono text-[12.5px] font-medium", rejected ? "text-muted line-through" : "text-fg")}>
+                        {act.name}
+                      </span>
                       {Object.keys(act.arguments ?? {}).length > 0 && (
                         <span className="min-w-0 flex-1 truncate font-mono text-2xs text-muted" title={JSON.stringify(act.arguments)}>
                           {formatActionArgs(act.arguments)}
                         </span>
                       )}
-                      <div className="ml-auto flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          disabled={!!busy}
-                          aria-pressed={!rejected}
-                          onClick={() => setActionDecisions((prev) => ({ ...prev, [act.id]: "approved" }))}
-                          className={cx(
-                            "inline-flex h-6 items-center gap-1 rounded px-2 text-2xs font-medium transition-colors",
-                            !rejected
-                              ? "bg-ok-soft text-ok"
-                              : "border border-line bg-panel text-muted hover:text-fg",
-                          )}
-                        >
-                          <Check className="h-3 w-3" />
-                          同意
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!!busy}
-                          aria-pressed={rejected}
-                          onClick={() => setActionDecisions((prev) => ({ ...prev, [act.id]: "rejected" }))}
-                          className={cx(
-                            "inline-flex h-6 items-center gap-1 rounded px-2 text-2xs font-medium transition-colors",
-                            rejected
-                              ? "bg-danger-soft text-danger"
-                              : "border border-line bg-panel text-muted hover:text-danger",
-                          )}
-                        >
-                          <X className="h-3 w-3" />
-                          拒绝
-                        </button>
-                      </div>
                     </div>
-                    {rejected && (
-                      <div className="anim-in mt-2 flex flex-wrap items-center gap-1.5 border-t border-danger/20 pt-2">
-                        <input
-                          type="text"
-                          autoFocus
-                          value={reasonVal}
-                          onChange={(e) => setActionReasons((prev) => ({ ...prev, [act.id]: e.target.value }))}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.nativeEvent.isComposing && reasonVal.trim()) {
-                              e.preventDefault();
-                              void retryWithFeedback(`[${act.name}] ${reasonVal.trim()}`, [act.id]);
-                            }
-                          }}
-                          placeholder={`填写拒绝 ${act.name} 的原因…`}
-                          aria-label={`拒绝 ${act.name} 的原因`}
-                          className="input h-7 min-w-[160px] flex-1 bg-panel text-[12.5px]"
-                        />
-                        <button
-                          type="button"
-                          disabled={!!busy || !reasonVal.trim()}
-                          onClick={() => void retryWithFeedback(`[${act.name}] ${reasonVal.trim()}`, [act.id])}
-                          className="btn-outline h-7 px-2.5 text-2xs"
-                        >
-                          {busy === "retry" && <Spinner className="h-3 w-3" />}
-                          按原因重试
-                        </button>
-                      </div>
-                    )}
+                    <div className="ml-auto flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={!!busy}
+                        aria-pressed={!rejected}
+                        onClick={() => setActionDecisions((prev) => ({ ...prev, [act.id]: "approved" }))}
+                        className={cx(
+                          "inline-flex h-6 items-center gap-1 rounded px-2 text-2xs font-medium transition-colors disabled:opacity-50",
+                          !rejected ? "bg-ok-soft text-ok" : "text-muted hover:bg-hover hover:text-fg",
+                        )}
+                      >
+                        <Check className="h-3 w-3" aria-hidden />
+                        同意
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!!busy}
+                        aria-pressed={rejected}
+                        onClick={() => setActionDecisions((prev) => ({ ...prev, [act.id]: "rejected" }))}
+                        className={cx(
+                          "inline-flex h-6 items-center gap-1 rounded px-2 text-2xs font-medium transition-colors disabled:opacity-50",
+                          rejected ? "bg-danger-soft text-danger" : "text-muted hover:bg-hover hover:text-danger",
+                        )}
+                      >
+                        <X className="h-3 w-3" aria-hidden />
+                        拒绝
+                      </button>
+                    </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                  {rejected && (
+                    <div className="anim-in mt-2">
+                      <input
+                        type="text"
+                        autoFocus
+                        data-reason-input="true"
+                        value={reasonVal}
+                        onChange={(e) => setActionReasons((prev) => ({ ...prev, [act.id]: e.target.value }))}
+                        onKeyDown={onReasonKeyDown}
+                        placeholder={`拒绝 ${act.name} 的原因…`}
+                        aria-label={`拒绝 ${act.name} 的原因`}
+                        className="input h-8 bg-panel text-[13px]"
+                      />
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
 
-          {(origBubbles.length > 0 || replyRejected) ? (
-            !replyRejected ? (
+        {(hasReply || replyRejected) && (
+          <div className="border-t border-line px-3.5 py-3">
+            {!replyRejected ? (
               <div className="space-y-2">
-                <div className="space-y-1.5 rounded-lg border border-line bg-sunken/50 px-3 py-2">
-                  {origBubbles.map((b, idx) => (
-                    <p key={idx} className="whitespace-pre-wrap break-words text-[14px] leading-relaxed text-fg">
-                      {b}
-                    </p>
-                  ))}
-                </div>
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    className="btn-outline h-8 px-3 text-[12.5px] text-danger hover:border-danger/40 hover:bg-danger-soft/50"
-                    disabled={!!busy}
-                    onClick={() => setReplyRejected(true)}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                    拒绝
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-primary h-8 px-3 text-[12.5px]"
-                    disabled={!canSend}
-                    title="⌘/Ctrl+Enter 发送"
-                    onClick={() => void send()}
-                  >
-                    {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" />}
-                    {rejectedActionIds.length > 0 ? "确认发送" : "同意发送"}
-                  </button>
-                </div>
+                {origBubbles.map((b, idx) => (
+                  <p key={idx} className="whitespace-pre-wrap break-words text-[14px] leading-[22px] text-fg">
+                    {b}
+                  </p>
+                ))}
               </div>
             ) : (
-              <div className="anim-in space-y-2 rounded-lg border border-danger/35 bg-danger-soft/15 p-2.5">
+              <div className="anim-in space-y-2.5">
                 <div className="space-y-1.5">
                   {bubbles.map((text, idx) => (
                     <div key={idx} className="flex items-start gap-1">
@@ -1464,9 +1455,9 @@ function CollabApprovalCard({
                         rows={Math.min(5, Math.max(1, text.split("\n").length))}
                         value={text}
                         onChange={(e) => setBubbles((prev) => prev.map((x, i) => (i === idx ? e.target.value : x)))}
-                        placeholder="输入你希望发送的回复…"
+                        placeholder="输入改写后的回复…"
                         aria-label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "改写回复内容"}
-                        className="block w-full resize-y rounded-md border border-line bg-panel px-2.5 py-1.5 text-[14px] leading-relaxed text-fg outline-none placeholder:text-faint focus:border-primary/60 focus:ring-2 focus:ring-primary/15"
+                        className="block w-full resize-y rounded-md border border-line bg-panel px-2.5 py-1.5 text-[14px] leading-[22px] text-fg outline-none placeholder:text-faint focus:border-primary/60 focus:ring-2 focus:ring-primary/15"
                       />
                       {bubbles.length > 1 && (
                         <button
@@ -1475,19 +1466,19 @@ function CollabApprovalCard({
                           aria-label={`删除第 ${idx + 1} 条气泡`}
                           onClick={() => setBubbles((prev) => prev.filter((_, i) => i !== idx))}
                         >
-                          <X className="h-3.5 w-3.5" />
+                          <X className="h-3.5 w-3.5" aria-hidden />
                         </button>
                       )}
                     </div>
                   ))}
-                  <div className="flex items-center gap-3 text-2xs text-muted">
+                  <div className="flex flex-wrap items-center gap-3 text-2xs text-muted">
                     <button
                       type="button"
                       className="inline-flex items-center gap-1 hover:text-fg"
                       onClick={() => setBubbles((prev) => [...prev, ""])}
                     >
-                      <Plus className="h-3 w-3" />
-                      加一条气泡
+                      <Plus className="h-3 w-3" aria-hidden />
+                      气泡
                     </button>
                     <button
                       type="button"
@@ -1502,7 +1493,7 @@ function CollabApprovalCard({
                         className="hover:text-fg"
                         onClick={() => setBubbles(origBubbles.length ? origBubbles : [""])}
                       >
-                        还原原稿
+                        还原
                       </button>
                     )}
                     <button
@@ -1517,70 +1508,81 @@ function CollabApprovalCard({
 
                 <input
                   type="text"
+                  data-reason-input="true"
                   value={replyReason}
                   onChange={(e) => setReplyReason(e.target.value)}
-                  placeholder="拒绝原因 / 批注（让 AI 重试必填，改稿发送选填）"
-                  aria-label="拒绝原因"
+                  onKeyDown={onReasonKeyDown}
+                  placeholder="拒绝原因（重试必填，改稿选填）"
+                  aria-label="拒绝原因或批注"
                   className="input h-8 bg-panel text-[13px]"
                 />
-
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    className="btn-ghost mr-auto h-8 px-2 text-2xs text-muted"
-                    disabled={!!busy}
-                    onClick={() => void discard()}
-                  >
-                    放弃不发
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-outline h-8 px-2.5 text-[12.5px]"
-                    disabled={!!busy || !combinedRetryReason}
-                    onClick={() => void retryWithFeedback()}
-                  >
-                    {busy === "retry" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
-                    按原因让 AI 重试
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-primary h-8 px-3 text-[12.5px]"
-                    disabled={!canSend}
-                    title="⌘/Ctrl+Enter 发送"
-                    onClick={() => void send()}
-                  >
-                    {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <SendHorizontal className="h-3.5 w-3.5" />}
-                    改稿发送
-                  </button>
-                </div>
               </div>
-            )
-          ) : (
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <button type="button" className="btn-ghost h-8 px-2.5 text-[12.5px]" disabled={!!busy} onClick={() => void discard()}>
-                放弃
-              </button>
-              {combinedRetryReason && (
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-3.5 py-2">
+          {!hasAnyRejection ? (
+            <>
+              {hasReply && (
                 <button
                   type="button"
-                  className="btn-outline h-8 px-2.5 text-[12.5px]"
+                  className="btn-outline text-muted hover:border-danger/40 hover:text-danger"
                   disabled={!!busy}
-                  onClick={() => void retryWithFeedback()}
+                  onClick={() => setReplyRejected(true)}
                 >
-                  {busy === "retry" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
-                  按原因让 AI 重试
+                  拒绝
                 </button>
               )}
               <button
                 type="button"
-                className="btn-primary h-8 px-3 text-[12.5px]"
+                className="btn-primary"
                 disabled={!canSend}
+                title="⌘/Ctrl+Enter 发送"
                 onClick={() => void send()}
               >
-                {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" />}
-                确认执行
+                {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" aria-hidden />}
+                {hasReply ? "同意发送" : "确认执行"}
               </button>
-            </div>
+            </>
+          ) : (
+            <>
+              {hasReply && !replyRejected && (
+                <button
+                  type="button"
+                  className="btn-ghost mr-auto text-muted hover:text-danger"
+                  disabled={!!busy}
+                  onClick={() => setReplyRejected(true)}
+                >
+                  拒稿修改
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-outline"
+                disabled={!!busy || !combinedRetryReason}
+                onClick={() => void retryWithFeedback()}
+              >
+                {busy === "retry" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
+                按原因重试
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={!canSend}
+                title={canSend ? "⌘/Ctrl+Enter 发送" : replyRejected ? "请先改写回复或取消拒绝" : undefined}
+                onClick={() => void send()}
+              >
+                {busy === "send" ? (
+                  <Spinner className="h-3.5 w-3.5" />
+                ) : replyRejected ? (
+                  <SendHorizontal className="h-3.5 w-3.5" aria-hidden />
+                ) : (
+                  <Check className="h-3.5 w-3.5" aria-hidden />
+                )}
+                {replyRejected ? (activeBubbles.length > 0 ? "改稿发送" : "确认执行") : hasReply ? "确认发送" : "确认执行"}
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -1653,6 +1655,8 @@ const Composer = forwardRef<
         draftIdRef.current = res.draft_id ?? null;
         setText(res.draft);
         ta.current?.focus();
+      } else {
+        toast("未生成新的待审批方案", "error");
       }
     } catch (e) {
       toast(`生成失败：${errText(e)}`, "error");

@@ -29,6 +29,8 @@ ANNOTATION_SOURCES = ("selection", "message", "draft_edit")
 DPO_SOURCE_FILTERS = (*ANNOTATION_SOURCES, "review")
 _META_KEYS = ("agent_id", "persona_id", "persona_version", "provider", "model", "base_model", "lora", "prompt_sha")
 _WS_RE = re.compile(r"\s+")
+_FEEDBACK_LEAK_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
+_UNSET: Any = object()
 
 
 class AnnotationNotFoundError(LookupError):
@@ -49,6 +51,7 @@ class ResolvedTurn:
     bubbles: list[dict[str, Any]]
     tool_events: list[dict[str, Any]]
     meta: dict[str, Any]
+    first_outbound_id: int | None = None
 
     @property
     def message_ids(self) -> list[int]:
@@ -57,6 +60,41 @@ class ResolvedTurn:
 
 def _compact_ws(text: str) -> str:
     return _WS_RE.sub("", text or "")
+
+
+def _contains_feedback_leak(value: Any) -> bool:
+    """递归检查文本、字典或轨迹中是否残留内部评审标签 <human-review-feedback>。"""
+    if isinstance(value, str):
+        return bool(_FEEDBACK_LEAK_RE.search(value))
+    if isinstance(value, dict):
+        return any(_contains_feedback_leak(k) or _contains_feedback_leak(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_feedback_leak(item) for item in value)
+    return False
+
+
+def _sanitize_tool_schemas(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """精简并保留公开可用的 OpenAI function calling 工具 Schema，供 TRL 工具型 DPO 导出。"""
+    out: list[dict[str, Any]] = []
+    for item in tools or []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {"type": "object", "properties": {}}
+        out.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": str(fn.get("description") or ""),
+                "parameters": json.loads(json.dumps(params, ensure_ascii=False, default=str)),
+            },
+        })
+    return out
 
 
 def normalized_edit_distance(a: str, b: str) -> float:
@@ -196,8 +234,16 @@ def resolve_turn(store: Store, contact_id: str, message_id: int) -> ResolvedTurn
         bubbles = [m for m in rows if m["role"] == "agent" and m["kind"] == "text"]
         if not any(m["id"] == msg["id"] for m in bubbles):
             bubbles = sorted([*bubbles, msg], key=lambda x: x["id"])
+        outbound = [m for m in rows if m["role"] == "agent" and m["kind"] in ("text", "file", "location")]
+        first_outbound_id = min((int(m["id"]) for m in outbound), default=int(bubbles[0]["id"]))
         tool_events = [m for m in rows if m["kind"] == "event" and (m.get("meta") or {}).get("event") == "tool"]
-        return ResolvedTurn(turn_key=turn_id, bubbles=bubbles, tool_events=tool_events, meta=_extract_turn_meta(bubbles))
+        return ResolvedTurn(
+            turn_key=turn_id,
+            bubbles=bubbles,
+            tool_events=tool_events,
+            meta=_extract_turn_meta(bubbles),
+            first_outbound_id=first_outbound_id,
+        )
 
     all_msgs = store.all_messages(contact_id)
     idx = next((i for i, m in enumerate(all_msgs) if m["id"] == msg["id"]), None)
@@ -218,17 +264,24 @@ def resolve_turn(store: Store, contact_id: str, message_id: int) -> ResolvedTurn
     while end + 1 < len(all_msgs) and not _is_boundary(all_msgs[end + 1]):
         end += 1
 
+    segment_rows = all_msgs[start : end + 1]
     bubbles = [
-        m for m in all_msgs[start : end + 1]
+        m for m in segment_rows
         if m["role"] == "agent" and m["kind"] == "text" and not (m.get("meta") or {}).get("turn_id")
     ]
     if not bubbles:
         bubbles = [msg]
+    outbound = [
+        m for m in segment_rows
+        if m["role"] == "agent" and m["kind"] in ("text", "file", "location") and not (m.get("meta") or {}).get("turn_id")
+    ]
+    first_outbound_id = min((int(m["id"]) for m in outbound), default=int(bubbles[0]["id"]))
     return ResolvedTurn(
         turn_key=f"legacy:{bubbles[0]['id']}",
         bubbles=bubbles,
         tool_events=[],
         meta=_extract_turn_meta(bubbles),
+        first_outbound_id=first_outbound_id,
     )
 
 
@@ -238,7 +291,7 @@ def _normalize_tool_feedback(items: list[dict[str, Any]] | None) -> list[dict[st
         return []
     if not isinstance(items, list):
         raise AnnotationValidationError("tool_feedback 必须是列表")
-    by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    by_key: dict[tuple[int, str, str], dict[str, Any]] = {}
     for idx, entry in enumerate(items):
         if not isinstance(entry, dict):
             raise AnnotationValidationError("tool_feedback 项必须是对象")
@@ -254,13 +307,83 @@ def _normalize_tool_feedback(items: list[dict[str, Any]] | None) -> list[dict[st
         reason = str(entry.get("reason") or "").strip()
         if not reason:
             raise AnnotationValidationError(f"工具 {tool_name} 的标错/拒绝原因不能为空")
-        by_key[(raw_step, tool_name)] = {
+        item: dict[str, Any] = {
             "step_index": raw_step,
             "tool_name": tool_name,
             "verdict": verdict,
             "reason": reason,
         }
-    return sorted(by_key.values(), key=lambda x: (x["step_index"], x["tool_name"]))
+        action_id = str(entry.get("action_id") or "").strip()
+        if action_id:
+            item["action_id"] = action_id
+        raw_attempt = entry.get("attempt")
+        if raw_attempt is not None and not isinstance(raw_attempt, bool):
+            try:
+                att = int(raw_attempt)
+                if att >= 1:
+                    item["attempt"] = att
+            except (TypeError, ValueError):
+                pass
+        by_key[(raw_step, tool_name, action_id)] = item
+    return sorted(by_key.values(), key=lambda x: (x["step_index"], x["tool_name"], x.get("action_id", "")))
+
+
+def _collect_lineage_feedback(
+    chain: list[dict[str, Any]],
+    rejected_actions: list[dict[str, Any]] | None = None,
+    rejected_action_reasons: dict[str, str] | None = None,
+) -> tuple[list[str], list[dict[str, Any]], list[str]]:
+    """汇总拒稿重试谱系与发送时取消写操作的文字批注与工具反馈，单调分配 step_index 避免跨版同名工具覆盖。"""
+    tool_feedback_raw: list[dict[str, Any]] = []
+    prior_reason_lines: list[str] = []
+    step_counter = 0
+
+    for prev in chain[:-1]:
+        attempt = int(prev.get("attempt") or 1)
+        prev_reason = str(prev.get("reject_reason") or "").strip()
+        if prev_reason:
+            line = f"第{attempt}版：{prev_reason}" if len(chain) > 2 else prev_reason
+            if line not in prior_reason_lines:
+                prior_reason_lines.append(line)
+        prev_rej_ids = {str(x) for x in (prev.get("rejected_action_ids") or []) if str(x)}
+        for act in prev.get("pending_actions") or []:
+            if isinstance(act, dict) and str(act.get("id") or "") in prev_rej_ids and act.get("name"):
+                entry: dict[str, Any] = {
+                    "step_index": step_counter,
+                    "tool_name": str(act["name"]).strip(),
+                    "verdict": "reject",
+                    "reason": prev_reason or "已驳回",
+                    "attempt": attempt,
+                }
+                if act.get("id"):
+                    entry["action_id"] = str(act["id"])
+                tool_feedback_raw.append(entry)
+                step_counter += 1
+
+    reason_map = {str(k): str(v or "").strip() for k, v in (rejected_action_reasons or {}).items()}
+    final_attempt = int(chain[-1].get("attempt") or len(chain) or 1) if chain else 1
+    rej_names: list[str] = []
+    for act in rejected_actions or []:
+        if not isinstance(act, dict) or not act.get("name"):
+            continue
+        aname = str(act["name"]).strip()
+        aid = str(act.get("id") or "")
+        rej_names.append(aname)
+        areason = reason_map.get(aid) or "已取消待执行操作"
+        entry = {
+            "step_index": step_counter,
+            "tool_name": aname,
+            "verdict": "reject",
+            "reason": areason,
+            "attempt": final_attempt,
+        }
+        if aid:
+            entry["action_id"] = aid
+        tool_feedback_raw.append(entry)
+        step_counter += 1
+
+    norm_tf = _normalize_tool_feedback(tool_feedback_raw) if tool_feedback_raw else []
+    return prior_reason_lines, norm_tf, rej_names
 
 
 def _format_tool_feedback_lines(items: list[dict[str, Any]] | None) -> list[str]:
@@ -430,17 +553,35 @@ def _evaluate_dpo(
     redacted_chosen: str | None,
     has_rewrite_input: bool,
     turn_incomplete: bool = False,
+    stale: bool = False,
 ) -> tuple[bool, bool, str | None]:
     """返回 (has_rewrite, dpo_eligible, ineligible_reason)。"""
+    has_real_rewrite = bool(
+        has_rewrite_input
+        and raw_chosen is not None
+        and redacted_chosen is not None
+        and _compact_ws(raw_chosen) != _compact_ws(raw_rejected)
+        and _compact_ws(redacted_chosen) != _compact_ws(redacted_rejected)
+    )
     if turn_incomplete:
         return bool(has_rewrite_input and raw_chosen is not None), False, "turn_incomplete"
+    if stale:
+        return has_real_rewrite, False, "stale_context"
     if not has_rewrite_input or raw_chosen is None or redacted_chosen is None:
         return False, False, "no_rewrite"
     if _compact_ws(raw_chosen) == _compact_ws(raw_rejected) or _compact_ws(redacted_chosen) == _compact_ws(redacted_rejected):
         return False, False, "same_as_rejected"
     if not context or context[-1].get("role") != "user":
         return True, False, "context_not_user_last"
-    if agent_loop._unsafe_text(raw_chosen) or agent_loop._unsafe_text(redacted_chosen):
+    if (
+        agent_loop._unsafe_text(raw_chosen)
+        or agent_loop._unsafe_text(redacted_chosen)
+        or _contains_feedback_leak(raw_chosen)
+        or _contains_feedback_leak(redacted_chosen)
+        or _contains_feedback_leak(raw_rejected)
+        or _contains_feedback_leak(redacted_rejected)
+        or _contains_feedback_leak(context)
+    ):
         return True, False, "unsafe_text"
     return True, True, None
 
@@ -460,7 +601,7 @@ def freeze(
     turn_incomplete: bool = False,
 ) -> tuple[dict[str, Any], str, bool, bool, str | None]:
     """生成脱敏冻结快照 sample，并返回 (sample, sample_sha, has_rewrite, dpo_eligible, ineligible_reason)。"""
-    first_id = int(turn.bubbles[0]["id"])
+    first_id = int(turn.first_outbound_id) if turn.first_outbound_id is not None else int(turn.bubbles[0]["id"])
     prior_rows = store.all_messages(cid, before_id=first_id)
     raw_context = build_context(prior_rows, limit=CONTEXT_LIMIT)
     raw_rejected = join_bubbles(m["text"] for m in turn.bubbles)
@@ -581,6 +722,8 @@ def _normalize_tool_trace(tool_trace: list[dict[str, Any]] | None) -> list[dict[
             "ok": bool(ev.get("ok", True)),
             "result": ev.get("result"),
         }
+        if ev.get("tool_call_id"):
+            item["tool_call_id"] = str(ev["tool_call_id"])
         if ev.get("staged"):
             item["staged"] = True
         out.append(item)
@@ -588,7 +731,7 @@ def _normalize_tool_trace(tool_trace: list[dict[str, Any]] | None) -> list[dict[
 
 
 def _readonly_tool_signature(tool_trace: list[dict[str, Any]] | None) -> list[tuple[str, str]]:
-    """提取只读工具调用的签名序列，用于判断拒稿重试是否走上了不同的工具路径（护栏 2）。"""
+    """提取只读工具调用的签名序列，供兼容判断使用。"""
     sig: list[tuple[str, str]] = []
     for ev in tool_trace or []:
         if not isinstance(ev, dict) or ev.get("staged"):
@@ -605,7 +748,7 @@ def _finalize_trajectory(
     trajectory: list[dict[str, Any]] | None,
     final_text: str | None,
 ) -> list[dict[str, Any]]:
-    """生成干净的轨迹副本，并将最终给骑手的 assistant 文本对齐为定稿文本。"""
+    """生成干净的轨迹副本（保留 tool 步骤的内部 staged 标记供分歧对齐与拒批检测），并将最终给骑手的 assistant 文本对齐为定稿文本。"""
     out: list[dict[str, Any]] = []
     for step in trajectory or []:
         if not isinstance(step, dict):
@@ -614,21 +757,171 @@ def _finalize_trajectory(
         if role == "assistant":
             item: dict[str, Any] = {"role": "assistant", "content": str(step.get("content") or "")}
             if step.get("tool_calls"):
-                item["tool_calls"] = [dict(tc) for tc in step["tool_calls"] if isinstance(tc, dict)]
+                item["tool_calls"] = [
+                    {
+                        **tc,
+                        "function": dict(tc["function"]) if isinstance(tc.get("function"), dict) else tc.get("function"),
+                    }
+                    for tc in step["tool_calls"]
+                    if isinstance(tc, dict)
+                ]
             out.append(item)
         elif role == "tool":
-            out.append({
+            t_item: dict[str, Any] = {
                 "role": "tool",
                 "tool_call_id": str(step.get("tool_call_id") or step.get("name") or ""),
                 "name": str(step.get("name") or ""),
                 "content": str(step.get("content") or ""),
-            })
+            }
+            if step.get("staged"):
+                t_item["staged"] = True
+            out.append(t_item)
     if final_text is not None:
         if out and out[-1].get("role") == "assistant" and not out[-1].get("tool_calls"):
             out[-1] = {"role": "assistant", "content": final_text}
         elif final_text:
             out.append({"role": "assistant", "content": final_text})
     return out
+
+
+def _strip_internal_traj_fields(traj: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """导出给训练器或落盘分歧分支前移除 staged 等内部标记。"""
+    cleaned: list[dict[str, Any]] = []
+    for step in traj or []:
+        if not isinstance(step, dict):
+            continue
+        item = {k: v for k, v in step.items() if k != "staged"}
+        if item.get("tool_calls"):
+            item["tool_calls"] = [
+                {
+                    **tc,
+                    "function": dict(tc["function"]) if isinstance(tc.get("function"), dict) else tc.get("function"),
+                }
+                for tc in item["tool_calls"]
+                if isinstance(tc, dict)
+            ]
+        cleaned.append(item)
+    return cleaned
+
+
+def _canonical_json_str(value: Any) -> str:
+    if isinstance(value, str):
+        s = value.strip()
+        try:
+            parsed = json.loads(s)
+            return json.dumps(parsed, ensure_ascii=False, sort_keys=True)
+        except ValueError:
+            return s
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _group_trajectory_rounds(traj: list[dict[str, Any]]) -> list[tuple[str, list[dict[str, Any]]]]:
+    groups: list[tuple[str, list[dict[str, Any]]]] = []
+    i = 0
+    n = len(traj)
+    while i < n:
+        step = traj[i]
+        if step.get("role") == "assistant" and step.get("tool_calls"):
+            grp = [step]
+            i += 1
+            while i < n and traj[i].get("role") == "tool":
+                grp.append(traj[i])
+                i += 1
+            groups.append(("tool_round", grp))
+        else:
+            groups.append(("other", [step]))
+            i += 1
+    return groups
+
+
+def _tool_round_signature(grp: list[dict[str, Any]]) -> tuple[Any, ...] | None:
+    assistant = grp[0]
+    tool_steps = grp[1:]
+    if not tool_steps or any(t.get("staged") for t in tool_steps):
+        return None
+    tcs = [tc for tc in (assistant.get("tool_calls") or []) if isinstance(tc, dict)]
+    calls_sig = tuple(
+        (
+            str((tc.get("function") or {}).get("name") or "").strip(),
+            _canonical_json_str((tc.get("function") or {}).get("arguments") or "{}"),
+        )
+        for tc in tcs
+    )
+    tools_sig = tuple(
+        (
+            str(t.get("name") or "").strip(),
+            _canonical_json_str(t.get("content") or ""),
+        )
+        for t in tool_steps
+    )
+    return (str(assistant.get("content") or "").strip(), calls_sig, tools_sig)
+
+
+def _split_trajectory_prefix(
+    root_traj: list[dict[str, Any]],
+    final_traj: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """按「assistant(tool_calls)+紧随 tool 结果」轮次计算最长公共非暂存只读前缀，返回 (shared_prefix, rejected_branch, chosen_branch)。"""
+    r_groups = _group_trajectory_rounds(root_traj)
+    f_groups = _group_trajectory_rounds(final_traj)
+    k = 0
+    limit = min(len(r_groups), len(f_groups))
+    while k < limit:
+        r_kind, r_steps = r_groups[k]
+        f_kind, f_steps = f_groups[k]
+        if r_kind != "tool_round" or f_kind != "tool_round":
+            break
+        r_sig = _tool_round_signature(r_steps)
+        f_sig = _tool_round_signature(f_steps)
+        if r_sig is None or f_sig is None or r_sig != f_sig:
+            break
+        k += 1
+    shared_prefix = [step for _, steps in f_groups[:k] for step in steps]
+    rejected_branch = [step for _, steps in r_groups[k:] for step in steps]
+    chosen_branch = [step for _, steps in f_groups[k:] for step in steps]
+    return shared_prefix, rejected_branch, chosen_branch
+
+
+def _branch_has_tools(branch: list[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(step, dict) and (step.get("role") == "tool" or bool(step.get("tool_calls")))
+        for step in branch
+    )
+
+
+def _trajectory_has_rejected_action(
+    traj: list[dict[str, Any]],
+    rejected_actions: list[dict[str, Any]] | None,
+) -> bool:
+    if not rejected_actions:
+        return False
+    rej_call_ids = {
+        str(a.get("tool_call_id") or "").strip()
+        for a in rejected_actions
+        if isinstance(a, dict) and str(a.get("tool_call_id") or "").strip()
+    }
+    rej_names = {
+        str(a.get("name") or "").strip()
+        for a in rejected_actions
+        if isinstance(a, dict) and str(a.get("name") or "").strip()
+    }
+    for step in traj:
+        if not isinstance(step, dict):
+            continue
+        if step.get("role") == "tool" and step.get("staged"):
+            tcid = str(step.get("tool_call_id") or "").strip()
+            tname = str(step.get("name") or "").strip()
+            if (rej_call_ids and tcid in rej_call_ids) or (tname and tname in rej_names):
+                return True
+        elif step.get("role") == "assistant" and step.get("tool_calls"):
+            for tc in step["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                tcid = str(tc.get("id") or "").strip()
+                tname = str((tc.get("function") or {}).get("name") or "").strip()
+                if (rej_call_ids and tcid in rej_call_ids) or (tname and tname in rej_names):
+                    return True
+    return False
 
 
 def format_public_draft(store: Store, draft: dict[str, Any]) -> dict[str, Any]:
@@ -676,6 +969,72 @@ def format_public_draft(store: Store, draft: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def prepare_draft_record(
+    store: Store,
+    ws: Any,
+    contact_id: str,
+    text: str,
+    *,
+    tool_trace: list[dict[str, Any]] | None = None,
+    pending_actions: list[dict[str, Any]] | None = None,
+    trajectory: list[dict[str, Any]] | None = None,
+    raw_context: list[dict[str, str]] | None = None,
+    last_customer_id: Any = _UNSET,
+    tools: list[dict[str, Any]] | None = None,
+    redact_allow: Iterable[str] = (),
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """构造待落库的草稿脱敏快照与规范化字段（优先使用推理开始时的消息快照，防止推理期新消息污染上下文与 stale 判断）。"""
+    cleaned = join_bubbles(split_bubbles(text))
+    actions = [a for a in (pending_actions or []) if isinstance(a, dict) and a.get("name")]
+    if not cleaned and not actions:
+        return None
+    draft_id = uuid.uuid4().hex[:12]
+    if raw_context is None:
+        all_rows = store.all_messages(contact_id)
+        resolved_context = build_context(all_rows, limit=CONTEXT_LIMIT)
+    else:
+        resolved_context = [{"role": str(m["role"]), "content": str(m["content"])} for m in raw_context if isinstance(m, dict)]
+    if last_customer_id is _UNSET:
+        resolved_last_cid = store.latest_customer_message_id(contact_id)
+    else:
+        resolved_last_cid = int(last_customer_id) if last_customer_id is not None else None
+    norm_trace = _normalize_tool_trace(tool_trace)
+    norm_traj = _finalize_trajectory(trajectory, cleaned if cleaned else None)
+    sanitized_tools = _sanitize_tool_schemas(tools)
+
+    redactor = Redactor(
+        names=_collect_redact_names(ws, contact_id),
+        allow=_collect_redact_allow(ws, config, redact_allow),
+    )
+    redacted_context = [{"role": m["role"], "content": redactor(m["content"])} for m in resolved_context]
+    redacted_rejected = redactor(cleaned) if cleaned else ""
+    redacted_tool_trace = _redact_value(redactor, norm_trace)
+    redacted_trajectory = _redact_value(redactor, norm_traj)
+    frozen_sample: dict[str, Any] = {
+        "v": 1,
+        "context": redacted_context,
+        "rejected": redacted_rejected,
+        "chosen": None,
+        "comment": "",
+        "edit_ratio": 0.0,
+        "tool_trace": redacted_tool_trace,
+        "trajectory": redacted_trajectory,
+        "redaction": dict(redactor.counts),
+    }
+    if sanitized_tools:
+        frozen_sample["tools"] = sanitized_tools
+    return {
+        "draft_id": draft_id,
+        "text": cleaned,
+        "sample": frozen_sample,
+        "last_customer_id": resolved_last_cid,
+        "tool_trace": norm_trace,
+        "pending_actions": actions,
+        "trajectory": norm_traj,
+    }
+
+
 def create_draft(
     store: Store,
     ws: Any,
@@ -691,54 +1050,44 @@ def create_draft(
     root_draft_id: str | None = None,
     attempt: int = 1,
     supersede_open: bool = True,
+    raw_context: list[dict[str, str]] | None = None,
+    last_customer_id: Any = _UNSET,
+    tools: list[dict[str, Any]] | None = None,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """冻结当前干净上下文与工具轨迹，并将人机交互待审批方案写入 ai_drafts。"""
-    cleaned = join_bubbles(split_bubbles(text))
-    actions = [a for a in (pending_actions or []) if isinstance(a, dict) and a.get("name")]
-    if not cleaned and not actions:
-        return None
-    draft_id = uuid.uuid4().hex[:12]
-    all_rows = store.all_messages(contact_id)
-    raw_context = build_context(all_rows, limit=CONTEXT_LIMIT)
-    last_customer_id = store.latest_customer_message_id(contact_id)
-    norm_trace = _normalize_tool_trace(tool_trace)
-    norm_traj = _finalize_trajectory(trajectory, cleaned if cleaned else None)
-
-    redactor = Redactor(
-        names=_collect_redact_names(ws, contact_id),
-        allow=_collect_redact_allow(ws, config, redact_allow),
+    prepared = prepare_draft_record(
+        store,
+        ws,
+        contact_id,
+        text,
+        tool_trace=tool_trace,
+        pending_actions=pending_actions,
+        trajectory=trajectory,
+        raw_context=raw_context,
+        last_customer_id=last_customer_id,
+        tools=tools,
+        redact_allow=redact_allow,
+        config=config,
     )
-    redacted_context = [{"role": m["role"], "content": redactor(m["content"])} for m in raw_context]
-    redacted_rejected = redactor(cleaned) if cleaned else ""
-    redacted_tool_trace = _redact_value(redactor, norm_trace)
-    redacted_trajectory = _redact_value(redactor, norm_traj)
-    frozen_sample = {
-        "v": 1,
-        "context": redacted_context,
-        "rejected": redacted_rejected,
-        "chosen": None,
-        "comment": "",
-        "edit_ratio": 0.0,
-        "tool_trace": redacted_tool_trace,
-        "trajectory": redacted_trajectory,
-        "redaction": dict(redactor.counts),
-    }
+    if prepared is None:
+        return None
+    draft_id = prepared["draft_id"]
     return store.save_draft(
         draft_id,
         contact_id,
-        cleaned,
-        frozen_sample,
-        last_customer_id,
+        prepared["text"],
+        prepared["sample"],
+        prepared["last_customer_id"],
         meta=meta or {},
-        tool_trace=norm_trace,
-        pending_actions=actions,
+        tool_trace=prepared["tool_trace"],
+        pending_actions=prepared["pending_actions"],
         turn_id=turn_id,
         parent_draft_id=parent_draft_id,
         root_draft_id=root_draft_id or draft_id,
         attempt=attempt,
-        trajectory=norm_traj,
+        trajectory=prepared["trajectory"],
         supersede_open=supersede_open,
     )
 
@@ -772,7 +1121,7 @@ def record_draft_edit(
     root = chain[0]
     is_retry_chain = len(chain) >= 2
 
-    # 期间有新骑手消息进来则上下文已变，不记录为 DPO 偏好对（但显式批注/拒稿原因仍留作 Dreaming 参考）
+    # 期间有新骑手消息进来则上下文已变，严禁作为 DPO 偏好对（但显式批注/改稿仍可保留为 stale 复盘/Dreaming 记录）
     stale = store.latest_customer_message_id(contact_id) != root.get("last_customer_id")
     if stale and not allow_comment_only:
         return None
@@ -784,60 +1133,18 @@ def record_draft_edit(
     raw_rejected = join_bubbles(split_bubbles(root.get("text") or ""))
     raw_chosen = join_bubbles(sent_texts) if sent_texts else ""
 
-    tool_feedback_raw: list[dict[str, Any]] = []
-    prior_reason_lines: list[str] = []
-    for prev in chain[:-1]:
-        prev_reason = str(prev.get("reject_reason") or "").strip()
-        if prev_reason:
-            if len(chain) > 2:
-                prior_reason_lines.append(f"第{int(prev.get('attempt') or 1)}版：{prev_reason}")
-            else:
-                prior_reason_lines.append(prev_reason)
-        prev_rej_ids = set(str(x) for x in (prev.get("rejected_action_ids") or []))
-        for idx, act in enumerate(prev.get("pending_actions") or []):
-            if isinstance(act, dict) and str(act.get("id") or "") in prev_rej_ids and act.get("name"):
-                tool_feedback_raw.append({
-                    "step_index": idx,
-                    "tool_name": str(act["name"]),
-                    "verdict": "reject",
-                    "reason": prev_reason or "已驳回",
-                })
-
-    reason_map = {str(k): str(v or "").strip() for k, v in (rejected_action_reasons or {}).items()}
-    rej_names: list[str] = []
-    for idx, act in enumerate(rejected_actions or []):
-        if not isinstance(act, dict) or not act.get("name"):
-            continue
-        aname = str(act["name"]).strip()
-        aid = str(act.get("id") or "")
-        rej_names.append(aname)
-        areason = reason_map.get(aid) or "已取消待执行操作"
-        tool_feedback_raw.append({
-            "step_index": idx,
-            "tool_name": aname,
-            "verdict": "reject",
-            "reason": areason,
-        })
-    norm_tool_feedback = _normalize_tool_feedback(tool_feedback_raw) if tool_feedback_raw else []
+    prior_reason_lines, norm_tool_feedback, rej_names = _collect_lineage_feedback(
+        chain, rejected_actions, rejected_action_reasons
+    )
 
     user_comment = str(comment or "").strip()
-    comment_parts: list[str] = []
-    for part in [
-        *prior_reason_lines,
-        user_comment,
-        (f"已取消待执行操作：{'、'.join(rej_names)}" if rej_names else ""),
-        *_format_tool_feedback_lines(norm_tool_feedback),
-    ]:
+    raw_comment_parts: list[str] = []
+    for part in [*prior_reason_lines, user_comment]:
         s = part.strip()
-        if s and s not in comment_parts:
-            comment_parts.append(s)
-    combined_comment = "\n".join(comment_parts)
-
-    text_changed = bool(raw_rejected and raw_chosen and _compact_ws(raw_chosen) != _compact_ws(raw_rejected))
-    if stale:
-        text_changed = False
-    if not text_changed and not (allow_comment_only and (combined_comment or norm_tool_feedback)):
-        return None
+        if s and s not in raw_comment_parts:
+            raw_comment_parts.append(s)
+    raw_comment = "\n".join(raw_comment_parts)
+    combined_for_sample = _combined_comment(raw_comment, [], norm_tool_feedback)
 
     root_sample = root.get("sample") or {}
     final_sample = draft.get("sample") or {}
@@ -849,17 +1156,20 @@ def record_draft_edit(
         names=_collect_redact_names(ws, contact_id),
         allow=_collect_redact_allow(ws, config, redact_allow),
     )
-    redacted_chosen = redactor(raw_chosen) if text_changed else None
-    redacted_comment = redactor(combined_comment) if combined_comment else ""
+    text_changed = bool(raw_rejected and raw_chosen and _compact_ws(raw_chosen) != _compact_ws(raw_rejected))
+    redacted_final_text = redactor(raw_chosen) if raw_chosen else None
+    redacted_chosen = redacted_final_text if text_changed else None
+    redacted_comment = redactor(combined_for_sample) if combined_for_sample else ""
     redacted_tool_feedback = _redact_value(redactor, norm_tool_feedback)
+
     if redacted_chosen is not None and _compact_ws(redacted_chosen) == _compact_ws(redacted_rejected):
         text_changed = False
         redacted_chosen = None
-        if not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
-            return None
 
     edit_ratio = normalized_edit_distance(redacted_rejected, redacted_chosen) if redacted_chosen is not None else 0.0
+    edit_exceeded_max = False
     if text_changed and max_edit_ratio is not None and edit_ratio > max_edit_ratio:
+        edit_exceeded_max = True
         if not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
             return None
         text_changed = False
@@ -873,8 +1183,67 @@ def record_draft_edit(
         redacted_rejected=redacted_rejected,
         redacted_chosen=redacted_chosen,
         has_rewrite_input=text_changed,
+        stale=stale,
     )
-    if not has_rewrite and not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
+
+    stored_chosen = redacted_chosen if has_rewrite else None
+
+    # 护栏 2：按非暂存只读工具轮次（含观测值）求最长公共前缀（LCP），精确对齐首次分歧点
+    root_traj = _finalize_trajectory(
+        root_sample.get("trajectory"),
+        redacted_rejected if redacted_rejected else None,
+    )
+    final_traj_text = (
+        stored_chosen
+        if stored_chosen is not None
+        else (redacted_final_text if (redacted_final_text and not edit_exceeded_max) else None)
+    )
+    final_traj = _finalize_trajectory(final_sample.get("trajectory"), final_traj_text)
+    shared_prefix, rejected_branch, chosen_branch = _split_trajectory_prefix(root_traj, final_traj)
+    divergence = (
+        "tool_path"
+        if (_branch_has_tools(rejected_branch) or _branch_has_tools(chosen_branch))
+        else "shared_readonly_prefix"
+    )
+    chosen_has_rejected_action = _trajectory_has_rejected_action(chosen_branch, rejected_actions)
+
+    clean_shared = _strip_internal_traj_fields(shared_prefix)
+    clean_rejected_branch = _strip_internal_traj_fields(rejected_branch)
+    clean_chosen_branch = _strip_internal_traj_fields(chosen_branch)
+
+    final_branch_text = (
+        str(clean_chosen_branch[-1].get("content") or "")
+        if (clean_chosen_branch and clean_chosen_branch[-1].get("role") == "assistant" and not clean_chosen_branch[-1].get("tool_calls"))
+        else ""
+    )
+    has_leak = (
+        _contains_feedback_leak(redacted_context)
+        or _contains_feedback_leak(clean_shared)
+        or _contains_feedback_leak(clean_rejected_branch)
+        or _contains_feedback_leak(clean_chosen_branch)
+    )
+    if has_leak:
+        dpo_eligible = False
+        if ineligible_reason is None:
+            ineligible_reason = "unsafe_text"
+    unsafe_final = (
+        (bool(raw_chosen) and agent_loop._unsafe_text(raw_chosen))
+        or (bool(final_branch_text) and agent_loop._unsafe_text(final_branch_text))
+    )
+    tool_dpo_eligible = (
+        not stale
+        and not edit_exceeded_max
+        and not chosen_has_rejected_action
+        and not has_leak
+        and not unsafe_final
+        and bool(redacted_context)
+        and redacted_context[-1].get("role") == "user"
+        and bool(clean_rejected_branch)
+        and bool(clean_chosen_branch)
+        and clean_rejected_branch != clean_chosen_branch
+    )
+
+    if not has_rewrite and not tool_dpo_eligible and not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
         return None
 
     merged_redaction = dict(root_sample.get("redaction") or {})
@@ -884,12 +1253,11 @@ def record_draft_edit(
     for k, v in redactor.counts.items():
         merged_redaction[k] = merged_redaction.get(k, 0) + v
 
-    stored_chosen = redacted_chosen if has_rewrite else None
-
-    # 护栏 2：对比根草稿 d1 与最终版 d_final 的只读工具路径，精确标注首次分歧点
-    root_ro_sig = _readonly_tool_signature(root_sample.get("tool_trace"))
-    final_ro_sig = _readonly_tool_signature(final_sample.get("tool_trace"))
-    divergence = "tool_path" if (is_retry_chain and root_ro_sig != final_ro_sig) else "shared_readonly_prefix"
+    root_ro_trace = [
+        ev for ev in (root_sample.get("tool_trace") or [])
+        if isinstance(ev, dict) and not ev.get("staged")
+    ]
+    frozen_tools = final_sample.get("tools") or root_sample.get("tools")
 
     sample: dict[str, Any] = {
         "v": 1,
@@ -899,17 +1267,25 @@ def record_draft_edit(
         "comment": redacted_comment,
         "edit_ratio": edit_ratio if has_rewrite else 0.0,
         "tool_trace": list(final_sample.get("tool_trace") or root_sample.get("tool_trace") or []),
+        "root_tool_trace": root_ro_trace,
         "tool_feedback": redacted_tool_feedback,
         "divergence": divergence,
+        "shared_tool_prefix": clean_shared,
+        "tool_dpo_eligible": tool_dpo_eligible,
         "retry_count": max(0, len(chain) - 1),
         "redaction": merged_redaction,
     }
+    if stale:
+        sample["stale"] = True
+    if chosen_has_rejected_action:
+        sample["chosen_has_rejected_action"] = True
+    if frozen_tools:
+        sample["tools"] = list(frozen_tools)
     if is_retry_chain:
         sample["lineage_draft_ids"] = [str(d["id"]) for d in chain]
-        sample["root_tool_trace"] = list(root_sample.get("tool_trace") or [])
-    if divergence == "tool_path" and stored_chosen is not None:
-        sample["rejected_trajectory"] = _finalize_trajectory(root_sample.get("trajectory"), redacted_rejected)
-        sample["chosen_trajectory"] = _finalize_trajectory(final_sample.get("trajectory"), stored_chosen)
+    if divergence == "tool_path" and clean_rejected_branch and clean_chosen_branch:
+        sample["rejected_trajectory"] = clean_rejected_branch
+        sample["chosen_trajectory"] = clean_chosen_branch
     if rej_names:
         sample["rejected_actions"] = rej_names
 
@@ -929,7 +1305,7 @@ def record_draft_edit(
             "message_ids": [int(m["id"]) for m in sent_list if m and m.get("id") is not None],
             "source": "draft_edit",
             "edits": edits_payload,
-            "comment": combined_comment,
+            "comment": raw_comment,
             "tool_feedback": norm_tool_feedback,
             "has_rewrite": has_rewrite,
             "dpo_eligible": dpo_eligible,
@@ -952,19 +1328,20 @@ def record_draft_discard(
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """丢弃待审批方案时若人工填写了原因或此前有过拒稿重试，生成仅批注 draft_edit 记录供 Dreaming 归因。"""
+    """丢弃待审批方案时若人工填写了原因或此前有过拒稿重试，生成仅批注 draft_edit 记录供 Dreaming 归因（完整保留谱系反馈）。"""
     chain = [d for d in (lineage or [draft]) if isinstance(d, dict)] or [draft]
     root = chain[0]
-    parts: list[str] = []
-    for prev in chain[:-1]:
-        r = str(prev.get("reject_reason") or "").strip()
-        if r and r not in parts:
-            parts.append(r)
-    if str(comment or "").strip():
-        parts.append(str(comment).strip())
-    clean_comment = "\n".join(parts)
-    if not clean_comment:
+    prior_reason_lines, norm_tool_feedback, _ = _collect_lineage_feedback(chain)
+    raw_parts: list[str] = []
+    for part in [*prior_reason_lines, str(comment or "").strip()]:
+        s = part.strip()
+        if s and s not in raw_parts:
+            raw_parts.append(s)
+    raw_comment = "\n".join(raw_parts)
+    if not raw_comment and not norm_tool_feedback:
         return None
+    stale = store.latest_customer_message_id(contact_id) != root.get("last_customer_id")
+    combined_for_sample = _combined_comment(raw_comment, [], norm_tool_feedback)
     base_sample = root.get("sample") or draft.get("sample") or {}
     redacted_context = list(base_sample.get("context") or [])
     redacted_rejected = str(base_sample.get("rejected") or "")
@@ -972,11 +1349,16 @@ def record_draft_discard(
         names=_collect_redact_names(ws, contact_id),
         allow=_collect_redact_allow(ws, config, redact_allow),
     )
-    redacted_comment = redactor(clean_comment)
+    redacted_comment = redactor(combined_for_sample) if combined_for_sample else ""
+    redacted_tool_feedback = _redact_value(redactor, norm_tool_feedback)
     merged_redaction = dict(base_sample.get("redaction") or {})
     for k, v in redactor.counts.items():
         merged_redaction[k] = merged_redaction.get(k, 0) + v
-    sample = {
+    root_ro_trace = [
+        ev for ev in (base_sample.get("tool_trace") or [])
+        if isinstance(ev, dict) and not ev.get("staged")
+    ]
+    sample: dict[str, Any] = {
         "v": 1,
         "context": redacted_context,
         "rejected": redacted_rejected,
@@ -984,11 +1366,17 @@ def record_draft_discard(
         "comment": redacted_comment,
         "edit_ratio": 0.0,
         "tool_trace": list(base_sample.get("tool_trace") or []),
-        "tool_feedback": [],
+        "root_tool_trace": root_ro_trace,
+        "tool_feedback": redacted_tool_feedback,
+        "tool_dpo_eligible": False,
         "retry_count": max(0, len(chain) - 1),
         "redaction": merged_redaction,
         "discarded": True,
     }
+    if stale:
+        sample["stale"] = True
+    if len(chain) >= 2:
+        sample["lineage_draft_ids"] = [str(d["id"]) for d in chain]
     sha = _sample_sha(redacted_context, None, redacted_rejected, redacted_comment)
     draft_meta = root.get("meta") or draft.get("meta") or {}
     meta_fields = {k: draft_meta.get(k) for k in _META_KEYS}
@@ -999,11 +1387,11 @@ def record_draft_discard(
             "message_ids": [],
             "source": "draft_edit",
             "edits": [],
-            "comment": clean_comment,
-            "tool_feedback": [],
+            "comment": raw_comment,
+            "tool_feedback": norm_tool_feedback,
             "has_rewrite": False,
             "dpo_eligible": False,
-            "ineligible_reason": "no_rewrite",
+            "ineligible_reason": "stale_context" if stale else "no_rewrite",
             "sample": sample,
             "sample_sha": sha,
             **meta_fields,
@@ -1031,6 +1419,7 @@ def update_annotation_feedback(
     base_sample = dict(existing.get("sample") or {})
     redacted_context = list(base_sample.get("context") or [])
     redacted_rejected = str(base_sample.get("rejected") or "")
+    is_stale = bool(base_sample.get("stale")) or existing.get("ineligible_reason") == "stale_context"
 
     redactor = Redactor(
         names=_collect_redact_names(ws, cid),
@@ -1061,7 +1450,7 @@ def update_annotation_feedback(
             stored_chosen = None
             has_rewrite = False
             dpo_eligible = False
-            ineligible_reason = "no_rewrite"
+            ineligible_reason = "stale_context" if is_stale else "no_rewrite"
             edit_ratio = 0.0
         else:
             raw_chosen = join_bubbles(cleaned)
@@ -1073,6 +1462,7 @@ def update_annotation_feedback(
                 redacted_rejected=redacted_rejected,
                 redacted_chosen=redacted_chosen,
                 has_rewrite_input=True,
+                stale=is_stale,
             )
             if not has_rewrite and not next_comment and not next_tool_feedback:
                 raise AnnotationValidationError("改写内容与原文相同且批注为空")
@@ -1082,7 +1472,11 @@ def update_annotation_feedback(
     elif not has_rewrite and not next_comment and not next_tool_feedback:
         raise AnnotationValidationError("改写内容、工具标错与批注不能同时为空")
 
-    combined_for_sample = _combined_comment(next_comment, [], next_tool_feedback)
+    if is_stale:
+        dpo_eligible = False
+        ineligible_reason = "stale_context"
+
+    combined_for_sample = _combined_comment(next_comment, next_edits, next_tool_feedback)
     redacted_comment = redactor(combined_for_sample) if combined_for_sample else ""
     redacted_tool_feedback = _redact_value(redactor, next_tool_feedback)
     merged_redaction = dict(base_sample.get("redaction") or {})
@@ -1097,8 +1491,20 @@ def update_annotation_feedback(
         "edit_ratio": edit_ratio,
         "redaction": merged_redaction,
     }
+    if is_stale:
+        next_sample["stale"] = True
+        next_sample["tool_dpo_eligible"] = False
     if next_sample.get("divergence") == "tool_path" and stored_chosen is not None and base_sample.get("chosen_trajectory"):
-        next_sample["chosen_trajectory"] = _finalize_trajectory(base_sample.get("chosen_trajectory"), stored_chosen)
+        next_sample["chosen_trajectory"] = _strip_internal_traj_fields(
+            _finalize_trajectory(base_sample.get("chosen_trajectory"), stored_chosen)
+        )
+    if (
+        is_stale
+        or ineligible_reason == "unsafe_text"
+        or next_sample.get("chosen_has_rejected_action")
+        or _contains_feedback_leak(next_sample)
+    ):
+        next_sample["tool_dpo_eligible"] = False
 
     sha = _sample_sha(redacted_context, stored_chosen, redacted_rejected, redacted_comment)
     updated = store.update_annotation_by_id(
@@ -1201,33 +1607,88 @@ def _readonly_trace_to_openai_messages(tool_trace: list[dict[str, Any]] | None) 
     return msgs
 
 
+def _normalize_trl_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """TRL 工具型 DPO：移除内部字段并将 tool_calls[*].function.arguments 解析为 JSON dict 对象（无法解析时保留原串）。"""
+    out: list[dict[str, Any]] = []
+    for m in _strip_internal_traj_fields(msgs):
+        item = dict(m)
+        if item.get("role") == "assistant" and item.get("tool_calls"):
+            norm_tcs: list[dict[str, Any]] = []
+            for tc in item["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                tc_copy = dict(tc)
+                fn = tc_copy.get("function")
+                if isinstance(fn, dict):
+                    fn_copy = dict(fn)
+                    raw_args = fn_copy.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed = json.loads(raw_args)
+                            if isinstance(parsed, dict):
+                                fn_copy["arguments"] = parsed
+                        except ValueError:
+                            pass
+                    tc_copy["function"] = fn_copy
+                norm_tcs.append(tc_copy)
+            item["tool_calls"] = norm_tcs
+        out.append(item)
+    return out
+
+
 def _trajectory_to_sharegpt(traj: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """将 OpenAI 消息轨迹转为 LLaMA-Factory ShareGPT（function_call / observation / gpt）序列。"""
+    """将 OpenAI 消息轨迹转为 LLaMA-Factory ShareGPT（function_call / observation / gpt）序列，合并并行调用保持角色交替。"""
     turns: list[dict[str, str]] = []
-    for m in traj:
+    steps = _strip_internal_traj_fields(traj)
+    i = 0
+    n = len(steps)
+    while i < n:
+        m = steps[i]
         role = m.get("role")
         if role == "assistant":
-            tcs = m.get("tool_calls") or []
+            tcs = [tc for tc in (m.get("tool_calls") or []) if isinstance(tc, dict)]
             if tcs:
+                calls_payload: list[dict[str, Any]] = []
                 for tc in tcs:
                     fn = tc.get("function") or {}
                     raw_args = fn.get("arguments")
-                    try:
-                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                    except ValueError:
-                        parsed_args = {"_raw": raw_args}
-                    turns.append({
-                        "from": "function_call",
-                        "value": json.dumps(
-                            {"name": fn.get("name") or "", "arguments": parsed_args},
-                            ensure_ascii=False,
-                        ),
-                    })
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except ValueError:
+                            parsed_args = {"_raw": raw_args}
+                    else:
+                        parsed_args = raw_args if raw_args is not None else {}
+                    calls_payload.append({"name": fn.get("name") or "", "arguments": parsed_args})
+                val: Any = calls_payload[0] if len(calls_payload) == 1 else calls_payload
+                turns.append({
+                    "from": "function_call",
+                    "value": json.dumps(val, ensure_ascii=False),
+                })
             elif str(m.get("content") or ""):
                 turns.append({"from": "gpt", "value": str(m["content"])})
+            i += 1
         elif role == "tool":
-            turns.append({"from": "observation", "value": str(m.get("content") or "")})
+            obs_items: list[str] = []
+            while i < n and steps[i].get("role") == "tool":
+                obs_items.append(str(steps[i].get("content") or ""))
+                i += 1
+            obs_val = obs_items[0] if len(obs_items) == 1 else json.dumps(obs_items, ensure_ascii=False)
+            turns.append({"from": "observation", "value": obs_val})
+        else:
+            i += 1
     return turns
+
+
+def _single_sharegpt_turn(turns: list[dict[str, str]]) -> dict[str, str] | None:
+    """将单步决策分支压为 LLaMA-Factory ShareGPT 单个对象；多步工具链路无法压成单对象时返回 None。"""
+    if not turns:
+        return None
+    if len(turns) == 1 and turns[0].get("from") in ("gpt", "function_call"):
+        return turns[0]
+    if len(turns) == 2 and turns[0].get("from") == "function_call" and turns[1].get("from") == "observation":
+        return turns[0]
+    return None
 
 
 def format_dpo_record(
@@ -1238,15 +1699,16 @@ def format_dpo_record(
     include_meta: bool = False,
     include_tools: bool = False,
 ) -> dict[str, Any]:
-    """将单条 dpo_eligible 标注转为 TRL / LLaMA-Factory / MLX 偏好对记录（可选含工具轨迹与分歧点对齐）。"""
+    """将单条合格标注转为 TRL / LLaMA-Factory / MLX 偏好对记录（可选含工具轨迹与分歧点对齐）。"""
     sample = ann["sample"]
     context = [dict(m) for m in (sample.get("context") or [])]
-    chosen_text = str(sample["chosen"])
-    rejected_text = str(sample["rejected"])
+    chosen_text = str(sample.get("chosen") or "")
+    rejected_text = str(sample.get("rejected") or "")
 
     base_prompt_msgs = [{"role": "system", "content": SFT_SYSTEM}, *context] if system == "sft" else list(context)
 
     divergence = str(sample.get("divergence") or "shared_readonly_prefix")
+    shared_prefix = _strip_internal_traj_fields(sample.get("shared_tool_prefix"))
     has_tool_path_trajs = (
         include_tools
         and divergence == "tool_path"
@@ -1254,8 +1716,11 @@ def format_dpo_record(
         and bool(sample.get("rejected_trajectory"))
     )
 
-    if include_tools and not has_tool_path_trajs:
-        ro_msgs = _readonly_trace_to_openai_messages(sample.get("tool_trace"))
+    if include_tools and has_tool_path_trajs:
+        ro_msgs = shared_prefix
+        prompt_msgs = [*base_prompt_msgs, *shared_prefix]
+    elif include_tools:
+        ro_msgs = shared_prefix if shared_prefix else _readonly_trace_to_openai_messages(sample.get("tool_trace"))
         prompt_msgs = [*base_prompt_msgs, *ro_msgs]
     else:
         ro_msgs = []
@@ -1264,9 +1729,15 @@ def format_dpo_record(
     if fmt == "trl":
         if has_tool_path_trajs:
             record: dict[str, Any] = {
-                "prompt": base_prompt_msgs,
-                "chosen": [dict(m) for m in sample["chosen_trajectory"]],
-                "rejected": [dict(m) for m in sample["rejected_trajectory"]],
+                "prompt": _normalize_trl_messages(prompt_msgs),
+                "chosen": _normalize_trl_messages(sample["chosen_trajectory"]),
+                "rejected": _normalize_trl_messages(sample["rejected_trajectory"]),
+            }
+        elif include_tools:
+            record = {
+                "prompt": _normalize_trl_messages(prompt_msgs),
+                "chosen": [{"role": "assistant", "content": chosen_text}],
+                "rejected": [{"role": "assistant", "content": rejected_text}],
             }
         else:
             record = {
@@ -1274,20 +1745,24 @@ def format_dpo_record(
                 "chosen": [{"role": "assistant", "content": chosen_text}],
                 "rejected": [{"role": "assistant", "content": rejected_text}],
             }
+        if include_tools and sample.get("tools"):
+            record["tools"] = list(sample["tools"])
     elif fmt == "llamafactory":
         role_map = {"user": "human", "assistant": "gpt", "system": "system"}
         convs = [{"from": role_map.get(m["role"], m["role"]), "value": m["content"]} for m in context]
+        if ro_msgs:
+            convs.extend(_trajectory_to_sharegpt(ro_msgs))
         if has_tool_path_trajs:
-            c_turns = _trajectory_to_sharegpt(sample["chosen_trajectory"])
-            r_turns = _trajectory_to_sharegpt(sample["rejected_trajectory"])
+            c_single = _single_sharegpt_turn(_trajectory_to_sharegpt(sample["chosen_trajectory"]))
+            r_single = _single_sharegpt_turn(_trajectory_to_sharegpt(sample["rejected_trajectory"]))
+            if c_single is None or r_single is None:
+                raise AnnotationValidationError("LLaMA-Factory 格式不支持多步工具轨迹分歧")
             record = {
                 "conversations": convs,
-                "chosen": c_turns[0] if len(c_turns) == 1 else c_turns,
-                "rejected": r_turns[0] if len(r_turns) == 1 else r_turns,
+                "chosen": c_single,
+                "rejected": r_single,
             }
         else:
-            if ro_msgs:
-                convs.extend(_trajectory_to_sharegpt(ro_msgs))
             record = {
                 "conversations": convs,
                 "chosen": {"from": "gpt", "value": chosen_text},
@@ -1298,10 +1773,12 @@ def format_dpo_record(
     elif fmt == "mlx":
         last_user = next((m["content"] for m in reversed(context) if m.get("role") == "user"), "")
         if has_tool_path_trajs:
+            chosen_steps = _strip_internal_traj_fields(sample["chosen_trajectory"])
+            rejected_steps = _strip_internal_traj_fields(sample["rejected_trajectory"])
             record = {
                 "prompt": last_user,
-                "chosen": {"messages": [*base_prompt_msgs, *[dict(m) for m in sample["chosen_trajectory"]]]},
-                "rejected": {"messages": [*base_prompt_msgs, *[dict(m) for m in sample["rejected_trajectory"]]]},
+                "chosen": {"messages": [*prompt_msgs, *chosen_steps]},
+                "rejected": {"messages": [*prompt_msgs, *rejected_steps]},
             }
         else:
             record = {
@@ -1342,6 +1819,23 @@ def format_dpo_record(
     return record
 
 
+def _dpo_record_dedupe_key(rec: dict[str, Any], fmt: str) -> str:
+    if fmt == "llamafactory":
+        core: Any = {
+            "system": rec.get("system"),
+            "conversations": rec.get("conversations"),
+            "chosen": rec.get("chosen"),
+            "rejected": rec.get("rejected"),
+        }
+    else:
+        core = {
+            "prompt": rec.get("prompt"),
+            "chosen": rec.get("chosen"),
+            "rejected": rec.get("rejected"),
+        }
+    return hashlib.sha256(json.dumps(core, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+
+
 def iter_dpo_records(
     store: Store,
     *,
@@ -1359,7 +1853,7 @@ def iter_dpo_records(
     include_meta: bool = False,
     include_tools: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    """按筛选条件、sample_sha 去重与按骑手 eval 划分流式产出 DPO 偏好对。"""
+    """按筛选条件、防泄漏门禁、去重与按骑手 eval 划分流式产出 DPO 偏好对。"""
     fmt_norm, split_norm, system_norm, source_norm, since_ts, until_ts = validate_export_params(
         fmt=fmt, split=split, system=system, source=source, since=since, until=until,
     )
@@ -1372,29 +1866,68 @@ def iter_dpo_records(
         source=source_norm,
         since=since_ts,
         until=until_ts,
+        include_tools=include_tools,
     )
-    seen_sha: set[str] = set()
+    seen_keys: set[str] = set()
     for ann in rows:
-        sha = str(ann.get("sample_sha") or "")
-        if sha and sha in seen_sha:
-            continue
         is_eval = is_eval_contact(ann["contact_id"])
         if split_norm == "eval" and not is_eval:
             continue
         if split_norm == "train" and is_eval:
             continue
         sample = ann.get("sample") or {}
-        if not sample.get("chosen") or not sample.get("rejected"):
+        if bool(sample.get("stale")) or ann.get("ineligible_reason") == "stale_context":
             continue
-        if sha:
-            seen_sha.add(sha)
-        yield format_dpo_record(
-            ann,
-            fmt=fmt_norm,
-            system=system_norm,
-            include_meta=include_meta,
-            include_tools=include_tools,
-        )
+        if _contains_feedback_leak(
+            {
+                "context": sample.get("context"),
+                "chosen": sample.get("chosen"),
+                "rejected": sample.get("rejected"),
+                "shared_tool_prefix": sample.get("shared_tool_prefix"),
+                "chosen_trajectory": sample.get("chosen_trajectory"),
+                "rejected_trajectory": sample.get("rejected_trajectory"),
+                "tool_trace": sample.get("tool_trace"),
+            }
+        ):
+            continue
+
+        if include_tools:
+            if sample.get("chosen_has_rejected_action") or sample.get("tool_dpo_eligible") is False:
+                continue
+            is_tool_path = (
+                sample.get("divergence") == "tool_path"
+                and bool(sample.get("chosen_trajectory"))
+                and bool(sample.get("rejected_trajectory"))
+                and bool(sample.get("tool_dpo_eligible"))
+            )
+            if not is_tool_path:
+                if not ann.get("dpo_eligible") or not sample.get("chosen") or not sample.get("rejected"):
+                    continue
+        else:
+            if not ann.get("dpo_eligible") or not sample.get("chosen") or not sample.get("rejected"):
+                continue
+
+        try:
+            rec = format_dpo_record(
+                ann,
+                fmt=fmt_norm,
+                system=system_norm,
+                include_meta=include_meta,
+                include_tools=include_tools,
+            )
+        except AnnotationValidationError:
+            # 例如 LLaMA-Factory 不支持多步 tool_path 分歧时跳过
+            continue
+
+        if _contains_feedback_leak(rec):
+            continue
+
+        dedupe_key = _dpo_record_dedupe_key(rec, fmt_norm) if include_tools else str(ann.get("sample_sha") or "")
+        if dedupe_key and dedupe_key in seen_keys:
+            continue
+        if dedupe_key:
+            seen_keys.add(dedupe_key)
+        yield rec
 
 
 __all__ = [
@@ -1419,6 +1952,7 @@ __all__ = [
     "iter_dpo_records",
     "normalized_edit_distance",
     "parse_timestamp",
+    "prepare_draft_record",
     "record_draft_discard",
     "record_draft_edit",
     "resolve_turn",

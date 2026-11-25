@@ -46,7 +46,14 @@ export function useContact(id: string) {
       }
       if (e.contact_id !== id) return;
       if (e.type === "draft") {
-        setContact((c) => c && ({ ...c, active_draft: e.draft }));
+        setContact((c) => {
+          if (!c) return c;
+          if (e.draft === null) {
+            if (e.cleared_id && c.active_draft && c.active_draft.id !== e.cleared_id) return c;
+            return { ...c, active_draft: null };
+          }
+          return { ...c, active_draft: e.draft };
+        });
         return;
       }
       if (e.type === "agent_turn") {

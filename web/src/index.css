@@ -260,7 +260,7 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
 @media (max-width: 767px) {
   .chat-status { gap: .25rem; padding-inline: .375rem; }
   .chat-status-label { font-size: 12px; }
-  .chat-status > svg { display: none; }
+  .chat-status > svg:last-child { display: none; }
 }
 
 .dialog-overlay {

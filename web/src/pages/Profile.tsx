@@ -98,6 +98,8 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
       if (res.draft_obj) {
         onChange({ ...contact, active_draft: res.draft_obj });
         emit({ type: "draft", contact_id: contact.id, draft: res.draft_obj });
+      } else {
+        setDraftError("未生成新的待审批方案");
       }
     }
     catch (error) { setDraftError(errText(error)); }
@@ -135,13 +137,15 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
         {draftError && <p className="text-danger" role="alert">{draftError}</p>}
         {activeDraft ? (
           <div className="space-y-3">
-            <div className="whitespace-pre-wrap break-words rounded-lg border border-line bg-sunken p-3 text-[13px] leading-relaxed">
+            <div className="whitespace-pre-wrap break-words rounded-md border border-line bg-sunken/50 p-3 text-[13px] leading-relaxed">
               {activeDraft.text ? activeDraft.text.replace(/<sep>/g, "\n\n") : "（仅含待审批操作）"}
             </div>
             {(activeDraft.tool_trace.length > 0 || activeDraft.pending_actions.length > 0) && (
-              <div className="flex flex-wrap gap-1.5">
-                {activeDraft.tool_trace.length > 0 && <span className="pill pill-gray">工具 {activeDraft.tool_trace.length}</span>}
-                {activeDraft.pending_actions.length > 0 && <span className="pill pill-blue">待审批写操作 {activeDraft.pending_actions.length}</span>}
+              <div className="flex flex-wrap items-center gap-3 text-2xs tabular-nums text-muted">
+                {activeDraft.tool_trace.length > 0 && <span>已查工具 {activeDraft.tool_trace.length}</span>}
+                {activeDraft.pending_actions.length > 0 && (
+                  <span className="font-medium text-primary">待审批写操作 {activeDraft.pending_actions.length}</span>
+                )}
               </div>
             )}
             {onMessage && <button className="btn-primary" onClick={() => onMessage()}>去聊天区审批</button>}

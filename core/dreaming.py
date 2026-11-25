@@ -440,21 +440,41 @@ def _detect_tool_data_source_issue(
     evidence: list[dict[str, str]],
     ws: Workspace,
 ) -> tuple[bool, str | None, str | None]:
-    """G8：检测错误事实是否源自 tool_trace 中的工具返回。"""
-    tool_trace = [ev for ev in (sample.get("tool_trace") or []) if isinstance(ev, dict)]
+    """G8：检测错误事实是否源自非暂存的实际执行工具返回（优先对照根草稿 d1 的 root_tool_trace，防止幻觉编造工具名）。"""
+    raw_trace = (
+        sample.get("root_tool_trace")
+        if "root_tool_trace" in sample
+        else sample.get("tool_trace")
+    )
+    tool_trace = [
+        ev for ev in (raw_trace or [])
+        if isinstance(ev, dict) and not ev.get("staged")
+    ]
+    feedback_tool_names = {
+        str(tf.get("tool_name") or "").strip()
+        for tf in (sample.get("tool_feedback") or [])
+        if isinstance(tf, dict) and str(tf.get("tool_name") or "").strip()
+    }
+    trace_tool_names = {
+        str(ev.get("name") or "").strip()
+        for ev in tool_trace
+        if str(ev.get("name") or "").strip()
+    }
+    known_tool_names = trace_tool_names | feedback_tool_names
+
     stale_quote = str(payload.get("stale_quote") or "").strip()
     correction = str(payload.get("correction") or payload.get("after_text") or "").strip()
     rejected = str(sample.get("rejected") or "")
     chosen = str(sample.get("chosen") or "")
 
-    # 情形 1：LLM 显式标记 data_source_issue=True
+    # 情形 1：LLM 显式标记 data_source_issue=True（必须真实匹配非暂存 tool_trace 或 tool_feedback 中出现过的工具名）
     if payload.get("data_source_issue") is True:
         tool_name = str(payload.get("tool_name") or "").strip()
         if not tool_name:
             non_wiki = [ev for ev in tool_trace if str(ev.get("name") or "") not in ("search_wiki", "read_skill")]
             pick = non_wiki[0] if non_wiki else (tool_trace[0] if tool_trace else None)
             tool_name = str(pick.get("name") or "").strip() if pick else ""
-        if not tool_name:
+        if not tool_name or tool_name not in known_tool_names:
             return False, None, None
         matched_ev = next((ev for ev in tool_trace if str(ev.get("name") or "") == tool_name), None)
         excerpt = ""
@@ -788,6 +808,17 @@ def _apply_gates(raw_item: dict[str, Any] | None, ann: dict[str, Any], ws: Works
             if payload.get("wiki_path"):
                 payload["original_wiki_path"] = payload.pop("wiki_path")
             gate_note = "G8:tool_data_source_issue"
+        elif payload.get("data_source_issue") is True:
+            return _demote(
+                ann_id,
+                reason_code="insufficient_evidence",
+                gate_failed="G8:tool_not_in_trace",
+                confidence=conf,
+                observed_error=observed_error,
+                evidence=evidence,
+                explicit=explicit,
+                payload=payload,
+            )
 
     # ---- G7：skill_id / wiki_path 存在性与原文命中校验 ----
     if target == "skill_sop":
@@ -1063,6 +1094,7 @@ def execute_dream_run(
                     "covered": 0, "clues": 0, "expired": 0,
                     "proposals": 0, "feedback_proposals": 0, "example_proposals": 0, "boss_alerts": 0,
                 },
+                items_snapshot=[],
                 finished_at=time.time(),
             )
             store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "no_change"})
@@ -1854,11 +1886,31 @@ def execute_dream_run(
         if merged_clues or raw_clues:
             personas.write_json(persona_id, base_version, "clues.json", merged_clues)
 
-        # 回写每条标注的最终归因结果与状态
+        # 回写每条标注的最终归因结果与状态（带租约+revision 保护，避免覆盖并发 PATCH 重置回 pending 的标注）
+        ann_to_proposals: dict[int, list[int]] = {}
+        for prop in created_proposals:
+            for sid in prop.get("source_annotation_ids") or []:
+                ann_to_proposals.setdefault(int(sid), []).append(int(prop["id"]))
+
+        items_snapshot: list[dict[str, Any]] = []
         for ann in leased:
             aid = int(ann["id"])
             status_val = ann_final_status.get(aid, "unattributable")
-            store.set_annotation_dream(aid, status_val, attributions[aid], run_id)
+            store.set_annotation_dream(
+                aid,
+                status_val,
+                attributions[aid],
+                run_id,
+                expected_revision=int(ann.get("revision") or 1),
+            )
+            items_snapshot.append(
+                _format_run_item(
+                    ann,
+                    dream_status=status_val,
+                    raw_attr=attributions.get(aid),
+                    proposal_ids=ann_to_proposals.get(aid, []),
+                )
+            )
 
         counts = {
             "total": len(leased),
@@ -1877,6 +1929,7 @@ def execute_dream_run(
             run_id,
             status=final_status,
             counts=counts,
+            items_snapshot=items_snapshot,
             finished_at=time.time(),
         )
         store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": final_status})
@@ -2547,11 +2600,57 @@ def accept_all_proposals(
 
 # ---- 逐条透明归因明细 & Boss Bot 告警 ----
 
+def _format_run_item(
+    ann: dict[str, Any],
+    *,
+    dream_status: str,
+    raw_attr: dict[str, Any] | None,
+    proposal_ids: list[int],
+) -> dict[str, Any]:
+    sample = ann.get("sample") or {}
+    attr: dict[str, Any] | None = None
+    if isinstance(raw_attr, dict):
+        attr = {
+            "verdict": raw_attr.get("verdict"),
+            "target": raw_attr.get("target"),
+            "reason_code": raw_attr.get("reason_code"),
+            "confidence": raw_attr.get("confidence"),
+            "observed_error": raw_attr.get("observed_error") or "",
+            "evidence": raw_attr.get("evidence") or [],
+            "gate_failed": raw_attr.get("gate_failed"),
+            "gate_note": raw_attr.get("gate_note"),
+            "sensitive": bool(raw_attr.get("sensitive")),
+            "data_source_issue": bool(raw_attr.get("data_source_issue")),
+            "explicit": bool(raw_attr.get("explicit")),
+            "payload": raw_attr.get("payload") or {},
+        }
+    chash = _contact_hash(ann["contact_id"])
+    return {
+        "annotation_id": ann["id"],
+        "contact_id": chash,
+        "contact_hash": chash,
+        "source": ann["source"],
+        "rejected": str(sample.get("rejected") or ""),
+        "chosen": sample.get("chosen"),
+        "comment": str(sample.get("comment") or ""),
+        "edit_ratio": float(sample.get("edit_ratio") or 0.0),
+        "tool_trace_count": len(sample.get("tool_trace") or []),
+        "tool_feedback_count": len(sample.get("tool_feedback") or []),
+        "dream_status": dream_status,
+        "attribution": attr,
+        "proposal_ids": sorted(set(proposal_ids)),
+    }
+
+
 def get_run_detail(store: Store, run_id: int) -> dict[str, Any]:
-    """返回 dream_run 详情 + 该次运行处理过的每一条标注的脱敏归因明细 items。"""
+    """返回 dream_run 详情 + 该次运行处理过的每一条标注的脱敏归因明细 items（优先使用冻结的 items_snapshot）。"""
     run = store.get_dream_run(run_id)
     if run is None:
         raise DreamNotFoundError(f"Dreaming 运行记录不存在：{run_id}")
+
+    snap = run.get("items_snapshot")
+    if isinstance(snap, list):
+        return {**run, "items": snap}
 
     anns = store.annotations_by_ids(run.get("annotation_ids") or [], include_deleted=True)
     proposals = store.list_dream_proposals(run_id=run_id, limit=500, order="asc")
@@ -2560,43 +2659,15 @@ def get_run_detail(store: Store, run_id: int) -> dict[str, Any]:
         for aid in prop.get("source_annotation_ids") or []:
             ann_to_proposals.setdefault(int(aid), []).append(int(prop["id"]))
 
-    items: list[dict[str, Any]] = []
-    for ann in anns:
-        sample = ann.get("sample") or {}
-        raw_attr = ann.get("attribution")
-        attr: dict[str, Any] | None = None
-        if isinstance(raw_attr, dict):
-            attr = {
-                "verdict": raw_attr.get("verdict"),
-                "target": raw_attr.get("target"),
-                "reason_code": raw_attr.get("reason_code"),
-                "confidence": raw_attr.get("confidence"),
-                "observed_error": raw_attr.get("observed_error") or "",
-                "evidence": raw_attr.get("evidence") or [],
-                "gate_failed": raw_attr.get("gate_failed"),
-                "gate_note": raw_attr.get("gate_note"),
-                "sensitive": bool(raw_attr.get("sensitive")),
-                "data_source_issue": bool(raw_attr.get("data_source_issue")),
-                "explicit": bool(raw_attr.get("explicit")),
-                "payload": raw_attr.get("payload") or {},
-            }
-        chash = _contact_hash(ann["contact_id"])
-        items.append({
-            "annotation_id": ann["id"],
-            "contact_id": chash,
-            "contact_hash": chash,
-            "source": ann["source"],
-            "rejected": str(sample.get("rejected") or ""),
-            "chosen": sample.get("chosen"),
-            "comment": str(sample.get("comment") or ""),
-            "edit_ratio": float(sample.get("edit_ratio") or 0.0),
-            "tool_trace_count": len(sample.get("tool_trace") or []),
-            "tool_feedback_count": len(sample.get("tool_feedback") or []),
-            "dream_status": ann["dream_status"],
-            "attribution": attr,
-            "proposal_ids": sorted(set(ann_to_proposals.get(int(ann["id"]), []))),
-        })
-
+    items = [
+        _format_run_item(
+            ann,
+            dream_status=ann["dream_status"],
+            raw_attr=ann.get("attribution"),
+            proposal_ids=ann_to_proposals.get(int(ann["id"]), []),
+        )
+        for ann in anns
+    ]
     return {**run, "items": items}
 
 

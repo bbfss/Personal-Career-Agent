@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from core.reply_delivery import split_bubbles
+from core.reply_delivery import deliver_with_receipt
 from core.tools import ToolContext, ToolError, tool
 
 from .._common import resolve_cid
@@ -53,6 +53,24 @@ def send_message(ctx: ToolContext, text: str, contact_id: str | None = None) -> 
         raise ToolError(f"消息含 Markdown（{issue}），微信、QQ 不会渲染，请改成纯文本后重发")
     cid = resolve_cid(ctx, contact_id)
     channel = ctx.channel_for(cid)
-    channel.send_text(cid, text)
-    bubbles = split_bubbles(text)
-    return {"sent": True, "contact_id": cid, "channel": getattr(channel, "name", None), "bubbles": len(bubbles)}
+    receipt = deliver_with_receipt(channel, cid, text)
+    total = int(receipt["total"])
+    if callable(getattr(channel, "send_one_text", None)):
+        delivered = len(receipt["sent"])
+        interrupted = bool(receipt["interrupted"]) or (delivered < total) or not ctx.turn_current()
+    else:
+        if receipt["sent"]:
+            delivered = len(receipt["sent"])
+        elif not receipt["interrupted"]:
+            delivered = total
+        else:
+            delivered = 0
+        interrupted = bool(receipt["interrupted"]) or not ctx.turn_current()
+    return {
+        "sent": delivered > 0,
+        "delivered": delivered,
+        "bubbles": total,
+        "interrupted": interrupted,
+        "contact_id": cid,
+        "channel": getattr(channel, "name", None),
+    }

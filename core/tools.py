@@ -294,6 +294,8 @@ class PluginRegistry:
                 return {"ok": False, "error": f"没有这个工具：{name}；可用：{', '.join(self.available())}"}
         if ctx.plugins is None:
             config = {**ctx.config, **config}
+        elif ctx.config.get("enforce_contact_scope"):
+            config = {**config, "enforce_contact_scope": True}
         return t(replace(ctx, config=config, plugins=self), **(arguments or {}))
 
     def _activate(self, plugin: dict) -> None:

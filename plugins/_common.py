@@ -12,7 +12,7 @@ def resolve_cid(ctx: ToolContext, contact_id: str | None) -> str:
     cid = contact_id or ctx.contact_id
     if not cid:
         raise ToolError("缺少 contact_id：当前没有对话对象，请指定骑手编号")
-    if ctx.actor == "agent" and ctx.contact_id and cid != ctx.contact_id:
+    if (ctx.actor == "agent" or ctx.config.get("enforce_contact_scope")) and ctx.contact_id and cid != ctx.contact_id:
         raise ToolError("只能操作当前骑手的会话")
     return cid
 

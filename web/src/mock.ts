@@ -17,6 +17,7 @@ import {
   type Job,
   type Message,
   type ToolDef,
+  type ToolFeedbackItem,
   type DreamProposal,
   type DreamRun,
   type DreamRunItem,
@@ -343,7 +344,11 @@ function push(m: Omit<Message, "id" | "created_at">) {
   return full;
 }
 
-function createMockDraft(cid: string, text = "您好！已查到附近在招岗位，不收押金，自带车可直接跑。<sep>明天上午方便到站聊聊吗？"): ActiveDraft {
+function createMockDraft(
+  cid: string,
+  text = "您好！已查到附近在招岗位，不收押金，自带车可直接跑。<sep>明天上午方便到站聊聊吗？",
+  opts: Partial<Pick<ActiveDraft, "parent_draft_id" | "root_draft_id" | "attempt" | "lineage_reasons" | "pending_actions" | "tool_trace">> = {},
+): ActiveDraft {
   for (const d of mockDrafts.values()) {
     if (d.contact_id === cid && !d.consumed && d.status === "open") {
       d.consumed = true;
@@ -358,11 +363,15 @@ function createMockDraft(cid: string, text = "您好！已查到附近在招岗�
     contact_id: cid,
     text: bubbles.join("<sep>"),
     bubbles,
-    tool_trace: [
+    tool_trace: opts.tool_trace ?? [
       { name: "check_job_available", arguments: { city: contacts.get(cid)?.meta.city ?? "杭州" }, ok: true, result: "找到 2 个在招岗位" },
     ],
-    pending_actions: [],
+    pending_actions: opts.pending_actions ?? [],
     turn_id: `turn-${draftId}`,
+    parent_draft_id: opts.parent_draft_id ?? null,
+    root_draft_id: opts.root_draft_id ?? draftId,
+    attempt: opts.attempt ?? 1,
+    lineage_reasons: opts.lineage_reasons ?? [],
     status: "open",
     last_customer_id: messages.filter((x) => x.contact_id === cid && x.role === "customer").slice(-1)[0]?.id ?? null,
     stale: false,
@@ -1206,32 +1215,122 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     const did = decodeURIComponent(m[2]);
     const d = mockDrafts.get(did);
     if (!d || d.consumed || d.contact_id !== cid) throw new ApiError(404, "草稿不存在或已处理");
-    d.consumed = true;
-    d.status = "sent";
     const bubbles: string[] = Array.isArray(body.bubbles)
       ? body.bubbles.map((s: unknown) => String(s || "").trim()).filter(Boolean)
       : String(body.text || "").split(/<sep>|\n+/).map((s) => s.trim()).filter(Boolean);
+    const allActions = d.pending_actions ?? [];
+    const approvedSet = Array.isArray(body.approved_action_ids)
+      ? new Set((body.approved_action_ids as unknown[]).map(String))
+      : new Set(allActions.map((a) => a.id));
+    const approvedActions = allActions.filter((a) => approvedSet.has(a.id));
+    const rejectedActions = allActions.filter((a) => !approvedSet.has(a.id));
+    if (!bubbles.length && !approvedActions.length) {
+      throw new ApiError(422, "回复内容和待执行操作不能同时为空");
+    }
+
+    d.consumed = true;
+    d.status = "sent";
     const comment = String(body.comment || "").trim();
     const chosen = bubbles.join("<sep>");
     const edited = chosen.replace(/\s+/g, "") !== d.text.replace(/\s+/g, "");
-    const modified = edited || !!comment;
-    const sent = bubbles.map((t) => push({ contact_id: cid, role: modified ? "human" : "agent", kind: "text", text: t, meta: modified ? { draft_id: did, from_draft: true, edited } : { draft_id: did, approved_by: "human" } }));
+    const modified = edited || !!comment || rejectedActions.length > 0;
+    const turnId = d.turn_id || `draft:${did}`;
+
+    for (const ev of d.tool_trace ?? []) {
+      if (ev.staged) continue;
+      push({
+        contact_id: cid,
+        role: "system",
+        kind: "event",
+        text: `${ev.name}：${typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result ?? "")}`,
+        meta: { event: "tool", name: ev.name, arguments: ev.arguments ?? {}, ok: ev.ok, result: ev.result, turn_id: turnId },
+      });
+    }
+
+    const actionResults: Record<string, unknown>[] = [];
+    for (const act of approvedActions) {
+      if (act.name === "update_rider_profile") {
+        const c = contacts.get(cid);
+        const upd = (act.arguments?.updates && typeof act.arguments.updates === "object"
+          ? act.arguments.updates
+          : act.arguments) as Record<string, unknown>;
+        if (c && upd) {
+          for (const [k, v] of Object.entries(upd)) {
+            if (k !== "contact_id") c.meta[k] = v;
+          }
+          emit({ type: "contact", contact_id: cid });
+        }
+      }
+      push({
+        contact_id: cid,
+        role: "system",
+        kind: "event",
+        text: `${act.name}：执行成功`,
+        meta: { event: "tool", name: act.name, arguments: act.arguments ?? {}, ok: true, result: "执行成功", turn_id: turnId },
+      });
+      actionResults.push({ id: act.id, name: act.name, ok: true, result: { ok: true }, error: null });
+    }
+
+    const sent = bubbles.map((t) =>
+      push({
+        contact_id: cid,
+        role: modified ? "human" : "agent",
+        kind: "text",
+        text: t,
+        meta: modified
+          ? { draft_id: did, turn_id: turnId, from_draft: true, edited }
+          : { draft_id: did, turn_id: turnId, approved_by: "human" },
+      }),
+    );
+
+    const rootId = d.root_draft_id ?? d.id;
+    const rootDraft = mockDrafts.get(rootId) ?? d;
+    const hasLineage = (d.attempt ?? 1) > 1 || Boolean(d.parent_draft_id) || (d.lineage_reasons?.length ?? 0) > 0;
     let ann: Annotation | null = null;
-    if (modified) {
+    if (modified || hasLineage) {
       const ts = now();
+      const rejReasonMap = (body.rejected_action_reasons && typeof body.rejected_action_reasons === "object"
+        ? body.rejected_action_reasons
+        : {}) as Record<string, unknown>;
+      const toolFeedback: ToolFeedbackItem[] = rejectedActions.map((act, idx) => ({
+        step_index: idx,
+        tool_name: act.name,
+        verdict: "reject",
+        reason: String(rejReasonMap[act.id] || "").trim() || "已取消待执行操作",
+      }));
+      const commentParts = [
+        ...(d.lineage_reasons ?? []).map((lr) => lr.reason),
+        comment,
+        ...toolFeedback.map((tf) => `[工具 ${tf.tool_name}] ${tf.reason}`),
+      ].filter((s, idx, arr) => Boolean(s) && arr.indexOf(s) === idx);
+      const combinedComment = commentParts.join("\n");
+      const rootEdited = Boolean(rootDraft.text) && Boolean(chosen)
+        && chosen.replace(/\s+/g, "") !== rootDraft.text.replace(/\s+/g, "");
       ann = {
         id: annId++,
         contact_id: cid,
-        turn_key: `draft:${did}`,
+        turn_key: `draft:${rootDraft.id}`,
         message_ids: sent.map((x) => x.id),
         source: "draft_edit",
-        edits: edited ? [{ message_id: null, bubbles, comment: null }] : [],
-        comment,
-        has_rewrite: edited,
-        dpo_eligible: edited,
-        ineligible_reason: edited ? null : "no_rewrite",
-        sample: { v: 1, context: [], rejected: d.text, chosen: edited ? chosen : null, comment, edit_ratio: edited ? 0.35 : 0, tool_trace: d.tool_trace, redaction: {} },
-        sample_sha: `mock-${did}`,
+        edits: rootEdited ? [{ message_id: null, bubbles, comment: null }] : [],
+        comment: combinedComment,
+        tool_feedback: toolFeedback,
+        has_rewrite: rootEdited,
+        dpo_eligible: rootEdited,
+        ineligible_reason: rootEdited ? null : "no_rewrite",
+        sample: {
+          v: 1,
+          context: [],
+          rejected: rootDraft.text,
+          chosen: rootEdited ? chosen : null,
+          comment: combinedComment,
+          edit_ratio: rootEdited ? 0.35 : 0,
+          tool_trace: d.tool_trace,
+          tool_feedback: toolFeedback,
+          retry_count: Math.max(0, (d.attempt ?? 1) - 1),
+          redaction: {},
+        },
+        sample_sha: `mock-${rootDraft.id}`,
         agent_id: assigned(cid),
         persona_id: assigned(cid),
         persona_version: "v0",
@@ -1252,7 +1351,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       emit({ type: "annotation", contact_id: cid, annotation: structuredClone(ann) });
     }
     emit({ type: "draft", contact_id: cid, draft: null, cleared_id: did });
-    return { messages: sent, action_results: [], annotation: ann ? structuredClone(ann) : null };
+    return { messages: sent, action_results: actionResults, annotation: ann ? structuredClone(ann) : null };
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/drafts\/([^/]+)\/retry$/)) && method === "POST") {
     await wait(350);
@@ -1266,15 +1365,17 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     prev.status = "rejected";
     const nextAttempt = (prev.attempt ?? 1) + 1;
     const rootId = prev.root_draft_id ?? prev.id;
-    const nextDraft = createMockDraft(cid, `好的，已按您要求调整方案（第 ${nextAttempt} 版）。<sep>您看明天上午 10 点方便到站聊聊吗？`);
-    const stored = mockDrafts.get(nextDraft.id)!;
-    stored.parent_draft_id = prev.id;
-    stored.root_draft_id = rootId;
-    stored.attempt = nextAttempt;
-    stored.lineage_reasons = [...(prev.lineage_reasons ?? []), { draft_id: prev.id, attempt: prev.attempt ?? 1, reason }];
-    const { consumed: _c, ...pub } = stored;
-    emit({ type: "draft", contact_id: cid, draft: structuredClone(pub) });
-    return { draft: structuredClone(pub), rejected_draft_id: did };
+    const pub = createMockDraft(
+      cid,
+      `好的，已按您要求调整方案（第 ${nextAttempt} 版）。<sep>您看明天上午 10 点方便到站聊聊吗？`,
+      {
+        parent_draft_id: prev.id,
+        root_draft_id: rootId,
+        attempt: nextAttempt,
+        lineage_reasons: [...(prev.lineage_reasons ?? []), { draft_id: prev.id, attempt: prev.attempt ?? 1, reason }],
+      },
+    );
+    return { draft: pub, rejected_draft_id: did };
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/drafts\/([^/]+)\/discard$/)) && method === "POST") {
     const cid = decodeURIComponent(m[1]);
