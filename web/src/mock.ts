@@ -115,11 +115,16 @@ addContact({ id: "c007", name: "孙大伟", phone: "13600004444", channel: "wech
 msg("c001", "customer", "你好，请问上城区还招骑手吗？", 3600 * 3);
 msg("c001", "agent", "您好王师傅！上城区目前有 2 个专送岗位在招，近江、望江附近都有站点。方便说下您平时住在哪一带吗？", 3600 * 3 - 30);
 msg("c001", "customer", "我住近江家园", 3600 * 3 - 120);
-msg("c001", "system", "check_job_available：2 个在招岗位", 3600 * 3 - 110, "event", { event: "tool", name: "check_job_available", arguments: { near: "杭州市上城区近江家园", city: "杭州" }, ok: true, result: "2 个在招岗位：上城望江站 专送全职（1.2 km）、近江 早班专送（2.0 km）" });
-msg("c001", "agent", "离您最近的是「上城望江站 专送全职」，约 1.2 km，月薪 8000–12000，还剩 3 个名额。另一个是「近江 早班专送」，约 2.0 km。需要我把详细介绍发您吗？", 3600 * 3 - 100);
+// 第 1 轮：同一 turn_id 连续调用两个只读工具，再给出回复（演示多工具归组与标错）
+msg("c001", "system", "check_job_available：2 个在招岗位", 3600 * 3 - 112, "event", { event: "tool", name: "check_job_available", arguments: { near: "杭州市上城区近江家园", city: "杭州" }, ok: true, result: "2 个在招岗位：上城望江站 专送全职（1.2 km）、近江 早班专送（2.0 km）", turn_id: "turn-c001-1" });
+msg("c001", "system", "search_wiki：押金与薪资说明", 3600 * 3 - 108, "event", { event: "tool", name: "search_wiki", arguments: { query: "押金 薪资", category: "general" }, ok: true, result: [{ path: "general/faq.md", title: "常见问题", snippet: "合作站点均不收押金；每月 15 日发放上月工资。" }], turn_id: "turn-c001-1" });
+msg("c001", "agent", "离您最近的是「上城望江站 专送全职」，约 1.2 km，月薪 8000–12000，还剩 3 个名额。另一个是「近江 早班专送」，约 2.0 km。需要我把详细介绍发您吗？", 3600 * 3 - 100, "text", { turn_id: "turn-c001-1" });
 msg("c001", "customer", "发一下吧，押金要交多少？", 600);
-msg("c001", "agent", "这两个岗位都不收押金，电动车可以自带，也可以站点租赁（每月 300 元左右）。", 590);
-msg("c001", "system", "", 580, "event", { event: "tool", name: "send_message", arguments: { text: "岗位介绍" }, ok: true });
+// 第 2 轮：先查知识库再回复，回复后连续发送文件与位置
+msg("c001", "system", "search_wiki：押金", 595, "event", { event: "tool", name: "search_wiki", arguments: { query: "押金" }, ok: true, result: [{ path: "general/faq.md", title: "常见问题" }], turn_id: "turn-c001-2" });
+msg("c001", "agent", "这两个岗位都不收押金，电动车可以自带，也可以站点租赁（每月 300 元左右）。", 590, "text", { turn_id: "turn-c001-2" });
+msg("c001", "system", "", 582, "event", { event: "tool", name: "send_file", arguments: { path: "docs/岗位介绍.pdf" }, ok: true, result: "已发送", turn_id: "turn-c001-2" });
+msg("c001", "system", "", 580, "event", { event: "tool", name: "send_map_location", arguments: { job_id: "hz-sc-01" }, ok: true, result: { job_id: "hz-sc-01" }, turn_id: "turn-c001-2" });
 msg("c001", "agent", "岗位介绍.pdf", 575, "file", { path: "docs/岗位介绍.pdf", name: "岗位介绍.pdf", size: 238_112, url: "/api/files/docs/岗位介绍.pdf" });
 msg("c001", "agent", "上城望江站", 570, "location", { title: "上城望江站", address: "杭州市上城区望江东路 128 号", longitude: 120.196, latitude: 30.236, job_id: "hz-sc-01", map_url: "https://uri.amap.com/marker?position=120.196%2C30.236" });
 msg("c001", "customer", "好的我看看", 90);
@@ -159,6 +164,7 @@ mockDrafts.set("d-demo-c004", {
   bubbles: ["早班 6:30 到站，自带车可以直接上岗，不用租。", "明天上午 10 点方便来站点聊一下吗？"],
   tool_trace: [
     { name: "check_job_available", arguments: { city: "杭州", near: "滨江区长河街道" }, ok: true, result: "近江 早班专送：剩 4 个名额" },
+    { name: "search_wiki", arguments: { query: "自带电动车 租车", category: "general" }, ok: true, result: [{ path: "general/faq.md", title: "常见问题", snippet: "自备车无车辆押金，站点租车约 300 元/月。" }] },
     { name: "update_rider_profile", arguments: { stage: "待面试" }, ok: true, result: "已暂存待人工确认后执行", staged: true },
   ],
   pending_actions: [

@@ -1,5 +1,7 @@
 // 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂骑手档案
-import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { autoUpdate, computePosition, flip, offset, shift, type Placement } from "@floating-ui/dom";
 import {
   AlertTriangle,
   ArrowDown,
@@ -47,6 +49,7 @@ import {
   type FileEntry,
   type Handoff,
   type Message,
+  type ThreadItem,
   type ToolFeedbackItem,
 } from "../core";
 import {
@@ -72,8 +75,13 @@ import {
   type AnnotationAnchor,
 } from "./Annotate";
 import Profile, { resolveAgent, useAssignAgent } from "./Profile";
+import { toolArgsBrief, toolLabel, toolMeta } from "../toolMeta";
 
 const PAGE = 50;
+
+type DraftMode = "review" | "retry" | "edit";
+type ToolBind = { anchorMid: number; stepIndex: number; toolName: string };
+type ToolFeedbackHandler = (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => Promise<void>;
 
 const STATUS_LABEL = { bot: "AI 接待", draft: "人机交互", human: "人工接管", resolved: "已解决" } as const;
 
@@ -96,9 +104,12 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const draftCardRef = useRef<HTMLDivElement>(null);
   // 底部只保留一个工作区：有待审批草稿时显示草稿，客服可临时切到手写回复（两者保持挂载以保留输入）
   const [manualReply, setManualReply] = useState(false);
+  // 审批台的单一聚焦状态：审批 / 打回重试 / 改稿；换草稿时回到审批
+  const [draftMode, setDraftMode] = useState<DraftMode>("review");
   const activeDraftId = contact?.active_draft?.id ?? null;
   useEffect(() => {
     if (!activeDraftId) setManualReply(false);
+    setDraftMode("review");
   }, [activeDraftId]);
   const hasDraft = !!contact?.active_draft;
   const showDraftDock = hasDraft && !manualReply;
@@ -291,12 +302,22 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
           档案加载失败：{err} <button className="btn-outline" onClick={reload}>重试</button>
         </div>}
 
-        <Thread id={id} name={name} showRecords={showRecords} collabMode={collabMode} aiPending={!!contact?.ai_pending} />
+        <Thread
+          id={id}
+          name={name}
+          showRecords={showRecords}
+          collabMode={collabMode}
+          aiPending={!!contact?.ai_pending}
+          draft={contact?.active_draft ?? null}
+          draftEditing={showDraftDock && draftMode === "edit"}
+          ownerName={owner?.name}
+        />
         {contact?.active_draft && (
           <CollabApprovalCard
             id={id}
             draft={contact.active_draft}
-            ownerName={owner?.name}
+            mode={draftMode}
+            onModeChange={setDraftMode}
             cardRef={draftCardRef}
             hidden={!showDraftDock}
             onManualReply={startManualReply}
@@ -363,12 +384,18 @@ function Thread({
   showRecords,
   collabMode,
   aiPending,
+  draft,
+  draftEditing,
+  ownerName,
 }: {
   id: string;
   name: string;
   showRecords: boolean;
   collabMode: boolean;
   aiPending: boolean;
+  draft: ActiveDraft | null;
+  draftEditing: boolean;
+  ownerName?: string;
 }) {
   const [msgs, setMsgs] = useState<Message[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -462,6 +489,19 @@ function Thread({
     } else el.scrollTop += el.scrollHeight - p.prevHeight;
   }, [msgs]);
 
+  // 新草稿落在消息流末尾：切换草稿时贴底；进入/退出改稿时若原本贴底则保持贴底
+  const draftId = draft?.id ?? null;
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el || !draftId) return;
+    el.scrollTop = el.scrollHeight;
+    atBottom.current = true;
+  }, [draftId]);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el && atBottom.current) el.scrollTop = el.scrollHeight;
+  }, [draftEditing]);
+
   // 容器尺寸变化（软键盘弹出、输入框变高）时保持贴底
   useEffect(() => {
     const el = box.current;
@@ -484,9 +524,22 @@ function Thread({
     displayTools || m.kind !== "event" || m.meta?.event !== "tool"
   )), [msgs, displayTools]);
 
+  // 连续的工具事件归为一个工作步骤组
+  const rows = useMemo(() => {
+    const out: (ThreadItem | { t: "tools"; key: string; msgs: Message[] })[] = [];
+    for (const it of items) {
+      if (it.t === "msg" && it.m.kind === "event" && it.m.meta?.event === "tool") {
+        const prev = out[out.length - 1];
+        if (prev?.t === "tools") prev.msgs.push(it.m);
+        else out.push({ t: "tools", key: `t${it.m.id}`, msgs: [it.m] });
+      } else out.push(it);
+    }
+    return out;
+  }, [items]);
+
   // 将历史工具事件映射到对应 AI 轮次及步骤序号：带 turn_id 时仅精确匹配，无 turn_id 的历史事件按后端边界绑定
   const toolTurnMap = useMemo(() => {
-    const map = new Map<number, { anchorMid: number; stepIndex: number; toolName: string }>();
+    const map = new Map<number, ToolBind>();
     const all = msgs ?? [];
     const anchorByTurn = new Map<string, number>();
     for (const m of all) {
@@ -643,7 +696,7 @@ function Thread({
               重试
             </button>
           </div>
-        ) : !items.length && !more ? (
+        ) : !items.length && !more && !draft ? (
           <div className="flex h-full items-center justify-center text-[13px] text-faint">还没有消息</div>
         ) : (
           <div className="mx-auto max-w-[760px]">
@@ -655,13 +708,21 @@ function Thread({
                 </button>
               </div>
             )}
-            {items.map((it) =>
+            {rows.map((it) =>
               it.t === "day" ? (
                 <div key={it.key} className="my-4 flex items-center gap-3 text-2xs text-faint">
                   <div className="h-px flex-1 bg-line" />
                   {it.label}
                   <div className="h-px flex-1 bg-line" />
                 </div>
+              ) : it.t === "tools" ? (
+                <HistoryTools
+                  key={it.key}
+                  msgs={it.msgs}
+                  toolTurnMap={toolTurnMap}
+                  byMessageId={byMessageId}
+                  onToolFeedback={handleToolFeedback}
+                />
               ) : (
                 <MessageRow
                   key={it.key}
@@ -671,15 +732,13 @@ function Thread({
                   name={name}
                   collabMode={collabMode}
                   annotation={byMessageId.get(it.m.id)}
-                  toolBind={toolTurnMap.get(it.m.id)}
-                  toolAnnotation={toolTurnMap.has(it.m.id) ? byMessageId.get(toolTurnMap.get(it.m.id)!.anchorMid) : undefined}
                   fallbackHighlight={fallbackHighlight}
                   onAnnotate={openTurnAnnot}
                   onOpenDraftAnnot={openDraftAnnot}
-                  onToolFeedback={handleToolFeedback}
                 />
               ),
             )}
+            {draft && <PendingDraftStream draft={draft} editing={draftEditing} ownerName={ownerName} />}
           </div>
         )}
       </div>
@@ -735,12 +794,9 @@ const MessageRow = memo(function MessageRow({
   name,
   collabMode,
   annotation,
-  toolBind,
-  toolAnnotation,
   fallbackHighlight,
   onAnnotate,
   onOpenDraftAnnot,
-  onToolFeedback,
 }: {
   m: Message;
   first: boolean;
@@ -748,29 +804,12 @@ const MessageRow = memo(function MessageRow({
   name: string;
   collabMode?: boolean;
   annotation?: Annotation;
-  toolBind?: { anchorMid: number; stepIndex: number; toolName: string };
-  toolAnnotation?: Annotation;
   fallbackHighlight?: boolean;
   onAnnotate?: (mid: number) => void;
   onOpenDraftAnnot?: (mid: number, annotationId: number) => void;
-  onToolFeedback?: (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => Promise<void>;
 }) {
   const s = side(m);
-  if (s === "c") {
-    const existingToolFb = toolBind
-      ? (toolAnnotation?.tool_feedback ?? []).find(
-          (tf) => tf.step_index === toolBind.stepIndex && tf.tool_name === toolBind.toolName,
-        )
-      : undefined;
-    return (
-      <SystemRow
-        m={m}
-        toolBind={toolBind}
-        toolFeedback={existingToolFb}
-        onToolFeedback={onToolFeedback}
-      />
-    );
-  }
+  if (s === "c") return <SystemRow m={m} />;
   const left = s === "l";
   const isAiText = m.role === "agent" && m.kind === "text";
   const isDraftAnnot = annotation?.source === "draft_edit";
@@ -913,26 +952,7 @@ function FileCard({ m, right }: { m: Message; right: boolean }) {
   );
 }
 
-function SystemRow({
-  m,
-  toolBind,
-  toolFeedback,
-  onToolFeedback,
-}: {
-  m: Message;
-  toolBind?: { anchorMid: number; stepIndex: number; toolName: string };
-  toolFeedback?: ToolFeedbackItem;
-  onToolFeedback?: (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => Promise<void>;
-}) {
-  const [open, setOpen] = useState(false);
-  const [flagOpen, setFlagOpen] = useState(false);
-  const [flagReason, setFlagReason] = useState(toolFeedback?.reason ?? "");
-  const [savingFlag, setSavingFlag] = useState(false);
-
-  useEffect(() => {
-    setFlagReason(toolFeedback?.reason ?? "");
-  }, [toolFeedback?.reason]);
-
+function SystemRow({ m }: { m: Message }) {
   const ev = m.meta?.event;
   if (m.kind === "event" && ev === "handoff") {
     return (
@@ -946,138 +966,6 @@ function SystemRow({
       </div>
     );
   }
-  if (m.kind === "event" && ev === "tool") {
-    const ok = m.meta.ok !== false;
-    const toolName = String(m.meta.name ?? "tool");
-    const argsObj = (m.meta.arguments && typeof m.meta.arguments === "object" ? m.meta.arguments : {}) as Record<string, unknown>;
-    const argsBrief = formatActionArgs(argsObj);
-    const canFlag = Boolean(toolBind && onToolFeedback);
-
-    const submitFlag = async () => {
-      if (!toolBind || !onToolFeedback || !flagReason.trim() || savingFlag) return;
-      setSavingFlag(true);
-      try {
-        await onToolFeedback(toolBind.anchorMid, toolBind.stepIndex, toolBind.toolName, flagReason.trim());
-        setFlagOpen(false);
-      } finally {
-        setSavingFlag(false);
-      }
-    };
-
-    const removeFlag = async () => {
-      if (!toolBind || !onToolFeedback || savingFlag) return;
-      setSavingFlag(true);
-      try {
-        await onToolFeedback(toolBind.anchorMid, toolBind.stepIndex, toolBind.toolName, null);
-        setFlagOpen(false);
-      } finally {
-        setSavingFlag(false);
-      }
-    };
-
-    return (
-      <div className="group/tool my-1 flex justify-end">
-        <div className="w-full max-w-[78%] text-2xs sm:max-w-[68%]">
-          <div className="flex min-h-6 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setOpen((v) => !v)}
-              aria-expanded={open}
-              aria-label={`${toolName} 调用详情`}
-              className="flex min-w-0 flex-1 items-center gap-1 rounded text-left text-faint transition-colors hover:text-fg"
-            >
-              <ChevronRight className={cx("h-3 w-3 shrink-0 transition-transform", open && "rotate-90")} aria-hidden />
-              <span className="max-w-[60%] shrink-0 truncate font-mono text-muted">{toolName}</span>
-              {argsBrief && <span className="min-w-0 truncate font-mono">{argsBrief}</span>}
-            </button>
-            {!ok && <span className="shrink-0 text-danger">失败</span>}
-            {canFlag && (
-              <button
-                type="button"
-                onClick={() => setFlagOpen((v) => !v)}
-                aria-expanded={flagOpen}
-                aria-label={toolFeedback ? `编辑 ${toolName} 的标错` : `标记 ${toolName} 有误`}
-                className={cx(
-                  "text-action h-5 px-1",
-                  toolFeedback
-                    ? "text-warn hover:text-warn"
-                    : "text-faint opacity-0 focus-visible:opacity-100 group-hover/tool:opacity-100 group-focus-within/tool:opacity-100 [@media(hover:none)]:opacity-100",
-                  flagOpen && "opacity-100",
-                )}
-              >
-                {toolFeedback ? "已标错" : "标错"}
-              </button>
-            )}
-          </div>
-
-          {toolFeedback && !flagOpen && (
-            <p className="ml-4 break-words text-warn">{toolFeedback.reason}</p>
-          )}
-
-          {open && (
-            <div className="anim-in mb-1.5 ml-1.5 mt-0.5 space-y-1.5 border-l border-line pl-3">
-              <div>
-                <div className="text-faint">参数</div>
-                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
-                  {JSON.stringify(argsObj, null, 2)}
-                </pre>
-              </div>
-              {(m.meta.result !== undefined || m.meta.error !== undefined) && (
-                <div>
-                  <div className="text-faint">{m.meta.error !== undefined ? "错误" : "结果"}</div>
-                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
-                    {typeof (m.meta.error ?? m.meta.result) === "string"
-                      ? String(m.meta.error ?? m.meta.result)
-                      : JSON.stringify(m.meta.error ?? m.meta.result, null, 2)}
-                  </pre>
-                </div>
-              )}
-            </div>
-          )}
-
-          {flagOpen && canFlag && (
-            <div className="anim-in ml-4 flex items-center gap-0.5 border-b border-line transition-colors focus-within:border-primary/50">
-              <input
-                type="text"
-                autoFocus
-                value={flagReason}
-                onChange={(e) => setFlagReason(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing) return;
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void submitFlag();
-                  } else if (e.key === "Escape") {
-                    setFlagOpen(false);
-                  }
-                }}
-                placeholder={`${toolName} 哪里有误…`}
-                aria-label={`${toolName} 标错原因`}
-                className="dock-input h-7 flex-1 text-2xs"
-              />
-              {toolFeedback && (
-                <button type="button" disabled={savingFlag} onClick={() => void removeFlag()} className="text-action hover:text-danger">
-                  移除
-                </button>
-              )}
-              <button type="button" disabled={savingFlag} onClick={() => setFlagOpen(false)} className="text-action">
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={savingFlag || !flagReason.trim()}
-                onClick={() => void submitFlag()}
-                className="text-action font-medium text-primary hover:text-primary"
-              >
-                {savingFlag && <Spinner className="h-3 w-3" />}
-                保存
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
-    );
-  }
   if (!m.text) return null;
   return (
     <div className="my-2 flex justify-center px-6" title={m.meta?.error ? String(m.meta.error) : undefined}>
@@ -1086,24 +974,475 @@ function SystemRow({
   );
 }
 
-// ---------------------------------------------------------------- 人机交互实时审批卡
+// ---------------------------------------------------------------- 锚定浮层：标错、拒绝原因、改稿备注
 
-function formatActionArgs(args: Record<string, unknown>): string {
-  const entries = Object.entries(args);
-  if (!entries.length) return "";
-  const text = entries.map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" · ");
-  return text.length > 90 ? `${text.slice(0, 90)}…` : text;
+function FloatingCard({
+  anchorRef,
+  open,
+  onClose,
+  label,
+  placement = "bottom-end",
+  children,
+}: {
+  anchorRef: RefObject<HTMLElement>;
+  open: boolean;
+  onClose: () => void;
+  label: string;
+  placement?: Placement;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    const pop = ref.current;
+    if (!open || !anchor || !pop) {
+      setPos(null);
+      return;
+    }
+    return autoUpdate(anchor, pop, () => {
+      void computePosition(anchor, pop, {
+        strategy: "fixed",
+        placement,
+        middleware: [offset(6), flip({ padding: 12 }), shift({ padding: 12 })],
+      }).then(({ x, y }) => setPos({ x, y }));
+    });
+  }, [open, anchorRef, placement]);
+
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (ref.current?.contains(t) || anchorRef.current?.contains(t)) return;
+      close.current();
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      close.current();
+      anchorRef.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener("pointerdown", down);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("pointerdown", down);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open, anchorRef]);
+
+  if (!open) return null;
+  return createPortal(
+    <div
+      ref={ref}
+      role="dialog"
+      aria-label={label}
+      style={{ position: "fixed", left: pos ? Math.round(pos.x) : -9999, top: pos ? Math.round(pos.y) : -9999 }}
+      className="anim-in z-50 w-72 max-w-[calc(100vw-24px)] rounded-xl border border-line bg-panel p-3 text-fg shadow-pop"
+    >
+      {children}
+    </div>,
+    document.body,
+  );
 }
+
+// 浮层内的单字段表单：Enter 保存并关闭，Shift+Enter 换行，Esc 关闭
+function NoteForm({
+  title,
+  value,
+  placeholder,
+  required,
+  onSubmit,
+  onRemove,
+  onCancel,
+}: {
+  title: string;
+  value: string;
+  placeholder: string;
+  required?: boolean;
+  onSubmit: (v: string) => void | Promise<void>;
+  onRemove?: () => void | Promise<void>;
+  onCancel: () => void;
+}) {
+  const [text, setText] = useState(value);
+  const [saving, setSaving] = useState(false);
+  const run = async (fn: () => void | Promise<void>) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await fn();
+    } catch {
+      /* 调用方已提示错误，浮层保持打开以便重试 */
+    } finally {
+      setSaving(false);
+    }
+  };
+  const canSubmit = !saving && (!required || !!text.trim());
+  const submit = () => {
+    if (canSubmit) void run(() => onSubmit(text.trim()));
+  };
+  return (
+    <div className="space-y-2.5">
+      <p className="text-2xs text-faint">{title}</p>
+      <textarea
+        autoFocus
+        rows={2}
+        data-reason-input="true"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            submit();
+          }
+        }}
+        placeholder={placeholder}
+        aria-label={title}
+        className="note-input"
+      />
+      <div className="flex items-center gap-1">
+        {onRemove && (
+          <button type="button" className="text-action hover:text-danger" disabled={saving} onClick={() => void run(onRemove)}>
+            移除
+          </button>
+        )}
+        <div className="ml-auto flex items-center gap-1">
+          <button type="button" className="btn-ghost h-7 px-2 text-2xs" disabled={saving} onClick={onCancel}>
+            取消
+          </button>
+          <button type="button" className="btn-primary h-7 px-2.5 text-2xs" disabled={!canSubmit} onClick={submit}>
+            {saving && <Spinner className="h-3 w-3" />}
+            保存
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- 工具调用：工作步骤组
+
+type ToolStep = {
+  key: string | number;
+  name: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  result?: unknown;
+  error?: unknown;
+  flag?: { reason?: string; save: (reason: string | null) => Promise<void> };
+};
+
+const rawText = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+
+function ToolFlag({ label, flag }: { label: string; flag: NonNullable<ToolStep["flag"]> }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const flagged = !!flag.reason;
+  return (
+    <>
+      <button
+        ref={ref}
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label={flagged ? `编辑「${label}」的标错` : `标记「${label}」有误`}
+        title={flagged ? flag.reason : undefined}
+        onClick={() => setOpen((v) => !v)}
+        className={cx(
+          "flag-trigger",
+          flagged
+            ? "bg-warn-soft text-warn"
+            : "text-faint opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/step:opacity-100 group-focus-within/step:opacity-100 [@media(hover:none)]:opacity-100",
+          open && "opacity-100",
+        )}
+      >
+        {flagged ? "已标错" : "标错"}
+      </button>
+      <FloatingCard anchorRef={ref} open={open} onClose={() => setOpen(false)} label={`标错：${label}`}>
+        <NoteForm
+          title={`标错 · ${label}`}
+          value={flag.reason ?? ""}
+          placeholder="哪里有误？例如：名额数据已过期"
+          required
+          onSubmit={async (v) => {
+            await flag.save(v);
+            setOpen(false);
+          }}
+          onRemove={flagged ? async () => {
+            await flag.save(null);
+            setOpen(false);
+          } : undefined}
+          onCancel={() => setOpen(false)}
+        />
+      </FloatingCard>
+    </>
+  );
+}
+
+function ToolStepRow({ step, rail }: { step: ToolStep; rail?: "mid" | "last" }) {
+  const [open, setOpen] = useState(false);
+  const { label, icon: Icon } = toolMeta(step.name);
+  const brief = toolArgsBrief(step.name, step.args);
+  const hasOutput = step.result !== undefined || step.error !== undefined;
+  return (
+    <div className="group/step relative">
+      {rail === "mid" && <span aria-hidden className="absolute bottom-0 left-[11.5px] top-7 w-px bg-line" />}
+      <div className="flex min-h-8 items-center gap-1">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={`${label}${brief ? `：${brief}` : ""}，查看详情`}
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-md py-1 text-left"
+        >
+          <span className={cx("tool-icon", !step.ok && "text-danger")}><Icon className="h-3.5 w-3.5" aria-hidden /></span>
+          <span className="shrink-0 text-[13px] text-fg">{label}</span>
+          {brief && <span className="min-w-0 truncate text-2xs text-faint">{brief}</span>}
+          {!step.ok && <span className="shrink-0 text-2xs text-danger">失败</span>}
+          <ChevronRight
+            className={cx("h-3 w-3 shrink-0 text-faint opacity-0 transition-transform group-hover/step:opacity-100", open && "rotate-90 opacity-100")}
+            aria-hidden
+          />
+        </button>
+        {step.flag && <ToolFlag label={label} flag={step.flag} />}
+      </div>
+      {open && (
+        <div className="anim-in mb-1.5 ml-8 space-y-1.5 text-2xs">
+          <code className="font-mono text-muted">{step.name}</code>
+          {Object.keys(step.args).length > 0 && (
+            <pre className="tool-pre">{JSON.stringify(step.args, null, 2)}</pre>
+          )}
+          {hasOutput && (
+            <div>
+              <div className={step.error !== undefined ? "text-danger" : "text-faint"}>{step.error !== undefined ? "错误" : "结果"}</div>
+              <pre className="tool-pre">{rawText(step.error ?? step.result)}</pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolWorkGroup({ steps, verb, className }: { steps: ToolStep[]; verb: string; className?: string }) {
+  const [open, setOpen] = useState(false);
+  if (!steps.length) return null;
+  if (steps.length === 1) {
+    return (
+      <div className={cx("tool-group px-2", className)}>
+        <ToolStepRow step={steps[0]} />
+      </div>
+    );
+  }
+  const names = [...new Set(steps.map((s) => toolLabel(s.name)))].join("、");
+  const failed = steps.filter((s) => !s.ok).length;
+  const flagged = steps.filter((s) => s.flag?.reason).length;
+  return (
+    <div className={cx("tool-group", className)}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex min-h-9 w-full items-center gap-1.5 rounded-xl px-2.5 text-left text-2xs text-muted transition-colors hover:text-fg"
+      >
+        <ChevronRight className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-transform", open && "rotate-90")} aria-hidden />
+        <span className="shrink-0 font-medium">已{verb} <span className="tabular-nums">{steps.length}</span> 项工具</span>
+        <span className="min-w-0 truncate text-faint">· {names}</span>
+        {failed > 0 && <span className="ml-auto shrink-0 text-danger">{failed} 项失败</span>}
+        {flagged > 0 && <span className={cx("shrink-0 text-warn", !failed && "ml-auto")}>已标错 {flagged}</span>}
+      </button>
+      {open && (
+        <div className="anim-in border-t border-line/60 px-2 py-1">
+          {steps.map((s, i) => (
+            <ToolStepRow key={s.key} step={s} rail={i < steps.length - 1 ? "mid" : "last"} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HistoryTools({
+  msgs,
+  toolTurnMap,
+  byMessageId,
+  onToolFeedback,
+}: {
+  msgs: Message[];
+  toolTurnMap: Map<number, ToolBind>;
+  byMessageId: Map<number, Annotation>;
+  onToolFeedback: ToolFeedbackHandler;
+}) {
+  const steps = msgs.map((m): ToolStep => {
+    const bind = toolTurnMap.get(m.id);
+    const fb: ToolFeedbackItem | undefined = bind
+      ? (byMessageId.get(bind.anchorMid)?.tool_feedback ?? []).find(
+          (tf) => tf.step_index === bind.stepIndex && tf.tool_name === bind.toolName,
+        )
+      : undefined;
+    const args = m.meta?.arguments && typeof m.meta.arguments === "object" ? (m.meta.arguments as Record<string, unknown>) : {};
+    return {
+      key: m.id,
+      name: String(m.meta?.name ?? "tool"),
+      args,
+      ok: m.meta?.ok !== false,
+      result: m.meta?.result,
+      error: m.meta?.error,
+      flag: bind
+        ? { reason: fb?.reason, save: (reason: string | null) => onToolFeedback(bind.anchorMid, bind.stepIndex, bind.toolName, reason) }
+        : undefined,
+    };
+  });
+  return (
+    <div className="my-2 flex justify-end">
+      <ToolWorkGroup steps={steps} verb="调用" className="w-full max-w-[78%] sm:max-w-[68%]" />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- 人机交互：消息流末尾的待审批草稿
 
 function parseDraftBubbles(d: ActiveDraft): string[] {
   if (d.bubbles.length) return d.bubbles;
   return d.text ? d.text.split("<sep>").map((s) => s.trim()).filter(Boolean) : [];
 }
 
+function PendingDraftStream({ draft, editing, ownerName }: { draft: ActiveDraft; editing: boolean; ownerName?: string }) {
+  const bubbles = useMemo(() => parseDraftBubbles(draft), [draft]);
+  const steps = useMemo<ToolStep[]>(
+    () => (draft.tool_trace ?? [])
+      .filter((ev) => !ev.staged)
+      .map((ev, i) => ({ key: i, name: ev.name, args: ev.arguments ?? {}, ok: ev.ok, result: ev.result })),
+    [draft.tool_trace],
+  );
+  const prior = draft.lineage_reasons?.length ? draft.lineage_reasons[draft.lineage_reasons.length - 1] : null;
+  const attempt = draft.attempt ?? 1;
+  return (
+    <section aria-label="待审批草稿" className="mt-4 flex flex-col items-end gap-1.5">
+      <ToolWorkGroup steps={steps} verb="查询" className="w-full max-w-[78%] sm:max-w-[68%]" />
+      {prior && (
+        <p className="max-w-[78%] truncate px-1 text-2xs text-faint sm:max-w-[68%]" title={prior.reason}>
+          第 {prior.attempt} 版打回：{prior.reason}
+        </p>
+      )}
+      {!editing && bubbles.length > 0 && (
+        <div className="flex max-w-[78%] flex-col items-end gap-0.5 sm:max-w-[68%]">
+          {bubbles.map((b, i) => (
+            <div key={i} className={cx("draft-bubble", i > 0 && "rounded-tr-md", i < bubbles.length - 1 && "rounded-br-md")}>
+              {b}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-1 px-1 text-[10.5px] text-faint">
+        <span className="font-medium text-muted">待审批</span>
+        {ownerName && <span>· {ownerName}</span>}
+        {attempt > 1 && <span className="tabular-nums">· 第 {attempt} 版</span>}
+        {editing ? <span>· 正在下方改稿</span> : !bubbles.length && <span>· 本轮无回复</span>}
+        {draft.stale && <span className="text-warn">· 有新消息</span>}
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------- 人机交互：底部审批台
+
+// 写操作拒绝原因：只在点击时弹出浮层，不占列表高度
+function ActionReason({
+  label,
+  value,
+  onChange,
+  className,
+  children,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  className: string;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        ref={ref}
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={value || undefined}
+        onClick={() => setOpen((v) => !v)}
+        className={className}
+      >
+        {children}
+      </button>
+      <FloatingCard anchorRef={ref} open={open} onClose={() => setOpen(false)} label={`拒绝原因：${label}`} placement="top-end">
+        <NoteForm
+          title={`拒绝原因 · ${label}`}
+          value={value}
+          placeholder="选填，打回重试时会告诉 AI"
+          onSubmit={(v) => {
+            onChange(v);
+            setOpen(false);
+          }}
+          onRemove={value ? () => {
+            onChange("");
+            setOpen(false);
+          } : undefined}
+          onCancel={() => setOpen(false)}
+        />
+      </FloatingCard>
+    </>
+  );
+}
+
+function EditNote({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        ref={ref}
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label={value ? "编辑改稿备注" : "附备注"}
+        title={value || undefined}
+        onClick={() => setOpen((v) => !v)}
+        className="text-action"
+      >
+        附备注
+        {value && <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-primary" />}
+      </button>
+      <FloatingCard anchorRef={ref} open={open} onClose={() => setOpen(false)} label="改稿备注" placement="top-start">
+        <NoteForm
+          title="改稿备注"
+          value={value}
+          placeholder="选填，说明为什么这样改"
+          onSubmit={(v) => {
+            onChange(v);
+            setOpen(false);
+          }}
+          onRemove={value ? () => {
+            onChange("");
+            setOpen(false);
+          } : undefined}
+          onCancel={() => setOpen(false)}
+        />
+      </FloatingCard>
+    </>
+  );
+}
+
 function CollabApprovalCard({
   id,
   draft,
-  ownerName,
+  mode,
+  onModeChange,
   cardRef,
   hidden,
   onManualReply,
@@ -1112,7 +1451,8 @@ function CollabApprovalCard({
 }: {
   id: string;
   draft: ActiveDraft;
-  ownerName?: string;
+  mode: DraftMode;
+  onModeChange: (m: DraftMode) => void;
   cardRef?: RefObject<HTMLDivElement>;
   hidden?: boolean;
   onManualReply: () => void;
@@ -1120,35 +1460,31 @@ function CollabApprovalCard({
   onRegenerated: (d: ActiveDraft | null) => void;
 }) {
   const origBubbles = useMemo(() => parseDraftBubbles(draft), [draft.bubbles, draft.text]);
-  const readonlyTrace = useMemo(
-    () => (draft.tool_trace ?? []).filter((ev) => !ev.staged),
-    [draft.tool_trace],
-  );
 
   const [actionDecisions, setActionDecisions] = useState<Record<string, "approved" | "rejected">>(() =>
     Object.fromEntries(draft.pending_actions.map((a) => [a.id, "approved" as const])),
   );
   const [actionReasons, setActionReasons] = useState<Record<string, string>>({});
-  const [replyRejected, setReplyRejected] = useState(false);
   const [bubbles, setBubbles] = useState<string[]>(() => (origBubbles.length ? origBubbles : [""]));
-  const [replyReason, setReplyReason] = useState("");
-  const [traceOpen, setTraceOpen] = useState(false);
+  const [retryReason, setRetryReason] = useState("");
+  const [editNote, setEditNote] = useState("");
   const [busy, setBusy] = useState<null | "send" | "retry" | "regen" | "discard">(null);
 
   const latestDraftRef = useRef(draft);
   latestDraftRef.current = draft;
 
+  // 仅在换草稿时重置；切换审批 / 重试 / 改稿 / 手写不丢输入
   useEffect(() => {
     const d = latestDraftRef.current;
     const nextOrig = parseDraftBubbles(d);
     setActionDecisions(Object.fromEntries(d.pending_actions.map((a) => [a.id, "approved" as const])));
     setActionReasons({});
-    setReplyRejected(false);
     setBubbles(nextOrig.length ? nextOrig : [""]);
-    setReplyReason("");
-    setTraceOpen(false);
+    setRetryReason("");
+    setEditNote("");
   }, [draft.id]);
 
+  const editing = mode === "edit";
   const approvedIds = useMemo(
     () => draft.pending_actions.filter((a) => actionDecisions[a.id] !== "rejected").map((a) => a.id),
     [draft.pending_actions, actionDecisions],
@@ -1159,20 +1495,19 @@ function CollabApprovalCard({
   );
 
   const activeBubbles = useMemo(
-    () => (replyRejected ? bubbles.map((b) => b.trim()).filter(Boolean) : origBubbles),
-    [replyRejected, bubbles, origBubbles],
+    () => (editing ? bubbles.map((b) => b.trim()).filter(Boolean) : origBubbles),
+    [editing, bubbles, origBubbles],
   );
   const isTextEdited = useMemo(() => {
-    if (!replyRejected) return false;
+    if (!editing) return false;
     const cur = activeBubbles.join("<sep>").replace(/\s+/g, "");
     const orig = origBubbles.join("<sep>").replace(/\s+/g, "");
     return cur !== orig;
-  }, [replyRejected, activeBubbles, origBubbles]);
+  }, [editing, activeBubbles, origBubbles]);
   const hasReply = origBubbles.length > 0;
-  const hasAnyRejection = replyRejected || rejectedActionIds.length > 0;
   const canSend = !busy
     && (activeBubbles.length > 0 || approvedIds.length > 0)
-    && (!replyRejected || isTextEdited);
+    && (!editing || isTextEdited);
 
   const combinedRetryReason = useMemo(() => {
     const parts: string[] = [];
@@ -1182,9 +1517,9 @@ function CollabApprovalCard({
         if (r) parts.push(`[${act.name}] ${r}`);
       }
     }
-    if (replyRejected && replyReason.trim()) parts.push(replyReason.trim());
+    if (retryReason.trim()) parts.push(retryReason.trim());
     return parts.join("；");
-  }, [draft.pending_actions, actionDecisions, actionReasons, replyRejected, replyReason]);
+  }, [draft.pending_actions, actionDecisions, actionReasons, retryReason]);
 
   const send = async () => {
     if (!canSend) return;
@@ -1197,7 +1532,7 @@ function CollabApprovalCard({
     try {
       const res = await api.sendDraft(id, draft.id, {
         bubbles: activeBubbles,
-        comment: replyRejected ? replyReason.trim() : "",
+        comment: editing ? editNote.trim() : "",
         approved_action_ids: approvedIds,
         ...(Object.keys(rejReasonMap).length ? { rejected_action_reasons: rejReasonMap } : {}),
       });
@@ -1278,9 +1613,9 @@ function CollabApprovalCard({
     }
   };
 
-  const onReasonKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const onReasonKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       e.stopPropagation();
       if (combinedRetryReason && !busy) void retryWithFeedback();
@@ -1291,15 +1626,16 @@ function CollabApprovalCard({
     const target = e.target as HTMLElement | null;
     if (target?.closest("[data-reason-input]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
-      if (!canSend) return;
+      if (mode === "retry" || !canSend) return;
       e.preventDefault();
       void send();
     }
   };
 
-  const lastPriorReason = draft.lineage_reasons?.length
-    ? draft.lineage_reasons[draft.lineage_reasons.length - 1]
-    : null;
+  const setDecision = (aid: string, d: "approved" | "rejected") => setActionDecisions((prev) => ({ ...prev, [aid]: d }));
+  const setReason = (aid: string, v: string) => setActionReasons((prev) => ({ ...prev, [aid]: v }));
+  const rejectedActs = draft.pending_actions.filter((a) => actionDecisions[a.id] === "rejected");
+  const approvedNames = draft.pending_actions.filter((a) => actionDecisions[a.id] !== "rejected").map((a) => toolLabel(a.name));
 
   return (
     <div
@@ -1309,203 +1645,92 @@ function CollabApprovalCard({
       role="region"
       aria-label="人机交互审批"
     >
-      <div className="dock anim-in mx-auto max-w-[760px]">
-        <div className="flex min-h-9 items-center gap-1.5 pl-3 pr-1.5 pt-0.5 text-2xs">
-          <span className="font-medium text-fg">待审批</span>
-          {ownerName && <span className="min-w-0 truncate text-faint">{ownerName}</span>}
-          {(draft.attempt ?? 1) > 1 && <span className="shrink-0 tabular-nums text-faint">· 第 {draft.attempt} 版</span>}
-          {draft.stale && <span className="shrink-0 text-warn">· 有新消息</span>}
-          <div className="ml-auto flex shrink-0 items-center gap-0.5">
-            {readonlyTrace.length > 0 && (
-              <button
-                type="button"
-                aria-expanded={traceOpen}
-                onClick={() => setTraceOpen((v) => !v)}
-                className="text-action text-faint"
-              >
-                已查 <span className="tabular-nums">{readonlyTrace.length}</span> 项工具
-                <ChevronDown className={cx("h-3 w-3 transition-transform", traceOpen && "rotate-180")} aria-hidden />
-              </button>
-            )}
-            <button
-              type="button"
-              className="icon-btn h-7 w-7"
-              aria-label="重新生成"
-              title="重新生成"
-              disabled={!!busy}
-              onClick={() => void regen()}
-            >
-              {busy === "regen" ? <Spinner className="h-3 w-3" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
-            </button>
-            <button
-              type="button"
-              className="icon-btn h-7 w-7"
-              aria-label="放弃草稿"
-              title="放弃草稿"
-              disabled={!!busy}
-              onClick={() => void discard()}
-            >
-              {busy === "discard" ? <Spinner className="h-3 w-3" /> : <X className="h-3.5 w-3.5" aria-hidden />}
-            </button>
-          </div>
-        </div>
-
-        {lastPriorReason && (
-          <p className="truncate px-3 pb-1.5 text-2xs text-faint" title={lastPriorReason.reason}>
-            上次驳回：{lastPriorReason.reason}
-          </p>
-        )}
-
-        {traceOpen && readonlyTrace.length > 0 && (
-          <ul className="anim-in mx-3 mb-2 max-h-36 space-y-1.5 overflow-y-auto border-l border-line pl-3 text-2xs" aria-label="只读工具记录">
-            {readonlyTrace.map((ev, idx) => (
-              <li key={idx} className="min-w-0">
-                <div className="flex items-baseline gap-2">
-                  <span className="shrink-0 font-mono text-muted">{ev.name}</span>
-                  {Object.keys(ev.arguments ?? {}).length > 0 && (
-                    <span className="min-w-0 flex-1 truncate font-mono text-faint">{formatActionArgs(ev.arguments)}</span>
-                  )}
-                  {!ev.ok && <span className="ml-auto shrink-0 text-danger">失败</span>}
-                </div>
-                {ev.result !== undefined && ev.result !== null && (
-                  <div className="mt-0.5 line-clamp-2 break-all text-faint">
-                    {typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result)}
-                  </div>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-
-        {draft.pending_actions.length > 0 && (
-          <ul className="border-t border-line py-1" aria-label="待审批写操作">
-            {draft.pending_actions.map((act) => {
-              const rejected = actionDecisions[act.id] === "rejected";
-              const reasonVal = actionReasons[act.id] ?? "";
-              return (
-                <li key={act.id} className="px-3">
-                  <div className="flex min-h-8 items-center gap-2">
-                    <span
-                      className={cx(
-                        "min-w-0 max-w-[55%] shrink-0 truncate font-mono text-[12.5px]",
-                        rejected ? "text-faint line-through" : "text-fg",
+      <div className="dock mx-auto max-w-[760px]">
+        {mode === "review" && (
+          <>
+            {draft.pending_actions.length > 0 && (
+              <ul className="px-1.5 pt-1.5" aria-label="待确认的写操作">
+                {draft.pending_actions.map((act) => {
+                  const rejected = actionDecisions[act.id] === "rejected";
+                  const reasonVal = actionReasons[act.id] ?? "";
+                  const { label, icon: Icon } = toolMeta(act.name);
+                  const brief = toolArgsBrief(act.name, act.arguments);
+                  return (
+                    <li key={act.id} className="flex min-h-10 items-center gap-2.5 rounded-lg px-1.5" title={act.name}>
+                      <span className={cx("tool-icon", rejected && "text-faint")}><Icon className="h-3.5 w-3.5" aria-hidden /></span>
+                      <span className={cx("shrink-0 text-[13px]", rejected ? "text-faint line-through" : "text-fg")}>{label}</span>
+                      {brief && (
+                        <span className={cx("min-w-0 flex-1 truncate text-2xs", rejected ? "text-faint/70 line-through" : "text-faint")}>{brief}</span>
                       )}
-                    >
-                      {act.name}
-                    </span>
-                    {Object.keys(act.arguments ?? {}).length > 0 && (
-                      <span className="min-w-0 flex-1 truncate font-mono text-2xs text-faint" title={JSON.stringify(act.arguments)}>
-                        {formatActionArgs(act.arguments)}
-                      </span>
-                    )}
-                    <div className="seg ml-auto" role="group" aria-label={`${act.name} 是否执行`}>
-                      <button
-                        type="button"
-                        disabled={!!busy}
-                        aria-pressed={!rejected}
-                        onClick={() => setActionDecisions((prev) => ({ ...prev, [act.id]: "approved" }))}
-                        className={cx("seg-item", !rejected && "seg-on")}
-                      >
-                        同意
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!!busy}
-                        aria-pressed={rejected}
-                        onClick={() => setActionDecisions((prev) => ({ ...prev, [act.id]: "rejected" }))}
-                        className={cx("seg-item", rejected && "seg-on text-danger hover:text-danger")}
-                      >
-                        拒绝
-                      </button>
-                    </div>
-                  </div>
-                  {rejected && (
-                    <input
-                      type="text"
-                      autoFocus
-                      data-reason-input="true"
-                      value={reasonVal}
-                      onChange={(e) => setActionReasons((prev) => ({ ...prev, [act.id]: e.target.value }))}
-                      onKeyDown={onReasonKeyDown}
-                      placeholder={`拒绝原因（选填，重试时会告诉 AI）`}
-                      aria-label={`拒绝 ${act.name} 的原因`}
-                      className="dock-input anim-in mb-1 border-b border-line transition-colors focus:border-primary/50"
-                    />
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-
-        {(hasReply || replyRejected) && (
-          <div className="border-t border-line px-3 py-2.5">
-            {!replyRejected ? (
-              <div className="space-y-1.5">
-                {origBubbles.map((b, idx) => (
-                  <p key={idx} className="whitespace-pre-wrap break-words text-[14px] leading-[22px] text-fg">
-                    {b}
-                  </p>
-                ))}
-              </div>
-            ) : (
-              <div className="anim-in space-y-1">
-                {bubbles.map((text, idx) => (
-                  <div key={idx} className="group/bubble relative">
-                    <DraftBubbleInput
-                      autoFocus={idx === 0}
-                      value={text}
-                      onChange={(v) => setBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
-                      label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "改写回复内容"}
-                    />
-                    {bubbles.length > 1 && (
-                      <button
-                        type="button"
-                        className="icon-btn absolute -right-1 top-0 h-6 w-6 opacity-0 focus-visible:opacity-100 group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100 [@media(hover:none)]:opacity-100"
-                        aria-label={`删除第 ${idx + 1} 条气泡`}
-                        onClick={() => setBubbles((prev) => prev.filter((_, i) => i !== idx))}
-                      >
-                        <X className="h-3 w-3" aria-hidden />
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
+                      <div className="ml-auto flex shrink-0 items-center gap-1">
+                        {rejected && (
+                          <ActionReason
+                            label={label}
+                            value={reasonVal}
+                            onChange={(v) => setReason(act.id, v)}
+                            className={cx("text-action", reasonVal && "text-fg")}
+                          >
+                            {reasonVal ? "已填原因" : "写原因"}
+                          </ActionReason>
+                        )}
+                        <div className="seg" role="group" aria-label={`${label}是否执行`}>
+                          <button
+                            type="button"
+                            disabled={!!busy}
+                            aria-pressed={!rejected}
+                            onClick={() => setDecision(act.id, "approved")}
+                            className={cx("seg-item", !rejected && "seg-on")}
+                          >
+                            同意
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!!busy}
+                            aria-pressed={rejected}
+                            onClick={() => setDecision(act.id, "rejected")}
+                            className={cx("seg-item", rejected && "seg-on text-danger hover:text-danger")}
+                          >
+                            拒绝
+                          </button>
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             )}
-          </div>
-        )}
-
-        {replyRejected && (
-          <div className="border-t border-line px-3 transition-colors focus-within:bg-sunken/60">
-            <input
-              type="text"
-              data-reason-input="true"
-              value={replyReason}
-              onChange={(e) => setReplyReason(e.target.value)}
-              onKeyDown={onReasonKeyDown}
-              placeholder="拒绝原因：按原因重试时必填，改稿发送时选填"
-              aria-label="拒绝原因或批注"
-              className="dock-input h-9"
-            />
-          </div>
-        )}
-
-        <div className="flex flex-wrap items-center gap-1 px-1.5 pb-1.5 pt-1">
-          {!hasAnyRejection ? (
-            <>
+            <div className="flex flex-wrap items-center gap-1 p-1.5">
               <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={onManualReply}>
                 <PenLine className="h-3.5 w-3.5" aria-hidden />
                 手写回复
               </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="重新生成"
+                title="重新生成"
+                disabled={!!busy}
+                onClick={() => void regen()}
+              >
+                {busy === "regen" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="放弃草稿"
+                title="放弃草稿"
+                disabled={!!busy}
+                onClick={() => void discard()}
+              >
+                {busy === "discard" ? <Spinner className="h-3.5 w-3.5" /> : <X className="h-3.5 w-3.5" aria-hidden />}
+              </button>
               <div className="ml-auto flex items-center gap-1.5">
+                <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => onModeChange("retry")}>
+                  打回重试
+                </button>
                 {hasReply && (
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    disabled={!!busy}
-                    onClick={() => setReplyRejected(true)}
-                  >
-                    拒绝
+                  <button type="button" className="btn-outline" disabled={!!busy} onClick={() => onModeChange("edit")}>
+                    改稿
                   </button>
                 )}
                 <button
@@ -1519,75 +1744,155 @@ function CollabApprovalCard({
                   {hasReply ? "同意发送" : "确认执行"}
                 </button>
               </div>
-            </>
-          ) : (
-            <>
-              {replyRejected ? (
-                <>
-                  <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={() => setReplyRejected(false)}>
-                    取消
-                  </button>
-                  <button type="button" className="text-action" onClick={() => setBubbles((prev) => [...prev, ""])}>
-                    <Plus className="h-3 w-3" aria-hidden />
-                    分段
-                  </button>
-                  {isTextEdited && (
+            </div>
+          </>
+        )}
+
+        {mode === "retry" && (
+          <>
+            {rejectedActs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 px-3 pt-2.5" aria-label="已拒绝的写操作">
+                {rejectedActs.map((act) => {
+                  const label = toolLabel(act.name);
+                  const reasonVal = actionReasons[act.id] ?? "";
+                  return (
+                    <span key={act.id} className="retry-chip">
+                      <ActionReason
+                        label={label}
+                        value={reasonVal}
+                        onChange={(v) => setReason(act.id, v)}
+                        className="inline-flex h-6 items-center gap-1 pl-2 pr-1 hover:text-fg"
+                      >
+                        已拒：{label}
+                        {reasonVal && <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-primary" />}
+                      </ActionReason>
+                      <button
+                        type="button"
+                        className="flex h-6 w-5 items-center justify-center rounded-r-md text-faint hover:text-fg"
+                        aria-label={`恢复同意${label}`}
+                        title="恢复同意"
+                        onClick={() => setDecision(act.id, "approved")}
+                      >
+                        <X className="h-3 w-3" aria-hidden />
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+            <AutoGrowTextarea
+              autoFocus
+              data-reason-input="true"
+              value={retryReason}
+              onChange={setRetryReason}
+              onKeyDown={onReasonKeyDown}
+              placeholder="告诉 AI 哪里不对，或希望怎么调整…"
+              aria-label="打回原因"
+              maxHeight={160}
+              className="block w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14px] leading-relaxed text-fg outline-none placeholder:text-faint focus-visible:outline-none"
+            />
+            <div className="flex items-center gap-1 p-1.5">
+              <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={() => onModeChange("review")}>
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+                返回审批
+              </button>
+              <button
+                type="button"
+                className="btn-primary ml-auto"
+                disabled={!!busy || !combinedRetryReason}
+                title={combinedRetryReason ? "Enter 提交" : "先写下原因"}
+                onClick={() => void retryWithFeedback()}
+              >
+                {busy === "retry" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
+                按原因重试
+              </button>
+            </div>
+          </>
+        )}
+
+        {mode === "edit" && (
+          <>
+            {approvedNames.length > 0 && (
+              <p className="truncate px-3 pt-2 text-2xs text-faint">发送时同时执行：{approvedNames.join("、")}</p>
+            )}
+            <div className="space-y-1 px-3 pb-1 pt-2.5">
+              {bubbles.map((text, idx) => (
+                <div key={idx} className="group/bubble relative">
+                  <DraftBubbleInput
+                    autoFocus={idx === 0}
+                    value={text}
+                    onChange={(v) => setBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
+                    label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "改写回复内容"}
+                  />
+                  {bubbles.length > 1 && (
                     <button
                       type="button"
-                      className="text-action"
-                      onClick={() => setBubbles(origBubbles.length ? origBubbles : [""])}
+                      className="icon-btn absolute -right-1 top-0 h-6 w-6 opacity-0 focus-visible:opacity-100 group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100 [@media(hover:none)]:opacity-100"
+                      aria-label={`删除第 ${idx + 1} 条气泡`}
+                      onClick={() => setBubbles((prev) => prev.filter((_, i) => i !== idx))}
                     >
-                      还原
+                      <X className="h-3 w-3" aria-hidden />
                     </button>
                   )}
-                </>
-              ) : hasReply ? (
-                <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={() => setReplyRejected(true)}>
-                  修改回复
-                </button>
-              ) : (
-                <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={onManualReply}>
-                  <PenLine className="h-3.5 w-3.5" aria-hidden />
-                  手写回复
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1 p-1.5">
+              <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={() => onModeChange("review")}>
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+                返回
+              </button>
+              <button type="button" className="text-action" onClick={() => setBubbles((prev) => [...prev, ""])}>
+                <Plus className="h-3 w-3" aria-hidden />
+                分段
+              </button>
+              {isTextEdited && (
+                <button type="button" className="text-action" onClick={() => setBubbles(origBubbles.length ? origBubbles : [""])}>
+                  还原
                 </button>
               )}
+              <EditNote value={editNote} onChange={setEditNote} />
               <div className="ml-auto flex items-center gap-1.5">
-                {replyRejected && !isTextEdited && (
-                  <span className="hidden px-1 text-2xs text-faint md:inline">改写后可发送</span>
-                )}
-                <button
-                  type="button"
-                  className="btn-outline"
-                  disabled={!!busy || !combinedRetryReason}
-                  title={combinedRetryReason ? undefined : "先填写拒绝原因"}
-                  onClick={() => void retryWithFeedback()}
-                >
-                  {busy === "retry" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
-                  按原因重试
-                </button>
+                {!isTextEdited && <span className="hidden px-1 text-2xs text-faint sm:inline">改写后可发送</span>}
                 <button
                   type="button"
                   className="btn-primary"
                   disabled={!canSend}
-                  title={canSend ? "⌘/Ctrl+Enter 发送" : replyRejected ? "请先改写回复或取消拒绝" : undefined}
+                  title={canSend ? "⌘/Ctrl+Enter 发送" : "请先改写回复"}
                   onClick={() => void send()}
                 >
-                  {busy === "send" ? (
-                    <Spinner className="h-3.5 w-3.5" />
-                  ) : replyRejected ? (
-                    <SendHorizontal className="h-3.5 w-3.5" aria-hidden />
-                  ) : (
-                    <Check className="h-3.5 w-3.5" aria-hidden />
-                  )}
-                  {replyRejected ? (activeBubbles.length > 0 ? "改稿发送" : "确认执行") : hasReply ? "确认发送" : "确认执行"}
+                  {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <SendHorizontal className="h-3.5 w-3.5" aria-hidden />}
+                  {activeBubbles.length > 0 ? "改稿发送" : "确认执行"}
                 </button>
               </div>
-            </>
-          )}
-        </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
+}
+
+// 打回原因输入：随内容增高
+function AutoGrowTextarea({
+  value,
+  onChange,
+  maxHeight,
+  ...rest
+}: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChange"> & {
+  value: string;
+  onChange: (v: string) => void;
+  maxHeight: number;
+  "data-reason-input"?: string;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+  }, [value, maxHeight]);
+  return <textarea ref={ref} rows={2} value={value} onChange={(e) => onChange(e.target.value)} {...rest} />;
 }
 
 // 改稿气泡：无边框、随内容增高，聚焦时仅以浅底提示可编辑区域

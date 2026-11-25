@@ -28,6 +28,7 @@ import {
   type ToolFeedbackItem,
 } from "../core";
 import { cx, errText, Popover, Spinner } from "../ui";
+import { toolLabel } from "../toolMeta";
 
 // ---------------------------------------------------------------- CSS Custom Highlight API 适配
 
@@ -930,8 +931,8 @@ export function AnnotationPopover({
             <span className="block text-2xs text-faint">工具标错</span>
             <ul className="space-y-0.5 border-l border-line pl-2.5">
               {existingToolFeedback.map((tf, i) => (
-                <li key={`${tf.step_index}-${tf.tool_name}-${i}`} className="break-words text-2xs text-muted">
-                  <span className="font-mono text-fg">{tf.tool_name}</span>
+                <li key={`${tf.step_index}-${tf.tool_name}-${i}`} className="break-words text-2xs text-muted" title={tf.tool_name}>
+                  <span className="text-fg">{toolLabel(tf.tool_name)}</span>
                   <span className="text-faint"> · </span>
                   <span className="text-warn">{tf.reason}</span>
                 </li>
