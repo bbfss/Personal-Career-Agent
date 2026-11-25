@@ -4,6 +4,7 @@ import logging
 import shutil
 import sqlite3
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -26,6 +27,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("PCA_WORKSPACE", str(ws))
     monkeypatch.setenv("PCA_DB", str(tmp_path / "console.db"))
     monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
+    monkeypatch.setenv("PCA_INBOUND_DEBOUNCE", "0")
     for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     app = create_app()
@@ -393,3 +395,198 @@ def test_board_rows_include_profile_and_handoff(client):
     row = next(r for r in out["rows"] if r["contact_id"] == cid)
     assert row["meta"]["city"] == "长沙" and "salary" not in row
     assert row["open_handoff"] is True and row["handoff"]["reason"] == "想预支路费" and row["handoff"]["urgency"] == "high"
+
+
+def _make_debounce_client(tmp_path, monkeypatch, *, debounce: str, max_wait: str = "10.0", bubble_delay: str = "0"):
+    ws = tmp_path / "workspace"
+    shutil.copytree(ROOT / "examples" / "workspace", ws)
+    monkeypatch.setenv("PCA_WORKSPACE", str(ws))
+    monkeypatch.setenv("PCA_DB", str(tmp_path / "console.db"))
+    monkeypatch.setenv("PCA_BUBBLE_DELAY", bubble_delay)
+    monkeypatch.setenv("PCA_INBOUND_DEBOUNCE", debounce)
+    monkeypatch.setenv("PCA_INBOUND_MAX_WAIT", max_wait)
+    monkeypatch.setenv("LLM_BASE_URL", "http://mock-llm/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    app = create_app()
+    c = TestClient(app)
+    c.__enter__()
+    c.state = app.state.pca
+    return c
+
+
+def test_inbound_debounce_coalesces_messages_and_respects_max_wait(tmp_path, monkeypatch):
+    # 1) 防抖窗口内连续发 3 条碎消息 → 仅触发 1 次 LLM 推理，上下文合并全部 3 条
+    c = _make_debounce_client(tmp_path / "case1", monkeypatch, debounce="0.15", max_wait="1.0")
+    try:
+        seen: list[list[dict]] = []
+        done = threading.Event()
+
+        def fake_chat(messages, tools=None, **kw):
+            seen.append(list(messages))
+            done.set()
+            return {"role": "assistant", "content": "南山站现在在招美团骑手哈"}
+
+        monkeypatch.setattr(llm, "chat", fake_chat)
+
+        cid = c.post("/api/inbound", json={"name": "碎消息骑手", "text": "在吗"}).json()["contact_id"]
+        assert c.state.debouncer.pending(cid) is True
+        time.sleep(0.04)
+        c.post("/api/inbound", json={"contact_id": cid, "text": "想跑美团"}).raise_for_status()
+        time.sleep(0.04)
+        c.post("/api/inbound", json={"contact_id": cid, "text": "南山这边有站吗"}).raise_for_status()
+        assert len(seen) == 0  # 仍在静默缓冲窗口内，未抢话
+
+        assert done.wait(2.0)
+        time.sleep(0.2)  # 确认不会补发第二轮
+        assert len(seen) == 1
+        last_user = next(m["content"] for m in reversed(seen[0]) if m["role"] == "user")
+        assert last_user.startswith("在吗<sep>想跑美团<sep>南山这边有站吗")
+    finally:
+        c.__exit__(None, None, None)
+
+    # 2) 连续不停发消息超过 PCA_INBOUND_MAX_WAIT → 达到上限准时触发，不饿死
+    c2 = _make_debounce_client(tmp_path / "case2", monkeypatch, debounce="0.18", max_wait="0.25")
+    try:
+        fired = threading.Event()
+        calls: list[list[dict]] = []
+
+        def fake_chat2(messages, tools=None, **kw):
+            calls.append(list(messages))
+            fired.set()
+            return {"role": "assistant", "content": "收到"}
+
+        monkeypatch.setattr(llm, "chat", fake_chat2)
+        cid2 = c2.post("/api/inbound", json={"name": "连续打字骑手", "text": "第1句"}).json()["contact_id"]
+        for i in range(2, 8):
+            if fired.is_set():
+                break
+            time.sleep(0.07)
+            c2.post("/api/inbound", json={"contact_id": cid2, "text": f"第{i}句"}).raise_for_status()
+        assert fired.wait(1.0)
+        assert len(calls) >= 1
+    finally:
+        c2.__exit__(None, None, None)
+
+    # 3) PCA_INBOUND_DEBOUNCE=0 时保持立即触发
+    c3 = _make_debounce_client(tmp_path / "case3", monkeypatch, debounce="0")
+    try:
+        immediate = threading.Event()
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: immediate.set() or {"role": "assistant", "content": "立刻回"})
+        c3.post("/api/inbound", json={"name": "零防抖骑手", "text": "你好"}).raise_for_status()
+        assert immediate.wait(2.0)
+    finally:
+        c3.__exit__(None, None, None)
+
+
+def test_inbound_debounce_lifecycle_cancellations(tmp_path, monkeypatch):
+    c = _make_debounce_client(tmp_path, monkeypatch, debounce="0.25", max_wait="2.0")
+    try:
+        calls: list[str] = []
+        done = threading.Event()
+
+        def fake_chat(messages, tools=None, **kw):
+            calls.append(messages[-1]["content"])
+            done.set()
+            return {"role": "assistant", "content": "收到"}
+
+        monkeypatch.setattr(llm, "chat", fake_chat)
+
+        # 1) 人工接管（status=human）取消挂起计时器 → 绝不触发 AI
+        cid_human = c.post("/api/inbound", json={"name": "接管测试", "text": "在吗"}).json()["contact_id"]
+        assert c.state.debouncer.pending(cid_human) is True
+        c.post(f"/api/contacts/{cid_human}/status", json={"status": "human"}).raise_for_status()
+        assert c.state.debouncer.pending(cid_human) is False
+
+        # 2) 改派员工取消挂起计时器
+        cid_assign = c.post("/api/inbound", json={"name": "改派测试", "text": "你好"}).json()["contact_id"]
+        assert c.state.debouncer.pending(cid_assign) is True
+        c.post(f"/api/contacts/{cid_assign}/assign", json={"agent_id": "laozhan"}).raise_for_status()
+        assert c.state.debouncer.pending(cid_assign) is False
+
+        # 3) 删除联系人取消挂起计时器
+        cid_del = c.post("/api/inbound", json={"name": "删除测试", "text": "你好"}).json()["contact_id"]
+        assert c.state.debouncer.pending(cid_del) is True
+        assert c.delete(f"/api/contacts/{cid_del}").status_code == 204
+        assert c.state.debouncer.pending(cid_del) is False
+
+        # 4) 人工手动发送消息取消挂起计时器
+        cid_manual = c.post("/api/inbound", json={"name": "人工先回测试", "text": "有人吗"}).json()["contact_id"]
+        assert c.state.debouncer.pending(cid_manual) is True
+        c.post(f"/api/contacts/{cid_manual}/messages", json={"text": "在的，人工来接待"}).raise_for_status()
+        assert c.state.debouncer.pending(cid_manual) is False
+
+        time.sleep(0.35)
+        assert calls == []
+
+        # 5) 手动触发 /agent/reply 取消挂起计时器，仅执行 1 次不重复
+        cid_force = c.post("/api/inbound", json={"name": "强推测试", "text": "急问押金"}).json()["contact_id"]
+        assert c.state.debouncer.pending(cid_force) is True
+        c.post(f"/api/contacts/{cid_force}/agent/reply").raise_for_status()
+        assert c.state.debouncer.pending(cid_force) is False
+        assert done.wait(2.0)
+        time.sleep(0.35)
+        assert len(calls) == 1
+
+        # 6) 服务退出（lifespan finally）清理全部挂起计时器
+        cid_exit = c.post("/api/inbound", json={"name": "退出清理测试", "text": "最后一句"}).json()["contact_id"]
+        assert c.state.debouncer.pending(cid_exit) is True
+    finally:
+        c.__exit__(None, None, None)
+
+    assert c.state.debouncer.closed is True
+    assert c.state.debouncer.pending(cid_exit) is False
+    time.sleep(0.35)
+    assert len(calls) == 1
+
+
+def test_inbound_barge_in_interrupts_remaining_bubbles_and_merges_next_turn(tmp_path, monkeypatch):
+    from core import reply_delivery
+
+    c = _make_debounce_client(tmp_path, monkeypatch, debounce="0.12", max_wait="1.0", bubble_delay="0.5")
+    try:
+        cid = c.post("/api/contacts", json={"name": "插话骑手"}).json()["id"]
+        c.state.store.add_message(cid, "customer", "在吗")
+
+        bubble1_paused = threading.Event()
+        resume_sleep = threading.Event()
+        turn2_done = threading.Event()
+        chat_calls: list[list[dict]] = []
+
+        def fake_chat(messages, tools=None, **kw):
+            chat_calls.append(list(messages))
+            if len(chat_calls) == 1:
+                return {"role": "assistant", "content": "在的<sep>请问你想跑哪个区？<sep>有电动车吗？"}
+            turn2_done.set()
+            return {"role": "assistant", "content": "南山晚班有站，自备车直接安排面试"}
+
+        def gated_sleep(sec: float) -> None:
+            bubble1_paused.set()
+            assert resume_sleep.wait(3.0)
+
+        monkeypatch.setattr(llm, "chat", fake_chat)
+        monkeypatch.setattr(reply_delivery.time, "sleep", gated_sleep)
+
+        # 启动第 1 轮，在第 1 条气泡发出后的停顿窗口内骑手连发两条插话
+        c.post(f"/api/contacts/{cid}/agent/reply").raise_for_status()
+        assert bubble1_paused.wait(3.0)
+
+        c.post("/api/inbound", json={"contact_id": cid, "text": "我在南山，有电动车"}).raise_for_status()
+        c.post("/api/inbound", json={"contact_id": cid, "text": "想跑美团晚班"}).raise_for_status()
+        resume_sleep.set()
+
+        assert turn2_done.wait(3.0)
+        # 等待第 2 轮投递完成
+        deadline = time.monotonic() + 2.0
+        while agent_loop.turn_active(c.state.store, cid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        assert len(chat_calls) == 2
+        agent_texts = [m["text"] for m in c.state.store.messages(cid) if m["role"] == "agent"]
+        # 第 1 轮过时气泡（“请问你想跑哪个区？”“有电动车吗？”）被截断未发；第 2 轮回复合并后的插话
+        assert agent_texts == ["在的", "南山晚班有站，自备车直接安排面试"]
+        turn2_last_user = next(m["content"] for m in reversed(chat_calls[1]) if m["role"] == "user")
+        assert turn2_last_user.startswith("我在南山，有电动车<sep>想跑美团晚班")
+    finally:
+        resume_sleep.set()
+        c.__exit__(None, None, None)
