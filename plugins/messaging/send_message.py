@@ -61,11 +61,23 @@ def send_message(ctx: ToolContext, text: str, contact_id: str | None = None) -> 
     cid = resolve_cid(ctx, contact_id)
     channel = ctx.channel_for(cid)
     receipt = deliver_with_receipt(channel, cid, text)
+    total = int(receipt["total"])
+    if callable(getattr(channel, "send_one_text", None)):
+        delivered = len(receipt["sent"])
+        interrupted = bool(receipt["interrupted"]) or (delivered < total) or not ctx.turn_current()
+    else:
+        if receipt["sent"]:
+            delivered = len(receipt["sent"])
+        elif not receipt["interrupted"]:
+            delivered = total
+        else:
+            delivered = 0
+        interrupted = bool(receipt["interrupted"]) or not ctx.turn_current()
     return {
-        "sent": not receipt["interrupted"],
+        "sent": not interrupted and delivered > 0,
+        "delivered": delivered,
+        "bubbles": total,
+        "interrupted": interrupted,
         "contact_id": cid,
         "channel": getattr(channel, "name", None),
-        "bubbles": len(bubbles),
-        "delivered": len(receipt["sent"]),
-        "interrupted": receipt["interrupted"],
     }

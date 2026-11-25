@@ -1,5 +1,7 @@
 // 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂骑手档案
-import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
+import { autoUpdate, computePosition, flip, offset, shift, type Placement } from "@floating-ui/dom";
 import {
   AlertTriangle,
   ArrowDown,
@@ -13,16 +15,19 @@ import {
   Download,
   FileText,
   MapPin,
+  MessageSquare,
   Paperclip,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   PenLine,
+  Plus,
+  RotateCcw,
   SendHorizontal,
   Smile,
   Sparkles,
   Upload,
-  Wrench,
+  X,
 } from "lucide-react";
 import {
   absUrl,
@@ -38,12 +43,15 @@ import {
   platform,
   side,
   useContact,
+  type ActiveDraft,
   type AgentSummary,
   type Annotation,
   type ConvStatus,
   type FileEntry,
   type Handoff,
   type Message,
+  type ThreadItem,
+  type ToolFeedbackItem,
 } from "../core";
 import {
   Avatar,
@@ -68,10 +76,17 @@ import {
   type AnnotationAnchor,
 } from "./Annotate";
 import Profile, { resolveAgent, useAssignAgent } from "./Profile";
+import { toolArgsBrief, toolLabel, toolMeta } from "../toolMeta";
 
 const PAGE = 50;
 
-const STATUS_LABEL = { bot: "AI 接待", human: "人工接管", resolved: "已解决" } as const;
+type ReplyStatus = "approved" | "rejected" | "edited";
+// 审批台回传给消息流的回复处理结果：草稿气泡据此如实显示原稿 / 改写稿 / 已拒绝
+type ReplyView = { draftId: string; status: ReplyStatus; bubbles: string[] };
+type ToolBind = { anchorMid: number; stepIndex: number; toolName: string };
+type ToolFeedbackHandler = (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => Promise<void>;
+
+const STATUS_LABEL = { bot: "AI 接待", draft: "人机交互", human: "人工接管", resolved: "已解决" } as const;
 
 export default function ContactPane({ id, fallbackName, agents, docked, profileOpen, setProfileOpen, onBack, onShowList }: {
   id: string; fallbackName?: string; agents: AgentSummary[];
@@ -89,12 +104,25 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const [showRecords, setShowRecords] = useState(false);
   const [muted, setMuted] = useState(() => isMuted(id));
   const composer = useRef<ComposerActions>(null);
+  const draftCardRef = useRef<HTMLDivElement>(null);
+  // 底部只保留一个工作区：有待审批草稿时显示草稿，客服可临时切到手写回复（两者保持挂载以保留输入）
+  const [manualReply, setManualReply] = useState(false);
+  const [replyView, setReplyView] = useState<ReplyView | null>(null);
+  const activeDraftId = contact?.active_draft?.id ?? null;
+  useEffect(() => {
+    if (!activeDraftId) setManualReply(false);
+  }, [activeDraftId]);
+  const hasDraft = !!contact?.active_draft;
+  const showDraftDock = hasDraft && !manualReply;
 
   const status = contact?.conversation.status ?? "bot";
+  const collabMode = status === "draft";
   const setStatus = async (s: ConvStatus) => {
     if (statusBusy) return;
     setStatusBusy(true);
-    try { await applyStatus(s); }
+    try {
+      await applyStatus(s);
+    }
     catch (e) { toast(errText(e), "error"); }
     finally { setStatusBusy(false); }
   };
@@ -102,6 +130,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const owner = resolveAgent(agents, contact?.conversation.agent_id);
   const channel = contact?.conversation.channel;
   const openHandoffs = contact?.handoffs ?? [];
+  const isCollab = collabMode && !openHandoffs.length;
   const statusLabel = openHandoffs.length ? "待人工" : STATUS_LABEL[status];
   const openProfile = () => {
     if (!profileOpen) setProfileOpen(true);
@@ -111,14 +140,51 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
     setProfileOpen(false);
     profileToggle.current?.focus();
   };
+  const setActiveDraft = useCallback(
+    (d: ActiveDraft | null) => {
+      setContact((c) => (c ? { ...c, active_draft: d } : c));
+      emit({ type: "draft", contact_id: id, draft: d });
+    },
+    [id, setContact],
+  );
+  const clearActiveDraft = useCallback(
+    (clearedId: string) => {
+      setContact((c) => {
+        if (!c) return c;
+        if (c.active_draft && c.active_draft.id !== clearedId) return c;
+        return { ...c, active_draft: null };
+      });
+      emit({ type: "draft", contact_id: id, draft: null, cleared_id: clearedId });
+    },
+    [id, setContact],
+  );
   const profileProps = {
     contact, onChange: setContact, agents, onAssign: assign, onStatus: setStatus,
     actionBusy: assigning || statusBusy, onDelete: onBack,
     onMessage(draft?: string) {
       if (!docked) setProfileOpen(false);
-      requestAnimationFrame(() => composer.current?.focusReply(draft));
+      const toDraft = !draft && showDraftDock;
+      if (!toDraft && hasDraft) setManualReply(true);
+      requestAnimationFrame(() => {
+        if (toDraft) {
+          draftCardRef.current?.querySelector<HTMLElement>("textarea, button")?.focus();
+        } else {
+          composer.current?.focusReply(draft);
+        }
+      });
     },
   };
+  const startManualReply = () => {
+    setManualReply(true);
+    requestAnimationFrame(() => composer.current?.focusReply());
+  };
+  const returnToDraft = () => {
+    setManualReply(false);
+    requestAnimationFrame(() => draftCardRef.current?.querySelector<HTMLElement>("textarea, button")?.focus());
+  };
+  const statusDot = openHandoffs.length || status === "human"
+    ? "bg-warn"
+    : status === "resolved" ? "bg-ok" : isCollab ? "bg-primary" : "bg-faint";
   const exportUrl = absUrl(`/api/contacts/${encodeURIComponent(id)}/export`);
   const triggerExport = (event: React.MouseEvent) => {
     setStatusOpen(false);
@@ -176,31 +242,53 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               ))}
             </Popover>
           </div>
+          <button type="button" className={cx("icon-btn shrink-0", status === "resolved" && "text-ok hover:text-ok")} disabled={!contact || statusBusy}
+            aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
+            aria-pressed={status === "resolved"}
+            onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
+            <Check aria-hidden className="h-4 w-4" />
+          </button>
           <div className="relative shrink-0">
-            <div className="flex items-center rounded-md border border-line">
-              <button type="button" className="icon-btn w-7 rounded-r-none border-r border-line" disabled={!contact || statusBusy}
-                aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
-                onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
-                <Check aria-hidden className="h-3.5 w-3.5" />
-              </button>
-              <button type="button" className="btn-ghost chat-status rounded-l-none px-2" aria-expanded={statusOpen} aria-haspopup="menu"
-                aria-label={`会话状态，当前${statusLabel}`} onClick={() => setStatusOpen((v) => !v)} disabled={!contact || statusBusy}>
-                <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", status === "human" ? "bg-warn" : status === "resolved" ? "bg-ok" : "bg-primary")} />
-                <span className="chat-status-label">{statusLabel}</span><ChevronDown className="h-3 w-3" />
-              </button>
-            </div>
+            <button
+              type="button"
+              className="btn-ghost chat-status px-2"
+              aria-expanded={statusOpen}
+              aria-haspopup="menu"
+              aria-label={`会话状态，当前${statusLabel}`}
+              onClick={() => setStatusOpen((v) => !v)}
+              disabled={!contact || statusBusy}
+            >
+              <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", statusDot)} aria-hidden />
+              <span className="chat-status-label">{statusLabel}</span>
+              <ChevronDown className="hidden h-3 w-3 shrink-0 sm:block" aria-hidden />
+            </button>
             <Popover open={statusOpen} onClose={() => setStatusOpen(false)} className="right-0 top-full w-44">
+              {([["bot", "AI 接待"], ["draft", "人机交互"], ["human", "人工接管"]] as const).map(([key, label]) => (
+                <button key={key} className="popover-action" role="menuitemradio" aria-checked={status === key && !openHandoffs.length} tabIndex={-1}
+                  onClick={() => { setStatusOpen(false); void setStatus(key); }}>
+                  <span className="flex-1">{label}</span>
+                  {status === key && !openHandoffs.length && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
+                </button>
+              ))}
               {!openHandoffs.length && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void queueForHuman(); }}>待人工</button>}
-              {status === "human" && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void setStatus("bot"); }}>交回 AI</button>}
-              <button className="popover-action" role="menuitemcheckbox" tabIndex={-1} aria-checked={showRecords} onClick={() => { setShowRecords(!showRecords); setStatusOpen(false); }}>
-                {showRecords ? "隐藏插件记录" : "显示插件记录"}
+              <div className="my-1 border-t border-line" />
+              <button
+                className="popover-action"
+                role="menuitemcheckbox"
+                tabIndex={-1}
+                aria-checked={showRecords || collabMode}
+                disabled={collabMode}
+                onClick={() => { setShowRecords((v) => !v); setStatusOpen(false); }}
+              >
+                <span className="flex-1">显示插件记录</span>
+                {(showRecords || collabMode) && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
               </button>
               <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => {
                 muteConversation(id, !muted);
                 setMuted(!muted);
                 setStatusOpen(false);
-              }}>{muted ? <BellOff className="h-4 w-4" /> : <Bell className="h-4 w-4" />}{muted ? "取消静音" : "静音会话"}</button>
-              <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" />导出会话</a>
+              }}>{muted ? <BellOff className="h-4 w-4" aria-hidden /> : <Bell className="h-4 w-4" aria-hidden />}{muted ? "取消静音" : "静音会话"}</button>
+              <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
             </Popover>
           </div>
           <button ref={profileToggle} className="icon-btn shrink-0" onClick={() => setProfileOpen(!profileOpen)}
@@ -215,8 +303,37 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
           档案加载失败：{err} <button className="btn-outline" onClick={reload}>重试</button>
         </div>}
 
-        <Thread id={id} name={name} showRecords={showRecords} aiPending={!!contact?.ai_pending} />
-        <Composer ref={composer} id={id} aiPending={!!contact?.ai_pending && !openHandoffs.length && status === "bot"} />
+        <Thread
+          id={id}
+          name={name}
+          showRecords={showRecords}
+          collabMode={collabMode}
+          aiPending={!!contact?.ai_pending}
+          draft={contact?.active_draft ?? null}
+          draftView={replyView}
+          ownerName={owner?.name}
+        />
+        {contact?.active_draft && (
+          <CollabApprovalCard
+            id={id}
+            draft={contact.active_draft}
+            cardRef={draftCardRef}
+            hidden={!showDraftDock}
+            onManualReply={startManualReply}
+            onReplyView={setReplyView}
+            onCleared={clearActiveDraft}
+            onRegenerated={setActiveDraft}
+          />
+        )}
+        <Composer
+          ref={composer}
+          id={id}
+          status={status}
+          aiPending={!!contact?.ai_pending && !openHandoffs.length && (status === "bot" || status === "draft")}
+          hidden={showDraftDock}
+          onReturnToDraft={hasDraft && manualReply ? returnToDraft : undefined}
+          onDraftCreated={setActiveDraft}
+        />
       </section>
 
       {profileOpen && (docked
@@ -261,7 +378,25 @@ function HandoffBanner({ list: raw, onTake, busy }: { list: Handoff[]; onTake: (
 
 // ---------------------------------------------------------------- 消息流
 
-function Thread({ id, name, showRecords, aiPending }: { id: string; name: string; showRecords: boolean; aiPending: boolean }) {
+function Thread({
+  id,
+  name,
+  showRecords,
+  collabMode,
+  aiPending,
+  draft,
+  draftView,
+  ownerName,
+}: {
+  id: string;
+  name: string;
+  showRecords: boolean;
+  collabMode: boolean;
+  aiPending: boolean;
+  draft: ActiveDraft | null;
+  draftView: ReplyView | null;
+  ownerName?: string;
+}) {
   const [msgs, setMsgs] = useState<Message[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [more, setMore] = useState(false);
@@ -275,8 +410,9 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
   // 使用上次 HTTP 同步的游标，避免重连时较新的 SSE 消息掩盖断线期间的记录。
   const syncedThrough = useRef<number | null>(null);
   const mobile = useMedia("(max-width: 639px)");
-  const { list: annotations, byMessageId, reload: reloadAnnotations, save: saveAnnotation, remove: removeAnnotation } = useAnnotations(id);
+  const { list: annotations, byMessageId, reload: reloadAnnotations, save: saveAnnotation, patch: patchAnnotation, remove: removeAnnotation } = useAnnotations(id);
   const fallbackHighlight = !supportsHighlightApi();
+  const displayTools = showRecords || collabMode;
 
   const load = useCallback(async () => {
     const initial = syncedThrough.current === null;
@@ -311,13 +447,13 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
         if (seen.current.has(m.id)) return;
         seen.current.add(m.id);
         setMsgs((prev) => mergeMessage(prev ?? [], m));
-        if (m.kind !== "event" || m.meta?.event !== "tool" || showRecords) {
+        if (m.kind !== "event" || m.meta?.event !== "tool" || displayTools) {
           if (atBottom.current || m.role === "human") pendingScroll.current = "bottom";
           else setUnseen((n) => n + 1);
         }
         if (m.role === "customer" && !document.hidden) void api.markRead(id, m.id).catch(() => {});
       }),
-    [id, showRecords],
+    [id, displayTools],
   );
 
   const loadEarlier = useCallback(async () => {
@@ -353,6 +489,19 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
     } else el.scrollTop += el.scrollHeight - p.prevHeight;
   }, [msgs]);
 
+  // 新草稿落在消息流末尾：切换草稿时贴底；草稿气泡随审批结果变化（改写 / 拒绝）时若原本贴底则保持贴底
+  const draftId = draft?.id ?? null;
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el || !draftId) return;
+    el.scrollTop = el.scrollHeight;
+    atBottom.current = true;
+  }, [draftId]);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el && atBottom.current) el.scrollTop = el.scrollHeight;
+  }, [draftView]);
+
   // 容器尺寸变化（软键盘弹出、输入框变高）时保持贴底
   useEffect(() => {
     const el = box.current;
@@ -372,8 +521,141 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
   };
 
   const items = useMemo(() => buildItems((msgs ?? []).filter((m) =>
-    showRecords || m.kind !== "event" || m.meta?.event !== "tool"
-  )), [msgs, showRecords]);
+    displayTools || m.kind !== "event" || m.meta?.event !== "tool"
+  )), [msgs, displayTools]);
+
+  // 连续的工具事件归为一个工作步骤组
+  const rows = useMemo(() => {
+    const out: (ThreadItem | { t: "tools"; key: string; msgs: Message[] })[] = [];
+    for (const it of items) {
+      if (it.t === "msg" && it.m.kind === "event" && it.m.meta?.event === "tool") {
+        const prev = out[out.length - 1];
+        if (prev?.t === "tools") prev.msgs.push(it.m);
+        else out.push({ t: "tools", key: `t${it.m.id}`, msgs: [it.m] });
+      } else out.push(it);
+    }
+    return out;
+  }, [items]);
+
+  // 将历史工具事件映射到对应 AI 轮次及步骤序号：带 turn_id 时仅精确匹配，无 turn_id 的历史事件按后端边界绑定
+  const toolTurnMap = useMemo(() => {
+    const map = new Map<number, ToolBind>();
+    const all = msgs ?? [];
+    const anchorByTurn = new Map<string, number>();
+    for (const m of all) {
+      if (m.kind !== "text") continue;
+      const tid = typeof m.meta?.turn_id === "string" ? m.meta.turn_id.trim() : "";
+      if (tid && m.role === "agent" && !anchorByTurn.has(tid)) {
+        anchorByTurn.set(tid, m.id);
+      }
+      if (m.role === "human" && m.meta?.draft_id) {
+        const ann = byMessageId.get(m.id);
+        if (ann?.source === "draft_edit") {
+          if (tid && !anchorByTurn.has(tid)) anchorByTurn.set(tid, m.id);
+          const did = typeof m.meta.draft_id === "string" ? m.meta.draft_id.trim() : "";
+          if (did && !anchorByTurn.has(`draft:${did}`)) anchorByTurn.set(`draft:${did}`, m.id);
+        }
+      }
+    }
+    const isLegacyBoundary = (x: Message) => {
+      if (x.role === "customer" || x.role === "human") return true;
+      if (x.role === "system" && x.kind === "event" && x.meta?.event === "handoff") return true;
+      if (x.role === "agent" && typeof x.meta?.turn_id === "string" && x.meta.turn_id.trim()) return true;
+      return false;
+    };
+    const firstLegacyAnchorFrom = (idx: number) => {
+      let anchor = all[idx].id;
+      for (let k = idx - 1; k >= 0; k--) {
+        if (isLegacyBoundary(all[k])) break;
+        if (all[k].kind === "text" && all[k].role === "agent") anchor = all[k].id;
+      }
+      return anchor;
+    };
+    const stepByTurn = new Map<string, number>();
+    for (let i = 0; i < all.length; i++) {
+      const m = all[i];
+      if (m.kind !== "event" || m.meta?.event !== "tool") continue;
+      const toolName = String(m.meta?.name || "").trim();
+      if (!toolName) continue;
+      const tid = typeof m.meta?.turn_id === "string" ? m.meta.turn_id.trim() : "";
+      let anchorMid: number | undefined;
+      if (tid) {
+        anchorMid = anchorByTurn.get(tid);
+      } else {
+        for (let j = i + 1; j < all.length; j++) {
+          if (isLegacyBoundary(all[j])) break;
+          if (all[j].kind === "text" && all[j].role === "agent") {
+            anchorMid = firstLegacyAnchorFrom(j);
+            break;
+          }
+        }
+        if (anchorMid === undefined) {
+          for (let j = i - 1; j >= 0; j--) {
+            if (isLegacyBoundary(all[j])) break;
+            if (all[j].kind === "text" && all[j].role === "agent") {
+              anchorMid = firstLegacyAnchorFrom(j);
+              break;
+            }
+          }
+        }
+      }
+      if (anchorMid === undefined) continue;
+      const key = tid || `mid:${anchorMid}`;
+      const stepIndex = stepByTurn.get(key) ?? 0;
+      stepByTurn.set(key, stepIndex + 1);
+      map.set(m.id, { anchorMid, stepIndex, toolName });
+    }
+    return map;
+  }, [msgs, byMessageId]);
+
+  const handleToolFeedback = useCallback(
+    async (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => {
+      const existing = byMessageId.get(anchorMid);
+      const prevList: ToolFeedbackItem[] = existing?.tool_feedback ?? [];
+      const filtered = prevList.filter((it) => !(it.step_index === stepIndex && it.tool_name === toolName));
+      const trimmed = (reason ?? "").trim();
+      const nextList: ToolFeedbackItem[] = trimmed
+        ? [...filtered, { step_index: stepIndex, tool_name: toolName, verdict: "issue", reason: trimmed }]
+        : filtered;
+
+      try {
+        if (existing?.source === "draft_edit") {
+          if (!nextList.length && !existing.has_rewrite && !existing.comment.trim()) {
+            await removeAnnotation(existing.id);
+          } else {
+            await patchAnnotation(existing.id, {
+              tool_feedback: nextList,
+              revision: existing.revision,
+            });
+          }
+        } else if (!nextList.length) {
+          if (!existing) return;
+          if (existing.edits.length > 0 || existing.comment.trim()) {
+            await saveAnnotation(anchorMid, {
+              edits: existing.edits,
+              comment: existing.comment,
+              tool_feedback: [],
+              revision: existing.revision,
+            });
+          } else {
+            await removeAnnotation(existing.id);
+          }
+        } else {
+          await saveAnnotation(anchorMid, {
+            edits: existing?.edits ?? [],
+            comment: existing?.comment ?? "",
+            tool_feedback: nextList,
+            revision: existing ? existing.revision : 0,
+          });
+        }
+      } catch (e) {
+        toast(`保存工具标错失败：${errText(e)}`, "error");
+        void reloadAnnotations();
+        throw e;
+      }
+    },
+    [byMessageId, patchAnnotation, reloadAnnotations, removeAnnotation, saveAnnotation],
+  );
 
   const { mobilePending, clearMobilePending } = useBubbleSelection(box, {
     msgs: msgs ?? [],
@@ -396,6 +678,9 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
   const openTurnAnnot = useCallback((mid: number) => {
     setAnchor({ mode: "turn", mid });
   }, []);
+  const openDraftAnnot = useCallback((mid: number, annotationId: number) => {
+    setAnchor({ mode: "draft_edit", mid, annotationId });
+  }, []);
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -411,7 +696,7 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
               重试
             </button>
           </div>
-        ) : !items.length && !more ? (
+        ) : !items.length && !more && !draft ? (
           <div className="flex h-full items-center justify-center text-[13px] text-faint">还没有消息</div>
         ) : (
           <div className="mx-auto max-w-[760px]">
@@ -423,13 +708,21 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
                 </button>
               </div>
             )}
-            {items.map((it) =>
+            {rows.map((it) =>
               it.t === "day" ? (
                 <div key={it.key} className="my-4 flex items-center gap-3 text-2xs text-faint">
                   <div className="h-px flex-1 bg-line" />
                   {it.label}
                   <div className="h-px flex-1 bg-line" />
                 </div>
+              ) : it.t === "tools" ? (
+                <HistoryTools
+                  key={it.key}
+                  msgs={it.msgs}
+                  toolTurnMap={toolTurnMap}
+                  byMessageId={byMessageId}
+                  onToolFeedback={handleToolFeedback}
+                />
               ) : (
                 <MessageRow
                   key={it.key}
@@ -437,12 +730,15 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
                   first={it.first}
                   last={it.last}
                   name={name}
+                  collabMode={collabMode}
                   annotation={byMessageId.get(it.m.id)}
                   fallbackHighlight={fallbackHighlight}
                   onAnnotate={openTurnAnnot}
+                  onOpenDraftAnnot={openDraftAnnot}
                 />
               ),
             )}
+            {draft && <PendingDraftStream draft={draft} view={draftView} ownerName={ownerName} />}
           </div>
         )}
       </div>
@@ -478,10 +774,11 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
         anchor={anchor}
         threadRef={box}
         msgs={msgs ?? []}
-        annotation={anchor ? byMessageId.get(anchor.mid) : undefined}
+        annotation={anchor ? (anchor.mode === "draft_edit" ? annotations.find((a) => a.id === anchor.annotationId) ?? byMessageId.get(anchor.mid) : byMessageId.get(anchor.mid)) : undefined}
         aiPending={aiPending}
         mobile={mobile}
         onSave={saveAnnotation}
+        onPatch={patchAnnotation}
         onDelete={removeAnnotation}
         onReload={reloadAnnotations}
         onClose={() => setAnchor(null)}
@@ -495,22 +792,27 @@ const MessageRow = memo(function MessageRow({
   first,
   last,
   name,
+  collabMode,
   annotation,
   fallbackHighlight,
   onAnnotate,
+  onOpenDraftAnnot,
 }: {
   m: Message;
   first: boolean;
   last: boolean;
   name: string;
+  collabMode?: boolean;
   annotation?: Annotation;
   fallbackHighlight?: boolean;
   onAnnotate?: (mid: number) => void;
+  onOpenDraftAnnot?: (mid: number, annotationId: number) => void;
 }) {
   const s = side(m);
   if (s === "c") return <SystemRow m={m} />;
   const left = s === "l";
   const isAiText = m.role === "agent" && m.kind === "text";
+  const isDraftAnnot = annotation?.source === "draft_edit";
   const tone = left ? "bg-bubble" : "bg-primary-soft";
   const radius = left
     ? cx("rounded-xl", !first && "rounded-tl-md", !last && "rounded-bl-md")
@@ -531,10 +833,14 @@ const MessageRow = memo(function MessageRow({
                 data-annot-trigger={m.id}
                 aria-label="标注这条回复"
                 title="标注这条回复"
-                onClick={() => onAnnotate(m.id)}
+                onClick={() => (isDraftAnnot && annotation && onOpenDraftAnnot ? onOpenDraftAnnot(m.id, annotation.id) : onAnnotate(m.id))}
                 className={cx(
                   "icon-btn h-6 w-6 shrink-0 text-faint transition-opacity hover:text-primary focus-visible:opacity-100",
-                  annotation ? "opacity-75 group-hover:opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                  annotation
+                    ? "opacity-60 group-hover:opacity-100"
+                    : collabMode
+                      ? "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-40"
+                      : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
                 )}
               >
                 <PenLine className="h-3.5 w-3.5" />
@@ -558,7 +864,7 @@ const MessageRow = memo(function MessageRow({
           <div className="mt-1 flex items-center gap-1 px-1 text-[10.5px] text-faint">
             {!left && <span>{m.role === "agent" ? "AI" : "人工"} ·</span>}
             {clock(m.created_at)}
-            {isAiText && annotation && onAnnotate && (
+            {isAiText && annotation && !isDraftAnnot && onAnnotate && (
               <>
                 <span>·</span>
                 <button
@@ -572,6 +878,21 @@ const MessageRow = memo(function MessageRow({
                   )}
                 >
                   ✎
+                </button>
+              </>
+            )}
+            {isDraftAnnot && annotation && onOpenDraftAnnot && (
+              <>
+                <span>·</span>
+                <button
+                  type="button"
+                  data-annot-trigger={m.id}
+                  onClick={() => onOpenDraftAnnot(m.id, annotation.id)}
+                  aria-label="查看或编辑人机交互审批记录"
+                  title="查看或编辑人机交互审批记录"
+                  className="inline-flex items-center rounded px-0.5 text-muted transition-colors hover:text-fg"
+                >
+                  人机交互
                 </button>
               </>
             )}
@@ -632,55 +953,16 @@ function FileCard({ m, right }: { m: Message; right: boolean }) {
 }
 
 function SystemRow({ m }: { m: Message }) {
-  const [open, setOpen] = useState(false);
   const ev = m.meta?.event;
   if (m.kind === "event" && ev === "handoff") {
     return (
       <div className="my-3 flex justify-center">
         <div className="flex max-w-[90%] items-center gap-2 rounded-full bg-hover px-3 py-1 text-2xs text-muted">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
           <span className="shrink-0 whitespace-nowrap font-semibold">已转人工</span>
           {m.meta.reason && <span className="min-w-0 truncate text-fg/80" title={String(m.meta.reason)}>{String(m.meta.reason)}</span>}
           <span className="shrink-0 text-faint">{clock(m.created_at)}</span>
         </div>
-      </div>
-    );
-  }
-  if (m.kind === "event" && ev === "tool") {
-    const ok = m.meta.ok !== false;
-    return (
-      <div className="my-1 flex flex-col items-center">
-        <button
-          onClick={() => setOpen((v) => !v)}
-          aria-expanded={open}
-          className="flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] text-faint hover:bg-hover hover:text-muted"
-        >
-          <ChevronRight className={cx("h-3 w-3 transition-transform", open && "rotate-90")} />
-          <Wrench className="h-3 w-3" />
-          {String(m.meta.name ?? "tool")}
-          {!ok && <span className="text-danger">失败</span>}
-        </button>
-        {open && (
-          <div className="anim-in mt-1 w-full max-w-lg rounded-lg border border-line bg-panel p-2.5 text-2xs">
-            <div className="mb-1 flex items-center gap-2">
-              <span className="label">参数</span>
-              <span className={cx("ml-auto rounded px-1.5 font-medium", ok ? "bg-ok-soft text-ok" : "bg-danger-soft text-danger")}>
-                {ok ? "成功" : "失败"}
-              </span>
-            </div>
-            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted">
-              {JSON.stringify(m.meta.arguments ?? {}, null, 2)}
-            </pre>
-            {(m.meta.result !== undefined || m.meta.error !== undefined) && (
-              <>
-                <div className="label mb-1 mt-2">{m.meta.error !== undefined ? "错误" : "结果"}</div>
-                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted">
-                  {typeof (m.meta.error ?? m.meta.result) === "string" ? String(m.meta.error ?? m.meta.result) : JSON.stringify(m.meta.error ?? m.meta.result, null, 2)}
-                </pre>
-              </>
-            )}
-          </div>
-        )}
       </div>
     );
   }
@@ -692,10 +974,1152 @@ function SystemRow({ m }: { m: Message }) {
   );
 }
 
+// ---------------------------------------------------------------- 锚定浮层：标错、拒绝原因、改稿备注
+
+function FloatingCard({
+  anchorRef,
+  open,
+  onClose,
+  label,
+  placement = "bottom-end",
+  className = "w-72 max-w-[calc(100vw-24px)]",
+  children,
+}: {
+  anchorRef: RefObject<HTMLElement>;
+  open: boolean;
+  onClose: () => void;
+  label: string;
+  placement?: Placement;
+  className?: string;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current;
+    const pop = ref.current;
+    if (!open || !anchor || !pop) {
+      setPos(null);
+      return;
+    }
+    return autoUpdate(anchor, pop, () => {
+      void computePosition(anchor, pop, {
+        strategy: "fixed",
+        placement,
+        middleware: [offset(6), flip({ padding: 12 }), shift({ padding: 12 })],
+      }).then(({ x, y }) => setPos({ x, y }));
+    });
+  }, [open, anchorRef, placement]);
+
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (ref.current?.contains(t) || anchorRef.current?.contains(t)) return;
+      close.current();
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      close.current();
+      anchorRef.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener("pointerdown", down);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("pointerdown", down);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open, anchorRef]);
+
+  if (!open) return null;
+  return createPortal(
+    <div
+      ref={ref}
+      role="dialog"
+      aria-label={label}
+      style={{ position: "fixed", left: pos ? Math.round(pos.x) : -9999, top: pos ? Math.round(pos.y) : -9999 }}
+      className={cx("anim-in z-50 rounded-xl border border-line bg-panel p-3 text-fg shadow-pop", className)}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
+// 浮层内的单字段表单：Enter 保存并关闭，Shift+Enter 换行，Esc 关闭
+function NoteForm({
+  title,
+  value,
+  placeholder,
+  required,
+  onSubmit,
+  onRemove,
+  onCancel,
+}: {
+  title: string;
+  value: string;
+  placeholder: string;
+  required?: boolean;
+  onSubmit: (v: string) => void | Promise<void>;
+  onRemove?: () => void | Promise<void>;
+  onCancel: () => void;
+}) {
+  const [text, setText] = useState(value);
+  const [saving, setSaving] = useState(false);
+  const run = async (fn: () => void | Promise<void>) => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await fn();
+    } catch {
+      /* 调用方已提示错误，浮层保持打开以便重试 */
+    } finally {
+      setSaving(false);
+    }
+  };
+  const canSubmit = !saving && (!required || !!text.trim());
+  const submit = () => {
+    if (canSubmit) void run(() => onSubmit(text.trim()));
+  };
+  return (
+    <div className="space-y-2.5">
+      <p className="text-2xs text-faint">{title}</p>
+      <textarea
+        autoFocus
+        rows={2}
+        data-reason-input="true"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            submit();
+          }
+        }}
+        placeholder={placeholder}
+        aria-label={title}
+        className="note-input"
+      />
+      <div className="flex items-center gap-1">
+        {onRemove && (
+          <button type="button" className="text-action hover:text-danger" disabled={saving} onClick={() => void run(onRemove)}>
+            移除
+          </button>
+        )}
+        <div className="ml-auto flex items-center gap-1">
+          <button type="button" className="btn-ghost h-7 px-2 text-2xs" disabled={saving} onClick={onCancel}>
+            取消
+          </button>
+          <button type="button" className="btn-primary h-7 px-2.5 text-2xs" disabled={!canSubmit} onClick={submit}>
+            {saving && <Spinner className="h-3 w-3" />}
+            保存
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- 工具调用：工作步骤组
+
+type ToolStep = {
+  key: string | number;
+  name: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  result?: unknown;
+  error?: unknown;
+  flag?: { reason?: string; save: (reason: string | null) => Promise<void> };
+};
+
+const rawText = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+
+function ToolFlag({ label, flag }: { label: string; flag: NonNullable<ToolStep["flag"]> }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const flagged = !!flag.reason;
+  return (
+    <>
+      <button
+        ref={ref}
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label={flagged ? `编辑「${label}」的标错` : `标记「${label}」有误`}
+        title={flagged ? flag.reason : undefined}
+        onClick={() => setOpen((v) => !v)}
+        className={cx(
+          "flag-trigger",
+          flagged
+            ? "bg-warn-soft text-warn"
+            : "text-faint opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/step:opacity-100 group-focus-within/step:opacity-100 [@media(hover:none)]:opacity-100",
+          open && "opacity-100",
+        )}
+      >
+        {flagged ? "已标错" : "标错"}
+      </button>
+      <FloatingCard anchorRef={ref} open={open} onClose={() => setOpen(false)} label={`标错：${label}`}>
+        <NoteForm
+          title={`标错 · ${label}`}
+          value={flag.reason ?? ""}
+          placeholder="哪里有误？例如：名额数据已过期"
+          required
+          onSubmit={async (v) => {
+            await flag.save(v);
+            setOpen(false);
+          }}
+          onRemove={flagged ? async () => {
+            await flag.save(null);
+            setOpen(false);
+          } : undefined}
+          onCancel={() => setOpen(false)}
+        />
+      </FloatingCard>
+    </>
+  );
+}
+
+function ToolStepRow({ step, rail }: { step: ToolStep; rail?: "mid" | "last" }) {
+  const [open, setOpen] = useState(false);
+  const { label, icon: Icon } = toolMeta(step.name);
+  const brief = toolArgsBrief(step.name, step.args);
+  const hasOutput = step.result !== undefined || step.error !== undefined;
+  return (
+    <div className="group/step relative">
+      {rail === "mid" && <span aria-hidden className="absolute bottom-0 left-[11.5px] top-7 w-px bg-line" />}
+      <div className="flex min-h-8 items-center gap-1">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-label={`${label}${brief ? `：${brief}` : ""}，查看详情`}
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-md py-1 text-left"
+        >
+          <span className={cx("tool-icon", !step.ok && "text-danger")}><Icon className="h-3.5 w-3.5" aria-hidden /></span>
+          <span className="shrink-0 text-[13px] text-fg">{label}</span>
+          {brief && <span className="min-w-0 truncate text-2xs text-faint">{brief}</span>}
+          {!step.ok && <span className="shrink-0 text-2xs text-danger">失败</span>}
+          <ChevronRight
+            className={cx("h-3 w-3 shrink-0 text-faint opacity-0 transition-transform group-hover/step:opacity-100", open && "rotate-90 opacity-100")}
+            aria-hidden
+          />
+        </button>
+        {step.flag && <ToolFlag label={label} flag={step.flag} />}
+      </div>
+      {open && (
+        <div className="anim-in mb-1.5 ml-8 space-y-1.5 text-2xs">
+          <code className="font-mono text-muted">{step.name}</code>
+          {Object.keys(step.args).length > 0 && (
+            <pre className="tool-pre">{JSON.stringify(step.args, null, 2)}</pre>
+          )}
+          {hasOutput && (
+            <div>
+              <div className={step.error !== undefined ? "text-danger" : "text-faint"}>{step.error !== undefined ? "错误" : "结果"}</div>
+              <pre className="tool-pre">{rawText(step.error ?? step.result)}</pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolWorkGroup({ steps, verb, className }: { steps: ToolStep[]; verb: string; className?: string }) {
+  const [open, setOpen] = useState(false);
+  if (!steps.length) return null;
+  if (steps.length === 1) {
+    return (
+      <div className={cx("tool-group px-2", className)}>
+        <ToolStepRow step={steps[0]} />
+      </div>
+    );
+  }
+  const names = [...new Set(steps.map((s) => toolLabel(s.name)))].join("、");
+  const failed = steps.filter((s) => !s.ok).length;
+  const flagged = steps.filter((s) => s.flag?.reason).length;
+  return (
+    <div className={cx("tool-group", className)}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex min-h-9 w-full items-center gap-1.5 rounded-xl px-2.5 text-left text-2xs text-muted transition-colors hover:text-fg"
+      >
+        <ChevronRight className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-transform", open && "rotate-90")} aria-hidden />
+        <span className="shrink-0 font-medium">已{verb} <span className="tabular-nums">{steps.length}</span> 项工具</span>
+        <span className="min-w-0 truncate text-faint">· {names}</span>
+        {failed > 0 && <span className="ml-auto shrink-0 text-danger">{failed} 项失败</span>}
+        {flagged > 0 && <span className={cx("shrink-0 text-warn", !failed && "ml-auto")}>已标错 {flagged}</span>}
+      </button>
+      {open && (
+        <div className="anim-in border-t border-line/60 px-2 py-1">
+          {steps.map((s, i) => (
+            <ToolStepRow key={s.key} step={s} rail={i < steps.length - 1 ? "mid" : "last"} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function HistoryTools({
+  msgs,
+  toolTurnMap,
+  byMessageId,
+  onToolFeedback,
+}: {
+  msgs: Message[];
+  toolTurnMap: Map<number, ToolBind>;
+  byMessageId: Map<number, Annotation>;
+  onToolFeedback: ToolFeedbackHandler;
+}) {
+  const steps = msgs.map((m): ToolStep => {
+    const bind = toolTurnMap.get(m.id);
+    const fb: ToolFeedbackItem | undefined = bind
+      ? (byMessageId.get(bind.anchorMid)?.tool_feedback ?? []).find(
+          (tf) => tf.step_index === bind.stepIndex && tf.tool_name === bind.toolName,
+        )
+      : undefined;
+    const args = m.meta?.arguments && typeof m.meta.arguments === "object" ? (m.meta.arguments as Record<string, unknown>) : {};
+    return {
+      key: m.id,
+      name: String(m.meta?.name ?? "tool"),
+      args,
+      ok: m.meta?.ok !== false,
+      result: m.meta?.result,
+      error: m.meta?.error,
+      flag: bind
+        ? { reason: fb?.reason, save: (reason: string | null) => onToolFeedback(bind.anchorMid, bind.stepIndex, bind.toolName, reason) }
+        : undefined,
+    };
+  });
+  return (
+    <div className="my-2 flex justify-end">
+      <ToolWorkGroup steps={steps} verb="调用" className="w-full max-w-[78%] sm:max-w-[68%]" />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- 人机交互：消息流末尾的待审批草稿
+
+function parseDraftBubbles(d: ActiveDraft): string[] {
+  if (d.bubbles.length) return d.bubbles;
+  return d.text ? d.text.split("<sep>").map((s) => s.trim()).filter(Boolean) : [];
+}
+
+function PendingDraftStream({ draft, view, ownerName }: { draft: ActiveDraft; view: ReplyView | null; ownerName?: string }) {
+  const orig = useMemo(() => parseDraftBubbles(draft), [draft]);
+  const steps = useMemo<ToolStep[]>(
+    () => (draft.tool_trace ?? [])
+      .filter((ev) => !ev.staged)
+      .map((ev, i) => ({ key: i, name: ev.name, args: ev.arguments ?? {}, ok: ev.ok, result: ev.result })),
+    [draft.tool_trace],
+  );
+  // 只采纳属于当前草稿的审批结果；改写稿实时替换原稿，拒绝则淡化，不再暗示这条会发出
+  const live = view && view.draftId === draft.id && orig.length ? view : null;
+  const status: ReplyStatus = live?.status ?? "approved";
+  const bubbles = live?.status === "edited" && live.bubbles.length ? live.bubbles : orig;
+  const prior = draft.lineage_reasons?.length ? draft.lineage_reasons[draft.lineage_reasons.length - 1] : null;
+  const attempt = draft.attempt ?? 1;
+  return (
+    <section aria-label="待审批草稿" className="mt-4 flex flex-col items-end gap-1.5">
+      <ToolWorkGroup steps={steps} verb="查询" className="w-full max-w-[78%] sm:max-w-[68%]" />
+      {prior && (
+        <p className="max-w-[78%] truncate px-1 text-2xs text-faint sm:max-w-[68%]" title={prior.reason}>
+          第 {prior.attempt} 版打回：{prior.reason}
+        </p>
+      )}
+      {bubbles.length > 0 && (
+        <div className={cx("flex max-w-[78%] flex-col items-end gap-0.5 transition-opacity duration-150 sm:max-w-[68%]", status === "rejected" && "opacity-[.45]")}>
+          {bubbles.map((b, i) => (
+            <div key={i} className={cx("draft-bubble", i > 0 && "rounded-tr-md", i < bubbles.length - 1 && "rounded-br-md")}>
+              {b}
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-1 px-1 text-[10.5px] text-faint">
+        {status === "edited" ? (
+          <span className="font-medium text-primary">已改写 · 待发送</span>
+        ) : status === "rejected" ? (
+          <span className="font-medium text-muted">已拒绝</span>
+        ) : (
+          <>
+            <span className="font-medium text-muted">待审批</span>
+            {ownerName && <span>· {ownerName}</span>}
+          </>
+        )}
+        {attempt > 1 && <span className="tabular-nums">· 第 {attempt} 版</span>}
+        {!orig.length && <span>· 本轮无回复</span>}
+        {draft.stale && <span className="text-warn">· 有新消息</span>}
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------- 人机交互：底部审批台（统一审批清单）
+
+type PendingAction = ActiveDraft["pending_actions"][number];
+
+// 每个待放行项右侧统一的「同意 | 拒绝」；拒绝按钮同时是浮层锚点
+function DecisionSeg({
+  label,
+  state,
+  disabled,
+  expanded,
+  rejectRef,
+  onApprove,
+  onReject,
+}: {
+  label: string;
+  state: ReplyStatus;
+  disabled: boolean;
+  expanded: boolean;
+  rejectRef: RefObject<HTMLButtonElement>;
+  onApprove: () => void;
+  onReject: () => void;
+}) {
+  const approved = state === "approved";
+  return (
+    <div className="seg" role="group" aria-label={`${label}：同意或拒绝`}>
+      <button type="button" disabled={disabled} aria-pressed={approved} onClick={onApprove} className={cx("seg-item", approved && "seg-on")}>
+        同意
+      </button>
+      <button
+        ref={rejectRef}
+        type="button"
+        disabled={disabled}
+        aria-pressed={!approved}
+        aria-haspopup="dialog"
+        aria-expanded={expanded}
+        onClick={onReject}
+        className={cx("seg-item", state === "rejected" && "seg-on text-danger hover:text-danger", state === "edited" && "seg-on")}
+      >
+        拒绝
+      </button>
+    </div>
+  );
+}
+
+function ReasonChip({ value, expanded, onClick }: { value: string; expanded: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-haspopup="dialog"
+      aria-expanded={expanded}
+      title={value || undefined}
+      onClick={onClick}
+      className={cx("text-action", value && "text-fg")}
+    >
+      {value ? "已填原因" : "写原因"}
+      {value && <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-primary" />}
+    </button>
+  );
+}
+
+// 写操作行：点「拒绝」即设为拒绝并弹出锚定浮层填写理由；理由实时保存，关窗不丢
+function ActionDecisionRow({
+  act,
+  rejected,
+  reason,
+  open,
+  disabled,
+  onDecide,
+  onReason,
+  onOpen,
+  onClose,
+}: {
+  act: PendingAction;
+  rejected: boolean;
+  reason: string;
+  open: boolean;
+  disabled: boolean;
+  onDecide: (d: "approved" | "rejected") => void;
+  onReason: (v: string) => void;
+  onOpen: () => void;
+  onClose: () => void;
+}) {
+  const rejectRef = useRef<HTMLButtonElement>(null);
+  const { label, icon: Icon } = toolMeta(act.name);
+  const brief = toolArgsBrief(act.name, act.arguments);
+  const finish = () => {
+    onClose();
+    rejectRef.current?.focus({ preventScroll: true });
+  };
+  return (
+    <li className="flex min-h-10 items-center gap-2.5 rounded-lg px-1.5">
+      <span className={cx("tool-icon", rejected && "text-faint")}><Icon className="h-3.5 w-3.5" aria-hidden /></span>
+      <span className={cx("shrink-0 text-[13px]", rejected ? "text-faint line-through" : "text-fg")} title={act.name}>{label}</span>
+      {brief && (
+        <span className={cx("min-w-0 flex-1 truncate text-2xs", rejected ? "text-faint/70 line-through" : "text-faint")}>{brief}</span>
+      )}
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        {rejected && <ReasonChip value={reason.trim()} expanded={open} onClick={onOpen} />}
+        <DecisionSeg
+          label={label}
+          state={rejected ? "rejected" : "approved"}
+          disabled={disabled}
+          expanded={open}
+          rejectRef={rejectRef}
+          onApprove={() => {
+            onDecide("approved");
+            onClose();
+          }}
+          onReject={() => {
+            if (open) {
+              onClose();
+              return;
+            }
+            onDecide("rejected");
+            onOpen();
+          }}
+        />
+      </div>
+      <FloatingCard anchorRef={rejectRef} open={open} onClose={onClose} label={`拒绝：${label}`} placement="top-end">
+        <div className="space-y-2.5">
+          <p className="truncate text-[13px] font-medium text-fg">拒绝 · {label}</p>
+          <textarea
+            autoFocus
+            rows={2}
+            data-reason-input="true"
+            value={reason}
+            onChange={(e) => onReason(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                finish();
+              }
+            }}
+            placeholder="填写拒绝理由（选填，重试时会告诉 AI）"
+            aria-label={`拒绝「${label}」的理由`}
+            className="note-input"
+          />
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              className="text-action"
+              onClick={() => {
+                onDecide("approved");
+                finish();
+              }}
+            >
+              撤销拒绝
+            </button>
+            <button type="button" className="btn-primary ml-auto h-7 px-2.5 text-2xs" onClick={finish}>
+              确定
+            </button>
+          </div>
+        </div>
+      </FloatingCard>
+    </li>
+  );
+}
+
+function CollabApprovalCard({
+  id,
+  draft,
+  cardRef,
+  hidden,
+  onManualReply,
+  onReplyView,
+  onCleared,
+  onRegenerated,
+}: {
+  id: string;
+  draft: ActiveDraft;
+  cardRef?: RefObject<HTMLDivElement>;
+  hidden?: boolean;
+  onManualReply: () => void;
+  onReplyView: (v: ReplyView) => void;
+  onCleared: (clearedId: string) => void;
+  onRegenerated: (d: ActiveDraft | null) => void;
+}) {
+  const origBubbles = useMemo(() => parseDraftBubbles(draft), [draft.bubbles, draft.text]);
+
+  const [actionDecisions, setActionDecisions] = useState<Record<string, "approved" | "rejected">>(() =>
+    Object.fromEntries(draft.pending_actions.map((a) => [a.id, "approved" as const])),
+  );
+  const [actionReasons, setActionReasons] = useState<Record<string, string>>({});
+  // 回复三态：采用 AI 原稿 / 拒绝 / 采用改写稿。bubbles 是改写缓冲，editedBubbles 是已保存的改写稿
+  const [replyStatus, setReplyStatus] = useState<ReplyStatus>("approved");
+  const [bubbles, setBubbles] = useState<string[]>(() => (origBubbles.length ? origBubbles : [""]));
+  const [editedBubbles, setEditedBubbles] = useState<string[]>([]);
+  const [replyReason, setReplyReason] = useState("");
+  const [editNote, setEditNote] = useState("");
+  const [replyTab, setReplyTab] = useState<"reason" | "edit">("reason");
+  // 同一时间只开一个浮层：`act:<id>` 或 `reply`
+  const [openPop, setOpenPop] = useState<string | null>(null);
+  // 回传给消息流的状态所属草稿；换草稿的首帧仍指向旧草稿，避免新草稿闪现旧的改写稿
+  const [viewDraftId, setViewDraftId] = useState(draft.id);
+  const [busy, setBusy] = useState<null | "send" | "retry" | "regen" | "discard">(null);
+  const replyRejectRef = useRef<HTMLButtonElement>(null);
+
+  const latestDraftRef = useRef(draft);
+  latestDraftRef.current = draft;
+
+  // 仅在换草稿时重置；开关浮层、切到手写回复都不丢已填理由和改写文案
+  useEffect(() => {
+    const d = latestDraftRef.current;
+    const nextOrig = parseDraftBubbles(d);
+    setActionDecisions(Object.fromEntries(d.pending_actions.map((a) => [a.id, "approved" as const])));
+    setActionReasons({});
+    setReplyStatus("approved");
+    setBubbles(nextOrig.length ? nextOrig : [""]);
+    setEditedBubbles([]);
+    setReplyReason("");
+    setEditNote("");
+    setReplyTab("reason");
+    setOpenPop(null);
+    setViewDraftId(d.id);
+  }, [draft.id]);
+
+  useEffect(() => {
+    if (hidden) setOpenPop(null);
+  }, [hidden]);
+
+  useEffect(() => {
+    onReplyView({ draftId: viewDraftId, status: replyStatus, bubbles: editedBubbles });
+  }, [viewDraftId, replyStatus, editedBubbles, onReplyView]);
+
+  const approvedIds = useMemo(
+    () => draft.pending_actions.filter((a) => actionDecisions[a.id] !== "rejected").map((a) => a.id),
+    [draft.pending_actions, actionDecisions],
+  );
+  const rejectedActionIds = useMemo(
+    () => draft.pending_actions.filter((a) => actionDecisions[a.id] === "rejected").map((a) => a.id),
+    [draft.pending_actions, actionDecisions],
+  );
+
+  const cleanBubbles = useMemo(() => bubbles.map((b) => b.trim()).filter(Boolean), [bubbles]);
+  const isTextEdited = useMemo(
+    () => cleanBubbles.join("<sep>").replace(/\s+/g, "") !== origBubbles.join("<sep>").replace(/\s+/g, ""),
+    [cleanBubbles, origBubbles],
+  );
+  const canSaveRewrite = isTextEdited && cleanBubbles.length > 0;
+
+  // 实际会执行 / 发出的内容决定底栏文案，绝不在全部拒绝时显示「同意发送」
+  const hasReply = origBubbles.length > 0;
+  const hasItems = hasReply || draft.pending_actions.length > 0;
+  const replyRejected = hasReply && replyStatus === "rejected";
+  const willRunActions = approvedIds.length > 0;
+  const willSendReply = hasReply && (replyStatus === "approved" || replyStatus === "edited");
+  const hasSomethingToSend = willRunActions || willSendReply;
+  const hasAnyRejection = rejectedActionIds.length > 0 || replyRejected;
+  const outBubbles = !willSendReply ? [] : replyStatus === "edited" ? editedBubbles : origBubbles;
+  const canSend = !busy && hasSomethingToSend && (replyStatus !== "edited" || editedBubbles.length > 0);
+
+  const retryReasonWith = (withReply: boolean) => {
+    const parts: string[] = [];
+    for (const act of draft.pending_actions) {
+      if (actionDecisions[act.id] !== "rejected") continue;
+      const r = (actionReasons[act.id] ?? "").trim();
+      if (r) parts.push(`[${act.name}] ${r}`);
+    }
+    if (withReply && replyReason.trim()) parts.push(replyReason.trim());
+    return parts.join("；");
+  };
+  const combinedRetryReason = retryReasonWith(replyRejected);
+  const popRetryReason = retryReasonWith(true);
+
+  const send = async () => {
+    if (!canSend) return;
+    setBusy("send");
+    const rejReasonMap: Record<string, string> = {};
+    for (const aid of rejectedActionIds) {
+      const r = (actionReasons[aid] ?? "").trim();
+      if (r) rejReasonMap[aid] = r;
+    }
+    try {
+      const res = await api.sendDraft(id, draft.id, {
+        bubbles: outBubbles,
+        comment: willSendReply && replyStatus === "edited" ? editNote.trim() : "",
+        approved_action_ids: approvedIds,
+        ...(Object.keys(rejReasonMap).length ? { rejected_action_reasons: rejReasonMap } : {}),
+      });
+      for (const m of res.messages ?? []) emit({ type: "message", message: m });
+      if (res.annotation) emit({ type: "annotation", contact_id: id, annotation: res.annotation });
+      const failedActions = (res.action_results ?? []).filter((r) => r && r.ok === false);
+      if (failedActions.length > 0) {
+        const detail = failedActions
+          .map((r) => {
+            const tool = typeof r.name === "string" && r.name ? r.name : "工具";
+            const msg = typeof r.error === "string" && r.error.trim() ? `（${r.error.trim()}）` : "";
+            return `${tool}${msg}`;
+          })
+          .join("、");
+        toast(`部分操作执行失败：${detail}`, "error");
+      }
+      if (res.draft) {
+        onRegenerated(res.draft);
+      } else {
+        onCleared(draft.id);
+      }
+    } catch (e) {
+      toast(`发送失败：${errText(e)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const retryWithFeedback = async (override?: string) => {
+    const reason = (override ?? combinedRetryReason).trim();
+    if (!reason || busy) return;
+    setBusy("retry");
+    try {
+      const res = await api.retryDraft(id, draft.id, {
+        reason,
+        rejected_action_ids: rejectedActionIds,
+      });
+      if (res.draft) {
+        onRegenerated(res.draft);
+      } else {
+        toast("重试未生成新方案", "error");
+      }
+    } catch (e) {
+      toast(`重试失败：${errText(e)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const regen = async () => {
+    if (busy) return;
+    setBusy("regen");
+    try {
+      const res = await api.agentDraft(id);
+      if (res.draft_obj) {
+        onRegenerated(res.draft_obj);
+      } else {
+        toast("未生成新的待审批方案", "error");
+      }
+    } catch (e) {
+      toast(`生成失败：${errText(e)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const discard = async () => {
+    if (busy) return;
+    setBusy("discard");
+    try {
+      const res = await api.discardDraft(id, draft.id, combinedRetryReason || undefined);
+      if (res.annotation) emit({ type: "annotation", contact_id: id, annotation: res.annotation });
+      onCleared(draft.id);
+    } catch (e) {
+      toast(`操作失败：${errText(e)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("[data-reason-input]")) return;
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+      if (openPop || !hasSomethingToSend || !canSend) return;
+      e.preventDefault();
+      void send();
+    }
+  };
+
+  const setDecision = (aid: string, d: "approved" | "rejected") => setActionDecisions((prev) => ({ ...prev, [aid]: d }));
+  const setReason = (aid: string, v: string) => setActionReasons((prev) => ({ ...prev, [aid]: v }));
+  const closePop = (key: string) => setOpenPop((p) => (p === key ? null : p));
+
+  // 回复行：同意 = 采用 AI 原稿；拒绝 = 弹出浮层写理由打回或直接改写
+  const finishReply = () => {
+    closePop("reply");
+    replyRejectRef.current?.focus({ preventScroll: true });
+  };
+  const openReplyPop = (tab: "reason" | "edit") => {
+    setReplyTab(tab);
+    setOpenPop("reply");
+  };
+  const approveReply = () => {
+    setReplyStatus("approved");
+    closePop("reply");
+  };
+  const rejectReply = () => {
+    if (openPop === "reply") {
+      closePop("reply");
+      return;
+    }
+    if (replyStatus === "approved") setReplyStatus("rejected");
+    openReplyPop(replyStatus === "edited" ? "edit" : "reason");
+  };
+  const undoReplyReject = () => {
+    setReplyStatus("approved");
+    finishReply();
+  };
+  const confirmReplyReason = () => {
+    setReplyStatus("rejected");
+    finishReply();
+  };
+  const saveRewrite = () => {
+    if (!canSaveRewrite) return;
+    setBubbles(cleanBubbles);
+    setEditedBubbles(cleanBubbles);
+    setReplyStatus("edited");
+    finishReply();
+  };
+  const onReplyPopKeyDown = (e: React.KeyboardEvent) => {
+    if (!(e.metaKey || e.ctrlKey) || e.key !== "Enter" || e.nativeEvent.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (replyTab === "edit") saveRewrite();
+    else confirmReplyReason();
+  };
+
+  const shownReply = replyStatus === "edited" ? editedBubbles : origBubbles;
+  const primaryLabel = willSendReply && replyStatus === "edited"
+    ? "发送改稿"
+    : hasAnyRejection
+      ? willSendReply ? "发送已通过项" : "执行已通过项"
+      : hasReply ? "同意发送" : "确认执行";
+  const PrimaryIcon = willSendReply && replyStatus === "edited" ? SendHorizontal : Check;
+  const retryReady = !!combinedRetryReason.trim();
+  const retryIcon = busy === "retry" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />;
+
+  return (
+    <div
+      ref={cardRef}
+      onKeyDown={onKeyDown}
+      className={cx("chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6", hidden && "hidden")}
+      role="region"
+      aria-label="人机交互审批"
+    >
+      <div className="dock mx-auto max-w-[760px]">
+        {hasItems && (
+          <ul className="px-1.5 pt-1.5" aria-label="本轮待审批项">
+            {draft.pending_actions.map((act) => (
+              <ActionDecisionRow
+                key={act.id}
+                act={act}
+                rejected={actionDecisions[act.id] === "rejected"}
+                reason={actionReasons[act.id] ?? ""}
+                open={openPop === `act:${act.id}`}
+                disabled={!!busy}
+                onDecide={(d) => setDecision(act.id, d)}
+                onReason={(v) => setReason(act.id, v)}
+                onOpen={() => setOpenPop(`act:${act.id}`)}
+                onClose={() => closePop(`act:${act.id}`)}
+              />
+            ))}
+            {hasReply && (
+              <li className="flex min-h-10 items-center gap-2.5 rounded-lg px-1.5">
+                <span className={cx("tool-icon", replyRejected && "text-faint")}><MessageSquare className="h-3.5 w-3.5" aria-hidden /></span>
+                <span className={cx("shrink-0 text-[13px]", replyRejected ? "text-faint line-through" : "text-fg")}>
+                  拟发回复
+                  {shownReply.length > 1 && <span className="ml-1 text-2xs tabular-nums text-faint">· {shownReply.length} 条</span>}
+                </span>
+                <span
+                  className={cx("min-w-0 flex-1 truncate text-2xs", replyRejected ? "text-faint/70 line-through" : "text-faint")}
+                  title={shownReply.join("\n")}
+                >
+                  {shownReply.join(" ")}
+                </span>
+                <div className="ml-auto flex shrink-0 items-center gap-1">
+                  {replyStatus === "edited" && (
+                    <button
+                      type="button"
+                      aria-haspopup="dialog"
+                      aria-expanded={openPop === "reply"}
+                      aria-label="已改写，继续修改"
+                      onClick={() => openReplyPop("edit")}
+                      className="text-action text-primary hover:text-primary"
+                    >
+                      已改写
+                    </button>
+                  )}
+                  {replyRejected && (
+                    <ReasonChip value={replyReason.trim()} expanded={openPop === "reply"} onClick={() => openReplyPop("reason")} />
+                  )}
+                  <DecisionSeg
+                    label="拟发回复"
+                    state={replyStatus}
+                    disabled={!!busy}
+                    expanded={openPop === "reply"}
+                    rejectRef={replyRejectRef}
+                    onApprove={approveReply}
+                    onReject={rejectReply}
+                  />
+                </div>
+                <FloatingCard
+                  anchorRef={replyRejectRef}
+                  open={openPop === "reply"}
+                  onClose={() => closePop("reply")}
+                  label="处理拟发回复"
+                  placement="top-end"
+                  className="w-[380px] max-w-[calc(100vw-2rem)]"
+                >
+                  <div className="space-y-2.5" onKeyDown={onReplyPopKeyDown}>
+                    <div className="flex items-center gap-2">
+                      <p className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">处理拟发回复</p>
+                      <div className="seg" role="tablist" aria-label="处理方式">
+                        {([["reason", "写理由打回"], ["edit", "改写回复"]] as const).map(([key, text]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            role="tab"
+                            aria-selected={replyTab === key}
+                            onClick={() => setReplyTab(key)}
+                            className={cx("seg-item", replyTab === key && "seg-on")}
+                          >
+                            {text}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {replyTab === "reason" ? (
+                      <>
+                        <textarea
+                          autoFocus
+                          rows={3}
+                          data-reason-input="true"
+                          value={replyReason}
+                          onChange={(e) => setReplyReason(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing) return;
+                            if (e.key === "Enter" && !e.shiftKey) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              confirmReplyReason();
+                            }
+                          }}
+                          placeholder="告诉 AI 这条回复哪里不对，或希望怎么调整…"
+                          aria-label="打回理由"
+                          className="note-input"
+                        />
+                        <div className="flex items-center gap-1">
+                          <button type="button" className="text-action" onClick={undoReplyReject}>
+                            撤销拒绝
+                          </button>
+                          <div className="ml-auto flex items-center gap-1">
+                            <button
+                              type="button"
+                              className="btn-ghost h-7 px-2 text-2xs"
+                              disabled={!popRetryReason || !!busy}
+                              title={popRetryReason ? "按理由立即重新生成" : "先写下理由"}
+                              onClick={() => void retryWithFeedback(popRetryReason)}
+                            >
+                              {busy === "retry" ? <Spinner className="h-3 w-3" /> : <RotateCcw className="h-3 w-3" aria-hidden />}
+                              立即重试
+                            </button>
+                            <button type="button" className="btn-primary h-7 px-2.5 text-2xs" onClick={confirmReplyReason}>
+                              确定
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="max-h-60 space-y-1 overflow-y-auto rounded-lg bg-sunken/60 px-2.5 py-1.5">
+                          {bubbles.map((text, idx) => (
+                            <div key={idx} className="group/bubble relative">
+                              <DraftBubbleInput
+                                autoFocus={idx === 0}
+                                value={text}
+                                onChange={(v) => setBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
+                                label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "改写回复内容"}
+                              />
+                              {bubbles.length > 1 && (
+                                <button
+                                  type="button"
+                                  className="icon-btn absolute -right-1 top-0 h-6 w-6 opacity-0 focus-visible:opacity-100 group-hover/bubble:opacity-100 group-focus-within/bubble:opacity-100 [@media(hover:none)]:opacity-100"
+                                  aria-label={`删除第 ${idx + 1} 条气泡`}
+                                  onClick={() => setBubbles((prev) => prev.filter((_, i) => i !== idx))}
+                                >
+                                  <X className="h-3 w-3" aria-hidden />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                        <div className="-mt-1 flex items-center gap-1">
+                          <button type="button" className="text-action" onClick={() => setBubbles((prev) => [...prev, ""])}>
+                            <Plus className="h-3 w-3" aria-hidden />
+                            分段
+                          </button>
+                          {isTextEdited && (
+                            <button type="button" className="text-action" onClick={() => setBubbles(origBubbles.length ? origBubbles : [""])}>
+                              还原
+                            </button>
+                          )}
+                        </div>
+                        <div className="border-t border-line/60 pt-1">
+                          <input
+                            data-reason-input="true"
+                            value={editNote}
+                            onChange={(e) => setEditNote(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.key !== "Enter") return;
+                              e.preventDefault();
+                              e.stopPropagation();
+                              saveRewrite();
+                            }}
+                            placeholder="改稿批注（选填）"
+                            aria-label="改稿批注"
+                            className="dock-input"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button type="button" className="text-action" onClick={undoReplyReject}>
+                            撤销拒绝
+                          </button>
+                          <div className="ml-auto flex items-center gap-1.5">
+                            {!canSaveRewrite && (
+                              <span className="text-2xs text-faint">{cleanBubbles.length ? "修改文案后保存" : "回复不能为空"}</span>
+                            )}
+                            <button
+                              type="button"
+                              className="btn-primary h-7 px-2.5 text-2xs"
+                              disabled={!canSaveRewrite}
+                              title="⌘/Ctrl+Enter 保存"
+                              onClick={saveRewrite}
+                            >
+                              保存改写
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </FloatingCard>
+              </li>
+            )}
+          </ul>
+        )}
+        <div className="flex flex-wrap items-center gap-1 p-1.5">
+          <button type="button" className="btn-ghost px-2" disabled={!!busy} onClick={onManualReply}>
+            <PenLine className="h-3.5 w-3.5" aria-hidden />
+            手写回复
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="重新生成"
+            title="重新生成"
+            disabled={!!busy}
+            onClick={() => void regen()}
+          >
+            {busy === "regen" ? <Spinner className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" aria-hidden />}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="放弃草稿"
+            title="放弃草稿"
+            disabled={!!busy}
+            onClick={() => void discard()}
+          >
+            {busy === "discard" ? <Spinner className="h-3.5 w-3.5" /> : <X className="h-3.5 w-3.5" aria-hidden />}
+          </button>
+          <div className="ml-auto flex min-w-0 items-center gap-1.5">
+            {hasSomethingToSend ? (
+              <>
+                {hasAnyRejection && (
+                  <button
+                    type="button"
+                    className="btn-outline"
+                    disabled={!retryReady || !!busy}
+                    title={retryReady ? "按拒绝理由重新生成" : "请先在拒绝弹框中填写理由"}
+                    onClick={() => void retryWithFeedback()}
+                  >
+                    {retryIcon}
+                    按理由重试
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!canSend}
+                  title="⌘/Ctrl+Enter"
+                  onClick={() => void send()}
+                >
+                  {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <PrimaryIcon className="h-3.5 w-3.5" aria-hidden />}
+                  {primaryLabel}
+                </button>
+              </>
+            ) : hasItems ? (
+              <>
+                {!retryReady && <span className="min-w-0 truncate px-1 text-2xs text-faint">填拒绝理由后可重试</span>}
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!retryReady || !!busy}
+                  title={retryReady ? "按拒绝理由重新生成" : "请先在拒绝弹框中填写理由"}
+                  onClick={() => void retryWithFeedback()}
+                >
+                  {retryIcon}
+                  按理由重试
+                </button>
+              </>
+            ) : (
+              <span className="px-1 text-2xs text-faint">本轮无待审批内容</span>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// 改稿气泡：无边框、随内容增高，聚焦时以面板底色抬起当前可编辑气泡
+function DraftBubbleInput({
+  value,
+  onChange,
+  autoFocus,
+  label,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  autoFocus?: boolean;
+  label: string;
+}) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 176)}px`;
+  }, [value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      autoFocus={autoFocus}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      placeholder="输入改写后的回复…"
+      aria-label={label}
+      className="-mx-1.5 block w-[calc(100%+0.75rem)] resize-none rounded-md bg-transparent px-1.5 py-0.5 pr-7 text-[14px] leading-[22px] text-fg outline-none transition-colors placeholder:text-faint hover:bg-hover/60 focus:bg-panel focus-visible:outline-none"
+    />
+  );
+}
+
 // ---------------------------------------------------------------- 输入框
 
 type ComposerActions = { focusReply(draft?: string): void };
-const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>(function Composer({ id, aiPending }, ref) {
+const Composer = forwardRef<
+  ComposerActions,
+  {
+    id: string;
+    status: ConvStatus;
+    aiPending: boolean;
+    hidden?: boolean;
+    onReturnToDraft?: () => void;
+    onDraftCreated: (d: ActiveDraft | null) => void;
+  }
+>(function Composer({ id, status, aiPending, hidden, onReturnToDraft, onDraftCreated }, ref) {
   const [text, setText] = useState("");
   const draftIdRef = useRef<string | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -747,10 +2171,16 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
   const draft = async () => {
     setBusy("draft");
     try {
-      const { draft: draftText, draft_id } = await api.agentDraft(id);
-      draftIdRef.current = draft_id ?? null;
-      setText(draftText || "");
-      ta.current?.focus();
+      const res = await api.agentDraft(id);
+      if (res.draft_obj) {
+        onDraftCreated(res.draft_obj);
+      } else if (res.draft) {
+        draftIdRef.current = res.draft_id ?? null;
+        setText(res.draft);
+        ta.current?.focus();
+      } else {
+        toast("未生成新的待审批方案", "error");
+      }
     } catch (e) {
       toast(`生成失败：${errText(e)}`, "error");
     } finally {
@@ -795,9 +2225,17 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
   };
 
   return (
-    <div className="chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6">
+    <div className={cx("chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6", hidden && "hidden")}>
       <div className="mx-auto max-w-[760px]">
-        <div className="rounded-xl border border-line bg-panel transition-shadow focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/10">
+        <div className="dock">
+          {onReturnToDraft && (
+            <div className="flex items-center gap-2 px-3 pt-2 text-2xs text-faint">
+              <span className="min-w-0 truncate">AI 草稿待审批</span>
+              <button type="button" className="shrink-0 rounded font-medium text-primary hover:underline" onClick={onReturnToDraft}>
+                返回审批
+              </button>
+            </div>
+          )}
           <textarea
             ref={ta}
             rows={1}
@@ -815,7 +2253,7 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
             }}
             placeholder="回复骑手…"
             aria-label="消息内容"
-            className="block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14px] leading-relaxed outline-none placeholder:text-faint"
+            className="block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14px] leading-relaxed outline-none placeholder:text-faint focus-visible:outline-none"
           />
           <div className="flex items-center gap-0.5 px-1.5 pb-1.5">
             <div className="relative">
@@ -885,12 +2323,12 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
                 AI <ChevronDown className="h-3 w-3" />
               </button>
               <Popover open={aiOpen} onClose={() => setAiOpen(false)} className="bottom-full left-0 w-40">
-                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>AI 帮写</button>
-                <button className="popover-action" role="menuitem" tabIndex={-1} disabled={aiPending} onClick={() => { setAiOpen(false); void reply(); }}>让 AI 回复</button>
+                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>生成审批方案</button>
+                <button className="popover-action" role="menuitem" tabIndex={-1} disabled={aiPending} onClick={() => { setAiOpen(false); void reply(); }}>直接回复</button>
               </Popover>
             </div>
             <div className="flex flex-1 items-center gap-1.5 px-2 text-2xs text-muted" role="status">
-              {aiPending && <><Spinner className="h-3 w-3" />AI 正在回复</>}
+              {aiPending && <><Spinner className="h-3 w-3" />{status === "draft" ? "AI 正在生成方案" : "AI 正在回复"}</>}
             </div>
             <button
               className="btn-primary"

@@ -46,9 +46,14 @@ class ToolContext:
     config: dict[str, Any] = field(default_factory=dict)
     plugins: PluginRegistry | None = None
     turn_version: int | None = None
+    control_version: int | None = None
 
     def turn_current(self) -> bool:
-        return self.turn_version is None or self.store.turn_version(self.contact_id) == self.turn_version
+        if self.turn_version is not None and self.store.turn_version(self.contact_id) != self.turn_version:
+            return False
+        if self.control_version is not None and self.store.control_version(self.contact_id) != self.control_version:
+            return False
+        return True
 
     def channel_for(self, contact_id: str) -> Channel:
         conv = self.store.ensure_conversation(contact_id)
@@ -294,6 +299,8 @@ class PluginRegistry:
                 return {"ok": False, "error": f"没有这个工具：{name}；可用：{', '.join(self.available())}"}
         if ctx.plugins is None:
             config = {**ctx.config, **config}
+        elif ctx.config.get("enforce_contact_scope"):
+            config = {**config, "enforce_contact_scope": True}
         return t(replace(ctx, config=config, plugins=self), **(arguments or {}))
 
     def _activate(self, plugin: dict) -> None:

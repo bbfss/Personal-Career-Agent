@@ -10,7 +10,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { autoUpdate, computePosition, flip, offset, shift, type VirtualElement } from "@floating-ui/dom";
-import { Download, Plus, X } from "lucide-react";
+import { Check, ChevronDown, Download, Plus, X } from "lucide-react";
 import {
   ApiError,
   api,
@@ -23,9 +23,12 @@ import {
   type AnnotationEdit,
   type AnnotationSpanEdit,
   type DpoFormat,
+  type DpoSourceFilter,
   type Message,
+  type ToolFeedbackItem,
 } from "../core";
-import { cx, errText, Spinner } from "../ui";
+import { cx, errText, Popover, Spinner } from "../ui";
+import { toolLabel } from "../toolMeta";
 
 // ---------------------------------------------------------------- CSS Custom Highlight API 适配
 
@@ -42,8 +45,8 @@ function highlightApi(): { Ctor: HighlightCtor; registry: HighlightRegistry } | 
 
 export const supportsHighlightApi = () => highlightApi() !== null;
 
-function bubbleEl(root: HTMLElement | null, mid: number): HTMLElement | null {
-  return root?.querySelector<HTMLElement>(`[data-mid="${mid}"][data-role="agent"]`) ?? null;
+function bubbleEl(root: HTMLElement | null, mid: number, anyRole = false): HTMLElement | null {
+  return root?.querySelector<HTMLElement>(anyRole ? `[data-mid="${mid}"]` : `[data-mid="${mid}"][data-role="agent"]`) ?? null;
 }
 
 function firstTextNode(el: HTMLElement | null): Text | null {
@@ -187,7 +190,7 @@ export function useAnnotations(cid: string) {
   }, [list]);
 
   const save = useCallback(
-    async (mid: number, body: { edits: AnnotationEdit[]; comment: string; revision?: number }) => {
+    async (mid: number, body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => {
       const saved = await api.saveAnnotation(cid, mid, body);
       setList((prev) => {
         const idx = prev.findIndex((a) => a.id === saved.id || a.turn_key === saved.turn_key);
@@ -201,12 +204,27 @@ export function useAnnotations(cid: string) {
     [cid],
   );
 
+  const patch = useCallback(
+    async (aid: number, body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => {
+      const saved = await api.patchAnnotation(aid, body);
+      setList((prev) => {
+        const idx = prev.findIndex((a) => a.id === saved.id || a.turn_key === saved.turn_key);
+        if (idx < 0) return [...prev, saved];
+        const copy = [...prev];
+        copy[idx] = saved;
+        return copy;
+      });
+      return saved;
+    },
+    [],
+  );
+
   const remove = useCallback(async (aid: number) => {
     await api.deleteAnnotation(aid);
     setList((prev) => prev.filter((a) => a.id !== aid));
   }, []);
 
-  return { list, byMessageId, reload, save, remove };
+  return { list, byMessageId, reload, save, patch, remove };
 }
 
 // ---------------------------------------------------------------- 选区与点击高亮 Hook：useBubbleSelection
@@ -224,6 +242,12 @@ export type AnnotationAnchor =
   | {
       mode: "turn";
       mid: number;
+      fallbackRect?: DOMRect;
+    }
+  | {
+      mode: "draft_edit";
+      mid: number;
+      annotationId: number;
       fallbackRect?: DOMRect;
     };
 
@@ -492,7 +516,7 @@ function AutoTextarea({
       placeholder={placeholder}
       aria-label={ariaLabel}
       className={cx(
-        "block w-full resize-none rounded-md border border-line bg-panel px-2.5 py-1.5 text-[14px] leading-[22px] text-fg placeholder:text-faint outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/15",
+        "block w-full resize-none rounded-md border border-line bg-panel px-2.5 py-1.5 text-[14px] leading-[22px] text-fg placeholder:text-faint outline-none transition-colors focus:border-primary/50 focus-visible:outline-none",
         className,
       )}
     />
@@ -529,6 +553,7 @@ export function AnnotationPopover({
   aiPending,
   mobile,
   onSave,
+  onPatch,
   onDelete,
   onReload,
   onClose,
@@ -539,7 +564,8 @@ export function AnnotationPopover({
   annotation?: Annotation;
   aiPending: boolean;
   mobile: boolean;
-  onSave: (mid: number, body: { edits: AnnotationEdit[]; comment: string; revision?: number }) => Promise<Annotation>;
+  onSave: (mid: number, body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => Promise<Annotation>;
+  onPatch?: (aid: number, body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => Promise<Annotation>;
   onDelete: (aid: number) => Promise<void>;
   onReload: () => Promise<void>;
   onClose: () => void;
@@ -550,7 +576,7 @@ export function AnnotationPopover({
   const [err, setErr] = useState<string | null>(null);
 
   const turn = useMemo(
-    () => (anchor ? resolveTurnBubbles(msgs, anchor.mid) : { turnKey: "", bubbles: [] }),
+    () => (anchor && anchor.mode !== "draft_edit" ? resolveTurnBubbles(msgs, anchor.mid) : { turnKey: "", bubbles: [] }),
     [anchor, msgs],
   );
   const latestAgentId = useMemo(() => {
@@ -559,7 +585,7 @@ export function AnnotationPopover({
     }
     return null;
   }, [msgs]);
-  const turnBusy = aiPending && turn.bubbles.some((b) => b.id === latestAgentId);
+  const turnBusy = anchor?.mode !== "draft_edit" && aiPending && turn.bubbles.some((b) => b.id === latestAgentId);
 
   const liveExistingEdit = useMemo(() => {
     if (!anchor || anchor.mode !== "span") return undefined;
@@ -573,6 +599,20 @@ export function AnnotationPopover({
   // 初始值与当前草稿
   const initState = useMemo(() => {
     if (!anchor) return { text: "", bubbles: [] as string[], comment: "" };
+    if (anchor.mode === "draft_edit") {
+      const turnEdit = annotation?.edits.find((e) => e.message_id === null);
+      const chosenFromEdit = turnEdit && turnEdit.message_id === null ? [...turnEdit.bubbles] : [];
+      const chosenFromSample = annotation?.sample.chosen
+        ? annotation.sample.chosen.split("<sep>").map((s) => s.trim()).filter(Boolean)
+        : [];
+      const fallbackMsg = msgs.find((m) => m.id === anchor.mid)?.text;
+      const bubbles = chosenFromEdit.length ? chosenFromEdit : chosenFromSample.length ? chosenFromSample : fallbackMsg ? [fallbackMsg] : [""];
+      return {
+        text: "",
+        bubbles,
+        comment: annotation?.comment ?? "",
+      };
+    }
     if (anchor.mode === "span") {
       const ex = liveExistingEdit;
       return {
@@ -587,7 +627,7 @@ export function AnnotationPopover({
       bubbles: applySpanEditsToBubbles(turn.bubbles, annotation),
       comment: annotation?.comment || (turnEdit && turnEdit.message_id === null ? turnEdit.comment ?? "" : ""),
     };
-  }, [anchor, annotation, liveExistingEdit, turn.bubbles]);
+  }, [anchor, annotation, liveExistingEdit, turn.bubbles, msgs]);
 
   const [spanText, setSpanText] = useState(initState.text);
   const [turnBubbles, setTurnBubbles] = useState<string[]>(initState.bubbles);
@@ -596,7 +636,9 @@ export function AnnotationPopover({
   const targetKey = anchor
     ? anchor.mode === "span"
       ? `s:${anchor.mid}:${anchor.start}:${anchor.end}`
-      : `t:${anchor.mid}`
+      : anchor.mode === "draft_edit"
+        ? `d:${anchor.annotationId}`
+        : `t:${anchor.mid}`
     : "";
   const revKey = annotation?.revision ?? 0;
 
@@ -623,8 +665,21 @@ export function AnnotationPopover({
     );
   }, [anchor, spanText, turnBubbles, comment, initState]);
 
-  const origBubbles = useMemo(() => turn.bubbles.map((b) => b.text), [turn.bubbles]);
+  const origBubbles = useMemo(() => {
+    if (anchor?.mode === "draft_edit") {
+      const rej = annotation?.sample.rejected ?? "";
+      return rej ? rej.split("<sep>").map((s) => s.trim()).filter(Boolean) : [];
+    }
+    return turn.bubbles.map((b) => b.text);
+  }, [anchor?.mode, annotation?.sample.rejected, turn.bubbles]);
   const cleanedTurnBubbles = useMemo(() => turnBubbles.map((b) => b.trim()).filter(Boolean), [turnBubbles]);
+
+  const bubblesChanged = useMemo(() => {
+    if (!anchor || anchor.mode === "span") return false;
+    const initCleaned = initState.bubbles.map((b) => b.trim()).filter(Boolean);
+    if (cleanedTurnBubbles.length !== initCleaned.length) return true;
+    return cleanedTurnBubbles.some((b, i) => b !== initCleaned[i]);
+  }, [anchor, cleanedTurnBubbles, initState.bubbles]);
 
   const hasRewrite = useMemo(() => {
     if (!anchor) return false;
@@ -634,7 +689,11 @@ export function AnnotationPopover({
     return cleanedTurnBubbles.length > 0 && a !== b;
   }, [anchor, spanText, cleanedTurnBubbles, origBubbles]);
 
-  const canSave = !saving && !turnBusy && (hasRewrite || comment.trim().length > 0);
+  const existingToolFeedback = annotation?.tool_feedback ?? [];
+  const effectiveHasRewrite = anchor?.mode === "draft_edit" && !bubblesChanged
+    ? Boolean(annotation?.has_rewrite)
+    : hasRewrite;
+  const canSave = !saving && !turnBusy && (effectiveHasRewrite || comment.trim().length > 0 || existingToolFeedback.length > 0);
   const canDelete = Boolean(
     anchor && (anchor.mode === "span" ? liveExistingEdit && annotation : annotation),
   );
@@ -657,7 +716,8 @@ export function AnnotationPopover({
     }
     const pop = popRef.current;
     if (!pop) return;
-    const contextEl = bubbleEl(threadRef.current, anchor.mid) ?? threadRef.current ?? undefined;
+    const anyRole = anchor.mode === "draft_edit";
+    const contextEl = bubbleEl(threadRef.current, anchor.mid, anyRole) ?? threadRef.current ?? undefined;
     const fallback = anchor.fallbackRect ?? contextEl?.getBoundingClientRect() ?? new DOMRect(16, 16, 0, 0);
 
     const virtualEl: VirtualElement = {
@@ -669,7 +729,7 @@ export function AnnotationPopover({
           const rect = r?.getBoundingClientRect();
           if (rect && (rect.width > 0 || rect.height > 0)) return rect;
         }
-        const b = bubbleEl(root, anchor.mid);
+        const b = bubbleEl(root, anchor.mid, anyRole);
         if (b) return b.getBoundingClientRect();
         return fallback;
       },
@@ -728,7 +788,14 @@ export function AnnotationPopover({
     setErr(null);
     const revision = annotation ? annotation.revision : 0;
     try {
-      if (anchor.mode === "span") {
+      if (anchor.mode === "draft_edit") {
+        if (!annotation || !onPatch) return;
+        await onPatch(annotation.id, {
+          ...(bubblesChanged ? { chosen_bubbles: hasRewrite ? cleanedTurnBubbles : [] } : {}),
+          comment: comment.trim(),
+          revision: annotation.revision,
+        });
+      } else if (anchor.mode === "span") {
         const otherSpans = (annotation?.edits ?? []).filter(
           (e): e is AnnotationSpanEdit =>
             e.message_id !== null &&
@@ -750,18 +817,21 @@ export function AnnotationPopover({
         await onSave(anchor.mid, {
           edits: [...otherSpans, entry],
           comment: annotation?.comment ?? "",
+          tool_feedback: existingToolFeedback,
           revision,
         });
       } else if (hasRewrite) {
         await onSave(anchor.mid, {
           edits: [{ message_id: null, bubbles: cleanedTurnBubbles, comment: null }],
           comment: comment.trim(),
+          tool_feedback: existingToolFeedback,
           revision,
         });
       } else {
         await onSave(anchor.mid, {
           edits: [],
           comment: comment.trim(),
+          tool_feedback: existingToolFeedback,
           revision,
         });
       }
@@ -793,10 +863,11 @@ export function AnnotationPopover({
               e.end === liveExistingEdit.end
             ),
         );
-        if (remaining.length > 0 || annotation.comment.trim()) {
+        if (remaining.length > 0 || annotation.comment.trim() || existingToolFeedback.length > 0) {
           await onSave(anchor.mid, {
             edits: remaining,
             comment: annotation.comment,
+            tool_feedback: existingToolFeedback,
             revision: annotation.revision,
           });
           onClose();
@@ -847,8 +918,30 @@ export function AnnotationPopover({
       )}
     >
       <div className="space-y-2.5">
+        {anchor.mode === "draft_edit" && annotation?.sample.rejected && (
+          <div>
+            <span className="mb-1 block text-2xs text-faint">AI 初稿</span>
+            <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words border-l border-line pl-2.5 text-[13px] leading-5 text-muted">
+              {annotation.sample.rejected.replace(/<sep>/g, "\n")}
+            </p>
+          </div>
+        )}
+        {existingToolFeedback.length > 0 && (
+          <div className="space-y-1">
+            <span className="block text-2xs text-faint">工具标错</span>
+            <ul className="space-y-0.5 border-l border-line pl-2.5">
+              {existingToolFeedback.map((tf, i) => (
+                <li key={`${tf.step_index}-${tf.tool_name}-${i}`} className="break-words text-2xs text-muted" title={tf.tool_name}>
+                  <span className="text-fg">{toolLabel(tf.tool_name)}</span>
+                  <span className="text-faint"> · </span>
+                  <span className="text-warn">{tf.reason}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div>
-          <label className="mb-1 block text-2xs text-muted">改成</label>
+          <label className="mb-1 block text-2xs text-faint">{anchor.mode === "draft_edit" ? "改稿定稿" : "改成"}</label>
           {anchor.mode === "span" ? (
             <AutoTextarea
               value={spanText}
@@ -882,18 +975,18 @@ export function AnnotationPopover({
               ))}
               <button
                 type="button"
-                className="inline-flex items-center gap-1 text-2xs text-muted hover:text-fg"
+                className="text-action -ml-1.5"
                 onClick={() => setTurnBubbles((prev) => [...prev, ""])}
               >
                 <Plus className="h-3 w-3" />
-                加一条气泡
+                分段
               </button>
             </div>
           )}
         </div>
 
         <div>
-          <label className="mb-1 block text-2xs text-muted">批注（选填）</label>
+          <label className="mb-1 block text-2xs text-faint">批注（选填）</label>
           <AutoTextarea
             value={comment}
             onChange={setComment}
@@ -957,6 +1050,12 @@ const DPO_FORMAT_OPTIONS: { value: DpoFormat; label: string }[] = [
   { value: "mlx", label: "MLX" },
 ];
 
+const DPO_SOURCE_OPTIONS: { value: "" | DpoSourceFilter; label: string }[] = [
+  { value: "", label: "全部来源" },
+  { value: "draft_edit", label: "人机交互审批" },
+  { value: "review", label: "历史标注" },
+];
+
 export function DpoExportControl({
   agentId,
   personaId,
@@ -967,13 +1066,20 @@ export function DpoExportControl({
   personaVersion?: string;
 }) {
   const [format, setFormat] = useState<DpoFormat>("trl");
+  const [source, setSource] = useState<"" | DpoSourceFilter>("");
+  const [includeTools, setIncludeTools] = useState(false);
+  const [menu, setMenu] = useState<null | "source" | "format">(null);
+  const sourceLabel = DPO_SOURCE_OPTIONS.find((o) => o.value === source)?.label ?? "全部来源";
+  const formatLabel = DPO_FORMAT_OPTIONS.find((o) => o.value === format)?.label ?? "TRL";
   const url = dpoExportUrl({
     format,
+    ...(source ? { source } : {}),
+    ...(includeTools ? { include_tools: 1 } : {}),
     ...(agentId ? { agent_id: agentId } : {}),
     ...(personaId ? { persona_id: personaId } : {}),
     ...(personaVersion ? { persona_version: personaVersion } : {}),
   });
-  const filename = `dpo-${agentId || personaId || "all"}-${format}.jsonl`;
+  const filename = `dpo-${agentId || personaId || "all"}-${source || "all"}${includeTools ? "-tools" : ""}-${format}.jsonl`;
 
   const onDownload = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (isMock()) {
@@ -996,20 +1102,78 @@ export function DpoExportControl({
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <select
-        className="input h-8 w-auto min-w-[132px] py-0 text-[13px]"
-        aria-label="DPO 导出格式"
-        value={format}
-        onChange={(e) => setFormat(e.target.value as DpoFormat)}
+      <div className="relative">
+        <button
+          type="button"
+          className="select-trigger"
+          aria-haspopup="menu"
+          aria-expanded={menu === "source"}
+          aria-label={`DPO 数据来源：${sourceLabel}`}
+          onClick={() => setMenu((m) => (m === "source" ? null : "source"))}
+        >
+          {sourceLabel}
+          <ChevronDown className="h-3.5 w-3.5 text-faint" aria-hidden />
+        </button>
+        <Popover open={menu === "source"} onClose={() => setMenu(null)} className="left-0 top-full mt-1 w-40">
+          {DPO_SOURCE_OPTIONS.map((opt) => (
+            <button
+              key={opt.value || "all"}
+              type="button"
+              role="menuitemradio"
+              aria-checked={source === opt.value}
+              tabIndex={-1}
+              className="popover-action"
+              onClick={() => { setSource(opt.value); setMenu(null); }}
+            >
+              <span className="flex-1">{opt.label}</span>
+              {source === opt.value && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
+            </button>
+          ))}
+        </Popover>
+      </div>
+      <div className="relative">
+        <button
+          type="button"
+          className="select-trigger"
+          aria-haspopup="menu"
+          aria-expanded={menu === "format"}
+          aria-label={`DPO 导出格式：${formatLabel}`}
+          onClick={() => setMenu((m) => (m === "format" ? null : "format"))}
+        >
+          {formatLabel}
+          <ChevronDown className="h-3.5 w-3.5 text-faint" aria-hidden />
+        </button>
+        <Popover open={menu === "format"} onClose={() => setMenu(null)} className="left-0 top-full mt-1 w-40">
+          {DPO_FORMAT_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              role="menuitemradio"
+              aria-checked={format === opt.value}
+              tabIndex={-1}
+              className="popover-action"
+              onClick={() => { setFormat(opt.value); setMenu(null); }}
+            >
+              <span className="flex-1">{opt.label}</span>
+              {format === opt.value && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
+            </button>
+          ))}
+        </Popover>
+      </div>
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={includeTools}
+        onClick={() => setIncludeTools((v) => !v)}
+        className="inline-flex h-8 items-center gap-2 rounded-md px-1.5 text-[13px] text-muted transition-colors hover:text-fg"
       >
-        {DPO_FORMAT_OPTIONS.map((opt) => (
-          <option key={opt.value} value={opt.value}>
-            {opt.label}
-          </option>
-        ))}
-      </select>
+        <span className={cx("tick transition-colors", includeTools && "tick-on")} aria-hidden>
+          {includeTools && <Check className="h-3 w-3" strokeWidth={3} />}
+        </span>
+        含工具轨迹
+      </button>
       <a className="btn-outline" href={url} download={filename} onClick={onDownload}>
-        <Download className="h-3.5 w-3.5" />
+        <Download className="h-3.5 w-3.5" aria-hidden />
         导出 JSONL
       </a>
     </div>

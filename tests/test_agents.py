@@ -173,9 +173,11 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     assert {"send_message", "check_job_available", "get_rider_profile", "update_rider_profile"} <= names
     assert "小骑" in seen[-1]["messages"][0]["content"]
 
-    # 草稿：白名单 ∩ 只读
+    # 草稿模式与自动回复共用完整工具 Schema（含写工具），但写工具被暂存而不直接执行
     agent_loop.draft_reply(ctx_of(client, "demo-r003"), "demo-r003")
-    assert {t["function"]["name"] for t in seen[-1]["tools"]} == {"search_wiki", "search_chat_history", "read_skill"}
+    assert {t["function"]["name"] for t in seen[-1]["tools"]} == {
+        "search_wiki", "search_chat_history", "handoff_human", "read_skill",
+    }
 
     # 员工停用：不自动回复
     client.patch("/api/agents/laozhan", json={"enabled": False})

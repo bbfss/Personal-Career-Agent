@@ -24,6 +24,7 @@ import ContactPane from "./Chat";
 
 const TABS: { key: Tab; label: string }[] = [
   { key: "bot", label: "AI 接待" },
+  { key: "draft", label: "人机交互" },
   { key: "human", label: "待人工" },
   { key: "resolved", label: "已解决" },
   { key: "all", label: "全部" },
@@ -132,10 +133,10 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
             </label>}
           </div>
           {(!desktopFilters || !md) && (
-            <div role="group" aria-label="会话状态" className="flex justify-between gap-0.5 border-b border-line px-3 pb-2">
-              {[TABS[3], ...TABS.slice(0, 3)].map((t) => (
+            <div role="group" aria-label="会话状态" className="flex justify-between gap-0.5 overflow-x-auto border-b border-line px-3 pb-2">
+              {[TABS[TABS.length - 1], ...TABS.slice(0, -1)].map((t) => (
                 <button key={t.key} aria-pressed={tab === t.key} onClick={() => setTab(t.key)}
-                  className={cx("filter-button min-w-0 flex-1 whitespace-nowrap px-1", tab === t.key && "filter-active")}>
+                  className={cx("filter-button min-w-0 flex-1 whitespace-nowrap px-1.5", tab === t.key && "filter-active")}>
                   {t.label}{t.key === "human" && counts.human > 0 && <span className="ml-1 text-danger">{counts.human}</span>}
                 </button>
               ))}
@@ -258,6 +259,7 @@ const ConvRow = memo(function ConvRow({
           <span className="sr-only">{channel}</span>
           <span className="flex items-center gap-1.5">
             <span className={cx("truncate text-[13.5px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
+            {c.has_draft && <span className="shrink-0 text-[11px] leading-4 text-primary">待审批</span>}
             <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(c.updated_at)}</span>
           </span>
           <span className="mt-0.5 flex items-center gap-2">

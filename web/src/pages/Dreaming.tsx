@@ -34,6 +34,11 @@ const REASON: Record<string, string> = {
   style_nuance: "语感微调", insufficient_evidence: "证据不足", one_off_fact: "一次性事实", client_state: "骑手个人情况", contradictory: "前后矛盾", other: "其他",
 };
 const EVIDENCE_FROM = { rejected: "原回复", chosen: "改写", comment: "批注" } as const;
+const SOURCE_BADGE: Record<string, { label: string; pill: string }> = {
+  draft_edit: { label: "人机交互", pill: "pill-blue" },
+  selection: { label: "划词标注", pill: "pill-gray" },
+  message: { label: "整轮标注", pill: "pill-gray" },
+};
 /** 接受或撤回后会改动人设 / 接待规则正文的目标 */
 const TEXT_TARGETS = new Set<DreamTarget>(["persona_style", "playbook_rule"]);
 
@@ -157,9 +162,13 @@ function AttributionItem({ item }: { item: DreamRunItem }) {
   const a = item.attribution;
   const attributed = a?.verdict === "attributed" && !!a.target;
   const statusLabel = item.dream_status === "proposed" ? null : ITEM_STATUS[item.dream_status] ?? item.dream_status;
+  const srcBadge = SOURCE_BADGE[item.source];
   return <li className="flex flex-col gap-2 rounded-lg border border-line p-3">
     <div className="flex flex-wrap items-center gap-1.5">
       {attributed ? targetPill(a.target!, isDataIssue(a.target!, a.payload, a.data_source_issue)) : <span className="pill pill-gray">无法归因</span>}
+      {srcBadge && <span className={cx("pill", srcBadge.pill)}>{srcBadge.label}</span>}
+      {(item.tool_trace_count ?? 0) > 0 && <span className="pill pill-gray">工具 {item.tool_trace_count}</span>}
+      {(item.tool_feedback_count ?? 0) > 0 && <span className="pill pill-warn">工具标错 {item.tool_feedback_count}</span>}
       {statusLabel && (attributed || statusLabel !== "无法归因") && <span className="pill pill-gray">{statusLabel}</span>}
       {a?.confidence != null && <span className="text-2xs tabular-nums text-faint">置信 {a.confidence.toFixed(2)}</span>}
       {!attributed && a?.reason_code && <span className="text-2xs text-faint">{REASON[a.reason_code] ?? a.reason_code}</span>}

@@ -290,6 +290,13 @@ export function Modal({
   );
 }
 
+// 鼠标/触控打开菜单时把焦点放在菜单容器上（不画焦点框），键盘打开时聚焦首项
+let pointerIntent = false;
+if (typeof document !== "undefined") {
+  document.addEventListener("pointerdown", () => { pointerIntent = true; }, true);
+  document.addEventListener("keydown", () => { pointerIntent = false; }, true);
+}
+
 export function Popover({
   open,
   onClose,
@@ -313,7 +320,8 @@ export function Popover({
       ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const items = () => [...panel.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)')]
       .filter((item) => item.getClientRects().length > 0);
-    items()[0]?.focus({ preventScroll: true });
+    if (pointerIntent) panel.focus({ preventScroll: true });
+    else items()[0]?.focus({ preventScroll: true });
 
     const down = (event: PointerEvent) => {
       if (!container.contains(event.target as Node)) close.current();
@@ -350,11 +358,11 @@ export function Popover({
   }, [open]);
   if (!open) return null;
   return (
-    <div ref={ref} role="menu"
+    <div ref={ref} role="menu" tabIndex={-1}
       onClickCapture={(event) => {
         if ((event.target as Element).closest('[role^="menuitem"]')) trigger.current?.focus({ preventScroll: true });
       }}
-      className={cx("anim-in absolute z-40 rounded-lg border border-line bg-panel p-1 shadow-pop", className)}>
+      className={cx("anim-in absolute z-40 rounded-lg border border-line bg-panel p-1 shadow-pop outline-none focus-visible:outline-none", className)}>
       {children}
     </div>
   );

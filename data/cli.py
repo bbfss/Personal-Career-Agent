@@ -26,8 +26,8 @@ from pathlib import Path
 from core import dreaming, llm as core_llm
 from core.agent_registry import Staff, next_version, valid_agent_id
 from core.annotations import (
-    ANNOTATION_SOURCES,
     DPO_FORMATS,
+    DPO_SOURCE_FILTERS,
     DPO_SPLITS,
     DPO_SYSTEMS,
     AnnotationValidationError,
@@ -89,12 +89,13 @@ def _main_export_dpo(argv: list[str]) -> int:
     ap.add_argument("--split", choices=DPO_SPLITS, default="all", help="数据集切分（默认 all）")
     ap.add_argument("--system", choices=DPO_SYSTEMS, default="sft", help="是否注入 SFT system 提示词（默认 sft）")
     ap.add_argument("--meta", action="store_true", help="每条记录附加旁路元信息 meta")
+    ap.add_argument("--include-tools", action="store_true", help="将工具调用轨迹编入 DPO prompt/轨迹（支持工具型 DPO）")
     ap.add_argument("--agent", "--agent-id", dest="agent_id", help="按 AI 员工 ID 筛选")
     ap.add_argument("--persona", "--persona-id", dest="persona_id", help="按人格 ID 筛选")
     ap.add_argument("--persona-version", help="按人格版本筛选")
     ap.add_argument("--model", help="按模型名筛选")
     ap.add_argument("--lora", help="按 LoRA 名筛选")
-    ap.add_argument("--source", choices=ANNOTATION_SOURCES, help="按标注来源筛选")
+    ap.add_argument("--source", choices=DPO_SOURCE_FILTERS, help="按标注来源筛选（selection/message/draft_edit/review）")
     ap.add_argument("--since", help="起始时间（Unix 时间戳或 ISO 日期时间）")
     ap.add_argument("--until", help="截止时间（Unix 时间戳或 ISO 日期时间）")
     args = ap.parse_args(argv)
@@ -115,6 +116,7 @@ def _main_export_dpo(argv: list[str]) -> int:
             split=args.split,
             system=args.system,
             include_meta=args.meta,
+            include_tools=args.include_tools,
         ))
     except AnnotationValidationError as e:
         print(str(e), file=sys.stderr)

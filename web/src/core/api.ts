@@ -1,7 +1,7 @@
 // API 客户端：服务器地址解析、请求封装、错误处理。只依赖全局 fetch（浏览器、Electron、RN 都有）。
 import { platform } from "./platform";
 import type {
-  Annotation, AnnotationEdit, AnnotationSource, Board, DpoFormat,
+  ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
   Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
@@ -170,15 +170,23 @@ export const api = {
     req<Message[]>("GET", `/api/contacts/${enc(id)}/messages${qs(p)}`),
   markRead: (id: string, through_id: number) =>
     req<void>("POST", `/api/contacts/${enc(id)}/read`, { through_id }),
-  send: (id: string, text: string, draft_id?: string | null) =>
-    req<Message[] | Message>("POST", `/api/contacts/${enc(id)}/messages`, draft_id ? { text, draft_id } : { text }),
+  send: (id: string, text: string, draft_id?: string | null, comment?: string) =>
+    req<Message[] | Message>(
+      "POST",
+      `/api/contacts/${enc(id)}/messages`,
+      draft_id ? { text, draft_id, ...(comment ? { comment } : {}) } : { text },
+    ),
   deleteContact: (id: string) => req<void>("DELETE", `/api/contacts/${enc(id)}`),
   annotations: (id: string) => req<Annotation[]>("GET", `/api/contacts/${enc(id)}/annotations`),
   saveAnnotation: (
     cid: string,
     mid: number,
-    body: { edits: AnnotationEdit[]; comment: string; revision?: number },
+    body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number },
   ) => req<Annotation>("PUT", `/api/contacts/${enc(cid)}/messages/${mid}/annotation`, body),
+  patchAnnotation: (
+    id: number,
+    body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number },
+  ) => req<Annotation>("PATCH", `/api/annotations/${id}`, body),
   deleteAnnotation: (id: number) => req<void>("DELETE", `/api/annotations/${id}`),
   uploadFile: (id: string, file: Upload, caption?: string) => {
     const fd = new FormData();
@@ -193,7 +201,52 @@ export const api = {
   inbound: (b: { contact_id?: string; name?: string; text: string }) =>
     req<{ contact_id: string; message: Message }>("POST", "/api/inbound", b),
   agentReply: (id: string) => req<unknown>("POST", `/api/contacts/${enc(id)}/agent/reply`),
-  agentDraft: (id: string) => req<{ draft: string; draft_id?: string | null }>("POST", `/api/contacts/${enc(id)}/agent/draft`),
+  getDraft: (id: string) => req<{ draft: ActiveDraft | null }>("GET", `/api/contacts/${enc(id)}/draft`),
+  agentDraft: (id: string) =>
+    req<{
+      draft: string;
+      draft_id?: string | null;
+      draft_obj?: ActiveDraft | null;
+      tool_trace?: DraftToolTrace[];
+      pending_actions?: DraftPendingAction[];
+    }>("POST", `/api/contacts/${enc(id)}/agent/draft`),
+  sendDraft: (
+    id: string,
+    draftId: string,
+    body: {
+      text?: string;
+      bubbles?: string[];
+      comment?: string;
+      approved_action_ids?: string[];
+      rejected_action_reasons?: Record<string, string>;
+    },
+  ) =>
+    req<{
+      messages: Message[];
+      action_results: ({ id?: string; name?: string; ok?: boolean; result?: unknown; error?: unknown } & Record<string, unknown>)[];
+      annotation: Annotation | null;
+      draft?: ActiveDraft | null;
+    }>(
+      "POST",
+      `/api/contacts/${enc(id)}/drafts/${enc(draftId)}/send`,
+      body,
+    ),
+  retryDraft: (
+    id: string,
+    draftId: string,
+    body: { reason: string; rejected_action_ids?: string[] },
+  ) =>
+    req<{ draft: ActiveDraft | null; rejected_draft_id: string }>(
+      "POST",
+      `/api/contacts/${enc(id)}/drafts/${enc(draftId)}/retry`,
+      body,
+    ),
+  discardDraft: (id: string, draftId: string, comment?: string) =>
+    req<{ ok: boolean; annotation: Annotation | null }>(
+      "POST",
+      `/api/contacts/${enc(id)}/drafts/${enc(draftId)}/discard`,
+      comment ? { comment } : {},
+    ),
   jobs: (status?: string) => req<Job[]>("GET", `/api/jobs${qs({ status })}`),
   wiki: () => req<WikiEntry[]>("GET", "/api/wiki"),
   wikiDoc: (path: string) => req<WikiDoc>("GET", `/api/wiki/doc${qs({ path })}`),
@@ -232,10 +285,11 @@ export interface DpoExportParams {
   persona_version?: string;
   model?: string;
   lora?: string;
-  source?: AnnotationSource;
+  source?: DpoSourceFilter;
   split?: "all" | "train" | "eval";
   system?: "sft" | "none";
   meta?: 0 | 1;
+  include_tools?: 0 | 1;
 }
 
 export const dpoExportUrl = (p: DpoExportParams = {}) =>

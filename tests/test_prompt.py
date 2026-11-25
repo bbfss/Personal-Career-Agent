@@ -708,18 +708,16 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
         finally:
             reopened._db.close()
 
-        # 6) draft_reply：复用同一静态基线+增量机制，把起草指令放进 <turn-instruction>，不强行注入 <reply-rhythm> 且不写库
+        # 6) draft_reply：与自动回复共用完全一致的静态基线+增量机制（不注入破坏 DPO 分布的独立草稿指令且不写库）
         draft = agent_loop.draft_reply(ctx(), cid)
         assert draft == "收到第4轮"
         draft_msgs = seen[3]
         assert "<turn-instruction>" not in draft_msgs[0]["content"]
         assert "<contact-profile>" in draft_msgs[0]["content"] and "杭州" in draft_msgs[0]["content"]
-        assert draft_msgs[0] == turn1_msgs[0]  # 帮写与自动回复共享完全一致的 messages[0] 静态前缀缓存
+        assert draft_msgs[0] == turn1_msgs[0]  # 实时草稿与自动回复共享完全一致的 messages[0] 静态前缀缓存
         last_draft_user = next(m for m in reversed(draft_msgs) if m["role"] == "user")
-        assert "<turn-instruction>" in last_draft_user["content"]
-        assert "起草下一条回复" in last_draft_user["content"]
+        assert "<turn-instruction>" not in last_draft_user["content"]
         assert "<contact-profile-update>" in last_draft_user["content"] and "上海" in last_draft_user["content"]
-        assert "<reply-rhythm>" not in last_draft_user["content"]
 
         # 7) 普通自动回复按最新客户消息 ID 稳定决策是否注入 <reply-rhythm>，寒暄短句跳过
         msg_greet = S.store.add_message(cid, "customer", "你好！")
@@ -1138,7 +1136,7 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
         assert "<turn-context>" not in draft_msgs[1]["content"]
         assert "<turn-instruction>" not in draft_msgs[1]["content"]
         last_draft_user = next(m for m in reversed(draft_msgs[2:]) if m["role"] == "user")
-        assert "<turn-instruction>" in last_draft_user["content"]
+        assert "<turn-context>" in last_draft_user["content"]
 
         # ---- 5) 攒够新消息后 run_turn 触发第 2 次滚动合并压缩，旧摘要传给压缩 LLM ----
         summary_v2 = (
@@ -1201,5 +1199,5 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
         assert tail_msgs[1]["content"].startswith("<context-compacted>\n")
         assert "<turn-instruction>" not in tail_msgs[1]["content"]
         assert "<turn-context>" not in tail_msgs[1]["content"]
-        assert tail_msgs[-1]["role"] == "user" and "<turn-instruction>" in tail_msgs[-1]["content"]
+        assert tail_msgs[-1]["role"] == "user" and "<turn-context>" in tail_msgs[-1]["content"]
 

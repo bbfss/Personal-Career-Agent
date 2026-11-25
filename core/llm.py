@@ -281,4 +281,14 @@ def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = No
         raise LLMError("LLM 返回格式异常") from None
     if not isinstance(message, dict) or not isinstance(message.get("content"), (str, type(None))):
         raise LLMError("LLM 返回格式异常")
+    raw_calls = message.get("tool_calls")
+    if raw_calls is not None:
+        if not isinstance(raw_calls, list):
+            raise LLMError("LLM 返回格式异常：tool_calls 必须是列表")
+        for c in raw_calls:
+            if not isinstance(c, dict):
+                raise LLMError("LLM 返回格式异常：tool_calls 项必须是对象")
+            fn = c.get("function")
+            if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+                raise LLMError("LLM 返回格式异常：tool_calls 缺少有效的 function.name")
     return message

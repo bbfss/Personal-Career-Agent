@@ -4,7 +4,7 @@ import { CalendarDays, Check, ChevronDown, Copy, ExternalLink, Info, Pencil, Sen
 import { api, ApiError, callTool, emit, platform, type AgentSummary, type Contact, type ConvStatus, type FieldSpec } from "../core";
 import { Avatar, channelLabel, cx, errText, go, href, Markdown, Modal, Spinner, TagInput, toast } from "../ui";
 
-const STATUS = { bot: "AI 接待", human: "人工接管", resolved: "已解决" } as const;
+const STATUS = { bot: "AI 接待", draft: "人机交互", human: "人工接管", resolved: "已解决" } as const;
 const APPOINTMENT_FIELDS = new Set(["interview_at", "interview_location"]);
 const PRIMARY_FIELDS = new Set(["stage", "city", "district", "address", "next_followup"]);
 
@@ -50,7 +50,6 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   const [remove, setRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [deleteError, setDeleteError] = useState("");
-  const [draft, setDraft] = useState("");
   const [drafting, setDrafting] = useState(false);
   const [draftError, setDraftError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -90,10 +89,19 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
       toast("复制失败", "error");
     }
   };
+  const activeDraft = contact.active_draft ?? null;
   const generate = async () => {
     setDrafting(true);
     setDraftError("");
-    try { setDraft((await api.agentDraft(contact.id)).draft); }
+    try {
+      const res = await api.agentDraft(contact.id);
+      if (res.draft_obj) {
+        onChange({ ...contact, active_draft: res.draft_obj });
+        emit({ type: "draft", contact_id: contact.id, draft: res.draft_obj });
+      } else {
+        setDraftError("未生成新的待审批方案");
+      }
+    }
     catch (error) { setDraftError(errText(error)); }
     finally { setDrafting(false); }
   };
@@ -123,12 +131,28 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
     <div className="min-h-0 flex-1 overflow-y-auto">
       {pane === "assistant" ? <section className="space-y-4 p-4" aria-label="AI 助手">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-semibold">回复草稿</h2>
-          <button className="btn-outline" disabled={drafting} onClick={generate}>{drafting ? <Spinner /> : <Sparkles className="h-4 w-4" />}{draft ? "重新生成" : "AI 帮写"}</button>
+          <h2 className="font-semibold">待审批方案</h2>
+          <button className="btn-outline" disabled={drafting} onClick={generate}>{drafting ? <Spinner /> : <Sparkles className="h-4 w-4" />}{activeDraft ? "重新生成" : "生成方案"}</button>
         </div>
         {draftError && <p className="text-danger" role="alert">{draftError}</p>}
-        {draft && <textarea aria-label="回复草稿" className="input min-h-36 resize-y py-2" value={draft} onChange={(e) => setDraft(e.target.value)} />}
-        {draft && onMessage && <button className="btn-primary" onClick={() => onMessage(draft)}>放入回复框</button>}
+        {activeDraft ? (
+          <div className="space-y-3">
+            <div className="whitespace-pre-wrap break-words rounded-md border border-line bg-sunken/50 p-3 text-[13px] leading-relaxed">
+              {activeDraft.text ? activeDraft.text.replace(/<sep>/g, "\n\n") : "（仅含待审批操作）"}
+            </div>
+            {(activeDraft.tool_trace.length > 0 || activeDraft.pending_actions.length > 0) && (
+              <div className="flex flex-wrap items-center gap-3 text-2xs tabular-nums text-muted">
+                {activeDraft.tool_trace.length > 0 && <span>已查工具 {activeDraft.tool_trace.length}</span>}
+                {activeDraft.pending_actions.length > 0 && (
+                  <span className="font-medium text-primary">待审批写操作 {activeDraft.pending_actions.length}</span>
+                )}
+              </div>
+            )}
+            {onMessage && <button className="btn-primary" onClick={() => onMessage()}>去聊天区审批</button>}
+          </div>
+        ) : (
+          <p className="text-[13px] text-muted">暂无待审批方案</p>
+        )}
       </section> : <>
         <div className="flex items-start gap-3 px-4 pt-4">
           <Avatar name={name} size={44} />
