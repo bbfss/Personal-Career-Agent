@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -30,12 +31,13 @@ from .prompt import (
     render_turn_context,
     retrieve_golden_examples,
 )
-from .reply_delivery import BUBBLE_SEP, deliver_text
+from .reply_delivery import BUBBLE_SEP, deliver_text, split_bubbles
 from .agent_registry import DEFAULT_PERSONA, Staff
 from .tools import READ_SKILL_TOOL, ToolContext, call_tool, load_tools
 
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 6
+DEFAULT_MAX_BUBBLES = 4
 log = logging.getLogger(__name__)
 INTERNAL_REPLY = re.compile(
     r"<\s*/?\s*think\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
@@ -297,8 +299,16 @@ def _preview(result: dict) -> str:
 _SENDERS = {"send_message", "send_file", "send_map_location"}
 
 
-def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allowed: set[str],
-                     log: bool, sent: set[tuple[str, str]]) -> list[dict]:
+def _exec_tool_calls(
+    ctx: ToolContext,
+    contact_id: str,
+    calls: list[dict],
+    allowed: set[str],
+    log: bool,
+    sent: set[tuple[str, str]],
+    *,
+    max_bubbles: int | None = None,
+) -> list[dict]:
     msgs = []
     for c in calls:
         if not ctx.turn_current():
@@ -315,8 +325,10 @@ def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allow
             key = None
             if name in _SENDERS and (name != "send_file" or args.get("path")):
                 key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
-            if name == "send_message" and _unsafe_text(str(args.get("text") or "")):
-                result = {"ok": False, "error": "消息包含内部分析或过多段落，请改写成给骑手的简短纯文本"}
+            if name == "send_message" and (
+                err := _reject_reason(str(args.get("text") or ""), max_bubbles=max_bubbles)
+            ):
+                result = {"ok": False, "error": f"消息未发送：{err}。请修改后重新发送"}
             elif key and key in sent:
                 result = {"ok": False, "error": "本轮已经发过相同内容，不要重复发送"}
             else:
@@ -346,13 +358,52 @@ def _exec_tool_calls(ctx: ToolContext, contact_id: str, calls: list[dict], allow
     return msgs
 
 
+def _max_bubbles_of(ctx: ToolContext) -> int | None:
+    """解析单轮最大气泡数上限；默认 4，设为 <= 0 时关闭气泡条数限制。"""
+    raw = ctx.config.get("max_bubbles")
+    if raw is None:
+        raw = os.environ.get("PCA_MAX_BUBBLES")
+    if raw in (None, "") or isinstance(raw, bool):
+        return DEFAULT_MAX_BUBBLES
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_BUBBLES
+    return val if val > 0 else None
+
+
+def _reject_reason(text: str, *, max_bubbles: int | None = None) -> str | None:
+    """校验待发送回复；无问题返回 None，否则返回可直接作为纠偏补充提示的具体错误说明。"""
+    reasons: list[str] = []
+    if INTERNAL_REPLY.search(text):
+        reasons.append("包含内部思考、工具名或内部指令（不要描述内部过程，需要工具时请直接调用）")
+    if md := markdown_issue(text):
+        reasons.append(f"包含微信不渲染的 Markdown（{md}），请改成纯文本")
+    line_cap = 16 if BUBBLE_SEP in text else 8
+    line_count = len(text.splitlines())
+    if line_count > line_cap:
+        reasons.append(f"回复行数过多（共 {line_count} 行，超过 {line_cap} 行上限），请精简成简短口语")
+    if max_bubbles is not None and max_bubbles > 0:
+        bubbles = split_bubbles(text)
+        if len(bubbles) > max_bubbles:
+            reasons.append(f"单轮拆出了 {len(bubbles)} 条气泡，超过最多 {max_bubbles} 条上限，请合并意思相近的内容")
+    return "；".join(reasons) if reasons else None
+
+
 def _unsafe_text(text: str) -> bool:
-    line_cap = 16 if "<sep>" in text else 8
-    return bool(INTERNAL_REPLY.search(text) or markdown_issue(text) or len(text.splitlines()) > line_cap)
+    return _reject_reason(text) is not None
 
 
-def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[dict],
-          log: bool, target: llm.Target | None = None) -> tuple[str, int]:
+def _loop(
+    ctx: ToolContext,
+    contact_id: str,
+    messages: list[dict],
+    tools: list[dict],
+    log: bool,
+    target: llm.Target | None = None,
+    *,
+    max_bubbles: int | None = None,
+) -> tuple[str, int]:
     """返回 (最终文本, 工具调用次数)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
     n_calls = 0
     tool_rounds = 0
@@ -379,20 +430,40 @@ def _loop(ctx: ToolContext, contact_id: str, messages: list[dict], tools: list[d
                 retried_empty = True
                 msgs = [*msgs, {"role": "system", "content": EMPTY_REPLY_REMINDER}]
                 continue
-            if not _unsafe_text(text):
+            err = _reject_reason(text, max_bubbles=max_bubbles)
+            if not err:
                 return text, n_calls
             if retried_text:
-                raise llm.LLMError("模型未返回可发送的客服回复")
+                raise llm.LLMError(f"模型未返回可发送的客服回复：{err}")
             retried_text = True
-            msgs = [*msgs, {"role": "system", "content":
-                    "上一条输出含内部内容，未发送。需要工具时实际调用，否则只给简短回复。"}]
+            msgs = [
+                *msgs,
+                {"role": "assistant", "content": text},
+                {
+                    "role": "system",
+                    "content": (
+                        f"上一条回复未发送，触发校验错误：{err}。"
+                        "请结合上一条内容直接修正上述问题后重新回复（不要解释或道歉）。"
+                    ),
+                },
+            ]
             continue
         if tool_rounds >= MAX_TOOL_ROUNDS:
             return "", n_calls
         tool_rounds += 1
         n_calls += len(calls)
         msgs.append({"role": "assistant", "content": text, "tool_calls": calls})
-        msgs.extend(_exec_tool_calls(ctx, contact_id, calls, allowed, log, sent))
+        msgs.extend(
+            _exec_tool_calls(
+                ctx,
+                contact_id,
+                calls,
+                allowed,
+                log,
+                sent,
+                max_bubbles=max_bubbles,
+            )
+        )
     return "", n_calls
 
 
@@ -522,7 +593,15 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
         }
         ctx = replace(ctx, config={**ctx.config, "allowed_skills": allowed_skills, "turn_id": turn_id})
         ctx = _with_meta(ctx, turn_meta)
-        text, n_calls = _loop(ctx, contact_id, messages, tools, log=True, target=target)
+        text, n_calls = _loop(
+            ctx,
+            contact_id,
+            messages,
+            tools,
+            log=True,
+            target=target,
+            max_bubbles=_max_bubbles_of(ctx),
+        )
         sent = deliver_text(ctx.channel_for(contact_id), contact_id, text) if text and ctx.turn_current() else []
         return {"ok": True, "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"], "turn_id": turn_id}
     except Exception as e:
@@ -563,7 +642,15 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
         turn_instruction=DRAFT_TURN_INSTRUCTION,
     )
     messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
-    text, _ = _loop(ctx, contact_id, messages, tools, log=False, target=target)
+    text, _ = _loop(
+        ctx,
+        contact_id,
+        messages,
+        tools,
+        log=False,
+        target=target,
+        max_bubbles=_max_bubbles_of(ctx),
+    )
     return {
         "text": text,
         "meta": {
