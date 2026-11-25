@@ -148,8 +148,13 @@ def test_send_message(ctx):
     assert res["bubbles"] == 2
     assert ch.calls == [("text", "demo-r001", "您好\n东站晚班还有名额")]
 
+    res_sep = ok(call_tool(ctx, "send_message", {"text": "好嘞<sep>地址如下：\n杭州东站西广场"}))
+    assert res_sep["bubbles"] == 2
+    assert ch.calls[-1] == ("text", "demo-r001", "好嘞<sep>地址如下：\n杭州东站西广场")
+    assert "<sep>" in TOOLS["send_message"].description
 
-@pytest.mark.parametrize("text", ["**底薪** 2000", "# 岗位", "```\nx\n```", "| 岗位 | 名额 |\n|---|---|", "  "])
+
+@pytest.mark.parametrize("text", ["**底薪** 2000", "# 岗位", "```\nx\n```", "| 岗位 | 名额 |\n|---|---|", "  ", "<sep>", "<sep> \n <sep>"])
 def test_send_message_rejects(ctx, text):
     err(call_tool(ctx, "send_message", {"text": text}))
     assert ctx.channels["web"].calls == []

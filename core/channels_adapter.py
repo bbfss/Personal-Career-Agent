@@ -36,7 +36,7 @@ class WebChannel:
         return message or None
 
     def send_text(self, contact_id: str, text: str, role: str | None = None) -> list[dict]:
-        """薄兼容入口：委托统一出站投递层拆气泡并逐条发送。"""
+        """薄兼容入口：委托统一出站投递层（兼容 `<sep>` 与换行拆气泡，并按随机停顿逐条发送）。"""
         return deliver_text(self, contact_id, text, role=role)
 
     def send_file(self, contact_id: str, path: str, caption: str = "", role: str | None = None) -> dict:

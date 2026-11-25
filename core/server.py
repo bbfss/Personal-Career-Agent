@@ -2,7 +2,7 @@
 
 环境变量：PCA_WORKSPACE（默认 workspace/，不存在时用 examples/workspace 初始化）、PCA_DB（默认 data/console.db）、
 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
-secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（气泡间隔秒，默认 0.8）、PCA_WEB_DIST（前端构建目录，默认 web/dist）。
+secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（基准气泡间隔秒，默认 0.8，实际按字数与随机抖动发送；设 0 关闭）、PCA_WEB_DIST（前端构建目录，默认 web/dist）。
 AI 员工见 core/agent_registry.py，模型服务见 core/llm.py。
 """
 

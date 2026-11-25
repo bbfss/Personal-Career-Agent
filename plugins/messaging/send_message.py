@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from core.reply_delivery import split_bubbles
+from core.reply_delivery import BUBBLE_SEP, deliver_with_receipt, split_bubbles
 from core.tools import ToolContext, ToolError, tool
 
 from .._common import resolve_cid
@@ -30,14 +30,18 @@ def markdown_issue(text: str) -> str | None:
     name="send_message",
     description=(
         "给骑手发送必须立即发出的文字，例如转人工前的告知。普通回复直接输出文字即可。"
-        "必须是纯文本：微信、QQ 不渲染 Markdown，不要用 **、#、```、表格或 [文字](链接)；列要点就用“1. 2. 3.”或换行。"
-        "像真人聊天一样口语、简短；想分成几个气泡发就用换行分开，每行一条。"
+        "必须是纯文本：微信、QQ 不渲染 Markdown，不要用 **、#、```、表格或 [文字](链接)。"
+        f"像真人聊天一样口语、简短；需要拆成多条气泡连发时用 {BUBBLE_SEP} 分隔（通常 1 到 3 条，避免刷屏），"
+        f"同一条气泡内的排版换行（如地址、清单）直接用普通换行符；不含 {BUBBLE_SEP} 时兼容按换行拆气泡。"
         "薪资只说政策里写明的区间和构成，不承诺具体收入。发文件用 send_file。"
     ),
     parameters={
         "type": "object",
         "properties": {
-            "text": {"type": "string", "description": "纯文本内容，换行会拆成多条气泡"},
+            "text": {
+                "type": "string",
+                "description": f"纯文本内容；多气泡用 {BUBBLE_SEP} 分隔（保留气泡内换行），不含 {BUBBLE_SEP} 时兼容按换行拆条",
+            },
             "contact_id": {"type": "string", "description": "骑手编号，省略则为当前对话骑手"},
         },
         "required": ["text"],
@@ -46,13 +50,20 @@ def markdown_issue(text: str) -> str | None:
 )
 def send_message(ctx: ToolContext, text: str, contact_id: str | None = None) -> dict:
     text = (text or "").strip()
-    if not text:
+    bubbles = split_bubbles(text)
+    if not bubbles:
         raise ToolError("消息为空，不能发送")
     issue = markdown_issue(text)
     if issue:
         raise ToolError(f"消息含 Markdown（{issue}），微信、QQ 不会渲染，请改成纯文本后重发")
     cid = resolve_cid(ctx, contact_id)
     channel = ctx.channel_for(cid)
-    channel.send_text(cid, text)
-    bubbles = split_bubbles(text)
-    return {"sent": True, "contact_id": cid, "channel": getattr(channel, "name", None), "bubbles": len(bubbles)}
+    receipt = deliver_with_receipt(channel, cid, text)
+    return {
+        "sent": not receipt["interrupted"],
+        "contact_id": cid,
+        "channel": getattr(channel, "name", None),
+        "bubbles": len(bubbles),
+        "delivered": len(receipt["sent"]),
+        "interrupted": receipt["interrupted"],
+    }
