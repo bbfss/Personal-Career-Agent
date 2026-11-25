@@ -393,6 +393,8 @@ class Store:
                     "UPDATE conversations SET updated_at=?, unread=unread+? WHERE contact_id=?",
                     (now, 1 if role == "customer" else 0, contact_id))
             self._db.commit()
+            if role == "customer" and kind != "event":
+                self._invalidate_turn(contact_id)
             msg = self._row(self._db.execute("SELECT * FROM messages WHERE id=?", (cur.lastrowid,)).fetchone())
             self.publish({"type": "message", "message": msg, "unread": self.conversation(contact_id)["unread"]})
         return msg

@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import replace
 from typing import Any
 
@@ -470,6 +471,7 @@ def _loop(
 # ---- 对外入口 ----
 _active: set[tuple] = set()
 _active_turns: dict[tuple, str] = {}
+_started_versions: weakref.WeakKeyDictionary[Any, dict[str, int]] = weakref.WeakKeyDictionary()
 _pending: dict[tuple, bool] = {}
 _guard = threading.Lock()
 
@@ -482,6 +484,12 @@ def turn_active(store, contact_id: str) -> bool:
 def active_turn_id(store, contact_id: str) -> str | None:
     with _guard:
         return _active_turns.get((store, contact_id))
+
+
+def last_started_version(store, contact_id: str) -> int | None:
+    with _guard:
+        versions = _started_versions.get(store)
+        return versions.get(contact_id) if versions else None
 
 
 def is_turn_active(store, contact_id: str, turn_key: str, message_ids: list[int] | None = None) -> bool:
@@ -546,6 +554,10 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool) -> dict:
         staff = staff_of(ctx, contact_id)
         if not force and not staff["enabled"]:
             return {"ok": True, "skipped": "agent_disabled", "agent_id": staff["id"]}
+        with _guard:
+            if ctx.turn_version is not None:
+                versions = _started_versions.setdefault(ctx.store, {})
+                versions[contact_id] = max(versions.get(contact_id, -1), ctx.turn_version)
         target = target_of(ctx, staff)
         allowed_skills = {s["id"] for s in skills_for(ctx, staff)}
         tools = tools_for(ctx, staff)
