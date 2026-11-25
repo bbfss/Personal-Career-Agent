@@ -1,6 +1,6 @@
 // 后端 API 契约中的数据类型，字段名与 core/server.py 一一对应
 
-export type ConvStatus = "bot" | "human" | "resolved";
+export type ConvStatus = "bot" | "draft" | "human" | "resolved";
 export type Role = "customer" | "agent" | "human" | "system";
 export type Kind = "text" | "file" | "event" | "location";
 export type FieldType = "string" | "int" | "bool" | "enum" | "list" | "date";
@@ -21,6 +21,7 @@ export interface ConversationItem {
   last_role: Role | null;
   last_kind: Kind | null;
   open_handoff: boolean;
+  has_draft?: boolean;
   tags?: string[];
 }
 
@@ -34,6 +35,37 @@ export interface FieldSpec {
 
 export interface Handoff { id: string | number; reason: string; urgency: Urgency; created_at: number }
 
+export interface DraftToolTrace {
+  name: string;
+  arguments: Record<string, unknown>;
+  ok: boolean;
+  result?: unknown;
+  staged?: boolean;
+}
+
+export interface DraftPendingAction {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  writes: boolean;
+}
+
+export interface ActiveDraft {
+  id: string;
+  contact_id: string;
+  text: string;
+  bubbles: string[];
+  tool_trace: DraftToolTrace[];
+  pending_actions: DraftPendingAction[];
+  turn_id?: string | null;
+  status: string;
+  last_customer_id?: number | null;
+  stale?: boolean;
+  meta: Record<string, unknown>;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface Contact {
   id: string;
   meta: Record<string, unknown>;
@@ -41,6 +73,7 @@ export interface Contact {
   schema: FieldSpec[];
   conversation: Pick<ConversationItem, "contact_id" | "agent_id" | "channel" | "status" | "unread" | "updated_at">;
   handoffs: Handoff[];
+  active_draft?: ActiveDraft | null;
   ai_pending?: boolean;
   started_at?: number | null;
   last_ai?: { agent_id?: string; provider?: string; model?: string; lora?: string } | null;
@@ -127,6 +160,7 @@ export interface ToolResult { ok: boolean; result?: unknown; error?: string }
 
 export type DpoFormat = "trl" | "llamafactory" | "mlx";
 export type AnnotationSource = "selection" | "message" | "draft_edit";
+export type DpoSourceFilter = AnnotationSource | "review";
 
 export interface AnnotationSpanEdit {
   message_id: number;
@@ -192,6 +226,7 @@ export type ServerEvent =
   | { type: "plugin"; id: string; contact_id?: never }
   | { type: "skill"; skill_id: string; deleted?: boolean; contact_id?: never }
   | { type: "message"; message: Message; unread?: number }
+  | { type: "draft"; contact_id: string; draft: ActiveDraft | null; cleared_id?: string }
   | { type: "annotation"; contact_id: string; annotation?: Annotation; deleted?: number }
   | { type: "agent_turn"; contact_id: string; active: boolean }
   | { type: "conversation"; contact_id: string; status?: ConvStatus; unread?: number; agent_id?: string | null; [k: string]: unknown }
@@ -256,6 +291,7 @@ export interface DreamRunItem {
   chosen: string | null;
   comment: string;
   edit_ratio: number;
+  tool_trace_count?: number;
   dream_status: string;
   attribution: DreamAttribution | null;
   proposal_ids: number[];

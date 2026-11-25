@@ -1,5 +1,5 @@
 // 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂骑手档案
-import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -18,11 +18,14 @@ import {
   PanelRightClose,
   PanelRightOpen,
   PenLine,
+  Plus,
+  RotateCcw,
   SendHorizontal,
   Smile,
   Sparkles,
   Upload,
   Wrench,
+  X,
 } from "lucide-react";
 import {
   absUrl,
@@ -38,6 +41,7 @@ import {
   platform,
   side,
   useContact,
+  type ActiveDraft,
   type AgentSummary,
   type Annotation,
   type ConvStatus,
@@ -71,7 +75,7 @@ import Profile, { resolveAgent, useAssignAgent } from "./Profile";
 
 const PAGE = 50;
 
-const STATUS_LABEL = { bot: "AI 接待", human: "人工接管", resolved: "已解决" } as const;
+const STATUS_LABEL = { bot: "AI 接待", draft: "草稿模式", human: "人工接管", resolved: "已解决" } as const;
 
 export default function ContactPane({ id, fallbackName, agents, docked, profileOpen, setProfileOpen, onBack, onShowList }: {
   id: string; fallbackName?: string; agents: AgentSummary[];
@@ -89,6 +93,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const [showRecords, setShowRecords] = useState(false);
   const [muted, setMuted] = useState(() => isMuted(id));
   const composer = useRef<ComposerActions>(null);
+  const draftCardRef = useRef<HTMLDivElement>(null);
 
   const status = contact?.conversation.status ?? "bot";
   const setStatus = async (s: ConvStatus) => {
@@ -111,12 +116,25 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
     setProfileOpen(false);
     profileToggle.current?.focus();
   };
+  const setActiveDraft = useCallback(
+    (d: ActiveDraft | null) => {
+      setContact((c) => (c ? { ...c, active_draft: d } : c));
+      emit({ type: "draft", contact_id: id, draft: d });
+    },
+    [id, setContact],
+  );
   const profileProps = {
     contact, onChange: setContact, agents, onAssign: assign, onStatus: setStatus,
     actionBusy: assigning || statusBusy, onDelete: onBack,
     onMessage(draft?: string) {
       if (!docked) setProfileOpen(false);
-      requestAnimationFrame(() => composer.current?.focusReply(draft));
+      requestAnimationFrame(() => {
+        if (!draft && contact?.active_draft) {
+          draftCardRef.current?.querySelector<HTMLTextAreaElement>("textarea")?.focus();
+        } else {
+          composer.current?.focusReply(draft);
+        }
+      });
     },
   };
   const exportUrl = absUrl(`/api/contacts/${encodeURIComponent(id)}/export`);
@@ -190,8 +208,15 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               </button>
             </div>
             <Popover open={statusOpen} onClose={() => setStatusOpen(false)} className="right-0 top-full w-44">
+              {([["bot", "AI 接待"], ["draft", "草稿模式"], ["human", "人工接管"]] as const).map(([key, label]) => (
+                <button key={key} className="popover-action" role="menuitemradio" aria-checked={status === key && !openHandoffs.length} tabIndex={-1}
+                  onClick={() => { setStatusOpen(false); void setStatus(key); }}>
+                  <span className="flex-1">{label}</span>
+                  {status === key && !openHandoffs.length && <Check className="h-3.5 w-3.5 text-primary" />}
+                </button>
+              ))}
               {!openHandoffs.length && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void queueForHuman(); }}>待人工</button>}
-              {status === "human" && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void setStatus("bot"); }}>交回 AI</button>}
+              <div className="my-1 border-t border-line" />
               <button className="popover-action" role="menuitemcheckbox" tabIndex={-1} aria-checked={showRecords} onClick={() => { setShowRecords(!showRecords); setStatusOpen(false); }}>
                 {showRecords ? "隐藏插件记录" : "显示插件记录"}
               </button>
@@ -216,7 +241,23 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
         </div>}
 
         <Thread id={id} name={name} showRecords={showRecords} aiPending={!!contact?.ai_pending} />
-        <Composer ref={composer} id={id} aiPending={!!contact?.ai_pending && !openHandoffs.length && status === "bot"} />
+        {contact?.active_draft && (
+          <DraftReviewCard
+            id={id}
+            draft={contact.active_draft}
+            ownerName={owner?.name}
+            cardRef={draftCardRef}
+            onCleared={() => setActiveDraft(null)}
+            onRegenerated={setActiveDraft}
+          />
+        )}
+        <Composer
+          ref={composer}
+          id={id}
+          status={status}
+          aiPending={!!contact?.ai_pending && !openHandoffs.length && (status === "bot" || status === "draft")}
+          onDraftCreated={setActiveDraft}
+        />
       </section>
 
       {profileOpen && (docked
@@ -275,7 +316,7 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
   // 使用上次 HTTP 同步的游标，避免重连时较新的 SSE 消息掩盖断线期间的记录。
   const syncedThrough = useRef<number | null>(null);
   const mobile = useMedia("(max-width: 639px)");
-  const { list: annotations, byMessageId, reload: reloadAnnotations, save: saveAnnotation, remove: removeAnnotation } = useAnnotations(id);
+  const { list: annotations, byMessageId, reload: reloadAnnotations, save: saveAnnotation, patch: patchAnnotation, remove: removeAnnotation } = useAnnotations(id);
   const fallbackHighlight = !supportsHighlightApi();
 
   const load = useCallback(async () => {
@@ -396,6 +437,9 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
   const openTurnAnnot = useCallback((mid: number) => {
     setAnchor({ mode: "turn", mid });
   }, []);
+  const openDraftAnnot = useCallback((mid: number, annotationId: number) => {
+    setAnchor({ mode: "draft_edit", mid, annotationId });
+  }, []);
 
   return (
     <div className="relative min-h-0 flex-1">
@@ -440,6 +484,7 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
                   annotation={byMessageId.get(it.m.id)}
                   fallbackHighlight={fallbackHighlight}
                   onAnnotate={openTurnAnnot}
+                  onOpenDraftAnnot={openDraftAnnot}
                 />
               ),
             )}
@@ -478,10 +523,11 @@ function Thread({ id, name, showRecords, aiPending }: { id: string; name: string
         anchor={anchor}
         threadRef={box}
         msgs={msgs ?? []}
-        annotation={anchor ? byMessageId.get(anchor.mid) : undefined}
+        annotation={anchor ? (anchor.mode === "draft_edit" ? annotations.find((a) => a.id === anchor.annotationId) ?? byMessageId.get(anchor.mid) : byMessageId.get(anchor.mid)) : undefined}
         aiPending={aiPending}
         mobile={mobile}
         onSave={saveAnnotation}
+        onPatch={patchAnnotation}
         onDelete={removeAnnotation}
         onReload={reloadAnnotations}
         onClose={() => setAnchor(null)}
@@ -498,6 +544,7 @@ const MessageRow = memo(function MessageRow({
   annotation,
   fallbackHighlight,
   onAnnotate,
+  onOpenDraftAnnot,
 }: {
   m: Message;
   first: boolean;
@@ -506,6 +553,7 @@ const MessageRow = memo(function MessageRow({
   annotation?: Annotation;
   fallbackHighlight?: boolean;
   onAnnotate?: (mid: number) => void;
+  onOpenDraftAnnot?: (mid: number, annotationId: number) => void;
 }) {
   const s = side(m);
   if (s === "c") return <SystemRow m={m} />;
@@ -572,6 +620,21 @@ const MessageRow = memo(function MessageRow({
                   )}
                 >
                   ✎
+                </button>
+              </>
+            )}
+            {m.role === "human" && annotation?.source === "draft_edit" && onOpenDraftAnnot && (
+              <>
+                <span>·</span>
+                <button
+                  type="button"
+                  data-annot-trigger={m.id}
+                  onClick={() => onOpenDraftAnnot(m.id, annotation.id)}
+                  aria-label="查看或编辑草稿改写标注"
+                  title="查看或编辑草稿改写标注"
+                  className="inline-flex items-center gap-0.5 rounded px-0.5 font-medium text-primary hover:underline"
+                >
+                  草稿改写 ✎
                 </button>
               </>
             )}
@@ -692,10 +755,287 @@ function SystemRow({ m }: { m: Message }) {
   );
 }
 
+// ---------------------------------------------------------------- 实时草稿审阅卡
+
+function formatActionArgs(args: Record<string, unknown>): string {
+  const entries = Object.entries(args);
+  if (!entries.length) return "";
+  const text = entries.map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" · ");
+  return text.length > 90 ? `${text.slice(0, 90)}…` : text;
+}
+
+function DraftReviewCard({
+  id,
+  draft,
+  ownerName,
+  cardRef,
+  onCleared,
+  onRegenerated,
+}: {
+  id: string;
+  draft: ActiveDraft;
+  ownerName?: string;
+  cardRef?: RefObject<HTMLDivElement>;
+  onCleared: () => void;
+  onRegenerated: (d: ActiveDraft | null) => void;
+}) {
+  const origBubbles = useMemo(() => {
+    if (draft.bubbles.length) return draft.bubbles;
+    return draft.text ? draft.text.split("<sep>").map((s) => s.trim()).filter(Boolean) : [];
+  }, [draft.bubbles, draft.text]);
+
+  const [bubbles, setBubbles] = useState<string[]>(() => (origBubbles.length ? origBubbles : [""]));
+  const [comment, setComment] = useState("");
+  const [approvedIds, setApprovedIds] = useState<Set<string>>(() => new Set(draft.pending_actions.map((a) => a.id)));
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [busy, setBusy] = useState<null | "send" | "regen" | "discard">(null);
+
+  useEffect(() => {
+    setBubbles(origBubbles.length ? origBubbles : [""]);
+    setComment("");
+    setApprovedIds(new Set(draft.pending_actions.map((a) => a.id)));
+    setTraceOpen(false);
+  }, [draft.id, origBubbles, draft.pending_actions]);
+
+  const cleanedBubbles = useMemo(() => bubbles.map((b) => b.trim()).filter(Boolean), [bubbles]);
+  const isTextEdited = useMemo(() => {
+    const cur = cleanedBubbles.join("<sep>").replace(/\s+/g, "");
+    const orig = origBubbles.join("<sep>").replace(/\s+/g, "");
+    return cur !== orig;
+  }, [cleanedBubbles, origBubbles]);
+  const hasRejectedAction = approvedIds.size < draft.pending_actions.length;
+  const isModified = isTextEdited || comment.trim().length > 0 || hasRejectedAction;
+  const canSend = !busy && (cleanedBubbles.length > 0 || approvedIds.size > 0);
+
+  const toggleAction = (aid: string) => {
+    setApprovedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(aid)) next.delete(aid);
+      else next.add(aid);
+      return next;
+    });
+  };
+
+  const reset = () => {
+    setBubbles(origBubbles.length ? origBubbles : [""]);
+    setApprovedIds(new Set(draft.pending_actions.map((a) => a.id)));
+    setComment("");
+  };
+
+  const send = async () => {
+    if (!canSend) return;
+    setBusy("send");
+    try {
+      const res = await api.sendDraft(id, draft.id, {
+        bubbles: cleanedBubbles,
+        comment: comment.trim(),
+        approved_action_ids: [...approvedIds],
+      });
+      for (const m of res.messages ?? []) emit({ type: "message", message: m });
+      if (res.annotation) emit({ type: "annotation", contact_id: id, annotation: res.annotation });
+      onCleared();
+    } catch (e) {
+      toast(`发送失败：${errText(e)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const regen = async () => {
+    if (busy) return;
+    setBusy("regen");
+    try {
+      const res = await api.agentDraft(id);
+      onRegenerated(res.draft_obj ?? null);
+    } catch (e) {
+      toast(`生成失败：${errText(e)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const discard = async () => {
+    if (busy) return;
+    setBusy("discard");
+    try {
+      const res = await api.discardDraft(id, draft.id, comment.trim() || undefined);
+      if (res.annotation) emit({ type: "annotation", contact_id: id, annotation: res.annotation });
+      onCleared();
+    } catch (e) {
+      toast(`操作失败：${errText(e)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void send();
+    }
+  };
+
+  return (
+    <div ref={cardRef} onKeyDown={onKeyDown} className="shrink-0 bg-panel px-3 pt-2 sm:px-6" role="region" aria-label="AI 实时草稿">
+      <div className="anim-in mx-auto max-w-[760px] overflow-hidden rounded-xl border border-primary/35 bg-panel">
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-primary-soft/45 px-3 py-1.5">
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
+          <span className="text-[12.5px] font-semibold text-fg">AI 草稿</span>
+          {ownerName && <span className="text-2xs text-muted">· {ownerName}</span>}
+          {draft.stale && <span className="pill pill-warn">有新消息</span>}
+          {draft.tool_trace.length > 0 && (
+            <button
+              type="button"
+              aria-expanded={traceOpen}
+              onClick={() => setTraceOpen((v) => !v)}
+              className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-2xs text-muted hover:bg-hover hover:text-fg"
+            >
+              <Wrench className="h-3 w-3" aria-hidden />
+              工具 {draft.tool_trace.length}
+              <ChevronDown className={cx("h-3 w-3 transition-transform", traceOpen && "rotate-180")} aria-hidden />
+            </button>
+          )}
+          <div className="ml-auto flex items-center gap-0.5">
+            {isModified && (
+              <button type="button" className="btn-ghost h-6 px-1.5 text-2xs" disabled={!!busy} onClick={reset}>
+                还原
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn h-6 w-6"
+              aria-label="重新生成草稿"
+              title="重新生成"
+              disabled={!!busy}
+              onClick={() => void regen()}
+            >
+              {busy === "regen" ? <Spinner className="h-3 w-3" /> : <RotateCcw className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
+              className="icon-btn h-6 w-6"
+              aria-label="丢弃草稿"
+              title="丢弃"
+              disabled={!!busy}
+              onClick={() => void discard()}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {traceOpen && draft.tool_trace.length > 0 && (
+          <ul className="max-h-40 space-y-1.5 overflow-y-auto border-b border-line bg-sunken px-3 py-2 text-2xs" aria-label="草稿工具调用轨迹">
+            {draft.tool_trace.map((ev, idx) => (
+              <li key={idx} className="rounded border border-line bg-panel px-2 py-1.5">
+                <div className="flex items-center gap-1.5 font-mono">
+                  <span className="font-medium text-fg">{ev.name}</span>
+                  {ev.staged ? <span className="pill pill-blue">待执行</span> : <span className={cx("pill", ev.ok ? "pill-ok" : "pill-red")}>{ev.ok ? "已查询" : "失败"}</span>}
+                </div>
+                {Object.keys(ev.arguments ?? {}).length > 0 && (
+                  <div className="mt-1 truncate font-mono text-[11px] text-faint">{formatActionArgs(ev.arguments)}</div>
+                )}
+                {ev.result !== undefined && ev.result !== null && (
+                  <div className="mt-0.5 line-clamp-2 break-all text-muted">{typeof ev.result === "string" ? ev.result : JSON.stringify(ev.result)}</div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <div className="space-y-2 p-3">
+          <div className="space-y-1.5">
+            {bubbles.map((text, idx) => (
+              <div key={idx} className="flex items-start gap-1">
+                <textarea
+                  rows={Math.min(5, Math.max(1, text.split("\n").length))}
+                  value={text}
+                  onChange={(e) => setBubbles((prev) => prev.map((x, i) => (i === idx ? e.target.value : x)))}
+                  placeholder="编辑 AI 回复内容…"
+                  aria-label={bubbles.length > 1 ? `第 ${idx + 1} 条草稿气泡` : "草稿内容"}
+                  className="block w-full resize-y rounded-md border border-line bg-panel px-2.5 py-1.5 text-[14px] leading-relaxed text-fg outline-none placeholder:text-faint focus:border-primary/60 focus:ring-2 focus:ring-primary/15"
+                />
+                {bubbles.length > 1 && (
+                  <button
+                    type="button"
+                    className="icon-btn mt-0.5 h-7 w-7 shrink-0"
+                    aria-label={`删除第 ${idx + 1} 条气泡`}
+                    onClick={() => setBubbles((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 text-2xs text-muted hover:text-fg"
+              onClick={() => setBubbles((prev) => [...prev, ""])}
+            >
+              <Plus className="h-3 w-3" />
+              加一条气泡
+            </button>
+          </div>
+
+          {draft.pending_actions.length > 0 && (
+            <div className="rounded-md border border-line bg-sunken/70 px-2.5 py-1.5">
+              <div className="mb-1 text-2xs font-medium text-muted">待执行操作</div>
+              <div className="flex flex-col gap-0.5">
+                {draft.pending_actions.map((act) => (
+                  <label key={act.id} className="check-row min-h-7 cursor-pointer text-[12.5px]">
+                    <input
+                      type="checkbox"
+                      checked={approvedIds.has(act.id)}
+                      onChange={() => toggleAction(act.id)}
+                    />
+                    <span className="font-mono text-fg">{act.name}</span>
+                    {Object.keys(act.arguments ?? {}).length > 0 && (
+                      <span className="min-w-0 truncate text-2xs text-muted" title={JSON.stringify(act.arguments)}>
+                        {formatActionArgs(act.arguments)}
+                      </span>
+                    )}
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              placeholder="批注（选填）"
+              aria-label="草稿批注"
+              className="input h-8 min-w-[160px] flex-1 text-[13px]"
+            />
+            <button type="button" className="btn-ghost h-8 px-2.5 text-[12.5px]" disabled={!!busy} onClick={() => void discard()}>
+              丢弃
+            </button>
+            <button
+              type="button"
+              className="btn-primary h-8 px-3 text-[12.5px]"
+              disabled={!canSend}
+              title="⌘/Ctrl+Enter 发送"
+              onClick={() => void send()}
+            >
+              {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <SendHorizontal className="h-3.5 w-3.5" />}
+              {isModified ? "改稿发送" : "发送"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------- 输入框
 
 type ComposerActions = { focusReply(draft?: string): void };
-const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>(function Composer({ id, aiPending }, ref) {
+const Composer = forwardRef<
+  ComposerActions,
+  { id: string; status: ConvStatus; aiPending: boolean; onDraftCreated: (d: ActiveDraft | null) => void }
+>(function Composer({ id, status, aiPending, onDraftCreated }, ref) {
   const [text, setText] = useState("");
   const draftIdRef = useRef<string | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -747,10 +1087,14 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
   const draft = async () => {
     setBusy("draft");
     try {
-      const { draft: draftText, draft_id } = await api.agentDraft(id);
-      draftIdRef.current = draft_id ?? null;
-      setText(draftText || "");
-      ta.current?.focus();
+      const res = await api.agentDraft(id);
+      if (res.draft_obj) {
+        onDraftCreated(res.draft_obj);
+      } else if (res.draft) {
+        draftIdRef.current = res.draft_id ?? null;
+        setText(res.draft);
+        ta.current?.focus();
+      }
     } catch (e) {
       toast(`生成失败：${errText(e)}`, "error");
     } finally {
@@ -885,12 +1229,12 @@ const Composer = forwardRef<ComposerActions, { id: string; aiPending: boolean }>
                 AI <ChevronDown className="h-3 w-3" />
               </button>
               <Popover open={aiOpen} onClose={() => setAiOpen(false)} className="bottom-full left-0 w-40">
-                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>AI 帮写</button>
-                <button className="popover-action" role="menuitem" tabIndex={-1} disabled={aiPending} onClick={() => { setAiOpen(false); void reply(); }}>让 AI 回复</button>
+                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>生成草稿</button>
+                <button className="popover-action" role="menuitem" tabIndex={-1} disabled={aiPending} onClick={() => { setAiOpen(false); void reply(); }}>直接回复</button>
               </Popover>
             </div>
             <div className="flex flex-1 items-center gap-1.5 px-2 text-2xs text-muted" role="status">
-              {aiPending && <><Spinner className="h-3 w-3" />AI 正在回复</>}
+              {aiPending && <><Spinner className="h-3 w-3" />{status === "draft" ? "AI 正在起草" : "AI 正在回复"}</>}
             </div>
             <button
               className="btn-primary"

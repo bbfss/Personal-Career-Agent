@@ -25,7 +25,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
   contact_id       TEXT PRIMARY KEY,           -- = workspace/clients/<id>.md 的 id
   channel          TEXT NOT NULL DEFAULT 'web',-- web / feishu / qq / wechat …
-  status           TEXT NOT NULL DEFAULT 'bot',-- bot（AI 接待）/ human（已转人工）/ resolved
+  status           TEXT NOT NULL DEFAULT 'bot',-- bot（AI 自动）/ draft（实时草稿）/ human（人工）/ resolved
   unread           INTEGER NOT NULL DEFAULT 0,
   updated_at       REAL NOT NULL,
   agent_id           TEXT,                       -- 负责的 AI 员工（workspace/agents/<id>）；NULL = default 员工
@@ -79,7 +79,11 @@ CREATE INDEX IF NOT EXISTS idx_annotation_dream ON annotations(persona_id, dream
 CREATE TABLE IF NOT EXISTS ai_drafts (
   id TEXT PRIMARY KEY, contact_id TEXT NOT NULL, text TEXT NOT NULL,
   sample TEXT NOT NULL, last_customer_id INTEGER, meta TEXT NOT NULL DEFAULT '{}',
-  created_at REAL NOT NULL, consumed_at REAL
+  status TEXT NOT NULL DEFAULT 'open',
+  tool_trace TEXT NOT NULL DEFAULT '[]',
+  pending_actions TEXT NOT NULL DEFAULT '[]',
+  turn_id TEXT,
+  created_at REAL NOT NULL, updated_at REAL, consumed_at REAL
 );
 CREATE TABLE IF NOT EXISTS dream_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -166,6 +170,34 @@ class Store:
         if changed:
             self._db.commit()
 
+        draft_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(ai_drafts)")}
+        draft_changed = False
+        if "status" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
+            draft_changed = True
+        if "tool_trace" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN tool_trace TEXT NOT NULL DEFAULT '[]'")
+            draft_changed = True
+        if "pending_actions" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN pending_actions TEXT NOT NULL DEFAULT '[]'")
+            draft_changed = True
+        if "turn_id" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN turn_id TEXT")
+            draft_changed = True
+        if "updated_at" not in draft_cols:
+            self._db.execute("ALTER TABLE ai_drafts ADD COLUMN updated_at REAL")
+            draft_changed = True
+        if draft_changed:
+            self._db.execute(
+                "UPDATE ai_drafts SET status=CASE WHEN consumed_at IS NOT NULL THEN 'sent' ELSE 'open' END, "
+                "updated_at=COALESCE(updated_at, consumed_at, created_at)"
+            )
+            self._db.commit()
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ai_drafts_contact_status ON ai_drafts(contact_id, status, created_at DESC)"
+        )
+        self._db.commit()
+
         ver = int(self._db.execute("PRAGMA user_version").fetchone()[0] or 0)
         if ver < 1:
             cur = self._db.execute(
@@ -182,6 +214,14 @@ class Store:
             ver = 2
         if ver < 3:
             self._db.execute("PRAGMA user_version = 3")
+            self._db.commit()
+            ver = 3
+        if ver < 4:
+            self._db.execute(
+                "UPDATE ai_drafts SET status=CASE WHEN consumed_at IS NOT NULL THEN 'sent' ELSE 'open' END, "
+                "updated_at=COALESCE(updated_at, consumed_at, created_at) WHERE updated_at IS NULL"
+            )
+            self._db.execute("PRAGMA user_version = 4")
             self._db.commit()
 
     # ---- 事件 ----
@@ -662,11 +702,15 @@ class Store:
             ("persona_version", persona_version),
             ("model", model),
             ("lora", lora),
-            ("source", source),
         ):
             if val:
                 sql += f" AND {col}=?"
                 args.append(val)
+        if source == "review":
+            sql += " AND source IN ('selection', 'message')"
+        elif source:
+            sql += " AND source=?"
+            args.append(source)
         if since is not None:
             sql += " AND updated_at>=?"
             args.append(float(since))
@@ -677,6 +721,57 @@ class Store:
             rows = self._db.execute(sql + " ORDER BY id ASC", args).fetchall()
         return [self._annotation_row(r) for r in rows]
 
+    def update_annotation_by_id(
+        self,
+        annotation_id: int,
+        data: dict[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> dict | None:
+        now = time.time()
+        edits_json = json.dumps(data.get("edits") or [], ensure_ascii=False)
+        sample_json = json.dumps(data["sample"], ensure_ascii=False)
+        comment = str(data.get("comment") or "")
+        has_rewrite = 1 if data.get("has_rewrite") else 0
+        dpo_eligible = 1 if data.get("dpo_eligible") else 0
+        ineligible_reason = data.get("ineligible_reason")
+        with self._lock:
+            existing_row = self._db.execute(
+                "SELECT * FROM annotations WHERE id=? AND deleted_at IS NULL",
+                (int(annotation_id),),
+            ).fetchone()
+            if existing_row is None:
+                return None
+            existing = self._annotation_row(existing_row)
+            if expected_revision is not None and existing["revision"] != expected_revision:
+                raise RevisionConflictError("标注已被更新，请刷新后重试")
+            content_changed = (
+                existing["edits"] != (data.get("edits") or [])
+                or existing["comment"] != comment
+                or existing["sample_sha"] != data["sample_sha"]
+                or existing["has_rewrite"] != bool(has_rewrite)
+                or existing["dpo_eligible"] != bool(dpo_eligible)
+            )
+            dream_status = "pending" if content_changed else existing["dream_status"]
+            dream_run_id = None if content_changed else existing["dream_run_id"]
+            attribution = None if content_changed else existing_row["attribution"]
+            new_rev = existing["revision"] + 1
+            self._db.execute(
+                """UPDATE annotations SET
+                    edits=?, comment=?, has_rewrite=?, dpo_eligible=?, ineligible_reason=?,
+                    sample=?, sample_sha=?, dream_status=?, dream_run_id=?, attribution=?,
+                    revision=?, updated_at=?
+                   WHERE id=?""",
+                (
+                    edits_json, comment, has_rewrite, dpo_eligible, ineligible_reason,
+                    sample_json, data["sample_sha"], dream_status, dream_run_id, attribution,
+                    new_rev, now, existing["id"],
+                ),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM annotations WHERE id=?", (existing["id"],)).fetchone()
+        return self._annotation_row(row) if row else None
+
     def save_draft(
         self,
         draft_id: str,
@@ -685,18 +780,36 @@ class Store:
         sample: dict[str, Any],
         last_customer_id: int | None,
         meta: dict[str, Any] | None = None,
+        *,
+        tool_trace: list[dict[str, Any]] | None = None,
+        pending_actions: list[dict[str, Any]] | None = None,
+        turn_id: str | None = None,
+        supersede_open: bool = True,
     ) -> dict:
         now = time.time()
         expire_before = now - 7 * 86400
         with self._lock:
             self._db.execute("DELETE FROM ai_drafts WHERE consumed_at IS NULL AND created_at<?", (expire_before,))
+            if supersede_open:
+                self._db.execute(
+                    "UPDATE ai_drafts SET status='superseded', consumed_at=?, updated_at=? "
+                    "WHERE contact_id=? AND consumed_at IS NULL AND status='open'",
+                    (now, now, contact_id),
+                )
             self._db.execute(
-                "INSERT INTO ai_drafts(id, contact_id, text, sample, last_customer_id, meta, created_at) VALUES (?,?,?,?,?,?,?)",
+                """INSERT INTO ai_drafts(
+                    id, contact_id, text, sample, last_customer_id, meta,
+                    status, tool_trace, pending_actions, turn_id, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,'open',?,?,?,?,?)""",
                 (
                     draft_id, contact_id, text,
                     json.dumps(sample, ensure_ascii=False),
                     last_customer_id,
                     json.dumps(meta or {}, ensure_ascii=False),
+                    json.dumps(tool_trace or [], ensure_ascii=False),
+                    json.dumps(pending_actions or [], ensure_ascii=False),
+                    turn_id,
+                    now,
                     now,
                 ),
             )
@@ -709,12 +822,29 @@ class Store:
             row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
         return self._draft_row(row) if row else None
 
-    def consume_draft(self, draft_id: str, contact_id: str) -> dict | None:
+    def active_draft(self, contact_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL AND status='open' "
+                "ORDER BY created_at DESC LIMIT 1",
+                (contact_id,),
+            ).fetchone()
+        return self._draft_row(row) if row else None
+
+    def active_draft_contact_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT DISTINCT contact_id FROM ai_drafts WHERE consumed_at IS NULL AND status='open'"
+            ).fetchall()
+        return {str(r[0]) for r in rows}
+
+    def consume_draft(self, draft_id: str, contact_id: str, *, status: str = "sent") -> dict | None:
         now = time.time()
         with self._lock:
             cur = self._db.execute(
-                "UPDATE ai_drafts SET consumed_at=? WHERE id=? AND contact_id=? AND consumed_at IS NULL",
-                (now, draft_id, contact_id),
+                "UPDATE ai_drafts SET consumed_at=?, status=?, updated_at=? "
+                "WHERE id=? AND contact_id=? AND consumed_at IS NULL AND status='open'",
+                (now, status, now, draft_id, contact_id),
             )
             if cur.rowcount != 1:
                 self._db.commit()
@@ -723,11 +853,18 @@ class Store:
             row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
         return self._draft_row(row) if row else None
 
+    def discard_draft(self, draft_id: str, contact_id: str) -> dict | None:
+        return self.consume_draft(draft_id, contact_id, status="discarded")
+
     @staticmethod
     def _draft_row(row: sqlite3.Row) -> dict:
         d = dict(row)
         d["sample"] = json.loads(d.get("sample") or "{}")
         d["meta"] = json.loads(d.get("meta") or "{}")
+        d["tool_trace"] = json.loads(d.get("tool_trace") or "[]")
+        d["pending_actions"] = json.loads(d.get("pending_actions") or "[]")
+        d["status"] = d.get("status") or ("sent" if d.get("consumed_at") else "open")
+        d["updated_at"] = d.get("updated_at") or d.get("created_at")
         return d
 
     # ---- Dreaming 运行与提案 ----

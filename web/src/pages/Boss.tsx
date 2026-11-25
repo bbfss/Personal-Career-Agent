@@ -9,8 +9,8 @@ const STAGES = ["新线索", "沟通中", "已推荐岗位", "待面试", "已�
 const DONE_STAGES = new Set(["不合适", "流失"]);
 const WINDOW_SEC = 48 * 3600;
 
-const needsBoss = (c: ConversationItem) => c.status === "human" || c.open_handoff;
-const aiThinking = (c: ConversationItem) => c.status === "bot" && c.last_role === "customer";
+const needsBoss = (c: ConversationItem) => c.status === "human" || c.open_handoff || !!c.has_draft;
+const aiThinking = (c: ConversationItem) => (c.status === "bot" || c.status === "draft") && c.last_role === "customer" && !c.has_draft;
 
 function useGroups() {
   const convs = useConvStore((s) => s.convs);
@@ -20,7 +20,7 @@ function useGroups() {
       loaded: convs !== null,
       all,
       need: all.filter((c) => c.status !== "resolved" && needsBoss(c)),
-      working: all.filter((c) => c.status === "bot" && !c.open_handoff),
+      working: all.filter((c) => (c.status === "bot" || c.status === "draft") && !c.open_handoff && !c.has_draft),
       settled: all.filter((c) => c.status === "resolved"),
     };
   }, [convs]);
@@ -84,7 +84,7 @@ function BossList({ view, g, nameOf, alerts }: { view: string; g: ReturnType<typ
 
         <Section title="需要你" count={g.need.length} tone="warn">
           {g.need.map((c) => <Row key={c.contact_id} c={c} icon={<Hand className="h-3.5 w-3.5 text-warn" aria-hidden />}
-            sub={c.open_handoff ? "转人工" : "人工处理中"} subTone="warn" />)}
+            sub={c.open_handoff ? "转人工" : c.has_draft ? "草稿待发" : "人工处理中"} subTone="warn" />)}
           {g.loaded && !g.need.length && <p className="px-2.5 py-1.5 text-2xs text-faint">暂无</p>}
         </Section>
 
@@ -223,8 +223,10 @@ function AlertCard({ a, onAck }: { a: BossAlert; onAck: (id: number) => void }) 
 type Situation = { key: "need" | "human" | "ai" | "wait" | "done"; label: string; pill: string };
 function situation(r: BoardRow): Situation {
   if (r.open_handoff) return { key: "need", label: "需要接手", pill: "pill-warn" };
+  if (r.has_draft) return { key: "need", label: "草稿待审", pill: "pill-blue" };
   if (r.status === "human") return { key: "human", label: "人工处理中", pill: "pill-gray" };
   if (r.status === "resolved") return { key: "done", label: "已解决", pill: "pill-ok" };
+  if (r.status === "draft") return { key: "wait", label: "草稿模式", pill: "pill-blue" };
   if (r.last_role === "customer") return { key: "ai", label: "AI 回复中", pill: "pill-blue" };
   return { key: "wait", label: "等骑手回复", pill: "pill-gray" };
 }
@@ -275,7 +277,7 @@ function Board({ agents, nameOf }: { agents?: AgentSummary[]; nameOf: (c: Conver
         && (!kw || `${r.name} ${JSON.stringify(r.meta)}`.toLowerCase().includes(kw)))
       .sort((a, b) => ORDER[a.s.key] - ORDER[b.s.key] || b.r.updated_at - a.r.updated_at);
   }, [data, filter, agent, q]);
-  const need = data?.rows.filter((r) => r.status !== "resolved" && (r.open_handoff || r.status === "human")).length ?? 0;
+  const need = data?.rows.filter((r) => r.status !== "resolved" && (r.open_handoff || r.status === "human" || r.has_draft)).length ?? 0;
   const cols: Col[] = [
     { key: "sit", label: "状况", icon: CircleDot, w: 116, cell: (r) => { const s = situation(r); return <Pill text={s.label} tone={s.pill} />; } },
     { key: "note", label: "说明", icon: AlignLeft, w: 300, title: (r) => r.handoff?.reason ?? r.last_text,
@@ -365,7 +367,7 @@ function StatusPanel({ all, agents }: { all: ConversationItem[]; agents?: AgentS
                 <span className="block truncate text-[13px]">{a.name}</span>
                 {a.persona_name && a.persona_name !== a.name && <span className="block truncate text-2xs text-faint">{a.persona_name}</span>}
               </span>
-              {a.enabled ? <span className="text-right text-2xs tabular-nums text-muted">接待 {per(a.id, (c) => c.status === "bot")}
+              {a.enabled ? <span className="text-right text-2xs tabular-nums text-muted">接待 {per(a.id, (c) => c.status === "bot" || c.status === "draft")}
                 {human > 0 && <span className="block text-warn">需要你 {human}</span>}</span>
                 : <span className="text-2xs text-faint">已停用</span>}
             </a>;

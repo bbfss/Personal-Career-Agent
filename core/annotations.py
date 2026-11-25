@@ -26,6 +26,7 @@ DPO_FORMATS = ("trl", "llamafactory", "mlx")
 DPO_SPLITS = ("all", "train", "eval")
 DPO_SYSTEMS = ("sft", "none")
 ANNOTATION_SOURCES = ("selection", "message", "draft_edit")
+DPO_SOURCE_FILTERS = (*ANNOTATION_SOURCES, "review")
 _META_KEYS = ("agent_id", "persona_id", "persona_version", "provider", "model", "base_model", "lora", "prompt_sha")
 _WS_RE = re.compile(r"\s+")
 
@@ -507,6 +508,54 @@ def save_annotation(
     )
 
 
+def _normalize_tool_trace(tool_trace: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ev in tool_trace or []:
+        if not isinstance(ev, dict):
+            continue
+        item: dict[str, Any] = {
+            "name": str(ev.get("name") or ""),
+            "arguments": ev.get("arguments") if isinstance(ev.get("arguments"), dict) else {},
+            "ok": bool(ev.get("ok", True)),
+            "result": ev.get("result"),
+        }
+        if ev.get("staged"):
+            item["staged"] = True
+        out.append(item)
+    return out
+
+
+def format_public_draft(store: Store, draft: dict[str, Any]) -> dict[str, Any]:
+    """格式化返回给前端和 SSE 的待审批实时草稿对象（外接工具参数脱敏）。"""
+    cid = str(draft["contact_id"])
+    latest_customer_id = store.latest_customer_message_id(cid)
+    actions = [
+        {
+            "id": str(a.get("id") or ""),
+            "name": str(a.get("name") or ""),
+            "arguments": {} if a.get("private") else (a.get("arguments") if isinstance(a.get("arguments"), dict) else {}),
+            "writes": True,
+        }
+        for a in (draft.get("pending_actions") or [])
+        if isinstance(a, dict) and a.get("name")
+    ]
+    return {
+        "id": draft["id"],
+        "contact_id": cid,
+        "text": draft["text"],
+        "bubbles": split_bubbles(draft["text"]),
+        "tool_trace": draft.get("tool_trace") or [],
+        "pending_actions": actions,
+        "turn_id": draft.get("turn_id"),
+        "status": draft.get("status") or "open",
+        "last_customer_id": draft.get("last_customer_id"),
+        "stale": draft.get("last_customer_id") != latest_customer_id,
+        "meta": draft.get("meta") or {},
+        "created_at": draft["created_at"],
+        "updated_at": draft.get("updated_at") or draft["created_at"],
+    }
+
+
 def create_draft(
     store: Store,
     ws: Any,
@@ -514,24 +563,31 @@ def create_draft(
     text: str,
     *,
     meta: dict[str, Any] | None = None,
+    tool_trace: list[dict[str, Any]] | None = None,
+    pending_actions: list[dict[str, Any]] | None = None,
+    turn_id: str | None = None,
+    supersede_open: bool = True,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """冻结当前上下文并将 AI 帮写底稿写入 ai_drafts。"""
+    """冻结当前上下文与工具轨迹并将 AI 实时草稿写入 ai_drafts。"""
     cleaned = join_bubbles(split_bubbles(text))
-    if not cleaned:
+    actions = [a for a in (pending_actions or []) if isinstance(a, dict) and a.get("name")]
+    if not cleaned and not actions:
         return None
     draft_id = uuid.uuid4().hex[:12]
     all_rows = store.all_messages(contact_id)
     raw_context = build_context(all_rows, limit=CONTEXT_LIMIT)
     last_customer_id = store.latest_customer_message_id(contact_id)
+    norm_trace = _normalize_tool_trace(tool_trace)
 
     redactor = Redactor(
         names=_collect_redact_names(ws, contact_id),
         allow=_collect_redact_allow(ws, config, redact_allow),
     )
     redacted_context = [{"role": m["role"], "content": redactor(m["content"])} for m in raw_context]
-    redacted_rejected = redactor(cleaned)
+    redacted_rejected = redactor(cleaned) if cleaned else ""
+    redacted_tool_trace = _redact_value(redactor, norm_trace)
     frozen_sample = {
         "v": 1,
         "context": redacted_context,
@@ -539,10 +595,21 @@ def create_draft(
         "chosen": None,
         "comment": "",
         "edit_ratio": 0.0,
-        "tool_trace": [],
+        "tool_trace": redacted_tool_trace,
         "redaction": dict(redactor.counts),
     }
-    return store.save_draft(draft_id, contact_id, text, frozen_sample, last_customer_id, meta=meta or {})
+    return store.save_draft(
+        draft_id,
+        contact_id,
+        cleaned,
+        frozen_sample,
+        last_customer_id,
+        meta=meta or {},
+        tool_trace=norm_trace,
+        pending_actions=actions,
+        turn_id=turn_id,
+        supersede_open=supersede_open,
+    )
 
 
 def record_draft_edit(
@@ -552,28 +619,41 @@ def record_draft_edit(
     draft_id: str,
     sent_messages: list[dict[str, Any]] | dict[str, Any],
     *,
+    comment: str = "",
+    draft: dict[str, Any] | None = None,
+    max_edit_ratio: float | None = DRAFT_MAX_EDIT_RATIO,
+    allow_comment_only: bool = False,
+    rejected_actions: list[dict[str, Any]] | None = None,
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """人工编辑 AI 帮写草稿并发送后自动生成 draft_edit 标注（不满足任一条件则静默跳过）。"""
+    """人工审阅/改写实时草稿并发送后自动生成 draft_edit 标注（保留完整 tool_trace 与批注）。"""
     if not draft_id:
         return None
-    draft = store.consume_draft(draft_id, contact_id)
+    if draft is None:
+        draft = store.consume_draft(draft_id, contact_id)
     if draft is None:
         return None
 
-    # 期间有新骑手消息进来则上下文已变，不记录为草稿改写
-    if store.latest_customer_message_id(contact_id) != draft.get("last_customer_id"):
+    # 期间有新骑手消息进来则上下文已变，不记录为 DPO 偏好对（但显式批注仍可留作 Dreaming 参考时走注释）
+    stale = store.latest_customer_message_id(contact_id) != draft.get("last_customer_id")
+    if stale and not allow_comment_only:
         return None
 
     sent_list = sent_messages if isinstance(sent_messages, list) else ([sent_messages] if sent_messages else [])
     sent_texts = [str(m.get("text") or "") for m in sent_list if m and str(m.get("text") or "").strip()]
-    if not sent_texts:
-        return None
 
     raw_rejected = join_bubbles(split_bubbles(draft["text"]))
-    raw_chosen = join_bubbles(sent_texts)
-    if not raw_rejected or not raw_chosen or _compact_ws(raw_chosen) == _compact_ws(raw_rejected):
+    raw_chosen = join_bubbles(sent_texts) if sent_texts else ""
+    user_comment = str(comment or "").strip()
+    rej_names = [str(a.get("name") or "").strip() for a in (rejected_actions or []) if isinstance(a, dict) and a.get("name")]
+    comment_parts = [p for p in (user_comment, (f"已取消待执行操作：{'、'.join(rej_names)}" if rej_names else "")) if p]
+    combined_comment = "\n".join(comment_parts)
+
+    text_changed = bool(raw_rejected and raw_chosen and _compact_ws(raw_chosen) != _compact_ws(raw_rejected))
+    if stale:
+        text_changed = False
+    if not text_changed and not (allow_comment_only and combined_comment):
         return None
 
     base_sample = draft.get("sample") or {}
@@ -584,52 +664,68 @@ def record_draft_edit(
         names=_collect_redact_names(ws, contact_id),
         allow=_collect_redact_allow(ws, config, redact_allow),
     )
-    redacted_chosen = redactor(raw_chosen)
-    if _compact_ws(redacted_chosen) == _compact_ws(redacted_rejected):
-        return None
+    redacted_chosen = redactor(raw_chosen) if text_changed else None
+    redacted_comment = redactor(combined_comment) if combined_comment else ""
+    if redacted_chosen is not None and _compact_ws(redacted_chosen) == _compact_ws(redacted_rejected):
+        text_changed = False
+        redacted_chosen = None
+        if not (allow_comment_only and redacted_comment):
+            return None
 
-    edit_ratio = normalized_edit_distance(redacted_rejected, redacted_chosen)
-    if edit_ratio > DRAFT_MAX_EDIT_RATIO:
-        return None
+    edit_ratio = normalized_edit_distance(redacted_rejected, redacted_chosen) if redacted_chosen is not None else 0.0
+    if text_changed and max_edit_ratio is not None and edit_ratio > max_edit_ratio:
+        if not (allow_comment_only and redacted_comment):
+            return None
+        text_changed = False
+        redacted_chosen = None
+        edit_ratio = 0.0
 
     has_rewrite, dpo_eligible, ineligible_reason = _evaluate_dpo(
         context=redacted_context,
         raw_rejected=raw_rejected,
-        raw_chosen=raw_chosen,
+        raw_chosen=raw_chosen if text_changed else None,
         redacted_rejected=redacted_rejected,
         redacted_chosen=redacted_chosen,
-        has_rewrite_input=True,
+        has_rewrite_input=text_changed,
     )
-    if not has_rewrite:
+    if not has_rewrite and not (allow_comment_only and redacted_comment):
         return None
 
     merged_redaction = dict(base_sample.get("redaction") or {})
     for k, v in redactor.counts.items():
         merged_redaction[k] = merged_redaction.get(k, 0) + v
 
-    sample = {
+    stored_chosen = redacted_chosen if has_rewrite else None
+    sample: dict[str, Any] = {
         "v": 1,
         "context": redacted_context,
         "rejected": redacted_rejected,
-        "chosen": redacted_chosen,
-        "comment": "",
-        "edit_ratio": edit_ratio,
+        "chosen": stored_chosen,
+        "comment": redacted_comment,
+        "edit_ratio": edit_ratio if has_rewrite else 0.0,
         "tool_trace": list(base_sample.get("tool_trace") or []),
         "redaction": merged_redaction,
     }
-    sha = _sample_sha(redacted_context, redacted_chosen, redacted_rejected, "")
+    if rej_names:
+        sample["rejected_actions"] = rej_names
+    sha = _sample_sha(redacted_context, stored_chosen, redacted_rejected, redacted_comment)
     draft_meta = draft.get("meta") or {}
     meta_fields = {k: draft_meta.get(k) for k in _META_KEYS}
 
+    edits_payload = (
+        [{"message_id": None, "bubbles": sent_texts, "comment": None}]
+        if has_rewrite and sent_texts
+        else []
+    )
     return store.upsert_annotation(
         {
             "contact_id": contact_id,
             "turn_key": f"draft:{draft_id}",
             "message_ids": [int(m["id"]) for m in sent_list if m and m.get("id") is not None],
             "source": "draft_edit",
-            "edits": [{"message_id": None, "bubbles": sent_texts, "comment": None}],
-            "comment": "",
-            "has_rewrite": True,
+            "edits": edits_payload,
+            "comment": combined_comment,
+            "has_rewrite": has_rewrite,
             "dpo_eligible": dpo_eligible,
             "ineligible_reason": ineligible_reason,
             "sample": sample,
@@ -637,6 +733,159 @@ def record_draft_edit(
             **meta_fields,
         }
     )
+
+
+def record_draft_discard(
+    store: Store,
+    ws: Any,
+    contact_id: str,
+    draft: dict[str, Any],
+    *,
+    comment: str = "",
+    redact_allow: Iterable[str] = (),
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """丢弃实时草稿时若人工填写了原因批注，生成仅批注 draft_edit 记录供 Dreaming 归因。"""
+    clean_comment = str(comment or "").strip()
+    if not clean_comment:
+        return None
+    base_sample = draft.get("sample") or {}
+    redacted_context = list(base_sample.get("context") or [])
+    redacted_rejected = str(base_sample.get("rejected") or "")
+    redactor = Redactor(
+        names=_collect_redact_names(ws, contact_id),
+        allow=_collect_redact_allow(ws, config, redact_allow),
+    )
+    redacted_comment = redactor(clean_comment)
+    merged_redaction = dict(base_sample.get("redaction") or {})
+    for k, v in redactor.counts.items():
+        merged_redaction[k] = merged_redaction.get(k, 0) + v
+    sample = {
+        "v": 1,
+        "context": redacted_context,
+        "rejected": redacted_rejected,
+        "chosen": None,
+        "comment": redacted_comment,
+        "edit_ratio": 0.0,
+        "tool_trace": list(base_sample.get("tool_trace") or []),
+        "redaction": merged_redaction,
+        "discarded": True,
+    }
+    sha = _sample_sha(redacted_context, None, redacted_rejected, redacted_comment)
+    draft_meta = draft.get("meta") or {}
+    meta_fields = {k: draft_meta.get(k) for k in _META_KEYS}
+    return store.upsert_annotation(
+        {
+            "contact_id": contact_id,
+            "turn_key": f"draft:{draft['id']}",
+            "message_ids": [],
+            "source": "draft_edit",
+            "edits": [],
+            "comment": clean_comment,
+            "has_rewrite": False,
+            "dpo_eligible": False,
+            "ineligible_reason": "no_rewrite",
+            "sample": sample,
+            "sample_sha": sha,
+            **meta_fields,
+        }
+    )
+
+
+def update_annotation_feedback(
+    store: Store,
+    ws: Any,
+    annotation_id: int,
+    *,
+    comment: str | None = None,
+    chosen_bubbles: list[str] | None = None,
+    expected_revision: int | None = None,
+    redact_allow: Iterable[str] = (),
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """复盘编辑已有标注（尤其是实时草稿 draft_edit 的批注与改写定稿），重新脱敏并重置 Dreaming 状态。"""
+    existing = store.annotation(annotation_id)
+    if existing is None:
+        raise AnnotationNotFoundError(f"标注不存在：{annotation_id}")
+    cid = existing["contact_id"]
+    base_sample = dict(existing.get("sample") or {})
+    redacted_context = list(base_sample.get("context") or [])
+    redacted_rejected = str(base_sample.get("rejected") or "")
+
+    redactor = Redactor(
+        names=_collect_redact_names(ws, cid),
+        allow=_collect_redact_allow(ws, config, redact_allow),
+    )
+
+    next_comment = existing["comment"] if comment is None else str(comment).strip()
+    next_edits = list(existing.get("edits") or [])
+    has_rewrite = bool(existing["has_rewrite"])
+    dpo_eligible = bool(existing["dpo_eligible"])
+    ineligible_reason = existing.get("ineligible_reason")
+    stored_chosen = base_sample.get("chosen")
+    edit_ratio = float(base_sample.get("edit_ratio") or 0.0)
+
+    if chosen_bubbles is not None:
+        if not isinstance(chosen_bubbles, list) or any(not isinstance(b, str) for b in chosen_bubbles):
+            raise AnnotationValidationError("chosen_bubbles 必须是字符串列表")
+        cleaned = [clean_bubble_text(b) for b in chosen_bubbles if clean_bubble_text(b)]
+        if not cleaned:
+            if not next_comment:
+                raise AnnotationValidationError("改写内容与批注不能同时为空")
+            next_edits = []
+            stored_chosen = None
+            has_rewrite = False
+            dpo_eligible = False
+            ineligible_reason = "no_rewrite"
+            edit_ratio = 0.0
+        else:
+            raw_chosen = join_bubbles(cleaned)
+            redacted_chosen = redactor(raw_chosen)
+            has_rewrite, dpo_eligible, ineligible_reason = _evaluate_dpo(
+                context=redacted_context,
+                raw_rejected=redacted_rejected,
+                raw_chosen=raw_chosen,
+                redacted_rejected=redacted_rejected,
+                redacted_chosen=redacted_chosen,
+                has_rewrite_input=True,
+            )
+            if not has_rewrite and not next_comment:
+                raise AnnotationValidationError("改写内容与原文相同且批注为空")
+            stored_chosen = redacted_chosen if has_rewrite else None
+            edit_ratio = normalized_edit_distance(redacted_rejected, stored_chosen) if stored_chosen is not None else 0.0
+            next_edits = [{"message_id": None, "bubbles": cleaned, "comment": None}] if has_rewrite else []
+    elif not has_rewrite and not next_comment:
+        raise AnnotationValidationError("改写内容与批注不能同时为空")
+
+    redacted_comment = redactor(next_comment) if next_comment else ""
+    merged_redaction = dict(base_sample.get("redaction") or {})
+    for k, v in redactor.counts.items():
+        merged_redaction[k] = merged_redaction.get(k, 0) + v
+
+    next_sample = {
+        **base_sample,
+        "chosen": stored_chosen,
+        "comment": redacted_comment,
+        "edit_ratio": edit_ratio,
+        "redaction": merged_redaction,
+    }
+    sha = _sample_sha(redacted_context, stored_chosen, redacted_rejected, redacted_comment)
+    updated = store.update_annotation_by_id(
+        annotation_id,
+        {
+            "edits": next_edits,
+            "comment": next_comment,
+            "has_rewrite": has_rewrite,
+            "dpo_eligible": dpo_eligible,
+            "ineligible_reason": ineligible_reason,
+            "sample": next_sample,
+            "sample_sha": sha,
+        },
+        expected_revision=expected_revision,
+    )
+    if updated is None:
+        raise AnnotationNotFoundError(f"标注不存在：{annotation_id}")
+    return updated
 
 
 # ---- DPO 导出 ----
@@ -682,8 +931,8 @@ def validate_export_params(
     if system_norm not in DPO_SYSTEMS:
         raise AnnotationValidationError(f"system 只能取：{' / '.join(DPO_SYSTEMS)}")
     source_norm = (source or "").strip().lower() or None
-    if source_norm and source_norm not in ANNOTATION_SOURCES:
-        raise AnnotationValidationError(f"source 只能取：{' / '.join(ANNOTATION_SOURCES)}")
+    if source_norm and source_norm not in DPO_SOURCE_FILTERS:
+        raise AnnotationValidationError(f"source 只能取：{' / '.join(DPO_SOURCE_FILTERS)}")
     since_ts = parse_timestamp(since, "since")
     until_ts = parse_timestamp(until, "until")
     return fmt_norm, split_norm, system_norm, source_norm, since_ts, until_ts
@@ -736,9 +985,12 @@ def format_dpo_record(
             "annotation_id": ann["id"],
             "turn_key": ann["turn_key"],
             "source": ann["source"],
+            "stage": "realtime_draft" if ann["source"] == "draft_edit" else "post_hoc_review",
             "split": split_name,
             "sample_sha": ann["sample_sha"],
             "edit_ratio": sample.get("edit_ratio", 0.0),
+            "comment": sample.get("comment") or "",
+            "tool_trace": list(sample.get("tool_trace") or []),
             "contact_hash": hashlib.sha256(str(ann["contact_id"]).encode("utf-8")).hexdigest()[:12],
             "agent_id": ann.get("agent_id"),
             "persona_id": ann.get("persona_id"),
@@ -806,6 +1058,7 @@ __all__ = [
     "ANNOTATION_SOURCES",
     "CONTEXT_LIMIT",
     "DPO_FORMATS",
+    "DPO_SOURCE_FILTERS",
     "DPO_SPLITS",
     "DPO_SYSTEMS",
     "DRAFT_MAX_EDIT_RATIO",
@@ -817,13 +1070,16 @@ __all__ = [
     "build_context",
     "create_draft",
     "format_dpo_record",
+    "format_public_draft",
     "freeze",
     "is_eval_contact",
     "iter_dpo_records",
     "normalized_edit_distance",
     "parse_timestamp",
+    "record_draft_discard",
     "record_draft_edit",
     "resolve_turn",
     "save_annotation",
+    "update_annotation_feedback",
     "validate_export_params",
 ]

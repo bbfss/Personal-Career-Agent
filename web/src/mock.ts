@@ -3,6 +3,7 @@ import {
   ApiError,
   emit,
   installMock,
+  type ActiveDraft,
   type Annotation,
   type AnnotationEdit,
   type Contact,
@@ -49,10 +50,22 @@ type Rec = { meta: Record<string, any>; body: string; status: ConvStatus; unread
 const contacts = new Map<string, Rec>();
 const messages: Message[] = [];
 const mockAnnotations: Annotation[] = [];
-const mockDrafts = new Map<string, { id: string; contact_id: string; text: string; consumed: boolean }>();
+const mockDrafts = new Map<string, ActiveDraft & { consumed: boolean }>();
 let mid = 1;
 let hid = 1;
 let annId = 1;
+
+function activeMockDraft(cid: string): ActiveDraft | null {
+  let latest: (ActiveDraft & { consumed: boolean }) | null = null;
+  for (const d of mockDrafts.values()) {
+    if (d.contact_id === cid && !d.consumed && d.status === "open") {
+      if (!latest || d.created_at >= latest.created_at) latest = d;
+    }
+  }
+  if (!latest) return null;
+  const { consumed: _c, ...pub } = latest;
+  return structuredClone(pub);
+}
 
 function convRow(id: string, c: Rec) {
   const last = [...messages].reverse().find((x) => x.contact_id === id && x.kind !== "event");
@@ -69,6 +82,7 @@ function convRow(id: string, c: Rec) {
     last_role: last?.role ?? null,
     last_kind: last?.kind ?? null,
     open_handoff: c.handoffs.length > 0,
+    has_draft: activeMockDraft(id) !== null,
     tags: c.meta.tags,
   };
 }
@@ -92,7 +106,7 @@ function msg(cid: string, role: Message["role"], text: string, ago: number, kind
 addContact({ id: "c001", name: "王师傅", phone: "13812345678", channel: "wechat", stage: "沟通中", city: "杭州", district: "上城区", address: "杭州市上城区近江家园", age: 32, has_ebike: true, health_cert: true, experience: "美团众包 2 年", intended_job: "专送全职", shift: "全职", next_followup: "2026-11-23", interview_at: "2026-11-23 10:00", interview_location: "上城望江站", tags: ["有经验", "急招"] }, "bot", 2);
 addContact({ id: "c002", name: "李娜", phone: "13900001111", channel: "web", stage: "待面试", city: "杭州", district: "西湖区", address: "西湖区文三路 478 号", age: 27, has_ebike: false, health_cert: true, experience: "无", intended_job: "兼职晚班", shift: "晚班", tags: ["学生"] }, "human", 1);
 addContact({ id: "c003", name: "陈小刚", phone: "13755556666", channel: "feishu", stage: "新线索", city: "杭州", district: "拱墅区", address: "拱墅区和睦新村", age: 41, has_ebike: true, health_cert: false, experience: "饿了么蜂鸟 半年", intended_job: "", shift: "不限" }, "human", 3);
-addContact({ id: "c004", name: "赵磊", phone: "18600002222", channel: "qq", stage: "已推荐岗位", city: "杭州", district: "滨江区", address: "滨江区长河街道", age: 24, has_ebike: true, health_cert: true, experience: "闪送 1 年", intended_job: "专送早班", shift: "早班" }, "bot");
+addContact({ id: "c004", name: "赵磊", phone: "18600002222", channel: "qq", stage: "已推荐岗位", city: "杭州", district: "滨江区", address: "滨江区长河街道", age: 24, has_ebike: true, health_cert: true, experience: "闪送 1 年", intended_job: "专送早班", shift: "早班" }, "draft");
 addContact({ id: "c005", name: "周敏", phone: "15000003333", channel: "wechat", stage: "已入职", city: "杭州", district: "萧山区", address: "萧山区市心中路", age: 35, has_ebike: true, health_cert: true, experience: "3 年", intended_job: "站点骑手", shift: "全职", tags: ["已入职"] }, "resolved");
 addContact({ id: "c006", name: "Kevin", phone: "", channel: "web", stage: "流失", city: "上海", district: "徐汇区", address: "", age: 29, experience: "", shift: "兼职" }, "resolved");
 addContact({ id: "c007", name: "孙大伟", phone: "13600004444", channel: "wechat", stage: "沟通中", city: "杭州", district: "余杭区", address: "余杭区未来科技城", age: 30, has_ebike: false, health_cert: false, experience: "外卖 3 个月", shift: "兼职" }, "bot");
@@ -137,6 +151,27 @@ msg("c007", "agent", "健康证需要入职前办好，余杭区疾控中心当�
 
 for (const [id, c] of contacts) c.updated_at = Math.max(0, ...messages.filter((x) => x.contact_id === id).map((x) => x.created_at));
 contacts.get("c003")!.handoffs.push({ id: hid++, reason: "询问预支工资，超出 AI 可承诺范围", urgency: "high", created_at: T - 1490 });
+mockDrafts.set("d-demo-c004", {
+  id: "d-demo-c004",
+  contact_id: "c004",
+  text: "早班 6:30 到站，自带车可以直接上岗，不用租。<sep>明天上午 10 点方便来站点聊一下吗？",
+  bubbles: ["早班 6:30 到站，自带车可以直接上岗，不用租。", "明天上午 10 点方便来站点聊一下吗？"],
+  tool_trace: [
+    { name: "check_job_available", arguments: { city: "杭州", near: "滨江区长河街道" }, ok: true, result: "近江 早班专送：剩 4 个名额" },
+    { name: "update_rider_profile", arguments: { stage: "待面试" }, ok: true, result: "已暂存待人工确认后执行", staged: true },
+  ],
+  pending_actions: [
+    { id: "act-demo-1", name: "update_rider_profile", arguments: { stage: "待面试" }, writes: true },
+  ],
+  turn_id: "turn-demo-c004",
+  status: "open",
+  last_customer_id: messages.filter((x) => x.contact_id === "c004" && x.role === "customer").slice(-1)[0]?.id ?? null,
+  stale: false,
+  meta: { agent_id: "followup", persona_id: "followup", persona_version: "v0", model: "qwen-plus" },
+  created_at: T - 120,
+  updated_at: T - 120,
+  consumed: false,
+});
 
 const jobs: Job[] = [
   { id: "hz-sc-01", title: "上城望江站 专送全职", company: "美团专送 · 望江站", city: "杭州", district: "上城区", address: "上城区望江东路 128 号", location: "120.196,30.236", salary: "8000–12000 元/月", headcount: 10, filled: 7, remaining: 3, status: "open", requirements: ["18–50 岁", "健康证", "熟悉周边路况"], tags: ["无押金", "包住"], updated: "2026-11-19", body: "## 岗位说明\n\n- 每天 10 小时，月休 4 天\n- 单价 6.5 元起，冲单奖励另计\n\n## 福利\n\n- 提供宿舍（4 人间）\n- 意外险站点承担" },
@@ -290,6 +325,7 @@ function contactOut(id: string): Contact {
     schema,
     conversation: { contact_id: id, agent_id: assigned(id), channel: c.meta.channel, status: c.status, unread: c.unread, updated_at: c.updated_at },
     handoffs: c.handoffs,
+    active_draft: activeMockDraft(id),
     started_at: messages.find((m) => m.contact_id === id)?.created_at ?? null,
     last_ai: [...messages].reverse().find((m) => m.contact_id === id && m.role === "agent")?.meta ?? null,
   };
@@ -307,10 +343,49 @@ function push(m: Omit<Message, "id" | "created_at">) {
   return full;
 }
 
+function createMockDraft(cid: string, text = "您好！已查到附近在招岗位，不收押金，自带车可直接跑。<sep>明天上午方便到站聊聊吗？"): ActiveDraft {
+  for (const d of mockDrafts.values()) {
+    if (d.contact_id === cid && !d.consumed && d.status === "open") {
+      d.consumed = true;
+      d.status = "superseded";
+    }
+  }
+  const draftId = `d-${crypto.randomUUID().slice(0, 8)}`;
+  const ts = now();
+  const bubbles = text.split("<sep>").map((s) => s.trim()).filter(Boolean);
+  const entry: ActiveDraft & { consumed: boolean } = {
+    id: draftId,
+    contact_id: cid,
+    text: bubbles.join("<sep>"),
+    bubbles,
+    tool_trace: [
+      { name: "check_job_available", arguments: { city: contacts.get(cid)?.meta.city ?? "杭州" }, ok: true, result: "找到 2 个在招岗位" },
+    ],
+    pending_actions: [],
+    turn_id: `turn-${draftId}`,
+    status: "open",
+    last_customer_id: messages.filter((x) => x.contact_id === cid && x.role === "customer").slice(-1)[0]?.id ?? null,
+    stale: false,
+    meta: { agent_id: assigned(cid), persona_id: assigned(cid), persona_version: "v0", model: "Qwen3-8B" },
+    created_at: ts,
+    updated_at: ts,
+    consumed: false,
+  };
+  mockDrafts.set(draftId, entry);
+  const { consumed: _c, ...pub } = entry;
+  emit({ type: "draft", contact_id: cid, draft: structuredClone(pub) });
+  return structuredClone(pub);
+}
+
 function aiReply(cid: string, delay = 900) {
   setTimeout(() => {
     const c = contacts.get(cid);
-    if (!c || c.status !== "bot") return;
+    if (!c) return;
+    if (c.status === "draft") {
+      createMockDraft(cid, "收到～刚帮您查了下附近站点还有名额。<sep>您平时方便什么时候来面试？");
+      return;
+    }
+    if (c.status !== "bot") return;
     push({ contact_id: cid, role: "agent", kind: "text", text: "收到～我查一下离您最近的在招岗位，稍等。", meta: {} });
   }, delay);
 }
@@ -1082,6 +1157,30 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     emit({ type: "annotation", contact_id: cid, annotation: structuredClone(created) });
     return structuredClone(created);
   }
+  if ((m = p.match(/^\/api\/annotations\/(\d+)$/)) && method === "PATCH") {
+    const aid = Number(m[1]);
+    const item = mockAnnotations.find((a) => a.id === aid && !a.deleted_at);
+    if (!item) throw new ApiError(404, "标注不存在");
+    if (body.revision !== undefined && body.revision !== null && item.revision !== body.revision) {
+      throw new ApiError(409, "标注已被更新，请刷新后重试");
+    }
+    if (body.comment !== undefined) {
+      item.comment = String(body.comment || "").trim();
+      item.sample.comment = item.comment;
+    }
+    if (Array.isArray(body.chosen_bubbles)) {
+      const cleaned = body.chosen_bubbles.map((s: unknown) => String(s || "").trim()).filter(Boolean);
+      item.edits = cleaned.length ? [{ message_id: null, bubbles: cleaned, comment: null }] : [];
+      item.sample.chosen = cleaned.length ? cleaned.join("<sep>") : null;
+      item.has_rewrite = cleaned.length > 0;
+      item.dpo_eligible = item.has_rewrite;
+    }
+    item.revision++;
+    item.dream_status = "pending";
+    item.updated_at = now();
+    emit({ type: "annotation", contact_id: item.contact_id, annotation: structuredClone(item) });
+    return structuredClone(item);
+  }
   if ((m = p.match(/^\/api\/annotations\/(\d+)$/)) && method === "DELETE") {
     const aid = Number(m[1]);
     const item = mockAnnotations.find((a) => a.id === aid && !a.deleted_at);
@@ -1090,13 +1189,78 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     emit({ type: "annotation", contact_id: item.contact_id, deleted: aid });
     return null;
   }
-  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/agent\/draft$/))) {
-    await wait(500);
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/draft$/)) && method === "GET") {
     const cid = decodeURIComponent(m[1]);
-    const draft = "您好！这边预支工资需要站长审批，我已经帮您转给站长，稍后会有专人联系您，请保持电话畅通。";
-    const draftId = `d-${crypto.randomUUID().slice(0, 8)}`;
-    mockDrafts.set(draftId, { id: draftId, contact_id: cid, text: draft, consumed: false });
-    return { draft, draft_id: draftId };
+    return { draft: activeMockDraft(cid) };
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/drafts\/([^/]+)\/send$/)) && method === "POST") {
+    const cid = decodeURIComponent(m[1]);
+    const did = decodeURIComponent(m[2]);
+    const d = mockDrafts.get(did);
+    if (!d || d.consumed || d.contact_id !== cid) throw new ApiError(404, "草稿不存在或已处理");
+    d.consumed = true;
+    d.status = "sent";
+    const bubbles: string[] = Array.isArray(body.bubbles)
+      ? body.bubbles.map((s: unknown) => String(s || "").trim()).filter(Boolean)
+      : String(body.text || "").split(/<sep>|\n+/).map((s) => s.trim()).filter(Boolean);
+    const comment = String(body.comment || "").trim();
+    const chosen = bubbles.join("<sep>");
+    const edited = chosen.replace(/\s+/g, "") !== d.text.replace(/\s+/g, "");
+    const modified = edited || !!comment;
+    const sent = bubbles.map((t) => push({ contact_id: cid, role: modified ? "human" : "agent", kind: "text", text: t, meta: modified ? { draft_id: did, from_draft: true, edited } : { draft_id: did, approved_by: "human" } }));
+    let ann: Annotation | null = null;
+    if (modified) {
+      const ts = now();
+      ann = {
+        id: annId++,
+        contact_id: cid,
+        turn_key: `draft:${did}`,
+        message_ids: sent.map((x) => x.id),
+        source: "draft_edit",
+        edits: edited ? [{ message_id: null, bubbles, comment: null }] : [],
+        comment,
+        has_rewrite: edited,
+        dpo_eligible: edited,
+        ineligible_reason: edited ? null : "no_rewrite",
+        sample: { v: 1, context: [], rejected: d.text, chosen: edited ? chosen : null, comment, edit_ratio: edited ? 0.35 : 0, tool_trace: d.tool_trace, redaction: {} },
+        sample_sha: `mock-${did}`,
+        agent_id: assigned(cid),
+        persona_id: assigned(cid),
+        persona_version: "v0",
+        provider: "local",
+        model: "Qwen3-8B",
+        base_model: "Qwen3-8B",
+        lora: null,
+        prompt_sha: "mock00000000",
+        dream_status: "pending",
+        dream_run_id: null,
+        attribution: null,
+        revision: 1,
+        created_at: ts,
+        updated_at: ts,
+        deleted_at: null,
+      };
+      mockAnnotations.push(ann);
+      emit({ type: "annotation", contact_id: cid, annotation: structuredClone(ann) });
+    }
+    emit({ type: "draft", contact_id: cid, draft: null, cleared_id: did });
+    return { messages: sent, action_results: [], annotation: ann ? structuredClone(ann) : null };
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/drafts\/([^/]+)\/discard$/)) && method === "POST") {
+    const cid = decodeURIComponent(m[1]);
+    const did = decodeURIComponent(m[2]);
+    const d = mockDrafts.get(did);
+    if (!d || d.consumed || d.contact_id !== cid) throw new ApiError(404, "草稿不存在或已处理");
+    d.consumed = true;
+    d.status = "discarded";
+    emit({ type: "draft", contact_id: cid, draft: null, cleared_id: did });
+    return { ok: true, annotation: null };
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/agent\/draft$/))) {
+    await wait(350);
+    const cid = decodeURIComponent(m[1]);
+    const pub = createMockDraft(cid, "您好！这边预支工资需要站长审批，我已经帮您转给站长，稍后会有专人联系您，请保持电话畅通。");
+    return { draft: pub.text, draft_id: pub.id, draft_obj: pub, tool_trace: pub.tool_trace, pending_actions: pub.pending_actions };
   }
   if (p === "/api/inbound") {
     let id = body.contact_id;

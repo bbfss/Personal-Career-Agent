@@ -23,6 +23,7 @@ import {
   type AnnotationEdit,
   type AnnotationSpanEdit,
   type DpoFormat,
+  type DpoSourceFilter,
   type Message,
 } from "../core";
 import { cx, errText, Spinner } from "../ui";
@@ -42,8 +43,8 @@ function highlightApi(): { Ctor: HighlightCtor; registry: HighlightRegistry } | 
 
 export const supportsHighlightApi = () => highlightApi() !== null;
 
-function bubbleEl(root: HTMLElement | null, mid: number): HTMLElement | null {
-  return root?.querySelector<HTMLElement>(`[data-mid="${mid}"][data-role="agent"]`) ?? null;
+function bubbleEl(root: HTMLElement | null, mid: number, anyRole = false): HTMLElement | null {
+  return root?.querySelector<HTMLElement>(anyRole ? `[data-mid="${mid}"]` : `[data-mid="${mid}"][data-role="agent"]`) ?? null;
 }
 
 function firstTextNode(el: HTMLElement | null): Text | null {
@@ -201,12 +202,27 @@ export function useAnnotations(cid: string) {
     [cid],
   );
 
+  const patch = useCallback(
+    async (aid: number, body: { comment?: string; chosen_bubbles?: string[]; revision?: number }) => {
+      const saved = await api.patchAnnotation(aid, body);
+      setList((prev) => {
+        const idx = prev.findIndex((a) => a.id === saved.id || a.turn_key === saved.turn_key);
+        if (idx < 0) return [...prev, saved];
+        const copy = [...prev];
+        copy[idx] = saved;
+        return copy;
+      });
+      return saved;
+    },
+    [],
+  );
+
   const remove = useCallback(async (aid: number) => {
     await api.deleteAnnotation(aid);
     setList((prev) => prev.filter((a) => a.id !== aid));
   }, []);
 
-  return { list, byMessageId, reload, save, remove };
+  return { list, byMessageId, reload, save, patch, remove };
 }
 
 // ---------------------------------------------------------------- 选区与点击高亮 Hook：useBubbleSelection
@@ -224,6 +240,12 @@ export type AnnotationAnchor =
   | {
       mode: "turn";
       mid: number;
+      fallbackRect?: DOMRect;
+    }
+  | {
+      mode: "draft_edit";
+      mid: number;
+      annotationId: number;
       fallbackRect?: DOMRect;
     };
 
@@ -529,6 +551,7 @@ export function AnnotationPopover({
   aiPending,
   mobile,
   onSave,
+  onPatch,
   onDelete,
   onReload,
   onClose,
@@ -540,6 +563,7 @@ export function AnnotationPopover({
   aiPending: boolean;
   mobile: boolean;
   onSave: (mid: number, body: { edits: AnnotationEdit[]; comment: string; revision?: number }) => Promise<Annotation>;
+  onPatch?: (aid: number, body: { comment?: string; chosen_bubbles?: string[]; revision?: number }) => Promise<Annotation>;
   onDelete: (aid: number) => Promise<void>;
   onReload: () => Promise<void>;
   onClose: () => void;
@@ -550,7 +574,7 @@ export function AnnotationPopover({
   const [err, setErr] = useState<string | null>(null);
 
   const turn = useMemo(
-    () => (anchor ? resolveTurnBubbles(msgs, anchor.mid) : { turnKey: "", bubbles: [] }),
+    () => (anchor && anchor.mode !== "draft_edit" ? resolveTurnBubbles(msgs, anchor.mid) : { turnKey: "", bubbles: [] }),
     [anchor, msgs],
   );
   const latestAgentId = useMemo(() => {
@@ -559,7 +583,7 @@ export function AnnotationPopover({
     }
     return null;
   }, [msgs]);
-  const turnBusy = aiPending && turn.bubbles.some((b) => b.id === latestAgentId);
+  const turnBusy = anchor?.mode !== "draft_edit" && aiPending && turn.bubbles.some((b) => b.id === latestAgentId);
 
   const liveExistingEdit = useMemo(() => {
     if (!anchor || anchor.mode !== "span") return undefined;
@@ -573,6 +597,20 @@ export function AnnotationPopover({
   // 初始值与当前草稿
   const initState = useMemo(() => {
     if (!anchor) return { text: "", bubbles: [] as string[], comment: "" };
+    if (anchor.mode === "draft_edit") {
+      const turnEdit = annotation?.edits.find((e) => e.message_id === null);
+      const chosenFromEdit = turnEdit && turnEdit.message_id === null ? [...turnEdit.bubbles] : [];
+      const chosenFromSample = annotation?.sample.chosen
+        ? annotation.sample.chosen.split("<sep>").map((s) => s.trim()).filter(Boolean)
+        : [];
+      const fallbackMsg = msgs.find((m) => m.id === anchor.mid)?.text;
+      const bubbles = chosenFromEdit.length ? chosenFromEdit : chosenFromSample.length ? chosenFromSample : fallbackMsg ? [fallbackMsg] : [""];
+      return {
+        text: "",
+        bubbles,
+        comment: annotation?.comment ?? "",
+      };
+    }
     if (anchor.mode === "span") {
       const ex = liveExistingEdit;
       return {
@@ -587,7 +625,7 @@ export function AnnotationPopover({
       bubbles: applySpanEditsToBubbles(turn.bubbles, annotation),
       comment: annotation?.comment || (turnEdit && turnEdit.message_id === null ? turnEdit.comment ?? "" : ""),
     };
-  }, [anchor, annotation, liveExistingEdit, turn.bubbles]);
+  }, [anchor, annotation, liveExistingEdit, turn.bubbles, msgs]);
 
   const [spanText, setSpanText] = useState(initState.text);
   const [turnBubbles, setTurnBubbles] = useState<string[]>(initState.bubbles);
@@ -596,7 +634,9 @@ export function AnnotationPopover({
   const targetKey = anchor
     ? anchor.mode === "span"
       ? `s:${anchor.mid}:${anchor.start}:${anchor.end}`
-      : `t:${anchor.mid}`
+      : anchor.mode === "draft_edit"
+        ? `d:${anchor.annotationId}`
+        : `t:${anchor.mid}`
     : "";
   const revKey = annotation?.revision ?? 0;
 
@@ -623,7 +663,13 @@ export function AnnotationPopover({
     );
   }, [anchor, spanText, turnBubbles, comment, initState]);
 
-  const origBubbles = useMemo(() => turn.bubbles.map((b) => b.text), [turn.bubbles]);
+  const origBubbles = useMemo(() => {
+    if (anchor?.mode === "draft_edit") {
+      const rej = annotation?.sample.rejected ?? "";
+      return rej ? rej.split("<sep>").map((s) => s.trim()).filter(Boolean) : [];
+    }
+    return turn.bubbles.map((b) => b.text);
+  }, [anchor?.mode, annotation?.sample.rejected, turn.bubbles]);
   const cleanedTurnBubbles = useMemo(() => turnBubbles.map((b) => b.trim()).filter(Boolean), [turnBubbles]);
 
   const hasRewrite = useMemo(() => {
@@ -657,7 +703,8 @@ export function AnnotationPopover({
     }
     const pop = popRef.current;
     if (!pop) return;
-    const contextEl = bubbleEl(threadRef.current, anchor.mid) ?? threadRef.current ?? undefined;
+    const anyRole = anchor.mode === "draft_edit";
+    const contextEl = bubbleEl(threadRef.current, anchor.mid, anyRole) ?? threadRef.current ?? undefined;
     const fallback = anchor.fallbackRect ?? contextEl?.getBoundingClientRect() ?? new DOMRect(16, 16, 0, 0);
 
     const virtualEl: VirtualElement = {
@@ -669,7 +716,7 @@ export function AnnotationPopover({
           const rect = r?.getBoundingClientRect();
           if (rect && (rect.width > 0 || rect.height > 0)) return rect;
         }
-        const b = bubbleEl(root, anchor.mid);
+        const b = bubbleEl(root, anchor.mid, anyRole);
         if (b) return b.getBoundingClientRect();
         return fallback;
       },
@@ -728,7 +775,14 @@ export function AnnotationPopover({
     setErr(null);
     const revision = annotation ? annotation.revision : 0;
     try {
-      if (anchor.mode === "span") {
+      if (anchor.mode === "draft_edit") {
+        if (!annotation || !onPatch) return;
+        await onPatch(annotation.id, {
+          chosen_bubbles: hasRewrite ? cleanedTurnBubbles : [],
+          comment: comment.trim(),
+          revision: annotation.revision,
+        });
+      } else if (anchor.mode === "span") {
         const otherSpans = (annotation?.edits ?? []).filter(
           (e): e is AnnotationSpanEdit =>
             e.message_id !== null &&
@@ -847,8 +901,16 @@ export function AnnotationPopover({
       )}
     >
       <div className="space-y-2.5">
+        {anchor.mode === "draft_edit" && annotation?.sample.rejected && (
+          <div>
+            <span className="mb-1 block text-2xs text-muted">AI 原稿</span>
+            <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-sunken px-2.5 py-1.5 text-[13px] leading-relaxed text-muted">
+              {annotation.sample.rejected.replace(/<sep>/g, "\n")}
+            </p>
+          </div>
+        )}
         <div>
-          <label className="mb-1 block text-2xs text-muted">改成</label>
+          <label className="mb-1 block text-2xs text-muted">{anchor.mode === "draft_edit" ? "改稿定稿" : "改成"}</label>
           {anchor.mode === "span" ? (
             <AutoTextarea
               value={spanText}
@@ -957,6 +1019,12 @@ const DPO_FORMAT_OPTIONS: { value: DpoFormat; label: string }[] = [
   { value: "mlx", label: "MLX" },
 ];
 
+const DPO_SOURCE_OPTIONS: { value: "" | DpoSourceFilter; label: string }[] = [
+  { value: "", label: "全部来源" },
+  { value: "draft_edit", label: "实时草稿" },
+  { value: "review", label: "复盘标注" },
+];
+
 export function DpoExportControl({
   agentId,
   personaId,
@@ -967,13 +1035,15 @@ export function DpoExportControl({
   personaVersion?: string;
 }) {
   const [format, setFormat] = useState<DpoFormat>("trl");
+  const [source, setSource] = useState<"" | DpoSourceFilter>("");
   const url = dpoExportUrl({
     format,
+    ...(source ? { source } : {}),
     ...(agentId ? { agent_id: agentId } : {}),
     ...(personaId ? { persona_id: personaId } : {}),
     ...(personaVersion ? { persona_version: personaVersion } : {}),
   });
-  const filename = `dpo-${agentId || personaId || "all"}-${format}.jsonl`;
+  const filename = `dpo-${agentId || personaId || "all"}-${source || "all"}-${format}.jsonl`;
 
   const onDownload = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (isMock()) {
@@ -996,6 +1066,18 @@ export function DpoExportControl({
 
   return (
     <div className="flex flex-wrap items-center gap-2">
+      <select
+        className="input h-8 w-auto min-w-[104px] py-0 text-[13px]"
+        aria-label="DPO 数据来源"
+        value={source}
+        onChange={(e) => setSource(e.target.value as "" | DpoSourceFilter)}
+      >
+        {DPO_SOURCE_OPTIONS.map((opt) => (
+          <option key={opt.value || "all"} value={opt.value}>
+            {opt.label}
+          </option>
+        ))}
+      </select>
       <select
         className="input h-8 w-auto min-w-[132px] py-0 text-[13px]"
         aria-label="DPO 导出格式"

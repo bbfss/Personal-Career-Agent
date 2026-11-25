@@ -84,9 +84,13 @@ export function startConvStore() {
   onReconnect(reloadSoon);
   onEvent((e) => {
     if (e.type === "message" && e.message.kind === "event") return;
-    if (e.type !== "message" && e.type !== "contact" && e.type !== "conversation" && e.type !== "handoff") return;
+    if (e.type !== "message" && e.type !== "contact" && e.type !== "conversation" && e.type !== "handoff" && e.type !== "draft") return;
     eventRevision++;
     if (state.q) reloadSoon();
+    if (e.type === "draft") {
+      patch(e.contact_id, (c) => ({ ...c, has_draft: Boolean(e.draft) }));
+      return;
+    }
     if (e.type === "handoff") {
       const id = handoffContact(e);
       if (!id) return;
@@ -126,7 +130,7 @@ export function startConvStore() {
 }
 
 export function countConvs(convs: ConversationItem[] | null) {
-  const n: Record<Tab, number> = { bot: 0, human: 0, resolved: 0, all: 0 };
+  const n: Record<Tab, number> = { bot: 0, draft: 0, human: 0, resolved: 0, all: 0 };
   for (const c of convs ?? []) {
     if (c.status !== "human" || c.open_handoff) n[c.status]++;
     n.all++;

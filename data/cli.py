@@ -26,8 +26,8 @@ from pathlib import Path
 from core import dreaming, llm as core_llm
 from core.agent_registry import Staff, next_version, valid_agent_id
 from core.annotations import (
-    ANNOTATION_SOURCES,
     DPO_FORMATS,
+    DPO_SOURCE_FILTERS,
     DPO_SPLITS,
     DPO_SYSTEMS,
     AnnotationValidationError,
@@ -94,7 +94,7 @@ def _main_export_dpo(argv: list[str]) -> int:
     ap.add_argument("--persona-version", help="按人格版本筛选")
     ap.add_argument("--model", help="按模型名筛选")
     ap.add_argument("--lora", help="按 LoRA 名筛选")
-    ap.add_argument("--source", choices=ANNOTATION_SOURCES, help="按标注来源筛选")
+    ap.add_argument("--source", choices=DPO_SOURCE_FILTERS, help="按标注来源筛选（selection/message/draft_edit/review）")
     ap.add_argument("--since", help="起始时间（Unix 时间戳或 ISO 日期时间）")
     ap.add_argument("--until", help="截止时间（Unix 时间戳或 ISO 日期时间）")
     args = ap.parse_args(argv)

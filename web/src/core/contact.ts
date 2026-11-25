@@ -45,6 +45,10 @@ export function useContact(id: string) {
         return;
       }
       if (e.contact_id !== id) return;
+      if (e.type === "draft") {
+        setContact((c) => c && ({ ...c, active_draft: e.draft }));
+        return;
+      }
       if (e.type === "agent_turn") {
         setContact((c) => c && ({ ...c, ai_pending: e.active }));
         soon();

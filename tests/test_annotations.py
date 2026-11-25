@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from core import agent_loop, annotations, llm
+from core import agent_loop, annotations, dreaming, llm
 from core.channels_adapter import build_channels
 from core.server import create_app
 from core.store import Store
@@ -101,7 +101,7 @@ def test_migration_deletes_legacy_notes_and_sets_user_version(tmp_path):
 
     store = Store(db_path)
     try:
-        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 4
         texts = [m["text"] for m in store.messages("c1")]
         assert texts == ["你好", "你好呀"]
         tables = {r[0] for r in store._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -112,7 +112,7 @@ def test_migration_deletes_legacy_notes_and_sets_user_version(tmp_path):
     # 幂等重开
     reopened = Store(db_path)
     try:
-        assert reopened._db.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert reopened._db.execute("PRAGMA user_version").fetchone()[0] == 4
         assert [m["text"] for m in reopened.messages("c1")] == ["你好", "你好呀"]
     finally:
         reopened._db.close()
@@ -642,3 +642,378 @@ def test_revision_optimistic_lock_and_inflight_turn_409(client, monkeypatch):
     assert done_resp.status_code == 200
     assert len(done_resp.json()["message_ids"]) == 2
     assert done_resp.json()["sample"]["chosen"] == "全程不收押金<sep>带身份证就能面试"
+
+
+def test_store_migration_v3_to_v4_ai_drafts(tmp_path):
+    db_path = tmp_path / "v3.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.executescript(
+            """
+            CREATE TABLE conversations (
+              contact_id TEXT PRIMARY KEY, channel TEXT NOT NULL DEFAULT 'web',
+              status TEXT NOT NULL DEFAULT 'bot', unread INTEGER NOT NULL DEFAULT 0,
+              updated_at REAL NOT NULL, agent_id TEXT, prompt_baselines TEXT,
+              compacted_summary TEXT, compacted_until_id INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE messages (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id TEXT NOT NULL,
+              role TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text',
+              text TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT '{}',
+              created_at REAL NOT NULL
+            );
+            CREATE TABLE handoffs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id TEXT NOT NULL,
+              reason TEXT NOT NULL, urgency TEXT NOT NULL DEFAULT 'normal',
+              status TEXT NOT NULL DEFAULT 'open', created_at REAL NOT NULL, resolved_at REAL
+            );
+            CREATE TABLE annotations (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id TEXT NOT NULL,
+              turn_key TEXT NOT NULL, message_ids TEXT NOT NULL, source TEXT NOT NULL,
+              edits TEXT NOT NULL DEFAULT '[]', comment TEXT NOT NULL DEFAULT '',
+              has_rewrite INTEGER NOT NULL DEFAULT 0, dpo_eligible INTEGER NOT NULL DEFAULT 0,
+              ineligible_reason TEXT, sample TEXT NOT NULL, sample_sha TEXT NOT NULL,
+              agent_id TEXT, persona_id TEXT, persona_version TEXT,
+              provider TEXT, model TEXT, base_model TEXT, lora TEXT, prompt_sha TEXT,
+              dream_status TEXT NOT NULL DEFAULT 'pending', dream_run_id INTEGER,
+              attribution TEXT, revision INTEGER NOT NULL DEFAULT 1,
+              created_at REAL NOT NULL, updated_at REAL NOT NULL, deleted_at REAL
+            );
+            CREATE TABLE ai_drafts (
+              id TEXT PRIMARY KEY, contact_id TEXT NOT NULL, text TEXT NOT NULL,
+              sample TEXT NOT NULL, last_customer_id INTEGER, meta TEXT NOT NULL DEFAULT '{}',
+              created_at REAL NOT NULL, consumed_at REAL
+            );
+            CREATE TABLE dream_runs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, persona_id TEXT NOT NULL,
+              base_version TEXT NOT NULL, status TEXT NOT NULL, trigger TEXT NOT NULL,
+              annotation_ids TEXT NOT NULL DEFAULT '[]', counts TEXT NOT NULL DEFAULT '{}',
+              provider TEXT, model TEXT, error TEXT, started_at REAL NOT NULL, finished_at REAL
+            );
+            CREATE TABLE dream_proposals (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL,
+              persona_id TEXT NOT NULL, persona_version TEXT NOT NULL, category TEXT NOT NULL,
+              target TEXT NOT NULL, target_ref TEXT, title TEXT NOT NULL, rationale TEXT NOT NULL,
+              base_sha TEXT, before_text TEXT, after_text TEXT, payload TEXT NOT NULL DEFAULT '{}',
+              applied_patch TEXT, signature TEXT NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0,
+              source_annotation_ids TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'open',
+              decided_at REAL, decision_note TEXT, applied_ref TEXT, reverted_at REAL, revert_note TEXT,
+              boss_notified INTEGER NOT NULL DEFAULT 0, boss_ack_at REAL, created_at REAL NOT NULL
+            );
+            PRAGMA user_version = 3;
+            """
+        )
+        now = time.time()
+        db.execute(
+            "INSERT INTO ai_drafts(id, contact_id, text, sample, last_customer_id, meta, created_at, consumed_at) "
+            "VALUES ('d-open', 'c1', '旧待发草稿', '{}', 1, '{}', ?, NULL)",
+            (now,),
+        )
+        db.execute(
+            "INSERT INTO ai_drafts(id, contact_id, text, sample, last_customer_id, meta, created_at, consumed_at) "
+            "VALUES ('d-sent', 'c2', '旧已发草稿', '{}', 2, '{}', ?, ?)",
+            (now - 10, now - 5),
+        )
+
+    store = Store(db_path)
+    try:
+        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 4
+        active = store.active_draft("c1")
+        assert active is not None and active["id"] == "d-open" and active["status"] == "open"
+        assert active["tool_trace"] == [] and active["pending_actions"] == []
+        sent = store.get_draft("d-sent")
+        assert sent is not None and sent["status"] == "sent"
+        assert store.active_draft_contact_ids() == {"c1"}
+    finally:
+        store._db.close()
+
+
+def test_realtime_draft_mode_unified_pipeline_staging_and_send(client, monkeypatch):
+    S = client.state
+    cid = "demo-r001"
+    monkeypatch.setenv("LLM_BASE_URL", "http://mock/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+
+    # 切到实时草稿模式
+    st = client.post(f"/api/contacts/{cid}/status", json={"status": "draft"})
+    assert st.status_code == 200
+    assert st.json()["conversation"]["status"] == "draft"
+
+    seen_calls: list[dict] = []
+    replies = iter([
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "tc1", "function": {"name": "get_rider_profile", "arguments": "{}"}},
+                {"id": "tc2", "function": {"name": "update_rider_profile", "arguments": '{"updates": {"stage": "待面试"}}'}},
+                {"id": "tc3", "function": {"name": "send_message", "arguments": '{"text": "站点押金 300 元<sep>明天来面试吧"}'}},
+            ],
+        },
+        {"role": "assistant", "content": "已发送"},
+    ])
+
+    def fake_chat(messages, tools=None, **kw):
+        seen_calls.append({"messages": list(messages), "tools": tools})
+        return next(replies)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+
+    # 入站消息在 draft 模式下自动跑完整流程（System Prompt + History + 全量工具 Schema），但不直接发给骑手也不执行写工具
+    events: list[dict] = []
+    unsub = S.store.subscribe(events.append)
+    try:
+        before_stage = S.ws.client(cid).meta.get("stage")
+        # 同步模拟 inbound 后的 run_turn（避免异步线程竞态），并验证 /api/inbound 确实触发 start_turn
+        triggered: list[str] = []
+        orig_run_turn = agent_loop.run_turn
+
+        def sync_run_turn(c, contact_id, force=False, *, mode=None):
+            triggered.append(contact_id)
+            return orig_run_turn(c, contact_id, force, mode=mode)
+
+        monkeypatch.setattr(agent_loop, "run_turn", sync_run_turn)
+        inb = client.post("/api/inbound", json={"contact_id": cid, "text": "明天能面试吗，要交押金吗"})
+        assert inb.status_code == 200
+        # 等待守护线程完成
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if S.store.active_draft(cid) is not None and not agent_loop.turn_active(S.store, cid):
+                break
+            time.sleep(0.02)
+
+        assert cid in triggered
+        # 1) 全量工具 Schema（含读写工具）已传给模型，且无 DRAFT_TURN_INSTRUCTION 污染
+        tool_names = {t["function"]["name"] for t in seen_calls[0]["tools"]}
+        assert {"get_rider_profile", "update_rider_profile", "send_message", "read_skill"} <= tool_names
+        assert "<turn-instruction>" not in seen_calls[0]["messages"][-1]["content"]
+
+        # 2) 未提前发给骑手，写工具未修改档案，草稿已落库并推送 SSE
+        msgs = client.get(f"/api/contacts/{cid}/messages").json()
+        assert all(m["role"] != "agent" for m in msgs if m["id"] > inb.json()["message"]["id"])
+        assert S.ws.client(cid).meta.get("stage") == before_stage
+
+        draft_resp = client.get(f"/api/contacts/{cid}/draft").json()["draft"]
+        assert draft_resp is not None
+        assert draft_resp["text"] == "站点押金 300 元<sep>明天来面试吧"
+        assert draft_resp["bubbles"] == ["站点押金 300 元", "明天来面试吧"]
+        assert len(draft_resp["pending_actions"]) == 1
+        assert draft_resp["pending_actions"][0]["name"] == "update_rider_profile"
+        assert [ev["name"] for ev in draft_resp["tool_trace"]] == [
+            "get_rider_profile",
+            "update_rider_profile",
+            "send_message",
+        ]
+        assert not draft_resp["tool_trace"][0].get("staged")
+        assert draft_resp["tool_trace"][1].get("staged") is True
+        assert any(e.get("type") == "draft" and e.get("draft") is not None for e in events)
+
+        convs = client.get("/api/conversations", params={"status": "draft"}).json()
+        assert any(c["contact_id"] == cid and c["has_draft"] is True for c in convs)
+
+        # 3) 人工大改草稿（即使 edit_ratio > 0.9）并附带批注 + 批准写操作后发送 → 执行写操作 + 形成正反对 + 保留真实 tool_trace
+        action_id = draft_resp["pending_actions"][0]["id"]
+        send_res = client.post(
+            f"/api/contacts/{cid}/drafts/{draft_resp['id']}/send",
+            json={
+                "bubbles": ["全程不收任何押金，自带车直接来就行", "明天上午 10 点到望江站面试"],
+                "comment": "明确强调全程无押金，并确认具体面试时段",
+                "approved_action_ids": [action_id],
+            },
+        )
+        assert send_res.status_code == 200
+        body = send_res.json()
+        assert [m["text"] for m in body["messages"]] == ["全程不收任何押金，自带车直接来就行", "明天上午 10 点到望江站面试"]
+        assert all(m["role"] == "human" and m["meta"].get("from_draft") is True for m in body["messages"])
+        assert S.ws.client(cid).meta.get("stage") == "待面试"
+        assert client.get(f"/api/contacts/{cid}/draft").json()["draft"] is None
+
+        ann = body["annotation"]
+        assert ann is not None
+        assert ann["source"] == "draft_edit"
+        assert ann["has_rewrite"] is True and ann["dpo_eligible"] is True
+        assert ann["comment"] == "明确强调全程无押金，并确认具体面试时段"
+        assert ann["sample"]["rejected"] == "站点押金 300 元<sep>明天来面试吧"
+        assert ann["sample"]["chosen"] == "全程不收任何押金，自带车直接来就行<sep>明天上午 10 点到望江站面试"
+        assert len(ann["sample"]["tool_trace"]) == 3
+        assert ann["sample"]["tool_trace"][0]["name"] == "get_rider_profile"
+
+        # 4) DPO 导出按来源过滤（draft_edit vs review）并在 meta=1 中保留 tool_trace 与 stage
+        dpo_draft = [
+            json.loads(l)
+            for l in client.get("/api/annotations/export.jsonl", params={"source": "draft_edit", "meta": 1}).text.splitlines()
+            if l
+        ]
+        assert len(dpo_draft) == 1
+        assert dpo_draft[0]["meta"]["stage"] == "realtime_draft"
+        assert len(dpo_draft[0]["meta"]["tool_trace"]) == 3
+        assert dpo_draft[0]["meta"]["comment"] == "明确强调全程无押金，并确认具体面试时段"
+
+        dpo_review = [
+            json.loads(l)
+            for l in client.get("/api/annotations/export.jsonl", params={"source": "review"}).text.splitlines()
+            if l
+        ]
+        assert dpo_review == []
+    finally:
+        unsub()
+
+
+def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patch(client, monkeypatch):
+    S = client.state
+    cid = "demo-r001"
+    monkeypatch.setenv("LLM_BASE_URL", "http://mock/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+    S.store.add_message(cid, "customer", "请问地址在哪")
+
+    # 1) 无修改直接发送：以 role=agent 发出并保留 AI 元数据，后续仍可复盘标注
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "在上城区望江东路 128 号"})
+    d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    res1 = client.post(
+        f"/api/contacts/{cid}/drafts/{d1['draft_id']}/send",
+        json={"bubbles": ["在上城区望江东路 128 号"]},
+    ).json()
+    assert res1["annotation"] is None
+    assert len(res1["messages"]) == 1
+    assert res1["messages"][0]["role"] == "agent"
+    assert res1["messages"][0]["meta"]["approved_by"] == "human"
+    posthoc = client.put(
+        f"/api/contacts/{cid}/messages/{res1['messages'][0]['id']}/annotation",
+        json={"edits": [{"message_id": None, "bubbles": ["在上城区望江东路 128 号，地铁口步行 5 分钟"], "comment": None}], "comment": "补充交通指引"},
+    )
+    assert posthoc.status_code == 200
+    assert posthoc.json()["source"] == "message"
+
+    # 2) 文案未改但取消暂存写操作：不执行写操作，并生成仅批注 draft_edit 记录供 Dreaming 学习
+    S.store.add_message(cid, "customer", "我再考虑一下")
+    replies = iter([
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "tc1", "function": {"name": "update_rider_profile", "arguments": '{"updates": {"stage": "不合适"}}'}},
+            ],
+        },
+        {"role": "assistant", "content": "好的，想好了随时联系我"},
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
+    before_stage = S.ws.client(cid).meta.get("stage")
+    d2 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    assert len(d2["pending_actions"]) == 1
+    res2 = client.post(
+        f"/api/contacts/{cid}/drafts/{d2['draft_id']}/send",
+        json={"bubbles": ["好的，想好了随时联系我"], "approved_action_ids": []},
+    ).json()
+    assert S.ws.client(cid).meta.get("stage") == before_stage
+    assert res2["annotation"] is not None
+    assert res2["annotation"]["source"] == "draft_edit"
+    assert res2["annotation"]["has_rewrite"] is False
+    assert "update_rider_profile" in res2["annotation"]["comment"]
+
+    # 3) 复盘编辑已有 draft_edit 标注（PATCH /api/annotations/{aid} + 乐观锁 409）
+    aid = res2["annotation"]["id"]
+    patched = client.patch(
+        f"/api/annotations/{aid}",
+        json={"comment": "骑手只是说再考虑，不要直接标记不合适", "chosen_bubbles": ["没问题，您慢慢考虑，有需要随时找我"], "revision": 1},
+    )
+    assert patched.status_code == 200
+    pbody = patched.json()
+    assert pbody["revision"] == 2
+    assert pbody["has_rewrite"] is True and pbody["dpo_eligible"] is True
+    assert pbody["sample"]["chosen"] == "没问题，您慢慢考虑，有需要随时找我"
+    assert pbody["comment"] == "骑手只是说再考虑，不要直接标记不合适"
+    assert client.patch(f"/api/annotations/{aid}", json={"comment": "过期更新", "revision": 1}).status_code == 409
+
+    # 4) 丢弃草稿并填写批注 → 生成仅批注 draft_edit 供 Dreaming 归因
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "直接来入职就行"})
+    d3 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    disc = client.post(
+        f"/api/contacts/{cid}/drafts/{d3['draft_id']}/discard",
+        json={"comment": "没先问清楚骑手有没有健康证"},
+    )
+    assert disc.status_code == 200
+    disc_ann = disc.json()["annotation"]
+    assert disc_ann is not None and disc_ann["source"] == "draft_edit"
+    assert disc_ann["has_rewrite"] is False and disc_ann["sample"]["discarded"] is True
+    assert client.get(f"/api/contacts/{cid}/draft").json()["draft"] is None
+
+
+def test_realtime_draft_tool_trace_triggers_dreaming_g8_boss_alert(client, monkeypatch):
+    S = client.state
+    cid = "demo-r001"
+    monkeypatch.setenv("LLM_BASE_URL", "http://mock/v1")
+    monkeypatch.setenv("LLM_MODEL", "demo-model")
+    S.store.add_message(cid, "customer", "上城望江站现在还有几个名额？")
+
+    @tool("mock_quota_source", "查站点实时名额", {"type": "object", "properties": {"site": {"type": "string"}}}, writes=False)
+    def mock_quota_source(ctx, site=""):
+        return {"site": site, "remaining": 5}
+
+    S.plugins._tools.setdefault("riders", {})["mock_quota_source"] = mock_quota_source.__tool__
+    try:
+        replies = iter([
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "tc1", "function": {"name": "mock_quota_source", "arguments": '{"site": "上城望江站"}'}},
+                ],
+            },
+            {"role": "assistant", "content": "上城望江站现在还剩 5 个名额，明天可以来面试"},
+        ])
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
+        draft = client.post(f"/api/contacts/{cid}/agent/draft").json()
+        assert draft["tool_trace"][0]["name"] == "mock_quota_source"
+
+        send_res = client.post(
+            f"/api/contacts/{cid}/drafts/{draft['draft_id']}/send",
+            json={
+                "bubbles": ["上城望江站刚满员停招了，我帮你看下附近的近江站"],
+                "comment": "工具返回还剩 5 个名额但实际已满员，数据源过时",
+            },
+        ).json()
+        ann_id = send_res["annotation"]["id"]
+
+        def fake_dream_llm(messages):
+            return {
+                "role": "assistant",
+                "content": json.dumps(
+                    {
+                        "items": [
+                            {
+                                "annotation_id": ann_id,
+                                "verdict": "attributed",
+                                "reason_code": None,
+                                "confidence": 0.92,
+                                "observed_error": "工具 mock_quota_source 返回剩余 5 个名额与站点实际停招不符",
+                                "evidence": [
+                                    {"from": "rejected", "quote": "还剩 5 个名额"},
+                                    {"from": "comment", "quote": "工具返回还剩 5 个名额但实际已满员"},
+                                ],
+                                "target": "wiki_fact",
+                                "explicit": True,
+                                "payload": {
+                                    "data_source_issue": False,
+                                    "wiki_path": "general/faq.md",
+                                    "stale_quote": "还剩 5 个名额",
+                                    "correction": "上城望江站已满员停招",
+                                },
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+            }
+
+        run = dreaming.run_dream(S.store, S.ws, "xiaoqi", llm_fn=fake_dream_llm)
+        assert run["status"] == "done"
+        assert run["counts"]["boss_alerts"] == 1
+
+        detail = dreaming.get_run_detail(S.store, run["id"])
+        assert detail["items"][0]["source"] == "draft_edit"
+        assert detail["items"][0]["tool_trace_count"] == 1
+        assert detail["items"][0]["attribution"]["data_source_issue"] is True
+        assert detail["items"][0]["attribution"]["gate_note"] == "G8:tool_data_source_issue"
+
+        alerts = dreaming.list_boss_alerts(S.store, S.ws)
+        assert len(alerts) == 1
+        assert alerts[0]["data_source_issue"] is True
+        assert alerts[0]["tool_name"] == "mock_quota_source"
+    finally:
+        S.plugins._tools.get("riders", {}).pop("mock_quota_source", None)

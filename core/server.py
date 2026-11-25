@@ -29,16 +29,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
+from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
+
 from . import agent_loop, annotations, dreaming, llm
 from .channels_adapter import build_channels
 from .embeddings import Embeddings
 from .agent_registry import Staff
+from .reply_delivery import deliver_text
 from .store import RevisionConflictError, Store
 from .tools import PluginConflict, PluginRegistry, ToolContext, ToolError, call_tool
 from .workspace import Doc, Workspace, coerce, parse_doc
 
 ROOT = Path(__file__).resolve().parent.parent
-STATUSES = ("bot", "human", "resolved")
+STATUSES = ("bot", "draft", "human", "resolved")
 HEARTBEAT = 15.0
 OAUTH_CALLBACK = "/api/plugins/oauth/callback"
 
@@ -69,6 +72,7 @@ class ContactCreate(BaseModel):
 class TextBody(BaseModel):
     text: str
     draft_id: str | None = None
+    comment: str = ""
 
     @model_validator(mode="before")
     @classmethod
@@ -79,9 +83,26 @@ class TextBody(BaseModel):
         return body
 
 
+class DraftSendBody(BaseModel):
+    text: str = ""
+    bubbles: list[str] | None = None
+    comment: str = ""
+    approved_action_ids: list[str] | None = None
+
+
+class DraftDiscardBody(BaseModel):
+    comment: str = ""
+
+
 class AnnotationPutBody(BaseModel):
     edits: list[dict[str, Any]] = []
     comment: str = ""
+    revision: int | None = None
+
+
+class AnnotationPatchBody(BaseModel):
+    comment: str | None = None
+    chosen_bubbles: list[str] | None = None
     revision: int | None = None
 
 
@@ -253,9 +274,11 @@ def create_app() -> FastAPI:
         doc = get_doc(cid)
         conv = S.store.ensure_conversation(cid, channel=str(doc.meta.get("channel") or "web"))
         started_at, last_ai = S.store.thread_info(cid)
+        draft = S.store.active_draft(cid)
         return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": S.ws.client_schema(),
                 "conversation": conv,
                 "handoffs": S.store.handoffs("open", cid),
+                "active_draft": annotations.format_public_draft(S.store, draft) if draft else None,
                 "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
@@ -342,8 +365,13 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"Embedding 服务不存在：{eid}")
         return e
 
-    def start_turn(cid: str, force: bool = False) -> None:
-        threading.Thread(target=agent_loop.run_turn, args=(ctx("agent", cid), cid, force), daemon=True).start()
+    def start_turn(cid: str, force: bool = False, *, mode: str | None = None) -> None:
+        threading.Thread(
+            target=agent_loop.run_turn,
+            args=(ctx("agent", cid), cid, force),
+            kwargs={"mode": mode},
+            daemon=True,
+        ).start()
 
     # ---- 基础 ----
     @app.get("/api/health")
@@ -353,11 +381,11 @@ def create_app() -> FastAPI:
                 and bool(amap_config.get("api_key") or os.environ.get("AMAP_KEY")), "workspace": str(S.ws.root)}
 
     # ---- 会话 ----
-    def conv_item(c: dict, meta: dict, open_handoff: bool) -> dict:
+    def conv_item(c: dict, meta: dict, open_handoff: bool, has_draft: bool = False) -> dict:
         return {"contact_id": c["contact_id"], "name": str(meta.get("name") or c["contact_id"]), "stage": meta.get("stage"),
                 "channel": c["channel"], "status": c["status"], "unread": c["unread"],
                 "updated_at": c["updated_at"], "last_text": c["last_text"], "last_role": c["last_role"],
-                "last_kind": c["last_kind"], "open_handoff": open_handoff,
+                "last_kind": c["last_kind"], "open_handoff": open_handoff, "has_draft": has_draft,
                 "agent_id": c.get("agent_id"), "tags": meta.get("tags") or []}
 
     @app.get("/api/conversations")
@@ -366,6 +394,7 @@ def create_app() -> FastAPI:
             raise HTTPException(422, f"status 只能取：{' / '.join(STATUSES)}")
         docs = {d.id: d.meta for d in S.ws.clients()}
         open_ids = {h["contact_id"] for h in S.store.handoffs("open")}
+        draft_ids = S.store.active_draft_contact_ids()
         needle = (q or "").strip().lower()
         out = []
         for c in S.store.conversations(status):
@@ -374,7 +403,7 @@ def create_app() -> FastAPI:
             if needle and not any(needle in str(v).lower() for v in
                                   (name, meta.get("phone") or "", c["last_text"] or "")):
                 continue
-            out.append(conv_item(c, meta, c["contact_id"] in open_ids))
+            out.append(conv_item(c, meta, c["contact_id"] in open_ids, c["contact_id"] in draft_ids))
         return out
 
     @app.get("/api/board")
@@ -384,11 +413,12 @@ def create_app() -> FastAPI:
         handoffs: dict[str, dict] = {}
         for h in S.store.handoffs("open"):  # 按 id 倒序，保留每人最新一条
             handoffs.setdefault(h["contact_id"], h)
+        draft_ids = S.store.active_draft_contact_ids()
         rows = []
         for c in S.store.conversations(None):
             meta = docs.get(c["contact_id"], {})
             h = handoffs.get(c["contact_id"])
-            rows.append({**conv_item(c, meta, h is not None), "meta": meta,
+            rows.append({**conv_item(c, meta, h is not None, c["contact_id"] in draft_ids), "meta": meta,
                          "handoff": {k: h[k] for k in ("reason", "urgency", "created_at")} if h else None})
         return {"schema": S.ws.client_schema(), "rows": rows}
 
@@ -445,11 +475,20 @@ def create_app() -> FastAPI:
         sent = c.channel_for(cid).send_text(cid, body.text)
         if body.draft_id:
             try:
-                ann = annotations.record_draft_edit(S.store, S.ws, cid, body.draft_id, sent, config=S.config)
+                ann = annotations.record_draft_edit(
+                    S.store, S.ws, cid, body.draft_id, sent, comment=body.comment, config=S.config
+                )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
             except Exception:
                 logging.getLogger(__name__).warning("记录草稿改写标注失败（contact_id=%s）", cid, exc_info=True)
+            rem = S.store.active_draft(cid)
+            S.store.publish({
+                "type": "draft",
+                "contact_id": cid,
+                "draft": annotations.format_public_draft(S.store, rem) if rem else None,
+                "cleared_id": body.draft_id,
+            })
         return sent
 
     @app.get("/api/contacts/{cid}/export")
@@ -562,16 +601,22 @@ def create_app() -> FastAPI:
                     or create_contact(name, channel=body.channel)
         S.store.ensure_conversation(cid, channel=body.channel)
         msg = S.store.add_message(cid, "customer", body.text)
-        if S.store.conversation(cid)["status"] == "bot" and agent_loop.can_auto_reply(ctx("agent", cid), cid):
+        if S.store.conversation(cid)["status"] in ("bot", "draft") and agent_loop.can_auto_reply(ctx("agent", cid), cid):
             start_turn(cid)
         return {"contact_id": cid, "message": msg}
 
-    # ---- AI ----
+    # ---- AI 与实时草稿 ----
     @app.post("/api/contacts/{cid}/agent/reply")
     def agent_reply(cid: str):
         get_doc(cid)
-        start_turn(cid, force=True)
+        start_turn(cid, force=True, mode="bot")
         return {"started": True}
+
+    @app.get("/api/contacts/{cid}/draft")
+    def get_draft(cid: str):
+        get_doc(cid)
+        d = S.store.active_draft(cid)
+        return {"draft": annotations.format_public_draft(S.store, d) if d else None}
 
     @app.post("/api/contacts/{cid}/agent/draft")
     def agent_draft(cid: str):
@@ -584,8 +629,203 @@ def create_app() -> FastAPI:
         except llm.LLMError as e:
             raise HTTPException(502, str(e))
         text = str(draft_res["text"] or "")
-        saved = annotations.create_draft(S.store, S.ws, cid, text, meta=draft_res.get("meta"), config=S.config) if text.strip() else None
-        return {"draft": text, "draft_id": saved["id"] if saved else None}
+        tool_trace = draft_res.get("tool_trace") or []
+        pending_actions = draft_res.get("pending_actions") or []
+        saved = annotations.create_draft(
+            S.store,
+            S.ws,
+            cid,
+            text,
+            meta=draft_res.get("meta"),
+            tool_trace=tool_trace,
+            pending_actions=pending_actions,
+            turn_id=draft_res.get("turn_id"),
+            config=S.config,
+        ) if (text.strip() or pending_actions) else None
+        pub = annotations.format_public_draft(S.store, saved) if saved else None
+        if pub is not None:
+            S.store.publish({"type": "draft", "contact_id": cid, "draft": pub})
+        return {
+            "draft": text,
+            "draft_id": saved["id"] if saved else None,
+            "draft_obj": pub,
+            "tool_trace": pub["tool_trace"] if pub else tool_trace,
+            "pending_actions": pub["pending_actions"] if pub else [],
+        }
+
+    @app.post("/api/contacts/{cid}/drafts/{draft_id}/send")
+    def send_draft(cid: str, draft_id: str, body: DraftSendBody):
+        get_doc(cid)
+        peek = S.store.get_draft(draft_id)
+        if peek is None or peek["contact_id"] != cid or peek.get("consumed_at") is not None or peek.get("status") != "open":
+            raise HTTPException(404, "草稿不存在或已处理")
+
+        if body.bubbles is not None:
+            cleaned_bubbles = [clean_bubble_text(b) for b in body.bubbles if clean_bubble_text(b)]
+            final_text = join_bubbles(cleaned_bubbles)
+        else:
+            final_text = join_bubbles(split_bubbles(body.text))
+
+        all_actions = [a for a in (peek.get("pending_actions") or []) if isinstance(a, dict) and a.get("name")]
+        if body.approved_action_ids is None:
+            approved_ids = {str(a.get("id") or "") for a in all_actions}
+        else:
+            approved_ids = {str(aid) for aid in body.approved_action_ids}
+        approved_actions = [a for a in all_actions if str(a.get("id") or "") in approved_ids]
+        rejected_actions = [a for a in all_actions if str(a.get("id") or "") not in approved_ids]
+
+        if not final_text and not approved_actions:
+            raise HTTPException(422, "回复内容和待执行操作不能同时为空")
+
+        draft = S.store.consume_draft(draft_id, cid, status="sent")
+        if draft is None:
+            raise HTTPException(404, "草稿不存在或已处理")
+
+        raw_rejected = join_bubbles(split_bubbles(draft.get("text") or ""))
+        is_text_edited = bool(final_text) and annotations._compact_ws(final_text) != annotations._compact_ws(raw_rejected)
+        if not final_text and raw_rejected:
+            is_text_edited = True
+        has_comment = bool((body.comment or "").strip())
+        is_modified = is_text_edited or has_comment or bool(rejected_actions)
+
+        draft_meta = dict(draft.get("meta") or {})
+        turn_id = str(draft.get("turn_id") or draft_meta.get("turn_id") or f"draft:{draft_id}")
+
+        # 将起草阶段已执行的只读工具事件落入消息流，保持与自动回复一致的完整插件记录
+        for ev in draft.get("tool_trace") or []:
+            if not isinstance(ev, dict) or ev.get("staged"):
+                continue
+            name = str(ev.get("name") or "")
+            if not name:
+                continue
+            preview = str(ev.get("result") or "")
+            S.store.add_message(
+                cid,
+                "system",
+                f"{name}：{preview}",
+                kind="event",
+                meta={
+                    "event": "tool",
+                    "name": name,
+                    "arguments": ev.get("arguments") if isinstance(ev.get("arguments"), dict) else {},
+                    "ok": bool(ev.get("ok", True)),
+                    "result": preview,
+                    "turn_id": turn_id,
+                },
+            )
+
+        # 执行人工批准的待执行写操作（handoff_human 放到发完消息后再执行，避免提前截断气泡）
+        action_actor = "human" if is_modified else "agent"
+        action_ctx = ctx(action_actor, cid)
+        if not is_modified:
+            action_ctx = agent_loop._with_meta(
+                action_ctx,
+                {**draft_meta, "turn_id": turn_id, "draft_id": draft_id, "approved_by": "human"},
+            )
+        else:
+            action_ctx = agent_loop._with_meta(
+                action_ctx,
+                {
+                    "draft_id": draft_id,
+                    "from_draft": True,
+                    **{k: draft_meta.get(k) for k in ("agent_id", "persona_id", "persona_version") if draft_meta.get(k)},
+                },
+            )
+
+        normal_actions = [a for a in approved_actions if a.get("name") != "handoff_human"]
+        handoff_actions = [a for a in approved_actions if a.get("name") == "handoff_human"]
+        action_results: list[dict[str, Any]] = []
+
+        def _run_staged_action(act: dict[str, Any]) -> None:
+            aname = str(act["name"])
+            aargs = act.get("arguments") if isinstance(act.get("arguments"), dict) else {}
+            private = bool(act.get("private")) or (S.plugins is not None and S.plugins.external_tool(aname))
+            res = call_tool(action_ctx, aname, aargs)
+            preview = ("执行成功" if res.get("ok") else "执行失败") if private else agent_loop._preview(res)
+            S.store.add_message(
+                cid,
+                "system",
+                f"{aname}：{preview}",
+                kind="event",
+                meta={
+                    "event": "tool",
+                    "name": aname,
+                    "arguments": {} if private else aargs,
+                    "ok": bool(res.get("ok")),
+                    "result": preview,
+                    "turn_id": turn_id,
+                },
+            )
+            action_results.append({"id": act.get("id"), "name": aname, "ok": bool(res.get("ok")), "result": res.get("result"), "error": res.get("error")})
+
+        for act in normal_actions:
+            _run_staged_action(act)
+
+        sent_messages: list[dict[str, Any]] = []
+        if final_text:
+            if is_modified:
+                send_ctx = agent_loop._with_meta(
+                    ctx("human", cid),
+                    {
+                        "draft_id": draft_id,
+                        "from_draft": True,
+                        "edited": is_text_edited,
+                        **{k: draft_meta.get(k) for k in ("agent_id", "persona_id", "persona_version") if draft_meta.get(k)},
+                    },
+                )
+                sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="human", delay=0)
+            else:
+                send_ctx = agent_loop._with_meta(
+                    ctx("agent", cid),
+                    {**draft_meta, "turn_id": turn_id, "draft_id": draft_id, "approved_by": "human"},
+                )
+                sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="agent", delay=0)
+
+        for act in handoff_actions:
+            _run_staged_action(act)
+
+        ann = None
+        if is_modified:
+            try:
+                ann = annotations.record_draft_edit(
+                    S.store,
+                    S.ws,
+                    cid,
+                    draft_id,
+                    sent_messages,
+                    comment=body.comment,
+                    draft=draft,
+                    max_edit_ratio=None,
+                    allow_comment_only=True,
+                    rejected_actions=rejected_actions,
+                    config=S.config,
+                )
+                if ann is not None:
+                    S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+            except Exception:
+                logging.getLogger(__name__).warning("记录实时草稿标注失败（contact_id=%s）", cid, exc_info=True)
+
+        S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
+        return {"messages": sent_messages, "action_results": action_results, "annotation": ann}
+
+    @app.post("/api/contacts/{cid}/drafts/{draft_id}/discard")
+    def discard_draft(cid: str, draft_id: str, body: DraftDiscardBody = Body(default_factory=DraftDiscardBody)):
+        get_doc(cid)
+        draft = S.store.discard_draft(draft_id, cid)
+        if draft is None:
+            raise HTTPException(404, "草稿不存在或已处理")
+        ann = None
+        if (body.comment or "").strip():
+            try:
+                ann = annotations.record_draft_discard(
+                    S.store, S.ws, cid, draft, comment=body.comment, config=S.config
+                )
+                if ann is not None:
+                    S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+            except Exception:
+                logging.getLogger(__name__).warning("记录草稿丢弃批注失败（contact_id=%s）", cid, exc_info=True)
+        S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
+        return {"ok": True, "annotation": ann}
 
     # ---- 划词批注与 DPO 导出 ----
     @app.get("/api/contacts/{cid}/annotations")
@@ -614,6 +854,27 @@ def create_app() -> FastAPI:
         except annotations.AnnotationValidationError as e:
             raise HTTPException(422, str(e)) from None
         S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+        return ann
+
+    @app.patch("/api/annotations/{aid}")
+    def patch_annotation(aid: int, body: AnnotationPatchBody):
+        try:
+            ann = annotations.update_annotation_feedback(
+                S.store,
+                S.ws,
+                aid,
+                comment=body.comment,
+                chosen_bubbles=body.chosen_bubbles,
+                expected_revision=body.revision,
+                config=S.config,
+            )
+        except annotations.AnnotationNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except RevisionConflictError as e:
+            raise HTTPException(409, str(e)) from None
+        except annotations.AnnotationValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        S.store.publish({"type": "annotation", "contact_id": ann["contact_id"], "annotation": ann})
         return ann
 
     @app.delete("/api/annotations/{aid}", status_code=204)
