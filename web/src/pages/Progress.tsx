@@ -262,7 +262,8 @@ export const useProgressUnseen = () =>
 /** 3×3 小方格：最近 9 天的进度，作为侧栏与设置里的入口图标 */
 export function ProgressMark({ className }: { className?: string }) {
   const today = new Date();
-  const cells = Array.from({ length: 9 }, (_, i) => level(commitsOn(dayKey(addDays(today, i - 8)))));
+  const anchor = dayKey(today) < LATEST ? parseDay(LATEST) : today;
+  const cells = Array.from({ length: 9 }, (_, i) => level(commitsOn(dayKey(addDays(anchor, i - 8)))));
   return (
     <span aria-hidden className={cx("grid h-4 w-4 shrink-0 grid-cols-3 gap-[2px]", className)}>
       {cells.map((l, i) => <span key={i} className={cx("rounded-[1px]", l ? FILL[l] : "bg-faint/25")} />)}
@@ -281,6 +282,17 @@ const MAX_BACK = 730;
 function useDragScroll(onLeftEdge: () => void) {
   const ref = useRef<HTMLDivElement>(null);
   const drag = useRef({ down: false, moved: false, id: -1, x: 0, left: 0, lastX: 0, lastT: 0, v: 0, raf: 0 });
+  const resetDrag = (pointerId: number) => {
+    const s = drag.current;
+    const el = ref.current;
+    if (!s.down || pointerId !== s.id) return;
+    s.down = false;
+    s.moved = false;
+    if (el) {
+      if (el.hasPointerCapture(s.id)) el.releasePointerCapture(s.id);
+      delete el.dataset.dragging;
+    }
+  };
   const handlers = {
     onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
       const el = ref.current;
@@ -292,6 +304,10 @@ function useDragScroll(onLeftEdge: () => void) {
       const s = drag.current;
       const el = ref.current;
       if (!s.down || !el || e.pointerId !== s.id) return;
+      if ((e.buttons & 1) === 0) {
+        resetDrag(e.pointerId);
+        return;
+      }
       const dx = e.clientX - s.x;
       if (!s.moved) {
         if (Math.abs(dx) < 4) return;
@@ -324,6 +340,16 @@ function useDragScroll(onLeftEdge: () => void) {
       };
       s.raf = requestAnimationFrame(step);
     },
+    onPointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
+      resetDrag(e.pointerId);
+    },
+    onLostPointerCapture(e: ReactPointerEvent<HTMLDivElement>) {
+      resetDrag(e.pointerId);
+    },
+    onPointerLeave(e: ReactPointerEvent<HTMLDivElement>) {
+      const s = drag.current;
+      if (s.down && !s.moved && e.pointerId === s.id) s.down = false;
+    },
     // 拖动结束时吞掉随之而来的点击，避免误选格子
     onClickCapture(e: ReactMouseEvent) {
       if (!drag.current.moved) return;
@@ -342,14 +368,16 @@ function useDragScroll(onLeftEdge: () => void) {
 function Strip({ selected, onSelect }: { selected: Selection; onSelect: (s: Selection) => void }) {
   const today = useMemo(() => new Date(), []);
   const todayKey = dayKey(today);
-  const [back, setBack] = useState(() => Math.max(daysBetween(parseDay(FIRST), today) + 21, 56));
+  // 若客户端时区早于最新更新日，末端至少覆盖到 LATEST，确保默认选中的标签可见且可键盘聚焦
+  const anchor = useMemo(() => (todayKey < LATEST ? parseDay(LATEST) : today), [today, todayKey]);
+  const [back, setBack] = useState(() => Math.max(daysBetween(parseDay(FIRST), anchor) + 21, 56));
   const widthBefore = useRef<number | null>(null);
   const { ref, drag, handlers } = useDragScroll(() => {
     if (back >= MAX_BACK || widthBefore.current !== null) return;
     widthBefore.current = ref.current?.scrollWidth ?? null;
     setBack((b) => Math.min(b + CHUNK, MAX_BACK));
   });
-  const days = useMemo(() => Array.from({ length: back + 1 }, (_, i) => dayKey(addDays(today, i - back))), [back, today]);
+  const days = useMemo(() => Array.from({ length: back + 1 }, (_, i) => dayKey(addDays(anchor, i - back))), [back, anchor]);
 
   // 首次打开停在最右（最新与预告）；向左补出更早的日子时保持视线位置不跳
   useLayoutEffect(() => {
@@ -532,6 +560,11 @@ function Lightbox({ shots, index, onIndex, onClose }: { shots: Shot[]; index: nu
     };
   }, []);
   const onKeyDown = (e: ReactKeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (e.key === "Escape") onClose();
     else if (e.key === "ArrowRight") move(1);
     else if (e.key === "ArrowLeft") move(-1);
@@ -544,8 +577,8 @@ function Lightbox({ shots, index, onIndex, onClose }: { shots: Shot[]; index: nu
     e.preventDefault();
   };
   return createPortal(
-    <div role="dialog" aria-modal="true" aria-label={shot.alt} onKeyDown={onKeyDown}
-      className="fixed inset-0 z-[60] flex flex-col bg-[rgb(12_13_18/0.9)] text-white anim-in"
+    <div role="dialog" aria-modal="true" aria-label={shot.alt} tabIndex={-1} onKeyDown={onKeyDown}
+      className="fixed inset-0 z-[60] flex flex-col bg-[rgb(12_13_18/0.9)] text-white anim-in outline-none"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="flex h-14 shrink-0 items-center justify-between px-4">
         <span className="text-[13px] tabular-nums text-white/70">{index + 1} / {shots.length}</span>

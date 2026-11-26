@@ -377,13 +377,15 @@ export default function App() {
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        // 其他模态框（如截图大图灯箱）打开时不弹出全局快速跳转，避免在其下方抢占焦点
+        if (!jump && document.querySelector('[role="dialog"][aria-modal="true"]')) return;
         e.preventDefault();
         setJump((v) => !v);
       }
     };
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
-  }, []);
+  }, [jump]);
 
   const offline = reachable === false;
   const sseDown = !offline && conn === "down";
