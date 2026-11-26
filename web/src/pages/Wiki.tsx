@@ -163,7 +163,7 @@ function TreeNode({ node, depth, active, defaultOpen, flat }: { node: Tree; dept
         <ChevronRight className={cx("h-3.5 w-3.5 shrink-0 transition-transform", open && "rotate-90")} />
         {depth > 0 && <Folder className="h-3.5 w-3.5 shrink-0" />}
         <span className="truncate">{node.name}</span>
-        <span className="ml-auto text-[10.5px] font-normal text-faint">{total}</span>
+        <span className="ml-auto text-[11px] font-normal text-faint">{total}</span>
       </button>}
       {(open || flat) && (
         <div>

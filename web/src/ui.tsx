@@ -275,7 +275,7 @@ export function Modal({
     <div className={fullScreen ? "fixed inset-0 z-50 flex overscroll-contain" : "dialog-overlay"}
       onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined} tabIndex={-1}
-        className={cx("anim-in flex max-h-full w-full flex-col bg-panel", !fullScreen && "rounded-xl border border-line shadow-pop")}
+        className={cx("anim-in flex max-h-full w-full flex-col", fullScreen ? "bg-panel" : "glass-pop rounded-2xl")}
         style={fullScreen ? undefined : { maxWidth: width }}>
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-4 py-2">
           <h2 id={titleId} className="break-words text-[15px] font-semibold">{title}</h2>
@@ -362,7 +362,7 @@ export function Popover({
       onClickCapture={(event) => {
         if ((event.target as Element).closest('[role^="menuitem"]')) trigger.current?.focus({ preventScroll: true });
       }}
-      className={cx("anim-in absolute z-40 rounded-lg border border-line bg-panel p-1 shadow-pop outline-none focus-visible:outline-none", className)}>
+      className={cx("anim-in glass-pop absolute z-40 rounded-xl p-1 outline-none focus-visible:outline-none", className)}>
       {children}
     </div>
   );

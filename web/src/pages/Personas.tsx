@@ -233,7 +233,7 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
     {error && <p role="alert" className="bg-danger-soft px-5 py-2 text-danger">{error}</p>}
     {outdated && <div role="status" className="flex flex-wrap items-center gap-2 bg-warn-soft px-5 py-2 text-[13px] text-warn">
       <span className="min-w-0 flex-1">整理提案已更新 {ver} 的人设或接待规则，直接保存会覆盖这次更新。</span>
-      <button type="button" className="btn-outline h-7 px-3 text-[12.5px]" onClick={() => {
+      <button type="button" className="btn-outline h-7 px-3 text-[13px]" onClick={() => {
         if (!window.confirm("放弃未保存的修改，载入最新内容？")) return;
         setOutdated(false);
         load(ver);

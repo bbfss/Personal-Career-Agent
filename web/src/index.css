@@ -94,6 +94,30 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
 }
 
 @layer components {
+  /* 半透明毛玻璃：参考 T3 Code surface-glass / dropdown-glass / dialog-glass */
+  .glass {
+    background: rgb(var(--panel) / .78);
+    -webkit-backdrop-filter: blur(12px) saturate(1.14);
+    backdrop-filter: blur(12px) saturate(1.14);
+  }
+  .glass-pop {
+    background: rgb(var(--panel) / .86);
+    -webkit-backdrop-filter: blur(16px) saturate(1.14);
+    backdrop-filter: blur(16px) saturate(1.14);
+    border: 1px solid rgb(var(--fg) / .1);
+    box-shadow: 0 24px 64px -24px rgb(0 0 0 / .35), 0 2px 6px rgb(0 0 0 / .05);
+  }
+  .dark .glass-pop {
+    border-color: rgb(255 255 255 / .08);
+    box-shadow: inset 0 1px rgb(255 255 255 / .04), 0 24px 72px -20px rgb(0 0 0 / .9);
+  }
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    .glass, .glass-pop { background: rgb(var(--panel)); }
+  }
+  /* 桌面外壳：侧栏与画布同色，主内容是一张浮起的圆角卡片 */
+  .app-shell { @apply flex h-full min-h-0 flex-col bg-panel md:flex-row md:bg-sunken; }
+  .app-card { @apply relative flex min-h-0 min-w-0 flex-1 flex-col bg-panel md:my-2 md:mr-2 md:overflow-hidden md:rounded-xl md:border md:border-line/80; }
+  .dark .app-card { @apply md:border-line/60; }
   .btn {
     @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3 h-8 text-[13px] font-medium
       transition-colors select-none disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap duration-100;
@@ -114,14 +138,16 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
 @layer components {
   .nav-link { @apply relative flex min-h-8 w-full min-w-0 items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] font-medium text-muted transition-colors duration-100 hover:bg-hover hover:text-fg; }
   .nav-link.nav-active { @apply bg-select text-fg; }
-  .nav-link.nav-inset { @apply ml-2.5 w-[calc(100%-0.625rem)] pl-3 text-[12.5px] font-normal; }
+  .nav-link.nav-inset { @apply ml-2.5 w-[calc(100%-0.625rem)] pl-3 text-[13px] font-normal; }
   .nav-link.nav-collapsed { @apply justify-center px-0; }
   .skip-link { @apply fixed left-2 top-2 z-[70] -translate-y-[150%] rounded bg-primary px-3 py-2 text-primary-fg focus:translate-y-0; }
-  .demo-indicator { @apply pointer-events-none absolute bottom-2 right-3 z-10 hidden rounded border border-line bg-sunken px-1.5 py-0.5 text-[10px] text-muted md:block; }
-  .editor-bar, .chat-header { @apply flex h-16 shrink-0 items-center gap-2 border-b border-line bg-panel px-4; }
+  .demo-indicator { @apply pointer-events-none absolute bottom-2 right-3 z-10 hidden rounded border border-line bg-sunken px-1.5 py-0.5 text-[11px] text-muted md:block; }
+  .editor-bar, .chat-header { @apply glass flex h-16 shrink-0 items-center gap-2 border-b border-line/70 px-4; }
   .editor-bar h1 { @apply text-[16px] font-semibold; }
   .chat-header { @apply gap-2.5 px-3 sm:px-5; }
-  .chat-composer { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
+  .chat-composer { @apply relative z-10 -mt-8 bg-gradient-to-t from-panel from-60% to-transparent pt-8; padding-bottom: max(14px, env(safe-area-inset-bottom)); }
+  .chat-composer.hidden { display: none; }
+  .chat-header { @apply relative z-10 -mb-16; }
   .page-content { @apply mx-auto w-full max-w-[760px] px-5 pb-12 pt-7 sm:px-8 sm:pt-9; }
   .page-wide { @apply max-w-[1180px]; }
   .page-heading { @apply mb-6 flex flex-wrap items-center justify-between gap-3; }
@@ -136,7 +162,7 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .settings-form h2 { @apply text-[16px] font-semibold; }
   .popover-action { @apply flex min-h-9 w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[13px] text-fg hover:bg-hover focus-visible:bg-hover focus-visible:outline-none disabled:opacity-60; }
   /* 人机交互：底部唯一工作区（输入框与 AI 审批台共用同一外壳） */
-  .dock { @apply rounded-2xl border border-line bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.05)] transition-colors duration-100 focus-within:border-primary/40 dark:shadow-none; }
+  .dock { @apply rounded-2xl border border-line bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.05)] transition-colors duration-100 focus-within:border-primary/40 dark:shadow-[0_14px_32px_-18px_rgb(0_0_0/0.75)]; }
   .dock-input { @apply h-8 w-full min-w-0 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint focus-visible:outline-none; }
   .seg { @apply inline-flex shrink-0 items-center rounded-md border border-line p-px; }
   .seg-item { @apply inline-flex h-6 items-center rounded-[5px] px-2 text-2xs text-muted transition-colors duration-100 hover:text-fg disabled:opacity-50; }
@@ -177,7 +203,7 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .boss-head { @apply flex items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-hover; }
   .boss-head-on { @apply bg-panel shadow-[0_0_0_1px_rgb(var(--line))] hover:bg-panel; }
   .boss-mark { @apply flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-fg text-panel; }
-  .boss-sub { @apply flex h-8 items-center gap-2 rounded-md px-2 text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-fg; }
+  .boss-sub { @apply flex h-8 items-center gap-2 rounded-md px-2 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg; }
   .boss-sub-on { @apply bg-select text-fg hover:bg-select hover:text-fg; }
   .boss-section { @apply flex items-center gap-1.5 px-2.5 pb-1 pt-1.5 text-2xs font-medium text-faint; }
   .boss-row { @apply flex gap-2.5 rounded-md px-2.5 py-2 transition-colors hover:bg-hover; }
@@ -191,11 +217,11 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .boss-chip-on { @apply border-fg bg-fg text-panel hover:bg-fg hover:text-panel; }
   .view-tab { @apply -mb-px flex h-9 items-center gap-1.5 border-b-2 border-transparent px-2 text-[13px] text-muted transition-colors hover:text-fg; }
   .view-tab-on { @apply border-fg font-medium text-fg; }
-  .tool-btn { @apply flex h-7 items-center rounded-md px-2 text-[12.5px] text-muted transition-colors hover:bg-hover focus-within:bg-hover; }
+  .tool-btn { @apply flex h-7 items-center rounded-md px-2 text-[13px] text-muted transition-colors hover:bg-hover focus-within:bg-hover; }
   select.tool-btn { @apply cursor-pointer bg-transparent pr-6; }
   .db-table { @apply table-fixed border-separate border-spacing-0 text-[13px]; }
   .db-table th { @apply sticky top-0 z-10 h-9 border-b border-r border-line bg-panel px-2 text-left font-normal text-faint last:border-r-0; }
-  .db-th { @apply flex items-center gap-1.5 truncate text-[12.5px]; }
+  .db-th { @apply flex items-center gap-1.5 truncate text-[13px]; }
   .db-th svg { @apply shrink-0 opacity-70; }
   .db-table td { @apply h-[38px] max-w-0 truncate whitespace-nowrap border-b border-r border-line bg-panel px-2 last:border-r-0; }
   .db-table tbody tr { @apply cursor-pointer; }
@@ -216,12 +242,12 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .persona-trigger[aria-expanded="true"] { @apply border-primary/60 ring-2 ring-primary/15; }
   .version-chip { @apply shrink-0 rounded bg-hover px-1.5 py-px font-mono text-2xs text-muted; }
   .persona-panel { @apply absolute left-0 top-11 z-40 flex flex-row items-start gap-2; }
-  .persona-cols { @apply flex max-h-[360px] rounded-lg border border-line bg-panel shadow-pop; }
+  .persona-cols { @apply glass-pop flex max-h-[360px] rounded-xl; }
   .persona-col { @apply flex flex-col gap-0.5 overflow-y-auto p-1; }
   .persona-col-title { @apply px-2 pb-1 pt-1.5 text-2xs font-medium text-faint; }
   .persona-item { @apply flex min-h-9 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-fg transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none; }
   .persona-item-on { @apply bg-select hover:bg-select; }
-  .persona-preview { @apply max-h-[480px] w-[440px] min-w-[240px] shrink-0 overflow-y-auto rounded-lg border border-line bg-panel p-4 shadow-pop; }
+  .persona-preview { @apply glass-pop max-h-[480px] w-[440px] min-w-[240px] shrink-0 overflow-y-auto rounded-xl p-4; }
   .persona-preview-title { @apply mb-1.5 text-2xs font-medium text-faint; }
   .version-tabs { @apply flex flex-wrap gap-1.5; }
   .version-tab { @apply inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg; }
@@ -354,7 +380,10 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
 }
 
 .dialog-overlay {
-  @apply fixed inset-0 z-50 flex items-start justify-center bg-black/35 p-4 pt-[min(10vh,72px)] overscroll-contain;
+  @apply fixed inset-0 z-50 flex items-start justify-center p-4 pt-[min(10vh,72px)] overscroll-contain;
+  background: rgb(var(--app) / .6);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
 }
 
 @media (max-width: 359px) {

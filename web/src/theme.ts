@@ -94,7 +94,7 @@ export function derive(seed: Seed, dark: boolean): Record<string, RGB> {
         human: tone(0.67), "human-soft": tone(0.08),
       }
     : {
-        app: bg, panel: mix(bg, WHITE, 0.6), sunken: tone(0.025), hover: tone(0.045), line: tone(0.1), select: tone(0.065),
+        app: bg, panel: mix(bg, WHITE, 0.6), sunken: tone(0.04), hover: tone(0.05), line: tone(0.1), select: tone(0.065),
         fg, muted: tone(0.7), faint: tone(0.6), bubble: tone(0.05),
         primary: accent, "primary-soft": mix(mix(bg, WHITE, 0.6), accent, 0.1),
         "primary-fg": luminance(accent) > 0.6 ? fg : WHITE,

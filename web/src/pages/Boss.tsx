@@ -72,7 +72,7 @@ function BossList({ view, g, nameOf, alerts }: { view: string; g: ReturnType<typ
         <a href={href("boss")} className={cx("boss-head", view === "chat" && "boss-head-on")}>
           <span className="boss-mark"><Crown className="h-3.5 w-3.5" aria-hidden /></span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[13.5px] font-medium">老板助理</span>
+            <span className="block text-[14px] font-medium">老板助理</span>
             <span className="block truncate text-2xs text-faint">{total ? `${total} 件事等你处理` : "一切正常"}</span>
           </span>
         </a>
@@ -122,7 +122,7 @@ function Row({ c, icon, sub, subTone }: { c: ConversationItem; icon: ReactNode; 
         <span className="truncate text-[13px] font-medium">{c.name}</span>
         <span className={cx("ml-auto shrink-0 text-2xs", subTone === "warn" ? "text-warn" : "text-faint")}>{sub}</span>
       </span>
-      <span className="block truncate text-[12.5px] text-muted">{c.last_text || " "}</span>
+      <span className="block truncate text-[13px] text-muted">{c.last_text || " "}</span>
     </span>
   </a>;
 }
@@ -154,8 +154,8 @@ function BossChat({ g, nameOf, alerts, onAck }: { g: ReturnType<typeof useGroups
     </div>
     <div className="shrink-0 px-6 pb-5">
       <div className="mx-auto max-w-[632px] rounded-xl border border-line bg-panel px-3.5 py-3">
-        <textarea disabled rows={2} className="w-full resize-none bg-transparent text-[13.5px] outline-none placeholder:text-faint" placeholder="交代一件事，或问问今天的情况" aria-label="给老板助理发消息" />
-        <div className="flex items-center text-2xs text-faint">老板助理接入后可用<button type="button" disabled className="btn-primary ml-auto h-7 px-3 text-[12.5px] opacity-50">发送</button></div>
+        <textarea disabled rows={2} className="w-full resize-none bg-transparent text-[14px] outline-none placeholder:text-faint" placeholder="交代一件事，或问问今天的情况" aria-label="给老板助理发消息" />
+        <div className="flex items-center text-2xs text-faint">老板助理接入后可用<button type="button" disabled className="btn-primary ml-auto h-7 px-3 text-[13px] opacity-50">发送</button></div>
       </div>
     </div>
   </>;
@@ -164,7 +164,7 @@ function BossChat({ g, nameOf, alerts, onAck }: { g: ReturnType<typeof useGroups
 function Bubble({ children }: { children: ReactNode }) {
   return <div className="flex gap-3">
     <span className="boss-mark mt-0.5"><Crown className="h-3.5 w-3.5" aria-hidden /></span>
-    <div className="min-w-0 flex-1 text-[13.5px] leading-[22px]">{children}</div>
+    <div className="min-w-0 flex-1 text-[14px] leading-[22px]">{children}</div>
   </div>;
 }
 
@@ -179,9 +179,9 @@ function Ask({ c, agent }: { c: ConversationItem; agent: string }) {
     <div className="boss-ask">
       {c.last_text && <p className="boss-quote">{c.last_text}</p>}
       <div className="flex flex-wrap gap-1.5">
-        <button type="button" className="btn-primary h-7 px-3 text-[12.5px]" onClick={() => go("inbox", c.contact_id)}>我来接手</button>
-        <button type="button" className="btn-outline h-7 px-3 text-[12.5px]" disabled={busy} onClick={() => act("bot", `已交还 ${agent}`)}>交还 AI</button>
-        <button type="button" className="btn-ghost h-7 px-3 text-[12.5px]" disabled={busy} onClick={() => act("resolved", "已标记解决")}>标记解决</button>
+        <button type="button" className="btn-primary h-7 px-3 text-[13px]" onClick={() => go("inbox", c.contact_id)}>我来接手</button>
+        <button type="button" className="btn-outline h-7 px-3 text-[13px]" disabled={busy} onClick={() => act("bot", `已交还 ${agent}`)}>交还 AI</button>
+        <button type="button" className="btn-ghost h-7 px-3 text-[13px]" disabled={busy} onClick={() => act("resolved", "已标记解决")}>标记解决</button>
       </div>
     </div>
   </Bubble>;
@@ -211,8 +211,8 @@ function AlertCard({ a, onAck }: { a: BossAlert; onAck: (id: number) => void }) 
         {a.after_text && <ins className="text-fg no-underline">{show(a.after_text)}</ins>}
       </p>}
       <div className={cx("flex flex-wrap gap-1.5", !(a.before_text || a.after_text) && "mt-3")}>
-        <button type="button" className="btn-primary h-7 px-3 text-[12.5px]" onClick={() => go("personas", `${a.persona_id}@${a.persona_version}`)}>去人格页处理</button>
-        <button type="button" className="btn-ghost h-7 px-3 text-[12.5px]" disabled={busy} onClick={ack}>标记已阅</button>
+        <button type="button" className="btn-primary h-7 px-3 text-[13px]" onClick={() => go("personas", `${a.persona_id}@${a.persona_version}`)}>去人格页处理</button>
+        <button type="button" className="btn-ghost h-7 px-3 text-[13px]" disabled={busy} onClick={ack}>标记已阅</button>
       </div>
     </div>
   </Bubble>;
@@ -375,7 +375,7 @@ function StatusPanel({ all, agents }: { all: ConversationItem[]; agents?: AgentS
         </Panel>
         <Panel title="招聘阶段" link={href("boss", "board")}>
           <div className="flex flex-col gap-2 px-1">
-            {STAGES.filter((s) => !DONE_STAGES.has(s)).map((s) => <div key={s} className="grid grid-cols-[76px_1fr_24px] items-center gap-2 text-[12.5px] text-muted">
+            {STAGES.filter((s) => !DONE_STAGES.has(s)).map((s) => <div key={s} className="grid grid-cols-[76px_1fr_24px] items-center gap-2 text-[13px] text-muted">
               {s}<span className="h-1.5 overflow-hidden rounded-full bg-hover"><span className="block h-full rounded-full bg-primary/70" style={{ width: `${((stages.get(s) ?? 0) / max) * 100}%` }} /></span>
               <span className="text-right tabular-nums">{stages.get(s) ?? 0}</span></div>)}
           </div>

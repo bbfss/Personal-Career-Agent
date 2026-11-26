@@ -305,15 +305,15 @@ function ProposalCard({ p, reload, onUpdate, onTextChanged }: { p: DreamProposal
     {p.category === "example" ? <ExampleView p={p} /> : <Diff before={p.before_text} after={p.after_text} />}
     <div className="flex flex-wrap items-center gap-2">
       {p.status === "open" && <>
-        <button type="button" className="btn-primary h-7 px-3 text-[12.5px]" disabled={!!busy} onClick={() => act("accept")}>{busy === "accept" && <Spinner />}接受<span className="sr-only">：{p.title}</span></button>
-        <button type="button" className="btn-ghost h-7 px-3 text-[12.5px]" disabled={!!busy} onClick={() => act("reject")}>{busy === "reject" && <Spinner />}忽略<span className="sr-only">：{p.title}</span></button>
+        <button type="button" className="btn-primary h-7 px-3 text-[13px]" disabled={!!busy} onClick={() => act("accept")}>{busy === "accept" && <Spinner />}接受<span className="sr-only">：{p.title}</span></button>
+        <button type="button" className="btn-ghost h-7 px-3 text-[13px]" disabled={!!busy} onClick={() => act("reject")}>{busy === "reject" && <Spinner />}忽略<span className="sr-only">：{p.title}</span></button>
       </>}
       {p.status === "accepted" && <>
         <span className="min-w-0 text-2xs text-muted">
           {p.applied_ref === "manual" ? "已转人工处理" : <>已写入 <code className="font-mono">{p.applied_ref}</code></>}
           {p.decided_at && <> · {relTime(p.decided_at)}</>}
         </span>
-        <button type="button" className="btn-outline ml-auto h-7 px-3 text-[12.5px]" disabled={!!busy} onClick={() => act("revert")}>{busy === "revert" && <Spinner />}撤回<span className="sr-only">：{p.title}</span></button>
+        <button type="button" className="btn-outline ml-auto h-7 px-3 text-[13px]" disabled={!!busy} onClick={() => act("revert")}>{busy === "revert" && <Spinner />}撤回<span className="sr-only">：{p.title}</span></button>
       </>}
       {p.status === "reverted" && <span className="text-2xs text-muted">已撤回{p.reverted_at && <> · {relTime(p.reverted_at)}</>}{p.revert_note && <> · {p.revert_note}</>}</span>}
       {p.status === "rejected" && <span className="text-2xs text-muted">已忽略{p.decided_at && <> · {relTime(p.decided_at)}</>}{p.decision_note && <> · {p.decision_note}</>}</span>}

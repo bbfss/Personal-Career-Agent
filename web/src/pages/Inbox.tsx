@@ -258,17 +258,17 @@ const ConvRow = memo(function ConvRow({
         <span className="min-w-0 flex-1">
           <span className="sr-only">{channel}</span>
           <span className="flex items-center gap-1.5">
-            <span className={cx("truncate text-[13.5px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
+            <span className={cx("truncate text-[14px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
             {c.has_draft && <span className="shrink-0 text-[11px] leading-4 text-primary">待审批</span>}
             <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(c.updated_at)}</span>
           </span>
           <span className="mt-0.5 flex items-center gap-2">
-            <span className={cx("min-w-0 flex-1 truncate text-[12.5px]", c.unread ? "text-fg" : "text-muted")}>
+            <span className={cx("min-w-0 flex-1 truncate text-[13px]", c.unread ? "text-fg" : "text-muted")}>
               {lastText && who && <span className="text-faint">{who}</span>}
               {c.last_kind === "location" ? lastText.split("\n")[0] || "地点" : lastText || " "}
             </span>
             {c.unread > 0 && (
-              <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[10.5px] font-semibold text-primary-fg">
+              <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[11px] font-semibold text-primary-fg">
                 {c.unread > 99 ? "99+" : c.unread}
               </span>
             )}

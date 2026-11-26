@@ -199,7 +199,7 @@ function JobDetail({ job, onClose }: { job: Job; onClose: () => void }) {
       )}
       {job.body && (
         <div className="mt-5 border-t border-line pt-4">
-          <Markdown text={job.body} className="text-[13.5px]" />
+          <Markdown text={job.body} className="text-[14px]" />
         </div>
       )}
     </>
