@@ -103,7 +103,7 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                       <a
                         href={href("wiki", h.path)}
                         aria-current={currentDoc === h.path ? "page" : undefined}
-                        className={cx("block w-full rounded-md px-2.5 py-2 text-left hover:bg-hover", currentDoc === h.path && "bg-primary-soft")}
+                        className={cx("block w-full rounded-md px-2.5 py-2 text-left hover:bg-hover", currentDoc === h.path && "bg-select")}
                       >
                         <div className="truncate text-[13px] font-medium">{h.title}</div>
                         <div className="mt-0.5 line-clamp-2 text-2xs text-muted">{h.snippet}</div>
@@ -163,7 +163,7 @@ function TreeNode({ node, depth, active, defaultOpen, flat }: { node: Tree; dept
         <ChevronRight className={cx("h-3.5 w-3.5 shrink-0 transition-transform", open && "rotate-90")} />
         {depth > 0 && <Folder className="h-3.5 w-3.5 shrink-0" />}
         <span className="truncate">{node.name}</span>
-        <span className="ml-auto text-[10.5px] font-normal text-faint">{total}</span>
+        <span className="ml-auto text-[11px] font-normal text-faint">{total}</span>
       </button>}
       {(open || flat) && (
         <div>
@@ -177,7 +177,7 @@ function TreeNode({ node, depth, active, defaultOpen, flat }: { node: Tree; dept
               aria-current={active === d.path ? "page" : undefined}
               className={cx(
                 "flex w-full items-center gap-1.5 rounded-md py-1.5 pr-2 text-left text-[13px] transition-colors",
-                active === d.path ? "bg-primary-soft font-medium text-primary" : "text-fg hover:bg-hover",
+                active === d.path ? "bg-select font-medium text-fg" : "text-fg hover:bg-hover",
               )}
               style={{ paddingLeft: flat ? pad : pad + 18 }}
               title={d.path}

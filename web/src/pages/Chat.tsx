@@ -684,7 +684,7 @@ function Thread({
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={box} onScroll={onScroll} className="h-full overflow-y-auto px-4 py-5 sm:px-10" role="log" aria-live="polite" aria-label="消息">
+      <div ref={box} onScroll={onScroll} className="h-full overflow-y-auto px-4 pb-12 pt-[84px] sm:px-10" role="log" aria-live="polite" aria-label="消息">
         {msgs === null ? (
           <div className="flex h-full items-center justify-center text-muted">
             <Spinner />
@@ -861,7 +861,7 @@ const MessageRow = memo(function MessageRow({
           </div>
         )}
         {last && (
-          <div className="mt-1 flex items-center gap-1 px-1 text-[10.5px] text-faint">
+          <div className="mt-1 flex items-center gap-1 px-1 text-[11px] text-faint">
             {!left && <span>{m.role === "agent" ? "AI" : "人工"} ·</span>}
             {clock(m.created_at)}
             {isAiText && annotation && !isDraftAnnot && onAnnotate && (
@@ -1344,7 +1344,7 @@ function PendingDraftStream({ draft, view, ownerName }: { draft: ActiveDraft; vi
           ))}
         </div>
       )}
-      <div className="flex items-center gap-1 px-1 text-[10.5px] text-faint">
+      <div className="flex items-center gap-1 px-1 text-[11px] text-faint">
         {status === "edited" ? (
           <span className="font-medium text-primary">已改写 · 待发送</span>
         ) : status === "rejected" ? (
@@ -1793,7 +1793,7 @@ function CollabApprovalCard({
     <div
       ref={cardRef}
       onKeyDown={onKeyDown}
-      className={cx("chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6", hidden && "hidden")}
+      className={cx("chat-composer shrink-0 px-3 sm:px-6", hidden && "hidden")}
       role="region"
       aria-label="人机交互审批"
     >
@@ -2225,7 +2225,7 @@ const Composer = forwardRef<
   };
 
   return (
-    <div className={cx("chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6", hidden && "hidden")}>
+    <div className={cx("chat-composer shrink-0 px-3 sm:px-6", hidden && "hidden")}>
       <div className="mx-auto max-w-[760px]">
         <div className="dock">
           {onReturnToDraft && (

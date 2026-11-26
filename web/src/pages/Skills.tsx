@@ -122,7 +122,7 @@ function SkillRow({ skill, active }: { skill: SkillSummary; active: boolean }) {
         aria-current={active ? "page" : undefined}
         className={cx(
           "block rounded-lg px-3 py-2.5 transition-colors",
-          active ? "bg-primary-soft text-primary" : "hover:bg-hover",
+          active ? "bg-select text-fg" : "hover:bg-hover",
         )}
       >
         <div className="flex items-center gap-2">

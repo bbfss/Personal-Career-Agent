@@ -51,7 +51,7 @@ export default function Personas({ routeId }: { routeId?: string }) {
           : !filtered.length ? <p className="p-6 text-center text-2xs text-muted">{q ? "没有匹配的人格" : "还没有人格"}</p>
           : <ul className="flex flex-col gap-0.5">{filtered.map((p) => <li key={p.id}>
             <a href={href("personas", p.id)} aria-current={p.id === activeId ? "page" : undefined}
-              className={cx("flex min-h-14 flex-col justify-center rounded-lg px-3 py-2 transition-colors hover:bg-hover", p.id === activeId && "bg-primary-soft hover:bg-primary-soft")}>
+              className={cx("flex min-h-14 flex-col justify-center rounded-lg px-3 py-2 transition-colors hover:bg-hover", p.id === activeId && "bg-select hover:bg-select")}>
               <span className={cx("truncate font-medium", p.id === activeId && "text-primary")}>{p.name}</span>
               <span className="mt-0.5 flex items-center gap-2 text-2xs text-muted">
                 <span className="font-mono">{p.versions.length > 1 ? `${p.versions[0]}–${p.versions[p.versions.length - 1]}` : p.versions[0]}</span>
@@ -233,7 +233,7 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
     {error && <p role="alert" className="bg-danger-soft px-5 py-2 text-danger">{error}</p>}
     {outdated && <div role="status" className="flex flex-wrap items-center gap-2 bg-warn-soft px-5 py-2 text-[13px] text-warn">
       <span className="min-w-0 flex-1">整理提案已更新 {ver} 的人设或接待规则，直接保存会覆盖这次更新。</span>
-      <button type="button" className="btn-outline h-7 px-3 text-[12.5px]" onClick={() => {
+      <button type="button" className="btn-outline h-7 px-3 text-[13px]" onClick={() => {
         if (!window.confirm("放弃未保存的修改，载入最新内容？")) return;
         setOutdated(false);
         load(ver);

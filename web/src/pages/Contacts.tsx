@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ChevronRight, Search, Users } from "lucide-react";
 import { apiBase, envApiBase, onConn, probeHealth, saveApiBase, storedApiBase, useContact, type AgentSummary, type ConnState } from "../core";
 import { useConvStore, useHealth } from "../core";
-import { setTheme, useTheme, type Theme } from "../theme";
+import { derive, PALETTES, setAppearance, setPalette, toHex, useThemeState, type Appearance } from "../theme";
 import { Avatar, ChannelTag, cx, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, useMedia } from "../ui";
 import Profile from "./Profile";
 import { ProgressMark } from "./Progress";
@@ -63,7 +63,7 @@ export default function Contacts({ routeId, agents }: { routeId?: string; agents
                     key={c.contact_id}
                     className={cx(
                       "relative border-b border-line/60 transition-colors",
-                      routeId === c.contact_id ? "bg-primary-soft" : "hover:bg-hover",
+                      routeId === c.contact_id ? "bg-select" : "hover:bg-hover",
                     )}
                   >
                     <td className="px-4 py-2.5 sm:px-6">
@@ -174,8 +174,54 @@ function ServerAddress() {
   );
 }
 
+const MODES: { k: Appearance; label: string }[] = [
+  { k: "light", label: "浅色" }, { k: "dark", label: "深色" }, { k: "system", label: "跟随系统" },
+];
+
+function AppearanceSettings() {
+  const { appearance, palette } = useThemeState();
+  const systemDark = useMedia("(prefers-color-scheme: dark)");
+  const dark = appearance === "dark" || (appearance === "system" && systemDark);
+  return (
+    <section>
+      <h2>外观</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span id="appearance-mode" className="text-[13px]">模式</span>
+        <div role="radiogroup" aria-labelledby="appearance-mode" className="seg">
+          {MODES.map(({ k, label }) => <button key={k} type="button" role="radio" aria-checked={appearance === k}
+            className={cx("seg-item h-7 px-3 text-[13px]", appearance === k && "seg-on")} onClick={() => setAppearance(k)}>{label}</button>)}
+        </div>
+      </div>
+      <fieldset className="flex flex-col gap-3">
+        <legend className="mb-3 text-[13px]">配色</legend>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {PALETTES.map((p) => {
+            const t = derive(dark ? p.dark : p.light, dark);
+            const c = (k: string) => toHex(t[k]);
+            const on = palette === p.id;
+            return <label key={p.id} className={cx("palette-option", on && "palette-option-on")}>
+              <input type="radio" name="palette" value={p.id} checked={on} onChange={() => setPalette(p.id)} className="sr-only" />
+              <span aria-hidden className="palette-preview" style={{ background: c("panel"), borderColor: c("line") }}>
+                <span className="w-[30%] border-r" style={{ background: c("sunken"), borderColor: c("line") }}>
+                  <span className="mx-1.5 mt-2 block h-1.5 rounded-sm" style={{ background: c("select") }} />
+                  <span className="mx-1.5 mt-1 block h-1 w-2/3 rounded-sm" style={{ background: c("line") }} />
+                </span>
+                <span className="flex flex-1 flex-col gap-1 p-2">
+                  <span className="h-1.5 w-3/4 rounded-sm" style={{ background: c("fg"), opacity: .8 }} />
+                  <span className="h-1 w-1/2 rounded-sm" style={{ background: c("muted"), opacity: .6 }} />
+                  <span className="mt-auto h-2.5 w-7 self-end rounded-[3px]" style={{ background: c("primary") }} />
+                </span>
+              </span>
+              <span className="text-[13px]">{p.name}</span>
+            </label>;
+          })}
+        </div>
+      </fieldset>
+    </section>
+  );
+}
+
 export function Settings() {
-  const theme = useTheme();
   const { health, reachable } = useHealth();
   const [conn, setConn] = useState<ConnState>("connecting");
   useEffect(() => onConn(setConn), []);
@@ -185,23 +231,12 @@ export function Settings() {
     ["LLM", health?.llm ?? null, health ? (health.llm ? "已配置" : "未配置") : "—"],
     ["高德地图", health?.amap ?? null, health ? (health.amap ? "已配置" : "未配置") : "—"],
   ];
-  const themes: { k: Theme; label: string }[] = [
-    { k: "light", label: "浅色" }, { k: "dark", label: "深色" }, { k: "system", label: "跟随系统" },
-  ];
   return (
     <div className="h-full overflow-y-auto bg-panel">
       <div className="page-content settings-form">
         <header className="page-heading mb-0"><h1>通用</h1></header>
         <ServerAddress />
-        <section>
-          <h2>主题</h2>
-          <fieldset className="flex flex-wrap gap-x-5 gap-y-1">
-            <legend className="sr-only">选择主题</legend>
-            {themes.map(({ k, label }) => <label key={k} className="check-row">
-              <input type="radio" name="theme" value={k} checked={theme === k} onChange={() => setTheme(k)} />{label}
-            </label>)}
-          </fieldset>
-        </section>
+        <AppearanceSettings />
         <section className="md:hidden">
           <h2>开发进度</h2>
           <a href={href("progress")} className="row-link -mt-1 text-[13px]">

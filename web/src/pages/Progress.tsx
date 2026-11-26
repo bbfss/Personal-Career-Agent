@@ -24,6 +24,15 @@ const RELEASES: Release[] = [
     commits: [],
   },
   {
+    date: "2026-11-26", area: "界面", title: "主题模块与 T3 Code 外观",
+    points: [
+      "外观与配色分离，内置 T3 Code、T3 Chat、Grove、Ocean、Ember、Iris 与经典共 7 套配色，支持模式切换与预览卡",
+      "桌面外壳升级为侧栏融入画布与圆角浮起主内容卡片，标题栏、弹窗与下拉菜单接入毛玻璃效果",
+      "新增中性 select 选中态 token，统一控件圆角、滚动条与字号层级",
+    ],
+    commits: ["d2f8f3e", "0625265"],
+  },
+  {
     date: "2026-11-26", area: "渠道", title: "微信多账号渠道与渠道管理重构",
     points: [
       "接入微信多账号渠道插件（MimicWX v0.6.1），支持标签载荷解析、防自发回声、系统会话过滤与 PCA_REPLY_RHYTHM_RATE 回复节奏速率",
