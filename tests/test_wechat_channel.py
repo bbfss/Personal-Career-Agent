@@ -1,0 +1,750 @@
+"""微信（MimicWX-Linux v0.6.1）多账号渠道插件端到端测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import importlib
+import json
+import shutil
+import socket
+import stat
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from fastapi.testclient import TestClient
+
+from core.channels_adapter import BoundAccountChannel
+from core.server import create_app
+
+ROOT = Path(__file__).resolve().parent.parent
+wechat_mod = importlib.import_module("plugins.wechat-channel.adapter")
+MAX_FILE_BYTES = wechat_mod.MAX_FILE_BYTES
+parse_mimicwx_message = wechat_mod.parse_mimicwx_message
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_until(pred, timeout: float = 6.0, interval: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(interval)
+    return False
+
+
+class MockMimicWXServer:
+    """本地模拟 MimicWX-Linux v0.6.1 REST + WebSocket 服务（真实端口、真实 WS 帧）。"""
+
+    def __init__(self, *, token: str = "secret-wx-token") -> None:
+        self.token = token
+        self.port = _free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.status_payload: dict[str, Any] = {
+            "status": "已登录",
+            "version": "0.6.1",
+            "listen_count": 0,
+            "db_available": True,
+            "contacts": 42,
+            "uptime_secs": 3600,
+            "message_cursor": 128,
+        }
+        self.history_pages: dict[int, dict[str, Any]] = {}
+        self.history_messages: list[dict[str, Any]] = []
+        self.history_status_code: int = 200
+        self.history_delay_sec: float = 0.0
+        self.ring_messages: list[dict[str, Any]] = []
+        self.ring_cursor: int = 128
+        self.ws_fail_connect: bool = False
+        self.send_delay_sec: float = 0.0
+
+        self.status_requests: list[dict[str, Any]] = []
+        self.history_requests: list[dict[str, Any]] = []
+        self.ring_requests: list[dict[str, Any]] = []
+        self.sent_texts: list[dict[str, Any]] = []
+        self.sent_files: list[dict[str, Any]] = []
+        self.ws_connections: list[dict[str, Any]] = []
+
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._active_ws: list[WebSocket] = []
+        self._ws_lock = threading.Lock()
+        self._server: uvicorn.Server | None = None
+        self._thread: threading.Thread | None = None
+
+        self.app = self._build_app()
+
+    def _check_auth(self, headers: Any, query: Any = None) -> bool:
+        if not self.token:
+            return True
+        auth = headers.get("authorization", "")
+        if auth == f"Bearer {self.token}":
+            return True
+        if query is not None and query.get("token") == self.token:
+            return True
+        return False
+
+    def _build_app(self) -> FastAPI:
+        app = FastAPI()
+        srv = self
+
+        @app.get("/status")
+        async def get_status(request: Request):
+            srv.status_requests.append({
+                "auth": request.headers.get("authorization"),
+            })
+            return dict(srv.status_payload)
+
+        @app.get("/messages/history")
+        async def get_history(request: Request, since: int = 0, offset: int = 0, limit: int = 100):
+            if not srv._check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            srv.history_requests.append({
+                "since": since,
+                "offset": offset,
+                "limit": limit,
+                "auth": request.headers.get("authorization"),
+            })
+            if srv.history_delay_sec > 0:
+                await asyncio.sleep(srv.history_delay_sec)
+            if srv.history_status_code != 200:
+                return JSONResponse({"error": "db unavailable"}, status_code=srv.history_status_code)
+            if offset in srv.history_pages:
+                return srv.history_pages[offset]
+            filtered = [m for m in srv.history_messages if int(m.get("create_time") or 0) >= since]
+            chunk = filtered[offset : offset + limit]
+            has_more = (offset + limit) < len(filtered)
+            return {
+                "messages": chunk,
+                "has_more": has_more,
+                "next_offset": offset + len(chunk),
+            }
+
+        @app.get("/messages")
+        async def get_messages(request: Request, after: int = 0, limit: int = 100):
+            if not srv._check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            srv.ring_requests.append({"after": after, "limit": limit})
+            items = [m for m in srv.ring_messages if int(m.get("cursor") or 0) > after][:limit]
+            return {
+                "messages": items,
+                "message_cursor": srv.ring_cursor,
+            }
+
+        @app.post("/messages/send")
+        async def post_send(request: Request):
+            if not srv._check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            body = await request.json()
+            srv.sent_texts.append({
+                "auth": request.headers.get("authorization"),
+                "body": body,
+            })
+            if srv.send_delay_sec > 0:
+                await asyncio.sleep(srv.send_delay_sec)
+            return {
+                "sent": True,
+                "verified": True,
+                "message": "sent",
+                "message_id": f"wx:out-{len(srv.sent_texts)}",
+                "conversation_id": body.get("conversation"),
+                "conversation_name": body.get("conversation"),
+            }
+
+        @app.post("/messages/send-file")
+        async def post_send_file(request: Request):
+            if not srv._check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            body = await request.json()
+            srv.sent_files.append({
+                "auth": request.headers.get("authorization"),
+                "body": body,
+            })
+            return {
+                "sent": True,
+                "verified": True,
+                "message": "sent",
+                "message_id": f"wx:file-{len(srv.sent_files)}",
+                "conversation_id": body.get("conversation"),
+            }
+
+        @app.websocket("/ws")
+        async def ws_endpoint(websocket: WebSocket):
+            if srv.ws_fail_connect or not srv._check_auth(websocket.headers, websocket.query_params):
+                await websocket.close(code=1008)
+                return
+            await websocket.accept()
+            srv._loop = asyncio.get_running_loop()
+            srv.ws_connections.append({
+                "auth": websocket.headers.get("authorization"),
+                "query_token": websocket.query_params.get("token"),
+            })
+            with srv._ws_lock:
+                srv._active_ws.append(websocket)
+            try:
+                while True:
+                    await websocket.receive_text()
+            except (WebSocketDisconnect, Exception):
+                pass
+            finally:
+                with srv._ws_lock:
+                    if websocket in srv._active_ws:
+                        srv._active_ws.remove(websocket)
+
+        return app
+
+    def start(self) -> None:
+        config = uvicorn.Config(self.app, host="127.0.0.1", port=self.port, log_level="error")
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(target=self._server.run, daemon=True)
+        self._thread.start()
+        ok = _wait_until(self._is_listening, timeout=5.0)
+        assert ok, "mock MimicWX server failed to start"
+
+    def _is_listening(self) -> bool:
+        try:
+            with httpx.Client(trust_env=False, timeout=1.0) as c:
+                return c.get(f"{self.base_url}/status").status_code == 200
+        except Exception:
+            return False
+
+    def stop(self) -> None:
+        self.close_all_ws()
+        if self._server is not None:
+            self._server.should_exit = True
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=4.0)
+
+    def push_ws(self, frame: dict[str, Any]) -> None:
+        assert self._loop is not None, "no active ws loop"
+        with self._ws_lock:
+            targets = list(self._active_ws)
+        assert targets, "no connected ws clients"
+
+        async def _send_all() -> None:
+            for ws in targets:
+                await ws.send_text(json.dumps(frame, ensure_ascii=False))
+
+        fut = asyncio.run_coroutine_threadsafe(_send_all(), self._loop)
+        fut.result(timeout=3.0)
+
+    def close_all_ws(self) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        with self._ws_lock:
+            targets = list(self._active_ws)
+
+        async def _close() -> None:
+            for ws in targets:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_close(), loop).result(timeout=2.0)
+        except Exception:
+            pass
+
+
+@pytest.fixture()
+def mock_mimicwx():
+    srv = MockMimicWXServer(token="wx-secret-061")
+    srv.start()
+    try:
+        yield srv
+    finally:
+        srv.stop()
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    ws = tmp_path / "workspace"
+    shutil.copytree(ROOT / "examples" / "workspace", ws)
+    (ws / "files").mkdir(exist_ok=True)
+    (ws / "files" / "入职须知.pdf").write_bytes(b"%PDF-1.4 wechat-small-doc")
+    (ws / "files" / "超大附件.bin").write_bytes(b"A" * (MAX_FILE_BYTES + 1))
+    monkeypatch.setenv("PCA_WORKSPACE", str(ws))
+    monkeypatch.setenv("PCA_DB", str(tmp_path / "data" / "console.db"))
+    monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
+    monkeypatch.setenv("PCA_INBOUND_DEBOUNCE", "0")
+    for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "PCA_SECRETS"):
+        monkeypatch.delenv(k, raising=False)
+    app = create_app()
+    with TestClient(app) as c:
+        c.state = app.state.pca
+        c.tmp_root = tmp_path
+        yield c
+
+
+def _wx_msg(
+    message_id: str,
+    *,
+    conversation_id: str = "wxid_rider_01",
+    conversation_name: str = "赵师傅",
+    sender_id: str = "wxid_rider_01",
+    sender_name: str = "赵师傅",
+    direction: str = "incoming",
+    is_group: bool = False,
+    is_self: bool = False,
+    create_time: int | None = None,
+    parsed: Any = None,
+    attachment: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "message_id": message_id,
+        "conversation_id": conversation_id,
+        "conversation_name": conversation_name,
+        "sender_id": sender_id,
+        "sender_name": sender_name,
+        "direction": direction,
+        "is_group": is_group,
+        "is_self": is_self,
+        "create_time": int(time.time()) if create_time is None else create_time,
+        "parsed": {"type": "text", "text": "你好"} if parsed is None else parsed,
+        "attachment": attachment,
+    }
+
+
+def test_parse_mimicwx_payload_variants():
+    assert parse_mimicwx_message({"parsed": {"type": "text", "text": "招骑手吗"}})[0] == "招骑手吗"
+    assert parse_mimicwx_message({"parsed": {"type": "image"}})[0] == "[图片]"
+    assert parse_mimicwx_message({"parsed": {"type": "voice"}})[0] == "[语音]"
+    assert parse_mimicwx_message({"parsed": {"type": "voice", "transcript": "明天能面试吗"}})[0] == "[语音] 明天能面试吗"
+    assert parse_mimicwx_message({
+        "parsed": {"type": "file"},
+        "attachment": {"id": "a1", "name": "健康证.pdf", "size": 1024, "available": True},
+    })[0] == "[文件: 健康证.pdf]"
+    assert parse_mimicwx_message({
+        "parsed": {"type": "location", "label": "西湖站点", "address": "杭州市西湖区文三路100号"},
+    })[0] == "[位置: 西湖站点 / 杭州市西湖区文三路100号]"
+    assert parse_mimicwx_message({"parsed": {"type": "link", "title": "骑手补贴政策"}})[0] == "[链接: 骑手补贴政策]"
+    assert parse_mimicwx_message({"parsed": {"type": "miniprogram", "title": "美团众包"}})[0] == "[小程序: 美团众包]"
+
+
+def test_discovery_multi_account_status_probe_and_cold_start(client, mock_mimicwx):
+    # 1) 插件发现与 /api/channel-drivers 校验
+    drivers = {d["id"]: d for d in client.get("/api/channel-drivers").json()}
+    drv = drivers["wechat-channel"]
+    assert drv["implemented"] is True
+    assert drv["channel_type"] == "wechat"
+    assert drv["capabilities"]["long_connection"] is True
+    assert drv["capabilities"]["qr_login"] is True
+    assert drv["capabilities"]["file"] is True
+    assert drv["capabilities"]["location"] is True
+    assert {f["name"] for f in drv["config_schema"]} == {
+        "base_url", "api_token", "novnc_url", "allow_groups", "history_overlap_sec", "poll_interval_sec",
+    }
+
+    # 2) 先模拟未登录状态（等待扫码）+ 历史库里有旧消息（检验冷启动不重放）
+    now = int(time.time())
+    mock_mimicwx.status_payload = {
+        "status": "等待扫码",
+        "version": "0.6.1",
+        "listen_count": 0,
+        "db_available": False,
+        "contacts": 0,
+        "uptime_secs": 12,
+        "message_cursor": 50,
+    }
+    mock_mimicwx.history_messages = [
+        _wx_msg("wx:old-1", create_time=now - 3600, parsed={"type": "text", "text": "一小时前旧消息"}),
+        _wx_msg("wx:old-2", create_time=now - 5, parsed={"type": "text", "text": "五秒前旧消息"}),
+    ]
+
+    novnc = "http://100.66.156.60:6081/vnc.html?autoconnect=true&resize=scale"
+    created = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-hz",
+        "name": "微信-杭州招聘",
+        "config": {
+            "base_url": mock_mimicwx.base_url,
+            "api_token": "wx-secret-061",
+            "novnc_url": novnc,
+            "allow_groups": False,
+            "history_overlap_sec": 30,
+            "poll_interval_sec": 0.2,
+        },
+    })
+    assert created.status_code == 200, created.text
+    acc = created.json()
+    assert acc["status"] == "qr_pending"
+    assert novnc in (acc["login_state"].get("qr_data") or "")
+    assert acc["config"]["api_token"] == "***"
+
+    # 密钥与配置严格隔离
+    secrets_path = client.tmp_root / "data" / "secrets.json"
+    assert stat.S_IMODE(secrets_path.stat().st_mode) == 0o600
+    assert json.loads(secrets_path.read_text(encoding="utf-8"))["channels"]["wx-hz"]["api_token"] == "wx-secret-061"
+    assert "wx-secret-061" not in (client.tmp_root / "workspace" / "channels.yaml").read_text(encoding="utf-8")
+
+    # GET /status 不应携带 Authorization
+    assert mock_mimicwx.status_requests
+    assert all(r["auth"] is None for r in mock_mimicwx.status_requests)
+
+    # 冷启动 state.json 已锚定 checkpoint_time 到当前时间
+    state_file = client.tmp_root / "data" / "channel_sessions" / "wx-hz" / "state.json"
+    assert state_file.is_file()
+    saved_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved_state["checkpoint_time"] >= now
+    assert saved_state["initialized_at"] >= now
+
+    # 3) 切换为已登录 + db_available=True -> 自动连上 WS，且绝不重放旧历史消息
+    mock_mimicwx.status_payload = {
+        "status": "已登录",
+        "version": "0.6.1",
+        "listen_count": 1,
+        "db_available": True,
+        "contacts": 42,
+        "uptime_secs": 99,
+        "message_cursor": 128,
+    }
+    adapter = client.state.channels.live_adapter("wx-hz")
+    assert adapter is not None
+    assert _wait_until(lambda: adapter.health().get("ws_connected") is True, timeout=5.0)
+    assert _wait_until(lambda: len(mock_mimicwx.history_requests) >= 1, timeout=3.0)
+
+    status_now = client.get("/api/channels/wx-hz").json()
+    assert status_now["status"] == "connected"
+    assert "已登录" in (status_now["login_state"].get("account_label") or "")
+    assert "42 联系人" in (status_now["login_state"].get("account_label") or "")
+    health = adapter.health()
+    assert health["logged_in"] is True
+    assert health["db_available"] is True
+    assert health["contacts"] == 42
+    assert health["version"] == "0.6.1"
+    assert health["novnc_url"] == novnc
+
+    # 核实冷启动未重放旧消息（且历史补拉携带了 Bearer Token）
+    assert client.get("/api/conversations", params={"account_id": "wx-hz"}).json() == []
+    assert mock_mimicwx.history_requests[0]["auth"] == "Bearer wx-secret-061"
+    assert mock_mimicwx.history_requests[0]["since"] >= now
+
+
+def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx):
+    # 显式绑定 AI 员工到 wx-main 账号
+    agent = client.post("/api/agents", json={"name": "微信专职顾问", "channels": ["wx-main"]}).json()
+
+    assert client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-main",
+        "name": "微信主号",
+        "config": {
+            "base_url": mock_mimicwx.base_url,
+            "api_token": "wx-secret-061",
+            "allow_groups": False,
+            "poll_interval_sec": 0.2,
+        },
+    }).status_code == 200
+
+    adapter = client.state.channels.live_adapter("wx-main")
+    assert adapter is not None
+    assert _wait_until(lambda: adapter.health().get("ws_connected") is True, timeout=5.0)
+    assert _wait_until(lambda: len(mock_mimicwx.history_requests) >= 1, timeout=3.0)
+
+    now = int(time.time()) + 1
+
+    # 1) 非 db_message 事件、outgoing、is_self、system、未允许的群聊均应被过滤
+    mock_mimicwx.push_ws({"type": "ping", "ts": now})
+    mock_mimicwx.push_ws({"type": "status_change", "status": "已登录"})
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg("wx:ignore-out", direction="outgoing", create_time=now, parsed={"type": "text", "text": "自己发出的"}),
+    })
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg("wx:ignore-self", direction="incoming", is_self=True, create_time=now, parsed={"type": "text", "text": "is_self消息"}),
+    })
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg("wx:ignore-sys", direction="system", create_time=now, parsed={"type": "text", "text": "你已添加了对方"}),
+    })
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg(
+            "wx:ignore-grp",
+            conversation_id="998877@chatroom",
+            conversation_name="杭州骑手群",
+            sender_id="wxid_member_1",
+            sender_name="群成员",
+            is_group=True,
+            create_time=now,
+            parsed={"type": "text", "text": "群消息应被拦截"},
+        ),
+    })
+
+    # 2) 合法单聊入站（文本 + 语音转写）
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg(
+            "wx:live-1",
+            conversation_id="wxid_rider_zhang",
+            conversation_name="张骑手",
+            sender_id="wxid_rider_zhang",
+            sender_name="张骑手",
+            create_time=now,
+            parsed={"type": "text", "text": "你好，杭州站还招全职吗？"},
+        ),
+    })
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg(
+            "wx:live-2",
+            conversation_id="wxid_rider_zhang",
+            conversation_name="张骑手",
+            sender_id="wxid_rider_zhang",
+            sender_name="张骑手",
+            create_time=now + 1,
+            parsed={"type": "voice", "transcript": "我自己有电瓶车"},
+        ),
+    })
+
+    assert _wait_until(
+        lambda: len(client.get("/api/conversations", params={"account_id": "wx-main"}).json()) == 1
+        and len(client.get(
+            f"/api/contacts/{client.get('/api/conversations', params={'account_id': 'wx-main'}).json()[0]['contact_id']}/messages"
+        ).json()) >= 2,
+        timeout=5.0,
+    )
+
+    convs = client.get("/api/conversations", params={"account_id": "wx-main"}).json()
+    assert len(convs) == 1
+    cid = convs[0]["contact_id"]
+    assert convs[0]["channel"] == "wechat"
+    assert convs[0]["channel_account_id"] == "wx-main"
+    assert convs[0]["agent_id"] == agent["id"]  # AI 员工显式绑定生效
+
+    msgs = [m for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "customer"]
+    assert [m["text"] for m in msgs] == ["你好，杭州站还招全职吗？", "[语音] 我自己有电瓶车"]
+
+    # 3) 出站文本（<sep> 拆气泡）+ 核实精确路由到 wxid_rider_zhang
+    sent = client.post(f"/api/contacts/{cid}/messages", json={"text": "在招的！<sep>明天就能安排站长面试"}).json()
+    assert len(sent) == 2
+    assert [m["text"] for m in sent] == ["在招的！", "明天就能安排站长面试"]
+    assert all(m["meta"]["account_id"] == "wx-main" and m["meta"]["delivery"] == "mimicwx" for m in sent)
+    assert [c["body"]["conversation"] for c in mock_mimicwx.sent_texts] == ["wxid_rider_zhang", "wxid_rider_zhang"]
+    assert [c["body"]["text"] for c in mock_mimicwx.sent_texts] == ["在招的！", "明天就能安排站长面试"]
+    assert all(c["auth"] == "Bearer wx-secret-061" for c in mock_mimicwx.sent_texts)
+
+    # 4) turn_version / control_version 中途打断，不得继续发出第二个气泡
+    orig_deliver = adapter.deliver_text
+    delivered_bubbles: list[str] = []
+
+    def _interrupt_after_first(target: dict, text: str):
+        receipt = orig_deliver(target, text)
+        delivered_bubbles.append(text)
+        if len(delivered_bubbles) == 1:
+            client.state.store.set_status(cid, "human")
+        return receipt
+
+    adapter.deliver_text = _interrupt_after_first
+    ch = client.state.channels.bound_channels("agent")["wx-main"]
+    assert isinstance(ch, BoundAccountChannel)
+    ch.turn_version = client.state.store.turn_version(cid)
+    ch.control_version = client.state.store.control_version(cid)
+    out_bubbles = ch.send_text(cid, "第一句<sep>被打断的第二句")
+    assert len(out_bubbles) == 1
+    assert delivered_bubbles == ["第一句"]
+    adapter.deliver_text = orig_deliver
+
+    # 5) send_file：合法小文件成功 + 超 1.5 MiB 拒绝（绝不发 HTTP 请求）
+    ok_file = client.post(f"/api/contacts/{cid}/files", json={"path": "入职须知.pdf", "caption": "请查收须知"})
+    assert ok_file.status_code == 200, ok_file.text
+    assert ok_file.json()["kind"] == "file"
+    assert len(mock_mimicwx.sent_files) == 1
+    file_req = mock_mimicwx.sent_files[0]["body"]
+    assert file_req["conversation"] == "wxid_rider_zhang"
+    assert file_req["name"] == "入职须知.pdf"
+    assert base64.b64decode(file_req["file"]) == b"%PDF-1.4 wechat-small-doc"
+
+    big_file = client.post(f"/api/contacts/{cid}/files", json={"path": "超大附件.bin"})
+    assert big_file.status_code == 502
+    assert "1,500,000" in big_file.json()["detail"] or "1500000" in big_file.json()["detail"]
+    assert len(mock_mimicwx.sent_files) == 1  # 未发出 HTTP 请求
+
+    # 6) send_map_location -> 文本发送 + Store 记录 kind="location"
+    jobs = client.get("/api/jobs").json()
+    job_with_loc = next(j for j in jobs if j.get("location"))
+    before_send_cnt = len(mock_mimicwx.sent_texts)
+    loc = client.post(
+        "/api/tools/send_map_location",
+        json={"arguments": {"job_id": job_with_loc["id"]}, "contact_id": cid},
+    ).json()
+    assert loc["ok"] is True
+    assert loc["result"]["delivery"] == "channel"
+    assert len(mock_mimicwx.sent_texts) == before_send_cnt + 1
+    loc_text = mock_mimicwx.sent_texts[-1]["body"]["text"]
+    assert "https://uri.amap.com/marker?" in loc_text
+    stored_loc = [m for m in client.get(f"/api/contacts/{cid}/messages").json() if m["kind"] == "location"]
+    assert len(stored_loc) == 1 and stored_loc[0]["meta"]["account_id"] == "wx-main"
+
+    # 7) 发送超时绝不盲目重试
+    before_timeout_cnt = len(mock_mimicwx.sent_texts)
+    mock_mimicwx.send_delay_sec = 0.5
+    adapter._http.timeout = httpx.Timeout(0.1)
+    try:
+        timeout_res = client.post(f"/api/contacts/{cid}/messages", json={"text": "超时测试"})
+        assert timeout_res.status_code == 502
+        assert "超时" in timeout_res.json()["detail"]
+        time.sleep(0.6)
+        assert len(mock_mimicwx.sent_texts) == before_timeout_cnt + 1  # 仅发过一次，无重试
+    finally:
+        mock_mimicwx.send_delay_sec = 0.0
+        adapter._http.timeout = httpx.Timeout(20.0)
+
+
+def test_reconnect_history_pagination_empty_page_ws_buffer_dedup_and_groups(client, mock_mimicwx):
+    # 预先写入一个已知位点，模拟已运行账号重连补拉
+    sess_dir = client.tmp_root / "data" / "channel_sessions" / "wx-grp"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    base_ts = int(time.time()) - 100
+    (sess_dir / "state.json").write_text(
+        json.dumps({
+            "initialized_at": base_ts - 50,
+            "checkpoint_time": base_ts,
+            "message_cursor": 100,
+            "recent_message_ids": ["wx:already-seen"],
+        }),
+        encoding="utf-8",
+    )
+
+    # 构造带空页但 has_more=True 的分页历史：
+    # offset=0 -> messages=[], has_more=True, next_offset=100
+    # offset=100 -> messages=[already-seen, missed-1, overlap-ws], has_more=False, next_offset=200
+    msg_seen = _wx_msg("wx:already-seen", create_time=base_ts + 1, parsed={"type": "text", "text": "旧重复消息"})
+    msg_missed = _wx_msg(
+        "wx:missed-1",
+        conversation_id="888888@chatroom",
+        conversation_name="杭州骑手招聘群",
+        sender_id="wxid_grp_u1",
+        sender_name="林师傅",
+        is_group=True,
+        create_time=base_ts + 20,
+        parsed={"type": "text", "text": "断线期间群里问一下待遇"},
+    )
+    msg_overlap = _wx_msg(
+        "wx:overlap-ws",
+        conversation_id="wxid_rider_overlap",
+        conversation_name="周师傅",
+        sender_id="wxid_rider_overlap",
+        sender_name="周师傅",
+        create_time=base_ts + 35,
+        parsed={"type": "text", "text": "WS与历史重叠消息"},
+    )
+    mock_mimicwx.history_pages = {
+        0: {"messages": [], "has_more": True, "next_offset": 100},
+        100: {"messages": [msg_seen, msg_missed, msg_overlap], "has_more": False, "next_offset": 200},
+    }
+    mock_mimicwx.history_delay_sec = 0.25  # 让补拉进行中时 WS 先收到 overlap 帧
+
+    assert client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-grp",
+        "name": "微信群聊测试号",
+        "config": {
+            "base_url": mock_mimicwx.base_url,
+            "api_token": "wx-secret-061",
+            "allow_groups": True,
+            "history_overlap_sec": 30,
+            "poll_interval_sec": 0.2,
+        },
+    }).status_code == 200
+
+    adapter = client.state.channels.live_adapter("wx-grp")
+    assert adapter is not None
+    assert _wait_until(lambda: len(mock_mimicwx.ws_connections) >= 1, timeout=5.0)
+    # 趁历史补拉还在延迟中，通过 WS 推送同一条 wx:overlap-ws，验证缓冲 + 去重只落库一次
+    mock_mimicwx.push_ws({"type": "db_message", "message": msg_overlap})
+
+    assert _wait_until(lambda: len(mock_mimicwx.history_requests) >= 2, timeout=5.0)
+    assert _wait_until(
+        lambda: len(client.get("/api/conversations", params={"account_id": "wx-grp"}).json()) == 2,
+        timeout=5.0,
+    )
+
+    # 校验 since 保持固定且 offset 正确从 0 -> 100 推进（未在空页提前终止）
+    req0, req1 = mock_mimicwx.history_requests[0], mock_mimicwx.history_requests[1]
+    assert req0["since"] == req1["since"] == base_ts - 30
+    assert req0["offset"] == 0 and req1["offset"] == 100
+
+    # 校验已读重复未入库，重叠消息只入库一次，群聊消息成功入库且出站发回群 conversation_id
+    convs = client.get("/api/conversations", params={"account_id": "wx-grp"}).json()
+    all_customer_texts = []
+    grp_cid = None
+    for c in convs:
+        c_msgs = [m for m in client.get(f"/api/contacts/{c['contact_id']}/messages").json() if m["role"] == "customer"]
+        for m in c_msgs:
+            all_customer_texts.append(m["text"])
+            if m["text"] == "断线期间群里问一下待遇":
+                grp_cid = c["contact_id"]
+    assert sorted(all_customer_texts) == sorted(["断线期间群里问一下待遇", "WS与历史重叠消息"])
+    assert grp_cid is not None
+
+    # 持久化位点在 has_more == false 后推进到了 base_ts + 35
+    saved = json.loads((sess_dir / "state.json").read_text(encoding="utf-8"))
+    assert saved["checkpoint_time"] == base_ts + 35
+    assert "wx:missed-1" in saved["recent_message_ids"]
+    assert "wx:overlap-ws" in saved["recent_message_ids"]
+
+    # 回复群聊会话 -> 目标必须为 888888@chatroom
+    assert client.post(f"/api/contacts/{grp_cid}/messages", json={"text": "群里回复：月薪 8000+"}).status_code == 200
+    assert mock_mimicwx.sent_texts[-1]["body"]["conversation"] == "888888@chatroom"
+
+
+def test_ws_failure_falls_back_to_polling_and_no_auth_mode(client):
+    # 无鉴权模式（api_token 为空）+ WS 拒绝连接 -> 自动降级到轮询 /messages/history 与 /messages
+    srv = MockMimicWXServer(token="")
+    srv.ws_fail_connect = True
+    srv.history_status_code = 503  # 触发环形缓冲 /messages 回退
+    srv.start()
+    try:
+        assert client.post("/api/channels", json={
+            "driver": "wechat-channel",
+            "id": "wx-noauth",
+            "name": "微信无鉴权回退号",
+            "config": {
+                "base_url": srv.base_url,
+                "poll_interval_sec": 0.2,
+            },
+        }).status_code == 200
+
+        # 放入一条比冷启动稍晚的消息到环形缓冲
+        now = int(time.time()) + 2
+        srv.ring_cursor = 129
+        srv.ring_messages = [{
+            **_wx_msg(
+                "wx:ring-1",
+                conversation_id="wxid_ring_u1",
+                conversation_name="孙师傅",
+                sender_id="wxid_ring_u1",
+                sender_name="孙师傅",
+                create_time=now,
+                parsed={"type": "text", "text": "轮询回退收到的消息"},
+            ),
+            "cursor": 129,
+        }]
+
+        assert _wait_until(
+            lambda: len(client.get("/api/conversations", params={"account_id": "wx-noauth"}).json()) == 1,
+            timeout=6.0,
+        )
+        # 验证未发送 Authorization 头
+        assert all(r["auth"] is None for r in srv.history_requests)
+        assert len(srv.ring_requests) >= 1
+        cid = client.get("/api/conversations", params={"account_id": "wx-noauth"}).json()[0]["contact_id"]
+        assert client.post(f"/api/contacts/{cid}/messages", json={"text": "回退模式下仍可回复"}).status_code == 200
+        assert srv.sent_texts[-1]["auth"] is None
+    finally:
+        srv.stop()

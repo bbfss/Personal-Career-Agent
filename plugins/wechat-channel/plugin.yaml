@@ -2,9 +2,34 @@ id: wechat-channel
 name: 微信
 icon: 💬
 category: channel
-description: 微信消息渠道。开发中。
+description: 微信消息渠道（基于 MimicWX-Linux v0.6.1，支持多账号独立实例、WebSocket 实时推送与历史补拉、文本/文件/定位收发）。
 version: '1.0'
 kind: connector
-auth: none
-config_schema: []
-default_enabled: false
+auth: api_key
+config_schema:
+- name: base_url
+  label: MimicWX 服务地址（http://127.0.0.1:8899）
+  type: string
+  required: true
+- name: api_token
+  label: API Token（留空表示 MimicWX 未开启鉴权）
+  type: password
+  secret: true
+  required: false
+- name: novnc_url
+  label: noVNC 扫码地址（留空不展示）
+  type: string
+  required: false
+- name: allow_groups
+  label: 接收微信群聊消息
+  type: boolean
+  required: false
+- name: history_overlap_sec
+  label: 历史补拉重叠秒数（默认 30）
+  type: integer
+  required: false
+- name: poll_interval_sec
+  label: 轮询回退间隔秒数（默认 5）
+  type: integer
+  required: false
+default_enabled: true
