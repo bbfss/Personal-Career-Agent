@@ -163,11 +163,11 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
               {onMessage && <a className="icon-btn h-7 w-7 shrink-0" href={href("contacts", contact.id)} title="打开骑手档案" aria-label="打开骑手档案"><ExternalLink className="h-3.5 w-3.5" /></a>}
             </div>
             {phone
-              ? <button className="group mt-1 flex items-center gap-1 font-mono text-[12.5px] text-muted hover:text-fg" onClick={copy}
+              ? <button className="group mt-1 flex items-center gap-1 font-mono text-[13px] text-muted hover:text-fg" onClick={copy}
                   aria-label={copied ? "已复制手机号" : `复制手机号 ${phone}`}>
                   {phone}{copied ? <Check className="h-3 w-3 text-ok" /> : <Copy className="h-3 w-3 opacity-50 group-hover:opacity-100" />}
                 </button>
-              : <p className="mt-1 text-[12.5px] text-faint">无手机号</p>}
+              : <p className="mt-1 text-[13px] text-faint">无手机号</p>}
           </div>
         </div>
         {(interviewAt || interviewLocation) && <div className="flex items-start gap-2 border-b border-line bg-primary-soft px-4 py-3 text-[13px]">
@@ -252,7 +252,7 @@ function GroupTitle({ children }: { children: ReactNode }) {
 
 function Property({ label, children }: { label: string; children: ReactNode }) {
   return <div className="grid min-h-9 grid-cols-[88px_1fr] items-center gap-2">
-    <dt className="text-[12.5px] text-muted">{label}</dt><dd className="min-w-0 break-words">{children}</dd>
+    <dt className="text-[13px] text-muted">{label}</dt><dd className="min-w-0 break-words">{children}</dd>
   </div>;
 }
 
@@ -293,7 +293,7 @@ const FieldRow = memo(function FieldRow({
   const tags = spec.name === "tags";
   return (
     <div className={cx("grid", tags ? "gap-1 pt-2" : "grid-cols-[88px_1fr] items-start gap-2 py-1")}>
-      <dt className={cx("text-[12.5px] text-muted", !tags && "pt-1.5")}>{spec.label}</dt>
+      <dt className={cx("text-[13px] text-muted", !tags && "pt-1.5")}>{spec.label}</dt>
       <dd className="min-w-0">
         <div className="flex items-center gap-1.5">
           <div className="min-w-0 flex-1">

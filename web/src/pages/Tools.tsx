@@ -807,11 +807,11 @@ function ParamRow({ name, type, required, hint, children }: { name: string; type
   return (
     <div className="grid gap-1 sm:grid-cols-[160px_1fr] sm:gap-3">
       <div className="pt-1.5">
-        <div className="font-mono text-[12.5px] text-fg">
+        <div className="font-mono text-[13px] text-fg">
           {name}
           {required && <span className="text-danger"> *</span>}
         </div>
-        {type && <div className="font-mono text-[10.5px] text-faint">{type}</div>}
+        {type && <div className="font-mono text-[11px] text-faint">{type}</div>}
       </div>
       <div className="min-w-0">
         {children}

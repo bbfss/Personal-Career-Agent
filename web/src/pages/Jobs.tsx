@@ -138,7 +138,7 @@ function JobCard({ job, active }: { job: Job; active: boolean }) {
   const quota = job.remaining == null ? "名额待确认" : job.remaining <= 0 ? "已招满" : `剩 ${job.remaining} 个名额`;
   return <li>
     <a href={href("jobs", job.id)} aria-current={active ? "page" : undefined}
-      className={cx("data-row min-h-[74px] px-3", active && "bg-primary-soft")}>
+      className={cx("data-row min-h-[74px] px-3", active && "bg-select")}>
       <Briefcase className="hidden h-4 w-4 shrink-0 text-faint sm:block" aria-hidden />
       <div className="min-w-0 flex-1">
         <p className="truncate font-medium">{job.title}</p>
@@ -199,7 +199,7 @@ function JobDetail({ job, onClose }: { job: Job; onClose: () => void }) {
       )}
       {job.body && (
         <div className="mt-5 border-t border-line pt-4">
-          <Markdown text={job.body} className="text-[13.5px]" />
+          <Markdown text={job.body} className="text-[14px]" />
         </div>
       )}
     </>

@@ -150,7 +150,7 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
     </button>;
   };
   return (
-    <nav aria-label="主导航" className={cx("hidden shrink-0 flex-col border-r border-line bg-sunken md:flex", collapsed ? "w-14" : "w-56")}>
+    <nav aria-label="主导航" className={cx("hidden shrink-0 flex-col md:flex", collapsed ? "w-14" : "w-56")}>
       <div className={cx("relative flex h-16 shrink-0 items-center gap-2", collapsed ? "justify-center" : "px-4")}>
         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-fg text-[12px] font-semibold text-panel" aria-hidden>骑</span>
         {!collapsed && <>
@@ -371,10 +371,10 @@ export default function App() {
   const sseDown = !offline && conn === "down";
 
   return (
-    <div className="flex h-full min-h-0 flex-col md:flex-row">
+    <div className="app-shell">
       <a className="skip-link" href="#main-content" onClick={(e) => { e.preventDefault(); document.getElementById("main-content")?.focus(); }}>跳到主内容</a>
       <Sidebar route={route} agents={agents} collapsed={collapsed} toggle={toggle} onSearch={() => setJump(true)} onNew={() => setNewContact(true)} reachable={reachable} />
-      <main id="main-content" tabIndex={-1} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <main id="main-content" tabIndex={-1} className="app-card">
         {(offline || sseDown) && (
           <div
             role="status"
