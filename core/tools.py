@@ -55,8 +55,14 @@ class ToolContext:
             return False
         return True
 
-    def channel_for(self, contact_id: str) -> Channel:
+    def channel_for(self, contact_id: str, *, account_id: str | None = None) -> Channel:
         conv = self.store.ensure_conversation(contact_id)
+        explicit = str(account_id or conv.get("channel_account_id") or "").strip()
+        if explicit and explicit != "web":
+            ch = self.channels.get(explicit)
+            if ch is None:
+                raise RuntimeError(f"渠道账号不可用或未连接：{explicit}")
+            return ch
         ch = self.channels.get(conv["channel"]) or self.channels.get("web")
         if ch is None:
             raise RuntimeError(f"没有可用渠道：{conv['channel']}")

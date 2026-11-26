@@ -14,6 +14,8 @@ export interface ConversationItem {
   name: string;
   stage: string;
   channel: string;
+  channel_account_id?: string;
+  account_name?: string | null;
   status: ConvStatus;
   unread: number;
   updated_at: number;
@@ -81,7 +83,8 @@ export interface Contact {
   meta: Record<string, unknown>;
   body: string;
   schema: FieldSpec[];
-  conversation: Pick<ConversationItem, "contact_id" | "agent_id" | "channel" | "status" | "unread" | "updated_at">;
+  conversation: Pick<ConversationItem, "contact_id" | "agent_id" | "channel" | "channel_account_id" | "status" | "unread" | "updated_at">;
+  identities?: ChannelIdentity[];
   handoffs: Handoff[];
   active_draft?: ActiveDraft | null;
   ai_pending?: boolean;
@@ -245,6 +248,7 @@ export type ServerEvent =
   | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
   | { type: "persona"; persona_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }
+  | { type: "channel"; account_id: string; deleted?: boolean; contact_id?: never }
   | { type: "skill"; skill_id: string; deleted?: boolean; contact_id?: never }
   | { type: "message"; message: Message; unread?: number }
   | { type: "draft"; contact_id: string; draft: ActiveDraft | null; cleared_id?: string }
@@ -547,4 +551,100 @@ export interface McpSettings {
   args?: string[];
   url?: string;
   env?: Record<string, string>;
+}
+
+export interface ChannelCapabilities {
+  text: boolean;
+  file: boolean;
+  image: boolean;
+  location: boolean;
+  webhook: boolean;
+  long_connection: boolean;
+  qr_login: boolean;
+  group_chat: boolean;
+}
+
+export type ChannelAccountStatus =
+  | "disabled"
+  | "disconnected"
+  | "needs_auth"
+  | "qr_pending"
+  | "connecting"
+  | "connected"
+  | "error";
+
+export interface ChannelLoginState {
+  status: ChannelAccountStatus;
+  qr_url?: string;
+  qr_data?: string;
+  account_label?: string;
+  error?: string;
+  updated_at: number;
+}
+
+export interface ChannelDriver {
+  id: string;
+  channel_type: string;
+  name: string;
+  icon: string;
+  description: string;
+  version: string;
+  auth: string;
+  config_schema: PluginField[];
+  capabilities: ChannelCapabilities;
+  implemented: boolean;
+  builtin: boolean;
+  account_count: number;
+}
+
+export interface ChannelAccount {
+  id: string;
+  driver: string;
+  driver_name: string;
+  channel_type: string;
+  icon: string;
+  name: string;
+  enabled: boolean;
+  builtin: boolean;
+  default_status: "bot" | "draft" | "human";
+  status: ChannelAccountStatus;
+  login_state: ChannelLoginState;
+  error?: string | null;
+  auth: string;
+  config_schema: PluginField[];
+  config: Record<string, unknown>;
+  capabilities: ChannelCapabilities;
+  webhook_path?: string | null;
+}
+
+export interface ChannelAccountCreate {
+  driver: string;
+  name: string;
+  id?: string;
+  enabled?: boolean;
+  default_status?: "bot" | "draft" | "human";
+  config?: Record<string, unknown>;
+}
+
+export interface ChannelAccountPatch {
+  name?: string;
+  enabled?: boolean;
+  default_status?: "bot" | "draft" | "human";
+  config?: Record<string, unknown>;
+}
+
+export interface ChannelIdentity {
+  account_id: string;
+  account_name?: string;
+  external_user_id: string;
+  driver: string;
+  channel_type: string;
+  contact_id: string;
+  external_chat_id: string;
+  union_id?: string;
+  phone?: string;
+  sender_name?: string;
+  meta: Record<string, unknown>;
+  created_at: number;
+  updated_at: number;
 }

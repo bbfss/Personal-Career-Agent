@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Drama, Plus } from "lucide-react";
 import { api, emit, type Agent, type AgentModel, type AgentSummary, type EmbeddingService, type ModelKind, type ModelService, type ModelTest, type Persona, type PersonaSummary, type Plugin, type SkillSummary } from "../core";
-import { CHANNELS, usePlugins, useSkills } from "../management";
+import { CHANNELS, useChannels, usePlugins, useSkills } from "../management";
 import { Avatar, cx, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast } from "../ui";
 import { DpoExportControl } from "./Annotate";
 import { Field } from "./Inbox";
@@ -67,6 +67,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   const [result, setResult] = useState<ModelTest>();
   const pluginData = usePlugins();
   const skillData = useSkills();
+  const channelData = useChannels();
   const dirty = draft !== saved;
 
   const load = () => {
@@ -261,13 +262,41 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
           <section>
             <h2>自动分配渠道</h2>
             <div className="flex flex-wrap gap-x-5 gap-y-1">
-              {CHANNELS.map((channel) => (
-                <label key={channel.id} className="check-row">
-                  <input type="checkbox" checked={draft.channels.includes(channel.id)} onChange={(e) => update("channels", e.target.checked ? [...draft.channels, channel.id] : draft.channels.filter((c) => c !== channel.id))} />
-                  {channel.name}
-                </label>
-              ))}
+              {(() => {
+                const seen = new Set(CHANNELS.map((c) => c.id));
+                const extraDrivers = (channelData.drivers ?? [])
+                  .filter((d) => !seen.has(d.channel_type))
+                  .map((d) => ({ id: d.channel_type, name: d.name }));
+                return [...CHANNELS, ...extraDrivers].map((channel) => (
+                  <label key={channel.id} className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={draft.channels.includes(channel.id)}
+                      onChange={(e) => update("channels", e.target.checked ? [...draft.channels, channel.id] : draft.channels.filter((c) => c !== channel.id))}
+                    />
+                    {channel.name}
+                  </label>
+                ));
+              })()}
             </div>
+            {(channelData.accounts ?? []).some((a) => !a.builtin) && (
+              <div className="mt-2 border-t border-line pt-2.5">
+                <span className="mb-1.5 block text-2xs text-muted">指定账号（优先于渠道类型）</span>
+                <div className="flex flex-wrap gap-x-5 gap-y-1">
+                  {(channelData.accounts ?? []).filter((a) => !a.builtin).map((acc) => (
+                    <label key={acc.id} className="check-row">
+                      <input
+                        type="checkbox"
+                        checked={draft.channels.includes(acc.id)}
+                        onChange={(e) => update("channels", e.target.checked ? [...draft.channels, acc.id] : draft.channels.filter((c) => c !== acc.id))}
+                      />
+                      <span>{acc.name}</span>
+                      <span className="text-2xs text-faint">({acc.driver_name})</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
           {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
             <h2>DPO 偏好数据</h2>

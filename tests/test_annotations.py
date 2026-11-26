@@ -102,18 +102,18 @@ def test_migration_deletes_legacy_notes_and_sets_user_version(tmp_path):
 
     store = Store(db_path)
     try:
-        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 5
         texts = [m["text"] for m in store.messages("c1")]
         assert texts == ["你好", "你好呀"]
         tables = {r[0] for r in store._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert {"annotations", "ai_drafts", "dream_runs", "dream_proposals"} <= tables
+        assert {"annotations", "ai_drafts", "dream_runs", "dream_proposals", "channel_identities", "channel_inbound_events"} <= tables
     finally:
         store._db.close()
 
     # 幂等重开
     reopened = Store(db_path)
     try:
-        assert reopened._db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert reopened._db.execute("PRAGMA user_version").fetchone()[0] == 5
         assert [m["text"] for m in reopened.messages("c1")] == ["你好", "你好呀"]
     finally:
         reopened._db.close()
@@ -728,7 +728,7 @@ def test_store_migration_v3_to_v4_ai_drafts(tmp_path):
 
     store = Store(db_path)
     try:
-        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 5
         active = store.active_draft("c1")
         assert active is not None and active["id"] == "d-open" and active["status"] == "open"
         assert active["tool_trace"] == [] and active["pending_actions"] == []

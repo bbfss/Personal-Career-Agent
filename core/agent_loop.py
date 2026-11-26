@@ -101,6 +101,7 @@ def _with_meta(ctx: ToolContext, meta: dict[str, Any]) -> ToolContext:
         if isinstance(getattr(ch, "meta", None), dict):
             ch.meta = {**ch.meta, **meta}
             ch.turn_version = ctx.turn_version
+            ch.control_version = ctx.control_version
         channels[name] = ch
     return replace(ctx, channels=channels)
 

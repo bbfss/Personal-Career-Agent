@@ -24,7 +24,8 @@ class RevisionConflictError(RuntimeError):
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
   contact_id       TEXT PRIMARY KEY,           -- = workspace/clients/<id>.md 的 id
-  channel          TEXT NOT NULL DEFAULT 'web',-- web / feishu / qq / wechat …
+  channel          TEXT NOT NULL DEFAULT 'web',-- web / feishu / dingtalk / qq / wechat …
+  channel_account_id TEXT NOT NULL DEFAULT '', -- 绑定的具体外部渠道账号 ID（空/web 表示本地网页会话）
   status           TEXT NOT NULL DEFAULT 'bot',-- bot（AI 自动）/ draft（实时草稿）/ human（人工）/ resolved
   unread           INTEGER NOT NULL DEFAULT 0,
   updated_at       REAL NOT NULL,
@@ -140,6 +141,32 @@ CREATE INDEX IF NOT EXISTS idx_dream_proposals_persona ON dream_proposals(person
 CREATE INDEX IF NOT EXISTS idx_dream_proposals_run ON dream_proposals(run_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_dream_proposals_sig ON dream_proposals(persona_id, signature);
 CREATE INDEX IF NOT EXISTS idx_dream_proposals_boss ON dream_proposals(boss_notified, boss_ack_at, status);
+CREATE TABLE IF NOT EXISTS channel_identities (
+  account_id       TEXT NOT NULL,
+  external_user_id TEXT NOT NULL,
+  driver           TEXT NOT NULL,
+  channel_type     TEXT NOT NULL,
+  contact_id       TEXT NOT NULL,
+  external_chat_id TEXT NOT NULL DEFAULT '',
+  union_id         TEXT NOT NULL DEFAULT '',
+  phone            TEXT NOT NULL DEFAULT '',
+  sender_name      TEXT NOT NULL DEFAULT '',
+  meta             TEXT NOT NULL DEFAULT '{}',
+  created_at       REAL NOT NULL,
+  updated_at       REAL NOT NULL,
+  PRIMARY KEY (account_id, external_user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_channel_identities_contact ON channel_identities(contact_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_channel_identities_union ON channel_identities(channel_type, union_id) WHERE union_id != '';
+CREATE INDEX IF NOT EXISTS idx_channel_identities_phone ON channel_identities(phone) WHERE phone != '';
+CREATE TABLE IF NOT EXISTS channel_inbound_events (
+  account_id        TEXT NOT NULL,
+  external_event_id TEXT NOT NULL,
+  contact_id        TEXT NOT NULL,
+  message_id        INTEGER,
+  created_at        REAL NOT NULL,
+  PRIMARY KEY (account_id, external_event_id)
+);
 """
 
 
@@ -165,6 +192,8 @@ class Store:
         self._db.execute("BEGIN IMMEDIATE")
         try:
             cols = {r["name"] for r in self._db.execute("PRAGMA table_info(conversations)")}
+            if "channel_account_id" not in cols:
+                self._db.execute("ALTER TABLE conversations ADD COLUMN channel_account_id TEXT NOT NULL DEFAULT ''")
             if "agent_id" not in cols:
                 self._db.execute("ALTER TABLE conversations ADD COLUMN agent_id TEXT")
             if "prompt_baselines" not in cols:
@@ -236,6 +265,9 @@ class Store:
                     "updated_at=COALESCE(updated_at, consumed_at, created_at) WHERE updated_at IS NULL"
                 )
                 self._db.execute("PRAGMA user_version = 4")
+                ver = 4
+            if ver < 5:
+                self._db.execute("PRAGMA user_version = 5")
 
             # 启动自愈：修复已消费仍标 open 或进程崩溃遗留 sending 的草稿
             self._db.execute(
@@ -263,17 +295,56 @@ class Store:
                 pass
 
     # ---- 会话 ----
-    def ensure_conversation(self, contact_id: str, channel: str = "web") -> dict:
+    def _assign_for(self, channel: str, channel_account_id: str = "") -> str | None:
+        if not self.assigner:
+            return None
+        try:
+            return self.assigner(channel, channel_account_id)  # type: ignore[misc]
+        except TypeError:
+            return self.assigner(channel)
+
+    def ensure_conversation(
+        self,
+        contact_id: str,
+        channel: str = "web",
+        *,
+        channel_account_id: str = "",
+        status: str | None = None,
+    ) -> dict:
         conv = self.conversation(contact_id)
         if conv:
             return conv
         with self._lock:
-            agent_id = self.assigner(channel) if self.assigner else None
+            agent_id = self._assign_for(channel, channel_account_id)
+            init_status = status if status in ("bot", "draft", "human", "resolved") else "bot"
             self._db.execute(
-                "INSERT OR IGNORE INTO conversations(contact_id, channel, updated_at, agent_id) VALUES (?,?,?,?)",
-                (contact_id, channel, time.time(), agent_id))
+                "INSERT OR IGNORE INTO conversations(contact_id, channel, channel_account_id, status, updated_at, agent_id) "
+                "VALUES (?,?,?,?,?,?)",
+                (contact_id, channel, channel_account_id or "", init_status, time.time(), agent_id),
+            )
             self._db.commit()
         return self.conversation(contact_id)
+
+    def update_conversation_route(self, contact_id: str, *, channel: str, account_id: str) -> dict | None:
+        """跨渠道共享会话收到新渠道/账号消息时，切换当前活跃回复路由并广播更新。"""
+        with self._lock:
+            conv = self.conversation(contact_id)
+            if conv is None:
+                return self.ensure_conversation(contact_id, channel=channel, channel_account_id=account_id)
+            if conv["channel"] == channel and (conv.get("channel_account_id") or "") == (account_id or ""):
+                return conv
+            self._db.execute(
+                "UPDATE conversations SET channel=?, channel_account_id=? WHERE contact_id=?",
+                (channel, account_id or "", contact_id),
+            )
+            self._db.commit()
+            self.publish({
+                "type": "conversation",
+                "contact_id": contact_id,
+                "channel": channel,
+                "channel_account_id": account_id or "",
+            })
+            return self.conversation(contact_id)
 
     def conversation(self, contact_id: str) -> dict | None:
         with self._lock:
@@ -282,7 +353,7 @@ class Store:
 
     def conversations(self, status: str | None = None) -> list[dict]:
         """会话列表，附最后一条消息，按更新时间倒序。"""
-        sql = ("SELECT c.contact_id, c.channel, c.status, c.unread, c.agent_id, "
+        sql = ("SELECT c.contact_id, c.channel, c.channel_account_id, c.status, c.unread, c.agent_id, "
                "COALESCE(m.created_at, c.updated_at) AS updated_at, "
                "m.text AS last_text, m.role AS last_role, m.kind AS last_kind FROM conversations c "
                "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages "
@@ -312,10 +383,250 @@ class Store:
         # 保留已脱敏冻结的 annotations 样本供 DPO 与 Dreaming 溯源，仅清理未使用的临时 ai_drafts
         with self._lock, self._db:
             self._invalidate_turn(contact_id)
+            self._db.execute("DELETE FROM channel_identities WHERE contact_id=?", (contact_id,))
+            self._db.execute("DELETE FROM channel_inbound_events WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM handoffs WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM messages WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL", (contact_id,))
             self._db.execute("DELETE FROM conversations WHERE contact_id=?", (contact_id,))
+
+    # ---- 多渠道身份映射（同一骑手跨渠道/多账号共享会话）与入站幂等去重 ----
+
+    @staticmethod
+    def normalize_phone(phone: str | None) -> str:
+        """标准化手机号供跨渠道强匹配；含掩码星号或位数不足的号返回空串，绝不做模糊误合并。"""
+        raw = str(phone or "").strip()
+        if not raw or "*" in raw:
+            return ""
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if len(digits) == 13 and digits.startswith("861"):
+            digits = digits[2:]
+        return digits if len(digits) >= 7 else ""
+
+    @staticmethod
+    def _identity_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        d = dict(row)
+        try:
+            d["meta"] = json.loads(d.get("meta") or "{}")
+        except ValueError:
+            d["meta"] = {}
+        return d
+
+    def resolve_identity(
+        self,
+        account_id: str,
+        external_user_id: str,
+        *,
+        channel_type: str = "",
+        union_id: str = "",
+        phone: str = "",
+    ) -> str | None:
+        """按 (account_id, external_user_id) → 手机号 → 同平台 union_id 解析共享骑手 contact_id。"""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT contact_id FROM channel_identities WHERE account_id=? AND external_user_id=?",
+                (account_id, external_user_id),
+            ).fetchone()
+            if row:
+                return str(row["contact_id"])
+            norm_phone = self.normalize_phone(phone)
+            if norm_phone:
+                row = self._db.execute(
+                    "SELECT contact_id FROM channel_identities WHERE phone=? ORDER BY updated_at DESC LIMIT 1",
+                    (norm_phone,),
+                ).fetchone()
+                if row:
+                    return str(row["contact_id"])
+            clean_union = str(union_id or "").strip()
+            clean_type = str(channel_type or "").strip()
+            if clean_union and clean_type:
+                row = self._db.execute(
+                    "SELECT contact_id FROM channel_identities WHERE channel_type=? AND union_id=? "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (clean_type, clean_union),
+                ).fetchone()
+                if row:
+                    return str(row["contact_id"])
+        return None
+
+    def upsert_channel_identity(
+        self,
+        account_id: str,
+        external_user_id: str,
+        *,
+        driver: str,
+        channel_type: str,
+        contact_id: str,
+        external_chat_id: str = "",
+        union_id: str = "",
+        phone: str = "",
+        sender_name: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        norm_phone = self.normalize_phone(phone)
+        clean_union = str(union_id or "").strip()
+        chat_id = str(external_chat_id or external_user_id).strip()
+        with self._lock:
+            existing = self._db.execute(
+                "SELECT * FROM channel_identities WHERE account_id=? AND external_user_id=?",
+                (account_id, external_user_id),
+            ).fetchone()
+            merged_meta: dict[str, Any] = {}
+            if existing is not None:
+                try:
+                    merged_meta = json.loads(existing["meta"] or "{}")
+                except ValueError:
+                    merged_meta = {}
+                if not norm_phone:
+                    norm_phone = str(existing["phone"] or "")
+                if not clean_union:
+                    clean_union = str(existing["union_id"] or "")
+                if not sender_name:
+                    sender_name = str(existing["sender_name"] or "")
+                created_at = float(existing["created_at"])
+            else:
+                created_at = now
+            if meta:
+                merged_meta.update(meta)
+            self._db.execute(
+                """
+                INSERT INTO channel_identities(
+                  account_id, external_user_id, driver, channel_type, contact_id,
+                  external_chat_id, union_id, phone, sender_name, meta, created_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(account_id, external_user_id) DO UPDATE SET
+                  driver=excluded.driver,
+                  channel_type=excluded.channel_type,
+                  contact_id=excluded.contact_id,
+                  external_chat_id=excluded.external_chat_id,
+                  union_id=excluded.union_id,
+                  phone=excluded.phone,
+                  sender_name=excluded.sender_name,
+                  meta=excluded.meta,
+                  updated_at=excluded.updated_at
+                """,
+                (
+                    account_id,
+                    external_user_id,
+                    driver,
+                    channel_type,
+                    contact_id,
+                    chat_id,
+                    clean_union,
+                    norm_phone,
+                    str(sender_name or ""),
+                    json.dumps(merged_meta, ensure_ascii=False),
+                    created_at,
+                    now,
+                ),
+            )
+            self._db.commit()
+            row = self._db.execute(
+                "SELECT * FROM channel_identities WHERE account_id=? AND external_user_id=?",
+                (account_id, external_user_id),
+            ).fetchone()
+        return self._identity_row(row) or {}
+
+    def identities_for_contact(self, contact_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM channel_identities WHERE contact_id=? ORDER BY updated_at DESC",
+                (contact_id,),
+            ).fetchall()
+        return [r for r in (self._identity_row(row) for row in rows) if r is not None]
+
+    def channel_identity_for_contact(self, account_id: str, contact_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM channel_identities WHERE account_id=? AND contact_id=? ORDER BY updated_at DESC LIMIT 1",
+                (account_id, contact_id),
+            ).fetchone()
+        return self._identity_row(row)
+
+    def rebind_identity(self, account_id: str, external_user_id: str, target_contact_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM channel_identities WHERE account_id=? AND external_user_id=?",
+                (account_id, external_user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            self._db.execute(
+                "UPDATE channel_identities SET contact_id=?, updated_at=? WHERE account_id=? AND external_user_id=?",
+                (target_contact_id, time.time(), account_id, external_user_id),
+            )
+            self._db.commit()
+            updated = self._db.execute(
+                "SELECT * FROM channel_identities WHERE account_id=? AND external_user_id=?",
+                (account_id, external_user_id),
+            ).fetchone()
+        return self._identity_row(updated)
+
+    def merge_contact_into(self, source_contact_id: str, target_contact_id: str) -> dict[str, int]:
+        """将 source_contact_id 的消息、渠道身份与转人工合并进 target_contact_id，实现人工合会话。"""
+        if source_contact_id == target_contact_id:
+            return {"identities": 0, "messages": 0, "handoffs": 0}
+        with self._lock, self._db:
+            self._invalidate_turn(source_contact_id)
+            self._invalidate_turn(target_contact_id)
+            src_conv = self.conversation(source_contact_id)
+            c_id = self._db.execute(
+                "UPDATE channel_identities SET contact_id=?, updated_at=? WHERE contact_id=?",
+                (target_contact_id, time.time(), source_contact_id),
+            ).rowcount
+            self._db.execute(
+                "UPDATE channel_inbound_events SET contact_id=? WHERE contact_id=?",
+                (target_contact_id, source_contact_id),
+            )
+            c_msg = self._db.execute(
+                "UPDATE messages SET contact_id=? WHERE contact_id=?",
+                (target_contact_id, source_contact_id),
+            ).rowcount
+            c_ho = self._db.execute(
+                "UPDATE handoffs SET contact_id=? WHERE contact_id=?",
+                (target_contact_id, source_contact_id),
+            ).rowcount
+            self._db.execute(
+                "DELETE FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL",
+                (source_contact_id,),
+            )
+            self._db.execute("DELETE FROM conversations WHERE contact_id=?", (source_contact_id,))
+            if src_conv:
+                self._db.execute(
+                    "UPDATE conversations SET unread=unread+?, updated_at=MAX(updated_at, ?) WHERE contact_id=?",
+                    (int(src_conv.get("unread") or 0), float(src_conv.get("updated_at") or 0), target_contact_id),
+                )
+        self.publish({"type": "contact", "contact_id": source_contact_id, "deleted": True})
+        self.publish({"type": "contact", "contact_id": target_contact_id})
+        return {"identities": c_id, "messages": c_msg, "handoffs": c_ho}
+
+    def claim_inbound_event(self, account_id: str, external_event_id: str, contact_id: str = "") -> bool:
+        """按 (account_id, external_event_id) 原子去重；首次返回 True，重复推送返回 False。"""
+        eid = str(external_event_id or "").strip()
+        if not eid:
+            return True
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO channel_inbound_events(account_id, external_event_id, contact_id, created_at) "
+                "VALUES (?,?,?,?)",
+                (account_id, eid, contact_id, time.time()),
+            )
+            self._db.commit()
+            return cur.rowcount == 1
+
+    def update_inbound_event(self, account_id: str, external_event_id: str, contact_id: str, message_id: int | None) -> None:
+        eid = str(external_event_id or "").strip()
+        if not eid:
+            return
+        with self._lock:
+            self._db.execute(
+                "UPDATE channel_inbound_events SET contact_id=?, message_id=? WHERE account_id=? AND external_event_id=?",
+                (contact_id, message_id, account_id, eid),
+            )
+            self._db.commit()
 
     # ---- Prompt 静态基线（会话级冻结快照，绝不覆写） ----
     def _read_baselines_unlocked(self, contact_id: str) -> dict[str, Any]:

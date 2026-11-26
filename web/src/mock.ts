@@ -8,6 +8,9 @@ import {
   type AnnotationEdit,
   type Contact,
   type Agent,
+  type ChannelAccount,
+  type ChannelDriver,
+  type ChannelIdentity,
   type ModelService,
   type EmbeddingService,
   type Plugin,
@@ -278,6 +281,53 @@ const plugins: Plugin[] = [
     tools: pluginTools("mcp_mcp-roster__query_shifts"),
   }),
 ];
+
+const mockChannelDrivers: ChannelDriver[] = [
+  {
+    id: "web-channel", channel_type: "web", name: "网页会话", icon: "", version: "1.0",
+    description: "内置网页控制台会话通道。", auth: "none", config_schema: [],
+    capabilities: { text: true, file: true, image: true, location: true, webhook: false, long_connection: false, qr_login: false, group_chat: false },
+    implemented: true, builtin: true, account_count: 1,
+  },
+  {
+    id: "feishu", channel_type: "feishu", name: "飞书", icon: "", version: "1.0",
+    description: "飞书消息渠道（支持多应用账号独立登录）。", auth: "api_key",
+    config_schema: [
+      { name: "app_id", label: "App ID", type: "string", required: true },
+      { name: "app_secret", label: "App Secret", type: "password", secret: true, required: true },
+    ],
+    capabilities: { text: true, file: true, image: true, location: true, webhook: true, long_connection: true, qr_login: false, group_chat: true },
+    implemented: true, builtin: false, account_count: 0,
+  },
+  {
+    id: "dingtalk", channel_type: "dingtalk", name: "钉钉", icon: "", version: "1.0",
+    description: "钉钉机器人渠道（支持多应用账号独立连接）。", auth: "api_key",
+    config_schema: [
+      { name: "client_id", label: "Client ID (AppKey)", type: "string", required: true },
+      { name: "client_secret", label: "Client Secret (AppSecret)", type: "password", secret: true, required: true },
+    ],
+    capabilities: { text: true, file: true, image: true, location: true, webhook: true, long_connection: true, qr_login: false, group_chat: true },
+    implemented: true, builtin: false, account_count: 0,
+  },
+  {
+    id: "wecom", channel_type: "wecom", name: "企业微信", icon: "", version: "1.0",
+    description: "企业微信消息渠道。开发中。", auth: "api_key", config_schema: [],
+    capabilities: { text: true, file: false, image: false, location: false, webhook: false, long_connection: false, qr_login: false, group_chat: false },
+    implemented: false, builtin: false, account_count: 0,
+  },
+];
+
+const mockChannelAccounts: ChannelAccount[] = [
+  {
+    id: "web", driver: "web-channel", driver_name: "网页会话", channel_type: "web", icon: "",
+    name: "网页会话", enabled: true, builtin: true, default_status: "bot",
+    status: "connected", login_state: { status: "connected", updated_at: T }, error: null,
+    auth: "none", config_schema: [], config: {},
+    capabilities: mockChannelDrivers[0].capabilities, webhook_path: null,
+  },
+];
+
+const mockIdentities: ChannelIdentity[] = [];
 
 const files = [
   { path: "docs/岗位介绍.pdf", name: "岗位介绍.pdf", size: 238_112 },
@@ -833,6 +883,128 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     }
     emit({ type: "plugin", id: item.id });
     return { ok: true };
+  }
+  if (p === "/api/channel-drivers" && method === "GET") {
+    return mockChannelDrivers.map((d) => ({
+      ...d,
+      account_count: mockChannelAccounts.filter((a) => a.driver === d.id).length,
+    }));
+  }
+  if (p === "/api/channels") {
+    if (method === "GET") return structuredClone(mockChannelAccounts);
+    if (method === "POST") {
+      const drv = mockChannelDrivers.find((d) => d.id === body.driver);
+      if (!drv) throw new ApiError(404, `未知渠道驱动：${body.driver}`);
+      if (!drv.implemented) throw new ApiError(422, `渠道驱动 ${drv.name} 尚未实现`);
+      const name = String(body.name ?? "").trim();
+      if (!name) throw new ApiError(422, "账号名称不能为空");
+      const id = String(body.id || `${drv.id}-${crypto.randomUUID().slice(0, 6)}`);
+      if (mockChannelAccounts.some((a) => a.id === id)) throw new ApiError(409, `渠道账号已存在：${id}`);
+      const cfg: Record<string, unknown> = {};
+      for (const f of drv.config_schema) {
+        const val = body.config?.[f.name];
+        if (val !== undefined && val !== "") cfg[f.name] = f.secret ? "***" : val;
+      }
+      const enabled = body.enabled !== false;
+      const missing = drv.config_schema.some((f) => f.required && !cfg[f.name]);
+      const status = !enabled ? "disabled" : missing ? "needs_auth" : "connected";
+      const acc: ChannelAccount = {
+        id, driver: drv.id, driver_name: drv.name, channel_type: drv.channel_type, icon: drv.icon,
+        name, enabled, builtin: false, default_status: body.default_status ?? "bot",
+        status, login_state: { status, updated_at: now() }, error: null,
+        auth: drv.auth, config_schema: drv.config_schema, config: cfg,
+        capabilities: drv.capabilities, webhook_path: drv.capabilities.webhook ? `/api/channels/${id}/webhook` : null,
+      };
+      mockChannelAccounts.push(acc);
+      emit({ type: "channel", account_id: id });
+      return structuredClone(acc);
+    }
+  }
+  if ((m = p.match(/^\/api\/channels\/([^/]+)(?:\/([^/]+))?$/))) {
+    const id = decodeURIComponent(m[1]);
+    const action = m[2];
+    const idx = mockChannelAccounts.findIndex((a) => a.id === id);
+    if (idx < 0) throw new ApiError(404, `渠道账号不存在：${id}`);
+    const acc = mockChannelAccounts[idx];
+    if (method === "DELETE" && !action) {
+      if (acc.builtin) throw new ApiError(409, "内置渠道不能删除");
+      mockChannelAccounts.splice(idx, 1);
+      emit({ type: "channel", account_id: id, deleted: true });
+      return { ok: true };
+    }
+    if (method === "PATCH" && !action) {
+      if (body.name !== undefined) acc.name = String(body.name).trim() || acc.name;
+      if (body.default_status !== undefined) acc.default_status = body.default_status;
+      if (body.config && typeof body.config === "object") {
+        for (const f of acc.config_schema) {
+          if (Object.prototype.hasOwnProperty.call(body.config, f.name)) {
+            const val = body.config[f.name];
+            if (f.secret) acc.config[f.name] = val ? "***" : null;
+            else acc.config[f.name] = val;
+          }
+        }
+      }
+      if (body.enabled !== undefined && !acc.builtin) acc.enabled = Boolean(body.enabled);
+      const missing = acc.config_schema.some((f) => f.required && !acc.config[f.name]);
+      acc.status = !acc.enabled ? "disabled" : missing ? "needs_auth" : "connected";
+      acc.login_state = { status: acc.status, updated_at: now() };
+      emit({ type: "channel", account_id: id });
+      return structuredClone(acc);
+    }
+    if (method === "POST" && action) {
+      if (action === "disable") {
+        if (acc.builtin) throw new ApiError(409, "内置渠道不能停用");
+        acc.enabled = false;
+        acc.status = "disabled";
+      } else if (action === "enable" || action === "reconnect" || action === "login") {
+        acc.enabled = true;
+        const missing = acc.config_schema.some((f) => f.required && !acc.config[f.name]);
+        acc.status = missing ? "needs_auth" : "connected";
+      } else if (action === "logout") {
+        acc.status = "needs_auth";
+      }
+      acc.login_state = { status: acc.status, updated_at: now() };
+      emit({ type: "channel", account_id: id });
+      return structuredClone(acc);
+    }
+    return structuredClone(acc);
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/identities$/))) {
+    const cid = decodeURIComponent(m[1]);
+    if (!contacts.has(cid)) throw new ApiError(404, "联系人不存在");
+    if (method === "GET") return structuredClone(mockIdentities.filter((x) => x.contact_id === cid));
+    const acc = mockChannelAccounts.find((a) => a.id === body.account_id);
+    const item: ChannelIdentity = {
+      account_id: String(body.account_id),
+      account_name: acc?.name ?? String(body.account_id),
+      external_user_id: String(body.external_user_id),
+      driver: acc?.driver ?? "web",
+      channel_type: acc?.channel_type ?? "web",
+      contact_id: cid,
+      external_chat_id: String(body.external_chat_id || body.external_user_id),
+      union_id: body.union_id || "",
+      phone: body.phone || "",
+      sender_name: body.sender_name || "",
+      meta: {},
+      created_at: now(),
+      updated_at: now(),
+    };
+    const existing = mockIdentities.findIndex((x) => x.account_id === item.account_id && x.external_user_id === item.external_user_id);
+    if (existing >= 0) mockIdentities[existing] = item;
+    else mockIdentities.push(item);
+    return structuredClone(item);
+  }
+  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/merge$/)) && method === "POST") {
+    const targetId = decodeURIComponent(m[1]);
+    const sourceId = String(body.source_contact_id || "");
+    if (!contacts.has(targetId) || !contacts.has(sourceId)) throw new ApiError(404, "联系人不存在");
+    if (targetId === sourceId) throw new ApiError(422, "不能合并同一联系人");
+    for (const msgItem of messages) if (msgItem.contact_id === sourceId) msgItem.contact_id = targetId;
+    for (const ident of mockIdentities) if (ident.contact_id === sourceId) ident.contact_id = targetId;
+    contacts.delete(sourceId);
+    emit({ type: "contact", contact_id: sourceId, deleted: true });
+    emit({ type: "contact", contact_id: targetId });
+    return { ok: true, contact: contactOut(targetId) };
   }
   if (p === "/api/agents") {
     if (method === "GET") return agents.map((x) => { const { persona, playbook, ...a } = withPersona(x); return { ...a, conversations: withCount({ ...a, persona, playbook }).conversations }; });

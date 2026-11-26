@@ -207,8 +207,13 @@ class Staff:
         """会话所属员工（含引用人格版本的 persona + playbook）；不存在则用 default。"""
         return self.get(aid, full=True) or self.default(full=True)
 
-    def for_channel(self, channel: str | None) -> dict[str, Any]:
+    def for_channel(self, channel: str | None, account_id: str | None = None) -> dict[str, Any]:
+        """按具体渠道账号 ID 优先匹配认领员工，其次按渠道驱动类型匹配，最后回落默认员工。"""
         items = self.list()
+        if account_id:
+            by_account = next((a for a in items if a["enabled"] and account_id in a["channels"]), None)
+            if by_account is not None:
+                return by_account
         return next((a for a in items if a["enabled"] and channel in a["channels"]),
                     next(a for a in items if a["default"]))
 

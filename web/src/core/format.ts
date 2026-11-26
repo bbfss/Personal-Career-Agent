@@ -38,7 +38,7 @@ export function fmtSize(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-const CHANNEL: Record<string, string> = { web: "网页", wechat: "微信", feishu: "飞书", qq: "QQ" };
+const CHANNEL: Record<string, string> = { web: "网页", wechat: "微信", wecom: "企业微信", feishu: "飞书", dingtalk: "钉钉", qq: "QQ" };
 export const channelLabel = (c: string) => CHANNEL[c] ?? c;
 
 /** 会话列表、通知里的一行消息摘要 */

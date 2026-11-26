@@ -177,7 +177,7 @@ def test_store_migration_v2_to_v3_and_crud(tmp_path):
 
     store = Store(db_path)
     try:
-        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert store._db.execute("PRAGMA user_version").fetchone()[0] == 5
         tables = {r[0] for r in store._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"dream_runs", "dream_proposals"} <= tables
 

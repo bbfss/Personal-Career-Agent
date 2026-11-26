@@ -37,7 +37,14 @@ from pydantic import BaseModel, model_validator
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 
 from . import agent_loop, annotations, dreaming, llm
-from .channels_adapter import build_channels
+from .channels_adapter import (
+    ChannelConflict,
+    ChannelDeliveryError,
+    ChannelError,
+    ChannelManager,
+    InboundEvent,
+    build_channels,
+)
 from .embeddings import Embeddings
 from .agent_registry import Staff
 from .reply_delivery import deliver_text
@@ -195,6 +202,7 @@ class TextBody(BaseModel):
     text: str
     draft_id: str | None = None
     comment: str = ""
+    account_id: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -306,6 +314,36 @@ class McpBody(BaseModel):
     env: dict[str, str] | None = None
 
 
+class ChannelAccountCreateBody(BaseModel):
+    driver: str
+    name: str
+    id: str | None = None
+    enabled: bool = True
+    default_status: str = "bot"
+    config: dict[str, Any] = {}
+
+
+class ChannelAccountPatchBody(BaseModel):
+    name: str | None = None
+    enabled: bool | None = None
+    default_status: str | None = None
+    config: dict[str, Any] | None = None
+
+
+class IdentityBindBody(BaseModel):
+    account_id: str
+    external_user_id: str
+    external_chat_id: str = ""
+    union_id: str = ""
+    phone: str = ""
+    sender_name: str = ""
+    meta: dict[str, Any] = {}
+
+
+class ContactMergeBody(BaseModel):
+    source_contact_id: str
+
+
 # ---- SSE ----
 def make_subscriber(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue) -> Callable[[dict], None]:
     """store.publish 可能在工作线程里触发：线程安全地投递到该连接的队列。"""
@@ -343,6 +381,7 @@ def create_app() -> FastAPI:
         models=None,
         embeddings=None,
         plugins=None,
+        channels=None,
         debouncer=None,
     )
     assignment_lock = threading.Lock()
@@ -363,7 +402,7 @@ def create_app() -> FastAPI:
         S.models = llm.Models(S.ws.root, S.config["secrets_path"])
         S.embeddings = Embeddings(S.ws.root, S.config["secrets_path"])
         S.staff.ensure_default()
-        S.store.assigner = lambda channel: S.staff.for_channel(channel)["id"]
+        S.store.assigner = lambda channel, account_id="": S.staff.for_channel(channel, account_id)["id"]
         for doc in S.ws.clients():
             S.store.ensure_conversation(doc.id, channel=str(doc.meta.get("channel") or "web"))
         staff = S.staff.list()
@@ -371,10 +410,21 @@ def create_app() -> FastAPI:
         default_id = next(a["id"] for a in staff if a["default"])
         for conv in S.store.conversations():
             if not conv["agent_id"]:  # 旧库补列后按渠道补分配
-                S.store.assign(conv["contact_id"], S.staff.for_channel(conv["channel"])["id"])
+                S.store.assign(
+                    conv["contact_id"],
+                    S.staff.for_channel(conv["channel"], conv.get("channel_account_id") or "")["id"],
+                )
             elif conv["agent_id"] not in agent_ids:
                 S.store.assign(conv["contact_id"], default_id)
         S.plugins = PluginRegistry(S.ws.root, Path(S.config["secrets_path"]), S.store.publish)
+        S.channels = ChannelManager(
+            S.ws,
+            S.store,
+            secrets_file=Path(S.config["secrets_path"]),
+            runtime_config=S.config,
+            on_inbound=ingest_channel_event,
+            publish=S.store.publish,
+        )
         S.debouncer = InboundDebouncer(
             fire_debounced_turn,
             debounce=S.config["inbound_debounce"],
@@ -382,12 +432,16 @@ def create_app() -> FastAPI:
         )
         try:
             await run_in_threadpool(S.plugins.start)
+            await run_in_threadpool(S.channels.start)
             print(f"[server] 工作区 {S.ws.root}；工具 {len(S.plugins.available())} 个；"
+                  f"渠道账号 {len(S.channels.list())} 个；"
                   f"AI 员工 {len(S.staff.list())} 个；模型服务 {'可用' if S.models.any_usable() else '未配置'}")
             yield
         finally:
             if S.debouncer is not None:
                 S.debouncer.close()
+            if S.channels is not None:
+                await run_in_threadpool(S.channels.close)
             await run_in_threadpool(S.plugins.close)
 
     app = FastAPI(title="骑手招聘客服控制台", lifespan=lifespan)
@@ -408,7 +462,12 @@ def create_app() -> FastAPI:
 
     # ---- 工具函数 ----
     def ctx(actor: str = "agent", contact_id: str | None = None) -> ToolContext:
-        return ToolContext(workspace=S.ws, store=S.store, channels=build_channels(S.store, S.ws, S.config, actor),
+        channels = (
+            S.channels.bound_channels(actor)
+            if S.channels is not None
+            else build_channels(S.store, S.ws, S.config, actor)
+        )
+        return ToolContext(workspace=S.ws, store=S.store, channels=channels,
                            contact_id=contact_id, actor=actor, config=S.config, plugins=S.plugins)
 
     def get_doc(cid: str) -> Doc:
@@ -420,21 +479,41 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"骑手不存在：{cid}")
         return doc
 
+    def effective_client_schema() -> list[dict]:
+        fields = [dict(f) for f in S.ws.client_schema()]
+        if S.channels is not None:
+            extra = [d["channel_type"] for d in S.channels.drivers() if d.get("channel_type")]
+            for f in fields:
+                if f.get("name") == "channel" and isinstance(f.get("options"), list):
+                    opts = list(f["options"])
+                    for ch in extra:
+                        if ch not in opts:
+                            opts.append(ch)
+                    f["options"] = opts
+                    break
+        return fields
+
     def contact_payload(cid: str) -> dict:
         doc = get_doc(cid)
         conv = S.store.ensure_conversation(cid, channel=str(doc.meta.get("channel") or "web"))
         started_at, last_ai = S.store.thread_info(cid)
         draft = S.store.active_draft(cid)
-        return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": S.ws.client_schema(),
+        acct_map = {a["id"]: a["name"] for a in S.channels.list()} if S.channels is not None else {}
+        identities = [
+            {**item, "account_name": acct_map.get(item["account_id"], item["account_id"])}
+            for item in S.store.identities_for_contact(cid)
+        ]
+        return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": effective_client_schema(),
                 "conversation": conv,
+                "identities": identities,
                 "handoffs": S.store.handoffs("open", cid),
                 "active_draft": annotations.format_public_draft(S.store, draft) if draft else None,
                 "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
-                       cid: str | None = None) -> str:
+                       cid: str | None = None, *, account_id: str = "", default_status: str | None = None) -> str:
         cid = cid or f"r{time.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
-        schema = {f["name"]: f for f in S.ws.client_schema()}
+        schema = {f["name"]: f for f in effective_client_schema()}
         meta: dict[str, Any] = {"id": cid}
         for key, value in (("name", name), ("phone", phone), ("channel", channel), ("stage", "新线索"),
                            ("city", city)):
@@ -446,9 +525,81 @@ def create_app() -> FastAPI:
                 raise HTTPException(422, str(e))
         if not S.ws.create_client(cid, meta, f"# {name}\n\n"):
             raise HTTPException(409, f"骑手已存在：{cid}")
-        S.store.ensure_conversation(cid, channel=channel)
+        S.store.ensure_conversation(cid, channel=channel, channel_account_id=account_id, status=default_status)
         S.store.publish({"type": "contact", "contact_id": cid})
         return cid
+
+    def ingest_channel_event(event: InboundEvent) -> dict[str, Any]:
+        """统一处理任意外部渠道账号的入站事件：幂等去重 + 同骑手跨渠道共享会话 + 切换活跃回复账号 + 入站防抖。"""
+        text = str(event.text or "").strip()
+        if not text:
+            return {"ok": True, "skipped": "empty"}
+        acct = S.channels.get(event.account_id) if S.channels is not None else None
+        if acct is None:
+            raise ChannelError(f"未知渠道账号：{event.account_id}")
+        driver_id = str(acct["driver"])
+        channel_type = str(event.driver or acct.get("channel_type") or driver_id)
+        if not S.store.claim_inbound_event(event.account_id, event.external_event_id):
+            return {"ok": True, "duplicate": True}
+
+        with contact_creation_lock:
+            cid = S.store.resolve_identity(
+                event.account_id,
+                event.external_user_id,
+                channel_type=channel_type,
+                union_id=event.union_id,
+                phone=event.phone,
+            )
+            if cid is not None and S.ws.client(cid) is None:
+                cid = None
+            if cid is None and event.phone:
+                norm_phone = Store.normalize_phone(event.phone)
+                if norm_phone:
+                    for doc in S.ws.clients():
+                        if Store.normalize_phone(doc.meta.get("phone")) == norm_phone:
+                            cid = doc.id
+                            break
+            if cid is None:
+                display_name = (event.sender_name or "").strip() or event.external_user_id
+                clean_phone = Store.normalize_phone(event.phone) or (event.phone or "").strip() or None
+                cid = create_contact(
+                    display_name,
+                    phone=clean_phone,
+                    channel=channel_type,
+                    account_id=event.account_id,
+                    default_status=acct.get("default_status") or "bot",
+                )
+            S.store.upsert_channel_identity(
+                event.account_id,
+                event.external_user_id,
+                driver=driver_id,
+                channel_type=channel_type,
+                contact_id=cid,
+                external_chat_id=event.external_chat_id or event.external_user_id,
+                union_id=event.union_id,
+                phone=event.phone,
+                sender_name=event.sender_name,
+                meta=event.meta,
+            )
+
+        # 共享会话：保留原联系人历史与 AI 员工，只将当前活跃出站路由切到本次发消息的账号
+        S.store.update_conversation_route(cid, channel=channel_type, account_id=event.account_id)
+        msg_meta: dict[str, Any] = {
+            "channel": channel_type,
+            "account_id": event.account_id,
+            "account_name": acct["name"],
+            "external_user_id": event.external_user_id,
+            "external_chat_id": event.external_chat_id or event.external_user_id,
+            **({"external_event_id": event.external_event_id} if event.external_event_id else {}),
+            **(event.meta or {}),
+        }
+        msg = S.store.add_message(cid, "customer", text, kind=event.kind or "text", meta=msg_meta)
+        S.store.update_inbound_event(event.account_id, event.external_event_id, cid, msg.get("id"))
+        ver = S.store.turn_version(cid)
+        conv = S.store.conversation(cid)
+        if conv and conv["status"] in ("bot", "draft") and agent_loop.can_auto_reply(ctx("agent", cid), cid):
+            S.debouncer.schedule(cid, version=ver)
+        return {"ok": True, "contact_id": cid, "message": msg}
 
     # ---- AI 员工 / 模型服务 ----
     def agent_payload(a: dict, load: dict | None = None) -> dict:
@@ -553,29 +704,38 @@ def create_app() -> FastAPI:
                 and bool(amap_config.get("api_key") or os.environ.get("AMAP_KEY")), "workspace": str(S.ws.root)}
 
     # ---- 会话 ----
-    def conv_item(c: dict, meta: dict, open_handoff: bool, has_draft: bool = False) -> dict:
+    def conv_item(c: dict, meta: dict, open_handoff: bool, has_draft: bool = False,
+                  acct_names: dict[str, str] | None = None) -> dict:
+        aid = c.get("channel_account_id") or ""
+        if acct_names is None and S.channels is not None:
+            acct_names = {a["id"]: a["name"] for a in S.channels.list()}
         return {"contact_id": c["contact_id"], "name": str(meta.get("name") or c["contact_id"]), "stage": meta.get("stage"),
-                "channel": c["channel"], "status": c["status"], "unread": c["unread"],
+                "channel": c["channel"], "channel_account_id": aid,
+                "account_name": (acct_names or {}).get(aid) if aid else None,
+                "status": c["status"], "unread": c["unread"],
                 "updated_at": c["updated_at"], "last_text": c["last_text"], "last_role": c["last_role"],
                 "last_kind": c["last_kind"], "open_handoff": open_handoff, "has_draft": has_draft,
                 "agent_id": c.get("agent_id"), "tags": meta.get("tags") or []}
 
     @app.get("/api/conversations")
-    def conversations(status: str | None = None, q: str | None = None):
+    def conversations(status: str | None = None, q: str | None = None, account_id: str | None = None):
         if status and status not in STATUSES:
             raise HTTPException(422, f"status 只能取：{' / '.join(STATUSES)}")
         docs = {d.id: d.meta for d in S.ws.clients()}
         open_ids = {h["contact_id"] for h in S.store.handoffs("open")}
         draft_ids = S.store.active_draft_contact_ids()
+        acct_names = {a["id"]: a["name"] for a in S.channels.list()} if S.channels is not None else {}
         needle = (q or "").strip().lower()
         out = []
         for c in S.store.conversations(status):
+            if account_id and (c.get("channel_account_id") or "") != account_id:
+                continue
             meta = docs.get(c["contact_id"], {})
             name = str(meta.get("name") or c["contact_id"])
             if needle and not any(needle in str(v).lower() for v in
                                   (name, meta.get("phone") or "", c["last_text"] or "")):
                 continue
-            out.append(conv_item(c, meta, c["contact_id"] in open_ids, c["contact_id"] in draft_ids))
+            out.append(conv_item(c, meta, c["contact_id"] in open_ids, c["contact_id"] in draft_ids, acct_names))
         return out
 
     @app.get("/api/board")
@@ -663,7 +823,14 @@ def create_app() -> FastAPI:
                         raise HTTPException(409, "草稿已被其他操作处理，请刷新")
 
         try:
-            sent = c.channel_for(cid).send_text(cid, body.text)
+            sent = c.channel_for(cid, account_id=body.account_id).send_text(cid, body.text)
+        except (ChannelDeliveryError, RuntimeError) as e:
+            if claimed_draft is not None:
+                reopened = S.store.reopen_draft(body.draft_id, cid)
+                pub = annotations.format_public_draft(S.store, reopened) if reopened else None
+                S.store.publish({"type": "draft", "contact_id": cid, "draft": pub})
+                return JSONResponse(status_code=502, content={"detail": str(e) or "消息发送失败，已保留审批方案", "draft": pub})
+            raise HTTPException(502, str(e) or "消息发送失败")
         except Exception:
             if claimed_draft is not None:
                 reopened = S.store.reopen_draft(body.draft_id, cid)
@@ -755,6 +922,8 @@ def create_app() -> FastAPI:
             return await run_in_threadpool(c.channel_for(cid).send_file, cid, rel, caption)
         except ValueError as e:
             raise HTTPException(404, str(e))
+        except (ChannelDeliveryError, RuntimeError) as e:
+            raise HTTPException(502, str(e) or "文件发送失败")
 
     @app.get("/api/files")
     def list_files():
@@ -1876,6 +2045,138 @@ def create_app() -> FastAPI:
     def delete_plugin(pid: str):
         mutate_plugin(S.plugins.delete_mcp, pid)
         return {"ok": True}
+
+    # ---- 多账号渠道适配器管理 & 统一 Webhook ----
+    def mutate_channel(action, *args, **kwargs):
+        try:
+            return action(*args, **kwargs)
+        except KeyError as e:
+            raise HTTPException(404, f"渠道账号不存在：{e.args[0]}") from None
+        except ChannelConflict as e:
+            raise HTTPException(409, str(e)) from None
+        except ChannelDeliveryError as e:
+            raise HTTPException(502, str(e)) from None
+        except (ChannelError, ValueError) as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.get("/api/channel-drivers")
+    def list_channel_drivers():
+        return S.channels.drivers()
+
+    @app.get("/api/channels")
+    def list_channels():
+        return S.channels.list()
+
+    @app.post("/api/channels")
+    def create_channel_account(body: ChannelAccountCreateBody):
+        return mutate_channel(S.channels.create, body.model_dump())
+
+    @app.get("/api/channels/{account_id}")
+    def get_channel_account(account_id: str):
+        item = S.channels.get(account_id)
+        if item is None:
+            raise HTTPException(404, f"渠道账号不存在：{account_id}")
+        return item
+
+    @app.patch("/api/channels/{account_id}")
+    def patch_channel_account(account_id: str, body: ChannelAccountPatchBody):
+        return mutate_channel(S.channels.update, account_id, body.model_dump(exclude_none=True))
+
+    @app.post("/api/channels/{account_id}/enable")
+    def enable_channel_account(account_id: str):
+        return mutate_channel(S.channels.set_enabled, account_id, True)
+
+    @app.post("/api/channels/{account_id}/disable")
+    def disable_channel_account(account_id: str):
+        return mutate_channel(S.channels.set_enabled, account_id, False)
+
+    @app.post("/api/channels/{account_id}/reconnect")
+    def reconnect_channel_account(account_id: str):
+        return mutate_channel(S.channels.reconnect, account_id)
+
+    @app.post("/api/channels/{account_id}/login")
+    def login_channel_account(account_id: str):
+        return mutate_channel(S.channels.start_login, account_id)
+
+    @app.post("/api/channels/{account_id}/logout")
+    def logout_channel_account(account_id: str):
+        return mutate_channel(S.channels.logout, account_id)
+
+    @app.delete("/api/channels/{account_id}")
+    def delete_channel_account(account_id: str):
+        mutate_channel(S.channels.delete, account_id)
+        return {"ok": True}
+
+    @app.api_route("/api/channels/{account_id}/webhook", methods=["GET", "POST"])
+    async def channel_webhook(account_id: str, request: Request):
+        raw_body = await request.body()
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        query = dict(request.query_params)
+        result = await run_in_threadpool(
+            mutate_channel,
+            S.channels.handle_webhook,
+            account_id,
+            headers=headers,
+            body=raw_body,
+            query=query,
+            method=request.method,
+        )
+        if isinstance(result, dict) and ("body" in result or "status_code" in result):
+            status_code = int(result.get("status_code", 200))
+            body = result.get("body", {"ok": True})
+        else:
+            status_code = 200
+            body = result if result is not None else {"ok": True}
+        if isinstance(body, str):
+            return HTMLResponse(body, status_code=status_code)
+        return JSONResponse(content=body, status_code=status_code)
+
+    # ---- 跨渠道共享骑手身份绑定与合并 ----
+    @app.get("/api/contacts/{cid}/identities")
+    def list_contact_identities(cid: str):
+        get_doc(cid)
+        acct_map = {a["id"]: a["name"] for a in S.channels.list()} if S.channels is not None else {}
+        return [
+            {**item, "account_name": acct_map.get(item["account_id"], item["account_id"])}
+            for item in S.store.identities_for_contact(cid)
+        ]
+
+    @app.post("/api/contacts/{cid}/identities")
+    def bind_contact_identity(cid: str, body: IdentityBindBody):
+        get_doc(cid)
+        acct = S.channels.get(body.account_id)
+        if acct is None:
+            raise HTTPException(404, f"渠道账号不存在：{body.account_id}")
+        if not body.external_user_id.strip():
+            raise HTTPException(422, "external_user_id 不能为空")
+        item = S.store.upsert_channel_identity(
+            body.account_id,
+            body.external_user_id.strip(),
+            driver=acct["driver"],
+            channel_type=acct["channel_type"],
+            contact_id=cid,
+            external_chat_id=body.external_chat_id.strip() or body.external_user_id.strip(),
+            union_id=body.union_id.strip(),
+            phone=body.phone.strip(),
+            sender_name=body.sender_name.strip(),
+            meta=body.meta,
+        )
+        S.store.publish({"type": "contact", "contact_id": cid})
+        return {**item, "account_name": acct["name"]}
+
+    @app.post("/api/contacts/{cid}/merge")
+    def merge_contact(cid: str, body: ContactMergeBody):
+        src = str(body.source_contact_id or "").strip()
+        if not src or src == cid:
+            raise HTTPException(422, "source_contact_id 不能与目标骑手相同")
+        get_doc(cid)
+        get_doc(src)
+        cancel_debounce(src)
+        cancel_debounce(cid)
+        with contact_creation_lock:
+            moved = S.store.merge_contact_into(src, cid)
+            S.ws.client_path(src).unlink(missing_ok=True)
+        return {"ok": True, "moved": moved, "contact": contact_payload(cid)}
 
     # ---- 实时事件 ----
     @app.get("/api/events")

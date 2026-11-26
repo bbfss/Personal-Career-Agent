@@ -49,7 +49,8 @@ def test_console_flow(client):
     assert [c["contact_id"] for c in convs] == [cid]
     row = convs[0]
     assert row["unread"] == 2 and row["last_text"] == "在吗" and row["status"] == "bot"
-    assert set(row) == {"contact_id", "name", "stage", "channel", "status", "unread", "updated_at",
+    assert set(row) == {"contact_id", "name", "stage", "channel", "channel_account_id", "account_name",
+                        "status", "unread", "updated_at",
                         "last_text", "last_role", "last_kind", "open_handoff", "has_draft", "agent_id", "tags"}
 
     msgs = client.get(f"/api/contacts/{cid}/messages").json()
@@ -66,7 +67,7 @@ def test_console_flow(client):
 
     contact = client.patch(f"/api/contacts/{cid}", json={"updates": {"stage": "沟通中"}}).json()
     assert contact["meta"]["stage"] == "沟通中" and "变更记录" in contact["body"]
-    assert set(contact) == {"id", "meta", "body", "schema", "conversation", "handoffs", "active_draft", "ai_pending", "started_at", "last_ai"}
+    assert set(contact) == {"id", "meta", "body", "schema", "conversation", "identities", "handoffs", "active_draft", "ai_pending", "started_at", "last_ai"}
     bad = client.patch(f"/api/contacts/{cid}", json={"updates": {"stage": "乱写"}})
     assert bad.status_code == 422 and "stage" in bad.json()["detail"]
 
@@ -199,7 +200,7 @@ def test_legacy_notes_removed_on_migration(tmp_path, monkeypatch):
     with TestClient(app) as client:
         client.state = app.state.pca
         with closing(sqlite3.connect(db_path)) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
             assert db.execute(
                 "SELECT COUNT(*) FROM messages WHERE kind='note' OR (kind='event' AND json_extract(meta,'$.event')='note')"
             ).fetchone()[0] == 0

@@ -1,7 +1,7 @@
 import { useMemo, useState, type FormEvent } from "react";
-import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Globe, Mail, MapPin, MessagesSquare, Play, Plug, Plus, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
-import { absUrl, api, isMock, useConvStore, type AgentSummary, type JsonSchema, type McpSettings, type Plugin, type PluginTool, type ToolResult } from "../core";
-import { usePlugins } from "../management";
+import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
+import { absUrl, api, apiBase, isMock, useConvStore, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
+import { useChannels, usePlugins } from "../management";
 import { cx, Empty, errText, go, href, Modal, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 
@@ -62,6 +62,9 @@ function PluginStatus({ status }: { status: Plugin["status"] }) {
 }
 
 export default function Tools({ section = "plugins", routeId, agents }: { section?: ToolSection; routeId?: string; agents: AgentSummary[] }) {
+  if (section === "channels") {
+    return <ChannelsView routeId={routeId} agents={agents} />;
+  }
   const { plugins: remote, error, reload } = usePlugins();
   const supplemental = remote ? CHANNEL_FALLBACKS.filter((p) => !remote.some((other) => other.id === p.id)) : [];
   const allPlugins = remote && [...remote, ...supplemental];
@@ -876,4 +879,715 @@ function ParamInput({
       />
     );
   return <input className="input" aria-label={name} value={value === undefined ? "" : String(value)} onChange={(e) => onValue(e.target.value)} />;
+}
+
+// ---------------------------------------------------------------- 多账号渠道管理
+
+const CHANNEL_STATUS_META: Record<ChannelAccountStatus, { label: string; dot: string }> = {
+  connected: { label: "已连接", dot: "bg-ok" },
+  connecting: { label: "连接中", dot: "bg-warn" },
+  qr_pending: { label: "待扫码", dot: "bg-warn" },
+  needs_auth: { label: "待配置", dot: "bg-warn" },
+  disconnected: { label: "未连接", dot: "bg-faint" },
+  disabled: { label: "已停用", dot: "bg-faint" },
+  error: { label: "异常", dot: "bg-danger" },
+};
+
+const DEFAULT_MODE_LABELS: Record<"bot" | "draft" | "human", string> = {
+  bot: "AI 自动回复",
+  draft: "AI 审阅模式",
+  human: "人工接待",
+};
+
+function ChannelStatusBadge({ status }: { status: ChannelAccountStatus }) {
+  const meta = CHANNEL_STATUS_META[status] ?? { label: status, dot: "bg-faint" };
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs text-muted">
+      <span className={cx("h-1.5 w-1.5 rounded-full", meta.dot)} />
+      {meta.label}
+    </span>
+  );
+}
+
+function ChannelIcon({ icon }: { icon: string }) {
+  const [failed, setFailed] = useState(false);
+  const url = /^(https?:\/\/|\/(?!\/))/i.test(icon);
+  return (
+    <span aria-hidden className="plugin-icon">
+      {url && !failed ? (
+        <img src={absUrl(icon)} alt="" width={22} height={22} className="rounded object-contain" onError={() => setFailed(true)} />
+      ) : icon && !url ? (
+        <span>{icon}</span>
+      ) : (
+        <Globe className="h-[19px] w-[19px]" />
+      )}
+    </span>
+  );
+}
+
+function ChannelsView({ routeId, agents }: { routeId?: string; agents: AgentSummary[] }) {
+  const { accounts, drivers, error, reload } = useChannels();
+  const [q, setQ] = useState("");
+  const [addDriver, setAddDriver] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const current = accounts?.find((a) => a.id === routeId);
+  if (current) {
+    const driver = drivers?.find((d) => d.id === current.driver);
+    return <ChannelAccountDetail key={current.id} account={current} driver={driver} agents={agents} reload={reload} />;
+  }
+
+  const externalDrivers = (drivers ?? []).filter((d) => !d.builtin);
+  const creatableDrivers = externalDrivers.filter((d) => d.implemented);
+  const keyword = q.trim().toLowerCase();
+  const filteredAccounts = accounts?.filter((a) => {
+    if (!keyword) return true;
+    return [a.name, a.id, a.driver_name, a.channel_type, a.login_state.account_label ?? ""].join(" ").toLowerCase().includes(keyword);
+  });
+
+  const runQuick = async (account: ChannelAccount, action: "enable" | "disable" | "reconnect") => {
+    if (busyId) return;
+    setBusyId(account.id);
+    try {
+      if (action === "enable") await api.enableChannel(account.id);
+      if (action === "disable") await api.disableChannel(account.id);
+      if (action === "reconnect") {
+        await api.reconnectChannel(account.id);
+        toast("已重新连接", "ok");
+      }
+      await reload();
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="page-content page-wide">
+        <header className="page-heading">
+          <h1>渠道</h1>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={creatableDrivers.length === 0}
+            title={creatableDrivers.length === 0 ? "暂无可添加的外部渠道驱动" : undefined}
+            onClick={() => setAddDriver(creatableDrivers[0]?.id ?? "")}
+          >
+            <Plus className="h-4 w-4" />
+            添加渠道账号
+          </button>
+        </header>
+
+        {accounts && accounts.length > 0 && (
+          <div className="plugin-toolbar">
+            <label className="relative block w-full sm:w-64">
+              <Search className="search-icon" />
+              <input
+                type="search"
+                name="channels-search"
+                className="input pl-8"
+                aria-label="搜索渠道账号…"
+                placeholder="搜索渠道账号…"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+            </label>
+          </div>
+        )}
+
+        {error ? (
+          <p role="alert" className="text-danger">{error} <button className="btn-outline" onClick={reload}>重试</button></p>
+        ) : !filteredAccounts ? (
+          <Spinner />
+        ) : routeId ? (
+          <Empty title="未找到渠道账号">
+            <a className="btn-outline" href={href("channels")}>返回渠道</a>
+          </Empty>
+        ) : (
+          <div className="space-y-8">
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold">已接入账号</h2>
+                <span className="text-2xs text-muted">{filteredAccounts.length} 个</span>
+              </div>
+              {!filteredAccounts.length ? (
+                <Empty icon={<Globe className="h-6 w-6" />} title="没有匹配的渠道账号" />
+              ) : (
+                <ul className="plugin-grid">
+                  {filteredAccounts.map((acc) => {
+                    const busy = busyId === acc.id;
+                    return (
+                      <li key={acc.id} className="plugin-card">
+                        <div className="flex items-center gap-3">
+                          <ChannelIcon icon={acc.icon} />
+                          <div className="min-w-0 flex-1">
+                            <h3 className="truncate font-semibold" title={acc.name}>
+                              <a className="plugin-card-link" href={href("channels", acc.id)}>{acc.name}</a>
+                            </h3>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-2xs text-muted">
+                              <span>{acc.driver_name}</span>
+                              <span>·</span>
+                              <span className="truncate font-mono" translate="no">{acc.id}</span>
+                            </div>
+                          </div>
+                          {acc.builtin ? (
+                            <span className="quiet-badge relative z-10">内置</span>
+                          ) : (
+                            <div className="relative z-10 flex items-center gap-1.5">
+                              {acc.enabled && (
+                                <button
+                                  type="button"
+                                  className="icon-btn h-7 w-7"
+                                  disabled={busy}
+                                  aria-label={`重连 ${acc.name}`}
+                                  title="重连"
+                                  onClick={() => runQuick(acc, "reconnect")}
+                                >
+                                  <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
+                                </button>
+                              )}
+                              <Switch
+                                label={`启用 ${acc.name}`}
+                                checked={acc.enabled}
+                                disabled={busy}
+                                onChange={(on) => runQuick(acc, on ? "enable" : "disable")}
+                              />
+                            </div>
+                          )}
+                        </div>
+                        {acc.error ? (
+                          <p className="line-clamp-2 text-[13px] leading-5 text-danger">{acc.error}</p>
+                        ) : acc.login_state.account_label ? (
+                          <p className="truncate text-[13px] leading-5 text-muted">{acc.login_state.account_label}</p>
+                        ) : null}
+                        <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
+                          <ChannelStatusBadge status={acc.status} />
+                          <span className="text-2xs text-muted">{DEFAULT_MODE_LABELS[acc.default_status]}</span>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+
+            {externalDrivers.length > 0 && (
+              <section className="space-y-3">
+                <h2 className="text-sm font-semibold">渠道驱动</h2>
+                <ul className="plugin-grid">
+                  {externalDrivers.map((drv) => (
+                    <li key={drv.id} className="plugin-card">
+                      <div className="flex items-center gap-3">
+                        <ChannelIcon icon={drv.icon} />
+                        <div className="min-w-0 flex-1">
+                          <h3 className="truncate font-semibold">{drv.name}</h3>
+                          <span className="text-2xs font-mono text-faint" translate="no">{drv.id}</span>
+                        </div>
+                        {drv.implemented ? (
+                          <button
+                            type="button"
+                            className="btn-outline relative z-10"
+                            onClick={() => setAddDriver(drv.id)}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            添加账号
+                          </button>
+                        ) : (
+                          <span className="quiet-badge">开发中</span>
+                        )}
+                      </div>
+                      <p className="line-clamp-2 text-[13px] leading-5 text-muted">{drv.description}</p>
+                      <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3 text-2xs text-muted">
+                        <span>{drv.implemented ? "支持多账号并行" : "待接入驱动"}</span>
+                        <span>{drv.account_count} 个账号</span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
+          </div>
+        )}
+      </div>
+
+      {addDriver !== null && (
+        <AddChannelModal
+          drivers={creatableDrivers}
+          initialDriver={addDriver}
+          onClose={() => setAddDriver(null)}
+          reload={reload}
+        />
+      )}
+    </div>
+  );
+}
+
+function ChannelSchemaFields({
+  schema,
+  savedConfig,
+  values,
+  onChange,
+}: {
+  schema: PluginField[];
+  savedConfig?: Record<string, unknown>;
+  values: Record<string, unknown>;
+  onChange: (name: string, value: unknown) => void;
+}) {
+  return (
+    <>
+      {schema.map((field) => {
+        const hasSavedSecret = !!field.secret && savedConfig?.[field.name] === "***";
+        const current = field.secret ? values[field.name] : values[field.name] ?? savedConfig?.[field.name];
+        const required = !!field.required && !hasSavedSecret;
+        if (!field.secret && (field.type === "boolean" || field.type === "bool")) {
+          return (
+            <label className="check-row" key={field.name}>
+              <input
+                type="checkbox"
+                name={field.name}
+                checked={current === true}
+                onChange={(e) => onChange(field.name, e.target.checked)}
+              />
+              {field.label}
+            </label>
+          );
+        }
+        const label = field.secret && savedConfig
+          ? `${field.label} · ${hasSavedSecret ? "已配置" : "未配置"}`
+          : field.label;
+        const value = current == null ? "" : String(current);
+        return (
+          <Field key={field.name} label={label} required={required}>
+            {field.options?.length && !field.secret ? (
+              <select
+                className="input"
+                required={required}
+                name={field.name}
+                value={value}
+                onChange={(e) => onChange(field.name, e.target.value)}
+              >
+                <option value="">请选择</option>
+                {field.options.map((option) => (
+                  <option key={option} value={option}>{option}</option>
+                ))}
+              </select>
+            ) : (
+              <input
+                className="input"
+                required={required}
+                name={field.name}
+                value={value}
+                placeholder={hasSavedSecret ? "留空保持原配置" : undefined}
+                type={
+                  field.secret
+                    ? "password"
+                    : ["integer", "number"].includes(field.type)
+                      ? "number"
+                      : ["url", "email"].includes(field.type)
+                        ? field.type
+                        : "text"
+                }
+                step={field.type === "integer" ? 1 : "any"}
+                autoComplete={field.secret ? "new-password" : "off"}
+                spellCheck={!field.secret}
+                onChange={(e) =>
+                  onChange(
+                    field.name,
+                    e.target.type === "number" && e.target.value !== "" ? e.target.valueAsNumber : e.target.value,
+                  )
+                }
+              />
+            )}
+          </Field>
+        );
+      })}
+    </>
+  );
+}
+
+function AddChannelModal({
+  drivers,
+  initialDriver,
+  onClose,
+  reload,
+}: {
+  drivers: ChannelDriver[];
+  initialDriver: string;
+  onClose: () => void;
+  reload: () => Promise<void>;
+}) {
+  const [driverId, setDriverId] = useState(initialDriver || drivers[0]?.id || "");
+  const [name, setName] = useState("");
+  const [accountId, setAccountId] = useState("");
+  const [defaultStatus, setDefaultStatus] = useState<"bot" | "draft" | "human">("bot");
+  const [enabled, setEnabled] = useState(true);
+  const [config, setConfig] = useState<Record<string, unknown>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const driver = drivers.find((d) => d.id === driverId);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy || !driver) return;
+    if (!name.trim()) return setError("请输入账号名称");
+    setBusy(true);
+    setError("");
+    try {
+      const created = await api.createChannel({
+        driver: driver.id,
+        name: name.trim(),
+        id: accountId.trim() || undefined,
+        default_status: defaultStatus,
+        enabled,
+        config,
+      });
+      await reload();
+      onClose();
+      go("channels", created.id);
+      toast("渠道账号已添加", "ok");
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal open onClose={() => !busy && onClose()} title="添加渠道账号" width={520}>
+      {!drivers.length ? (
+        <p className="text-muted">暂无可添加的外部渠道驱动。</p>
+      ) : (
+        <form onSubmit={submit} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="渠道类型" required>
+              <select
+                className="input"
+                name="driver"
+                value={driverId}
+                onChange={(e) => {
+                  setDriverId(e.target.value);
+                  setConfig({});
+                }}
+              >
+                {drivers.map((d) => (
+                  <option key={d.id} value={d.id}>{d.name}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="默认接待模式">
+              <select
+                className="input"
+                name="default_status"
+                value={defaultStatus}
+                onChange={(e) => setDefaultStatus(e.target.value as "bot" | "draft" | "human")}
+              >
+                <option value="bot">AI 自动回复</option>
+                <option value="draft">AI 审阅模式</option>
+                <option value="human">人工接待</option>
+              </select>
+            </Field>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="账号名称" required>
+              <input
+                name="name"
+                data-autofocus
+                required
+                autoComplete="off"
+                className="input"
+                placeholder={driver ? `如：${driver.name}-杭州招聘` : ""}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+            </Field>
+            <Field label="账号 ID（可选）">
+              <input
+                name="id"
+                autoComplete="off"
+                spellCheck={false}
+                className="input font-mono"
+                placeholder="留空自动生成"
+                value={accountId}
+                onChange={(e) => setAccountId(e.target.value)}
+              />
+            </Field>
+          </div>
+          {driver && driver.config_schema.length > 0 && (
+            <ChannelSchemaFields
+              schema={driver.config_schema}
+              values={config}
+              onChange={(k, v) => setConfig((prev) => ({ ...prev, [k]: v }))}
+            />
+          )}
+          <label className="check-row">
+            <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+            创建后立即启用
+          </label>
+          {error && <p className="text-danger" role="alert">{error}</p>}
+          <div className="flex justify-end gap-2">
+            <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button>
+            <button className="btn-primary" disabled={busy}>{busy && <Spinner />}添加</button>
+          </div>
+        </form>
+      )}
+    </Modal>
+  );
+}
+
+function ChannelAccountDetail({
+  account,
+  driver,
+  agents,
+  reload,
+}: {
+  account: ChannelAccount;
+  driver?: ChannelDriver;
+  agents: AgentSummary[];
+  reload: () => Promise<void>;
+}) {
+  const [name, setName] = useState(account.name);
+  const [defaultStatus, setDefaultStatus] = useState<"bot" | "draft" | "human">(account.default_status);
+  const [fields, setFields] = useState<Record<string, unknown>>({});
+  const [busy, setBusy] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [remove, setRemove] = useState(false);
+  const [error, setError] = useState("");
+
+  const dirty = name.trim() !== account.name || defaultStatus !== account.default_status || Object.keys(fields).length > 0;
+  const webhookUrl = account.webhook_path
+    ? `${apiBase() || location.origin}${account.webhook_path}`
+    : "";
+
+  const matchedAgents = agents.filter(
+    (a) => a.enabled && (a.channels.includes(account.id) || a.channels.includes(account.channel_type)),
+  );
+
+  const runAction = async (action: "enable" | "disable" | "reconnect" | "login" | "logout") => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    try {
+      if (action === "enable") await api.enableChannel(account.id);
+      if (action === "disable") await api.disableChannel(account.id);
+      if (action === "reconnect") {
+        await api.reconnectChannel(account.id);
+        toast("已重新连接", "ok");
+      }
+      if (action === "login") await api.loginChannel(account.id);
+      if (action === "logout") {
+        await api.logoutChannel(account.id);
+        toast("已退出登录", "ok");
+      }
+      await reload();
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || !dirty) return;
+    if (!name.trim()) return setError("账号名称不能为空");
+    setBusy(true);
+    setError("");
+    try {
+      const patch: { name?: string; default_status?: "bot" | "draft" | "human"; config?: Record<string, unknown> } = {};
+      if (name.trim() !== account.name) patch.name = name.trim();
+      if (defaultStatus !== account.default_status) patch.default_status = defaultStatus;
+      if (Object.keys(fields).length > 0) patch.config = fields;
+      await api.patchChannel(account.id, patch);
+      setFields({});
+      await reload();
+      toast("渠道配置已保存", "ok");
+    } catch (err) {
+      setError(errText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyWebhook = async () => {
+    try {
+      await navigator.clipboard.writeText(webhookUrl);
+      toast("已复制回调地址", "ok");
+    } catch {
+      toast("复制失败", "error");
+    }
+  };
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="page-content settings-form">
+        <a className="btn-ghost -ml-2 self-start" href={href("channels")}>
+          <ArrowLeft className="h-4 w-4" />
+          渠道
+        </a>
+        <header className="flex flex-wrap items-start gap-3">
+          <ChannelIcon icon={account.icon} />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="break-words text-2xl font-semibold">{account.name}</h1>
+              <span className="quiet-badge">{account.driver_name}</span>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-2xs text-muted">
+              <span className="font-mono" translate="no">{account.id}</span>
+              <span>·</span>
+              <ChannelStatusBadge status={account.status} />
+              {account.login_state.account_label && (
+                <>
+                  <span>·</span>
+                  <span>{account.login_state.account_label}</span>
+                </>
+              )}
+            </div>
+            {driver?.description && <p className="mt-1 text-[13px] text-muted">{driver.description}</p>}
+          </div>
+          {account.builtin ? (
+            <span className="quiet-badge">内置常驻</span>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              {account.enabled && (
+                <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("reconnect")}>
+                  <RefreshCw className={cx("h-3.5 w-3.5", actionBusy && "animate-spin")} />
+                  重连
+                </button>
+              )}
+              {account.capabilities.qr_login && account.enabled && (
+                <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
+                  <QrCode className="h-3.5 w-3.5" />
+                  扫码登录
+                </button>
+              )}
+              {(account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
+                <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("logout")}>
+                  <LogOut className="h-3.5 w-3.5" />
+                  退出登录
+                </button>
+              )}
+              <Switch
+                label={`启用 ${account.name}`}
+                checked={account.enabled}
+                disabled={actionBusy}
+                onChange={(on) => runAction(on ? "enable" : "disable")}
+              />
+            </div>
+          )}
+        </header>
+
+        {account.error && <p className="text-danger" role="alert">{account.error}</p>}
+
+        {account.login_state.status === "qr_pending" && (account.login_state.qr_url || account.login_state.qr_data) && (
+          <section>
+            <h2>扫码登录</h2>
+            {account.login_state.qr_url && (
+              <img
+                src={account.login_state.qr_url}
+                alt="渠道登录二维码"
+                className="h-48 w-48 rounded-lg border border-line bg-white p-2 object-contain"
+              />
+            )}
+            {account.login_state.qr_data && (
+              <pre className="max-w-full overflow-auto rounded-md bg-sunken p-3 font-mono text-2xs">{account.login_state.qr_data}</pre>
+            )}
+          </section>
+        )}
+
+        {webhookUrl && (
+          <section>
+            <h2>事件回调地址（Webhook）</h2>
+            <div className="flex items-center gap-2">
+              <input readOnly className="input font-mono text-[12px]" value={webhookUrl} aria-label="Webhook URL" />
+              <button type="button" className="btn-outline shrink-0" onClick={copyWebhook}>
+                <Copy className="h-3.5 w-3.5" />
+                复制
+              </button>
+            </div>
+          </section>
+        )}
+
+        {!account.builtin && (
+          <section>
+            <h2>账号与连接配置</h2>
+            <form className="flex flex-col gap-4" onSubmit={submit}>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="账号名称" required>
+                  <input className="input" required value={name} onChange={(e) => setName(e.target.value)} />
+                </Field>
+                <Field label="默认接待模式">
+                  <select
+                    className="input"
+                    value={defaultStatus}
+                    onChange={(e) => setDefaultStatus(e.target.value as "bot" | "draft" | "human")}
+                  >
+                    <option value="bot">AI 自动回复</option>
+                    <option value="draft">AI 审阅模式</option>
+                    <option value="human">人工接待</option>
+                  </select>
+                </Field>
+              </div>
+              {account.config_schema.length > 0 && (
+                <ChannelSchemaFields
+                  schema={account.config_schema}
+                  savedConfig={account.config}
+                  values={fields}
+                  onChange={(k, v) => setFields((prev) => ({ ...prev, [k]: v }))}
+                />
+              )}
+              {error && <p className="text-danger" role="alert">{error}</p>}
+              <button className="btn-primary self-start" disabled={busy || !dirty}>
+                {busy && <Spinner />}
+                保存配置
+              </button>
+            </form>
+          </section>
+        )}
+
+        <section>
+          <h2>自动分配 AI 员工</h2>
+          <p className="text-[13px] text-muted">
+            {matchedAgents.length ? matchedAgents.map((a) => a.name).join("、") : "使用默认 AI 员工"}
+          </p>
+        </section>
+
+        {!account.builtin && (
+          <section className="flex-row items-center justify-between gap-3">
+            <h2>删除账号</h2>
+            <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除</button>
+          </section>
+        )}
+      </div>
+
+      <Modal open={remove} title={`删除「${account.name}」？`} onClose={() => !busy && setRemove(false)}>
+        <p className="text-muted">删除后将断开连接并清理该账号本地登录态，骑手历史会话保留。</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button type="button" className="btn-ghost" disabled={busy} onClick={() => setRemove(false)}>取消</button>
+          <button
+            type="button"
+            className="btn-danger"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await api.deleteChannel(account.id);
+                go("channels");
+                void reload();
+                toast("渠道账号已删除", "ok");
+              } catch (e) {
+                toast(errText(e), "error");
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy && <Spinner />}
+            确认删除
+          </button>
+        </div>
+      </Modal>
+    </div>
+  );
 }

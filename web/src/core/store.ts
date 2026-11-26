@@ -121,6 +121,8 @@ export function startConvStore() {
         ...(e.status ? { status: e.status } : {}),
         ...(typeof e.unread === "number" ? { unread: e.unread } : {}),
         ...(e.agent_id !== undefined ? { agent_id: e.agent_id } : {}),
+        ...(typeof e.channel === "string" ? { channel: e.channel } : {}),
+        ...(typeof e.channel_account_id === "string" ? { channel_account_id: e.channel_account_id } : {}),
       }));
     } else if (e.type === "contact") {
       if (e.deleted) set((s) => ({ convs: s.convs?.filter((c) => c.contact_id !== e.contact_id) ?? null }));

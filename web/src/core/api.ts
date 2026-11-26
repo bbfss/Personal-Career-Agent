@@ -2,7 +2,8 @@
 import { platform } from "./platform";
 import type {
   ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
-  Agent, AgentCreate, AgentPatch, AgentSummary, Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
+  Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity,
+  Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
   SkillSummary, ToolDef, ToolResult, WikiDoc, WikiEntry, WikiHit,
@@ -129,6 +130,21 @@ export const api = {
   disconnectPlugin: (id: string) => req<unknown>("POST", `/api/plugins/${enc(id)}/disconnect`),
   createMcp: (body: McpSettings) => req<Plugin>("POST", "/api/plugins/mcp", body),
   deletePlugin: (id: string) => req<unknown>("DELETE", `/api/plugins/${enc(id)}`),
+  channelDrivers: () => req<ChannelDriver[]>("GET", "/api/channel-drivers"),
+  channels: () => req<ChannelAccount[]>("GET", "/api/channels"),
+  createChannel: (body: ChannelAccountCreate) => req<ChannelAccount>("POST", "/api/channels", body),
+  patchChannel: (id: string, body: ChannelAccountPatch) => req<ChannelAccount>("PATCH", `/api/channels/${enc(id)}`, body),
+  enableChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/enable`),
+  disableChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/disable`),
+  reconnectChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/reconnect`),
+  loginChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/login`),
+  logoutChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/logout`),
+  deleteChannel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/channels/${enc(id)}`),
+  contactIdentities: (id: string) => req<ChannelIdentity[]>("GET", `/api/contacts/${enc(id)}/identities`),
+  bindContactIdentity: (id: string, body: { account_id: string; external_user_id: string; external_chat_id?: string; union_id?: string; phone?: string; sender_name?: string }) =>
+    req<ChannelIdentity>("POST", `/api/contacts/${enc(id)}/identities`, body),
+  mergeContact: (targetId: string, sourceContactId: string) =>
+    req<{ ok: boolean; contact: Contact }>("POST", `/api/contacts/${enc(targetId)}/merge`, { source_contact_id: sourceContactId }),
   agents: () => req<AgentSummary[]>("GET", "/api/agents"),
   agent: (id: string, version?: string) => req<Agent>("GET", `/api/agents/${enc(id)}${qs({ version })}`),
   createAgent: (body: AgentCreate) => req<Agent>("POST", "/api/agents", body),
@@ -158,7 +174,7 @@ export const api = {
   assignAgent: (id: string, agent_id: string) =>
     req<Contact>("POST", `/api/contacts/${enc(id)}/assign`, { agent_id }),
   health: () => req<Health>("GET", "/api/health"),
-  conversations: (p: { status?: ConvStatus; q?: string } = {}) =>
+  conversations: (p: { status?: ConvStatus; q?: string; account_id?: string } = {}) =>
     req<ConversationItem[]>("GET", `/api/conversations${qs(p)}`),
   board: () => req<Board>("GET", "/api/board"),
   contact: (id: string) => req<Contact>("GET", `/api/contacts/${enc(id)}`),
@@ -170,11 +186,15 @@ export const api = {
     req<Message[]>("GET", `/api/contacts/${enc(id)}/messages${qs(p)}`),
   markRead: (id: string, through_id: number) =>
     req<void>("POST", `/api/contacts/${enc(id)}/read`, { through_id }),
-  send: (id: string, text: string, draft_id?: string | null, comment?: string) =>
+  send: (id: string, text: string, draft_id?: string | null, comment?: string, account_id?: string) =>
     req<Message[] | Message>(
       "POST",
       `/api/contacts/${enc(id)}/messages`,
-      draft_id ? { text, draft_id, ...(comment ? { comment } : {}) } : { text },
+      {
+        text,
+        ...(draft_id ? { draft_id, ...(comment ? { comment } : {}) } : {}),
+        ...(account_id ? { account_id } : {}),
+      },
     ),
   deleteContact: (id: string) => req<void>("DELETE", `/api/contacts/${enc(id)}`),
   annotations: (id: string) => req<Annotation[]>("GET", `/api/contacts/${enc(id)}/annotations`),

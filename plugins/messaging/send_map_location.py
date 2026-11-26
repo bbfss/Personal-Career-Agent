@@ -36,6 +36,7 @@ def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = No
         raise ToolError(f"岗位不存在：{job_id}")
 
     conversation = ctx.store.conversation(cid)
+    channel_account_id = ""
     if conversation is None:
         contact = ctx.workspace.client(cid)
         if contact is None:
@@ -43,6 +44,7 @@ def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = No
         channel_name = str(contact.meta.get("channel") or "web")
     else:
         channel_name = conversation["channel"]
+        channel_account_id = str(conversation.get("channel_account_id") or "").strip()
 
     title = str(job.meta.get("company") or job.meta.get("title") or job.id)
     address = str(job.meta.get("address") or "").strip()
@@ -56,9 +58,16 @@ def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = No
     query = urlencode({"position": f"{longitude},{latitude}", "name": title})
     map_url = f"https://uri.amap.com/marker?{query}"
 
-    channel = ctx.channels.get(channel_name)
+    if channel_account_id and channel_account_id != "web":
+        channel = ctx.channels.get(channel_account_id)
+        if channel is None:
+            raise ToolError(f"渠道账号不可用或未连接：{channel_account_id}")
+    else:
+        channel = ctx.channels.get(channel_name)
     send_location = getattr(channel, "send_location", None)
     result = {"contact_id": cid, "job_id": job.id, "channel": channel_name, "map_url": map_url}
+    if channel_account_id and channel_account_id != "web":
+        result["account_id"] = channel_account_id
     if callable(send_location):
         send_location(cid, **location)
         return {**result, "delivery": "channel"}
