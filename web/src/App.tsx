@@ -4,6 +4,7 @@ import { countConvs, isMock, onConn, setTab, startAttention, startConvStore, sta
 import { useAgents } from "./management";
 import { Avatar, cx, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
 import Inbox, { NewContactModal } from "./pages/Inbox";
+import Progress, { ProgressMark, useProgressUnseen } from "./pages/Progress";
 
 const Agents = lazy(() => import("./pages/Agents"));
 const Models = lazy(() => import("./pages/Models"));
@@ -18,7 +19,7 @@ const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m
 
 // ---------------------------------------------------------------- 路由（hash）
 
-const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "agents", "models", "embeddings", "dreaming", "personas"] as const;
+const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "agents", "models", "embeddings", "dreaming", "personas", "progress"] as const;
 type Page = (typeof PAGES)[number];
 type Route = { page: Page; id?: string };
 const CHANNEL_IDS = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
@@ -216,11 +217,27 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
           {groupToggle("settings", "设置", "absolute right-0")}
         </div>
         {!collapsed && groups.settings && SETTINGS_LINKS.map(({ page, label, icon }) => <NavLink key={page} page={page} label={label} icon={icon} inset active={route.page === page || (page === "models" && MODEL_PAGES.has(route.page))} />)}
+        <ProgressLink collapsed={collapsed} active={route.page === "progress"} />
         {collapsed && <button className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏"><PanelLeftOpen className="h-4 w-4" /></button>}
       </div>
     </nav>
   );
 });
+
+// 左下角的开发进度入口：图标是最近 9 天的小方格，有未看过的更新时带圆点
+function ProgressLink({ collapsed, active }: { collapsed: boolean; active: boolean }) {
+  const unseen = useProgressUnseen();
+  const label = unseen ? "开发进度，有新更新" : "开发进度";
+  return (
+    <a href={href("progress")} aria-current={active ? "page" : undefined} aria-label={collapsed ? label : undefined} title={collapsed ? label : undefined}
+      className={cx("nav-link mt-1", active && "nav-active", collapsed && "nav-collapsed")}>
+      <ProgressMark />
+      {!collapsed && <span className="min-w-0 flex-1 truncate">开发进度</span>}
+      {unseen && <span aria-hidden className={cx("h-1.5 w-1.5 shrink-0 rounded-full bg-primary", collapsed && "absolute right-2 top-2")} />}
+      {unseen && !collapsed && <span className="sr-only">，有新更新</span>}
+    </a>
+  );
+}
 
 function MobileNav({ route }: { route: Route }) {
   const human = useConvStore((s) => countConvs(s.convs).human);
@@ -231,7 +248,7 @@ function MobileNav({ route }: { route: Route }) {
     { page: "contacts", label: "骑手档案", icon: Users, active: route.page === "contacts" },
     { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" || route.page === "jobs" },
     { page: "skills", label: "技能", icon: Sparkles, active: route.page === "skills" },
-    { page: "settings", label: "设置", icon: SettingsIcon, active: SETTINGS_LINKS.some((x) => x.page === route.page) || MODEL_PAGES.has(route.page) },
+    { page: "settings", label: "设置", icon: SettingsIcon, active: SETTINGS_LINKS.some((x) => x.page === route.page) || MODEL_PAGES.has(route.page) || route.page === "progress" },
   ] as const;
   return (
     <nav aria-label="主导航" className="flex shrink-0 justify-around border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] md:hidden">
@@ -288,6 +305,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "模型服务", run: () => go("models") },
     { label: "反思模型", run: () => go("dreaming") },
     { label: "设置", run: () => go("settings") },
+    { label: "开发进度", run: () => go("progress") },
   ];
   const kw = q.trim().toLowerCase();
   const results = [
@@ -404,6 +422,7 @@ export default function App() {
               {route.page === "wiki" && <Wiki routeId={route.id} />}
               {route.page === "skills" && <Skills routeId={route.id} />}
               {route.page === "personas" && <Personas routeId={route.id} />}
+              {route.page === "progress" && <Progress />}
               {route.page === "agents" && <Agents routeId={route.id} agents={agents} error={agentError} refresh={refresh} />}
               {(SETTINGS_LINKS.some(({ page }) => page === route.page) || MODEL_PAGES.has(route.page)) && (
                 <SettingsLayout page={route.page} collapsed={collapsed}>

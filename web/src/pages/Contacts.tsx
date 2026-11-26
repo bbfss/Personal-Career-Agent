@@ -1,11 +1,12 @@
 // 骑手档案页：全部骑手表格 + 右侧档案；设置页
 import { useEffect, useMemo, useState } from "react";
-import { Search, Users } from "lucide-react";
+import { ChevronRight, Search, Users } from "lucide-react";
 import { apiBase, envApiBase, onConn, probeHealth, saveApiBase, storedApiBase, useContact, type AgentSummary, type ConnState } from "../core";
 import { useConvStore, useHealth } from "../core";
 import { setTheme, useTheme, type Theme } from "../theme";
 import { Avatar, ChannelTag, cx, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, useMedia } from "../ui";
 import Profile from "./Profile";
+import { ProgressMark } from "./Progress";
 
 const STATUS_LABEL = { bot: "AI 接待", draft: "人机交互", human: "待人工", resolved: "已解决" } as const;
 
@@ -200,6 +201,14 @@ export function Settings() {
               <input type="radio" name="theme" value={k} checked={theme === k} onChange={() => setTheme(k)} />{label}
             </label>)}
           </fieldset>
+        </section>
+        <section className="md:hidden">
+          <h2>开发进度</h2>
+          <a href={href("progress")} className="row-link -mt-1 text-[13px]">
+            <ProgressMark />
+            <span className="flex-1">更新记录与开发预告</span>
+            <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
+          </a>
         </section>
         <section>
           <h2>健康状态</h2>

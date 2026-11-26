@@ -5,6 +5,8 @@ export default defineConfig({
   plugins: [react()],
   base: "./", // 相对路径：同源托管、file:// 与 Tauri 自定义协议都能加载
   server: {
+    // 开发进度页直接引用仓库根目录的产品截图
+    fs: { allow: [".", "../docs/screenshots"] },
     proxy: {
       "/api": {
         target: "http://127.0.0.1:8787",
