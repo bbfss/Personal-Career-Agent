@@ -1,5 +1,5 @@
-import { useMemo, useState, type FormEvent } from "react";
-import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
+import { useId, useMemo, useState, type FormEvent } from "react";
+import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, ChevronRight, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
 import { absUrl, api, apiBase, isMock, useConvStore, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
 import { useChannels, usePlugins } from "../management";
 import { cx, Empty, errText, go, href, Modal, Spinner, Switch, TagInput, toast } from "../ui";
@@ -46,6 +46,7 @@ const typeOf = (s: JsonSchema): string => {
 
 function PluginIcon({ plugin }: { plugin: Plugin }) {
   const [failed, setFailed] = useState(false);
+  if (brandOf(plugin.id)) return <ChannelMark id={plugin.id} size={36} muted={plugin.status !== "enabled"} />;
   const Icon = ICONS[plugin.category] ?? Plug;
   const url = /^(https?:\/\/|\/(?!\/))/i.test(plugin.icon);
   return <span aria-hidden className="plugin-icon">
@@ -63,7 +64,7 @@ function PluginStatus({ status }: { status: Plugin["status"] }) {
 
 export default function Tools({ section = "plugins", routeId, agents }: { section?: ToolSection; routeId?: string; agents: AgentSummary[] }) {
   if (section === "channels") {
-    return <ChannelsView routeId={routeId} agents={agents} />;
+    return <ChannelsView routeId={routeId} />;
   }
   const { plugins: remote, error, reload } = usePlugins();
   const supplemental = remote ? CHANNEL_FALLBACKS.filter((p) => !remote.some((other) => other.id === p.id)) : [];
@@ -883,6 +884,71 @@ function ParamInput({
 
 // ---------------------------------------------------------------- 多账号渠道管理
 
+type Brand = "web" | "feishu" | "dingtalk" | "wecom" | "qq" | "wechat";
+const BRANDS: Record<string, Brand> = {
+  web: "web", "web-channel": "web", feishu: "feishu", lark: "feishu", dingtalk: "dingtalk",
+  wecom: "wecom", qq: "qq", "qq-channel": "qq", wechat: "wechat", "wechat-channel": "wechat",
+};
+const brandOf = (...keys: (string | undefined)[]) => keys.map((k) => (k ? BRANDS[k] : undefined)).find(Boolean);
+const dot = (cx: number, cy: number, r: number) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${r * 2} 0a${r} ${r} 0 1 0 ${-r * 2} 0Z`;
+
+/** 自绘单色品牌字形：currentColor 填充，由 .brand-* 变量决定浅/深色下的低饱和品牌色 */
+function BrandGlyph({ brand }: { brand: Brand }) {
+  const mask = `bm${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
+  switch (brand) {
+    case "web":
+      return <>
+        <path fillRule="evenodd" d={`M6 4h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Zm-1.3 5.2V17c0 .7.6 1.3 1.3 1.3h12c.7 0 1.3-.6 1.3-1.3V9.2H4.7Z${dot(6.7, 6.6, 0.8)}${dot(9.2, 6.6, 0.8)}`} />
+        <path d="M7.4 11.7h9.2v1.5H7.4zM7.4 14.5h5.6V16H7.4z" />
+      </>;
+    case "feishu":
+      return <>
+        <g transform="translate(12 12) scale(1.08) translate(-12.35 -12.35)">
+          <path d="M4.6 4.6h8.1c.7 0 1.4.3 1.8.9l3.3 4.5c-2.1.3-4.1 1.2-5.6 2.6L4.6 4.6Z" />
+          <path d="M2.6 9.4l8.6 8.4c2.5 2.4 6.5 2.3 8.9-.2l2-2.2c-2.8-1.8-6.4-1.4-8.7.9l-.7.7L2.6 9.4Z" opacity=".78" />
+        </g>
+      </>;
+    case "dingtalk":
+      return <path transform="translate(12 12) scale(1.12) translate(-12.3 -12.65)" d="M5 4.2c4.7 1.6 9.6 2.6 13.9 2.8.7 0 1 .8.6 1.3l-3.1 3.5h2.5c.6 0 .9.7.5 1.1l-8.6 8.9 1.6-5.4H9.7c-.5 0-.8-.5-.6-.9l.9-2.3C7 12.1 5.1 9.5 5 4.2Z" />;
+    case "wechat":
+      return <>
+        <mask id={mask}><rect width="24" height="24" fill="#fff" /><ellipse cx="16.3" cy="15.3" rx="7" ry="6" fill="#000" /></mask>
+        <path mask={`url(#${mask})`} fillRule="evenodd" d={`M9.5 3.4c4 0 7.3 2.7 7.3 6.1s-3.3 6.1-7.3 6.1c-.9 0-1.8-.1-2.6-.4L4 16.8l.8-2.6C3.2 13.1 2.2 11.4 2.2 9.5c0-3.4 3.3-6.1 7.3-6.1Z${dot(7, 8.2, 1)}${dot(12, 8.2, 1)}`} />
+        <path fillRule="evenodd" d={`M16.3 10.6c3.1 0 5.6 2.1 5.6 4.7 0 1.4-.7 2.6-1.9 3.5l.5 2-2.3-1.2c-.6.2-1.2.3-1.9.3-3.1 0-5.6-2.1-5.6-4.7s2.5-4.6 5.6-4.6Z${dot(14.5, 14.4, 0.8)}${dot(18.1, 14.4, 0.8)}`} />
+      </>;
+    case "wecom":
+      return <>
+        <mask id={mask}><rect width="24" height="24" fill="#fff" /><circle cx="17.6" cy="17.6" r="5.4" fill="#000" /></mask>
+        <path mask={`url(#${mask})`} fillRule="evenodd" d={`M10.6 3.2c4.5 0 8.2 3 8.2 6.8s-3.7 6.8-8.2 6.8c-1 0-2-.1-2.9-.4l-3.3 1.8.9-2.9C3.5 14 2.4 12.1 2.4 10c0-3.8 3.7-6.8 8.2-6.8Z${dot(7.8, 9.2, 1.05)}${dot(13.4, 9.2, 1.05)}`} />
+        <path d={`${dot(17.6, 15.4, 1.55)}${dot(19.8, 17.6, 1.55)}${dot(17.6, 19.8, 1.55)}${dot(15.4, 17.6, 1.55)}`} />
+      </>;
+    case "qq":
+      return <>
+        <path fillRule="evenodd" d={`M12 2.6c3.3 0 5.6 2.6 5.6 6v1.3c1.3 1.5 2.3 3.3 2.3 5.2 0 3.4-3.5 5.4-7.9 5.4s-7.9-2-7.9-5.4c0-1.9 1-3.7 2.3-5.2V8.6c0-3.4 2.3-6 5.6-6Z${dot(10.1, 8, 1.05)}${dot(13.9, 8, 1.05)}`} />
+        <path d="M5.6 21.3c0-1 1.3-1.6 3-1.6s2.6.6 2.6 1.2-1.1 1-2.8 1-2.8-.2-2.8-.6ZM18.4 21.3c0-1-1.3-1.6-3-1.6s-2.6.6-2.6 1.2 1.1 1 2.8 1 2.8-.2 2.8-.6Z" />
+      </>;
+  }
+}
+
+/** 渠道标识：已知平台用自绘字形，URL 图标按图片显示，其余（含 Emoji）回退 Lucide，避免缺字体时出现方框 */
+export function ChannelMark({ id, type, icon, size = 32, muted }: { id?: string; type?: string; icon?: string; size?: number; muted?: boolean }) {
+  const [failed, setFailed] = useState(false);
+  const brand = brandOf(id, type);
+  const url = !!icon && /^(https?:\/\/|\/(?!\/))/i.test(icon);
+  const glyph = Math.round(size * 0.64);
+  return (
+    <span aria-hidden className={cx("brand-mark", `brand-${brand ?? "other"}`, muted && "brand-muted")} style={{ width: size, height: size }}>
+      {brand ? (
+        <svg viewBox="0 0 24 24" width={glyph} height={glyph} fill="currentColor"><BrandGlyph brand={brand} /></svg>
+      ) : url && !failed ? (
+        <img src={absUrl(icon!)} alt="" width={glyph} height={glyph} className="rounded object-contain" onError={() => setFailed(true)} />
+      ) : (
+        <MessagesSquare style={{ width: glyph * 0.9, height: glyph * 0.9 }} strokeWidth={1.75} />
+      )}
+    </span>
+  );
+}
+
 const CHANNEL_STATUS_META: Record<ChannelAccountStatus, { label: string; dot: string }> = {
   connected: { label: "已连接", dot: "bg-ok" },
   connecting: { label: "连接中", dot: "bg-warn" },
@@ -893,13 +959,19 @@ const CHANNEL_STATUS_META: Record<ChannelAccountStatus, { label: string; dot: st
   error: { label: "异常", dot: "bg-danger" },
 };
 
-const DEFAULT_MODE_LABELS: Record<"bot" | "draft" | "human", string> = {
-  bot: "AI 自动回复",
-  draft: "AI 审阅模式",
-  human: "人工接待",
+/** 枚举值的可读标签；提交值保持原枚举 */
+const OPTION_LABELS: Record<string, Record<string, string>> = {
+  connection_mode: {
+    websocket: "长连接 WebSocket（推荐，无需公网）",
+    stream: "Stream 长连接（推荐，无需公网）",
+    webhook: "Webhook 回调",
+  },
+  domain: { feishu: "飞书（国内版）", lark: "Lark（国际版）" },
 };
 
-function ChannelStatusBadge({ status }: { status: ChannelAccountStatus }) {
+const optionLabel = (field: string, value: string) => OPTION_LABELS[field]?.[value] ?? value;
+
+export function ChannelStatusBadge({ status }: { status: ChannelAccountStatus }) {
   const meta = CHANNEL_STATUS_META[status] ?? { label: status, dot: "bg-faint" };
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs text-muted">
@@ -909,23 +981,28 @@ function ChannelStatusBadge({ status }: { status: ChannelAccountStatus }) {
   );
 }
 
-function ChannelIcon({ icon }: { icon: string }) {
-  const [failed, setFailed] = useState(false);
-  const url = /^(https?:\/\/|\/(?!\/))/i.test(icon);
-  return (
-    <span aria-hidden className="plugin-icon">
-      {url && !failed ? (
-        <img src={absUrl(icon)} alt="" width={22} height={22} className="rounded object-contain" onError={() => setFailed(true)} />
-      ) : icon && !url ? (
-        <span>{icon}</span>
-      ) : (
-        <Globe className="h-[19px] w-[19px]" />
-      )}
-    </span>
-  );
+/** 接入摘要：优先使用驱动上报的登录标签（如 “Webhook · cli_xxx”），否则由配置推导 */
+function accessSummary(account: ChannelAccount) {
+  if (account.login_state.account_label) return account.login_state.account_label;
+  if (account.builtin) return "控制台内置";
+  const ident = String(account.config.app_id ?? account.config.client_id ?? "");
+  const mode = String(account.config.connection_mode ?? "");
+  const modeText = mode === "webhook" ? "Webhook" : mode === "stream" ? "Stream" : mode === "websocket" ? "长连接" : "";
+  return [modeText, ident].filter(Boolean).join(" · ");
 }
 
-function ChannelsView({ routeId, agents }: { routeId?: string; agents: AgentSummary[] }) {
+function capabilitySummary(driver: ChannelDriver) {
+  const c = driver.capabilities;
+  return [
+    c.long_connection && "长连接",
+    c.webhook && "Webhook",
+    c.qr_login && "扫码登录",
+    c.group_chat && "群聊",
+    [c.image && "图片", c.file && "文件", c.location && "定位"].filter(Boolean).join(" / "),
+  ].filter(Boolean).join(" · ");
+}
+
+function ChannelsView({ routeId }: { routeId?: string }) {
   const { accounts, drivers, error, reload } = useChannels();
   const [q, setQ] = useState("");
   const [addDriver, setAddDriver] = useState<string | null>(null);
@@ -934,11 +1011,12 @@ function ChannelsView({ routeId, agents }: { routeId?: string; agents: AgentSumm
   const current = accounts?.find((a) => a.id === routeId);
   if (current) {
     const driver = drivers?.find((d) => d.id === current.driver);
-    return <ChannelAccountDetail key={current.id} account={current} driver={driver} agents={agents} reload={reload} />;
+    return <ChannelAccountDetail key={current.id} account={current} driver={driver} reload={reload} />;
   }
 
   const externalDrivers = (drivers ?? []).filter((d) => !d.builtin);
   const creatableDrivers = externalDrivers.filter((d) => d.implemented);
+  const pendingDrivers = externalDrivers.filter((d) => !d.implemented);
   const keyword = q.trim().toLowerCase();
   const filteredAccounts = accounts?.filter((a) => {
     if (!keyword) return true;
@@ -965,7 +1043,7 @@ function ChannelsView({ routeId, agents }: { routeId?: string; agents: AgentSumm
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="page-content page-wide">
+      <div className="page-content channel-page">
         <header className="page-heading">
           <h1>渠道</h1>
           <button
@@ -976,95 +1054,99 @@ function ChannelsView({ routeId, agents }: { routeId?: string; agents: AgentSumm
             onClick={() => setAddDriver(creatableDrivers[0]?.id ?? "")}
           >
             <Plus className="h-4 w-4" />
-            添加渠道账号
+            添加账号
           </button>
         </header>
 
-        {accounts && accounts.length > 0 && (
-          <div className="plugin-toolbar">
-            <label className="relative block w-full sm:w-64">
-              <Search className="search-icon" />
-              <input
-                type="search"
-                name="channels-search"
-                className="input pl-8"
-                aria-label="搜索渠道账号…"
-                placeholder="搜索渠道账号…"
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-              />
-            </label>
-          </div>
-        )}
-
         {error ? (
-          <p role="alert" className="text-danger">{error} <button className="btn-outline" onClick={reload}>重试</button></p>
-        ) : !filteredAccounts ? (
+          <div role="alert" className="channel-alert">
+            <span className="min-w-0 flex-1">{error}</span>
+            <button type="button" className="btn-outline" onClick={reload}>重试</button>
+          </div>
+        ) : !filteredAccounts || !accounts ? (
           <Spinner />
         ) : routeId ? (
           <Empty title="未找到渠道账号">
             <a className="btn-outline" href={href("channels")}>返回渠道</a>
           </Empty>
         ) : (
-          <div className="space-y-8">
-            <section className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold">已接入账号</h2>
-                <span className="text-2xs text-muted">{filteredAccounts.length} 个</span>
+          <div className="flex flex-col gap-10">
+            <section aria-labelledby="channel-accounts">
+              <div className="channel-section-head">
+                <h2 id="channel-accounts">
+                  已接入账号
+                  <span className="channel-count">{accounts.length}</span>
+                </h2>
+                {accounts.length > 2 && (
+                  <label className="relative block w-full sm:w-60">
+                    <Search className="search-icon" />
+                    <input
+                      type="search"
+                      name="channels-search"
+                      className="input pl-8"
+                      aria-label="搜索账号"
+                      placeholder="搜索名称、ID 或平台"
+                      value={q}
+                      onChange={(e) => setQ(e.target.value)}
+                    />
+                  </label>
+                )}
               </div>
               {!filteredAccounts.length ? (
-                <Empty icon={<Globe className="h-6 w-6" />} title="没有匹配的渠道账号" />
+                <div className="channel-empty">
+                  <span>没有匹配「{q.trim()}」的账号</span>
+                  <button type="button" className="text-action" onClick={() => setQ("")}>清除搜索</button>
+                </div>
               ) : (
-                <ul className="plugin-grid">
+                <ul className="channel-list">
                   {filteredAccounts.map((acc) => {
                     const busy = busyId === acc.id;
+                    const summary = accessSummary(acc);
                     return (
-                      <li key={acc.id} className="plugin-card">
-                        <div className="flex items-center gap-3">
-                          <ChannelIcon icon={acc.icon} />
-                          <div className="min-w-0 flex-1">
-                            <h3 className="truncate font-semibold" title={acc.name}>
-                              <a className="plugin-card-link" href={href("channels", acc.id)}>{acc.name}</a>
-                            </h3>
-                            <div className="mt-0.5 flex items-center gap-1.5 text-2xs text-muted">
-                              <span>{acc.driver_name}</span>
-                              <span>·</span>
-                              <span className="truncate font-mono" translate="no">{acc.id}</span>
-                            </div>
+                      <li key={acc.id} className={cx("channel-row", !acc.enabled && "channel-row-off")}>
+                        <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} muted={!acc.enabled} />
+                        <div className="min-w-0">
+                          <a className="channel-row-link" href={href("channels", acc.id)}>
+                            <span className="truncate">{acc.name}</span>
+                          </a>
+                          <div className="channel-row-meta">
+                            <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full md:hidden", CHANNEL_STATUS_META[acc.status]?.dot ?? "bg-faint")} aria-hidden />
+                            <span className="sr-only md:hidden">{CHANNEL_STATUS_META[acc.status]?.label ?? acc.status}</span>
+                            <span className="shrink-0">{acc.driver_name}</span>
+                            <span className="truncate font-mono text-faint" translate="no">{acc.id}</span>
                           </div>
-                          {acc.builtin ? (
-                            <span className="quiet-badge relative z-10">内置</span>
+                        </div>
+                        <div className="channel-col-summary min-w-0">
+                          {acc.error ? (
+                            <span className="block truncate text-danger" title={acc.error}>{acc.error}</span>
                           ) : (
-                            <div className="relative z-10 flex items-center gap-1.5">
-                              {acc.enabled && (
-                                <button
-                                  type="button"
-                                  className="icon-btn h-7 w-7"
-                                  disabled={busy}
-                                  aria-label={`重连 ${acc.name}`}
-                                  title="重连"
-                                  onClick={() => runQuick(acc, "reconnect")}
-                                >
-                                  <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
-                                </button>
-                              )}
+                            <span className="block truncate font-mono text-muted" translate="no" title={summary}>{summary || "—"}</span>
+                          )}
+                        </div>
+                        <span className="channel-col-status"><ChannelStatusBadge status={acc.status} /></span>
+                        <div className="channel-actions">
+                          {!acc.builtin && (
+                            <>
+                              <button
+                                type="button"
+                                className="icon-btn h-7 w-7"
+                                disabled={busy || !acc.enabled}
+                                aria-label={`重连 ${acc.name}`}
+                                title="重连"
+                                onClick={() => runQuick(acc, "reconnect")}
+                              >
+                                <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
+                              </button>
                               <Switch
                                 label={`启用 ${acc.name}`}
                                 checked={acc.enabled}
                                 disabled={busy}
                                 onChange={(on) => runQuick(acc, on ? "enable" : "disable")}
                               />
-                            </div>
+                            </>
                           )}
-                        </div>
-                        {acc.error ? (
-                          <p className="line-clamp-2 text-[13px] leading-5 text-danger">{acc.error}</p>
-                        ) : acc.login_state.account_label ? (
-                          <p className="truncate text-[13px] leading-5 text-muted">{acc.login_state.account_label}</p>
-                        ) : null}
-                        <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
-                          <ChannelStatusBadge status={acc.status} />
-                          <span className="text-2xs text-muted">{DEFAULT_MODE_LABELS[acc.default_status]}</span>
+                          {acc.builtin && <span className="text-2xs text-faint">内置</span>}
+                          <ChevronRight className="h-4 w-4 text-faint" aria-hidden />
                         </div>
                       </li>
                     );
@@ -1074,38 +1156,41 @@ function ChannelsView({ routeId, agents }: { routeId?: string; agents: AgentSumm
             </section>
 
             {externalDrivers.length > 0 && (
-              <section className="space-y-3">
-                <h2 className="text-sm font-semibold">渠道驱动</h2>
-                <ul className="plugin-grid">
-                  {externalDrivers.map((drv) => (
-                    <li key={drv.id} className="plugin-card">
-                      <div className="flex items-center gap-3">
-                        <ChannelIcon icon={drv.icon} />
+              <section aria-labelledby="channel-drivers">
+                <div className="channel-section-head">
+                  <h2 id="channel-drivers">可接入平台</h2>
+                </div>
+                {creatableDrivers.length > 0 && (
+                  <ul className="channel-list">
+                    {creatableDrivers.map((drv) => (
+                      <li key={drv.id} className="channel-driver">
+                        <ChannelMark id={drv.id} type={drv.channel_type} icon={drv.icon} size={28} />
                         <div className="min-w-0 flex-1">
-                          <h3 className="truncate font-semibold">{drv.name}</h3>
-                          <span className="text-2xs font-mono text-faint" translate="no">{drv.id}</span>
+                          <div className="font-medium">{drv.name}</div>
+                          <div className="channel-row-meta"><span className="truncate">{capabilitySummary(drv)}</span></div>
                         </div>
-                        {drv.implemented ? (
-                          <button
-                            type="button"
-                            className="btn-outline relative z-10"
-                            onClick={() => setAddDriver(drv.id)}
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                            添加账号
-                          </button>
-                        ) : (
-                          <span className="quiet-badge">开发中</span>
-                        )}
-                      </div>
-                      <p className="line-clamp-2 text-[13px] leading-5 text-muted">{drv.description}</p>
-                      <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3 text-2xs text-muted">
-                        <span>{drv.implemented ? "支持多账号并行" : "待接入驱动"}</span>
-                        <span>{drv.account_count} 个账号</span>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
+                        <span className="hidden shrink-0 text-2xs text-muted sm:inline">
+                          <span className="font-mono tabular-nums text-fg">{drv.account_count}</span> 个账号
+                        </span>
+                        <button type="button" className="btn-outline" onClick={() => setAddDriver(drv.id)}>
+                          <Plus className="h-3.5 w-3.5" />
+                          添加账号<span className="sr-only">：{drv.name}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {pendingDrivers.length > 0 && (
+                  <div className="channel-pending">
+                    <span className="text-faint">开发中</span>
+                    {pendingDrivers.map((drv) => (
+                      <span key={drv.id} className="inline-flex items-center gap-1.5">
+                        <ChannelMark id={drv.id} type={drv.channel_type} icon={drv.icon} size={20} muted />
+                        {drv.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </section>
             )}
           </div>
@@ -1124,6 +1209,27 @@ function ChannelsView({ routeId, agents }: { routeId?: string; agents: AgentSumm
   );
 }
 
+/** 拆分 “Encrypt Key（Webhook 加密密钥）” 为主标签与补充说明；“留空…” 类说明转为占位提示 */
+function splitLabel(label: string) {
+  const m = label.match(/^(.*?)\s*[（(](.+)[）)]$/);
+  if (!m) return { main: label, note: "", placeholder: "" };
+  return m[2].startsWith("留空") ? { main: m[1], note: "", placeholder: m[2] } : { main: m[1], note: m[2], placeholder: "" };
+}
+
+function FieldShell({ label, note, status, required, children }: { label: string; note?: string; status?: string; required?: boolean; children: React.ReactNode }) {
+  return (
+    <label className="block min-w-0">
+      <span className="mb-1.5 flex items-baseline gap-1.5 text-[13px]">
+        <span className="font-medium text-muted">{label}{required && <span className="text-danger"> *</span>}</span>
+        {note && <span className="truncate text-2xs text-faint">{note}</span>}
+        {status && <span className="ml-auto shrink-0 text-2xs text-faint">{status}</span>}
+      </span>
+      {children}
+    </label>
+  );
+}
+
+/** 按 schema 渲染字段；part 决定渲染必填凭据或可选高级项 */
 function ChannelSchemaFields({
   schema,
   savedConfig,
@@ -1135,76 +1241,104 @@ function ChannelSchemaFields({
   values: Record<string, unknown>;
   onChange: (name: string, value: unknown) => void;
 }) {
+  const booleans = schema.filter((f) => !f.secret && (f.type === "boolean" || f.type === "bool"));
+  const others = schema.filter((f) => !booleans.includes(f));
   return (
     <>
-      {schema.map((field) => {
-        const hasSavedSecret = !!field.secret && savedConfig?.[field.name] === "***";
-        const current = field.secret ? values[field.name] : values[field.name] ?? savedConfig?.[field.name];
-        const required = !!field.required && !hasSavedSecret;
-        if (!field.secret && (field.type === "boolean" || field.type === "bool")) {
-          return (
-            <label className="check-row" key={field.name}>
-              <input
-                type="checkbox"
-                name={field.name}
-                checked={current === true}
-                onChange={(e) => onChange(field.name, e.target.checked)}
-              />
-              {field.label}
-            </label>
-          );
-        }
-        const label = field.secret && savedConfig
-          ? `${field.label} · ${hasSavedSecret ? "已配置" : "未配置"}`
-          : field.label;
-        const value = current == null ? "" : String(current);
-        return (
-          <Field key={field.name} label={label} required={required}>
-            {field.options?.length && !field.secret ? (
-              <select
-                className="input"
-                required={required}
-                name={field.name}
-                value={value}
-                onChange={(e) => onChange(field.name, e.target.value)}
-              >
-                <option value="">请选择</option>
-                {field.options.map((option) => (
-                  <option key={option} value={option}>{option}</option>
-                ))}
-              </select>
-            ) : (
-              <input
-                className="input"
-                required={required}
-                name={field.name}
-                value={value}
-                placeholder={hasSavedSecret ? "留空保持原配置" : undefined}
-                type={
-                  field.secret
-                    ? "password"
-                    : ["integer", "number"].includes(field.type)
-                      ? "number"
-                      : ["url", "email"].includes(field.type)
-                        ? field.type
-                        : "text"
-                }
-                step={field.type === "integer" ? 1 : "any"}
-                autoComplete={field.secret ? "new-password" : "off"}
-                spellCheck={!field.secret}
-                onChange={(e) =>
-                  onChange(
-                    field.name,
-                    e.target.type === "number" && e.target.value !== "" ? e.target.valueAsNumber : e.target.value,
-                  )
-                }
-              />
-            )}
-          </Field>
-        );
-      })}
+      {others.length > 0 && (
+        <div className="grid gap-x-4 gap-y-4 sm:grid-cols-2">
+          {others.map((field) => {
+            const hasSavedSecret = !!field.secret && savedConfig?.[field.name] === "***";
+            const current = field.secret ? values[field.name] : values[field.name] ?? savedConfig?.[field.name];
+            const required = !!field.required && !hasSavedSecret;
+            const { main, note, placeholder } = splitLabel(field.label);
+            const status = field.secret && savedConfig ? (hasSavedSecret ? "已配置" : "未配置") : undefined;
+            const value = current == null ? "" : String(current);
+            const known = !!OPTION_LABELS[field.name];
+            return (
+              <FieldShell key={field.name} label={main} note={note} status={status} required={required}>
+                {field.options?.length && !field.secret ? (
+                  <select
+                    className="input"
+                    required={required}
+                    name={field.name}
+                    value={value}
+                    onChange={(e) => onChange(field.name, e.target.value)}
+                  >
+                    <option value="">{known ? `默认 · ${optionLabel(field.name, field.options[0]).replace(/（.*）$/, "")}` : "请选择"}</option>
+                    {field.options.map((option) => (
+                      <option key={option} value={option}>{optionLabel(field.name, option)}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className={cx("input", !field.secret && /(_id|code|key|token)$/i.test(field.name) && "font-mono")}
+                    required={required}
+                    name={field.name}
+                    value={value}
+                    placeholder={hasSavedSecret ? "留空保持原配置" : placeholder || undefined}
+                    type={
+                      field.secret
+                        ? "password"
+                        : ["integer", "number"].includes(field.type)
+                          ? "number"
+                          : ["url", "email"].includes(field.type)
+                            ? field.type
+                            : "text"
+                    }
+                    step={field.type === "integer" ? 1 : "any"}
+                    autoComplete={field.secret ? "new-password" : "off"}
+                    spellCheck={false}
+                    onChange={(e) =>
+                      onChange(
+                        field.name,
+                        e.target.type === "number" && e.target.value !== "" ? e.target.valueAsNumber : e.target.value,
+                      )
+                    }
+                  />
+                )}
+              </FieldShell>
+            );
+          })}
+        </div>
+      )}
+      {booleans.map((field) => (
+        <label className="check-row" key={field.name}>
+          <input
+            type="checkbox"
+            name={field.name}
+            checked={(values[field.name] ?? savedConfig?.[field.name]) === true}
+            onChange={(e) => onChange(field.name, e.target.checked)}
+          />
+          {field.label}
+        </label>
+      ))}
     </>
   );
+}
+
+/** 高级设置折叠区：摘要行列出当前取值，展开后显示可选字段 */
+function AdvancedFields({ summary, children }: { summary: string; children: React.ReactNode }) {
+  return (
+    <details className="channel-advanced group">
+      <summary>
+        <ChevronDown className="h-4 w-4 shrink-0 -rotate-90 text-faint transition-transform duration-150 group-open:rotate-0" aria-hidden />
+        <span className="font-medium text-fg">高级设置</span>
+        {summary && <span className="min-w-0 truncate text-2xs text-faint group-open:hidden">{summary}</span>}
+      </summary>
+      <div className="flex flex-col gap-4 pb-1 pt-3">{children}</div>
+    </details>
+  );
+}
+
+function advancedSummary(schema: PluginField[], values: Record<string, unknown>) {
+  return schema
+    .filter((f) => !f.secret && f.options?.length)
+    .map((f) => {
+      const v = String(values[f.name] ?? "");
+      return optionLabel(f.name, v || f.options![0]).replace(/（.*）$/, "");
+    })
+    .join(" · ");
 }
 
 function AddChannelModal({
@@ -1221,13 +1355,21 @@ function AddChannelModal({
   const [driverId, setDriverId] = useState(initialDriver || drivers[0]?.id || "");
   const [name, setName] = useState("");
   const [accountId, setAccountId] = useState("");
-  const [defaultStatus, setDefaultStatus] = useState<"bot" | "draft" | "human">("bot");
   const [enabled, setEnabled] = useState(true);
   const [config, setConfig] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   const driver = drivers.find((d) => d.id === driverId);
+  const required = driver?.config_schema.filter((f) => f.required) ?? [];
+  const optional = driver?.config_schema.filter((f) => !f.required) ?? [];
+
+  const pick = (id: string) => {
+    if (id === driverId) return;
+    setDriverId(id);
+    setConfig({});
+    setError("");
+  };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -1240,7 +1382,6 @@ function AddChannelModal({
         driver: driver.id,
         name: name.trim(),
         id: accountId.trim() || undefined,
-        default_status: defaultStatus,
         enabled,
         config,
       });
@@ -1255,43 +1396,36 @@ function AddChannelModal({
     }
   };
 
+  const setField = (k: string, v: unknown) => setConfig((prev) => ({ ...prev, [k]: v }));
+
   return (
-    <Modal open onClose={() => !busy && onClose()} title="添加渠道账号" width={520}>
+    <Modal open onClose={() => !busy && onClose()} title="添加渠道账号" width={560}>
       {!drivers.length ? (
         <p className="text-muted">暂无可添加的外部渠道驱动。</p>
       ) : (
-        <form onSubmit={submit} className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="渠道类型" required>
-              <select
-                className="input"
-                name="driver"
-                value={driverId}
-                onChange={(e) => {
-                  setDriverId(e.target.value);
-                  setConfig({});
-                }}
-              >
-                {drivers.map((d) => (
-                  <option key={d.id} value={d.id}>{d.name}</option>
-                ))}
-              </select>
-            </Field>
-            <Field label="默认接待模式">
-              <select
-                className="input"
-                name="default_status"
-                value={defaultStatus}
-                onChange={(e) => setDefaultStatus(e.target.value as "bot" | "draft" | "human")}
-              >
-                <option value="bot">AI 自动回复</option>
-                <option value="draft">AI 审阅模式</option>
-                <option value="human">人工接待</option>
-              </select>
-            </Field>
+        <form onSubmit={submit} className="flex flex-col gap-5">
+          <div role="radiogroup" aria-label="平台" className={cx("grid gap-2", drivers.length > 1 && "grid-cols-2", drivers.length > 2 && "sm:grid-cols-3")}>
+            {drivers.map((d) => {
+              const on = d.id === driverId;
+              return (
+                <button
+                  key={d.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  className={cx("kind-option min-h-12", on && "kind-option-on")}
+                  onClick={() => pick(d.id)}
+                >
+                  <ChannelMark id={d.id} type={d.channel_type} icon={d.icon} size={28} />
+                  <span className="min-w-0 flex-1 truncate font-medium">{d.name}</span>
+                  <span className={cx("choice-radio", on && "choice-radio-on")} aria-hidden />
+                </button>
+              );
+            })}
           </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="账号名称" required>
+
+          <div key={driverId} className="anim-in flex flex-col gap-5">
+            <FieldShell label="账号名称" required>
               <input
                 name="name"
                 data-autofocus
@@ -1302,34 +1436,43 @@ function AddChannelModal({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
-            </Field>
-            <Field label="账号 ID（可选）">
-              <input
-                name="id"
-                autoComplete="off"
-                spellCheck={false}
-                className="input font-mono"
-                placeholder="留空自动生成"
-                value={accountId}
-                onChange={(e) => setAccountId(e.target.value)}
-              />
-            </Field>
+            </FieldShell>
+
+            {required.length > 0 && (
+              <fieldset className="channel-fieldset">
+                <legend>凭据</legend>
+                <ChannelSchemaFields schema={required} values={config} onChange={setField} />
+              </fieldset>
+            )}
+
+            <AdvancedFields summary={advancedSummary(optional, config)}>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <FieldShell label="账号 ID">
+                  <input
+                    name="id"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="input font-mono"
+                    placeholder="留空自动生成"
+                    value={accountId}
+                    onChange={(e) => setAccountId(e.target.value)}
+                  />
+                </FieldShell>
+              </div>
+              {optional.length > 0 && <ChannelSchemaFields schema={optional} values={config} onChange={setField} />}
+            </AdvancedFields>
           </div>
-          {driver && driver.config_schema.length > 0 && (
-            <ChannelSchemaFields
-              schema={driver.config_schema}
-              values={config}
-              onChange={(k, v) => setConfig((prev) => ({ ...prev, [k]: v }))}
-            />
-          )}
-          <label className="check-row">
-            <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-            创建后立即启用
-          </label>
+
           {error && <p className="text-danger" role="alert">{error}</p>}
-          <div className="flex justify-end gap-2">
-            <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button>
-            <button className="btn-primary" disabled={busy}>{busy && <Spinner />}添加</button>
+          <div className="-mx-4 -mb-4 flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3">
+            <label className="check-row">
+              <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+              创建后立即启用
+            </label>
+            <div className="flex gap-2">
+              <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button>
+              <button className="btn-primary" disabled={busy}>{busy && <Spinner />}添加账号</button>
+            </div>
           </div>
         </form>
       )}
@@ -1340,30 +1483,29 @@ function AddChannelModal({
 function ChannelAccountDetail({
   account,
   driver,
-  agents,
   reload,
 }: {
   account: ChannelAccount;
   driver?: ChannelDriver;
-  agents: AgentSummary[];
   reload: () => Promise<void>;
 }) {
   const [name, setName] = useState(account.name);
-  const [defaultStatus, setDefaultStatus] = useState<"bot" | "draft" | "human">(account.default_status);
   const [fields, setFields] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [remove, setRemove] = useState(false);
   const [error, setError] = useState("");
 
-  const dirty = name.trim() !== account.name || defaultStatus !== account.default_status || Object.keys(fields).length > 0;
-  const webhookUrl = account.webhook_path
+  const schema = account.config_schema;
+  const requiredFields = schema.filter((f) => f.required);
+  const optionalFields = schema.filter((f) => !f.required);
+  const dirty = name.trim() !== account.name || Object.keys(fields).length > 0;
+  const hasModeField = schema.some((f) => f.name === "connection_mode");
+  const mode = String(account.config.connection_mode ?? "");
+  const webhookUrl = account.webhook_path && (!hasModeField || mode === "webhook")
     ? `${apiBase() || location.origin}${account.webhook_path}`
     : "";
-
-  const matchedAgents = agents.filter(
-    (a) => a.enabled && (a.channels.includes(account.id) || a.channels.includes(account.channel_type)),
-  );
+  const summary = accessSummary(account);
 
   const runAction = async (action: "enable" | "disable" | "reconnect" | "login" | "logout") => {
     if (actionBusy) return;
@@ -1395,9 +1537,8 @@ function ChannelAccountDetail({
     setBusy(true);
     setError("");
     try {
-      const patch: { name?: string; default_status?: "bot" | "draft" | "human"; config?: Record<string, unknown> } = {};
+      const patch: { name?: string; config?: Record<string, unknown> } = {};
       if (name.trim() !== account.name) patch.name = name.trim();
-      if (defaultStatus !== account.default_status) patch.default_status = defaultStatus;
       if (Object.keys(fields).length > 0) patch.config = fields;
       await api.patchChannel(account.id, patch);
       setFields({});
@@ -1410,6 +1551,12 @@ function ChannelAccountDetail({
     }
   };
 
+  const reset = () => {
+    setName(account.name);
+    setFields({});
+    setError("");
+  };
+
   const copyWebhook = async () => {
     try {
       await navigator.clipboard.writeText(webhookUrl);
@@ -1419,66 +1566,71 @@ function ChannelAccountDetail({
     }
   };
 
+  const setField = (k: string, v: unknown) => setFields((prev) => ({ ...prev, [k]: v }));
+
   return (
     <div className="h-full overflow-y-auto">
       <div className="page-content settings-form">
-        <a className="btn-ghost -ml-2 self-start" href={href("channels")}>
-          <ArrowLeft className="h-4 w-4" />
-          渠道
-        </a>
-        <header className="flex flex-wrap items-start gap-3">
-          <ChannelIcon icon={account.icon} />
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="break-words text-2xl font-semibold">{account.name}</h1>
-              <span className="quiet-badge">{account.driver_name}</span>
+        <div className="flex flex-col gap-4">
+          <a className="btn-ghost -ml-2.5 self-start" href={href("channels")}>
+            <ArrowLeft className="h-4 w-4" />
+            渠道
+          </a>
+          <header className="flex flex-wrap items-center gap-x-4 gap-y-3">
+            <ChannelMark id={account.driver} type={account.channel_type} icon={account.icon || driver?.icon} size={40} muted={!account.enabled} />
+            <div className="min-w-0 flex-1">
+              <h1 className="break-words text-[22px] font-semibold leading-7 tracking-tight">{account.name}</h1>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
+                <span>{account.driver_name}</span>
+                <span className="font-mono text-faint" translate="no">{account.id}</span>
+                <span className="text-line" aria-hidden>|</span>
+                <ChannelStatusBadge status={account.status} />
+                {summary && !account.builtin && <span className="font-mono text-faint" translate="no">{summary}</span>}
+              </div>
             </div>
-            <div className="mt-1 flex flex-wrap items-center gap-2 text-2xs text-muted">
-              <span className="font-mono" translate="no">{account.id}</span>
-              <span>·</span>
-              <ChannelStatusBadge status={account.status} />
-              {account.login_state.account_label && (
-                <>
-                  <span>·</span>
-                  <span>{account.login_state.account_label}</span>
-                </>
-              )}
-            </div>
-            {driver?.description && <p className="mt-1 text-[13px] text-muted">{driver.description}</p>}
-          </div>
-          {account.builtin ? (
-            <span className="quiet-badge">内置常驻</span>
-          ) : (
-            <div className="flex flex-wrap items-center gap-2">
-              {account.enabled && (
-                <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("reconnect")}>
+            {account.builtin ? (
+              <span className="text-2xs text-faint">内置常驻</span>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                {account.capabilities.qr_login && account.enabled && (
+                  <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
+                    <QrCode className="h-3.5 w-3.5" />
+                    扫码登录
+                  </button>
+                )}
+                {(account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
+                  <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("logout")}>
+                    <LogOut className="h-3.5 w-3.5" />
+                    退出登录
+                  </button>
+                )}
+                <button type="button" className="btn-outline" disabled={actionBusy || !account.enabled} onClick={() => runAction("reconnect")}>
                   <RefreshCw className={cx("h-3.5 w-3.5", actionBusy && "animate-spin")} />
                   重连
                 </button>
-              )}
-              {account.capabilities.qr_login && account.enabled && (
-                <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
-                  <QrCode className="h-3.5 w-3.5" />
-                  扫码登录
-                </button>
-              )}
-              {(account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
-                <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("logout")}>
-                  <LogOut className="h-3.5 w-3.5" />
-                  退出登录
-                </button>
-              )}
-              <Switch
-                label={`启用 ${account.name}`}
-                checked={account.enabled}
-                disabled={actionBusy}
-                onChange={(on) => runAction(on ? "enable" : "disable")}
-              />
+                <span className="mx-1 h-5 w-px bg-line" aria-hidden />
+                <Switch
+                  label={`启用 ${account.name}`}
+                  checked={account.enabled}
+                  disabled={actionBusy}
+                  onChange={(on) => runAction(on ? "enable" : "disable")}
+                />
+              </div>
+            )}
+          </header>
+
+          {account.error && <div className="channel-alert" role="alert">{account.error}</div>}
+
+          {webhookUrl && (
+            <div className="channel-copybar">
+              <span className="shrink-0 text-2xs text-faint">回调地址</span>
+              <code className="min-w-0 flex-1 truncate text-[12px]" title={webhookUrl}>{webhookUrl}</code>
+              <button type="button" className="icon-btn h-7 w-7 shrink-0" onClick={copyWebhook} aria-label="复制回调地址" title="复制">
+                <Copy className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
-        </header>
-
-        {account.error && <p className="text-danger" role="alert">{account.error}</p>}
+        </div>
 
         {account.login_state.status === "qr_pending" && (account.login_state.qr_url || account.login_state.qr_data) && (
           <section>
@@ -1496,67 +1648,42 @@ function ChannelAccountDetail({
           </section>
         )}
 
-        {webhookUrl && (
-          <section>
-            <h2>事件回调地址（Webhook）</h2>
-            <div className="flex items-center gap-2">
-              <input readOnly className="input font-mono text-[12px]" value={webhookUrl} aria-label="Webhook URL" />
-              <button type="button" className="btn-outline shrink-0" onClick={copyWebhook}>
-                <Copy className="h-3.5 w-3.5" />
-                复制
-              </button>
-            </div>
-          </section>
-        )}
-
         {!account.builtin && (
           <section>
-            <h2>账号与连接配置</h2>
-            <form className="flex flex-col gap-4" onSubmit={submit}>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="账号名称" required>
-                  <input className="input" required value={name} onChange={(e) => setName(e.target.value)} />
-                </Field>
-                <Field label="默认接待模式">
-                  <select
-                    className="input"
-                    value={defaultStatus}
-                    onChange={(e) => setDefaultStatus(e.target.value as "bot" | "draft" | "human")}
-                  >
-                    <option value="bot">AI 自动回复</option>
-                    <option value="draft">AI 审阅模式</option>
-                    <option value="human">人工接待</option>
-                  </select>
-                </Field>
-              </div>
-              {account.config_schema.length > 0 && (
-                <ChannelSchemaFields
-                  schema={account.config_schema}
-                  savedConfig={account.config}
-                  values={fields}
-                  onChange={(k, v) => setFields((prev) => ({ ...prev, [k]: v }))}
-                />
+            <form className="flex flex-col gap-6" onSubmit={submit}>
+              <fieldset className="channel-fieldset">
+                <legend>基本信息</legend>
+                <FieldShell label="账号名称" required>
+                  <input className="input" name="name" required value={name} onChange={(e) => setName(e.target.value)} />
+                </FieldShell>
+              </fieldset>
+              {requiredFields.length > 0 && (
+                <fieldset className="channel-fieldset">
+                  <legend>凭据</legend>
+                  <ChannelSchemaFields schema={requiredFields} savedConfig={account.config} values={fields} onChange={setField} />
+                </fieldset>
+              )}
+              {optionalFields.length > 0 && (
+                <AdvancedFields summary={advancedSummary(optionalFields, { ...account.config, ...fields })}>
+                  <ChannelSchemaFields schema={optionalFields} savedConfig={account.config} values={fields} onChange={setField} />
+                </AdvancedFields>
               )}
               {error && <p className="text-danger" role="alert">{error}</p>}
-              <button className="btn-primary self-start" disabled={busy || !dirty}>
-                {busy && <Spinner />}
-                保存配置
-              </button>
+              <div className="flex items-center gap-2">
+                <button className="btn-primary" disabled={busy || !dirty}>
+                  {busy && <Spinner />}
+                  保存
+                </button>
+                {dirty && !busy && <button type="button" className="btn-ghost" onClick={reset}>放弃更改</button>}
+              </div>
             </form>
           </section>
         )}
 
-        <section>
-          <h2>自动分配 AI 员工</h2>
-          <p className="text-[13px] text-muted">
-            {matchedAgents.length ? matchedAgents.map((a) => a.name).join("、") : "使用默认 AI 员工"}
-          </p>
-        </section>
-
         {!account.builtin && (
-          <section className="flex-row items-center justify-between gap-3">
+          <section className="flex-row flex-wrap items-center justify-between gap-3">
             <h2>删除账号</h2>
-            <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除</button>
+            <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除账号</button>
           </section>
         )}
       </div>

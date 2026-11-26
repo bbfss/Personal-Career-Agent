@@ -5,6 +5,7 @@ import { CHANNELS, useChannels, usePlugins, useSkills } from "../management";
 import { Avatar, cx, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast } from "../ui";
 import { DpoExportControl } from "./Annotate";
 import { Field } from "./Inbox";
+import { ChannelMark, ChannelStatusBadge } from "./Tools";
 
 const emptyAgent: Agent = {
   id: "", name: "", avatar: "", description: "", enabled: true, default: false,
@@ -261,42 +262,51 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
           </section>
           <section>
             <h2>自动分配渠道</h2>
-            <div className="flex flex-wrap gap-x-5 gap-y-1">
-              {(() => {
-                const seen = new Set(CHANNELS.map((c) => c.id));
-                const extraDrivers = (channelData.drivers ?? [])
-                  .filter((d) => !seen.has(d.channel_type))
-                  .map((d) => ({ id: d.channel_type, name: d.name }));
-                return [...CHANNELS, ...extraDrivers].map((channel) => (
-                  <label key={channel.id} className="check-row">
-                    <input
-                      type="checkbox"
-                      checked={draft.channels.includes(channel.id)}
-                      onChange={(e) => update("channels", e.target.checked ? [...draft.channels, channel.id] : draft.channels.filter((c) => c !== channel.id))}
-                    />
-                    {channel.name}
-                  </label>
-                ));
-              })()}
-            </div>
-            {(channelData.accounts ?? []).some((a) => !a.builtin) && (
-              <div className="mt-2 border-t border-line pt-2.5">
-                <span className="mb-1.5 block text-2xs text-muted">指定账号（优先于渠道类型）</span>
-                <div className="flex flex-wrap gap-x-5 gap-y-1">
-                  {(channelData.accounts ?? []).filter((a) => !a.builtin).map((acc) => (
-                    <label key={acc.id} className="check-row">
-                      <input
-                        type="checkbox"
-                        checked={draft.channels.includes(acc.id)}
-                        onChange={(e) => update("channels", e.target.checked ? [...draft.channels, acc.id] : draft.channels.filter((c) => c !== acc.id))}
-                      />
-                      <span>{acc.name}</span>
-                      <span className="text-2xs text-faint">({acc.driver_name})</span>
-                    </label>
-                  ))}
+            {(() => {
+              const toggle = (key: string, on: boolean) => update("channels", on ? [...draft.channels, key] : draft.channels.filter((c) => c !== key));
+              const drivers = channelData.drivers ?? [];
+              const seen = new Set(CHANNELS.map((c) => c.id));
+              const platforms = [
+                ...CHANNELS,
+                ...drivers.filter((d) => !d.builtin && !seen.has(d.channel_type)).map((d) => ({ id: d.channel_type, name: d.name })),
+              ].map((c) => ({ ...c, ready: c.id === "web" || drivers.some((d) => d.channel_type === c.id && d.implemented) }));
+              const accounts = (channelData.accounts ?? []).filter((a) => !a.builtin);
+              return <div className="flex flex-col gap-5">
+                <div role="group" aria-label="按平台分配" className="flex flex-col gap-2">
+                  <span className="text-2xs text-faint">按平台</span>
+                  <div className="flex flex-wrap gap-2">
+                    {platforms.map((c) => {
+                      const on = draft.channels.includes(c.id);
+                      return <label key={c.id} className={cx("assign-chip", on && "assign-chip-on")}>
+                        <input type="checkbox" className="sr-only" checked={on} onChange={(e) => toggle(c.id, e.target.checked)} />
+                        <ChannelMark id={c.id} size={24} muted={!c.ready} />
+                        <span className={cx(!c.ready && "text-muted")}>{c.name}</span>
+                        {on ? <Check className="h-3.5 w-3.5 text-primary" aria-hidden /> : !c.ready && <span className="text-2xs text-faint">开发中</span>}
+                      </label>;
+                    })}
+                  </div>
                 </div>
-              </div>
-            )}
+                {accounts.length > 0 && <div role="group" aria-label="指定账号" className="flex flex-col gap-2">
+                  <span className="text-2xs text-faint">指定账号 · 优先于平台</span>
+                  <ul className="channel-list">
+                    {accounts.map((acc) => {
+                      const on = draft.channels.includes(acc.id);
+                      return <li key={acc.id}>
+                        <label className="assign-row">
+                          <input type="checkbox" className="h-4 w-4 shrink-0" checked={on} onChange={(e) => toggle(acc.id, e.target.checked)} />
+                          <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={24} muted={!acc.enabled} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[13px] font-medium">{acc.name}</span>
+                            <span className="block truncate text-2xs text-muted">{acc.driver_name} <span className="font-mono text-faint" translate="no">{acc.id}</span></span>
+                          </span>
+                          <ChannelStatusBadge status={acc.status} />
+                        </label>
+                      </li>;
+                    })}
+                  </ul>
+                </div>}
+              </div>;
+            })()}
           </section>
           {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
             <h2>DPO 偏好数据</h2>

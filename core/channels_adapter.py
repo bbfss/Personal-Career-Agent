@@ -37,7 +37,6 @@ log = logging.getLogger(__name__)
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "plugins"
 ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-.]{0,63}$")
-DEFAULT_STATUSES = ("bot", "draft", "human")
 _HEADER = "# 渠道账号实例配置（不含密钥；密钥存 data/secrets.json，登录态存 data/channel_sessions/<account_id>/）。\n"
 
 
@@ -733,7 +732,6 @@ class ChannelManager:
                     "driver": "web-channel",
                     "name": "网页会话",
                     "enabled": True,
-                    "default_status": "bot",
                     "config": {},
                     "builtin": True,
                 }
@@ -745,15 +743,11 @@ class ChannelManager:
                 driver_id = str(item.get("driver") or "").strip()
                 if not driver_id:
                     continue
-                default_status = str(item.get("default_status") or "bot").strip()
-                if default_status not in DEFAULT_STATUSES:
-                    default_status = "bot"
                 accounts[aid] = {
                     "id": aid,
                     "driver": driver_id,
                     "name": str(item.get("name") or aid).strip() or aid,
                     "enabled": item.get("enabled", True) is not False,
-                    "default_status": default_status,
                     "config": dict(item.get("config") or {}),
                     "builtin": False,
                 }
@@ -766,7 +760,6 @@ class ChannelManager:
                 "driver": a["driver"],
                 "name": a["name"],
                 "enabled": bool(a["enabled"]),
-                "default_status": a.get("default_status") or "bot",
                 "config": dict(a.get("config") or {}),
             }
             for a in self._accounts.values()
@@ -949,7 +942,6 @@ class ChannelManager:
             "name": acct["name"],
             "enabled": bool(acct["enabled"]),
             "builtin": bool(acct.get("builtin")),
-            "default_status": acct.get("default_status") or "bot",
             "status": state.status,
             "login_state": state.to_dict(),
             "error": state.error,
@@ -997,9 +989,6 @@ class ChannelManager:
             aid = _valid_account_id(raw_id) if raw_id else f"{spec.channel_type}-{secrets.token_hex(4)}"
             if aid in self._accounts:
                 raise ChannelConflict(f"渠道账号已存在：{aid}")
-            default_status = str(fields.get("default_status") or "bot").strip()
-            if default_status not in DEFAULT_STATUSES:
-                raise ChannelError(f"default_status 只能取：{' / '.join(DEFAULT_STATUSES)}")
             enabled = fields.get("enabled", True) is not False
             pub_cfg, sec_cfg = self._validate_and_split_config(spec, fields.get("config") or {})
             self._accounts[aid] = {
@@ -1007,7 +996,6 @@ class ChannelManager:
                 "driver": driver_id,
                 "name": name,
                 "enabled": enabled,
-                "default_status": default_status,
                 "config": pub_cfg,
                 "builtin": False,
             }
@@ -1031,11 +1019,6 @@ class ChannelManager:
                 if not clean_name:
                     raise ChannelError("渠道账号名称不能为空")
                 acct["name"] = clean_name
-            if "default_status" in fields and fields["default_status"] is not None:
-                ds = str(fields["default_status"]).strip()
-                if ds not in DEFAULT_STATUSES:
-                    raise ChannelError(f"default_status 只能取：{' / '.join(DEFAULT_STATUSES)}")
-                acct["default_status"] = ds
             if "config" in fields and fields["config"] is not None:
                 if not isinstance(fields["config"], dict):
                     raise ChannelError("config 必须是对象")

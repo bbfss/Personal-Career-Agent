@@ -197,7 +197,6 @@ def test_multi_account_isolation_secrets_sessions_and_fault_boundary(client):
         "driver": "fake_im",
         "id": "fake-a",
         "name": "模拟号A",
-        "default_status": "bot",
         "config": {"endpoint": "https://a.example", "api_secret": "secret-A-only"},
     })
     assert a.status_code == 200, a.text
@@ -210,7 +209,6 @@ def test_multi_account_isolation_secrets_sessions_and_fault_boundary(client):
         "driver": "fake_im",
         "id": "fake-b",
         "name": "模拟号B",
-        "default_status": "draft",
         "config": {"endpoint": "https://b.example", "api_secret": "secret-B-only"},
     })
     assert b.status_code == 200, b.text
@@ -269,9 +267,9 @@ def test_multi_account_isolation_secrets_sessions_and_fault_boundary(client):
 def test_shared_rider_conversation_across_accounts_and_channels(client):
     # 创建同平台 2 个账号 + 跨平台 1 个账号
     for body in (
-        {"driver": "fake_im", "id": "im-1", "name": "招聘1号", "default_status": "bot", "config": {"api_secret": "s1"}},
-        {"driver": "fake_im", "id": "im-2", "name": "招聘2号", "default_status": "human", "config": {"api_secret": "s2"}},
-        {"driver": "other_im", "id": "oth-1", "name": "另一渠道号", "default_status": "bot", "config": {"api_secret": "s3"}},
+        {"driver": "fake_im", "id": "im-1", "name": "招聘1号", "config": {"api_secret": "s1"}},
+        {"driver": "fake_im", "id": "im-2", "name": "招聘2号", "config": {"api_secret": "s2"}},
+        {"driver": "other_im", "id": "oth-1", "name": "另一渠道号", "config": {"api_secret": "s3"}},
     ):
         assert client.post("/api/channels", json=body).status_code == 200
 

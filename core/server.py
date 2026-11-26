@@ -319,14 +319,12 @@ class ChannelAccountCreateBody(BaseModel):
     name: str
     id: str | None = None
     enabled: bool = True
-    default_status: str = "bot"
     config: dict[str, Any] = {}
 
 
 class ChannelAccountPatchBody(BaseModel):
     name: str | None = None
     enabled: bool | None = None
-    default_status: str | None = None
     config: dict[str, Any] | None = None
 
 
@@ -511,7 +509,7 @@ def create_app() -> FastAPI:
                 "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
-                       cid: str | None = None, *, account_id: str = "", default_status: str | None = None) -> str:
+                       cid: str | None = None, *, account_id: str = "") -> str:
         cid = cid or f"r{time.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
         schema = {f["name"]: f for f in effective_client_schema()}
         meta: dict[str, Any] = {"id": cid}
@@ -525,7 +523,7 @@ def create_app() -> FastAPI:
                 raise HTTPException(422, str(e))
         if not S.ws.create_client(cid, meta, f"# {name}\n\n"):
             raise HTTPException(409, f"骑手已存在：{cid}")
-        S.store.ensure_conversation(cid, channel=channel, channel_account_id=account_id, status=default_status)
+        S.store.ensure_conversation(cid, channel=channel, channel_account_id=account_id)
         S.store.publish({"type": "contact", "contact_id": cid})
         return cid
 
@@ -567,7 +565,6 @@ def create_app() -> FastAPI:
                     phone=clean_phone,
                     channel=channel_type,
                     account_id=event.account_id,
-                    default_status=acct.get("default_status") or "bot",
                 )
             S.store.upsert_channel_identity(
                 event.account_id,

@@ -23,6 +23,11 @@
   --ok: 28 112 70;
   --ok-soft: 231 245 237;
   --bubble: 243 243 247;
+  --brand-feishu: 15 122 126;
+  --brand-dingtalk: 30 110 196;
+  --brand-wecom: 36 104 176;
+  --brand-wechat: 28 128 72;
+  --brand-qq: 52 58 76;
   color-scheme: light;
 }
 
@@ -47,6 +52,11 @@
   --ok: 119 205 157;
   --ok-soft: 31 55 44;
   --bubble: 41 42 53;
+  --brand-feishu: 102 212 200;
+  --brand-dingtalk: 130 178 255;
+  --brand-wecom: 140 180 238;
+  --brand-wechat: 118 208 152;
+  --brand-qq: 214 217 230;
   color-scheme: dark;
 }
 
@@ -223,7 +233,52 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .plugin-card-link::after { content: ""; position: absolute; inset: 0; border-radius: .5rem; }
   .plugin-card:focus-within { @apply ring-1 ring-primary; }
   .plugin-icon { @apply flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-hover text-muted; }
+  /* 渠道：结构化账号列表，1px 细线分隔，列对齐 */
+  .channel-page { @apply max-w-[1000px]; }
+  .channel-section-head { @apply mb-3 flex min-h-9 flex-wrap items-center justify-between gap-3; }
+  .channel-section-head h2 { @apply flex items-baseline gap-2 text-[15px] font-semibold; }
+  .channel-count { @apply font-mono text-[12px] font-normal tabular-nums text-faint; }
+  .channel-list { @apply flex flex-col divide-y divide-line border-y border-line; }
+  .channel-row { @apply relative grid min-h-[64px] items-center gap-x-3 px-2 py-2.5 transition-colors duration-100 hover:bg-hover/60; grid-template-columns: 32px minmax(0, 1fr) auto; }
+  .channel-row:has(.channel-row-link:focus-visible) { @apply bg-hover/60; box-shadow: inset 0 0 0 2px rgb(var(--primary) / .5); }
+  .channel-row-link { @apply flex min-w-0 text-[14px] font-medium leading-5 text-fg focus-visible:outline-none; }
+  .channel-row-link::after { content: ""; position: absolute; inset: 0; }
+  .channel-row-off .channel-row-link { @apply text-muted; }
+  .channel-row-meta { @apply mt-0.5 flex min-w-0 items-center gap-2 text-2xs text-muted; }
+  .channel-col-summary { @apply hidden text-[12px] leading-4; }
+  .channel-col-status { @apply hidden; }
+  .channel-actions { @apply relative z-10 flex items-center justify-end gap-1.5; }
+  .channel-actions > svg { @apply pointer-events-none ml-1; }
+  .channel-driver { @apply flex min-h-[56px] items-center gap-3 px-2 py-2.5; }
+  .channel-pending { @apply mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 px-2 text-2xs text-muted; }
+  .channel-empty { @apply flex items-center gap-2 border-y border-line px-2 py-6 text-[13px] text-muted; }
+  .channel-alert { @apply flex items-center gap-3 rounded-md border border-danger/25 bg-danger-soft px-3 py-2 text-[13px] text-danger; }
+  .channel-copybar { @apply flex h-9 items-center gap-3 rounded-md border border-line bg-sunken pl-3 pr-1 text-muted; }
+  .channel-fieldset { @apply m-0 flex min-w-0 flex-col gap-4 border-0 p-0; }
+  .channel-fieldset > legend { @apply mb-3 p-0 text-[14px] font-semibold text-fg; }
+  .channel-advanced { @apply border-t border-line pt-3; }
+  .channel-advanced > summary { @apply -mx-2 flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-md px-2 text-[14px] transition-colors duration-100 hover:bg-hover [&::-webkit-details-marker]:hidden; }
+  .assign-chip { @apply inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-panel pl-1.5 pr-2.5 text-[13px] text-fg transition-colors duration-100 hover:bg-hover; }
+  .assign-chip-on { @apply border-primary/60 bg-primary-soft/50 hover:bg-primary-soft/70; }
+  .assign-chip:has(input:focus-visible), .assign-row:has(input:focus-visible) { outline: 2px solid rgb(var(--primary) / .6); outline-offset: 1px; }
+  .assign-row { @apply flex min-h-11 cursor-pointer items-center gap-3 px-2 py-1.5 transition-colors duration-100 hover:bg-hover/60; }
 }
+
+@media (min-width: 768px) {
+  .channel-row { grid-template-columns: 32px minmax(0, 1.35fr) minmax(0, 1fr) 80px 112px; }
+  .channel-col-summary, .channel-col-status { display: block; }
+}
+
+/* 品牌标识：低饱和品牌色字形 + 同色极浅底，浅/深色各自取值 */
+.brand-mark { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; border-radius: 8px; color: rgb(var(--brand)); background: rgb(var(--brand) / .08); box-shadow: inset 0 0 0 1px rgb(var(--brand) / .14); transition: color .12s, background-color .12s; }
+.dark .brand-mark { background: rgb(var(--brand) / .13); }
+.brand-feishu { --brand: var(--brand-feishu); }
+.brand-dingtalk { --brand: var(--brand-dingtalk); }
+.brand-wecom { --brand: var(--brand-wecom); }
+.brand-wechat { --brand: var(--brand-wechat); }
+.brand-qq { --brand: var(--brand-qq); }
+.brand-web, .brand-other { --brand: var(--muted); }
+.brand-mark.brand-muted { --brand: var(--faint); opacity: .8; }
 
 .conversation-row { content-visibility: auto; contain-intrinsic-block-size: auto 65px; }
 @media (max-width: 767px) {

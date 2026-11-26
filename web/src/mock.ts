@@ -320,7 +320,7 @@ const mockChannelDrivers: ChannelDriver[] = [
 const mockChannelAccounts: ChannelAccount[] = [
   {
     id: "web", driver: "web-channel", driver_name: "网页会话", channel_type: "web", icon: "",
-    name: "网页会话", enabled: true, builtin: true, default_status: "bot",
+    name: "网页会话", enabled: true, builtin: true,
     status: "connected", login_state: { status: "connected", updated_at: T }, error: null,
     auth: "none", config_schema: [], config: {},
     capabilities: mockChannelDrivers[0].capabilities, webhook_path: null,
@@ -910,7 +910,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       const status = !enabled ? "disabled" : missing ? "needs_auth" : "connected";
       const acc: ChannelAccount = {
         id, driver: drv.id, driver_name: drv.name, channel_type: drv.channel_type, icon: drv.icon,
-        name, enabled, builtin: false, default_status: body.default_status ?? "bot",
+        name, enabled, builtin: false,
         status, login_state: { status, updated_at: now() }, error: null,
         auth: drv.auth, config_schema: drv.config_schema, config: cfg,
         capabilities: drv.capabilities, webhook_path: drv.capabilities.webhook ? `/api/channels/${id}/webhook` : null,
@@ -934,7 +934,6 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     }
     if (method === "PATCH" && !action) {
       if (body.name !== undefined) acc.name = String(body.name).trim() || acc.name;
-      if (body.default_status !== undefined) acc.default_status = body.default_status;
       if (body.config && typeof body.config === "object") {
         for (const f of acc.config_schema) {
           if (Object.prototype.hasOwnProperty.call(body.config, f.name)) {

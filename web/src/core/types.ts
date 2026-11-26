@@ -606,7 +606,6 @@ export interface ChannelAccount {
   name: string;
   enabled: boolean;
   builtin: boolean;
-  default_status: "bot" | "draft" | "human";
   status: ChannelAccountStatus;
   login_state: ChannelLoginState;
   error?: string | null;
@@ -622,14 +621,12 @@ export interface ChannelAccountCreate {
   name: string;
   id?: string;
   enabled?: boolean;
-  default_status?: "bot" | "draft" | "human";
   config?: Record<string, unknown>;
 }
 
 export interface ChannelAccountPatch {
   name?: string;
   enabled?: boolean;
-  default_status?: "bot" | "draft" | "human";
   config?: Record<string, unknown>;
 }
 
