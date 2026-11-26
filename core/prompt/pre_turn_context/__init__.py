@@ -10,9 +10,11 @@ from .agent_turn_context_builder import (
 )
 from .reply_rhythm import (
     DEFAULT_REPLY_RHYTHM_SETTINGS,
+    REPLY_RHYTHM_RATE_ENV,
     ReplyRhythmSettings,
     build_reply_rhythm,
     render_reply_rhythm_directive,
+    resolve_reply_rhythm_settings,
     should_activate_reply_rhythm,
     stable_fraction,
 )
@@ -20,6 +22,7 @@ from .reply_rhythm import (
 __all__ = [
     "DEFAULT_MIN_SCORE",
     "DEFAULT_REPLY_RHYTHM_SETTINGS",
+    "REPLY_RHYTHM_RATE_ENV",
     "ReplyRhythmSettings",
     "VECTORS_CACHE_NAME",
     "attach_turn_context",
@@ -27,6 +30,7 @@ __all__ = [
     "is_trivial_query",
     "render_reply_rhythm_directive",
     "render_turn_context",
+    "resolve_reply_rhythm_settings",
     "retrieve_golden_examples",
     "should_activate_reply_rhythm",
     "stable_fraction",

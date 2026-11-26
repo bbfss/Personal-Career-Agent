@@ -22,6 +22,13 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from core.channels_adapter import BoundAccountChannel
+from core.prompt import (
+    ReplyRhythmSettings,
+    build_reply_rhythm,
+    resolve_reply_rhythm_settings,
+    should_activate_reply_rhythm,
+)
+from core.reply_delivery import deliver_text
 from core.server import create_app
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -301,9 +308,19 @@ def _wx_msg(
     is_self: bool = False,
     create_time: int | None = None,
     parsed: Any = None,
+    content: str | None = None,
     attachment: dict[str, Any] | None = None,
+    cursor: int | None = None,
 ) -> dict[str, Any]:
-    return {
+    resolved_parsed = {"type": "Text", "data": {"text": "你好"}} if parsed is None else parsed
+    resolved_content = content
+    if resolved_content is None:
+        if isinstance(resolved_parsed, dict) and str(resolved_parsed.get("type") or "").lower() == "text":
+            data = resolved_parsed.get("data") if isinstance(resolved_parsed.get("data"), dict) else resolved_parsed
+            resolved_content = str(data.get("text") or "")
+        else:
+            resolved_content = ""
+    msg: dict[str, Any] = {
         "message_id": message_id,
         "conversation_id": conversation_id,
         "conversation_name": conversation_name,
@@ -313,23 +330,72 @@ def _wx_msg(
         "is_group": is_group,
         "is_self": is_self,
         "create_time": int(time.time()) if create_time is None else create_time,
-        "parsed": {"type": "text", "text": "你好"} if parsed is None else parsed,
+        "content": resolved_content,
+        "parsed": resolved_parsed,
         "attachment": attachment,
     }
+    if cursor is not None:
+        msg["cursor"] = cursor
+    return msg
 
 
 def test_parse_mimicwx_payload_variants():
-    assert parse_mimicwx_message({"parsed": {"type": "text", "text": "招骑手吗"}})[0] == "招骑手吗"
-    assert parse_mimicwx_message({"parsed": {"type": "image"}})[0] == "[图片]"
-    assert parse_mimicwx_message({"parsed": {"type": "voice"}})[0] == "[语音]"
-    assert parse_mimicwx_message({"parsed": {"type": "voice", "transcript": "明天能面试吗"}})[0] == "[语音] 明天能面试吗"
+    # 1) 真实 MimicWX v0.6.1 #[serde(tag = "type", content = "data")] 嵌套结构
     assert parse_mimicwx_message({
-        "parsed": {"type": "file"},
+        "content": "招骑手吗",
+        "parsed": {"type": "Text", "data": {"text": "招骑手吗"}},
+    })[0] == "招骑手吗"
+    # parsed.data.text 缺失时回退 item.content，绝不返回 "[微信消息: text]"
+    assert parse_mimicwx_message({
+        "content": "从content兜底的文本",
+        "parsed": {"type": "Text", "data": {}},
+    })[0] == "从content兜底的文本"
+    assert parse_mimicwx_message({
+        "content": "",
+        "parsed": {"type": "Text", "data": {"text": ""}},
+    })[0] == ""
+
+    assert parse_mimicwx_message({"parsed": {"type": "Image", "data": {"md5": "abc"}}})[0] == "[图片]"
+    assert parse_mimicwx_message({"parsed": {"type": "Video", "data": {"play_length": 12}}})[0] == "[视频]"
+    assert parse_mimicwx_message({"parsed": {"type": "Emoji", "data": {"url": "https://img/e.gif"}}})[0] == "[表情]"
+    assert parse_mimicwx_message({"parsed": {"type": "Voice", "data": {"duration_ms": 3500}}})[0] == "[语音]"
+    assert parse_mimicwx_message({
+        "parsed": {"type": "Voice", "data": {"duration_ms": 3500, "transcript": "明天能面试吗"}},
+    })[0] == "[语音] 明天能面试吗"
+    assert parse_mimicwx_message({
+        "parsed": {"type": "File", "data": {"title": "健康证.pdf", "file_size": 1024, "file_ext": "pdf"}},
         "attachment": {"id": "a1", "name": "健康证.pdf", "size": 1024, "available": True},
     })[0] == "[文件: 健康证.pdf]"
     assert parse_mimicwx_message({
-        "parsed": {"type": "location", "label": "西湖站点", "address": "杭州市西湖区文三路100号"},
+        "parsed": {
+            "type": "Location",
+            "data": {"x": 30.27, "y": 120.15, "scale": 15, "poiname": "西湖站点", "label": "杭州市西湖区文三路100号"},
+        },
     })[0] == "[位置: 西湖站点 / 杭州市西湖区文三路100号]"
+    assert parse_mimicwx_message({
+        "parsed": {"type": "ContactCard", "data": {"nickname": "李站长", "username": "wxid_mgr_1"}},
+    })[0] == "[名片: 李站长]"
+    assert parse_mimicwx_message({
+        "parsed": {"type": "App", "data": {"title": "美团众包", "desc": "骑手接单", "app_type": 33}},
+    })[0] == "[小程序: 美团众包]"
+    assert parse_mimicwx_message({
+        "parsed": {"type": "App", "data": {"title": "明天下午两点我过去", "desc": "", "app_type": 57}},
+    })[0] == "明天下午两点我过去"
+    assert parse_mimicwx_message({
+        "parsed": {"type": "App", "data": {"title": "骑手补贴政策", "url": "https://example.com/a", "app_type": 5}},
+    })[0] == "[链接: 骑手补贴政策]"
+    # Unknown 类型：过滤原始 XML，仅保留可读文本
+    assert parse_mimicwx_message({
+        "content": "<msg><appmsg><title>x</title></appmsg></msg>",
+        "parsed": {"type": "Unknown", "data": {"raw": "<msg><appmsg/></msg>", "msg_type": 999}},
+    })[0] == "[微信消息: unknown]"
+    assert parse_mimicwx_message({
+        "content": "可读的未知消息",
+        "parsed": {"type": "Unknown", "data": {"raw": "<msg/>", "msg_type": 999}},
+    })[0] == "可读的未知消息"
+
+    # 2) 兼容平铺结构回退
+    assert parse_mimicwx_message({"parsed": {"type": "text", "text": "平铺文本"}})[0] == "平铺文本"
     assert parse_mimicwx_message({"parsed": {"type": "link", "title": "骑手补贴政策"}})[0] == "[链接: 骑手补贴政策]"
     assert parse_mimicwx_message({"parsed": {"type": "miniprogram", "title": "美团众包"}})[0] == "[小程序: 美团众包]"
 
@@ -360,8 +426,8 @@ def test_discovery_multi_account_status_probe_and_cold_start(client, mock_mimicw
         "message_cursor": 50,
     }
     mock_mimicwx.history_messages = [
-        _wx_msg("wx:old-1", create_time=now - 3600, parsed={"type": "text", "text": "一小时前旧消息"}),
-        _wx_msg("wx:old-2", create_time=now - 5, parsed={"type": "text", "text": "五秒前旧消息"}),
+        _wx_msg("wx:old-1", create_time=now - 3600, parsed={"type": "Text", "data": {"text": "一小时前旧消息"}}),
+        _wx_msg("wx:old-2", create_time=now - 5, parsed={"type": "Text", "data": {"text": "五秒前旧消息"}}),
     ]
 
     novnc = "http://100.66.156.60:6081/vnc.html?autoconnect=true&resize=scale"
@@ -427,9 +493,10 @@ def test_discovery_multi_account_status_probe_and_cold_start(client, mock_mimicw
     assert health["version"] == "0.6.1"
     assert health["novnc_url"] == novnc
 
-    # 核实冷启动未重放旧消息（且历史补拉携带了 Bearer Token）
+    # 核实冷启动未重放旧消息，且首次冷启动不减去 history_overlap_sec（since == initialized_at）
     assert client.get("/api/conversations", params={"account_id": "wx-hz"}).json() == []
     assert mock_mimicwx.history_requests[0]["auth"] == "Bearer wx-secret-061"
+    assert mock_mimicwx.history_requests[0]["since"] == saved_state["initialized_at"]
     assert mock_mimicwx.history_requests[0]["since"] >= now
 
 
@@ -456,20 +523,44 @@ def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx
 
     now = int(time.time()) + 1
 
-    # 1) 非 db_message 事件、outgoing、is_self、system、未允许的群聊均应被过滤
+    # 1) 非 db_message 事件、outgoing、is_self、system、未允许的群聊、系统账号与公众号均应被过滤
     mock_mimicwx.push_ws({"type": "ping", "ts": now})
     mock_mimicwx.push_ws({"type": "status_change", "status": "已登录"})
     mock_mimicwx.push_ws({
         "type": "db_message",
-        "message": _wx_msg("wx:ignore-out", direction="outgoing", create_time=now, parsed={"type": "text", "text": "自己发出的"}),
+        "message": _wx_msg("wx:ignore-out", direction="outgoing", create_time=now, parsed={"type": "Text", "data": {"text": "自己发出的"}}),
     })
     mock_mimicwx.push_ws({
         "type": "db_message",
-        "message": _wx_msg("wx:ignore-self", direction="incoming", is_self=True, create_time=now, parsed={"type": "text", "text": "is_self消息"}),
+        "message": _wx_msg("wx:ignore-self", direction="incoming", is_self=True, create_time=now, parsed={"type": "Text", "data": {"text": "is_self消息"}}),
     })
     mock_mimicwx.push_ws({
         "type": "db_message",
-        "message": _wx_msg("wx:ignore-sys", direction="system", create_time=now, parsed={"type": "text", "text": "你已添加了对方"}),
+        "message": _wx_msg("wx:ignore-sys", direction="system", create_time=now, parsed={"type": "System", "data": {"text": "你已添加了对方"}}),
+    })
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg(
+            "wx:ignore-filehelper",
+            conversation_id="filehelper",
+            conversation_name="文件传输助手",
+            sender_id="filehelper",
+            sender_name="文件传输助手",
+            create_time=now,
+            parsed={"type": "Text", "data": {"text": "测试发给文件传输助手"}},
+        ),
+    })
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg(
+            "wx:ignore-official",
+            conversation_id="gh_3dfda90e39d6",
+            conversation_name="微信支付",
+            sender_id="gh_3dfda90e39d6",
+            sender_name="微信支付",
+            create_time=now,
+            parsed={"type": "Text", "data": {"text": "收款通知"}},
+        ),
     })
     mock_mimicwx.push_ws({
         "type": "db_message",
@@ -481,13 +572,14 @@ def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx
             sender_name="群成员",
             is_group=True,
             create_time=now,
-            parsed={"type": "text", "text": "群消息应被拦截"},
+            parsed={"type": "Text", "data": {"text": "群消息应被拦截"}},
         ),
     })
 
-    # 2) 合法单聊入站（文本 + 语音转写）
+    # 2) 合法单聊入站（真实 MimicWX v0.6.1 Text + Voice + cursor 推进）
     mock_mimicwx.push_ws({
         "type": "db_message",
+        "cursor": 201,
         "message": _wx_msg(
             "wx:live-1",
             conversation_id="wxid_rider_zhang",
@@ -495,11 +587,12 @@ def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx
             sender_id="wxid_rider_zhang",
             sender_name="张骑手",
             create_time=now,
-            parsed={"type": "text", "text": "你好，杭州站还招全职吗？"},
+            parsed={"type": "Text", "data": {"text": "你好，杭州站还招全职吗？"}},
         ),
     })
     mock_mimicwx.push_ws({
         "type": "db_message",
+        "cursor": 202,
         "message": _wx_msg(
             "wx:live-2",
             conversation_id="wxid_rider_zhang",
@@ -507,7 +600,7 @@ def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx
             sender_id="wxid_rider_zhang",
             sender_name="张骑手",
             create_time=now + 1,
-            parsed={"type": "voice", "transcript": "我自己有电瓶车"},
+            parsed={"type": "Voice", "data": {"duration_ms": 2200, "transcript": "我自己有电瓶车"}},
         ),
     })
 
@@ -528,6 +621,10 @@ def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx
 
     msgs = [m for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "customer"]
     assert [m["text"] for m in msgs] == ["你好，杭州站还招全职吗？", "[语音] 我自己有电瓶车"]
+
+    # 校验 WS db_message 携带的更高 cursor 已持久化到 state.json
+    state_main = json.loads((client.tmp_root / "data" / "channel_sessions" / "wx-main" / "state.json").read_text(encoding="utf-8"))
+    assert state_main["message_cursor"] == 202
 
     # 3) 出站文本（<sep> 拆气泡）+ 核实精确路由到 wxid_rider_zhang
     sent = client.post(f"/api/contacts/{cid}/messages", json={"text": "在招的！<sep>明天就能安排站长面试"}).json()
@@ -623,7 +720,7 @@ def test_reconnect_history_pagination_empty_page_ws_buffer_dedup_and_groups(clie
     # 构造带空页但 has_more=True 的分页历史：
     # offset=0 -> messages=[], has_more=True, next_offset=100
     # offset=100 -> messages=[already-seen, missed-1, overlap-ws], has_more=False, next_offset=200
-    msg_seen = _wx_msg("wx:already-seen", create_time=base_ts + 1, parsed={"type": "text", "text": "旧重复消息"})
+    msg_seen = _wx_msg("wx:already-seen", create_time=base_ts + 1, parsed={"type": "Text", "data": {"text": "旧重复消息"}})
     msg_missed = _wx_msg(
         "wx:missed-1",
         conversation_id="888888@chatroom",
@@ -632,7 +729,7 @@ def test_reconnect_history_pagination_empty_page_ws_buffer_dedup_and_groups(clie
         sender_name="林师傅",
         is_group=True,
         create_time=base_ts + 20,
-        parsed={"type": "text", "text": "断线期间群里问一下待遇"},
+        parsed={"type": "Text", "data": {"text": "断线期间群里问一下待遇"}},
     )
     msg_overlap = _wx_msg(
         "wx:overlap-ws",
@@ -641,7 +738,7 @@ def test_reconnect_history_pagination_empty_page_ws_buffer_dedup_and_groups(clie
         sender_id="wxid_rider_overlap",
         sender_name="周师傅",
         create_time=base_ts + 35,
-        parsed={"type": "text", "text": "WS与历史重叠消息"},
+        parsed={"type": "Text", "data": {"text": "WS与历史重叠消息"}},
     )
     mock_mimicwx.history_pages = {
         0: {"messages": [], "has_more": True, "next_offset": 100},
@@ -731,7 +828,7 @@ def test_ws_failure_falls_back_to_polling_and_no_auth_mode(client):
                 sender_id="wxid_ring_u1",
                 sender_name="孙师傅",
                 create_time=now,
-                parsed={"type": "text", "text": "轮询回退收到的消息"},
+                parsed={"type": "Text", "data": {"text": "轮询回退收到的消息"}},
             ),
             "cursor": 129,
         }]
@@ -748,3 +845,192 @@ def test_ws_failure_falls_back_to_polling_and_no_auth_mode(client):
         assert srv.sent_texts[-1]["auth"] is None
     finally:
         srv.stop()
+
+
+def test_outbound_self_echo_suppression_via_history_catchup(client, mock_mimicwx):
+    """MimicWX /messages/history 把我方已送达回复（status=2）误标为 is_self=false, direction=incoming 与新 wx:<server_id> 时，必须被抑制且不误伤真实客户消息。"""
+    assert client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-echo",
+        "name": "微信防回环测试号",
+        "config": {
+            "base_url": mock_mimicwx.base_url,
+            "api_token": "wx-secret-061",
+            "allow_groups": False,
+            "poll_interval_sec": 0.2,
+        },
+    }).status_code == 200
+
+    adapter = client.state.channels.live_adapter("wx-echo")
+    assert adapter is not None
+    assert _wait_until(lambda: adapter.health().get("ws_connected") is True, timeout=5.0)
+    assert _wait_until(lambda: len(mock_mimicwx.history_requests) >= 1, timeout=3.0)
+
+    now = int(time.time()) + 1
+    # 1) 真实客户发来首条咨询
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg(
+            "wx:cust-1",
+            conversation_id="wxid_rider_echo",
+            conversation_name="陈师傅",
+            sender_id="wxid_rider_echo",
+            sender_name="陈师傅",
+            create_time=now,
+            parsed={"type": "Text", "data": {"text": "请问有宿舍吗？"}},
+        ),
+    })
+    assert _wait_until(
+        lambda: len(client.get("/api/conversations", params={"account_id": "wx-echo"}).json()) == 1,
+        timeout=5.0,
+    )
+    cid = client.get("/api/conversations", params={"account_id": "wx-echo"}).json()[0]["contact_id"]
+
+    # 2) 我方回复两段 <sep> 气泡
+    res = client.post(f"/api/contacts/{cid}/messages", json={"text": "有宿舍的哈！<sep>就在站点附近，走路五分钟"})
+    assert res.status_code == 200
+    assert len(mock_mimicwx.sent_texts) == 2
+
+    state_file = client.tmp_root / "data" / "channel_sessions" / "wx-echo" / "state.json"
+    state_after_send = json.loads(state_file.read_text(encoding="utf-8"))
+    assert len(state_after_send["outbound_echoes"]) == 2
+
+    # 3) 模拟 MimicWX /messages/history 补拉返回我方刚发的 2 条消息，但被误标为 is_self=False, direction="incoming" 且换了新 wx:<server_id>
+    #    同时夹杂一条真实客户新回复
+    echo_ts = int(time.time())
+    mock_mimicwx.history_messages = [
+        _wx_msg(
+            "wx:server-echo-9001",
+            conversation_id="wxid_rider_echo",
+            conversation_name="陈师傅",
+            sender_id="wxid_rider_echo",
+            sender_name="陈师傅",
+            direction="incoming",
+            is_self=False,
+            create_time=echo_ts,
+            parsed={"type": "Text", "data": {"text": "有宿舍的哈！"}},
+        ),
+        _wx_msg(
+            "wx:server-echo-9002",
+            conversation_id="wxid_rider_echo",
+            conversation_name="陈师傅",
+            sender_id="wxid_rider_echo",
+            sender_name="陈师傅",
+            direction="incoming",
+            is_self=False,
+            create_time=echo_ts + 1,
+            parsed={"type": "Text", "data": {"text": "就在站点附近，走路五分钟"}},
+        ),
+        _wx_msg(
+            "wx:cust-real-2",
+            conversation_id="wxid_rider_echo",
+            conversation_name="陈师傅",
+            sender_id="wxid_rider_echo",
+            sender_name="陈师傅",
+            direction="incoming",
+            is_self=False,
+            create_time=echo_ts + 2,
+            parsed={"type": "Text", "data": {"text": "那太好了，明天能去看看吗"}},
+        ),
+    ]
+    assert adapter._sync_history_catchup() is True
+
+    # 校验：2 条自回声均被拦截，仅真实客户消息入库，且回声 server_id 已写入 recent_message_ids、echo 条目已消费
+    cust_msgs = [m["text"] for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "customer"]
+    assert cust_msgs == ["请问有宿舍吗？", "那太好了，明天能去看看吗"]
+    state_after_catchup = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state_after_catchup["outbound_echoes"] == []
+    assert "wx:server-echo-9001" in state_after_catchup["recent_message_ids"]
+    assert "wx:server-echo-9002" in state_after_catchup["recent_message_ids"]
+
+
+def test_multibubble_sep_delivery_makes_separate_requests_with_delay(client, mock_mimicwx, monkeypatch):
+    """验证 BoundAccountChannel + deliver_text 对 <sep> 多气泡逐条调用 WeChatChannelAdapter.deliver_text 并在气泡间停顿。"""
+    assert client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-multi",
+        "name": "微信多气泡测试号",
+        "config": {
+            "base_url": mock_mimicwx.base_url,
+            "api_token": "wx-secret-061",
+            "poll_interval_sec": 0.2,
+        },
+    }).status_code == 200
+
+    adapter = client.state.channels.live_adapter("wx-multi")
+    assert adapter is not None
+    assert _wait_until(lambda: adapter.health().get("ws_connected") is True, timeout=5.0)
+    assert _wait_until(lambda: len(mock_mimicwx.history_requests) >= 1, timeout=3.0)
+
+    mock_mimicwx.push_ws({
+        "type": "db_message",
+        "message": _wx_msg(
+            "wx:multi-in-1",
+            conversation_id="wxid_rider_multi",
+            conversation_name="吴师傅",
+            sender_id="wxid_rider_multi",
+            sender_name="吴师傅",
+            create_time=int(time.time()) + 1,
+            parsed={"type": "Text", "data": {"text": "晚班怎么算钱呀"}},
+        ),
+    })
+    assert _wait_until(
+        lambda: len(client.get("/api/conversations", params={"account_id": "wx-multi"}).json()) == 1,
+        timeout=5.0,
+    )
+    cid = client.get("/api/conversations", params={"account_id": "wx-multi"}).json()[0]["contact_id"]
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("core.reply_delivery.time.sleep", lambda sec: sleeps.append(sec))
+
+    ch = client.state.channels.bound_channels("agent")["wx-multi"]
+    assert isinstance(ch, BoundAccountChannel)
+    sent = deliver_text(ch, cid, "晚班单价会高一点嘞<sep>夜宵补贴每单额外加 1.5 到 3 块<sep>你平时几点方便跑？", delay=0.5)
+    assert len(sent) == 3
+    assert [c["body"]["text"] for c in mock_mimicwx.sent_texts] == [
+        "晚班单价会高一点嘞",
+        "夜宵补贴每单额外加 1.5 到 3 块",
+        "你平时几点方便跑？",
+    ]
+    assert [c["body"]["conversation"] for c in mock_mimicwx.sent_texts] == ["wxid_rider_multi"] * 3
+    assert len(sleeps) == 2 and all(s > 0 for s in sleeps)
+
+
+def test_reply_rhythm_env_override(monkeypatch):
+    """验证 PCA_REPLY_RHYTHM_RATE 环境变量覆盖默认激活率，且不破坏 ReplyRhythmSettings 默认值 0.1。"""
+    monkeypatch.delenv("PCA_REPLY_RHYTHM_RATE", raising=False)
+    assert ReplyRhythmSettings().activation_rate == 0.1
+    assert resolve_reply_rhythm_settings().activation_rate == 0.1
+
+    query = "请问你们站点晚班兼职一般怎么排班，自己没车的话怎么解决？"
+
+    monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "1.0")
+    assert resolve_reply_rhythm_settings().activation_rate == 1.0
+    assert should_activate_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query) is True
+    assert "<sep>" in build_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query)
+
+    monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "0.0")
+    assert resolve_reply_rhythm_settings().activation_rate == 0.0
+    assert should_activate_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query) is False
+    assert build_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query) == ""
+
+    monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "0.65")
+    assert resolve_reply_rhythm_settings().activation_rate == 0.65
+    hits = sum(
+        should_activate_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key=f"turn-{i}", query=query)
+        for i in range(200)
+    )
+    assert 100 <= hits <= 160
+
+    # 显式 settings 始终优先于环境变量
+    explicit_off = ReplyRhythmSettings(activation_rate=0.0)
+    assert resolve_reply_rhythm_settings(explicit_off).activation_rate == 0.0
+    assert should_activate_reply_rhythm(
+        agent_id="xiaoqi", contact_id="r1", turn_key="turn-1", query=query, settings=explicit_off
+    ) is False
+
+    # 非法值安全回退默认 0.1
+    monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "not-a-number")
+    assert resolve_reply_rhythm_settings().activation_rate == 0.1
+    monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "1.8")
+    assert resolve_reply_rhythm_settings().activation_rate == 0.1

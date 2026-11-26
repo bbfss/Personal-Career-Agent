@@ -23,6 +23,7 @@ from .pre_turn_context import (
     build_reply_rhythm,
     render_reply_rhythm_directive,
     render_turn_context,
+    resolve_reply_rhythm_settings,
     retrieve_golden_examples,
     should_activate_reply_rhythm,
 )
@@ -52,6 +53,7 @@ __all__ = [
     "render_profile_snapshot",
     "render_reply_rhythm_directive",
     "render_turn_context",
+    "resolve_reply_rhythm_settings",
     "retrieve_golden_examples",
     "serialize_prompt_data",
     "should_activate_reply_rhythm",

@@ -29,6 +29,7 @@ import collections
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -55,10 +56,27 @@ DEFAULT_HISTORY_OVERLAP_SEC = 30
 DEFAULT_POLL_INTERVAL_SEC = 5.0
 MAX_FILE_BYTES = 1_500_000  # MimicWX Axum 默认 JSON body 限制 2 MiB（Base64 膨胀约 4/3）
 MAX_RECENT_IDS = 4096
+MAX_OUTBOUND_ECHOES = 200
+OUTBOUND_ECHO_TTL_SEC = 600
+ECHO_TIME_BEFORE_SEC = 10
+ECHO_TIME_AFTER_SEC = 120
 MAX_HISTORY_PAGES = 500
 HISTORY_PAGE_LIMIT = 100
 WS_PING_INTERVAL = 30
 WS_PING_TIMEOUT = 15
+
+IGNORED_CONVERSATION_IDS: frozenset[str] = frozenset({
+    "filehelper",
+    "weixin",
+    "fmessage",
+    "medianote",
+    "newsapp",
+    "floatbottle",
+    "qmessage",
+    "tmessage",
+    "weibo",
+    "qqmail",
+})
 
 
 def _parse_bool(value: Any, default: bool = False) -> bool:
@@ -125,12 +143,48 @@ def _extract_ws_db_message(frame: Any) -> dict[str, Any] | None:
     for key in ("message", "data"):
         nested = frame.get(key)
         if isinstance(nested, dict):
+            if "cursor" not in nested and frame.get("cursor") is not None:
+                return {**nested, "cursor": frame.get("cursor")}
             return nested
     return frame
 
 
+def _is_ignored_conversation(conversation_id: str, sender_id: str = "", *, is_group: bool = False) -> bool:
+    """过滤微信系统会话（如 filehelper / weixin）与公众号（gh_*），绝不将其建为客户会话。"""
+    cid = str(conversation_id or "").strip().lower()
+    if cid and (cid in IGNORED_CONVERSATION_IDS or cid.startswith("gh_")):
+        return True
+    if not is_group:
+        sid = str(sender_id or "").strip().lower()
+        if sid and (sid in IGNORED_CONVERSATION_IDS or sid.startswith("gh_")):
+            return True
+    return False
+
+
+def _normalize_echo_text(text: str) -> str:
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _is_raw_xml(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if s.startswith("<?xml"):
+        return True
+    if s.startswith("<") and s.endswith(">") and ("</" in s or "/>" in s):
+        return True
+    if "<msg>" in s or "<appmsg" in s or "<sysmsg" in s:
+        return True
+    return False
+
+
 def parse_mimicwx_message(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """将 MimicWX-Linux v0.6.1 消息条目的 parsed / attachment 归一化为可读文本与结构化元信息。"""
+    """将 MimicWX-Linux v0.6.1 消息条目的 parsed / attachment 归一化为可读文本与结构化元信息。
+
+    兼容 MimicWX v0.6.1 Rust `#[serde(tag = "type", content = "data")]` 嵌套载荷
+    （如 `{"type": "Text", "data": {"text": "..."}}`）及历史平铺结构。
+    """
     parsed = item.get("parsed")
     attachment = item.get("attachment") if isinstance(item.get("attachment"), dict) else None
     extra: dict[str, Any] = {}
@@ -146,33 +200,45 @@ def parse_mimicwx_message(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 
     if isinstance(parsed, dict):
         ptype = str(parsed.get("type") or parsed.get("msg_type") or "").strip().lower()
+        payload = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
         if ptype:
             extra["wechat_parsed_type"] = ptype
 
         if ptype in ("", "text"):
-            text = str(parsed.get("text") or parsed.get("content") or "").strip()
-            if text:
-                return text, extra
+            text = str(
+                payload.get("text")
+                or payload.get("content")
+                or item.get("text")
+                or item.get("content")
+                or ""
+            ).strip()
+            return text, extra
 
-        if ptype in ("image", "img", "picture", "photo", "emoji", "sticker"):
+        if ptype in ("image", "img", "picture", "photo"):
             return "[图片]", extra
+
+        if ptype == "video":
+            return "[视频]", extra
+
+        if ptype in ("emoji", "sticker"):
+            return "[表情]", extra
 
         if ptype in ("voice", "audio"):
             transcript = str(
-                parsed.get("transcript")
-                or parsed.get("text")
-                or parsed.get("recognition")
-                or parsed.get("content")
+                payload.get("transcript")
+                or payload.get("text")
+                or payload.get("recognition")
+                or payload.get("content")
                 or ""
             ).strip()
             return (f"[语音] {transcript}" if transcript else "[语音]"), extra
 
         if ptype == "file":
             fname = str(
-                parsed.get("name")
-                or parsed.get("filename")
-                or parsed.get("file_name")
-                or parsed.get("title")
+                payload.get("title")
+                or payload.get("name")
+                or payload.get("filename")
+                or payload.get("file_name")
                 or (attachment.get("name") if attachment else "")
                 or ""
             ).strip()
@@ -180,43 +246,89 @@ def parse_mimicwx_message(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
 
         if ptype == "location":
             parts: list[str] = []
-            for key in ("label", "name", "poiname", "title", "address"):
-                val = str(parsed.get(key) or "").strip()
+            for key in ("poiname", "label", "name", "title", "address"):
+                val = str(payload.get(key) or "").strip()
                 if val and val not in parts:
                     parts.append(val)
             desc = " / ".join(parts)
             return (f"[位置: {desc}]" if desc else "[位置]"), extra
 
+        if ptype in ("contactcard", "contact_card", "card"):
+            name = str(
+                payload.get("nickname")
+                or payload.get("name")
+                or payload.get("username")
+                or ""
+            ).strip()
+            return (f"[名片: {name}]" if name else "[名片]"), extra
+
+        if ptype == "app":
+            raw_app_type = payload.get("app_type")
+            app_type: int | None = None
+            if raw_app_type is not None and not isinstance(raw_app_type, bool):
+                try:
+                    app_type = int(raw_app_type)
+                except (TypeError, ValueError):
+                    app_type = None
+            if app_type is not None:
+                extra["wechat_app_type"] = app_type
+            title = str(payload.get("title") or "").strip()
+            desc = str(payload.get("desc") or payload.get("description") or "").strip()
+            url = str(payload.get("url") or "").strip()
+            if app_type in (33, 36):
+                label = title or desc or str(payload.get("app_name") or payload.get("name") or "").strip()
+                return (f"[小程序: {label}]" if label else "[小程序]"), extra
+            if app_type == 57:
+                quote_text = title or str(payload.get("text") or payload.get("content") or "").strip() or desc
+                return (quote_text if quote_text else "[引用回复]"), extra
+            label = title or desc or url
+            return (f"[链接: {label}]" if label else "[链接]"), extra
+
         if ptype in ("link", "url", "article", "share"):
-            title = str(parsed.get("title") or parsed.get("name") or parsed.get("url") or "").strip()
+            title = str(
+                payload.get("title")
+                or payload.get("name")
+                or payload.get("desc")
+                or payload.get("url")
+                or ""
+            ).strip()
             return (f"[链接: {title}]" if title else "[链接]"), extra
 
         if ptype in ("miniprogram", "mini_program", "applet", "weapp"):
             title = str(
-                parsed.get("title")
-                or parsed.get("app_name")
-                or parsed.get("name")
-                or parsed.get("source_display_name")
+                payload.get("title")
+                or payload.get("app_name")
+                or payload.get("name")
+                or payload.get("source_display_name")
                 or ""
             ).strip()
             return (f"[小程序: {title}]" if title else "[小程序]"), extra
 
-        fallback = str(
-            parsed.get("text")
-            or parsed.get("content")
-            or parsed.get("title")
-            or parsed.get("summary")
-            or parsed.get("description")
-            or ""
-        ).strip()
-        if fallback:
-            return fallback, extra
+        if ptype == "system":
+            sys_text = str(payload.get("text") or payload.get("content") or "").strip()
+            if sys_text and not _is_raw_xml(sys_text):
+                return sys_text, extra
+            return "[系统消息]", extra
+
+        for candidate in (
+            payload.get("text"),
+            payload.get("content"),
+            payload.get("title"),
+            payload.get("summary"),
+            payload.get("description"),
+            item.get("text"),
+            item.get("content"),
+        ):
+            clean = str(candidate or "").strip()
+            if clean and not _is_raw_xml(clean):
+                return clean, extra
         if ptype:
             return f"[微信消息: {ptype}]", extra
 
-    raw_text = str(item.get("text") or item.get("content") or "").strip()
-    if raw_text:
-        return raw_text, extra
+    for candidate in (item.get("text"), item.get("content")):
+        raw_text = str(candidate or "").strip()
+        if raw_text and not _is_raw_xml(raw_text):
+            return raw_text, extra
     if attachment and attachment.get("name"):
         return f"[文件: {attachment['name']}]", extra
     return "", extra
@@ -252,6 +364,8 @@ class WeChatChannelAdapter(ChannelAdapter):
         self._message_cursor: int = 0
         self._recent_order: collections.deque[str] = collections.deque()
         self._recent_set: set[str] = set()
+        self._outbound_echoes: list[dict[str, Any]] = []
+        self._skip_first_overlap: bool = False
         self._last_probe: dict[str, Any] = {}
         self._http = self._make_http_client()
 
@@ -298,11 +412,26 @@ class WeChatChannelAdapter(ChannelAdapter):
     def _state_file(self) -> Path:
         return self.session_dir / "state.json"
 
+    def _prune_outbound_echoes_unlocked(self, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - OUTBOUND_ECHO_TTL_SEC
+        kept = [
+            e for e in self._outbound_echoes
+            if isinstance(e, dict)
+            and str(e.get("conversation_id") or "").strip()
+            and str(e.get("text") or "").strip()
+            and _parse_float(e.get("sent_at"), 0.0, minimum=0.0) >= cutoff
+        ]
+        if len(kept) > MAX_OUTBOUND_ECHOES:
+            kept = kept[-MAX_OUTBOUND_ECHOES:]
+        self._outbound_echoes = kept
+
     def _load_or_init_state(self, *, initial_cursor: int = 0) -> None:
         with self._state_io_lock:
             self.session_dir.mkdir(parents=True, exist_ok=True)
             loaded: dict[str, Any] = {}
-            if self._state_file.is_file():
+            state_existed = self._state_file.is_file()
+            if state_existed:
                 try:
                     raw = json.loads(self._state_file.read_text(encoding="utf-8"))
                     if isinstance(raw, dict):
@@ -315,6 +444,7 @@ class WeChatChannelAdapter(ChannelAdapter):
             cursor = _parse_int(loaded.get("message_cursor"), 0, minimum=0)
             recent_raw = loaded.get("recent_message_ids")
             recent_ids = [str(x).strip() for x in recent_raw if str(x).strip()] if isinstance(recent_raw, list) else []
+            echoes_raw = loaded.get("outbound_echoes")
 
             if ckpt <= 0:
                 # 冷启动保护：首次无已保存 checkpoint，直接锚定到当前时间，绝不重放历史微信聊天
@@ -324,47 +454,124 @@ class WeChatChannelAdapter(ChannelAdapter):
                 self._message_cursor = max(0, int(initial_cursor))
                 self._recent_order = collections.deque()
                 self._recent_set = set()
+                self._outbound_echoes = []
+                self._skip_first_overlap = True
                 self._save_state_unlocked()
                 return
 
             self._checkpoint_time = ckpt
             self._initialized_at = init_at if init_at > 0 else ckpt
             self._message_cursor = cursor if cursor > 0 else max(0, int(initial_cursor))
+            self._skip_first_overlap = False
             self._recent_order = collections.deque()
             self._recent_set = set()
             for mid in recent_ids[-MAX_RECENT_IDS:]:
                 if mid not in self._recent_set:
                     self._recent_order.append(mid)
                     self._recent_set.add(mid)
+            self._outbound_echoes = []
+            if isinstance(echoes_raw, list):
+                for entry in echoes_raw:
+                    if not isinstance(entry, dict):
+                        continue
+                    cid = str(entry.get("conversation_id") or "").strip()
+                    txt = _normalize_echo_text(str(entry.get("text") or ""))
+                    sent_at = _parse_float(entry.get("sent_at"), 0.0, minimum=0.0)
+                    if cid and txt and sent_at > 0:
+                        self._outbound_echoes.append({
+                            "conversation_id": cid,
+                            "text": txt,
+                            "sent_at": sent_at,
+                        })
+            self._prune_outbound_echoes_unlocked()
 
     def _save_state_unlocked(self) -> None:
         self.session_dir.mkdir(parents=True, exist_ok=True)
+        self._prune_outbound_echoes_unlocked()
         payload = {
             "initialized_at": int(self._initialized_at),
             "checkpoint_time": int(self._checkpoint_time),
             "message_cursor": int(self._message_cursor),
             "recent_message_ids": list(self._recent_order),
+            "outbound_echoes": list(self._outbound_echoes),
         }
         tmp = self._state_file.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self._state_file)
 
-    def _remember_message_id(self, message_id: str, *, persist: bool = True) -> bool:
-        """若 message_id 尚未见过则登记并返回 True，重复则返回 False。"""
+    def _remember_message_id_unlocked(self, message_id: str) -> bool:
         clean = str(message_id or "").strip()
         if not clean:
             return True
+        if clean in self._recent_set:
+            return False
+        self._recent_order.append(clean)
+        self._recent_set.add(clean)
+        while len(self._recent_order) > MAX_RECENT_IDS:
+            evicted = self._recent_order.popleft()
+            self._recent_set.discard(evicted)
+        return True
+
+    def _remember_message_id(self, message_id: str, *, persist: bool = True) -> bool:
+        """若 message_id 尚未见过则登记并返回 True，重复则返回 False。"""
         with self._state_io_lock:
-            if clean in self._recent_set:
-                return False
-            self._recent_order.append(clean)
-            self._recent_set.add(clean)
-            while len(self._recent_order) > MAX_RECENT_IDS:
-                evicted = self._recent_order.popleft()
-                self._recent_set.discard(evicted)
-            if persist:
+            added = self._remember_message_id_unlocked(message_id)
+            if added and persist:
                 self._save_state_unlocked()
+            return added
+
+    def _record_outbound_echo(self, conversation_id: str, text: str) -> dict[str, Any] | None:
+        cid = str(conversation_id or "").strip()
+        norm = _normalize_echo_text(text)
+        if not cid or not norm:
+            return None
+        entry = {
+            "conversation_id": cid,
+            "text": norm,
+            "sent_at": round(time.time(), 3),
+        }
+        with self._state_io_lock:
+            self._prune_outbound_echoes_unlocked()
+            self._outbound_echoes.append(entry)
+            if len(self._outbound_echoes) > MAX_OUTBOUND_ECHOES:
+                self._outbound_echoes = self._outbound_echoes[-MAX_OUTBOUND_ECHOES:]
+            self._save_state_unlocked()
+        return entry
+
+    def _remove_outbound_echo(self, entry: dict[str, Any] | None) -> None:
+        if entry is None:
+            return
+        with self._state_io_lock:
+            for idx, existing in enumerate(self._outbound_echoes):
+                if existing is entry or existing == entry:
+                    self._outbound_echoes.pop(idx)
+                    self._save_state_unlocked()
+                    return
+
+    def _consume_outbound_echo_unlocked(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        create_time: int = 0,
+    ) -> bool:
+        cid = str(conversation_id or "").strip()
+        norm = _normalize_echo_text(text)
+        if not cid or not norm:
+            return False
+        now = time.time()
+        self._prune_outbound_echoes_unlocked(now)
+        for idx, entry in enumerate(self._outbound_echoes):
+            if entry.get("conversation_id") != cid or entry.get("text") != norm:
+                continue
+            sent_at = _parse_float(entry.get("sent_at"), 0.0, minimum=0.0)
+            if sent_at <= 0 or (now - sent_at) > OUTBOUND_ECHO_TTL_SEC:
+                continue
+            if create_time > 0 and not ((sent_at - ECHO_TIME_BEFORE_SEC) <= create_time <= (sent_at + ECHO_TIME_AFTER_SEC)):
+                continue
+            self._outbound_echoes.pop(idx)
             return True
+        return False
 
     def _advance_checkpoint(self, ts: int, *, cursor: int | None = None) -> None:
         with self._state_io_lock:
@@ -373,6 +580,15 @@ class WeChatChannelAdapter(ChannelAdapter):
             if cursor is not None and cursor > self._message_cursor:
                 self._message_cursor = int(cursor)
             self._save_state_unlocked()
+
+    def _advance_cursor_if_needed(self, cursor: int | None, *, persist: bool = True) -> None:
+        if cursor is None or cursor <= 0:
+            return
+        with self._state_io_lock:
+            if cursor > self._message_cursor:
+                self._message_cursor = int(cursor)
+                if persist:
+                    self._save_state_unlocked()
 
     def _persist_recent_only(self) -> None:
         with self._state_io_lock:
@@ -731,7 +947,11 @@ class WeChatChannelAdapter(ChannelAdapter):
     def _sync_history_catchup(self) -> bool:
         """按 MimicWX v0.6.1 规范分页拉取 /messages/history（固定 since、推进 offset=next_offset 直至 has_more=false）。"""
         with self._state_io_lock:
-            since = max(self._initialized_at, self._checkpoint_time - self.history_overlap_sec)
+            if self._skip_first_overlap:
+                since = self._initialized_at if self._initialized_at > 0 else self._checkpoint_time
+                self._skip_first_overlap = False
+            else:
+                since = max(self._initialized_at, self._checkpoint_time - self.history_overlap_sec)
             max_ts = self._checkpoint_time
 
         offset = 0
@@ -836,15 +1056,23 @@ class WeChatChannelAdapter(ChannelAdapter):
 
     def _ingest_mimic_message(self, item: dict[str, Any], *, persist_state: bool = True) -> dict[str, Any]:
         """校验单条 MimicWX 消息并投递进统一多账号入站管线。"""
+        item_cursor = (
+            _parse_int(item.get("cursor"), 0, minimum=0)
+            if item.get("cursor") is not None
+            else None
+        )
         direction = str(item.get("direction") or "").strip().lower()
         is_self = bool(item.get("is_self", False))
         if direction == "system":
+            self._advance_cursor_if_needed(item_cursor, persist=persist_state)
             return {"ok": True, "ignored": "system_message"}
         if direction != "incoming" or is_self:
+            self._advance_cursor_if_needed(item_cursor, persist=persist_state)
             return {"ok": True, "ignored": "non_incoming_or_self"}
 
         create_time = _parse_int(item.get("create_time"), 0, minimum=0)
         if create_time > 0 and self._initialized_at > 0 and create_time < self._initialized_at:
+            self._advance_cursor_if_needed(item_cursor, persist=persist_state)
             return {"ok": True, "ignored": "before_cold_start"}
 
         conversation_id = str(item.get("conversation_id") or "").strip()
@@ -854,21 +1082,54 @@ class WeChatChannelAdapter(ChannelAdapter):
         is_group = bool(item.get("is_group", False)) or conversation_id.endswith("@chatroom")
 
         if is_group and not self.allow_groups:
+            self._advance_cursor_if_needed(item_cursor, persist=persist_state)
             return {"ok": True, "ignored": "group_disabled"}
 
         if not conversation_id and not sender_id:
+            self._advance_cursor_if_needed(item_cursor, persist=persist_state)
             return {"ok": True, "ignored": "missing_conversation_and_sender"}
 
+        if _is_ignored_conversation(conversation_id, sender_id, is_group=is_group):
+            self._advance_cursor_if_needed(item_cursor, persist=persist_state)
+            return {"ok": True, "ignored": "system_or_official_account"}
+
         message_id = str(item.get("message_id") or "").strip()
-        if message_id and not self._remember_message_id(message_id, persist=persist_state):
-            return {"ok": True, "duplicate": True}
-
         text, extra_meta = parse_mimicwx_message(item)
-        if not text:
-            return {"ok": True, "ignored": "empty_text"}
-
         external_chat_id = conversation_id or sender_id
         external_user_id = sender_id or conversation_id
+
+        with self._state_io_lock:
+            if message_id and message_id in self._recent_set:
+                if item_cursor is not None and item_cursor > self._message_cursor:
+                    self._message_cursor = int(item_cursor)
+                    if persist_state:
+                        self._save_state_unlocked()
+                return {"ok": True, "duplicate": True}
+
+            if not text:
+                if message_id:
+                    self._remember_message_id_unlocked(message_id)
+                if item_cursor is not None and item_cursor > self._message_cursor:
+                    self._message_cursor = int(item_cursor)
+                if persist_state:
+                    self._save_state_unlocked()
+                return {"ok": True, "ignored": "empty_text"}
+
+            if self._consume_outbound_echo_unlocked(external_chat_id, text, create_time=create_time):
+                if message_id:
+                    self._remember_message_id_unlocked(message_id)
+                if item_cursor is not None and item_cursor > self._message_cursor:
+                    self._message_cursor = int(item_cursor)
+                self._save_state_unlocked()
+                return {"ok": True, "ignored": "outbound_echo"}
+
+            if message_id:
+                self._remember_message_id_unlocked(message_id)
+            if item_cursor is not None and item_cursor > self._message_cursor:
+                self._message_cursor = int(item_cursor)
+            if persist_state:
+                self._save_state_unlocked()
+
         display_name = sender_name or conversation_name or external_user_id
         chat_type = "group" if is_group else "direct"
 
@@ -894,8 +1155,11 @@ class WeChatChannelAdapter(ChannelAdapter):
             timestamp=float(create_time) if create_time > 0 else time.time(),
         )
         res = self.emit_inbound(inbound)
-        if persist_state and create_time > self._checkpoint_time:
-            self._advance_checkpoint(create_time)
+        if persist_state and (
+            create_time > self._checkpoint_time
+            or (item_cursor is not None and item_cursor > self._message_cursor)
+        ):
+            self._advance_checkpoint(create_time, cursor=item_cursor)
         return {"accepted": True, **res}
 
     # ---- 只读辅助查询（联系人 / 会话 / 附件下载） ----
@@ -938,18 +1202,23 @@ class WeChatChannelAdapter(ChannelAdapter):
     def deliver_text(self, target: dict[str, Any], text: str) -> DeliveryReceipt:
         conversation = self._resolve_conversation(target)
         url = f"{self.base_url}/messages/send"
+        text_str = str(text)
+        # 在发请求前先登记出站回声，避免实时 WS 推送比 HTTP 响应更早到达而造成自回环
+        echo_entry = self._record_outbound_echo(conversation, text_str)
         try:
             # POST /messages/send 非幂等：超时绝不自动重试，避免重复发信
             resp = self._http.post(
                 url,
                 headers=self._auth_headers(),
-                json={"conversation": conversation, "text": str(text), "at": []},
+                json={"conversation": conversation, "text": text_str, "at": []},
             )
         except httpx.TimeoutException as exc:
+            # 超时时消息可能已在微信侧实际发出，保留 echo_entry 防回环
             raise ChannelDeliveryError(
                 f"发送微信文本超时（为避免重复发送未重试，conversation={conversation}）：{exc}"
             ) from exc
         except Exception as exc:
+            self._remove_outbound_echo(echo_entry)
             raise ChannelDeliveryError(f"发送微信文本失败（conversation={conversation}）：{exc}") from exc
 
         try:
@@ -957,12 +1226,16 @@ class WeChatChannelAdapter(ChannelAdapter):
         except ValueError:
             data = {}
         if resp.status_code < 200 or resp.status_code >= 300:
+            self._remove_outbound_echo(echo_entry)
             msg = (data.get("message") or data.get("error") if isinstance(data, dict) else None) or f"HTTP {resp.status_code}"
             raise ChannelDeliveryError(f"MimicWX 发送文本返回错误（{resp.status_code}）：{msg}")
         if isinstance(data, dict) and data.get("sent") is False:
+            self._remove_outbound_echo(echo_entry)
             raise ChannelDeliveryError(str(data.get("message") or "MimicWX 返回 sent=false"))
 
         ext_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
+        if ext_id:
+            self._remember_message_id(ext_id, persist=True)
         return DeliveryReceipt(
             ok=True,
             external_msg_id=ext_id or None,
@@ -985,6 +1258,7 @@ class WeChatChannelAdapter(ChannelAdapter):
             )
         encoded = base64.b64encode(p.read_bytes()).decode("ascii")
         url = f"{self.base_url}/messages/send-file"
+        echo_entry = self._record_outbound_echo(conversation, f"[文件: {p.name}]")
         try:
             # POST /messages/send-file 非幂等：超时不盲目重试
             resp = self._http.post(
@@ -997,6 +1271,7 @@ class WeChatChannelAdapter(ChannelAdapter):
                 f"发送微信文件超时（为避免重复发送未重试，file={p.name}）：{exc}"
             ) from exc
         except Exception as exc:
+            self._remove_outbound_echo(echo_entry)
             raise ChannelDeliveryError(f"发送微信文件失败（file={p.name}）：{exc}") from exc
 
         try:
@@ -1004,9 +1279,11 @@ class WeChatChannelAdapter(ChannelAdapter):
         except ValueError:
             data = {}
         if resp.status_code < 200 or resp.status_code >= 300:
+            self._remove_outbound_echo(echo_entry)
             msg = (data.get("message") or data.get("error") if isinstance(data, dict) else None) or f"HTTP {resp.status_code}"
             raise ChannelDeliveryError(f"MimicWX 发送文件返回错误（{resp.status_code}）：{msg}")
         if isinstance(data, dict) and data.get("sent") is False:
+            self._remove_outbound_echo(echo_entry)
             raise ChannelDeliveryError(str(data.get("message") or "MimicWX 发送文件返回 sent=false"))
 
         clean_caption = (caption or "").strip()
@@ -1014,6 +1291,8 @@ class WeChatChannelAdapter(ChannelAdapter):
             self.deliver_text(target, clean_caption)
 
         ext_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
+        if ext_id:
+            self._remember_message_id(ext_id, persist=True)
         return DeliveryReceipt(
             ok=True,
             external_msg_id=ext_id or None,

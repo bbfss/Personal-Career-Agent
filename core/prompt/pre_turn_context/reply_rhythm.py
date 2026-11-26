@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from dataclasses import dataclass
 
 from .agent_turn_context_builder import is_trivial_query
+
+REPLY_RHYTHM_RATE_ENV = "PCA_REPLY_RHYTHM_RATE"
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,22 @@ class ReplyRhythmSettings:
 DEFAULT_REPLY_RHYTHM_SETTINGS = ReplyRhythmSettings()
 
 
+def resolve_reply_rhythm_settings(settings: ReplyRhythmSettings | None = None) -> ReplyRhythmSettings:
+    """解析回复节奏配置：显式传入优先，否则支持通过环境变量 PCA_REPLY_RHYTHM_RATE 覆盖默认激活率。"""
+    if settings is not None:
+        return settings
+    raw_rate = str(os.environ.get(REPLY_RHYTHM_RATE_ENV) or "").strip()
+    if not raw_rate:
+        return DEFAULT_REPLY_RHYTHM_SETTINGS
+    try:
+        rate = float(raw_rate)
+    except ValueError:
+        return DEFAULT_REPLY_RHYTHM_SETTINGS
+    if not math.isfinite(rate) or rate < 0.0 or rate > 1.0:
+        return DEFAULT_REPLY_RHYTHM_SETTINGS
+    return ReplyRhythmSettings(activation_rate=rate)
+
+
 def stable_fraction(seed: str) -> float:
     """基于 SHA-256 生成 [0.0, 1.0) 均匀确定性采样值（对递增消息 ID 无聚集偏差）。"""
     digest = hashlib.sha256(seed.encode("utf-8")).digest()
@@ -57,7 +76,7 @@ def should_activate_reply_rhythm(
     settings: ReplyRhythmSettings | None = None,
 ) -> bool:
     """确定性决定本轮是否注入多气泡节奏指令；空查询、寒暄短句或关闭配置直接返回 False。"""
-    cfg = settings or DEFAULT_REPLY_RHYTHM_SETTINGS
+    cfg = resolve_reply_rhythm_settings(settings)
     if not cfg.enabled or cfg.activation_rate <= 0.0:
         return False
     if is_trivial_query(query):
@@ -97,7 +116,7 @@ def build_reply_rhythm(
     settings: ReplyRhythmSettings | None = None,
 ) -> str:
     """按策略判断并生成本轮 `<reply-rhythm>` 正文；未激活时返回空字符串。"""
-    cfg = settings or DEFAULT_REPLY_RHYTHM_SETTINGS
+    cfg = resolve_reply_rhythm_settings(settings)
     if not should_activate_reply_rhythm(
         agent_id=agent_id,
         contact_id=contact_id,
