@@ -17,7 +17,7 @@ class ReplyRhythmSettings:
     """回复节奏采样与气泡条数边界配置。"""
 
     enabled: bool = True
-    activation_rate: float = 0.1
+    activation_rate: float = 0.55
     min_bubbles: int = 2
     max_bubbles: int = 4
     version: str = "v1"
@@ -95,8 +95,8 @@ def render_reply_rhythm_directive(*, max_bubbles: int = 4, min_bubbles: int = 2)
         raise ValueError("max_bubbles 必须是 >= min_bubbles 的整数")
     return (
         "本轮回复节奏要求（用 `<sep>` 分隔多条气泡）：\n"
-        "1. 豁免直答：纯查事实、报价格、固定流程、紧急事项、简单寒暄或一句话问答只发 1 条，不要硬拆；"
-        "只有在解释建议、安抚情绪、多层次说明或展开沟通时才走多气泡。\n"
+        "1. 豁免直答：极短确认、紧急提醒或一句话就彻底说完的答复只发 1 条，不要硬拆；"
+        "只要内容包含两层以上意思（例如“先答复/共情 + 再追问/补充下一步”“先报情况 + 再给建议”），就自然走多气泡。\n"
         "2. 长短气泡反差：走多气泡时，必须做出“展开讲清细节的长气泡 + 简短有力的完整短气泡”的反差；"
         "短气泡可灵活放在开头、中间或结尾（承接情绪、直接下结论或轻反问），"
         "禁止固定套用“先长后短”的死模板，也不要连续两轮使用相同的气泡结构。\n"

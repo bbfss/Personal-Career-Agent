@@ -7,7 +7,15 @@ from pathlib import Path
 
 from core import reply_delivery
 from core.channels_adapter import CHANNELS, WebChannel, build_channels, register_channel
-from core.reply_delivery import compute_bubble_delay, deliver_text, deliver_with_receipt, split_bubbles
+from core.reply_delivery import (
+    auto_split_enabled,
+    compute_bubble_delay,
+    deliver_text,
+    deliver_with_receipt,
+    humanize_ai_bubbles,
+    normalize_bubble_sep,
+    split_bubbles,
+)
 from core.agent_registry import Staff
 from core.store import Store
 from core.tools import ToolContext, call_tool
@@ -198,7 +206,9 @@ def test_staff_examples_path_and_bm25_removed(tmp_path):
     ws = _workspace(tmp_path)
     staff = Staff(ws.root)
     assert not hasattr(staff, "retrieve_examples")
-    assert staff.examples_path("xiaoqi") is None  # v0 无 examples.jsonl
+    # 示例工作区自带 v0 脱敏黄金示范库；版本切换后仍严格按激活版本隔离
+    v0_path = staff.examples_path("xiaoqi")
+    assert v0_path is not None and v0_path.is_file() and v0_path.name == "examples.jsonl"
     assert staff.examples_path("nonexistent") is None
 
     staff.publish_version(
@@ -207,12 +217,94 @@ def test_staff_examples_path_and_bm25_removed(tmp_path):
         persona_md="人设",
         examples=[{"id": "1", "messages": [{"role": "user", "content": "有车吗"}, {"role": "assistant", "content": "有"}]}],
     )
-    assert staff.examples_path("xiaoqi") is None  # active_version 仍是 v0
+    assert staff.examples_path("xiaoqi") == v0_path  # active_version 仍是 v0
     v1_path = staff.examples_path("xiaoqi", version="v1")
-    assert v1_path is not None and v1_path.is_file() and v1_path.name == "examples.jsonl"
+    assert v1_path is not None and v1_path.is_file() and v1_path != v0_path
 
     staff.update("xiaoqi", {"active_version": "v1"})
     assert staff.examples_path("xiaoqi") == v1_path
+
+
+def test_humanize_ai_bubbles_and_api_llm_fallback(monkeypatch):
+    # 1) 显式 <sep>（含大小写/空格变体）原样尊重模型边界，绝不二次误拆
+    assert normalize_bubble_sep("第一条<SEP>第二条< sep />第三条") == "第一条<sep>第二条<sep>第三条"
+    explicit = "第一条<SEP>地址：\n文三路88号\n带身份证就行"
+    assert split_bubbles(humanize_ai_bubbles(explicit)) == ["第一条", "地址：\n文三路88号\n带身份证就行"]
+
+    # 2) 无 <sep> 但含空行分段（\n\n）：拆成多气泡，同时保留段内单换行
+    two_paras = "这边西湖站和滨江站都在招：\n西湖站：文三路88号\n滨江站：网商路699号\n\n你平时离哪边近点呀？"
+    assert split_bubbles(humanize_ai_bubbles(two_paras)) == [
+        "这边西湖站和滨江站都在招：\n西湖站：文三路88号\n滨江站：网商路699号",
+        "你平时离哪边近点呀？",
+    ]
+    # 冒号标题头后的空行（如“站点地址：\n\n文三路88号”）不误拆
+    colon_header = "站点地址：  \r\n\r\n\r\n文三路88号\n带身份证原件就行"
+    assert humanize_ai_bubbles(colon_header) == "站点地址：  \n\n\n文三路88号\n带身份证原件就行"
+
+    # 3) 仅有单换行（无空行）：视为结构化单气泡，绝不误拆
+    single_nl = "西湖站信息：\n地址：文三路88号\n明天上午十点过来就行"
+    assert humanize_ai_bubbles(single_nl) == single_nl
+
+    # 4) 纯单段长句（无 <sep>、无换行）：按完整句界自然拆分，保留原文事实不改写
+    wall = "你好呀，我是小骑。你在哪个城市哪个区呢？我帮你看附近有哪些站点在招人"
+    wall_bubbles = split_bubbles(humanize_ai_bubbles(wall))
+    assert len(wall_bubbles) == 2
+    assert "".join(wall_bubbles) == wall
+
+    long_three = "哈哈没事的，好多骑手都是从零开始跑的。刚进站一般都会有老骑手带着熟悉流程和路线，跑两天就顺手了。你先说说你在哪个区，我帮你看附近站点？"
+    long_bubbles = split_bubbles(humanize_ai_bubbles(long_three, max_bubbles=4))
+    assert 2 <= len(long_bubbles) <= 3
+    assert long_bubbles[-1].endswith("？")
+    assert "".join(long_bubbles) == long_three
+
+    # 5) 短句、URL、小数点、引号内标点不误拆
+    assert humanize_ai_bubbles("在的哈，你说") == "在的哈，你说"
+    assert humanize_ai_bubbles("健康证需要入职前办好，去疾控中心体检就行") == "健康证需要入职前办好，去疾控中心体检就行"
+    with_url = "高德定位发你了 https://uri.amap.com/marker?position=120.1,30.2&name=西湖站 到了打我电话"
+    assert split_bubbles(humanize_ai_bubbles(with_url)) == [with_url]
+    with_decimal = "目前参考单价大概 6.5 到 8.5 元一单，具体按站点时段算。你平时想跑白天还是晚班呀？"
+    dec_bubbles = split_bubbles(humanize_ai_bubbles(with_decimal))
+    assert len(dec_bubbles) == 2 and "6.5 到 8.5" in dec_bubbles[0]
+
+    # 6) 开关控制：PCA_AUTO_SPLIT_BUBBLES 与 config["auto_split_bubbles"]
+    monkeypatch.delenv("PCA_AUTO_SPLIT_BUBBLES", raising=False)
+    assert auto_split_enabled() is True
+    assert auto_split_enabled({"auto_split_bubbles": False}) is False
+    monkeypatch.setenv("PCA_AUTO_SPLIT_BUBBLES", "0")
+    assert auto_split_enabled() is False
+    assert auto_split_enabled({"auto_split_bubbles": True}) is True
+
+
+def test_agent_loop_auto_splits_api_llm_reply_without_sep(tmp_path, monkeypatch):
+    from core import agent_loop, llm
+
+    ws = _workspace(tmp_path)
+    store = Store(":memory:")
+    ch = WebChannel(store, ws, config={"bubble_delay": 0})
+    cid = "demo-r001"
+    store.add_message(cid, "customer", "请问你们有哪些地区岗位啊")
+
+    # 模拟未输出 <sep> 的 API 大模型回复
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda *a, **kw: {
+            "role": "assistant",
+            "content": "哈喽，在的呀。这边好几个区域都有站点在招，你平时住哪个城市哪一片？我直接帮你查离你近的",
+        },
+    )
+    ctx = ToolContext(ws, store, {"web": ch}, contact_id=cid, config={"bubble_delay": 0})
+    res = agent_loop.run_turn(ctx, cid, force=True)
+    assert res["ok"] is True
+    assert len(res["messages"]) >= 2
+    assert "".join(m["text"] for m in res["messages"]) == "哈喽，在的呀。这边好几个区域都有站点在招，你平时住哪个城市哪一片？我直接帮你查离你近的"
+
+    # 关闭 auto_split_bubbles 后保留单气泡
+    cid2 = "demo-r002"
+    store.add_message(cid2, "customer", "请问有哪些站点")
+    ctx_off = ToolContext(ws, store, {"web": ch}, contact_id=cid2, config={"bubble_delay": 0, "auto_split_bubbles": False})
+    res_off = agent_loop.run_turn(ctx_off, cid2, force=True)
+    assert res_off["ok"] is True and len(res_off["messages"]) == 1
 
 
 def test_persona_and_prompt_sep_alignment():

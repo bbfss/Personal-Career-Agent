@@ -32,7 +32,14 @@ from .prompt import (
     render_turn_context,
     retrieve_golden_examples,
 )
-from .reply_delivery import BUBBLE_SEP, deliver_text, split_bubbles
+from .reply_delivery import (
+    BUBBLE_SEP,
+    auto_split_enabled,
+    deliver_text,
+    humanize_ai_bubbles,
+    normalize_bubble_sep,
+    split_bubbles,
+)
 from .agent_registry import DEFAULT_PERSONA, Staff
 from .tools import READ_SKILL_TOOL, ToolContext, call_tool, load_tools
 
@@ -348,7 +355,7 @@ def _exec_tool_calls(
                 feedback_leak = True
                 result = {"ok": False, "error": "工具参数包含内部评审标签，禁止执行或暂存"}
             elif name == "send_message" and (
-                err := _reject_reason(str(args.get("text") or ""), max_bubbles=max_bubbles)
+                err := _reject_reason(normalize_bubble_sep(str(args.get("text") or "")), max_bubbles=max_bubbles)
             ):
                 result = {"ok": False, "error": f"消息未发送：{err}。请修改后重新发送"}
             elif key and key in sent:
@@ -362,11 +369,13 @@ def _exec_tool_calls(
                 else:
                     staged = True
                     if name == "send_message":
-                        msg_text = str(args.get("text") or "").strip()
+                        msg_text = normalize_bubble_sep(str(args.get("text") or "").strip()).strip()
                         if not msg_text:
                             staged = False
                             result = {"ok": False, "error": "消息内容不能为空"}
                         else:
+                            if auto_split_enabled(ctx.config):
+                                msg_text = humanize_ai_bubbles(msg_text, max_bubbles=max_bubbles)
                             if staged_messages is not None:
                                 staged_messages.append(msg_text)
                             if key:
@@ -533,8 +542,11 @@ def _loop(
                 retried_empty = True
                 msgs = [*msgs, {"role": "system", "content": EMPTY_REPLY_REMINDER}]
                 continue
+            text = normalize_bubble_sep(text)
             err = _reject_reason(text, max_bubbles=max_bubbles)
             if not err:
+                if auto_split_enabled(ctx.config):
+                    text = humanize_ai_bubbles(text, max_bubbles=max_bubbles)
                 return _finish(text)
             if retried_text:
                 raise llm.LLMError(f"模型未返回可发送的客服回复：{err}")

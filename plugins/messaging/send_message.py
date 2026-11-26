@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import re
 
-from core.reply_delivery import BUBBLE_SEP, deliver_with_receipt, split_bubbles
+from core.reply_delivery import (
+    BUBBLE_SEP,
+    auto_split_enabled,
+    deliver_with_receipt,
+    humanize_ai_bubbles,
+    normalize_bubble_sep,
+    split_bubbles,
+)
 from core.tools import ToolContext, ToolError, tool
 
 from .._common import resolve_cid
@@ -51,13 +58,17 @@ def markdown_issue(text: str) -> str | None:
     writes=True,
 )
 def send_message(ctx: ToolContext, text: str, contact_id: str | None = None) -> dict:
-    text = (text or "").strip()
+    text = normalize_bubble_sep((text or "").strip()).strip()
     bubbles = split_bubbles(text)
     if not bubbles:
         raise ToolError("消息为空，不能发送")
     issue = markdown_issue(text)
     if issue:
         raise ToolError(f"消息含 Markdown（{issue}），微信、QQ 不会渲染，请改成纯文本后重发")
+    if ctx.actor == "agent" and auto_split_enabled(ctx.config):
+        raw_max = ctx.config.get("max_bubbles")
+        max_b = int(raw_max) if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0 else 4
+        text = humanize_ai_bubbles(text, max_bubbles=max_b)
     cid = resolve_cid(ctx, contact_id)
     channel = ctx.channel_for(cid)
     receipt = deliver_with_receipt(channel, cid, text)

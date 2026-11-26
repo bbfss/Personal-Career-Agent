@@ -402,9 +402,9 @@ def test_reply_rhythm_policy_and_directive():
         agent_id="xiaoqi", contact_id="r001", turn_key="msg-1", query=real_query, settings=always_on
     ) is True
 
-    # 确定性采样：相同 turn_key 多次调用完全一致；默认 0.1 激活率在 200 轮中接近 10%
+    # 确定性采样：相同 turn_key 多次调用完全一致；默认 0.55 激活率在 200 轮中接近 55%
     default_cfg = ReplyRhythmSettings()
-    assert default_cfg.activation_rate == 0.1
+    assert default_cfg.activation_rate == 0.55
     first_draw = should_activate_reply_rhythm(
         agent_id="xiaoqi", contact_id="r001", turn_key="msg-42", query=real_query, settings=default_cfg
     )
@@ -419,7 +419,7 @@ def test_reply_rhythm_policy_and_directive():
         )
         for i in range(200)
     )
-    assert 8 <= hits <= 38  # 理论期望 20，既非全开也非全关
+    assert 80 <= hits <= 140  # 理论期望 110，兼顾自然节奏与波动范围
 
     # 指令渲染覆盖 <sep>、max_bubbles 与 4 条核心原则
     directive = render_reply_rhythm_directive(max_bubbles=5)
@@ -432,6 +432,31 @@ def test_reply_rhythm_policy_and_directive():
     assert build_reply_rhythm(
         agent_id="xiaoqi", contact_id="r001", turn_key="msg-1", query="你好", settings=always_on
     ) == ""
+
+
+def test_bundled_v0_examples_and_persona_playbook_alignment():
+    from core.prompt.system_prompt.general_agent_instruction import PLAYBOOK_HEADER, TALK_EXTERNAL_PROMPT
+    from core.reply_delivery import split_bubbles
+
+    assert "纯打招呼" in PLAYBOOK_HEADER
+    assert "禁止机械复读" in TALK_EXTERNAL_PROMPT
+
+    xiaoqi_dir = ROOT / "examples" / "workspace" / "agents" / "xiaoqi" / "versions" / "v0"
+    laozhan_dir = ROOT / "examples" / "workspace" / "agents" / "laozhan" / "versions" / "v0"
+    playbook_text = (xiaoqi_dir / "playbook.md").read_text(encoding="utf-8")
+    assert "纯打招呼" in playbook_text
+
+    # 内置示范库必须是合法 JSONL、全部含 <sep> 多气泡节奏，且不含硬编码具体薪资/押金数字
+    for ex_file, min_rows in ((xiaoqi_dir / "examples.jsonl", 10), (laozhan_dir / "examples.jsonl", 4)):
+        rows = [json.loads(line) for line in ex_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(rows) >= min_rows
+        for row in rows:
+            msgs = row["messages"]
+            assert msgs[0]["role"] == "user" and msgs[-1]["role"] == "assistant"
+            reply = msgs[-1]["content"]
+            assert "<sep>" in reply
+            assert 2 <= len(split_bubbles(reply)) <= 4
+            assert not any(tok in reply for tok in ("8000", "9000", "10000", "300元", "500元", "文三路"))
 
 
 def test_retrieve_golden_examples_pure_vector_indexing_cache_and_invalidation(tmp_path, monkeypatch):

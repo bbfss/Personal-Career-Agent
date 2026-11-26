@@ -777,6 +777,7 @@ def test_example_proposals_accept_and_git_revert(client):
     personas = Personas(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
     vdir = personas.version_dir(pid, ver)
+    before_ids = [r["id"] for r in personas.read_examples(pid, ver)]
 
     # 放一个假的向量缓存文件，验收接受示范后会触发失效清理
     cache_file = vdir / "examples_vectors.json"
@@ -823,16 +824,15 @@ def test_example_proposals_accept_and_git_revert(client):
     assert not cache_file.exists()  # 向量缓存已失效
 
     rows = personas.read_examples(pid, ver)
-    assert len(rows) == 2
-    assert rows[0]["id"] == acc1["applied_patch"]["example_id"]
-    assert rows[1]["id"] == acc2["applied_patch"]["example_id"]
+    assert len(rows) == len(before_ids) + 2
+    assert rows[-2]["id"] == acc1["applied_patch"]["example_id"]
+    assert rows[-1]["id"] == acc2["applied_patch"]["example_id"]
 
-    # 单条撤回第 1 条 → 保留第 2 条不受影响
+    # 单条撤回第 1 条 → 保留既有示范与第 2 条不受影响
     rev1 = client.post(f"/api/dream/proposals/{ex_props[0]['id']}/revert")
     assert rev1.status_code == 200
     rows_after = personas.read_examples(pid, ver)
-    assert len(rows_after) == 1
-    assert rows_after[0]["id"] == acc2["applied_patch"]["example_id"]
+    assert [r["id"] for r in rows_after] == before_ids + [acc2["applied_patch"]["example_id"]]
 
 
 # ---- 9. skill_sop：base_sha 校验（并发修改 409 stale）、修改与新建、单条精准撤回 ----

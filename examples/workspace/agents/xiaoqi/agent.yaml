@@ -7,7 +7,7 @@ default: true
 active_version: v0
 model:
   provider: env
-  temperature: 0.5
+  temperature: 0.65
 tools: []
 skills: [interview-booking, vehicle-deposit]
 channels: [web, wechat, feishu]
