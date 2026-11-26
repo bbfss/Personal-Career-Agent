@@ -236,7 +236,11 @@ class PluginRegistry:
             config = self._config(pid)
             if pid == "amap" and os.environ.get("AMAP_KEY"):
                 return "enabled"
-            if any(not config.get(field["name"]) for field in plugin["config_schema"] if field.get("required")):
+            required_fields = [field for field in plugin["config_schema"] if field.get("required")]
+            if required_fields:
+                if any(not config.get(field["name"]) for field in required_fields):
+                    return "needs_auth"
+            elif not any(config.get(field["name"]) for field in plugin["config_schema"]):
                 return "needs_auth"
         if plugin["kind"] == "connector" and not self._tools.get(pid):
             return "disabled"

@@ -2,20 +2,11 @@ id: feishu
 name: 飞书
 icon: 🪽
 category: channel
-description: 飞书消息渠道，支持多应用账号同时接入（长连接 WebSocket / Webhook 回调、文本/文件/图片/定位收发）。
+description: 飞书消息渠道，支持多应用账号同时接入（长连接 WebSocket / Webhook 回调 / lark-cli 本机凭证托管、文本/文件/图片/定位收发）。
 version: '1.0'
 kind: connector
 auth: api_key
 config_schema:
-- name: app_id
-  label: App ID
-  type: string
-  required: true
-- name: app_secret
-  label: App Secret
-  type: password
-  secret: true
-  required: true
 - name: connection_mode
   label: 接入方式
   type: string
@@ -23,6 +14,24 @@ config_schema:
   options:
   - websocket
   - webhook
+  - lark_cli
+- name: app_id
+  label: App ID（WebSocket / Webhook 模式必填）
+  type: string
+  required: false
+- name: app_secret
+  label: App Secret（WebSocket / Webhook 模式必填）
+  type: password
+  secret: true
+  required: false
+- name: cli_profile
+  label: lark-cli Profile（lark_cli 模式必填）
+  type: string
+  required: false
+- name: cli_bin
+  label: lark-cli 路径（留空默认 PATH 中的 lark-cli）
+  type: string
+  required: false
 - name: domain
   label: 服务区域
   type: string

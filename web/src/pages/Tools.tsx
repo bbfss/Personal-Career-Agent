@@ -965,6 +965,7 @@ const OPTION_LABELS: Record<string, Record<string, string>> = {
     websocket: "长连接 WebSocket（推荐，无需公网）",
     stream: "Stream 长连接（推荐，无需公网）",
     webhook: "Webhook 回调",
+    lark_cli: "lark-cli 本机凭证托管（无需明文密钥）",
   },
   domain: { feishu: "飞书（国内版）", lark: "Lark（国际版）" },
 };
@@ -985,9 +986,18 @@ export function ChannelStatusBadge({ status }: { status: ChannelAccountStatus })
 function accessSummary(account: ChannelAccount) {
   if (account.login_state.account_label) return account.login_state.account_label;
   if (account.builtin) return "控制台内置";
-  const ident = String(account.config.app_id ?? account.config.client_id ?? "");
+  const ident = String(account.config.app_id ?? account.config.client_id ?? account.config.cli_profile ?? "");
   const mode = String(account.config.connection_mode ?? "");
-  const modeText = mode === "webhook" ? "Webhook" : mode === "stream" ? "Stream" : mode === "websocket" ? "长连接" : "";
+  const modeText =
+    mode === "webhook"
+      ? "Webhook"
+      : mode === "stream"
+        ? "Stream"
+        : mode === "websocket"
+          ? "长连接"
+          : mode === "lark_cli"
+            ? "lark-cli"
+            : "";
   return [modeText, ident].filter(Boolean).join(" · ");
 }
 

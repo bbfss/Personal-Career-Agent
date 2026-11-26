@@ -1,11 +1,12 @@
 """飞书（Feishu / Lark）渠道适配器插件。
 
 特性：
-1. 多账号完全隔离：每个账号拥有独立的 tenant_access_token 缓存、HTTP 客户端与独立事件循环的长连接线程，
-   无模块级全局状态，可同时登录并运行任意个飞书自建应用机器人。
-2. 双接入模式：
+1. 多账号完全隔离：每个账号拥有独立的凭证配置、HTTP 客户端与独立接收线程，
+   无模块级全局状态，所有凭证与 profile 均仅从运行期配置读取，不写死在源码中。
+2. 三种接入模式：
    - websocket（默认）：原生实现飞书 PBBP2 Protobuf 二进制帧协议 + /callback/ws/endpoint 握手 + 心跳 + 分片重组 + 自动重连，无需公网地址。
    - webhook：支持 url_verification 握手、AES-256-CBC 回调解密（Encrypt Key）、X-Lark-Signature SHA-256 验签与 Verification Token 校验。
+   - lark_cli：托管调用本机已登录的 lark-cli（event consume + OpenAPI / im +messages-send），密钥仅由 lark-cli 本机加密存储管理，无需明文保存 App Secret。
 3. 共享骑手会话支撑：入站完整提取 open_id / union_id / chat_id，同一骑手跨多个飞书应用账号时可凭 union_id 自动归并到同一会话。
 4. 全功能出站：支持纯文本、图片上传与发送、文件上传与发送、互动卡片定位消息（带高德地图导航链接）。
 """
@@ -18,13 +19,21 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:
+    import pwd
+except ImportError:  # Windows
+    pwd = None  # type: ignore[assignment]
 
 import httpx
 import websockets
@@ -333,11 +342,87 @@ def parse_feishu_message_content(msg_type: str, raw_content: str) -> tuple[str, 
     return f"[飞书消息:{msg_type}]", {"feishu_msg_type": msg_type}
 
 
+def parse_lark_cli_message_content(msg_type: str, raw_content: Any) -> tuple[str, dict[str, Any]]:
+    """解析 lark-cli event consume 输出的 content（预渲染纯文本或 JSON 字符串）。"""
+    if isinstance(raw_content, dict):
+        return parse_feishu_message_content(msg_type, json.dumps(raw_content, ensure_ascii=False))
+    raw = str(raw_content or "").strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return parse_feishu_message_content(msg_type, raw)
+
+    cleaned = MENTION_RE.sub("", raw).strip()
+    if cleaned:
+        if msg_type == "text":
+            return cleaned, {}
+        return cleaned, {"feishu_msg_type": msg_type}
+    if msg_type == "text":
+        return "", {}
+    fallback = {
+        "image": "[图片]",
+        "file": "[文件]",
+        "audio": "[语音消息]",
+        "location": "[位置]",
+    }
+    return fallback.get(msg_type, f"[飞书消息:{msg_type}]"), {"feishu_msg_type": msg_type}
+
+
+def _parse_cli_json(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else {}
+    except json.JSONDecodeError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(text[start : end + 1])
+            return obj if isinstance(obj, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _extract_cli_error(payload: dict[str, Any], fallback: str = "") -> str:
+    err = payload.get("error")
+    if isinstance(err, dict):
+        msg = str(err.get("message") or err.get("msg") or "").strip()
+        code = err.get("code")
+        if msg and code is not None:
+            return f"{msg} (code={code})"
+        if msg:
+            return msg
+    elif isinstance(err, str) and err.strip():
+        return err.strip()
+    msg = str(payload.get("msg") or payload.get("message") or "").strip()
+    return msg or fallback
+
+
+def _extract_cli_message_id(payload: dict[str, Any]) -> str:
+    data = payload.get("data")
+    if isinstance(data, dict):
+        direct = str(data.get("message_id") or "").strip()
+        if direct:
+            return direct
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            return str(nested.get("message_id") or "").strip()
+    return str(payload.get("message_id") or "").strip()
+
+
 # ---- 飞书多账号适配器实现 ----
 
 @register_channel_driver("feishu")
 class FeishuChannelAdapter(ChannelAdapter):
-    """飞书应用机器人渠道驱动：每个账号独立运行、凭证隔离、支持长连接与 Webhook。"""
+    """飞书应用机器人渠道驱动：每个账号独立运行、凭证隔离、支持长连接、Webhook 与 lark-cli 托管模式。"""
 
     driver_id = "feishu"
     channel_type = "feishu"
@@ -361,6 +446,9 @@ class FeishuChannelAdapter(ChannelAdapter):
         self._ws_thread: threading.Thread | None = None
         self._ws_loop: asyncio.AbstractEventLoop | None = None
         self._ws_conn: Any = None
+        self._cli_lock = threading.Lock()
+        self._cli_proc: subprocess.Popen[str] | None = None
+        self._cli_thread: threading.Thread | None = None
         self._chunk_cache: dict[str, dict[str, Any]] = {}
         self._http = httpx.Client(timeout=20.0)
 
@@ -377,7 +465,41 @@ class FeishuChannelAdapter(ChannelAdapter):
     @property
     def connection_mode(self) -> str:
         mode = str(self.config.get("connection_mode") or "websocket").strip().lower()
-        return mode if mode in ("websocket", "webhook") else "websocket"
+        return mode if mode in ("websocket", "webhook", "lark_cli") else "websocket"
+
+    @property
+    def cli_profile(self) -> str:
+        return str(self.config.get("cli_profile") or "").strip()
+
+    @property
+    def cli_bin(self) -> str:
+        return str(self.config.get("cli_bin") or "lark-cli").strip() or "lark-cli"
+
+    def _resolve_cli_bin(self) -> str | None:
+        raw = self.cli_bin
+        if Path(raw).is_file():
+            return raw
+        return shutil.which(raw)
+
+    @staticmethod
+    def _cli_env() -> dict[str, str]:
+        """构造 lark-cli 子进程环境变量；systemd 等未注入 HOME 时自动按当前用户补全，便于读取本机 ~/.lark-cli。"""
+        env = dict(os.environ)
+        if not env.get("HOME"):
+            home = ""
+            if pwd is not None and hasattr(os, "getuid"):
+                try:
+                    home = pwd.getpwuid(os.getuid()).pw_dir
+                except Exception:
+                    home = ""
+            if not home:
+                try:
+                    home = str(Path.home())
+                except Exception:
+                    home = ""
+            if home:
+                env["HOME"] = home
+        return env
 
     @property
     def encrypt_key(self) -> str:
@@ -398,11 +520,26 @@ class FeishuChannelAdapter(ChannelAdapter):
     # ---- 生命周期（单账号隔离） ----
 
     def start(self) -> None:
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self._stop_event.clear()
+        if self.connection_mode == "lark_cli":
+            if not self.cli_profile:
+                self.set_state("needs_auth", error="请配置 lark-cli Profile 名称（cli_profile）")
+                return
+            if not self._resolve_cli_bin():
+                self.set_state("error", error=f"未找到 lark-cli 可执行文件：{self.cli_bin}")
+                return
+            self.set_state("connecting", account_label=f"lark-cli · {self.cli_profile}")
+            self._cli_thread = threading.Thread(
+                target=self._run_lark_cli_thread,
+                name=f"feishu-cli-{self.account_id}",
+                daemon=True,
+            )
+            self._cli_thread.start()
+            return
         if not self.app_id or not self.app_secret:
             self.set_state("needs_auth", error="请配置 App ID 和 App Secret")
             return
-        self.session_dir.mkdir(parents=True, exist_ok=True)
-        self._stop_event.clear()
         if self.connection_mode == "webhook":
             self.set_state("connected", account_label=f"Webhook · {self.app_id}")
             return
@@ -416,6 +553,26 @@ class FeishuChannelAdapter(ChannelAdapter):
 
     def stop(self) -> None:
         self._stop_event.set()
+        with self._cli_lock:
+            proc = self._cli_proc
+        if proc is not None:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        cli_thread = self._cli_thread
+        if cli_thread is not None and cli_thread.is_alive() and cli_thread is not threading.current_thread():
+            cli_thread.join(timeout=3.5)
+        self._cli_thread = None
+        with self._cli_lock:
+            self._cli_proc = None
+
         loop = self._ws_loop
         conn = self._ws_conn
         if loop is not None and not loop.is_closed():
@@ -760,6 +917,266 @@ class FeishuChannelAdapter(ChannelAdapter):
         )
         return self.emit_inbound(inbound)
 
+    # ---- lark-cli 本机凭证托管模式（入站事件流 + 出站命令封装） ----
+
+    def _run_lark_cli_thread(self) -> None:
+        backoff = 1.0
+        while not self._stop_event.is_set():
+            exe = self._resolve_cli_bin()
+            if not exe:
+                self.set_state("error", error=f"未找到 lark-cli 可执行文件：{self.cli_bin}")
+                break
+            cmd = [
+                exe,
+                "event",
+                "consume",
+                "im.message.receive_v1",
+                "--profile",
+                self.cli_profile,
+                "--as",
+                "bot",
+            ]
+            started_at = time.monotonic()
+            proc: subprocess.Popen[str] | None = None
+            err_box: dict[str, Any] = {"ready": False, "last_error": "", "stderr_lines": []}
+            stderr_thread: threading.Thread | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=self._cli_env(),
+                )
+                with self._cli_lock:
+                    if self._stop_event.is_set():
+                        try:
+                            if proc.stdin and not proc.stdin.closed:
+                                proc.stdin.close()
+                        except Exception:
+                            pass
+                        proc.terminate()
+                        break
+                    self._cli_proc = proc
+
+                if proc.stderr is not None:
+                    stderr_thread = threading.Thread(
+                        target=self._read_cli_stderr,
+                        args=(proc.stderr, err_box),
+                        name=f"feishu-cli-err-{self.account_id}",
+                        daemon=True,
+                    )
+                    stderr_thread.start()
+
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        if self._stop_event.is_set():
+                            break
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            log.debug("忽略非 JSON lark-cli 输出（account_id=%s）：%s", self.account_id, line[:200])
+                            continue
+                        if not isinstance(data, dict):
+                            continue
+                        if data.get("ok") is False:
+                            err_msg = _extract_cli_error(data, "lark-cli 返回失败")
+                            err_box["last_error"] = err_msg
+                            log.warning("lark-cli 事件流返回错误（account_id=%s）：%s", self.account_id, err_msg)
+                            continue
+                        try:
+                            self._dispatch_lark_cli_event(data)
+                        except Exception:
+                            log.warning("处理 lark-cli 飞书消息失败（account_id=%s）", self.account_id, exc_info=True)
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    err_box["last_error"] = str(exc)
+                    log.warning("启动或监听 lark-cli 进程失败（account_id=%s）：%s", self.account_id, exc)
+            finally:
+                if proc is not None:
+                    try:
+                        if proc.stdin and not proc.stdin.closed:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=3.0)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                    else:
+                        try:
+                            proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                if stderr_thread is not None and stderr_thread.is_alive():
+                    stderr_thread.join(timeout=1.0)
+                with self._cli_lock:
+                    if self._cli_proc is proc:
+                        self._cli_proc = None
+
+            if self._stop_event.is_set():
+                break
+
+            if err_box["ready"] or (time.monotonic() - started_at) >= 15.0:
+                backoff = 1.0
+            rc = proc.returncode if proc is not None else -1
+            reason = self._summarize_cli_stderr(err_box, rc)
+            log.warning("飞书 lark-cli 连接断开（account_id=%s）：%s", self.account_id, reason)
+            self.set_state("error", error=reason)
+            if self._stop_event.wait(backoff):
+                break
+            backoff = min(60.0, backoff * 2)
+
+    @staticmethod
+    def _summarize_cli_stderr(err_box: dict[str, Any], returncode: int) -> str:
+        lines = err_box.get("stderr_lines") or []
+        if lines:
+            joined = "\n".join(lines)
+            parsed = _parse_cli_json(joined)
+            if parsed:
+                extracted = _extract_cli_error(parsed)
+                if extracted:
+                    return extracted
+        if err_box.get("last_error"):
+            return str(err_box["last_error"])
+        if lines:
+            return lines[-1]
+        return f"lark-cli 事件监听进程退出（code={returncode}）"
+
+    def _read_cli_stderr(self, stream: Any, err_box: dict[str, Any]) -> None:
+        lines: list[str] = err_box.setdefault("stderr_lines", [])
+        try:
+            for raw_line in stream:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                lower = line.lower()
+                if "[event] ready" in lower or "feishu-websocket: connected" in lower:
+                    err_box["ready"] = True
+                    if not self._stop_event.is_set():
+                        self.set_state("connected", account_label=f"lark-cli · {self.cli_profile}")
+                    continue
+                if "feishu-websocket: disconnected" in lower or "reconnecting" in lower:
+                    if not self._stop_event.is_set():
+                        self.set_state("connecting", account_label=f"lark-cli · {self.cli_profile}")
+                    continue
+                if line.startswith(("[event]", "[source]", "[notice]")):
+                    continue
+                lines.append(line)
+                if len(lines) > 80:
+                    del lines[:-80]
+                if line.startswith("{") and line.endswith("}"):
+                    parsed = _parse_cli_json(line)
+                    if parsed.get("ok") is False:
+                        err_box["last_error"] = _extract_cli_error(parsed, line)
+        except Exception:
+            pass
+
+    def _dispatch_lark_cli_event(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if "header" in payload and "event" in payload:
+            return self._dispatch_event_dict(payload)
+        event_type = str(payload.get("type") or "").strip()
+        if event_type and event_type != "im.message.receive_v1":
+            return {"ok": True, "ignored": event_type}
+
+        sender_type = str(payload.get("sender_type") or "").strip().lower()
+        if sender_type in ("app", "bot"):
+            return {"ok": True, "ignored": "self_app_message"}
+
+        open_id = str(payload.get("sender_id") or "").strip()
+        union_id = str(payload.get("union_id") or "").strip()
+        external_user_id = open_id or union_id
+        if not external_user_id:
+            return {"ok": True, "ignored": "missing_sender_id"}
+
+        message_id = str(payload.get("message_id") or payload.get("id") or "").strip()
+        event_id = str(payload.get("event_id") or "").strip()
+        dedup_id = message_id or event_id
+        chat_id = str(payload.get("chat_id") or "").strip()
+        chat_type = "direct" if str(payload.get("chat_type") or "p2p") == "p2p" else "group"
+        msg_type = str(payload.get("message_type") or "text").strip() or "text"
+        text, extra_meta = parse_lark_cli_message_content(msg_type, payload.get("content"))
+        if not text:
+            return {"ok": True, "ignored": "empty_text"}
+
+        ts_ms = payload.get("create_time") or payload.get("timestamp")
+        try:
+            timestamp = float(ts_ms) / 1000.0 if ts_ms else time.time()
+        except (TypeError, ValueError):
+            timestamp = time.time()
+
+        sender_name = str(payload.get("sender_name") or "").strip()
+        inbound = InboundEvent(
+            account_id=self.account_id,
+            driver=self.channel_type,
+            external_event_id=dedup_id,
+            external_user_id=external_user_id,
+            external_chat_id=chat_id or external_user_id,
+            text=text,
+            kind="text",
+            sender_name=sender_name,
+            phone="",
+            union_id=union_id,
+            chat_type=chat_type,
+            meta={
+                "feishu_message_id": message_id,
+                "feishu_chat_id": chat_id,
+                "feishu_open_id": open_id,
+                "feishu_union_id": union_id,
+                **extra_meta,
+            },
+            timestamp=timestamp,
+        )
+        return self.emit_inbound(inbound)
+
+    def _run_lark_cli_json(
+        self,
+        args: list[str],
+        *,
+        stdin_text: str | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.cli_profile:
+            raise ChannelDeliveryError("未配置 lark-cli Profile 名称（cli_profile）")
+        exe = self._resolve_cli_bin()
+        if not exe:
+            raise ChannelDeliveryError(f"未找到 lark-cli 可执行文件：{self.cli_bin}")
+        cmd = [exe, *args, "--profile", self.cli_profile, "--as", "bot"]
+        try:
+            res = subprocess.run(
+                cmd,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30.0,
+                cwd=cwd,
+                env=self._cli_env(),
+                check=False,
+            )
+        except Exception as exc:
+            raise ChannelDeliveryError(f"调用 lark-cli 失败：{exc}") from exc
+
+        payload = _parse_cli_json(res.stdout) or _parse_cli_json(res.stderr)
+        if res.returncode == 0 and payload.get("ok") is True:
+            return payload
+        fallback = (res.stderr or res.stdout or f"exit={res.returncode}").strip()
+        err_msg = _extract_cli_error(payload, fallback)
+        raise ChannelDeliveryError(f"lark-cli 发送失败：{err_msg}")
+
     # ---- 出站投递 ----
 
     @staticmethod
@@ -784,15 +1201,32 @@ class FeishuChannelAdapter(ChannelAdapter):
 
     def _send_im_message(self, target: dict[str, Any], msg_type: str, content: dict[str, Any]) -> DeliveryReceipt:
         receive_id_type, receive_id = self._receive_target(target)
+        body = {
+            "receive_id": receive_id,
+            "msg_type": msg_type,
+            "content": json.dumps(content, ensure_ascii=False),
+        }
+        if self.connection_mode == "lark_cli":
+            res = self._run_lark_cli_json(
+                [
+                    "api",
+                    "POST",
+                    "/open-apis/im/v1/messages",
+                    "--params",
+                    json.dumps({"receive_id_type": receive_id_type}, ensure_ascii=False),
+                    "--data",
+                    "-",
+                ],
+                stdin_text=json.dumps(body, ensure_ascii=False),
+            )
+            msg_id = _extract_cli_message_id(res)
+            return DeliveryReceipt(ok=True, external_msg_id=msg_id or None)
+
         res = self._request_api(
             "POST",
             "/open-apis/im/v1/messages",
             params={"receive_id_type": receive_id_type},
-            json_body={
-                "receive_id": receive_id,
-                "msg_type": msg_type,
-                "content": json.dumps(content, ensure_ascii=False),
-            },
+            json_body=body,
         )
         msg_id = str((res.get("data") or {}).get("message_id") or "")
         return DeliveryReceipt(ok=True, external_msg_id=msg_id or None)
@@ -805,7 +1239,24 @@ class FeishuChannelAdapter(ChannelAdapter):
         if not p.is_file():
             raise ChannelDeliveryError(f"待发送文件不存在：{p}")
         ext = p.suffix.lower()
-        if ext in IMAGE_EXTS:
+        if self.connection_mode == "lark_cli":
+            receive_id_type, receive_id = self._receive_target(target)
+            if receive_id_type == "chat_id":
+                target_args = ["--chat-id", receive_id]
+            elif receive_id_type == "open_id":
+                target_args = ["--user-id", receive_id]
+            else:
+                raise ChannelDeliveryError(
+                    f"lark_cli 模式发送文件/图片仅支持 chat_id 或 open_id，当前为：{receive_id_type}"
+                )
+            media_flag = "--image" if ext in IMAGE_EXTS else "--file"
+            res = self._run_lark_cli_json(
+                ["im", "+messages-send", *target_args, media_flag, p.name],
+                cwd=str(p.resolve().parent),
+            )
+            msg_id = _extract_cli_message_id(res)
+            receipt = DeliveryReceipt(ok=True, external_msg_id=msg_id or None)
+        elif ext in IMAGE_EXTS:
             with p.open("rb") as fh:
                 up = self._request_api(
                     "POST",

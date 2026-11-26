@@ -85,7 +85,7 @@ def test_example_plugins_and_visibility(client, workspace):
     assert "开发中" not in catalog["dingtalk"]["description"]
     assert "开发中" not in catalog["wechat-channel"]["description"]
     assert set(f["name"] for f in catalog["feishu"]["config_schema"]) == {
-        "app_id", "app_secret", "connection_mode", "domain", "encrypt_key", "verification_token",
+        "app_id", "app_secret", "connection_mode", "cli_profile", "cli_bin", "domain", "encrypt_key", "verification_token",
     }
     assert set(f["name"] for f in catalog["dingtalk"]["config_schema"]) == {
         "client_id", "client_secret", "robot_code", "connection_mode",

@@ -377,3 +377,173 @@ def test_feishu_websocket_pbbp2_ping_chunk_reassembly_and_ack(client):
 
     convs = client.get("/api/conversations", params={"account_id": "feishu-ws-1"}).json()
     assert len(convs) == 1 and convs[0]["last_text"] == "长连接分片消息测试"
+
+
+def test_feishu_lark_cli_mode_config_inbound_and_outbound(client, monkeypatch, tmp_path):
+    import subprocess
+    import plugins.feishu.adapter as feishu_mod
+
+    # 1) 未提供 cli_profile 时进入 needs_auth，不允许写死默认 profile
+    missing = client.post("/api/channels", json={
+        "driver": "feishu",
+        "id": "feishu-cli-missing",
+        "name": "未配 profile 的飞书",
+        "config": {"connection_mode": "lark_cli"},
+    })
+    assert missing.status_code == 200
+    assert missing.json()["status"] == "needs_auth"
+
+    # 2) 使用测试桩可执行文件验证 lark_cli 接入、扁平 NDJSON 入站与文本/文件/图片/定位出站
+    import threading
+    import time
+
+    fake_cli = tmp_path / "fake-lark-cli"
+    fake_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_cli.chmod(0o755)
+
+    class FakeConsumeProc:
+        def __init__(self) -> None:
+            self._done = threading.Event()
+            self.stdin = None
+            self.returncode = None
+            self.stdout = self._iter_stdout()
+            self.stderr = iter([
+                "[event] ready event_key=im.message.receive_v1\n",
+                "[source] feishu-websocket: connected\n",
+            ])
+
+        def _iter_stdout(self):
+            self._done.wait(timeout=5.0)
+            return
+            yield  # pragma: no cover
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+            self._done.set()
+
+        def wait(self, timeout=None):
+            self._done.wait(timeout=timeout)
+            self.returncode = 0
+            return 0
+
+    spawned_cmds: list[list[str]] = []
+
+    def fake_popen(cmd, **kwargs):
+        spawned_cmds.append(list(cmd))
+        return FakeConsumeProc()
+
+    cli_calls: list[dict[str, Any]] = []
+
+    def fake_run(cmd, *, input=None, cwd=None, **kwargs):
+        cli_calls.append({"cmd": list(cmd), "input": input, "cwd": cwd})
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=json.dumps({"ok": True, "data": {"message_id": f"om_cli_{len(cli_calls)}"}}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(feishu_mod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(feishu_mod.subprocess, "run", fake_run)
+
+    created = client.post("/api/channels", json={
+        "driver": "feishu",
+        "id": "feishu-cli-1",
+        "name": "飞书 · 测试机器人",
+        "config": {
+            "connection_mode": "lark_cli",
+            "cli_profile": "demo-profile",
+            "cli_bin": str(fake_cli),
+        },
+    })
+    assert created.status_code == 200, created.text
+    adapter = client.state.channels.live_adapter("feishu-cli-1")
+    assert adapter is not None
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and adapter.state().status != "connected":
+        time.sleep(0.02)
+    assert adapter.state().status == "connected"
+    assert spawned_cmds and "--profile" in spawned_cmds[0] and "demo-profile" in spawned_cmds[0]
+    assert "--as" in spawned_cmds[0] and "bot" in spawned_cmds[0]
+
+    # 3) 扁平 NDJSON 入站：忽略 bot 自身、剥离 @_user_1、使用 message_id 去重
+    bot_res = adapter._dispatch_lark_cli_event({
+        "type": "im.message.receive_v1",
+        "event_id": "ev-bot-1",
+        "message_id": "om_bot_1",
+        "chat_id": "oc_cli_chat_1",
+        "chat_type": "p2p",
+        "message_type": "text",
+        "content": "机器人回声",
+        "sender_id": "ou_bot_self",
+        "sender_type": "bot",
+        "create_time": "1700000000000",
+    })
+    assert bot_res.get("ignored") == "self_app_message"
+
+    inbound_ev = {
+        "type": "im.message.receive_v1",
+        "event_id": "ev-cli-1",
+        "message_id": "om_cli_in_1",
+        "chat_id": "oc_cli_chat_1",
+        "chat_type": "p2p",
+        "message_type": "text",
+        "content": "@_user_1 请问现在杭州还有骑手岗位吗？",
+        "sender_id": "ou_cli_user_1",
+        "sender_type": "user",
+        "create_time": "1700000001000",
+    }
+    r1 = adapter._dispatch_lark_cli_event(inbound_ev)
+    assert r1.get("ok") is True and r1.get("contact_id")
+    cid = r1["contact_id"]
+
+    # 相同 message_id 重复投递自动去重
+    r_dup = adapter._dispatch_lark_cli_event({**inbound_ev, "event_id": "ev-cli-retry-2"})
+    assert r_dup.get("duplicate") is True
+
+    msgs = [m for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "customer"]
+    assert [m["text"] for m in msgs] == ["请问现在杭州还有骑手岗位吗？"]
+
+    # 4) 出站纯文本、文件、图片、定位卡片均通过配置的 cli_profile 走 lark-cli
+    sent = client.post(f"/api/contacts/{cid}/messages", json={"text": "杭州各区都在招，您大概在哪个区？"}).json()
+    assert sent[0]["meta"]["account_id"] == "feishu-cli-1"
+    text_call = cli_calls[-1]
+    assert "api" in text_call["cmd"] and "/open-apis/im/v1/messages" in text_call["cmd"]
+    assert "demo-profile" in text_call["cmd"]
+    body = json.loads(text_call["input"])
+    assert body["receive_id"] == "oc_cli_chat_1" and body["msg_type"] == "text"
+
+    assert client.post(f"/api/contacts/{cid}/files", json={"path": "岗位说明.pdf"}).status_code == 200
+    file_call = cli_calls[-1]
+    assert "+messages-send" in file_call["cmd"] and "--file" in file_call["cmd"] and "岗位说明.pdf" in file_call["cmd"]
+    assert file_call["cwd"] and Path(file_call["cwd"]).name == "files"
+
+    assert client.post(f"/api/contacts/{cid}/files", json={"path": "站点图.png"}).status_code == 200
+    img_call = cli_calls[-1]
+    assert "+messages-send" in img_call["cmd"] and "--image" in img_call["cmd"] and "站点图.png" in img_call["cmd"]
+
+    jobs = client.get("/api/jobs").json()
+    job = next(j for j in jobs if j.get("location"))
+    loc = client.post(
+        "/api/tools/send_map_location",
+        json={"arguments": {"job_id": job["id"]}, "contact_id": cid},
+    ).json()
+    assert loc["ok"] is True
+    loc_call = cli_calls[-1]
+    loc_body = json.loads(loc_call["input"])
+    assert loc_body["msg_type"] == "interactive" and "打开地图导航" in loc_body["content"]
+
+    # 5) 多行 JSON stderr 摘要提取与缺失 HOME 时自动补全
+    err_box: dict[str, Any] = {"ready": False, "last_error": "", "stderr_lines": []}
+    adapter._read_cli_stderr(
+        iter(['{\n', '  "ok": false,\n', '  "error": {"message": "not configured"}\n', '}\n']),
+        err_box,
+    )
+    assert adapter._summarize_cli_stderr(err_box, 1) == "not configured"
+
+    monkeypatch.delenv("HOME", raising=False)
+    env = adapter._cli_env()
+    assert env.get("HOME")
