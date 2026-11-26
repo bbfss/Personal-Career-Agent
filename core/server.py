@@ -579,8 +579,13 @@ def create_app() -> FastAPI:
                 meta=event.meta,
             )
 
-        # 共享会话：保留原联系人历史与 AI 员工，只将当前活跃出站路由切到本次发消息的账号
+        # 共享会话：保留原联系人历史，将当前活跃出站路由切到本次发消息的账号；若该渠道已显式绑定某 AI 员工，同步路由给该员工
         S.store.update_conversation_route(cid, channel=channel_type, account_id=event.account_id)
+        claimed = S.staff.claimed_by(channel_type, event.account_id)
+        if claimed is not None:
+            cur_conv = S.store.conversation(cid)
+            if cur_conv and cur_conv.get("agent_id") != claimed["id"]:
+                S.store.assign(cid, claimed["id"])
         msg_meta: dict[str, Any] = {
             "channel": channel_type,
             "account_id": event.account_id,

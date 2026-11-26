@@ -207,15 +207,20 @@ class Staff:
         """会话所属员工（含引用人格版本的 persona + playbook）；不存在则用 default。"""
         return self.get(aid, full=True) or self.default(full=True)
 
-    def for_channel(self, channel: str | None, account_id: str | None = None) -> dict[str, Any]:
-        """按具体渠道账号 ID 优先匹配认领员工，其次按渠道驱动类型匹配，最后回落默认员工。"""
+    def claimed_by(self, channel: str | None, account_id: str | None = None) -> dict[str, Any] | None:
+        """返回显式认领该渠道账号（优先）或渠道类型的已启用员工；无人认领时返回 None。"""
         items = self.list()
         if account_id:
             by_account = next((a for a in items if a["enabled"] and account_id in a["channels"]), None)
             if by_account is not None:
                 return by_account
-        return next((a for a in items if a["enabled"] and channel in a["channels"]),
-                    next(a for a in items if a["default"]))
+        if channel:
+            return next((a for a in items if a["enabled"] and channel in a["channels"]), None)
+        return None
+
+    def for_channel(self, channel: str | None, account_id: str | None = None) -> dict[str, Any]:
+        """按具体渠道账号 ID 优先匹配认领员工，其次按渠道驱动类型匹配，最后回落默认员工。"""
+        return self.claimed_by(channel, account_id) or next(a for a in self.list() if a["default"])
 
     def examples_path(self, aid: str, version: str | None = None) -> Path | None:
         """返回员工所引用人格版本（或同一人格的 version）下的 examples.jsonl；不存在时返回 None。"""

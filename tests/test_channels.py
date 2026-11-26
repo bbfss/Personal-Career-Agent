@@ -434,7 +434,7 @@ def test_per_account_staff_routing_and_mid_turn_interruption(client):
     a_exact = client.post("/api/agents", json={"name": "指定账号专员", "channels": ["im-vip"]}).json()
 
     client.post("/api/channels/im-general/webhook", json={
-        "event_id": "st-1", "user_id": "u-gen", "sender_name": "普通骑手", "text": "咨询",
+        "event_id": "st-1", "user_id": "u-gen", "union_id": "u-route-test", "sender_name": "普通骑手", "text": "咨询",
     })
     client.post("/api/channels/im-vip/webhook", json={
         "event_id": "st-2", "user_id": "u-vip", "sender_name": "专享骑手", "text": "咨询",
@@ -444,6 +444,12 @@ def test_per_account_staff_routing_and_mid_turn_interruption(client):
     cid_vip = client.get("/api/conversations", params={"account_id": "im-vip"}).json()[0]["contact_id"]
     assert client.get(f"/api/contacts/{cid_gen}").json()["conversation"]["agent_id"] == a_type["id"]
     assert client.get(f"/api/contacts/{cid_vip}").json()["conversation"]["agent_id"] == a_exact["id"]
+
+    # 已存在骑手改从 im-vip（绑定给 a_exact）发消息时，共享同一会话且自动路由给认领该渠道的员工
+    client.post("/api/channels/im-vip/webhook", json={
+        "event_id": "st-3", "user_id": "u-gen-vip", "union_id": "u-route-test", "sender_name": "普通骑手", "text": "换号咨询",
+    })
+    assert client.get(f"/api/contacts/{cid_gen}").json()["conversation"]["agent_id"] == a_exact["id"]
 
     # 中途打断：第 1 条发出后 control_version 变化，第 2 条不得再做外部投递，已发出的第 1 条必须保留在 DB
     adapter = FakeIMAdapter.instances["im-vip"]
