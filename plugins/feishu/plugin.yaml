@@ -2,7 +2,7 @@ id: feishu
 name: 飞书
 icon: 🪽
 category: channel
-description: 飞书消息渠道。渠道接入开发中。
+description: 飞书消息渠道，支持多应用账号同时接入（长连接 WebSocket / Webhook 回调、文本/文件/图片/定位收发）。
 version: '1.0'
 kind: connector
 auth: api_key
@@ -16,4 +16,28 @@ config_schema:
   type: password
   secret: true
   required: true
+- name: connection_mode
+  label: 接入方式
+  type: string
+  required: false
+  options:
+  - websocket
+  - webhook
+- name: domain
+  label: 服务区域
+  type: string
+  required: false
+  options:
+  - feishu
+  - lark
+- name: encrypt_key
+  label: Encrypt Key（Webhook 加密密钥）
+  type: password
+  secret: true
+  required: false
+- name: verification_token
+  label: Verification Token（Webhook 校验令牌）
+  type: password
+  secret: true
+  required: false
 default_enabled: true

@@ -1,0 +1,878 @@
+"""飞书（Feishu / Lark）渠道适配器插件。
+
+特性：
+1. 多账号完全隔离：每个账号拥有独立的 tenant_access_token 缓存、HTTP 客户端与独立事件循环的长连接线程，
+   无模块级全局状态，可同时登录并运行任意个飞书自建应用机器人。
+2. 双接入模式：
+   - websocket（默认）：原生实现飞书 PBBP2 Protobuf 二进制帧协议 + /callback/ws/endpoint 握手 + 心跳 + 分片重组 + 自动重连，无需公网地址。
+   - webhook：支持 url_verification 握手、AES-256-CBC 回调解密（Encrypt Key）、X-Lark-Signature SHA-256 验签与 Verification Token 校验。
+3. 共享骑手会话支撑：入站完整提取 open_id / union_id / chat_id，同一骑手跨多个飞书应用账号时可凭 union_id 自动归并到同一会话。
+4. 全功能出站：支持纯文本、图片上传与发送、文件上传与发送、互动卡片定位消息（带高德地图导航链接）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import re
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+import websockets
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from core.channels_adapter import (
+    ChannelAdapter,
+    ChannelCapabilities,
+    ChannelDeliveryError,
+    DeliveryReceipt,
+    InboundEvent,
+    register_channel_driver,
+)
+
+log = logging.getLogger(__name__)
+
+FEISHU_DOMAINS = {
+    "feishu": "https://open.feishu.cn",
+    "lark": "https://open.larksuite.com",
+}
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff"}
+FILE_TYPE_MAP = {
+    ".opus": "opus",
+    ".mp4": "mp4",
+    ".pdf": "pdf",
+    ".doc": "doc",
+    ".docx": "doc",
+    ".xls": "xls",
+    ".xlsx": "xls",
+    ".ppt": "ppt",
+    ".pptx": "ppt",
+}
+
+MENTION_RE = re.compile(r"@_user_\d+\s*")
+
+# ---- 飞书长连接 PBBP2 Protobuf 编解码（零额外依赖、线程安全） ----
+
+FRAME_CONTROL = 0
+FRAME_DATA = 1
+
+
+@dataclass
+class Pbbp2Frame:
+    seq_id: int = 0
+    log_id: int = 0
+    service: int = 0
+    method: int = 0
+    headers: list[tuple[str, str]] = field(default_factory=list)
+    payload_encoding: str = ""
+    payload_type: str = ""
+    payload: bytes = b""
+    log_id_new: str = ""
+
+    def header_map(self) -> dict[str, str]:
+        return {k: v for k, v in self.headers}
+
+    def header(self, key: str, default: str = "") -> str:
+        for k, v in self.headers:
+            if k == key:
+                return v
+        return default
+
+
+def _encode_varint(value: int) -> bytes:
+    if value < 0:
+        value &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            break
+    return bytes(out)
+
+
+def _decode_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    length = len(buf)
+    while pos < length:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift > 64:
+            raise ValueError("protobuf varint overflow")
+    raise ValueError("truncated protobuf varint")
+
+
+def _encode_field_varint(field_num: int, value: int) -> bytes:
+    if not value:
+        return b""
+    return _encode_varint((field_num << 3) | 0) + _encode_varint(value)
+
+
+def _encode_field_bytes(field_num: int, value: bytes) -> bytes:
+    if not value:
+        return b""
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(value)) + value
+
+
+def _encode_header(key: str, value: str) -> bytes:
+    return _encode_field_bytes(1, key.encode("utf-8")) + _encode_field_bytes(2, value.encode("utf-8"))
+
+
+def _decode_header(buf: bytes) -> tuple[str, str]:
+    pos = 0
+    end = len(buf)
+    key = ""
+    val = ""
+    while pos < end:
+        tag, pos = _decode_varint(buf, pos)
+        field_num, wire = tag >> 3, tag & 7
+        if wire == 2:
+            size, pos = _decode_varint(buf, pos)
+            raw = buf[pos : pos + size]
+            pos += size
+            if field_num == 1:
+                key = raw.decode("utf-8", errors="replace")
+            elif field_num == 2:
+                val = raw.decode("utf-8", errors="replace")
+        elif wire == 0:
+            _, pos = _decode_varint(buf, pos)
+        elif wire == 1:
+            pos += 8
+        elif wire == 5:
+            pos += 4
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+    return key, val
+
+
+def encode_pbbp2_frame(frame: Pbbp2Frame) -> bytes:
+    parts = [
+        _encode_field_varint(1, frame.seq_id),
+        _encode_field_varint(2, frame.log_id),
+        _encode_field_varint(3, frame.service),
+        _encode_field_varint(4, frame.method),
+    ]
+    for k, v in frame.headers:
+        hb = _encode_header(k, v)
+        parts.append(_encode_varint((5 << 3) | 2) + _encode_varint(len(hb)) + hb)
+    if frame.payload_encoding:
+        parts.append(_encode_field_bytes(6, frame.payload_encoding.encode("utf-8")))
+    if frame.payload_type:
+        parts.append(_encode_field_bytes(7, frame.payload_type.encode("utf-8")))
+    if frame.payload:
+        parts.append(_encode_field_bytes(8, frame.payload))
+    if frame.log_id_new:
+        parts.append(_encode_field_bytes(9, frame.log_id_new.encode("utf-8")))
+    return b"".join(parts)
+
+
+def decode_pbbp2_frame(buf: bytes) -> Pbbp2Frame:
+    pos = 0
+    end = len(buf)
+    frame = Pbbp2Frame()
+    while pos < end:
+        tag, pos = _decode_varint(buf, pos)
+        field_num, wire = tag >> 3, tag & 7
+        if wire == 0:
+            val, pos = _decode_varint(buf, pos)
+            if field_num == 1:
+                frame.seq_id = val
+            elif field_num == 2:
+                frame.log_id = val
+            elif field_num == 3:
+                frame.service = val
+            elif field_num == 4:
+                frame.method = val
+        elif wire == 2:
+            size, pos = _decode_varint(buf, pos)
+            raw = buf[pos : pos + size]
+            pos += size
+            if field_num == 5:
+                frame.headers.append(_decode_header(raw))
+            elif field_num == 6:
+                frame.payload_encoding = raw.decode("utf-8", errors="replace")
+            elif field_num == 7:
+                frame.payload_type = raw.decode("utf-8", errors="replace")
+            elif field_num == 8:
+                frame.payload = raw
+            elif field_num == 9:
+                frame.log_id_new = raw.decode("utf-8", errors="replace")
+        elif wire == 1:
+            pos += 8
+        elif wire == 5:
+            pos += 4
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+    return frame
+
+
+# ---- Webhook 加解密与验签 ----
+
+def decrypt_feishu_payload(encrypt_b64: str, encrypt_key: str) -> dict[str, Any]:
+    """按飞书开放平台规范执行 AES-256-CBC 解密（key = sha256(encrypt_key)，前 16 字节为 IV）。"""
+    if not encrypt_key:
+        raise ValueError("收到加密回调但未配置 encrypt_key")
+    raw = base64.b64decode(encrypt_b64)
+    if len(raw) < 32:
+        raise ValueError("密文长度不合法")
+    key = hashlib.sha256(encrypt_key.encode("utf-8")).digest()
+    iv, ciphertext = raw[:16], raw[16:]
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    decryptor = cipher.decryptor()
+    padded = decryptor.update(ciphertext) + decryptor.finalize()
+    unpadder = sym_padding.PKCS7(128).unpadder()
+    plaintext = unpadder.update(padded) + unpadder.finalize()
+    return json.loads(plaintext.decode("utf-8"))
+
+
+def verify_feishu_signature(headers: dict[str, str], raw_body: bytes, encrypt_key: str) -> bool:
+    """校验 X-Lark-Signature = sha256(timestamp + nonce + encrypt_key + raw_body)。"""
+    sig = headers.get("x-lark-signature", "")
+    ts = headers.get("x-lark-request-timestamp", "")
+    nonce = headers.get("x-lark-request-nonce", "")
+    if not sig:
+        return True
+    if not encrypt_key:
+        return False
+    material = (ts + nonce + encrypt_key).encode("utf-8") + raw_body
+    expected = hashlib.sha256(material).hexdigest()
+    return hmac.compare_digest(expected, sig)
+
+
+def _extract_post_text(content: dict[str, Any]) -> str:
+    """提取飞书富文本（post）消息中的可读纯文本。"""
+    # 支持 {"zh_cn": {"title": ..., "content": [...]}} 或直接 {"title": ..., "content": [...]}
+    locale_block = content
+    if "content" not in content:
+        for key in ("zh_cn", "en_us", "ja_jp"):
+            if isinstance(content.get(key), dict):
+                locale_block = content[key]
+                break
+        else:
+            for val in content.values():
+                if isinstance(val, dict) and "content" in val:
+                    locale_block = val
+                    break
+    lines: list[str] = []
+    title = str(locale_block.get("title") or "").strip()
+    if title:
+        lines.append(title)
+    for row in locale_block.get("content") or []:
+        if not isinstance(row, list):
+            continue
+        segs: list[str] = []
+        for elem in row:
+            if not isinstance(elem, dict):
+                continue
+            tag = elem.get("tag")
+            if tag in ("text", "a"):
+                txt = str(elem.get("text") or "")
+                if txt:
+                    segs.append(txt)
+            elif tag == "at":
+                name = str(elem.get("user_name") or "").strip()
+                if name:
+                    segs.append(f"@{name}")
+            elif tag == "img":
+                segs.append("[图片]")
+        line = "".join(segs).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def parse_feishu_message_content(msg_type: str, raw_content: str) -> tuple[str, dict[str, Any]]:
+    """将飞书 message.content JSON 解析为可读文本与结构化元信息。"""
+    try:
+        parsed = json.loads(raw_content) if isinstance(raw_content, str) and raw_content.strip() else {}
+    except json.JSONDecodeError:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    if msg_type == "text":
+        text = MENTION_RE.sub("", str(parsed.get("text") or "")).strip()
+        return text, {}
+    if msg_type == "post":
+        return _extract_post_text(parsed), {"feishu_msg_type": "post"}
+    if msg_type == "image":
+        key = str(parsed.get("image_key") or "")
+        return "[图片]", {"feishu_msg_type": "image", "image_key": key}
+    if msg_type == "file":
+        fname = str(parsed.get("file_name") or "未命名文件")
+        fkey = str(parsed.get("file_key") or "")
+        return f"[文件] {fname}", {"feishu_msg_type": "file", "file_name": fname, "file_key": fkey}
+    if msg_type == "audio":
+        return "[语音消息]", {"feishu_msg_type": "audio", "file_key": str(parsed.get("file_key") or "")}
+    if msg_type == "location":
+        name = str(parsed.get("name") or "").strip()
+        return f"[位置] {name}" if name else "[位置]", {
+            "feishu_msg_type": "location",
+            "longitude": parsed.get("longitude"),
+            "latitude": parsed.get("latitude"),
+        }
+    return f"[飞书消息:{msg_type}]", {"feishu_msg_type": msg_type}
+
+
+# ---- 飞书多账号适配器实现 ----
+
+@register_channel_driver("feishu")
+class FeishuChannelAdapter(ChannelAdapter):
+    """飞书应用机器人渠道驱动：每个账号独立运行、凭证隔离、支持长连接与 Webhook。"""
+
+    driver_id = "feishu"
+    channel_type = "feishu"
+    capabilities_spec = ChannelCapabilities(
+        text=True,
+        file=True,
+        image=True,
+        location=True,
+        webhook=True,
+        long_connection=True,
+        qr_login=False,
+        group_chat=True,
+    )
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._token_lock = threading.Lock()
+        self._tenant_token: str = ""
+        self._token_expires_at: float = 0.0
+        self._stop_event = threading.Event()
+        self._ws_thread: threading.Thread | None = None
+        self._ws_loop: asyncio.AbstractEventLoop | None = None
+        self._ws_conn: Any = None
+        self._chunk_cache: dict[str, dict[str, Any]] = {}
+        self._http = httpx.Client(timeout=20.0)
+
+    # ---- 配置读取 ----
+
+    @property
+    def app_id(self) -> str:
+        return str(self.config.get("app_id") or "").strip()
+
+    @property
+    def app_secret(self) -> str:
+        return str(self.config.get("app_secret") or "").strip()
+
+    @property
+    def connection_mode(self) -> str:
+        mode = str(self.config.get("connection_mode") or "websocket").strip().lower()
+        return mode if mode in ("websocket", "webhook") else "websocket"
+
+    @property
+    def encrypt_key(self) -> str:
+        return str(self.config.get("encrypt_key") or "").strip()
+
+    @property
+    def verification_token(self) -> str:
+        return str(self.config.get("verification_token") or "").strip()
+
+    @property
+    def api_base(self) -> str:
+        custom = str(self.config.get("api_base") or "").strip().rstrip("/")
+        if custom:
+            return custom
+        domain = str(self.config.get("domain") or "feishu").strip().lower()
+        return FEISHU_DOMAINS.get(domain, FEISHU_DOMAINS["feishu"])
+
+    # ---- 生命周期（单账号隔离） ----
+
+    def start(self) -> None:
+        if not self.app_id or not self.app_secret:
+            self.set_state("needs_auth", error="请配置 App ID 和 App Secret")
+            return
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self._stop_event.clear()
+        if self.connection_mode == "webhook":
+            self.set_state("connected", account_label=f"Webhook · {self.app_id}")
+            return
+        self.set_state("connecting", account_label=f"长连接 · {self.app_id}")
+        self._ws_thread = threading.Thread(
+            target=self._run_ws_thread,
+            name=f"feishu-ws-{self.account_id}",
+            daemon=True,
+        )
+        self._ws_thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        loop = self._ws_loop
+        conn = self._ws_conn
+        if loop is not None and not loop.is_closed():
+            if conn is not None:
+                try:
+                    asyncio.run_coroutine_threadsafe(conn.close(), loop)
+                except Exception:
+                    pass
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        thread = self._ws_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
+        self._ws_thread = None
+        self._ws_conn = None
+        self._ws_loop = None
+        with self._token_lock:
+            self._tenant_token = ""
+            self._token_expires_at = 0.0
+        try:
+            self._http.close()
+        except Exception:
+            pass
+        self._http = httpx.Client(timeout=20.0)
+        self.set_state("disconnected")
+
+    # ---- 账号独立 Token 管理 ----
+
+    def get_tenant_access_token(self, *, force_refresh: bool = False) -> str:
+        with self._token_lock:
+            now = time.time()
+            if not force_refresh and self._tenant_token and now < self._token_expires_at:
+                return self._tenant_token
+            url = f"{self.api_base}/open-apis/auth/v3/tenant_access_token/internal"
+            try:
+                resp = self._http.post(
+                    url,
+                    json={"app_id": self.app_id, "app_secret": self.app_secret},
+                )
+                data = resp.json()
+            except Exception as exc:
+                raise ChannelDeliveryError(f"获取飞书 tenant_access_token 失败：{exc}") from exc
+            if resp.status_code != 200 or data.get("code") != 0:
+                msg = data.get("msg") or f"HTTP {resp.status_code}"
+                raise ChannelDeliveryError(f"飞书鉴权失败（code={data.get('code')}）：{msg}")
+            token = str(data.get("tenant_access_token") or "")
+            expire = int(data.get("expire") or 7200)
+            if not token:
+                raise ChannelDeliveryError("飞书鉴权未返回 tenant_access_token")
+            self._tenant_token = token
+            self._token_expires_at = now + max(60, expire - 120)
+            return token
+
+    def _request_api(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        files: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """调用飞书开放平台接口并在 token 失效时自动刷新重试一次。"""
+        url = f"{self.api_base}{path}"
+        for attempt in range(2):
+            token = self.get_tenant_access_token(force_refresh=(attempt > 0))
+            headers = {"Authorization": f"Bearer {token}"}
+            try:
+                resp = self._http.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                    data=data,
+                    files=files,
+                )
+                payload = resp.json()
+            except Exception as exc:
+                raise ChannelDeliveryError(f"飞书接口请求失败（{path}）：{exc}") from exc
+            code = payload.get("code")
+            if resp.status_code == 200 and code == 0:
+                return payload
+            if attempt == 0 and code in (99991661, 99991663, 99991668):
+                continue
+            msg = payload.get("msg") or f"HTTP {resp.status_code}"
+            raise ChannelDeliveryError(f"飞书接口返回错误（code={code}）：{msg}")
+        raise ChannelDeliveryError(f"飞书接口重试失败：{path}")
+
+    # ---- WebSocket 长连接客户端（独立事件循环 + PBBP2 帧协议） ----
+
+    def _fetch_ws_endpoint(self) -> tuple[str, dict[str, Any]]:
+        url = f"{self.api_base}/callback/ws/endpoint"
+        resp = self._http.post(
+            url,
+            headers={"locale": "zh"},
+            json={"AppID": self.app_id, "AppSecret": self.app_secret},
+        )
+        data = resp.json()
+        if resp.status_code != 200 or data.get("code") != 0:
+            msg = data.get("msg") or f"HTTP {resp.status_code}"
+            raise RuntimeError(f"获取飞书长连接地址失败（code={data.get('code')}）：{msg}")
+        inner = data.get("data") or {}
+        ws_url = str(inner.get("URL") or "").strip()
+        if not ws_url:
+            raise RuntimeError("飞书未返回长连接 URL")
+        return ws_url, dict(inner.get("ClientConfig") or {})
+
+    def _run_ws_thread(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._ws_loop = loop
+        try:
+            loop.run_until_complete(self._ws_forever())
+        except Exception:
+            if not self._stop_event.is_set():
+                log.warning("飞书长连接线程异常退出（account_id=%s）", self.account_id, exc_info=True)
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except Exception:
+                pass
+            loop.close()
+
+    async def _ws_forever(self) -> None:
+        backoff = 1.0
+        while not self._stop_event.is_set():
+            try:
+                ws_url, client_cfg = await asyncio.to_thread(self._fetch_ws_endpoint)
+                parsed = urllib.parse.urlsplit(ws_url)
+                qs = urllib.parse.parse_qs(parsed.query)
+                service_id = int((qs.get("service_id") or ["0"])[0])
+                ping_interval = max(15, int(client_cfg.get("PingInterval") or 120))
+                async with websockets.connect(ws_url, ping_interval=None, max_size=16 * 1024 * 1024) as conn:
+                    self._ws_conn = conn
+                    backoff = 1.0
+                    self.set_state("connected", account_label=f"长连接 · {self.app_id}")
+                    ping_task = asyncio.create_task(self._ws_ping_loop(conn, service_id, ping_interval))
+                    try:
+                        async for raw in conn:
+                            if self._stop_event.is_set():
+                                break
+                            if isinstance(raw, bytes):
+                                await self._handle_pbbp2_binary(conn, raw)
+                    finally:
+                        ping_task.cancel()
+                        self._ws_conn = None
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    break
+                log.warning("飞书长连接断开（account_id=%s）：%s", self.account_id, exc)
+                self.set_state("error", error=str(exc))
+                # 可中断退避等待
+                deadline = time.monotonic() + backoff
+                while not self._stop_event.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(min(0.25, deadline - time.monotonic()))
+                backoff = min(60.0, backoff * 2)
+
+    async def _ws_ping_loop(self, conn: Any, service_id: int, interval: int) -> None:
+        while not self._stop_event.is_set():
+            await asyncio.sleep(interval)
+            if self._stop_event.is_set():
+                break
+            ping = Pbbp2Frame(
+                service=service_id,
+                method=FRAME_CONTROL,
+                headers=[("type", "ping")],
+            )
+            await conn.send(encode_pbbp2_frame(ping))
+
+    def _reassemble_payload(self, frame: Pbbp2Frame) -> bytes | None:
+        h = frame.header_map()
+        total = int(h.get("sum") or "1")
+        if total <= 1:
+            return frame.payload
+        msg_id = h.get("message_id") or ""
+        seq = int(h.get("seq") or "0")
+        if not msg_id:
+            return frame.payload
+        now = time.time()
+        # 清理 60 秒前的陈旧分片，防止内存增长
+        stale = [k for k, v in self._chunk_cache.items() if now - v["ts"] > 60]
+        for k in stale:
+            self._chunk_cache.pop(k, None)
+        entry = self._chunk_cache.setdefault(msg_id, {"total": total, "parts": {}, "ts": now})
+        entry["parts"][seq] = frame.payload
+        if len(entry["parts"]) < entry["total"]:
+            return None
+        self._chunk_cache.pop(msg_id, None)
+        return b"".join(entry["parts"][i] for i in range(entry["total"]) if i in entry["parts"])
+
+    async def _handle_pbbp2_binary(self, conn: Any, raw: bytes) -> None:
+        frame = decode_pbbp2_frame(raw)
+        frame_type = frame.header("type")
+        if frame.method == FRAME_CONTROL:
+            if frame_type == "ping":
+                pong = Pbbp2Frame(
+                    seq_id=frame.seq_id,
+                    log_id=frame.log_id,
+                    service=frame.service,
+                    method=FRAME_CONTROL,
+                    headers=[("type", "pong")],
+                )
+                await conn.send(encode_pbbp2_frame(pong))
+            return
+
+        if frame.method != FRAME_DATA:
+            return
+
+        payload_bytes = self._reassemble_payload(frame)
+        if payload_bytes is None:
+            return
+
+        t0 = time.monotonic()
+        status_code = 200
+        try:
+            event_dict = json.loads(payload_bytes.decode("utf-8"))
+            if frame_type in ("event", ""):
+                await asyncio.to_thread(self._dispatch_event_dict, event_dict)
+        except Exception:
+            log.warning("处理飞书长连接事件失败（account_id=%s）", self.account_id, exc_info=True)
+            status_code = 500
+
+        biz_rt = str(int((time.monotonic() - t0) * 1000))
+        ack_headers = list(frame.headers) + [("biz_rt", biz_rt)]
+        ack = Pbbp2Frame(
+            seq_id=frame.seq_id,
+            log_id=frame.log_id,
+            service=frame.service,
+            method=FRAME_DATA,
+            headers=ack_headers,
+            payload=json.dumps({"code": status_code}).encode("utf-8"),
+        )
+        await conn.send(encode_pbbp2_frame(ack))
+
+    # ---- Webhook 回调处理 ----
+
+    def handle_webhook(
+        self,
+        headers: dict[str, str],
+        body: bytes,
+        query: dict[str, str],
+        method: str = "POST",
+    ) -> dict[str, Any]:
+        if method.upper() != "POST":
+            return {"status_code": 200, "body": {"ok": True, "account_id": self.account_id}}
+        if self.encrypt_key and not verify_feishu_signature(headers, body, self.encrypt_key):
+            return {"status_code": 403, "body": {"error": "飞书回调签名校验失败"}}
+        try:
+            payload = json.loads(body.decode("utf-8") or "{}")
+        except json.JSONDecodeError:
+            return {"status_code": 400, "body": {"error": "回调 JSON 格式错误"}}
+        if isinstance(payload, dict) and payload.get("encrypt"):
+            try:
+                payload = decrypt_feishu_payload(str(payload["encrypt"]), self.encrypt_key)
+            except Exception as exc:
+                return {"status_code": 400, "body": {"error": f"回调解密失败：{exc}"}}
+        if not isinstance(payload, dict):
+            return {"status_code": 400, "body": {"error": "回调载荷必须为对象"}}
+
+        # Token 校验（支持 v1 顶层 token 与 v2 header.token）
+        if self.verification_token:
+            incoming_token = str(payload.get("token") or (payload.get("header") or {}).get("token") or "")
+            if not hmac.compare_digest(incoming_token, self.verification_token):
+                return {"status_code": 403, "body": {"error": "Verification Token 不匹配"}}
+
+        if payload.get("type") == "url_verification":
+            return {"challenge": payload.get("challenge", "")}
+
+        result = self._dispatch_event_dict(payload)
+        return {"code": 0, **result}
+
+    # ---- 事件归一化与入站分发 ----
+
+    def _dispatch_event_dict(self, payload: dict[str, Any]) -> dict[str, Any]:
+        header = payload.get("header") or {}
+        event_type = str(header.get("event_type") or "")
+        if event_type != "im.message.receive_v1":
+            return {"ok": True, "ignored": event_type or "non_message"}
+
+        ev = payload.get("event") or {}
+        sender = ev.get("sender") or {}
+        if str(sender.get("sender_type") or "").lower() == "app":
+            return {"ok": True, "ignored": "self_app_message"}
+
+        sender_id = sender.get("sender_id") or {}
+        open_id = str(sender_id.get("open_id") or "").strip()
+        union_id = str(sender_id.get("union_id") or "").strip()
+        user_id = str(sender_id.get("user_id") or "").strip()
+        external_user_id = open_id or union_id or user_id
+        if not external_user_id:
+            return {"ok": True, "ignored": "missing_sender_id"}
+
+        msg = ev.get("message") or {}
+        message_id = str(msg.get("message_id") or "").strip()
+        event_id = str(header.get("event_id") or message_id or "").strip()
+        chat_id = str(msg.get("chat_id") or "").strip()
+        chat_type = "direct" if str(msg.get("chat_type") or "p2p") == "p2p" else "group"
+        msg_type = str(msg.get("message_type") or "text")
+        text, extra_meta = parse_feishu_message_content(msg_type, str(msg.get("content") or ""))
+        if not text:
+            return {"ok": True, "ignored": "empty_text"}
+
+        ts_ms = msg.get("create_time") or header.get("create_time")
+        try:
+            timestamp = float(ts_ms) / 1000.0 if ts_ms else time.time()
+        except (TypeError, ValueError):
+            timestamp = time.time()
+
+        sender_name = str(sender.get("sender_name") or "").strip()
+        phone = str(sender.get("mobile") or "").strip()
+
+        inbound = InboundEvent(
+            account_id=self.account_id,
+            driver=self.channel_type,
+            external_event_id=event_id,
+            external_user_id=external_user_id,
+            external_chat_id=chat_id or external_user_id,
+            text=text,
+            kind="text",
+            sender_name=sender_name,
+            phone=phone,
+            union_id=union_id,
+            chat_type=chat_type,
+            meta={
+                "feishu_message_id": message_id,
+                "feishu_chat_id": chat_id,
+                "feishu_open_id": open_id,
+                "feishu_union_id": union_id,
+                **extra_meta,
+            },
+            timestamp=timestamp,
+        )
+        return self.emit_inbound(inbound)
+
+    # ---- 出站投递 ----
+
+    @staticmethod
+    def _receive_target(target: dict[str, Any]) -> tuple[str, str]:
+        chat_id = str(target.get("external_chat_id") or "").strip()
+        user_id = str(target.get("external_user_id") or "").strip()
+        if chat_id.startswith("oc_"):
+            return "chat_id", chat_id
+        if chat_id.startswith("ou_"):
+            return "open_id", chat_id
+        if chat_id.startswith("on_"):
+            return "union_id", chat_id
+        if user_id.startswith("ou_"):
+            return "open_id", user_id
+        if user_id.startswith("on_"):
+            return "union_id", user_id
+        if chat_id:
+            return "chat_id", chat_id
+        if user_id:
+            return "open_id", user_id
+        raise ChannelDeliveryError("缺少飞书接收目标（chat_id / open_id）")
+
+    def _send_im_message(self, target: dict[str, Any], msg_type: str, content: dict[str, Any]) -> DeliveryReceipt:
+        receive_id_type, receive_id = self._receive_target(target)
+        res = self._request_api(
+            "POST",
+            "/open-apis/im/v1/messages",
+            params={"receive_id_type": receive_id_type},
+            json_body={
+                "receive_id": receive_id,
+                "msg_type": msg_type,
+                "content": json.dumps(content, ensure_ascii=False),
+            },
+        )
+        msg_id = str((res.get("data") or {}).get("message_id") or "")
+        return DeliveryReceipt(ok=True, external_msg_id=msg_id or None)
+
+    def deliver_text(self, target: dict[str, Any], text: str) -> DeliveryReceipt:
+        return self._send_im_message(target, "text", {"text": str(text)})
+
+    def deliver_file(self, target: dict[str, Any], file_path: Path, caption: str = "") -> DeliveryReceipt:
+        p = Path(file_path)
+        if not p.is_file():
+            raise ChannelDeliveryError(f"待发送文件不存在：{p}")
+        ext = p.suffix.lower()
+        if ext in IMAGE_EXTS:
+            with p.open("rb") as fh:
+                up = self._request_api(
+                    "POST",
+                    "/open-apis/im/v1/images",
+                    data={"image_type": "message"},
+                    files={"image": (p.name, fh, "application/octet-stream")},
+                )
+            image_key = str((up.get("data") or {}).get("image_key") or "")
+            if not image_key:
+                raise ChannelDeliveryError("飞书图片上传未返回 image_key")
+            receipt = self._send_im_message(target, "image", {"image_key": image_key})
+        else:
+            file_type = FILE_TYPE_MAP.get(ext, "stream")
+            with p.open("rb") as fh:
+                up = self._request_api(
+                    "POST",
+                    "/open-apis/im/v1/files",
+                    data={"file_type": file_type, "file_name": p.name},
+                    files={"file": (p.name, fh, "application/octet-stream")},
+                )
+            file_key = str((up.get("data") or {}).get("file_key") or "")
+            if not file_key:
+                raise ChannelDeliveryError("飞书文件上传未返回 file_key")
+            receipt = self._send_im_message(target, "file", {"file_key": file_key})
+        clean_caption = (caption or "").strip()
+        if clean_caption and clean_caption != p.name:
+            self.deliver_text(target, clean_caption)
+        return receipt
+
+    def deliver_location(
+        self,
+        target: dict[str, Any],
+        *,
+        title: str,
+        address: str,
+        longitude: float,
+        latitude: float,
+        map_url: str,
+    ) -> DeliveryReceipt:
+        card = {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "title": {"tag": "plain_text", "content": f"📍 {title or '位置信息'}"},
+                "template": "blue",
+            },
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": f"**地址**：{address or '未填写'}\n**坐标**：`{longitude}, {latitude}`",
+                },
+                *(
+                    [
+                        {
+                            "tag": "action",
+                            "actions": [
+                                {
+                                    "tag": "button",
+                                    "text": {"tag": "plain_text", "content": "打开地图导航"},
+                                    "type": "primary",
+                                    "url": map_url,
+                                }
+                            ],
+                        }
+                    ]
+                    if map_url
+                    else []
+                ),
+            ],
+        }
+        return self._send_im_message(target, "interactive", card)

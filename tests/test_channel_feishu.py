@@ -1,0 +1,379 @@
+import asyncio
+import base64
+import hashlib
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import padding as sym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from fastapi.testclient import TestClient
+
+from core.server import create_app
+from plugins.feishu.adapter import (
+    FRAME_CONTROL,
+    FRAME_DATA,
+    Pbbp2Frame,
+    decode_pbbp2_frame,
+    encode_pbbp2_frame,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _encrypt_feishu(payload: dict[str, Any], encrypt_key: str, iv: bytes = b"0123456789abcdef") -> str:
+    key = hashlib.sha256(encrypt_key.encode("utf-8")).digest()
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(raw) + padder.finalize()
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    enc = cipher.encryptor()
+    ct = enc.update(padded) + enc.finalize()
+    return base64.b64encode(iv + ct).decode("ascii")
+
+
+def _sign_feishu(raw_body: bytes, encrypt_key: str, ts: str = "1700000000", nonce: str = "nonce123") -> dict[str, str]:
+    sig = hashlib.sha256((ts + nonce + encrypt_key).encode("utf-8") + raw_body).hexdigest()
+    return {
+        "X-Lark-Request-Timestamp": ts,
+        "X-Lark-Request-Nonce": nonce,
+        "X-Lark-Signature": sig,
+    }
+
+
+def _feishu_msg_event(
+    *,
+    event_id: str,
+    message_id: str,
+    open_id: str,
+    union_id: str,
+    chat_id: str,
+    text: str,
+    token: str = "",
+    msg_type: str = "text",
+    content_obj: dict[str, Any] | None = None,
+    sender_type: str = "user",
+) -> dict[str, Any]:
+    return {
+        "schema": "2.0",
+        "header": {
+            "event_id": event_id,
+            "event_type": "im.message.receive_v1",
+            "create_time": "1700000000000",
+            "token": token,
+        },
+        "event": {
+            "sender": {
+                "sender_id": {
+                    "open_id": open_id,
+                    "union_id": union_id,
+                },
+                "sender_type": sender_type,
+            },
+            "message": {
+                "message_id": message_id,
+                "chat_id": chat_id,
+                "chat_type": "p2p",
+                "message_type": msg_type,
+                "content": json.dumps(content_obj if content_obj is not None else {"text": text}, ensure_ascii=False),
+            },
+        },
+    }
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    ws = tmp_path / "workspace"
+    shutil.copytree(ROOT / "examples" / "workspace", ws)
+    (ws / "files").mkdir(exist_ok=True)
+    (ws / "files" / "岗位说明.pdf").write_bytes(b"%PDF-1.4 demo")
+    (ws / "files" / "站点图.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    monkeypatch.setenv("PCA_WORKSPACE", str(ws))
+    monkeypatch.setenv("PCA_DB", str(tmp_path / "data" / "console.db"))
+    monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
+    monkeypatch.setenv("PCA_INBOUND_DEBOUNCE", "0")
+    for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "PCA_SECRETS"):
+        monkeypatch.delenv(k, raising=False)
+    app = create_app()
+    with TestClient(app) as c:
+        c.state = app.state.pca
+        yield c
+
+
+def _attach_mock_feishu_http(adapter, calls: list[dict], token_value: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        auth = request.headers.get("authorization", "")
+        calls.append({
+            "account": adapter.account_id,
+            "method": request.method,
+            "path": path,
+            "query": dict(request.url.params),
+            "auth": auth,
+            "body": request.content,
+        })
+        if path == "/open-apis/auth/v3/tenant_access_token/internal":
+            body = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={
+                "code": 0,
+                "msg": "ok",
+                "tenant_access_token": f"{token_value}:{body['app_id']}",
+                "expire": 7200,
+            })
+        if path == "/open-apis/im/v1/messages":
+            return httpx.Response(200, json={"code": 0, "msg": "ok", "data": {"message_id": f"om_{adapter.account_id}_{len(calls)}"}})
+        if path == "/open-apis/im/v1/files":
+            return httpx.Response(200, json={"code": 0, "msg": "ok", "data": {"file_key": f"file_v2_{adapter.account_id}"}})
+        if path == "/open-apis/im/v1/images":
+            return httpx.Response(200, json={"code": 0, "msg": "ok", "data": {"image_key": f"img_v2_{adapter.account_id}"}})
+        return httpx.Response(404, json={"code": 404, "msg": "not found"})
+
+    adapter._http.close()
+    adapter._http = httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_feishu_driver_discovery_and_pbbp2_codec():
+    orig = Pbbp2Frame(
+        seq_id=42,
+        log_id=9001,
+        service=1001,
+        method=FRAME_DATA,
+        headers=[("type", "event"), ("message_id", "m-1"), ("sum", "1"), ("seq", "0")],
+        payload_encoding="none",
+        payload_type="application/json",
+        payload=b'{"hello":"feishu"}',
+        log_id_new="log-abc",
+    )
+    encoded = encode_pbbp2_frame(orig)
+    decoded = decode_pbbp2_frame(encoded)
+    assert decoded == orig
+    assert decoded.header("type") == "event"
+
+
+def test_feishu_multi_account_webhook_encryption_shared_rider_and_outbound(client):
+    drivers = {d["id"]: d for d in client.get("/api/channel-drivers").json()}
+    assert drivers["feishu"]["implemented"] is True
+    assert drivers["feishu"]["capabilities"]["webhook"] is True
+    assert drivers["feishu"]["capabilities"]["long_connection"] is True
+
+    # 同时创建两个独立飞书应用账号（不同 app_id / app_secret / encrypt_key / verification_token）
+    for body in (
+        {
+            "driver": "feishu",
+            "id": "feishu-hz",
+            "name": "飞书-杭州招聘",
+            "config": {
+                "app_id": "cli_hz_001",
+                "app_secret": "sec_hz_001",
+                "connection_mode": "webhook",
+                "encrypt_key": "enc-key-hz",
+                "verification_token": "tok-hz",
+            },
+        },
+        {
+            "driver": "feishu",
+            "id": "feishu-sh",
+            "name": "飞书-上海招聘",
+            "config": {
+                "app_id": "cli_sh_002",
+                "app_secret": "sec_sh_002",
+                "connection_mode": "webhook",
+                "encrypt_key": "enc-key-sh",
+                "verification_token": "tok-sh",
+            },
+        },
+    ):
+        res = client.post("/api/channels", json=body)
+        assert res.status_code == 200, res.text
+        assert res.json()["status"] == "connected"
+
+    api_calls: list[dict] = []
+    ad_hz = client.state.channels.live_adapter("feishu-hz")
+    ad_sh = client.state.channels.live_adapter("feishu-sh")
+    assert ad_hz is not None and ad_sh is not None and ad_hz is not ad_sh
+    _attach_mock_feishu_http(ad_hz, api_calls, "t_hz")
+    _attach_mock_feishu_http(ad_sh, api_calls, "t_sh")
+
+    # 1) URL verification（含 AES-256-CBC 加密 + SHA-256 验签）
+    challenge_plain = {"type": "url_verification", "token": "tok-hz", "challenge": "chal-999"}
+    enc_body = json.dumps({"encrypt": _encrypt_feishu(challenge_plain, "enc-key-hz")}).encode("utf-8")
+    bad_sig = client.post(
+        "/api/channels/feishu-hz/webhook",
+        content=enc_body,
+        headers={**_sign_feishu(enc_body, "wrong-key"), "Content-Type": "application/json"},
+    )
+    assert bad_sig.status_code == 403
+
+    good_challenge = client.post(
+        "/api/channels/feishu-hz/webhook",
+        content=enc_body,
+        headers={**_sign_feishu(enc_body, "enc-key-hz"), "Content-Type": "application/json"},
+    )
+    assert good_challenge.status_code == 200 and good_challenge.json() == {"challenge": "chal-999"}
+
+    # 2) 骑手先给 feishu-hz 发消息（带 @_user_1 提及占位符）
+    ev1 = _feishu_msg_event(
+        event_id="ev-hz-1",
+        message_id="om-hz-1",
+        open_id="ou_hz_rider_1",
+        union_id="on_shared_rider_777",
+        chat_id="oc_hz_chat_1",
+        text="@_user_1 你好，杭州专送有岗位吗？",
+        token="tok-hz",
+    )
+    raw1 = json.dumps({"encrypt": _encrypt_feishu(ev1, "enc-key-hz")}).encode("utf-8")
+    r1 = client.post(
+        "/api/channels/feishu-hz/webhook",
+        content=raw1,
+        headers={**_sign_feishu(raw1, "enc-key-hz"), "Content-Type": "application/json"},
+    )
+    assert r1.status_code == 200 and r1.json()["code"] == 0
+    cid = r1.json()["contact_id"]
+
+    # 忽略机器人自身消息（sender_type=app）
+    ev_self = _feishu_msg_event(
+        event_id="ev-self-1",
+        message_id="om-self-1",
+        open_id="ou_bot",
+        union_id="on_bot",
+        chat_id="oc_hz_chat_1",
+        text="机器人自己说的话",
+        token="tok-hz",
+        sender_type="app",
+    )
+    raw_self = json.dumps({"encrypt": _encrypt_feishu(ev_self, "enc-key-hz")}).encode("utf-8")
+    r_self = client.post(
+        "/api/channels/feishu-hz/webhook",
+        content=raw_self,
+        headers={**_sign_feishu(raw_self, "enc-key-hz"), "Content-Type": "application/json"},
+    )
+    assert r_self.status_code == 200 and r_self.json().get("ignored") == "self_app_message"
+
+    # 3) 同一骑手通过 feishu-sh（另一飞书应用，不同 open_id，相同 union_id，发富文本 post）→ 共享同一个会话！
+    ev2 = _feishu_msg_event(
+        event_id="ev-sh-1",
+        message_id="om-sh-1",
+        open_id="ou_sh_rider_9",
+        union_id="on_shared_rider_777",
+        chat_id="oc_sh_chat_9",
+        text="",
+        token="tok-sh",
+        msg_type="post",
+        content_obj={
+            "zh_cn": {
+                "title": "补充问题",
+                "content": [[{"tag": "text", "text": "我也能去上海跑吗？"}]],
+            }
+        },
+    )
+    raw2 = json.dumps({"encrypt": _encrypt_feishu(ev2, "enc-key-sh")}).encode("utf-8")
+    r2 = client.post(
+        "/api/channels/feishu-sh/webhook",
+        content=raw2,
+        headers={**_sign_feishu(raw2, "enc-key-sh"), "Content-Type": "application/json"},
+    )
+    assert r2.status_code == 200 and r2.json()["contact_id"] == cid
+
+    msgs = [m for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "customer"]
+    assert [m["text"] for m in msgs] == ["你好，杭州专送有岗位吗？", "补充问题\n我也能去上海跑吗？"]
+
+    # 4) 默认回复严格走 feishu-sh 的独立 token 与 chat_id（oc_sh_chat_9）
+    sent = client.post(f"/api/contacts/{cid}/messages", json={"text": "上海也有在招站点"}).json()
+    assert sent[0]["meta"]["account_id"] == "feishu-sh"
+    sh_msg_call = next(c for c in api_calls if c["account"] == "feishu-sh" and c["path"] == "/open-apis/im/v1/messages")
+    assert sh_msg_call["auth"] == "Bearer t_sh:cli_sh_002"
+    assert sh_msg_call["query"] == {"receive_id_type": "chat_id"}
+    assert json.loads(sh_msg_call["body"])["receive_id"] == "oc_sh_chat_9"
+
+    # 5) 显式指定从 feishu-hz 回发，使用 feishu-hz 的独立 token 与 oc_hz_chat_1
+    client.post(f"/api/contacts/{cid}/messages", json={"text": "杭州站也为您保留", "account_id": "feishu-hz"})
+    hz_msg_call = next(c for c in api_calls if c["account"] == "feishu-hz" and c["path"] == "/open-apis/im/v1/messages")
+    assert hz_msg_call["auth"] == "Bearer t_hz:cli_hz_001"
+    assert json.loads(hz_msg_call["body"])["receive_id"] == "oc_hz_chat_1"
+
+    # 6) 文件（PDF -> /im/v1/files）、图片（PNG -> /im/v1/images）与定位卡片（interactive）
+    assert client.post(f"/api/contacts/{cid}/files", json={"path": "岗位说明.pdf"}).status_code == 200
+    assert any(c["account"] == "feishu-sh" and c["path"] == "/open-apis/im/v1/files" for c in api_calls)
+
+    assert client.post(f"/api/contacts/{cid}/files", json={"path": "站点图.png"}).status_code == 200
+    assert any(c["account"] == "feishu-sh" and c["path"] == "/open-apis/im/v1/images" for c in api_calls)
+
+    jobs = client.get("/api/jobs").json()
+    job = next(j for j in jobs if j.get("location"))
+    loc = client.post(
+        "/api/tools/send_map_location",
+        json={"arguments": {"job_id": job["id"]}, "contact_id": cid},
+    ).json()
+    assert loc["ok"] is True
+    last_send = [c for c in api_calls if c["path"] == "/open-apis/im/v1/messages"][-1]
+    last_payload = json.loads(last_send["body"])
+    assert last_payload["msg_type"] == "interactive"
+    assert "打开地图导航" in last_payload["content"]
+
+
+def test_feishu_websocket_pbbp2_ping_chunk_reassembly_and_ack(client):
+    res = client.post("/api/channels", json={
+        "driver": "feishu",
+        "id": "feishu-ws-1",
+        "name": "飞书长连接测试号",
+        "config": {
+            "app_id": "cli_ws_1",
+            "app_secret": "sec_ws_1",
+            "connection_mode": "webhook",  # 避免测试进程外联公网，直接驱动 PBBP2 处理器
+        },
+    })
+    assert res.status_code == 200
+    adapter = client.state.channels.live_adapter("feishu-ws-1")
+    assert adapter is not None
+
+    sent_frames: list[bytes] = []
+
+    class FakeWS:
+        async def send(self, data: bytes) -> None:
+            sent_frames.append(data)
+
+    ws = FakeWS()
+
+    # 1) Control PING -> PONG
+    ping = encode_pbbp2_frame(Pbbp2Frame(seq_id=1, log_id=1, service=7, method=FRAME_CONTROL, headers=[("type", "ping")]))
+    asyncio.run(adapter._handle_pbbp2_binary(ws, ping))
+    assert len(sent_frames) == 1
+    pong = decode_pbbp2_frame(sent_frames[0])
+    assert pong.method == FRAME_CONTROL and pong.header("type") == "pong"
+
+    # 2) 分片 DATA 事件（拆成 2 片）-> 重组 -> 入站创建骑手 -> 回发带 biz_rt 的 200 ACK
+    ev = _feishu_msg_event(
+        event_id="ev-ws-chunk-1",
+        message_id="om-ws-1",
+        open_id="ou_ws_rider",
+        union_id="on_ws_rider",
+        chat_id="oc_ws_chat",
+        text="长连接分片消息测试",
+    )
+    raw_ev = json.dumps(ev, ensure_ascii=False).encode("utf-8")
+    mid = len(raw_ev) // 2
+    chunk0 = encode_pbbp2_frame(Pbbp2Frame(
+        seq_id=10, log_id=10, service=7, method=FRAME_DATA,
+        headers=[("type", "event"), ("message_id", "chunk-msg-1"), ("sum", "2"), ("seq", "0")],
+        payload=raw_ev[:mid],
+    ))
+    chunk1 = encode_pbbp2_frame(Pbbp2Frame(
+        seq_id=11, log_id=11, service=7, method=FRAME_DATA,
+        headers=[("type", "event"), ("message_id", "chunk-msg-1"), ("sum", "2"), ("seq", "1")],
+        payload=raw_ev[mid:],
+    ))
+    asyncio.run(adapter._handle_pbbp2_binary(ws, chunk0))
+    assert len(sent_frames) == 1  # 第 1 片未齐不发 ACK
+    asyncio.run(adapter._handle_pbbp2_binary(ws, chunk1))
+    assert len(sent_frames) == 2
+
+    ack = decode_pbbp2_frame(sent_frames[1])
+    assert ack.method == FRAME_DATA and ack.seq_id == 11
+    assert "biz_rt" in ack.header_map()
+    assert json.loads(ack.payload.decode("utf-8")) == {"code": 200}
+
+    convs = client.get("/api/conversations", params={"account_id": "feishu-ws-1"}).json()
+    assert len(convs) == 1 and convs[0]["last_text"] == "长连接分片消息测试"

@@ -80,8 +80,11 @@ def test_example_plugins_and_visibility(client, workspace):
     }
     assert catalog["web-channel"]["status"] == "enabled"
     assert catalog["qq-channel"]["status"] == catalog["wechat-channel"]["status"] == "disabled"
-    assert all("开发中" in catalog[p]["description"] for p in ("qq-channel", "wechat-channel", "feishu", "wecom"))
-    assert set(f["name"] for f in catalog["feishu"]["config_schema"]) == {"app_id", "app_secret"}
+    assert all("开发中" in catalog[p]["description"] for p in ("qq-channel", "wechat-channel", "wecom"))
+    assert "开发中" not in catalog["feishu"]["description"]
+    assert set(f["name"] for f in catalog["feishu"]["config_schema"]) == {
+        "app_id", "app_secret", "connection_mode", "domain", "encrypt_key", "verification_token",
+    }
     assert set(f["name"] for f in catalog["wecom"]["config_schema"]) == {"corp_id", "secret", "agent_id"}
     web = client.post("/api/plugins/web-channel/disable")
     assert web.status_code == 409 and "不能停用" in web.json()["detail"]
@@ -148,7 +151,9 @@ def test_shared_secrets_and_amap_config(client, workspace, monkeypatch):
         ("wecom", {"corp_id": "test-corp", "secret": "sample-wecom-secret", "agent_id": "123"}, "secret"),
     ):
         assert client.patch(f"/api/plugins/{pid}/config", json={"config": config}).status_code == 200
-        assert plugins(client)[pid]["config"] == {**config, secret_field: "***"}
+        saved_cfg = plugins(client)[pid]["config"]
+        for k, v in config.items():
+            assert saved_cfg[k] == ("***" if k == secret_field else v)
         assert plugins(client)[pid]["status"] == "disabled"
         assert config[secret_field] not in (workspace / "workspace" / "plugins.yaml").read_text()
 
