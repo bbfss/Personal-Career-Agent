@@ -1,5 +1,5 @@
 import { useId, useMemo, useState, type FormEvent } from "react";
-import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, ChevronRight, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
+import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
 import { absUrl, api, apiBase, isMock, useConvStore, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
 import { useChannels, usePlugins } from "../management";
 import { cx, Empty, errText, go, href, Modal, Spinner, Switch, TagInput, toast } from "../ui";
@@ -1098,55 +1098,49 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                   <button type="button" className="text-action" onClick={() => setQ("")}>清除搜索</button>
                 </div>
               ) : (
-                <ul className="channel-list">
+                <ul className="channel-card-grid">
                   {filteredAccounts.map((acc) => {
                     const busy = busyId === acc.id;
                     const summary = accessSummary(acc);
                     return (
-                      <li key={acc.id} className={cx("channel-row", !acc.enabled && "channel-row-off")}>
-                        <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} muted={!acc.enabled} />
-                        <div className="min-w-0">
-                          <a className="channel-row-link" href={href("channels", acc.id)}>
-                            <span className="truncate">{acc.name}</span>
-                          </a>
-                          <div className="channel-row-meta">
-                            <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full md:hidden", CHANNEL_STATUS_META[acc.status]?.dot ?? "bg-faint")} aria-hidden />
-                            <span className="sr-only md:hidden">{CHANNEL_STATUS_META[acc.status]?.label ?? acc.status}</span>
-                            <span className="shrink-0">{acc.driver_name}</span>
-                            <span className="truncate font-mono text-faint" translate="no">{acc.id}</span>
-                          </div>
-                        </div>
-                        <div className="channel-col-summary min-w-0">
-                          {acc.error ? (
-                            <span className="block truncate text-danger" title={acc.error}>{acc.error}</span>
-                          ) : (
-                            <span className="block truncate font-mono text-muted" translate="no" title={summary}>{summary || "—"}</span>
-                          )}
-                        </div>
-                        <span className="channel-col-status"><ChannelStatusBadge status={acc.status} /></span>
-                        <div className="channel-actions">
-                          {!acc.builtin && (
-                            <>
-                              <button
-                                type="button"
-                                className="icon-btn h-7 w-7"
-                                disabled={busy || !acc.enabled}
-                                aria-label={`重连 ${acc.name}`}
-                                title="重连"
-                                onClick={() => runQuick(acc, "reconnect")}
-                              >
-                                <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
-                              </button>
+                      <li key={acc.id} className={cx("channel-card", !acc.enabled && "channel-card-off")}>
+                        <div className="channel-card-edge">
+                          <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={36} muted={!acc.enabled} />
+                          {acc.builtin ? <span className="text-2xs text-muted">内置</span> : (
+                            <div className="channel-card-control">
                               <Switch
                                 label={`启用 ${acc.name}`}
                                 checked={acc.enabled}
                                 disabled={busy}
                                 onChange={(on) => runQuick(acc, on ? "enable" : "disable")}
                               />
-                            </>
+                            </div>
                           )}
-                          {acc.builtin && <span className="text-2xs text-faint">内置</span>}
-                          <ChevronRight className="h-4 w-4 text-faint" aria-hidden />
+                        </div>
+                        <div className="min-w-0">
+                          <a className="channel-card-link" href={href("channels", acc.id)} title={acc.name}>
+                            <span className="truncate">{acc.name}</span>
+                          </a>
+                          {acc.error ? (
+                            <span className="channel-card-meta text-danger" title={acc.error}>{acc.error}</span>
+                          ) : (
+                            <span className="channel-card-meta" title={summary || acc.id}>{summary || acc.id}</span>
+                          )}
+                        </div>
+                        <div className="channel-card-edge">
+                          <ChannelStatusBadge status={acc.status} />
+                          {!acc.builtin && (
+                            <button
+                              type="button"
+                              className="icon-btn channel-card-control -my-1 h-8 w-8"
+                              disabled={busy || !acc.enabled}
+                              aria-label={`重连 ${acc.name}`}
+                              title="重连"
+                              onClick={() => runQuick(acc, "reconnect")}
+                            >
+                              <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
+                            </button>
+                          )}
                         </div>
                       </li>
                     );
@@ -1161,18 +1155,20 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                   <h2 id="channel-drivers">可接入平台</h2>
                 </div>
                 {creatableDrivers.length > 0 && (
-                  <ul className="channel-list">
+                  <ul className="channel-card-grid">
                     {creatableDrivers.map((drv) => (
-                      <li key={drv.id} className="channel-driver">
-                        <ChannelMark id={drv.id} type={drv.channel_type} icon={drv.icon} size={28} />
-                        <div className="min-w-0 flex-1">
-                          <div className="font-medium">{drv.name}</div>
-                          <div className="channel-row-meta"><span className="truncate">{capabilitySummary(drv)}</span></div>
+                      <li key={drv.id} className="channel-card">
+                        <div className="channel-card-edge">
+                          <ChannelMark id={drv.id} type={drv.channel_type} icon={drv.icon} size={36} />
+                          <span className="text-2xs text-muted">
+                            <span className="font-mono tabular-nums">{drv.account_count}</span> 个账号
+                          </span>
                         </div>
-                        <span className="hidden shrink-0 text-2xs text-muted sm:inline">
-                          <span className="font-mono tabular-nums text-fg">{drv.account_count}</span> 个账号
-                        </span>
-                        <button type="button" className="btn-outline" onClick={() => setAddDriver(drv.id)}>
+                        <div className="min-w-0">
+                          <div className="truncate font-medium" title={drv.name}>{drv.name}</div>
+                          <div className="channel-card-meta" title={capabilitySummary(drv)}>{capabilitySummary(drv)}</div>
+                        </div>
+                        <button type="button" className="btn-outline self-start" onClick={() => setAddDriver(drv.id)}>
                           <Plus className="h-3.5 w-3.5" />
                           添加账号<span className="sr-only">：{drv.name}</span>
                         </button>

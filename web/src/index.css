@@ -233,23 +233,27 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .plugin-card-link::after { content: ""; position: absolute; inset: 0; border-radius: .5rem; }
   .plugin-card:focus-within { @apply ring-1 ring-primary; }
   .plugin-icon { @apply flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-hover text-muted; }
-  /* 渠道：结构化账号列表，1px 细线分隔，列对齐 */
+  /* 渠道 */
   .channel-page { @apply max-w-[1000px]; }
   .channel-section-head { @apply mb-3 flex min-h-9 flex-wrap items-center justify-between gap-3; }
   .channel-section-head h2 { @apply flex items-baseline gap-2 text-[15px] font-semibold; }
   .channel-count { @apply font-mono text-[12px] font-normal tabular-nums text-faint; }
-  .channel-list { @apply flex flex-col divide-y divide-line border-y border-line; }
-  .channel-row { @apply relative grid min-h-[64px] items-center gap-x-3 px-2 py-2.5 transition-colors duration-100 hover:bg-hover/60; grid-template-columns: 32px minmax(0, 1fr) auto; }
-  .channel-row:has(.channel-row-link:focus-visible) { @apply bg-hover/60; box-shadow: inset 0 0 0 2px rgb(var(--primary) / .5); }
-  .channel-row-link { @apply flex min-w-0 text-[14px] font-medium leading-5 text-fg focus-visible:outline-none; }
-  .channel-row-link::after { content: ""; position: absolute; inset: 0; }
-  .channel-row-off .channel-row-link { @apply text-muted; }
-  .channel-row-meta { @apply mt-0.5 flex min-w-0 items-center gap-2 text-2xs text-muted; }
-  .channel-col-summary { @apply hidden text-[12px] leading-4; }
-  .channel-col-status { @apply hidden; }
-  .channel-actions { @apply relative z-10 flex items-center justify-end gap-1.5; }
-  .channel-actions > svg { @apply pointer-events-none ml-1; }
-  .channel-driver { @apply flex min-h-[56px] items-center gap-3 px-2 py-2.5; }
+  .channel-card-grid {
+    @apply grid gap-3 sm:gap-4 sm:[--channel-card-min:180px] xl:[--channel-card-min:200px];
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--channel-card-min, 148px)), 1fr));
+  }
+  .channel-card { @apply relative flex aspect-square min-w-0 flex-col justify-between rounded-2xl border border-line bg-panel p-3 transition-colors duration-100 sm:gap-2 sm:p-4; }
+  .channel-card-off { @apply bg-sunken text-muted; }
+  .channel-card:has(.channel-card-link):hover, .assign-card:hover { @apply border-faint/50; }
+  .channel-card:has(.channel-card-link:focus-visible), .assign-card:has(input:focus-visible) {
+    outline: 2px solid rgb(var(--primary) / .6);
+    outline-offset: 2px;
+  }
+  .channel-card-edge { @apply flex min-w-0 items-center justify-between gap-2; }
+  .channel-card-link { @apply flex min-w-0 text-[14px] font-medium leading-5 focus-visible:outline-none; }
+  .channel-card-link::after { content: ""; position: absolute; inset: 0; border-radius: 1rem; }
+  .channel-card-control { @apply relative z-10 flex items-center; }
+  .channel-card-meta { @apply mt-1 block truncate text-xs leading-4 text-muted; }
   .channel-pending { @apply mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 px-2 text-2xs text-muted; }
   .channel-empty { @apply flex items-center gap-2 border-y border-line px-2 py-6 text-[13px] text-muted; }
   .channel-alert { @apply flex items-center gap-3 rounded-md border border-danger/25 bg-danger-soft px-3 py-2 text-[13px] text-danger; }
@@ -260,13 +264,15 @@ code, pre, .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consol
   .channel-advanced > summary { @apply -mx-2 flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-md px-2 text-[14px] transition-colors duration-100 hover:bg-hover [&::-webkit-details-marker]:hidden; }
   .assign-chip { @apply inline-flex h-9 cursor-pointer items-center gap-2 rounded-md border border-line bg-panel pl-1.5 pr-2.5 text-[13px] text-fg transition-colors duration-100 hover:bg-hover; }
   .assign-chip-on { @apply border-primary/60 bg-primary-soft/50 hover:bg-primary-soft/70; }
-  .assign-chip:has(input:focus-visible), .assign-row:has(input:focus-visible) { outline: 2px solid rgb(var(--primary) / .6); outline-offset: 1px; }
-  .assign-row { @apply flex min-h-11 cursor-pointer items-center gap-3 px-2 py-1.5 transition-colors duration-100 hover:bg-hover/60; }
-}
-
-@media (min-width: 768px) {
-  .channel-row { grid-template-columns: 32px minmax(0, 1.35fr) minmax(0, 1fr) 80px 112px; }
-  .channel-col-summary, .channel-col-status { display: block; }
+  .assign-chip:has(input:focus-visible) { outline: 2px solid rgb(var(--primary) / .6); outline-offset: 1px; }
+  .assign-card { @apply cursor-pointer items-center bg-sunken py-4 text-center text-muted sm:py-6; }
+  .assign-card .brand-mark { @apply rounded-xl bg-panel; box-shadow: none; }
+  .assign-card:not(.assign-card-on) > span { filter: grayscale(1); }
+  .assign-card-on, .assign-card-on:hover {
+    @apply border-primary/35 bg-primary-soft text-fg;
+    background-image: radial-gradient(ellipse at 50% 20%, rgb(var(--primary) / .12), transparent 70%);
+    box-shadow: 0 2px 8px rgb(var(--primary) / .10);
+  }
 }
 
 /* 品牌标识：低饱和品牌色字形 + 同色极浅底，浅/深色各自取值 */

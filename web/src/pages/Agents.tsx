@@ -288,16 +288,16 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
                 </div>
                 {accounts.length > 0 && <div role="group" aria-label="指定账号" className="flex flex-col gap-2">
                   <span className="text-2xs text-faint">指定账号 · 优先于平台</span>
-                  <ul className="channel-list">
+                  <ul className="channel-card-grid">
                     {accounts.map((acc) => {
                       const on = draft.channels.includes(acc.id);
                       return <li key={acc.id}>
-                        <label className="assign-row">
-                          <input type="checkbox" className="h-4 w-4 shrink-0" checked={on} onChange={(e) => toggle(acc.id, e.target.checked)} />
-                          <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={24} muted={!acc.enabled} />
-                          <span className="min-w-0 flex-1">
-                            <span className="block truncate text-[13px] font-medium">{acc.name}</span>
-                            <span className="block truncate text-2xs text-muted">{acc.driver_name} <span className="font-mono text-faint" translate="no">{acc.id}</span></span>
+                        <label className={cx("channel-card assign-card", on && "assign-card-on")}>
+                          <input type="checkbox" className="sr-only" aria-label={acc.name} checked={on} onChange={(e) => toggle(acc.id, e.target.checked)} />
+                          <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={48} />
+                          <span className="w-full min-w-0">
+                            <span className="block truncate font-medium" title={acc.name}>{acc.name}</span>
+                            <span className="channel-card-meta font-mono" translate="no" title={acc.id}>{acc.id}</span>
                           </span>
                           <ChannelStatusBadge status={acc.status} />
                         </label>
