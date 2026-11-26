@@ -61,10 +61,10 @@ def test_example_plugins_and_visibility(client, workspace):
     catalog = plugins(client)
     assert set(catalog) == {
         "knowledge", "riders", "messaging", "handoff", "amap", "google-calendar", "gmail", "outlook",
-        "feishu", "wecom", "web-channel", "qq-channel", "wechat-channel",
+        "feishu", "dingtalk", "wecom", "web-channel", "qq-channel", "wechat-channel",
     }
-    assert {p: catalog[p]["status"] for p in ("google-calendar", "gmail", "outlook", "feishu", "wecom")} == {
-        p: "needs_auth" for p in ("google-calendar", "gmail", "outlook", "feishu", "wecom")
+    assert {p: catalog[p]["status"] for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wecom")} == {
+        p: "needs_auth" for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wecom")
     }
     assert len(tool_names(client)) == 11
     assert catalog["knowledge"]["tools"][0].keys() == {"name", "description", "writes", "parameters", "available"}
@@ -82,8 +82,12 @@ def test_example_plugins_and_visibility(client, workspace):
     assert catalog["qq-channel"]["status"] == catalog["wechat-channel"]["status"] == "disabled"
     assert all("开发中" in catalog[p]["description"] for p in ("qq-channel", "wechat-channel", "wecom"))
     assert "开发中" not in catalog["feishu"]["description"]
+    assert "开发中" not in catalog["dingtalk"]["description"]
     assert set(f["name"] for f in catalog["feishu"]["config_schema"]) == {
         "app_id", "app_secret", "connection_mode", "domain", "encrypt_key", "verification_token",
+    }
+    assert set(f["name"] for f in catalog["dingtalk"]["config_schema"]) == {
+        "client_id", "client_secret", "robot_code", "connection_mode",
     }
     assert set(f["name"] for f in catalog["wecom"]["config_schema"]) == {"corp_id", "secret", "agent_id"}
     web = client.post("/api/plugins/web-channel/disable")

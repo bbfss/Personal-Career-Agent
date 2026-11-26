@@ -1,0 +1,30 @@
+id: dingtalk
+name: 钉钉
+icon: 💬
+category: channel
+description: 钉钉消息渠道，支持多应用机器人账号同时接入（Stream 长连接 / Webhook 回调、单聊与群聊文本/图片/文件/定位收发）。
+version: '1.0'
+kind: connector
+auth: api_key
+config_schema:
+- name: client_id
+  label: Client ID (AppKey)
+  type: string
+  required: true
+- name: client_secret
+  label: Client Secret (AppSecret)
+  type: password
+  secret: true
+  required: true
+- name: robot_code
+  label: Robot Code（留空默认同 Client ID）
+  type: string
+  required: false
+- name: connection_mode
+  label: 接入方式
+  type: string
+  required: false
+  options:
+  - stream
+  - webhook
+default_enabled: true
