@@ -51,7 +51,7 @@ export default function Personas({ routeId }: { routeId?: string }) {
           : !filtered.length ? <p className="p-6 text-center text-2xs text-muted">{q ? "没有匹配的人格" : "还没有人格"}</p>
           : <ul className="flex flex-col gap-0.5">{filtered.map((p) => <li key={p.id}>
             <a href={href("personas", p.id)} aria-current={p.id === activeId ? "page" : undefined}
-              className={cx("flex min-h-14 flex-col justify-center rounded-lg px-3 py-2 transition-colors hover:bg-hover", p.id === activeId && "bg-primary-soft hover:bg-primary-soft")}>
+              className={cx("flex min-h-14 flex-col justify-center rounded-lg px-3 py-2 transition-colors hover:bg-hover", p.id === activeId && "bg-select hover:bg-select")}>
               <span className={cx("truncate font-medium", p.id === activeId && "text-primary")}>{p.name}</span>
               <span className="mt-0.5 flex items-center gap-2 text-2xs text-muted">
                 <span className="font-mono">{p.versions.length > 1 ? `${p.versions[0]}–${p.versions[p.versions.length - 1]}` : p.versions[0]}</span>

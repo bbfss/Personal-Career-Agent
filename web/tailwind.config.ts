@@ -22,6 +22,7 @@ export default {
         warn: { DEFAULT: v("warn"), soft: v("warn-soft") },
         ok: { DEFAULT: v("ok"), soft: v("ok-soft") },
         bubble: v("bubble"),
+        select: v("select"),
       },
       fontSize: { "2xs": ["12px", "16px"] },
       boxShadow: {

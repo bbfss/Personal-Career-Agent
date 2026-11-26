@@ -243,7 +243,7 @@ const ConvRow = memo(function ConvRow({
         title={channel}
         className={cx(
           "conversation-row group flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition-colors",
-          active ? "bg-primary-soft" : "hover:bg-hover",
+          active ? "bg-select" : "hover:bg-hover",
         )}
       >
         <span className="relative">
