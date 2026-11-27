@@ -65,7 +65,6 @@ VALID_EVIDENCE_SOURCES = ("rejected", "chosen", "comment")
 
 ATTRIBUTION_BATCH_SIZE = 8
 MIN_CONFIDENCE = 0.7
-MAX_STYLE_PROPOSALS_PER_RUN = 1
 SKILL_CREATE_WINDOW_DAYS = 30
 SKILL_CREATE_MIN_CONTACTS = 2
 DEFAULT_TEMPERATURE = 0.2
@@ -1243,7 +1242,7 @@ def execute_dream_run(
             else:
                 attributed_anns.append(ann)
 
-        # ---- 2.1 Bucket ①：persona_style（30 天内 >=2 个不同骑手，单次最多 1 条） ----
+        # ---- 2.1 Bucket ①：persona_style（30 天内 >=2 个不同骑手；一条提议只含一条说话规律，单次可提多条） ----
         existing_style_sigs = {
             normalize_rule_signature(b, target="persona_style") for b in speaking_bullets
         }
@@ -1304,22 +1303,8 @@ def execute_dream_run(
                     ann_final_status[int(a["id"])] = "clue"
 
         eligible_styles.sort(key=lambda x: (-x[0], -x[1]))
-        style_proposed_count = 0
         for distinct_cnt, latest_ts, grp in eligible_styles:
             sig = grp["signature"]
-            if style_proposed_count >= MAX_STYLE_PROPOSALS_PER_RUN:
-                style_clues[sig] = {
-                    "target": "persona_style",
-                    "signature": sig,
-                    "habit": grp["habit"],
-                    "replace_old": grp["replace_old"],
-                    "contacts": grp["contacts"],
-                    "seen": distinct_cnt,
-                    "last_seen": date.fromtimestamp(latest_ts).isoformat(),
-                }
-                for a in grp["anns"]:
-                    ann_final_status[int(a["id"])] = "clue"
-                continue
             habit = grp["habit"]
             replace_old = grp.get("replace_old") if grp.get("replace_old") in speaking_bullets else None
             added_preview = [] if replace_old else [habit]
@@ -1358,7 +1343,6 @@ def execute_dream_run(
             created_proposals.append(prop)
             open_sigs.add(sig)
             style_clues.pop(sig, None)
-            style_proposed_count += 1
             for a in grp["anns"]:
                 ann_final_status[int(a["id"])] = "proposed"
 
@@ -2013,14 +1997,16 @@ def accept_proposal(
                 raise DreamNotFoundError(f"人格不存在：{pid}")
             cur_md = str(persona.get("persona") or "")
             cur_sha = _text_sha(cur_md)
-            if prop.get("base_sha") and cur_sha != prop["base_sha"]:
-                store.update_dream_proposal(proposal_id, status="stale")
-                store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                raise DreamConflictError("persona.md 已被修改，该提案已过期（stale）")
             before_section = extract_persona_speaking_section(cur_md)
             habit = str(payload.get("habit") or "").strip()
             replace_old = str(payload.get("replace_old") or "").strip() or None
             cur_bullets = extract_persona_speaking_bullets(cur_md)
+            # 每条提议只增/换一条规律，基于接受时的最新 persona.md 应用，同批多条可依次接受；
+            # 仅当这条规律已在文件里（人工或其他提议已写入）时判为过期，避免重复写入。
+            if habit in cur_bullets:
+                store.update_dream_proposal(proposal_id, status="stale")
+                store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                raise DreamConflictError("persona.md 已包含这条说话规律，该提案已过期（stale）")
             if replace_old and replace_old in cur_bullets:
                 added_bullets: list[str] = []
                 replaced_bullets = [{"old": replace_old, "new": habit}]
@@ -2729,7 +2715,6 @@ def ack_boss_alert(store: Store, ws: Workspace, proposal_id: int) -> dict[str, A
 __all__ = [
     "ATTRIBUTION_BATCH_SIZE",
     "DEFAULT_TEMPERATURE",
-    "MAX_STYLE_PROPOSALS_PER_RUN",
     "MIN_CONFIDENCE",
     "VALID_CATEGORIES",
     "VALID_FEEDBACK_TARGETS",

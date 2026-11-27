@@ -544,7 +544,7 @@ def test_deterministic_gates_g1_to_g8(client):
     assert any(ev.get("type") == "boss_alert" and ev.get("proposal_id") == g8_prop["id"] for ev in sse_events)
 
 
-# ---- 6. persona_style：30天内 >=2 不同骑手、单次最多1条、接受与精准单条撤回、stale ----
+# ---- 6. persona_style：30天内 >=2 不同骑手、单次可提多条（每条一条规律）、接受与精准单条撤回、stale ----
 
 def test_persona_style_threshold_accept_revert_and_stale(client):
     S = client.state
@@ -611,7 +611,7 @@ def test_persona_style_threshold_accept_revert_and_stale(client):
     assert extract_persona_speaking_bullets(md_after_a) == ["说话简短直接。", "称呼骑手用你不用您。"]
     assert "## 约束\n\n- 不承诺保底。" in md_after_a
 
-    # 再生成并接受第 2 条风格提案 B（单次最多 1 条也一起测：同时给 2 组 >=2 骑手，仅出 1 条）
+    # 再生成第 2 批：同时给 2 组 >=2 骑手 → 一次出 2 条各含一条规律的提案，可依次接受
     for cid in ("b-r1", "b-r2"):
         _seed_annotation(S.store, S.ws, contact_id=cid, persona_id=pid, rejected="好的收到。", chosen="好嘞收到哈", comment="常用好嘞收尾")
     for cid in ("c-r1", "c-r2"):
@@ -631,10 +631,13 @@ def test_persona_style_threshold_accept_revert_and_stale(client):
 
     r4 = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_two_habits_llm, now=t0 + 36 * 86400)
     props_b = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=r4["id"])
-    assert len(props_b) == 1  # 单次最多 1 条 persona_style
-    prop_b = props_b[0]
-    b_habit = prop_b["payload"]["habit"]
+    assert len(props_b) == 2  # 每条提案一条规律，单次可提多条
+    assert {p["payload"]["habit"] for p in props_b} == {"确认时常用好嘞收尾。", "句末尽量少用句号。"}
+    prop_b, prop_c = props_b
+    b_habit, c_habit = prop_b["payload"]["habit"], prop_c["payload"]["habit"]
     assert client.post(f"/api/dream/proposals/{prop_b['id']}/accept").status_code == 200
+    assert client.post(f"/api/dream/proposals/{prop_c['id']}/accept").status_code == 200  # 同批第二条不会因文件已变而过期
+    assert client.post(f"/api/dream/proposals/{prop_c['id']}/revert").status_code == 200
 
     # Git 式单条撤回 A → 只移除 A，保留原有条目与后接受的 B！
     rev_a = client.post(f"/api/dream/proposals/{prop_a['id']}/revert", json={"note": "撤回A"})

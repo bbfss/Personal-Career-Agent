@@ -1,7 +1,7 @@
 // 人格页「标注整理」：触发 Dreaming、逐条归因明细，以及「反馈机制」「示范样本」两个审阅栏目。
-// 提案接受即刻生效；已接受的留在列表里，可单条撤回。
+// 提案接受即刻生效；待审阅的在上，已接受与已处理的折叠在下方，展开后可逐条查看、撤回。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import {
   api, ApiError, onEvent, onReconnect,
   type DreamCategory, type DreamProposal, type DreamProposalStatus, type DreamRun, type DreamRunDetail, type DreamRunItem, type DreamRunStatus, type DreamTarget,
@@ -194,16 +194,8 @@ function AttributionItem({ item }: { item: DreamRunItem }) {
 
 // ---------------------------------------------------------------- 审阅栏目
 
-type Filter = "active" | "open" | "accepted" | "reverted" | "rejected" | "all";
-const FILTERS: { key: Filter; label: string; match: (s: DreamProposalStatus) => boolean }[] = [
-  { key: "active", label: "待审阅与已接受", match: (s) => s === "open" || s === "accepted" },
-  { key: "open", label: "待审阅", match: (s) => s === "open" },
-  { key: "accepted", label: "已接受", match: (s) => s === "accepted" },
-  { key: "reverted", label: "已撤回", match: (s) => s === "reverted" },
-  { key: "rejected", label: "已忽略", match: (s) => s === "rejected" },
-  { key: "all", label: "全部", match: () => true },
-];
 const ORDER: Record<DreamProposalStatus, number> = { open: 0, accepted: 1, stale: 2, reverted: 3, rejected: 4 };
+const byNewest = (a: DreamProposal, b: DreamProposal) => b.id - a.id;
 
 type ColumnProps = {
   title: string; category: DreamCategory; items: DreamProposal[]; loaded: boolean; personaId: string;
@@ -211,12 +203,14 @@ type ColumnProps = {
 };
 
 function ProposalColumn({ title, category, items, loaded, personaId, reload, onUpdate, onTextChanged }: ColumnProps) {
-  const [filter, setFilter] = useState<Filter>("active");
   const [bulk, setBulk] = useState(false);
   const id = `dream-${category}`;
-  const open = items.filter((p) => p.status === "open").length;
-  const match = FILTERS.find((f) => f.key === filter)!.match;
-  const shown = items.filter((p) => match(p.status)).sort((a, b) => ORDER[a.status] - ORDER[b.status] || b.id - a.id);
+  const pending = items.filter((p) => p.status === "open").sort(byNewest);
+  const accepted = items.filter((p) => p.status === "accepted").sort(byNewest);
+  const closed = items.filter((p) => p.status !== "open" && p.status !== "accepted")
+    .sort((a, b) => ORDER[a.status] - ORDER[b.status] || byNewest(a, b));
+  const open = pending.length;
+  const rowProps = { reload, onUpdate, onTextChanged };
 
   const acceptAll = async () => {
     setBulk(true);
@@ -248,33 +242,27 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
         {bulk && <Spinner />}一键全部接受{open > 0 && <span className="tabular-nums text-faint">{open}</span>}
       </button>
     </div>
-    <div role="group" aria-label={`${title}筛选`} className="-mx-2.5 flex flex-wrap gap-0.5">
-      {FILTERS.map((f) => {
-        const n = items.filter((p) => f.match(p.status)).length;
-        return <button key={f.key} type="button" aria-pressed={filter === f.key} onClick={() => setFilter(f.key)} className={cx("filter-button", filter === f.key && "filter-active")}>
-          {f.label}{n > 0 && <span className="ml-1 tabular-nums text-faint">{n}</span>}
-        </button>;
-      })}
-    </div>
     {!loaded ? <Spinner />
-      : !shown.length ? <p className="text-[13px] text-muted">{items.length ? "没有符合筛选的提案" : "暂无提案，整理标注后出现在这里"}</p>
-      : <ul className="flex flex-col gap-3">
-        {shown.map((p) => <ProposalCard key={p.id} p={p} reload={reload} onUpdate={onUpdate} onTextChanged={onTextChanged} />)}
-      </ul>}
+      : !items.length ? <p className="text-[13px] text-muted">暂无提案，整理标注后出现在这里</p>
+      : <>
+        {pending.length ? <ul className="flex flex-col gap-3">
+          {pending.map((p) => <ProposalCard key={p.id} p={p} {...rowProps} />)}
+        </ul> : <p className="text-[13px] text-muted">没有待审阅的提案</p>}
+        <SettledGroup label="已接受" items={accepted} {...rowProps} />
+        <SettledGroup label="已撤回、忽略或过期" items={closed} {...rowProps} />
+      </>}
   </section>;
 }
 
 type Action = "accept" | "reject" | "revert";
 const DONE: Record<Action, string> = { accept: "已接受", reject: "已忽略", revert: "已撤回" };
 
-function ProposalCard({ p, reload, onUpdate, onTextChanged }: { p: DreamProposal; reload: () => Promise<unknown>; onUpdate: (p: DreamProposal) => void; onTextChanged: () => void }) {
+type RowProps = { reload: () => Promise<unknown>; onUpdate: (p: DreamProposal) => void; onTextChanged: () => void };
+
+function useProposalAction(p: DreamProposal, { reload, onUpdate, onTextChanged }: RowProps) {
   const [busy, setBusy] = useState<Action | null>(null);
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
-  const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
-  const dataIssue = isDataIssue(p.target, p.payload);
-  const faded = p.status === "reverted" || p.status === "rejected" || p.status === "stale";
-
   const act = async (kind: Action) => {
     setBusy(kind);
     try {
@@ -289,6 +277,62 @@ function ProposalCard({ p, reload, onUpdate, onTextChanged }: { p: DreamProposal
       if (mounted.current) setBusy(null);
     }
   };
+  return { busy, act };
+}
+
+/** 已处理提案的折叠分组：默认收起成一行，展开后逐条列出。 */
+function SettledGroup({ label, items, ...rowProps }: { label: string; items: DreamProposal[] } & RowProps) {
+  const [open, setOpen] = useState(false);
+  if (!items.length) return null;
+  return <div>
+    <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}
+      className="-mx-2 flex min-h-8 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg">
+      <ChevronRight aria-hidden className={cx("h-3.5 w-3.5 transition-transform", open && "rotate-90")} />
+      {label}<span className="tabular-nums text-faint">{items.length}</span>
+    </button>
+    {open && <ul className="mt-1 divide-y divide-line rounded-lg border border-line">
+      {items.map((p) => <SettledRow key={p.id} p={p} {...rowProps} />)}
+    </ul>}
+  </div>;
+}
+
+/** 已处理提案的一行：标题与时间一眼扫过，点开看改动；已接受的可直接撤回。 */
+function SettledRow({ p, ...rowProps }: { p: DreamProposal } & RowProps) {
+  const [open, setOpen] = useState(false);
+  const { busy, act } = useProposalAction(p, rowProps);
+  const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
+  const when = p.status === "reverted" ? p.reverted_at : p.decided_at ?? p.created_at;
+  const note = p.status === "reverted" ? p.revert_note : p.decision_note;
+  return <li className={cx(p.status !== "accepted" && "text-muted")}>
+    <div className="flex items-center gap-2 px-3 py-2">
+      <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+        <ChevronRight aria-hidden className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-transform", open && "rotate-90")} />
+        {targetPill(p.target, isDataIssue(p.target, p.payload))}
+        {p.status !== "accepted" && <span className={cx("pill", st.pill)}>{st.label}</span>}
+        <span className="min-w-0 truncate text-[13px]">{p.title}</span>
+        {when && <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(when)}</span>}
+      </button>
+      {p.status === "accepted" && <button type="button" className="btn-outline h-7 shrink-0 px-3 text-[12.5px]" disabled={!!busy} onClick={() => act("revert")}>
+        {busy === "revert" && <Spinner />}撤回<span className="sr-only">：{p.title}</span>
+      </button>}
+    </div>
+    {open && <div className="flex flex-col gap-2.5 px-3 pb-3 pl-8">
+      {p.rationale && <p className="text-[13px] text-muted">{p.rationale}</p>}
+      {p.category === "example" ? <ExampleView p={p} /> : <Diff before={p.before_text} after={p.after_text} />}
+      <p className="text-2xs text-muted">
+        {p.status === "accepted" ? (p.applied_ref === "manual" ? "已转人工处理" : <>已写入 <code className="font-mono">{p.applied_ref}</code></>)
+          : p.status === "stale" ? "目标内容已变化，提案过期" : st.label}
+        {note && <> · {note}</>}
+      </p>
+    </div>}
+  </li>;
+}
+
+function ProposalCard({ p, ...rowProps }: { p: DreamProposal } & RowProps) {
+  const { busy, act } = useProposalAction(p, rowProps);
+  const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
+  const dataIssue = isDataIssue(p.target, p.payload);
+  const faded = p.status === "reverted" || p.status === "rejected" || p.status === "stale";
 
   return <li className={cx("flex flex-col gap-2.5 rounded-lg border border-line p-3.5", faded && "opacity-60")}>
     <div className="flex flex-wrap items-center gap-1.5">
