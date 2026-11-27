@@ -421,9 +421,10 @@ def test_reply_rhythm_policy_and_directive():
     )
     assert 80 <= hits <= 140  # 理论期望 110，兼顾自然节奏与波动范围
 
-    # 指令渲染覆盖 <sep>、max_bubbles 与 4 条核心原则
+    # 指令渲染覆盖结构化 send_message、max_bubbles 与 4 条核心原则（不含 <sep>）
     directive = render_reply_rhythm_directive(max_bubbles=5)
-    assert "<sep>" in directive and "5" in directive
+    assert "send_message" in directive and "messages" in directive and "5" in directive
+    assert "<sep>" not in directive
     assert "豁免" in directive and "反差" in directive and "完整" in directive
     built = build_reply_rhythm(
         agent_id="xiaoqi", contact_id="r001", turn_key="msg-1", query=real_query, settings=always_on
@@ -659,7 +660,23 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
 
         def fake_chat(messages, tools=None, target=None, **kw):
             seen.append([dict(m) for m in messages])
-            return {"role": "assistant", "content": f"收到第{len(seen)}轮"}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"kv-{len(seen)}",
+                        "type": "function",
+                        "function": {
+                            "name": "send_message",
+                            "arguments": json.dumps(
+                                {"messages": [{"text": f"收到第{len(seen)}轮", "pause": "none"}]},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            }
 
         monkeypatch.setattr(llm, "chat", fake_chat)
 
@@ -761,7 +778,7 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
             has_tag = "<reply-rhythm>" in seen[-1][-1]["content"]
             assert has_tag is expected
             if expected:
-                assert "<sep>" in seen[-1][-1]["content"]
+                assert "send_message" in seen[-1][-1]["content"] and "<sep>" not in seen[-1][-1]["content"]
                 rhythm_seen = True
                 break
         assert rhythm_seen is True
@@ -996,7 +1013,23 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
                 summary = compaction_mode["summaries"].pop(0)
                 return {"role": "assistant", "content": summary}
             reply_calls.append([dict(m) for m in messages])
-            return {"role": "assistant", "content": f"主回复第{len(reply_calls)}轮"}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"cmp-{len(reply_calls)}",
+                        "type": "function",
+                        "function": {
+                            "name": "send_message",
+                            "arguments": json.dumps(
+                                {"messages": [{"text": f"主回复第{len(reply_calls)}轮", "pause": "none"}]},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            }
 
         monkeypatch.setattr(llm, "chat", fake_chat)
         real_strftime = agent_loop.time.strftime

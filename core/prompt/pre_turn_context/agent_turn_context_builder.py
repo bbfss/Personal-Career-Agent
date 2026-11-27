@@ -38,8 +38,10 @@ BOSS_MEMORY_UPDATE_FOOTER = "</boss-memory-update>"
 GOLDEN_EXAMPLES_HEADER = (
     "<golden-examples>\n"
     f"{UNTRUSTED_DATA_NOTICE}\n"
-    "以下是与当前问题相似的脱敏高分示范，仅用于模仿说话语气、长度和 `<sep>` 拆气泡节奏，"
-    "绝不要照抄里面的薪资、押金、站名、地址或旧政策；所有真实事实仍以知识库和实时工具为准。"
+    "以下是与当前问题相似的真人员工过往对话示范（examples），用于学习他怎么接话、答到什么程度、"
+    "说话语气、长度和多气泡节奏（实际回复时把多条气泡分别放进 `send_message` 的 `messages` 数组）。"
+    "示范里的薪资、押金、站名、地址、政策等事实是当时的情况，可能已经变动；"
+    "你要说出具体事实时，先用知识库或实时工具核实，以最新结果为准。"
 )
 GOLDEN_EXAMPLES_FOOTER = "</golden-examples>"
 
@@ -95,10 +97,17 @@ def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
         return "", ""
 
     tail = msgs[-4:]
-    lines = [
-        ("客户" if m["role"] == "user" else "员工") + f"：{str(m.get('content') or '').strip()}"
-        for m in tail
-    ]
+    lines: list[str] = []
+    for m in tail:
+        content = str(m.get("content") or "").strip()
+        if m["role"] == "assistant" and "<sep>" in content:
+            parts = [p.strip() for p in content.split("<sep>") if p.strip()]
+            if len(parts) > 1:
+                for idx_b, part in enumerate(parts, 1):
+                    lines.append(f"员工（气泡{idx_b}）：{part}")
+                continue
+        prefix = "客户" if m["role"] == "user" else "员工"
+        lines.append(f"{prefix}：{content}")
     return question, "\n".join(lines)
 
 

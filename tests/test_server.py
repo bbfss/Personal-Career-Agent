@@ -285,6 +285,24 @@ def test_workspace_does_not_read_profiles_through_external_links(client, tmp_pat
     assert outside.read_text(encoding="utf-8") == "保留原文"
 
 
+def _send_reply(*bubbles: str, pause: str = "brief", continuing: bool = False, call_id: str = "sm-1") -> dict:
+    items = [{"text": b, "pause": "none" if i == 0 else pause} for i, b in enumerate(bubbles)]
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": "send_message",
+                    "arguments": json.dumps({"messages": items, "continuing": continuing}, ensure_ascii=False),
+                },
+            }
+        ],
+    }
+
+
 def test_run_turn_with_fake_llm(client, monkeypatch):
     @tool("fake_lookup", "测试用", {"type": "object", "properties": {"q": {"type": "string"}}})
     def fake_lookup(ctx, q=""):
@@ -295,20 +313,22 @@ def test_run_turn_with_fake_llm(client, monkeypatch):
     replies = iter([
         {"role": "assistant", "content": None, "tool_calls": [
             {"id": "c1", "type": "function", "function": {"name": "fake_lookup", "arguments": '{"q": "押金"}'}}]},
-        {"role": "assistant", "content": "不用押金哈<sep>直接来面试就行"},
+        _send_reply("不用押金哈", "直接来面试就行", call_id="c2"),
     ])
     seen = []
     monkeypatch.setattr(llm, "configured", lambda: True)
     monkeypatch.setattr(llm, "chat", lambda messages, tools=None, **kw: seen.append(list(messages)) or next(replies))
 
     res = agent_loop.run_turn(_ctx(client, cid), cid)
-    assert res["ok"] and res["tool_calls"] == 1
+    assert res["ok"] and res["tool_calls"] == 2
     msgs = client.get(f"/api/contacts/{cid}/messages").json()
     ev = [m for m in msgs if m["kind"] == "event"]
     assert ev[0]["role"] == "system" and ev[0]["meta"]["event"] == "tool"
     assert ev[0]["meta"]["name"] == "fake_lookup" and ev[0]["meta"]["arguments"] == {"q": "押金"}
     assert ev[0]["meta"]["ok"] is True
     assert [m["text"] for m in msgs if m["role"] == "agent"] == ["不用押金哈", "直接来面试就行"]
+    assert [m["text"] for m in res["messages"]] == ["不用押金哈", "直接来面试就行"]
+    assert len(seen) == 2  # send_message(continuing=False) 终态发送后直接收尾，零额外往返
     assert seen[0][0]["role"] == "system"
     assert "<contact-profile>" in seen[0][0]["content"] and "测试老李" in seen[0][0]["content"]
     assert seen[0][-1]["role"] == "user" and seen[0][-1]["content"].startswith("押金多少")
@@ -322,7 +342,7 @@ def test_run_turn_with_fake_llm(client, monkeypatch):
 
 
 @pytest.mark.parametrize(("tool_name", "arguments", "kind", "narration"), [
-    ("send_message", {"text": "请下午到站"}, "text", "已经发过去了"),
+    ("send_message", {"messages": [{"text": "请下午到站", "pause": "none"}]}, "text", "已经发过去了"),
     ("send_file", {"path": "测试资料.txt"}, "file", "# 已经发过去了"),
     ("send_map_location", {"job_id": "hz-sc-002"}, "location", "定位已经发过去了"),
 ])
@@ -330,14 +350,18 @@ def test_model_narration_after_send_is_discarded(client, monkeypatch, tool_name,
     cid = "demo-r001"
     store = client.state.store
     replies = iter([
-        {"tool_calls": [{"id": "send", "function": {"name": tool_name, "arguments": json.dumps(arguments)}}]},
+        {"tool_calls": [{"id": "send", "function": {"name": tool_name, "arguments": json.dumps(arguments, ensure_ascii=False)}}]},
         {"content": narration},
     ])
     monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: next(replies))
 
     result = agent_loop.run_turn(_ctx(client, cid), cid)
 
-    assert result["ok"] and result["messages"] == []
+    assert result["ok"]
+    if tool_name == "send_message":
+        assert [m["text"] for m in result["messages"]] == ["请下午到站"]
+    else:
+        assert result["messages"] == []
     assert [m["kind"] for m in store.messages(cid) if m["role"] == "agent"] == [kind]
     with closing(sqlite3.connect(store.path)) as db:
         assert db.execute("SELECT COUNT(*) FROM messages WHERE contact_id=? AND text LIKE ?",
@@ -348,7 +372,7 @@ def test_listing_files_does_not_suppress_reply(client, monkeypatch):
     cid = "demo-r001"
     replies = iter([
         {"tool_calls": [{"id": "list", "function": {"name": "send_file", "arguments": "{}"}}]},
-        {"content": "你想看哪份资料？"},
+        _send_reply("你想看哪份资料？", call_id="sm-list"),
     ])
     monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: next(replies))
 
@@ -426,7 +450,7 @@ def test_inbound_debounce_coalesces_messages_and_respects_max_wait(tmp_path, mon
         def fake_chat(messages, tools=None, **kw):
             seen.append(list(messages))
             done.set()
-            return {"role": "assistant", "content": "南山站现在在招美团骑手哈"}
+            return _send_reply("南山站现在在招美团骑手哈")
 
         monkeypatch.setattr(llm, "chat", fake_chat)
 
@@ -455,7 +479,7 @@ def test_inbound_debounce_coalesces_messages_and_respects_max_wait(tmp_path, mon
         def fake_chat2(messages, tools=None, **kw):
             calls.append(list(messages))
             fired.set()
-            return {"role": "assistant", "content": "收到"}
+            return _send_reply("收到")
 
         monkeypatch.setattr(llm, "chat", fake_chat2)
         cid2 = c2.post("/api/inbound", json={"name": "连续打字骑手", "text": "第1句"}).json()["contact_id"]
@@ -473,7 +497,7 @@ def test_inbound_debounce_coalesces_messages_and_respects_max_wait(tmp_path, mon
     c3 = _make_debounce_client(tmp_path / "case3", monkeypatch, debounce="0")
     try:
         immediate = threading.Event()
-        monkeypatch.setattr(llm, "chat", lambda *a, **kw: immediate.set() or {"role": "assistant", "content": "立刻回"})
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: immediate.set() or _send_reply("立刻回"))
         c3.post("/api/inbound", json={"name": "零防抖骑手", "text": "你好"}).raise_for_status()
         assert immediate.wait(2.0)
     finally:
@@ -489,7 +513,7 @@ def test_inbound_debounce_lifecycle_cancellations(tmp_path, monkeypatch):
         def fake_chat(messages, tools=None, **kw):
             calls.append(messages[-1]["content"])
             done.set()
-            return {"role": "assistant", "content": "收到"}
+            return _send_reply("收到")
 
         monkeypatch.setattr(llm, "chat", fake_chat)
 
@@ -557,9 +581,9 @@ def test_inbound_barge_in_interrupts_remaining_bubbles_and_merges_next_turn(tmp_
         def fake_chat(messages, tools=None, **kw):
             chat_calls.append(list(messages))
             if len(chat_calls) == 1:
-                return {"role": "assistant", "content": "在的<sep>请问你想跑哪个区？<sep>有电动车吗？"}
+                return _send_reply("在的", "请问你想跑哪个区？", "有电动车吗？", call_id="sm-b1")
             turn2_done.set()
-            return {"role": "assistant", "content": "南山晚班有站，自备车直接安排面试"}
+            return _send_reply("南山晚班有站，自备车直接安排面试", call_id="sm-b2")
 
         def gated_sleep(sec: float) -> None:
             bubble1_paused.set()

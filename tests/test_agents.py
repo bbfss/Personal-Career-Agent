@@ -443,14 +443,35 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
     seen = []
     monkeypatch.setattr(llm, "chat", lambda messages, **kw: seen.append(list(messages)) or {
         "role": "assistant",
-        "content": "自备车免押金哈<sep>站点租车清单：\n车架押金可退\n头盔免费发",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "sm-1",
+                "function": {
+                    "name": "send_message",
+                    "arguments": json.dumps(
+                        {
+                            "messages": [
+                                {"text": "自备车免押金哈", "pause": "none"},
+                                {"text": "站点租车清单：\n车架押金可退\n头盔免费发", "pause": "brief"},
+                            ],
+                            "continuing": False,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            }
+        ],
     })
     res = agent_loop.run_turn(ctx_of(client, cid), cid, force=True)
     assert res["ok"] is True
     sys_prompt = seen[0][0]["content"]
     last_user_msg = seen[0][-1]["content"]
     assert "<golden-examples>" not in sys_prompt and "自备车不用押金哈" not in sys_prompt
-    assert "<golden-examples>" in last_user_msg and "自备车不用押金哈<sep>站里租车押金按政策退" in last_user_msg
+    assert "<golden-examples>" in last_user_msg
+    assert "员工（气泡1）：自备车不用押金哈" in last_user_msg
+    assert "员工（气泡2）：站里租车押金按政策退" in last_user_msg
+    assert "<sep>" not in last_user_msg
     assert (ws / "personas" / "xiaoqi" / "versions" / "v1" / "examples_vectors.json").is_file()
     bubbles = [m["text"] for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "agent"]
     assert bubbles == ["自备车免押金哈", "站点租车清单：\n车架押金可退\n头盔免费发"]
@@ -489,7 +510,7 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
     monkeypatch.setenv("LLM_BASE_URL", "http://env/v1")
     monkeypatch.setenv("LLM_MODEL", "demo-model")
 
-    # 场景 1：调完 update_rider_profile 后返回空文本 -> 触发一次空回复提醒并禁用工具，重试后成功输出
+    # 场景 1：调完 update_rider_profile 后返回空文本 -> 触发一次空回复提醒并保留 send_message 工具，重试后通过 send_message 成功发出
     cid1 = client.post("/api/contacts", json={"name": "空回测试一"}).json()["id"]
     client.state.store.add_message(cid1, "customer", "我在杭州上城区，有电动车")
     calls1: list[dict] = []
@@ -502,7 +523,22 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
             ],
         },
         {"role": "assistant", "content": "   "},
-        {"role": "assistant", "content": "好的记下来了，上城这边晚班岗位正好合适"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sm-1",
+                    "function": {
+                        "name": "send_message",
+                        "arguments": json.dumps(
+                            {"messages": [{"text": "好的记下来了，上城这边晚班岗位正好合适", "pause": "none"}]},
+                            ensure_ascii=False,
+                        ),
+                    },
+                }
+            ],
+        },
     ])
 
     def fake_chat1(messages, tools=None, **kw):
@@ -511,11 +547,11 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
 
     monkeypatch.setattr(llm, "chat", fake_chat1)
     res1 = agent_loop.run_turn(ctx_of(client, cid1), cid1, force=True)
-    assert res1["ok"] is True and res1["tool_calls"] == 1
+    assert res1["ok"] is True and res1["tool_calls"] == 2
     assert [m["text"] for m in res1["messages"]] == ["好的记下来了，上城这边晚班岗位正好合适"]
     assert len(calls1) == 3
-    assert calls1[2]["tools"] is None
-    assert calls1[2]["messages"][-1] == {"role": "system", "content": agent_loop.EMPTY_REPLY_REMINDER}
+    assert calls1[2]["tools"] is not None
+    assert calls1[2]["messages"][-1] == {"role": "system", "content": agent_loop.MISSING_SEND_MESSAGE_EMPTY_REMINDER}
 
     # 场景 2：连续两次空回复 -> 仅提醒一次后正常退出，不死循环也不抛错
     cid2 = client.post("/api/contacts", json={"name": "空回测试二"}).json()["id"]
@@ -541,11 +577,11 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
     assert len(calls2) == 3
     reminder_hits = [
         m for m in calls2[2]["messages"]
-        if m.get("role") == "system" and m.get("content") == agent_loop.EMPTY_REPLY_REMINDER
+        if m.get("role") == "system" and m.get("content") == agent_loop.MISSING_SEND_MESSAGE_EMPTY_REMINDER
     ]
     assert len(reminder_hits) == 1
 
-    # 场景 3：已通过 send_message 发过回复后返回空文本 -> 不触发空回复提醒
+    # 场景 3：通过 send_message(continuing=false) 发出最终回复后直接结束本轮，零额外 LLM 往返、不触发空回复提醒
     cid3 = client.post("/api/contacts", json={"name": "空回测试三"}).json()["id"]
     client.state.store.add_message(cid3, "customer", "帮我发个消息")
     calls3: list[dict] = []
@@ -553,9 +589,16 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
         {
             "role": "assistant",
             "content": "",
-            "tool_calls": [{"id": "s-1", "function": {"name": "send_message", "arguments": '{"text": "已收到"}'}}],
+            "tool_calls": [
+                {
+                    "id": "s-1",
+                    "function": {
+                        "name": "send_message",
+                        "arguments": json.dumps({"messages": [{"text": "已收到", "pause": "none"}]}),
+                    },
+                }
+            ],
         },
-        {"role": "assistant", "content": ""},
     ])
 
     def fake_chat3(messages, tools=None, **kw):
@@ -564,9 +607,10 @@ def test_empty_reply_guard_retries_once_and_never_loops(client, monkeypatch):
 
     monkeypatch.setattr(llm, "chat", fake_chat3)
     res3 = agent_loop.run_turn(ctx_of(client, cid3), cid3, force=True)
-    assert res3["ok"] is True and res3["tool_calls"] == 1 and res3["messages"] == []
-    assert len(calls3) == 2
-    assert all(m.get("content") != agent_loop.EMPTY_REPLY_REMINDER for m in calls3[-1]["messages"])
+    assert res3["ok"] is True and res3["tool_calls"] == 1
+    assert [m["text"] for m in res3["messages"]] == ["已收到"]
+    assert len(calls3) == 1
+    assert all(m.get("content") != agent_loop.MISSING_SEND_MESSAGE_EMPTY_REMINDER for m in calls3[-1]["messages"])
 
 
 def test_personas_shared_by_agents_versions_and_protection(client):

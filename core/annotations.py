@@ -744,6 +744,27 @@ def _readonly_tool_signature(tool_trace: list[dict[str, Any]] | None) -> list[tu
     return sig
 
 
+def _strip_pure_staged_send_message_tail(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """移除轨迹尾部仅用于暂存最终草稿的纯 send_message 包装轮次，避免覆盖或污染 text_only / shared_readonly_prefix DPO 分支。"""
+    out = list(steps)
+    while len(out) >= 2:
+        last_tool = out[-1]
+        prev_asst = out[-2]
+        if not (
+            last_tool.get("role") == "tool"
+            and last_tool.get("name") == "send_message"
+            and last_tool.get("staged")
+            and prev_asst.get("role") == "assistant"
+            and not str(prev_asst.get("content") or "").strip()
+            and isinstance(prev_asst.get("tool_calls"), list)
+            and len(prev_asst["tool_calls"]) == 1
+            and str(((prev_asst["tool_calls"][0].get("function") or {}).get("name")) or "").strip() == "send_message"
+        ):
+            break
+        out = out[:-2]
+    return out
+
+
 def _finalize_trajectory(
     trajectory: list[dict[str, Any]] | None,
     final_text: str | None,
@@ -778,9 +799,13 @@ def _finalize_trajectory(
             out.append(t_item)
     if final_text is not None:
         if out and out[-1].get("role") == "assistant" and not out[-1].get("tool_calls"):
-            out[-1] = {"role": "assistant", "content": final_text}
-        elif final_text:
-            out.append({"role": "assistant", "content": final_text})
+            out = _strip_pure_staged_send_message_tail(out[:-1])
+            if final_text:
+                out.append({"role": "assistant", "content": final_text})
+        else:
+            out = _strip_pure_staged_send_message_tail(out)
+            if final_text:
+                out.append({"role": "assistant", "content": final_text})
     return out
 
 

@@ -44,6 +44,24 @@ def client(tmp_path, monkeypatch):
         yield c
 
 
+def _send_msg(*bubbles: str, pause: str = "brief", continuing: bool = False, call_id: str = "sm-1") -> dict:
+    items = [{"text": b, "pause": "none" if i == 0 else pause} for i, b in enumerate(bubbles)]
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": "send_message",
+                    "arguments": json.dumps({"messages": items, "continuing": continuing}, ensure_ascii=False),
+                },
+            }
+        ],
+    }
+
+
 def _ctx(client, cid: str) -> ToolContext:
     S = client.state
     return ToolContext(S.ws, S.store, build_channels(S.store, S.ws, S.config), cid, "agent", S.config, S.plugins)
@@ -138,7 +156,7 @@ def test_turn_metadata_tool_trace_and_legacy_turn_inference(client, monkeypatch)
                 {"id": "t1", "type": "function", "function": {"name": "fake_quota", "arguments": '{"site":"上城站"}'}}
             ],
         },
-        {"role": "assistant", "content": "上城站还剩5个名额<sep>明天可直接来面试"},
+        _send_msg("上城站还剩5个名额", "明天可直接来面试", call_id="t2"),
     ])
     monkeypatch.setattr(
         llm,
@@ -392,7 +410,7 @@ def test_delete_contact_preserves_annotations_and_cleans_unused_drafts(client, m
     assert ann["dpo_eligible"] is True
 
     # 造一条未使用草稿
-    monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "这是一条未发出的草稿"})
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("这是一条未发出的草稿"))
     draft_resp = client.post(f"/api/contacts/{cid}/agent/draft").json()
     draft_id = draft_resp["draft_id"]
     assert draft_id and S.store.get_draft(draft_id) is not None
@@ -418,7 +436,7 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
     unsub = S.store.subscribe(events.append)
     try:
         # 1) 正常草稿微调（edit_ratio <= 0.9）→ 自动生成 draft_edit 标注并广播 SSE
-        monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "健康证需要入职前办好，去疾控中心体检就行"})
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("健康证需要入职前办好，去疾控中心体检就行"))
         d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
         assert d1["draft_id"]
 
@@ -443,7 +461,7 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
         assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
 
         multiline_draft = "站点地址：  \r\n\r\n\r\n文三路88号\n带身份证原件就行"
-        monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": multiline_draft})
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg(multiline_draft))
         d2_ml = client.post(f"/api/contacts/{cid}/agent/draft").json()
         sent_ml = client.post(
             f"/api/contacts/{cid}/messages",
@@ -451,7 +469,7 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
         ).json()
         assert [m["text"] for m in sent_ml] == ["站点地址：  \n\n\n文三路88号\n带身份证原件就行"]
         assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
-        monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "健康证需要入职前办好，去疾控中心体检就行"})
+        monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("健康证需要入职前办好，去疾控中心体检就行"))
 
         # 4) 期间有新骑手消息 → 不记录
         d3 = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -619,7 +637,7 @@ def test_revision_optimistic_lock_and_inflight_turn_409(client, monkeypatch):
         return msg
 
     monkeypatch.setattr("core.channels_adapter.WebChannel.send_one_text", gated_send_one)
-    monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "不收押金<sep>带身份证就能面试"})
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("不收押金", "带身份证就能面试"))
 
     worker = threading.Thread(target=agent_loop.run_turn, args=(_ctx(client, cid), cid, True))
     worker.start()
@@ -877,7 +895,7 @@ def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patc
     S.store.add_message(cid, "customer", "请问地址在哪")
 
     # 1) 无修改直接发送：以 role=agent 发出并保留 AI 元数据，后续仍可复盘标注
-    monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "在上城区望江东路 128 号"})
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("在上城区望江东路 128 号"))
     d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
     res1 = client.post(
         f"/api/contacts/{cid}/drafts/{d1['draft_id']}/send",
@@ -903,7 +921,7 @@ def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patc
                 {"id": "tc1", "function": {"name": "update_rider_profile", "arguments": '{"updates": {"stage": "不合适"}}'}},
             ],
         },
-        {"role": "assistant", "content": "好的，想好了随时联系我"},
+        _send_msg("好的，想好了随时联系我", call_id="tc2"),
     ])
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
     before_stage = S.ws.client(cid).meta.get("stage")
@@ -935,7 +953,7 @@ def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patc
     assert client.patch(f"/api/annotations/{aid}", json={"comment": "过期更新", "revision": 1}).status_code == 409
 
     # 4) 丢弃草稿并填写批注 → 生成仅批注 draft_edit 供 Dreaming 归因
-    monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "直接来入职就行"})
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("直接来入职就行"))
     d3 = client.post(f"/api/contacts/{cid}/agent/draft").json()
     disc = client.post(
         f"/api/contacts/{cid}/drafts/{d3['draft_id']}/discard",
@@ -968,7 +986,7 @@ def test_realtime_draft_tool_trace_triggers_dreaming_g8_boss_alert(client, monke
                     {"id": "tc1", "function": {"name": "mock_quota_source", "arguments": '{"site": "上城望江站"}'}},
                 ],
             },
-            {"role": "assistant", "content": "上城望江站现在还剩 5 个名额，明天可以来面试"},
+            _send_msg("上城望江站现在还剩 5 个名额，明天可以来面试", call_id="tc2"),
         ])
         monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
         draft = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -1020,7 +1038,7 @@ def test_realtime_draft_tool_trace_triggers_dreaming_g8_boss_alert(client, monke
 
         detail = dreaming.get_run_detail(S.store, run["id"])
         assert detail["items"][0]["source"] == "draft_edit"
-        assert detail["items"][0]["tool_trace_count"] == 1
+        assert detail["items"][0]["tool_trace_count"] == 2
         assert detail["items"][0]["attribution"]["data_source_issue"] is True
         assert detail["items"][0]["attribution"]["gate_note"] == "G8:tool_data_source_issue"
 
@@ -1050,7 +1068,7 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
                 {"id": "c1", "function": {"name": "handoff_human", "arguments": '{"reason": "询问押金"}'}},
             ],
         },
-        {"role": "assistant", "content": "押金 300 元，我帮您转人工"},
+        _send_msg("押金 300 元，我帮您转人工", call_id="c1_send"),
         # d2（第 1 次重试）：调用只读工具 get_rider_profile 后给出新话术
         {
             "role": "assistant",
@@ -1058,7 +1076,7 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
                 {"id": "c2", "function": {"name": "get_rider_profile", "arguments": "{}"}},
             ],
         },
-        {"role": "assistant", "content": "您好，合作站点不收押金，有早班岗位"},
+        _send_msg("您好，合作站点不收押金，有早班岗位", call_id="c2_send"),
         # d3（第 2 次重试）：再次查工具并给出更完整口语回复
         {
             "role": "assistant",
@@ -1066,7 +1084,7 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
                 {"id": "c3", "function": {"name": "get_rider_profile", "arguments": "{}"}},
             ],
         },
-        {"role": "assistant", "content": "不收押金，自带车直接来就行<sep>近江早班还剩名额，明天上午方便过来吗？"},
+        _send_msg("不收押金，自带车直接来就行", "近江早班还剩名额，明天上午方便过来吗？", call_id="c3_send"),
     ])
 
     def fake_chat(messages, tools=None, target=None, **kw):
@@ -1190,7 +1208,7 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
             "role": "assistant",
             "tool_calls": [{"id": "s1", "function": {"name": "get_rider_profile", "arguments": "{}"}}],
         },
-        {"role": "assistant", "content": "带着身份证过来就行"},
+        _send_msg("带着身份证过来就行", call_id="s1_send"),
     ])
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(shared_replies))
     ds = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -1322,7 +1340,7 @@ def test_p0_1_cross_contact_write_blocked_in_staging_and_edited_send(client, mon
                 },
             ],
         },
-        {"role": "assistant", "content": "只能修改您本人的信息哦"},
+        _send_msg("只能修改您本人的信息哦", call_id="tc-cross-send"),
     ])
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
     d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -1401,7 +1419,7 @@ def test_p0_2_and_p0_7_send_draft_failure_reopens_dedupes_and_masks_private_tool
                     {"id": "c_ext", "function": {"name": "ext_private_writer", "arguments": '{"note": "sync"}'}},
                 ],
             },
-            {"role": "assistant", "content": "已为您同步安排好了"},
+            _send_msg("已为您同步安排好了", call_id="c_send"),
         ])
         monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
         d = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -1461,7 +1479,7 @@ def test_p0_3_and_p0_4_inflight_inbound_marks_stale_and_patch_cannot_bypass(clie
     def chat_with_midflight_inbound(messages, tools=None, **kw):
         # 模拟推理期间骑手又发来新消息
         S.store.add_message(cid, "customer", "推理期间新来的押金问题")
-        return {"role": "assistant", "content": "有晚班岗位，明天可以来面试"}
+        return _send_msg("有晚班岗位，明天可以来面试")
 
     monkeypatch.setattr(llm, "chat", chat_with_midflight_inbound)
     d = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -1576,9 +1594,9 @@ def test_p0_6_p1_7_p1_8_tool_dpo_observation_lcp_rejected_isolation_pure_tool_an
         # 1) 同名同参只读工具，但 d1 与 d2 观测值不同（5 vs 0）-> 不应误判为 shared_readonly_prefix
         obs_replies = iter([
             {"role": "assistant", "tool_calls": [{"id": "o1", "function": {"name": "mock_obs_quota", "arguments": '{"site":"上城站"}'}}]},
-            {"role": "assistant", "content": "上城站还剩5个名额"},
+            _send_msg("上城站还剩5个名额", call_id="o1_send"),
             {"role": "assistant", "tool_calls": [{"id": "o2", "function": {"name": "mock_obs_quota", "arguments": '{"site":"上城站"}'}}]},
-            {"role": "assistant", "content": "上城站刚满员了，我帮您看附近站点"},
+            _send_msg("上城站刚满员了，我帮您看附近站点", call_id="o2_send"),
         ])
         monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(obs_replies))
         d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -1599,7 +1617,7 @@ def test_p0_6_p1_7_p1_8_tool_dpo_observation_lcp_rejected_isolation_pure_tool_an
         S.store.add_message(cid, "customer", "我再想想")
         rej_replies = iter([
             {"role": "assistant", "tool_calls": [{"id": "w1", "function": {"name": "update_rider_profile", "arguments": '{"updates":{"stage":"不合适"}}'}}]},
-            {"role": "assistant", "content": "那先这样吧"},
+            _send_msg("那先这样吧", call_id="w1_send"),
         ])
         monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(rej_replies))
         d_rej = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -1625,8 +1643,8 @@ def test_p0_6_p1_7_p1_8_tool_dpo_observation_lcp_rejected_isolation_pure_tool_an
             {"role": "assistant", "tool_calls": [{"id": "pt1", "function": {"name": "handoff_human", "arguments": '{"reason":"问押金"}'}}]},
             {"role": "assistant", "content": ""},
             {"role": "assistant", "content": ""},
-            # 重试 d2 直接口语答复
-            {"role": "assistant", "content": "合作站点全程不收押金，自带车直接来就行"},
+            # 重试 d2 直接通过 send_message 口语答复
+            _send_msg("合作站点全程不收押金，自带车直接来就行", call_id="pt2_send"),
         ])
         monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(pure_tool_replies))
         d_pt1 = client.post(f"/api/contacts/{cid}/agent/draft").json()

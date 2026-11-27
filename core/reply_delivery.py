@@ -13,6 +13,12 @@ DEFAULT_BUBBLE_DELAY = 0.8
 DEFAULT_BUBBLE_JITTER = 0.35
 AUTO_SPLIT_BUBBLES_ENV = "PCA_AUTO_SPLIT_BUBBLES"
 DEFAULT_AUTO_SPLIT_MIN_CHARS = 28
+PAUSE_TIERS = ("none", "brief", "natural")
+PAUSE_BASE_SECONDS: dict[str, float] = {
+    "none": 0.0,
+    "brief": 1.0,
+    "natural": 1.5,
+}
 
 _SEP_VARIANT_RE = re.compile(r"<\s*sep\s*/?\s*>", re.IGNORECASE)
 _BLANK_LINE_RE = re.compile(r"\n[ \t]*\n+")
@@ -209,6 +215,53 @@ def split_bubbles(text: str) -> list[str]:
     return [b.strip() for b in raw.split(BUBBLE_SEP) if b.strip()]
 
 
+def parse_bubble_messages(
+    messages: Any = None,
+    *,
+    text: str | None = None,
+) -> list[dict[str, str]]:
+    """解析并校验结构化气泡数组 `[{text, pause}]`（兼容旧版纯文本 `text` 入参）。"""
+    if messages is not None:
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("messages 必须是非空数组，每项为 {\"text\": ..., \"pause\": \"none\"|\"brief\"|\"natural\"}")
+        items: list[dict[str, str]] = []
+        for idx, raw_item in enumerate(messages):
+            if not isinstance(raw_item, dict):
+                raise ValueError(f"第 {idx + 1} 条气泡必须是包含 text 与 pause 字段的对象")
+            raw_text = raw_item.get("text")
+            if raw_text is None and "content" in raw_item:
+                raw_text = raw_item.get("content")
+            if not isinstance(raw_text, str):
+                raise ValueError(f"第 {idx + 1} 条气泡的 text 必须是字符串")
+            clean_text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+            if not clean_text:
+                raise ValueError(f"第 {idx + 1} 条气泡的 text 不能为空")
+            raw_pause = raw_item.get("pause")
+            if raw_pause is None and "pause_before" in raw_item:
+                raw_pause = raw_item.get("pause_before")
+            if raw_pause is None or (isinstance(raw_pause, str) and not raw_pause.strip()):
+                pause = "none" if idx == 0 else "brief"
+            elif isinstance(raw_pause, str) and raw_pause.strip().lower() in PAUSE_TIERS:
+                pause = raw_pause.strip().lower()
+            else:
+                raise ValueError(f"第 {idx + 1} 条气泡的 pause 只能是 none、brief 或 natural")
+            if idx == 0 and pause != "none":
+                raise ValueError("第 1 条气泡的 pause 必须是 none（首条应立刻发出）")
+            items.append({"text": clean_text, "pause": pause})
+        return items
+
+    raw_legacy = normalize_bubble_sep((text or "").strip()).strip()
+    parts = split_bubbles(raw_legacy)
+    if not parts:
+        raise ValueError("消息内容不能为空，请通过 messages 数组传入至少 1 条气泡")
+    return [{"text": part, "pause": "none" if i == 0 else "brief"} for i, part in enumerate(parts)]
+
+
+def join_bubble_messages(items: list[dict[str, str]]) -> str:
+    """将结构化气泡列表规整为内部 `<sep>` 序列化字符串（供草稿箱、兼容渠道与历史回放使用）。"""
+    return BUBBLE_SEP.join(item["text"] for item in items if item.get("text"))
+
+
 def compute_bubble_delay(
     base_delay: float,
     bubble_text: str = "",
@@ -246,6 +299,55 @@ def _resolve_delay_params(channel: Any, delay: float | None) -> tuple[float, flo
     else:
         base = DEFAULT_BUBBLE_DELAY
     return base, jitter, min_d, max_d
+
+
+def deliver_bubbles_with_receipt(
+    channel: Any,
+    contact_id: str,
+    items: list[dict[str, str]],
+    *,
+    role: str | None = None,
+    delay: float | None = None,
+) -> dict[str, Any]:
+    """按结构化气泡序列 `[{text, pause}]` 逐条发送；按每条 pause 档位停顿，遇插话/接管即时截断。"""
+    if not items:
+        return {"sent": [], "total": 0, "interrupted": False}
+
+    bubble_delay, bubble_jitter, min_delay, max_delay = _resolve_delay_params(channel, delay)
+
+    send_one = getattr(channel, "send_one_text", None)
+    if callable(send_one):
+        sent: list[dict[str, Any]] = []
+        interrupted = False
+        for i, item in enumerate(items):
+            bubble = item["text"]
+            pause = str(item.get("pause") or ("none" if i == 0 else "brief")).lower()
+            tier_base = PAUSE_BASE_SECONDS.get(pause, PAUSE_BASE_SECONDS["brief"])
+            if i and bubble_delay > 0 and tier_base > 0:
+                wait_sec = compute_bubble_delay(
+                    tier_base,
+                    bubble,
+                    jitter=bubble_jitter,
+                    min_delay=min_delay,
+                    max_delay=max_delay,
+                )
+                if wait_sec > 0:
+                    time.sleep(wait_sec)
+            msg = send_one(contact_id, bubble, role=role) if role is not None else send_one(contact_id, bubble)
+            if not msg:
+                interrupted = True
+                break
+            sent.append(msg)
+        return {"sent": sent, "total": len(items), "interrupted": interrupted}
+
+    # 兼容仅实现 send_text 的单测/旧版 mock 渠道
+    joined = join_bubble_messages(items)
+    res = channel.send_text(contact_id, joined, role=role) if role is not None else channel.send_text(contact_id, joined)
+    if isinstance(res, list):
+        return {"sent": res, "total": len(items), "interrupted": len(res) < len(items)}
+    if isinstance(res, dict):
+        return {"sent": [res], "total": len(items), "interrupted": False}
+    return {"sent": [], "total": len(items), "interrupted": res is False}
 
 
 def deliver_with_receipt(

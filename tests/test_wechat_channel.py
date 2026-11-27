@@ -1007,7 +1007,8 @@ def test_reply_rhythm_env_override(monkeypatch):
     monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "1.0")
     assert resolve_reply_rhythm_settings().activation_rate == 1.0
     assert should_activate_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query) is True
-    assert "<sep>" in build_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query)
+    directive = build_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query)
+    assert "send_message" in directive and "<sep>" not in directive
 
     monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "0.0")
     assert resolve_reply_rhythm_settings().activation_rate == 0.0
