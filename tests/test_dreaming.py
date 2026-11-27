@@ -1260,3 +1260,44 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
     assert len(res_part["failed"]) == 1
     assert res_part["failed"][0]["target"] == "skill_sop"
 
+
+
+# ---- 一条标注可拆出多条互相独立的提议：每条提议只含一件事 ----
+
+def test_one_annotation_yields_several_single_item_proposals(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    personas = Personas(S.ws.root)
+    ver = personas.get(pid)["versions"][-1]
+    personas.save_version(pid, ver, {"persona": "# 个人表达习惯\n\n## 说话规律\n\n- 说话简短直接。\n"})
+    anns = [
+        _seed_annotation(S.store, S.ws, contact_id=cid, persona_id=pid, rejected="您好，上城站还剩5个名额",
+                         chosen="你在哪一片呀<sep>我先帮你查下名额", comment="称呼用你；推荐前先查名额")
+        for cid in ("multi-r1", "multi-r2")
+    ]
+
+    def _multi_llm(messages):
+        req = json.loads(messages[1]["content"])
+        items = []
+        for a in req["annotations"]:
+            ev = [{"from": "comment", "quote": a["comment"]}]
+            base = {"annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.9, "evidence": ev, "explicit": False}
+            items += [
+                {**base, "observed_error": "称呼用您", "target": "persona_style", "payload": {"habit": "称呼骑手用你不用您。"}},
+                {**base, "observed_error": "没查名额就推荐", "target": "playbook_rule",
+                 "payload": {"situation": "骑手询问某站点是否在招", "action": "先查名额再推荐"}},
+                {**base, "observed_error": "重复", "target": "persona_style", "payload": {"habit": "称呼骑手用你不用您。"}},
+            ]
+        return {"items": items}
+
+    run = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_multi_llm, now=1_760_000_000.0)
+    props = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run["id"])
+    assert sorted(p["target"] for p in props) == ["persona_style", "playbook_rule"]  # 同 target+payload 去重
+    for p in props:
+        assert sorted(p["source_annotation_ids"]) == sorted(a["id"] for a in anns)
+    for a in anns:
+        assert S.store.annotation(a["id"])["dream_status"] == "proposed"
+    detail = dreaming.get_run_detail(S.store, run["id"])
+    item = detail["items"][0]
+    assert item["attribution"]["target"] == "persona_style"
+    assert [m["target"] for m in item["attribution"]["more"]] == ["playbook_rule"]

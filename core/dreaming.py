@@ -368,6 +368,7 @@ ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（Dreaming �
      - 若 tool_trace / tool_feedback 显示错误事实来自工具返回：payload: `{"data_source_issue": true, "tool_name": "工具名", "stale_quote": "错误数据片段", "correction": "实际正确信息（如有）"}`
 4. `evidence` 中的每一条 `quote` 必须逐字出自对应字段（`rejected` / `chosen` / `comment`），禁止改写或臆造。
 5. `situation / habit / action` 不得包含脱敏占位符（如 `<手机号>`、`<姓名>`）或 ≥4 位数字串。
+6. 一条提议只含一件事：每个 item 只写一个 target、一条说话规律 / 一条规则 / 一处 SOP 修改。同一条标注里若有多个互相独立、都有证据支撑的问题，就输出多个 item（共用同一个 `annotation_id`），不要把几件事塞进一个 item；没有可归因的问题时只输出一个 `unattributable` item。
 
 输出严格 JSON（不要附加解释文字）：
 {
@@ -1126,7 +1127,8 @@ def execute_dream_run(
                 max_tokens=2000,
             )
 
-        attributions: dict[int, dict[str, Any]] = {}
+        attributions: dict[int, dict[str, Any]] = {}  # 每条标注的主归因（附 more），用于回写与明细
+        attribution_lists: dict[int, list[dict[str, Any]]] = {}  # 每条标注的全部归因结果
         for i in range(0, len(leased), ATTRIBUTION_BATCH_SIZE):
             batch = leased[i : i + ATTRIBUTION_BATCH_SIZE]
             msgs = _build_attribution_messages(
@@ -1138,16 +1140,27 @@ def execute_dream_run(
             )
             parsed = _parse_llm_json(_invoke_llm(msgs))
             raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
-            by_ann_id: dict[int, dict[str, Any]] = {}
+            by_ann_id: dict[int, list[dict[str, Any]]] = {}
             for item in raw_items:
                 if isinstance(item, dict) and item.get("annotation_id") is not None:
                     try:
-                        by_ann_id[int(item["annotation_id"])] = item
+                        by_ann_id.setdefault(int(item["annotation_id"]), []).append(item)
                     except (TypeError, ValueError):
                         continue
             for ann in batch:
                 aid = int(ann["id"])
-                attributions[aid] = _apply_gates(by_ann_id.get(aid), ann, ws)
+                gated = [_apply_gates(it, ann, ws) for it in (by_ann_id.get(aid) or [None])]
+                kept: list[dict[str, Any]] = []
+                seen_keys: set[str] = set()
+                for g in gated:  # 一条标注可归因出多条互相独立的提议；同 target+payload 去重
+                    if g["verdict"] != "attributed":
+                        continue
+                    key = json.dumps([g["target"], g["payload"]], ensure_ascii=False, sort_keys=True)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        kept.append(g)
+                attribution_lists[aid] = kept or gated[:1]
+                attributions[aid] = {**attribution_lists[aid][0], "more": attribution_lists[aid][1:]}
 
         # ---- Stage 2：合并、跨骑手独立计数、墓碑去重、线索池维护 ----
         store.update_dream_run(run_id, status="merging")
@@ -1231,38 +1244,46 @@ def execute_dream_run(
 
         ann_final_status: dict[int, str] = {}
         created_proposals: list[dict[str, Any]] = []
+        status_rank = {"unattributable": 0, "expired": 1, "covered": 2, "clue": 3, "proposed": 4}
 
-        # 先记录未通过归因的标注
+        def _mark(ann_id: int, status: str) -> None:
+            """一条标注可能有多条归因，最终状态取最靠前的进展（proposed > clue > covered > expired）。"""
+            prev = ann_final_status.get(ann_id)
+            if prev is None or status_rank.get(status, 0) >= status_rank.get(prev, 0):
+                ann_final_status[ann_id] = status
+
+        # 先记录未通过归因的标注；通过的按 (标注, 单条归因) 展开
         attributed_anns: list[dict[str, Any]] = []
+        attributed_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for ann in leased:
             aid = int(ann["id"])
-            attr = attributions[aid]
-            if attr["verdict"] != "attributed":
-                ann_final_status[aid] = "unattributable"
+            items = [a for a in attribution_lists[aid] if a["verdict"] == "attributed"]
+            if not items:
+                _mark(aid, "unattributable")
             else:
                 attributed_anns.append(ann)
+                attributed_pairs.extend((ann, a) for a in items)
 
         # ---- 2.1 Bucket ①：persona_style（30 天内 >=2 个不同骑手；一条提议只含一条说话规律，单次可提多条） ----
         existing_style_sigs = {
             normalize_rule_signature(b, target="persona_style") for b in speaking_bullets
         }
         style_groups: dict[str, dict[str, Any]] = {}
-        for ann in attributed_anns:
+        for ann, attr in attributed_pairs:
             aid = int(ann["id"])
-            attr = attributions[aid]
             if attr["target"] != "persona_style":
                 continue
             habit = attr["payload"]["habit"]
             sig = normalize_rule_signature(habit, target="persona_style")
             if sig in existing_style_sigs:
-                ann_final_status[aid] = "covered"
+                _mark(aid, "covered")
                 continue
             if sig in tombstone_sigs:
                 attr["gate_note"] = "tombstoned"
-                ann_final_status[aid] = "expired"
+                _mark(aid, "expired")
                 continue
             if sig in open_sigs:
-                ann_final_status[aid] = "proposed"
+                _mark(aid, "proposed")
                 continue
             grp = style_groups.setdefault(sig, {
                 "signature": sig,
@@ -1300,7 +1321,7 @@ def execute_dream_run(
                         "last_seen": date.fromtimestamp(latest_ts).isoformat(),
                     }
                 for a in grp["anns"]:
-                    ann_final_status[int(a["id"])] = "clue"
+                    _mark(int(a["id"]), "clue")
 
         eligible_styles.sort(key=lambda x: (-x[0], -x[1]))
         for distinct_cnt, latest_ts, grp in eligible_styles:
@@ -1344,7 +1365,7 @@ def execute_dream_run(
             open_sigs.add(sig)
             style_clues.pop(sig, None)
             for a in grp["anns"]:
-                ann_final_status[int(a["id"])] = "proposed"
+                _mark(int(a["id"]), "proposed")
 
         # ---- 2.2 Bucket ②：playbook_rule（>=2 不同骑手或 explicit=True，单次 <=5、总数 <=20） ----
         active_rule_by_sig: dict[str, dict[str, Any]] = {}
@@ -1355,9 +1376,8 @@ def execute_dream_run(
                 active_rule_by_sig[rsig] = r
 
         playbook_groups: dict[str, dict[str, Any]] = {}
-        for ann in attributed_anns:
+        for ann, attr in attributed_pairs:
             aid = int(ann["id"])
-            attr = attributions[aid]
             if attr["target"] != "playbook_rule":
                 continue
             sit = attr["payload"]["situation"]
@@ -1365,14 +1385,14 @@ def execute_dream_run(
             sig = normalize_rule_signature(sit, target="playbook_rule")
             existing_rule = active_rule_by_sig.get(sig)
             if existing_rule and normalize_rule_signature(existing_rule.get("action", ""), target="act") == normalize_rule_signature(act, target="act"):
-                ann_final_status[aid] = "covered"
+                _mark(aid, "covered")
                 continue
             if sig in tombstone_sigs:
                 attr["gate_note"] = "tombstoned"
-                ann_final_status[aid] = "expired"
+                _mark(aid, "expired")
                 continue
             if sig in open_sigs:
-                ann_final_status[aid] = "proposed"
+                _mark(aid, "proposed")
                 continue
             grp = playbook_groups.setdefault(sig, {
                 "signature": sig,
@@ -1418,7 +1438,7 @@ def execute_dream_run(
                         "last_seen": date.fromtimestamp(latest_ts).isoformat(),
                     }
                 for a in grp["anns"]:
-                    ann_final_status[int(a["id"])] = "clue"
+                    _mark(int(a["id"]), "clue")
 
         eligible_playbook.sort(key=lambda x: (-x[0], -x[1], -x[2]))
         pb_proposed_count = 0
@@ -1440,7 +1460,7 @@ def execute_dream_run(
                     "last_seen": date.fromtimestamp(latest_ts).isoformat(),
                 }
                 for a in grp["anns"]:
-                    ann_final_status[int(a["id"])] = "clue"
+                    _mark(int(a["id"]), "clue")
                 continue
             sit = grp["situation"]
             act = grp["chosen_action"]
@@ -1486,14 +1506,13 @@ def execute_dream_run(
             if not is_update:
                 pb_new_projected += 1
             for a in grp["anns"]:
-                ann_final_status[int(a["id"])] = "proposed"
+                _mark(int(a["id"]), "proposed")
 
         # ---- 2.3 Bucket ③：skill_sop（修改已有技能校验存在；新建需 >=2 不同骑手） ----
         skill_update_groups: dict[str, dict[str, Any]] = {}
         skill_create_groups: dict[str, dict[str, Any]] = {}
-        for ann in attributed_anns:
+        for ann, attr in attributed_pairs:
             aid = int(ann["id"])
-            attr = attributions[aid]
             if attr["target"] != "skill_sop":
                 continue
             p = attr["payload"]
@@ -1502,10 +1521,10 @@ def execute_dream_run(
                 sig = normalize_rule_signature(f"create:{sid}", target="skill_sop")
                 if sig in tombstone_sigs:
                     attr["gate_note"] = "tombstoned"
-                    ann_final_status[aid] = "expired"
+                    _mark(aid, "expired")
                     continue
                 if sig in open_sigs:
-                    ann_final_status[aid] = "proposed"
+                    _mark(aid, "proposed")
                     continue
                 grp = skill_create_groups.setdefault(sig, {
                     "signature": sig,
@@ -1528,10 +1547,10 @@ def execute_dream_run(
                 sig = normalize_rule_signature(f"update:{sid}:{p['after_text'][:120]}", target="skill_sop")
                 if sig in tombstone_sigs:
                     attr["gate_note"] = "tombstoned"
-                    ann_final_status[aid] = "expired"
+                    _mark(aid, "expired")
                     continue
                 if sig in open_sigs:
-                    ann_final_status[aid] = "proposed"
+                    _mark(aid, "proposed")
                     continue
                 grp = skill_update_groups.setdefault(sig, {
                     "signature": sig,
@@ -1589,7 +1608,7 @@ def execute_dream_run(
             created_proposals.append(prop)
             open_sigs.add(sig)
             for a in grp["anns"]:
-                ann_final_status[int(a["id"])] = "proposed"
+                _mark(int(a["id"]), "proposed")
 
         for sig, grp in skill_create_groups.items():
             grp["contacts"] = _merge_contact_entries(grp["contacts"])
@@ -1607,7 +1626,7 @@ def execute_dream_run(
                         "last_seen": date.fromtimestamp(latest_ts).isoformat(),
                     }
                 for a in grp["anns"]:
-                    ann_final_status[int(a["id"])] = "clue"
+                    _mark(int(a["id"]), "clue")
                 continue
             p = grp["payload"]
             sid = grp["skill_id"]
@@ -1644,13 +1663,12 @@ def execute_dream_run(
             open_sigs.add(sig)
             skill_create_clues.pop(sig, None)
             for a in grp["anns"]:
-                ann_final_status[int(a["id"])] = "proposed"
+                _mark(int(a["id"]), "proposed")
 
         # ---- 2.4 Bucket ④：wiki_fact（Wiki 事实修订 & G8 工具数据源告警 → Boss Bot 汇报） ----
         wiki_groups: dict[str, dict[str, Any]] = {}
-        for ann in attributed_anns:
+        for ann, attr in attributed_pairs:
             aid = int(ann["id"])
-            attr = attributions[aid]
             if attr["target"] != "wiki_fact":
                 continue
             p = attr["payload"]
@@ -1663,10 +1681,10 @@ def execute_dream_run(
             sig = normalize_rule_signature(key_text, target="wiki_fact")
             if sig in tombstone_sigs:
                 attr["gate_note"] = "tombstoned"
-                ann_final_status[aid] = "expired"
+                _mark(aid, "expired")
                 continue
             if sig in open_sigs:
-                ann_final_status[aid] = "proposed"
+                _mark(aid, "proposed")
                 continue
             grp = wiki_groups.setdefault(sig, {
                 "signature": sig,
@@ -1742,7 +1760,7 @@ def execute_dream_run(
                 "persona_id": persona_id,
             })
             for a in grp["anns"]:
-                ann_final_status[int(a["id"])] = "proposed"
+                _mark(int(a["id"]), "proposed")
 
         # ---- Stage 3：栏目二 示范样本 Examples（category="example"） ----
         existing_examples = personas.read_examples(persona_id, base_version)
@@ -1765,9 +1783,8 @@ def execute_dream_run(
         seen_example_shas: set[str] = set()
         example_added_in_run = 0
         existing_pool_size = len(existing_examples) + len(open_example_props)
-        for ann in attributed_anns:
+        for ann, attr in attributed_pairs:
             aid = int(ann["id"])
-            attr = attributions[aid]
             sample = ann.get("sample") or {}
             chosen = str(sample.get("chosen") or "").strip()
             rejected = str(sample.get("rejected") or "").strip()
@@ -2609,6 +2626,10 @@ def _format_run_item(
             "data_source_issue": bool(raw_attr.get("data_source_issue")),
             "explicit": bool(raw_attr.get("explicit")),
             "payload": raw_attr.get("payload") or {},
+            "more": [
+                {"target": m.get("target"), "observed_error": m.get("observed_error") or "", "payload": m.get("payload") or {}}
+                for m in (raw_attr.get("more") or []) if isinstance(m, dict)
+            ],
         }
     chash = _contact_hash(ann["contact_id"])
     return {

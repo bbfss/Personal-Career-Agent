@@ -306,6 +306,8 @@ export interface DreamAttribution {
   data_source_issue: boolean;
   explicit: boolean;
   payload: Record<string, unknown>;
+  /** 同一条标注拆出的其余独立归因（每条各成一条提议） */
+  more?: { target: DreamTarget | null; observed_error: string; payload: Record<string, unknown> }[];
 }
 export interface DreamRunItem {
   annotation_id: number;

@@ -183,6 +183,11 @@ function AttributionItem({ item }: { item: DreamRunItem }) {
       {item.comment && <><dt className="text-2xs leading-5 text-faint">批注</dt><dd className="break-words">{item.comment}</dd></>}
     </dl>
     {a?.observed_error && <p className="text-[13px]">{a.observed_error}</p>}
+    {!!a?.more?.length && <ul className="flex flex-col gap-1" aria-label="同一标注的其他归因">
+      {a.more.map((m, i) => <li key={i} className="flex min-w-0 items-center gap-1.5 text-[13px]">
+        {m.target && targetPill(m.target, isDataIssue(m.target, m.payload))}<span className="min-w-0 truncate">{m.observed_error}</span>
+      </li>)}
+    </ul>}
     {!!a?.evidence.length && <ul className="flex flex-wrap gap-1.5" aria-label="证据">
       {a.evidence.map((ev, i) => <li key={i} className="inline-flex max-w-full items-center gap-1 rounded bg-hover px-1.5 py-0.5 text-2xs">
         <span className="shrink-0 text-faint">{EVIDENCE_FROM[ev.from] ?? ev.from}</span><q className="truncate text-fg">{ev.quote}</q>
