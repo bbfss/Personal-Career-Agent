@@ -732,7 +732,7 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
     removed = personas.read_json(pid, ver, "removed_rules.json", default=[])
     assert any(x["signature"] == prop_a["signature"] for x in removed)
 
-    # 再次出现「推荐岗位」标注 → 因已进墓碑，绝不再重复提出
+    # 再次出现「推荐岗位」标注 → 撤回过的不拦截，照常再提，并注明之前被撤回过
     p4 = _seed_annotation(S.store, S.ws, contact_id="pb-r4", persona_id=pid, rejected="还剩2个名额", chosen="我先帮你查下", comment="推荐岗位前先查名额")
     run3 = dreaming.run_dream(
         S.store,
@@ -747,10 +747,13 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
             }]
         },
     )
-    assert S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run3["id"]) == []
-    assert S.store.annotation(p4["id"])["dream_status"] == "expired"
+    re_props = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run3["id"])
+    assert len(re_props) == 1
+    assert re_props[0]["payload"]["previously_rejected"] == [prop_a["id"]]
+    assert S.store.annotation(p4["id"])["dream_status"] == "proposed"
+    assert client.post(f"/api/dream/proposals/{re_props[0]['id']}/reject").status_code == 200
 
-    # 人工从托管块手工删除 B，再运行 Dreaming → 自动识别并写入墓碑，不再重提 B
+    # 人工从托管块手工删除 B，再运行 Dreaming → 识别为手动删除并记墓碑；B 再次出现时照常再提并注明
     pb_manual = apply_playbook_managed_block(pb_after_rev_a, [])
     personas.save_version(pid, ver, {"playbook": pb_manual})
     p5 = _seed_annotation(S.store, S.ws, contact_id="pb-r5", persona_id=pid, rejected="你好", chosen="先问你在哪个区", comment="明确规则：先问区县")
@@ -767,7 +770,8 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
             }]
         },
     )
-    assert S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run4["id"]) == []
+    re_b = S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run4["id"])
+    assert len(re_b) == 1 and re_b[0]["payload"]["previously_rejected"] is True
     removed2 = personas.read_json(pid, ver, "removed_rules.json", default=[])
     assert any(x["signature"] == prop_b["signature"] and x["reason"] == "manual_delete_from_playbook" for x in removed2)
 
@@ -1301,3 +1305,95 @@ def test_one_annotation_yields_several_single_item_proposals(client):
     item = detail["items"][0]
     assert item["attribution"]["target"] == "persona_style"
     assert [m["target"] for m in item["attribution"]["more"]] == ["playbook_rule"]
+
+
+# ---- 语义去重：意思相同、措辞不同的候选由模型对齐；和被拒绝过的相同则照常再提并注明 ----
+
+def test_semantic_merge_combines_paraphrases_and_reproposes_rejected(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    personas = Personas(S.ws.root)
+    ver = personas.get(pid)["versions"][-1]
+    personas.save_version(pid, ver, {"persona": "# 个人表达习惯\n\n## 说话规律\n\n- 说话简短直接。\n"})
+    rules = {
+        "sem-r1": ("推荐站点", "先查名额再推荐"),
+        "sem-r2": ("给骑手推荐站点前", "推荐前先核实名额"),
+        "sem-r3": ("骑手问工资", "先问在哪个区再报单价"),
+        "sem-r4": ("骑手打招呼", "回复要短"),
+    }
+    anns = {cid: _seed_annotation(S.store, S.ws, contact_id=cid, persona_id=pid, comment=f"批注{cid}") for cid in rules}
+    by_id = {a["id"]: cid for cid, a in anns.items()}
+
+    # 先让「骑手问工资」那条被提出来并被拒绝
+    old_run = S.store.create_dream_run(pid, ver, status="done")
+    S.store.create_dream_proposal({
+        "run_id": old_run["id"], "persona_id": pid, "persona_version": ver, "category": "feedback",
+        "target": "playbook_rule", "target_ref": "playbook.md", "title": "旧提议", "rationale": "旧",
+        "base_sha": None, "before_text": "", "after_text": "",
+        "payload": {"situation": "骑手打听收入", "action": "先确认区域再说单价"},
+        "signature": "old-sig", "sensitive": False, "source_annotation_ids": [], "boss_notified": False,
+    })
+    old = S.store.list_dream_proposals(persona_id=pid, limit=10)[0]
+    assert client.post(f"/api/dream/proposals/{old['id']}/reject").status_code == 200
+
+    def _attr_llm(messages):
+        req = json.loads(messages[1]["content"])
+        items = []
+        for a in req["annotations"]:
+            cid = by_id[a["annotation_id"]]
+            base = {"annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.9,
+                    "evidence": [{"from": "comment", "quote": a["comment"]}], "explicit": cid != "sem-r1" and cid != "sem-r2",
+                    "observed_error": "问题"}
+            if cid == "sem-r4":
+                items.append({**base, "target": "persona_style", "payload": {"habit": "回复简短，不绕弯子。"}})
+            else:
+                sit, act = rules[cid]
+                items.append({**base, "target": "playbook_rule", "payload": {"situation": sit, "action": act}})
+        return {"items": items}
+
+    seen: list[dict] = []
+
+    def _merge_llm(messages):
+        listing = json.loads(messages[1]["content"])
+        seen.append(listing)
+        ids = {v["内容"]: k for k, v in listing.items()}
+        return {"same": [
+            [ids["遇到「推荐站点」：先查名额再推荐"], ids["遇到「给骑手推荐站点前」：推荐前先核实名额"]],
+            [ids["遇到「骑手问工资」：先问在哪个区再报单价"], f"X{old['id']}"],
+            [ids["回复简短，不绕弯子。"], "H0"],
+        ]}
+
+    run = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_attr_llm, merge_fn=_merge_llm, now=1_760_000_000.0)
+    assert seen and f"X{old['id']}" in seen[0] and "H0" in seen[0]
+    props = {p["payload"]["situation"]: p for p in
+             S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run["id"])}
+    # 两种说法合成一条，骑手数合计 2，达到门槛
+    assert props["推荐站点"]["payload"]["count"] == 2
+    assert sorted(props["推荐站点"]["source_annotation_ids"]) == sorted([anns["sem-r1"]["id"], anns["sem-r2"]["id"]])
+    # 和被拒绝过的同义：照常再提，注明之前被拒绝过
+    again = props["骑手问工资"]
+    assert again["payload"]["previously_rejected"] == [old["id"]]
+    # 和已有说话规律同义：判为已覆盖，不提议
+    assert all(p["target"] != "persona_style" for p in props.values())
+    assert S.store.annotation(anns["sem-r4"]["id"])["dream_status"] == "covered"
+
+
+def test_semantic_merge_failure_falls_back_to_exact_dedupe(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    a = _seed_annotation(S.store, S.ws, contact_id="sem-fail", persona_id=pid, comment="规则：先问区县")
+
+    def _boom(messages):
+        raise RuntimeError("model down")
+
+    run = dreaming.run_dream(
+        S.store, S.ws, pid,
+        llm_fn=lambda m: {"items": [{
+            "annotation_id": a["id"], "verdict": "attributed", "confidence": 0.9, "explicit": True,
+            "observed_error": "漏问", "evidence": [{"from": "comment", "quote": "规则：先问区县"}],
+            "target": "playbook_rule", "payload": {"situation": "新骑手咨询", "action": "先问区县"},
+        }]},
+        merge_fn=_boom,
+    )
+    assert run["status"] == "done"
+    assert len(S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run["id"])) == 1

@@ -433,6 +433,110 @@ def _build_attribution_messages(
     ]
 
 
+SEMANTIC_MERGE_SYSTEM_PROMPT = """你负责给「提议」去重。下面列出本轮新归纳出的候选（N*），以及已有的说话规律（H*）、已有规则（R*）、
+还在待审的提议（O*）、尚未达到门槛的线索（C*）、之前被拒绝或撤回过的提议（X*）。
+找出**意思相同**的条目：措辞不同但指的是同一个做法、同一条规律，就算相同；只是话题相近、做法不同的不算。
+只能把同一类型的条目放在一起（说话规律只和说话规律比，业务规则只和业务规则比）。
+输出严格 JSON：{"same": [["N0", "R2"], ["N1", "N3", "X0"]]}，每组至少两个 id，每个 id 最多出现一次；没有相同的就输出 {"same": []}。"""
+
+
+def _semantic_merge(
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    speaking_bullets: list[str],
+    rules: list[dict[str, Any]],
+    open_proposals: list[dict[str, Any]],
+    rejected_proposals: list[dict[str, Any]],
+    clues: list[dict[str, Any]],
+    invoke: Callable[[list[dict[str, str]]], Any],
+) -> None:
+    """让模型找出语义相同的提议，把同义候选的文字统一成同一条，后续按签名分组时自然合并计数。
+
+    - 和已有规律/规则同义 → 改写成已有文字，后面判为「已覆盖」；
+    - 和待审提议或线索同义 → 改写成它们的文字，并入同一提议或累计骑手数；
+    - 和被拒绝/撤回过的提议同义 → 不拦截，照常提议并标记 previously_rejected。
+    只处理 persona_style 与 playbook_rule；模型失败时保持原样（仍有精确去重兜底）。
+    """
+    kinds = {"persona_style": "说话规律", "playbook_rule": "业务规则"}
+
+    def _text(target: str, p: dict[str, Any]) -> str:
+        if target == "persona_style":
+            return str(p.get("habit") or "")
+        return f"遇到「{p.get('situation') or ''}」：{p.get('action') or ''}"
+
+    entries: dict[str, dict[str, Any]] = {}
+    cand_ids: list[str] = []
+    for i, (_, attr) in enumerate(pairs):
+        if attr.get("target") in kinds:
+            eid = f"N{i}"
+            entries[eid] = {"target": attr["target"], "payload": attr["payload"], "attr": attr}
+            cand_ids.append(eid)
+    if not cand_ids:
+        return
+    for i, b in enumerate(speaking_bullets):
+        entries[f"H{i}"] = {"target": "persona_style", "payload": {"habit": b}}
+    for i, r in enumerate(rules):
+        if r.get("situation"):
+            entries[f"R{i}"] = {"target": "playbook_rule", "payload": {"situation": r.get("situation"), "action": r.get("action")}}
+    for prefix, props in (("O", open_proposals), ("X", rejected_proposals)):
+        for prop in props:
+            if prop.get("target") in kinds:
+                entries[f"{prefix}{prop['id']}"] = {
+                    "target": prop["target"], "payload": prop.get("payload") or {}, "proposal_id": prop["id"],
+                }
+    for i, c in enumerate(clues):
+        if c.get("target") in kinds:
+            entries[f"C{i}"] = {"target": c["target"], "payload": c}
+    if len(entries) < 2:
+        return
+
+    listing = {
+        eid: {"类型": kinds[e["target"]], "内容": _text(e["target"], e["payload"])}
+        for eid, e in entries.items()
+    }
+    try:
+        parsed = _parse_llm_json(invoke([
+            {"role": "system", "content": SEMANTIC_MERGE_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(listing, ensure_ascii=False, indent=1)},
+        ]))
+    except Exception:
+        log.warning("提议语义去重失败，退回精确去重", exc_info=True)
+        return
+
+    used: set[str] = set()
+    for group in parsed.get("same") or []:
+        if not isinstance(group, list):
+            continue
+        ids = [g for g in dict.fromkeys(str(x) for x in group) if g in entries and g not in used]
+        cands = [g for g in ids if g.startswith("N")]
+        if not cands:
+            continue
+        target = entries[cands[0]]["target"]
+        ids = [g for g in ids if entries[g]["target"] == target]  # 不同类型不合并
+        cands = [g for g in ids if g.startswith("N")]
+        if len(ids) < 2:
+            continue
+        used.update(ids)
+        rejected = [entries[g]["proposal_id"] for g in ids if g.startswith("X")]
+        # 统一用哪条文字：已有 > 待审 > 线索 > 本轮第一条（被拒绝过的不沿用其文字）
+        canon = next((g for pre in ("H", "R", "O", "C", "N") for g in ids if g.startswith(pre)), cands[0])
+        cp = entries[canon]["payload"]
+        for g in cands:
+            attr = entries[g]["attr"]
+            if g != canon:
+                if target == "persona_style":
+                    attr["payload"] = {**attr["payload"], "habit": str(cp.get("habit") or attr["payload"]["habit"])}
+                else:
+                    new_p = {**attr["payload"], "situation": str(cp.get("situation") or attr["payload"]["situation"])}
+                    if canon[0] in ("H", "R", "O", "C"):  # 并入已有条目时连同做法一起统一
+                        new_p["action"] = str(cp.get("action") or attr["payload"]["action"])
+                    attr["payload"] = new_p
+                attr["merged_with"] = canon
+            if rejected:
+                attr["previously_rejected"] = sorted(set(attr.get("previously_rejected") or []) | set(rejected))
+
+
+
 def _detect_tool_data_source_issue(
     sample: dict[str, Any],
     payload: dict[str, Any],
@@ -1067,6 +1171,7 @@ def execute_dream_run(
     run_id: int,
     *,
     llm_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    merge_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     target: llm.Target | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -1169,12 +1274,29 @@ def execute_dream_run(
         active_rules, newly_tombstoned = _sync_manual_playbook_deletions(
             personas, persona_id, base_version, cur_playbook_md, raw_rules, now_ts,
         )
+        # 被拒绝 / 撤回 / 手动删除过的条目不再拦截：再次出现说明之前可能拒绝错了，照常提议并标记
         tombstone_sigs = {str(x.get("signature") or "") for x in _load_tombstones(personas, persona_id, base_version)}
         tombstone_sigs.update(newly_tombstoned)
-        # 历史已忽略/已撤回提案签名同样视为墓碑
+        rejected_proposals: list[dict[str, Any]] = []
+        rejected_ids_by_sig: dict[str, list[int]] = {}
         for prev_prop in store.list_dream_proposals(persona_id=persona_id, limit=1000):
             if prev_prop["status"] in ("rejected", "reverted"):
                 tombstone_sigs.add(prev_prop["signature"])
+                rejected_proposals.append(prev_prop)
+                rejected_ids_by_sig.setdefault(prev_prop["signature"], []).append(int(prev_prop["id"]))
+
+        def _flag_rejected(attr: dict[str, Any], sig: str) -> None:
+            if sig in tombstone_sigs:
+                attr["previously_rejected"] = sorted(
+                    set(attr.get("previously_rejected") or []) | set(rejected_ids_by_sig.get(sig) or [0])
+                )
+
+        def _create_proposal(rejected: Any, data: dict[str, Any]) -> dict[str, Any]:
+            """建提议；与被拒绝/撤回/手动删除过的条目相同时，在 payload 里记下（界面显示「曾被拒绝」）。"""
+            ids = sorted({int(x) for x in (rejected or []) if x})
+            if rejected:
+                data = {**data, "payload": {**(data.get("payload") or {}), "previously_rejected": ids or True}}
+            return store.create_dream_proposal(data)
 
         open_proposals = store.list_dream_proposals(persona_id=persona_id, status="open", limit=500)
         open_sigs = {p["signature"] for p in open_proposals}
@@ -1264,6 +1386,19 @@ def execute_dream_run(
                 attributed_anns.append(ann)
                 attributed_pairs.extend((ann, a) for a in items)
 
+        # ---- 2.0 语义去重：让模型把意思相同的候选、已有条目、待审提议、线索、被拒提议对齐 ----
+        merge_invoke = merge_fn if merge_fn is not None else (None if llm_fn is not None else _invoke_llm)
+        if merge_invoke is not None:
+            _semantic_merge(
+                attributed_pairs,
+                speaking_bullets=speaking_bullets,
+                rules=active_rules,
+                open_proposals=open_proposals,
+                rejected_proposals=rejected_proposals,
+                clues=[*style_clues.values(), *playbook_clues.values()],
+                invoke=merge_invoke,
+            )
+
         # ---- 2.1 Bucket ①：persona_style（30 天内 >=2 个不同骑手；一条提议只含一条说话规律，单次可提多条） ----
         existing_style_sigs = {
             normalize_rule_signature(b, target="persona_style") for b in speaking_bullets
@@ -1278,10 +1413,7 @@ def execute_dream_run(
             if sig in existing_style_sigs:
                 _mark(aid, "covered")
                 continue
-            if sig in tombstone_sigs:
-                attr["gate_note"] = "tombstoned"
-                _mark(aid, "expired")
-                continue
+            _flag_rejected(attr, sig)
             if sig in open_sigs:
                 _mark(aid, "proposed")
                 continue
@@ -1298,6 +1430,7 @@ def execute_dream_run(
             if now_ts - seen_at <= STYLE_PROPOSAL_WINDOW_DAYS * 86400.0:
                 grp["contacts"].append({"contact_id": ann["contact_id"], "seen_at": seen_at, "annotation_id": aid})
             grp["anns"].append(ann)
+            grp.setdefault("rejected", set()).update(attr.get("previously_rejected") or [])
             grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
             if attr["observed_error"]:
                 grp["rationales"].append(attr["observed_error"])
@@ -1339,7 +1472,7 @@ def execute_dream_run(
                 int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
             } | {int(a["id"]) for a in grp["anns"]})
             rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"30 天内 {distinct_cnt} 位不同骑手指向同一表达习惯"
-            prop = store.create_dream_proposal({
+            prop = _create_proposal(grp.get("rejected"), {
                 "run_id": run_id,
                 "persona_id": persona_id,
                 "persona_version": base_version,
@@ -1387,10 +1520,7 @@ def execute_dream_run(
             if existing_rule and normalize_rule_signature(existing_rule.get("action", ""), target="act") == normalize_rule_signature(act, target="act"):
                 _mark(aid, "covered")
                 continue
-            if sig in tombstone_sigs:
-                attr["gate_note"] = "tombstoned"
-                _mark(aid, "expired")
-                continue
+            _flag_rejected(attr, sig)
             if sig in open_sigs:
                 _mark(aid, "proposed")
                 continue
@@ -1412,6 +1542,7 @@ def execute_dream_run(
             grp["actions"][act] += 1
             grp["latest_action"] = act
             grp["anns"].append(ann)
+            grp.setdefault("rejected", set()).update(attr.get("previously_rejected") or [])
             grp["explicit"] = grp["explicit"] or bool(attr.get("explicit"))
             grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
             if attr["observed_error"]:
@@ -1475,7 +1606,7 @@ def execute_dream_run(
                 f"（{distinct_cnt} 位不同骑手，含明确规则批注）" if grp["explicit"]
                 else f"（{distinct_cnt} 位不同骑手）"
             )
-            prop = store.create_dream_proposal({
+            prop = _create_proposal(grp.get("rejected"), {
                 "run_id": run_id,
                 "persona_id": persona_id,
                 "persona_version": base_version,
@@ -1519,10 +1650,7 @@ def execute_dream_run(
             sid = p["skill_id"]
             if p["action"] == "create":
                 sig = normalize_rule_signature(f"create:{sid}", target="skill_sop")
-                if sig in tombstone_sigs:
-                    attr["gate_note"] = "tombstoned"
-                    _mark(aid, "expired")
-                    continue
+                _flag_rejected(attr, sig)
                 if sig in open_sigs:
                     _mark(aid, "proposed")
                     continue
@@ -1540,15 +1668,13 @@ def execute_dream_run(
                     grp["contacts"].append({"contact_id": ann["contact_id"], "seen_at": seen_at, "annotation_id": aid})
                 grp["payload"] = dict(p)
                 grp["anns"].append(ann)
+                grp.setdefault("rejected", set()).update(attr.get("previously_rejected") or [])
                 grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
                 if attr["observed_error"]:
                     grp["rationales"].append(attr["observed_error"])
             else:
                 sig = normalize_rule_signature(f"update:{sid}:{p['after_text'][:120]}", target="skill_sop")
-                if sig in tombstone_sigs:
-                    attr["gate_note"] = "tombstoned"
-                    _mark(aid, "expired")
-                    continue
+                _flag_rejected(attr, sig)
                 if sig in open_sigs:
                     _mark(aid, "proposed")
                     continue
@@ -1561,6 +1687,7 @@ def execute_dream_run(
                     "rationales": [],
                 })
                 grp["anns"].append(ann)
+                grp.setdefault("rejected", set()).update(attr.get("previously_rejected") or [])
                 grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
                 if attr["observed_error"]:
                     grp["rationales"].append(attr["observed_error"])
@@ -1581,7 +1708,7 @@ def execute_dream_run(
                 prop_after = p["after_text"]
                 mode = "full"
             rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"优化技能 {sid} 的执行步骤"
-            prop = store.create_dream_proposal({
+            prop = _create_proposal(grp.get("rejected"), {
                 "run_id": run_id,
                 "persona_id": persona_id,
                 "persona_version": base_version,
@@ -1634,7 +1761,7 @@ def execute_dream_run(
                 int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
             } | {int(a["id"]) for a in grp["anns"]})
             rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"多个骑手触发同类多步流程，建议新建技能 {sid}"
-            prop = store.create_dream_proposal({
+            prop = _create_proposal(grp.get("rejected"), {
                 "run_id": run_id,
                 "persona_id": persona_id,
                 "persona_version": base_version,
@@ -1679,10 +1806,7 @@ def execute_dream_run(
             else:
                 key_text = f"wiki:{p['wiki_path']}:{p['stale_quote']}"
             sig = normalize_rule_signature(key_text, target="wiki_fact")
-            if sig in tombstone_sigs:
-                attr["gate_note"] = "tombstoned"
-                _mark(aid, "expired")
-                continue
+            _flag_rejected(attr, sig)
             if sig in open_sigs:
                 _mark(aid, "proposed")
                 continue
@@ -1695,6 +1819,7 @@ def execute_dream_run(
                 "rationales": [],
             })
             grp["anns"].append(ann)
+            grp.setdefault("rejected", set()).update(attr.get("previously_rejected") or [])
             grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
             if attr["observed_error"]:
                 grp["rationales"].append(attr["observed_error"])
@@ -1734,7 +1859,7 @@ def execute_dream_run(
                     "stale_quote": before_text,
                     "correction": after_text,
                 }
-            prop = store.create_dream_proposal({
+            prop = _create_proposal(grp.get("rejected"), {
                 "run_id": run_id,
                 "persona_id": persona_id,
                 "persona_version": base_version,
@@ -1809,7 +1934,6 @@ def execute_dream_run(
             if (
                 sample_sha in existing_example_shas
                 or sample_sha in seen_example_shas
-                or sig in tombstone_sigs
                 or sig in open_sigs
             ):
                 continue
@@ -1842,7 +1966,7 @@ def execute_dream_run(
             }
             user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
             ex_sensitive = bool(attr.get("sensitive")) or _check_sensitive(chosen)
-            prop = store.create_dream_proposal({
+            prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
                 "run_id": run_id,
                 "persona_id": persona_id,
                 "persona_version": base_version,
@@ -1962,6 +2086,7 @@ def run_dream(
     version: str | None = None,
     trigger: str = "manual",
     llm_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    merge_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     target: llm.Target | None = None,
     config: dict[str, Any] | None = None,
     now: float | None = None,
@@ -1977,7 +2102,7 @@ def run_dream(
         target=target,
         config=config,
     )
-    return execute_dream_run(store, ws, run["id"], llm_fn=llm_fn, target=resolved_target, now=now)
+    return execute_dream_run(store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, target=resolved_target, now=now)
 
 
 # ---- 提案审阅操作：接受 / 忽略 / 单条精准撤回 / 一键全部接受 ----

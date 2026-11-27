@@ -343,6 +343,7 @@ function ProposalCard({ p, ...rowProps }: { p: DreamProposal } & RowProps) {
     <div className="flex flex-wrap items-center gap-1.5">
       {targetPill(p.target, dataIssue)}
       {p.sensitive && <span className="pill pill-red" title="涉及金额，需逐条确认">敏感</span>}
+      {!!p.payload?.previously_rejected && <span className="pill pill-warn" title="之前被拒绝或撤回过，又有新骑手出现同样的情况">曾被拒绝</span>}
       <span className={cx("pill", st.pill)}>{st.label}</span>
       {p.target_ref && <span className="min-w-0 truncate font-mono text-2xs text-faint" title={p.target_ref}>{p.target_ref}</span>}
       <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(p.created_at)}</span>
