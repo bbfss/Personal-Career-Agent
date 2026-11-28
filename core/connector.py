@@ -360,7 +360,9 @@ class Connector:
         if enroll and not self.fleet.member_scope_for_device(self.access.public_key, self.access.device_id):
             seq, digest = self.fleet.head()
             request = await self.api(
-                "POST", REQUESTS, dict(**self.subject, name=self.access.name, head_seq=seq, head_hash=digest)
+                "POST",
+                REQUESTS,
+                dict(**self.subject, name=self.access.name, head_seq=seq, head_hash=digest, supports_pin6=True),
             )
             request.update(head_seq=seq, head_hash=digest)
         self.start()
@@ -418,15 +420,30 @@ class Connector:
                         await resolve_add(self, ch, ch["scopes"], ch["targets"])
                         del challenges[rid]
                     else:
-                        result = await self.api("POST", f"{REQUESTS}/{quote(rid, safe='')}/reject-pin",
-                                                {"approver_public_key": self.access.public_key,
-                                                 "attempt": response["attempt"]})
+                        attempt = response["attempt"]
+                        reject_sig = p.b64e(
+                            self.access.sign_protocol(p.DOMAIN_REJECT_PIN + f"{rid}:{attempt}".encode())
+                        )
+                        result = await self.api(
+                            "POST",
+                            f"{REQUESTS}/{quote(rid, safe='')}/reject-pin",
+                            {
+                                "approver_public_key": self.access.public_key,
+                                "approver_sig": reject_sig,
+                                "attempt": attempt,
+                            },
+                        )
                         if result["denied"]:
                             del challenges[rid]
                     self.save()
                     self.event("fleet.changed")
-                elif (not row.get("join_mac") and not row.get("approver_public_key") and can_auto_join()
-                      and all(m["public_key"] != row["public_key"] for m in self.fleet.members())):
+                elif (
+                    row.get("auto_eligible") is True
+                    and not row.get("join_mac")
+                    and not row.get("approver_public_key")
+                    and can_auto_join()
+                    and all(m["public_key"] != row["public_key"] for m in self.fleet.members())
+                ):
                     await resolve_add(self, row, ["read", "operate"], "*")
             except HTTPException as exc:
                 if exc.status_code != 409:
@@ -451,11 +468,17 @@ class Connector:
                     continue
                 # Pin the verified key before posting the approval. A subsequent directory fetch cannot substitute it.
                 rid = row["id"]
-                nonce = os.urandom(16)
+                nonce_b64 = p.b64e(os.urandom(16))
+                ch_sig = p.b64e(self.access.sign_protocol(p.DOMAIN_CHALLENGE + f"{rid}:qr:{nonce_b64}".encode()))
                 await self.api(
                     "POST",
                     f"{REQUESTS}/{quote(rid, safe='')}/challenge",
-                    {"challenge_nonce": p.b64e(nonce), "approver_public_key": self.access.public_key},
+                    {
+                        "challenge_nonce": nonce_b64,
+                        "approver_public_key": self.access.public_key,
+                        "approver_sig": ch_sig,
+                        "mode": "qr",
+                    },
                 )
                 await resolve_add(self, row, grant["scopes"], grant["targets"])
                 grants.pop(key)
@@ -994,24 +1017,37 @@ async def pending_row(c, rid):
 async def pin_challenge(request: Request, rid: str, body: dict):
     c = local_connector(request)
     row = await pending_row(c, rid)
+    prior = c.cloud.get("pin_challenges", {}).get(rid)
+    if body.get("resume"):
+        if prior and prior["challenge_nonce"] == row.get("challenge_nonce"):
+            return {"pin": prior["pin"], "scopes": prior["scopes"], "expires_at": row["expires_at"]}
+        raise HTTPException(404, "No saved PIN challenge")
     scopes = body.get("scopes")
     if scopes not in (["read"], ["read", "operate"]):
         raise HTTPException(400, "Invalid scopes")
     if not any(m["public_key"] == c.access.public_key and m["targets"] == "*" and
                "operate" in m["scopes"] and set(scopes) <= set(m["scopes"]) for m in c.fleet.members()):
         raise HTTPException(403, "Insufficient fleet grant")
-    prior = c.cloud.get("pin_challenges", {}).get(rid)
     if prior and prior["challenge_nonce"] == row.get("challenge_nonce"):
         if scopes != prior["scopes"]:
             raise HTTPException(409, "权限已锁定，请使用原先选择的权限")
-        return {"pin": prior["pin"], "expires_at": row["expires_at"]}
+        return {"pin": prior["pin"], "scopes": prior["scopes"], "expires_at": row["expires_at"]}
     nonce, pin = p.b64e(secrets.token_bytes(16)), f"{secrets.randbelow(1000000):06d}"
-    await c.api("POST", f"{REQUESTS}/{quote(rid, safe='')}/challenge",
-                {"challenge_nonce": nonce, "approver_public_key": c.access.public_key})
+    ch_sig = p.b64e(c.access.sign_protocol(p.DOMAIN_CHALLENGE + f"{rid}:pin6:{nonce}".encode()))
+    await c.api(
+        "POST",
+        f"{REQUESTS}/{quote(rid, safe='')}/challenge",
+        {
+            "challenge_nonce": nonce,
+            "approver_public_key": c.access.public_key,
+            "approver_sig": ch_sig,
+            "mode": "pin6",
+        },
+    )
     c.cloud.setdefault("pin_challenges", {})[rid] = dict(row, challenge_nonce=nonce, pin=pin,
                                                          scopes=scopes, targets="*")
     c.save()
-    return {"pin": pin, "expires_at": row["expires_at"]}
+    return {"pin": pin, "scopes": scopes, "expires_at": row["expires_at"]}
 
 
 @router.post("/api/fleet/requests/{rid}/respond-pin")
@@ -1033,16 +1069,22 @@ async def respond_pin(request: Request, rid: str, body: dict):
 
 async def challenge(c, rid):
     row = await pending_row(c, rid)
-    nonce = os.urandom(16)
+    nonce_b64 = p.b64e(os.urandom(16))
+    ch_sig = p.b64e(c.access.sign_protocol(p.DOMAIN_CHALLENGE + f"{rid}:qr:{nonce_b64}".encode()))
     await c.api(
         "POST",
         f"{REQUESTS}/{quote(rid, safe='')}/challenge",
-        dict(challenge_nonce=p.b64e(nonce), approver_public_key=c.access.public_key),
+        dict(
+            challenge_nonce=nonce_b64,
+            approver_public_key=c.access.public_key,
+            approver_sig=ch_sig,
+            mode="qr",
+        ),
     )
-    c.cloud.setdefault("challenges", {})[rid] = {**row, "challenge_nonce": p.b64e(nonce)}
+    c.cloud.setdefault("challenges", {})[rid] = {**row, "challenge_nonce": nonce_b64}
     c.save()
     qr, code = build_enroll_qr(rid, *challenge_args(c, c.cloud["challenges"][rid]))
-    return dict(challenge_nonce=p.b64e(nonce), qr_uri=qr, short_code=code)
+    return dict(challenge_nonce=nonce_b64, qr_uri=qr, short_code=code)
 
 
 def challenge_args(c, row):
@@ -1103,9 +1145,25 @@ async def approve_request(request: Request, rid: str, body: dict):
 
 @router.post("/api/fleet/requests/{rid}/deny")
 async def deny(request: Request, rid: str):
-    return await connector(request).api(
-        "POST", f"{REQUESTS}/{quote(rid, safe='')}/resolve", {"status": "denied"}
+    c = local_connector(request)
+    deny_sig = p.b64e(c.access.sign_protocol(p.DOMAIN_DENY + rid.encode()))
+    result = await c.api(
+        "POST",
+        f"{REQUESTS}/{quote(rid, safe='')}/resolve",
+        {
+            "status": "denied",
+            "approver_public_key": c.access.public_key,
+            "approver_sig": deny_sig,
+        },
     )
+    removed = False
+    for bucket in ("pin_challenges", "challenges"):
+        if rid in c.cloud.get(bucket, {}):
+            c.cloud[bucket].pop(rid, None)
+            removed = True
+    if removed:
+        c.save()
+    return result
 
 
 @router.post("/api/fleet/enroll-tokens")
@@ -1169,7 +1227,11 @@ async def join_phase2(request: Request, body: dict):
     c = connector(request)
     seq, digest = c.fleet.head()
     if body.get("public_key", c.access.public_key) == c.access.public_key:
-        return await c.api("POST", REQUESTS, dict(**c.subject, name=c.access.name, head_seq=seq, head_hash=digest))
+        return await c.api(
+            "POST",
+            REQUESTS,
+            dict(**c.subject, name=c.access.name, head_seq=seq, head_hash=digest, supports_pin6=True),
+        )
     return await c.api(
         "POST",
         REQUESTS,
@@ -1180,6 +1242,7 @@ async def join_phase2(request: Request, body: dict):
             platform=body.get("platform", "web"),
             head_seq=seq,
             head_hash=digest,
+            supports_pin6=True,
         ),
     )
 
@@ -1287,6 +1350,7 @@ async def cli(c, args):
             rows = (await c.api("GET", REQUESTS))["requests"]
             row = next((r for r in rows if r["id"] == rid), None)
             if not row:
+                await c.sync()
                 break
             if row.get("challenge_nonce"):
                 if (
@@ -1298,6 +1362,58 @@ async def cli(c, args):
                     )
                 ):
                     raise ValueError("Enrollment commitment or approver mismatch")
+                if row.get("challenge_mode") == "pin6":
+                    while time.time() < pending["expires_at"]:
+                        try:
+                            raw_pin = await asyncio.to_thread(
+                                input, "Enter 6-digit verification code from your existing device: "
+                            )
+                        except EOFError as exc:
+                            raise ValueError("PIN input aborted") from exc
+                        pin = re.sub(r"\s+|-", "", raw_pin)
+                        if not re.fullmatch(r"[0-9]{6}", pin):
+                            print("Please enter 6 digits.", flush=True)
+                            continue
+                        tag = p.compute_pin6_tag(
+                            rid,
+                            p.b64d(c.access.public_key),
+                            p.b64d(row["approver_public_key"]),
+                            row["head_seq"],
+                            row["head_hash"],
+                            p.b64d(row["challenge_nonce"]),
+                            pin,
+                        )
+                        res = await c.api(
+                            "POST",
+                            f"{REQUESTS}/{quote(rid, safe='')}/respond",
+                            {
+                                "pin_tag": p.b64e(tag),
+                                "sig": p.b64e(c.access.sign_protocol(p.DOMAIN_ENROLL_PIN6_SIG + tag)),
+                            },
+                        )
+                        attempt = res["attempt"]
+                        rejected = False
+                        while time.time() < pending["expires_at"]:
+                            await asyncio.sleep(1)
+                            await c.sync()
+                            if c.fleet.member_scope_for_device(c.access.public_key, c.access.device_id):
+                                return status(c)
+                            cur_rows = (await c.api("GET", REQUESTS))["requests"]
+                            cur = next((r for r in cur_rows if r["id"] == rid), None)
+                            if not cur:
+                                await c.sync()
+                                if c.fleet.member_scope_for_device(c.access.public_key, c.access.device_id):
+                                    return status(c)
+                                raise HTTPException(403, "Enrollment denied or expired")
+                            if cur.get("response_proof") is None and cur.get("verify_attempts", 0) >= attempt:
+                                left = max(0, 3 - cur.get("verify_attempts", 0))
+                                print(f"Invalid verification code ({left} attempts left).", flush=True)
+                                row = cur
+                                rejected = True
+                                break
+                        if not rejected:
+                            break
+                    break
                 qr, short = build_enroll_qr(
                     rid,
                     p.b64d(c.access.public_key),

@@ -1733,6 +1733,7 @@ async function installAccountDemo(waiting: boolean) {
     const r: EnrollRequest = {
       id: "req-" + Math.random().toString(36).slice(2, 8), account_id: accountId, public_key: pub, endpoint_fp: await fingerprint(pub), kind, device_id: device_id ?? null,
       location: { country: "中国", region: "广东", city: "深圳", lat: 22.54, lon: 114.06 },
+      auto_eligible: true, supports_pin6: true, challenge_mode: null,
       name, platform, head_seq: head.seq, head_hash: head.hash, status: "pending", expires_at: now() + 300, created_at: now(),
     };
     live.add(r.id);
@@ -1747,7 +1748,8 @@ async function installAccountDemo(waiting: boolean) {
       requests.push({
         id: "req-0001", account_id: accountId, public_key: n.ed25519_pub_b64, endpoint_fp: n.fp_hex, kind: "device", device_id: n.device_id, name: "Windows-Lenovo",
         platform: "windows", head_seq: v.enroll.head_seq, head_hash: v.enroll.head_hash, approver_public_key: a.ed25519_pub_b64,
-        challenge_nonce: b64(unhex(v.enroll.challenge_nonce_hex)), status: "pending", expires_at: t + 600, created_at: t,
+        challenge_nonce: b64(unhex(v.enroll.challenge_nonce_hex)), challenge_mode: "pin6", supports_pin6: true, auto_eligible: true,
+        status: "pending", expires_at: t + 600, created_at: t,
       });
       return;
     }
@@ -1832,6 +1834,7 @@ async function installAccountDemo(waiting: boolean) {
       if (waiting) {
         r.approver_public_key = v.identities.approver.ed25519_pub_b64;
         r.challenge_nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
+        r.challenge_mode = "pin6";
         live.delete(r.id);
       }
       requests.push(r);
@@ -1846,7 +1849,7 @@ async function installAccountDemo(waiting: boolean) {
       const r = requests.find((x) => x.id === decodeURIComponent(m[1]) && x.status === "pending");
       if (!r) throw accountErr("REQUEST_UNAVAILABLE", 409);
       if (m[2] === "challenge") {
-        Object.assign(r, { head_seq: head.seq, head_hash: head.hash, approver_public_key: b.approver_public_key, challenge_nonce: b.challenge_nonce, expires_at: now() + 300 });
+        Object.assign(r, { head_seq: head.seq, head_hash: head.hash, approver_public_key: b.approver_public_key, challenge_nonce: b.challenge_nonce, challenge_mode: b.mode ?? "qr", expires_at: now() + 300 });
         live.delete(r.id);
         return { ok: true };
       }

@@ -201,11 +201,15 @@ it('integrates T1+T2 with signed room tickets, gated fresh-VPS join_mac claim, a
   expect(sockets[0].sent.some((m) => typeof m === 'string' && m.includes('fleet.enroll_request'))).toBe(true)
 
   // Desktop issues challenge and commits signed add entry
+  const chNonce = base64(new Uint8Array(16))
+  const chSig = await signRaw(approverPriv, `pca-challenge-v1:${freshJson.request_id}:qr:${chNonce}`)
   expect(
     (
       await macCall(`fleet/requests/${freshJson.request_id}/challenge`, {
-        challenge_nonce: base64(new Uint8Array(16)),
+        challenge_nonce: chNonce,
         approver_public_key: v.genesis_entry.signer,
+        approver_sig: chSig,
+        mode: 'qr',
       })
     ).status,
   ).toBe(200)
@@ -471,7 +475,19 @@ it('rejects duplicate active Fleet members, expired approved claims, and applies
     .prepare('PRAGMA table_info(enroll_requests)')
     .all()
     .map((r: Record<string, unknown>) => r.name)
-  expect(cols).toEqual(expect.arrayContaining(['join_mac', 'poll_token_hash', 'claimed_at', 'location_json', 'response_proof_json', 'verify_attempts']))
+  expect(cols).toEqual(
+    expect.arrayContaining([
+      'join_mac',
+      'poll_token_hash',
+      'claimed_at',
+      'location_json',
+      'response_proof_json',
+      'verify_attempts',
+      'auto_eligible',
+      'supports_pin6',
+      'challenge_mode',
+    ]),
+  )
   const txCols = freshDb
     .prepare('PRAGMA table_info(login_transactions)')
     .all()

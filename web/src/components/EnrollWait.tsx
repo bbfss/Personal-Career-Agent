@@ -3,7 +3,7 @@ import { RefreshCw } from "lucide-react";
 import qrcode from "qrcode-generator";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
-  getHostConn, recordPinRejected, submitEnrollPin, isControlOnly, isMock, logout, refreshDirectory, submitEnrollRequest, useAccount, useConn,
+  getEnrollConfirmation, getHostConn, recordPinRejected, submitEnrollPin, isControlOnly, isMock, logout, refreshDirectory, submitEnrollRequest, useAccount, useConn,
 } from "../core";
 import { loadIdentity } from "../core/tunnel/crypto";
 import { cx, href, toast } from "../ui";
@@ -107,8 +107,9 @@ export function useEnrollState() {
   const phase: EnrollPhase = !s.account ? "signed-out" : !self ? "loading" : member ? "member" : s.fleetHead.seq < 0 ? "bootstrapping" : "waiting";
   const canApprove = !!member?.scopes.includes("operate");
   const now = Date.now() / 1000;
-  const incoming = canApprove && member?.targets === "*" && s.requireApproval
+  const incoming = canApprove && member?.targets === "*"
     ? s.requests.filter((r) => r.status === "pending" && !r.join_mac && r.head_hash === s.fleetHead.hash &&
+        (s.requireApproval || r.auto_eligible === false) &&
         (!r.approver_public_key || r.approver_public_key === self) &&
         !s.members.some((m) => m.public_key === r.public_key) && r.expires_at > now)
     : [];
@@ -177,17 +178,34 @@ export default function EnrollWait({ page }: { page?: boolean }) {
   const [submittedAttempt, setSubmittedAttempt] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [slow, setSlow] = useState(false);
+  const [legacyConfirm, setLegacyConfirm] = useState<{ qrUri: string; code: string } | null>(null);
+  const needsManual = st.requireApproval || own?.auto_eligible === false;
+  const isLegacyChallenge = !!own?.challenge_nonce && own.challenge_mode !== "pin6";
   useEffect(() => {
     setInput("");
     setError("");
     setSubmittedAttempt(null);
+    setLegacyConfirm(null);
   }, [own?.id]);
   useEffect(() => {
+    if (!own || !isLegacyChallenge) {
+      setLegacyConfirm(null);
+      return;
+    }
+    let live = true;
+    void getEnrollConfirmation(own.id)
+      .then((c) => live && setLegacyConfirm({ qrUri: c.qrUri, code: c.code }))
+      .catch((e) => live && setError(accountError(e)));
+    return () => {
+      live = false;
+    };
+  }, [own?.id, own?.challenge_nonce, own?.challenge_mode, isLegacyChallenge]);
+  useEffect(() => {
     setSlow(false);
-    if (st.requireApproval || st.phase !== "waiting") return;
+    if (needsManual || st.phase !== "waiting") return;
     const timer = setTimeout(() => setSlow(true), 10000);
     return () => clearTimeout(timer);
-  }, [st.phase, st.requireApproval, own?.id]);
+  }, [st.phase, needsManual, own?.id]);
   const rejected = st.pinRejected;
   const left = rejected && rejected.requestId === own?.id ? rejected.attemptsLeft : null;
   useEffect(() => {
@@ -238,14 +256,14 @@ export default function EnrollWait({ page }: { page?: boolean }) {
     st.pinRejected.attemptsLeft === 0;
   const card = (
     <section className={cx("w-full rounded-xl border border-line/60 bg-panel p-5", page && "max-w-[420px]")}>
-      <h2 className="text-base font-semibold">{st.requireApproval ? "等待批准" : "正在自动加入设备组…"}</h2>
-      {st.requireApproval && own && (
+      <h2 className="text-base font-semibold">{needsManual ? "等待批准" : "正在自动加入设备组…"}</h2>
+      {needsManual && own && !isLegacyChallenge && (
         <ol className="my-4 space-y-2 text-sm">
           <li>1. 在已登录设备上点击「允许」并选择权限</li>
           <li>2. 在此输入对方显示的 6 位验证码</li>
         </ol>
       )}
-      {st.requireApproval && own?.challenge_nonce && (
+      {needsManual && own?.challenge_nonce && !isLegacyChallenge && (
         <input
           aria-label="6 位验证码"
           className="input w-full text-center font-mono text-2xl tracking-widest"
@@ -257,7 +275,17 @@ export default function EnrollWait({ page }: { page?: boolean }) {
           onChange={(e) => void change(e.target.value)}
         />
       )}
-      {isMock() && own?.challenge_nonce && <p className="mt-2 text-2xs text-muted">演示验证码 482 916</p>}
+      {needsManual && isLegacyChallenge && legacyConfirm && (
+        <div className="my-4 flex flex-col items-center gap-3">
+          <div className="rounded-lg bg-white p-2">
+            <QRCode value={legacyConfirm.qrUri} size={160} label="入组确认二维码" />
+          </div>
+          <p className="font-mono text-2xl tracking-wider">{legacyConfirm.code}</p>
+        </div>
+      )}
+      {isMock() && own?.challenge_nonce && !isLegacyChallenge && (
+        <p className="mt-2 text-2xs text-muted">演示验证码 482 916</p>
+      )}
       {submittedAttempt !== null && (
         <p role="status" className="mt-2 text-sm text-muted">
           正在验证…
@@ -268,7 +296,7 @@ export default function EnrollWait({ page }: { page?: boolean }) {
           {error}
         </p>
       )}
-      {((!st.requireApproval && slow) || (st.requireApproval && !own)) && (
+      {((!needsManual && slow) || (needsManual && !own)) && (
         <div className="my-3 flex items-center justify-between gap-3 text-sm">
           <span>
             {slow

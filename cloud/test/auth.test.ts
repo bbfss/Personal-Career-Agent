@@ -226,6 +226,44 @@ describe('federated providers', () => {
       403,
     )
   })
+  it('syncs accounts.contact_email when linking or unlinking verified email identities', async () => {
+    const f = fixture()
+    // 1. WeChat-only account starts with contact_email = null, then links verified email -> updated
+    const wx = await f.oauth('wechat')
+    f.remote.mockResolvedValueOnce(Response.json({ openid: 'wx-sync-user' }))
+    const wxRes = await wx.callback()
+    expect(wxRes.status).toBe(200)
+    const wxCookie = wxRes.headers.get('set-cookie')!.match(/__Host-pca_session=[^;]+/)![0]
+    const me0 = await (await f.call('/api/cp/me', undefined, wxCookie)).json<{
+      account: { contact_email: string | null }
+      identities: { id: string; provider: string }[]
+    }>()
+    expect(me0.account.contact_email).toBeNull()
+    const c1 = await f.challenge('first@example.org', 'link', wxCookie)
+    expect((await f.verify(c1, wxCookie)).status).toBe(200)
+    const me1 = await (await f.call('/api/cp/me', undefined, wxCookie)).json<{
+      account: { contact_email: string | null }
+      identities: { id: string; provider: string; email: string | null }[]
+    }>()
+    expect(me1.account.contact_email).toBe('first@example.org')
+    // 2. Link second email, unlink first -> contact_email rotates to second
+    const c2 = await f.challenge('second@example.org', 'link', wxCookie)
+    expect((await f.verify(c2, wxCookie)).status).toBe(200)
+    const firstId = me1.identities.find((i) => i.email === 'first@example.org')!.id
+    expect((await f.call('/api/auth/identities/' + firstId, undefined, wxCookie, 'DELETE')).status).toBe(200)
+    const me2 = await (await f.call('/api/cp/me', undefined, wxCookie)).json<{
+      account: { contact_email: string | null }
+      identities: { id: string; provider: string; email: string | null }[]
+    }>()
+    expect(me2.account.contact_email).toBe('second@example.org')
+    // 3. Unlink second email (WeChat remains) -> contact_email clears to null
+    const secondId = me2.identities.find((i) => i.email === 'second@example.org')!.id
+    expect((await f.call('/api/auth/identities/' + secondId, undefined, wxCookie, 'DELETE')).status).toBe(200)
+    const me3 = await (await f.call('/api/cp/me', undefined, wxCookie)).json<{
+      account: { contact_email: string | null }
+    }>()
+    expect(me3.account.contact_email).toBeNull()
+  })
   it('binds state to the browser, consumes it once and expires at ten minutes', async () => {
     const f = fixture(),
       first = await f.oauth('wechat')

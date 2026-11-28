@@ -24,7 +24,7 @@ async function fixture(deps: Deps = {}) {
   const app = createControlPlaneApp({ db, now: () => now, roomNotifier, roomHandler, ...deps })
   await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'test', null, now, now)
   await db.run(
-    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,'device','test',?,?,?,?)",
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,'desktop','test',?,?,?,?)",
     'sid',
     account,
     'hash',
@@ -119,12 +119,21 @@ it('performs atomic head CAS with frozen genesis and add hashes', async () => {
 })
 it('commits approval and matching fleet entry together and broadcasts challenge and resolution', async () => {
   const f = await fixture(),
-    endpoint = 'fleet/requests'
+    endpoint = 'fleet/requests',
+    approverKey = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
   await f.call('fleet/log', v.genesis_entry)
   const { id } = await (await f.call(endpoint, f.request)).json<{ id: string }>()
+  const nonce = base64(new Uint8Array(16))
+  const approver_sig = base64(
+    new Uint8Array(
+      await crypto.subtle.sign('Ed25519', approverKey, utf8('pca-challenge-v1:' + id + ':qr:' + nonce)),
+    ),
+  )
   const challenge = {
-    challenge_nonce: base64(new Uint8Array(16)),
+    challenge_nonce: nonce,
     approver_public_key: v.genesis_entry.signer,
+    approver_sig,
+    mode: 'qr',
   }
   expect((await f.call(endpoint + '/' + id + '/challenge', challenge)).status).toBe(200)
   expect((await f.call(endpoint + '/' + id + '/challenge', challenge)).status).toBe(409)
@@ -132,7 +141,15 @@ it('commits approval and matching fleet entry together and broadcasts challenge 
     f.call(endpoint + '/' + id + '/resolve', { status: 'approved', fleet_entry: entry })
   expect((await resolve({ ...v.add_entry, prev_hash: '1'.repeat(64) })).status).toBe(403)
   expect(await (await f.call(endpoint)).json()).toMatchObject({
-    requests: [{ id, status: 'pending', ...challenge }],
+    requests: [
+      {
+        id,
+        status: 'pending',
+        challenge_nonce: nonce,
+        approver_public_key: v.genesis_entry.signer,
+        challenge_mode: 'qr',
+      },
+    ],
   })
   expect((await resolve(v.add_entry)).status).toBe(200)
   expect((await resolve(v.add_entry)).status).toBe(409)
@@ -283,6 +300,12 @@ it('records only rounded location and alerts once on an automatic policy-approve
   }
   const f = await fixture({ geo: () => geo, mailer })
   await f.db.run('UPDATE accounts SET contact_email=? WHERE id=?', 'owner@example.org', account)
+  await f.db.run(
+    "INSERT INTO identities(id,account_id,provider,namespace,subject,email,email_verified_at,created_at) VALUES('id-owner',?,'email','email','owner@example.org','owner@example.org',?,?)",
+    account,
+    f.now,
+    f.now,
+  )
   await f.call('fleet/log', v.genesis_entry)
   const key = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
   async function signed(body: object) {
@@ -346,11 +369,24 @@ it('records only rounded location and alerts once on an automatic policy-approve
 it('checks candidate signatures and atomically denies the third rejected proof', async () => {
   const f = await fixture()
   await f.call('fleet/log', v.genesis_entry)
-  const { id } = await (await f.call('fleet/requests', f.request)).json<{ id: string }>()
+  const { id } = await (await f.call('fleet/requests', { ...f.request, supports_pin6: true })).json<{ id: string }>()
   const path = 'fleet/requests/' + id
   expect((await f.call(path + '/resolve', { status: 'approved', fleet_entry: v.add_entry })).status).toBe(409)
+  const approverKey = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
+  const signApprover = async (msg: string) =>
+    base64(new Uint8Array(await crypto.subtle.sign('Ed25519', approverKey, utf8(msg))))
+  const nonce = base64(new Uint8Array(16))
   const approver = { approver_public_key: v.genesis_entry.signer }
-  await f.call(path + '/challenge', { ...approver, challenge_nonce: base64(new Uint8Array(16)) })
+  expect(
+    (
+      await f.call(path + '/challenge', {
+        ...approver,
+        challenge_nonce: nonce,
+        mode: 'pin6',
+        approver_sig: await signApprover('pca-challenge-v1:' + id + ':pin6:' + nonce),
+      })
+    ).status,
+  ).toBe(200)
   const key = await vectorSigningKey(vectors.identities.initiator.ed25519_seed_hex)
   const tag = crypto.getRandomValues(new Uint8Array(32))
   const sig = base64(
@@ -364,11 +400,30 @@ it('checks candidate signatures and atomically denies the third rejected proof',
   for (let attempt = 1; attempt <= 3; attempt++) {
     expect(await (await f.call(path + '/respond', response)).json()).toEqual({ ok: true, attempt })
     expect(await (await f.call('fleet/requests')).json()).toMatchObject({
-      requests: [{ response_proof: { ...response, attempt }, verify_attempts: attempt }],
+      requests: [{ response_proof: { ...response, attempt }, verify_attempts: attempt, supports_pin6: true, challenge_mode: 'pin6' }],
     })
-    if (attempt === 3) expect((await f.call(path + '/respond', response)).status).toBe(429)
-    expect((await f.call(path + '/reject-pin', { ...approver, attempt: attempt - 1 })).status).toBe(409)
-    expect(await (await f.call(path + '/reject-pin', approver)).json()).toEqual({
+    // Concurrent / second submission before rejection must be rejected (409 while pending, 429 on 3rd)
+    expect((await f.call(path + '/respond', response)).status).toBe(attempt === 3 ? 429 : 409)
+    if (attempt > 1) {
+      expect(
+        (
+          await f.call(path + '/reject-pin', {
+            ...approver,
+            attempt: attempt - 1,
+            approver_sig: await signApprover('pca-reject-pin-v1:' + id + ':' + (attempt - 1)),
+          })
+        ).status,
+      ).toBe(409)
+    }
+    expect(
+      await (
+        await f.call(path + '/reject-pin', {
+          ...approver,
+          attempt,
+          approver_sig: await signApprover('pca-reject-pin-v1:' + id + ':' + attempt),
+        })
+      ).json(),
+    ).toEqual({
       ok: true,
       denied: attempt === 3,
       attempts_left: 3 - attempt,
@@ -391,19 +446,383 @@ it('checks candidate signatures and atomically denies the third rejected proof',
 it('targets browser PIN challenges at the requesting tab', async () => {
   const { tabFingerprint } = await import('../src/directory/devices')
   const f = await fixture()
+  await f.call('fleet/log', v.genesis_entry)
+  const approverKey = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
   const { id } = await (
-    await f.call('fleet/requests', { ...f.request, kind: 'client', device_id: null, tab_id: 'tab-a' })
+    await f.call('fleet/requests', { ...f.request, kind: 'client', device_id: null, tab_id: 'tab-a', supports_pin6: true })
   ).json<{ id: string }>()
   const fp = await tabFingerprint(f.request.public_key, 'tab-a')
+  const nonce = base64(new Uint8Array(16))
   const challenge = {
     approver_public_key: v.genesis_entry.signer,
-    challenge_nonce: base64(new Uint8Array(16)),
+    challenge_nonce: nonce,
+    mode: 'pin6',
+    approver_sig: base64(
+      new Uint8Array(
+        await crypto.subtle.sign('Ed25519', approverKey, utf8('pca-challenge-v1:' + id + ':pin6:' + nonce)),
+      ),
+    ),
   }
   expect((await f.call('fleet/requests/' + id + '/challenge', challenge)).status).toBe(200)
   expect(f.roomNotifier).toHaveBeenCalledWith(
     account,
-    expect.objectContaining({ type: 'fleet.enroll_challenge' }),
+    expect.objectContaining({ type: 'fleet.enroll_challenge', challenge_mode: 'pin6' }),
     expect.anything(),
     fp,
   )
+})
+
+it('blocks read-only VPS device session escalation and revokes cloud session on member removal', async () => {
+  const f = await fixture()
+  await f.call('fleet/log', v.genesis_entry)
+  const approverKey = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
+  const initKey = await vectorSigningKey(vectors.identities.initiator.ed25519_seed_hex)
+  const signKey = async (k: CryptoKey, msg: string) =>
+    base64(new Uint8Array(await crypto.subtle.sign('Ed25519', k, utf8(msg))))
+  const signEntry = async (body: object) => ({
+    ...body,
+    sig: await signKey(approverKey, 'pca-fleet-v1:' + jcsDumps(body)),
+  })
+
+  // 1. Fresh VPS joins with read-only grant and claims a delegated device session
+  const { enroll_token } = await (
+    await f.call('enroll-tokens', { approver_public_key: v.genesis_entry.signer, scopes: ['read'] })
+  ).json<{ enroll_token: string }>()
+  const joinRes = await (
+    await f.call(
+      'fleet/requests',
+      { ...f.request, enroll_token, join_mac: base64(crypto.getRandomValues(new Uint8Array(32))) },
+      'POST',
+      '',
+    )
+  ).json<{ request_id: string; poll_token: string }>()
+  // Wait: call without Authorization header for freshVpsJoin!
+  expect(joinRes.request_id).toBeFalsy() // empty Bearer '' is still a header -> 401; test clean unauthenticated below
+
+  const appRes = await (async () => {
+    const db = f.db
+    const key2 = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+    const jwk2 = await crypto.subtle.exportKey('jwk', key2.privateKey)
+    const env2 = { JWT_PRIVATE_JWK: JSON.stringify(jwk2) } as Bindings
+    const app2 = createControlPlaneApp({ db, now: () => f.now })
+    const ownerTok = await sign(jwk2, account, 'sid', f.now)
+    const post = (p: string, b: unknown, tok?: string) =>
+      app2.request(
+        issuer + p,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(tok ? { Authorization: 'Bearer ' + tok } : {}),
+          },
+          body: JSON.stringify(b),
+        },
+        env2,
+      )
+    const fresh = await (
+      await post('/api/cp/fleet/requests', {
+        ...f.request,
+        enroll_token,
+        join_mac: base64(crypto.getRandomValues(new Uint8Array(32))),
+      })
+    ).json<{ request_id: string; poll_token: string }>()
+    const nonce = base64(new Uint8Array(16))
+    expect(
+      (
+        await post(
+          `/api/cp/fleet/requests/${fresh.request_id}/challenge`,
+          {
+            challenge_nonce: nonce,
+            approver_public_key: v.genesis_entry.signer,
+            mode: 'qr',
+            approver_sig: await signKey(approverKey, `pca-challenge-v1:${fresh.request_id}:qr:${nonce}`),
+          },
+          ownerTok,
+        )
+      ).status,
+    ).toBe(200)
+    const roAdd = await signEntry({
+      v: 1,
+      account_id: account,
+      seq: 1,
+      prev_hash: v.genesis_hash,
+      op: 'add',
+      subject: v.add_entry.subject,
+      scopes: ['read'],
+      targets: '*',
+      ts: f.now,
+      signer: v.genesis_entry.signer,
+    })
+    const addRes = await (
+      await post(`/api/cp/fleet/requests/${fresh.request_id}/resolve`, { status: 'approved', fleet_entry: roAdd }, ownerTok)
+    ).json<{ head_hash: string }>()
+    const claimSig = await signKey(initKey, 'pca-join-claim-v1:' + fresh.request_id)
+    const claimed = await (
+      await post(`/api/cp/fleet/requests/${fresh.request_id}/claim`, {
+        poll_token: fresh.poll_token,
+        sig: claimSig,
+      })
+    ).json<{ access_token: string }>()
+    const vpsTok = claimed.access_token
+
+    // 2. Owner disables require_approval
+    const setPol = await signEntry({
+      v: 1,
+      account_id: account,
+      seq: 2,
+      prev_hash: addRes.head_hash,
+      op: 'set-policy',
+      policy: { require_approval: false },
+      ts: f.now,
+      signer: v.genesis_entry.signer,
+    })
+    const polHead = await (await post('/api/cp/fleet/log', setPol, ownerTok)).json<{ head_hash: string }>()
+
+    // 3. Read-only VPS tries to enroll a forged second keypair -> MUST be blocked (403)
+    const rogue = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+    const roguePub = base64(new Uint8Array(await crypto.subtle.exportKey('raw', rogue.publicKey)))
+    expect(
+      (
+        await post(
+          '/api/cp/fleet/requests',
+          {
+            public_key: roguePub,
+            kind: 'device',
+            device_id: 'rogue-dev',
+            name: 'rogue',
+            platform: 'linux',
+            head_seq: 2,
+            head_hash: polHead.head_hash,
+          },
+          vpsTok,
+        )
+      ).status,
+    ).toBe(403)
+
+    // 4. Read-only VPS cannot approve device codes either -> MUST be 403
+    expect(
+      (await post('/api/auth/device/approve', { user_code: 'ABCD1234', decision: 'approve' }, vpsTok)).status,
+    ).toBe(403)
+
+    // 5. Even if a device session creates a request for its own key, auto_eligible MUST be false
+    const selfReq = await (
+      await post(
+        '/api/cp/fleet/requests',
+        { ...f.request, head_seq: 2, head_hash: polHead.head_hash },
+        vpsTok,
+      )
+    ).json<{ id: string }>()
+    const listJson = await (
+      await app2.request(
+        issuer + '/api/cp/fleet/requests',
+        { headers: { Authorization: 'Bearer ' + ownerTok } },
+        env2,
+      )
+    ).json<{ requests: { id: string; auto_eligible: boolean }[] }>()
+    expect(listJson.requests.find((r) => r.id === selfReq.id)?.auto_eligible).toBe(false)
+
+    // 6. Removing the VPS from Fleet Log immediately revokes its cloud session -> 401
+    const removeEntry = await signEntry({
+      v: 1,
+      account_id: account,
+      seq: 3,
+      prev_hash: polHead.head_hash,
+      op: 'remove',
+      subject: v.add_entry.subject,
+      ts: f.now,
+      signer: v.genesis_entry.signer,
+    })
+    expect((await post('/api/cp/fleet/log', removeEntry, ownerTok)).status).toBe(200)
+    const afterRevoke = await app2.request(
+      issuer + '/api/cp/fleet/log',
+      { headers: { Authorization: 'Bearer ' + vpsTok } },
+      env2,
+    )
+    expect(afterRevoke.status).toBe(401)
+    return true
+  })()
+  expect(appRes).toBe(true)
+})
+
+it('requires operate-member Ed25519 signature on challenge, reject-pin, and deny', async () => {
+  const f = await fixture()
+  await f.call('fleet/log', v.genesis_entry)
+  const approverKey = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
+  const roKey = await vectorSigningKey(vectors.identities.initiator.ed25519_seed_hex)
+  const outsider = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const outsiderPub = base64(new Uint8Array(await crypto.subtle.exportKey('raw', outsider.publicKey)))
+  const signWith = async (k: CryptoKey, msg: string) =>
+    base64(new Uint8Array(await crypto.subtle.sign('Ed25519', k, utf8(msg))))
+
+  // Add read-only member (initiator) at seq=1
+  const roUnsigned = {
+    v: 1,
+    account_id: account,
+    seq: 1,
+    prev_hash: v.genesis_hash,
+    op: 'add',
+    subject: v.add_entry.subject,
+    scopes: ['read'],
+    targets: '*',
+    ts: f.now,
+    signer: v.genesis_entry.signer,
+  }
+  const head1 = await (
+    await f.call('fleet/log', {
+      ...roUnsigned,
+      sig: await signWith(approverKey, 'pca-fleet-v1:' + jcsDumps(roUnsigned)),
+    })
+  ).json<{ head_hash: string }>()
+
+  const { id } = await (
+    await f.call('fleet/requests', {
+      public_key: outsiderPub,
+      kind: 'client',
+      name: 'outsider',
+      platform: 'web',
+      head_seq: 1,
+      head_hash: head1.head_hash,
+      supports_pin6: true,
+    })
+  ).json<{ id: string }>()
+  const path = 'fleet/requests/' + id
+  const nonce = base64(new Uint8Array(16))
+
+  // Forged challenge using approver's public key but outsider's signature -> 403
+  expect(
+    (
+      await f.call(path + '/challenge', {
+        challenge_nonce: nonce,
+        approver_public_key: v.genesis_entry.signer,
+        mode: 'pin6',
+        approver_sig: await signWith(outsider.privateKey, `pca-challenge-v1:${id}:pin6:${nonce}`),
+      })
+    ).status,
+  ).toBe(403)
+  // Read-only member signing its own challenge -> 403
+  expect(
+    (
+      await f.call(path + '/challenge', {
+        challenge_nonce: nonce,
+        approver_public_key: v.add_entry.subject.public_key,
+        mode: 'pin6',
+        approver_sig: await signWith(roKey, `pca-challenge-v1:${id}:pin6:${nonce}`),
+      })
+    ).status,
+  ).toBe(403)
+  // Unenrolled / read-only caller attempting direct deny -> 403
+  expect(
+    (
+      await f.call(path + '/resolve', {
+        status: 'denied',
+        approver_public_key: v.add_entry.subject.public_key,
+        approver_sig: await signWith(roKey, 'pca-deny-v1:' + id),
+      })
+    ).status,
+  ).toBe(403)
+  expect((await f.call(path + '/resolve', { status: 'denied' })).status).toBe(400)
+
+  // Legitimate operate approver creates pin6 challenge
+  expect(
+    (
+      await f.call(path + '/challenge', {
+        challenge_nonce: nonce,
+        approver_public_key: v.genesis_entry.signer,
+        mode: 'pin6',
+        approver_sig: await signWith(approverKey, `pca-challenge-v1:${id}:pin6:${nonce}`),
+      })
+    ).status,
+  ).toBe(200)
+  // Outsider submits valid PIN response
+  const tag = crypto.getRandomValues(new Uint8Array(32))
+  const respSig = base64(
+    new Uint8Array(
+      await crypto.subtle.sign(
+        'Ed25519',
+        outsider.privateKey,
+        Uint8Array.from([...utf8('pca-enroll-pin6-sig-v1:'), ...tag]),
+      ),
+    ),
+  )
+  expect((await f.call(path + '/respond', { pin_tag: base64(tag), sig: respSig })).status).toBe(200)
+  // Spoofed reject-pin with approver's public key but outsider/ro signature -> 403
+  expect(
+    (
+      await f.call(path + '/reject-pin', {
+        approver_public_key: v.genesis_entry.signer,
+        attempt: 1,
+        approver_sig: await signWith(roKey, `pca-reject-pin-v1:${id}:1`),
+      })
+    ).status,
+  ).toBe(403)
+  // Legitimate operate approver denies the request -> 200
+  expect(
+    (
+      await f.call(path + '/resolve', {
+        status: 'denied',
+        approver_public_key: v.genesis_entry.signer,
+        approver_sig: await signWith(approverKey, 'pca-deny-v1:' + id),
+      })
+    ).status,
+  ).toBe(200)
+})
+
+it('sends auto-enroll alerts only to currently linked verified emails across link/unlink changes', async () => {
+  const mailer = new CapturingMailer()
+  const f = await fixture({ mailer })
+  const key = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
+  const signEntry = async (body: object) => ({
+    ...body,
+    sig: base64(
+      new Uint8Array(await crypto.subtle.sign('Ed25519', key, utf8('pca-fleet-v1:' + jcsDumps(body)))),
+    ),
+  })
+  // Seed Email A + Email B on account, then unlink Email A via identity deletion
+  await f.db.run('UPDATE accounts SET contact_email=? WHERE id=?', 'old@example.org', account)
+  await f.db.run(
+    "INSERT INTO identities(id,account_id,provider,namespace,subject,email,email_verified_at,created_at) VALUES('id-a',?,'email','email','old@example.org','old@example.org',?,?)",
+    account,
+    f.now,
+    f.now,
+  )
+  await f.db.run(
+    "INSERT INTO identities(id,account_id,provider,namespace,subject,email,email_verified_at,created_at) VALUES('id-b',?,'email','email','new@example.org','new@example.org',?,?)",
+    account,
+    f.now + 1,
+    f.now + 1,
+  )
+  await f.db.run("DELETE FROM identities WHERE id='id-a'")
+  // Even if accounts.contact_email were stale, sendAutoAlert MUST query active verified identities -> new@example.org
+  const genesisAuto = await signEntry({
+    v: 1,
+    account_id: account,
+    seq: 0,
+    prev_hash: '',
+    op: 'genesis',
+    subject: v.genesis_entry.subject,
+    scopes: ['read', 'operate'],
+    targets: '*',
+    policy: { require_approval: false },
+    ts: f.now,
+    signer: v.genesis_entry.signer,
+  })
+  const h0 = await (await f.call('fleet/log', genesisAuto)).json<{ head_hash: string }>()
+  const { id } = await (
+    await f.call('fleet/requests', { ...f.request, head_seq: 0, head_hash: h0.head_hash })
+  ).json<{ id: string }>()
+  const addEntry = await signEntry({
+    v: 1,
+    account_id: account,
+    seq: 1,
+    prev_hash: h0.head_hash,
+    op: 'add',
+    subject: v.add_entry.subject,
+    scopes: ['read', 'operate'],
+    targets: '*',
+    ts: f.now,
+    signer: v.genesis_entry.signer,
+  })
+  expect((await f.call(`fleet/requests/${id}/resolve`, { status: 'approved', fleet_entry: addEntry })).status).toBe(200)
+  await vi.waitFor(() => expect(mailer.alerts).toHaveLength(1))
+  expect(mailer.alerts[0].email).toBe('new@example.org')
 })

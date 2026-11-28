@@ -1,11 +1,19 @@
 import { Monitor, ShieldCheck, Smartphone } from "lucide-react";
 import { useEffect, useState } from "react";
 import {
-  denyEnrollRequest, isControlOnly, isMock, issueEnrollPinChallenge, platform, useAccount,
+  approveEnrollRequest,
+  denyEnrollRequest,
+  isControlOnly,
+  isMock,
+  issueEnrollChallenge,
+  issueEnrollPinChallenge,
+  platform,
+  resumeEnrollPinChallenge,
+  useAccount,
 } from "../core";
 import type { CloudScope, EnrollRequest } from "../core/cp-types";
 import { cx, href, Modal, Spinner, toast } from "../ui";
-import { accountError, useEnrollState } from "./EnrollWait";
+import { accountError, useEnrollState, useSelfKey } from "./EnrollWait";
 
 // ---------------------------------------------------------------- 成员名称（信任链只存公钥，批准时记下名字供列表显示）
 
@@ -46,34 +54,83 @@ export function ApprovalModal({ request, onClose }: { request: EnrollRequest | n
 
 function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: () => void }) {
   const state = useAccount();
+  const self = useSelfKey();
   const [step, setStep] = useState(1);
   const [pin, setPin] = useState("");
+  const [legacyCode, setLegacyCode] = useState("");
+  const [lostChallenge, setLostChallenge] = useState(false);
   const [scope, setScope] = useState<"operate" | "read">("operate");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const left = useSecondsLeft(request.expires_at);
+  const latest = state.requests.find((r) => r.id === request.id) ?? request;
+  const legacyQr =
+    latest.supports_pin6 === false ||
+    (!!latest.challenge_nonce && latest.challenge_mode === "qr");
   const member = state.members.some((m) => m.public_key === request.public_key);
   const pending = state.requests.some((r) => r.id === request.id);
+  const policyTurnedOff = !state.requireApproval && latest.auto_eligible !== false;
+  const headChanged = latest.head_hash !== state.fleetHead.hash;
   useEffect(() => {
     if (member && step === 3) {
       rememberLabel(request.public_key, request.name);
       toast(`已批准 ${request.name}`, "ok");
     }
-    if (member || !pending) onClose();
-  }, [member, pending, step, request, onClose]);
+    if (member || !pending || policyTurnedOff || headChanged) onClose();
+  }, [member, pending, policyTurnedOff, headChanged, step, request, onClose]);
+  useEffect(() => {
+    if (!latest.challenge_nonce || latest.approver_public_key !== self || latest.challenge_mode !== "pin6")
+      return;
+    let live = true;
+    void resumeEnrollPinChallenge(request.id)
+      .then((res) => {
+        if (!live) return;
+        if (res) {
+          setScope(res.scopes.includes("operate") ? "operate" : "read");
+          setPin(res.pin);
+          setStep(3);
+        } else {
+          setLostChallenge(true);
+        }
+      })
+      .catch(() => live && setLostChallenge(true));
+    return () => {
+      live = false;
+    };
+  }, [request.id, latest.challenge_nonce, latest.approver_public_key, latest.challenge_mode, self]);
   const submit = async (allow: boolean) => {
     setBusy(true);
     setError("");
     try {
       if (allow) {
         const scopes: CloudScope[] = scope === "operate" ? ["read", "operate"] : ["read"];
-        const result = await issueEnrollPinChallenge(request.id, scopes);
-        setPin(result.pin);
-        setStep(3);
+        if (legacyQr) {
+          if (!latest.challenge_nonce) await issueEnrollChallenge(request.id);
+          setStep(3);
+        } else {
+          const result = await issueEnrollPinChallenge(request.id, scopes);
+          setPin(result.pin);
+          setStep(3);
+        }
       } else {
         await denyEnrollRequest(request.id);
         onClose();
       }
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const submitLegacyApprove = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const scopes: CloudScope[] = scope === "operate" ? ["read", "operate"] : ["read"];
+      await approveEnrollRequest(request.id, { code: legacyCode.trim(), scopes });
+      rememberLabel(request.public_key, request.name);
+      toast(`已批准 ${request.name}`, "ok");
+      onClose();
     } catch (e) {
       setError(accountError(e));
     } finally {
@@ -89,10 +146,33 @@ function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: 
     <Modal
       open
       onClose={onClose}
-      title={step === 1 ? "允许新设备登录？" : step === 2 ? "设备权限" : "登录验证码"}
+      title={
+        lostChallenge
+          ? "验证码已失效"
+          : step === 1
+            ? "允许新设备登录？"
+            : step === 2
+              ? "设备权限"
+              : legacyQr
+                ? "核对确认码"
+                : "登录验证码"
+      }
       width={400}
     >
       <div className="flex flex-col gap-4">
+        {lostChallenge ? (
+          <>
+            <p className="text-sm text-muted">
+              当前页面刷新后未保留原验证码，请先拒绝此请求，再让新设备重新发起。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button disabled={busy} className="btn-primary" onClick={() => void submit(false)}>
+                {busy ? <Spinner /> : "拒绝并重来"}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
         {step === 1 && (
           <>
             <div className="overflow-hidden rounded-lg bg-sunken">
@@ -165,7 +245,30 @@ function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: 
             ))}
           </div>
         )}
-        {step === 3 ? (
+        {step === 3 && legacyQr ? (
+          <div className="flex flex-col gap-3">
+            <input
+              aria-label="8 位确认码"
+              className="input w-full text-center font-mono text-xl uppercase tracking-widest"
+              placeholder="XXXX-XXXX"
+              value={legacyCode}
+              disabled={busy}
+              onChange={(e) => setLegacyCode(e.target.value)}
+            />
+            <div className="flex justify-end gap-2">
+              <button disabled={busy} className="btn-ghost" onClick={() => void submit(false)}>
+                不允许
+              </button>
+              <button
+                disabled={!left || busy || !legacyCode.trim()}
+                className="btn-primary"
+                onClick={() => void submitLegacyApprove()}
+              >
+                {busy ? <Spinner /> : "批准"}
+              </button>
+            </div>
+          </div>
+        ) : step === 3 ? (
           <div className="py-4 text-center">
             <p className="font-mono text-4xl tracking-widest">
               {pin.slice(0, 3)} {pin.slice(3)}
@@ -210,6 +313,8 @@ function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: 
               {busy ? <Spinner /> : step === 1 ? "允许" : "继续"}
             </button>
           </div>
+        )}
+          </>
         )}
         {error && (
           <p role="alert" className="text-sm text-danger">

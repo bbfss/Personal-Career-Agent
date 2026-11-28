@@ -6,6 +6,9 @@ export const SUITE_ID = "PCA3-SIGMA-AES256GCM-V1" as const;
 
 export const DOMAIN_FLEET_SIGN = "pca-fleet-v1:";
 export const DOMAIN_ENROLL = "pca-enroll-v1";
+export const DOMAIN_CHALLENGE = "pca-challenge-v1:";
+export const DOMAIN_REJECT_PIN = "pca-reject-pin-v1:";
+export const DOMAIN_DENY = "pca-deny-v1:";
 export const DOMAIN_VPS_JOIN = "pca-vps-join-v1";
 export const DOMAIN_REGISTER = "pca-register-v1:";
 export const DOMAIN_DEVICE_POLL = "pca-device-poll-v1:";
@@ -154,6 +157,9 @@ export interface EnrollRequest {
   location?: EnrollLocation | null;
   response_proof?: { pin_tag: string; sig: string; attempt: number } | null;
   verify_attempts?: number;
+  auto_eligible?: boolean;
+  supports_pin6?: boolean;
+  challenge_mode?: "pin6" | "qr" | null;
   join_mac?: string | null;
   id: string;
   account_id: string;

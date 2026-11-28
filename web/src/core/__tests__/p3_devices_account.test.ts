@@ -202,9 +202,10 @@ it("uses the desktop connector's verified status, local PKCE start and fleet app
 });
 
 it("signs policy changes and resolves a browser challenge after verifying the requesting device", async () => {
-  const { generateKey, loadIdentity, hex, sha, json, sign, b64 } = await import("../tunnel/crypto");
+  const { generateKey, loadIdentity, hex, sha, json, sign, b64, verify } = await import("../tunnel/crypto");
   const { signEntry, computePin6Tag, DOMAIN_ENROLL_PIN6_SIG } = await import("../tunnel/fleet");
-  const { issueEnrollPinChallenge, setRequireApproval } = await import("../account");
+  const { DOMAIN_CHALLENGE, DOMAIN_DENY, DOMAIN_REJECT_PIN } = await import("../cp-types");
+  const { denyEnrollRequest, issueEnrollPinChallenge, resumeEnrollPinChallenge, setRequireApproval } = await import("../account");
   const account = "policy-pin-flow",
     owner = await loadIdentity(account),
     candidate = await generateKey("Ed25519");
@@ -228,6 +229,7 @@ it("signs policy changes and resolves a browser challenge after verifying the re
   let hash = hex(await sha(json(genesis)));
   const requests: import("../cp-types").EnrollRequest[] = [];
   let rejected = 0;
+  let deniedCalls = 0;
   installAccountMock(async (method, path, data) => {
     if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
     if (path.endsWith("/devices")) return { devices: [] };
@@ -235,11 +237,26 @@ it("signs policy changes and resolves a browser challenge after verifying the re
     if (path.includes("/log") && method === "GET")
       return { entries, head_hash: hash, head_seq: entries.length - 1 };
     if (path.endsWith("/challenge")) {
-      expect(Object.keys(data as object).sort()).toEqual(["approver_public_key", "challenge_nonce"]);
-      Object.assign(requests[0], data);
+      const b = data as { approver_public_key: string; approver_sig: string; challenge_nonce: string; mode: string };
+      expect(Object.keys(b).sort()).toEqual(["approver_public_key", "approver_sig", "challenge_nonce", "mode"]);
+      expect(b.mode).toBe("pin6");
+      await verify(b.approver_public_key, b.approver_sig, `${DOMAIN_CHALLENGE}${requests[0].id}:pin6:${b.challenge_nonce}`);
+      Object.assign(requests[0], {
+        approver_public_key: b.approver_public_key,
+        challenge_nonce: b.challenge_nonce,
+        challenge_mode: b.mode,
+      });
     } else if (path.endsWith("/reject-pin")) {
+      const b = data as { approver_public_key: string; approver_sig: string; attempt: number };
+      await verify(b.approver_public_key, b.approver_sig, `${DOMAIN_REJECT_PIN}${requests[0].id}:${b.attempt}`);
       rejected++;
       requests[0].response_proof = null;
+    } else if (path.endsWith("/resolve") && (data as { status: string }).status === "denied") {
+      const b = data as { approver_public_key: string; approver_sig: string };
+      const id = path.split("/").slice(-2)[0];
+      await verify(b.approver_public_key, b.approver_sig, `${DOMAIN_DENY}${id}`);
+      deniedCalls++;
+      requests.splice(0, requests.length);
     } else {
       const entry = path.endsWith("/log")
         ? (data as typeof genesis)
@@ -252,6 +269,26 @@ it("signs policy changes and resolves a browser challenge after verifying the re
   });
   await refreshDirectory();
   expect(getAccountState().requireApproval).toBe(false);
+  // Request with auto_eligible: false MUST NOT be auto-approved even when requireApproval is false
+  requests.push({
+    id: "blocked-auto",
+    account_id: account,
+    kind: "device",
+    public_key: candidate.pub,
+    endpoint_fp: "",
+    name: "ro-vps",
+    platform: "linux",
+    head_seq: 0,
+    head_hash: hash,
+    auto_eligible: false,
+    created_at: 1,
+    status: "pending",
+    expires_at: Date.now() / 1000 + 300,
+  });
+  await refreshDirectory();
+  expect(requests).toHaveLength(1);
+  await denyEnrollRequest("blocked-auto");
+  expect(deniedCalls).toBe(1);
   await setRequireApproval(true);
   expect(getAccountState().requireApproval).toBe(true);
   const r: (typeof requests)[number] = {
@@ -264,6 +301,7 @@ it("signs policy changes and resolves a browser challenge after verifying the re
     platform: "web",
     head_seq: 1,
     head_hash: hash,
+    supports_pin6: true,
     created_at: 1,
     status: "pending",
     expires_at: Date.now() / 1000 + 300,
@@ -272,6 +310,7 @@ it("signs policy changes and resolves a browser challenge after verifying the re
   await refreshDirectory();
   const { pin } = await issueEnrollPinChallenge(r.id, ["read"]);
   expect(pin).toMatch(/^[0-9]{6}$/);
+  expect(await resumeEnrollPinChallenge(r.id)).toMatchObject({ pin, scopes: ["read"] });
   for (const [i, input] of [pin === "000000" ? "000001" : "000000", pin].entries()) {
     const tag = await computePin6Tag(
       r.id,

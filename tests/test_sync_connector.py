@@ -450,8 +450,17 @@ def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
                     rid, op = path.split("/")[-2:]
                     row = rows[rid]
                     if op == "challenge":
-                        assert set(body) == {"challenge_nonce", "approver_public_key"}
-                        row.update(body)
+                        assert set(body) == {"challenge_nonce", "approver_public_key", "approver_sig", "mode"}
+                        assert body["mode"] == "pin6"
+                        Ed25519PublicKey.from_public_bytes(p.b64d(body["approver_public_key"])).verify(
+                            p.b64d(body["approver_sig"]),
+                            p.DOMAIN_CHALLENGE + f"{rid}:pin6:{body['challenge_nonce']}".encode(),
+                        )
+                        row.update(
+                            challenge_nonce=body["challenge_nonce"],
+                            approver_public_key=body["approver_public_key"],
+                            challenge_mode=body["mode"],
+                        )
                     elif op == "respond":
                         assert set(body) == {"sig", "pin_tag"}
                         attempt = row.get("verify_attempts", 0) + 1
@@ -459,14 +468,25 @@ def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
                         return {"ok": True, "attempt": attempt}
                     elif op == "reject-pin":
                         assert body["attempt"] == row["verify_attempts"]
+                        Ed25519PublicKey.from_public_bytes(p.b64d(body["approver_public_key"])).verify(
+                            p.b64d(body["approver_sig"]),
+                            p.DOMAIN_REJECT_PIN + f"{rid}:{body['attempt']}".encode(),
+                        )
                         row["response_proof"] = None
                         denied = row["verify_attempts"] == 3
                         if denied:
                             del rows[rid]
                         return {"denied": denied}
                     elif op == "resolve":
-                        entries.append(body["fleet_entry"])
-                        del rows[rid]
+                        if body["status"] == "denied":
+                            Ed25519PublicKey.from_public_bytes(p.b64d(body["approver_public_key"])).verify(
+                                p.b64d(body["approver_sig"]),
+                                p.DOMAIN_DENY + rid.encode(),
+                            )
+                            del rows[rid]
+                        else:
+                            entries.append(body["fleet_entry"])
+                            del rows[rid]
                     else:
                         raise AssertionError(op)
                 return {"ok": True}
@@ -482,13 +502,15 @@ def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
             for rid, valid in [("denied", False), ("accepted", True)]:
                 seq, digest = owner.fleet.head()
                 rows[rid] = dict(candidate.subject, id=rid, name="new", head_seq=seq, head_hash=digest,
-                                 expires_at=int(time.time()) + 300)
+                                 expires_at=int(time.time()) + 300, supports_pin6=True, auto_eligible=True)
                 path = f"/api/fleet/requests/{rid}"
                 await owner.pending_requests()
                 assert rid in rows
                 challenge = await clients[0].post(path + "/pin-challenge", json={"scopes": ["read"]})
                 assert challenge.status_code == 200, challenge.text
                 pin = challenge.json()["pin"]
+                resumed = await clients[0].post(path + "/pin-challenge", json={"resume": True})
+                assert resumed.status_code == 200 and resumed.json()["pin"] == pin and resumed.json()["scopes"] == ["read"]
                 value = pin if valid else f"{(int(pin) + 1) % 1000000:06d}"
                 for attempt in range(1, 2 if valid else 4):
                     result = await clients[1].post(path + "/respond-pin", json={"pin": value})
@@ -497,11 +519,24 @@ def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
                 assert rid not in rows and rid not in owner.cloud["pin_challenges"]
                 assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == (
                     "read" if valid else None)
+            # Explicit deny sends signed approver_sig
+            seq, digest = owner.fleet.head()
+            rows["manual-deny"] = dict(candidate.subject, id="manual-deny", name="new", head_seq=seq, head_hash=digest,
+                                       expires_at=int(time.time()) + 300)
+            assert (await clients[0].post("/api/fleet/requests/manual-deny/deny")).status_code == 200
+            assert "manual-deny" not in rows
             entries.append(owner.entry("remove", candidate.subject, []))
             result = await clients[0].post("/api/fleet/policy", json={"require_approval": False})
             assert result.json()["require_approval"] is False
             seq, digest = owner.fleet.head()
-            rows["automatic"] = dict(candidate.subject, id="automatic", name="new", head_seq=seq, head_hash=digest)
+            # Non-auto_eligible request (e.g. delegated device session) MUST NOT be auto-approved
+            rows["non-auto"] = dict(candidate.subject, id="non-auto", name="new", head_seq=seq, head_hash=digest,
+                                    auto_eligible=False)
+            await owner.pending_requests()
+            assert "non-auto" in rows
+            del rows["non-auto"]
+            rows["automatic"] = dict(candidate.subject, id="automatic", name="new", head_seq=seq, head_hash=digest,
+                                     auto_eligible=True)
             await owner.pending_requests()
             assert not rows
             assert entries[-1]["op"] == "add" and entries[-1]["scopes"] == ["read", "operate"]
@@ -521,7 +556,7 @@ def test_auto_join_rechecks_after_desktop_delay_and_syncs_on_conflict(tmp_path, 
             c.fleet.verify_and_append([c.entry("genesis", c.subject, ["read", "operate"])])
             seq, digest = c.fleet.head()
             row = dict(id="r", head_seq=seq, head_hash=digest, public_key=p.b64e(bytes(32)),
-                       kind="client", name="web", platform="web")
+                       kind="client", name="web", platform="web", auto_eligible=True)
             queue = AsyncMock(side_effect=[{"requests": [row]}, {"requests": []},
                                            {"requests": [row]}, {"requests": [row]}])
             monkeypatch.setattr(c, "api", queue)
@@ -538,3 +573,95 @@ def test_auto_join_rechecks_after_desktop_delay_and_syncs_on_conflict(tmp_path, 
             assert c.sync.await_count == 3 and sleep.await_count == 2
 
     asyncio.run(run())
+
+
+def test_cli_login_completes_pin6_challenge(tmp_path, monkeypatch):
+    import hashlib
+    import time
+
+    from core.fleet import verify_pin6_response
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("owner", "cli")]
+            owner, candidate = [app.state.pca.connector for app in apps]
+            owner.cloud["account_id"] = "account"
+            genesis = owner.entry("genesis", owner.subject, ["read", "operate"])
+            owner.fleet.verify_and_append([genesis])
+            set_pol = owner.entry("set-policy", require_approval=True)
+            owner.fleet.verify_and_append([set_pol])
+            entries = [genesis, set_pol]
+            head_seq, head_hash = owner.fleet.head()
+            nonce = p.b64e(os.urandom(16))
+            expected_pin = "042916"
+            req_row = {}
+
+            def handle(req):
+                body = json.loads(req.content or "{}")
+                path = req.url.path
+                if path.endswith("/start"):
+                    return httpx.Response(200, json=dict(
+                        device_code="dc", user_code="UC", verification_uri_complete="https://e/d",
+                        expires_in=60, interval=0,
+                    ))
+                if path.endswith("/token"):
+                    return httpx.Response(200, json=dict(
+                        access_token="at", refresh_token="rt", account={"id": "account"},
+                    ))
+                if path.endswith("/log") and req.method == "GET":
+                    since = int(req.url.params["since"])
+                    return httpx.Response(200, json=dict(
+                        entries=entries[since + 1:],
+                        head_seq=len(entries) - 1,
+                        head_hash=hashlib.sha256(p.jcs_bytes(entries[-1])).hexdigest(),
+                    ))
+                if path.endswith("/requests") and req.method == "POST":
+                    assert body.get("supports_pin6") is True
+                    req_row.update(
+                        body,
+                        id="req-cli-pin6",
+                        approver_public_key=owner.access.public_key,
+                        challenge_nonce=nonce,
+                        challenge_mode="pin6",
+                        verify_attempts=0,
+                        response_proof=None,
+                        expires_at=int(time.time()) + 300,
+                    )
+                    return httpx.Response(200, json={"request_id": "req-cli-pin6", "expires_at": req_row["expires_at"]})
+                if path.endswith("/requests") and req.method == "GET":
+                    return httpx.Response(200, json={"requests": [req_row] if req_row else []})
+                if path.endswith("/respond") and req.method == "POST":
+                    req_row["verify_attempts"] += 1
+                    ok = verify_pin6_response(
+                        "req-cli-pin6",
+                        p.b64d(candidate.access.public_key),
+                        p.b64d(owner.access.public_key),
+                        head_seq,
+                        head_hash,
+                        p.b64d(nonce),
+                        expected_pin,
+                        body["pin_tag"],
+                        body["sig"],
+                    )
+                    if ok:
+                        add = owner.entry("add", candidate.subject, ["read", "operate"])
+                        owner.fleet.verify_and_append([add])
+                        entries.append(add)
+                        req_row.clear()
+                    else:
+                        req_row["response_proof"] = None
+                    return httpx.Response(200, json={"ok": True, "attempt": req_row.get("verify_attempts", 2)})
+                return httpx.Response(200, json={})
+
+            await candidate.http.aclose()
+            candidate.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+            monkeypatch.setattr(candidate, "start", lambda: None)
+            inputs = iter(["111111", "042 916"])
+            monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+            real_sleep = asyncio.sleep
+            monkeypatch.setattr("core.connector.asyncio.sleep", lambda _s: real_sleep(0))
+            st = await cli(candidate, SimpleNamespace(action="login", control_plane="https://example.org"))
+            assert st["logged_in"] is True
+            assert candidate.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
+
+    asyncio.run(asyncio.wait_for(run(), 10))

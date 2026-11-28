@@ -32,7 +32,8 @@ export function directory(app: App) {
     })
   })
   app.put('/api/cp/devices/:device_id', async (c) => {
-    const { account_id } = await session(c),
+    const s = await session(c),
+      { account_id } = s,
       b = await c.req.json(),
       id = c.req.param('device_id'),
       now = c.get('now'),
@@ -74,6 +75,13 @@ export function directory(app: App) {
         now,
       )
     }
+    await db.run(
+      'UPDATE sessions SET device_id=COALESCE(device_id,?),endpoint_fp=CASE WHEN device_id IS NULL OR device_id=? THEN ? ELSE endpoint_fp END WHERE id=?',
+      id,
+      id,
+      fp,
+      s.id,
+    )
     return c.json({ ok: true, endpoint_fp: fp })
   })
   app.delete('/api/cp/devices/:device_id', async (c) => {
@@ -89,7 +97,8 @@ export function directory(app: App) {
     return c.json({ ok: true })
   })
   app.post('/api/cp/room-ticket', async (c) => {
-    const { account_id } = await session(c),
+    const s = await session(c),
+      { account_id } = s,
       b = await c.req.json(),
       now = c.get('now'),
       ticket = random(),
@@ -112,8 +121,17 @@ export function directory(app: App) {
         )
       if (!reg || reg.public_key !== pub) fail('INVALID_PROOF', 403)
     }
-    const fp = tabId ? await tabFingerprint(pub, tabId) : await fingerprint(pub)
+    const keyFp = await fingerprint(pub)
+    const fp = tabId ? await tabFingerprint(pub, tabId) : keyFp
     if (b.endpoint_fp !== undefined && b.endpoint_fp !== fp) fail('INVALID_FP')
+    await c
+      .get('db')
+      .run(
+        'UPDATE sessions SET device_id=COALESCE(device_id,?),endpoint_fp=COALESCE(endpoint_fp,?) WHERE id=?',
+        deviceId,
+        keyFp,
+        s.id,
+      )
     await c
       .get('db')
       .run(

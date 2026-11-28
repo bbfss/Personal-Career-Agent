@@ -7,6 +7,8 @@ interface Session {
   account_id: string
   reauth_at: number
   client_kind: string
+  device_id: string | null
+  endpoint_fp: string | null
 }
 export interface Identity {
   provider: string
@@ -103,7 +105,35 @@ export async function identityAccount(
       fail('EMAIL_EXISTS_USE_EXISTING_LOGIN', 409)
     throw e
   }
+  if (link && email) await syncContactEmail(db, account, now, false)
   return account
+}
+async function syncContactEmail(
+  db: import('../db').Db,
+  accountId: string,
+  now: number,
+  overwrite: boolean,
+) {
+  const [next] = await db.rows<{ email: string }>(
+    "SELECT email FROM identities WHERE account_id=? AND email IS NOT NULL AND email_verified_at IS NOT NULL ORDER BY (provider='email') DESC, created_at ASC LIMIT 1",
+    accountId,
+  )
+  const target = next?.email ?? null
+  try {
+    await db.run(
+      overwrite
+        ? 'UPDATE accounts SET contact_email=?,updated_at=? WHERE id=?'
+        : 'UPDATE accounts SET contact_email=?,updated_at=? WHERE id=? AND contact_email IS NULL',
+      target,
+      now,
+      accountId,
+    )
+  } catch {
+    // Another account already claims that contact_email; keep contact_email nullable rather than failing unlink/link.
+    if (overwrite) {
+      await db.run('UPDATE accounts SET contact_email=NULL,updated_at=? WHERE id=?', now, accountId)
+    }
+  }
 }
 export const accountFor = async (c: Ctx, id: string) =>
   (
@@ -117,6 +147,7 @@ export async function issue(
   kind: 'web' | 'desktop' | 'device',
   label: string = kind,
   device: string | null = null,
+  endpointFp: string | null = null,
 ) {
   const now = c.get('now'),
     sid = crypto.randomUUID(),
@@ -125,13 +156,14 @@ export async function issue(
   await c
     .get('db')
     .run(
-      'INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,device_id,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,device_id,endpoint_fp,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
       sid,
       id,
       await hash(refresh),
       kind,
       label,
       device,
+      endpointFp,
       // A device grant proves possession of the device key, not fresh account authentication.
       kind === 'device' ? 0 : now,
       now + 2592000,
@@ -180,6 +212,7 @@ export function sessions(app: App) {
         fail('LAST_IDENTITY', 409)
       fail('NOT_FOUND', 404)
     }
+    await syncContactEmail(db, account_id, c.get('now'), true)
     return c.json({ ok: true })
   })
   app.post('/api/auth/refresh', async (c) => {

@@ -159,7 +159,11 @@ export async function verifyPin6Response(
   try {
     const tag = raw(proof.pin_tag, 32);
     await verify(n, proof.sig, DOMAIN_ENROLL_PIN6_SIG, tag);
-    return proof.pin_tag === b64(await computePin6Tag(id, n, a, head, nonce, pin));
+    const expected = await computePin6Tag(id, n, a, head, nonce, pin);
+    if (tag.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < tag.length; i++) diff |= tag[i] ^ expected[i];
+    return diff === 0;
   } catch {
     return false;
   }

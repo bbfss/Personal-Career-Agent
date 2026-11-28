@@ -1,16 +1,19 @@
 import { useSyncExternalStore } from "react";
-import type {
-  CloudAccount,
-  CloudIdentity,
-  CloudDevice,
-  ProviderInfo,
-  ProviderId,
-  EnrollRequest,
-  FleetEntryBody,
-  FleetHead,
-  FleetLogRecord,
-  CloudScope,
-  ProvidersResponse,
+import {
+  DOMAIN_CHALLENGE,
+  DOMAIN_DENY,
+  DOMAIN_REJECT_PIN,
+  type CloudAccount,
+  type CloudIdentity,
+  type CloudDevice,
+  type ProviderInfo,
+  type ProviderId,
+  type EnrollRequest,
+  type FleetEntryBody,
+  type FleetHead,
+  type FleetLogRecord,
+  type CloudScope,
+  type ProvidersResponse,
 } from "./cp-types";
 import { localBase } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory } from "./devices";
@@ -389,6 +392,7 @@ export async function submitEnrollRequest(name: string, platformName = "web") {
       platform: platformName,
       head_seq: head.seq,
       head_hash: head.hash,
+      supports_pin6: true,
     });
   return refreshDirectory();
 }
@@ -412,11 +416,14 @@ export async function issueEnrollChallenge(requestId: string) {
   )
     throw Error("Enrollment head or approver mismatch");
   const nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
+  const approver_sig = await sign(approver.privateKey, `${DOMAIN_CHALLENGE}${requestId}:qr:${nonce}`);
   commitments.set(requestId, { request: { ...request, account_id: account }, nonce });
   try {
     await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(requestId) + "/challenge", {
       challenge_nonce: nonce,
       approver_public_key: approver.pub,
+      approver_sig,
+      mode: "qr",
     });
   } catch (e) {
     if (commitments.get(requestId)?.nonce === nonce) commitments.delete(requestId);
@@ -520,9 +527,29 @@ export async function setRequireApproval(enabled: boolean) {
   }
   return refreshDirectory();
 }
+export async function resumeEnrollPinChallenge(
+  id: string,
+): Promise<{ pin: string; scopes: CloudScope[]; expires_at: number } | null> {
+  if (desktop()) {
+    try {
+      return await api<{ pin: string; scopes: CloudScope[]; expires_at: number }>(
+        "POST",
+        "/api/fleet/requests/" + encodeURIComponent(id) + "/pin-challenge",
+        { resume: true },
+      );
+    } catch (e) {
+      if ((e as { status?: number }).status === 404) return null;
+      throw e;
+    }
+  }
+  const ch = pinChallenges.get(id);
+  const request = state.requests.find((r) => r.id === id);
+  if (!ch || !request || request.challenge_nonce !== ch.nonce) return null;
+  return { pin: ch.pin, scopes: ch.scopes, expires_at: request.expires_at };
+}
 export async function issueEnrollPinChallenge(id: string, scopes: CloudScope[]) {
   if (desktop())
-    return api<{ pin: string; expires_at: number }>(
+    return api<{ pin: string; scopes?: CloudScope[]; expires_at: number }>(
       "POST",
       "/api/fleet/requests/" + encodeURIComponent(id) + "/pin-challenge",
       { scopes },
@@ -542,7 +569,7 @@ export async function issueEnrollPinChallenge(id: string, scopes: CloudScope[]) 
   const previous = pinChallenges.get(id);
   if (previous) {
     if (String(previous.scopes) !== String(scopes)) throw Error("权限已锁定，请使用原先选择的权限");
-    return { pin: previous.pin, expires_at: request.expires_at };
+    return { pin: previous.pin, scopes: previous.scopes, expires_at: request.expires_at };
   }
   const nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
   let value: number;
@@ -550,12 +577,15 @@ export async function issueEnrollPinChallenge(id: string, scopes: CloudScope[]) 
     value = crypto.getRandomValues(new Uint32Array(1))[0];
   } while (value >= 4294000000);
   const pin = String(value % 1000000).padStart(6, "0");
+  const approver_sig = await sign(a.privateKey, `${DOMAIN_CHALLENGE}${id}:pin6:${nonce}`);
   await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/challenge", {
     challenge_nonce: nonce,
     approver_public_key: a.pub,
+    approver_sig,
+    mode: "pin6",
   });
   pinChallenges.set(id, { request: { ...request }, pin, nonce, scopes });
-  return { pin, expires_at: request.expires_at };
+  return { pin, scopes, expires_at: request.expires_at };
 }
 export async function submitEnrollPin(id: string, pin: string) {
   if (!/^[0-9]{6}$/.test(pin)) throw Error("请输入 6 位数字");
@@ -615,13 +645,19 @@ async function processEnrollments(rows: EnrollRequest[]) {
           await resolveGrant(ch.request, ch.scopes, "*");
           pinChallenges.delete(r.id);
         } else {
+          const approver_sig = await sign(
+            a.privateKey,
+            `${DOMAIN_REJECT_PIN}${r.id}:${r.response_proof.attempt}`,
+          );
           await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(r.id) + "/reject-pin", {
             approver_public_key: a.pub,
+            approver_sig,
             attempt: r.response_proof.attempt,
           });
         }
       } else if (
         !state.requireApproval &&
+        r.auto_eligible === true &&
         grant.scopes.includes("read") &&
         !r.approver_public_key &&
         !r.join_mac
@@ -640,8 +676,16 @@ export async function denyEnrollRequest(id: string) {
     await api("POST", "/api/fleet/requests/" + encodeURIComponent(id) + "/deny", {});
     return refreshDirectory();
   }
-  await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/resolve", { status: "denied" });
+  const a = await loadIdentity(currentAccount());
+  if (!trusted?.members.get(a.pub)?.scopes.includes("operate")) throw Error("Unauthorized grant");
+  const approver_sig = await sign(a.privateKey, `${DOMAIN_DENY}${id}`);
+  await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/resolve", {
+    status: "denied",
+    approver_public_key: a.pub,
+    approver_sig,
+  });
   commitments.delete(id);
+  pinChallenges.delete(id);
   return refreshDirectory();
 }
 export async function createVpsEnrollToken(scopes: CloudScope[] = ["read"], targets: "*" | string[] = "*") {
