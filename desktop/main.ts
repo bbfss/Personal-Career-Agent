@@ -21,11 +21,6 @@ let unread = 0;
 
 // ---------------------------------------------------------------- 单实例
 
-// Linux Wayland 下自动启用原生 Ozone，避免走 XWayland 缩放导致高分屏字体发虚
-if (process.platform === "linux") {
-  app.commandLine.appendSwitch("ozone-platform-hint", "auto");
-}
-
 app.setName(APP_NAME);
 if (process.platform === "win32") app.setAppUserModelId("com.pca.rider-console");
 

@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 :root {
-  --font-sans: -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui,
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Inter Variable", system-ui,
     "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
   --font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
   --glass-blur: 12px;
@@ -11,7 +11,8 @@
   --glass-saturation: 1.14;
   --surface-grain: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
   --surface-grain-size: 256px 256px;
-  /* 默认首屏即 T3 Code 浅色，避免加载闪烁 */
+  --sidebar-active-shadow: 0 1px 2px rgb(0 0 0 / 0.05), 0 0 0 1px rgb(var(--sidebar-border) / 0.85);
+  /* 默认首屏即 T3 Code 浅色，数值与 theme.ts PALETTES["t3-code"] 一致（由 tests/test_web_theme.py 校验） */
   --app: 252 252 252;
   --panel: 255 255 255;
   --sunken: 250 250 250;
@@ -21,22 +22,22 @@
   --line: 228 228 231;
   --input-line: 212 212 216;
   --fg: 39 39 42;
-  --muted: 113 113 123;
-  --faint: 118 118 128;
+  --muted: 99 99 110;
+  --faint: 103 103 115;
   --primary: 27 78 216;
   --primary-soft: 224 230 247;
   --primary-fg: 255 255 255;
   --primary-ink: 27 78 216;
   --sidebar: 250 250 250;
   --sidebar-fg: 39 39 42;
-  --sidebar-muted: 113 113 123;
+  --sidebar-muted: 103 103 115;
   --sidebar-hover: 241 241 244;
   --sidebar-active: 255 255 255;
   --sidebar-border: 228 228 231;
-  --human: 113 113 123;
+  --human: 99 99 110;
   --human-soft: 244 244 245;
   --danger: 193 0 7;
-  --danger-bg: 220 38 38;
+  --danger-bg: 200 30 36;
   --danger-fg: 255 255 255;
   --danger-soft: 252 235 236;
   --warn: 187 77 0;
@@ -58,6 +59,7 @@
 .dark {
   --surface-grain: url("data:image/svg+xml,%3Csvg viewBox='0 0 128 128' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.02745'/%3E%3C/svg%3E");
   --surface-grain-size: 128px 128px;
+  --sidebar-active-shadow: none;
   --app: 10 10 10;
   --panel: 17 17 17;
   --sunken: 10 10 10;
@@ -67,8 +69,8 @@
   --line: 36 36 38;
   --input-line: 44 44 48;
   --fg: 245 245 245;
-  --muted: 161 161 161;
-  --faint: 129 129 129;
+  --muted: 166 166 168;
+  --faint: 150 150 153;
   --primary: 52 107 241;
   --primary-soft: 18 27 52;
   --primary-fg: 255 255 255;
@@ -79,10 +81,10 @@
   --sidebar-hover: 19 19 20;
   --sidebar-active: 26 27 27;
   --sidebar-border: 24 24 26;
-  --human: 161 161 161;
+  --human: 166 166 168;
   --human-soft: 28 28 30;
   --danger: 255 100 103;
-  --danger-bg: 217 45 56;
+  --danger-bg: 200 35 48;
   --danger-fg: 255 255 255;
   --danger-soft: 48 18 20;
   --warn: 255 185 0;
@@ -115,13 +117,9 @@ time { font-variant-numeric: tabular-nums; }
 body {
   margin: 0;
   background-color: rgb(var(--sidebar));
-  background-image: var(--surface-grain);
-  background-repeat: repeat;
-  background-size: var(--surface-grain-size);
   color: rgb(var(--fg));
   font-family: var(--font-sans);
   font-size: 14px;
-  font-optical-sizing: auto;
 }
 code, pre, .font-mono { font-family: var(--font-mono); }
 
@@ -168,8 +166,15 @@ code, pre, .font-mono { font-family: var(--font-mono); }
     .glass::before { background: rgb(var(--panel)); }
     .glass-pop { background: rgb(var(--popover)); }
   }
-  /* 桌面外壳：侧栏走独立 --sidebar 画布（深色纯黑 #000 / 浅色 #fafafa），主内容为浮起的圆角卡片 */
+  /* 桌面外壳：侧栏走独立 --sidebar 画布并叠 T3 Code 微纹理（仅侧栏外壳，不铺到正文卡片下），主内容为浮起的圆角卡片 */
   .app-shell { @apply flex h-full min-h-0 flex-col bg-panel md:flex-row md:bg-sidebar; }
+  @media (min-width: 768px) {
+    .app-shell {
+      background-image: var(--surface-grain);
+      background-repeat: repeat;
+      background-size: var(--surface-grain-size);
+    }
+  }
   .app-card { @apply relative flex min-h-0 min-w-0 flex-1 flex-col bg-panel md:my-2 md:mr-2 md:overflow-hidden md:rounded-xl md:border md:border-line; }
   .dark .app-card { box-shadow: 0 0 0 1px rgb(255 255 255 / .04); }
   .btn {
@@ -179,7 +184,7 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .btn-primary { @apply btn bg-primary text-primary-fg hover:bg-primary/90; }
   .btn-ghost { @apply btn text-muted hover:bg-hover hover:text-fg; }
   .btn-outline { @apply btn border border-input-line bg-panel text-fg shadow-[0_1px_2px_rgb(0_0_0/0.04)] hover:bg-hover; }
-  .btn-danger { @apply btn bg-danger-bg text-danger-fg hover:bg-danger-bg/90; }
+  .btn-danger { @apply btn bg-danger-bg text-danger-fg hover:brightness-[0.92]; }
   .icon-btn { @apply inline-flex items-center justify-center h-8 w-8 rounded-lg text-muted hover:bg-hover hover:text-fg transition-colors disabled:opacity-50; }
   .sidebar-icon-btn { @apply inline-flex items-center justify-center h-7 w-7 rounded-lg text-sidebar-muted hover:bg-sidebar-hover hover:text-sidebar-fg transition-colors disabled:opacity-50; }
   .input {
@@ -192,8 +197,7 @@ code, pre, .font-mono { font-family: var(--font-mono); }
 
 @layer components {
   .nav-link { @apply relative flex min-h-8 w-full min-w-0 items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] font-medium text-sidebar-muted transition-colors duration-100 hover:bg-sidebar-hover hover:text-sidebar-fg; }
-  .nav-link.nav-active { @apply bg-sidebar-active text-sidebar-fg; }
-  :root:not(.dark)[data-palette="t3-code"] .nav-link.nav-active { box-shadow: 0 1px 2px rgb(0 0 0 / .05), 0 0 0 1px rgb(var(--sidebar-border) / .85); }
+  .nav-link.nav-active { @apply bg-sidebar-active text-sidebar-fg; box-shadow: var(--sidebar-active-shadow); }
   .nav-link.nav-inset { @apply ml-2.5 w-[calc(100%-0.625rem)] pl-3 text-[13px] font-normal; }
   .nav-link.nav-collapsed { @apply justify-center px-0; }
   .skip-link { @apply fixed left-2 top-2 z-[70] -translate-y-[150%] rounded bg-primary px-3 py-2 text-primary-fg focus:translate-y-0; }

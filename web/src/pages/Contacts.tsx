@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ChevronRight, Search, Users } from "lucide-react";
 import { apiBase, envApiBase, onConn, probeHealth, saveApiBase, storedApiBase, useContact, type AgentSummary, type ConnState } from "../core";
 import { useConvStore, useHealth } from "../core";
-import { PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
+import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
 import { Avatar, ChannelTag, cx, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, Switch, useMedia } from "../ui";
 import Profile from "./Profile";
 import { ProgressMark } from "./Progress";
@@ -192,10 +192,12 @@ function AppearanceSettings() {
             className={cx("seg-item h-7 px-3 text-[13px]", appearance === k && "seg-on")} onClick={() => setAppearance(k)}>{label}</button>)}
         </div>
       </div>
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-[13px]">字体平滑</span>
-        <Switch checked={fontSmoothing} onChange={setFontSmoothing} label="字体平滑" />
-      </div>
+      {isMacOS() && (
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-[13px]">字体平滑</span>
+          <Switch checked={fontSmoothing} onChange={setFontSmoothing} label="字体平滑" />
+        </div>
+      )}
       <fieldset className="flex flex-col gap-3">
         <legend className="mb-3 text-[13px]">配色</legend>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
