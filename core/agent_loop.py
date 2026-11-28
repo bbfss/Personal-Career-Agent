@@ -15,7 +15,7 @@ import weakref
 from dataclasses import replace
 from typing import Any
 
-from plugins.messaging.send_message import markdown_issue
+from plugins.messaging.send_message import INTERNAL_MESSAGE_STATE, markdown_issue, rider_message_bubbles
 
 from . import llm
 from .embeddings import Embeddings
@@ -39,7 +39,6 @@ from .reply_delivery import (
     humanize_ai_bubbles,
     join_bubble_messages,
     normalize_bubble_sep,
-    parse_bubble_messages,
     split_bubbles,
 )
 from .agent_registry import DEFAULT_PERSONA, Staff
@@ -241,7 +240,9 @@ def _rows_to_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             role, content = "system", f"（系统记录：{m['text']}）"
         else:
             role = "user" if m["role"] == "customer" else "assistant"
-            content = _render(m)  # 人工客服的话也算我方（assistant），模型据此保持口径一致
+            content = _render(m)
+            if m["role"] == "human":
+                content = "【同事已发】" + content
         if out and out[-1]["role"] == role and role != "system":
             out[-1]["content"] += BUBBLE_SEP + content
         else:
@@ -375,7 +376,7 @@ def _exec_tool_calls(
             continuing = bool(args.get("continuing", False)) if name == "send_message" else False
             if name == "send_message":
                 try:
-                    bubble_items = parse_bubble_messages(args.get("messages"), text=args.get("text"))
+                    bubble_items = rider_message_bubbles(args.get("messages"), text=args.get("text"))
                 except ValueError as e:
                     bubble_parse_err = str(e)
             key = None
@@ -557,7 +558,7 @@ def _reject_bubbles_reason(items: list[dict[str, str]], *, max_bubbles: int | No
 def _reject_reason(text: str, *, max_bubbles: int | None = None) -> str | None:
     """校验待发送回复；无问题返回 None，否则返回可直接作为纠偏补充提示的具体错误说明。"""
     reasons: list[str] = []
-    if INTERNAL_REPLY.search(text):
+    if INTERNAL_REPLY.search(text) or INTERNAL_MESSAGE_STATE.search(text):
         reasons.append("包含内部思考、工具名或内部指令（不要描述内部过程，需要工具时请直接调用）")
     if md := markdown_issue(text):
         reasons.append(f"包含微信不渲染的 Markdown（{md}），请改成纯文本")
