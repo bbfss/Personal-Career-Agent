@@ -32,12 +32,14 @@
 
    | 设备端接口 | 权限 | 请求和结果 |
    |---|---|---|
-   | `GET /api/env/info` | 公开 | 返回 `device_id`（UUID）、`name`、`public_key`（Ed25519 原始公钥的 Base64）、`version`、`capabilities` 和本次启动的 `epoch`。 |
+   | `GET /api/env/info` | 公开 | 返回 `device_id`（UUID）、`name`、`platform`、`public_key`（Ed25519 原始公钥的 Base64）、`version`、`capabilities` 和本次启动的 `epoch`。 |
    | `POST /api/auth/pairings` | operate | 默认（空请求体）授予 operate；仅显式提交 `{"scopes":["read"]}` 时为只读。返回一次性 `code`、授权范围和 `expires_at`，有效期 10 分钟。 |
    | `POST /api/auth/pair` | 有效配对码 | 提交 `code`、`client_label`，可选 `scopes` 收窄授权。成功时消费短码，返回 `session_id`、`scopes` 和一次显示的 `token`。 |
+   | `GET /api/auth/session` | read / 本机 | 返回当前请求凭据的 `session_id`（本机免鉴权为 `null`）与 `scopes`，供客户端识别只读/可操作态。 |
    | `GET /api/auth/sessions` | read | 列出有效会话的 ID、名称、权限、创建和最后使用时间。 |
    | `DELETE /api/auth/sessions/{id}` | operate | 吊销会话及其未使用的票据，成功返回 204。 |
    | `POST /api/auth/ticket` | Bearer read，含本机 | 返回事件流专用的 `ticket` 和 `expires_at`，60 秒内可用一次。 |
+   | `POST /api/auth/media` | Bearer read | 返回只读、1 小时、可复用的媒体票据 `media`，仅白名单放行 `GET /api/files/*`、`/api/contacts/*/export`、`/api/annotations/export.jsonl`。 |
    | `GET /api/events` | read 或一次性 `?ticket=` | SSE 的 `id` 为 `<epoch>:<seq>`。重连优先取 `Last-Event-ID`，其次取同格式的 `?since=`；首次订阅从当前进度开始。 |
 
    远端请求用 `Authorization: Bearer <token>`。operate 包含 read，会话连续 30 天未使用即失效。除表中的公开接口外，只读 GET 需要 read，修改操作（含 OAuth 回调）需要 operate；渠道 webhook 不走 Bearer，由渠道驱动校验平台签名。只读会话查看消息时保留未读数。直连 loopback 且没有 `X-Forwarded-For` 和 `Forwarded` 头时，桌面端继续免鉴权；本机反向代理须写入转发头，以便后端识别远端请求。
@@ -50,10 +52,10 @@
    | `PCA_DEVICE_NAME` | 主机名 | 对外显示的设备名。 |
    | `PCA_EVENT_BUFFER_SIZE` | `1000` | 内存中保留的最近事件条数，正整数。 |
 
-2. **多设备客户端**（入口：设置页新增“设备”分组）：前端连接目录、并连多台、会话合并、按设备续传；先在局域网跑通。
-   已完成（2026-11-28，局域网验证）：设置 › 环境（地图 / 列表，参照 T3 EnvironmentsMap）与 共享与访问（局域网开关、配对链接 + 二维码、已授权客户端）；左上角菜单切换当前设备（整页重载，所有页面对着该设备）；会话列表合并其他设备的会话（每台一条事件流，按设备筛选，点开即切换）；打开 `#pair=` 链接自动配对；远端图片与附件用只读、1 小时、可复用的媒体票据（`POST /api/auth/media`，`GET ...?media=`）。
+2. **多设备客户端**（入口：设置页新增“环境”和“共享与访问”）：前端连接目录、并连多台、全视图合并、按设备直发请求与续传；先在局域网跑通。
+   已完成（2026-11-28，局域网双端验证）：参照 T3 Code 去掉全局“切换当前设备”与整页重载——每台设备独立 `DeviceConn`（多路线 `DeviceRoute[]` 监督器支持 `loopback` / `lan` / `direct` / `tailscale` / `ssh` / `connect`，先核对 `device_id` 再发凭据，401 停重试，独立 `ApiClient`、`EventBus` `<epoch>:<seq>` 续传、`ConvStore`、`AgentStore`、工具缓存与后台媒体票据）；路由 `#/d/<deviceId>/<page>/<id>`（本机省略前缀）与 `DeviceContext` 严格隔离；会话列表、骑手档案、老板台（含单一合并骑手总表）、侧栏与 AI 员工列表、⌘K 全部混合展示并附带小设备标识，点开即直连目标设备；新建骑手/模拟消息/新建员工按需选择目标设备；配置与工作区页提供页头设备选择器与只读态；设置 › 环境（地图 / 列表，支持查看会话与重试）与 共享与访问（按设备作用域管理）。
 
-3. **控制面与连接**（控制面域名 `careeragent.bbfss.net`，`bbfss.net` 托管在用户的 Cloudflare 账号；验证码邮件也从该域名发出）：Worker + D1 + Durable Object、邮箱登录、设备登记与批准、WebRTC 信令、P2P、加密中继。
+3. **控制面与多传输连接**（控制面域名 `careeragent.bbfss.net`，`bbfss.net` 托管在用户的 Cloudflare 账号；验证码邮件也从该域名发出）：Worker + D1 + Durable Object、邮箱登录、设备登记与批准、多路线扩展（直连、Tailscale、SSH 隧道、WebRTC P2P 与 Cloud Connect 加密中继）。
 4. （可选）设备间 Agent 互相委派，对应 T3 的 Peer link。
 
 ## 参考实现

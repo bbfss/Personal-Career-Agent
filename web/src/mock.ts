@@ -1,7 +1,7 @@
 // 演示数据：dev 模式下 ?mock=1 启用，后端不可用时也能渲染全部界面
 import {
   ApiError,
-  emit,
+  getHostConn,
   installMock,
   type ActiveDraft,
   type Annotation,
@@ -14,6 +14,7 @@ import {
   type ModelService,
   type EmbeddingService,
   type Plugin,
+  type ServerEvent,
   type Skill,
   type ConvStatus,
   type FieldSpec,
@@ -25,6 +26,8 @@ import {
   type DreamRun,
   type DreamRunItem,
 } from "./core";
+
+const emit = (e: ServerEvent) => getHostConn().events.emit(e);
 
 const now = () => Math.floor(Date.now() / 1000);
 const T = now();

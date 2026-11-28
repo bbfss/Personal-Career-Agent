@@ -26,11 +26,6 @@ export function go(page: string, id?: string, device?: DeviceKey | null) {
   if (location.hash !== hash) location.hash = hash;
 }
 
-/** @deprecated — removed after Wave 2 migration */
-export function switchDevice(id: string | null, _name: string, page = "inbox", pageId?: string) {
-  go(page, pageId, id ?? "local");
-}
-
 export { channelLabel, clock, dayLabel, errText, fmtSize, relTime } from "./core";
 
 // ---------------------------------------------------------------- 设备标识与作用域选择器
@@ -164,6 +159,7 @@ export function useDebounced<T>(v: T, ms = 250) {
 
 export const Avatar = memo(function Avatar({ name, size = 36, image, device }: { name: string; size?: number; image?: string; device?: DeviceKey }) {
   const [failed, setFailed] = useState<string>();
+  const retriedRef = useRef<string | undefined>();
   const conn = useDeviceConn(device);
   const client = useClient(device);
   void conn?.media.param();
@@ -175,7 +171,13 @@ export const Avatar = memo(function Avatar({ name, size = 36, image, device }: {
     <span aria-hidden className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-hover font-medium text-muted"
       style={{ width: size, height: size, fontSize: size * 0.4 }}>
       {isImage && failed !== src
-        ? <img src={src} alt="" width={size} height={size} className="h-full w-full object-cover" onError={() => setFailed(src)} />
+        ? <img src={src} alt="" width={size} height={size} className="h-full w-full object-cover" onError={() => {
+          setFailed(src);
+          if (conn && conn.token && image && retriedRef.current !== `${conn.key}:${image}`) {
+            retriedRef.current = `${conn.key}:${image}`;
+            void conn.media.refresh();
+          }
+        }} />
         : mark}
     </span>
   );
