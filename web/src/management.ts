@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, errText, loadConvs, onEvent, onReconnect, type AgentSummary, type ChannelAccount, type ChannelDriver, type Plugin, type SkillSummary } from "./core";
+import { errText, useDeviceAgents, useDeviceConn, type ChannelAccount, type ChannelDriver, type DeviceKey, type Plugin, type SkillSummary } from "./core";
 
 export const CHANNELS = [
   { id: "web", name: "网页", connected: true },
@@ -10,106 +10,103 @@ export const CHANNELS = [
   { id: "wechat", name: "微信", connected: false },
 ];
 
-export function useChannels() {
+export function useChannels(device?: DeviceKey) {
+  const conn = useDeviceConn(device);
   const [accounts, setAccounts] = useState<ChannelAccount[]>();
   const [drivers, setDrivers] = useState<ChannelDriver[]>();
   const [error, setError] = useState("");
   const reload = useCallback(async () => {
+    if (!conn) return;
+    const gen = conn.generation;
     try {
-      const [a, d] = await Promise.all([api.channels(), api.channelDrivers()]);
+      const [a, d] = await Promise.all([conn.client.channels(), conn.client.channelDrivers()]);
+      if (gen !== conn.generation) return;
       setAccounts(a);
       setDrivers(d);
       setError("");
     } catch (e) {
+      if (gen !== conn.generation) return;
       setError(errText(e));
     }
-  }, []);
+  }, [conn]);
   useEffect(() => {
+    setAccounts(undefined);
+    setDrivers(undefined);
+    setError("");
+    if (!conn) return;
     void reload();
     const onReturn = () => { if (document.visibilityState === "visible") void reload(); };
     document.addEventListener("visibilitychange", onReturn);
-    const off = onEvent((event) => { if (event.type === "channel") void reload(); });
-    const offReconnect = onReconnect(reload);
+    const off = conn.events.onEvent((event) => { if (event.type === "channel") void reload(); });
+    const offReconnect = conn.events.onReconnect(reload);
     return () => { document.removeEventListener("visibilitychange", onReturn); off(); offReconnect(); };
-  }, [reload]);
+  }, [conn, reload]);
   return { accounts, drivers, error, reload };
 }
 
-export function useSkills() {
+export function useSkills(device?: DeviceKey) {
+  const conn = useDeviceConn(device);
   const [skills, setSkills] = useState<SkillSummary[]>();
   const [error, setError] = useState("");
   const reload = useCallback(async () => {
+    if (!conn) return;
+    const gen = conn.generation;
     try {
-      setSkills(await api.skills());
+      const data = await conn.client.skills();
+      if (gen !== conn.generation) return;
+      setSkills(data);
       setError("");
     } catch (e) {
+      if (gen !== conn.generation) return;
       setError(errText(e));
     }
-  }, []);
+  }, [conn]);
   useEffect(() => {
+    setSkills(undefined);
+    setError("");
+    if (!conn) return;
     void reload();
     const onReturn = () => { if (document.visibilityState === "visible") void reload(); };
     document.addEventListener("visibilitychange", onReturn);
-    const off = onEvent((event) => { if (event.type === "skill") void reload(); });
-    const offReconnect = onReconnect(reload);
+    const off = conn.events.onEvent((event) => { if (event.type === "skill") void reload(); });
+    const offReconnect = conn.events.onReconnect(reload);
     return () => { document.removeEventListener("visibilitychange", onReturn); off(); offReconnect(); };
-  }, [reload]);
+  }, [conn, reload]);
   return { skills, error, reload };
 }
 
-export function usePlugins() {
+export function usePlugins(device?: DeviceKey) {
+  const conn = useDeviceConn(device);
   const [plugins, setPlugins] = useState<Plugin[]>();
   const [error, setError] = useState("");
   const reload = useCallback(async () => {
+    if (!conn) return;
+    const gen = conn.generation;
     try {
-      setPlugins(await api.plugins());
+      const data = await conn.client.plugins();
+      if (gen !== conn.generation) return;
+      setPlugins(data);
       setError("");
     } catch (e) {
+      if (gen !== conn.generation) return;
       setError(errText(e));
     }
-  }, []);
+  }, [conn]);
   useEffect(() => {
+    setPlugins(undefined);
+    setError("");
+    if (!conn) return;
     void reload();
     const onReturn = () => { if (document.visibilityState === "visible") void reload(); };
     document.addEventListener("visibilitychange", onReturn);
-    const off = onEvent((event) => { if (event.type === "plugin") void reload(); });
-    const offReconnect = onReconnect(reload);
+    const off = conn.events.onEvent((event) => { if (event.type === "plugin") void reload(); });
+    const offReconnect = conn.events.onReconnect(reload);
     return () => { document.removeEventListener("visibilitychange", onReturn); off(); offReconnect(); };
-  }, [reload]);
+  }, [conn, reload]);
   return { plugins, error, reload };
 }
 
-export function useAgents(reachable: boolean | null) {
-  const [agents, setAgents] = useState<AgentSummary[]>();
-  const [agentError, setError] = useState("");
-  const refresh = useCallback(async () => {
-    try {
-      setAgents(await api.agents());
-      setError("");
-    } catch (error) {
-      setError(errText(error));
-    }
-  }, []);
-  useEffect(() => { void refresh(); }, [refresh, reachable]);
-  useEffect(() => {
-    const offReconnect = onReconnect(refresh);
-    let timer: ReturnType<typeof setTimeout>;
-    let reloadList = false;
-    const unsubscribe = onEvent((e) => {
-      if (e.type !== "agent" && e.type !== "contact" && !(e.type === "conversation" && "agent_id" in e)) return;
-      reloadList ||= e.type === "agent" && !!e.deleted;
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        void refresh();
-        if (reloadList) void loadConvs();
-        reloadList = false;
-      }, 150);
-    });
-    return () => {
-      clearTimeout(timer);
-      unsubscribe();
-      offReconnect();
-    };
-  }, [refresh]);
-  return { agents, agentError, refresh };
+export function useAgents(_reachable?: boolean | null, device?: DeviceKey) {
+  const { agents, error, refresh } = useDeviceAgents(device);
+  return { agents, agentError: error, refresh };
 }

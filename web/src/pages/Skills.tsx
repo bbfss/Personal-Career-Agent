@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ExternalLink, Plus, Search, Sparkles, X } from "lucide-react";
-import { api, emit, type Plugin, type Skill, type SkillSummary } from "../core";
+import { useClient, useDeviceConn, useDeviceKey, type DeviceKey, type Plugin, type Skill, type SkillSummary } from "../core";
 import { usePlugins, useSkills } from "../management";
-import { cx, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast, useMedia } from "../ui";
+import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, ReadOnlyBadge, Spinner, Switch, toast, useMedia } from "../ui";
 import { Field } from "./Inbox";
 
 const emptySkill: Skill = {
@@ -21,7 +21,23 @@ const STATUS_DOT: Record<Plugin["status"], { dot: string; text: string }> = {
   disabled: { dot: "bg-faint", text: "未启用" },
 };
 
+/** 设备作用域：返回的检查函数在设备或连接代次变化后为 false，避免异步结果串到别的设备 */
+function useScope() {
+  const device = useDeviceKey();
+  const conn = useDeviceConn();
+  const client = useClient();
+  const ref = useRef(conn);
+  ref.current = conn;
+  const guard = useCallback(() => {
+    const c = ref.current, gen = c?.generation;
+    return () => ref.current === c && c?.generation === gen;
+  }, []);
+  const readOnly = !!conn && conn.status.phase === "online" && !conn.scopes.includes("operate");
+  return { device, conn, client, guard, readOnly };
+}
+
 export default function Skills({ routeId }: { routeId?: string }) {
+  const { device, readOnly } = useScope();
   const { skills, error, reload } = useSkills();
   const { plugins } = usePlugins();
   const [q, setQ] = useState("");
@@ -40,12 +56,15 @@ export default function Skills({ routeId }: { routeId?: string }) {
       {showList && (
         <aside aria-label="技能列表" className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-72 xl:w-80">
           <div className="px-4 pb-3 pt-4">
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <h1 className="text-[16px] font-semibold">技能</h1>
-              <a href={href("skills", "new")} className="btn-primary">
-                <Plus className="h-4 w-4" />
-                新建
-              </a>
+            <div className="mb-3 flex items-center gap-2">
+              <h1 className="mr-auto text-[16px] font-semibold">技能</h1>
+              <DeviceScopeSelect page="skills" />
+              {readOnly ? <ReadOnlyBadge /> : (
+                <a href={href("skills", "new", device)} className="btn-primary">
+                  <Plus className="h-4 w-4" />
+                  新建
+                </a>
+              )}
             </div>
             <label className="relative block">
               <Search className="search-icon" />
@@ -83,7 +102,7 @@ export default function Skills({ routeId }: { routeId?: string }) {
             ) : (
               <ul className="space-y-0.5">
                 {filtered.map((s) => (
-                  <SkillRow key={s.id} skill={s} active={activeId === s.id} />
+                  <SkillRow key={s.id} skill={s} active={activeId === s.id} device={device} />
                 ))}
               </ul>
             )}
@@ -94,18 +113,20 @@ export default function Skills({ routeId }: { routeId?: string }) {
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
           {activeId ? (
             <SkillEditor
-              key={activeId}
+              key={`${device}:${activeId}`}
               id={activeId}
               plugins={plugins}
               reloadList={reload}
-              onBack={!md ? () => go("skills") : undefined}
+              onBack={!md ? () => go("skills", undefined, device) : undefined}
             />
           ) : (
-            <Empty icon={<Sparkles className="h-8 w-8" />} title="选择或新建一项技能">
-              <a href={href("skills", "new")} className="btn-primary mt-1">
-                <Plus className="h-4 w-4" />
-                新建技能
-              </a>
+            <Empty icon={<Sparkles className="h-8 w-8" />} title={readOnly ? "选择一项技能" : "选择或新建一项技能"}>
+              {!readOnly && (
+                <a href={href("skills", "new", device)} className="btn-primary mt-1">
+                  <Plus className="h-4 w-4" />
+                  新建技能
+                </a>
+              )}
             </Empty>
           )}
         </div>
@@ -114,11 +135,11 @@ export default function Skills({ routeId }: { routeId?: string }) {
   );
 }
 
-function SkillRow({ skill, active }: { skill: SkillSummary; active: boolean }) {
+function SkillRow({ skill, active, device }: { skill: SkillSummary; active: boolean; device: DeviceKey }) {
   return (
     <li>
       <a
-        href={href("skills", skill.id)}
+        href={href("skills", skill.id, device)}
         aria-current={active ? "page" : undefined}
         className={cx(
           "block rounded-lg px-3 py-2.5 transition-colors",
@@ -156,6 +177,7 @@ function SkillEditor({
   reloadList: () => Promise<void>;
   onBack?: () => void;
 }) {
+  const { device, conn, client, guard, readOnly } = useScope();
   const isNew = id === "new";
   const [saved, setSaved] = useState<Skill | null>(isNew ? emptySkill : null);
   const [draft, setDraft] = useState<Skill | null>(isNew ? emptySkill : null);
@@ -173,8 +195,9 @@ function SkillEditor({
 
   const load = () => {
     if (isNew) return;
+    const live = guard();
     setLoadError("");
-    api.skill(id).then((s) => { setSaved(s); setDraft(s); }).catch((e) => setLoadError(errText(e)));
+    client.skill(id).then((s) => { if (live()) { setSaved(s); setDraft(s); } }).catch((e) => { if (live()) setLoadError(errText(e)); });
   };
 
   useEffect(load, [id, isNew]);
@@ -235,13 +258,13 @@ function SkillEditor({
         body: draft.body,
       };
       const res = isNew
-        ? await api.createSkill({ ...payload, ...(draft.id.trim() ? { id: draft.id.trim() } : {}) })
-        : await api.putSkill(id, payload);
+        ? await client.createSkill({ ...payload, ...(draft.id.trim() ? { id: draft.id.trim() } : {}) })
+        : await client.putSkill(id, payload);
       setSaved(res);
       setDraft(res);
       await reloadList();
-      emit({ type: "skill", skill_id: res.id });
-      if (isNew) go("skills", res.id);
+      conn?.events.emit({ type: "skill", skill_id: res.id });
+      if (isNew) go("skills", res.id, device);
       toast(isNew ? "技能已创建" : "技能已保存", "ok");
     } catch (e) {
       setError(errText(e));
@@ -253,10 +276,10 @@ function SkillEditor({
   const confirmDelete = async () => {
     setBusy(true);
     try {
-      await api.deleteSkill(id);
+      await client.deleteSkill(id);
       await reloadList();
-      emit({ type: "skill", skill_id: id, deleted: true });
-      go("skills");
+      conn?.events.emit({ type: "skill", skill_id: id, deleted: true });
+      go("skills", undefined, device);
       toast("技能已删除", "ok");
     } catch (e) {
       toast(errText(e), "error");
@@ -277,10 +300,10 @@ function SkillEditor({
         <h1 className="min-w-0 flex-1 truncate">{isNew ? "新建技能" : saved?.name || draft.name}</h1>
         {!isNew && <span className="hidden font-mono text-2xs text-faint sm:inline">{id}</span>}
         <div className="flex items-center gap-2 text-[13px] text-muted">
-          <Switch label="启用技能" checked={draft.enabled} onChange={(v) => update("enabled", v)} />
+          <Switch label="启用技能" disabled={readOnly} checked={draft.enabled} onChange={(v) => update("enabled", v)} />
           <span className="hidden sm:inline">{draft.enabled ? "已启用" : "已停用"}</span>
         </div>
-        <button form="skill-form" className="btn-primary" disabled={busy || (!isNew && !dirty)}>
+        <button form="skill-form" className="btn-primary" disabled={readOnly || busy || (!isNew && !dirty)}>
           {busy && <Spinner />}
           {isNew ? "创建" : "保存"}
         </button>
@@ -300,6 +323,7 @@ function SkillEditor({
                   name="name"
                   required
                   autoComplete="off"
+                  readOnly={readOnly}
                   value={draft.name}
                   placeholder="如：预约站点面试"
                   onChange={(e) => update("name", e.target.value)}
@@ -325,6 +349,7 @@ function SkillEditor({
                 className="input"
                 name="description"
                 autoComplete="off"
+                readOnly={readOnly}
                 value={draft.description}
                 placeholder="何时加载此技能，如：骑手确认意向并预约到站面试时使用"
                 onChange={(e) => update("description", e.target.value)}
@@ -349,7 +374,7 @@ function SkillEditor({
                       className="inline-flex min-h-7 items-center gap-1.5 rounded-md border border-line bg-sunken pl-2 pr-1 text-2xs"
                     >
                       <a
-                        href={href(targetPage, targetId)}
+                        href={href(targetPage, targetId, device)}
                         className="inline-flex items-center gap-1.5 py-0.5 text-fg hover:text-primary"
                         title={`${owner ? `${owner.name} · ` : ""}${state.text}（点击查看${isMcp ? " MCP" : "插件"}）`}
                       >
@@ -357,20 +382,20 @@ function SkillEditor({
                         <span className="font-mono" translate="no">{toolName}</span>
                         <ExternalLink className="h-3 w-3 shrink-0 text-faint" aria-hidden />
                       </a>
-                      <button
+                      {!readOnly && <button
                         type="button"
                         className="rounded p-1 text-faint hover:bg-hover hover:text-fg"
                         aria-label={`移除工具 ${toolName}`}
                         onClick={() => update("tools", draft.tools.filter((t) => t !== toolName))}
                       >
                         <X className="h-3 w-3" aria-hidden />
-                      </button>
+                      </button>}
                     </span>
                   );
                 })}
               </div>
             )}
-            <div className="flex flex-wrap gap-2">
+            {!readOnly && <div className="flex flex-wrap gap-2">
               <select
                 className="input w-full sm:w-64"
                 aria-label="选择底座工具"
@@ -422,7 +447,7 @@ function SkillEditor({
                   </button>
                 )}
               </div>
-            </div>
+            </div>}
           </section>
 
           <section>
@@ -450,13 +475,14 @@ function SkillEditor({
               </div>
               {preview ? (
                 <div className="min-h-[280px] p-4">
-                  {draft.body.trim() ? <Markdown text={draft.body} /> : <p className="text-muted">暂无内容</p>}
+                  {draft.body.trim() ? <Markdown text={draft.body} device={device} /> : <p className="text-muted">暂无内容</p>}
                 </div>
               ) : (
                 <textarea
                   className="block min-h-[280px] w-full resize-y bg-transparent p-3 font-mono text-[13px] leading-relaxed outline-none"
                   aria-label="流程正文（SKILL.md）"
                   name="body"
+                  readOnly={readOnly}
                   value={draft.body}
                   onChange={(e) => update("body", e.target.value)}
                 />
@@ -464,7 +490,7 @@ function SkillEditor({
             </div>
           </section>
 
-          {!isNew && (
+          {!isNew && !readOnly && (
             <section className="flex-row flex-wrap items-center justify-between gap-3">
               <h2>删除技能</h2>
               <button
@@ -484,7 +510,7 @@ function SkillEditor({
         <p className="text-muted">删除后，工作区内的 SKILL.md 将被移除，AI 员工不再加载此流程。</p>
         <div className="mt-4 flex justify-end gap-2">
           <button type="button" className="btn-ghost" disabled={busy} onClick={() => setRemove(false)}>取消</button>
-          <button type="button" className="btn-danger" disabled={busy} onClick={confirmDelete}>
+          <button type="button" className="btn-danger" disabled={readOnly || busy} onClick={confirmDelete}>
             {busy && <Spinner />}
             确认删除
           </button>

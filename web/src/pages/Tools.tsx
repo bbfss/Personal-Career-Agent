@@ -1,8 +1,8 @@
-import { useId, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
-import { absUrl, api, apiBase, isMock, useConvStore, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
+import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
 import { useChannels, usePlugins } from "../management";
-import { cx, Empty, errText, go, href, Modal, Spinner, Switch, TagInput, toast } from "../ui";
+import { cx, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 
 export type ToolSection = "channels" | "mcp" | "plugins";
@@ -33,6 +33,31 @@ const ICONS: Record<string, LucideIcon> = {
 };
 const STATUS = { enabled: "已启用", disabled: "未启用", needs_auth: "需要授权", error: "出错" };
 
+/** 设备作用域：返回的检查函数在设备或连接代次变化后为 false，避免异步结果串到别的设备 */
+function useScope() {
+  const device = useDeviceKey();
+  const conn = useDeviceConn();
+  const client = useClient();
+  const ref = useRef(conn);
+  ref.current = conn;
+  const guard = useCallback(() => {
+    const c = ref.current, gen = c?.generation;
+    return () => ref.current === c && c?.generation === gen;
+  }, []);
+  const readOnly = !!conn && conn.status.phase === "online" && !conn.scopes.includes("operate");
+  return { device, conn, client, guard, readOnly };
+}
+
+/** 解析设备内 /api 图片地址；媒体票据刷新后重新计算，失败状态按解析后的地址记录 */
+function useImageSrc(path?: string) {
+  const { conn, client } = useScope();
+  const [failed, setFailed] = useState<string>();
+  void conn?.media.param();
+  const isUrl = !!path && /^(https?:\/\/|\/(?!\/))/i.test(path);
+  const src = isUrl ? client.absUrl(path!) : "";
+  return { isUrl, src, ok: isUrl && failed !== src, onError: () => setFailed(src) };
+}
+
 export function sectionOfPlugin(p: Plugin): ToolSection {
   if (p.kind === "mcp") return "mcp";
   if (p.category === "channel") return "channels";
@@ -45,13 +70,12 @@ const typeOf = (s: JsonSchema): string => {
 };
 
 function PluginIcon({ plugin }: { plugin: Plugin }) {
-  const [failed, setFailed] = useState(false);
+  const img = useImageSrc(plugin.icon);
   if (brandOf(plugin.id)) return <ChannelMark id={plugin.id} size={36} muted={plugin.status !== "enabled"} />;
   const Icon = ICONS[plugin.category] ?? Plug;
-  const url = /^(https?:\/\/|\/(?!\/))/i.test(plugin.icon);
   return <span aria-hidden className="plugin-icon">
-    {url && !failed ? <img src={absUrl(plugin.icon)} alt="" width={22} height={22} className="rounded object-contain" onError={() => setFailed(true)} />
-      : plugin.icon && !url ? <span>{plugin.icon}</span> : <Icon className="h-[19px] w-[19px]" />}
+    {img.ok ? <img src={img.src} alt="" width={22} height={22} className="rounded object-contain" onError={img.onError} />
+      : plugin.icon && !img.isUrl ? <span>{plugin.icon}</span> : <Icon className="h-[19px] w-[19px]" />}
   </span>;
 }
 
@@ -62,9 +86,12 @@ function PluginStatus({ status }: { status: Plugin["status"] }) {
   </span>;
 }
 
-export default function Tools({ section = "plugins", routeId, agents }: { section?: ToolSection; routeId?: string; agents: AgentSummary[] }) {
+export default function Tools({ section = "plugins", routeId, agents: agentsProp }: { section?: ToolSection; routeId?: string; agents?: AgentSummary[] }) {
+  const { device, readOnly } = useScope();
+  const { agents: deviceAgents } = useDeviceAgents();
+  const agents = deviceAgents ?? agentsProp ?? [];
   if (section === "channels") {
-    return <ChannelsView routeId={routeId} />;
+    return <ChannelsView key={device} routeId={routeId} />;
   }
   const { plugins: remote, error, reload } = usePlugins();
   const supplemental = remote ? CHANNEL_FALLBACKS.filter((p) => !remote.some((other) => other.id === p.id)) : [];
@@ -79,7 +106,7 @@ export default function Tools({ section = "plugins", routeId, agents }: { sectio
   if (current) {
     return (
       <PluginDetail
-        key={current.id}
+        key={`${device}:${current.id}`}
         plugin={current}
         section={sectionOfPlugin(current)}
         agents={agents}
@@ -110,12 +137,15 @@ export default function Tools({ section = "plugins", routeId, agents }: { sectio
       <div className="page-content page-wide">
         <header className="page-heading">
           <h1>{meta.title}</h1>
-          {section === "mcp" && (
-            <button type="button" className="btn-primary" onClick={() => setAdd(true)}>
-              <Plus className="h-4 w-4" />
-              添加 MCP 服务
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            <DeviceScopeSelect page={section} />
+            {readOnly ? <ReadOnlyBadge /> : section === "mcp" && (
+              <button type="button" className="btn-primary" onClick={() => setAdd(true)}>
+                <Plus className="h-4 w-4" />
+                添加 MCP 服务
+              </button>
+            )}
+          </div>
         </header>
 
         {(section === "plugins" || (scoped && scoped.length > 0)) && (
@@ -156,11 +186,11 @@ export default function Tools({ section = "plugins", routeId, agents }: { sectio
           <Spinner />
         ) : routeId ? (
           <Empty title={`未找到${meta.title}`}>
-            <a className="btn-outline" href={href(section)}>返回{meta.title}</a>
+            <a className="btn-outline" href={href(section, undefined, device)}>返回{meta.title}</a>
           </Empty>
         ) : !filtered.length ? (
           <Empty icon={<SectionIcon className="h-6 w-6" />} title={keyword || (section === "plugins" && filter !== "all") ? `没有匹配的${meta.title}` : meta.empty}>
-            {section === "mcp" && !keyword && (
+            {section === "mcp" && !keyword && !readOnly && (
               <button type="button" className="btn-primary mt-1" onClick={() => setAdd(true)}>
                 <Plus className="h-4 w-4" />
                 添加 MCP 服务
@@ -178,7 +208,7 @@ export default function Tools({ section = "plugins", routeId, agents }: { sectio
                   <div className="flex items-center gap-3">
                     <PluginIcon plugin={p} />
                     <h2 className="min-w-0 flex-1 truncate font-semibold" title={p.name}>
-                      <a className="plugin-card-link" href={href(section, p.id)}>{p.name}</a>
+                      <a className="plugin-card-link" href={href(section, p.id, device)}>{p.name}</a>
                     </h2>
                     {!directoryOnly(p) && <PluginAction plugin={p} section={section} reload={reload} compact />}
                   </div>
@@ -201,7 +231,7 @@ export default function Tools({ section = "plugins", routeId, agents }: { sectio
           </ul>
         )}
       </div>
-      {add && <AddMcp onClose={() => setAdd(false)} reload={reload} />}
+      {add && !readOnly && <AddMcp onClose={() => setAdd(false)} reload={reload} />}
     </div>
   );
 }
@@ -217,37 +247,38 @@ function PluginAction({
   reload: () => Promise<void>;
   compact?: boolean;
 }) {
+  const { device, client, readOnly } = useScope();
   const [busy, setBusy] = useState(false);
   const [disconnect, setDisconnect] = useState(false);
   const enabled = plugin.status === "enabled";
   const needsConfig = plugin.auth !== "none" && plugin.config_schema.some((f) => f.required && (plugin.config[f.name] == null || plugin.config[f.name] === ""));
 
   const openConfig = () => {
-    if (compact) go(section, plugin.id);
+    if (compact) go(section, plugin.id, device);
     else document.getElementById("plugin-configuration")?.querySelector<HTMLInputElement>("input")?.focus();
   };
 
   const run = async (action: "enable" | "disable" | "connect" | "disconnect" | "reconnect") => {
-    if (busy) return;
+    if (busy || readOnly) return;
     setBusy(true);
     try {
       if (action === "connect") {
         if (needsConfig) { openConfig(); return; }
-        const { auth_url } = await api.connectPlugin(plugin.id);
+        const { auth_url } = await client.connectPlugin(plugin.id);
         if (isMock()) {
           void reload();
-          go(section, plugin.id);
+          go(section, plugin.id, device);
           return;
         }
-        const url = new URL(auth_url, location.href);
+        const url = new URL(auth_url, client.base() || location.href);
         if (!/^https?:$/.test(url.protocol)) throw new Error("授权链接无效");
         if (window.pcaDesktop) window.open(url.href, "_blank", "noopener,noreferrer");
         else location.assign(url.href);
         return;
       }
-      if (action === "enable" || action === "reconnect") await api.enablePlugin(plugin.id);
-      if (action === "disable") await api.disablePlugin(plugin.id);
-      if (action === "disconnect") await api.disconnectPlugin(plugin.id);
+      if (action === "enable" || action === "reconnect") await client.enablePlugin(plugin.id);
+      if (action === "disable") await client.disablePlugin(plugin.id);
+      if (action === "disconnect") await client.disconnectPlugin(plugin.id);
       await reload();
       if (action === "reconnect") toast("已重新连接", "ok");
       setDisconnect(false);
@@ -272,20 +303,21 @@ function PluginAction({
             type="button"
             className="icon-btn h-7 w-7"
             onClick={() => run("reconnect")}
-            disabled={busy}
+            disabled={readOnly || busy}
             aria-label={`重连 ${plugin.name}`}
             title="重连"
           >
             <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
           </button>
         )}
-        <Switch label={`启用 ${plugin.name}`} checked={enabled || plugin.status === "error"} disabled={busy} onChange={(on) => run(on ? "enable" : "disable")} />
+        <Switch label={`启用 ${plugin.name}`} checked={enabled || plugin.status === "error"} disabled={readOnly || busy} onChange={(on) => run(on ? "enable" : "disable")} />
       </div>
     );
   }
   if (plugin.id === "web-channel") {
     return <span className="quiet-badge">内置常驻</span>;
   }
+  if (readOnly) return null;
   return (
     <div className="flex flex-wrap items-center gap-2">
       {plugin.kind === "mcp" && (enabled || plugin.status === "error") && (
@@ -334,6 +366,7 @@ function PluginDetail({
   openTool?: string;
   directoryOnly: boolean;
 }) {
+  const { device, client, readOnly } = useScope();
   const [remove, setRemove] = useState(false);
   const [busy, setBusy] = useState(false);
   const sectionTitle = SECTION_META[section].title;
@@ -341,7 +374,7 @@ function PluginDetail({
   return (
     <div className="h-full overflow-y-auto">
       <div className="page-content settings-form">
-        <a className="btn-ghost -ml-2 self-start" href={href(section)}>
+        <a className="btn-ghost -ml-2 self-start" href={href(section, undefined, device)}>
           <ArrowLeft className="h-4 w-4" />
           {sectionTitle}
         </a>
@@ -352,7 +385,7 @@ function PluginDetail({
             <p className="mt-1 text-[13px] text-muted">{plugin.description}</p>
             <div className="mt-2"><PluginStatus status={plugin.status} /></div>
           </div>
-          {!directoryOnly && <PluginAction plugin={plugin} section={section} reload={reload} />}
+          {readOnly ? <ReadOnlyBadge /> : !directoryOnly && <PluginAction plugin={plugin} section={section} reload={reload} />}
         </header>
         {plugin.error && <p className="text-danger" role="alert">{plugin.error}</p>}
         {plugin.auth === "oauth2" && plugin.account && (
@@ -406,7 +439,7 @@ function PluginDetail({
             )}
           </section>
         )}
-        {plugin.kind === "mcp" && (
+        {plugin.kind === "mcp" && !readOnly && (
           <section className="flex-row items-center justify-between gap-3">
             <h2>删除服务器</h2>
             <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除</button>
@@ -424,8 +457,8 @@ function PluginDetail({
             onClick={async () => {
               setBusy(true);
               try {
-                await api.deletePlugin(plugin.id);
-                go("mcp");
+                await client.deletePlugin(plugin.id);
+                go("mcp", undefined, device);
                 void reload();
                 toast("MCP 服务器已删除", "ok");
               } catch (e) {
@@ -457,6 +490,7 @@ function parseEnvLines(raw: string): { env?: Record<string, string>; error?: str
 function McpConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Promise<void> }) {
   const initialTransport = plugin.config.transport === "http" ? "http" : "stdio";
   const initialArgs = Array.isArray(plugin.config.args) ? plugin.config.args.map(String).join("\n") : "";
+  const { client, readOnly } = useScope();
   const [name, setName] = useState(plugin.name);
   const [transport, setTransport] = useState<McpSettings["transport"]>(initialTransport);
   const [url, setUrl] = useState(String(plugin.config.url ?? ""));
@@ -474,7 +508,7 @@ function McpConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Pr
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || readOnly) return;
     if (!name.trim()) return setError("请输入服务器名称");
     const patch: Record<string, unknown> = { name: name.trim(), transport };
     if (transport === "http") {
@@ -494,7 +528,7 @@ function McpConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Pr
     setBusy(true);
     setError("");
     try {
-      await api.patchPlugin(plugin.id, patch);
+      await client.patchPlugin(plugin.id, patch);
       setEnvText("");
       setClearEnv(false);
       await reload();
@@ -588,7 +622,7 @@ function McpConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Pr
           </>
         )}
         {error && <p className="text-danger" role="alert">{error}</p>}
-        <button className="btn-primary self-start" disabled={busy || !dirty}>
+        <button className="btn-primary self-start" disabled={readOnly || busy || !dirty}>
           {busy && <Spinner />}
           保存并重连
         </button>
@@ -598,15 +632,17 @@ function McpConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Pr
 }
 
 function PluginConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Promise<void> }) {
+  const { client, readOnly } = useScope();
   const [fields, setFields] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (readOnly) return;
     setBusy(true);
     setError("");
     try {
-      await api.patchPlugin(plugin.id, fields);
+      await client.patchPlugin(plugin.id, fields);
       setFields({});
       await reload();
       toast("配置已保存", "ok");
@@ -634,12 +670,13 @@ function PluginConfiguration({ plugin, reload }: { plugin: Plugin; reload: () =>
         </Field>;
       })}
       {error && <p className="text-danger" role="alert">{error}</p>}
-      <button className="btn-primary self-start" disabled={busy || Object.keys(fields).length === 0}>{busy && <Spinner />}保存配置</button>
+      <button className="btn-primary self-start" disabled={readOnly || busy || Object.keys(fields).length === 0}>{busy && <Spinner />}保存配置</button>
     </form>
   </section>;
 }
 
 function AddMcp({ onClose, reload }: { onClose: () => void; reload: () => Promise<void> }) {
+  const { device, client } = useScope();
   const [transport, setTransport] = useState<McpSettings["transport"]>("stdio");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -664,10 +701,10 @@ function AddMcp({ onClose, reload }: { onClose: () => void; reload: () => Promis
     setBusy(true);
     setError("");
     try {
-      const plugin = await api.createMcp(config);
+      const plugin = await client.createMcp(config);
       await reload();
       onClose();
-      if (plugin?.id) go("mcp", plugin.id);
+      if (plugin?.id) go("mcp", plugin.id, device);
       toast("MCP 服务器已添加", "ok");
     } catch (e) { setError(errText(e)); }
     finally { setBusy(false); }
@@ -705,8 +742,9 @@ function ToolRunner({ tool }: { tool: PluginTool }) {
   const [contactId, setContactId] = useState("");
   const [busy, setBusy] = useState(false);
   const [res, setRes] = useState<{ data: ToolResult | null; err?: string; ms: number } | null>(null);
+  const { device, client, readOnly } = useScope();
   const convs = useConvStore((s) => s.convs);
-  const contacts = useMemo(() => (convs ?? []).map((c) => ({ id: c.contact_id, name: c.name })), [convs]);
+  const contacts = useMemo(() => (convs ?? []).filter((c) => c.device === device).map((c) => ({ id: c.contact_id, name: c.name })), [convs, device]);
 
   const set = (k: string, v: unknown) =>
     setVals((p) => {
@@ -718,7 +756,7 @@ function ToolRunner({ tool }: { tool: PluginTool }) {
 
   const run = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || readOnly) return;
     const args: Record<string, unknown> = { ...vals };
     for (const [k, txt] of Object.entries(raw)) {
       if (!txt.trim()) {
@@ -742,7 +780,7 @@ function ToolRunner({ tool }: { tool: PluginTool }) {
     setBusy(true);
     const t0 = performance.now();
     try {
-      const data = await api.runTool(tool.name, args, contactId || undefined);
+      const data = await client.runTool(tool.name, args, contactId || undefined);
       setRes({ data, ms: Math.round(performance.now() - t0) });
     } catch (err) {
       setRes({ data: null, err: errText(err), ms: Math.round(performance.now() - t0) });
@@ -776,7 +814,7 @@ function ToolRunner({ tool }: { tool: PluginTool }) {
           </ParamRow>
         ))}
         <div className="flex items-center gap-2 pt-1">
-          <button className={tool.writes ? "btn-danger" : "btn-primary"} disabled={busy}>
+          <button className={tool.writes ? "btn-danger" : "btn-primary"} disabled={readOnly || busy}>
             {busy ? <Spinner className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
             试运行
           </button>
@@ -932,16 +970,15 @@ function BrandGlyph({ brand }: { brand: Brand }) {
 
 /** 渠道标识：已知平台用自绘字形，URL 图标按图片显示，其余（含 Emoji）回退 Lucide，避免缺字体时出现方框 */
 export function ChannelMark({ id, type, icon, size = 32, muted }: { id?: string; type?: string; icon?: string; size?: number; muted?: boolean }) {
-  const [failed, setFailed] = useState(false);
+  const img = useImageSrc(icon);
   const brand = brandOf(id, type);
-  const url = !!icon && /^(https?:\/\/|\/(?!\/))/i.test(icon);
   const glyph = Math.round(size * 0.64);
   return (
     <span aria-hidden className={cx("brand-mark", `brand-${brand ?? "other"}`, muted && "brand-muted")} style={{ width: size, height: size }}>
       {brand ? (
         <svg viewBox="0 0 24 24" width={glyph} height={glyph} fill="currentColor"><BrandGlyph brand={brand} /></svg>
-      ) : url && !failed ? (
-        <img src={absUrl(icon!)} alt="" width={glyph} height={glyph} className="rounded object-contain" onError={() => setFailed(true)} />
+      ) : img.ok ? (
+        <img src={img.src} alt="" width={glyph} height={glyph} className="rounded object-contain" onError={img.onError} />
       ) : (
         <MessagesSquare style={{ width: glyph * 0.9, height: glyph * 0.9 }} strokeWidth={1.75} />
       )}
@@ -1013,6 +1050,7 @@ function capabilitySummary(driver: ChannelDriver) {
 }
 
 function ChannelsView({ routeId }: { routeId?: string }) {
+  const { device, client, readOnly } = useScope();
   const { accounts, drivers, error, reload } = useChannels();
   const [q, setQ] = useState("");
   const [addDriver, setAddDriver] = useState<string | null>(null);
@@ -1034,13 +1072,13 @@ function ChannelsView({ routeId }: { routeId?: string }) {
   });
 
   const runQuick = async (account: ChannelAccount, action: "enable" | "disable" | "reconnect") => {
-    if (busyId) return;
+    if (busyId || readOnly) return;
     setBusyId(account.id);
     try {
-      if (action === "enable") await api.enableChannel(account.id);
-      if (action === "disable") await api.disableChannel(account.id);
+      if (action === "enable") await client.enableChannel(account.id);
+      if (action === "disable") await client.disableChannel(account.id);
       if (action === "reconnect") {
-        await api.reconnectChannel(account.id);
+        await client.reconnectChannel(account.id);
         toast("已重新连接", "ok");
       }
       await reload();
@@ -1056,16 +1094,21 @@ function ChannelsView({ routeId }: { routeId?: string }) {
       <div className="page-content channel-page">
         <header className="page-heading">
           <h1>渠道</h1>
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={creatableDrivers.length === 0}
-            title={creatableDrivers.length === 0 ? "暂无可添加的外部渠道驱动" : undefined}
-            onClick={() => setAddDriver(creatableDrivers[0]?.id ?? "")}
-          >
-            <Plus className="h-4 w-4" />
-            添加账号
-          </button>
+          <div className="flex items-center gap-2">
+            <DeviceScopeSelect page="channels" />
+            {readOnly ? <ReadOnlyBadge /> : (
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={creatableDrivers.length === 0}
+                title={creatableDrivers.length === 0 ? "暂无可添加的外部渠道驱动" : undefined}
+                onClick={() => setAddDriver(creatableDrivers[0]?.id ?? "")}
+              >
+                <Plus className="h-4 w-4" />
+                添加账号
+              </button>
+            )}
+          </div>
         </header>
 
         {error ? (
@@ -1077,7 +1120,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
           <Spinner />
         ) : routeId ? (
           <Empty title="未找到渠道账号">
-            <a className="btn-outline" href={href("channels")}>返回渠道</a>
+            <a className="btn-outline" href={href("channels", undefined, device)}>返回渠道</a>
           </Empty>
         ) : (
           <div className="flex flex-col gap-10">
@@ -1121,14 +1164,14 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                               <Switch
                                 label={`启用 ${acc.name}`}
                                 checked={acc.enabled}
-                                disabled={busy}
+                                disabled={readOnly || busy}
                                 onChange={(on) => runQuick(acc, on ? "enable" : "disable")}
                               />
                             </div>
                           )}
                         </div>
                         <div className="min-w-0">
-                          <a className="channel-card-link" href={href("channels", acc.id)} title={acc.name}>
+                          <a className="channel-card-link" href={href("channels", acc.id, device)} title={acc.name}>
                             <span className="truncate">{acc.name}</span>
                           </a>
                           {acc.error ? (
@@ -1143,7 +1186,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                             <button
                               type="button"
                               className="icon-btn channel-card-control -my-1 h-8 w-8"
-                              disabled={busy || !acc.enabled}
+                              disabled={readOnly || busy || !acc.enabled}
                               aria-label={`重连 ${acc.name}`}
                               title="重连"
                               onClick={() => runQuick(acc, "reconnect")}
@@ -1178,7 +1221,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                           <div className="truncate font-medium" title={drv.name}>{drv.name}</div>
                           <div className="channel-card-meta" title={capabilitySummary(drv)}>{capabilitySummary(drv)}</div>
                         </div>
-                        <button type="button" className="btn-outline self-start" onClick={() => setAddDriver(drv.id)}>
+                        <button type="button" className="btn-outline self-start" disabled={readOnly} onClick={() => setAddDriver(drv.id)}>
                           <Plus className="h-3.5 w-3.5" />
                           添加账号<span className="sr-only">：{drv.name}</span>
                         </button>
@@ -1203,7 +1246,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
         )}
       </div>
 
-      {addDriver !== null && (
+      {addDriver !== null && !readOnly && (
         <AddChannelModal
           drivers={creatableDrivers}
           initialDriver={addDriver}
@@ -1358,6 +1401,7 @@ function AddChannelModal({
   onClose: () => void;
   reload: () => Promise<void>;
 }) {
+  const { device, client } = useScope();
   const [driverId, setDriverId] = useState(initialDriver || drivers[0]?.id || "");
   const [name, setName] = useState("");
   const [accountId, setAccountId] = useState("");
@@ -1384,7 +1428,7 @@ function AddChannelModal({
     setBusy(true);
     setError("");
     try {
-      const created = await api.createChannel({
+      const created = await client.createChannel({
         driver: driver.id,
         name: name.trim(),
         id: accountId.trim() || undefined,
@@ -1393,7 +1437,7 @@ function AddChannelModal({
       });
       await reload();
       onClose();
-      go("channels", created.id);
+      go("channels", created.id, device);
       toast("渠道账号已添加", "ok");
     } catch (e) {
       setError(errText(e));
@@ -1495,6 +1539,7 @@ function ChannelAccountDetail({
   driver?: ChannelDriver;
   reload: () => Promise<void>;
 }) {
+  const { device, client, readOnly } = useScope();
   const [name, setName] = useState(account.name);
   const [fields, setFields] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
@@ -1509,23 +1554,23 @@ function ChannelAccountDetail({
   const hasModeField = schema.some((f) => f.name === "connection_mode");
   const mode = String(account.config.connection_mode ?? "");
   const webhookUrl = account.webhook_path && (!hasModeField || mode === "webhook")
-    ? `${apiBase() || location.origin}${account.webhook_path}`
+    ? `${client.base() || location.origin}${account.webhook_path}`
     : "";
   const summary = accessSummary(account);
 
   const runAction = async (action: "enable" | "disable" | "reconnect" | "login" | "logout") => {
-    if (actionBusy) return;
+    if (actionBusy || readOnly) return;
     setActionBusy(true);
     try {
-      if (action === "enable") await api.enableChannel(account.id);
-      if (action === "disable") await api.disableChannel(account.id);
+      if (action === "enable") await client.enableChannel(account.id);
+      if (action === "disable") await client.disableChannel(account.id);
       if (action === "reconnect") {
-        await api.reconnectChannel(account.id);
+        await client.reconnectChannel(account.id);
         toast("已重新连接", "ok");
       }
-      if (action === "login") await api.loginChannel(account.id);
+      if (action === "login") await client.loginChannel(account.id);
       if (action === "logout") {
-        await api.logoutChannel(account.id);
+        await client.logoutChannel(account.id);
         toast("已退出登录", "ok");
       }
       await reload();
@@ -1538,7 +1583,7 @@ function ChannelAccountDetail({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy || !dirty) return;
+    if (busy || !dirty || readOnly) return;
     if (!name.trim()) return setError("账号名称不能为空");
     setBusy(true);
     setError("");
@@ -1546,7 +1591,7 @@ function ChannelAccountDetail({
       const patch: { name?: string; config?: Record<string, unknown> } = {};
       if (name.trim() !== account.name) patch.name = name.trim();
       if (Object.keys(fields).length > 0) patch.config = fields;
-      await api.patchChannel(account.id, patch);
+      await client.patchChannel(account.id, patch);
       setFields({});
       await reload();
       toast("渠道配置已保存", "ok");
@@ -1578,7 +1623,7 @@ function ChannelAccountDetail({
     <div className="h-full overflow-y-auto">
       <div className="page-content settings-form">
         <div className="flex flex-col gap-4">
-          <a className="btn-ghost -ml-2.5 self-start" href={href("channels")}>
+          <a className="btn-ghost -ml-2.5 self-start" href={href("channels", undefined, device)}>
             <ArrowLeft className="h-4 w-4" />
             渠道
           </a>
@@ -1596,6 +1641,8 @@ function ChannelAccountDetail({
             </div>
             {account.builtin ? (
               <span className="text-2xs text-faint">内置常驻</span>
+            ) : readOnly ? (
+              <ReadOnlyBadge />
             ) : (
               <div className="flex flex-wrap items-center gap-2">
                 {account.capabilities.qr_login && account.enabled && (
@@ -1643,7 +1690,7 @@ function ChannelAccountDetail({
             <h2>扫码登录</h2>
             {account.login_state.qr_url && (
               <img
-                src={account.login_state.qr_url}
+                src={client.absUrl(account.login_state.qr_url)}
                 alt="渠道登录二维码"
                 className="h-48 w-48 rounded-lg border border-line bg-white p-2 object-contain"
               />
@@ -1676,7 +1723,7 @@ function ChannelAccountDetail({
               )}
               {error && <p className="text-danger" role="alert">{error}</p>}
               <div className="flex items-center gap-2">
-                <button className="btn-primary" disabled={busy || !dirty}>
+                <button className="btn-primary" disabled={readOnly || busy || !dirty}>
                   {busy && <Spinner />}
                   保存
                 </button>
@@ -1686,7 +1733,7 @@ function ChannelAccountDetail({
           </section>
         )}
 
-        {!account.builtin && (
+        {!account.builtin && !readOnly && (
           <section className="flex-row flex-wrap items-center justify-between gap-3">
             <h2>删除账号</h2>
             <button type="button" className="btn-outline text-danger" onClick={() => setRemove(true)}>删除账号</button>
@@ -1705,8 +1752,8 @@ function ChannelAccountDetail({
             onClick={async () => {
               setBusy(true);
               try {
-                await api.deleteChannel(account.id);
-                go("channels");
+                await client.deleteChannel(account.id);
+                go("channels", undefined, device);
                 void reload();
                 toast("渠道账号已删除", "ok");
               } catch (e) {

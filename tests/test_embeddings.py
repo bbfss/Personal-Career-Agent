@@ -74,7 +74,7 @@ def _make_client(tmp_path, monkeypatch, *, copy_workspace=True):
     monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
     _clear_env(monkeypatch)
     app = create_app()
-    c = TestClient(app)
+    c = TestClient(app, client=("127.0.0.1", 50000))
     c.__enter__()
     c.state = app.state.pca
     return c

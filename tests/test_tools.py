@@ -281,7 +281,7 @@ def test_rider_profile_update(ctx):
     doc = parse_doc(ctx.workspace.client_path("demo-r001"))
     assert doc.meta["stage"] == "已推荐岗位" and doc.meta["health_cert"] is True
     assert "## 变更记录" in doc.body and "招聘阶段：新线索 → 已推荐岗位" in doc.body
-    assert {"type": "contact", "contact_id": "demo-r001"} in events
+    assert any({"type": "contact", "contact_id": "demo-r001"}.items() <= ev.items() for ev in events)
 
 
 def test_unknown_headcount_is_available(ctx):

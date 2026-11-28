@@ -41,7 +41,7 @@ def test_schedule_interview_records_followup_and_body_once(ctx):
     assert doc.meta["next_followup"] == "2026-12-03"
     assert "面试或到站时间：None → 2026-12-03 09:30" in doc.body
     assert "面试或到站地点：None → 演示站点" in doc.body
-    assert {"type": "contact", "contact_id": "demo-r001"} in events
+    assert any({"type": "contact", "contact_id": "demo-r001"}.items() <= ev.items() for ev in events)
     assert call_tool(ctx, "schedule_interview", args) == response
     assert ctx.workspace.client("demo-r001").body == doc.body
 

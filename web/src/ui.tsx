@@ -1,20 +1,129 @@
 // 共享的小组件与工具函数
 import { lazy, memo, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Loader2, X } from "lucide-react";
-import { absUrl, channelLabel } from "./core";
+import { Laptop, Loader2, Monitor, Server, X } from "lucide-react";
+import {
+  channelLabel,
+  formatHref,
+  normalizeDeviceKey,
+  useClient,
+  useConnections,
+  useDeviceConn,
+  useDeviceKey,
+  type DeviceKey,
+  type DevicePhase,
+  type DevicePlatform,
+} from "./core";
 
 export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
 
-// hash 路由跳转：#/page/id
-export const href = (page: string, id?: string) => `#/${page}${id ? `/${encodeURIComponent(id)}` : ""}`;
+// hash 路由跳转：#/page/id 或 #/d/<device>/page/id
+export const href = (page: string, id?: string, device?: DeviceKey | null) =>
+  formatHref(page, id, device, normalizeDeviceKey);
 
-export function go(page: string, id?: string) {
-  const hash = href(page, id);
+export function go(page: string, id?: string, device?: DeviceKey | null) {
+  const hash = href(page, id, device);
   if (location.hash !== hash) location.hash = hash;
 }
 
 export { channelLabel, clock, dayLabel, errText, fmtSize, relTime } from "./core";
+
+// ---------------------------------------------------------------- 设备标识与作用域选择器
+
+export function DeviceIcon({ platform, className = "h-3 w-3" }: { platform?: DevicePlatform | null; className?: string }) {
+  if (platform === "mac") return <Laptop aria-hidden className={cx("shrink-0", className)} />;
+  if (platform === "linux") return <Server aria-hidden className={cx("shrink-0", className)} />;
+  return <Monitor aria-hidden className={cx("shrink-0", className)} />;
+}
+
+export function DeviceBadge({
+  name,
+  platform,
+  offline,
+  compact,
+  className,
+}: {
+  name: string;
+  platform?: DevicePlatform | null;
+  offline?: boolean;
+  compact?: boolean;
+  className?: string;
+}) {
+  return (
+    <span
+      title={offline ? `${name}（离线）` : name}
+      aria-label={compact ? (offline ? `${name}（离线）` : name) : undefined}
+      className={cx(
+        "inline-flex min-w-0 items-center gap-1 text-[11px] leading-4 text-faint",
+        offline && "opacity-60",
+        className,
+      )}
+    >
+      <DeviceIcon platform={platform} className="h-3 w-3 shrink-0" />
+      {!compact && <span className="truncate">{name}</span>}
+    </span>
+  );
+}
+
+const SCOPE_PHASE_LABEL: Partial<Record<DevicePhase, string>> = {
+  offline: "离线",
+  unauthorized: "授权失效",
+  mismatch: "身份不匹配",
+  connecting: "连接中",
+};
+
+/** 作用域页面统一设备选择器：仅多设备（或当前处于非本机路由）时出现 */
+export function DeviceScopeSelect({
+  page,
+  device,
+  onChange,
+  operateOnly,
+  className,
+}: {
+  page: string;
+  device?: DeviceKey;
+  onChange?: (next: DeviceKey) => void;
+  operateOnly?: boolean;
+  className?: string;
+}) {
+  const ctxDevice = useDeviceKey();
+  const current = normalizeDeviceKey(device ?? ctxDevice);
+  const connections = useConnections();
+  const enabled = connections.filter((c) => c.enabled);
+  if (enabled.length <= 1 && current === "local") return null;
+  const activeConn = enabled.find((c) => c.key === current);
+  return (
+    <label className={cx("inline-flex max-w-[200px] items-center gap-1.5 rounded-md border border-line bg-panel px-2 py-1 text-2xs text-muted hover:bg-hover", className)} title="当前管理设备">
+      <DeviceIcon platform={activeConn?.platform} className="h-3.5 w-3.5 text-muted" />
+      <select
+        aria-label="选择设备"
+        className="min-w-0 flex-1 cursor-pointer bg-transparent text-fg outline-none"
+        value={current}
+        onChange={(e) => {
+          const next = e.target.value as DeviceKey;
+          if (onChange) onChange(next);
+          else go(page, undefined, next);
+        }}
+      >
+        {enabled.map((c) => {
+          const readOnly = c.status.phase === "online" && !c.scopes.includes("operate");
+          const suffix = SCOPE_PHASE_LABEL[c.status.phase] ?? (readOnly ? "只读" : "");
+          const disabled = c.key !== current && (c.status.phase === "unauthorized" || c.status.phase === "mismatch" || (operateOnly && !c.canOperate));
+          return (
+            <option key={c.key} value={c.key} disabled={disabled}>
+              {c.name}{c.isLocal ? "（本机）" : ""}{suffix ? ` · ${suffix}` : ""}
+            </option>
+          );
+        })}
+        {!activeConn && <option value={current}>未知设备</option>}
+      </select>
+    </label>
+  );
+}
+
+export function ReadOnlyBadge({ className }: { className?: string }) {
+  return <span className={cx("quiet-badge shrink-0", className)}>只读</span>;
+}
 
 // 每分钟刷新一次，让相对时间保持新鲜
 export function useMinuteTick() {
@@ -48,16 +157,27 @@ export function useDebounced<T>(v: T, ms = 250) {
 
 // ---------------------------------------------------------------- 头像、徽章
 
-export const Avatar = memo(function Avatar({ name, size = 36, image }: { name: string; size?: number; image?: string }) {
+export const Avatar = memo(function Avatar({ name, size = 36, image, device }: { name: string; size?: number; image?: string; device?: DeviceKey }) {
   const [failed, setFailed] = useState<string>();
-  const isImage = image && /^(https?:\/\/|\/(?!\/))/i.test(image);
+  const retriedRef = useRef<string | undefined>();
+  const conn = useDeviceConn(device);
+  const client = useClient(device);
+  void conn?.media.param();
+  const isImage = !!image && /^(https?:\/\/|\/(?!\/))/i.test(image);
+  const src = isImage ? client.absUrl(image!) : "";
   const initial = Array.from((name || "?").trim())[0]?.toUpperCase() || "?";
   const mark = image && !isImage ? Array.from(image).slice(0, 2).join("") : initial;
   return (
     <span aria-hidden className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-hover font-medium text-muted"
       style={{ width: size, height: size, fontSize: size * 0.4 }}>
-      {isImage && failed !== image
-        ? <img src={absUrl(image)} alt="" width={size} height={size} className="h-full w-full object-cover" onError={() => setFailed(image)} />
+      {isImage && failed !== src
+        ? <img src={src} alt="" width={size} height={size} className="h-full w-full object-cover" onError={() => {
+          setFailed(src);
+          if (conn && conn.token && image && retriedRef.current !== `${conn.key}:${image}`) {
+            retriedRef.current = `${conn.key}:${image}`;
+            void conn.media.refresh();
+          }
+        }} />
         : mark}
     </span>
   );
@@ -104,10 +224,10 @@ export function Empty({ icon, title, children }: { icon?: ReactNode; title: stri
 // ---------------------------------------------------------------- Markdown
 
 const LazyMarkdown = lazy(() => import("./components/MarkdownView"));
-export const Markdown = memo(function Markdown({ text, className }: { text: string; className?: string }) {
+export const Markdown = memo(function Markdown({ text, className, device }: { text: string; className?: string; device?: DeviceKey }) {
   return (
     <Suspense fallback={<div className={cx("md whitespace-pre-wrap text-muted", className)}>{text}</div>}>
-      <LazyMarkdown text={text} className={className} />
+      <LazyMarkdown text={text} className={className} device={device} />
     </Suspense>
   );
 });
