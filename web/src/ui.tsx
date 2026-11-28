@@ -165,11 +165,13 @@ export const Avatar = memo(function Avatar({ name, size = 36, image, device }: {
   void conn?.media.param();
   const isImage = !!image && /^(https?:\/\/|\/(?!\/))/i.test(image);
   const src = isImage ? client.absUrl(image!) : "";
-  const initial = Array.from((name || "?").trim())[0]?.toUpperCase() || "?";
+  // 名字以数字结尾（如「骑手 r001」）显示末两位，区分同前缀的骑手；否则取首字
+  const digits = /(\d+)$/.exec((name || "").trim())?.[1];
+  const initial = digits ? digits.slice(-2) : Array.from((name || "?").trim())[0]?.toUpperCase() || "?";
   const mark = image && !isImage ? Array.from(image).slice(0, 2).join("") : initial;
   return (
-    <span aria-hidden className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-hover font-medium text-muted"
-      style={{ width: size, height: size, fontSize: size * 0.4 }}>
+    <span aria-hidden className="flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-hover font-semibold tabular-nums text-muted"
+      style={{ width: size, height: size, fontSize: Math.max(9, Math.round(size * (digits && mark === initial ? 0.36 : 0.4))) }}>
       {isImage && failed !== src
         ? <img src={src} alt="" width={size} height={size} className="h-full w-full object-cover" onError={() => {
           setFailed(src);

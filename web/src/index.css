@@ -186,7 +186,7 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .btn-outline { @apply btn border border-input-line bg-panel text-fg shadow-[0_1px_2px_rgb(0_0_0/0.04)] hover:bg-hover; }
   .btn-danger { @apply btn bg-danger-bg text-danger-fg hover:brightness-[0.92]; }
   .icon-btn { @apply inline-flex items-center justify-center h-8 w-8 rounded-lg text-muted hover:bg-hover hover:text-fg transition-colors disabled:opacity-50; }
-  .sidebar-icon-btn { @apply inline-flex items-center justify-center h-7 w-7 rounded-lg text-sidebar-muted hover:bg-sidebar-hover hover:text-sidebar-fg transition-colors disabled:opacity-50; }
+  .sidebar-icon-btn { @apply inline-flex items-center justify-center h-[26px] w-[26px] rounded-md text-sidebar-muted hover:bg-hover hover:text-sidebar-fg transition-colors disabled:opacity-50; }
   .input {
     @apply h-9 w-full rounded-lg border border-input-line bg-panel px-3 text-[13px] text-fg placeholder:text-faint
       outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/15 transition-shadow;
@@ -196,14 +196,16 @@ code, pre, .font-mono { font-family: var(--font-mono); }
 }
 
 @layer components {
-  .nav-link { @apply relative flex min-h-8 w-full min-w-0 items-center gap-2.5 rounded-md px-2.5 text-left text-[13px] font-medium text-sidebar-muted transition-colors duration-100 hover:bg-sidebar-hover hover:text-sidebar-fg; }
-  .nav-link.nav-active { @apply bg-sidebar-active text-sidebar-fg; box-shadow: var(--sidebar-active-shadow); }
-  .nav-link.nav-inset { @apply ml-2.5 w-[calc(100%-0.625rem)] pl-3 text-[13px] font-normal; }
+  /* 侧栏导航行：30px 行高，悬停 hover、选中 select（与主画布同一套中性层级，配色方案下依然深浅有序） */
+  .nav-link { @apply relative flex min-h-[30px] w-full min-w-0 items-center gap-[9px] rounded-[7px] px-2 text-left text-[13px] font-normal text-sidebar-muted transition-colors duration-100 hover:bg-hover hover:text-sidebar-fg; }
+  .nav-link.nav-active { @apply bg-select font-medium text-sidebar-fg; }
+  .nav-link.nav-inset { @apply pl-[18px]; }
   .nav-link.nav-collapsed { @apply justify-center px-0; }
+  .nav-group { @apply flex h-8 items-end gap-1 px-2 pb-1 text-[11px] font-medium text-sidebar-muted; }
   .skip-link { @apply fixed left-2 top-2 z-[70] -translate-y-[150%] rounded bg-primary px-3 py-2 text-primary-fg focus:translate-y-0; }
   .demo-indicator { @apply pointer-events-none absolute bottom-2 right-3 z-10 hidden rounded border border-line bg-sunken px-1.5 py-0.5 text-[11px] text-muted md:block; }
   .editor-bar { @apply flex h-16 shrink-0 items-center gap-2 border-b border-line bg-panel px-4; }
-  .chat-header { @apply glass relative z-10 -mb-16 flex h-16 shrink-0 items-center gap-2.5 border-b border-line/70 px-3 sm:px-5; }
+  .chat-header { @apply relative z-10 flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line/70 bg-panel pl-5 pr-3; }
   .editor-bar h1 { @apply text-[16px] font-semibold; }
   .chat-composer { @apply relative z-10 -mt-8 bg-gradient-to-t from-panel from-60% to-transparent pt-8; padding-bottom: max(14px, env(safe-area-inset-bottom)); }
   .chat-composer.hidden { display: none; }
@@ -221,7 +223,7 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .settings-form h2 { @apply text-[16px] font-semibold; }
   .popover-action { @apply flex min-h-9 w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-[13px] text-fg hover:bg-hover focus-visible:bg-hover focus-visible:outline-none disabled:opacity-60; }
   /* 人机交互：底部唯一工作区（输入框与 AI 审批台共用同一外壳） */
-  .dock { @apply rounded-2xl border border-input-line bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.05)] transition-colors duration-100 focus-within:border-primary/40 dark:shadow-[inset_0_1px_rgb(255_255_255/0.04),0_14px_32px_-18px_rgb(0_0_0/0.75)]; }
+  .dock { @apply rounded-[14px] border border-input-line bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.03),0_4px_16px_rgb(0_0_0/0.04)] transition-colors duration-100 focus-within:border-primary/40 dark:shadow-[inset_0_1px_rgb(255_255_255/0.04),0_14px_32px_-18px_rgb(0_0_0/0.75)]; }
   .dock-input { @apply h-8 w-full min-w-0 bg-transparent text-[13px] text-fg outline-none placeholder:text-faint focus-visible:outline-none; }
   .seg { @apply inline-flex shrink-0 items-center rounded-md border border-line p-px; }
   .seg-item { @apply inline-flex h-6 items-center rounded-[5px] px-2 text-2xs text-muted transition-colors duration-100 hover:text-fg disabled:opacity-50; }
@@ -233,12 +235,13 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .tool-pre { @apply max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs leading-4 text-muted; }
   .flag-trigger { @apply inline-flex h-5 shrink-0 items-center rounded px-1.5 text-2xs transition-[opacity,color,background-color] duration-100; }
   .note-input { @apply block max-h-32 min-h-[60px] w-full resize-none rounded-lg border border-line bg-sunken/60 px-2.5 py-1.5 text-[13px] leading-5 text-fg outline-none transition-colors placeholder:text-faint focus:border-primary/50 focus:bg-panel focus-visible:outline-none; }
-  .draft-bubble { @apply whitespace-pre-wrap break-words rounded-xl border border-dashed border-primary/35 bg-primary-soft/45 px-3.5 py-2 text-[14px] leading-relaxed text-fg; }
+  .draft-bubble { @apply whitespace-pre-wrap break-words rounded-[14px] border border-dashed border-primary/35 bg-primary-soft/45 px-3 py-2 text-[15px] leading-[22px] text-fg sm:text-[13.5px] sm:leading-[21px]; }
   .select-trigger { @apply inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-[13px] text-fg transition-colors duration-100 hover:bg-hover; }
   .select-trigger[aria-expanded="true"] { @apply bg-hover; }
   .filter-button { @apply h-8 rounded-md px-2.5 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg; }
   .filter-button.filter-active { @apply bg-hover text-fg; }
-  .filter-select { @apply relative flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-line text-muted hover:bg-hover focus-within:ring-2 focus-within:ring-primary/50; }
+  .filter-select { @apply relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-fg focus-within:ring-2 focus-within:ring-primary/50; }
+  @media (pointer: coarse) { .filter-select { min-width: 44px; } }
   .filter-select select { @apply absolute inset-0 h-full w-full cursor-pointer opacity-0; }
   .search-icon { @apply pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint; }
   .quiet-badge { @apply inline-flex shrink-0 items-center rounded bg-hover px-1.5 py-0.5 text-2xs font-medium text-muted; }
@@ -382,7 +385,7 @@ code, pre, .font-mono { font-family: var(--font-mono); }
 
 .conversation-row { content-visibility: auto; contain-intrinsic-block-size: auto 65px; }
 @media (max-width: 767px) {
-  .chat-header { gap: .25rem; padding-left: .375rem; padding-right: .5rem; }
+  .chat-header { gap: .25rem; padding-left: .25rem; padding-right: .25rem; }
   .chat-composer { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
 }
 /* Markdown */

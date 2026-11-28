@@ -6,14 +6,17 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Bell,
   BellOff,
   Bot,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Download,
   FileText,
+  Hand,
   MapPin,
   MessageSquare,
   Paperclip,
@@ -22,11 +25,13 @@ import {
   PanelRightOpen,
   PenLine,
   Plus,
+  PlusCircle,
   RotateCcw,
   SendHorizontal,
   Smile,
   Sparkles,
   Upload,
+  UserRound,
   X,
 } from "lucide-react";
 import {
@@ -96,6 +101,8 @@ const DEVICE_ALERT: Partial<Record<DevicePhase, string>> = {
   disabled: "设备已停用",
 };
 const NO_AGENTS: AgentSummary[] = [];
+// 顶栏 28px 选择器 chip（负责员工 / 会话状态）
+const HEADER_CHIP = "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] border border-line px-2 text-xs text-muted transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-50 aria-expanded:bg-hover";
 
 /** 记下发起请求时的连接代次；返回的函数判断响应是否仍属于当前连接，切换设备或重连后丢弃旧响应 */
 const pin = (conn: DeviceConn | undefined) => {
@@ -131,6 +138,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   const { contact, setContact, err, reload, setStatus: applyStatus } = useContact(id, device);
   const { assign, assigning } = useAssignAgent(id, agents, setContact);
   const profileId = useId();
+  const mobile = useMedia("(max-width: 639px)");
   const profileDock = useRef<HTMLElement>(null);
   const profileToggle = useRef<HTMLButtonElement>(null);
   const [agentOpen, setAgentOpen] = useState(false);
@@ -246,113 +254,144 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
     finally { setStatusBusy(false); }
   };
   const deviceAlert = blocked && phase ? DEVICE_ALERT[phase] : undefined;
+  // 会话状态菜单：桌面挂在状态 chip 下，手机挂在顶栏标题下（手机另含解决 / 重新打开）
+  const statusMenu = (position: string) => (
+    <Popover open={statusOpen} onClose={() => setStatusOpen(false)} className={position}>
+      {!locked && ([["bot", "AI 接待"], ["draft", "人机交互"], ["human", "人工接管"]] as const).map(([key, label]) => (
+        <button key={key} className="popover-action" role="menuitemradio" aria-checked={status === key && !openHandoffs.length} tabIndex={-1}
+          onClick={() => { setStatusOpen(false); void setStatus(key); }}>
+          <span className="flex-1">{label}</span>
+          {status === key && !openHandoffs.length && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
+        </button>
+      ))}
+      {!locked && !openHandoffs.length && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void queueForHuman(); }}>待人工</button>}
+      {!locked && mobile && <button className="popover-action" role="menuitem" tabIndex={-1}
+        onClick={() => { setStatusOpen(false); void setStatus(status === "resolved" ? "bot" : "resolved"); }}>
+        {status === "resolved" ? "重新打开" : "标记已解决"}
+      </button>}
+      {!locked && <div className="my-1 border-t border-line" />}
+      <button
+        className="popover-action"
+        role="menuitemcheckbox"
+        tabIndex={-1}
+        aria-checked={showRecords || collabMode}
+        disabled={collabMode}
+        onClick={() => { setShowRecords((v) => !v); setStatusOpen(false); }}
+      >
+        <span className="flex-1">显示插件记录</span>
+        {(showRecords || collabMode) && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
+      </button>
+      <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => {
+        muteConversation(id, !muted, device);
+        setMuted(!muted);
+        setStatusOpen(false);
+      }}>{muted ? <BellOff className="h-4 w-4" aria-hidden /> : <Bell className="h-4 w-4" aria-hidden />}{muted ? "取消静音" : "静音会话"}</button>
+      {blocked ? (
+        <button className="popover-action opacity-50" role="menuitem" tabIndex={-1} disabled><Download className="h-4 w-4" aria-hidden />导出会话</button>
+      ) : (
+        <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
+      )}
+    </Popover>
+  );
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1">
       <section aria-label="聊天" className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
-        <header className="chat-header">
-          {!docked && <button className="icon-btn shrink-0" onClick={onBack} aria-label="返回会话列表"><ArrowLeft className="h-[18px] w-[18px]" /></button>}
+        <header className="chat-header" style={{ containerType: "inline-size" }}>
+          {!docked && <button className="icon-btn shrink-0" onClick={onBack} aria-label="返回会话列表">{mobile ? <ChevronLeft className="h-6 w-6" /> : <ArrowLeft className="h-[18px] w-[18px]" />}</button>}
           {onShowList && <button className="icon-btn shrink-0" onClick={onShowList} aria-label="展开会话列表"><PanelLeftOpen className="h-[18px] w-[18px]" /></button>}
-          <h2 className="min-w-0 flex-1">
-            <button type="button" className="flex w-full items-center gap-2.5 rounded text-left" onClick={openProfile}
-              aria-label={`查看 ${name} 的档案${openHandoffs.length > 0 ? "，待人工处理" : ""}`}
-              aria-expanded={profileOpen} aria-controls={docked && profileOpen ? profileId : undefined}
-              aria-haspopup={docked ? undefined : "dialog"}>
-              <span className="hidden sm:inline-flex"><Avatar name={name} size={34} device={device} /></span>
-              <span className="min-w-0 flex-1">
-                <span className="flex min-w-0 items-center gap-1.5 text-[15px] font-semibold leading-5">
-                  <span className="truncate">{name}</span>
-                  {openHandoffs.length > 0 && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
-                </span>
-                {(channel || showDevice) && <span className="mt-0.5 flex min-w-0 items-center gap-1 text-2xs text-muted">
-                  {channel && <span className="truncate">{channelLabel(channel)}</span>}
-                  {channel && showDevice && <span aria-hidden className="text-faint">·</span>}
-                  {showDevice && conn && <DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} />}
-                </span>}
-              </span>
-            </button>
-          </h2>
-          {!readOnly && <div className="relative flex min-w-0 shrink items-center">
-            <button className="btn-ghost min-w-0 max-w-[13rem]" onClick={() => setAgentOpen((v) => !v)}
-              disabled={!contact || !agents.length || assigning || blocked} aria-expanded={agentOpen} aria-haspopup="menu"
-              aria-label={`改派 AI 员工${owner ? `，当前 ${owner.name}` : ""}`} title="改派 AI 员工">
-              {assigning ? <Spinner /> : <Bot className="h-4 w-4 shrink-0" />}
-              <span className="hidden max-w-[6rem] truncate sm:inline lg:max-w-[10rem]">{owner?.name ?? "负责人"}</span>
-              <ChevronDown className="hidden h-3 w-3 shrink-0 sm:block" />
-            </button>
-            <Popover open={agentOpen} onClose={() => setAgentOpen(false)} className="right-0 top-full max-h-64 w-52 overflow-y-auto">
-              {agents.filter((agent) => agent.enabled || agent.id === owner?.id).map((agent) => (
-                <button className="popover-action" role="menuitem" tabIndex={-1} key={agent.id} disabled={agent.id === owner?.id}
-                  onClick={() => { setAgentOpen(false); void assign(agent.id); }}>
-                  <Avatar name={agent.name} image={agent.avatar} size={22} device={device} />
-                  <span className="min-w-0 flex-1 truncate">{agent.name}</span>
-                  {agent.id === owner?.id && <span className="shrink-0 text-2xs text-muted">当前</span>}
+          {mobile ? (
+            <h2 className="min-w-0 flex-1">
+              {/* 手机顶栏：居中姓名，下方「● 状态 · 渠道」即会话状态菜单入口；档案从右侧按钮打开 */}
+              <div className="relative mx-auto w-fit max-w-full">
+                <button type="button" className="flex min-h-11 max-w-full flex-col items-center justify-center rounded-lg px-2"
+                  aria-expanded={statusOpen} aria-haspopup="menu"
+                  aria-label={`${name}${openHandoffs.length > 0 ? "，待人工处理" : ""}，会话状态，当前${statusLabel}`}
+                  onClick={() => setStatusOpen((v) => !v)} disabled={!contact || statusBusy}>
+                  <span className="flex max-w-full items-center gap-1 text-[16px] font-semibold leading-5">
+                    <span className="truncate">{name}</span>
+                    {openHandoffs.length > 0 && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
+                  </span>
+                  <span className="mt-0.5 flex max-w-full items-center gap-1 text-2xs text-muted">
+                    <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", statusDot)} aria-hidden />
+                    <span className="shrink-0">{statusLabel}</span>
+                    {channel && <><span aria-hidden className="text-faint">·</span><span className="truncate">{channelLabel(channel)}</span></>}
+                    {showDevice && conn && <><span aria-hidden className="text-faint">·</span><DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} /></>}
+                  </span>
                 </button>
-              ))}
-            </Popover>
-          </div>}
-          {!readOnly && <button type="button" className={cx("icon-btn shrink-0", status === "resolved" && "text-ok hover:text-ok")} disabled={!contact || statusBusy || blocked}
-            aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
-            aria-pressed={status === "resolved"}
-            onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
-            <Check aria-hidden className="h-4 w-4" />
-          </button>}
-          <div className="relative shrink-0">
-            <button
-              type="button"
-              className="btn-ghost chat-status px-2"
-              aria-expanded={statusOpen}
-              aria-haspopup="menu"
-              aria-label={`会话状态，当前${statusLabel}`}
-              onClick={() => setStatusOpen((v) => !v)}
-              disabled={!contact || statusBusy}
-            >
-              <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", statusDot)} aria-hidden />
-              <span className="chat-status-label">{statusLabel}</span>
-              <ChevronDown className="hidden h-3 w-3 shrink-0 sm:block" aria-hidden />
-            </button>
-            <Popover open={statusOpen} onClose={() => setStatusOpen(false)} className="right-0 top-full w-44">
-              {!locked && ([["bot", "AI 接待"], ["draft", "人机交互"], ["human", "人工接管"]] as const).map(([key, label]) => (
-                <button key={key} className="popover-action" role="menuitemradio" aria-checked={status === key && !openHandoffs.length} tabIndex={-1}
-                  onClick={() => { setStatusOpen(false); void setStatus(key); }}>
-                  <span className="flex-1">{label}</span>
-                  {status === key && !openHandoffs.length && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
-                </button>
-              ))}
-              {!locked && !openHandoffs.length && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void queueForHuman(); }}>待人工</button>}
-              {!locked && <div className="my-1 border-t border-line" />}
-              <button
-                className="popover-action"
-                role="menuitemcheckbox"
-                tabIndex={-1}
-                aria-checked={showRecords || collabMode}
-                disabled={collabMode}
-                onClick={() => { setShowRecords((v) => !v); setStatusOpen(false); }}
-              >
-                <span className="flex-1">显示插件记录</span>
-                {(showRecords || collabMode) && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
+                {statusMenu("left-1/2 top-full w-48 -translate-x-1/2")}
+              </div>
+            </h2>
+          ) : (
+            <h2 className="min-w-[4.5rem] flex-1">
+              <button type="button" className="flex h-7 max-w-full items-baseline gap-1.5 rounded text-left" onClick={openProfile}
+                aria-label={`查看 ${name} 的档案${openHandoffs.length > 0 ? "，待人工处理" : ""}`}
+                aria-expanded={profileOpen} aria-controls={docked && profileOpen ? profileId : undefined}
+                aria-haspopup={docked ? undefined : "dialog"}>
+                <span className="min-w-0 truncate text-[14px] font-semibold leading-7">{name}</span>
+                {openHandoffs.length > 0 && <AlertTriangle className="h-3.5 w-3.5 shrink-0 self-center text-warn" aria-hidden />}
+                {channel && <span className="shrink-0 text-2xs text-faint">{channelLabel(channel)}</span>}
+                {showDevice && conn && <span className="flex min-w-0 shrink self-center text-2xs text-muted"><DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} /></span>}
               </button>
-              <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => {
-                muteConversation(id, !muted, device);
-                setMuted(!muted);
-                setStatusOpen(false);
-              }}>{muted ? <BellOff className="h-4 w-4" aria-hidden /> : <Bell className="h-4 w-4" aria-hidden />}{muted ? "取消静音" : "静音会话"}</button>
-              {blocked ? (
-                <button className="popover-action opacity-50" role="menuitem" tabIndex={-1} disabled><Download className="h-4 w-4" aria-hidden />导出会话</button>
-              ) : (
-                <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
-              )}
-            </Popover>
-          </div>
-          <button ref={profileToggle} className="icon-btn shrink-0" onClick={() => setProfileOpen(!profileOpen)}
+            </h2>
+          )}
+          {!mobile && <div className="flex shrink-0 items-center gap-1.5">
+            {!readOnly && <div className="relative flex items-center">
+              <button className={HEADER_CHIP} onClick={() => setAgentOpen((v) => !v)}
+                disabled={!contact || !agents.length || assigning || blocked} aria-expanded={agentOpen} aria-haspopup="menu"
+                aria-label={`改派 AI 员工${owner ? `，当前 ${owner.name}` : ""}`} title="改派 AI 员工">
+                {assigning ? <Spinner className="h-3.5 w-3.5" /> : owner ? <Avatar name={owner.name} image={owner.avatar} size={18} device={device} /> : <Bot className="h-4 w-4 shrink-0" aria-hidden />}
+                <span className="hidden max-w-[9rem] truncate [@container(min-width:520px)]:inline">{owner?.name ?? "负责人"}</span>
+                <ChevronDown className="h-3 w-3 shrink-0 text-faint" aria-hidden />
+              </button>
+              <Popover open={agentOpen} onClose={() => setAgentOpen(false)} className="right-0 top-full max-h-64 w-52 overflow-y-auto">
+                {agents.filter((agent) => agent.enabled || agent.id === owner?.id).map((agent) => (
+                  <button className="popover-action" role="menuitem" tabIndex={-1} key={agent.id} disabled={agent.id === owner?.id}
+                    onClick={() => { setAgentOpen(false); void assign(agent.id); }}>
+                    <Avatar name={agent.name} image={agent.avatar} size={22} device={device} />
+                    <span className="min-w-0 flex-1 truncate">{agent.name}</span>
+                    {agent.id === owner?.id && <span className="shrink-0 text-2xs text-muted">当前</span>}
+                  </button>
+                ))}
+              </Popover>
+            </div>}
+            <div className="relative">
+              <button
+                type="button"
+                className={HEADER_CHIP}
+                aria-expanded={statusOpen}
+                aria-haspopup="menu"
+                aria-label={`会话状态，当前${statusLabel}`}
+                onClick={() => setStatusOpen((v) => !v)}
+                disabled={!contact || statusBusy}
+              >
+                <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", statusDot)} aria-hidden />
+                <span className="text-fg">{statusLabel}</span>
+                <ChevronDown className="h-3 w-3 shrink-0 text-faint" aria-hidden />
+              </button>
+              {statusMenu("right-0 top-full w-44")}
+            </div>
+            {!readOnly && <button type="button"
+              className={cx("inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 text-xs font-medium transition-colors duration-100 disabled:opacity-50",
+                status === "resolved" ? "border border-line text-muted hover:bg-hover hover:text-fg" : "bg-fg text-panel hover:bg-fg/85")}
+              disabled={!contact || statusBusy || blocked}
+              aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
+              aria-pressed={status === "resolved"}
+              onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
+              <Check aria-hidden className={cx("h-3.5 w-3.5", status === "resolved" && "text-ok")} />
+              {status === "resolved" ? "已解决" : "解决"}
+            </button>}
+          </div>}
+          <button ref={profileToggle} className="icon-btn h-7 w-7 shrink-0" onClick={() => setProfileOpen(!profileOpen)}
             aria-label={profileOpen ? "收起骑手档案" : "展开骑手档案"} aria-expanded={profileOpen} title="骑手档案"
             aria-controls={docked && profileOpen ? profileId : undefined} aria-haspopup={docked ? undefined : "dialog"}>
-            {profileOpen ? <PanelRightClose className="h-[18px] w-[18px]" /> : <PanelRightOpen className="h-[18px] w-[18px]" />}
+            {mobile ? <UserRound className="h-5 w-5" /> : profileOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
           </button>
         </header>
 
         {deviceAlert && <div role="status" className={cx("shrink-0 border-b px-4 py-2 text-2xs", phase === "offline" ? "border-warn/20 bg-warn-soft text-warn" : "border-danger/20 bg-danger-soft text-danger")}>{deviceAlert}</div>}
         {contact && openHandoffs.length > 0 && <HandoffBanner list={openHandoffs} onTake={locked ? undefined : () => setStatus("human")} busy={statusBusy} />}
+        {contact && mobile && !openHandoffs.length && status === "human" && <TakeoverBanner onRelease={locked ? undefined : () => void setStatus("bot")} busy={statusBusy} />}
         {err && !contact && <div className="bg-danger-soft px-4 py-2 text-2xs text-danger" role="alert">
           档案加载失败：{err} <button className="btn-outline" onClick={reload}>重试</button>
         </div>}
@@ -414,25 +453,42 @@ function HandoffBanner({ list: raw, onTake, busy }: { list: Handoff[]; onTake?: 
   const h = list[0];
   const high = list.some((x) => x.urgency === "high");
   return (
-    <div
-      role="alert"
-      className={cx(
-        "flex shrink-0 items-center gap-3 border-b px-4 py-2.5",
-        high ? "border-danger/20 bg-danger-soft" : "border-warn/20 bg-warn-soft",
-      )}
-    >
-      <AlertTriangle className={cx("h-4 w-4 shrink-0", high ? "text-danger" : "text-warn")} />
-      <div className="min-w-0 flex-1 text-[13px]">
-        <span className={cx("font-semibold", high ? "text-danger" : "text-warn")}>
-          待人工{high ? " · 紧急" : ""}
-        </span>
-        <span className="mx-1.5 text-faint">·</span>
-        <span className="text-fg">{h.reason}</span>
-        {list.length > 1 && <span className="ml-1.5 text-2xs text-muted">另有 {list.length - 1} 条</span>}
+    <div className="shrink-0 px-3.5 pb-1 pt-2 sm:px-6">
+      <div
+        role="alert"
+        className={cx(
+          "mx-auto flex max-w-[760px] items-center gap-2 rounded-xl py-1.5 pl-3 pr-1.5 text-[13px]",
+          high ? "bg-danger-soft" : "bg-warn-soft",
+        )}
+      >
+        <AlertTriangle className={cx("h-4 w-4 shrink-0", high ? "text-danger" : "text-warn")} aria-hidden />
+        <div className="min-w-0 flex-1 truncate py-0.5">
+          <span className={cx("font-semibold", high ? "text-danger" : "text-warn")}>
+            待人工{high ? " · 紧急" : ""}
+          </span>
+          <span className="mx-1.5 text-faint">·</span>
+          <span className="text-fg" title={h.reason}>{h.reason}</span>
+          {list.length > 1 && <span className="ml-1.5 text-2xs text-muted">另有 {list.length - 1} 条</span>}
+        </div>
+        {onTake && <button className="btn h-7 shrink-0 px-2 font-semibold text-fg hover:bg-fg/5" onClick={onTake} disabled={busy}>
+          我来接手
+        </button>}
       </div>
-      {onTake && <button className={high ? "btn-danger" : "btn-primary"} onClick={onTake} disabled={busy}>
-        我来接手
-      </button>}
+    </div>
+  );
+}
+
+// 人工接管中（手机）：提示 AI 已暂停，可一键交还 AI 接待
+function TakeoverBanner({ onRelease, busy }: { onRelease?: () => void; busy: boolean }) {
+  return (
+    <div className="shrink-0 px-3.5 pb-1 pt-2">
+      <div role="status" className="flex items-center gap-2 rounded-xl bg-warn-soft py-1.5 pl-3 pr-1.5 text-[13px] text-muted">
+        <Hand className="h-4 w-4 shrink-0 text-warn" aria-hidden />
+        <span className="min-w-0 flex-1 truncate py-0.5">你正在接管，AI 暂停回复</span>
+        {onRelease && <button className="btn h-7 shrink-0 px-2 font-semibold text-fg hover:bg-fg/5" onClick={onRelease} disabled={busy}>
+          交还 AI
+        </button>}
+      </div>
     </div>
   );
 }
@@ -762,7 +818,7 @@ function Thread({
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={box} onScroll={onScroll} className="h-full overflow-y-auto px-4 pb-12 pt-[84px] sm:px-10" role="log" aria-live="polite" aria-label="消息">
+      <div ref={box} onScroll={onScroll} className="h-full overflow-y-auto px-3.5 pb-10 pt-4 sm:px-7 sm:pt-5" role="log" aria-live="polite" aria-label="消息">
         {msgs === null ? (
           <div className="flex h-full items-center justify-center text-muted">
             <Spinner />
@@ -788,10 +844,10 @@ function Thread({
             )}
             {rows.map((it) =>
               it.t === "day" ? (
-                <div key={it.key} className="my-4 flex items-center gap-3 text-2xs text-faint">
-                  <div className="h-px flex-1 bg-line" />
+                <div key={it.key} className="my-4 flex items-center gap-2.5 text-[11px] leading-4 text-faint">
+                  <div className="h-px flex-1 bg-line/70" />
                   {it.label}
-                  <div className="h-px flex-1 bg-line" />
+                  <div className="h-px flex-1 bg-line/70" />
                 </div>
               ) : it.t === "tools" ? (
                 <HistoryTools
@@ -870,7 +926,6 @@ function Thread({
 const MessageRow = memo(function MessageRow({
   m,
   first,
-  last,
   name,
   collabMode,
   annotation,
@@ -896,13 +951,21 @@ const MessageRow = memo(function MessageRow({
   const isAiText = m.role === "agent" && m.kind === "text";
   const isDraftAnnot = annotation?.source === "draft_edit";
   const tone = left ? "bg-bubble" : "bg-primary-soft";
-  const radius = left
-    ? cx("rounded-xl", !first && "rounded-tl-md", !last && "rounded-bl-md")
-    : cx("rounded-xl", !first && "rounded-tr-md", !last && "rounded-br-md");
+  // 发言组首个气泡靠头像一侧收成小圆角，其余 14px
+  const radius = cx("rounded-[14px]", first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"));
+  const showAnnotMark = isAiText && !!annotation && (isDraftAnnot ? !!onOpenDraftAnnot : !!onAnnotate);
   return (
-    <div className={cx("group flex gap-2", left ? "justify-start" : "justify-end", first ? "mt-3" : "mt-0.5")}>
-      {left && <div className="w-7 shrink-0 self-end">{last && <Avatar name={name} size={28} />}</div>}
-      <div className={cx("flex max-w-[78%] flex-col sm:max-w-[68%]", left ? "items-start" : "items-end")}>
+    <div className={cx("group flex gap-2.5", left ? "justify-start" : "justify-end", first ? "mt-4" : "mt-[3px]")}>
+      {left && <div className="w-7 shrink-0">{first && <Avatar name={name} size={28} />}</div>}
+      <div className={cx("flex min-w-0 max-w-[82%] flex-col sm:max-w-[72%]", left ? "items-start" : "items-end")}>
+        {first && (
+          <div className="mb-[3px] flex items-center gap-1.5 px-0.5 text-[11px] leading-4 text-faint sm:gap-1.5">
+            {left
+              ? <span className="hidden font-medium text-muted sm:inline">{name}</span>
+              : <span className="font-medium text-muted">{m.role === "agent" ? "AI" : "人工"}<span className="font-normal text-faint sm:hidden"> ·</span></span>}
+            <span className="tabular-nums">{clock(m.created_at)}</span>
+          </div>
+        )}
         {m.kind === "file" ? (
           <FileCard m={m} right={!left} />
         ) : m.kind === "location" ? (
@@ -932,7 +995,7 @@ const MessageRow = memo(function MessageRow({
               data-mid={m.id}
               data-role={m.role}
               className={cx(
-                "whitespace-pre-wrap break-words px-3.5 py-2 text-[14px] leading-relaxed text-fg",
+                "min-w-0 whitespace-pre-wrap break-words px-3 py-2 text-[15px] leading-[22px] text-fg sm:text-[13.5px] sm:leading-[21px]",
                 tone,
                 radius,
                 isAiText && annotation && fallbackHighlight && "annot-fallback",
@@ -942,41 +1005,32 @@ const MessageRow = memo(function MessageRow({
             </div>
           </div>
         )}
-        {last && (
-          <div className="mt-1 flex items-center gap-1 px-1 text-[11px] text-faint">
-            {!left && <span>{m.role === "agent" ? "AI" : "人工"} ·</span>}
-            {clock(m.created_at)}
-            {isAiText && annotation && !isDraftAnnot && onAnnotate && (
-              <>
-                <span>·</span>
-                <button
-                  type="button"
-                  onClick={() => onAnnotate(m.id)}
-                  aria-label={annotation.has_rewrite ? "已改写标注" : "已批注"}
-                  title={annotation.has_rewrite ? "已改写标注" : "仅批注"}
-                  className={cx(
-                    "inline-flex items-center rounded px-0.5 leading-none hover:text-primary",
-                    annotation.has_rewrite ? "font-semibold text-primary" : "text-muted opacity-80",
-                  )}
-                >
-                  ✎
-                </button>
-              </>
-            )}
-            {isDraftAnnot && annotation && onOpenDraftAnnot && (
-              <>
-                <span>·</span>
-                <button
-                  type="button"
-                  data-annot-trigger={m.id}
-                  onClick={() => onOpenDraftAnnot(m.id, annotation.id)}
-                  aria-label="查看或编辑人机交互审批记录"
-                  title="查看或编辑人机交互审批记录"
-                  className="inline-flex items-center rounded px-0.5 text-muted transition-colors hover:text-fg"
-                >
-                  人机交互
-                </button>
-              </>
+        {showAnnotMark && annotation && (
+          <div className="mt-0.5 flex items-center px-1 text-[11px] leading-4 text-faint">
+            {isDraftAnnot ? (
+              <button
+                type="button"
+                data-annot-trigger={m.id}
+                onClick={() => onOpenDraftAnnot?.(m.id, annotation.id)}
+                aria-label="查看或编辑人机交互审批记录"
+                title="查看或编辑人机交互审批记录"
+                className="inline-flex items-center rounded px-0.5 text-muted transition-colors hover:text-fg"
+              >
+                人机交互
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onAnnotate?.(m.id)}
+                aria-label={annotation.has_rewrite ? "已改写标注" : "已批注"}
+                title={annotation.has_rewrite ? "已改写标注" : "仅批注"}
+                className={cx(
+                  "inline-flex items-center rounded px-0.5 leading-none hover:text-primary",
+                  annotation.has_rewrite ? "font-semibold text-primary" : "text-muted opacity-80",
+                )}
+              >
+                ✎
+              </button>
             )}
           </div>
         )}
@@ -989,7 +1043,7 @@ function LocationCard({ m }: { m: Message }) {
   const title = typeof m.meta.title === "string" ? m.meta.title : m.text.split("\n")[0] || "地点";
   const address = typeof m.meta.address === "string" ? m.meta.address : "";
   const url = typeof m.meta.map_url === "string" && /^https?:\/\//i.test(m.meta.map_url) ? m.meta.map_url : undefined;
-  return <div className="flex w-72 max-w-full gap-3 rounded-xl border border-line bg-panel p-3">
+  return <div className="flex w-72 max-w-full gap-3 rounded-[14px] border border-line bg-panel p-3 text-[13.5px]">
     <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-hover text-muted"><MapPin className="h-4 w-4" aria-hidden /></span>
     <div className="min-w-0 flex-1">
       <p className="break-words font-medium">{title}</p>
@@ -1022,7 +1076,7 @@ function FileCard({ m, right }: { m: Message; right: boolean }) {
           : undefined
       }
       className={cx(
-        "group flex w-64 max-w-full items-center gap-3 rounded-xl border bg-panel p-2.5 transition-colors hover:bg-hover",
+        "group flex w-64 max-w-full items-center gap-3 rounded-[14px] border bg-panel p-2.5 transition-colors hover:bg-hover",
         right ? (m.role === "agent" ? "border-primary/30" : "border-human/30") : "border-line",
       )}
     >
@@ -1417,22 +1471,13 @@ function PendingDraftStream({ draft, view, ownerName }: { draft: ActiveDraft; vi
   const attempt = draft.attempt ?? 1;
   return (
     <section aria-label="待审批草稿" className="mt-4 flex flex-col items-end gap-1.5">
-      <ToolWorkGroup steps={steps} verb="查询" className="w-full max-w-[78%] sm:max-w-[68%]" />
+      <ToolWorkGroup steps={steps} verb="查询" className="w-full max-w-[82%] sm:max-w-[72%]" />
       {prior && (
-        <p className="max-w-[78%] truncate px-1 text-2xs text-faint sm:max-w-[68%]" title={prior.reason}>
+        <p className="max-w-[82%] truncate px-1 text-2xs text-faint sm:max-w-[72%]" title={prior.reason}>
           第 {prior.attempt} 版打回：{prior.reason}
         </p>
       )}
-      {bubbles.length > 0 && (
-        <div className={cx("flex max-w-[78%] flex-col items-end gap-0.5 transition-opacity duration-150 sm:max-w-[68%]", status === "rejected" && "opacity-[.45]")}>
-          {bubbles.map((b, i) => (
-            <div key={i} className={cx("draft-bubble", i > 0 && "rounded-tr-md", i < bubbles.length - 1 && "rounded-br-md")}>
-              {b}
-            </div>
-          ))}
-        </div>
-      )}
-      <div className="flex items-center gap-1 px-1 text-[11px] text-faint">
+      <div className="-mb-[3px] flex items-center gap-1 px-0.5 text-[11px] leading-4 text-faint">
         {status === "edited" ? (
           <span className="font-medium text-primary">已改写 · 待发送</span>
         ) : status === "rejected" ? (
@@ -1447,6 +1492,15 @@ function PendingDraftStream({ draft, view, ownerName }: { draft: ActiveDraft; vi
         {!orig.length && <span>· 本轮无回复</span>}
         {draft.stale && <span className="text-warn">· 有新消息</span>}
       </div>
+      {bubbles.length > 0 && (
+        <div className={cx("flex max-w-[82%] flex-col items-end gap-[3px] transition-opacity duration-150 sm:max-w-[72%]", status === "rejected" && "opacity-[.45]")}>
+          {bubbles.map((b, i) => (
+            <div key={i} className={cx("draft-bubble", i === 0 && "rounded-tr-[6px]")}>
+              {b}
+            </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
@@ -2207,6 +2261,7 @@ function DraftBubbleInput({
 // ---------------------------------------------------------------- 输入框
 
 type ComposerActions = { focusReply(draft?: string): void };
+const EMOJIS = ["🙂", "👍", "🙏", "✅", "📍", "👋"];
 const Composer = forwardRef<
   ComposerActions,
   {
@@ -2229,6 +2284,7 @@ const Composer = forwardRef<
   const [files, setFiles] = useState<FileEntry[] | null>(null);
   const ta = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const mobile = useMedia("(max-width: 639px)");
   useImperativeHandle(ref, () => ({
     focusReply(draft) {
       if (draft !== undefined) {
@@ -2336,121 +2392,180 @@ const Composer = forwardRef<
     client.files().then((list) => live() && setFiles(list)).catch(() => live() && setFiles([]));
   };
 
+  const canSend = !!text.trim() && !busy;
+  const insertEmoji = (emoji: string) => {
+    const el = ta.current;
+    const start = el?.selectionStart ?? text.length;
+    setText(text.slice(0, start) + emoji + text.slice(el?.selectionEnd ?? start));
+    setEmojiOpen(false);
+    setAttachOpen(false);
+    requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(start + emoji.length, start + emoji.length); });
+  };
+  const emojiButtons = EMOJIS.map((emoji) => <button key={emoji} role="menuitem" tabIndex={-1} className="icon-btn" onClick={() => insertEmoji(emoji)}>{emoji}</button>);
+  const attachMenu = (position: string) => (
+    <Popover open={attachOpen} onClose={() => setAttachOpen(false)} className={cx(position, "w-72")}>
+      {mobile && <div className="flex gap-1 border-b border-line px-1 pb-1" aria-label="表情">{emojiButtons}</div>}
+      <button
+        className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-[13px] hover:bg-hover"
+        role="menuitem" tabIndex={-1}
+        onClick={() => { setAttachOpen(false); fileInput.current?.click(); }}
+      >
+        <Upload className="h-4 w-4 text-muted" />
+        上传本地文件
+      </button>
+      <div className="label px-2.5 pb-1 pt-2">资料库</div>
+      <div className="max-h-56 overflow-y-auto">
+        {files === null ? (
+          <div className="flex justify-center p-3 text-muted">
+            <Spinner />
+          </div>
+        ) : files.length === 0 ? (
+          <div className="px-2.5 py-2 text-2xs text-faint">没有文件</div>
+        ) : (
+          files.map((f) => (
+            <button
+              key={f.path}
+              role="menuitem" tabIndex={-1}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] hover:bg-hover"
+              onClick={() => sendExisting(f.path)}
+              title={f.path}
+            >
+              <FileText className="h-4 w-4 shrink-0 text-faint" />
+              <span className="min-w-0 flex-1 truncate">{f.name}</span>
+              <span className="text-2xs text-faint">{fmtSize(f.size)}</span>
+            </button>
+          ))
+        )}
+      </div>
+    </Popover>
+  );
+  const fileField = (
+    <input
+      ref={fileInput}
+      type="file"
+      className="hidden"
+      onChange={(e) => {
+        const f = e.target.files?.[0];
+        e.target.value = "";
+        if (f) upload(f);
+      }}
+    />
+  );
+  const aiMenu = (
+    <Popover open={aiOpen} onClose={() => setAiOpen(false)} className={cx("bottom-full w-40", mobile ? "right-0" : "left-0")}>
+      <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>生成审批方案</button>
+      <button className="popover-action" role="menuitem" tabIndex={-1} disabled={aiPending} onClick={() => { setAiOpen(false); void reply(); }}>直接回复</button>
+    </Popover>
+  );
+  const aiIcon = busy === "draft" || busy === "reply" ? <Spinner className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />;
+  const textarea = (
+    <textarea
+      ref={ta}
+      rows={1}
+      value={text}
+      onChange={(e) => {
+        const v = e.target.value;
+        if (!v.trim()) draftIdRef.current = null;
+        setText(v);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          send();
+        }
+      }}
+      placeholder="回复骑手…"
+      aria-label="消息内容"
+      className={mobile
+        ? "block max-h-[160px] min-w-0 flex-1 resize-none bg-transparent py-[9px] text-[16px] leading-[22px] outline-none placeholder:text-faint focus-visible:outline-none"
+        : "block max-h-[200px] min-h-[44px] w-full resize-none bg-transparent px-3.5 pb-1.5 pt-3 text-[13.5px] leading-[21px] outline-none placeholder:text-faint focus-visible:outline-none"}
+    />
+  );
+  const pendingStatus = (
+    <div className={cx("flex min-w-0 items-center gap-1.5 text-2xs text-muted", mobile ? "px-4 pb-1" : "flex-1 px-2")} role="status">
+      {aiPending && <><Spinner className="h-3 w-3" />{status === "draft" ? "AI 正在生成方案" : "AI 正在回复"}</>}
+    </div>
+  );
+  const returnBar = onReturnToDraft && (
+    <div className={cx("flex items-center gap-2 text-2xs text-faint", mobile ? "px-4 pb-1.5" : "px-3.5 pt-2")}>
+      <span className="min-w-0 truncate">AI 草稿待审批</span>
+      <button type="button" className="shrink-0 rounded font-medium text-primary hover:underline" onClick={onReturnToDraft}>
+        返回审批
+      </button>
+    </div>
+  );
+
+  if (mobile) {
+    // 手机：左侧 + 附件（含表情），圆角输入框内嵌 AI，右侧 40px 圆形发送
+    return (
+      <div className={cx("chat-composer shrink-0 px-3", hidden && "hidden")}>
+        {returnBar}
+        {aiPending && pendingStatus}
+        <div className="flex items-end gap-1.5">
+          <div className="relative shrink-0">
+            <button className="icon-btn rounded-full text-fg" onClick={openAttach} aria-label="附件和表情" title="附件和表情" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy}>
+              {busy === "file" ? <Spinner /> : <PlusCircle className="h-6 w-6" strokeWidth={1.5} />}
+            </button>
+            {attachMenu("bottom-full left-0 mb-1")}
+            {fileField}
+          </div>
+          <div className="mb-0.5 flex min-h-10 min-w-0 flex-1 items-end rounded-[20px] border border-input-line bg-panel pl-3.5 pr-1 transition-colors focus-within:border-primary/40">
+            {textarea}
+            <div className="relative mb-[5px] shrink-0">
+              <button className="inline-flex h-[30px] items-center gap-1 rounded-full bg-primary-soft px-2.5 text-[13px] text-primary disabled:opacity-50"
+                onClick={() => setAiOpen((v) => !v)} disabled={!!busy} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 回复操作">
+                {aiIcon}AI
+              </button>
+              {aiMenu}
+            </div>
+          </div>
+          <button className="flex h-11 w-11 shrink-0 items-center justify-center disabled:cursor-not-allowed" onClick={send} disabled={!canSend} aria-label="发送">
+            <span className={cx("flex h-10 w-10 items-center justify-center rounded-full bg-fg text-panel transition-opacity", !canSend && "opacity-30")}>
+              {busy === "send" ? <Spinner className="h-4 w-4" /> : <ArrowUp className="h-5 w-5" />}
+            </span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={cx("chat-composer shrink-0 px-3 sm:px-6", hidden && "hidden")}>
       <div className="mx-auto max-w-[760px]">
         <div className="dock">
-          {onReturnToDraft && (
-            <div className="flex items-center gap-2 px-3 pt-2 text-2xs text-faint">
-              <span className="min-w-0 truncate">AI 草稿待审批</span>
-              <button type="button" className="shrink-0 rounded font-medium text-primary hover:underline" onClick={onReturnToDraft}>
-                返回审批
-              </button>
-            </div>
-          )}
-          <textarea
-            ref={ta}
-            rows={1}
-            value={text}
-            onChange={(e) => {
-              const v = e.target.value;
-              if (!v.trim()) draftIdRef.current = null;
-              setText(v);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                e.preventDefault();
-                send();
-              }
-            }}
-            placeholder="回复骑手…"
-            aria-label="消息内容"
-            className="block max-h-[200px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[14px] leading-relaxed outline-none placeholder:text-faint focus-visible:outline-none"
-          />
-          <div className="flex items-center gap-0.5 px-1.5 pb-1.5">
+          {returnBar}
+          {textarea}
+          <div className="flex items-center gap-0.5 px-2 pb-2 pt-0.5">
             <div className="relative">
-              <button className="icon-btn" onClick={() => setEmojiOpen(!emojiOpen)} aria-label="表情" title="表情" aria-expanded={emojiOpen} aria-haspopup="menu" disabled={!!busy}><Smile className="h-[18px] w-[18px]" /></button>
+              <button className="icon-btn h-7 w-7" onClick={openAttach} aria-label="附件" title="附件" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy}>
+                {busy === "file" ? <Spinner /> : <Paperclip className="h-4 w-4" />}
+              </button>
+              {attachMenu("bottom-10 left-0")}
+              {fileField}
+            </div>
+            <div className="relative">
+              <button className="icon-btn h-7 w-7" onClick={() => setEmojiOpen(!emojiOpen)} aria-label="表情" title="表情" aria-expanded={emojiOpen} aria-haspopup="menu" disabled={!!busy}><Smile className="h-4 w-4" /></button>
               <Popover open={emojiOpen} onClose={() => setEmojiOpen(false)} className="bottom-full left-0 flex gap-1 p-1">
-                {["🙂", "👍", "🙏", "✅", "📍", "👋"].map((emoji) => <button key={emoji} role="menuitem" tabIndex={-1} className="icon-btn" onClick={() => {
-                  const el = ta.current;
-                  const start = el?.selectionStart ?? text.length;
-                  setText(text.slice(0, start) + emoji + text.slice(el?.selectionEnd ?? start));
-                  setEmojiOpen(false);
-                  requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(start + emoji.length, start + emoji.length); });
-                }}>{emoji}</button>)}
+                {emojiButtons}
               </Popover>
             </div>
             <div className="relative">
-              <button className="icon-btn" onClick={openAttach} aria-label="附件" title="附件" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy}>
-                {busy === "file" ? <Spinner /> : <Paperclip className="h-[18px] w-[18px]" />}
+              <button className="inline-flex h-[26px] items-center gap-1.5 rounded-[7px] px-2 text-xs text-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50 aria-expanded:bg-hover"
+                onClick={() => setAiOpen((v) => !v)} disabled={!!busy} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 帮写">
+                {aiIcon}AI 帮写
               </button>
-              <Popover open={attachOpen} onClose={() => setAttachOpen(false)} className="bottom-10 left-0 w-72">
-                <button
-                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-[13px] hover:bg-hover"
-                  role="menuitem" tabIndex={-1}
-                  onClick={() => { setAttachOpen(false); fileInput.current?.click(); }}
-                >
-                  <Upload className="h-4 w-4 text-muted" />
-                  上传本地文件
-                </button>
-                <div className="label px-2.5 pb-1 pt-2">资料库</div>
-                <div className="max-h-56 overflow-y-auto">
-                  {files === null ? (
-                    <div className="flex justify-center p-3 text-muted">
-                      <Spinner />
-                    </div>
-                  ) : files.length === 0 ? (
-                    <div className="px-2.5 py-2 text-2xs text-faint">没有文件</div>
-                  ) : (
-                    files.map((f) => (
-                      <button
-                        key={f.path}
-                        role="menuitem" tabIndex={-1}
-                        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] hover:bg-hover"
-                        onClick={() => sendExisting(f.path)}
-                        title={f.path}
-                      >
-                        <FileText className="h-4 w-4 shrink-0 text-faint" />
-                        <span className="min-w-0 flex-1 truncate">{f.name}</span>
-                        <span className="text-2xs text-faint">{fmtSize(f.size)}</span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </Popover>
-              <input
-                ref={fileInput}
-                type="file"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  e.target.value = "";
-                  if (f) upload(f);
-                }}
-              />
+              {aiMenu}
             </div>
-            <div className="relative">
-              <button className="btn-ghost" onClick={() => setAiOpen((v) => !v)} disabled={!!busy} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 回复操作">
-                {busy === "draft" || busy === "reply" ? <Spinner /> : <Sparkles className="h-4 w-4" />}
-                AI <ChevronDown className="h-3 w-3" />
-              </button>
-              <Popover open={aiOpen} onClose={() => setAiOpen(false)} className="bottom-full left-0 w-40">
-                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>生成审批方案</button>
-                <button className="popover-action" role="menuitem" tabIndex={-1} disabled={aiPending} onClick={() => { setAiOpen(false); void reply(); }}>直接回复</button>
-              </Popover>
-            </div>
-            <div className="flex flex-1 items-center gap-1.5 px-2 text-2xs text-muted" role="status">
-              {aiPending && <><Spinner className="h-3 w-3" />{status === "draft" ? "AI 正在生成方案" : "AI 正在回复"}</>}
-            </div>
+            {pendingStatus}
+            <span className="mr-2.5 hidden whitespace-nowrap text-[11px] text-faint md:inline" aria-hidden>↵ 发送 · ⇧↵ 换行</span>
             <button
-              className="btn-primary"
+              className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-fg text-panel transition-opacity hover:bg-fg/85 disabled:cursor-not-allowed disabled:opacity-35"
               title="Enter 发送 · Shift+Enter 换行"
               onClick={send}
-              disabled={!text.trim() || !!busy}
+              disabled={!canSend}
               aria-label="发送"
             >
-              {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <SendHorizontal className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">发送 (↵)</span>
+              {busy === "send" ? <Spinner className="h-3.5 w-3.5" /> : <ArrowUp className="h-4 w-4" />}
             </button>
           </div>
         </div>
