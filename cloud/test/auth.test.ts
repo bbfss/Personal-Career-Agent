@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
-import migration from '../migrations/0001_init.sql?raw'
+import mig01 from '../migrations/0001_init.sql?raw'
+import mig02 from '../migrations/0002_audit_columns.sql?raw'
+const migration = mig01 + '\n' + mig02
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { CapturingMailer } from '../src/mailer'

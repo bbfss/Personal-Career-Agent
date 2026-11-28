@@ -57,8 +57,6 @@ CREATE TABLE IF NOT EXISTS login_transactions (
   app_code_challenge TEXT,
   app_state TEXT,
   browser_binding_hash TEXT,
-  link_session_id TEXT,
-  link_token_hash TEXT,
   expires_at INTEGER NOT NULL,
   consumed_at INTEGER,
   created_at INTEGER NOT NULL
@@ -147,9 +145,6 @@ CREATE TABLE IF NOT EXISTS enroll_requests (
   head_hash TEXT NOT NULL,
   approver_public_key TEXT,
   challenge_nonce TEXT,
-  join_mac TEXT,
-  poll_token_hash TEXT,
-  claimed_at INTEGER,
   status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
   expires_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL,

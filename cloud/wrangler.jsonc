@@ -2,11 +2,20 @@
   "name": "pca-control-plane",
   "main": "src/index.ts",
   "compatibility_date": "2025-10-01",
+  "workers_dev": false,
+  "routes": [
+    { "pattern": "careeragent.bbfss.net", "custom_domain": true },
+  ],
+  "assets": {
+    "directory": "../web/dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"],
+  },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "pca-control-plane",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "8a832501-fd75-41a9-a710-6032bfdaeee7",
     },
   ],
   "durable_objects": {

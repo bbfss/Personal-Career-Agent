@@ -1,6 +1,8 @@
 import { it, expect } from 'vitest'
 import vectors from '../../protocol/phase3/vectors.json'
-import migration from '../migrations/0001_init.sql?raw'
+import mig01 from '../migrations/0001_init.sql?raw'
+import mig02 from '../migrations/0002_audit_columns.sql?raw'
+const migration = mig01 + '\n' + mig02
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { MemoryRoomHub } from '../src/hub'
@@ -377,7 +379,6 @@ it('redirects browser HTML OAuth callbacks back to /#/account on success and /?a
 
 it('rejects duplicate active Fleet members, expired approved claims, and applies 0002 forward migration', async () => {
   const { jcsDumps } = await import('../../web/src/core/cp-types')
-  const { default: mig02 } = await import('../migrations/0002_audit_columns.sql?raw')
   let clock = v.genesis_entry.ts
   const db = sqliteDb(new DatabaseSync(':memory:'), migration)
   const key = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
@@ -460,19 +461,18 @@ it('rejects duplicate active Fleet members, expired approved claims, and applies
   expect(lateClaim.status).toBe(400)
   expect((await lateClaim.json<{ error: string }>()).error).toBe('expired_token')
 
-  // Forward migration 0002_audit_columns.sql cleanly upgrades a legacy 0001 DB missing the 5 columns
-  const legacySql = migration
-    .replace(/\s+link_session_id TEXT,\n/, '\n')
-    .replace(/\s+link_token_hash TEXT,\n/, '\n')
-    .replace(/\s+join_mac TEXT,\n/, '\n')
-    .replace(/\s+poll_token_hash TEXT,\n/, '\n')
-    .replace(/\s+claimed_at INTEGER,\n/, '\n')
-  const legacyDb = new DatabaseSync(':memory:')
-  legacyDb.exec(legacySql)
-  legacyDb.exec(mig02)
-  const cols = legacyDb
+  // Sequential migrations 0001_init.sql -> 0002_audit_columns.sql apply cleanly on a fresh D1 DB
+  const freshDb = new DatabaseSync(':memory:')
+  freshDb.exec(mig01)
+  freshDb.exec(mig02)
+  const cols = freshDb
     .prepare('PRAGMA table_info(enroll_requests)')
     .all()
     .map((r: Record<string, unknown>) => r.name)
   expect(cols).toEqual(expect.arrayContaining(['join_mac', 'poll_token_hash', 'claimed_at']))
+  const txCols = freshDb
+    .prepare('PRAGMA table_info(login_transactions)')
+    .all()
+    .map((r: Record<string, unknown>) => r.name)
+  expect(txCols).toEqual(expect.arrayContaining(['link_session_id', 'link_token_hash']))
 })
