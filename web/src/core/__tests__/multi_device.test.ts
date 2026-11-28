@@ -315,10 +315,20 @@ describe("scoped data", () => {
     host.events.emit({ type: "handoff", contact_id: "r001" });
     expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({ target: { device: "host-a", id: "r001" }, contactId: "r001" }));
 
-    // Loopback swaps from host-a to host-b
+    // Before SSE onError even fires, an in-flight write sends X-Target-Device-Id and immediately triggers mismatch on HTTP 421
+    let sentHeader: string | undefined;
+    transport.mockImplementation((url, init) => {
+      if (url === "/api/env/info") return Promise.resolve(json(info(hostId)));
+      if (url === "/api/contacts/r001/messages") {
+        sentHeader = (init?.headers as Record<string, string> | undefined)?.["X-Target-Device-Id"];
+        if (sentHeader !== hostId) return Promise.resolve(json({ detail: "目标设备身份不匹配" }, 421));
+        return Promise.resolve(json({ id: "m1", contact_id: "r001" }));
+      }
+      return normal(url, init);
+    });
     hostId = "host-b";
-    streams.get("/api/events")!.onError();
-    await vi.advanceTimersByTimeAsync(1000);
+    await expect(host.client.send("r001", "draft before sse error")).rejects.toThrow("目标设备身份不匹配");
+    expect(sentHeader).toBe("host-a");
     expect(host.status.phase).toBe("mismatch");
     await expect(host.client.send("r001", "draft from A")).rejects.toThrow("设备未连接");
     // No auto-retry loop after mismatch
@@ -335,6 +345,14 @@ describe("scoped data", () => {
     // Old notification target ("host-a") no longer normalizes to "local" (won't open host-b's r001)
     expect(normalizeDeviceKey("host-a")).toBe("host-a");
     expect(normalizeDeviceKey("host-b")).toBe("local");
+    // Subsequent requests now carry the new host-b X-Target-Device-Id
+    await host.client.send("r001", "fresh message for B");
+    expect(sentHeader).toBe("host-b");
+    // Reconnect probe after SSE disconnect also catches host-b -> host-c swap
+    hostId = "host-c";
+    streams.get("/api/events")!.onError();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(host.status.phase).toBe("mismatch");
     stop();
   });
   it("refuses legacy 404 session fallback on loopback routes with Bearer and falls through to non-loopback route", async () => {

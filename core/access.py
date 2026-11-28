@@ -216,6 +216,10 @@ def authorize(request: Request):
     if re.fullmatch(r"/api/channels/[^/]+/webhook", path):
         return
     access = request.app.state.pca.access
+    # 客户端声明期望的目标设备 ID 时，先核验再鉴权与放行：避免本机回环换机瞬间旧会话请求误落到新设备。
+    target_device = request.headers.get("x-target-device-id")
+    if target_device and target_device != access.device_id:
+        raise HTTPException(421, "目标设备身份不匹配")
     ticket_route = method == "POST" and path in {"/api/auth/ticket", "/api/auth/media"}
     if method == "GET" and path == "/api/events" and "ticket" in request.query_params:
         sid, level = access.authenticate(request.query_params["ticket"], ticket=True)

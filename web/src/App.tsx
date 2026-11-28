@@ -1,4 +1,4 @@
-import { Component, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Component, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 import {
   countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isMock, normalizeDeviceKey, parseHash, retryDevice, setTab, startAttention, startDevices,
@@ -28,12 +28,25 @@ const sameRoute = (a: Route, b: Route) => a.device === b.device && a.page === b.
 function useRoute() {
   const [r, setR] = useState(readRoute);
   useConnections();
-  const hostId = getHostConn().info?.device_id;
+  const host = getHostConn();
+  const hostId = host.info?.device_id;
+  const hostIdentity = host.identityKey;
+  const lastHostIdentity = useRef(hostIdentity);
   useEffect(() => {
     const on = () => setR((prev) => { const next = readRoute(); return sameRoute(prev, next) ? prev : next; });
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
   }, []);
+  // 本机身份经确认切换后：清除旧设备的具体会话/条目路径，避免直接落到新设备的同名条目
+  useEffect(() => {
+    if (lastHostIdentity.current === hostIdentity) return;
+    lastHostIdentity.current = hostIdentity;
+    const cur = readRoute();
+    if (cur.device === "local" && cur.id) {
+      history.replaceState(null, "", formatHref(cur.page, undefined, "local"));
+      setR({ device: "local", page: cur.page });
+    }
+  }, [hostIdentity]);
   // 本机真实 ID 到达后：#/d/<本机ID>/… 静默改写为无前缀地址
   useEffect(() => {
     if (!hostId) return;
@@ -435,7 +448,10 @@ function DeviceBanner({ route }: { route: Route }) {
       <WifiOff className="h-3.5 w-3.5" aria-hidden />
       {text}
       {conn.isLocal && phase === "mismatch" && (
-        <button type="button" className="underline underline-offset-2" onClick={() => void retryDevice(conn.key)}>确认切换</button>
+        <button type="button" className="underline underline-offset-2" onClick={() => {
+          if (route.device === "local" && route.id) location.replace(formatHref(route.page, undefined, "local"));
+          void retryDevice(conn.key);
+        }}>确认切换</button>
       )}
       {!warn && (!single || phase === "unauthorized") && !(conn.isLocal && phase === "mismatch") && (
         <a className="underline underline-offset-2" href={href("environments")}>前往环境</a>

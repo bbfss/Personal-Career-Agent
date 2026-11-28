@@ -214,8 +214,9 @@ class Connection implements DeviceConn {
     this.status = { phase: this.enabled ? "connecting" : "disabled" };
     this.client = createApiClient({
       device: key, base: () => this.base, token: () => this.token, media: () => this.media.param(),
-      available: () => !this.retired && (this.verified || (this.isLocal && !this.token && !this.expectedId && this.status.phase === "connecting")),
-      generation: () => this.generation, onUnauthorized: () => this.fail("unauthorized"),
+      expectedDeviceId: () => this.isLocal ? this.expectedId : this.key,
+      available: () => !this.retired && (this.verified || (this.isLocal && !this.token && !this.expectedId && this.identityVersion === 0 && this.status.phase === "connecting")),
+      generation: () => this.generation, onUnauthorized: () => this.fail("unauthorized"), onMismatch: () => this.fail("mismatch"),
     });
     const gen = () => this.generation;
     this.convs = createDeviceConvStore(this.client, this.events, gen);
@@ -276,15 +277,20 @@ class Connection implements DeviceConn {
       } catch (e) {
         if (gen !== this.generation) return;
         if (e instanceof DeviceError && e.status === 401) this.fail("unauthorized");
+        else if (e instanceof DeviceError && e.status === 421) this.fail("mismatch");
         else this.mediaTimer = setTimeout(this.media.refresh, 60000);
       }
     },
   };
+  private authHeaders(token: string): Record<string, string> {
+    const targetId = this.isLocal ? this.expectedId : this.key;
+    return targetId ? { Authorization: `Bearer ${token}`, "X-Target-Device-Id": targetId } : { Authorization: `Bearer ${token}` };
+  }
   private authorized<T>(path: string) {
-    return call<T>(this.base, path, { method: "POST", headers: { Authorization: `Bearer ${this.token}` } });
+    return call<T>(this.base, path, { method: "POST", headers: this.authHeaders(this.token!) });
   }
   private async sessionScopes(route: DeviceRoute, token: string, gen: number): Promise<DeviceScope[]> {
-    const headers = { Authorization: `Bearer ${token}` };
+    const headers = this.authHeaders(token);
     try {
       return (await call<{ scopes: DeviceScope[] }>(route.url, "/api/auth/session", { headers })).scopes;
     } catch (e) {
@@ -300,7 +306,7 @@ class Connection implements DeviceConn {
     const scopes = await this.sessionScopes(route, token, gen);
     if (gen !== this.generation) return;
     const { ticket } = await call<{ ticket: string }>(route.url, "/api/auth/ticket", {
-      method: "POST", headers: { Authorization: `Bearer ${token}` },
+      method: "POST", headers: this.authHeaders(token),
     });
     return { ticket, scopes };
   }
@@ -340,6 +346,10 @@ class Connection implements DeviceConn {
         return { ticket: session?.ticket };
       } catch (e) {
         if (gen !== this.generation) return;
+        if (e instanceof DeviceError && e.status === 421) {
+          mismatch = true;
+          continue;
+        }
         if (e instanceof DeviceError && e.status === 401 && authenticating) {
           this.fail("unauthorized");
           return;
@@ -422,6 +432,7 @@ class Connection implements DeviceConn {
       }
     } catch (e) {
       if (gen !== this.generation) return;
+      if (e instanceof DeviceError && e.status === 421) return this.fail("mismatch");
       if (e instanceof DeviceError && (e.status === 401 || e.status === 426)) return this.fail("unauthorized");
     }
     await this.connect();

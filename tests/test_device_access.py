@@ -133,7 +133,12 @@ def test_auth_session_endpoint(clients):
     assert local.get(path, headers={"Authorization": ""}).status_code == 401
     assert local.get(path, headers={"Authorization": "Bearer invalid-token"}).status_code == 401
     assert local.get(path, headers={"Origin": ""}).json() == {"session_id": None, "scopes": ["read", "operate"]}
-    preflight = remote.options(path, headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"})
+    # X-Target-Device-Id 不匹配时直接返回 421，不触发回环放行或写入
+    real_id = local.get("/api/env/info").json()["device_id"]
+    assert local.get(path, headers={"X-Target-Device-Id": real_id}).status_code == 200
+    assert local.get(path, headers={"X-Target-Device-Id": "other-device"}).status_code == 421
+    assert local.post("/api/inbound", headers={"X-Target-Device-Id": "other-device"}, json={"name": "x", "text": "hi"}).status_code == 421
+    preflight = remote.options(path, headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization, x-target-device-id"})
     assert preflight.status_code == 200 and preflight.headers["access-control-allow-origin"] == "https://evil.example"
 
 

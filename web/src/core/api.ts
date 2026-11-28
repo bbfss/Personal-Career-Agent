@@ -115,9 +115,11 @@ export interface ClientOptions {
   base(): string;
   token?(): string | null;
   media?(): string | null;
+  expectedDeviceId?(): string | null;
   available?(): boolean;
   generation?(): number;
   onUnauthorized?(): void;
+  onMismatch?(): void;
 }
 
 export function createApiClient(options: ClientOptions) {
@@ -144,11 +146,15 @@ export function createApiClient(options: ClientOptions) {
     const publicInfo = path === "/api/env/info";
     if (!publicInfo && options.available && !options.available()) throw new ApiError(0, "设备未连接");
     const token = publicInfo ? null : options.token?.();
-    const init: RequestInit = { method, redirect: "error", headers: token ? { Authorization: `Bearer ${token}` } : {} };
+    const targetId = publicInfo ? null : options.expectedDeviceId?.();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (targetId) headers["X-Target-Device-Id"] = targetId;
+    const init: RequestInit = { method, redirect: "error", headers };
     if (typeof FormData !== "undefined" && body instanceof FormData) init.body = body;
     else if (body !== undefined) {
       init.body = JSON.stringify(body);
-      (init.headers as Record<string, string>)["Content-Type"] = "application/json";
+      headers["Content-Type"] = "application/json";
     }
     let res: Response;
     try {
@@ -167,6 +173,7 @@ export function createApiClient(options: ClientOptions) {
     }
     if (options.generation?.() !== generation) throw new ApiError(0, "连接已更改");
     if (!publicInfo && res.status === 401) options.onUnauthorized?.();
+    if (!publicInfo && res.status === 421) options.onMismatch?.();
     if (!res.ok) throw new ApiError(res.status, detailOf(data, `${res.status} ${res.statusText}`));
     return data as T;
   }
