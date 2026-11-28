@@ -81,7 +81,8 @@ describe("device routes", () => {
   });
   it("classifies routes and keeps the highest-priority entry for a URL", () => {
     for (const [kind, hosts] of Object.entries({
-      loopback: ["", "localhost", "127.0.0.1", "[::1]"], lan: ["10.1.2.3", "192.168.0.1", "172.16.0.1", "172.31.255.255", "169.254.0.1", "dev.local"],
+      loopback: ["", "localhost", "api.localhost", "127.0.0.1", "127.0.0.2", "127.255.255.254", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:127.0.0.2]", "0.0.0.0"],
+      lan: ["10.1.2.3", "192.168.0.1", "172.16.0.1", "172.31.255.255", "169.254.0.1", "dev.local"],
       tailscale: ["100.64.0.1", "100.127.255.255", "x.ts.net"], direct: ["172.32.0.1", "100.128.0.1", "10.example.org", "site.example"],
     })) for (const host of hosts) expect(inferRoute(host && "http://" + host).kind).toBe(kind);
     expect(routesOf(saved("b", { routes: [{ kind: "ssh", url: "https://b.local/", priority: 5 }, { kind: "connect", url: "https://other", priority: 1 }] })).map(r => r.kind)).toEqual(["connect", "ssh"]);
@@ -143,7 +144,7 @@ describe("supervisor", () => {
     platform().storage.set("device-self-tokens.v1", JSON.stringify({ "": "host-token" }));
     transport.mockImplementation((url, init) => {
       if (url === "https://b.local/api/auth/session") return Promise.resolve(json({}, 404));
-      if (url.endsWith("/auth/sessions")) return Promise.resolve(json([]));
+      if (url.endsWith("/auth/sessions")) return Promise.resolve(new Headers(init?.headers).get("Authorization") ? json([]) : json({}, 401));
       return normal(url, init);
     });
     await boot(saved("b"));
@@ -155,12 +156,12 @@ describe("supervisor", () => {
   });
   it("resumes with the last event cursor and reloads only the device asked to resync", async () => {
     await boot(saved("b"));
-    const first = streams.get("https://b.local/api/events?ticket=once-b")!;
+    const first = streams.get("https://b.local/api/events?ticket=once-b&target_device=b")!;
     first.onMessage(JSON.stringify({ epoch: "era", seq: 17, type: "conversation", contact_id: "r001" }));
     first.onError();
     expect(getConn("b")?.status.phase).toBe("offline");
     await vi.advanceTimersByTimeAsync(1000);
-    const next = streams.get("https://b.local/api/events?ticket=once-b&since=era%3A17")!;
+    const next = streams.get("https://b.local/api/events?ticket=once-b&target_device=b&since=era%3A17")!;
     transport.mockClear();
     next.onMessage(JSON.stringify({ type: "resync" }));
     await settle();
@@ -173,7 +174,7 @@ describe("supervisor", () => {
     });
     await boot(saved("b", { routes: [{ kind: "direct", url: "https://unreachable", priority: 0 }] }));
     expect(getConn("b")?.status.activeUrl).toBe("https://b.local");
-    streams.get("https://b.local/api/events?ticket=once-b")!.onError();
+    streams.get("https://b.local/api/events?ticket=once-b&target_device=b")!.onError();
     foreground();
     await settle();
     expect(getConn("b")?.status.phase).toBe("online");
@@ -189,10 +190,11 @@ describe("supervisor", () => {
     expect(transport).toHaveBeenCalledTimes(calls);
   });
   it("starts newly paired devices and retains exchange scopes for older self-token servers", async () => {
+    setPlatform({ ...platform(), origin: "https://host.local" });
     transport.mockImplementation((url, init) => {
       if (url.endsWith("/auth/pair")) return Promise.resolve(json({ token: "paired", scopes: ["read"] }));
       if (url === "/api/auth/session") return Promise.resolve(json({}, 404));
-      if (url === "/api/auth/sessions") return Promise.resolve(json([]));
+      if (url === "/api/auth/sessions") return Promise.resolve(new Headers(init?.headers).get("Authorization") ? json([]) : json({}, 401));
       return normal(url, init);
     });
     await consumePairingHash("#pair=abc", "https://host.local", "browser");
@@ -345,26 +347,43 @@ describe("scoped data", () => {
     // Old notification target ("host-a") no longer normalizes to "local" (won't open host-b's r001)
     expect(normalizeDeviceKey("host-a")).toBe("host-a");
     expect(normalizeDeviceKey("host-b")).toBe("local");
-    // Subsequent requests now carry the new host-b X-Target-Device-Id
+    // Subsequent requests now carry the new host-b X-Target-Device-Id, and local download/SSE URLs bind target_device
+    expect(new URL(host.client.exportUrl("r001"), "http://local").searchParams.get("target_device")).toBe("host-b");
+    expect(streams.has("/api/events?target_device=host-b")).toBe(true);
     await host.client.send("r001", "fresh message for B");
     expect(sentHeader).toBe("host-b");
     // Reconnect probe after SSE disconnect also catches host-b -> host-c swap
     hostId = "host-c";
-    streams.get("/api/events")!.onError();
+    streams.get("/api/events?target_device=host-b")!.onError();
     await vi.advanceTimersByTimeAsync(1000);
     expect(host.status.phase).toBe("mismatch");
     stop();
   });
-  it("refuses legacy 404 session fallback on loopback routes with Bearer and falls through to non-loopback route", async () => {
+  it("treats auth-stage 421 after matching env/info as mismatch without auto-retry", async () => {
     transport.mockImplementation((url, init) => {
-      if (url.endsWith("/api/auth/session")) return Promise.resolve(json({}, 404));
-      if (url.endsWith("/api/auth/sessions")) return Promise.resolve(json([]));
-      if (url.startsWith("http://127.0.0.1:8803/api/env/info")) return Promise.resolve(json(info("b")));
+      if (url === "https://b.local/api/auth/session") return Promise.resolve(json({ detail: "目标设备身份不匹配" }, 421));
       return normal(url, init);
     });
-    // Loopback-only legacy peer must fail closed (unauthorized) rather than silently elevating read-only over loopback
-    await boot(saved("b", { url: "http://127.0.0.1:8803", scopes: ["read"] }));
-    expect(getConn("b")?.status.phase).toBe("unauthorized");
+    await boot(saved("b"));
+    expect(getConn("b")?.status.phase).toBe("mismatch");
+    const calls = transport.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(transport).toHaveBeenCalledTimes(calls);
+  });
+  it("refuses legacy 404 session fallback on 127/8 loopback, IPv4-mapped IPv6, or unauthenticated sessions bypass, falling through to non-loopback route", async () => {
+    transport.mockImplementation((url, init) => {
+      if (url.endsWith("/api/auth/session")) return Promise.resolve(json({}, 404));
+      if (url === "https://b.local/api/auth/sessions") return Promise.resolve(new Headers(init?.headers).get("Authorization") ? json([]) : json({}, 401));
+      if (url.endsWith("/api/auth/sessions")) return Promise.resolve(json([])); // legacy server bypassing Bearer on loopback/alias
+      if (url.endsWith("/api/env/info") && !url.startsWith("/")) return Promise.resolve(json(info("b")));
+      return normal(url, init);
+    });
+    // Loopback-only legacy peer (including 127.0.0.2 & IPv4-mapped IPv6 & DNS alias bypassing Bearer) must fail closed
+    for (const badUrl of ["http://127.0.0.1:8803", "http://127.0.0.2:8803", "http://[::ffff:127.0.0.1]:8803", "http://alias.example:8803"]) {
+      resetDevicesForTest();
+      await boot(saved("b", { url: badUrl, scopes: ["read"] }));
+      expect(getConn("b")?.status.phase).toBe("unauthorized");
+    }
 
     // When a non-loopback route exists alongside loopback, supervisor falls through safely to the non-loopback route
     resetDevicesForTest();
@@ -372,28 +391,28 @@ describe("scoped data", () => {
     await boot(saved("b", {
       url: "https://b.local",
       scopes: ["read"],
-      routes: [{ kind: "loopback", url: "http://127.0.0.1:8803", priority: 0 }],
+      routes: [{ kind: "loopback", url: "http://127.0.0.2:8803", priority: 0 }],
     }));
     expect(getConn("b")?.status.phase).toBe("online");
     expect(getConn("b")?.status.activeUrl).toBe("https://b.local");
   });
-  it("attaches SSE ticket and since query params even when URLSearchParams.prototype.size is absent", async () => {
+  it("attaches SSE ticket, target_device and since query params even when URLSearchParams.prototype.size is absent", async () => {
     const desc = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, "size");
     Object.defineProperty(URLSearchParams.prototype, "size", { value: undefined, configurable: true });
     try {
       await boot(saved("b"));
-      const bStream = streams.get("https://b.local/api/events?ticket=once-b");
+      const bStream = streams.get("https://b.local/api/events?ticket=once-b&target_device=b");
       expect(bStream).toBeDefined();
       bStream!.onMessage(JSON.stringify({ type: "contact", contact_id: "r001", epoch: "era", seq: 42 }));
       bStream!.onError();
       await vi.advanceTimersByTimeAsync(1000);
-      expect(streams.has("https://b.local/api/events?ticket=once-b&since=era%3A42")).toBe(true);
+      expect(streams.has("https://b.local/api/events?ticket=once-b&target_device=b&since=era%3A42")).toBe(true);
 
-      const localStream = streams.get("/api/events")!;
+      const localStream = streams.get("/api/events?target_device=host-uuid")!;
       localStream.onMessage(JSON.stringify({ type: "contact", contact_id: "r001", epoch: "loc", seq: 7 }));
       localStream.onError();
       await vi.advanceTimersByTimeAsync(1000);
-      expect(streams.has("/api/events?since=loc%3A7")).toBe(true);
+      expect(streams.has("/api/events?target_device=host-uuid&since=loc%3A7")).toBe(true);
     } finally {
       if (desc) Object.defineProperty(URLSearchParams.prototype, "size", desc);
       else delete (URLSearchParams.prototype as unknown as Record<string, unknown>).size;

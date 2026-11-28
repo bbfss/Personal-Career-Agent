@@ -59,35 +59,36 @@ function useGroups() {
 }
 
 // 标注整理发现的知识 / 工具错误（第 4 类），未阅的进老板助理简报；各设备并行拉取后合并
-type ScopedAlert = BossAlert & Scope;
+type ScopedAlert = BossAlert & Scope & { identityKey: string };
 function useBossAlerts(enabled: DeviceConn[]) {
-  const [byDevice, setByDevice] = useState<Record<string, ScopedAlert[]>>({});
-  const sig = enabled.map((c) => `${c.key}:${c.generation}:${c.status.phase}`).join("|");
+  const [byIdentity, setByIdentity] = useState<Record<string, ScopedAlert[]>>({});
+  const sig = enabled.map((c) => `${c.identityKey}:${c.generation}:${c.status.phase}`).join("|");
   useEffect(() => {
     let stopped = false;
     const offs: (() => void)[] = [];
-    const timers = new Map<DeviceKey, ReturnType<typeof setTimeout>>();
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
     for (const c of enabled) {
+      const idKey = c.identityKey;
       const load = () => {
         if (c.status.phase !== "online") return;
         const gen = c.generation;
         c.client.bossAlerts().then((list) => {
           if (stopped || gen !== c.generation) return;
-          setByDevice((m) => ({ ...m, [c.key]: list.map((a) => ({ ...a, ...scopeOf(c, String(a.proposal_id)) })) }));
+          setByIdentity((m) => ({ ...m, [idKey]: list.map((a) => ({ ...a, ...scopeOf(c, String(a.proposal_id)), identityKey: idKey })) }));
         }).catch(() => { /* 告警加载失败不影响简报 */ });
       };
       const schedule = () => {
-        clearTimeout(timers.get(c.key));
-        timers.set(c.key, setTimeout(() => { timers.delete(c.key); load(); }, 150));
+        clearTimeout(timers.get(idKey));
+        timers.set(idKey, setTimeout(() => { timers.delete(idKey); load(); }, 150));
       };
       load();
       offs.push(c.events.onEvent((e) => { if (e.type === "boss_alert" || e.type === "dream") schedule(); }), c.events.onReconnect(schedule));
     }
     return () => { stopped = true; timers.forEach(clearTimeout); timers.clear(); offs.forEach((off) => off()); };
   }, [sig]); // eslint-disable-line react-hooks/exhaustive-deps
-  const alerts = useMemo(() => enabled.flatMap((c) => (byDevice[c.key] ?? []).map((a) => ({ ...a, deviceOnline: c.status.phase === "online" })))
-    .sort((a, b) => b.created_at - a.created_at), [byDevice, sig]); // eslint-disable-line react-hooks/exhaustive-deps
-  const ack = (a: ScopedAlert) => setByDevice((m) => ({ ...m, [a.device]: (m[a.device] ?? []).filter((x) => x.proposal_id !== a.proposal_id) }));
+  const alerts = useMemo(() => enabled.flatMap((c) => (byIdentity[c.identityKey] ?? []).map((a) => ({ ...a, deviceOnline: c.status.phase === "online" })))
+    .sort((a, b) => b.created_at - a.created_at), [byIdentity, sig]); // eslint-disable-line react-hooks/exhaustive-deps
+  const ack = (a: ScopedAlert) => setByIdentity((m) => ({ ...m, [a.identityKey]: (m[a.identityKey] ?? []).filter((x) => x.proposal_id !== a.proposal_id) }));
   return { alerts, ack };
 }
 
@@ -336,18 +337,19 @@ function Board({ enabled, agents, staff, multi }: { enabled: DeviceConn[]; agent
   const [q, setQ] = useState("");
   const pull = (c: DeviceConn) => {
     const gen = c.generation;
+    const idKey = c.identityKey;
     c.client.board()
-      .then((d) => { if (gen === c.generation) setBoards((m) => ({ ...m, [c.key]: { data: d } })); })
-      .catch((e) => { if (gen === c.generation) setBoards((m) => ({ ...m, [c.key]: { data: m[c.key]?.data, error: errText(e) } })); });
+      .then((d) => { if (gen === c.generation) setBoards((m) => ({ ...m, [idKey]: { data: d } })); })
+      .catch((e) => { if (gen === c.generation) setBoards((m) => ({ ...m, [idKey]: { data: m[idKey]?.data, error: errText(e) } })); });
   };
   // 每台在线设备各自拉取，只在该设备会话列表变化或重连后刷新；单台失败不影响其他设备
   useEffect(() => {
     for (const c of enabled) {
       if (c.status.phase !== "online") continue;
       const convs = byDevice[c.key]?.convs;
-      const prev = fetched.current.get(c.key);
+      const prev = fetched.current.get(c.identityKey);
       if (prev && prev.convs === convs && prev.gen === c.generation) continue;
-      fetched.current.set(c.key, { convs, gen: c.generation });
+      fetched.current.set(c.identityKey, { convs, gen: c.generation });
       pull(c);
     }
   }, [enabled, byDevice]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -359,7 +361,7 @@ function Board({ enabled, agents, staff, multi }: { enabled: DeviceConn[]; agent
     const failed: { conn: DeviceConn; error: string }[] = [];
     let loaded = false;
     for (const c of enabled) {
-      const slot = boards[c.key];
+      const slot = boards[c.identityKey];
       if (slot?.error) failed.push({ conn: c, error: slot.error });
       if (!slot?.data) continue;
       loaded = true;

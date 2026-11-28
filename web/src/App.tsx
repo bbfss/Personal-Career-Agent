@@ -494,6 +494,7 @@ export default function App() {
 
   const unknownDevice = route.device !== "local" && !routeConn?.enabled;
   const device = route.device;
+  const scopeKey = routeConn?.identityKey ?? device;
 
   return (
     <div className="app-shell">
@@ -521,26 +522,26 @@ export default function App() {
                     </div>
                   }
                 >
-                  {route.page === "boss" && <Boss key={device} routeId={route.id} agents={scopedAgents} />}
+                  {route.page === "boss" && <Boss key={scopeKey} routeId={route.id} agents={scopedAgents} />}
                   {route.page === "inbox" && <Inbox routeId={route.id} agents={hostAgents} desktopFilters={!collapsed} />}
-                  {route.page === "contacts" && <Contacts key={device} routeId={route.id} agents={scopedAgents} />}
-                  {route.page === "jobs" && <Jobs key={device} routeId={route.id} />}
-                  {route.page === "wiki" && <Wiki key={device} routeId={route.id} />}
-                  {route.page === "skills" && <Skills key={device} routeId={route.id} />}
-                  {route.page === "personas" && <Personas key={device} routeId={route.id} />}
+                  {route.page === "contacts" && <Contacts key={scopeKey} routeId={route.id} agents={scopedAgents} />}
+                  {route.page === "jobs" && <Jobs key={scopeKey} routeId={route.id} />}
+                  {route.page === "wiki" && <Wiki key={scopeKey} routeId={route.id} />}
+                  {route.page === "skills" && <Skills key={scopeKey} routeId={route.id} />}
+                  {route.page === "personas" && <Personas key={scopeKey} routeId={route.id} />}
                   {route.page === "progress" && <Progress />}
-                  {route.page === "agents" && <Agents key={route.id ? device : "list"} routeId={route.id} agents={scopedAgents} error={scopedAgentError} refresh={scopedAgentRefresh} />}
+                  {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} agents={scopedAgents} error={scopedAgentError} refresh={scopedAgentRefresh} />}
                   {isSettingsPage(route.page) && (
                     <SettingsLayout page={route.page} device={device} collapsed={collapsed}>
                       {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
-                        <Tools key={device} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
+                        <Tools key={scopeKey} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                       )}
                       {route.page === "settings" && <Settings />}
                       {route.page === "environments" && <Environments />}
-                      {route.page === "sharing" && <Sharing key={device} />}
-                      {route.page === "models" && <Models key={device} tab="chat" routeId={route.id} />}
-                      {route.page === "embeddings" && <Models key={device} tab="embeddings" routeId={route.id} />}
-                      {route.page === "dreaming" && <Models key={device} tab="dreaming" routeId={route.id} />}
+                      {route.page === "sharing" && <Sharing key={scopeKey} />}
+                      {route.page === "models" && <Models key={scopeKey} tab="chat" routeId={route.id} />}
+                      {route.page === "embeddings" && <Models key={scopeKey} tab="embeddings" routeId={route.id} />}
+                      {route.page === "dreaming" && <Models key={scopeKey} tab="dreaming" routeId={route.id} />}
                     </SettingsLayout>
                   )}
                 </Suspense>

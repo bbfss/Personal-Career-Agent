@@ -130,9 +130,12 @@ export function createApiClient(options: ClientOptions) {
     const parsed = new URL(path, "http://local.invalid");
     const allowed = parsed.origin === "http://local.invalid" &&
       /^(?:\/api\/files\/.+|\/api\/contacts\/[^/]+\/export|\/api\/annotations\/export\.jsonl)$/.test(parsed.pathname);
-    const ticket = allowed && options.media?.();
-    if (!ticket) return url;
-    parsed.searchParams.set("media", ticket);
+    if (!allowed) return url;
+    const ticket = options.media?.();
+    const targetId = options.expectedDeviceId?.();
+    if (!ticket && !targetId) return url;
+    if (ticket) parsed.searchParams.set("media", ticket);
+    if (targetId) parsed.searchParams.set("target_device", targetId);
     return base() + parsed.pathname + parsed.search + parsed.hash;
   }
   async function req<T>(method: string, path: string, body?: unknown): Promise<T> {

@@ -224,6 +224,10 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   const exportUrl = client.exportUrl(id);
   const triggerExport = (event: React.MouseEvent) => {
     setStatusOpen(false);
+    if (blocked) {
+      event.preventDefault();
+      return;
+    }
     const download = platform().download;
     if (download) {
       event.preventDefault();
@@ -333,7 +337,11 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
                 setMuted(!muted);
                 setStatusOpen(false);
               }}>{muted ? <BellOff className="h-4 w-4" aria-hidden /> : <Bell className="h-4 w-4" aria-hidden />}{muted ? "取消静音" : "静音会话"}</button>
-              <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
+              {blocked ? (
+                <button className="popover-action opacity-50" role="menuitem" tabIndex={-1} disabled><Download className="h-4 w-4" aria-hidden />导出会话</button>
+              ) : (
+                <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
+              )}
             </Popover>
           </div>
           <button ref={profileToggle} className="icon-btn shrink-0" onClick={() => setProfileOpen(!profileOpen)}

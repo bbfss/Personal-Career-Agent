@@ -124,13 +124,27 @@ async function exchange(base: string, code: string, label: string) {
   });
 }
 
+function isLoopbackHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host.endsWith(".localhost") || host === "::1" || host === "0:0:0:0:0:0:0:1" || host === "::" || host === "0.0.0.0") return true;
+  if (/^\d+(?:\.\d+){3}$/.test(host)) {
+    const octets = host.split(".").map(Number);
+    return octets.every(n => n >= 0 && n <= 255) && octets[0] === 127;
+  }
+  // IPv4-mapped IPv6（点分十进制与 WHATWG URL 归一化后的十六进制形式，均覆盖 127.0.0.0/8）
+  if (/^::ffff:127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host)) {
+    return host.slice(7).split(".").map(Number).every(n => n >= 0 && n <= 255);
+  }
+  return /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host);
+}
+
 export function inferRoute(url: string): DeviceRoute {
   const base = norm(url);
   let host = base;
   try { host = new URL(base.includes("://") ? base : "http://" + base).hostname; } catch { /* bare IPv6 */ }
   const [a, b] = /^\d+(?:\.\d+){3}$/.test(host) ? host.split(".").map(Number) : [];
   let kind: RouteKind = "direct";
-  if (!base || ["localhost", "127.0.0.1", "::1", "[::1]"].includes(host)) kind = "loopback";
+  if (!base || isLoopbackHost(host)) kind = "loopback";
   else if (host.endsWith(".ts.net") || (a === 100 && b >= 64 && b <= 127)) kind = "tailscale";
   else if (host.endsWith(".local") || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)) kind = "lan";
   return { kind, url: base };
@@ -143,8 +157,10 @@ export function routesOf(d: SavedDevice): DeviceRoute[] {
     .filter(r => { if (seen.has(r.url)) return false; seen.add(r.url); return true; });
 }
 function isLoopbackEndpoint(url: string): boolean {
-  const effective = norm(url) || norm(platform().origin ?? "");
-  return !!effective && inferRoute(effective).kind === "loopback";
+  const base = norm(url);
+  if (base) return inferRoute(base).kind === "loopback";
+  const origin = norm(platform().origin ?? "");
+  return !origin || inferRoute(origin).kind === "loopback";
 }
 export interface DeviceConn {
   readonly key: DeviceKey;
@@ -298,6 +314,17 @@ class Connection implements DeviceConn {
       if (isLoopbackEndpoint(route.url)) {
         throw new DeviceError(426, "回环地址上的旧版服务端不支持显式凭据鉴权，请升级服务端或改用非回环地址");
       }
+      // 核验旧版服务端在该路线上确实会执行 Bearer 鉴权（防止自定义主机名映射到回环时跳过鉴权）
+      let enforced = false;
+      try {
+        await call(route.url, "/api/auth/sessions");
+      } catch (probeErr) {
+        if (probeErr instanceof DeviceError && probeErr.status === 401) enforced = true;
+        else throw probeErr;
+      }
+      if (!enforced) {
+        throw new DeviceError(426, "旧版服务端在该路线未启用 Bearer 鉴权，无法确认会话权限");
+      }
       await call(route.url, "/api/auth/sessions", { headers });
       return this.storedScopes() ?? defaultScopes;
     }
@@ -311,18 +338,18 @@ class Connection implements DeviceConn {
     return { ticket, scopes };
   }
   private async selectRoute(gen: number) {
-    let mismatch = false, matched = false, legacyLoopback = false;
+    let sawMismatch = false, sawReachable = false, legacyLoopback = false;
     const routes = this.saved ? routesOf(this.saved) : [inferRoute(localBase())];
     for (const route of routes) {
       const started = Date.now();
-      let authenticating = false;
+      let authenticating = false, matchedThisRoute = false;
       try {
         const info = await envInfo(route.url);
         if (gen !== this.generation) return;
         if (!info?.device_id) continue;
-        if (!this.isLocal && info.device_id !== this.key) { mismatch = true; continue; }
-        if (this.isLocal && this.expectedId && info.device_id !== this.expectedId) { mismatch = true; continue; }
-        matched = true;
+        if (!this.isLocal && info.device_id !== this.key) { sawMismatch = true; continue; }
+        if (this.isLocal && this.expectedId && info.device_id !== this.expectedId) { sawMismatch = true; continue; }
+        matchedThisRoute = true;
         const latencyMs = Date.now() - started;
         if (this.isLocal) {
           this.expectedId ??= info.device_id;
@@ -347,7 +374,7 @@ class Connection implements DeviceConn {
       } catch (e) {
         if (gen !== this.generation) return;
         if (e instanceof DeviceError && e.status === 421) {
-          mismatch = true;
+          sawMismatch = true;
           continue;
         }
         if (e instanceof DeviceError && e.status === 401 && authenticating) {
@@ -358,9 +385,10 @@ class Connection implements DeviceConn {
           legacyLoopback = true;
           continue;
         }
+        if (matchedThisRoute) sawReachable = true;
       }
     }
-    this.fail(!matched && mismatch ? "mismatch" : legacyLoopback ? "unauthorized" : "offline");
+    this.fail(sawMismatch && !sawReachable ? "mismatch" : legacyLoopback && !sawReachable ? "unauthorized" : "offline");
   }
   async connect() {
     if (this.retired || !this.enabled) return;
@@ -376,6 +404,8 @@ class Connection implements DeviceConn {
       if (!route || gen !== this.generation) return;
       const params = new URLSearchParams();
       if (route.ticket) params.set("ticket", route.ticket);
+      const targetId = this.isLocal ? this.expectedId : this.key;
+      if (targetId) params.set("target_device", targetId);
       if (this.cursor) params.set("since", this.cursor);
       const qs = params.toString();
       changed();

@@ -167,8 +167,9 @@ function DeviceMenu({ device }: { device: SavedDevice }) {
 /** 设备行的直接操作：查看会话，离线或异常时重试 */
 function DeviceActions({ id, enabled, status }: { id: DeviceKey; enabled: boolean; status?: DeviceStatus }) {
   if (!enabled) return null;
+  const actionLabel = id === "local" && status?.phase === "mismatch" ? "确认切换" : "重试";
   return <>
-    {isTroubled(status) && <button className="text-action" onClick={() => void retryDevice(id)}><RefreshCw className="h-3.5 w-3.5" />重试</button>}
+    {isTroubled(status) && <button className="text-action" onClick={() => void retryDevice(id)}><RefreshCw className="h-3.5 w-3.5" />{actionLabel}</button>}
     <button className="icon-btn h-7 w-7" aria-label="查看会话" title="查看会话" onClick={() => viewConversations(id)}><MessagesSquare className="h-4 w-4" /></button>
   </>;
 }
@@ -249,8 +250,8 @@ const WIRE: Record<WireState, { cls: string; width: number; dash?: string; pill:
   refused: { cls: "text-danger/80", width: 1, dash: "4 4", pill: "border-dashed border-danger/60 text-danger" },
   off: { cls: "text-muted/40", width: 1, dash: "4 4", pill: "border-dashed" },
 };
-function wireState(d: SavedDevice, st?: DeviceStatus): WireState {
-  if (!d.enabled) return "off";
+function wireState(enabled: boolean, st?: DeviceStatus): WireState {
+  if (!enabled) return "off";
   switch (st?.phase) {
     case "online": return "in-use";
     case "unauthorized": case "mismatch": return "refused";
@@ -287,7 +288,7 @@ function FleetMap({ local, devices, statuses, selected, onSelect }: {
       <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${ox}px,0) scale(${scale})`, width: content }}>
         <svg className="pointer-events-none absolute left-0 top-0 overflow-visible" width={content} height={height} aria-hidden>
           {rows.map((r, i) => {
-            const st: WireState = r.local ? "in-use" : wireState(r.d, statuses[r.id]);
+            const st: WireState = wireState(r.local ? true : r.d.enabled, statuses[r.id]);
             const x1 = NODE_W, y1 = clientY + NODE_H / 2, x2 = NODE_W + COL_GAP, y2 = colY(i) + NODE_H / 2, mx = (x1 + x2) / 2;
             return <path key={r.id} d={`M${x1} ${y1}C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`} fill="none" stroke="currentColor"
               className={WIRE[st].cls} strokeWidth={WIRE[st].width} strokeDasharray={WIRE[st].dash} />;
@@ -295,7 +296,7 @@ function FleetMap({ local, devices, statuses, selected, onSelect }: {
         </svg>
         {/* 路线标签：放在连线中段 */}
         {rows.map((r, i) => {
-          const st: WireState = r.local ? "in-use" : wireState(r.d, statuses[r.id]);
+          const st: WireState = wireState(r.local ? true : r.d.enabled, statuses[r.id]);
           const label = r.local ? "本机" : routeText(r.d.url, statuses[r.id]);
           const y = (clientY + NODE_H / 2 + colY(i) + NODE_H / 2) / 2;
           return <span key={r.id} className={cx("absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 text-muted", WIRE[st].pill)}
@@ -307,18 +308,21 @@ function FleetMap({ local, devices, statuses, selected, onSelect }: {
           <div className="min-w-0"><p className="truncate text-sm font-medium">这台客户端</p><p className="truncate text-2xs text-muted">{local.name}</p></div>
         </div>
         {rows.map((r, i) => {
-          const st = r.local ? undefined : statuses[r.id];
+          const st = statuses[r.id];
           const dim = !r.local && !r.d.enabled;
+          const localBad = r.local && (st?.phase === "unauthorized" || st?.phase === "mismatch");
           return (
             <button key={r.id} type="button" onClick={() => onSelect(selected === r.id ? null : r.id)} aria-pressed={selected === r.id}
               className={cx("absolute flex items-center gap-2.5 rounded-lg border bg-panel px-3 text-left shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-colors hover:bg-hover",
                 selected === r.id ? "border-primary ring-2 ring-primary/20" : "border-line",
-                !r.local && st?.phase === "offline" && "border-dashed")}
+                st?.phase === "offline" && "border-dashed")}
               style={{ left: NODE_W + COL_GAP, top: colY(i), width: NODE_W, height: NODE_H }}>
               <span className={cx("text-muted", dim && "opacity-60")}>{r.local ? <Laptop className="h-4 w-4" /> : isPrivateHost(safeHost(r.d.url)) ? <Monitor className="h-4 w-4" /> : <Server className="h-4 w-4" />}</span>
               <span className={cx("min-w-0 flex-1", dim && "opacity-60")}>
                 <span className="block truncate text-sm font-medium">{r.name}</span>
-                <span className="block truncate text-2xs text-muted">{r.local ? "本机" : st?.phase === "online" ? `已连接 · ${st.latencyMs} ms` : PHASE_TEXT[r.d.enabled ? st?.phase ?? "connecting" : "disabled"]}</span>
+                <span className={cx("block truncate text-2xs", localBad ? "text-danger" : "text-muted")}>
+                  {r.local ? (st?.phase === "online" ? "本机" : PHASE_TEXT[st?.phase ?? "connecting"]) : st?.phase === "online" ? `已连接 · ${st.latencyMs} ms` : PHASE_TEXT[r.d.enabled ? st?.phase ?? "connecting" : "disabled"]}
+                </span>
               </span>
             </button>
           );
