@@ -231,3 +231,11 @@ def test_eventsource_resume_live_revoke_and_resync(app, monkeypatch):
             assert json.loads(next(lines).removeprefix("data: "))["type"] == "resync"
         assert client.get("/api/events", params={"token": session["token"]},
                           headers={"Forwarded": "for=client"}).status_code == 401
+
+
+def test_pairing_defaults_to_operate(clients):
+    local, remote = clients
+    code = local.post("/api/auth/pairings").json()
+    assert code["scopes"] == ["read", "operate"]
+    session = pair(remote, code["code"]).json()
+    assert session["scopes"] == ["read", "operate"]

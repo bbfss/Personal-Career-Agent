@@ -32,7 +32,7 @@
    | 设备端接口 | 权限 | 请求和结果 |
    |---|---|---|
    | `GET /api/env/info` | 公开 | 返回 `device_id`（UUID）、`name`、`public_key`（Ed25519 原始公钥的 Base64）、`version`、`capabilities` 和本次启动的 `epoch`。 |
-   | `POST /api/auth/pairings` | operate | 提交 `{"scopes":["read"]}` 或 `{"scopes":["operate"]}`。返回一次性 `code`、授权范围和 `expires_at`，有效期 10 分钟。 |
+   | `POST /api/auth/pairings` | operate | 默认（空请求体）授予 operate；仅显式提交 `{"scopes":["read"]}` 时为只读。返回一次性 `code`、授权范围和 `expires_at`，有效期 10 分钟。 |
    | `POST /api/auth/pair` | 有效配对码 | 提交 `code`、`client_label`，可选 `scopes` 收窄授权。成功时消费短码，返回 `session_id`、`scopes` 和一次显示的 `token`。 |
    | `GET /api/auth/sessions` | read | 列出有效会话的 ID、名称、权限、创建和最后使用时间。 |
    | `DELETE /api/auth/sessions/{id}` | operate | 吊销会话及其未使用的票据，成功返回 204。 |

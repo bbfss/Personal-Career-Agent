@@ -28,7 +28,8 @@ router = APIRouter()
 
 
 class Pairing(BaseModel):
-    scopes: list[Scope] = Field(min_length=1)
+    # 默认配对即授予可操作权限；只读仅在显式指定时使用。
+    scopes: list[Scope] = Field(default_factory=lambda: ["operate"], min_length=1)
 
 
 class Exchange(BaseModel):
@@ -208,8 +209,8 @@ def info(request: Request):
 
 
 @router.post("/api/auth/pairings")
-def create_pairing(body: Pairing, request: Request):
-    return request.app.state.pca.access.create_pairing(body)
+def create_pairing(request: Request, body: Pairing | None = None):
+    return request.app.state.pca.access.create_pairing(body or Pairing())
 
 
 @router.post("/api/auth/pair")
