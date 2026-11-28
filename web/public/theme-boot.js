@@ -145,7 +145,10 @@
     r.style.setProperty("--app", row[4]);
     var meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute("content", row[5]);
-    var isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+    var isMac =
+      /Mac/i.test(navigator.platform || navigator.userAgent || "") &&
+      !/iPhone|iPad|iPod/i.test(navigator.userAgent || "") &&
+      !(navigator.maxTouchPoints > 1);
     if (isMac) {
       var sm = localStorage.getItem("font-smoothing");
       if (sm === "1" || (sm === null && (window.devicePixelRatio || 1) >= 1.5)) {

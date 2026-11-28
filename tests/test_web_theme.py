@@ -134,6 +134,8 @@ def test_all_palettes_wcag_aa_contrast() -> None:
         ("primary-fg", "primary", 4.5),
         ("primary-ink", "panel", 4.5),
         ("primary-ink", "primary-soft", 4.5),
+        ("primary-ink", "select", 4.5),
+        ("primary-ink", "hover", 4.5),
         ("danger", "panel", 4.5),
         ("danger", "danger-soft", 4.5),
         ("danger-fg", "danger-bg", 4.5),
@@ -149,9 +151,10 @@ def test_all_palettes_wcag_aa_contrast() -> None:
                 ratio = _contrast(tokens[fg], tokens[bg])
                 if ratio < minimum:
                     failures.append(f"{pid}:{mode} {fg} on {bg} = {ratio:.2f} < {minimum}")
-            # .btn-danger hover 使用 brightness(0.92)，校验变暗后对比度依然 >= 4.5
-            darkened_danger = [math.floor(c * 0.92) for c in tokens["danger-bg"]]
-            hover_cr = _contrast(tokens["danger-fg"], darkened_danger)
+            # .btn-danger hover 使用 filter: brightness(0.92)，前景与背景同步按 0.92 缩放
+            hover_fg = [math.floor(c * 0.92) for c in tokens["danger-fg"]]
+            hover_bg = [math.floor(c * 0.92) for c in tokens["danger-bg"]]
+            hover_cr = _contrast(hover_fg, hover_bg)
             if hover_cr < 4.5:
                 failures.append(f"{pid}:{mode} danger-fg on danger-bg:hover = {hover_cr:.2f} < 4.5")
     assert not failures, "对比度未达标:\n" + "\n".join(failures)
@@ -163,6 +166,9 @@ def test_font_stack_and_macos_smoothing_gate() -> None:
     assert m, "缺少 --font-sans"
     stack = m.group(1)
     assert stack.index("Segoe UI") < stack.index("Inter Variable"), "Windows 应优先走带 hinting 的 Segoe UI，再回退 Inter Variable"
+
+    tw = (WEB / "tailwind.config.ts").read_text(encoding="utf-8")
+    assert 'textColor:' in tw and 'DEFAULT: v("primary-ink")' in tw, "text-primary 必须映射到 --primary-ink"
 
     contacts = (WEB / "src" / "pages" / "Contacts.tsx").read_text(encoding="utf-8")
     assert "isMacOS()" in contacts and "字体平滑" in contacts

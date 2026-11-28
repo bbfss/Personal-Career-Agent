@@ -657,9 +657,12 @@ export function resolveTokens(p: Palette, dark: boolean): Record<keyof RoleSpec,
 
 // ---------------------------------------------------------------- 状态与应用
 
-/** `-webkit-font-smoothing` 仅在 macOS / Apple WebKit 平台生效 */
+/** `-webkit-font-smoothing` 仅在桌面端 macOS 生效（排除 iPhone / iPad） */
 export const isMacOS = () =>
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+  typeof navigator !== "undefined" &&
+  /Mac/i.test(navigator.platform || navigator.userAgent || "") &&
+  !/iPhone|iPad|iPod/i.test(navigator.userAgent || "") &&
+  !(navigator.maxTouchPoints > 1);
 
 // 高分屏（≥1.5x）默认开启灰阶抗锯齿（与 T3 Code macOS 观感一致），低分屏默认关闭以避免细笔画发虚
 const defaultFontSmoothing = () => typeof window !== "undefined" && (window.devicePixelRatio || 1) >= 1.5;
