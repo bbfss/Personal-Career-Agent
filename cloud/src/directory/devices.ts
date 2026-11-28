@@ -110,7 +110,7 @@ export function directory(app: App) {
           account_id,
           deviceId,
         )
-      if (reg && reg.public_key !== pub) fail('INVALID_PROOF', 403)
+      if (!reg || reg.public_key !== pub) fail('INVALID_PROOF', 403)
     }
     const fp = tabId ? await tabFingerprint(pub, tabId) : await fingerprint(pub)
     if (b.endpoint_fp !== undefined && b.endpoint_fp !== fp) fail('INVALID_FP')

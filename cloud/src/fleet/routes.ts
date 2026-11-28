@@ -21,12 +21,16 @@ const conflict = async (c: Ctx, id: string) =>
 interface ActiveMember {
   scopes: ('read' | 'operate')[]
   targets: '*' | string[]
+  device_id?: string | null
 }
 
 async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetEntryBody) {
   const { sig, ...unsigned } = e
   const okSig = await proof(e.signer, sig, 'pca-fleet-v1:' + jcsDumps(unsigned))
   if (!okSig) fail('INVALID_SIGNATURE', 403)
+  if ((e.op === 'genesis' || e.op === 'add') && e.subject?.kind === 'device' && !e.subject.device_id) {
+    fail('INVALID_GRANT')
+  }
   if (e.op === 'genesis') return
   const prior = await c
     .get('db')
@@ -42,6 +46,7 @@ async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetE
       members.set(prev.subject.public_key, {
         scopes: prev.scopes ?? ['read'],
         targets: prev.targets ?? '*',
+        device_id: prev.subject.device_id ?? null,
       })
     } else if (prev.op === 'remove' && prev.subject) {
       members.delete(prev.subject.public_key)
@@ -49,7 +54,14 @@ async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetE
   }
   const signer = members.get(e.signer)
   if (!signer || !signer.scopes.includes('operate')) fail('UNAUTHORIZED_SIGNER', 403)
-  if (e.op === 'add') {
+  if (e.op === 'add' && e.subject) {
+    if (members.has(e.subject.public_key)) fail('DUPLICATE_MEMBER', 409)
+    if (
+      e.subject.device_id &&
+      [...members.values()].some((m) => m.device_id && m.device_id === e.subject!.device_id)
+    ) {
+      fail('DUPLICATE_DEVICE', 409)
+    }
     const grantedScopes = e.scopes ?? []
     const grantedTargets = e.targets ?? '*'
     if (grantedScopes.some((s) => !signer.scopes.includes(s))) fail('UNAUTHORIZED_SIGNER', 403)
@@ -58,6 +70,8 @@ async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetE
         fail('UNAUTHORIZED_SIGNER', 403)
       }
     }
+  } else if (e.op === 'remove' && e.subject) {
+    if (!members.has(e.subject.public_key)) fail('UNKNOWN_MEMBER', 404)
   } else if (e.op === 'set-policy' && signer.targets !== '*') {
     fail('UNAUTHORIZED_SIGNER', 403)
   }
@@ -345,17 +359,15 @@ export function fleet(app: App) {
     }>('SELECT * FROM enroll_requests WHERE id=?', id)
     if (!row || !row.poll_token_hash || row.poll_token_hash !== pollHash) fail('UNAUTHORIZED', 401)
     if (!(await proof(row.public_key, b.sig, 'pca-join-claim-v1:' + id))) fail('UNAUTHORIZED', 401)
-    if (row.claimed_at !== null) fail('expired_token')
+    if (row.claimed_at !== null || row.expires_at <= now) fail('expired_token')
     if (row.status === 'denied') fail('access_denied', 403)
-    if (row.status === 'pending') {
-      if (row.expires_at <= now) fail('expired_token')
-      fail('authorization_pending')
-    }
+    if (row.status === 'pending') fail('authorization_pending')
     if (row.status !== 'approved') fail('expired_token')
     const claimed = await db.run(
-      "UPDATE enroll_requests SET claimed_at=? WHERE id=? AND status='approved' AND claimed_at IS NULL",
+      "UPDATE enroll_requests SET claimed_at=? WHERE id=? AND status='approved' AND claimed_at IS NULL AND expires_at>?",
       now,
       id,
+      now,
     )
     if (!claimed) fail('expired_token')
     return c.json(await issue(c, row.account_id, 'device', row.name, row.device_id))

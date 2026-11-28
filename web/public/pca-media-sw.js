@@ -30,7 +30,13 @@ async function serve(handle, request) {
   if (!client) return new Response(null, { status: 404, headers: mediaHeaders([]) });
   const channel = new MessageChannel();
   return new Promise((resolve) => {
+    let finished = false;
     const finish = (status, headers, body) => {
+      if (finished) {
+        if (body && typeof body.cancel === "function") void body.cancel().catch(() => {});
+        return;
+      }
+      finished = true;
       clearTimeout(timer);
       channel.port1.close();
       resolve(new Response(body, { status, headers: mediaHeaders(headers) }));

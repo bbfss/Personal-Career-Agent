@@ -81,8 +81,28 @@ it('integrates T1+T2 with signed room tickets, gated fresh-VPS join_mac claim, a
       env,
     )
 
-  // 1. Seed genesis and connect Mac with signed room-ticket proof
+  // 1. Seed genesis, register Mac device, and connect Mac with signed room-ticket proof
   expect((await macCall('fleet/log', v.genesis_entry)).status).toBe(200)
+  const macRegSig = await signRaw(
+    approverPriv,
+    `pca-register-v1:${account}:${vectors.identities.approver.device_id}:${now}`,
+  )
+  expect(
+    (
+      await macCall(
+        `devices/${vectors.identities.approver.device_id}`,
+        {
+          public_key: vectors.identities.approver.ed25519_pub_b64,
+          kind: 'device',
+          name: 'Mac-Studio',
+          platform: 'mac',
+          ts: now,
+          sig: macRegSig,
+        },
+        'PUT',
+      )
+    ).status,
+  ).toBe(200)
   const macTicketSig = await signRaw(
     approverPriv,
     `pca-room-ticket-v1:${account}:device:${vectors.identities.approver.device_id}::${now}`,
@@ -353,4 +373,106 @@ it('redirects browser HTML OAuth callbacks back to /#/account on success and /?a
   const errRes = await runFlow()
   expect(errRes.status).toBe(302)
   expect(errRes.headers.get('location')).toBe('/?auth_error=INVALID_PROVIDER_RESPONSE#/account')
+})
+
+it('rejects duplicate active Fleet members, expired approved claims, and applies 0002 forward migration', async () => {
+  const { jcsDumps } = await import('../../web/src/core/cp-types')
+  const { default: mig02 } = await import('../migrations/0002_audit_columns.sql?raw')
+  let clock = v.genesis_entry.ts
+  const db = sqliteDb(new DatabaseSync(':memory:'), migration)
+  const key = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const jwk = await crypto.subtle.exportKey('jwk', key.privateKey)
+  const env = { JWT_PRIVATE_JWK: JSON.stringify(jwk) } as Bindings
+  const approverPriv = await importSeed(vectors.identities.approver.ed25519_seed_hex)
+  const initPriv = await importSeed(vectors.identities.initiator.ed25519_seed_hex)
+  const app = createControlPlaneApp({ db, now: () => clock })
+  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'owner', null, clock, clock)
+  await db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES('sid',?,'h','desktop','Mac',?,?,?,?)",
+    account,
+    clock,
+    clock + 3600,
+    clock,
+    clock,
+  )
+  const tok = await sign(jwk, account, 'sid', clock)
+  const call = (p: string, b?: unknown) =>
+    app.request(
+      issuer + '/api/cp/' + p,
+      {
+        method: b === undefined ? 'GET' : 'POST',
+        headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+        body: b === undefined ? undefined : JSON.stringify(b),
+      },
+      env,
+    )
+
+  // Duplicate active member in Fleet Log MUST be rejected with 409
+  expect((await call('fleet/log', v.genesis_entry)).status).toBe(200)
+  expect((await call('fleet/log', v.add_entry)).status).toBe(200)
+  const dupNoSig = {
+    ...v.add_entry,
+    seq: 2,
+    prev_hash: v.add_hash,
+    ts: clock + 120,
+  }
+  const { sig: _drop, ...dupUnsigned } = dupNoSig
+  const dupSig = await signRaw(approverPriv, 'pca-fleet-v1:' + jcsDumps(dupUnsigned))
+  expect((await call('fleet/log', { ...dupUnsigned, sig: dupSig })).status).toBe(409)
+
+  // Approved claim past expires_at MUST fail with 400 expired_token
+  const { enroll_token } = await (
+    await call('enroll-tokens', { approver_public_key: v.genesis_entry.signer })
+  ).json<{ enroll_token: string }>()
+  const joinRes = await (
+    await app.request(
+      issuer + '/api/cp/fleet/requests',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          public_key: v.add_entry.subject.public_key,
+          kind: 'device',
+          device_id: v.add_entry.subject.device_id,
+          name: 'Late-VPS',
+          platform: 'linux',
+          head_seq: 1,
+          head_hash: v.add_hash,
+          enroll_token,
+          join_mac: base64(crypto.getRandomValues(new Uint8Array(32))),
+        }),
+      },
+      env,
+    )
+  ).json<{ request_id: string; poll_token: string }>()
+  await db.run("UPDATE enroll_requests SET status='approved' WHERE id=?", joinRes.request_id)
+  clock += 301
+  const lateSig = await signRaw(initPriv, 'pca-join-claim-v1:' + joinRes.request_id)
+  const lateClaim = await app.request(
+    issuer + `/api/cp/fleet/requests/${joinRes.request_id}/claim`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ poll_token: joinRes.poll_token, sig: lateSig }),
+    },
+    env,
+  )
+  expect(lateClaim.status).toBe(400)
+  expect((await lateClaim.json<{ error: string }>()).error).toBe('expired_token')
+
+  // Forward migration 0002_audit_columns.sql cleanly upgrades a legacy 0001 DB missing the 5 columns
+  const legacySql = migration
+    .replace(/\s+link_session_id TEXT,\n/, '\n')
+    .replace(/\s+link_token_hash TEXT,\n/, '\n')
+    .replace(/\s+join_mac TEXT,\n/, '\n')
+    .replace(/\s+poll_token_hash TEXT,\n/, '\n')
+    .replace(/\s+claimed_at INTEGER,\n/, '\n')
+  const legacyDb = new DatabaseSync(':memory:')
+  legacyDb.exec(legacySql)
+  legacyDb.exec(mig02)
+  const cols = legacyDb
+    .prepare('PRAGMA table_info(enroll_requests)')
+    .all()
+    .map((r: Record<string, unknown>) => r.name)
+  expect(cols).toEqual(expect.arrayContaining(['join_mac', 'poll_token_hash', 'claimed_at']))
 })

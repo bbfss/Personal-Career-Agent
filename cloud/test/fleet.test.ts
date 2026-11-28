@@ -187,6 +187,38 @@ it('issues expiring, single-use enroll tokens and account-bound room tickets', a
   )
   const roomMsg = utf8(`pca-room-ticket-v1:${account}:device:${f.request.device_id}::${f.now}`)
   const roomSig = base64(new Uint8Array(await crypto.subtle.sign('Ed25519', initPriv, roomMsg)))
+  // Unregistered device MUST be rejected even with a valid signature
+  expect(
+    (
+      await f.call('room-ticket', {
+        public_key: vectors.identities.initiator.ed25519_pub_b64,
+        endpoint_fp: vectors.identities.initiator.fp_hex,
+        kind: 'device',
+        device_id: f.request.device_id,
+        ts: f.now,
+        sig: roomSig,
+      })
+    ).status,
+  ).toBe(403)
+  // Register the device first, then verify invalid sig fails and valid sig succeeds
+  const regMsg = utf8(`pca-register-v1:${account}:${f.request.device_id}:${f.now}`)
+  const regSig = base64(new Uint8Array(await crypto.subtle.sign('Ed25519', initPriv, regMsg)))
+  expect(
+    (
+      await f.call(
+        `devices/${f.request.device_id}`,
+        {
+          public_key: vectors.identities.initiator.ed25519_pub_b64,
+          kind: 'device',
+          name: f.request.name,
+          platform: f.request.platform,
+          ts: f.now,
+          sig: regSig,
+        },
+        'PUT',
+      )
+    ).status,
+  ).toBe(200)
   expect(
     (
       await f.call('room-ticket', {
