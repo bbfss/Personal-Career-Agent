@@ -759,7 +759,7 @@ function Thread({
       )}
       {unseen > 0 && (
         <button
-          className="anim-in absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
+          className="anim-in absolute inset-x-0 bottom-3 mx-auto flex w-fit items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
           onClick={() => {
             const el = box.current!;
             el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });

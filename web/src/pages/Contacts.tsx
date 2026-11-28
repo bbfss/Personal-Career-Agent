@@ -3,8 +3,8 @@ import { useEffect, useMemo, useState } from "react";
 import { ChevronRight, Search, Users } from "lucide-react";
 import { apiBase, envApiBase, onConn, probeHealth, saveApiBase, storedApiBase, useContact, type AgentSummary, type ConnState } from "../core";
 import { useConvStore, useHealth } from "../core";
-import { derive, PALETTES, setAppearance, setPalette, toHex, useThemeState, type Appearance } from "../theme";
-import { Avatar, ChannelTag, cx, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, useMedia } from "../ui";
+import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
+import { Avatar, ChannelTag, cx, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, Switch, useMedia } from "../ui";
 import Profile from "./Profile";
 import { ProgressMark } from "./Progress";
 
@@ -179,7 +179,7 @@ const MODES: { k: Appearance; label: string }[] = [
 ];
 
 function AppearanceSettings() {
-  const { appearance, palette } = useThemeState();
+  const { appearance, palette, fontSmoothing } = useThemeState();
   const systemDark = useMedia("(prefers-color-scheme: dark)");
   const dark = appearance === "dark" || (appearance === "system" && systemDark);
   return (
@@ -192,23 +192,29 @@ function AppearanceSettings() {
             className={cx("seg-item h-7 px-3 text-[13px]", appearance === k && "seg-on")} onClick={() => setAppearance(k)}>{label}</button>)}
         </div>
       </div>
+      {isMacOS() && (
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-[13px]">字体平滑</span>
+          <Switch checked={fontSmoothing} onChange={setFontSmoothing} label="字体平滑" />
+        </div>
+      )}
       <fieldset className="flex flex-col gap-3">
         <legend className="mb-3 text-[13px]">配色</legend>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           {PALETTES.map((p) => {
-            const t = derive(dark ? p.dark : p.light, dark);
-            const c = (k: string) => toHex(t[k]);
+            const t = resolveTokens(p, dark);
+            const c = (k: keyof RoleSpec) => toHex(t[k]);
             const on = palette === p.id;
             return <label key={p.id} className={cx("palette-option", on && "palette-option-on")}>
               <input type="radio" name="palette" value={p.id} checked={on} onChange={() => setPalette(p.id)} className="sr-only" />
               <span aria-hidden className="palette-preview" style={{ background: c("panel"), borderColor: c("line") }}>
-                <span className="w-[30%] border-r" style={{ background: c("sunken"), borderColor: c("line") }}>
-                  <span className="mx-1.5 mt-2 block h-1.5 rounded-sm" style={{ background: c("select") }} />
-                  <span className="mx-1.5 mt-1 block h-1 w-2/3 rounded-sm" style={{ background: c("line") }} />
+                <span className="w-[32%] border-r" style={{ background: c("sidebar"), borderColor: c("sidebar-border") }}>
+                  <span className="mx-1.5 mt-2 block h-2 rounded-sm" style={{ background: c("sidebar-active"), boxShadow: `0 0 0 0.5px ${c("sidebar-border")}` }} />
+                  <span className="mx-1.5 mt-1.5 block h-1 w-2/3 rounded-sm" style={{ background: c("sidebar-muted"), opacity: .45 }} />
                 </span>
-                <span className="flex flex-1 flex-col gap-1 p-2">
-                  <span className="h-1.5 w-3/4 rounded-sm" style={{ background: c("fg"), opacity: .8 }} />
-                  <span className="h-1 w-1/2 rounded-sm" style={{ background: c("muted"), opacity: .6 }} />
+                <span className="flex flex-1 flex-col gap-1.5 p-2">
+                  <span className="h-1.5 w-3/4 rounded-sm" style={{ background: c("fg"), opacity: .82 }} />
+                  <span className="h-2.5 w-4/5 rounded" style={{ background: c("bubble") }} />
                   <span className="mt-auto h-2.5 w-7 self-end rounded-[3px]" style={{ background: c("primary") }} />
                 </span>
               </span>

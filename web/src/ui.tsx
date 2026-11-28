@@ -390,7 +390,7 @@ export function Toaster() {
     return () => void toastSubs.delete(setList);
   }, []);
   return (
-    <div className="pointer-events-none fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-[60] flex w-max max-w-[calc(100%-2rem)] -translate-x-1/2 flex-col items-center gap-2" aria-live="polite">
+    <div className="pointer-events-none fixed inset-x-0 bottom-[max(1rem,env(safe-area-inset-bottom))] z-[60] mx-auto flex w-fit max-w-[calc(100%-2rem)] flex-col items-center gap-2" aria-live="polite">
       {list.map((t) => (
         <div
           key={t.id}
