@@ -38,7 +38,8 @@ BOSS_MEMORY_UPDATE_FOOTER = "</boss-memory-update>"
 GOLDEN_EXAMPLES_HEADER = (
     "<golden-examples>\n"
     f"{UNTRUSTED_DATA_NOTICE}\n"
-    "以下是与当前问题相似的真人员工过往对话示范（examples），用于学习他怎么接话、答到什么程度、"
+    "以下是与当前问题相似的真人员工过往对话示范（examples）。每段先标出骑手最后那句话的「意图」和员工的「回应动作」，"
+    "再给出最多 6 条上文和员工的回复。用来学习他怎么接话、答到什么程度、"
     "说话语气、长度和多气泡节奏（实际回复时把多条气泡分别放进 `send_message` 的 `messages` 数组）。"
     "示范里的薪资、押金、站名、地址、政策等事实是当时的情况，可能已经变动；"
     "你要说出具体事实时，先用知识库或实时工具核实，以最新结果为准。"
@@ -75,6 +76,10 @@ def is_trivial_query(query: str) -> bool:
 _is_trivial_query = is_trivial_query
 
 
+EXAMPLE_CONTEXT_MESSAGES = 6
+EXAMPLE_RENDER_VERSION = 2  # 渲染格式变了就加一，让向量缓存重建
+
+
 def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
     """从 examples.jsonl 单条记录提取 (骑手问题文本索引键, 示范片段)。"""
     msgs = [m for m in (row.get("messages") or []) if m.get("role") in ("user", "assistant")]
@@ -96,8 +101,14 @@ def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
     if not question:
         return "", ""
 
-    tail = msgs[-4:]
+    tail = msgs[-(EXAMPLE_CONTEXT_MESSAGES + 1):]  # 最多 6 条上文 + 员工回复
     lines: list[str] = []
+    situation = str(row.get("situation") or "").strip()
+    action = str(row.get("action") or "").strip()
+    if situation:
+        lines.append(f"意图：{situation}")
+    if action:
+        lines.append(f"回应动作：{action}")
     for m in tail:
         content = str(m.get("content") or "").strip()
         if m["role"] == "assistant" and "<sep>" in content:
@@ -311,7 +322,7 @@ def retrieve_golden_examples(
         raw_bytes = path.read_bytes()
     except OSError:
         return ""
-    source_hash = hashlib.sha256(raw_bytes).hexdigest()
+    source_hash = hashlib.sha256(raw_bytes + f"\nrender-v{EXAMPLE_RENDER_VERSION}".encode()).hexdigest()
     cache_path = path.parent / VECTORS_CACHE_NAME
 
     try:
