@@ -7,3 +7,4 @@ export * from "./store";
 export * from "./contact";
 export * from "./format";
 export * from "./attention";
+export * from "./devices";

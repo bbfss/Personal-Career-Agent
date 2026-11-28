@@ -239,3 +239,24 @@ def test_pairing_defaults_to_operate(clients):
     assert code["scopes"] == ["read", "operate"]
     session = pair(remote, code["code"]).json()
     assert session["scopes"] == ["read", "operate"]
+
+
+def test_foreign_origin_needs_bearer_even_on_loopback(clients):
+    local, remote = clients
+    evil = {"Origin": "https://evil.example"}
+    assert local.get("/api/health", headers=evil).status_code == 401
+    assert local.post("/api/auth/pairings", headers=evil).status_code == 403
+    session = pair(remote, pairing(local, "operate")).json()
+    auth = {**evil, **bearer(session)}
+    res = local.get("/api/health", headers=auth)
+    assert res.status_code == 200 and res.headers["access-control-allow-origin"] == "https://evil.example"
+    assert local.post("/api/auth/pairings", headers=auth).status_code == 200
+
+
+def test_network_setting(clients, monkeypatch):
+    local, remote = clients
+    assert local.get("/api/env/network").json()["lan"] is False
+    assert remote.get("/api/env/network").status_code == 401
+    monkeypatch.setenv("PCA_BIND_HOST", "0.0.0.0")
+    body = local.put("/api/env/network", json={"lan": True}).json()
+    assert body["lan"] is True and body["listening"] is True

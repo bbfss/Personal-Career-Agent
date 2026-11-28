@@ -4,6 +4,7 @@ import "./index.css";
 import App from "./App";
 import { installPlatform } from "./platform";
 import { initTheme } from "./theme";
+import { consumePairingHash } from "./core";
 
 async function boot() {
   // 先注入平台适配，core 里的存储、SSE、剪贴板都经由它
@@ -13,6 +14,16 @@ async function boot() {
   if (import.meta.env.DEV && new URLSearchParams(location.search).has("mock")) {
     const { enableMock } = await import("./mock");
     enableMock();
+  }
+  // 打开别的设备给的配对链接（#pair=…）：用配对码换取本页的访问凭据，再把配对码从地址栏和历史里抹掉
+  if (/[#&]pair=/.test(location.hash)) {
+    const hash = location.hash;
+    history.replaceState(null, "", location.pathname + location.search);
+    try {
+      await consumePairingHash(hash, location.origin, `${navigator.platform || "浏览器"} · 浏览器`);
+    } catch {
+      alert("配对链接无效或已过期，请在对方设备重新生成。");
+    }
   }
   createRoot(document.getElementById("root")!).render(
     <StrictMode>

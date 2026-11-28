@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -186,7 +187,7 @@ def authorize(request: Request):
     ticket_route = method == "POST" and path == "/api/auth/ticket"
     if method == "GET" and path == "/api/events" and "ticket" in request.query_params:
         sid, level = access.authenticate(request.query_params["ticket"], ticket=True)
-    elif direct_loopback(request) and not ticket_route:
+    elif direct_loopback(request) and getattr(request.state, "trusted_origin", True) and not ticket_route:
         sid, level = None, "operate"
     else:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -206,6 +207,52 @@ def info(request: Request):
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
             "version": request.app.version, "capabilities": ["pairing", "scoped_sessions", "sse_ticket", "sse_resume"],
             "epoch": state.store.epoch}
+
+
+class Network(BaseModel):
+    lan: bool
+
+
+def lan_addresses() -> list[str]:
+    """本机局域网 IPv4 地址（不发包：UDP connect 只选路由）。"""
+    found: list[str] = []
+    try:
+        with closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as s:
+            s.connect(("10.255.255.255", 1))
+            found.append(s.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        for addr in socket.gethostbyname_ex(socket.gethostname())[2]:
+            if addr not in found:
+                found.append(addr)
+    except OSError:
+        pass
+    return [a for a in found if not ipaddress.ip_address(a).is_loopback]
+
+
+def network_path(request: Request) -> Path:
+    return request.app.state.pca.access.path.parent / "network.json"
+
+
+@router.get("/api/env/network")
+def network(request: Request):
+    """局域网访问：lan 为设置值，listening 为当前进程是否真的对外监听（改设置后需重启服务）。"""
+    path, port = network_path(request), request.url.port or 8787
+    lan = json.loads(path.read_text()).get("lan", False) if path.exists() else False
+    host = os.environ.get("PCA_BIND_HOST", "127.0.0.1")
+    listening = host not in {"127.0.0.1", "::1", "localhost", ""}
+    return {"lan": lan, "listening": listening, "port": port,
+            "addresses": [f"http://{a}:{port}" for a in lan_addresses()]}
+
+
+@router.put("/api/env/network")
+def set_network(body: Network, request: Request):
+    path = network_path(request)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"lan": body.lan}))
+    os.replace(tmp, path)
+    return network(request)
 
 
 @router.post("/api/auth/pairings")

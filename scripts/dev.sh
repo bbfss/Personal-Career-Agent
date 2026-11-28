@@ -10,7 +10,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 PORT="${PORT:-8787}"
-HOST="${HOST:-127.0.0.1}"
+# 未显式指定 HOST 时，按「共享与访问 › 局域网访问」设置决定是否对局域网监听
+if [ -z "${HOST:-}" ]; then
+  NET="${PCA_DEVICE_DIR:-${PCA_WORKSPACE:-workspace}/.device}/network.json"
+  if [ -f "$NET" ] && grep -q '"lan": *true' "$NET"; then HOST=0.0.0.0; else HOST=127.0.0.1; fi
+fi
+export PCA_BIND_HOST="$HOST"
 PY="${PYTHON:-$ROOT/.venv/bin/python}"
 [ -x "$PY" ] || PY="$(command -v python3)"
 

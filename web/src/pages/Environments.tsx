@@ -1,0 +1,377 @@
+// 设置 › 环境 / 共享与访问。布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、
+// AuthorizedClientsSettings：分组卡片 + 设备行；「环境」管这台客户端连哪些设备，「共享与访问」管谁能连本机。
+import { Check, Copy, Ellipsis, Laptop, Link2, Monitor, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
+import qrcode from "qrcode-generator";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  addDevice, api, apiBase, ApiError, DeviceError, forgetDevice, pairingLink, parsePairing, platform, setDeviceEnabled,
+  useDevices, watchDevices, type AuthSession, type DeviceStatus, type EnvInfo, type NetworkAccess, type PairingCode, type SavedDevice,
+} from "../core";
+import { cx, Modal, Popover, Spinner, Switch, toast } from "../ui";
+
+// ---------------------------------------------------------------- 布局原件（对应 T3 settingsLayout / SettingsGroup）
+
+function SettingsSection({ title, titleAction, headerAction, children }: {
+  title: string; titleAction?: ReactNode; headerAction?: ReactNode; children: ReactNode;
+}) {
+  return (
+    <section className="space-y-2.5">
+      <div className="flex min-h-7 flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 sm:px-4">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="text-base font-semibold text-fg">{title}</h2>
+          {titleAction}
+        </div>
+        {headerAction}
+      </div>
+      <div className="overflow-visible rounded-xl border border-line/60 bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.04)] [&>*+*]:border-t [&>*+*]:border-line/50">
+        {children}
+      </div>
+    </section>
+  );
+}
+
+function SettingsRow({ title, description, control, children }: {
+  title: ReactNode; description?: ReactNode; control?: ReactNode; children?: ReactNode;
+}) {
+  return (
+    <div className="px-3 py-3 sm:px-4">
+      <div className="flex items-center justify-between gap-4">
+        <div className="min-w-0">
+          <p className="text-sm font-medium text-fg">{title}</p>
+          {description && <div className="mt-0.5 text-2xs text-muted">{description}</div>}
+        </div>
+        {control && <div className="flex shrink-0 items-center gap-2">{control}</div>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function EnvironmentRow({ icon, label, subtitle, dimmed, children }: {
+  icon: ReactNode; label: string; subtitle: ReactNode; dimmed?: boolean; children?: ReactNode;
+}) {
+  return (
+    <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-2.5 sm:px-4">
+      {/* 只淡化身份信息，关闭的开关仍清晰可读 */}
+      <span className={cx("text-muted [&>svg]:h-4 [&>svg]:w-4", dimmed && "opacity-60")}>{icon}</span>
+      <div className={cx("min-w-0", dimmed && "opacity-60")}>
+        <p className="truncate text-sm font-medium text-fg">{label}</p>
+        <div className="truncate text-2xs text-muted">{subtitle}</div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">{children}</div>
+    </div>
+  );
+}
+
+function Page({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="h-full overflow-y-auto bg-app">
+      <div className="mx-auto flex w-full max-w-[760px] flex-col gap-8 px-4 pb-12 pt-7 sm:px-8 sm:pt-9">
+        <h1 className="sr-only">{title}</h1>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- 共用
+
+const isPrivateHost = (host: string) =>
+  /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(host) || host.endsWith(".local");
+function routeLabel(url: string) {
+  try {
+    const host = new URL(url).hostname;
+    return isPrivateHost(host) ? "局域网" : host;
+  } catch {
+    return url;
+  }
+}
+function ago(ts?: number) {
+  if (!ts) return "";
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (s < 60) return "刚刚";
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
+}
+const PHASE_TEXT: Record<DeviceStatus["phase"], string> = {
+  connecting: "连接中", online: "已连接", offline: "离线", unauthorized: "授权已失效", mismatch: "地址指向了另一台设备", disabled: "已关闭",
+};
+const errText = (e: unknown) => (e instanceof ApiError || e instanceof DeviceError ? e.message : "操作失败");
+
+function useLocalInfo() {
+  const [info, setInfo] = useState<EnvInfo | null>(null);
+  useEffect(() => {
+    api.envInfo().then(setInfo, () => setInfo(null));
+  }, []);
+  return info;
+}
+
+/** T3 qr-code.tsx 的做法：按行合并深色模块，输出单条 SVG path */
+const QRCode = memo(function QRCode({ value, size = 168 }: { value: string; size?: number }) {
+  const { d, n } = useMemo(() => {
+    const qr = qrcode(0, "M");
+    qr.addData(value);
+    qr.make();
+    const count = qr.getModuleCount();
+    const cmds: string[] = [];
+    for (let y = 0; y < count; y++) {
+      let start = -1;
+      for (let x = 0; x <= count; x++) {
+        const dark = x < count && qr.isDark(y, x);
+        if (dark && start < 0) start = x;
+        else if (!dark && start >= 0) {
+          cmds.push(`M${start} ${y}h${x - start}v1H${start}z`);
+          start = -1;
+        }
+      }
+    }
+    return { d: cmds.join(""), n: count };
+  }, [value]);
+  return (
+    <svg role="img" aria-label="配对二维码" viewBox={`0 0 ${n} ${n}`} width={size} height={size} shapeRendering="crispEdges">
+      <rect width={n} height={n} fill="#fff" />
+      <path d={d} fill="#000" />
+    </svg>
+  );
+});
+
+// ---------------------------------------------------------------- 环境
+
+function DeviceMenu({ device }: { device: SavedDevice }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="relative">
+      <button className="icon-btn h-7 w-7" aria-label={`${device.name} 更多操作`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Ellipsis className="h-4 w-4" />
+      </button>
+      <Popover open={open} onClose={() => setOpen(false)} className="right-0 top-full z-20 mt-1 w-48">
+        <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); void navigator.clipboard?.writeText(device.url); }}>
+          <Copy className="h-4 w-4" />复制地址
+        </button>
+        <button className="popover-action text-danger" role="menuitem" tabIndex={-1} onClick={() => {
+          setOpen(false);
+          if (window.confirm(`从这台客户端移除「${device.name}」？\n会忘记它的凭据，需重新配对才能再连。只想暂停可以关闭开关。`)) forgetDevice(device.id);
+        }}>
+          <Trash2 className="h-4 w-4" />忘记设备
+        </button>
+      </Popover>
+    </div>
+  );
+}
+
+function deviceSubtitle(device: SavedDevice, status?: DeviceStatus) {
+  const parts = [`通过 ${routeLabel(device.url)}`];
+  const phase = status?.phase ?? "connecting";
+  parts.push(PHASE_TEXT[phase]);
+  if (phase === "online" && status?.latencyMs !== undefined) parts.push(`${status.latencyMs} ms`);
+  if ((phase === "offline" || phase === "disabled") && status?.lastSeen) parts.push(`${ago(status.lastSeen)}在线`);
+  return parts.join(" · ");
+}
+
+function AddEnvironmentDialog({ open, onClose, localId, localName }: {
+  open: boolean; onClose: () => void; localId?: string; localName?: string;
+}) {
+  const [address, setAddress] = useState("");
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const linkHasCode = /[#&]pair=/.test(address);
+  useEffect(() => {
+    if (open) {
+      setAddress("");
+      setCode("");
+      setError("");
+    }
+  }, [open]);
+  const submit = async () => {
+    const parsed = parsePairing(address, code);
+    if (!parsed) return setError(address.trim() ? "缺少配对码" : "请填写配对链接或地址");
+    setBusy(true);
+    setError("");
+    try {
+      const d = await addDevice(parsed.url, parsed.code, { localId, label: localName ? `${localName}（客户端）` : "客户端" });
+      toast(`已添加 ${d.name}`, "ok");
+      onClose();
+    } catch (e) {
+      setError(errText(e) === "需要有效凭据" ? "配对码无效或已过期" : errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal open={open} onClose={onClose} title="添加环境" width={440}>
+      <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+        <label className="flex flex-col gap-1.5">
+          <span className="text-2xs font-medium text-fg">配对链接或地址</span>
+          <input className="input" autoFocus value={address} onChange={(e) => setAddress(e.target.value)}
+            placeholder="http://192.168.1.30:8787/#pair=…" spellCheck={false} autoCapitalize="off" />
+        </label>
+        {!linkHasCode && (
+          <label className="flex flex-col gap-1.5">
+            <span className="text-2xs font-medium text-fg">配对码</span>
+            <input className="input font-mono uppercase tracking-wider" value={code} onChange={(e) => setCode(e.target.value)}
+              placeholder="XXXXX-XXXXX" spellCheck={false} autoCapitalize="characters" />
+          </label>
+        )}
+        <p className="text-2xs text-muted">在对方设备的「设置 › 共享与访问」创建配对链接。</p>
+        {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn-ghost" onClick={onClose}>取消</button>
+          <button type="submit" className="btn-primary" disabled={busy}>{busy ? <Spinner /> : "添加"}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+export default function Environments() {
+  const local = useLocalInfo();
+  const { devices, statuses } = useDevices();
+  const [adding, setAdding] = useState(false);
+  useEffect(() => watchDevices(), []);
+  const others = devices.filter((d) => d.id !== local?.device_id);
+  return (
+    <Page title="环境">
+      <SettingsSection title="环境" headerAction={
+        <button className="text-action" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" />添加环境</button>
+      }>
+        <EnvironmentRow icon={<Laptop />} label={local?.name ?? "本机"} subtitle={local ? `本机 · ID ${local.device_id.slice(0, 8)}` : "读取中…"} />
+        {others.map((d) => {
+          const status = statuses[d.id];
+          return (
+            <EnvironmentRow key={d.id} icon={isPrivateHost(safeHost(d.url)) ? <Monitor /> : <Server />} label={d.name}
+              subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{deviceSubtitle(d, status)}</span>}
+              dimmed={!d.enabled}>
+              <Switch checked={d.enabled} onChange={(v) => setDeviceEnabled(d.id, v)} label={`连接 ${d.name}`} />
+              <DeviceMenu device={d} />
+            </EnvironmentRow>
+          );
+        })}
+        {others.length === 0 && (
+          <SettingsRow title="还没有其他设备" description="添加一台设备后，可以在这里查看和操作它的会话。"
+            control={<button className="btn-outline" onClick={() => setAdding(true)}><Plus className="h-4 w-4" />添加环境</button>} />
+        )}
+      </SettingsSection>
+      <AddEnvironmentDialog open={adding} onClose={() => setAdding(false)} localId={local?.device_id} localName={local?.name} />
+    </Page>
+  );
+}
+const safeHost = (url: string) => {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+};
+
+// ---------------------------------------------------------------- 共享与访问
+
+function useCountdown(until?: number) {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    if (!until) return;
+    const t = setInterval(() => setNow(Date.now() / 1000), 1000);
+    return () => clearInterval(t);
+  }, [until]);
+  if (!until) return null;
+  const left = Math.max(0, Math.round(until - now));
+  return { left, text: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` };
+}
+
+function PairingPanel({ network }: { network: NetworkAccess | null }) {
+  const [pairing, setPairing] = useState<PairingCode | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const countdown = useCountdown(pairing?.expires_at);
+  const expired = countdown?.left === 0;
+  // 配对链接用对方能访问到的地址：局域网地址优先，其次当前页面地址
+  const base = network?.addresses[0] ?? (apiBase() || (typeof location !== "undefined" ? location.origin : ""));
+  const link = pairing ? pairingLink(base, pairing.code) : "";
+  const create = async () => {
+    setBusy(true);
+    try {
+      setPairing(await api.createPairing());
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!pairing || expired) {
+    return (
+      <SettingsRow title="配对链接" description={expired ? "配对链接已过期" : "生成一次性链接，10 分钟内有效，只能用一次"}
+        control={<button className="btn-outline" onClick={() => void create()} disabled={busy}>{busy ? <Spinner /> : <Link2 className="h-4 w-4" />}创建配对链接</button>} />
+    );
+  }
+  return (
+    <div className="flex flex-col gap-4 px-3 py-3 sm:flex-row sm:items-start sm:justify-between sm:px-4">
+      <div className="min-w-0 flex-1 space-y-3">
+        <div>
+          <p className="text-sm font-medium text-fg">配对链接</p>
+          <p className="text-2xs text-muted">扫码或复制链接到另一台设备 · {countdown?.text} 后失效</p>
+        </div>
+        <div className="font-mono text-lg tracking-[0.15em] text-fg">{pairing.code}</div>
+        <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
+          <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted">{link}</code>
+          <button className="text-action" onClick={() => {
+            void platform().clipboard.writeText(link).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); });
+          }}>{copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}{copied ? "已复制" : "复制"}</button>
+        </div>
+        {network && !network.listening && <p className="text-2xs text-warn">局域网访问未开启，其他设备暂时连不上本机。</p>}
+        <button className="text-action" onClick={() => void create()}><RefreshCw className="h-3.5 w-3.5" />重新生成</button>
+      </div>
+      <div className="w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start"><QRCode value={link} /></div>
+    </div>
+  );
+}
+
+export function Sharing() {
+  const local = useLocalInfo();
+  const [network, setNetwork] = useState<NetworkAccess | null>(null);
+  const [sessions, setSessions] = useState<AuthSession[] | null>(null);
+  const loadSessions = () => api.authSessions().then(setSessions, () => setSessions([]));
+  useEffect(() => {
+    api.network().then(setNetwork, () => setNetwork(null));
+    void loadSessions();
+  }, []);
+  const toggleLan = async (lan: boolean) => {
+    try {
+      setNetwork(await api.setNetwork(lan));
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  };
+  const revoke = async (s: AuthSession) => {
+    if (!window.confirm(`撤销「${s.client_label}」的访问？它将立即断开，需重新配对。`)) return;
+    try {
+      await api.revokeSession(s.id);
+      void loadSessions();
+    } catch (e) {
+      toast(errText(e), "error");
+    }
+  };
+  const pendingRestart = network && network.lan !== network.listening;
+  return (
+    <Page title="共享与访问">
+      <SettingsSection title="共享与访问">
+        <SettingsRow title={local?.name ?? "本机"} description={local ? `设备 ID ${local.device_id}` : "读取中…"} />
+        <SettingsRow title="局域网访问"
+          description={pendingRestart ? <span className="text-warn">重启服务后生效</span>
+            : network?.listening ? network.addresses.join(" · ") || "已开启" : "允许同一网络的设备连接本机"}
+          control={<Switch checked={!!network?.lan} disabled={!network} onChange={(v) => void toggleLan(v)} label="局域网访问" />} />
+        <PairingPanel network={network} />
+      </SettingsSection>
+      <SettingsSection title="已授权的客户端">
+        {sessions === null ? <SettingsRow title={<Spinner />} />
+          : sessions.length === 0 ? <SettingsRow title="还没有其他设备连接本机" />
+          : sessions.map((s) => (
+            <EnvironmentRow key={s.id} icon={<Monitor />} label={s.client_label}
+              subtitle={`${s.scopes.includes("operate") ? "可操作" : "只读"} · ${ago(s.last_used_at * 1000)}使用`}>
+              <button className="text-action text-danger" onClick={() => void revoke(s)}>撤销</button>
+            </EnvironmentRow>
+          ))}
+      </SettingsSection>
+    </Page>
+  );
+}

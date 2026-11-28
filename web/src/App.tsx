@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 import { countConvs, isMock, onConn, setTab, startAttention, startConvStore, startEvents, useConvStore, useHealth, type AgentSummary, type ConnState, type Tab } from "./core";
 import { useAgents } from "./management";
 import { Avatar, cx, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
@@ -16,10 +16,12 @@ const Boss = lazy(() => import("./pages/Boss"));
 const Tools = lazy(() => import("./pages/Tools"));
 const Contacts = lazy(() => import("./pages/Contacts"));
 const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m.Settings })));
+const Environments = lazy(() => import("./pages/Environments"));
+const Sharing = lazy(() => import("./pages/Environments").then((m) => ({ default: m.Sharing })));
 
 // ---------------------------------------------------------------- 路由（hash）
 
-const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "agents", "models", "embeddings", "dreaming", "personas", "progress"] as const;
+const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "environments", "sharing", "agents", "models", "embeddings", "dreaming", "personas", "progress"] as const;
 type Page = (typeof PAGES)[number];
 type Route = { page: Page; id?: string };
 const CHANNEL_IDS = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
@@ -120,6 +122,8 @@ const SETTINGS_LINKS = [
   { page: "channels", label: "渠道", icon: Globe },
   { page: "mcp", label: "MCP", icon: Workflow },
   { page: "plugins", label: "插件", icon: Plug },
+  { page: "environments", label: "环境", icon: Network },
+  { page: "sharing", label: "共享与访问", icon: ShieldCheck },
 ] as const;
 // 「模型服务」下的子页：对话模型（models）之外的标签页
 const MODEL_PAGES = new Set<Page>(["embeddings", "dreaming"]);
@@ -432,6 +436,8 @@ export default function App() {
                     <Tools section={route.page} routeId={route.id} agents={agents ?? []} />
                   )}
                   {route.page === "settings" && <Settings />}
+                  {route.page === "environments" && <Environments />}
+                  {route.page === "sharing" && <Sharing />}
                   {route.page === "models" && <Models tab="chat" routeId={route.id} />}
                   {route.page === "embeddings" && <Models tab="embeddings" routeId={route.id} />}
                   {route.page === "dreaming" && <Models tab="dreaming" routeId={route.id} />}

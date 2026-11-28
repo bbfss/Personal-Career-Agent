@@ -458,8 +458,11 @@ def create_app() -> FastAPI:
     @app.middleware("http")
     async def check_access(request: Request, call_next):
         origin = request.headers.get("origin")
-        if (request.method in {"POST", "PATCH", "PUT", "DELETE"} and origin
-                and origin != str(request.base_url).rstrip("/") and not re.fullmatch(allowed_origins, origin)):
+        # 受信来源：无 Origin、同源或白名单。外来来源只能凭 Bearer 访问（其他设备的网页跨域调用本机）。
+        request.state.trusted_origin = (not origin or origin == str(request.base_url).rstrip("/")
+                                        or bool(re.fullmatch(allowed_origins, origin)))
+        if (request.method in {"POST", "PATCH", "PUT", "DELETE"} and not request.state.trusted_origin
+                and not request.headers.get("authorization")):
             return JSONResponse({"detail": "请求来源未获允许"}, status_code=403)
         try:
             await run_in_threadpool(authorize, request)
@@ -470,7 +473,8 @@ def create_app() -> FastAPI:
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    app.add_middleware(CORSMiddleware, allow_origin_regex=allowed_origins,
+    # 任意来源都可跨域，但外来来源拿不到 loopback 免鉴权（见 access.authorize），只能凭 Bearer。
+    app.add_middleware(CORSMiddleware, allow_origin_regex=r".*",
                        allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
     # ---- 工具函数 ----

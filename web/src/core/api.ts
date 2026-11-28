@@ -1,5 +1,6 @@
 // API 客户端：服务器地址解析、请求封装、错误处理。只依赖全局 fetch（浏览器、Electron、RN 都有）。
 import { platform } from "./platform";
+import { authHeaders, type EnvInfo } from "./devices";
 import type {
   ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
   Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity,
@@ -84,7 +85,7 @@ function detailOf(data: unknown, fallback: string): string {
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   if (mock) return (await mock(method, path, body)) as T;
-  const init: RequestInit = { method, headers: {} };
+  const init: RequestInit = { method, headers: authHeaders(apiBase()) };
   if (typeof FormData !== "undefined" && body instanceof FormData) init.body = body;
   else if (body !== undefined) {
     init.body = JSON.stringify(body);
@@ -120,7 +121,17 @@ const enc = encodeURIComponent;
 /** 上传文件：浏览器传 File/Blob；RN 传 { uri, name, type } */
 export type Upload = Blob | { uri: string; name: string; type?: string };
 
+export interface NetworkAccess { lan: boolean; listening: boolean; port: number; addresses: string[] }
+export interface PairingCode { code: string; scopes: string[]; expires_at: number }
+export interface AuthSession { id: string; client_label: string; scopes: string[]; created_at: number; last_used_at: number }
+
 export const api = {
+  envInfo: () => req<EnvInfo>("GET", "/api/env/info"),
+  network: () => req<NetworkAccess>("GET", "/api/env/network"),
+  setNetwork: (lan: boolean) => req<NetworkAccess>("PUT", "/api/env/network", { lan }),
+  createPairing: () => req<PairingCode>("POST", "/api/auth/pairings"),
+  authSessions: () => req<AuthSession[]>("GET", "/api/auth/sessions"),
+  revokeSession: (id: string) => req<null>("DELETE", `/api/auth/sessions/${enc(id)}`),
   plugins: () => req<Plugin[]>("GET", "/api/plugins"),
   enablePlugin: (id: string) => req<unknown>("POST", `/api/plugins/${enc(id)}/enable`),
   disablePlugin: (id: string) => req<unknown>("POST", `/api/plugins/${enc(id)}/disable`),
