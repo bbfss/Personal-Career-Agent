@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, BookOpen, ChevronRight, FileText, Folder, Search, X } from "lucide-react";
 import { useClient, useDeviceKey, type DeviceKey, type WikiDoc, type WikiEntry, type WikiHit } from "../core";
 import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Spinner, useDebounced, useMedia } from "../ui";
+import { CompanyQueue, QueueEntry, useCompanyProposals } from "./Proposals";
 
 const CAT_LABEL: Record<string, string> = { jobs: "岗位", general: "通用文档" };
 export const catLabel = (c: string) => CAT_LABEL[c] ?? (c || "其他");
@@ -72,8 +73,10 @@ export default function Wiki({ routeId }: { routeId?: string }) {
   }, [client, dq]);
 
   const tree = useMemo(() => buildTree((list ?? []).filter((item) => item.category !== "jobs")), [list]);
+  const queue = useCompanyProposals("wiki_fact");
+  const pending = routeId === "pending";
   const defaultDoc = list?.find((item) => item.category === "general")?.path;
-  const currentDoc = routeId ?? (md ? defaultDoc : undefined);
+  const currentDoc = pending ? undefined : routeId ?? (md ? defaultDoc : undefined);
   const showTree = md || !routeId;
 
   return (
@@ -95,6 +98,7 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                 </button>
               )}
             </label>
+            <QueueEntry target="wiki_fact" open={queue.open} active={pending} />
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3">
             {dq ? (
@@ -139,7 +143,8 @@ export default function Wiki({ routeId }: { routeId?: string }) {
       )}
       {(md || routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
-          {currentDoc ? <DocView key={`${device}:${currentDoc}`} path={currentDoc} device={device} onBack={!md ? () => go("wiki", undefined, device) : undefined} /> : <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />}
+          {pending ? <CompanyQueue target="wiki_fact" data={queue} onApplied={load} onBack={!md ? () => go("wiki", undefined, device) : undefined} />
+            : currentDoc ? <DocView key={`${device}:${currentDoc}`} path={currentDoc} device={device} onBack={!md ? () => go("wiki", undefined, device) : undefined} /> : <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />}
         </div>
       )}
     </div>

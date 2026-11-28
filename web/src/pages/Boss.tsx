@@ -248,10 +248,28 @@ function Ask({ c, agent, multi }: { c: Conv; agent: string; multi: boolean }) {
   </Bubble>;
 }
 
+const alertFlag = (a: BossAlert, f: string) => !!a.flags?.includes(f) || a.payload?.action === f;
+function alertKind(a: BossAlert): { label: string; pill: string } {
+  if (alertFlag(a, "conflict")) return { label: "口径冲突", pill: "pill-red" };
+  if (alertFlag(a, "commitment")) return { label: "个人例外承诺", pill: "pill-warn" };
+  if (a.data_source_issue) return { label: `工具数据源异常 · ${a.tool_name ?? "未知工具"}`, pill: "pill-warn" };
+  if (a.target === "wiki_fact") return { label: "业务口径待审", pill: "pill-red" };
+  if (a.target === "skill_sop") return { label: "SOP 待审", pill: "pill-blue" };
+  return { label: "提议待审", pill: "pill-gray" };
+}
+/** 公司级提议去知识库 / 技能的待审队列；告警未带 scope 时按目标推断（数据源异常仍在人格页排查） */
+function alertDest(a: ScopedAlert): { label: string; open: () => void } {
+  const company = a.scope ? a.scope === "company" : !a.data_source_issue && (a.target === "wiki_fact" || a.target === "skill_sop");
+  if (company && a.target === "skill_sop") return { label: "去技能页处理", open: () => go("skills", "pending", a.device) };
+  if (company && a.target === "wiki_fact") return { label: "去知识库处理", open: () => go("wiki", "pending", a.device) };
+  return { label: "去人格页处理", open: () => go("personas", `${a.persona_id}@${a.persona_version}`, a.device) };
+}
+
 function AlertCard({ a, onAck, multi }: { a: ScopedAlert; onAck: (a: ScopedAlert) => void; multi: boolean }) {
   const conn = useConn(a.device);
   const [busy, setBusy] = useState(false);
-  const kind = a.data_source_issue ? `工具数据源异常 · ${a.tool_name ?? "未知工具"}` : `知识库事实有误 · ${a.target_ref ?? "未知文档"}`;
+  const kind = alertKind(a);
+  const dest = alertDest(a);
   const ack = () => {
     if (!conn) return;
     setBusy(true);
@@ -262,10 +280,11 @@ function AlertCard({ a, onAck, multi }: { a: ScopedAlert; onAck: (a: ScopedAlert
   return <Bubble>
     <p><span className="font-medium">{a.persona_name || a.persona_id}</span> 的提议
       {multi && <Source x={a} />}<span className="ml-2 text-2xs text-faint">{relTime(a.created_at)}</span></p>
-    <div className="boss-ask" role="group" aria-label={kind}>
+    <div className="boss-ask" role="group" aria-label={kind.label}>
       <div className="mb-2 flex flex-wrap items-center gap-1.5">
-        <span className={cx("pill", a.data_source_issue ? "pill-warn" : "pill-red")}>{kind}</span>
+        <span className={cx("pill", kind.pill)}>{kind.label}</span>
         {a.sensitive && <span className="pill pill-red">敏感</span>}
+        {a.target_ref && !a.data_source_issue && <span className="min-w-0 truncate font-mono text-2xs text-faint" title={a.target_ref}>{a.target_ref}</span>}
       </div>
       <p className="font-medium">{a.title}</p>
       {a.rationale && <p className="mt-0.5 text-[13px] text-muted">{a.rationale}</p>}
@@ -275,7 +294,7 @@ function AlertCard({ a, onAck, multi }: { a: ScopedAlert; onAck: (a: ScopedAlert
         {a.after_text && <ins className="text-fg no-underline">{show(a.after_text)}</ins>}
       </p>}
       <div className={cx("flex flex-wrap gap-1.5", !(a.before_text || a.after_text) && "mt-3")}>
-        <button type="button" className="btn-primary h-7 px-3 text-[13px]" onClick={() => go("personas", `${a.persona_id}@${a.persona_version}`, a.device)}>去人格页处理</button>
+        <button type="button" className="btn-primary h-7 px-3 text-[13px]" onClick={dest.open}>{dest.label}</button>
         <button type="button" className="btn-ghost h-7 px-3 text-[13px]" disabled={busy || !conn?.canOperate} onClick={ack}>标记已阅</button>
       </div>
     </div>

@@ -282,6 +282,7 @@ class ProposalConflictBody(ProposalDecisionBody):
 class ProposalAcceptAllBody(BaseModel):
     persona_id: str | None = None
     scope: Literal["persona", "company"] = "persona"
+    target: str | None = None
     category: Literal["feedback", "example"]
     run_id: int | None = None
     include_sensitive: bool = False
@@ -1873,6 +1874,7 @@ def create_app() -> FastAPI:
                 S.ws,
                 persona_id=body.persona_id,
                 scope=body.scope,
+                target=body.target,
                 _legacy="scope" not in body.model_fields_set,
                 category=body.category,
                 run_id=body.run_id,

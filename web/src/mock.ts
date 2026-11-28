@@ -489,7 +489,7 @@ let proposalGeneration = 0;
 type PropSeed = Pick<Proposal, "category" | "target" | "title" | "rationale"> & Partial<Proposal>;
 function addProposal(runId: number, personaId: string, seed: PropSeed): Proposal {
   const prop: Proposal = {
-    id: proposalPropId++, run_id: runId, persona_id: personaId, persona_version: "v0", target_ref: null, base_sha: null,
+    id: proposalPropId++, run_id: runId, persona_id: personaId, persona_version: "v0", scope: "persona", target_ref: null, base_sha: null,
     before_text: null, after_text: null, payload: {}, applied_patch: null, signature: `sig-${proposalPropId}`, sensitive: false,
     source_annotation_ids: [], status: "open", decided_at: null, decision_note: null, applied_ref: null, reverted_at: null,
     revert_note: null, boss_notified: false, boss_ack_at: null, created_at: now(), ...seed,
@@ -575,6 +575,57 @@ function seed提议() {
 }
 seed提议();
 
+// 公司级提议：跨人格聚类出的知识库口径与技能 SOP，在知识库 / 技能页的待审队列中审阅
+function seedCompanyProposals() {
+  const run = proposalRuns[0];
+  const at = run.finished_at! + 60;
+  const ev = (contact_id: string, persona_id: string, quote: string, ago: number) => ({ contact_id, persona_id, quote, observed_at: T - ago, message_id: null });
+  const company = (seed: Omit<PropSeed, "category">) => addProposal(run.id, run.persona_id, { scope: "company", category: "feedback", created_at: at, ...seed });
+  company({
+    target: "wiki_fact", target_ref: "wiki/general/faq.md", title: "租车押金口径冲突",
+    rationale: "知识库写「均不收押金」，近两周三位骑手被告知站点租车需交 500 元押金。",
+    before_text: "合作站点**均不收押金**，租车押金另计。", after_text: "合作站点不收入职押金；站点租车需交 500 元车辆押金，退车全额退还。",
+    payload: { action: "conflict", wiki_path: "general/faq.md", stale_quote: "合作站点**均不收押金**，租车押金另计。" },
+    flags: ["conflict"], boss_notified: true, source_persona_ids: ["recruiter", "trial"],
+    evidence: [ev("c002", "recruiter", "租车的话押金 500，退车的时候全退给你", 86400 * 2), ev("c004", "trial", "站点电动车押金是 500 元", 86400 * 5), ev("c001", "recruiter", "押金 500 退车退", 86400 * 9)],
+  });
+  company({
+    target: "wiki_fact", title: "站长口头承诺小李首月保底 6000", rationale: "仅对单个骑手的口头承诺，不应写成通用口径。",
+    after_text: "首月保底 6000 元（站长口头承诺，仅限该骑手）", payload: { action: "commitment", claim: "首月保底 6000 元" },
+    flags: ["commitment", "single_source"], sensitive: true, boss_notified: true, source_persona_ids: ["recruiter"],
+    evidence: [ev("c003", "recruiter", "站长说了，你第一个月保底给你 6000", 86400)],
+  });
+  company({
+    target: "wiki_fact", target_ref: "wiki/general/health-cert.md", title: "健康证体检费用更新为 60 元",
+    rationale: "多位骑手反馈区疾控体检费已上调。", before_text: "2. 体检约 50 元", after_text: "2. 体检约 60 元",
+    payload: { action: "replace", wiki_path: "general/health-cert.md" }, source_persona_ids: ["recruiter", "trial"],
+    evidence: [ev("c005", "trial", "体检交了 60 块", 86400 * 3), ev("c006", "recruiter", "现在体检要 60 元了", 86400 * 4)],
+  });
+  company({
+    target: "wiki_fact", title: "新增：意外险理赔流程", rationale: "骑手多次询问出险后怎么报，知识库没有说明。",
+    after_text: "出险后 24 小时内联系站长报案，保留医院票据与事故照片，理赔款 15 个工作日内到账。",
+    payload: { action: "create_doc", wiki_path: "general/insurance-claim.md" }, flags: ["historical"], source_persona_ids: ["recruiter"],
+    evidence: [ev("c001", "recruiter", "出了事先给站长打电话报案，票据都留着", 86400 * 70), ev("c007", "recruiter", "理赔大概半个多月到账", 86400 * 75)],
+  });
+  company({
+    target: "skill_sop", target_ref: "skills/interview-booking/SKILL.md", title: "预约面试后发送到站路线",
+    rationale: "人工在登记面试后都会补发站点定位和到站路线。",
+    before_text: "3. **发送站点定位**：确定具体岗位后，调用 `send_map_location` 发送站点地图卡片。",
+    after_text: "3. **发送站点定位**：登记面试后调用 `send_map_location` 发送站点地图卡片，并说明最近的公交或地铁站。",
+    payload: { action: "update", skill_id: "interview-booking", tools: ["schedule_interview", "send_map_location"] }, source_persona_ids: ["recruiter"],
+    evidence: [ev("c002", "recruiter", "定位发你了，坐 4 号线到近江站出来走 5 分钟", 86400 * 2)],
+  });
+  company({
+    target: "skill_sop", target_ref: "skills/night-shift-faq/SKILL.md", title: "新建技能：晚班兼职答疑",
+    rationale: "学生骑手集中询问晚班时段与结算方式，目前没有对应流程。",
+    after_text: "# 晚班兼职答疑\n\n1. **确认可用时段**：问清骑手每周可跑的晚上时段。\n2. **查询晚班岗位**：调用 `check_job_available`（`shift=\"晚班\"`）。\n3. **说明结算**：按单结算，次周一统一发放。",
+    payload: { action: "create", skill_id: "night-shift-faq", name: "晚班兼职答疑", description: "骑手询问晚班、兼职时段或学生兼职时使用", tools: ["check_job_available", "search_wiki"] },
+    source_persona_ids: ["recruiter", "trial"],
+    evidence: [ev("c004", "trial", "我是学生，晚上 7 点以后能跑吗", 86400), ev("c006", "recruiter", "晚班钱怎么结", 86400 * 2)],
+  });
+}
+seedCompanyProposals();
+
 const proposalBusy = (pid: string) => proposalRuns.some((r) => r.persona_id === pid && ["queued", "attributing", "merging"].includes(r.status));
 const emitProposal = (r: ProposalRun, proposal_id?: number) => emit({ type: "proposal", persona_id: r.persona_id, run_id: r.id, status: r.status, ...(proposal_id ? { proposal_id } : {}) });
 
@@ -636,7 +687,83 @@ function startMockProposals(pid: string, version: string) {
 }
 
 const FIELD_OF: Partial<Record<Proposal["target"], "persona" | "playbook">> = { persona_style: "persona", playbook_rule: "playbook" };
-function applyMockProposal(prop: Proposal) {
+type Edits = { title?: string; after_text?: string; scope_note?: string };
+type Resolution = "chat" | "scoped";
+const staleMock = (prop: Proposal, reason: string): never => {
+  prop.status = "stale";
+  emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: "stale", proposal_id: prop.id });
+  throw new ApiError(409, reason);
+};
+/** 公司级口径写入演示知识库，规则与后端 _apply_wiki_proposal 一致：冲突 / 承诺 / 数据源异常 / 未确认的敏感项转人工 */
+function applyMockWiki(prop: Proposal, resolution?: Resolution): [string, Record<string, unknown>] {
+  const pl = prop.payload;
+  let action = typeof pl.action === "string" ? pl.action : "";
+  let before = prop.before_text || String(pl.stale_quote ?? "");
+  const scopeNote = String(pl.scope_note ?? "").trim();
+  if (resolution === "chat") { before = String(pl.stale_quote ?? before); action = before ? "replace" : "append"; }
+  else if (resolution === "scoped") {
+    if (!scopeNote) throw new ApiError(422, "限定范围的事实需要 scope_note");
+    action = "append";
+  }
+  if (pl.data_source_issue || action === "conflict" || action === "commitment" || (prop.sensitive && !scopeNote && !resolution)) return ["manual", { manual: true }];
+  action ||= "replace";
+  const path = String(pl.wiki_path || `general/learned/fact-p${prop.id}.md`);
+  const after = `${(prop.after_text ?? "").trimEnd()}${scopeNote ? `\n适用范围：${scopeNote}` : ""}`;
+  if (!after.trim()) throw new ApiError(422, "Wiki 提议需要有效操作和正文");
+  const doc = wiki.find((w) => w.path === path);
+  if (action === "create_doc") {
+    if (doc) staleMock(prop, `Wiki 文档 ${path} 已存在`);
+    wiki.push({ path, title: prop.title.replace(/^新增：/, ""), category: path.split("/")[0] || "general", body: `# ${prop.title.replace(/^新增：/, "")}\n\n${after}` });
+    return [`wiki/${path}`, { wiki_path: path, created: true }];
+  }
+  if (!doc) return staleMock(prop, `Wiki 文档 ${path} 不存在`);
+  const prev = doc.body;
+  if (action === "replace") {
+    if (!before || !doc.body.includes(before)) staleMock(prop, `Wiki 文档 ${path} 中无法匹配待替换片段`);
+    doc.body = doc.body.replace(before, after);
+  } else doc.body = `${doc.body.trimEnd()}\n\n${after}`;
+  return [`wiki/${path}`, { wiki_path: path, prev_body: prev }];
+}
+function applyMockSkill(prop: Proposal): [string, Record<string, unknown>] {
+  const pl = prop.payload;
+  const sid = String(pl.skill_id || prop.target_ref?.split("/")[1] || "");
+  const skill = skills.find((s) => s.id === sid);
+  if (pl.action === "create") {
+    if (skill) staleMock(prop, `技能 ${sid} 已存在，该新建提议已过期`);
+    skills.push({ id: sid, name: String(pl.name || sid), description: String(pl.description ?? ""), enabled: true,
+      tools: Array.isArray(pl.tools) ? pl.tools.map(String) : [], body: String(pl.body ?? prop.after_text ?? "") });
+  } else {
+    if (!skill) return staleMock(prop, `技能 ${sid} 不存在，该提议已过期`);
+    const prev = skill.body;
+    skill.body = prop.before_text && skill.body.includes(prop.before_text) ? skill.body.replace(prop.before_text, prop.after_text ?? "") : prop.after_text ?? skill.body;
+    emit({ type: "skill", skill_id: sid });
+    return [`skills/${sid}/SKILL.md`, { skill_id: sid, prev_body: prev }];
+  }
+  emit({ type: "skill", skill_id: sid });
+  return [`skills/${sid}/SKILL.md`, { skill_id: sid, created: true }];
+}
+function revertMockCompany(prop: Proposal) {
+  const patch = prop.applied_patch ?? {};
+  if (patch.manual) return;
+  if (prop.target === "wiki_fact") {
+    const i = wiki.findIndex((w) => w.path === patch.wiki_path);
+    if (i < 0) return;
+    if (patch.created) wiki.splice(i, 1);
+    else if (typeof patch.prev_body === "string") wiki[i].body = patch.prev_body;
+  } else if (prop.target === "skill_sop") {
+    const i = skills.findIndex((s) => s.id === patch.skill_id);
+    if (i < 0) return;
+    if (patch.created) skills.splice(i, 1);
+    else if (typeof patch.prev_body === "string") skills[i].body = patch.prev_body;
+    emit({ type: "skill", skill_id: String(patch.skill_id), ...(patch.created ? { deleted: true } : {}) });
+  }
+}
+function applyMockProposal(prop: Proposal, resolution?: Resolution) {
+  if (prop.scope === "company") {
+    const [ref, patch] = prop.target === "skill_sop" ? applyMockSkill(prop) : applyMockWiki(prop, resolution);
+    prop.applied_patch = patch;
+    return ref;
+  }
   const field = FIELD_OF[prop.target];
   if (!field) return prop.target === "example" ? `${prop.persona_version}/examples.jsonl#ex-${prop.id}` : prop.target === "wiki_fact" && prop.payload.data_source_issue ? "manual" : prop.target_ref ?? "manual";
   const text = personas.get(prop.persona_id)?.versions[prop.persona_version];
@@ -654,6 +781,7 @@ function applyMockProposal(prop: Proposal) {
   return `${prop.persona_version}/${field}.md`;
 }
 function revertMockProposal(prop: Proposal) {
+  if (prop.scope === "company") return revertMockCompany(prop);
   const field = FIELD_OF[prop.target];
   if (!field) return;
   const text = personas.get(prop.persona_id)?.versions[prop.persona_version];
@@ -667,9 +795,15 @@ function findProposal(id: number) {
   if (!prop) throw new ApiError(404, `提议不存在：${id}`);
   return prop;
 }
-function acceptMockProposal(prop: Proposal, note = "") {
+function acceptMockProposal(prop: Proposal, note = "", edits?: Edits, resolution?: Resolution) {
   if (prop.status !== "open") throw new ApiError(409, `提议状态为 ${prop.status}，不能接受`);
-  prop.applied_ref = applyMockProposal(prop);
+  if (edits) {
+    for (const [k, v] of Object.entries(edits)) if (typeof v !== "string") throw new ApiError(422, `编辑字段 ${k} 必须是字符串`);
+    if (edits.title?.trim()) prop.title = edits.title.trim();
+    if (edits.after_text !== undefined) prop.after_text = edits.after_text;
+    if (edits.scope_note !== undefined) prop.payload = { ...prop.payload, scope_note: edits.scope_note };
+  }
+  prop.applied_ref = applyMockProposal(prop, resolution);
   prop.status = "accepted";
   prop.decided_at = now();
   prop.decision_note = note || null;
@@ -679,8 +813,9 @@ function acceptMockProposal(prop: Proposal, note = "") {
 }
 const bossAlertOut = (p: Proposal) => ({
   id: p.id, proposal_id: p.id, run_id: p.run_id, persona_id: p.persona_id, persona_name: personas.get(p.persona_id)?.name ?? p.persona_id,
-  persona_version: p.persona_version, target: p.target, target_ref: p.target_ref, title: p.title, rationale: p.rationale,
+  persona_version: p.persona_version, scope: p.scope, target: p.target, target_ref: p.target_ref, title: p.title, rationale: p.rationale,
   data_source_issue: !!p.payload.data_source_issue, tool_name: (p.payload.tool_name as string | undefined) ?? null, sensitive: p.sensitive,
+  flags: p.flags ?? [], payload: p.payload,
   before_text: p.before_text, after_text: p.after_text, status: p.status, boss_ack_at: p.boss_ack_at, source_annotation_ids: p.source_annotation_ids, created_at: p.created_at,
 });
 
@@ -796,15 +931,41 @@ async function handleProposals(method: string, p: string, q: URLSearchParams, bo
   }
   if (p === "/api/proposals" && method === "GET") {
     const f = (k: string) => q.get(k);
-    return structuredClone(proposalProposals.filter((x) => (!f("persona_id") || x.persona_id === f("persona_id")) && (!f("category") || x.category === f("category"))
+    return structuredClone(proposalProposals.filter((x) => (!f("persona_id") || x.persona_id === f("persona_id")) && (!f("scope") || (x.scope ?? "persona") === f("scope"))
+      && (!f("target") || x.target === f("target")) && (!f("category") || x.category === f("category"))
       && (!f("status") || x.status === f("status")) && (!f("run_id") || x.run_id === Number(f("run_id")))).sort((a, b) => b.id - a.id).slice(0, Number(f("limit") || 200)));
   }
+  if ((m = p.match(/^\/api\/proposals\/(\d+)\/evidence$/)) && method === "GET") {
+    const prop = findProposal(Number(m[1]));
+    return (prop.evidence ?? []).map((e, i) => ({
+      proposal_id: prop.id, observation_id: prop.id * 100 + i, contact_id: e.contact_id, persona_id: e.persona_id, kind: "observation", payload: {},
+      quotes: [{ turn: "customer", message_id: e.message_id, quote: e.quote, observed_at: e.observed_at }], observed_at: e.observed_at, cluster_id: null,
+    }));
+  }
+  if ((m = p.match(/^\/api\/proposals\/(\d+)\/resolve-conflict$/)) && method === "POST") {
+    const prop = findProposal(Number(m[1]));
+    if (prop.status !== "open" || prop.target !== "wiki_fact" || !(prop.flags?.includes("conflict") || prop.payload.action === "conflict")) throw new ApiError(409, "仅可处理待审阅的 Wiki 冲突");
+    const choice = body?.choice;
+    const note = String(body?.note ?? "");
+    if (choice === "wiki") {
+      Object.assign(prop, { status: "rejected", decided_at: now(), decision_note: note || null });
+      emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: prop.status, proposal_id: prop.id });
+      return structuredClone(prop);
+    }
+    if (choice !== "chat" && choice !== "scoped") throw new ApiError(422, "choice 只能取 wiki / chat / scoped");
+    return acceptMockProposal(prop, note, body?.edits, choice);
+  }
   if (p === "/api/proposals/accept-all" && method === "POST") {
-    if (!personas.has(body.persona_id)) throw new ApiError(404, `人格不存在：${body.persona_id}`);
+    const scope = body.scope ?? "persona";
+    if (scope === "persona" && !personas.has(body.persona_id)) throw new ApiError(404, `人格不存在：${body.persona_id}`);
     const out: { accepted: Proposal[]; skipped: unknown[]; failed: unknown[] } = { accepted: [], skipped: [], failed: [] };
-    for (const prop of proposalProposals.filter((x) => x.persona_id === body.persona_id && x.category === body.category && x.status === "open" && (!body.run_id || x.run_id === body.run_id))) {
+    for (const prop of proposalProposals.filter((x) => (x.scope ?? "persona") === scope && (scope === "company" || x.persona_id === body.persona_id)
+      && x.category === body.category && x.status === "open" && (!body.run_id || x.run_id === body.run_id))) {
       const brief = { proposal_id: prop.id, title: prop.title, target: prop.target };
-      if (prop.target === "wiki_fact" && prop.payload.data_source_issue) { out.skipped.push({ ...brief, reason: "manual_required" }); continue; }
+      const pl = prop.payload;
+      const manual = prop.flags?.some((f) => f === "single_source" || f === "conflict" || f === "commitment") || pl.data_source_issue
+        || (prop.target === "wiki_fact" && !pl.action && !(pl.wiki_path && prop.before_text && prop.after_text));
+      if (manual) { out.skipped.push({ ...brief, reason: "manual_required" }); continue; }
       if (prop.sensitive && !body.include_sensitive) { out.skipped.push({ ...brief, reason: "sensitive" }); continue; }
       try { out.accepted.push(acceptMockProposal(prop, body.note)); }
       catch (e) { out.failed.push({ ...brief, error: e instanceof Error ? e.message : String(e) }); }
@@ -814,7 +975,7 @@ async function handleProposals(method: string, p: string, q: URLSearchParams, bo
   if ((m = p.match(/^\/api\/proposals\/(\d+)\/(accept|reject|revert)$/)) && method === "POST") {
     const prop = findProposal(Number(m[1]));
     const note = String(body?.note ?? "");
-    if (m[2] === "accept") return acceptMockProposal(prop, note);
+    if (m[2] === "accept") return acceptMockProposal(prop, note, body?.edits);
     if (m[2] === "reject") {
       if (prop.status !== "open") throw new ApiError(409, "只能忽略待审阅的提议");
       Object.assign(prop, { status: "rejected", decided_at: now(), decision_note: note || null });

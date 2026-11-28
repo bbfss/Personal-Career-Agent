@@ -4,6 +4,7 @@ import { useClient, useDeviceConn, useDeviceKey, type DeviceKey, type Plugin, ty
 import { usePlugins, useSkills } from "../management";
 import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, ReadOnlyBadge, Spinner, Switch, toast, useMedia } from "../ui";
 import { Field } from "./Inbox";
+import { CompanyQueue, QueueEntry, useCompanyProposals } from "./Proposals";
 
 const emptySkill: Skill = {
   id: "",
@@ -40,6 +41,7 @@ export default function Skills({ routeId }: { routeId?: string }) {
   const { device, readOnly } = useScope();
   const { skills, error, reload } = useSkills();
   const { plugins } = usePlugins();
+  const queue = useCompanyProposals("skill_sop");
   const [q, setQ] = useState("");
   const md = useMedia("(min-width: 768px)");
 
@@ -48,7 +50,8 @@ export default function Skills({ routeId }: { routeId?: string }) {
     return skills?.filter((s) => !kw || [s.name, s.id, s.description, ...s.tools].join(" ").toLowerCase().includes(kw));
   }, [skills, q]);
 
-  const activeId = routeId ?? (md ? filtered?.[0]?.id ?? skills?.[0]?.id : undefined);
+  const pending = routeId === "pending";
+  const activeId = pending ? undefined : routeId ?? (md ? filtered?.[0]?.id ?? skills?.[0]?.id : undefined);
   const showList = md || !routeId;
 
   return (
@@ -88,6 +91,7 @@ export default function Skills({ routeId }: { routeId?: string }) {
                 </button>
               )}
             </label>
+            <QueueEntry target="skill_sop" open={queue.open} active={pending} />
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
             {error && !skills ? (
@@ -111,7 +115,9 @@ export default function Skills({ routeId }: { routeId?: string }) {
       )}
       {(md || !!routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
-          {activeId ? (
+          {pending ? (
+            <CompanyQueue target="skill_sop" data={queue} onApplied={() => void reload()} onBack={!md ? () => go("skills", undefined, device) : undefined} />
+          ) : activeId ? (
             <SkillEditor
               key={`${device}:${activeId}`}
               id={activeId}

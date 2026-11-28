@@ -3105,6 +3105,7 @@ def accept_all_proposals(
     *,
     persona_id: str | None = None,
     scope: str = "persona",
+    target: str | None = None,
     category: str,
     run_id: int | None = None,
     include_sensitive: bool = False,
@@ -3114,6 +3115,8 @@ def accept_all_proposals(
     """一键全部接受指定栏目下的 open 提议：默认跳过涉钱敏感项与 G8 人工排查单。"""
     if category not in VALID_CATEGORIES:
         raise ProposalValidationError(f"category 只能取：{' / '.join(VALID_CATEGORIES)}")
+    if target is not None and target not in VALID_TARGETS:
+        raise ProposalValidationError(f"target 只能取：{' / '.join(VALID_TARGETS)}")
     if scope not in ("persona", "company") or (scope == "persona" and not persona_id):
         raise ProposalValidationError("人格范围需要 persona_id")
     if scope == "persona" and Personas(ws.root).get(persona_id) is None:
@@ -3122,6 +3125,7 @@ def accept_all_proposals(
     pending = store.list_proposals(
         persona_id=persona_id,
         scope=None if _legacy else scope,
+        target=target,
         category=category,
         status="open",
         run_id=run_id,
@@ -3256,6 +3260,7 @@ def format_boss_alert(prop: dict[str, Any], persona_names: dict[str, str]) -> di
         "persona_id": pid,
         "persona_name": persona_names.get(pid, pid),
         "persona_version": prop["persona_version"],
+        "scope": prop.get("scope") or ("company" if prop["target"] in ("wiki_fact", "skill_sop") else "persona"),
         "target": prop["target"],
         "target_ref": prop.get("target_ref"),
         "title": prop["title"],
@@ -3263,6 +3268,8 @@ def format_boss_alert(prop: dict[str, Any], persona_names: dict[str, str]) -> di
         "data_source_issue": bool(payload.get("data_source_issue")),
         "tool_name": payload.get("tool_name"),
         "sensitive": bool(prop.get("sensitive")),
+        "flags": prop.get("flags") or [],
+        "payload": payload,
         "before_text": prop.get("before_text"),
         "after_text": prop.get("after_text"),
         "status": prop["status"],

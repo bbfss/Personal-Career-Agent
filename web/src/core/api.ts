@@ -373,7 +373,7 @@ export function createApiClient(options: ClientOptions) {
       req<Proposal>("POST", `/api/proposals/${id}/resolve-conflict`, body),
     rejectProposal: (id: number, note?: string) => req<Proposal>("POST", `/api/proposals/${id}/reject`, note ? { note } : {}),
     revertProposal: (id: number, note?: string) => req<Proposal>("POST", `/api/proposals/${id}/revert`, note ? { note } : {}),
-    acceptAllProposals: (body: { persona_id?: string; scope?: ProposalScope; category: ProposalCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
+    acceptAllProposals: (body: { persona_id?: string; scope?: ProposalScope; target?: ProposalTarget; category: ProposalCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
       req<ProposalAcceptAll>("POST", "/api/proposals/accept-all", body),
     bossAlerts: (p: { status?: "open" | "all"; include_acked?: boolean; limit?: number } = {}) =>
       req<BossAlert[]>("GET", `/api/boss/alerts${qs({ ...p, include_acked: p.include_acked === undefined ? undefined : String(p.include_acked) })}`),
