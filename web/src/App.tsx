@@ -293,7 +293,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
 });
 
 
-// 左下角的开发进度入口：图标是最近 9 天的小方格，有未看过的更新时带圆点
+// 左下角的开发进度入口：图标是最近 9 项更新的小方格，有未看过的更新时带圆点
 function ProgressLink({ collapsed, active }: { collapsed: boolean; active: boolean }) {
   const unseen = useProgressUnseen();
   const label = unseen ? "开发进度，有新更新" : "开发进度";
