@@ -292,7 +292,7 @@ const ConvRow = memo(function ConvRow({
           // 别的设备上的会话：切到那台设备再打开
           if (remote) {
             event.preventDefault();
-            switchDevice(device.id, "inbox", c.contact_id);
+            switchDevice(device.id, device.name, "inbox", c.contact_id);
             return;
           }
           onSelect();

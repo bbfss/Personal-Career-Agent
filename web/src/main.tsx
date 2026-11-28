@@ -7,6 +7,7 @@ import { initTheme } from "./theme";
 import { apiBase, consumePairingHash, refreshMedia } from "./core";
 
 async function boot() {
+  try { sessionStorage.removeItem("device-switching"); } catch { /* 存储不可用 */ }
   // 先注入平台适配，core 里的存储、SSE、剪贴板都经由它
   installPlatform();
   initTheme();

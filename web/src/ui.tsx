@@ -10,10 +10,18 @@ export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Bool
 export const href = (page: string, id?: string) => `#/${page}${id ? `/${encodeURIComponent(id)}` : ""}`;
 
 /** 切换当前设备：所有数据源都要对着新设备重建，直接整页重载（hash 带上要打开的页面） */
-export function switchDevice(id: string | null, page = "inbox", pageId?: string) {
+export function switchDevice(id: string | null, name: string, page = "inbox", pageId?: string) {
   setActiveDevice(id);
+  // 重载前先盖一层加载提示；重载后由 index.html 的启动提示接上，直到界面渲染出来
+  try { sessionStorage.setItem("device-switching", name); } catch { /* 存储不可用 */ }
+  const cover = document.createElement("div");
+  cover.setAttribute("role", "status");
+  cover.className = "fixed inset-0 z-[1000] flex items-center justify-center gap-2.5 bg-app/80 text-[13px] text-muted backdrop-blur-sm";
+  cover.innerHTML = '<span class="h-4 w-4 animate-spin rounded-full border-2 border-line border-t-primary"></span>';
+  cover.append(`正在切换到 ${name}…`);
+  document.body.append(cover);
   location.hash = href(page, pageId).slice(1);
-  location.reload();
+  requestAnimationFrame(() => location.reload());
 }
 
 export function go(page: string, id?: string) {

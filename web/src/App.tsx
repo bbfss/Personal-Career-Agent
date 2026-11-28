@@ -154,7 +154,7 @@ function DeviceMenuItems({ onPick }: { onPick: () => void }) {
   const rows = [{ id: local.device_id, name: `${local.name}（本机）`, online: true }, ...others.map((d) => ({ id: d.id, name: d.name, online: statuses[d.id]?.phase === "online" }))];
   return <div className="mb-1 border-b border-line pb-1" role="group" aria-label="切换设备">
     {rows.map((r) => <button key={r.id} className="popover-action" role="menuitemradio" aria-checked={r.id === current} tabIndex={-1}
-      onClick={() => { onPick(); if (r.id !== current) switchDevice(r.id === local.device_id ? null : r.id); }}>
+      onClick={() => { onPick(); if (r.id !== current) switchDevice(r.id === local.device_id ? null : r.id, r.id === local.device_id ? local.name : r.name); }}>
       <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", r.online ? "bg-ok" : "bg-faint")} aria-hidden />
       <span className="min-w-0 flex-1 truncate">{r.name}</span>
       {r.id === current && <Check className="h-4 w-4 text-primary" aria-hidden />}

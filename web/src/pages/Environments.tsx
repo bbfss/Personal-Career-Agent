@@ -155,7 +155,7 @@ function DeviceMenu({ device, current }: { device: SavedDevice; current: boolean
         <Ellipsis className="h-4 w-4" />
       </button>
       <Popover open={open} onClose={() => setOpen(false)} className="right-0 top-full z-20 mt-1 w-48">
-        {!current && device.enabled && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); switchDevice(device.id); }}>
+        {!current && device.enabled && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); switchDevice(device.id, device.name); }}>
           <ArrowLeftRight className="h-4 w-4" />切换到此设备
         </button>}
         <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); void navigator.clipboard?.writeText(device.url); }}>
@@ -311,7 +311,7 @@ function FleetMap({ local, devices, statuses, current, selected, onSelect }: {
           const dim = !r.local && !r.d.enabled;
           return (
             <button key={r.id} type="button" onClick={() => onSelect(selected === r.id ? null : r.id)} aria-pressed={selected === r.id}
-              onDoubleClick={() => !isCurrent && (r.local ? switchDevice(null) : r.d.enabled && switchDevice(r.id))}
+              onDoubleClick={() => !isCurrent && (r.local ? switchDevice(null, r.name) : r.d.enabled && switchDevice(r.id, r.name))}
               className={cx("absolute flex items-center gap-2.5 rounded-lg border bg-panel px-3 text-left shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-colors hover:bg-hover",
                 selected === r.id ? "border-primary ring-2 ring-primary/20" : isCurrent ? "border-fg/40" : "border-line",
                 !r.local && st?.phase === "offline" && "border-dashed")}
@@ -372,7 +372,7 @@ export default function Environments() {
   };
   const localRow = (
     <EnvironmentRow icon={<Laptop />} label={local?.name ?? "本机"} subtitle={local ? `${local.device_id === current ? "当前 · " : ""}本机 · ID ${local.device_id.slice(0, 8)}` : "读取中…"}>
-      {local && local.device_id !== current && <button className="text-action" onClick={() => switchDevice(null)}>切换到本机</button>}
+      {local && local.device_id !== current && <button className="text-action" onClick={() => switchDevice(null, local.name)}>切换到本机</button>}
     </EnvironmentRow>
   );
   const picked1 = selected ? others.find((d) => d.id === selected) : undefined;
