@@ -235,8 +235,12 @@ export function VpsBind() {
   const generate = async () => {
     setBusy("token");
     try {
-      const r = await createVpsEnrollToken(scope === "operate" ? ["read", "operate"] : ["read"]);
-      setToken({ cmd: `python -m core.connector join ${r.enroll_token}`, expires_at: r.expires_at });
+      const r = (await createVpsEnrollToken(scope === "operate" ? ["read", "operate"] : ["read"])) as {
+        enroll_token: string;
+        expires_at: number;
+        command?: string;
+      };
+      setToken({ cmd: r.command ?? `python -m core.connector join ${r.enroll_token}`, expires_at: r.expires_at });
     } catch (e) {
       toast(accountError(e), "error");
     } finally {
@@ -246,7 +250,11 @@ export function VpsBind() {
   const expired = countdown?.left === 0;
   return (
     <>
-      <SettingsRow title="输入服务器设备码" description={blocked ? "本机加入信任组后才能批准" : "服务器上的接入程序会显示 8 位设备码"}>
+      <SettingsRow title="输入服务器设备码" description={blocked ? "本机加入信任组后才能批准" : "在服务器运行下方命令后，输入屏幕显示的 8 位设备码"}>
+        <div className="mt-2 flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
+          <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg">python -m core.connector login</code>
+          <CopyButton text="python -m core.connector login" />
+        </div>
         <form className="mt-2.5 flex gap-2" onSubmit={(e) => { e.preventDefault(); void approve(); }}>
           <input className="input min-w-0 flex-1 font-mono uppercase tracking-[0.15em]" aria-label="服务器设备码" placeholder="XXXX-XXXX"
             value={userCode} onChange={(e) => setUserCode(e.target.value.toUpperCase().slice(0, 9))} spellCheck={false} autoCapitalize="characters" autoComplete="off" disabled={blocked} />

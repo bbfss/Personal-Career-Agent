@@ -171,3 +171,44 @@ it('integrates T1 control plane with T2 MemoryRoomHub and fresh-VPS join_mac red
     sockets[0].sent.some((m) => typeof m === 'string' && m.includes('fleet.enroll_challenge')),
   ).toBe(false)
 })
+
+it('redirects browser HTML OAuth callbacks back to /#/account on success and /?auth_error= on failure', async () => {
+  const now = v.genesis_entry.ts
+  const db = sqliteDb(new DatabaseSync(':memory:'), migration)
+  const key = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const jwk = await crypto.subtle.exportKey('jwk', key.privateKey)
+  const env = {
+    JWT_PRIVATE_JWK: JSON.stringify(jwk),
+    WECHAT_APP_ID: 'wx-app',
+    WECHAT_APP_SECRET: 'wx-secret',
+  } as Bindings
+  let mode: 'ok' | 'err' = 'ok'
+  const app = createControlPlaneApp({
+    db,
+    now: () => now,
+    fetch: async () =>
+      mode === 'ok'
+        ? Response.json({ openid: 'wx-user-1', unionid: 'u1' })
+        : Response.json({ errcode: 40029, errmsg: 'invalid code' }),
+  })
+  const runFlow = async () => {
+    const start = await app.request(issuer + '/api/auth/oauth/wechat/start', {}, env)
+    expect(start.status).toBe(302)
+    const state = new URL(start.headers.get('location')!).searchParams.get('state')!
+    const cookie = start.headers.get('set-cookie')!.split(';')[0]
+    return app.request(
+      issuer + '/api/auth/oauth/wechat/callback?code=abc&state=' + state,
+      { headers: { Cookie: cookie, Accept: 'text/html,application/xhtml+xml' } },
+      env,
+    )
+  }
+  const okRes = await runFlow()
+  expect(okRes.status).toBe(302)
+  expect(okRes.headers.get('location')).toBe('/#/account')
+  expect(okRes.headers.get('set-cookie')).toMatch(/__Host-pca_session=/)
+
+  mode = 'err'
+  const errRes = await runFlow()
+  expect(errRes.status).toBe(302)
+  expect(errRes.headers.get('location')).toBe('/?auth_error=INVALID_PROVIDER_RESPONSE#/account')
+})

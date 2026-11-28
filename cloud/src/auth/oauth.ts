@@ -1,4 +1,5 @@
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
+import { HTTPException } from 'hono/http-exception'
 import { issuer, hash, random, b64url, digest, utf8 } from '../jwt'
 import { fail, required, type App, type Ctx } from './context'
 import { appChallenge, appRedirect, loopback } from './app_pkce'
@@ -100,33 +101,51 @@ export function oauthRoutes(app: App) {
     return c.redirect(url.href)
   })
   app.get('/api/auth/oauth/:provider/callback', async (c) => {
-    const p = provider(c),
-      q = c.req.query(),
-      state = required(q.state),
-      browser = required(getCookie(c, binding)),
-      now = c.get('now')
-    const [tx] = await c.get('db').rows<Transaction>(
-      `UPDATE login_transactions SET consumed_at=? WHERE state_hash=? AND provider=? AND browser_binding_hash=?
-      AND expires_at>? AND consumed_at IS NULL RETURNING *`,
-      now,
-      await hash(state),
-      p,
-      await hash(browser),
-      now,
-    )
-    if (!tx || (q.intent !== undefined && q.intent !== tx.intent)) fail('INVALID_STATE')
-    deleteCookie(c, binding, { path: '/', secure: true })
-    const code = required(q.code)
-    const identity = await (
-      p === 'google'
-        ? googleIdentity(c, new URL(c.req.url).searchParams, state, tx.pkce_verifier, tx.oidc_nonce)
-        : p === 'qq'
-          ? qqIdentity(c, code)
-          : wechatIdentity(c, code)
-    ).catch(() => fail('INVALID_PROVIDER_RESPONSE', 401))
-    const account = await identityAccount(c, identity, tx.account_id)
-    if (tx.app_redirect_uri)
-      return appRedirect(c, account, tx.app_redirect_uri, tx.app_code_challenge, tx.app_state)
-    return c.json(await issue(c, account, 'web'))
+    const wantsHtml = (c.req.header('Accept') ?? '').includes('text/html')
+    const failWeb = async (err: unknown): Promise<Response> => {
+      if (!wantsHtml) throw err
+      let code = 'OAUTH_FAILED'
+      if (err instanceof HTTPException) {
+        try {
+          const body = (await err.getResponse().clone().json()) as { error?: string }
+          if (body.error) code = body.error
+        } catch {}
+      }
+      return c.redirect(`/?auth_error=${encodeURIComponent(code)}#/account`, 302)
+    }
+    try {
+      const p = provider(c),
+        q = c.req.query(),
+        state = required(q.state),
+        browser = required(getCookie(c, binding)),
+        now = c.get('now')
+      const [tx] = await c.get('db').rows<Transaction>(
+        `UPDATE login_transactions SET consumed_at=? WHERE state_hash=? AND provider=? AND browser_binding_hash=?
+        AND expires_at>? AND consumed_at IS NULL RETURNING *`,
+        now,
+        await hash(state),
+        p,
+        await hash(browser),
+        now,
+      )
+      if (!tx || (q.intent !== undefined && q.intent !== tx.intent)) fail('INVALID_STATE')
+      deleteCookie(c, binding, { path: '/', secure: true })
+      const code = required(q.code)
+      const identity = await (
+        p === 'google'
+          ? googleIdentity(c, new URL(c.req.url).searchParams, state, tx.pkce_verifier, tx.oidc_nonce)
+          : p === 'qq'
+            ? qqIdentity(c, code)
+            : wechatIdentity(c, code)
+      ).catch(() => fail('INVALID_PROVIDER_RESPONSE', 401))
+      const account = await identityAccount(c, identity, tx.account_id)
+      if (tx.app_redirect_uri)
+        return appRedirect(c, account, tx.app_redirect_uri, tx.app_code_challenge, tx.app_state)
+      const issued = await issue(c, account, 'web')
+      if (wantsHtml) return c.redirect('/#/account', 302)
+      return c.json(issued)
+    } catch (err) {
+      return failWeb(err)
+    }
   })
 }
