@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -23,6 +24,7 @@ from pydantic import BaseModel, Field
 from starlette._utils import get_route_path
 
 SESSION_TTL = 30 * 86400
+MEDIA_TTL = 3600
 Scope = Literal["read", "operate"]
 OAUTH_CALLBACK = "/api/plugins/oauth/callback"
 router = APIRouter()
@@ -75,6 +77,8 @@ class DeviceAccess:
                 self.device_id, raw = row
                 key = Ed25519PrivateKey.from_private_bytes(raw)
             self.public_key = base64.b64encode(key.public_key().public_bytes_raw()).decode()
+            # 媒体票据的 HMAC 密钥：由设备私钥派生，重启后不变，私钥本身不外流
+            self._media_key = hashlib.sha256(b"pca-media:" + key.private_bytes_raw()).digest()
 
     @contextmanager
     def transaction(self, *, write=True):
@@ -151,6 +155,25 @@ class DeviceAccess:
                 raise unauthorized()
         return {"ticket": ticket, "expires_at": now + 60}
 
+    def issue_media(self, session_id: str):
+        """图片、附件等 <img>/<a> 无法带请求头：签一个只读、1 小时、可复用的媒体票据（无状态）。"""
+        expires = int(time()) + MEDIA_TTL
+        payload = f"{session_id}.{expires}"
+        sig = hmac.new(self._media_key, payload.encode(), hashlib.sha256).hexdigest()[:32]
+        return {"media": f"{payload}.{sig}", "expires_at": expires}
+
+    def authenticate_media(self, media: str):
+        session_id, _, rest = media.partition(".")
+        expires, _, sig = rest.partition(".")
+        good = hmac.new(self._media_key, f"{session_id}.{expires}".encode(), hashlib.sha256).hexdigest()[:32]
+        if not (expires.isdigit() and int(expires) > time() and hmac.compare_digest(sig, good)):
+            raise unauthorized()
+        with self.transaction(write=False) as db:
+            row = db.execute("SELECT id FROM sessions WHERE id=? AND used>?", (session_id, time() - SESSION_TTL)).fetchone()
+        if row is None:
+            raise unauthorized()  # 会话被吊销或过期，媒体票据随之失效
+        return session_id, "read"
+
     def sessions(self):
         with self.transaction(write=False) as db:
             rows = db.execute("SELECT id, label, level, created, used FROM sessions WHERE used>? ORDER BY created",
@@ -184,9 +207,11 @@ def authorize(request: Request):
     if re.fullmatch(r"/api/channels/[^/]+/webhook", path):
         return
     access = request.app.state.pca.access
-    ticket_route = method == "POST" and path == "/api/auth/ticket"
+    ticket_route = method == "POST" and path in {"/api/auth/ticket", "/api/auth/media"}
     if method == "GET" and path == "/api/events" and "ticket" in request.query_params:
         sid, level = access.authenticate(request.query_params["ticket"], ticket=True)
+    elif method == "GET" and "media" in request.query_params:
+        sid, level = access.authenticate_media(request.query_params["media"])
     elif direct_loopback(request) and getattr(request.state, "trusted_origin", True) and not ticket_route:
         sid, level = None, "operate"
     else:
@@ -268,6 +293,11 @@ def exchange(body: Exchange, request: Request):
 @router.post("/api/auth/ticket")
 def ticket(request: Request):
     return request.app.state.pca.access.issue_ticket(request.state.session_id)
+
+
+@router.post("/api/auth/media")
+def media(request: Request):
+    return request.app.state.pca.access.issue_media(request.state.session_id)
 
 
 @router.get("/api/auth/sessions")

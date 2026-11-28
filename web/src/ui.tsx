@@ -2,12 +2,19 @@
 import { lazy, memo, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Loader2, X } from "lucide-react";
-import { absUrl, channelLabel } from "./core";
+import { setActiveDevice, absUrl, channelLabel } from "./core";
 
 export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
 
 // hash 路由跳转：#/page/id
 export const href = (page: string, id?: string) => `#/${page}${id ? `/${encodeURIComponent(id)}` : ""}`;
+
+/** 切换当前设备：所有数据源都要对着新设备重建，直接整页重载（hash 带上要打开的页面） */
+export function switchDevice(id: string | null, page = "inbox", pageId?: string) {
+  setActiveDevice(id);
+  location.hash = href(page, pageId).slice(1);
+  location.reload();
+}
 
 export function go(page: string, id?: string) {
   const hash = href(page, id);

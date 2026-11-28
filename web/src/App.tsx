@@ -1,8 +1,8 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
-import { countConvs, isMock, onConn, setTab, startAttention, startConvStore, startEvents, useConvStore, useHealth, type AgentSummary, type ConnState, type Tab } from "./core";
+import { BookOpen, Bot, Briefcase, Check, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { activeDeviceId, countConvs, envInfo, isMock, localBase, useDevices, type EnvInfo, onConn, setTab, startAttention, startConvStore, startEvents, useConvStore, useHealth, type AgentSummary, type ConnState, type Tab } from "./core";
 import { useAgents } from "./management";
-import { Avatar, cx, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
+import { Avatar, cx, go, href, Modal, Popover, Spinner, switchDevice, Toaster, useMedia } from "./ui";
 import Inbox, { NewContactModal } from "./pages/Inbox";
 import Progress, { ProgressMark, useProgressUnseen } from "./pages/Progress";
 
@@ -128,6 +128,40 @@ const SETTINGS_LINKS = [
 // 「模型服务」下的子页：对话模型（models）之外的标签页
 const MODEL_PAGES = new Set<Page>(["embeddings", "dreaming"]);
 
+// 左上角菜单里的设备切换（对应 T3 的环境选择器）：只在有其他设备时出现
+function useDeviceChoices() {
+  const { devices, statuses } = useDevices();
+  const [local, setLocal] = useState<EnvInfo | null>(null);
+  useEffect(() => {
+    envInfo(localBase()).then(setLocal, () => setLocal(null));
+  }, []);
+  const others = devices.filter((d) => d.enabled && d.id !== local?.device_id);
+  const active = activeDeviceId();
+  const current = active && others.some((d) => d.id === active) ? active : local?.device_id ?? null;
+  return { local, others, statuses, current };
+}
+
+function CurrentDeviceName() {
+  const { local, others, current } = useDeviceChoices();
+  if (!others.length) return null;
+  const name = current === local?.device_id ? local?.name : others.find((d) => d.id === current)?.name;
+  return name ? <span className="block truncate text-2xs font-normal text-muted">{name}</span> : null;
+}
+
+function DeviceMenuItems({ onPick }: { onPick: () => void }) {
+  const { local, others, statuses, current } = useDeviceChoices();
+  if (!others.length || !local) return null;
+  const rows = [{ id: local.device_id, name: `${local.name}（本机）`, online: true }, ...others.map((d) => ({ id: d.id, name: d.name, online: statuses[d.id]?.phase === "online" }))];
+  return <div className="mb-1 border-b border-line pb-1" role="group" aria-label="切换设备">
+    {rows.map((r) => <button key={r.id} className="popover-action" role="menuitemradio" aria-checked={r.id === current} tabIndex={-1}
+      onClick={() => { onPick(); if (r.id !== current) switchDevice(r.id === local.device_id ? null : r.id); }}>
+      <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", r.online ? "bg-ok" : "bg-faint")} aria-hidden />
+      <span className="min-w-0 flex-1 truncate">{r.name}</span>
+      {r.id === current && <Check className="h-4 w-4 text-primary" aria-hidden />}
+    </button>)}
+  </div>;
+}
+
 const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSearch, onNew, reachable }: {
   route: Route; agents?: AgentSummary[]; collapsed: boolean; toggle: () => void; onSearch: () => void; onNew: () => void; reachable: boolean | null;
 }) {
@@ -160,10 +194,11 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-fg text-[12px] font-semibold text-panel" aria-hidden>骑</span>
         {!collapsed && <>
           <button className="min-w-0 flex-1 truncate rounded text-left text-[14px] font-semibold" aria-expanded={workspaceOpen} aria-haspopup="menu"
-            onClick={() => setWorkspaceOpen(!workspaceOpen)}>骑手招聘</button>
+            onClick={() => setWorkspaceOpen(!workspaceOpen)}>骑手招聘<CurrentDeviceName /></button>
           <button className="icon-btn h-7 w-7" onClick={onSearch} aria-label="快速跳转" title="快速跳转 ⌘K"><Search className="h-4 w-4" /></button>
           <button className="icon-btn h-7 w-7" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" /></button>
-          <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-4 top-full w-44">
+          <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-4 top-full w-56">
+            <DeviceMenuItems onPick={() => setWorkspaceOpen(false)} />
             <a className="popover-action" role="menuitem" tabIndex={-1} href={href("settings")} onClick={() => setWorkspaceOpen(false)}><SettingsIcon className="h-4 w-4" />工作区设置</a>
             <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); onNew(); }}><Plus className="h-4 w-4" />新建骑手</button>
             <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); toggle(); }}><PanelLeftClose className="h-4 w-4" />收起侧边栏</button>

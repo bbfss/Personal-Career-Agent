@@ -178,8 +178,8 @@ class InboundDebouncer:
 def redact_oauth_access(record: logging.LogRecord) -> bool:
     args = record.args
     if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
-        path = args[2].partition("?")[0]
-        if path in {OAUTH_CALLBACK, "/api/events"}:
+        path, _, query = args[2].partition("?")
+        if path in {OAUTH_CALLBACK, "/api/events"} or "media=" in query:
             record.args = (*args[:2], path, *args[3:])
     return True
 

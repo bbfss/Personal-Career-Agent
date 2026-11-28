@@ -1,8 +1,9 @@
 // 会话页：会话列表 + 聊天区 + 骑手档案
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowDownUp, Inbox as InboxIcon, ListFilter, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
+import { ArrowDownUp, Inbox as InboxIcon, ListFilter, Monitor, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
 import { api, emit, type AgentSummary, type Contact, type ConversationItem } from "../core";
 import { countConvs, getQuery, loadConvs, setQuery, setTab, useConvStore, type Tab } from "../core";
+import { activeDeviceId, envInfo, feedTargets, localBase, startFeeds, useDevices, type EnvInfo, type Feed } from "../core";
 import {
   Avatar,
   channelLabel,
@@ -12,6 +13,7 @@ import {
   go,
   href,
   Popover,
+  switchDevice,
   Modal,
   relTime,
   Spinner,
@@ -77,14 +79,27 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
     if (dq !== getQuery()) setQuery(dq);
   }, [dq]);
 
+  const merged = useMergedDevices();
+  const [deviceFilter, setDeviceFilter] = useState("all");
   const counts = useMemo(() => countConvs(convs), [convs]);
   const defaultId = agents?.find((a) => a.default)?.id;
   const shown = useMemo(() => {
-    const items = (convs ?? []).filter((c) => (!matchedIds || matchedIds.has(c.contact_id)) &&
-      (tab === "all" || (tab === "human" ? c.open_handoff : c.status === tab)) &&
-      (!agentId || (c.agent_id ?? defaultId) === agentId));
+    const byTab = (c: ConversationItem) => tab === "all" || (tab === "human" ? c.open_handoff : c.status === tab);
+    const own: Row[] = deviceFilter === "all" || deviceFilter === merged.currentId
+      ? (convs ?? []).filter((c) => (!matchedIds || matchedIds.has(c.contact_id)) && byTab(c) &&
+        (!agentId || (c.agent_id ?? defaultId) === agentId)).map((c) => ({ c }))
+      : [];
+    // 其他设备：员工编号各设备独立，按员工筛选时不混入；搜索在本地按姓名和最后一条消息匹配
+    const needle = dq.toLowerCase();
+    const others: Row[] = agentId ? [] : merged.feeds.flatMap(({ target, feed }) =>
+      deviceFilter !== "all" && deviceFilter !== target.id ? [] : (feed.items ?? [])
+        .filter((c) => byTab(c) && (!needle || c.name.toLowerCase().includes(needle) || c.last_text.toLowerCase().includes(needle)))
+        .map((c) => ({ c, device: { id: target.id, name: target.name } })));
+    const label = merged.feeds.length ? merged.currentName : undefined;
+    const items = [...own.map((r) => ({ ...r, device: label ? { id: merged.currentId, name: label, current: true } : undefined })), ...others];
+    if (others.length) items.sort((a, b) => b.c.updated_at - a.c.updated_at);
     return oldest ? items.reverse() : items;
-  }, [convs, matchedIds, tab, agentId, defaultId, oldest]);
+  }, [convs, matchedIds, tab, agentId, defaultId, oldest, merged, deviceFilter, dq]);
   useEffect(() => {
     if (agentId && agents && !agents.some((a) => a.id === agentId)) setAgentId("");
   }, [agents, agentId]);
@@ -124,6 +139,14 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
               <Search className="search-icon" />
               <input type="search" name="conversation-search" className="input pl-8" placeholder="搜索姓名、手机号、消息…" aria-label="搜索会话" value={q} onChange={(e) => setQ(e.target.value)} />
             </label>
+            {merged.feeds.length > 0 && <label className={cx("filter-select", deviceFilter !== "all" && "text-primary")} title="按设备筛选">
+              <Monitor className="h-4 w-4" aria-hidden />
+              <select aria-label="按设备筛选" value={deviceFilter} onChange={(e) => setDeviceFilter(e.target.value)}>
+                <option value="all">所有设备</option>
+                <option value={merged.currentId}>{merged.currentName}</option>
+                {merged.feeds.map(({ target, feed }) => <option key={target.id} value={target.id}>{target.name}{feed.error ? "（离线）" : ""}</option>)}
+              </select>
+            </label>}
             {agents && agents.length > 0 && <label className={cx("filter-select", agentId && "text-primary")} title="按 AI 员工筛选">
               <ListFilter className="h-4 w-4" aria-hidden />
               <select aria-label="按 AI 员工筛选" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
@@ -201,20 +224,45 @@ function ListSkeleton() {
   );
 }
 
+type Row = { c: ConversationItem; device?: { id: string; name: string; current?: boolean } };
+
+/** 其他设备的会话（每台一条事件流，见 core/devices.startFeeds），用于会话列表合并显示 */
+function useMergedDevices() {
+  const { devices } = useDevices();
+  const [local, setLocal] = useState<EnvInfo | null>(null);
+  const [state, setState] = useState<Record<string, Feed<ConversationItem>>>({});
+  useEffect(() => {
+    envInfo(localBase()).then(setLocal, () => setLocal(null));
+  }, []);
+  const targets = useMemo(() => feedTargets(local, localBase()), [local, devices]);
+  const key = targets.map((t) => t.id).join(",");
+  useEffect(() => {
+    setState({});
+    return targets.length ? startFeeds<ConversationItem>(targets, "/api/conversations", setState) : undefined;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  const active = activeDeviceId();
+  const currentId = active && devices.some((d) => d.id === active && d.enabled) ? active : local?.device_id ?? "";
+  const currentName = currentId === local?.device_id ? local?.name ?? "本机" : devices.find((d) => d.id === currentId)?.name ?? "";
+  const feeds = useMemo(() => targets.map((target) => ({ target, feed: state[target.id] ?? { items: null, error: null } })), [targets, state]);
+  return useMemo(() => ({ currentId, currentName, feeds }), [currentId, currentName, feeds]);
+}
+
 const ConvList = memo(function ConvList({
   items,
   selected,
   onSelect,
 }: {
-  items: ConversationItem[];
+  items: Row[];
   selected?: string;
   onSelect: () => void;
 }) {
   useMinuteTick();
   return (
     <ul className="space-y-1 p-2.5">
-      {items.map((c) => (
-        <ConvRow key={c.contact_id} c={c} active={c.contact_id === selected} onSelect={onSelect} />
+      {items.map(({ c, device }) => (
+        <ConvRow key={`${device?.id ?? ""}:${c.contact_id}`} c={c} device={device}
+          active={c.contact_id === selected && (!device || !!device.current)} onSelect={onSelect} />
       ))}
     </ul>
   );
@@ -222,13 +270,16 @@ const ConvList = memo(function ConvList({
 
 const ConvRow = memo(function ConvRow({
   c,
+  device,
   active,
   onSelect,
 }: {
   c: ConversationItem;
+  device?: Row["device"];
   active: boolean;
   onSelect: () => void;
 }) {
+  const remote = device && !device.current;
   const lastText = c.last_text;
   const who = c.last_role === "agent" ? "AI：" : c.last_role === "human" ? "我：" : "";
   const channel = channelLabel(c.channel);
@@ -237,7 +288,14 @@ const ConvRow = memo(function ConvRow({
       <a
         href={href("inbox", c.contact_id)}
         onClick={(event) => {
-          if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onSelect();
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          // 别的设备上的会话：切到那台设备再打开
+          if (remote) {
+            event.preventDefault();
+            switchDevice(device.id, "inbox", c.contact_id);
+            return;
+          }
+          onSelect();
         }}
         aria-current={active ? "true" : undefined}
         title={channel}
@@ -260,7 +318,7 @@ const ConvRow = memo(function ConvRow({
           <span className="flex items-center gap-1.5">
             <span className={cx("truncate text-[14px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
             {c.has_draft && <span className="shrink-0 text-[11px] leading-4 text-primary">待审批</span>}
-            <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(c.updated_at)}</span>
+            <span className="ml-auto shrink-0 text-2xs text-faint">{remote && <span className="mr-1">{device.name} ·</span>}{relTime(c.updated_at)}</span>
           </span>
           <span className="mt-0.5 flex items-center gap-2">
             <span className={cx("min-w-0 flex-1 truncate text-[13px]", c.unread ? "text-fg" : "text-muted")}>

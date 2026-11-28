@@ -1,6 +1,6 @@
 // API 客户端：服务器地址解析、请求封装、错误处理。只依赖全局 fetch（浏览器、Electron、RN 都有）。
 import { platform } from "./platform";
-import { authHeaders, type EnvInfo } from "./devices";
+import { activeDeviceUrl, authHeaders, mediaParam, type EnvInfo } from "./devices";
 import type {
   ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
   Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity,
@@ -26,8 +26,10 @@ export function storedApiBase(): string {
 export const envApiBase = () => norm(platform().defaultApiBase ?? "");
 
 let base: string | null = null;
-/** 当前生效的服务器地址；首次调用时解析并缓存，修改后需重启应用生效 */
-export const apiBase = () => (base ??= storedApiBase() || envApiBase());
+/** 本客户端自己的设备地址（不随切换设备变化） */
+export const localBase = () => storedApiBase() || envApiBase();
+/** 当前生效的服务器地址：选中的设备优先，否则本机；首次调用时解析并缓存，切换后整页重载生效 */
+export const apiBase = () => (base ??= activeDeviceUrl() || localBase());
 export function saveApiBase(u: string) {
   try {
     if (norm(u)) platform().storage.set(BASE_KEY, norm(u));
@@ -37,7 +39,12 @@ export function saveApiBase(u: string) {
   }
 }
 /** 相对路径（/api/...）补上 apiBase；绝对地址原样返回 */
-export const absUrl = (u: string) => (u && u.startsWith("/") && !u.startsWith("//") ? apiBase() + u : u);
+export const absUrl = (u: string) => (u && u.startsWith("/") && !u.startsWith("//") ? withMedia(apiBase() + u) : u);
+/** 远端设备上的图片 / 附件链接附上 media 票据 */
+function withMedia(url: string) {
+  const m = mediaParam(apiBase());
+  return m ? `${url}${url.includes("?") ? "&" : "?"}media=${encodeURIComponent(m)}` : url;
+}
 
 export class ApiError extends Error {
   constructor(public status: number, public detail: string) {
@@ -307,7 +314,7 @@ export const api = {
   ackBossAlert: (proposalId: number) => req<BossAlert>("POST", `/api/boss/alerts/${proposalId}/ack`),
 };
 
-export const fileUrl = (path: string) => `${apiBase()}/api/files/${path.split("/").map(enc).join("/")}`;
+export const fileUrl = (path: string) => withMedia(`${apiBase()}/api/files/${path.split("/").map(enc).join("/")}`);
 
 export interface DpoExportParams {
   format?: DpoFormat;

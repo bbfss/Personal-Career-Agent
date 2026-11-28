@@ -260,3 +260,16 @@ def test_network_setting(clients, monkeypatch):
     monkeypatch.setenv("PCA_BIND_HOST", "0.0.0.0")
     body = local.put("/api/env/network", json={"lan": True}).json()
     assert body["lan"] is True and body["listening"] is True
+
+
+def test_media_ticket(clients):
+    local, remote = clients
+    session = pair(remote, pairing(local, "operate")).json()
+    assert local.post("/api/auth/media").status_code == 401  # 本机无会话，不签媒体票据
+    media = remote.post("/api/auth/media", headers=bearer(session)).json()["media"]
+    assert remote.get("/api/health", params={"media": media}).status_code == 200
+    assert remote.get("/api/health", params={"media": media}).status_code == 200  # 可复用
+    assert remote.post("/api/auth/pairings", params={"media": media}).status_code == 401  # 只用于 GET
+    assert remote.get("/api/health", params={"media": media[:-1] + "x"}).status_code == 401
+    local.delete("/api/auth/sessions/" + session["session_id"])
+    assert remote.get("/api/health", params={"media": media}).status_code == 401

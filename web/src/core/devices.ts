@@ -210,3 +210,119 @@ export function watchDevices(intervalMs = 15000) {
     off();
   };
 }
+
+// ---------------------------------------------------------------- 当前设备
+// 选中哪台设备，现有页面就对着哪台工作（对应 T3 的环境选择器）。null = 本机。
+const ACTIVE_KEY = "device-active.v1";
+export const activeDeviceId = (): string | null => read<string | null>(ACTIVE_KEY, null);
+/** 当前设备的地址；本机或该设备已移除 / 已关闭时返回 null */
+export function activeDeviceUrl(): string | null {
+  const id = activeDeviceId();
+  const d = id ? list().find((x) => x.id === id && x.enabled) : undefined;
+  return d ? norm(d.url) : null;
+}
+/** 切换当前设备；调用方随后整页重载，让所有数据源对着新设备重建 */
+export function setActiveDevice(id: string | null) {
+  if (id) write(ACTIVE_KEY, id);
+  else platform().storage.remove(ACTIVE_KEY);
+}
+
+// ---------------------------------------------------------------- 媒体票据
+// <img>/<a> 带不了请求头：远端设备的图片、附件、导出链接附上只读、可复用的 media 票据
+const media = new Map<string, { value: string; expires: number }>();
+export function mediaParam(base: string): string | null {
+  const m = media.get(norm(base));
+  return m && m.expires * 1000 > Date.now() + 60_000 ? m.value : null;
+}
+export async function refreshMedia(base: string) {
+  const token = tokenFor(base);
+  if (!token) return;
+  try {
+    const r = await call<{ media: string; expires_at: number }>(base, "/api/auth/media", {
+      method: "POST", headers: { Authorization: `Bearer ${token}` },
+    });
+    media.set(norm(base), { value: r.media, expires: r.expires_at });
+  } catch {
+    /* 拿不到就不带，图片按无权限处理 */
+  }
+}
+
+// ---------------------------------------------------------------- 其他设备的会话
+// 每台非当前设备一条事件流：收到事件就重拉它的会话列表（会话列表合并显示用）
+export interface FeedTarget { id: string; name: string; url: string; token: string | null }
+export interface Feed<T> { items: T[] | null; error: string | null }
+type FeedState<T> = Record<string, Feed<T>>;
+
+export function startFeeds<T>(targets: FeedTarget[], path: string, onChange: (s: FeedState<T>) => void) {
+  let state: FeedState<T> = {};
+  const stops: (() => void)[] = [];
+  const set = (id: string, f: Feed<T>) => {
+    state = { ...state, [id]: f };
+    onChange(state);
+  };
+  for (const t of targets) {
+    let closed = false;
+    let stream: { close(): void } | null = null;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let debounce: ReturnType<typeof setTimeout> | undefined;
+    let delay = 2000;
+    const headers: Record<string, string> = t.token ? { Authorization: `Bearer ${t.token}` } : {};
+    const load = async () => {
+      try {
+        set(t.id, { items: await call<T[]>(t.url, path, { headers }), error: null });
+      } catch (e) {
+        set(t.id, { items: state[t.id]?.items ?? null, error: (e as Error).message });
+      }
+    };
+    const open = async () => {
+      if (closed) return;
+      try {
+        const q = new URLSearchParams();
+        if (t.token) q.set("ticket", (await call<{ ticket: string }>(t.url, "/api/auth/ticket", { method: "POST", headers })).ticket);
+        if (closed) return;
+        stream = platform().openEventStream(`${norm(t.url)}/api/events${q.toString() ? `?${q}` : ""}`, {
+          onOpen: () => {
+            delay = 2000;
+            void load();
+          },
+          onMessage: (data) => {
+            if (!data.startsWith("{")) return;
+            clearTimeout(debounce);
+            debounce = setTimeout(() => void load(), 400);
+          },
+          onError: () => {
+            stream?.close();
+            stream = null;
+            if (closed) return;
+            retry = setTimeout(() => void open(), delay);
+            delay = Math.min(delay * 2, 30000);
+          },
+        });
+      } catch {
+        set(t.id, { items: state[t.id]?.items ?? null, error: "无法连接" });
+        retry = setTimeout(() => void open(), delay);
+        delay = Math.min(delay * 2, 30000);
+      }
+    };
+    void load();
+    void open();
+    stops.push(() => {
+      closed = true;
+      clearTimeout(retry);
+      clearTimeout(debounce);
+      stream?.close();
+    });
+  }
+  return () => stops.forEach((f) => f());
+}
+
+/** 会话合并要订阅的设备：除当前设备外的所有已开启设备；当前是远端时，本机也算一台 */
+export function feedTargets(local: EnvInfo | null, localUrl: string): FeedTarget[] {
+  const active = activeDeviceId();
+  const out: FeedTarget[] = [];
+  if (active && local && active !== local.device_id) out.push({ id: local.device_id, name: local.name, url: localUrl, token: tokenFor(localUrl) });
+  for (const d of list()) {
+    if (d.enabled && d.id !== active && d.id !== local?.device_id) out.push({ id: d.id, name: d.name, url: d.url, token: d.token });
+  }
+  return out;
+}

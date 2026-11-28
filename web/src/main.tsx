@@ -4,7 +4,7 @@ import "./index.css";
 import App from "./App";
 import { installPlatform } from "./platform";
 import { initTheme } from "./theme";
-import { consumePairingHash } from "./core";
+import { apiBase, consumePairingHash, refreshMedia } from "./core";
 
 async function boot() {
   // 先注入平台适配，core 里的存储、SSE、剪贴板都经由它
@@ -25,6 +25,9 @@ async function boot() {
       alert("配对链接无效或已过期，请在对方设备重新生成。");
     }
   }
+  // 远端设备：先取媒体票据，图片和附件链接才能带上凭据；每 50 分钟续一次
+  await refreshMedia(apiBase());
+  setInterval(() => void refreshMedia(apiBase()), 50 * 60_000);
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <App />

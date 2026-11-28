@@ -1,13 +1,13 @@
 // 设置 › 环境 / 共享与访问。布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、
 // AuthorizedClientsSettings：分组卡片 + 设备行；「环境」管这台客户端连哪些设备，「共享与访问」管谁能连本机。
-import { Check, Copy, Ellipsis, Laptop, Link2, Monitor, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
+import { ArrowLeftRight, Check, Copy, Ellipsis, Laptop, Link2, Monitor, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
 import qrcode from "qrcode-generator";
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  addDevice, api, apiBase, ApiError, DeviceError, forgetDevice, pairingLink, parsePairing, platform, setDeviceEnabled,
+  activeDeviceId, addDevice, api, apiBase, ApiError, DeviceError, envInfo, forgetDevice, localBase, pairingLink, parsePairing, platform, setDeviceEnabled,
   useDevices, watchDevices, type AuthSession, type DeviceStatus, type EnvInfo, type NetworkAccess, type PairingCode, type SavedDevice,
 } from "../core";
-import { cx, Modal, Popover, Spinner, Switch, toast } from "../ui";
+import { cx, Modal, Popover, Spinner, Switch, switchDevice, toast, useMedia } from "../ui";
 
 // ---------------------------------------------------------------- 布局原件（对应 T3 settingsLayout / SettingsGroup）
 
@@ -99,7 +99,16 @@ const PHASE_TEXT: Record<DeviceStatus["phase"], string> = {
 };
 const errText = (e: unknown) => (e instanceof ApiError || e instanceof DeviceError ? e.message : "操作失败");
 
+/** 本客户端自己的设备（不随切换设备变化） */
 function useLocalInfo() {
+  const [info, setInfo] = useState<EnvInfo | null>(null);
+  useEffect(() => {
+    envInfo(localBase()).then(setInfo, () => setInfo(null));
+  }, []);
+  return info;
+}
+/** 当前设备（切换后页面对着的那台）的信息：共享与访问管理的是它 */
+function useCurrentInfo() {
   const [info, setInfo] = useState<EnvInfo | null>(null);
   useEffect(() => {
     api.envInfo().then(setInfo, () => setInfo(null));
@@ -138,7 +147,7 @@ const QRCode = memo(function QRCode({ value, size = 168 }: { value: string; size
 
 // ---------------------------------------------------------------- 环境
 
-function DeviceMenu({ device }: { device: SavedDevice }) {
+function DeviceMenu({ device, current }: { device: SavedDevice; current: boolean }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="relative">
@@ -146,6 +155,9 @@ function DeviceMenu({ device }: { device: SavedDevice }) {
         <Ellipsis className="h-4 w-4" />
       </button>
       <Popover open={open} onClose={() => setOpen(false)} className="right-0 top-full z-20 mt-1 w-48">
+        {!current && device.enabled && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); switchDevice(device.id); }}>
+          <ArrowLeftRight className="h-4 w-4" />切换到此设备
+        </button>}
         <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); void navigator.clipboard?.writeText(device.url); }}>
           <Copy className="h-4 w-4" />复制地址
         </button>
@@ -225,32 +237,168 @@ function AddEnvironmentDialog({ open, onClose, localId, localName }: {
   );
 }
 
+// ---------------------------------------------------------------- 地图（参照 T3 EnvironmentsMap / FleetCanvas）
+// 左边是这台客户端，右边一列设备；连线即路线，线型表示状态：在用 = 绿色实线，离线 = 虚线，授权失效 = 红色虚线。
+
+type WireState = "in-use" | "trying" | "down" | "refused" | "off";
+const WIRE: Record<WireState, { cls: string; width: number; dash?: string; pill: string }> = {
+  "in-use": { cls: "text-ok", width: 1.75, pill: "border-ok/70 font-medium text-fg" },
+  trying: { cls: "text-warn", width: 1, dash: "1 4", pill: "border-warn/60" },
+  down: { cls: "text-muted/60", width: 1, dash: "4 4", pill: "border-dashed" },
+  refused: { cls: "text-danger/80", width: 1, dash: "4 4", pill: "border-dashed border-danger/60 text-danger" },
+  off: { cls: "text-muted/40", width: 1, dash: "4 4", pill: "border-dashed" },
+};
+function wireState(d: SavedDevice, st?: DeviceStatus): WireState {
+  if (!d.enabled) return "off";
+  switch (st?.phase) {
+    case "online": return "in-use";
+    case "unauthorized": case "mismatch": return "refused";
+    case "offline": return "down";
+    default: return "trying";
+  }
+}
+
+const NODE_W = 200, NODE_H = 52, COL_GAP = 168, ROW_GAP = 16, PAD = 24;
+
+function FleetMap({ local, devices, statuses, current, selected, onSelect }: {
+  local: EnvInfo | null; devices: SavedDevice[]; statuses: Record<string, DeviceStatus>; current: string | null;
+  selected: string | null; onSelect: (id: string | null) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(640);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(([e]) => setWidth(e.contentRect.width));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  // 本机也是一台设备，放在右列第一位：客户端 → 本机的线是 loopback
+  const rows = [{ id: local?.device_id ?? "local", name: local?.name ?? "本机", local: true as const }, ...devices.map((d) => ({ id: d.id, name: d.name, local: false as const, d }))];
+  const height = Math.max(160, rows.length * (NODE_H + ROW_GAP) - ROW_GAP + PAD * 2 + 32);
+  const content = NODE_W * 2 + COL_GAP;
+  const scale = Math.min(1, (width - PAD * 2) / content);
+  const ox = Math.max(PAD, (width - content * scale) / 2);
+  const colY = (i: number) => PAD + i * (NODE_H + ROW_GAP);
+  const clientY = (rows.length * (NODE_H + ROW_GAP) - ROW_GAP) / 2 + PAD - NODE_H / 2;
+  return (
+    <div ref={box} className="relative select-none overflow-hidden bg-[radial-gradient(rgb(var(--line))_1px,transparent_1px)] [background-size:16px_16px]" style={{ height }}>
+      <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${ox}px,0) scale(${scale})`, width: content }}>
+        <svg className="pointer-events-none absolute left-0 top-0 overflow-visible" width={content} height={height} aria-hidden>
+          {rows.map((r, i) => {
+            const st: WireState = r.local ? "in-use" : wireState(r.d, statuses[r.id]);
+            const x1 = NODE_W, y1 = clientY + NODE_H / 2, x2 = NODE_W + COL_GAP, y2 = colY(i) + NODE_H / 2, mx = (x1 + x2) / 2;
+            return <path key={r.id} d={`M${x1} ${y1}C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`} fill="none" stroke="currentColor"
+              className={WIRE[st].cls} strokeWidth={WIRE[st].width} strokeDasharray={WIRE[st].dash} />;
+          })}
+        </svg>
+        {/* 路线标签：放在连线中段 */}
+        {rows.map((r, i) => {
+          const st: WireState = r.local ? "in-use" : wireState(r.d, statuses[r.id]);
+          const label = r.local ? "本机" : routeLabel(r.d.url);
+          const y = (clientY + NODE_H / 2 + colY(i) + NODE_H / 2) / 2;
+          return <span key={r.id} className={cx("absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 text-muted", WIRE[st].pill)}
+            style={{ left: NODE_W + COL_GAP / 2, top: y }}>{label}</span>;
+        })}
+        <div className="absolute flex items-center gap-2.5 rounded-lg border border-line bg-panel px-3 shadow-[0_1px_2px_rgb(0_0_0/0.04)]"
+          style={{ left: 0, top: clientY, width: NODE_W, height: NODE_H }}>
+          <Laptop className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+          <div className="min-w-0"><p className="truncate text-sm font-medium">这台客户端</p><p className="truncate text-2xs text-muted">{local?.name ?? ""}</p></div>
+        </div>
+        {rows.map((r, i) => {
+          const st = r.local ? undefined : statuses[r.id];
+          const isCurrent = r.id === current;
+          const dim = !r.local && !r.d.enabled;
+          return (
+            <button key={r.id} type="button" onClick={() => onSelect(selected === r.id ? null : r.id)} aria-pressed={selected === r.id}
+              onDoubleClick={() => !isCurrent && (r.local ? switchDevice(null) : r.d.enabled && switchDevice(r.id))}
+              className={cx("absolute flex items-center gap-2.5 rounded-lg border bg-panel px-3 text-left shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-colors hover:bg-hover",
+                selected === r.id ? "border-primary ring-2 ring-primary/20" : isCurrent ? "border-fg/40" : "border-line",
+                !r.local && st?.phase === "offline" && "border-dashed")}
+              style={{ left: NODE_W + COL_GAP, top: colY(i), width: NODE_W, height: NODE_H }}>
+              <span className={cx("text-muted", dim && "opacity-60")}>{r.local ? <Laptop className="h-4 w-4" /> : isPrivateHost(safeHost(r.d.url)) ? <Monitor className="h-4 w-4" /> : <Server className="h-4 w-4" />}</span>
+              <span className={cx("min-w-0 flex-1", dim && "opacity-60")}>
+                <span className="flex items-center gap-1.5"><span className="truncate text-sm font-medium">{r.name}</span>
+                  {isCurrent && <span className="shrink-0 rounded border border-line px-1 text-[10px] leading-4 text-muted">当前</span>}</span>
+                <span className="block truncate text-2xs text-muted">{r.local ? "本机" : st?.phase === "online" ? `已连接 · ${st.latencyMs} ms` : PHASE_TEXT[r.d.enabled ? st?.phase ?? "connecting" : "disabled"]}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <ul aria-label="连线说明" className="absolute bottom-2.5 left-3 flex items-center gap-x-3 text-2xs text-muted">
+        {(["in-use", "down", "refused"] as const).map((k) => (
+          <li key={k} className="flex items-center gap-1.5">
+            <svg aria-hidden viewBox="0 0 18 4" className={cx("h-1 w-[18px]", WIRE[k].cls)}><path d="M0 2H18" stroke="currentColor" strokeWidth={WIRE[k].width + 0.25} strokeDasharray={WIRE[k].dash} /></svg>
+            {k === "in-use" ? "在用" : k === "down" ? "离线" : "授权失效"}
+          </li>
+        ))}
+        <li>双击切换到该设备</li>
+      </ul>
+    </div>
+  );
+}
+
+const VIEW_KEY = "environments-view";
+
 export default function Environments() {
   const local = useLocalInfo();
   const { devices, statuses } = useDevices();
   const [adding, setAdding] = useState(false);
+  const roomForMap = useMedia("(min-width: 768px)");
+  const [picked, setPicked] = useState<"map" | "list" | null>(() => {
+    try { return (localStorage.getItem(VIEW_KEY) as "map" | "list" | null) ?? null; } catch { return null; }
+  });
+  const view = roomForMap ? picked ?? "map" : "list";
+  const pick = (v: "map" | "list") => {
+    setPicked(v);
+    try { localStorage.setItem(VIEW_KEY, v); } catch { /* 存储不可用 */ }
+  };
+  const [selected, setSelected] = useState<string | null>(null);
   useEffect(() => watchDevices(), []);
   const others = devices.filter((d) => d.id !== local?.device_id);
+  const active = activeDeviceId();
+  const current = active && others.some((d) => d.id === active && d.enabled) ? active : local?.device_id ?? null;
+  const row = (d: SavedDevice) => {
+    const status = statuses[d.id];
+    return (
+      <EnvironmentRow key={d.id} icon={isPrivateHost(safeHost(d.url)) ? <Monitor /> : <Server />} label={d.name}
+        subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{d.id === current ? "当前 · " : ""}{deviceSubtitle(d, status)}</span>}
+        dimmed={!d.enabled}>
+        <Switch checked={d.enabled} onChange={(v) => setDeviceEnabled(d.id, v)} label={`连接 ${d.name}`} />
+        <DeviceMenu device={d} current={d.id === current} />
+      </EnvironmentRow>
+    );
+  };
+  const localRow = (
+    <EnvironmentRow icon={<Laptop />} label={local?.name ?? "本机"} subtitle={local ? `${local.device_id === current ? "当前 · " : ""}本机 · ID ${local.device_id.slice(0, 8)}` : "读取中…"}>
+      {local && local.device_id !== current && <button className="text-action" onClick={() => switchDevice(null)}>切换到本机</button>}
+    </EnvironmentRow>
+  );
+  const picked1 = selected ? others.find((d) => d.id === selected) : undefined;
   return (
     <Page title="环境">
-      <SettingsSection title="环境" headerAction={
-        <button className="text-action" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" />添加环境</button>
-      }>
-        <EnvironmentRow icon={<Laptop />} label={local?.name ?? "本机"} subtitle={local ? `本机 · ID ${local.device_id.slice(0, 8)}` : "读取中…"} />
-        {others.map((d) => {
-          const status = statuses[d.id];
-          return (
-            <EnvironmentRow key={d.id} icon={isPrivateHost(safeHost(d.url)) ? <Monitor /> : <Server />} label={d.name}
-              subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{deviceSubtitle(d, status)}</span>}
-              dimmed={!d.enabled}>
-              <Switch checked={d.enabled} onChange={(v) => setDeviceEnabled(d.id, v)} label={`连接 ${d.name}`} />
-              <DeviceMenu device={d} />
-            </EnvironmentRow>
-          );
-        })}
-        {others.length === 0 && (
-          <SettingsRow title="还没有其他设备" description="添加一台设备后，可以在这里查看和操作它的会话。"
-            control={<button className="btn-outline" onClick={() => setAdding(true)}><Plus className="h-4 w-4" />添加环境</button>} />
+      <SettingsSection title="环境"
+        titleAction={roomForMap ? (
+          <div className="seg" role="group" aria-label="显示方式">
+            {(["map", "list"] as const).map((v) => <button key={v} className={cx("seg-item", view === v && "seg-on")} aria-pressed={view === v} onClick={() => pick(v)}>{v === "map" ? "地图" : "列表"}</button>)}
+          </div>
+        ) : null}
+        headerAction={<button className="text-action" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" />添加环境</button>}>
+        {view === "map" ? (
+          <>
+            <FleetMap local={local} devices={others} statuses={statuses} current={current} selected={selected} onSelect={setSelected} />
+            {selected && (picked1 ? row(picked1) : selected === local?.device_id ? localRow : null)}
+          </>
+        ) : (
+          <>
+            {localRow}
+            {others.map(row)}
+            {others.length === 0 && (
+              <SettingsRow title="还没有其他设备" description="添加一台设备后，可以在这里查看和操作它的会话。"
+                control={<button className="btn-outline" onClick={() => setAdding(true)}><Plus className="h-4 w-4" />添加环境</button>} />
+            )}
+          </>
         )}
       </SettingsSection>
       <AddEnvironmentDialog open={adding} onClose={() => setAdding(false)} localId={local?.device_id} localName={local?.name} />
@@ -327,7 +475,7 @@ function PairingPanel({ network }: { network: NetworkAccess | null }) {
 }
 
 export function Sharing() {
-  const local = useLocalInfo();
+  const local = useCurrentInfo();
   const [network, setNetwork] = useState<NetworkAccess | null>(null);
   const [sessions, setSessions] = useState<AuthSession[] | null>(null);
   const loadSessions = () => api.authSessions().then(setSessions, () => setSessions([]));
