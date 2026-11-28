@@ -1239,30 +1239,29 @@ def create_app() -> FastAPI:
 
         finalized = S.store.finalize_draft_sent(draft_id, cid) or draft
         lineage = S.store.draft_lineage(draft_id)
-        has_lineage = len(lineage) >= 2
 
         ann = None
-        if is_modified or has_lineage:
-            try:
-                ann = annotations.record_draft_edit(
-                    S.store,
-                    S.ws,
-                    cid,
-                    draft_id,
-                    sent_messages,
-                    comment=body.comment,
-                    draft=finalized,
-                    lineage=lineage,
-                    max_edit_ratio=None,
-                    allow_comment_only=True,
-                    rejected_actions=rejected_actions,
-                    rejected_action_reasons=body.rejected_action_reasons,
-                    config=S.config,
-                )
-                if ann is not None:
-                    S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
-            except Exception:
-                logging.getLogger(__name__).warning("记录人机交互审批标注失败（contact_id=%s）", cid, exc_info=True)
+        # 原样发送也记录为「认可」，交给提议机制学习
+        try:
+            ann = annotations.record_draft_edit(
+                S.store,
+                S.ws,
+                cid,
+                draft_id,
+                sent_messages,
+                comment=body.comment,
+                draft=finalized,
+                lineage=lineage,
+                max_edit_ratio=None,
+                allow_comment_only=True,
+                rejected_actions=rejected_actions,
+                rejected_action_reasons=body.rejected_action_reasons,
+                config=S.config,
+            )
+            if ann is not None:
+                S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+        except Exception:
+            logging.getLogger(__name__).warning("记录人机交互审批标注失败（contact_id=%s）", cid, exc_info=True)
 
         S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
         return {"messages": sent_messages, "action_results": action_results, "annotation": ann}

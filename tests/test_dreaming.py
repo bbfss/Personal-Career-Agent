@@ -1397,3 +1397,52 @@ def test_semantic_merge_failure_falls_back_to_exact_dedupe(client):
     )
     assert run["status"] == "done"
     assert len(S.store.list_dream_proposals(persona_id=pid, category="feedback", run_id=run["id"])) == 1
+
+
+# ---- 人机交互模式下原样认可的回复：不归因，由模型挑出值得收的作为示范提议（带意图与回应动作） ----
+
+def _seed_approval(store: Store, *, contact_id: str, persona_id: str, ver: str, question: str, reply: str) -> dict[str, Any]:
+    store.ensure_conversation(contact_id)
+    store.add_message(contact_id, "customer", question)
+    msg = store.add_message(contact_id, "agent", reply, meta={"persona_id": persona_id, "persona_version": ver})
+    return store.upsert_annotation({
+        "contact_id": contact_id, "turn_key": f"draft:{contact_id}", "message_ids": [msg["id"]],
+        "source": "draft_edit", "edits": [], "comment": "", "tool_feedback": [],
+        "has_rewrite": False, "dpo_eligible": False, "ineligible_reason": None,
+        "sample": {"v": 1, "context": [{"role": "user", "content": question}], "rejected": reply,
+                   "chosen": None, "comment": "", "approved": True},
+        "sample_sha": f"sha-{contact_id}", "agent_id": persona_id, "persona_id": persona_id, "persona_version": ver,
+    })
+
+
+def test_approved_replies_become_labelled_example_proposals(client):
+    S = client.state
+    pid = S.staff.get("xiaoqi")["persona_id"]
+    ver = Personas(S.ws.root).get(pid)["versions"][-1]
+    good = _seed_approval(S.store, contact_id="ap-1", persona_id=pid, ver=ver,
+                          question="上城站还招人吗", reply="招的<sep>你住哪一片呀，我看下离你近不近")
+    hello = _seed_approval(S.store, contact_id="ap-2", persona_id=pid, ver=ver, question="在吗", reply="在的")
+
+    def _attr(messages):
+        raise AssertionError("认可回复不应进入归因")
+
+    def _label(messages):
+        req = json.loads(messages[1]["content"])["approved"]
+        return {"items": [
+            {"annotation_id": a["annotation_id"], "keep": a["annotation_id"] == good["id"],
+             "situation": "询问站点是否在招", "action": "先肯定再问住址"}
+            for a in req
+        ]}
+
+    run = dreaming.run_dream(S.store, S.ws, pid, llm_fn=_attr, label_fn=_label)
+    props = S.store.list_dream_proposals(persona_id=pid, category="example", run_id=run["id"])
+    assert len(props) == 1
+    ex = props[0]["payload"]
+    assert ex["situation"] == "询问站点是否在招" and ex["action"] == "先肯定再问住址"
+    assert ex["example"]["source"] == "approved"
+    assert ex["example"]["messages"][-1] == {"role": "assistant", "content": "招的<sep>你住哪一片呀，我看下离你近不近"}
+    assert S.store.annotation(good["id"])["dream_status"] == "proposed"
+    assert S.store.annotation(hello["id"])["dream_status"] == "unattributable"
+    assert client.post(f"/api/dream/proposals/{props[0]['id']}/accept").status_code == 200
+    rows = Personas(S.ws.root).read_examples(pid, ver)
+    assert any(r.get("action") == "先肯定再问住址" for r in rows)

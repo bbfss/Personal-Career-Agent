@@ -1268,7 +1268,21 @@ def record_draft_edit(
         and clean_rejected_branch != clean_chosen_branch
     )
 
-    if not has_rewrite and not tool_dpo_eligible and not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
+    # 原样认可：人工没改一个字就发出了 AI 草稿 —— 也记下来，作为提议机制的学习材料（不进 DPO）
+    approved = (
+        not text_changed
+        and not edit_exceeded_max
+        and not stale
+        and bool(raw_chosen)
+        and not unsafe_final
+        and _compact_ws(raw_chosen) == _compact_ws(raw_rejected)
+    )
+    if (
+        not has_rewrite
+        and not tool_dpo_eligible
+        and not approved
+        and not (allow_comment_only and (redacted_comment or redacted_tool_feedback))
+    ):
         return None
 
     merged_redaction = dict(root_sample.get("redaction") or {})
@@ -1302,6 +1316,8 @@ def record_draft_edit(
     }
     if stale:
         sample["stale"] = True
+    if approved:
+        sample["approved"] = True
     if chosen_has_rejected_action:
         sample["chosen_has_rejected_action"] = True
     if frozen_tools:

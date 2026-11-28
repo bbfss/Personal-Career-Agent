@@ -10,7 +10,9 @@ import {
   BellOff,
   Bot,
   Check,
+  CheckCircle2,
   ChevronDown,
+  CircleAlert,
   ChevronRight,
   Download,
   FileText,
@@ -132,6 +134,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const openHandoffs = contact?.handoffs ?? [];
   const isCollab = collabMode && !openHandoffs.length;
   const statusLabel = openHandoffs.length ? "待人工" : STATUS_LABEL[status];
+  const [learnOpen, setLearnOpen] = useState(false);
   const openProfile = () => {
     if (!profileOpen) setProfileOpen(true);
     if (docked) requestAnimationFrame(() => profileDock.current?.focus());
@@ -291,6 +294,21 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
             </Popover>
           </div>
+          {status === "draft" && !openHandoffs.length && <div className="relative shrink-0">
+            <button type="button" className="icon-btn text-primary" aria-expanded={learnOpen} aria-haspopup="dialog"
+              aria-label="这些内容会被 Agent 学习" title="这些内容会被 Agent 学习" onClick={() => setLearnOpen((v) => !v)}>
+              <CircleAlert aria-hidden className="h-4 w-4" />
+            </button>
+            <Popover open={learnOpen} onClose={() => setLearnOpen(false)} className="right-0 top-full w-72 p-3">
+              <p className="text-[13px] font-medium text-fg">这个模式下你审过的回复会被 Agent 学习</p>
+              <ul className="mt-1.5 flex flex-col gap-1 text-[12.5px] text-muted">
+                <li>原样发送：算你认可，可能收进示范</li>
+                <li>改稿、拒稿、批注：算纠正，用来总结说话规律和接待规则</li>
+                <li className="flex items-center gap-1"><CheckCircle2 aria-hidden className="h-3.5 w-3.5 shrink-0 text-ok" />表示这条已加入学习</li>
+              </ul>
+              <p className="mt-2 text-2xs text-faint">整理出的提议要在「人格」页批准后才生效</p>
+            </Popover>
+          </div>}
           <button ref={profileToggle} className="icon-btn shrink-0" onClick={() => setProfileOpen(!profileOpen)}
             aria-label={profileOpen ? "收起骑手档案" : "展开骑手档案"} aria-expanded={profileOpen} title="骑手档案"
             aria-controls={docked && profileOpen ? profileId : undefined} aria-haspopup={docked ? undefined : "dialog"}>
@@ -888,11 +906,11 @@ const MessageRow = memo(function MessageRow({
                   type="button"
                   data-annot-trigger={m.id}
                   onClick={() => onOpenDraftAnnot(m.id, annotation.id)}
-                  aria-label="查看或编辑人机交互审批记录"
-                  title="查看或编辑人机交互审批记录"
-                  className="inline-flex items-center rounded px-0.5 text-muted transition-colors hover:text-fg"
+                  aria-label="已加入学习，查看或编辑审批记录"
+                  title="已加入学习 · 点开查看或编辑审批记录"
+                  className="inline-flex items-center gap-0.5 rounded px-0.5 text-ok transition-colors hover:text-fg"
                 >
-                  人机交互
+                  <CheckCircle2 aria-hidden className="h-3 w-3" />已加入学习
                 </button>
               </>
             )}

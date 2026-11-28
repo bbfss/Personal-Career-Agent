@@ -455,10 +455,15 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
         client.post(f"/api/contacts/{cid}/messages", json={"text": "再发一条", "draft_id": d1["draft_id"]}).raise_for_status()
         assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
 
-        # 3) 草稿内容未改直接发送（含无 <sep> 单气泡多行草稿）→ 不拆成多条且不误记录
+        # 3) 草稿内容未改直接发送（含无 <sep> 单气泡多行草稿）→ 不拆成多条，记为「认可」（不进 DPO）
         d2 = client.post(f"/api/contacts/{cid}/agent/draft").json()
         client.post(f"/api/contacts/{cid}/messages", json={"text": d2["draft"], "draft_id": d2["draft_id"]}).raise_for_status()
-        assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
+        listed = client.get(f"/api/contacts/{cid}/annotations").json()
+        assert len(listed) == 2
+        approved_ann = S.store.annotation(listed[-1]["id"])
+        assert approved_ann["sample"]["approved"] is True
+        assert approved_ann["has_rewrite"] is False and approved_ann["dpo_eligible"] is False
+        assert approved_ann["sample"]["chosen"] is None
 
         multiline_draft = "站点地址：  \r\n\r\n\r\n文三路88号\n带身份证原件就行"
         monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg(multiline_draft))
@@ -468,7 +473,7 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
             json={"text": d2_ml["draft"], "draft_id": d2_ml["draft_id"]},
         ).json()
         assert [m["text"] for m in sent_ml] == ["站点地址：  \n\n\n文三路88号\n带身份证原件就行"]
-        assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
+        assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 3
         monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("健康证需要入职前办好，去疾控中心体检就行"))
 
         # 4) 期间有新骑手消息 → 不记录
@@ -478,7 +483,7 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
             f"/api/contacts/{cid}/messages",
             json={"text": "健康证需要入职前办好，顺便说下不收押金", "draft_id": d3["draft_id"]},
         ).raise_for_status()
-        assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
+        assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 3
 
         # 5) 改动过大（edit_ratio > 0.9）→ 不记录
         d4 = client.post(f"/api/contacts/{cid}/agent/draft").json()
@@ -486,7 +491,7 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
             f"/api/contacts/{cid}/messages",
             json={"text": "完全换了个话题聊聊明天天气怎么样吧哈哈哈哈哈哈哈哈哈哈哈哈哈哈哈哈哈哈哈哈", "draft_id": d4["draft_id"]},
         ).raise_for_status()
-        assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 1
+        assert len(client.get(f"/api/contacts/{cid}/annotations").json()) == 3
     finally:
         unsub()
 
@@ -894,14 +899,16 @@ def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patc
     monkeypatch.setenv("LLM_MODEL", "demo-model")
     S.store.add_message(cid, "customer", "请问地址在哪")
 
-    # 1) 无修改直接发送：以 role=agent 发出并保留 AI 元数据，后续仍可复盘标注
+    # 1) 无修改直接发送：以 role=agent 发出并保留 AI 元数据，记为「认可」；后续仍可复盘标注
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("在上城区望江东路 128 号"))
     d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
     res1 = client.post(
         f"/api/contacts/{cid}/drafts/{d1['draft_id']}/send",
         json={"bubbles": ["在上城区望江东路 128 号"]},
     ).json()
-    assert res1["annotation"] is None
+    assert res1["annotation"]["source"] == "draft_edit"
+    assert res1["annotation"]["sample"]["approved"] is True
+    assert res1["annotation"]["dpo_eligible"] is False
     assert len(res1["messages"]) == 1
     assert res1["messages"][0]["role"] == "agent"
     assert res1["messages"][0]["meta"]["approved_by"] == "human"

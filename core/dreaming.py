@@ -433,6 +433,67 @@ def _build_attribution_messages(
     ]
 
 
+APPROVED_LABEL_SYSTEM_PROMPT = """下面是人工在人机交互模式下**原样认可、直接发出**的回复，每条附带发出前的对话上下文。
+逐条判断是否值得收进示范库：有代表性、答到点上、语气自然、像真人员工说话的才收；
+单纯寒暄、只有“好的/收到”、内容空泛或和已有示范重复的不收。
+收的话再标两项：
+- situation：只看最后一条骑手发言，概括他的意图（一句话）；
+- action：一句话概括这条回复针对这句发言的回应动作（如“先要定位再答”“直接肯定并邀约到站”），不复述具体数字和政策内容。
+输出严格 JSON：{"items": [{"annotation_id": 1, "keep": true, "situation": "...", "action": "..."}]}"""
+
+
+def _is_plain_approval(ann: dict[str, Any]) -> bool:
+    """只有「原样认可」、没有批注和工具反馈的标注：不归因，直接作为示范候选。"""
+    sample = ann.get("sample") or {}
+    return bool(sample.get("approved")) and not str(sample.get("comment") or "").strip() and not sample.get("tool_feedback")
+
+
+def _label_approved(
+    anns: list[dict[str, Any]],
+    invoke: Callable[[list[dict[str, str]]], Any] | None,
+) -> dict[int, dict[str, Any]]:
+    """让模型挑出值得收进示范库的认可回复，并标注 situation / action；模型不可用时全部保留、用骑手原话当情境。"""
+    out: dict[int, dict[str, Any]] = {}
+    for ann in anns:
+        ctx = (ann.get("sample") or {}).get("context") or []
+        last_user = next((str(m.get("content") or "") for m in reversed(ctx) if m.get("role") == "user"), "")
+        out[int(ann["id"])] = {"keep": True, "situation": last_user.replace("<sep>", " ")[:40], "action": ""}
+    if invoke is None or not anns:
+        return out
+    for i in range(0, len(anns), ATTRIBUTION_BATCH_SIZE):
+        batch = anns[i : i + ATTRIBUTION_BATCH_SIZE]
+        payload = [
+            {
+                "annotation_id": a["id"],
+                "context": ((a.get("sample") or {}).get("context") or [])[-6:],
+                "reply": str((a.get("sample") or {}).get("rejected") or ""),
+            }
+            for a in batch
+        ]
+        try:
+            parsed = _parse_llm_json(invoke([
+                {"role": "system", "content": APPROVED_LABEL_SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps({"approved": payload}, ensure_ascii=False, indent=1)},
+            ]))
+        except Exception:
+            log.warning("认可回复标注失败，按全部保留处理", exc_info=True)
+            continue
+        for item in parsed.get("items") or []:
+            try:
+                aid = int(item.get("annotation_id"))
+            except (TypeError, ValueError):
+                continue
+            if aid not in out:
+                continue
+            sit = str(item.get("situation") or "").strip() or out[aid]["situation"]
+            out[aid] = {
+                "keep": bool(item.get("keep")),
+                "situation": sit[:60],
+                "action": str(item.get("action") or "").strip()[:80],
+            }
+    return out
+
+
 SEMANTIC_MERGE_SYSTEM_PROMPT = """你负责给「提议」去重。下面列出本轮新归纳出的候选（N*），以及已有的说话规律（H*）、已有规则（R*）、
 还在待审的提议（O*）、尚未达到门槛的线索（C*）、之前被拒绝或撤回过的提议（X*）。
 找出**意思相同**的条目：措辞不同但指的是同一个做法、同一条规律，就算相同；只是话题相近、做法不同的不算。
@@ -1172,6 +1233,7 @@ def execute_dream_run(
     *,
     llm_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     merge_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    label_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     target: llm.Target | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
@@ -1234,8 +1296,14 @@ def execute_dream_run(
 
         attributions: dict[int, dict[str, Any]] = {}  # 每条标注的主归因（附 more），用于回写与明细
         attribution_lists: dict[int, list[dict[str, Any]]] = {}  # 每条标注的全部归因结果
-        for i in range(0, len(leased), ATTRIBUTION_BATCH_SIZE):
-            batch = leased[i : i + ATTRIBUTION_BATCH_SIZE]
+        approvals = [a for a in leased if _is_plain_approval(a)]
+        to_attribute = [a for a in leased if not _is_plain_approval(a)]
+        for ann in approvals:  # 原样认可没有可归因的错误，直接走示范候选
+            aid = int(ann["id"])
+            attribution_lists[aid] = [{"verdict": "approved", "target": "example", "payload": {}, "observed_error": ""}]
+            attributions[aid] = {**attribution_lists[aid][0], "more": []}
+        for i in range(0, len(to_attribute), ATTRIBUTION_BATCH_SIZE):
+            batch = to_attribute[i : i + ATTRIBUTION_BATCH_SIZE]
             msgs = _build_attribution_messages(
                 batch,
                 persona_speaking_bullets=speaking_bullets,
@@ -1377,7 +1445,7 @@ def execute_dream_run(
         # 先记录未通过归因的标注；通过的按 (标注, 单条归因) 展开
         attributed_anns: list[dict[str, Any]] = []
         attributed_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        for ann in leased:
+        for ann in to_attribute:
             aid = int(ann["id"])
             items = [a for a in attribution_lists[aid] if a["verdict"] == "attributed"]
             if not items:
@@ -1995,6 +2063,82 @@ def execute_dream_run(
             situation_counts[sit_key] += 1
             example_added_in_run += 1
 
+        # ---- Stage 3b：人工原样认可的回复 → 模型挑出值得收的，作为示范提议（带 situation / action） ----
+        label_invoke = label_fn if label_fn is not None else (None if llm_fn is not None else _invoke_llm)
+        labels = _label_approved(approvals, label_invoke)
+        for ann in approvals:
+            aid = int(ann["id"])
+            lab = labels.get(aid) or {}
+            attributions[aid]["payload"] = lab
+            sample = ann.get("sample") or {}
+            reply = str(sample.get("rejected") or "").strip()
+            ctx_msgs = [
+                {"role": m["role"], "content": str(m.get("content") or "")}
+                for m in (sample.get("context") or [])
+                if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+            ]
+            if not lab.get("keep") or not reply or not ctx_msgs or ctx_msgs[-1]["role"] != "user" or agent_loop._unsafe_text(reply):
+                attributions[aid]["gate_note"] = "approved_not_example"
+                _mark(aid, "unattributable")
+                continue
+            sample_sha = str(ann.get("sample_sha") or "") or hashlib.sha256(
+                json.dumps({"context": ctx_msgs, "chosen": reply}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:24]
+            sig = normalize_rule_signature(sample_sha, target="example")
+            sit_label = str(lab.get("situation") or f"ann-{aid}")
+            sit_key = normalize_rule_signature(sit_label, target="ex_sit")
+            total_pool = existing_pool_size + example_added_in_run
+            cap = max(1, total_pool // 10) if existing_pool_size >= 10 else 3
+            if sample_sha in existing_example_shas or sample_sha in seen_example_shas or sig in open_sigs:
+                _mark(aid, "covered")
+                continue
+            if situation_counts[sit_key] >= cap:
+                attributions[aid]["gate_note"] = "situation_cap"
+                _mark(aid, "covered")
+                continue
+            example_id = f"ex-{uuid.uuid4().hex[:10]}"
+            example_row = {
+                "id": example_id,
+                "source": "approved",
+                "annotation_id": aid,
+                "sample_sha": sample_sha,
+                "situation": sit_label,
+                "action": str(lab.get("action") or ""),
+                "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+                "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": reply}],
+            }
+            user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
+            prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
+                "run_id": run_id,
+                "persona_id": persona_id,
+                "persona_version": base_version,
+                "category": "example",
+                "target": "example",
+                "target_ref": "examples.jsonl",
+                "title": f"新增示范样本：{user_q[:28]}",
+                "rationale": f"人工原样认可的回复（{sit_label}）" + (f"：{lab['action']}" if lab.get("action") else ""),
+                "base_sha": None,
+                "before_text": "",
+                "after_text": reply,
+                "payload": {
+                    "example_id": example_id,
+                    "sample_sha": sample_sha,
+                    "situation": sit_label,
+                    "action": str(lab.get("action") or ""),
+                    "example": example_row,
+                },
+                "signature": sig,
+                "sensitive": _check_sensitive(reply),
+                "source_annotation_ids": [aid],
+                "boss_notified": False,
+            })
+            created_proposals.append(prop)
+            seen_example_shas.add(sample_sha)
+            open_sigs.add(sig)
+            situation_counts[sit_key] += 1
+            example_added_in_run += 1
+            _mark(aid, "proposed")
+
         # 持久化未满门槛的观察线索池（仅写 clues.json，绝不改 persona.md/playbook.md/examples.jsonl/SKILL.md/wiki）
         merged_clues: list[dict[str, Any]] = []
         for bucket_clues in (playbook_clues, style_clues, skill_create_clues):
@@ -2087,6 +2231,7 @@ def run_dream(
     trigger: str = "manual",
     llm_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     merge_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    label_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     target: llm.Target | None = None,
     config: dict[str, Any] | None = None,
     now: float | None = None,
@@ -2102,7 +2247,7 @@ def run_dream(
         target=target,
         config=config,
     )
-    return execute_dream_run(store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, target=resolved_target, now=now)
+    return execute_dream_run(store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, label_fn=label_fn, target=resolved_target, now=now)
 
 
 # ---- 提案审阅操作：接受 / 忽略 / 单条精准撤回 / 一键全部接受 ----
