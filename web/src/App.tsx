@@ -1,7 +1,7 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 import {
-  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isMock, normalizeDeviceKey, parseHash, setTab, startAttention, startDevices,
+  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isMock, normalizeDeviceKey, parseHash, retryDevice, setTab, startAttention, startDevices,
   useConn, useConnections, useConvStore, useDeviceAgents, useAllAgents, type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Tab,
 } from "./core";
 import { Avatar, cx, DeviceBadge, Empty, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
@@ -142,8 +142,9 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
   let text: string, dot: string;
   if (enabled.length <= 1) {
     const phase = host.status.phase;
-    text = `本机客服 · ${phase === "online" ? "在线" : phase === "connecting" ? "连接中" : "离线"}`;
-    dot = phase === "online" ? "bg-ok" : "bg-faint";
+    const err = phase === "unauthorized" || phase === "mismatch";
+    text = `本机客服 · ${phase === "online" ? "在线" : phase === "connecting" ? "连接中" : err ? "异常" : "离线"}`;
+    dot = phase === "online" ? "bg-ok" : err ? "bg-danger" : "bg-faint";
   } else {
     const bad = enabled.filter(isBad);
     if (bad.length) {
@@ -433,7 +434,12 @@ function DeviceBanner({ route }: { route: Route }) {
     <div role="status" className={cx("flex h-8 shrink-0 items-center justify-center gap-2 text-2xs font-medium", warn ? "bg-warn-soft text-warn" : "bg-danger-soft text-danger")}>
       <WifiOff className="h-3.5 w-3.5" aria-hidden />
       {text}
-      {!single && !warn && <a className="underline underline-offset-2" href={href("environments")}>前往环境</a>}
+      {conn.isLocal && phase === "mismatch" && (
+        <button type="button" className="underline underline-offset-2" onClick={() => void retryDevice(conn.key)}>确认切换</button>
+      )}
+      {!warn && (!single || phase === "unauthorized") && !(conn.isLocal && phase === "mismatch") && (
+        <a className="underline underline-offset-2" href={href("environments")}>前往环境</a>
+      )}
     </div>
   );
 }
@@ -451,7 +457,7 @@ export default function App() {
   const hostPending = getHostConn().status.phase === "connecting";
   useEffect(() => {
     const stopDevices = startDevices();
-    const stopAttention = startAttention((target: Ref) => go("inbox", target.id, target.device));
+    const stopAttention = startAttention((target: Ref) => go("inbox", target.id, normalizeDeviceKey(target.device)));
     return () => {
       stopAttention();
       stopDevices();

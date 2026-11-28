@@ -301,4 +301,84 @@ describe("scoped data", () => {
     expect(getConn("b")).toBeUndefined();
     expect(getConvState().convs?.map(c => c.device)).toEqual(["local"]);
   });
+  it("blocks writes on host identity swap, binds local notifications to real UUID, and resets state on explicit retry", async () => {
+    let hostId = "host-a";
+    transport.mockImplementation((url, init) => {
+      if (url === "/api/env/info") return Promise.resolve(json(info(hostId)));
+      return normal(url, init);
+    });
+    await boot();
+    const open = vi.fn();
+    const stop = startAttention(open);
+    const host = getHostConn();
+    const initialKey = host.identityKey;
+    host.events.emit({ type: "handoff", contact_id: "r001" });
+    expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({ target: { device: "host-a", id: "r001" }, contactId: "r001" }));
+
+    // Loopback swaps from host-a to host-b
+    hostId = "host-b";
+    streams.get("/api/events")!.onError();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(host.status.phase).toBe("mismatch");
+    await expect(host.client.send("r001", "draft from A")).rejects.toThrow("设备未连接");
+    // No auto-retry loop after mismatch
+    const calls = transport.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(transport).toHaveBeenCalledTimes(calls);
+
+    // Explicit user retry resets old state and binds cleanly to host-b with a new identityKey
+    await retryDevice("local");
+    await settle();
+    expect(host.status.phase).toBe("online");
+    expect(host.info?.device_id).toBe("host-b");
+    expect(host.identityKey).not.toBe(initialKey);
+    // Old notification target ("host-a") no longer normalizes to "local" (won't open host-b's r001)
+    expect(normalizeDeviceKey("host-a")).toBe("host-a");
+    expect(normalizeDeviceKey("host-b")).toBe("local");
+    stop();
+  });
+  it("refuses legacy 404 session fallback on loopback routes with Bearer and falls through to non-loopback route", async () => {
+    transport.mockImplementation((url, init) => {
+      if (url.endsWith("/api/auth/session")) return Promise.resolve(json({}, 404));
+      if (url.endsWith("/api/auth/sessions")) return Promise.resolve(json([]));
+      if (url.startsWith("http://127.0.0.1:8803/api/env/info")) return Promise.resolve(json(info("b")));
+      return normal(url, init);
+    });
+    // Loopback-only legacy peer must fail closed (unauthorized) rather than silently elevating read-only over loopback
+    await boot(saved("b", { url: "http://127.0.0.1:8803", scopes: ["read"] }));
+    expect(getConn("b")?.status.phase).toBe("unauthorized");
+
+    // When a non-loopback route exists alongside loopback, supervisor falls through safely to the non-loopback route
+    resetDevicesForTest();
+    transport.mockClear();
+    await boot(saved("b", {
+      url: "https://b.local",
+      scopes: ["read"],
+      routes: [{ kind: "loopback", url: "http://127.0.0.1:8803", priority: 0 }],
+    }));
+    expect(getConn("b")?.status.phase).toBe("online");
+    expect(getConn("b")?.status.activeUrl).toBe("https://b.local");
+  });
+  it("attaches SSE ticket and since query params even when URLSearchParams.prototype.size is absent", async () => {
+    const desc = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, "size");
+    Object.defineProperty(URLSearchParams.prototype, "size", { value: undefined, configurable: true });
+    try {
+      await boot(saved("b"));
+      const bStream = streams.get("https://b.local/api/events?ticket=once-b");
+      expect(bStream).toBeDefined();
+      bStream!.onMessage(JSON.stringify({ type: "contact", contact_id: "r001", epoch: "era", seq: 42 }));
+      bStream!.onError();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(streams.has("https://b.local/api/events?ticket=once-b&since=era%3A42")).toBe(true);
+
+      const localStream = streams.get("/api/events")!;
+      localStream.onMessage(JSON.stringify({ type: "contact", contact_id: "r001", epoch: "loc", seq: 7 }));
+      localStream.onError();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(streams.has("/api/events?since=loc%3A7")).toBe(true);
+    } finally {
+      if (desc) Object.defineProperty(URLSearchParams.prototype, "size", desc);
+      else delete (URLSearchParams.prototype as unknown as Record<string, unknown>).size;
+    }
+  });
 });

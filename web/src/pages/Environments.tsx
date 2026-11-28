@@ -368,9 +368,12 @@ export default function Environments() {
     );
   };
   const localStatus = statuses.local;
+  const localErr = localStatus?.phase === "unauthorized" || localStatus?.phase === "mismatch";
   const localRow = (
     <EnvironmentRow icon={<Laptop />} label={local.name}
-      subtitle={info ? `本机 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
+      subtitle={localErr
+        ? <span className="text-danger">{PHASE_TEXT[localStatus.phase]}</span>
+        : info ? `本机 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
       {(anyRemote || isTroubled(localStatus)) && <DeviceActions id="local" enabled status={localStatus} />}
     </EnvironmentRow>
   );

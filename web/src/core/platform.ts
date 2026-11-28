@@ -28,6 +28,8 @@ export interface Platform {
   onForeground(cb: () => void): () => void;
   /** 构建期配置的默认服务器地址（Vite 的 VITE_API_BASE、RN 的 app config 等） */
   defaultApiBase?: string;
+  /** 浏览器页面的真实来源（用于判断空串同源地址是否处于回环网卡） */
+  origin?: string;
 
   // ---- 以下为可选能力，宿主不支持时留空，core 会跳过 ----
   /** 系统通知；用户点击后宿主应调用 onOpenConversation 注册的回调 */

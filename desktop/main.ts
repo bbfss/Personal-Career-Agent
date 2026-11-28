@@ -114,7 +114,7 @@ const isApp = (url: string) => {
 };
 const isWeb = (url: string) => /^https?:\/\//i.test(url);
 const isDownload = (url: string) => isWeb(url) &&
-  /\/api\/(?:files\/.+|contacts\/[^/]+\/export|annotations\/export\.jsonl)$/.test(URL.parse(url)?.pathname ?? "");
+  /^\/api\/(?:files\/.+|contacts\/[^/]+\/export|annotations\/export\.jsonl)$/.test(URL.parse(url)?.pathname ?? "");
 
 function openOutside(url: string) {
   if (!win) return;

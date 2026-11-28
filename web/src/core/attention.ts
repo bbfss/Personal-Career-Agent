@@ -44,7 +44,8 @@ export function startAttention(open: (target: Ref) => void): () => void {
         } else return;
         if (!id || isMuted(id, c.key)) return;
         const name = c.convs.convs?.find(row => row.contact_id === id)?.name || id;
-        p.notify!({ title: name + suffix + (c.isLocal ? "" : " · " + c.name), body, target: makeRef(c.key, id), contactId: id });
+        const targetDevice = c.isLocal && c.info?.device_id ? c.info.device_id : c.key;
+        p.notify!({ title: name + suffix + (c.isLocal ? "" : " · " + c.name), body, target: makeRef(targetDevice, id), contactId: id });
       }));
     }
   };

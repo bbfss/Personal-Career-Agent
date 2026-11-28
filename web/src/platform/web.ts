@@ -58,4 +58,5 @@ export const webPlatform: Platform = {
     };
   },
   defaultApiBase: String(import.meta.env.VITE_API_BASE ?? ""),
+  origin: typeof location !== "undefined" ? location.origin : undefined,
 };

@@ -109,10 +109,11 @@ type ContactPaneProps = {
   onBack: () => void; onShowList?: () => void;
 };
 
-// 按「设备:会话」重建整块聊天区，切换设备时不残留上一台设备的消息、草稿与输入
+// 按「设备身份:会话」重建整块聊天区，切换设备或本机换端时不残留上一台设备的消息、草稿与输入
 export default function ContactPane(props: ContactPaneProps) {
   const device = useDeviceKey();
-  return <DeviceContactPane key={`${device}:${props.id}`} {...props} />;
+  const conn = useDeviceConn(device);
+  return <DeviceContactPane key={`${conn?.identityKey ?? device}:${props.id}`} {...props} />;
 }
 
 function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENTS, docked, profileOpen, setProfileOpen, onBack, onShowList }: ContactPaneProps) {

@@ -66,7 +66,7 @@ function useBossAlerts(enabled: DeviceConn[]) {
   useEffect(() => {
     let stopped = false;
     const offs: (() => void)[] = [];
-    const timers: ReturnType<typeof setTimeout>[] = [];
+    const timers = new Map<DeviceKey, ReturnType<typeof setTimeout>>();
     for (const c of enabled) {
       const load = () => {
         if (c.status.phase !== "online") return;
@@ -76,12 +76,14 @@ function useBossAlerts(enabled: DeviceConn[]) {
           setByDevice((m) => ({ ...m, [c.key]: list.map((a) => ({ ...a, ...scopeOf(c, String(a.proposal_id)) })) }));
         }).catch(() => { /* 告警加载失败不影响简报 */ });
       };
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const schedule = () => { clearTimeout(timer); timer = setTimeout(load, 150); timers.push(timer); };
+      const schedule = () => {
+        clearTimeout(timers.get(c.key));
+        timers.set(c.key, setTimeout(() => { timers.delete(c.key); load(); }, 150));
+      };
       load();
       offs.push(c.events.onEvent((e) => { if (e.type === "boss_alert" || e.type === "dream") schedule(); }), c.events.onReconnect(schedule));
     }
-    return () => { stopped = true; timers.forEach(clearTimeout); offs.forEach((off) => off()); };
+    return () => { stopped = true; timers.forEach(clearTimeout); timers.clear(); offs.forEach((off) => off()); };
   }, [sig]); // eslint-disable-line react-hooks/exhaustive-deps
   const alerts = useMemo(() => enabled.flatMap((c) => (byDevice[c.key] ?? []).map((a) => ({ ...a, deviceOnline: c.status.phase === "online" })))
     .sort((a, b) => b.created_at - a.created_at), [byDevice, sig]); // eslint-disable-line react-hooks/exhaustive-deps

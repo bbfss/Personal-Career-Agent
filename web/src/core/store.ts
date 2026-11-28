@@ -157,6 +157,12 @@ export function createDeviceConvStore(api: ApiClient, events: EventBus, getGener
       changed();
       return load();
     },
+    reset() {
+      seq++;
+      clearTimeout(reloadT);
+      state = { convs: null, error: null, matchedIds: null, q };
+      changed();
+    },
     destroy() {
       destroyed = true;
       clearTimeout(reloadT);
@@ -210,6 +216,7 @@ export function createDeviceAgentStore(client: ApiClient, events: EventBus, onAg
   const offReconnect = events.onReconnect(refresh);
   return {
     get agents() { return agents; }, get error() { return error; }, refresh,
+    reset() { seq++; clearTimeout(timer); agents = undefined; error = ""; changed(); },
     destroy() { destroyed = true; clearTimeout(timer); off(); offReconnect(); },
   };
 }

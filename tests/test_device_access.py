@@ -129,8 +129,12 @@ def test_auth_session_endpoint(clients):
             assert local.post("/api/inbound", headers=auth, json={"name": "x", "text": "hi"}).status_code == 403
         media = remote.post("/api/auth/media", headers=auth).json()["media"]
         assert remote.get(path, params={"media": media}).status_code == 401
-    # loopback 上携带无效/已吊销 Bearer 不得回退为免鉴权
+    # loopback 上携带空/无效/已吊销 Bearer 不得回退为免鉴权；无 Origin 回环直连与 CORS 预检保持正常
+    assert local.get(path, headers={"Authorization": ""}).status_code == 401
     assert local.get(path, headers={"Authorization": "Bearer invalid-token"}).status_code == 401
+    assert local.get(path, headers={"Origin": ""}).json() == {"session_id": None, "scopes": ["read", "operate"]}
+    preflight = remote.options(path, headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"})
+    assert preflight.status_code == 200 and preflight.headers["access-control-allow-origin"] == "https://evil.example"
 
 
 def test_narrowing_sessions_and_read_only_messages(clients):

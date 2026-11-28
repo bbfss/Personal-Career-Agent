@@ -142,8 +142,13 @@ export function routesOf(d: SavedDevice): DeviceRoute[] {
     .map(r => ({ ...r, url: norm(r.url) }))
     .filter(r => { if (seen.has(r.url)) return false; seen.add(r.url); return true; });
 }
+function isLoopbackEndpoint(url: string): boolean {
+  const effective = norm(url) || norm(platform().origin ?? "");
+  return !!effective && inferRoute(effective).kind === "loopback";
+}
 export interface DeviceConn {
   readonly key: DeviceKey;
+  readonly identityKey: string;
   readonly isLocal: boolean;
   readonly generation: number;
   readonly info: EnvInfo | null;
@@ -194,6 +199,8 @@ class Connection implements DeviceConn {
   readonly agents: DeviceAgentStore;
   private verified = false;
   private retired = false;
+  private expectedId: string | null = null;
+  private identityVersion = 0;
   private delay = 1000;
   private cursor = "";
   private retryTimer?: ReturnType<typeof setTimeout>;
@@ -207,13 +214,14 @@ class Connection implements DeviceConn {
     this.status = { phase: this.enabled ? "connecting" : "disabled" };
     this.client = createApiClient({
       device: key, base: () => this.base, token: () => this.token, media: () => this.media.param(),
-      available: () => !this.retired && (this.verified || (this.isLocal && !this.token && this.status.phase === "connecting")),
+      available: () => !this.retired && (this.verified || (this.isLocal && !this.token && !this.expectedId && this.status.phase === "connecting")),
       generation: () => this.generation, onUnauthorized: () => this.fail("unauthorized"),
     });
     const gen = () => this.generation;
     this.convs = createDeviceConvStore(this.client, this.events, gen);
     this.agents = createDeviceAgentStore(this.client, this.events, () => void this.convs.load(), gen);
   }
+  get identityKey() { return `${this.key}:${this.identityVersion}`; }
   get isLocal() { return this.key === LOCAL_DEVICE_ID; }
   get enabled() { return this.saved?.enabled ?? true; }
   get base() { return this.route?.url ?? this.saved?.url ?? localBase(); }
@@ -275,26 +283,29 @@ class Connection implements DeviceConn {
   private authorized<T>(path: string) {
     return call<T>(this.base, path, { method: "POST", headers: { Authorization: `Bearer ${this.token}` } });
   }
-  private async sessionScopes(base: string, token: string, gen: number): Promise<DeviceScope[]> {
+  private async sessionScopes(route: DeviceRoute, token: string, gen: number): Promise<DeviceScope[]> {
     const headers = { Authorization: `Bearer ${token}` };
     try {
-      return (await call<{ scopes: DeviceScope[] }>(base, "/api/auth/session", { headers })).scopes;
+      return (await call<{ scopes: DeviceScope[] }>(route.url, "/api/auth/session", { headers })).scopes;
     } catch (e) {
       if (gen !== this.generation || !(e instanceof DeviceError && e.status === 404)) throw e;
-      await call(base, "/api/auth/sessions", { headers });
+      if (isLoopbackEndpoint(route.url)) {
+        throw new DeviceError(426, "回环地址上的旧版服务端不支持显式凭据鉴权，请升级服务端或改用非回环地址");
+      }
+      await call(route.url, "/api/auth/sessions", { headers });
       return this.storedScopes() ?? defaultScopes;
     }
   }
-  private async authenticate(base: string, token: string, gen: number) {
-    const scopes = await this.sessionScopes(base, token, gen);
+  private async authenticate(route: DeviceRoute, token: string, gen: number) {
+    const scopes = await this.sessionScopes(route, token, gen);
     if (gen !== this.generation) return;
-    const { ticket } = await call<{ ticket: string }>(base, "/api/auth/ticket", {
+    const { ticket } = await call<{ ticket: string }>(route.url, "/api/auth/ticket", {
       method: "POST", headers: { Authorization: `Bearer ${token}` },
     });
     return { ticket, scopes };
   }
   private async selectRoute(gen: number) {
-    let mismatch = false, matched = false;
+    let mismatch = false, matched = false, legacyLoopback = false;
     const routes = this.saved ? routesOf(this.saved) : [inferRoute(localBase())];
     for (const route of routes) {
       const started = Date.now();
@@ -304,16 +315,18 @@ class Connection implements DeviceConn {
         if (gen !== this.generation) return;
         if (!info?.device_id) continue;
         if (!this.isLocal && info.device_id !== this.key) { mismatch = true; continue; }
+        if (this.isLocal && this.expectedId && info.device_id !== this.expectedId) { mismatch = true; continue; }
         matched = true;
         const latencyMs = Date.now() - started;
         if (this.isLocal) {
+          this.expectedId ??= info.device_id;
           this.info = info;
           hostProbed = true;
           reconcile();
         }
         const token = this.token;
         authenticating = !!token;
-        const session = token && !isMock() ? await this.authenticate(route.url, token, gen) : undefined;
+        const session = token && !isMock() ? await this.authenticate(route, token, gen) : undefined;
         if (gen !== this.generation) return;
         this.route = route;
         this.info = info;
@@ -331,9 +344,13 @@ class Connection implements DeviceConn {
           this.fail("unauthorized");
           return;
         }
+        if (e instanceof DeviceError && e.status === 426 && authenticating) {
+          legacyLoopback = true;
+          continue;
+        }
       }
     }
-    this.fail(!matched && mismatch ? "mismatch" : "offline");
+    this.fail(!matched && mismatch ? "mismatch" : legacyLoopback ? "unauthorized" : "offline");
   }
   async connect() {
     if (this.retired || !this.enabled) return;
@@ -350,10 +367,11 @@ class Connection implements DeviceConn {
       const params = new URLSearchParams();
       if (route.ticket) params.set("ticket", route.ticket);
       if (this.cursor) params.set("since", this.cursor);
+      const qs = params.toString();
       changed();
       void this.media.refresh();
       if (isMock()) { this.events.setConnState("open"); changed(); return; }
-      const stream = platform().openEventStream(this.base + "/api/events" + (params.size ? "?" + params : ""), {
+      const stream = platform().openEventStream(this.base + "/api/events" + (qs ? "?" + qs : ""), {
         onOpen: () => {
           if (gen !== this.generation) return;
           this.delay = 1000;
@@ -394,7 +412,8 @@ class Connection implements DeviceConn {
       if (gen !== this.generation) return;
       if (info.device_id === this.info?.device_id) {
         const token = this.token;
-        const scopes = token ? await this.sessionScopes(this.base, token, gen) : defaultScopes;
+        const route = this.route ?? inferRoute(this.base);
+        const scopes = token ? await this.sessionScopes(route, token, gen) : defaultScopes;
         if (gen !== this.generation) return;
         this.scopes = scopes;
         this.status = { ...this.status, lastSeen: Date.now() };
@@ -403,9 +422,18 @@ class Connection implements DeviceConn {
       }
     } catch (e) {
       if (gen !== this.generation) return;
-      if (e instanceof DeviceError && e.status === 401) return this.fail("unauthorized");
+      if (e instanceof DeviceError && (e.status === 401 || e.status === 426)) return this.fail("unauthorized");
     }
     await this.connect();
+  }
+  resetIdentity() {
+    this.expectedId = null;
+    this.info = null;
+    this.cursor = "";
+    this.identityVersion++;
+    this.convs.reset();
+    this.agents.reset();
+    changed();
   }
 }
 export function normalizeDeviceKey(raw: string | null | undefined): DeviceKey {
@@ -498,7 +526,12 @@ export function setDeviceEnabled(id: string, enabled: boolean) {
   save(list().map(d => d.id === id ? { ...d, enabled } : d));
   reconcile();
 }
-export function retryDevice(key: DeviceKey) { return registry.get(normalizeDeviceKey(key))?.connect(); }
+export function retryDevice(key: DeviceKey) {
+  const conn = registry.get(normalizeDeviceKey(key));
+  if (!conn) return;
+  if (conn.isLocal && conn.status.phase === "mismatch") conn.resetIdentity();
+  return conn.connect();
+}
 export function watchDevices(intervalMs = 15000) {
   const timer = setInterval(() => { for (const c of registry.values()) void c.probe(); }, intervalMs);
   return () => clearInterval(timer);
