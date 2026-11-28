@@ -172,7 +172,7 @@ export interface ToolDef {
 export interface ToolResult { ok: boolean; result?: unknown; error?: string }
 
 export type DpoFormat = "trl" | "llamafactory" | "mlx";
-export type AnnotationSource = "selection" | "message" | "draft_edit";
+export type AnnotationSource = "selection" | "message" | "draft_edit" | "human_reply";
 export type DpoSourceFilter = AnnotationSource | "review";
 
 export interface AnnotationSpanEdit {

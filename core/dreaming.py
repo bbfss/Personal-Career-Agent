@@ -433,7 +433,7 @@ def _build_attribution_messages(
     ]
 
 
-APPROVED_LABEL_SYSTEM_PROMPT = """下面是人工在人机交互模式下**原样认可、直接发出**的回复，每条附带发出前的对话上下文。
+HUMAN_REPLY_LABEL_SYSTEM_PROMPT = """下面是人工员工**亲自打字发出**的回复，每条附带发出前的对话上下文。
 逐条判断是否值得收进示范库：有代表性、答到点上、语气自然、像真人员工说话的才收；
 单纯寒暄、只有“好的/收到”、内容空泛或和已有示范重复的不收。
 收的话再标两项：
@@ -442,17 +442,16 @@ APPROVED_LABEL_SYSTEM_PROMPT = """下面是人工在人机交互模式下**原�
 输出严格 JSON：{"items": [{"annotation_id": 1, "keep": true, "situation": "...", "action": "..."}]}"""
 
 
-def _is_plain_approval(ann: dict[str, Any]) -> bool:
-    """只有「原样认可」、没有批注和工具反馈的标注：不归因，直接作为示范候选。"""
-    sample = ann.get("sample") or {}
-    return bool(sample.get("approved")) and not str(sample.get("comment") or "").strip() and not sample.get("tool_feedback")
+def _is_human_reply(ann: dict[str, Any]) -> bool:
+    """人工亲自发出的回复：没有 AI 草稿可比，不做错误归因，直接作为示范候选。"""
+    return ann.get("source") == "human_reply" or bool((ann.get("sample") or {}).get("human_written"))
 
 
-def _label_approved(
+def _label_human_replies(
     anns: list[dict[str, Any]],
     invoke: Callable[[list[dict[str, str]]], Any] | None,
 ) -> dict[int, dict[str, Any]]:
-    """让模型挑出值得收进示范库的认可回复，并标注 situation / action；模型不可用时全部保留、用骑手原话当情境。"""
+    """让模型挑出值得收进示范库的人工回复，并标注 situation / action；模型不可用时全部保留、用骑手原话当情境。"""
     out: dict[int, dict[str, Any]] = {}
     for ann in anns:
         ctx = (ann.get("sample") or {}).get("context") or []
@@ -466,17 +465,17 @@ def _label_approved(
             {
                 "annotation_id": a["id"],
                 "context": ((a.get("sample") or {}).get("context") or [])[-6:],
-                "reply": str((a.get("sample") or {}).get("rejected") or ""),
+                "reply": str((a.get("sample") or {}).get("chosen") or ""),
             }
             for a in batch
         ]
         try:
             parsed = _parse_llm_json(invoke([
-                {"role": "system", "content": APPROVED_LABEL_SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps({"approved": payload}, ensure_ascii=False, indent=1)},
+                {"role": "system", "content": HUMAN_REPLY_LABEL_SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps({"replies": payload}, ensure_ascii=False, indent=1)},
             ]))
         except Exception:
-            log.warning("认可回复标注失败，按全部保留处理", exc_info=True)
+            log.warning("人工回复标注失败，按全部保留处理", exc_info=True)
             continue
         for item in parsed.get("items") or []:
             try:
@@ -1296,11 +1295,11 @@ def execute_dream_run(
 
         attributions: dict[int, dict[str, Any]] = {}  # 每条标注的主归因（附 more），用于回写与明细
         attribution_lists: dict[int, list[dict[str, Any]]] = {}  # 每条标注的全部归因结果
-        approvals = [a for a in leased if _is_plain_approval(a)]
-        to_attribute = [a for a in leased if not _is_plain_approval(a)]
-        for ann in approvals:  # 原样认可没有可归因的错误，直接走示范候选
+        human_replies = [a for a in leased if _is_human_reply(a)]
+        to_attribute = [a for a in leased if not _is_human_reply(a)]
+        for ann in human_replies:  # 人工亲自写的回复没有可归因的 AI 错误，直接走示范候选
             aid = int(ann["id"])
-            attribution_lists[aid] = [{"verdict": "approved", "target": "example", "payload": {}, "observed_error": ""}]
+            attribution_lists[aid] = [{"verdict": "human_reply", "target": "example", "payload": {}, "observed_error": ""}]
             attributions[aid] = {**attribution_lists[aid][0], "more": []}
         for i in range(0, len(to_attribute), ATTRIBUTION_BATCH_SIZE):
             batch = to_attribute[i : i + ATTRIBUTION_BATCH_SIZE]
@@ -2063,22 +2062,22 @@ def execute_dream_run(
             situation_counts[sit_key] += 1
             example_added_in_run += 1
 
-        # ---- Stage 3b：人工原样认可的回复 → 模型挑出值得收的，作为示范提议（带 situation / action） ----
+        # ---- Stage 3b：人工亲自发出的回复 → 模型挑出值得收的，作为示范提议（带 situation / action） ----
         label_invoke = label_fn if label_fn is not None else (None if llm_fn is not None else _invoke_llm)
-        labels = _label_approved(approvals, label_invoke)
-        for ann in approvals:
+        labels = _label_human_replies(human_replies, label_invoke)
+        for ann in human_replies:
             aid = int(ann["id"])
             lab = labels.get(aid) or {}
             attributions[aid]["payload"] = lab
             sample = ann.get("sample") or {}
-            reply = str(sample.get("rejected") or "").strip()
+            reply = str(sample.get("chosen") or "").strip()
             ctx_msgs = [
                 {"role": m["role"], "content": str(m.get("content") or "")}
                 for m in (sample.get("context") or [])
                 if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
             ]
             if not lab.get("keep") or not reply or not ctx_msgs or ctx_msgs[-1]["role"] != "user" or agent_loop._unsafe_text(reply):
-                attributions[aid]["gate_note"] = "approved_not_example"
+                attributions[aid]["gate_note"] = "not_example"
                 _mark(aid, "unattributable")
                 continue
             sample_sha = str(ann.get("sample_sha") or "") or hashlib.sha256(
@@ -2099,7 +2098,7 @@ def execute_dream_run(
             example_id = f"ex-{uuid.uuid4().hex[:10]}"
             example_row = {
                 "id": example_id,
-                "source": "approved",
+                "source": "human",
                 "annotation_id": aid,
                 "sample_sha": sample_sha,
                 "situation": sit_label,
@@ -2116,7 +2115,7 @@ def execute_dream_run(
                 "target": "example",
                 "target_ref": "examples.jsonl",
                 "title": f"新增示范样本：{user_q[:28]}",
-                "rationale": f"人工原样认可的回复（{sit_label}）" + (f"：{lab['action']}" if lab.get("action") else ""),
+                "rationale": f"人工亲自发出的回复（{sit_label}）" + (f"：{lab['action']}" if lab.get("action") else ""),
                 "base_sha": None,
                 "before_text": "",
                 "after_text": reply,

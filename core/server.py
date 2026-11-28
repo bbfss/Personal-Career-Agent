@@ -867,6 +867,19 @@ def create_app() -> FastAPI:
                 "draft": annotations.format_public_draft(S.store, rem) if rem else None,
                 "cleared_id": body.draft_id,
             })
+        else:  # 人工亲自打字发出的回复：记为学习材料
+            try:
+                owner = S.staff.get(S.store.conversation(cid).get("agent_id")) or {}
+                ann = annotations.record_human_reply(
+                    S.store, S.ws, cid, sent,
+                    staff_meta={"agent_id": owner.get("id"), "persona_id": owner.get("persona_id"),
+                                "persona_version": owner.get("persona_version")},
+                    config=S.config,
+                )
+                if ann is not None:
+                    S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+            except Exception:
+                logging.getLogger(__name__).warning("记录人工回复学习样本失败（contact_id=%s）", cid, exc_info=True)
         return sent
 
     @app.get("/api/contacts/{cid}/export")
@@ -1239,29 +1252,30 @@ def create_app() -> FastAPI:
 
         finalized = S.store.finalize_draft_sent(draft_id, cid) or draft
         lineage = S.store.draft_lineage(draft_id)
+        has_lineage = len(lineage) >= 2
 
         ann = None
-        # 原样发送也记录为「认可」，交给提议机制学习
-        try:
-            ann = annotations.record_draft_edit(
-                S.store,
-                S.ws,
-                cid,
-                draft_id,
-                sent_messages,
-                comment=body.comment,
-                draft=finalized,
-                lineage=lineage,
-                max_edit_ratio=None,
-                allow_comment_only=True,
-                rejected_actions=rejected_actions,
-                rejected_action_reasons=body.rejected_action_reasons,
-                config=S.config,
-            )
-            if ann is not None:
-                S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
-        except Exception:
-            logging.getLogger(__name__).warning("记录人机交互审批标注失败（contact_id=%s）", cid, exc_info=True)
+        if is_modified or has_lineage:
+            try:
+                ann = annotations.record_draft_edit(
+                    S.store,
+                    S.ws,
+                    cid,
+                    draft_id,
+                    sent_messages,
+                    comment=body.comment,
+                    draft=finalized,
+                    lineage=lineage,
+                    max_edit_ratio=None,
+                    allow_comment_only=True,
+                    rejected_actions=rejected_actions,
+                    rejected_action_reasons=body.rejected_action_reasons,
+                    config=S.config,
+                )
+                if ann is not None:
+                    S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+            except Exception:
+                logging.getLogger(__name__).warning("记录人机交互审批标注失败（contact_id=%s）", cid, exc_info=True)
 
         S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
         return {"messages": sent_messages, "action_results": action_results, "annotation": ann}

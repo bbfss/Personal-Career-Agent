@@ -38,6 +38,7 @@ const SOURCE_BADGE: Record<string, { label: string; pill: string }> = {
   draft_edit: { label: "人机交互", pill: "pill-blue" },
   selection: { label: "划词标注", pill: "pill-gray" },
   message: { label: "整轮标注", pill: "pill-gray" },
+  human_reply: { label: "人工回复", pill: "pill-ok" },
 };
 /** 接受或撤回后会改动人设 / 接待规则正文的目标 */
 const TEXT_TARGETS = new Set<DreamTarget>(["persona_style", "playbook_rule"]);

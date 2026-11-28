@@ -294,18 +294,19 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
             </Popover>
           </div>
-          {status === "draft" && !openHandoffs.length && <div className="relative shrink-0">
+          {(status === "draft" || status === "human" || openHandoffs.length > 0) && <div className="relative shrink-0">
             <button type="button" className="icon-btn text-primary" aria-expanded={learnOpen} aria-haspopup="dialog"
               aria-label="这些内容会被 Agent 学习" title="这些内容会被 Agent 学习" onClick={() => setLearnOpen((v) => !v)}>
               <CircleAlert aria-hidden className="h-4 w-4" />
             </button>
             <Popover open={learnOpen} onClose={() => setLearnOpen(false)} className="right-0 top-full w-72 p-3">
-              <p className="text-[13px] font-medium text-fg">这个模式下你审过的回复会被 Agent 学习</p>
-              <ul className="mt-1.5 flex flex-col gap-1 text-[12.5px] text-muted">
-                <li>原样发送：算你认可，可能收进示范</li>
-                <li>改稿、拒稿、批注：算纠正，用来总结说话规律和接待规则</li>
-                <li className="flex items-center gap-1"><CheckCircle2 aria-hidden className="h-3.5 w-3.5 shrink-0 text-ok" />表示这条已加入学习</li>
+              <p className="text-[13px] font-medium text-fg">这些内容会被 Agent 学习</p>
+              <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-[12.5px] text-muted">
+                <li>你自己打字发出的回复</li>
+                <li>你改过再发的 AI 草稿</li>
+                <li>你写的批注</li>
               </ul>
+              <p className="mt-2 flex items-center gap-1 text-[12.5px] text-muted"><CheckCircle2 aria-hidden className="h-3.5 w-3.5 shrink-0 text-ok" />表示这条已加入学习；AI 写的原样发出不学</p>
               <p className="mt-2 text-2xs text-faint">整理出的提议要在「人格」页批准后才生效</p>
             </Popover>
           </div>}
@@ -897,6 +898,14 @@ const MessageRow = memo(function MessageRow({
                 >
                   ✎
                 </button>
+              </>
+            )}
+            {annotation?.source === "human_reply" && (
+              <>
+                <span>·</span>
+                <span className="inline-flex items-center gap-0.5 px-0.5 text-ok" title="已加入学习">
+                  <CheckCircle2 aria-hidden className="h-3 w-3" />已加入学习
+                </span>
               </>
             )}
             {isDraftAnnot && annotation && onOpenDraftAnnot && (

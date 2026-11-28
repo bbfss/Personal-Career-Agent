@@ -25,7 +25,7 @@ DRAFT_MAX_EDIT_RATIO = 0.9
 DPO_FORMATS = ("trl", "llamafactory", "mlx")
 DPO_SPLITS = ("all", "train", "eval")
 DPO_SYSTEMS = ("sft", "none")
-ANNOTATION_SOURCES = ("selection", "message", "draft_edit")
+ANNOTATION_SOURCES = ("selection", "message", "draft_edit", "human_reply")
 DPO_SOURCE_FILTERS = (*ANNOTATION_SOURCES, "review")
 _META_KEYS = ("agent_id", "persona_id", "persona_version", "provider", "model", "base_model", "lora", "prompt_sha")
 _WS_RE = re.compile(r"\s+")
@@ -1268,21 +1268,7 @@ def record_draft_edit(
         and clean_rejected_branch != clean_chosen_branch
     )
 
-    # 原样认可：人工没改一个字就发出了 AI 草稿 —— 也记下来，作为提议机制的学习材料（不进 DPO）
-    approved = (
-        not text_changed
-        and not edit_exceeded_max
-        and not stale
-        and bool(raw_chosen)
-        and not unsafe_final
-        and _compact_ws(raw_chosen) == _compact_ws(raw_rejected)
-    )
-    if (
-        not has_rewrite
-        and not tool_dpo_eligible
-        and not approved
-        and not (allow_comment_only and (redacted_comment or redacted_tool_feedback))
-    ):
+    if not has_rewrite and not tool_dpo_eligible and not (allow_comment_only and (redacted_comment or redacted_tool_feedback)):
         return None
 
     merged_redaction = dict(root_sample.get("redaction") or {})
@@ -1316,8 +1302,6 @@ def record_draft_edit(
     }
     if stale:
         sample["stale"] = True
-    if approved:
-        sample["approved"] = True
     if chosen_has_rejected_action:
         sample["chosen_has_rejected_action"] = True
     if frozen_tools:
@@ -1436,6 +1420,84 @@ def record_draft_discard(
             "sample": sample,
             "sample_sha": sha,
             **meta_fields,
+        }
+    )
+
+
+def record_human_reply(
+    store: Store,
+    ws: Any,
+    contact_id: str,
+    sent_messages: list[dict[str, Any]] | dict[str, Any],
+    *,
+    staff_meta: dict[str, Any] | None = None,
+    redact_allow: Iterable[str] = (),
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """人工亲自打字发出的回复记为学习材料（不经 AI 草稿，不进 DPO）；连续几条人工气泡算同一轮。"""
+    sent_list = sent_messages if isinstance(sent_messages, list) else ([sent_messages] if sent_messages else [])
+    sent_list = [m for m in sent_list if m and m.get("id") is not None and str(m.get("text") or "").strip()]
+    if not sent_list:
+        return None
+    first_id = min(int(m["id"]) for m in sent_list)
+    prior = store.all_messages(contact_id, before_id=first_id)
+    # 紧接在骑手消息后的连续人工回复并成一轮：往前找同一轮里已发出的人工气泡（已属于其他标注的不并入）
+    claimed = {
+        int(mid)
+        for a in store.annotations(contact_id)
+        if a.get("source") != "human_reply"
+        for mid in (a.get("message_ids") or [])
+    }
+    earlier: list[dict[str, Any]] = []
+    for m in reversed(prior):
+        if not is_dialog_message(m):
+            continue
+        if m["role"] == "human" and m.get("kind") == "text" and int(m["id"]) not in claimed:
+            earlier.insert(0, m)
+            continue
+        break
+    bubbles = [*earlier, *sorted(sent_list, key=lambda m: int(m["id"]))]
+    turn_first = int(bubbles[0]["id"])
+    raw_context = build_context(store.all_messages(contact_id, before_id=turn_first), limit=CONTEXT_LIMIT)
+    if not raw_context or raw_context[-1]["role"] != "user":
+        return None  # 主动开场、没有骑手提问的人工消息不当作回复样本
+    raw_reply = join_bubbles(str(m.get("text") or "") for m in bubbles)
+    redactor = Redactor(
+        names=_collect_redact_names(ws, contact_id),
+        allow=_collect_redact_allow(ws, config, redact_allow),
+    )
+    context = [{"role": m["role"], "content": redactor(m["content"])} for m in raw_context]
+    reply = redactor(raw_reply)
+    if agent_loop._unsafe_text(raw_reply):
+        return None
+    sample = {
+        "v": 1,
+        "context": context,
+        "rejected": "",
+        "chosen": reply,
+        "comment": "",
+        "edit_ratio": 0.0,
+        "tool_trace": [],
+        "tool_feedback": [],
+        "human_written": True,
+        "redaction": dict(redactor.counts),
+    }
+    meta = {k: (staff_meta or {}).get(k) for k in _META_KEYS}
+    return store.upsert_annotation(
+        {
+            "contact_id": contact_id,
+            "turn_key": f"human:{turn_first}",
+            "message_ids": [int(m["id"]) for m in bubbles],
+            "source": "human_reply",
+            "edits": [],
+            "comment": "",
+            "tool_feedback": [],
+            "has_rewrite": False,
+            "dpo_eligible": False,
+            "ineligible_reason": "human_reply",
+            "sample": sample,
+            "sample_sha": _sample_sha(context, reply, "", ""),
+            **meta,
         }
     )
 
@@ -1996,6 +2058,7 @@ __all__ = [
     "prepare_draft_record",
     "record_draft_discard",
     "record_draft_edit",
+    "record_human_reply",
     "resolve_turn",
     "save_annotation",
     "update_annotation_feedback",
