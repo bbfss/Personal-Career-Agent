@@ -37,6 +37,7 @@ from pydantic import BaseModel, model_validator
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 
 from . import agent_loop, annotations, dreaming, llm
+from .access import DeviceAccess, OAUTH_CALLBACK, authorize, router as access_router
 from .channels_adapter import (
     ChannelConflict,
     ChannelDeliveryError,
@@ -55,7 +56,6 @@ from .workspace import Doc, Workspace, coerce, parse_doc
 ROOT = Path(__file__).resolve().parent.parent
 STATUSES = ("bot", "draft", "human", "resolved")
 HEARTBEAT = 15.0
-OAUTH_CALLBACK = "/api/plugins/oauth/callback"
 DEFAULT_INBOUND_DEBOUNCE = 3.0
 DEFAULT_INBOUND_MAX_WAIT = 10.0
 
@@ -178,8 +178,9 @@ class InboundDebouncer:
 def redact_oauth_access(record: logging.LogRecord) -> bool:
     args = record.args
     if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
-        if args[2].partition("?")[0] == OAUTH_CALLBACK:
-            record.args = (*args[:2], OAUTH_CALLBACK, *args[3:])
+        path = args[2].partition("?")[0]
+        if path in {OAUTH_CALLBACK, "/api/events"}:
+            record.args = (*args[:2], path, *args[3:])
     return True
 
 
@@ -343,13 +344,9 @@ class ContactMergeBody(BaseModel):
 
 
 # ---- SSE ----
-def make_subscriber(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue) -> Callable[[dict], None]:
-    """store.publish 可能在工作线程里触发：线程安全地投递到该连接的队列。"""
-    return lambda event: loop.call_soon_threadsafe(queue.put_nowait, event)
-
-
 def sse_format(event: dict) -> str:
-    return f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+    data = json.dumps(event, ensure_ascii=False, default=str)
+    return f"id: {event['epoch']}:{event['seq']}\ndata: {data}\n\n"
 
 
 # ---- 初始化 ----
@@ -363,10 +360,15 @@ def init_workspace() -> Workspace:
     return ws
 
 
+def web_roots(ws: Workspace) -> list[Path]:
+    paths = (os.environ.get("PCA_WEB_DIST"), ROOT / "web" / "dist", ws.root / "web" / "dist")
+    return [Path(p).resolve() for p in paths if p]
+
+
 def web_dist(ws: Workspace) -> Path | None:
-    for p in (os.environ.get("PCA_WEB_DIST"), ROOT / "web" / "dist", ws.root / "web" / "dist"):
-        if p and (Path(p) / "index.html").exists():
-            return Path(p).resolve()
+    for p in web_roots(ws):
+        if (p / "index.html").exists():
+            return p
     return None
 
 
@@ -388,6 +390,10 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         S.ws = init_workspace()
+        device_dir = Path(os.environ.get("PCA_DEVICE_DIR") or S.ws.root / ".device").resolve()
+        if any(device_dir.is_relative_to(p) for p in [S.ws.files_dir.resolve(), *web_roots(S.ws)]):
+            raise ValueError("PCA_DEVICE_DIR 不能放在可下载文件或前端静态目录里")
+        S.access = DeviceAccess(device_dir)
         db = os.environ.get("PCA_DB") or "data/console.db"
         S.store = Store(db)
         S.config = {
@@ -443,20 +449,29 @@ def create_app() -> FastAPI:
             await run_in_threadpool(S.plugins.close)
 
     app = FastAPI(title="骑手招聘客服控制台", lifespan=lifespan)
+    app.include_router(access_router)
     app.state.pca = S
     allowed_origins = os.environ.get(
         # 本地开发 + Tauri 2 桌面/移动壳（tauri://localhost、http(s)://tauri.localhost）；部署时可用 PCA_CORS_ORIGINS 覆盖
         "PCA_CORS_ORIGINS", r"(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?|tauri://localhost)")
-    app.add_middleware(CORSMiddleware, allow_origin_regex=allowed_origins,
-                       allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
     @app.middleware("http")
-    async def check_mutation_origin(request: Request, call_next):
+    async def check_access(request: Request, call_next):
         origin = request.headers.get("origin")
         if (request.method in {"POST", "PATCH", "PUT", "DELETE"} and origin
                 and origin != str(request.base_url).rstrip("/") and not re.fullmatch(allowed_origins, origin)):
             return JSONResponse({"detail": "请求来源未获允许"}, status_code=403)
-        return await call_next(request)
+        try:
+            await run_in_threadpool(authorize, request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+        response = await call_next(request)
+        if request.url.path.startswith("/api/auth/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    app.add_middleware(CORSMiddleware, allow_origin_regex=allowed_origins,
+                       allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
     # ---- 工具函数 ----
     def ctx(actor: str = "agent", contact_id: str | None = None) -> ToolContext:
@@ -491,9 +506,10 @@ def create_app() -> FastAPI:
                     break
         return fields
 
-    def contact_payload(cid: str) -> dict:
+    def contact_payload(cid: str, *, can_create: bool = True) -> dict:
         doc = get_doc(cid)
-        conv = S.store.ensure_conversation(cid, channel=str(doc.meta.get("channel") or "web"))
+        conv = (S.store.ensure_conversation(cid, channel=str(doc.meta.get("channel") or "web"))
+                if can_create else S.store.conversation(cid))
         started_at, last_ai = S.store.thread_info(cid)
         draft = S.store.active_draft(cid)
         acct_map = {a["id"]: a["name"] for a in S.channels.list()} if S.channels is not None else {}
@@ -758,8 +774,8 @@ def create_app() -> FastAPI:
 
     # ---- 骑手档案 ----
     @app.get("/api/contacts/{cid}")
-    def get_contact(cid: str):
-        return contact_payload(cid)
+    def get_contact(cid: str, request: Request):
+        return contact_payload(cid, can_create=request.state.level == "operate")
 
     @app.delete("/api/contacts/{cid}", status_code=204)
     def delete_contact(cid: str):
@@ -788,12 +804,12 @@ def create_app() -> FastAPI:
 
     # ---- 消息 ----
     @app.get("/api/contacts/{cid}/messages")
-    def get_messages(cid: str, limit: int = Query(200, ge=1, le=1000), before_id: int | None = None,
+    def get_messages(cid: str, request: Request, limit: int = Query(200, ge=1, le=1000), before_id: int | None = None,
                      after_id: int | None = None):
         if before_id is not None and after_id is not None:
             raise HTTPException(422, "只能指定一个消息游标")
         msgs = S.store.messages(cid, limit=limit, before_id=before_id, after_id=after_id)
-        if before_id is None and msgs:
+        if before_id is None and msgs and request.state.level == "operate":
             S.store.mark_read(cid, msgs[-1]["id"])
         return msgs
 
@@ -2183,15 +2199,26 @@ def create_app() -> FastAPI:
     # ---- 实时事件 ----
     @app.get("/api/events")
     async def events(request: Request):
-        loop, queue = asyncio.get_running_loop(), asyncio.Queue()
-        unsubscribe = S.store.subscribe(make_subscriber(loop, queue))
+        loop, changed = asyncio.get_running_loop(), asyncio.Event()
+        since = request.headers.get("last-event-id") or request.query_params.get("since")
+        initial = S.store.event_cursor() if since is None else since
+        session_id = request.state.session_id
 
         async def stream():
+            cursor = initial
+            unsubscribe = S.store.subscribe(lambda _: loop.call_soon_threadsafe(changed.set))
             try:
                 yield ": connected\n\n"
                 while not await request.is_disconnected():
+                    changed.clear()
+                    batch = S.store.events_since(cursor)
+                    if session_id and not await run_in_threadpool(S.access.touch_session, session_id):
+                        break
+                    for event in batch:
+                        yield sse_format(event)
+                        cursor = f"{event['epoch']}:{event['seq']}"
                     try:
-                        yield sse_format(await asyncio.wait_for(queue.get(), HEARTBEAT))
+                        await asyncio.wait_for(changed.wait(), HEARTBEAT)
                     except asyncio.TimeoutError:
                         yield ": ping\n\n"
             finally:

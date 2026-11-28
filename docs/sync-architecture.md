@@ -28,6 +28,27 @@
 ## 分期
 
 1. **设备身份与访问控制**（仅设备端）：device-id、设备密钥、配对码换会话 token、只读/可操作两级权限、事件 `seq` 与 SSE 续传。loopback 本机访问保持现状。
+
+   | 设备端接口 | 权限 | 请求和结果 |
+   |---|---|---|
+   | `GET /api/env/info` | 公开 | 返回 `device_id`（UUID）、`name`、`public_key`（Ed25519 原始公钥的 Base64）、`version`、`capabilities` 和本次启动的 `epoch`。 |
+   | `POST /api/auth/pairings` | operate | 提交 `{"scopes":["read"]}` 或 `{"scopes":["operate"]}`。返回一次性 `code`、授权范围和 `expires_at`，有效期 10 分钟。 |
+   | `POST /api/auth/pair` | 有效配对码 | 提交 `code`、`client_label`，可选 `scopes` 收窄授权。成功时消费短码，返回 `session_id`、`scopes` 和一次显示的 `token`。 |
+   | `GET /api/auth/sessions` | read | 列出有效会话的 ID、名称、权限、创建和最后使用时间。 |
+   | `DELETE /api/auth/sessions/{id}` | operate | 吊销会话及其未使用的票据，成功返回 204。 |
+   | `POST /api/auth/ticket` | Bearer read，含本机 | 返回事件流专用的 `ticket` 和 `expires_at`，60 秒内可用一次。 |
+   | `GET /api/events` | read 或一次性 `?ticket=` | SSE 的 `id` 为 `<epoch>:<seq>`。重连优先取 `Last-Event-ID`，其次取同格式的 `?since=`；首次订阅从当前进度开始。 |
+
+   远端请求用 `Authorization: Bearer <token>`。operate 包含 read，会话连续 30 天未使用即失效。除表中的公开接口外，只读 GET 需要 read，修改操作（含 OAuth 回调与渠道 webhook）需要 operate。只读会话查看消息时保留未读数。直连 loopback 且没有 `X-Forwarded-For` 和 `Forwarded` 头时，桌面端继续免鉴权；本机反向代理须写入转发头，以便后端识别远端请求。
+
+   事件只在当前服务进程内缓存。epoch 改变、游标无效或缓存已无法补齐时，首条数据事件为 `type=resync`，携带当前游标；客户端应全量重拉并接续后续事件。EventSource 每次重连前须重新取票并传回最近游标。设备端使用单个服务进程。
+
+   | 环境变量 | 默认值 | 用途 |
+   |---|---|---|
+   | `PCA_DEVICE_DIR` | `$PCA_WORKSPACE/.device/`（工作区默认 `workspace/`） | 本设备专用私有目录。SQLite 文件保存设备身份、授权记录与票据摘要；在 POSIX 系统上权限为 0600。 |
+   | `PCA_DEVICE_NAME` | 主机名 | 对外显示的设备名。 |
+   | `PCA_EVENT_BUFFER_SIZE` | `1000` | 内存中保留的最近事件条数，正整数。 |
+
 2. **多设备客户端**：前端连接目录、并连多台、会话合并、按设备续传；先在局域网跑通。
 3. **控制面与连接**：Worker + D1 + Durable Object、邮箱登录、设备登记与批准、WebRTC 信令、P2P、加密中继。
 4. （可选）设备间 Agent 互相委派，对应 T3 的 Peer link。

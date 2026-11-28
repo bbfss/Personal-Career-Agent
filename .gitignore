@@ -14,3 +14,4 @@ web/dist/
 
 # 本机代码索引
 .codegraph/
+.device/

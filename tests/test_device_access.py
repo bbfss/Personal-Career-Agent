@@ -1,0 +1,230 @@
+import base64
+import json
+import os
+import socket
+import stat
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+
+import httpx
+import pytest
+import uvicorn
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
+
+from core import access
+from core.access import DeviceAccess
+from core.server import create_app
+from core.store import Store
+
+LOCAL = ("127.0.0.1", 50000)
+REMOTE = ("192.0.2.1", 50000)
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("PCA_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.setenv("PCA_DB", str(tmp_path / "console.db"))
+    monkeypatch.setenv("PCA_DEVICE_DIR", str(tmp_path / "device"))
+    monkeypatch.setenv("PCA_EVENT_BUFFER_SIZE", "3")
+    monkeypatch.setenv("PCA_DEVICE_NAME", "测试设备")
+    return create_app()
+
+
+@pytest.fixture
+def clients(app):
+    with TestClient(app, client=LOCAL) as local:
+        remote = TestClient(app, client=REMOTE)
+        try:
+            yield local, remote
+        finally:
+            remote.close()
+
+
+def pairing(local, scope):
+    response = local.post("/api/auth/pairings", json={"scopes": [scope]})
+    assert response.status_code == 200
+    return response.json()["code"]
+
+
+def pair(remote, code, scopes=None):
+    return remote.post("/api/auth/pair", json={"code": code, "client_label": "phone", "scopes": scopes})
+
+
+def bearer(session):
+    return {"Authorization": "Bearer " + session["token"]}
+
+
+def test_identity_concurrent_first_start_and_restart(tmp_path):
+    folder = tmp_path / "device"
+    with ThreadPoolExecutor(8) as pool:
+        instances = list(pool.map(lambda _: DeviceAccess(folder), range(16)))
+    restarted = DeviceAccess(folder)
+    assert uuid.UUID(restarted.device_id).version == 4
+    assert {(d.device_id, d.public_key) for d in instances} == {(restarted.device_id, restarted.public_key)}
+    if os.name == "posix":
+        assert stat.S_IMODE(restarted.path.stat().st_mode) == 0o600
+    with restarted.transaction(write=False) as db:
+        [(raw,)] = db.execute("SELECT private_key FROM identity")
+    key = Ed25519PrivateKey.from_private_bytes(raw)
+    assert key.public_key().public_bytes_raw() == base64.b64decode(restarted.public_key)
+
+
+def test_device_directory_outside_served_roots(app, tmp_path, monkeypatch):
+    monkeypatch.setenv("PCA_DEVICE_DIR", str(tmp_path / "workspace" / "files" / ".device"))
+    with pytest.raises(ValueError, match="PCA_DEVICE_DIR"), TestClient(app):
+        pass
+
+
+def test_api_coverage_and_direct_peer(app):
+    @app.post("/api/new-feature")
+    def new_feature():
+        return True
+
+    with TestClient(app, client=LOCAL) as local:
+        remote = TestClient(app, client=REMOTE)
+        info = remote.get("/api/env/info").json()
+        assert set(info) == {"device_id", "name", "public_key", "version", "capabilities", "epoch"}
+        assert info["name"] == "测试设备" and info["epoch"] == app.state.pca.store.epoch
+        assert local.get("/api/health").status_code == 200
+        assert TestClient(app, client=("::1", 1234)).get("/api/health").status_code == 200
+        for header in ("Forwarded", "X-Forwarded-For"):
+            for value in ("", "127.0.0.1"):
+                assert local.get("/api/health", headers={header: value}).status_code == 401
+        for path, methods in app.openapi()["paths"].items():
+            for method in methods:
+                if (method, path) in {("get", "/api/env/info"), ("post", "/api/auth/pair")}:
+                    continue
+                assert remote.request(method, path).status_code == 401, (method, path)
+        assert remote.get("/").status_code != 401
+        assert local.post("/api/auth/ticket").status_code == 401
+
+
+def test_narrowing_sessions_and_read_only_messages(clients):
+    local, remote = clients
+    code = pairing(local, "read")
+    assert pair(remote, code, ["operate"]).status_code == 403
+    session = pair(remote, code).json()
+    auth = bearer(session)
+    assert session["scopes"] == ["read"]
+    assert pair(remote, code).status_code == 401
+    assert pair(remote, pairing(local, "operate"), ["read"]).json()["scopes"] == ["read"]
+    for path in ("/api/auth/pairings", "/api/inbound"):
+        assert remote.post(path, headers=auth).status_code == 403
+    assert remote.get("/api/plugins/oauth/callback", headers=auth).status_code == 403
+    assert remote.get("/api/channels/x/webhook", headers=auth).status_code == 403
+    rows = remote.get("/api/auth/sessions", headers=auth).json()
+    assert all(set(r) == {"id", "client_label", "scopes", "created_at", "last_used_at"} for r in rows)
+    assert session["token"].encode() not in local.app.state.pca.access.path.read_bytes()
+    cid = "demo-r001"
+    store = local.app.state.pca.store
+    store.add_message(cid, "customer", "你好")
+    assert remote.get(f"/api/contacts/{cid}/messages", headers=auth).status_code == 200
+    assert store.conversation(cid)["unread"] > 0
+    operator = pair(remote, pairing(local, "operate")).json()
+    assert remote.post("/api/auth/pairings", headers=bearer(operator), json={"scopes": ["read"]}).status_code == 200
+    assert remote.delete("/api/auth/sessions/" + session["session_id"], headers=bearer(operator)).status_code == 204
+    assert remote.get("/api/health", headers=auth).status_code == 401
+
+
+def test_expiry_and_restart(app, monkeypatch):
+    now = 1_000_000
+    monkeypatch.setattr(access, "time", lambda: now)
+    with TestClient(app, client=LOCAL) as local:
+        stale = pairing(local, "read")
+        now += 600
+        assert pair(local, stale).status_code == 401
+        code = pairing(local, "operate")
+        session = pair(local, pairing(local, "read")).json()
+        old_epoch = local.get("/api/env/info").json()["epoch"]
+    with TestClient(create_app(), client=REMOTE) as remote:
+        assert remote.get("/api/env/info").json()["epoch"] != old_epoch
+        assert pair(remote, code).status_code == 200
+        now += access.SESSION_TTL - 1
+        assert remote.get("/api/health", headers=bearer(session)).status_code == 200
+        now += access.SESSION_TTL - 1
+        ticket = remote.post("/api/auth/ticket", headers=bearer(session)).json()["ticket"]
+        now += 60
+        assert remote.get("/api/events", params={"ticket": ticket}).status_code == 401
+        now += access.SESSION_TTL - 60
+        assert remote.get("/api/health", headers=bearer(session)).status_code == 401
+
+
+def test_pairing_atomic_across_connections(clients):
+    local, remote = clients
+    code = pairing(local, "operate")
+    assert code.encode() not in local.app.state.pca.access.path.read_bytes()
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: pair(remote, code).status_code, range(4)))
+    assert sorted(results) == [200, 401, 401, 401]
+
+
+def test_worker_publish_order_and_replay(monkeypatch):
+    monkeypatch.setenv("PCA_EVENT_BUFFER_SIZE", "10")
+    store = Store(":memory:")
+    observed = []
+    unsub = store.subscribe(observed.append)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda i: store.publish({"type": "item", "i": i}), range(100)))
+    unsub()
+    assert [e["seq"] for e in observed] == list(range(1, 101))
+    assert {e["epoch"] for e in observed} == {store.epoch}
+    assert store.events_since(f"{store.epoch}:90") == observed[-10:]
+    for cursor in ("old:99", f"{store.epoch}:89", f"{store.epoch}:101", "broken"):
+        assert store.events_since(cursor) == [{"type": "resync", "seq": 100, "epoch": store.epoch}]
+
+
+@contextmanager
+def live_server(app):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", access_log=False))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not server.started and thread.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert server.started
+            yield f"http://127.0.0.1:{sock.getsockname()[1]}"
+        finally:
+            server.should_exit = True
+            thread.join(5)
+            assert not thread.is_alive()
+
+
+def test_eventsource_resume_live_revoke_and_resync(app, monkeypatch):
+    monkeypatch.setattr("core.server.HEARTBEAT", 0.1)
+    with live_server(app) as url, httpx.Client(base_url=url, trust_env=False) as client:
+        code = pairing(client, "read")
+        session = pair(client, code).json()
+        auth = {**bearer(session), "Forwarded": "for=client"}
+        ticket = client.post("/api/auth/ticket", headers=auth).json()["ticket"]
+        store = app.state.pca.store
+        first = store.event_cursor()
+        store.publish({"type": "before"})
+        with client.stream("GET", "/api/events", params={"ticket": ticket, "since": "ignored"},
+                           headers={"Last-Event-ID": first, "Forwarded": "for=client"}) as stream:
+            assert stream.status_code == 200
+            lines = stream.iter_lines()
+            assert next(lines) == ": connected" and next(lines) == ""
+            for kind in ("before", "after"):
+                if kind == "after":
+                    store.publish({"type": kind})
+                assert next(lines) == "id: " + store.event_cursor()
+                assert json.loads(next(lines).removeprefix("data: "))["type"] == kind
+                assert next(lines) == ""
+            assert client.get("/api/events", params={"ticket": ticket}, headers=auth).status_code == 401
+            assert client.delete("/api/auth/sessions/" + session["session_id"]).status_code == 204
+            store.publish({"type": "revoked"})
+            assert all(not line.startswith("data:") for line in lines)
+        with client.stream("GET", "/api/events", params={"since": "old:1"}) as stream:
+            lines = stream.iter_lines()
+            assert next(lines) == ": connected" and next(lines) == ""
+            assert next(lines) == "id: " + store.event_cursor()
+            assert json.loads(next(lines).removeprefix("data: "))["type"] == "resync"
+        assert client.get("/api/events", params={"token": session["token"]},
+                          headers={"Forwarded": "for=client"}).status_code == 401

@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core import agent_loop, llm
-from core.server import create_app, make_subscriber, redact_oauth_access, sse_format
+from core.server import create_app, redact_oauth_access, sse_format
 from core.tools import tool
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,7 +31,7 @@ def client(tmp_path, monkeypatch):
     for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     app = create_app()
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         c.state = app.state.pca
         yield c
 
@@ -106,7 +106,7 @@ def test_console_flow(client):
 def test_sse_subscriber_threadsafe(client):
     async def main():
         loop, q = asyncio.get_running_loop(), asyncio.Queue()
-        unsub = client.state.store.subscribe(make_subscriber(loop, q))
+        unsub = client.state.store.subscribe(lambda event: loop.call_soon_threadsafe(q.put_nowait, event))
         t = threading.Thread(target=client.state.store.publish, args=({"type": "message", "x": 1},))
         t.start()
         ev = await asyncio.wait_for(q.get(), 2)
@@ -115,8 +115,8 @@ def test_sse_subscriber_threadsafe(client):
         return ev
 
     ev = asyncio.run(main())
-    assert ev == {"type": "message", "x": 1}
-    assert sse_format(ev) == 'data: {"type": "message", "x": 1}\n\n'
+    assert {"type": "message", "x": 1}.items() <= ev.items()
+    assert sse_format(ev) == f"id: {ev['epoch']}:{ev['seq']}\ndata: {json.dumps(ev)}\n\n"
 
 
 def test_catchup_preserves_newer_unread_and_ignores_tool_records(client):
@@ -197,7 +197,7 @@ def test_legacy_notes_removed_on_migration(tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
 
     app = create_app()
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         client.state = app.state.pca
         with closing(sqlite3.connect(db_path)) as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == 5
@@ -410,7 +410,7 @@ def _make_debounce_client(tmp_path, monkeypatch, *, debounce: str, max_wait: str
     monkeypatch.setenv("LLM_MODEL", "demo-model")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     app = create_app()
-    c = TestClient(app)
+    c = TestClient(app, client=("127.0.0.1", 50000))
     c.__enter__()
     c.state = app.state.pca
     return c
