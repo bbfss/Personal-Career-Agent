@@ -4,10 +4,9 @@ import "./index.css";
 import App from "./App";
 import { installPlatform } from "./platform";
 import { initTheme } from "./theme";
-import { apiBase, consumePairingHash, refreshMedia } from "./core";
+import { consumeLegacyActiveDevice, consumePairingHash } from "./core";
 
 async function boot() {
-  try { sessionStorage.removeItem("device-switching"); } catch { /* 存储不可用 */ }
   // 先注入平台适配，core 里的存储、SSE、剪贴板都经由它
   installPlatform();
   initTheme();
@@ -26,9 +25,9 @@ async function boot() {
       alert("配对链接无效或已过期，请在对方设备重新生成。");
     }
   }
-  // 远端设备：先取媒体票据，图片和附件链接才能带上凭据；每 50 分钟续一次
-  await refreshMedia(apiBase());
-  setInterval(() => void refreshMedia(apiBase()), 50 * 60_000);
+  // 旧版「切换设备」记住的设备：一次性改写成带设备前缀的地址，之后不再读取
+  const migrated = consumeLegacyActiveDevice(location.hash);
+  if (migrated) history.replaceState(null, "", migrated);
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <App />

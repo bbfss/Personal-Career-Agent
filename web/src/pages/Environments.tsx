@@ -1,13 +1,14 @@
 // 设置 › 环境 / 共享与访问。布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、
 // AuthorizedClientsSettings：分组卡片 + 设备行；「环境」管这台客户端连哪些设备，「共享与访问」管谁能连本机。
-import { ArrowLeftRight, Check, Copy, Ellipsis, Laptop, Link2, Monitor, Plus, RefreshCw, Server, Trash2 } from "lucide-react";
+import { Check, Copy, Ellipsis, Laptop, Link2, MessagesSquare, Monitor, Plus, RefreshCw, Server, SlidersHorizontal, Trash2 } from "lucide-react";
 import qrcode from "qrcode-generator";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  activeDeviceId, addDevice, api, apiBase, ApiError, DeviceError, envInfo, forgetDevice, localBase, pairingLink, parsePairing, platform, setDeviceEnabled,
-  useDevices, watchDevices, type AuthSession, type DeviceStatus, type EnvInfo, type NetworkAccess, type PairingCode, type SavedDevice,
+  addDevice, ApiError, DeviceError, forgetDevice, pairingLink, parsePairing, platform, retryDevice, setDeviceEnabled, setDeviceFilter,
+  useClient, useDeviceConn, useDevices, watchDevices,
+  type AuthSession, type DeviceConn, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind, type SavedDevice,
 } from "../core";
-import { cx, Modal, Popover, Spinner, Switch, switchDevice, toast, useMedia } from "../ui";
+import { cx, DeviceScopeSelect, go, Modal, Popover, ReadOnlyBadge, Spinner, Switch, toast, useMedia } from "../ui";
 
 // ---------------------------------------------------------------- 布局原件（对应 T3 settingsLayout / SettingsGroup）
 
@@ -99,22 +100,13 @@ const PHASE_TEXT: Record<DeviceStatus["phase"], string> = {
 };
 const errText = (e: unknown) => (e instanceof ApiError || e instanceof DeviceError ? e.message : "操作失败");
 
-/** 本客户端自己的设备（不随切换设备变化） */
-function useLocalInfo() {
-  const [info, setInfo] = useState<EnvInfo | null>(null);
-  useEffect(() => {
-    envInfo(localBase()).then(setInfo, () => setInfo(null));
-  }, []);
-  return info;
-}
-/** 当前设备（切换后页面对着的那台）的信息：共享与访问管理的是它 */
-function useCurrentInfo() {
-  const [info, setInfo] = useState<EnvInfo | null>(null);
-  useEffect(() => {
-    api.envInfo().then(setInfo, () => setInfo(null));
-  }, []);
-  return info;
-}
+const ROUTE_TEXT: Record<RouteKind, string> = { loopback: "本机", lan: "局域网", tailscale: "Tailscale", ssh: "SSH", connect: "中转", direct: "直连" };
+const routeText = (url: string, status?: DeviceStatus) => (status?.routeKind ? ROUTE_TEXT[status.routeKind] : routeLabel(url));
+const isTroubled = (status?: DeviceStatus) => status?.phase === "offline" || status?.phase === "unauthorized" || status?.phase === "mismatch";
+const viewConversations = (id: DeviceKey) => {
+  setDeviceFilter(id);
+  go("inbox");
+};
 
 /** T3 qr-code.tsx 的做法：按行合并深色模块，输出单条 SVG path */
 const QRCode = memo(function QRCode({ value, size = 168 }: { value: string; size?: number }) {
@@ -147,7 +139,7 @@ const QRCode = memo(function QRCode({ value, size = 168 }: { value: string; size
 
 // ---------------------------------------------------------------- 环境
 
-function DeviceMenu({ device, current }: { device: SavedDevice; current: boolean }) {
+function DeviceMenu({ device }: { device: SavedDevice }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="relative">
@@ -155,10 +147,10 @@ function DeviceMenu({ device, current }: { device: SavedDevice; current: boolean
         <Ellipsis className="h-4 w-4" />
       </button>
       <Popover open={open} onClose={() => setOpen(false)} className="right-0 top-full z-20 mt-1 w-48">
-        {!current && device.enabled && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); switchDevice(device.id, device.name); }}>
-          <ArrowLeftRight className="h-4 w-4" />切换到此设备
+        {device.enabled && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); go("models", undefined, device.id); }}>
+          <SlidersHorizontal className="h-4 w-4" />管理设置
         </button>}
-        <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); void navigator.clipboard?.writeText(device.url); }}>
+        <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setOpen(false); void platform().clipboard.writeText(device.url).then(() => toast("已复制地址", "ok")); }}>
           <Copy className="h-4 w-4" />复制地址
         </button>
         <button className="popover-action text-danger" role="menuitem" tabIndex={-1} onClick={() => {
@@ -172,8 +164,17 @@ function DeviceMenu({ device, current }: { device: SavedDevice; current: boolean
   );
 }
 
+/** 设备行的直接操作：查看会话，离线或异常时重试 */
+function DeviceActions({ id, enabled, status }: { id: DeviceKey; enabled: boolean; status?: DeviceStatus }) {
+  if (!enabled) return null;
+  return <>
+    {isTroubled(status) && <button className="text-action" onClick={() => void retryDevice(id)}><RefreshCw className="h-3.5 w-3.5" />重试</button>}
+    <button className="icon-btn h-7 w-7" aria-label="查看会话" title="查看会话" onClick={() => viewConversations(id)}><MessagesSquare className="h-4 w-4" /></button>
+  </>;
+}
+
 function deviceSubtitle(device: SavedDevice, status?: DeviceStatus) {
-  const parts = [`通过 ${routeLabel(device.url)}`];
+  const parts = [`通过 ${routeText(device.url, status)}`];
   const phase = status?.phase ?? "connecting";
   parts.push(PHASE_TEXT[phase]);
   if (phase === "online" && status?.latencyMs !== undefined) parts.push(`${status.latencyMs} ms`);
@@ -260,8 +261,8 @@ function wireState(d: SavedDevice, st?: DeviceStatus): WireState {
 
 const NODE_W = 200, NODE_H = 52, COL_GAP = 168, ROW_GAP = 16, PAD = 24;
 
-function FleetMap({ local, devices, statuses, current, selected, onSelect }: {
-  local: EnvInfo | null; devices: SavedDevice[]; statuses: Record<string, DeviceStatus>; current: string | null;
+function FleetMap({ local, devices, statuses, selected, onSelect }: {
+  local: DeviceConn; devices: SavedDevice[]; statuses: Record<string, DeviceStatus>;
   selected: string | null; onSelect: (id: string | null) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
@@ -274,7 +275,7 @@ function FleetMap({ local, devices, statuses, current, selected, onSelect }: {
     return () => ro.disconnect();
   }, []);
   // 本机也是一台设备，放在右列第一位：客户端 → 本机的线是 loopback
-  const rows = [{ id: local?.device_id ?? "local", name: local?.name ?? "本机", local: true as const }, ...devices.map((d) => ({ id: d.id, name: d.name, local: false as const, d }))];
+  const rows = [{ id: "local", name: local.name, local: true as const }, ...devices.map((d) => ({ id: d.id, name: d.name, local: false as const, d }))];
   const height = Math.max(160, rows.length * (NODE_H + ROW_GAP) - ROW_GAP + PAD * 2 + 32);
   const content = NODE_W * 2 + COL_GAP;
   const scale = Math.min(1, (width - PAD * 2) / content);
@@ -295,7 +296,7 @@ function FleetMap({ local, devices, statuses, current, selected, onSelect }: {
         {/* 路线标签：放在连线中段 */}
         {rows.map((r, i) => {
           const st: WireState = r.local ? "in-use" : wireState(r.d, statuses[r.id]);
-          const label = r.local ? "本机" : routeLabel(r.d.url);
+          const label = r.local ? "本机" : routeText(r.d.url, statuses[r.id]);
           const y = (clientY + NODE_H / 2 + colY(i) + NODE_H / 2) / 2;
           return <span key={r.id} className={cx("absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 text-muted", WIRE[st].pill)}
             style={{ left: NODE_W + COL_GAP / 2, top: y }}>{label}</span>;
@@ -303,23 +304,20 @@ function FleetMap({ local, devices, statuses, current, selected, onSelect }: {
         <div className="absolute flex items-center gap-2.5 rounded-lg border border-line bg-panel px-3 shadow-[0_1px_2px_rgb(0_0_0/0.04)]"
           style={{ left: 0, top: clientY, width: NODE_W, height: NODE_H }}>
           <Laptop className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-          <div className="min-w-0"><p className="truncate text-sm font-medium">这台客户端</p><p className="truncate text-2xs text-muted">{local?.name ?? ""}</p></div>
+          <div className="min-w-0"><p className="truncate text-sm font-medium">这台客户端</p><p className="truncate text-2xs text-muted">{local.name}</p></div>
         </div>
         {rows.map((r, i) => {
           const st = r.local ? undefined : statuses[r.id];
-          const isCurrent = r.id === current;
           const dim = !r.local && !r.d.enabled;
           return (
             <button key={r.id} type="button" onClick={() => onSelect(selected === r.id ? null : r.id)} aria-pressed={selected === r.id}
-              onDoubleClick={() => !isCurrent && (r.local ? switchDevice(null, r.name) : r.d.enabled && switchDevice(r.id, r.name))}
               className={cx("absolute flex items-center gap-2.5 rounded-lg border bg-panel px-3 text-left shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-colors hover:bg-hover",
-                selected === r.id ? "border-primary ring-2 ring-primary/20" : isCurrent ? "border-fg/40" : "border-line",
+                selected === r.id ? "border-primary ring-2 ring-primary/20" : "border-line",
                 !r.local && st?.phase === "offline" && "border-dashed")}
               style={{ left: NODE_W + COL_GAP, top: colY(i), width: NODE_W, height: NODE_H }}>
               <span className={cx("text-muted", dim && "opacity-60")}>{r.local ? <Laptop className="h-4 w-4" /> : isPrivateHost(safeHost(r.d.url)) ? <Monitor className="h-4 w-4" /> : <Server className="h-4 w-4" />}</span>
               <span className={cx("min-w-0 flex-1", dim && "opacity-60")}>
-                <span className="flex items-center gap-1.5"><span className="truncate text-sm font-medium">{r.name}</span>
-                  {isCurrent && <span className="shrink-0 rounded border border-line px-1 text-[10px] leading-4 text-muted">当前</span>}</span>
+                <span className="block truncate text-sm font-medium">{r.name}</span>
                 <span className="block truncate text-2xs text-muted">{r.local ? "本机" : st?.phase === "online" ? `已连接 · ${st.latencyMs} ms` : PHASE_TEXT[r.d.enabled ? st?.phase ?? "connecting" : "disabled"]}</span>
               </span>
             </button>
@@ -333,7 +331,6 @@ function FleetMap({ local, devices, statuses, current, selected, onSelect }: {
             {k === "in-use" ? "在用" : k === "down" ? "离线" : "授权失效"}
           </li>
         ))}
-        <li>双击切换到该设备</li>
       </ul>
     </div>
   );
@@ -342,8 +339,7 @@ function FleetMap({ local, devices, statuses, current, selected, onSelect }: {
 const VIEW_KEY = "environments-view";
 
 export default function Environments() {
-  const local = useLocalInfo();
-  const { devices, statuses } = useDevices();
+  const { local, devices, statuses } = useDevices();
   const [adding, setAdding] = useState(false);
   const roomForMap = useMedia("(min-width: 768px)");
   const [picked, setPicked] = useState<"map" | "list" | null>(() => {
@@ -356,23 +352,26 @@ export default function Environments() {
   };
   const [selected, setSelected] = useState<string | null>(null);
   useEffect(() => watchDevices(), []);
-  const others = devices.filter((d) => d.id !== local?.device_id);
-  const active = activeDeviceId();
-  const current = active && others.some((d) => d.id === active && d.enabled) ? active : local?.device_id ?? null;
+  const info = local.info;
+  const others = devices.filter((d) => d.id !== info?.device_id);
+  const anyRemote = others.some((d) => d.enabled);
   const row = (d: SavedDevice) => {
     const status = statuses[d.id];
     return (
       <EnvironmentRow key={d.id} icon={isPrivateHost(safeHost(d.url)) ? <Monitor /> : <Server />} label={d.name}
-        subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{d.id === current ? "当前 · " : ""}{deviceSubtitle(d, status)}</span>}
+        subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{deviceSubtitle(d, status)}</span>}
         dimmed={!d.enabled}>
+        <DeviceActions id={d.id} enabled={d.enabled} status={status} />
         <Switch checked={d.enabled} onChange={(v) => setDeviceEnabled(d.id, v)} label={`连接 ${d.name}`} />
-        <DeviceMenu device={d} current={d.id === current} />
+        <DeviceMenu device={d} />
       </EnvironmentRow>
     );
   };
+  const localStatus = statuses.local;
   const localRow = (
-    <EnvironmentRow icon={<Laptop />} label={local?.name ?? "本机"} subtitle={local ? `${local.device_id === current ? "当前 · " : ""}本机 · ID ${local.device_id.slice(0, 8)}` : "读取中…"}>
-      {local && local.device_id !== current && <button className="text-action" onClick={() => switchDevice(null, local.name)}>切换到本机</button>}
+    <EnvironmentRow icon={<Laptop />} label={local.name}
+      subtitle={info ? `本机 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
+      {(anyRemote || isTroubled(localStatus)) && <DeviceActions id="local" enabled status={localStatus} />}
     </EnvironmentRow>
   );
   const picked1 = selected ? others.find((d) => d.id === selected) : undefined;
@@ -387,8 +386,8 @@ export default function Environments() {
         headerAction={<button className="text-action" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" />添加环境</button>}>
         {view === "map" ? (
           <>
-            <FleetMap local={local} devices={others} statuses={statuses} current={current} selected={selected} onSelect={setSelected} />
-            {selected && (picked1 ? row(picked1) : selected === local?.device_id ? localRow : null)}
+            <FleetMap local={local} devices={others} statuses={statuses} selected={selected} onSelect={setSelected} />
+            {selected && (picked1 ? row(picked1) : selected === "local" ? localRow : null)}
           </>
         ) : (
           <>
@@ -401,7 +400,7 @@ export default function Environments() {
           </>
         )}
       </SettingsSection>
-      <AddEnvironmentDialog open={adding} onClose={() => setAdding(false)} localId={local?.device_id} localName={local?.name} />
+      <AddEnvironmentDialog open={adding} onClose={() => setAdding(false)} localId={info?.device_id} localName={info?.name} />
     </Page>
   );
 }
@@ -427,19 +426,19 @@ function useCountdown(until?: number) {
   return { left, text: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` };
 }
 
-function PairingPanel({ network }: { network: NetworkAccess | null }) {
+function PairingPanel({ network, base, self, readOnly }: { network: NetworkAccess | null; base: string; self: string; readOnly: boolean }) {
+  const client = useClient();
   const [pairing, setPairing] = useState<PairingCode | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const countdown = useCountdown(pairing?.expires_at);
   const expired = countdown?.left === 0;
-  // 配对链接用对方能访问到的地址：局域网地址优先，其次当前页面地址
-  const base = network?.addresses[0] ?? (apiBase() || (typeof location !== "undefined" ? location.origin : ""));
-  const link = pairing ? pairingLink(base, pairing.code) : "";
+  // 配对链接用对方能访问到的地址：局域网地址优先，其次当前设备地址
+  const link = pairing ? pairingLink(network?.addresses[0] ?? base, pairing.code) : "";
   const create = async () => {
     setBusy(true);
     try {
-      setPairing(await api.createPairing());
+      setPairing(await client.createPairing());
     } catch (e) {
       toast(errText(e), "error");
     } finally {
@@ -449,7 +448,7 @@ function PairingPanel({ network }: { network: NetworkAccess | null }) {
   if (!pairing || expired) {
     return (
       <SettingsRow title="配对链接" description={expired ? "配对链接已过期" : "生成一次性链接，10 分钟内有效，只能用一次"}
-        control={<button className="btn-outline" onClick={() => void create()} disabled={busy}>{busy ? <Spinner /> : <Link2 className="h-4 w-4" />}创建配对链接</button>} />
+        control={<button className="btn-outline" onClick={() => void create()} disabled={busy || readOnly}>{busy ? <Spinner /> : <Link2 className="h-4 w-4" />}创建配对链接</button>} />
     );
   }
   return (
@@ -466,8 +465,8 @@ function PairingPanel({ network }: { network: NetworkAccess | null }) {
             void platform().clipboard.writeText(link).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); });
           }}>{copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}{copied ? "已复制" : "复制"}</button>
         </div>
-        {network && !network.listening && <p className="text-2xs text-warn">局域网访问未开启，其他设备暂时连不上本机。</p>}
-        <button className="text-action" onClick={() => void create()}><RefreshCw className="h-3.5 w-3.5" />重新生成</button>
+        {network && !network.listening && <p className="text-2xs text-warn">局域网访问未开启，其他设备暂时连不上{self}。</p>}
+        <button className="text-action" onClick={() => void create()} disabled={readOnly}><RefreshCw className="h-3.5 w-3.5" />重新生成</button>
       </div>
       <div className="w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start"><QRCode value={link} /></div>
     </div>
@@ -475,17 +474,26 @@ function PairingPanel({ network }: { network: NetworkAccess | null }) {
 }
 
 export function Sharing() {
-  const local = useCurrentInfo();
+  const conn = useDeviceConn();
+  const client = useClient();
+  const phase = conn?.status.phase;
+  const online = phase === "online";
+  const readOnly = !!conn && online && !conn.scopes.includes("operate");
+  const generation = conn?.generation;
   const [network, setNetwork] = useState<NetworkAccess | null>(null);
   const [sessions, setSessions] = useState<AuthSession[] | null>(null);
-  const loadSessions = () => api.authSessions().then(setSessions, () => setSessions([]));
+  const loadSessions = () => client.authSessions().then(setSessions, () => setSessions([]));
   useEffect(() => {
-    api.network().then(setNetwork, () => setNetwork(null));
+    if (!online) return;
+    setNetwork(null);
+    setSessions(null);
+    client.network().then(setNetwork, () => setNetwork(null));
     void loadSessions();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, online, generation]);
   const toggleLan = async (lan: boolean) => {
     try {
-      setNetwork(await api.setNetwork(lan));
+      setNetwork(await client.setNetwork(lan));
     } catch (e) {
       toast(errText(e), "error");
     }
@@ -493,30 +501,51 @@ export function Sharing() {
   const revoke = async (s: AuthSession) => {
     if (!window.confirm(`撤销「${s.client_label}」的访问？它将立即断开，需重新配对。`)) return;
     try {
-      await api.revokeSession(s.id);
+      await client.revokeSession(s.id);
       void loadSessions();
     } catch (e) {
       toast(errText(e), "error");
     }
   };
+  const self = !conn || conn.isLocal ? "本机" : conn.name;
+  const header = (
+    <div className="flex items-center gap-2">
+      {readOnly && <ReadOnlyBadge />}
+      <DeviceScopeSelect page="sharing" />
+    </div>
+  );
+  if (!conn || !online) {
+    return (
+      <Page title="共享与访问">
+        <SettingsSection title="共享与访问" headerAction={header}>
+          {phase === "connecting"
+            ? <SettingsRow title={<Spinner />} />
+            : <SettingsRow title={conn ? `${conn.name} 未连接` : "未找到该设备"} description={phase ? PHASE_TEXT[phase] : undefined}
+              control={conn?.enabled && <button className="btn-outline" onClick={() => void retryDevice(conn.key)}><RefreshCw className="h-4 w-4" />重试</button>} />}
+        </SettingsSection>
+      </Page>
+    );
+  }
+  const info = conn.info;
+  const base = client.base() || (typeof location !== "undefined" ? location.origin : "");
   const pendingRestart = network && network.lan !== network.listening;
   return (
     <Page title="共享与访问">
-      <SettingsSection title="共享与访问">
-        <SettingsRow title={local?.name ?? "本机"} description={local ? `设备 ID ${local.device_id}` : "读取中…"} />
+      <SettingsSection title="共享与访问" headerAction={header}>
+        <SettingsRow title={info?.name ?? conn.name} description={info ? `设备 ID ${info.device_id}` : undefined} />
         <SettingsRow title="局域网访问"
           description={pendingRestart ? <span className="text-warn">重启服务后生效</span>
-            : network?.listening ? network.addresses.join(" · ") || "已开启" : "允许同一网络的设备连接本机"}
-          control={<Switch checked={!!network?.lan} disabled={!network} onChange={(v) => void toggleLan(v)} label="局域网访问" />} />
-        <PairingPanel network={network} />
+            : network?.listening ? network.addresses.join(" · ") || "已开启" : `允许同一网络的设备连接${self}`}
+          control={<Switch checked={!!network?.lan} disabled={!network || readOnly} onChange={(v) => void toggleLan(v)} label="局域网访问" />} />
+        <PairingPanel network={network} base={base} self={self} readOnly={readOnly} />
       </SettingsSection>
       <SettingsSection title="已授权的客户端">
         {sessions === null ? <SettingsRow title={<Spinner />} />
-          : sessions.length === 0 ? <SettingsRow title="还没有其他设备连接本机" />
+          : sessions.length === 0 ? <SettingsRow title={`还没有其他设备连接${self}`} />
           : sessions.map((s) => (
             <EnvironmentRow key={s.id} icon={<Monitor />} label={s.client_label}
               subtitle={`${s.scopes.includes("operate") ? "可操作" : "只读"} · ${ago(s.last_used_at * 1000)}使用`}>
-              <button className="text-action text-danger" onClick={() => void revoke(s)}>撤销</button>
+              <button className="text-action text-danger" disabled={readOnly} onClick={() => void revoke(s)}>撤销</button>
             </EnvironmentRow>
           ))}
       </SettingsSection>

@@ -16,17 +16,11 @@
     </script>
   </head>
   <body>
-    <!-- 启动提示：React 渲染后被替换。切换设备后的重载会显示目标设备名 -->
+    <!-- 启动提示：React 渲染后被替换 -->
     <div id="root"><div id="boot" role="status" style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;gap:10px;font:13px/1 system-ui,sans-serif;opacity:.6">
-      <span style="width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:boot-spin .7s linear infinite"></span><span id="boot-text">加载中…</span>
+      <span style="width:14px;height:14px;border-radius:50%;border:2px solid currentColor;border-top-color:transparent;animation:boot-spin .7s linear infinite"></span><span>加载中…</span>
     </div></div>
     <style>@keyframes boot-spin{to{transform:rotate(360deg)}}</style>
-    <script>
-      try {
-        var n = sessionStorage.getItem("device-switching");
-        if (n) document.getElementById("boot-text").textContent = "正在切换到 " + n + "…";
-      } catch (e) {}
-    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
