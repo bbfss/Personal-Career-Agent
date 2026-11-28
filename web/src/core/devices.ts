@@ -1,9 +1,11 @@
+import type { CloudDevice } from "./cp-types";
+import { HttpTransport, type DeviceTransport } from "./tunnel/transport";
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { createApiClient, installMock, isMock, localBase, type ApiClient } from "./api";
 import { createEventBus, type ConnState, type EventBus } from "./events";
 import { createDeviceAgentStore, createDeviceConvStore, resetMergedState, type DeviceAgentStore, type DeviceConvStore } from "./store";
 import { formatHref, GLOBAL_PAGES, parseHash } from "./routes";
-import { platform } from "./platform";
+import { isControlOnly, platform } from "./platform";
 import type { ServerEvent } from "./types";
 
 export const LOCAL_DEVICE_ID = "local" as const;
@@ -67,11 +69,12 @@ function write(key: string, value: unknown) {
   }
 }
 
-async function call<T>(base: string, path: string, init: RequestInit = {}, timeoutMs = 8000): Promise<T> {
+async function call<T>(base: string, path: string, init: RequestInit = {}, timeoutMs = 8000, transport?: DeviceTransport): Promise<T> {
   const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = setTimeout(() => ctl?.abort(), timeoutMs);
   try {
-    const res = await fetch(norm(base) + path, {
+    const request = (init: RequestInit) => transport ? transport.fetch(path, init) : fetch(norm(base) + path, init);
+    const res = await request({
       ...init,
       redirect: "error",
       signal: ctl?.signal,
@@ -154,6 +157,7 @@ export function routesOf(d: SavedDevice): DeviceRoute[] {
   return [...(d.routes ?? []), inferRoute(d.url)]
     .sort((a, b) => (a.priority ?? Infinity) - (b.priority ?? Infinity))
     .map(r => ({ ...r, url: norm(r.url) }))
+    .filter(r => !(platform().origin?.startsWith("https:") && r.url.startsWith("http:") && inferRoute(r.url).kind !== "loopback"))
     .filter(r => { if (seen.has(r.url)) return false; seen.add(r.url); return true; });
 }
 function isLoopbackEndpoint(url: string): boolean {
@@ -189,6 +193,80 @@ let devices: SavedDevice[] | null = null;
 const list = () => devices ??= read<SavedDevice[]>(LIST_KEY, []);
 function save(next: SavedDevice[]) { devices = next; write(LIST_KEY, next); }
 const registry = new Map<DeviceKey, Connection>();
+let directory: CloudDevice[] = [];
+let openTunnel: ((d: CloudDevice) => Promise<DeviceTransport>) | undefined;
+export function setTunnelFactory(factory?: typeof openTunnel) {
+  openTunnel = factory;
+}
+function mergedDevices(): SavedDevice[] {
+  const merged = new Map(list().map((d) => [d.id, d]));
+  for (const d of directory) {
+    if (
+      d.kind !== "device" ||
+      d.device_id === "local" ||
+      d.device_id === registry.get("local")?.info?.device_id
+    )
+      continue;
+    const manual = merged.get(d.device_id);
+    const route: DeviceRoute = {
+      kind: "connect",
+      url: isControlOnly()
+        ? "pca://" + encodeURIComponent(d.device_id)
+        : localBase() + "/api/peers/" + encodeURIComponent(d.device_id),
+    };
+    const hints = d.route_hints.filter((h) => {
+      try {
+        const url = new URL(h.url);
+        return (
+          url.protocol === "https:" ||
+          (url.protocol === "http:" &&
+            (!platform().origin?.startsWith("https:") || isLoopbackHost(url.hostname)))
+        );
+      } catch {
+        return false;
+      }
+    });
+    merged.set(d.device_id, {
+      id: d.device_id,
+      name: d.name,
+      platform: d.platform,
+      enabled: true,
+      addedAt: 0,
+      token: "",
+      url: route.url,
+      ...manual,
+      routes: [route, ...(manual ? routesOf(manual) : []), ...hints],
+    });
+  }
+  return [...merged.values()];
+}
+export function mergeDirectory(next: CloudDevice[], trustChanged = false) {
+  const changedIds = new Set([...directory, ...next].map((d) => d.device_id));
+  const old = new Map(directory.map((d) => [d.device_id, d]));
+  const fresh = new Map(next.map((d) => [d.device_id, d]));
+  directory = next;
+  for (const id of changedIds) {
+    const previous = old.get(id),
+      current = fresh.get(id);
+    if (
+      !trustChanged &&
+      previous &&
+      current &&
+      previous.public_key === current.public_key &&
+      previous.endpoint_fp === current.endpoint_fp &&
+      previous.kind === current.kind &&
+      previous.name === current.name &&
+      previous.platform === current.platform
+    )
+      continue;
+    const conn = registry.get(id);
+    if (conn && !conn.isLocal) {
+      conn.destroy();
+      registry.delete(id);
+    }
+  }
+  reconcile();
+}
 let running = false, hostProbed = false;
 let nextGeneration = 0;
 let stopForeground: (() => void) | undefined;
@@ -213,6 +291,7 @@ class Connection implements DeviceConn {
   readonly client: ApiClient;
   readonly convs: DeviceConvStore;
   readonly agents: DeviceAgentStore;
+  private transport?: DeviceTransport;
   private verified = false;
   private retired = false;
   private expectedId: string | null = null;
@@ -229,6 +308,7 @@ class Connection implements DeviceConn {
     this.scopes = this.storedScopes() ?? (this.isLocal && !this.token ? defaultScopes : []);
     this.status = { phase: this.enabled ? "connecting" : "disabled" };
     this.client = createApiClient({
+      transport: () => this.transport ?? new HttpTransport(this.base), unavailable: () => this.retired || (this.isLocal ? isControlOnly() : !this.verified),
       device: key, base: () => this.base, token: () => this.token, media: () => this.media.param(),
       expectedDeviceId: () => this.isLocal ? this.expectedId : this.key,
       available: () => !this.retired && (this.verified || (this.isLocal && !this.token && !this.expectedId && this.identityVersion === 0 && this.status.phase === "connecting")),
@@ -240,9 +320,10 @@ class Connection implements DeviceConn {
   }
   get identityKey() { return `${this.key}:${this.identityVersion}`; }
   get isLocal() { return this.key === LOCAL_DEVICE_ID; }
-  get enabled() { return this.saved?.enabled ?? true; }
+  get enabled() { if (this.isLocal && isControlOnly()) return false; return this.saved?.enabled ?? true; }
   get base() { return this.route?.url ?? this.saved?.url ?? localBase(); }
-  get token() { return this.saved ? this.saved.token : read<Record<string, string>>(SELF_KEY, {})[this.base] ?? null; }
+  private proxyRoute(route?:DeviceRoute) {return route?.kind==="connect"&&(route.url.startsWith("pca://")||route.url===localBase()+"/api/peers/"+encodeURIComponent(this.key));}
+  get token() { if(this.proxyRoute(this.route))return null; return this.saved ? this.saved.token : read<Record<string, string>>(SELF_KEY, {})[this.base] ?? null; }
   get name() { return this.info?.name || this.saved?.name || "本机"; }
   get platform() { return this.info?.platform ?? this.saved?.platform ?? null; }
   private storedScopes(): DeviceScope[] | undefined {
@@ -258,6 +339,7 @@ class Connection implements DeviceConn {
     this.ticket = undefined;
     this.stream?.close();
     this.stream = null;
+    this.transport?.close?.(); this.transport=undefined;
     this.client.clearToolsCache();
   }
   destroy() {
@@ -300,7 +382,7 @@ class Connection implements DeviceConn {
   };
   private authHeaders(token: string): Record<string, string> {
     const targetId = this.isLocal ? this.expectedId : this.key;
-    return targetId ? { Authorization: `Bearer ${token}`, "X-Target-Device-Id": targetId } : { Authorization: `Bearer ${token}` };
+    return { ...(token ? {Authorization: `Bearer ${token}`} : {}), ...(targetId ? {"X-Target-Device-Id": targetId} : {}) };
   }
   private authorized<T>(path: string) {
     return call<T>(this.base, path, { method: "POST", headers: this.authHeaders(this.token!) });
@@ -308,9 +390,11 @@ class Connection implements DeviceConn {
   private async sessionScopes(route: DeviceRoute, token: string, gen: number): Promise<DeviceScope[]> {
     const headers = this.authHeaders(token);
     try {
-      return (await call<{ scopes: DeviceScope[] }>(route.url, "/api/auth/session", { headers })).scopes;
+      const {scopes}=await call<{scopes:DeviceScope[]}>(route.url,"/api/auth/session",{headers},8000,this.transport);
+      if(!Array.isArray(scopes)||scopes.some(scope=>scope!=="read"&&scope!=="operate"))throw new DeviceError(401,"Invalid session scopes");
+      return scopes;
     } catch (e) {
-      if (gen !== this.generation || !(e instanceof DeviceError && e.status === 404)) throw e;
+      if (route.kind === "connect" || gen !== this.generation || !(e instanceof DeviceError && e.status === 404)) throw e;
       if (isLoopbackEndpoint(route.url)) {
         throw new DeviceError(426, "回环地址上的旧版服务端不支持显式凭据鉴权，请升级服务端或改用非回环地址");
       }
@@ -332,19 +416,41 @@ class Connection implements DeviceConn {
   private async authenticate(route: DeviceRoute, token: string, gen: number) {
     const scopes = await this.sessionScopes(route, token, gen);
     if (gen !== this.generation) return;
-    const { ticket } = await call<{ ticket: string }>(route.url, "/api/auth/ticket", {
-      method: "POST", headers: this.authHeaders(token),
-    });
-    return { ticket, scopes };
+    try {
+      const { ticket } = await call<{ ticket: string }>(route.url, "/api/auth/ticket", {
+        method: "POST", headers: this.authHeaders(token),
+      }, 8000, this.transport);
+      if (!ticket) throw new DeviceError(401, "Missing session ticket");
+      return { ticket, scopes };
+    } catch (error) {
+      // The authenticated relay can carry SSE directly when a read-only member cannot mint a ticket.
+      if (this.proxyRoute(route) && scopes.includes("read") && !scopes.includes("operate") &&
+          error instanceof DeviceError && error.status === 403) return { scopes, ticket: undefined };
+      throw error;
+    }
   }
   private async selectRoute(gen: number) {
     let sawMismatch = false, sawReachable = false, legacyLoopback = false;
     const routes = this.saved ? routesOf(this.saved) : [inferRoute(localBase())];
+    const fromDirectory = directory.some(d => d.device_id === this.key);
+    const manual = fromDirectory ? list().find(d => d.id === this.key) : undefined;
+    const paired = new Set(manual ? routesOf(manual).map(r => r.url) : []);
     for (const route of routes) {
+      // Directory hints describe reachability. Only locally paired URLs may receive a saved bearer.
+      if (fromDirectory && !this.proxyRoute(route) && !paired.has(route.url)) continue;
+      this.transport?.close?.();
+      this.transport = undefined;
       const started = Date.now();
       let authenticating = false, matchedThisRoute = false;
       try {
-        const info = await envInfo(route.url);
+        if(route.url.startsWith("pca://")) {
+          const entry=directory.find(d=>d.device_id===this.key);
+          if(!openTunnel||!entry)continue;
+          const transport=await openTunnel(entry);
+          if(gen!==this.generation){transport.close?.();return;}
+          transport.onMediaReady=changed;this.transport=transport;
+        }
+        const info = this.transport ? await call<EnvInfo>("","/api/env/info",{},8000,this.transport) : await envInfo(route.url);
         if (gen !== this.generation) return;
         if (!info?.device_id) continue;
         if (!this.isLocal && info.device_id !== this.key) { sawMismatch = true; continue; }
@@ -357,18 +463,18 @@ class Connection implements DeviceConn {
           hostProbed = true;
           reconcile();
         }
-        const token = this.token;
-        authenticating = !!token;
-        const session = token && !isMock() ? await this.authenticate(route, token, gen) : undefined;
+        const token = this.proxyRoute(route) ? "" : this.token;
+        authenticating = !!token || route.kind === "connect";
+        const session = authenticating && !isMock() ? await this.authenticate(route, token ?? "", gen) : undefined;
         if (gen !== this.generation) return;
         this.route = route;
         this.info = info;
-        this.scopes = session?.scopes ?? [...defaultScopes];
+        this.scopes = authenticating ? session?.scopes ?? [] : [...defaultScopes];
         this.verified = true;
         this.status = { phase: "online", activeUrl: route.url, routeKind: route.kind, latencyMs, lastSeen: Date.now() };
         if (this.saved) {
           this.saved = { ...this.saved, scopes: this.scopes, name: this.name, platform: this.platform ?? undefined };
-          save(list().map(d => d.id === this.key ? this.saved! : d));
+          save(list().map(d => d.id === this.key ? {...d,scopes:this.scopes,name:this.name} : d));
         }
         return { ticket: session?.ticket };
       } catch (e) {
@@ -411,7 +517,8 @@ class Connection implements DeviceConn {
       changed();
       void this.media.refresh();
       if (isMock()) { this.events.setConnState("open"); changed(); return; }
-      const stream = platform().openEventStream(this.base + "/api/events" + (qs ? "?" + qs : ""), {
+      const transport = this.transport ?? new HttpTransport(this.base);
+      const stream = transport.openEventStream("/api/events" + (qs ? "?" + qs : ""), {
         onOpen: () => {
           if (gen !== this.generation) return;
           this.delay = 1000;
@@ -448,12 +555,12 @@ class Connection implements DeviceConn {
     if (this.status.phase !== "online" || isMock()) return;
     const gen = this.generation;
     try {
-      const info = await envInfo(this.base);
+      const info = this.transport ? await call<EnvInfo>("","/api/env/info",{},8000,this.transport) : await envInfo(this.base);
       if (gen !== this.generation) return;
       if (info.device_id === this.info?.device_id) {
         const token = this.token;
         const route = this.route ?? inferRoute(this.base);
-        const scopes = token ? await this.sessionScopes(route, token, gen) : defaultScopes;
+        const scopes = token || route.kind === "connect" ? await this.sessionScopes(route, token ?? "", gen) : defaultScopes;
         if (gen !== this.generation) return;
         this.scopes = scopes;
         this.status = { ...this.status, lastSeen: Date.now() };
@@ -488,7 +595,7 @@ export function getHostConn(): DeviceConn {
 function reconcile() {
   const hostId = getHostConn().info?.device_id;
   if (hostId && list().some(d => d.id === hostId)) save(list().filter(d => d.id !== hostId));
-  const wanted = new Map((isMock() || !hostProbed ? [] : list()).map(d => [d.id, d]));
+  const wanted = new Map((isMock() || (!hostProbed && !isControlOnly()) ? [] : mergedDevices()).map(d => [d.id, d]));
   for (const [key, c] of registry) {
     if (key !== "local" && (!wanted.has(key) || wanted.get(key)?.enabled !== c.enabled)) {
       c.destroy(); registry.delete(key);
@@ -512,7 +619,7 @@ export function getConnections(): DeviceConn[] {
 }
 function buildSnapshot() {
   const connections = getConnections();
-  return { local: getHostConn(), devices: list(), statuses: Object.fromEntries(connections.map(c => [c.key, c.status])), connections };
+  return { local: getHostConn(), devices: mergedDevices(), statuses: Object.fromEntries(connections.map(c => [c.key, c.status])), connections };
 }
 export const useDevices = () => useSyncExternalStore(subscribeDevices, () => deviceSnapshot ??= buildSnapshot());
 export const useConnections = () => useSyncExternalStore(subscribeDevices, getConnections);
@@ -520,7 +627,8 @@ export function useConn(key: DeviceKey) { useConnections(); return getConn(key);
 export const DeviceContext = createContext<DeviceKey>("local");
 export const useDeviceKey = () => useContext(DeviceContext);
 export function useDeviceConn(key?: DeviceKey) { const context = useDeviceKey(); return useConn(key ?? context); }
-export function useClient(key?: DeviceKey) { return (useDeviceConn(key) ?? getHostConn()).client; }
+const unavailable = createApiClient({device:"unavailable",base:()=>"",unavailable:()=>true});
+export function useClient(key?: DeviceKey) { return useDeviceConn(key)?.client ?? unavailable; }
 
 function stopDevices() {
   running = false;
@@ -538,13 +646,13 @@ export function startDevices(): () => void {
   stopForeground = platform().onForeground(() => {
     for (const c of registry.values()) if (c.status.phase === "offline") void c.connect();
   });
-  void registry.get("local")!.connect();
+  if (isControlOnly()) reconcile(); else void registry.get("local")!.connect();
   return stopDevices;
 }
 export function resetDevicesForTest() {
   stopDevices();
   installMock(null);
-  devices = null;
+  devices = null; directory=[];
   resetMergedState();
   changed();
 }

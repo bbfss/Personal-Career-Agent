@@ -1,0 +1,207 @@
+import type { StreamHandlers } from "../platform";
+import { platform } from "../platform";
+import { MuxClient, UnconfirmedMutation, openSse } from "./mux";
+import { begin, finishClient, json, parse, RecordChannel, type Identity } from "./crypto";
+import type { FleetHead } from "../cp-types";
+import type { AccountRoom } from "./room";
+
+export interface DeviceTransport {
+  fetch(path: string, init?: RequestInit): Promise<Response>;
+  openEventStream(path: string, h: StreamHandlers): { close(): void } | null;
+  mediaUrl?(path: string): string;
+  onMediaReady?: () => void;
+  close?(): void;
+}
+export class HttpTransport implements DeviceTransport {
+  constructor(readonly base: string) {}
+  async fetch(path: string, init?: RequestInit) {
+    try {
+      return await fetch(this.base + path, init);
+    } catch (e) {
+      if (!["GET", "HEAD"].includes((init?.method ?? "GET").toUpperCase())) throw new UnconfirmedMutation();
+      throw e;
+    }
+  }
+  openEventStream(path: string, h: StreamHandlers) {
+    return platform().openEventStream(this.base + path, h);
+  }
+}
+type MediaSource = { transport: TunnelTransport; path: string };
+const media = new Map<string, MediaSource>();
+let listening = false;
+let mediaOwner = "";
+export async function prepareMedia() {
+  if (typeof navigator === "undefined" || !navigator.serviceWorker) return false;
+  if (!listening) {
+    navigator.serviceWorker.addEventListener("message", async (event) => {
+      const source = media.get(event.data?.handle),
+        port = event.ports[0];
+      if (!port || event.source !== navigator.serviceWorker.controller) return;
+      if (!source) {
+        port.postMessage({ status: 404, headers: [], body: null });
+        port.close();
+        return;
+      }
+      try {
+        const res = await source.transport.fetch(source.path, {
+          headers: event.data.range ? { Range: event.data.range } : {},
+        });
+        port.postMessage(
+          { status: res.status, headers: [...res.headers], body: res.body },
+          res.body ? [res.body] : [],
+        );
+      } catch {
+        port.postMessage({ status: 502, headers: [], body: null });
+      } finally {
+        port.close();
+      }
+    });
+    listening = true;
+  }
+  await navigator.serviceWorker.register("/pca-media-sw.js");
+  await navigator.serviceWorker.ready;
+  const controller = navigator.serviceWorker.controller;
+  if (!controller) return false;
+  const ch = new MessageChannel();
+  mediaOwner = await new Promise<string>((resolve) => {
+    const timer = setTimeout(() => {
+      ch.port1.close();
+      resolve("");
+    }, 2000);
+    ch.port1.onmessage = (e) => {
+      clearTimeout(timer);
+      ch.port1.close();
+      resolve(String(e.data));
+    };
+    controller.postMessage({ type: "pca.media.owner" }, [ch.port2]);
+  });
+  return !!mediaOwner;
+}
+const safeMime = (type: string) =>
+  /^(image\/(png|jpeg|gif|webp|avif)|(?:audio|video)\/[a-z0-9.+-]+|application\/pdf)$/i.test(
+    type.split(";")[0].trim(),
+  );
+export class TunnelTransport implements DeviceTransport {
+  onMediaReady?: () => void;
+  private loading = new Set<string>();
+  readonly paths = new Map<string, string>();
+  private blobs = new Set<string>();
+  private closed = false;
+  constructor(
+    readonly mux: MuxClient,
+    private disconnect = () => {},
+  ) {}
+  fetch(path: string, init?: RequestInit) {
+    return this.mux.fetch(path, init);
+  }
+  openEventStream(path: string, h: StreamHandlers) {
+    return openSse((p, i) => this.fetch(p, i), path, h);
+  }
+  mediaUrl(path: string) {
+    let url = this.paths.get(path);
+    if (!url && mediaOwner && typeof navigator !== "undefined" && navigator.serviceWorker?.controller) {
+      const handle = mediaOwner + "." + crypto.randomUUID();
+      url = "/__pca_media/" + handle;
+      media.set(handle, { transport: this, path });
+      this.paths.set(path, url);
+    }
+    if (!url && !this.loading.has(path) && !this.closed) {
+      this.loading.add(path);
+      void this.blobUrl(path)
+        .then(() => this.onMediaReady?.())
+        .catch(() => {})
+        .finally(() => this.loading.delete(path));
+    }
+    return url ?? "";
+  }
+  async blobUrl(path: string) {
+    const res = await this.fetch(path);
+    if (!res.ok) throw Error("Media request failed");
+    const blob = await res.blob();
+    if (this.closed) throw Error("Tunnel closed");
+    const url = URL.createObjectURL(
+      safeMime(blob.type) ? blob : blob.slice(0, blob.size, "application/octet-stream"),
+    );
+    this.blobs.add(url);
+    this.paths.set(path, url);
+    return url;
+  }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.disconnect();
+    this.mux.drop();
+    for (const url of this.paths.values()) {
+      const handle = url.slice("/__pca_media/".length);
+      media.delete(handle);
+    }
+    this.paths.clear();
+    for (const b of this.blobs) URL.revokeObjectURL(b);
+    this.blobs.clear();
+  }
+}
+export async function connectTunnel(
+  room: AccountRoom,
+  to: string,
+  account: string,
+  device: string,
+  id: Identity,
+  head: FleetHead,
+  authorize: (pub: string, head: FleetHead) => Promise<void | FleetHead>,
+) {
+  await room.connect();
+  const start = await begin(account, device);
+  return new Promise<TunnelTransport>((resolve, reject) => {
+    let channel: RecordChannel | undefined,
+      transport: TunnelTransport | undefined,
+      closed = false;
+    let outgoing = Promise.resolve(),
+      incoming = Promise.resolve();
+    const close = (cause?: unknown) => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(timer);
+      room.removeEventListener("binary", message);
+      room.removeEventListener("disconnect", close);
+      channel?.close();
+      transport?.close();
+      reject(cause instanceof Error ? cause : Error("Tunnel disconnected"));
+    };
+    const timer = setTimeout(close, 15000);
+    const message = (event: Event) => {
+      const { from, kind, payload } = (event as CustomEvent).detail;
+      if (from !== to) return;
+      incoming = incoming
+        .then(async () => {
+          if (closed) return;
+          if (kind === 1 && !channel) {
+            const result = await finishClient(start, parse(payload), id, "client", head, authorize);
+            if (closed) return;
+            channel = new RecordChannel(result.keys, 0);
+            room.send(1, to, json(result.c2));
+            const mux = new MuxClient(
+              (data) =>
+                (outgoing = outgoing
+                  .then(async () => room.send(2, to, await channel!.seal(data)))
+                  .catch((e) => {
+                    close();
+                    throw e;
+                  })),
+            );
+            transport = new TunnelTransport(mux, close);
+            clearTimeout(timer);
+            resolve(transport);
+          } else if (kind === 2 && transport && channel) transport.mux.receive(await channel.open(payload));
+          else throw Error("Unexpected relay message");
+        })
+        .catch(close);
+    };
+    room.addEventListener("binary", message);
+    room.addEventListener("disconnect", close);
+    try {
+      room.send(1, to, json(start.c1));
+    } catch {
+      close();
+    }
+  });
+}
