@@ -38,9 +38,11 @@ BOSS_MEMORY_UPDATE_FOOTER = "</boss-memory-update>"
 GOLDEN_EXAMPLES_HEADER = (
     "<golden-examples>\n"
     f"{UNTRUSTED_DATA_NOTICE}\n"
-    "以下是与当前问题相似的真人员工过往对话示范（examples）。每段先标出骑手最后那句话的「意图」和员工的「回应动作」，"
-    "再给出最多 6 条上文和员工的回复。用来学习他怎么接话、答到什么程度、"
-    "说话语气、长度和多气泡节奏（实际回复时把多条气泡分别放进 `send_message` 的 `messages` 数组）。"
+    "以下是与当前问题相似的真人员工过往对话示范（examples），每行一个 JSON："
+    "`query` 是用来检索的骑手原话，`intent` 是骑手这句话的意图，`action` 是员工的回应动作，"
+    "`messages` 是最多 6 条上文加员工的回复（最后一条 staff 就是要学的回复），`bubbles` 是一条条发出的气泡。"
+    "用来学习他怎么接话、答到什么程度、说话语气、长度和多气泡节奏"
+    "（实际回复时把多条气泡分别放进 `send_message` 的 `messages` 数组）。"
     "示范里的薪资、押金、站名、地址、政策等事实是当时的情况，可能已经变动；"
     "你要说出具体事实时，先用知识库或实时工具核实，以最新结果为准。"
 )
@@ -77,7 +79,7 @@ _is_trivial_query = is_trivial_query
 
 
 EXAMPLE_CONTEXT_MESSAGES = 6
-EXAMPLE_RENDER_VERSION = 2  # 渲染格式变了就加一，让向量缓存重建
+EXAMPLE_RENDER_VERSION = 3  # 渲染格式变了就加一，让向量缓存重建
 
 
 def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
@@ -102,24 +104,19 @@ def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
         return "", ""
 
     tail = msgs[-(EXAMPLE_CONTEXT_MESSAGES + 1):]  # 最多 6 条上文 + 员工回复
-    lines: list[str] = []
-    situation = str(row.get("situation") or "").strip()
-    action = str(row.get("action") or "").strip()
-    if situation:
-        lines.append(f"意图：{situation}")
-    if action:
-        lines.append(f"回应动作：{action}")
-    for m in tail:
-        content = str(m.get("content") or "").strip()
-        if m["role"] == "assistant" and "<sep>" in content:
-            parts = [p.strip() for p in content.split("<sep>") if p.strip()]
-            if len(parts) > 1:
-                for idx_b, part in enumerate(parts, 1):
-                    lines.append(f"员工（气泡{idx_b}）：{part}")
-                continue
-        prefix = "客户" if m["role"] == "user" else "员工"
-        lines.append(f"{prefix}：{content}")
-    return question, "\n".join(lines)
+    record: dict[str, Any] = {"query": question}
+    for key, field in (("intent", "situation"), ("action", "action")):
+        value = str(row.get(field) or "").strip()
+        if value:
+            record[key] = value
+    record["messages"] = [
+        {
+            "role": "rider" if m["role"] == "user" else "staff",
+            "bubbles": [b.strip() for b in str(m.get("content") or "").split("<sep>") if b.strip()],
+        }
+        for m in tail
+    ]
+    return question, json.dumps(record, ensure_ascii=False)
 
 
 def _parse_examples(raw_bytes: bytes) -> list[tuple[str, str]]:
@@ -362,7 +359,7 @@ def retrieve_golden_examples(
     if scored[0][0] < min_score:
         return ""
     kept = [rendered for score, rendered in scored if score >= min_score][:max(1, int(top_k))]
-    return "\n\n---\n\n".join(kept)
+    return "\n".join(kept)
 
 
 def render_turn_context(

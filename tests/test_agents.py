@@ -469,8 +469,7 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
     last_user_msg = seen[0][-1]["content"]
     assert "<golden-examples>" not in sys_prompt and "自备车不用押金哈" not in sys_prompt
     assert "<golden-examples>" in last_user_msg
-    assert "员工（气泡1）：自备车不用押金哈" in last_user_msg
-    assert "员工（气泡2）：站里租车押金按政策退" in last_user_msg
+    assert '"bubbles": ["自备车不用押金哈", "站里租车押金按政策退"]' in last_user_msg
     assert "<sep>" not in last_user_msg
     assert (ws / "personas" / "xiaoqi" / "versions" / "v1" / "examples_vectors.json").is_file()
     bubbles = [m["text"] for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "agent"]

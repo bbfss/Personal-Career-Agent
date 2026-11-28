@@ -1261,7 +1261,7 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
 
 
 
-def test_golden_example_renders_intent_action_and_six_context_messages():
+def test_golden_example_renders_json_with_intent_action_and_six_context_messages():
     from core.prompt.pre_turn_context.agent_turn_context_builder import _extract_example
 
     msgs = []
@@ -1270,9 +1270,10 @@ def test_golden_example_renders_intent_action_and_six_context_messages():
     msgs[-1] = {"role": "assistant", "content": "招的<sep>你住哪一片呀"}
     row = {"situation": "询问站点是否在招", "action": "先肯定再问住址", "messages": msgs}
     question, rendered = _extract_example(row)
-    lines = rendered.split("\n")
-    assert question == "问4"
-    assert lines[:2] == ["意图：询问站点是否在招", "回应动作：先肯定再问住址"]
-    assert lines[2] == "员工：答1"  # 8 条里取最后 7 条：6 条上文 + 回复
-    assert lines[-2:] == ["员工（气泡1）：招的", "员工（气泡2）：你住哪一片呀"]
-    assert "问1" not in rendered
+    rec = json.loads(rendered)
+    assert question == "问4" and rec["query"] == "问4"
+    assert rec["intent"] == "询问站点是否在招" and rec["action"] == "先肯定再问住址"
+    assert len(rec["messages"]) == 7  # 8 条里取最后 7 条：6 条上文 + 回复
+    assert rec["messages"][0] == {"role": "staff", "bubbles": ["答1"]}
+    assert rec["messages"][-1] == {"role": "staff", "bubbles": ["招的", "你住哪一片呀"]}
+    assert "\n" not in rendered and "<sep>" not in rendered
