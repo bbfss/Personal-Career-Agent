@@ -1316,6 +1316,7 @@ def execute_proposal_run(
                 target=target,
                 temperature=target.temperature if target else DEFAULT_TEMPERATURE,
                 max_tokens=4096,
+                timeout=max(120.0, float(os.environ.get("LLM_TIMEOUT", 90))),
             )
 
         attributions: dict[int, dict[str, Any]] = {}  # 每条标注的主归因（附 more），用于回写与明细
@@ -1387,6 +1388,9 @@ def execute_proposal_run(
                 tombstones={str(row.get("signature") or "")
                             for row in _load_tombstones(personas, persona_id, base_version)} | newly_tombstoned,
                 now=now_ts, domain=domain, available_tools=available_tools,
+                map_workers=4 if (llm_fn is None and map_fn is None) else 1,
+                cluster_workers=4 if (llm_fn is None and cluster_fn is None) else 1,
+                synth_workers=4 if (llm_fn is None and synth_fn is None) else 1,
             )
 
         # 被拒绝 / 撤回 / 手动删除过的条目不再拦截：再次出现说明之前可能拒绝错了，照常提议并标记

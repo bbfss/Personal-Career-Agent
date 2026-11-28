@@ -442,3 +442,38 @@ def test_proposal_review_endpoints(tmp_path, monkeypatch):
                              json={"edits": {"after_text": "网页查询"}})
         assert result.status_code == 200, result.text
         assert "网页查询" in path.read_text()
+
+
+def test_cluster_batches_large_pending_sets_and_bounds_summaries(backend):
+    store, ws = backend
+    from core import distill as d
+
+    store.add_observations([
+        {"contact_id": "a", "persona_id": "one", "kind": "fact",
+         "payload": {"claim": f"规则{i}", "topic": "规则", "kind": "policy", "scope_hint": ""},
+         "quotes": [{"turn": "T1", "message_id": i, "quote": f"规则{i}", "observed_at": NOW}],
+         "observed_at": NOW + i}
+        for i in range(45)
+    ])
+    calls = []
+
+    def cluster_fn(messages):
+        req = _request(messages)
+        calls.append(req)
+        assert len(req["observations"]) <= d.CLUSTER_BATCH_SIZE
+        for summary in req["clusters"].values():
+            assert len(summary) <= d.CLUSTER_SUMMARY_LIMIT
+            assert all("relation" not in item for item in summary)
+        existing_cid = next(iter(req["clusters"]), None)
+        return {"items": [
+            {"obs_id": row["obs_id"], "cluster_id": existing_cid or "g1",
+             "relation": "same" if (existing_cid or idx) else "distinct"}
+            for idx, row in enumerate(req["observations"])
+        ]}
+
+    clusters = d._cluster(store, "one", cluster_fn, ws.domain(), max_workers=2)
+    assert len(calls) == 3
+    assert [len(c["observations"]) for c in calls] == [20, 20, 5]
+    assert len(clusters["fact"]) == 1
+    assert len(next(iter(clusters["fact"].values()))) == 45
+    assert all(row["cluster_id"] for row in store.list_observations(kind="fact"))
