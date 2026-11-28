@@ -8,6 +8,7 @@ import hmac
 import ipaddress
 import json
 import os
+import platform
 import re
 import secrets
 import socket
@@ -196,6 +197,14 @@ def direct_loopback(request: Request) -> bool:
         return False
 
 
+def is_media_path(path: str) -> bool:
+    return (
+        (path.startswith("/api/files/") and len(path) > len("/api/files/"))
+        or re.fullmatch(r"/api/contacts/[^/]+/export", path) is not None
+        or path == "/api/annotations/export.jsonl"
+    )
+
+
 def authorize(request: Request):
     path = get_route_path(request.scope)
     method = request.method
@@ -210,7 +219,7 @@ def authorize(request: Request):
     ticket_route = method == "POST" and path in {"/api/auth/ticket", "/api/auth/media"}
     if method == "GET" and path == "/api/events" and "ticket" in request.query_params:
         sid, level = access.authenticate(request.query_params["ticket"], ticket=True)
-    elif method == "GET" and "media" in request.query_params:
+    elif method == "GET" and "media" in request.query_params and is_media_path(path):
         sid, level = access.authenticate_media(request.query_params["media"])
     elif direct_loopback(request) and getattr(request.state, "trusted_origin", True) and not ticket_route:
         sid, level = None, "operate"
@@ -229,7 +238,9 @@ def authorize(request: Request):
 @router.get("/api/env/info")
 def info(request: Request):
     state = request.app.state.pca
+    system = platform.system()
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
+            "platform": {"Darwin": "mac", "Windows": "windows", "Linux": "linux"}.get(system, system.lower() or "unknown"),
             "version": request.app.version, "capabilities": ["pairing", "scoped_sessions", "sse_ticket", "sse_resume"],
             "epoch": state.store.epoch}
 
@@ -298,6 +309,11 @@ def ticket(request: Request):
 @router.post("/api/auth/media")
 def media(request: Request):
     return request.app.state.pca.access.issue_media(request.state.session_id)
+
+
+@router.get("/api/auth/session")
+def current_session(request: Request):
+    return {"session_id": request.state.session_id, "scopes": scopes(request.state.level)}
 
 
 @router.get("/api/auth/sessions")

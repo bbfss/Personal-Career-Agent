@@ -87,7 +87,7 @@ def test_api_coverage_and_direct_peer(app):
     with TestClient(app, client=LOCAL) as local:
         remote = TestClient(app, client=REMOTE)
         info = remote.get("/api/env/info").json()
-        assert set(info) == {"device_id", "name", "public_key", "version", "capabilities", "epoch"}
+        assert set(info) == {"device_id", "name", "public_key", "version", "capabilities", "epoch", "platform"}
         assert info["name"] == "测试设备" and info["epoch"] == app.state.pca.store.epoch
         assert local.get("/api/health").status_code == 200
         assert TestClient(app, client=("::1", 1234)).get("/api/health").status_code == 200
@@ -103,6 +103,28 @@ def test_api_coverage_and_direct_peer(app):
                 assert remote.request(method, path).status_code == 401, (method, path)
         assert remote.get("/").status_code != 401
         assert local.post("/api/auth/ticket").status_code == 401
+
+
+@pytest.mark.parametrize(("system", "expected"), [
+    ("Darwin", "mac"), ("Windows", "windows"), ("Linux", "linux"), ("FreeBSD", "freebsd"), ("", "unknown"),
+])
+def test_env_platform(clients, monkeypatch, system, expected):
+    _, remote = clients
+    monkeypatch.setattr(access.platform, "system", lambda: system)
+    assert remote.get("/api/env/info").json()["platform"] == expected
+
+
+def test_auth_session_endpoint(clients):
+    local, remote = clients
+    path = "/api/auth/session"
+    assert local.get(path).json() == {"session_id": None, "scopes": ["read", "operate"]}
+    assert remote.get(path).status_code == 401
+    for level, expected in (("read", ["read"]), ("operate", ["read", "operate"])):
+        session = pair(remote, pairing(local, level)).json()
+        auth = bearer(session)
+        assert remote.get(path, headers=auth).json() == {"session_id": session["session_id"], "scopes": expected}
+        media = remote.post("/api/auth/media", headers=auth).json()["media"]
+        assert remote.get(path, params={"media": media}).status_code == 401
 
 
 def test_narrowing_sessions_and_read_only_messages(clients):
@@ -262,14 +284,23 @@ def test_network_setting(clients, monkeypatch):
     assert body["lan"] is True and body["listening"] is True
 
 
-def test_media_ticket(clients):
+def test_media_ticket(clients, monkeypatch):
     local, remote = clients
     session = pair(remote, pairing(local, "operate")).json()
     assert local.post("/api/auth/media").status_code == 401  # 本机无会话，不签媒体票据
     media = remote.post("/api/auth/media", headers=bearer(session)).json()["media"]
-    assert remote.get("/api/health", params={"media": media}).status_code == 200
-    assert remote.get("/api/health", params={"media": media}).status_code == 200  # 可复用
-    assert remote.post("/api/auth/pairings", params={"media": media}).status_code == 401  # 只用于 GET
-    assert remote.get("/api/health", params={"media": media[:-1] + "x"}).status_code == 401
-    local.delete("/api/auth/sessions/" + session["session_id"])
-    assert remote.get("/api/health", params={"media": media}).status_code == 401
+    allowed = ("/api/files/岗位一览.txt", "/api/contacts/demo-r001/export", "/api/annotations/export.jsonl")
+    for path in allowed:
+        for _ in range(2):
+            assert remote.get(path, params={"media": media}).status_code == 200, path
+    # 若鉴权回归，立即失败，避免 TestClient 一直缓冲 SSE 流。
+    monkeypatch.setattr(local.app.state.pca.store, "event_cursor", lambda: pytest.fail("媒体票据进入了事件流"))
+    for path in ("/api/events", "/api/health", "/api/conversations", "/api/files", "/api/files/",
+                 "/api/auth/sessions", "/api/auth/session", "/api/models", "/api/contacts/demo-r001/messages"):
+        assert remote.get(path, params={"media": media}).status_code == 401, path
+    assert remote.post("/api/auth/pairings", params={"media": media}).status_code == 401
+    assert remote.get("/api/health", params={"media": media}, headers=bearer(session)).status_code == 200
+    assert remote.get(allowed[0], params={"media": media[:-1] + "x"}).status_code == 401
+    assert local.delete("/api/auth/sessions/" + session["session_id"]).status_code == 204
+    for path in allowed:
+        assert remote.get(path, params={"media": media}).status_code == 401, path
