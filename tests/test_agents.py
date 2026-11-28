@@ -686,10 +686,10 @@ def test_rows_to_history_merges_adjacent_bubbles_with_sep(client):
         {"role": "user", "content": "在吗<sep>押金怎么算"},
         {"role": "assistant", "content": "a<sep>b"},
         {"role": "user", "content": "那租车清单发下"},
-        {"role": "assistant", "content": "清单：\n1. 身份证\n2. 电动车<sep>今天来免押金"},
+        {"role": "assistant", "content": "清单：\n1. 身份证\n2. 电动车<sep>【同事已发】今天来免押金"},
         {"role": "system", "content": "（系统记录：已转人工）"},
         {"role": "system", "content": "（系统记录：班长接手）"},
-        {"role": "assistant", "content": "我这边继续跟进"},
+        {"role": "assistant", "content": "【同事已发】我这边继续跟进"},
     ]
 
     # 端到端验证：reply_delivery 按 <sep> 拆多条入库后，history 还原为 <sep> 分隔并保留气泡内换行

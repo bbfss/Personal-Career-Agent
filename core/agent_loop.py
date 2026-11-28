@@ -241,7 +241,9 @@ def _rows_to_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             role, content = "system", f"（系统记录：{m['text']}）"
         else:
             role = "user" if m["role"] == "customer" else "assistant"
-            content = _render(m)  # 人工客服的话也算我方（assistant），模型据此保持口径一致
+            content = _render(m)
+            if m["role"] == "human":
+                content = "【同事已发】" + content
         if out and out[-1]["role"] == role and role != "system":
             out[-1]["content"] += BUBBLE_SEP + content
         else:
