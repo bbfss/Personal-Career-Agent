@@ -376,11 +376,33 @@ export interface ProposalRunDetail extends ProposalRun { items: ProposalRunItem[
 
 export type ProposalCategory = "feedback" | "example";
 export type ProposalStatus = "open" | "accepted" | "reverted" | "rejected" | "stale";
+export type ProposalScope = "persona" | "company";
+export type ConflictChoice = "wiki" | "chat" | "scoped";
+export interface ProposalQuoteEvidence {
+  contact_id: string;
+  persona_id: string;
+  observed_at: number;
+  message_id: number | null;
+  quote: string;
+}
+export interface ProposalEvidenceRecord {
+  proposal_id: number;
+  observation_id: number;
+  contact_id: string;
+  persona_id: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  quotes: { turn?: string; message_id?: number | null; quote: string; observed_at?: number }[];
+  observed_at: number;
+  cluster_id: string | null;
+}
 export interface Proposal {
   id: number;
   run_id: number;
   persona_id: string;
   persona_version: string;
+  scope?: ProposalScope;
+  source_persona_ids?: string[];
   category: ProposalCategory;
   target: ProposalTarget;
   target_ref: string | null;
@@ -394,6 +416,8 @@ export interface Proposal {
   signature: string;
   sensitive: boolean;
   source_annotation_ids: number[];
+  evidence?: ProposalQuoteEvidence[];
+  flags?: string[];
   status: ProposalStatus;
   decided_at: number | null;
   decision_note: string | null;
@@ -417,6 +441,7 @@ export interface BossAlert {
   persona_id: string;
   persona_name: string;
   persona_version: string;
+  scope?: ProposalScope;
   target: ProposalTarget;
   target_ref: string | null;
   title: string;
@@ -424,6 +449,8 @@ export interface BossAlert {
   data_source_issue: boolean;
   tool_name: string | null;
   sensitive: boolean;
+  flags?: string[];
+  payload?: Record<string, unknown>;
   before_text: string | null;
   after_text: string | null;
   status: ProposalStatus;

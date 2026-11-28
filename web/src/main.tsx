@@ -1,9 +1,11 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import "@fontsource-variable/inter";
 import "./index.css";
 import App from "./App";
 import { installPlatform } from "./platform";
 import { initTheme } from "./theme";
+import { consumeLegacyActiveDevice, consumePairingHash } from "./core";
 
 async function boot() {
   // 先注入平台适配，core 里的存储、SSE、剪贴板都经由它
@@ -14,6 +16,19 @@ async function boot() {
     const { enableMock } = await import("./mock");
     enableMock();
   }
+  // 打开别的设备给的配对链接（#pair=…）：用配对码换取本页的访问凭据，再把配对码从地址栏和历史里抹掉
+  if (/[#&]pair=/.test(location.hash)) {
+    const hash = location.hash;
+    history.replaceState(null, "", location.pathname + location.search);
+    try {
+      await consumePairingHash(hash, location.origin, `${navigator.platform || "浏览器"} · 浏览器`);
+    } catch {
+      alert("配对链接无效或已过期，请在对方设备重新生成。");
+    }
+  }
+  // 旧版「切换设备」记住的设备：一次性改写成带设备前缀的地址，之后不再读取
+  const migrated = consumeLegacyActiveDevice(location.hash);
+  if (migrated) history.replaceState(null, "", migrated);
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <App />

@@ -1,7 +1,7 @@
 // Electron 主进程：窗口、托盘、系统通知、未读角标、下载、外链、单实例。
 // 生产环境把打包进来的 web/dist 挂在 127.0.0.1 的固定端口上加载：页面来源是 http://127.0.0.1:<端口>，
 // 后端默认 CORS 规则即可放行；file:// 的来源是 "null"，会被拒绝。端口固定，设置页保存的服务器地址才能跨次启动保留。
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, session, shell, Tray, type IpcMainEvent } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, shell, Tray, type IpcMainEvent } from "electron";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -114,7 +114,7 @@ const isApp = (url: string) => {
 };
 const isWeb = (url: string) => /^https?:\/\//i.test(url);
 const isDownload = (url: string) => isWeb(url) &&
-  /\/api\/(?:files\/.+|contacts\/[^/]+\/export)$/.test(URL.parse(url)?.pathname ?? "");
+  /^\/api\/(?:files\/.+|contacts\/[^/]+\/export|annotations\/export\.jsonl)$/.test(URL.parse(url)?.pathname ?? "");
 
 function openOutside(url: string) {
   if (!win) return;
@@ -137,6 +137,7 @@ async function createWindow() {
     minHeight: 600,
     title: APP_NAME,
     show: false,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#fafafa",
     icon: resource("icon.png"),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -228,7 +229,7 @@ function setBadge(n: number) {
 }
 
 const live = new Set<Notification>(); // 持有引用，避免点击前被回收（Windows 上的已知问题）
-function notify({ title, body, contactId }: { title: string; body: string; contactId?: string }) {
+function notify({ title, body, contactId, device }: { title: string; body: string; contactId?: string; device?: string }) {
   if (win?.isFocused() || !Notification.isSupported()) return;
   const n = new Notification({ title, body, silent: false });
   live.add(n);
@@ -236,7 +237,7 @@ function notify({ title, body, contactId }: { title: string; body: string; conta
   n.on("click", () => {
     drop();
     showWindow();
-    if (contactId) win?.webContents.send("pca:open", contactId);
+    if (contactId) win?.webContents.send("pca:open", device ? { device, id: contactId } : contactId);
   });
   n.on("close", drop);
   n.show();
@@ -247,12 +248,13 @@ const trusted = (e: IpcMainEvent) =>
   e.sender === win?.webContents && e.senderFrame === e.sender.mainFrame && isApp(e.senderFrame.url);
 
 function setupIpc() {
-  ipcMain.on("pca:notify", (e, p: { title?: unknown; body?: unknown; contactId?: unknown }) => {
+  ipcMain.on("pca:notify", (e, p: { title?: unknown; body?: unknown; contactId?: unknown; device?: unknown }) => {
     if (!trusted(e)) return;
     notify({
       title: String(p?.title ?? APP_NAME).slice(0, 120),
       body: String(p?.body ?? "").slice(0, 300),
       contactId: p?.contactId ? String(p.contactId) : undefined,
+      device: p?.device ? String(p.device).slice(0, 128) : undefined,
     });
   });
   ipcMain.on("pca:badge", (e, n: unknown) => {

@@ -32,23 +32,24 @@ import {
   X,
 } from "lucide-react";
 import {
-  absUrl,
-  api,
   buildItems,
-  emit,
-  fileUrl,
   isMuted,
   mergeMessage,
   muteConversation,
-  onEvent,
-  onReconnect,
   platform,
   side,
+  useClient,
+  useConnections,
   useContact,
+  useDeviceAgents,
+  useDeviceConn,
+  useDeviceKey,
   type ActiveDraft,
   type AgentSummary,
   type Annotation,
   type ConvStatus,
+  type DeviceConn,
+  type DevicePhase,
   type FileEntry,
   type Handoff,
   type Message,
@@ -60,6 +61,7 @@ import {
   channelLabel,
   clock,
   cx,
+  DeviceBadge,
   errText,
   fmtSize,
   Modal,
@@ -89,13 +91,46 @@ type ToolBind = { anchorMid: number; stepIndex: number; toolName: string };
 type ToolFeedbackHandler = (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => Promise<void>;
 
 const STATUS_LABEL = { bot: "AI 接待", draft: "人机交互", human: "人工接管", resolved: "已解决" } as const;
+const DEVICE_ALERT: Partial<Record<DevicePhase, string>> = {
+  offline: "设备离线，正在重连",
+  unauthorized: "设备授权已失效",
+  mismatch: "设备身份不匹配",
+  disabled: "设备已停用",
+};
+const NO_AGENTS: AgentSummary[] = [];
 
-export default function ContactPane({ id, fallbackName, agents, docked, profileOpen, setProfileOpen, onBack, onShowList }: {
-  id: string; fallbackName?: string; agents: AgentSummary[];
+/** 记下发起请求时的连接代次；返回的函数判断响应是否仍属于当前连接，切换设备或重连后丢弃旧响应 */
+const pin = (conn: DeviceConn | undefined) => {
+  const generation = conn?.generation;
+  return () => conn?.generation === generation;
+};
+
+type ContactPaneProps = {
+  id: string; fallbackName?: string; agents?: AgentSummary[];
   docked: boolean; profileOpen: boolean; setProfileOpen: (open: boolean) => void;
   onBack: () => void; onShowList?: () => void;
-}) {
-  const { contact, setContact, err, reload, setStatus: applyStatus } = useContact(id);
+};
+
+// 按「设备身份:会话」重建整块聊天区，切换设备或本机换端时不残留上一台设备的消息、草稿与输入
+export default function ContactPane(props: ContactPaneProps) {
+  const device = useDeviceKey();
+  const conn = useDeviceConn(device);
+  return <DeviceContactPane key={`${conn?.identityKey ?? device}:${props.id}`} {...props} />;
+}
+
+function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENTS, docked, profileOpen, setProfileOpen, onBack, onShowList }: ContactPaneProps) {
+  const device = useDeviceKey();
+  const conn = useDeviceConn();
+  const client = useClient();
+  const multiDevice = useConnections().filter((c) => c.enabled).length > 1;
+  const { agents: deviceAgents } = useDeviceAgents(device);
+  const agents: AgentSummary[] = deviceAgents?.length ? deviceAgents : fallbackAgents;
+  const phase = conn?.status.phase;
+  const readOnly = !!conn && phase === "online" && !conn.scopes.includes("operate");
+  const blocked = !!conn && phase !== "online" && phase !== "connecting";
+  const locked = readOnly || blocked;
+  const showDevice = !!conn && (multiDevice || device !== "local");
+  const { contact, setContact, err, reload, setStatus: applyStatus } = useContact(id, device);
   const { assign, assigning } = useAssignAgent(id, agents, setContact);
   const profileId = useId();
   const profileDock = useRef<HTMLElement>(null);
@@ -104,7 +139,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const [statusOpen, setStatusOpen] = useState(false);
   const [statusBusy, setStatusBusy] = useState(false);
   const [showRecords, setShowRecords] = useState(false);
-  const [muted, setMuted] = useState(() => isMuted(id));
+  const [muted, setMuted] = useState(() => isMuted(id, device));
   const composer = useRef<ComposerActions>(null);
   const draftCardRef = useRef<HTMLDivElement>(null);
   // 底部只保留一个工作区：有待审批草稿时显示草稿，客服可临时切到手写回复（两者保持挂载以保留输入）
@@ -120,7 +155,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const status = contact?.conversation.status ?? "bot";
   const collabMode = status === "draft";
   const setStatus = async (s: ConvStatus) => {
-    if (statusBusy) return;
+    if (statusBusy || locked) return;
     setStatusBusy(true);
     try {
       await applyStatus(s);
@@ -146,9 +181,9 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const setActiveDraft = useCallback(
     (d: ActiveDraft | null) => {
       setContact((c) => (c ? { ...c, active_draft: d } : c));
-      emit({ type: "draft", contact_id: id, draft: d });
+      conn?.events.emit({ type: "draft", contact_id: id, draft: d });
     },
-    [id, setContact],
+    [id, setContact, conn],
   );
   const clearActiveDraft = useCallback(
     (clearedId: string) => {
@@ -157,13 +192,13 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
         if (c.active_draft && c.active_draft.id !== clearedId) return c;
         return { ...c, active_draft: null };
       });
-      emit({ type: "draft", contact_id: id, draft: null, cleared_id: clearedId });
+      conn?.events.emit({ type: "draft", contact_id: id, draft: null, cleared_id: clearedId });
     },
-    [id, setContact],
+    [id, setContact, conn],
   );
   const profileProps = {
     contact, onChange: setContact, agents, onAssign: assign, onStatus: setStatus,
-    actionBusy: assigning || statusBusy, onDelete: onBack,
+    actionBusy: assigning || statusBusy, onDelete: onBack, readOnly: locked,
     onMessage(draft?: string) {
       if (!docked) setProfileOpen(false);
       const toDraft = !draft && showDraftDock;
@@ -188,9 +223,14 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   const statusDot = openHandoffs.length || status === "human"
     ? "bg-warn"
     : status === "resolved" ? "bg-ok" : isCollab ? "bg-primary" : "bg-faint";
-  const exportUrl = absUrl(`/api/contacts/${encodeURIComponent(id)}/export`);
+  void conn?.media.param();
+  const exportUrl = client.exportUrl(id);
   const triggerExport = (event: React.MouseEvent) => {
     setStatusOpen(false);
+    if (blocked) {
+      event.preventDefault();
+      return;
+    }
     const download = platform().download;
     if (download) {
       event.preventDefault();
@@ -198,12 +238,17 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
     }
   };
   const queueForHuman = async () => {
-    if (statusBusy) return;
+    if (statusBusy || locked) return;
     setStatusBusy(true);
-    try { setContact(await api.setStatus(id, "human", true)); }
-    catch (error) { toast(errText(error), "error"); }
+    const live = pin(conn);
+    try {
+      const next = await client.setStatus(id, "human", true);
+      if (live()) setContact(next);
+    }
+    catch (error) { if (live()) toast(errText(error), "error"); }
     finally { setStatusBusy(false); }
   };
+  const deviceAlert = blocked && phase ? DEVICE_ALERT[phase] : undefined;
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1">
@@ -216,19 +261,23 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               aria-label={`查看 ${name} 的档案${openHandoffs.length > 0 ? "，待人工处理" : ""}`}
               aria-expanded={profileOpen} aria-controls={docked && profileOpen ? profileId : undefined}
               aria-haspopup={docked ? undefined : "dialog"}>
-              <span className="hidden sm:inline-flex"><Avatar name={name} size={34} /></span>
+              <span className="hidden sm:inline-flex"><Avatar name={name} size={34} device={device} /></span>
               <span className="min-w-0 flex-1">
                 <span className="flex min-w-0 items-center gap-1.5 text-[15px] font-semibold leading-5">
                   <span className="truncate">{name}</span>
                   {openHandoffs.length > 0 && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
                 </span>
-                {channel && <span className="mt-0.5 block truncate text-2xs text-muted">{channelLabel(channel)}</span>}
+                {(channel || showDevice) && <span className="mt-0.5 flex min-w-0 items-center gap-1 text-2xs text-muted">
+                  {channel && <span className="truncate">{channelLabel(channel)}</span>}
+                  {channel && showDevice && <span aria-hidden className="text-faint">·</span>}
+                  {showDevice && conn && <DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} />}
+                </span>}
               </span>
             </button>
           </h2>
-          <div className="relative flex min-w-0 shrink items-center">
+          {!readOnly && <div className="relative flex min-w-0 shrink items-center">
             <button className="btn-ghost min-w-0 max-w-[13rem]" onClick={() => setAgentOpen((v) => !v)}
-              disabled={!contact || !agents.length || assigning} aria-expanded={agentOpen} aria-haspopup="menu"
+              disabled={!contact || !agents.length || assigning || blocked} aria-expanded={agentOpen} aria-haspopup="menu"
               aria-label={`改派 AI 员工${owner ? `，当前 ${owner.name}` : ""}`} title="改派 AI 员工">
               {assigning ? <Spinner /> : <Bot className="h-4 w-4 shrink-0" />}
               <span className="hidden max-w-[6rem] truncate sm:inline lg:max-w-[10rem]">{owner?.name ?? "负责人"}</span>
@@ -238,19 +287,19 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               {agents.filter((agent) => agent.enabled || agent.id === owner?.id).map((agent) => (
                 <button className="popover-action" role="menuitem" tabIndex={-1} key={agent.id} disabled={agent.id === owner?.id}
                   onClick={() => { setAgentOpen(false); void assign(agent.id); }}>
-                  <Avatar name={agent.name} image={agent.avatar} size={22} />
+                  <Avatar name={agent.name} image={agent.avatar} size={22} device={device} />
                   <span className="min-w-0 flex-1 truncate">{agent.name}</span>
                   {agent.id === owner?.id && <span className="shrink-0 text-2xs text-muted">当前</span>}
                 </button>
               ))}
             </Popover>
-          </div>
-          <button type="button" className={cx("icon-btn shrink-0", status === "resolved" && "text-ok hover:text-ok")} disabled={!contact || statusBusy}
+          </div>}
+          {!readOnly && <button type="button" className={cx("icon-btn shrink-0", status === "resolved" && "text-ok hover:text-ok")} disabled={!contact || statusBusy || blocked}
             aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
             aria-pressed={status === "resolved"}
             onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
             <Check aria-hidden className="h-4 w-4" />
-          </button>
+          </button>}
           <div className="relative shrink-0">
             <button
               type="button"
@@ -266,15 +315,15 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
               <ChevronDown className="hidden h-3 w-3 shrink-0 sm:block" aria-hidden />
             </button>
             <Popover open={statusOpen} onClose={() => setStatusOpen(false)} className="right-0 top-full w-44">
-              {([["bot", "AI 接待"], ["draft", "人机交互"], ["human", "人工接管"]] as const).map(([key, label]) => (
+              {!locked && ([["bot", "AI 接待"], ["draft", "人机交互"], ["human", "人工接管"]] as const).map(([key, label]) => (
                 <button key={key} className="popover-action" role="menuitemradio" aria-checked={status === key && !openHandoffs.length} tabIndex={-1}
                   onClick={() => { setStatusOpen(false); void setStatus(key); }}>
                   <span className="flex-1">{label}</span>
                   {status === key && !openHandoffs.length && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
                 </button>
               ))}
-              {!openHandoffs.length && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void queueForHuman(); }}>待人工</button>}
-              <div className="my-1 border-t border-line" />
+              {!locked && !openHandoffs.length && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void queueForHuman(); }}>待人工</button>}
+              {!locked && <div className="my-1 border-t border-line" />}
               <button
                 className="popover-action"
                 role="menuitemcheckbox"
@@ -287,11 +336,15 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
                 {(showRecords || collabMode) && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
               </button>
               <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => {
-                muteConversation(id, !muted);
+                muteConversation(id, !muted, device);
                 setMuted(!muted);
                 setStatusOpen(false);
               }}>{muted ? <BellOff className="h-4 w-4" aria-hidden /> : <Bell className="h-4 w-4" aria-hidden />}{muted ? "取消静音" : "静音会话"}</button>
-              <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
+              {blocked ? (
+                <button className="popover-action opacity-50" role="menuitem" tabIndex={-1} disabled><Download className="h-4 w-4" aria-hidden />导出会话</button>
+              ) : (
+                <a className="popover-action" role="menuitem" tabIndex={-1} href={exportUrl} download onClick={triggerExport}><Download className="h-4 w-4" aria-hidden />导出会话</a>
+              )}
             </Popover>
           </div>
           {(status === "draft" || status === "human" || openHandoffs.length > 0) && <div className="relative shrink-0">
@@ -317,7 +370,8 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
           </button>
         </header>
 
-        {contact && openHandoffs.length > 0 && <HandoffBanner list={openHandoffs} onTake={() => setStatus("human")} busy={statusBusy} />}
+        {deviceAlert && <div role="status" className={cx("shrink-0 border-b px-4 py-2 text-2xs", phase === "offline" ? "border-warn/20 bg-warn-soft text-warn" : "border-danger/20 bg-danger-soft text-danger")}>{deviceAlert}</div>}
+        {contact && openHandoffs.length > 0 && <HandoffBanner list={openHandoffs} onTake={locked ? undefined : () => setStatus("human")} busy={statusBusy} />}
         {err && !contact && <div className="bg-danger-soft px-4 py-2 text-2xs text-danger" role="alert">
           档案加载失败：{err} <button className="btn-outline" onClick={reload}>重试</button>
         </div>}
@@ -331,7 +385,13 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
           draft={contact?.active_draft ?? null}
           draftView={replyView}
           ownerName={owner?.name}
+          readOnly={readOnly}
         />
+        {readOnly ? (
+          <div className="chat-composer shrink-0 px-3 sm:px-6">
+            <p role="status" className="mx-auto flex h-10 max-w-[760px] items-center justify-center rounded-2xl border border-line text-2xs text-muted">只读访问</p>
+          </div>
+        ) : <fieldset disabled={blocked} className="contents">
         {contact?.active_draft && (
           <CollabApprovalCard
             id={id}
@@ -353,6 +413,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
           onReturnToDraft={hasDraft && manualReply ? returnToDraft : undefined}
           onDraftCreated={setActiveDraft}
         />
+        </fieldset>}
       </section>
 
       {profileOpen && (docked
@@ -367,7 +428,7 @@ export default function ContactPane({ id, fallbackName, agents, docked, profileO
   );
 }
 
-function HandoffBanner({ list: raw, onTake, busy }: { list: Handoff[]; onTake: () => void; busy: boolean }) {
+function HandoffBanner({ list: raw, onTake, busy }: { list: Handoff[]; onTake?: () => void; busy: boolean }) {
   const list = [...raw].sort((a, b) => b.created_at - a.created_at);
   const h = list[0];
   const high = list.some((x) => x.urgency === "high");
@@ -388,9 +449,9 @@ function HandoffBanner({ list: raw, onTake, busy }: { list: Handoff[]; onTake: (
         <span className="text-fg">{h.reason}</span>
         {list.length > 1 && <span className="ml-1.5 text-2xs text-muted">另有 {list.length - 1} 条</span>}
       </div>
-      <button className={high ? "btn-danger" : "btn-primary"} onClick={onTake} disabled={busy}>
+      {onTake && <button className={high ? "btn-danger" : "btn-primary"} onClick={onTake} disabled={busy}>
         我来接手
-      </button>
+      </button>}
     </div>
   );
 }
@@ -406,6 +467,7 @@ function Thread({
   draft,
   draftView,
   ownerName,
+  readOnly,
 }: {
   id: string;
   name: string;
@@ -415,7 +477,10 @@ function Thread({
   draft: ActiveDraft | null;
   draftView: ReplyView | null;
   ownerName?: string;
+  readOnly: boolean;
 }) {
+  const conn = useDeviceConn();
+  const client = useClient();
   const [msgs, setMsgs] = useState<Message[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [more, setMore] = useState(false);
@@ -434,11 +499,15 @@ function Thread({
   const displayTools = showRecords || collabMode;
 
   const load = useCallback(async () => {
+    // 连接建立中先不请求，onReconnect 在事件流打开后补拉，避免先闪一次「设备未连接」
+    if (!conn || conn.status.phase === "connecting") return;
+    const live = pin(conn);
     const initial = syncedThrough.current === null;
     try {
       let cursor = syncedThrough.current;
       for (;;) {
-        const list = await api.messages(id, cursor === null ? { limit: PAGE } : { limit: PAGE, after_id: cursor });
+        const list = await client.messages(id, cursor === null ? { limit: PAGE } : { limit: PAGE, after_id: cursor });
+        if (!live()) return;
         for (const message of list) seen.current.add(message.id);
         if (atBottom.current) pendingScroll.current = "bottom";
         setMsgs((prev) => list.reduce(mergeMessage, prev ?? []));
@@ -449,18 +518,19 @@ function Thread({
       }
       setErr(null);
     } catch (e) {
+      if (!live()) return;
       setErr(errText(e));
       setMsgs((m) => m ?? []);
     }
-  }, [id]);
+  }, [id, conn, client]);
   useEffect(() => {
     void load();
-    return onReconnect(load);
-  }, [load]);
+    return conn?.events.onReconnect(load);
+  }, [load, conn]);
 
   useEffect(
     () =>
-      onEvent((e) => {
+      conn?.events.onEvent((e) => {
         if (e.type !== "message" || e.message.contact_id !== id) return;
         const m = e.message;
         if (seen.current.has(m.id)) return;
@@ -470,16 +540,19 @@ function Thread({
           if (atBottom.current || m.role === "human") pendingScroll.current = "bottom";
           else setUnseen((n) => n + 1);
         }
-        if (m.role === "customer" && !document.hidden) void api.markRead(id, m.id).catch(() => {});
+        // 只读会话不标已读：服务端会拒绝，且应保留未读数给有操作权限的人
+        if (m.role === "customer" && !document.hidden && !readOnly && conn.canOperate) void client.markRead(id, m.id).catch(() => {});
       }),
-    [id, displayTools],
+    [id, displayTools, conn, client, readOnly],
   );
 
   const loadEarlier = useCallback(async () => {
     if (!msgs?.length || loadingMore) return;
     setLoadingMore(true);
+    const live = pin(conn);
     try {
-      const older = await api.messages(id, { limit: PAGE, before_id: msgs[0].id });
+      const older = await client.messages(id, { limit: PAGE, before_id: msgs[0].id });
+      if (!live()) return;
       for (const message of older) seen.current.add(message.id);
       setMore(older.length >= PAGE);
       if (older.length) {
@@ -490,11 +563,11 @@ function Thread({
         });
       }
     } catch (e) {
-      toast(errText(e), "error");
+      if (live()) toast(errText(e), "error");
     } finally {
       setLoadingMore(false);
     }
-  }, [id, msgs, loadingMore]);
+  }, [id, msgs, loadingMore, conn, client]);
 
   useLayoutEffect(() => {
     const el = box.current;
@@ -676,12 +749,17 @@ function Thread({
     [byMessageId, patchAnnotation, reloadAnnotations, removeAnnotation, saveAnnotation],
   );
 
+  // 只读会话只能查看已有标注，选中未标注的文字不弹出编辑浮层
+  const onAnchor = useCallback(
+    (next: AnnotationAnchor) => { if (!readOnly || byMessageId.has(next.mid)) setAnchor(next); },
+    [readOnly, byMessageId],
+  );
   const { mobilePending, clearMobilePending } = useBubbleSelection(box, {
     msgs: msgs ?? [],
     byMessageId,
     open: anchor !== null,
     mobile,
-    onAnchor: setAnchor,
+    onAnchor,
   });
 
   useEffect(() => {
@@ -703,7 +781,7 @@ function Thread({
 
   return (
     <div className="relative min-h-0 flex-1">
-      <div ref={box} onScroll={onScroll} className="h-full overflow-y-auto px-4 py-5 sm:px-10" role="log" aria-live="polite" aria-label="消息">
+      <div ref={box} onScroll={onScroll} className="h-full overflow-y-auto px-4 pb-12 pt-[84px] sm:px-10" role="log" aria-live="polite" aria-label="消息">
         {msgs === null ? (
           <div className="flex h-full items-center justify-center text-muted">
             <Spinner />
@@ -740,7 +818,7 @@ function Thread({
                   msgs={it.msgs}
                   toolTurnMap={toolTurnMap}
                   byMessageId={byMessageId}
-                  onToolFeedback={handleToolFeedback}
+                  onToolFeedback={readOnly ? undefined : handleToolFeedback}
                 />
               ) : (
                 <MessageRow
@@ -754,6 +832,7 @@ function Thread({
                   fallbackHighlight={fallbackHighlight}
                   onAnnotate={openTurnAnnot}
                   onOpenDraftAnnot={openDraftAnnot}
+                  readOnly={readOnly}
                 />
               ),
             )}
@@ -761,7 +840,7 @@ function Thread({
           </div>
         )}
       </div>
-      {mobile && mobilePending && !anchor && (
+      {mobile && mobilePending && !anchor && (!readOnly || byMessageId.has(mobilePending.mid)) && (
         <button
           type="button"
           className="anim-in absolute bottom-3 right-4 flex items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
@@ -778,7 +857,7 @@ function Thread({
       )}
       {unseen > 0 && (
         <button
-          className="anim-in absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
+          className="anim-in absolute inset-x-0 bottom-3 mx-auto flex w-fit items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
           onClick={() => {
             const el = box.current!;
             el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
@@ -801,6 +880,7 @@ function Thread({
         onDelete={removeAnnotation}
         onReload={reloadAnnotations}
         onClose={() => setAnchor(null)}
+        readOnly={readOnly}
       />
     </div>
   );
@@ -816,6 +896,7 @@ const MessageRow = memo(function MessageRow({
   fallbackHighlight,
   onAnnotate,
   onOpenDraftAnnot,
+  readOnly,
 }: {
   m: Message;
   first: boolean;
@@ -826,6 +907,7 @@ const MessageRow = memo(function MessageRow({
   fallbackHighlight?: boolean;
   onAnnotate?: (mid: number) => void;
   onOpenDraftAnnot?: (mid: number, annotationId: number) => void;
+  readOnly?: boolean;
 }) {
   const s = side(m);
   if (s === "c") return <SystemRow m={m} />;
@@ -846,12 +928,12 @@ const MessageRow = memo(function MessageRow({
           <LocationCard m={m} />
         ) : (
           <div className="flex max-w-full items-center gap-1">
-            {isAiText && onAnnotate && (
+            {isAiText && onAnnotate && (!readOnly || annotation) && (
               <button
                 type="button"
                 data-annot-trigger={m.id}
-                aria-label="标注这条回复"
-                title="标注这条回复"
+                aria-label={readOnly ? "查看标注" : "标注这条回复"}
+                title={readOnly ? "查看标注" : "标注这条回复"}
                 onClick={() => (isDraftAnnot && annotation && onOpenDraftAnnot ? onOpenDraftAnnot(m.id, annotation.id) : onAnnotate(m.id))}
                 className={cx(
                   "icon-btn h-6 w-6 shrink-0 text-faint transition-opacity hover:text-primary focus-visible:opacity-100",
@@ -880,7 +962,7 @@ const MessageRow = memo(function MessageRow({
           </div>
         )}
         {last && (
-          <div className="mt-1 flex items-center gap-1 px-1 text-[10.5px] text-faint">
+          <div className="mt-1 flex items-center gap-1 px-1 text-[11px] text-faint">
             {!left && <span>{m.role === "agent" ? "AI" : "人工"} ·</span>}
             {clock(m.created_at)}
             {isAiText && annotation && !isDraftAnnot && onAnnotate && (
@@ -945,8 +1027,12 @@ function LocationCard({ m }: { m: Message }) {
 }
 
 function FileCard({ m, right }: { m: Message; right: boolean }) {
+  const conn = useDeviceConn();
+  const client = useClient();
+  // 读取票据以订阅刷新：远端附件链接带当前设备的 media 票据，续票后自动更新
+  void conn?.media.param();
   const meta = m.meta as { path?: string; name?: string; size?: number; url?: string };
-  const href = meta.url ? absUrl(meta.url) : meta.path ? fileUrl(meta.path) : "#";
+  const href = meta.url ? client.absUrl(meta.url) : meta.path ? client.fileUrl(meta.path) : "#";
   const fname = meta.name || m.text || "文件";
   const save = platform().download;
   return (
@@ -1162,7 +1248,7 @@ type ToolStep = {
   ok: boolean;
   result?: unknown;
   error?: unknown;
-  flag?: { reason?: string; save: (reason: string | null) => Promise<void> };
+  flag?: { reason?: string; save?: (reason: string | null) => Promise<void> };
 };
 
 const rawText = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
@@ -1171,6 +1257,8 @@ function ToolFlag({ label, flag }: { label: string; flag: NonNullable<ToolStep["
   const ref = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const flagged = !!flag.reason;
+  const save = flag.save;
+  if (!save) return flagged ? <span className="flag-trigger bg-warn-soft text-warn" title={flag.reason}>已标错</span> : null;
   return (
     <>
       <button
@@ -1198,11 +1286,11 @@ function ToolFlag({ label, flag }: { label: string; flag: NonNullable<ToolStep["
           placeholder="哪里有误？例如：名额数据已过期"
           required
           onSubmit={async (v) => {
-            await flag.save(v);
+            await save(v);
             setOpen(false);
           }}
           onRemove={flagged ? async () => {
-            await flag.save(null);
+            await save(null);
             setOpen(false);
           } : undefined}
           onCancel={() => setOpen(false)}
@@ -1304,7 +1392,7 @@ function HistoryTools({
   msgs: Message[];
   toolTurnMap: Map<number, ToolBind>;
   byMessageId: Map<number, Annotation>;
-  onToolFeedback: ToolFeedbackHandler;
+  onToolFeedback?: ToolFeedbackHandler;
 }) {
   const steps = msgs.map((m): ToolStep => {
     const bind = toolTurnMap.get(m.id);
@@ -1322,7 +1410,7 @@ function HistoryTools({
       result: m.meta?.result,
       error: m.meta?.error,
       flag: bind
-        ? { reason: fb?.reason, save: (reason: string | null) => onToolFeedback(bind.anchorMid, bind.stepIndex, bind.toolName, reason) }
+        ? { reason: fb?.reason, save: onToolFeedback && ((reason: string | null) => onToolFeedback(bind.anchorMid, bind.stepIndex, bind.toolName, reason)) }
         : undefined,
     };
   });
@@ -1371,7 +1459,7 @@ function PendingDraftStream({ draft, view, ownerName }: { draft: ActiveDraft; vi
           ))}
         </div>
       )}
-      <div className="flex items-center gap-1 px-1 text-[10.5px] text-faint">
+      <div className="flex items-center gap-1 px-1 text-[11px] text-faint">
         {status === "edited" ? (
           <span className="font-medium text-primary">已改写 · 待发送</span>
         ) : status === "rejected" ? (
@@ -1569,6 +1657,8 @@ function CollabApprovalCard({
   onCleared: (clearedId: string) => void;
   onRegenerated: (d: ActiveDraft | null) => void;
 }) {
+  const conn = useDeviceConn();
+  const client = useClient();
   const origBubbles = useMemo(() => parseDraftBubbles(draft), [draft.bubbles, draft.text]);
 
   const [actionDecisions, setActionDecisions] = useState<Record<string, "approved" | "rejected">>(() =>
@@ -1664,15 +1754,17 @@ function CollabApprovalCard({
       const r = (actionReasons[aid] ?? "").trim();
       if (r) rejReasonMap[aid] = r;
     }
+    const live = pin(conn);
     try {
-      const res = await api.sendDraft(id, draft.id, {
+      const res = await client.sendDraft(id, draft.id, {
         bubbles: outBubbles,
         comment: willSendReply && replyStatus === "edited" ? editNote.trim() : "",
         approved_action_ids: approvedIds,
         ...(Object.keys(rejReasonMap).length ? { rejected_action_reasons: rejReasonMap } : {}),
       });
-      for (const m of res.messages ?? []) emit({ type: "message", message: m });
-      if (res.annotation) emit({ type: "annotation", contact_id: id, annotation: res.annotation });
+      if (!live()) return;
+      for (const m of res.messages ?? []) conn?.events.emit({ type: "message", message: m });
+      if (res.annotation) conn?.events.emit({ type: "annotation", contact_id: id, annotation: res.annotation });
       const failedActions = (res.action_results ?? []).filter((r) => r && r.ok === false);
       if (failedActions.length > 0) {
         const detail = failedActions
@@ -1690,7 +1782,7 @@ function CollabApprovalCard({
         onCleared(draft.id);
       }
     } catch (e) {
-      toast(`发送失败：${errText(e)}`, "error");
+      if (live()) toast(`发送失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
     }
@@ -1700,18 +1792,20 @@ function CollabApprovalCard({
     const reason = (override ?? combinedRetryReason).trim();
     if (!reason || busy) return;
     setBusy("retry");
+    const live = pin(conn);
     try {
-      const res = await api.retryDraft(id, draft.id, {
+      const res = await client.retryDraft(id, draft.id, {
         reason,
         rejected_action_ids: rejectedActionIds,
       });
+      if (!live()) return;
       if (res.draft) {
         onRegenerated(res.draft);
       } else {
         toast("重试未生成新方案", "error");
       }
     } catch (e) {
-      toast(`重试失败：${errText(e)}`, "error");
+      if (live()) toast(`重试失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
     }
@@ -1720,15 +1814,17 @@ function CollabApprovalCard({
   const regen = async () => {
     if (busy) return;
     setBusy("regen");
+    const live = pin(conn);
     try {
-      const res = await api.agentDraft(id);
+      const res = await client.agentDraft(id);
+      if (!live()) return;
       if (res.draft_obj) {
         onRegenerated(res.draft_obj);
       } else {
         toast("未生成新的待审批方案", "error");
       }
     } catch (e) {
-      toast(`生成失败：${errText(e)}`, "error");
+      if (live()) toast(`生成失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
     }
@@ -1737,12 +1833,14 @@ function CollabApprovalCard({
   const discard = async () => {
     if (busy) return;
     setBusy("discard");
+    const live = pin(conn);
     try {
-      const res = await api.discardDraft(id, draft.id, combinedRetryReason || undefined);
-      if (res.annotation) emit({ type: "annotation", contact_id: id, annotation: res.annotation });
+      const res = await client.discardDraft(id, draft.id, combinedRetryReason || undefined);
+      if (!live()) return;
+      if (res.annotation) conn?.events.emit({ type: "annotation", contact_id: id, annotation: res.annotation });
       onCleared(draft.id);
     } catch (e) {
-      toast(`操作失败：${errText(e)}`, "error");
+      if (live()) toast(`操作失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
     }
@@ -1820,7 +1918,7 @@ function CollabApprovalCard({
     <div
       ref={cardRef}
       onKeyDown={onKeyDown}
-      className={cx("chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6", hidden && "hidden")}
+      className={cx("chat-composer shrink-0 px-3 sm:px-6", hidden && "hidden")}
       role="region"
       aria-label="人机交互审批"
     >
@@ -2147,6 +2245,8 @@ const Composer = forwardRef<
     onDraftCreated: (d: ActiveDraft | null) => void;
   }
 >(function Composer({ id, status, aiPending, hidden, onReturnToDraft, onDraftCreated }, ref) {
+  const conn = useDeviceConn();
+  const client = useClient();
   const [text, setText] = useState("");
   const draftIdRef = useRef<string | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -2176,7 +2276,7 @@ const Composer = forwardRef<
   // 后端返回单条或多条气泡；本地广播一次，SSE 到达时按 id 去重
   const pushMsg = (m: unknown) => {
     for (const x of Array.isArray(m) ? m : [m])
-      if (x && typeof x === "object" && "id" in x && "contact_id" in x) emit({ type: "message", message: x as Message });
+      if (x && typeof x === "object" && "id" in x && "contact_id" in x) conn?.events.emit({ type: "message", message: x as Message });
   };
 
   const send = async () => {
@@ -2184,12 +2284,15 @@ const Composer = forwardRef<
     if (!t || busy) return;
     setBusy("send");
     const activeDraftId = draftIdRef.current;
+    const live = pin(conn);
     try {
-      pushMsg(await api.send(id, t, activeDraftId));
+      const sent = await client.send(id, t, activeDraftId);
+      if (!live()) return;
+      pushMsg(sent);
       draftIdRef.current = null;
       setText("");
     } catch (e) {
-      toast(`发送失败：${errText(e)}`, "error");
+      if (live()) toast(`发送失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
       ta.current?.focus();
@@ -2197,8 +2300,10 @@ const Composer = forwardRef<
   };
   const draft = async () => {
     setBusy("draft");
+    const live = pin(conn);
     try {
-      const res = await api.agentDraft(id);
+      const res = await client.agentDraft(id);
+      if (!live()) return;
       if (res.draft_obj) {
         onDraftCreated(res.draft_obj);
       } else if (res.draft) {
@@ -2209,17 +2314,18 @@ const Composer = forwardRef<
         toast("未生成新的待审批方案", "error");
       }
     } catch (e) {
-      toast(`生成失败：${errText(e)}`, "error");
+      if (live()) toast(`生成失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
     }
   };
   const reply = async () => {
     setBusy("reply");
+    const live = pin(conn);
     try {
-      await api.agentReply(id);
+      await client.agentReply(id);
     } catch (e) {
-      toast(`AI 回复失败：${errText(e)}`, "error");
+      if (live()) toast(`AI 回复失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
     }
@@ -2227,10 +2333,12 @@ const Composer = forwardRef<
   const upload = async (f: File) => {
     setAttachOpen(false);
     setBusy("file");
+    const live = pin(conn);
     try {
-      pushMsg(await api.uploadFile(id, f));
+      const sent = await client.uploadFile(id, f);
+      if (live()) pushMsg(sent);
     } catch (e) {
-      toast(`上传失败：${errText(e)}`, "error");
+      if (live()) toast(`上传失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
     }
@@ -2238,21 +2346,25 @@ const Composer = forwardRef<
   const sendExisting = async (path: string) => {
     setAttachOpen(false);
     setBusy("file");
+    const live = pin(conn);
     try {
-      pushMsg(await api.sendExistingFile(id, path));
+      const sent = await client.sendExistingFile(id, path);
+      if (live()) pushMsg(sent);
     } catch (e) {
-      toast(`发送失败：${errText(e)}`, "error");
+      if (live()) toast(`发送失败：${errText(e)}`, "error");
     } finally {
       setBusy(null);
     }
   };
   const openAttach = () => {
     setAttachOpen((v) => !v);
-    if (!files) api.files().then(setFiles).catch(() => setFiles([]));
+    if (files) return;
+    const live = pin(conn);
+    client.files().then((list) => live() && setFiles(list)).catch(() => live() && setFiles([]));
   };
 
   return (
-    <div className={cx("chat-composer shrink-0 bg-panel px-3 pt-2 sm:px-6", hidden && "hidden")}>
+    <div className={cx("chat-composer shrink-0 px-3 sm:px-6", hidden && "hidden")}>
       <div className="mx-auto max-w-[760px]">
         <div className="dock">
           {onReturnToDraft && (

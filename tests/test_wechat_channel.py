@@ -290,7 +290,7 @@ def client(tmp_path, monkeypatch):
     for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "PCA_SECRETS"):
         monkeypatch.delenv(k, raising=False)
     app = create_app()
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         c.state = app.state.pca
         c.tmp_root = tmp_path
         yield c

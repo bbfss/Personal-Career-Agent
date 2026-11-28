@@ -651,7 +651,7 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
     monkeypatch.setattr(Embeddings, "embed", lambda self, texts, eid=None: [_keyword_vec(str(t)) for t in texts])
 
     app = create_app()
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         S = app.state.pca
         assert client.patch("/api/agents/xiaoqi", json={"active_version": "v1"}).status_code == 200
         cid = client.post("/api/contacts", json={"name": "缓存测试骑手", "city": "杭州"}).json()["id"]
@@ -993,7 +993,7 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
     monkeypatch.setattr(Embeddings, "embed", lambda self, texts, eid=None: [_keyword_vec(str(t)) for t in texts])
 
     app = create_app()
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         S = app.state.pca
         assert client.patch("/api/agents/xiaoqi", json={"active_version": "v1"}).status_code == 200
         cid = client.post("/api/contacts", json={"name": "长会话骑手", "city": "杭州"}).json()["id"]

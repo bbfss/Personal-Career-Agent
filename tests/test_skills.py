@@ -25,7 +25,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "demo-model")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     app = create_app()
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         c.state = app.state.pca
         yield c
 
@@ -87,8 +87,8 @@ def test_builtin_example_skills_and_crud(client):
     assert client.get("/api/skills/night-subsidy").status_code == 404
     assert client.delete("/api/skills/night-subsidy").status_code == 404
     unsub()
-    assert {"type": "skill", "skill_id": "night-subsidy"} in events
-    assert {"type": "skill", "skill_id": "night-subsidy", "deleted": True} in events
+    assert any({"type": "skill", "skill_id": "night-subsidy"}.items() <= ev.items() for ev in events)
+    assert any({"type": "skill", "skill_id": "night-subsidy", "deleted": True}.items() <= ev.items() for ev in events)
 
 
 @pytest.mark.parametrize("bad_id", [

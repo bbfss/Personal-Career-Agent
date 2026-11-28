@@ -5,3 +5,4 @@ pyyaml>=6.0
 httpx2>=2.0  # Starlette TestClient
 mcp>=1.24,<2
 fastembed>=0.9  # 本地 Embedding（黄金示范检索）
+cryptography>=40  # Ed25519 设备身份

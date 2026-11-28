@@ -47,7 +47,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_MODEL", "demo-model")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     app = create_app()
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         c.state = app.state.pca
         yield c
 

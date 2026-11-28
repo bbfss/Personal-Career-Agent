@@ -1,8 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Drama, Plus } from "lucide-react";
-import { api, emit, type Agent, type AgentModel, type AgentSummary, type EmbeddingService, type ModelKind, type ModelService, type ModelTest, type Persona, type PersonaSummary, type Plugin, type SkillSummary } from "../core";
+import {
+  makeRef, refKey, useAllAgents, useClient, useConnections, useDeviceAgents, useDeviceConn, useDeviceKey,
+  type Agent, type AgentModel, type AgentSummary, type ApiClient, type DeviceKey, type EmbeddingService, type ModelKind, type ModelService,
+  type ModelTest, type Persona, type PersonaSummary, type Plugin, type SkillSummary,
+} from "../core";
 import { CHANNELS, useChannels, usePlugins, useSkills } from "../management";
-import { Avatar, cx, Empty, errText, go, href, Markdown, Modal, Spinner, Switch, toast } from "../ui";
+import { Avatar, cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, ReadOnlyBadge, Spinner, Switch, toast } from "../ui";
 import { DpoExportControl } from "./Annotate";
 import { Field } from "./Inbox";
 import { ChannelMark, ChannelStatusBadge } from "./Tools";
@@ -14,24 +18,44 @@ const emptyAgent: Agent = {
   tools: [], skills: null, channels: [], persona: "", playbook: "", conversations: 0,
 };
 
-export default function Agents({ routeId, agents, error, refresh }: {
-  routeId?: string; agents?: AgentSummary[]; error: string; refresh: () => Promise<void>;
+export default function Agents({ routeId }: {
+  routeId?: string; agents?: AgentSummary[]; error?: string; refresh?: () => Promise<void>;
 }) {
-  if (routeId) return <AgentEditor key={routeId} id={routeId} refresh={refresh} />;
+  const device = useDeviceKey();
+  if (routeId) return <AgentEditor key={refKey(makeRef(device, routeId))} id={routeId} />;
+  return <AgentList />;
+}
+
+function AgentList() {
+  const route = useDeviceKey();
+  const all = useAllAgents();
+  const enabled = useConnections().filter((c) => c.enabled);
+  const multi = enabled.length > 1 || route !== "local";
+  const [filter, setFilter] = useState<DeviceKey | "all">("all");
+  const scope = multi ? enabled.filter((c) => filter === "all" || c.key === filter) : enabled.filter((c) => c.isLocal);
+  const agents = useMemo(() => all.filter((a) => filter === "all" || a.device === filter), [all, filter]);
+  const failed = scope.filter((c) => c.agents.error && !c.agents.agents);
+  const loading = scope.some((c) => !c.agents.agents && !c.agents.error && (c.status.phase === "online" || c.status.phase === "connecting"));
+  const target = filter === "all" ? "local" : filter;
   return (
     <div className="h-full overflow-y-auto bg-panel">
       <div className="page-content">
         <header className="page-heading">
           <h1>AI 员工</h1>
-          <a href={href("agents", "new")} className="btn-primary"><Plus className="h-4 w-4" />添加员工</a>
+          <div className="flex items-center gap-2">
+            {multi && <select className="input h-8 w-auto" aria-label="设备" value={filter} onChange={(e) => setFilter(e.target.value)}>
+              <option value="all">全部设备</option>
+              {enabled.map((c) => <option key={c.key} value={c.key}>{c.name}</option>)}
+            </select>}
+            <a href={href("agents", "new", target)} className="btn-primary"><Plus className="h-4 w-4" />添加员工</a>
+          </div>
         </header>
-        {error ? <p role="alert" className="text-danger">{error} <button className="btn-outline" onClick={refresh}>重试</button></p>
-          : !agents ? <Spinner />
-          : !agents.length ? <Empty icon={<Bot />} title="暂无 AI 员工" />
+        {failed.map((c) => <p key={c.key} role="alert" className="mb-3 text-danger">{multi && `${c.name}：`}{c.agents.error} <button className="btn-outline" onClick={() => void c.agents.refresh()}>重试</button></p>)}
+        {!agents.length ? (loading ? <Spinner /> : !failed.length && <Empty icon={<Bot />} title="暂无 AI 员工" />)
           : <ul className="divide-y divide-line border-t border-line">{agents.map((a) => (
-            <li key={a.id}>
-              <a href={href("agents", a.id)} className="data-row">
-                <Avatar name={a.name} image={a.avatar} />
+            <li key={a.refKey}>
+              <a href={href("agents", a.id, a.device)} className="data-row">
+                <Avatar name={a.name} image={a.avatar} device={a.device} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <span className="font-semibold">{a.name}</span>
@@ -39,6 +63,7 @@ export default function Agents({ routeId, agents, error, refresh }: {
                     {a.default && <span className="quiet-badge">默认员工</span>}
                   </div>
                   {a.description && <p className="mt-0.5 truncate text-[13px] text-muted">{a.description}</p>}
+                  {multi && <DeviceBadge name={a.deviceName} platform={a.devicePlatform} className="mt-0.5" />}
                 </div>
                 <span className="hidden shrink-0 text-2xs text-muted sm:inline">{a.enabled ? "已启用" : "已停用"}</span>
                 <span className="shrink-0 text-2xs text-muted">{a.conversations} 个会话</span>
@@ -51,8 +76,14 @@ export default function Agents({ routeId, agents, error, refresh }: {
   );
 }
 
-function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void> }) {
+function AgentEditor({ id }: { id: string }) {
   const isNew = id === "new";
+  const device = useDeviceKey();
+  const conn = useDeviceConn();
+  const client = useClient();
+  const { refresh } = useDeviceAgents();
+  const multi = useConnections().filter((c) => c.enabled).length > 1 || device !== "local";
+  const readOnly = !!conn && conn.status.phase === "online" && !conn.scopes.includes("operate");
   const [saved, setSaved] = useState<Agent | null>(isNew ? emptyAgent : null);
   const [draft, setDraft] = useState<Agent | null>(saved);
   const [models, setModels] = useState<ModelService[]>();
@@ -66,19 +97,19 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   const [remove, setRemove] = useState(false);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<ModelTest>();
-  const pluginData = usePlugins();
-  const skillData = useSkills();
-  const channelData = useChannels();
+  const pluginData = usePlugins(device);
+  const skillData = useSkills(device);
+  const channelData = useChannels(device);
   const dirty = draft !== saved;
 
   const load = () => {
     if (isNew) return;
     setLoadError("");
-    api.agent(id).then((a) => { setSaved(a); setDraft(a); }).catch((e) => setLoadError(errText(e)));
+    client.agent(id).then((a) => { setSaved(a); setDraft(a); }).catch((e) => setLoadError(errText(e)));
   };
   const loadModels = () => {
     setModelError("");
-    Promise.all([api.models(), api.embeddings()])
+    Promise.all([client.models(), client.embeddings()])
       .then(([m, e]) => { setModels(m); setEmbeddings(e); })
       .catch((e) => setModelError(errText(e)));
   };
@@ -90,7 +121,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
     setPersonaError("");
     if (!p || !v) return;
     let live = true;
-    api.persona(p, v).then((x) => live && setPersonaInfo(x)).catch((e) => live && setPersonaError(errText(e)));
+    client.persona(p, v).then((x) => live && setPersonaInfo(x)).catch((e) => live && setPersonaError(errText(e)));
     return () => { live = false; };
   }, [draft?.persona_id, draft?.persona_version]);
   useEffect(() => {
@@ -118,19 +149,19 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   const changedPersona = !isNew && saved && (saved.persona_id !== pid || saved.persona_version !== pver);
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || readOnly) return;
     setError("");
     setBusy(true);
     const { id: _id, conversations: _count, persona: _p, playbook: _pb, persona_name: _pn, ...fields } = draft;
     try {
-      const a = isNew ? await api.createAgent({ ...fields, name: fields.name.trim() })
-        : await api.patchAgent(id, { ...fields, name: fields.name.trim() });
+      const a = isNew ? await client.createAgent({ ...fields, name: fields.name.trim() })
+        : await client.patchAgent(id, { ...fields, name: fields.name.trim() });
       const next = a;
       setDraft(next);
       setSaved(next);
       void refresh();
-      emit({ type: "agent", agent_id: a.id });
-      if (isNew) go("agents", a.id);
+      conn?.events.emit({ type: "agent", agent_id: a.id });
+      if (isNew) go("agents", a.id, device);
       toast("员工已保存", "ok");
     } catch (e) {
       setError(errText(e));
@@ -143,7 +174,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
     setTesting(true);
     setResult(undefined);
     try {
-      setResult(await api.testModel(provider.id, { model: draft.model.model || undefined, lora: selectedLora || undefined }));
+      setResult(await client.testModel(provider.id, { model: draft.model.model || undefined, lora: selectedLora || undefined }));
     } catch (e) {
       setResult({ ok: false, model: "", latency_ms: 0, error: errText(e) });
     } finally {
@@ -153,8 +184,8 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
   const deleteAgent = async () => {
     setBusy(true);
     try {
-      await api.deleteAgent(id);
-      emit({ type: "agent", agent_id: id, deleted: true });
+      await client.deleteAgent(id);
+      conn?.events.emit({ type: "agent", agent_id: id, deleted: true });
       go("agents");
       toast("员工已删除", "ok");
     } catch (e) {
@@ -169,9 +200,12 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
     <div className="flex h-full min-h-0 flex-col bg-panel">
       <header className="editor-bar">
         <a href={href("agents")} className="icon-btn" aria-label="返回 AI 员工"><ArrowLeft className="h-4 w-4" /></a>
-        {!isNew && <Avatar name={saved?.name ?? draft.name} image={saved?.avatar} size={28} />}
+        {!isNew && <Avatar name={saved?.name ?? draft.name} image={saved?.avatar} device={device} size={28} />}
         <h1 className="min-w-0 flex-1 truncate">{isNew ? "添加 AI 员工" : saved?.name}</h1>
-        <button form="agent-form" className="btn-primary" disabled={busy || testing || (!isNew && !dirty)}>
+        {isNew ? <DeviceScopeSelect page="agents" operateOnly onChange={(next) => go("agents", "new", next)} />
+          : multi && conn && <DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} />}
+        {readOnly && <ReadOnlyBadge />}
+        <button form="agent-form" className="btn-primary" disabled={busy || testing || readOnly || (!isNew && !dirty)}>
           {busy && <Spinner />} {isNew ? "创建员工" : "保存"}
         </button>
       </header>
@@ -236,7 +270,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
           {pid && pver && <section>
             <div className="flex items-center justify-between gap-3">
               <h2>人设和规则</h2>
-              <a className="btn-ghost" href={href("personas", `${pid}@${pver}`)}>在人格页编辑<ChevronRight className="h-3.5 w-3.5" /></a>
+              <a className="btn-ghost" href={href("personas", `${pid}@${pver}`, device)}>在人格页编辑<ChevronRight className="h-3.5 w-3.5" /></a>
             </div>
             {personaError ? <p role="alert" className="text-danger">{personaError}</p>
               : !personaInfo ? <Spinner />
@@ -244,8 +278,8 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
                 {personaInfo.users.filter((u) => u.version === pver && u.id !== id).length > 0 && <p className="text-2xs text-muted">
                   与 {personaInfo.users.filter((u) => u.version === pver && u.id !== id).map((u) => u.name).join("、")} 共用此版本，修改会一起生效。
                 </p>}
-                <ReadOnlyText label="人设" text={personaInfo.persona} />
-                <ReadOnlyText label="接待规则" text={personaInfo.playbook} />
+                <ReadOnlyText label="人设" text={personaInfo.persona} device={device} />
+                <ReadOnlyText label="接待规则" text={personaInfo.playbook} device={device} />
               </>}
           </section>}
           <section>
@@ -314,7 +348,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
           </section>}
           {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
             <h2>删除员工</h2>
-            <button type="button" className="btn-outline text-danger" disabled={busy || !!saved?.default} onClick={() => setRemove(true)}>{saved?.default ? "默认员工不可删除" : "删除员工"}</button>
+            <button type="button" className="btn-outline text-danger" disabled={busy || readOnly || !!saved?.default} onClick={() => setRemove(true)}>{saved?.default ? "默认员工不可删除" : "删除员工"}</button>
           </section>}
         </form>
       </div>
@@ -322,7 +356,7 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
         <p className="text-muted">该员工负责的会话将交给默认员工。</p>
         <div className="mt-4 flex justify-end gap-2">
           <button className="btn-ghost" disabled={busy} onClick={() => setRemove(false)}>取消</button>
-          <button className="btn-danger" disabled={busy} onClick={deleteAgent}>{busy && <Spinner />}确认删除</button>
+          <button className="btn-danger" disabled={busy || readOnly} onClick={deleteAgent}>{busy && <Spinner />}确认删除</button>
         </div>
       </Modal>
     </div>
@@ -330,10 +364,11 @@ function AgentEditor({ id, refresh }: { id: string; refresh: () => Promise<void>
 }
 
 function AvailableSkills({ skills, value, onChange }: { skills: SkillSummary[]; value: string[] | null; onChange: (value: string[] | null) => void }) {
+  const device = useDeviceKey();
   const enabledIds = skills.filter((s) => s.enabled).map((s) => s.id);
   const all = value === null;
   const selected = all ? enabledIds : value;
-  if (!skills.length) return <p className="text-muted">暂无业务技能，<a className="text-primary underline" href={href("skills", "new")}>去创建</a>。</p>;
+  if (!skills.length) return <p className="text-muted">暂无业务技能，<a className="text-primary underline" href={href("skills", "new", device)}>去创建</a>。</p>;
   return (
     <>
       <label className="check-row">
@@ -363,7 +398,7 @@ function AvailableSkills({ skills, value, onChange }: { skills: SkillSummary[]; 
                 </span>
                 {s.description && <span className="mt-0.5 block text-2xs text-muted">{s.description}</span>}
               </label>
-              <a href={href("skills", s.id)} className="shrink-0 text-2xs text-muted hover:text-primary">查看</a>
+              <a href={href("skills", s.id, device)} className="shrink-0 text-2xs text-muted hover:text-primary">查看</a>
             </div>
           );
         })}
@@ -419,10 +454,10 @@ function AvailablePlugins({ plugins, value, onChange }: { plugins: Plugin[]; val
 type PersonaPick = { id: string; version: string };
 type PersonaText = { persona: string; playbook: string };
 const personaCache = new Map<string, Promise<PersonaText>>();
-const loadPersona = (id: string, version: string) => {
-  const key = `${id}@${version}`;
+const loadPersona = (client: ApiClient, device: DeviceKey, id: string, version: string) => {
+  const key = refKey(makeRef(device, `${id}@${version}`));
   if (!personaCache.has(key)) {
-    personaCache.set(key, api.persona(id, version).then((p) => ({ persona: p.persona, playbook: p.playbook })).catch((e) => {
+    personaCache.set(key, client.persona(id, version).then((p) => ({ persona: p.persona, playbook: p.playbook })).catch((e) => {
       personaCache.delete(key);
       throw e;
     }));
@@ -431,6 +466,8 @@ const loadPersona = (id: string, version: string) => {
 };
 
 export function PersonaPicker({ value, onPick, placeholder = "选择人格" }: { value: PersonaPick | null; onPick: (p: PersonaPick) => void; placeholder?: string }) {
+  const client = useClient();
+  const device = useDeviceKey();
   const [open, setOpen] = useState(false);
   const [personas, setPersonas] = useState<PersonaSummary[]>();
   const [error, setError] = useState("");
@@ -439,12 +476,12 @@ export function PersonaPicker({ value, onPick, placeholder = "选择人格" }: {
   const root = useRef<HTMLDivElement>(null);
   const load = () => {
     setError("");
-    api.personas().then((list) => {
+    client.personas().then((list) => {
       setPersonas(list);
       setFocus((f) => f ?? list[0]?.id ?? null);
     }).catch((e) => setError(errText(e)));
   };
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [client]);
   useEffect(() => {
     if (!open) return;
     personaCache.clear();
@@ -484,7 +521,7 @@ export function PersonaPicker({ value, onPick, placeholder = "选择人格" }: {
               <span className="text-2xs tabular-nums text-faint">{p.versions.length}</span>
               <ChevronRight className="h-3.5 w-3.5 shrink-0 text-faint" />
             </button>)}
-          <a href={href("personas", "new")} className="persona-item mt-1 border-t border-line pt-1 text-muted"><Plus className="h-3.5 w-3.5" />新建人格</a>
+          <a href={href("personas", "new", device)} className="persona-item mt-1 border-t border-line pt-1 text-muted"><Plus className="h-3.5 w-3.5" />新建人格</a>
         </div>
         <div className="persona-col w-[160px] border-l border-line" role="listbox" aria-label="版本">
           <p className="persona-col-title">版本</p>
@@ -510,24 +547,26 @@ export function PersonaPicker({ value, onPick, placeholder = "选择人格" }: {
 }
 
 function PersonaPreview({ pick, name, width }: { pick: PersonaPick; name: string; width: number }) {
+  const client = useClient();
+  const device = useDeviceKey();
   const [text, setText] = useState<PersonaText>();
   const [error, setError] = useState("");
-  useEffect(() => { loadPersona(pick.id, pick.version).then(setText).catch((e) => setError(errText(e))); }, [pick.id, pick.version]);
+  useEffect(() => { loadPersona(client, device, pick.id, pick.version).then(setText).catch((e) => setError(errText(e))); }, [client, device, pick.id, pick.version]);
   return <aside className="persona-preview" style={{ width }} aria-label={`${name} ${pick.version} 预览`}>
     <p className="mb-3 flex items-center gap-2 font-medium">{name}<span className="version-chip">{pick.version}</span></p>
     {error ? <p className="text-danger">{error}</p> : !text ? <Spinner /> : <>
       <h4 className="persona-preview-title">人设</h4>
-      {text.persona.trim() ? <Markdown className="text-[13px]" text={text.persona} /> : <p className="text-muted">暂无内容</p>}
+      {text.persona.trim() ? <Markdown className="text-[13px]" text={text.persona} device={device} /> : <p className="text-muted">暂无内容</p>}
       <h4 className="persona-preview-title mt-4">接待规则</h4>
-      {text.playbook.trim() ? <Markdown className="text-[13px]" text={text.playbook} /> : <p className="text-muted">暂无内容</p>}
+      {text.playbook.trim() ? <Markdown className="text-[13px]" text={text.playbook} device={device} /> : <p className="text-muted">暂无内容</p>}
     </>}
   </aside>;
 }
 
-function ReadOnlyText({ label, text }: { label: string; text: string }) {
+function ReadOnlyText({ label, text, device }: { label: string; text: string; device: DeviceKey }) {
   return <div className="rounded-lg border border-line">
     <div className="border-b border-line px-3 py-2 font-medium">{label}</div>
-    <div className="max-h-64 overflow-y-auto p-3 text-[13px]">{text.trim() ? <Markdown text={text} /> : <p className="text-muted">暂无内容</p>}</div>
+    <div className="max-h-64 overflow-y-auto p-3 text-[13px]">{text.trim() ? <Markdown text={text} device={device} /> : <p className="text-muted">暂无内容</p>}</div>
   </div>;
 }
 

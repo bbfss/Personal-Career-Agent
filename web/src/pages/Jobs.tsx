@@ -1,8 +1,8 @@
 // 岗位页：卡片网格，按城市和状态筛选，点开看详情
 import { useEffect, useMemo, useState } from "react";
 import { Briefcase, ChevronRight, Search, X } from "lucide-react";
-import { api, type Job } from "../core";
-import { cx, Empty, errText, go, href, Markdown, Modal, Spinner, useMedia } from "../ui";
+import { useClient, useDeviceKey, type DeviceKey, type Job } from "../core";
+import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, Spinner, useMedia } from "../ui";
 
 const STATUS: Record<string, { label: string; tone: string }> = {
   open: { label: "在招", tone: "bg-ok-soft text-ok" },
@@ -11,23 +11,30 @@ const STATUS: Record<string, { label: string; tone: string }> = {
 };
 
 export default function Jobs({ routeId }: { routeId?: string }) {
+  const device = useDeviceKey();
+  const client = useClient();
   const [jobs, setJobs] = useState<Job[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [city, setCity] = useState("");
   const [status, setStatus] = useState("open");
   const [q, setQ] = useState("");
 
-  const load = () => {
+  const [reload, setReload] = useState(0);
+  const load = () => setReload((n) => n + 1);
+  useEffect(() => { setJobs(null); setCity(""); }, [client]);
+  useEffect(() => {
+    let alive = true;
     setErr(null);
-    api
+    client
       .jobs()
-      .then(setJobs)
+      .then((j) => alive && setJobs(j))
       .catch((e) => {
+        if (!alive) return;
         setErr(errText(e));
         setJobs((j) => j ?? []);
       });
-  };
-  useEffect(load, []);
+    return () => { alive = false; };
+  }, [client, reload]);
 
   const cities = useMemo(() => [...new Set((jobs ?? []).map((j) => j.city).filter(Boolean))].sort(), [jobs]);
   const shown = useMemo(() => {
@@ -50,7 +57,9 @@ export default function Jobs({ routeId }: { routeId?: string }) {
     <div className="flex h-full min-h-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-3 sm:px-6">
-          <h1 className="mr-2 text-[16px] font-semibold">岗位</h1><a href={href("wiki")} className="btn-ghost md:hidden">通用文档</a>
+          <h1 className="mr-2 text-[16px] font-semibold">岗位</h1>
+          <DeviceScopeSelect page="jobs" />
+          <a href={href("wiki", undefined, device)} className="btn-ghost md:hidden">通用文档</a>
           <div role="group" aria-label="岗位状态" className="flex flex-wrap gap-0.5">
             {[["open", "在招"], ["paused", "暂停"], ["closed", "已关闭"], ["", "全部"]].map(([k, label]) => (
               <button
@@ -95,14 +104,14 @@ export default function Jobs({ routeId }: { routeId?: string }) {
           ) : (
             <ul className="divide-y divide-line">
               {shown.map((j) => (
-                <JobCard key={j.id} job={j} active={j.id === routeId} />
+                <JobCard key={j.id} job={j} active={j.id === routeId} device={device} />
               ))}
             </ul>
           )}
         </div>
       </div>
 
-      {open && <JobDetail job={open} onClose={() => go("jobs")} />}
+      {open && <JobDetail job={open} device={device} onClose={() => go("jobs", undefined, device)} />}
     </div>
   );
 }
@@ -133,12 +142,12 @@ function Quota({ job }: { job: Job }) {
   );
 }
 
-function JobCard({ job, active }: { job: Job; active: boolean }) {
+function JobCard({ job, active, device }: { job: Job; active: boolean; device: DeviceKey }) {
   const state = STATUS[job.status]?.label ?? job.status;
   const quota = job.remaining == null ? "名额待确认" : job.remaining <= 0 ? "已招满" : `剩 ${job.remaining} 个名额`;
   return <li>
-    <a href={href("jobs", job.id)} aria-current={active ? "page" : undefined}
-      className={cx("data-row min-h-[74px] px-3", active && "bg-primary-soft")}>
+    <a href={href("jobs", job.id, device)} aria-current={active ? "page" : undefined}
+      className={cx("data-row min-h-[74px] px-3", active && "bg-select")}>
       <Briefcase className="hidden h-4 w-4 shrink-0 text-faint sm:block" aria-hidden />
       <div className="min-w-0 flex-1">
         <p className="truncate font-medium">{job.title}</p>
@@ -153,7 +162,7 @@ function JobCard({ job, active }: { job: Job; active: boolean }) {
   </li>;
 }
 
-function JobDetail({ job, onClose }: { job: Job; onClose: () => void }) {
+function JobDetail({ job, device, onClose }: { job: Job; device: DeviceKey; onClose: () => void }) {
   const desktop = useMedia("(min-width: 1024px)");
   useEffect(() => {
     if (!desktop) return;
@@ -199,7 +208,7 @@ function JobDetail({ job, onClose }: { job: Job; onClose: () => void }) {
       )}
       {job.body && (
         <div className="mt-5 border-t border-line pt-4">
-          <Markdown text={job.body} className="text-[13.5px]" />
+          <Markdown text={job.body} className="text-[14px]" device={device} />
         </div>
       )}
     </>

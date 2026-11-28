@@ -1,8 +1,8 @@
 // 知识库页：左侧文档树 + 右侧 Markdown 阅读，顶部检索
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, BookOpen, ChevronRight, FileText, Folder, Search, X } from "lucide-react";
-import { api, type WikiDoc, type WikiEntry, type WikiHit } from "../core";
-import { cx, Empty, errText, go, href, Markdown, Spinner, useDebounced, useMedia } from "../ui";
+import { useClient, useDeviceKey, type DeviceKey, type WikiDoc, type WikiEntry, type WikiHit } from "../core";
+import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Spinner, useDebounced, useMedia } from "../ui";
 
 const CAT_LABEL: Record<string, string> = { jobs: "岗位", general: "通用文档" };
 export const catLabel = (c: string) => CAT_LABEL[c] ?? (c || "其他");
@@ -30,6 +30,8 @@ function buildTree(list: WikiEntry[]): Tree[] {
 }
 
 export default function Wiki({ routeId }: { routeId?: string }) {
+  const device = useDeviceKey();
+  const client = useClient();
   const [list, setList] = useState<WikiEntry[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [q, setQ] = useState("");
@@ -38,23 +40,28 @@ export default function Wiki({ routeId }: { routeId?: string }) {
   const [searching, setSearching] = useState(false);
   const md = useMedia("(min-width: 768px)");
 
-  const load = () => {
+  const [reload, setReload] = useState(0);
+  const load = () => setReload((n) => n + 1);
+  useEffect(() => setList(null), [client]);
+  useEffect(() => {
+    let alive = true;
     setErr(null);
-    api
+    client
       .wiki()
-      .then(setList)
+      .then((l) => alive && setList(l))
       .catch((e) => {
+        if (!alive) return;
         setErr(errText(e));
         setList((l) => l ?? []);
       });
-  };
-  useEffect(load, []);
+    return () => { alive = false; };
+  }, [client, reload]);
 
   useEffect(() => {
     if (!dq) return setHits(null);
     let alive = true;
     setSearching(true);
-    api
+    client
       .wikiSearch(dq)
       .then((r) => alive && setHits(r.ok ? r.result ?? [] : []))
       .catch(() => alive && setHits([]))
@@ -62,7 +69,7 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     return () => {
       alive = false;
     };
-  }, [dq]);
+  }, [client, dq]);
 
   const tree = useMemo(() => buildTree((list ?? []).filter((item) => item.category !== "jobs")), [list]);
   const defaultDoc = list?.find((item) => item.category === "general")?.path;
@@ -74,9 +81,10 @@ export default function Wiki({ routeId }: { routeId?: string }) {
       {showTree && (
         <aside aria-label="文档目录" className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-72">
           <div className="px-4 pb-3 pt-4">
-            <div className="mb-3 flex items-center justify-between">
-              <h1 className="text-[16px] font-semibold">通用文档</h1>
-              <a className="btn-ghost" href={href("jobs")}>岗位</a>
+            <div className="mb-3 flex items-center gap-2">
+              <h1 className="mr-auto text-[16px] font-semibold">通用文档</h1>
+              <DeviceScopeSelect page="wiki" />
+              <a className="btn-ghost" href={href("jobs", undefined, device)}>岗位</a>
             </div>
             <label className="relative block">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
@@ -101,9 +109,9 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                   {hits.map((h) => (
                     <li key={h.path}>
                       <a
-                        href={href("wiki", h.path)}
+                        href={href("wiki", h.path, device)}
                         aria-current={currentDoc === h.path ? "page" : undefined}
-                        className={cx("block w-full rounded-md px-2.5 py-2 text-left hover:bg-hover", currentDoc === h.path && "bg-primary-soft")}
+                        className={cx("block w-full rounded-md px-2.5 py-2 text-left hover:bg-hover", currentDoc === h.path && "bg-select")}
                       >
                         <div className="truncate text-[13px] font-medium">{h.title}</div>
                         <div className="mt-0.5 line-clamp-2 text-2xs text-muted">{h.snippet}</div>
@@ -124,21 +132,21 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                 </button>
               </div>
             ) : (
-              tree.map((t) => <TreeNode key={t.path} node={t} depth={0} active={currentDoc} defaultOpen flat={tree.length === 1 && t.path === "general"} />)
+              tree.map((t) => <TreeNode key={t.path} node={t} depth={0} active={currentDoc} device={device} defaultOpen flat={tree.length === 1 && t.path === "general"} />)
             )}
           </div>
         </aside>
       )}
       {(md || routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
-          {currentDoc ? <DocView key={currentDoc} path={currentDoc} onBack={!md ? () => go("wiki") : undefined} /> : <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />}
+          {currentDoc ? <DocView key={`${device}:${currentDoc}`} path={currentDoc} device={device} onBack={!md ? () => go("wiki", undefined, device) : undefined} /> : <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />}
         </div>
       )}
     </div>
   );
 }
 
-function TreeNode({ node, depth, active, defaultOpen, flat }: { node: Tree; depth: number; active?: string; defaultOpen?: boolean; flat?: boolean }) {
+function TreeNode({ node, depth, active, device, defaultOpen, flat }: { node: Tree; depth: number; active?: string; device: DeviceKey; defaultOpen?: boolean; flat?: boolean }) {
   const containsActive = !!active && (active.startsWith(`${node.path}/`) || node.docs.some((d) => d.path === active));
   const [open, setOpen] = useState(defaultOpen || containsActive);
   useEffect(() => {
@@ -163,21 +171,21 @@ function TreeNode({ node, depth, active, defaultOpen, flat }: { node: Tree; dept
         <ChevronRight className={cx("h-3.5 w-3.5 shrink-0 transition-transform", open && "rotate-90")} />
         {depth > 0 && <Folder className="h-3.5 w-3.5 shrink-0" />}
         <span className="truncate">{node.name}</span>
-        <span className="ml-auto text-[10.5px] font-normal text-faint">{total}</span>
+        <span className="ml-auto text-[11px] font-normal text-faint">{total}</span>
       </button>}
       {(open || flat) && (
         <div>
           {[...node.dirs.values()].map((d) => (
-            <TreeNode key={d.path} node={d} depth={flat ? depth : depth + 1} active={active} />
+            <TreeNode key={d.path} node={d} depth={flat ? depth : depth + 1} active={active} device={device} />
           ))}
           {node.docs.map((d) => (
             <a
               key={d.path}
-              href={href("wiki", d.path)}
+              href={href("wiki", d.path, device)}
               aria-current={active === d.path ? "page" : undefined}
               className={cx(
                 "flex w-full items-center gap-1.5 rounded-md py-1.5 pr-2 text-left text-[13px] transition-colors",
-                active === d.path ? "bg-primary-soft font-medium text-primary" : "text-fg hover:bg-hover",
+                active === d.path ? "bg-select font-medium text-fg" : "text-fg hover:bg-hover",
               )}
               style={{ paddingLeft: flat ? pad : pad + 18 }}
               title={d.path}
@@ -192,21 +200,22 @@ function TreeNode({ node, depth, active, defaultOpen, flat }: { node: Tree; dept
   );
 }
 
-function DocView({ path, onBack }: { path: string; onBack?: () => void }) {
+function DocView({ path, device, onBack }: { path: string; device: DeviceKey; onBack?: () => void }) {
+  const client = useClient();
   const [doc, setDoc] = useState<WikiDoc | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
     setDoc(null);
     setErr(null);
-    api
+    client
       .wikiDoc(path)
       .then((d) => alive && setDoc(d))
       .catch((e) => alive && setErr(errText(e)));
     return () => {
       alive = false;
     };
-  }, [path]);
+  }, [client, path]);
   const metaPairs = Object.entries(doc?.meta ?? {}).filter(
     ([k, v]) => k !== "title" && v !== null && v !== "" && !(Array.isArray(v) && !v.length) && typeof v !== "object",
   );
@@ -247,7 +256,7 @@ function DocView({ path, onBack }: { path: string; onBack?: () => void }) {
                 </div>
               </details>
             )}
-            <Markdown text={doc.meta.title && doc.body.trimStart().startsWith(`# ${doc.meta.title}\n`) ? doc.body.trimStart().split("\n").slice(1).join("\n").trimStart() : doc.body} className="text-[14px]" />
+            <Markdown text={doc.meta.title && doc.body.trimStart().startsWith(`# ${doc.meta.title}\n`) ? doc.body.trimStart().split("\n").slice(1).join("\n").trimStart() : doc.body} className="text-[14px]" device={device} />
           </>
         )}
       </div>

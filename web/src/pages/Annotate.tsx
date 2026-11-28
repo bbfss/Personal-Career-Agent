@@ -13,12 +13,10 @@ import { autoUpdate, computePosition, flip, offset, shift, type VirtualElement }
 import { Check, ChevronDown, Download, Plus, X } from "lucide-react";
 import {
   ApiError,
-  api,
-  dpoExportUrl,
   isMock,
-  onEvent,
-  onReconnect,
   platform,
+  useClient,
+  useDeviceConn,
   type Annotation,
   type AnnotationEdit,
   type AnnotationSpanEdit,
@@ -142,28 +140,47 @@ export function resolveTurnBubbles(msgs: Message[], mid: number): { turnKey: str
 // ---------------------------------------------------------------- 状态 Hook：useAnnotations
 
 export function useAnnotations(cid: string) {
+  const conn = useDeviceConn();
+  const client = useClient();
+  const readOnly = !!conn && conn.status.phase === "online" && !conn.scopes.includes("operate");
   const [list, setList] = useState<Annotation[]>([]);
   const seq = useRef(0);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
 
   const reload = useCallback(async () => {
+    if (!conn) return;
     const cur = ++seq.current;
+    const generation = conn.generation;
     try {
-      const data = await api.annotations(cid);
-      if (cur === seq.current) setList(data);
+      const data = await client.annotations(cid);
+      if (cur === seq.current && generation === conn.generation) setList(data);
     } catch {
       /* 加载失败静默保留当前列表 */
     }
-  }, [cid]);
+  }, [cid, conn, client]);
 
   useEffect(() => {
     setList([]);
+    if (!conn) return;
     void reload();
-    return onReconnect(reload);
-  }, [reload]);
+    const off = conn.events.onReconnect(reload);
+    return () => {
+      seq.current++;
+      off();
+    };
+  }, [reload, conn]);
+
+  // 写操作只走当前设备；只读会话在本地拒绝，避免向远端发出注定 403 的请求
+  const guard = useCallback(() => {
+    if (readOnlyRef.current) throw new ApiError(403, "只读访问");
+    return conn?.generation;
+  }, [conn]);
+  const stale = useCallback((generation: number | undefined) => !!conn && conn.generation !== generation, [conn]);
 
   useEffect(
     () =>
-      onEvent((e) => {
+      conn?.events.onEvent((e) => {
         if (e.type !== "annotation" || e.contact_id !== cid) return;
         if (e.deleted !== undefined) {
           setList((prev) => prev.filter((a) => a.id !== e.deleted));
@@ -178,7 +195,7 @@ export function useAnnotations(cid: string) {
           });
         }
       }),
-    [cid],
+    [cid, conn],
   );
 
   const byMessageId = useMemo(() => {
@@ -191,7 +208,9 @@ export function useAnnotations(cid: string) {
 
   const save = useCallback(
     async (mid: number, body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => {
-      const saved = await api.saveAnnotation(cid, mid, body);
+      const generation = guard();
+      const saved = await client.saveAnnotation(cid, mid, body);
+      if (stale(generation)) return saved;
       setList((prev) => {
         const idx = prev.findIndex((a) => a.id === saved.id || a.turn_key === saved.turn_key);
         if (idx < 0) return [...prev, saved];
@@ -201,12 +220,14 @@ export function useAnnotations(cid: string) {
       });
       return saved;
     },
-    [cid],
+    [cid, client, guard, stale],
   );
 
   const patch = useCallback(
     async (aid: number, body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number }) => {
-      const saved = await api.patchAnnotation(aid, body);
+      const generation = guard();
+      const saved = await client.patchAnnotation(aid, body);
+      if (stale(generation)) return saved;
       setList((prev) => {
         const idx = prev.findIndex((a) => a.id === saved.id || a.turn_key === saved.turn_key);
         if (idx < 0) return [...prev, saved];
@@ -216,15 +237,17 @@ export function useAnnotations(cid: string) {
       });
       return saved;
     },
-    [],
+    [client, guard, stale],
   );
 
   const remove = useCallback(async (aid: number) => {
-    await api.deleteAnnotation(aid);
+    const generation = guard();
+    await client.deleteAnnotation(aid);
+    if (stale(generation)) return;
     setList((prev) => prev.filter((a) => a.id !== aid));
-  }, []);
+  }, [client, guard, stale]);
 
-  return { list, byMessageId, reload, save, patch, remove };
+  return { list, byMessageId, reload, save, patch, remove, readOnly };
 }
 
 // ---------------------------------------------------------------- 选区与点击高亮 Hook：useBubbleSelection
@@ -477,9 +500,11 @@ function AutoTextarea({
   placeholder,
   ariaLabel,
   autoFocus,
+  readOnly,
   className,
 }: {
   value: string;
+  readOnly?: boolean;
   onChange: (v: string) => void;
   onKeyDown?: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
   maxRows?: number;
@@ -511,6 +536,7 @@ function AutoTextarea({
       ref={ref}
       rows={minRows}
       value={value}
+      readOnly={readOnly}
       onChange={(e) => onChange(e.target.value)}
       onKeyDown={onKeyDown}
       placeholder={placeholder}
@@ -557,7 +583,9 @@ export function AnnotationPopover({
   onDelete,
   onReload,
   onClose,
+  readOnly,
 }: {
+  readOnly?: boolean;
   anchor: AnnotationAnchor | null;
   threadRef: RefObject<HTMLElement | null>;
   msgs: Message[];
@@ -693,8 +721,8 @@ export function AnnotationPopover({
   const effectiveHasRewrite = anchor?.mode === "draft_edit" && !bubblesChanged
     ? Boolean(annotation?.has_rewrite)
     : hasRewrite;
-  const canSave = !saving && !turnBusy && (effectiveHasRewrite || comment.trim().length > 0 || existingToolFeedback.length > 0);
-  const canDelete = Boolean(
+  const canSave = !readOnly && !saving && !turnBusy && (effectiveHasRewrite || comment.trim().length > 0 || existingToolFeedback.length > 0);
+  const canDelete = !readOnly && Boolean(
     anchor && (anchor.mode === "span" ? liveExistingEdit && annotation : annotation),
   );
 
@@ -948,7 +976,8 @@ export function AnnotationPopover({
               onChange={setSpanText}
               maxRows={6}
               ariaLabel="改成"
-              autoFocus
+              autoFocus={!readOnly}
+              readOnly={readOnly}
             />
           ) : (
             <div className="space-y-1.5">
@@ -959,9 +988,10 @@ export function AnnotationPopover({
                     onChange={(v) => setTurnBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
                     maxRows={6}
                     ariaLabel={`第 ${idx + 1} 条气泡`}
-                    autoFocus={idx === 0}
+                    autoFocus={idx === 0 && !readOnly}
+                    readOnly={readOnly}
                   />
-                  {turnBubbles.length > 1 && (
+                  {turnBubbles.length > 1 && !readOnly && (
                     <button
                       type="button"
                       className="icon-btn mt-0.5 h-7 w-7 shrink-0"
@@ -973,14 +1003,16 @@ export function AnnotationPopover({
                   )}
                 </div>
               ))}
-              <button
-                type="button"
-                className="text-action -ml-1.5"
-                onClick={() => setTurnBubbles((prev) => [...prev, ""])}
-              >
-                <Plus className="h-3 w-3" />
-                分段
-              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  className="text-action -ml-1.5"
+                  onClick={() => setTurnBubbles((prev) => [...prev, ""])}
+                >
+                  <Plus className="h-3 w-3" />
+                  分段
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -993,6 +1025,7 @@ export function AnnotationPopover({
             maxRows={3}
             minRows={1}
             ariaLabel="批注（选填）"
+            readOnly={readOnly}
           />
         </div>
 
@@ -1022,17 +1055,19 @@ export function AnnotationPopover({
           </div>
           <div className="flex items-center gap-1.5">
             <button type="button" className="btn-ghost h-7 px-2 text-2xs" disabled={saving} onClick={closeAndFocus}>
-              取消
+              {readOnly ? "关闭" : "取消"}
             </button>
-            <button
-              type="button"
-              className="btn-primary h-7 px-2.5 text-2xs"
-              disabled={!canSave}
-              onClick={() => void submit()}
-            >
-              {saving && <Spinner className="h-3 w-3" />}
-              保存
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                className="btn-primary h-7 px-2.5 text-2xs"
+                disabled={!canSave}
+                onClick={() => void submit()}
+              >
+                {saving && <Spinner className="h-3 w-3" />}
+                保存
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -1071,7 +1106,11 @@ export function DpoExportControl({
   const [menu, setMenu] = useState<null | "source" | "format">(null);
   const sourceLabel = DPO_SOURCE_OPTIONS.find((o) => o.value === source)?.label ?? "全部来源";
   const formatLabel = DPO_FORMAT_OPTIONS.find((o) => o.value === format)?.label ?? "TRL";
-  const url = dpoExportUrl({
+  const conn = useDeviceConn();
+  const client = useClient();
+  // 读取票据让设备快照订阅生效：远端 media 票据刷新后重新生成下载链接
+  void conn?.media.param();
+  const url = client.dpoExportUrl({
     format,
     ...(source ? { source } : {}),
     ...(includeTools ? { include_tools: 1 } : {}),

@@ -1,12 +1,16 @@
-// 会话页：会话列表 + 聊天区 + 骑手档案
+// 会话页：会话列表 + 聊天区 + 骑手档案。列表合并全部已启用设备的会话
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowDownUp, Inbox as InboxIcon, ListFilter, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
-import { api, emit, type AgentSummary, type Contact, type ConversationItem } from "../core";
-import { countConvs, getQuery, loadConvs, setQuery, setTab, useConvStore, type Tab } from "../core";
+import { ArrowDownUp, Inbox as InboxIcon, ListFilter, Monitor, MessageSquarePlus, PanelLeftClose, Plus, Search } from "lucide-react";
+import {
+  countConvs, DeviceContext, getConn, getHostConn, getQuery, loadConvs, makeRef, refKey, setDeviceFilter, setQuery, setTab,
+  useAllAgents, useConnections, useConvStore, useDeviceAgents, useDeviceKey, useMergedConvs,
+  type AgentSummary, type Contact, type DeviceConn, type DeviceKey, type DevicePhase, type Ref, type ScopedConversation, type Tab,
+} from "../core";
 import {
   Avatar,
   channelLabel,
   cx,
+  DeviceBadge,
   Empty,
   errText,
   go,
@@ -31,15 +35,25 @@ const TABS: { key: Tab; label: string }[] = [
 ];
 
 const PROFILE_DOCK_KEY = "inbox-profile-dock";
+const PHASE_LABEL: Partial<Record<DevicePhase, string>> = { offline: "离线", unauthorized: "授权失效", mismatch: "身份不匹配", connecting: "连接中" };
+const isBad = (c: DeviceConn) => c.status.phase === "offline" || c.status.phase === "unauthorized" || c.status.phase === "mismatch";
 
-export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: string; agents?: AgentSummary[]; desktopFilters: boolean }) {
-  const convs = useConvStore((s) => s.convs);
-  const matchedIds = useConvStore((s) => s.matchedIds);
-  const loadErr = useConvStore((s) => s.error);
-  const tab = useConvStore((s) => s.tab);
+/** 新建骑手 / 新骑手消息的默认设备：设备筛选 → 当前路由设备 → 第一台可操作设备 */
+function defaultTarget(usable: DeviceConn[], ...prefer: (DeviceKey | "all" | undefined)[]): DeviceKey {
+  for (const key of prefer) if (key && key !== "all" && usable.some((c) => c.key === key)) return key;
+  return usable[0]?.key ?? "local";
+}
+
+export default function Inbox({ routeId, desktopFilters }: { routeId?: string; agents?: AgentSummary[]; desktopFilters: boolean }) {
+  const { convs, byDevice, tab, deviceFilter, error: loadErr } = useMergedConvs();
+  const routeDevice = useDeviceKey();
+  const enabled = useConnections().filter((c) => c.enabled);
+  const multi = enabled.length > 1;
+  const allAgents = useAllAgents();
+  const paneAgents = useDeviceAgents(routeDevice).agents;
   const [q, setQ] = useState(() => getQuery());
   const dq = useDebounced(q.trim(), 250);
-  const [agentId, setAgentId] = useState("");
+  const [agentKey, setAgentKey] = useState("");
   const [actions, setActions] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [simOpen, setSimOpen] = useState(false);
@@ -77,18 +91,41 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
     if (dq !== getQuery()) setQuery(dq);
   }, [dq]);
 
-  const counts = useMemo(() => countConvs(convs), [convs]);
-  const defaultId = agents?.find((a) => a.default)?.id;
-  const shown = useMemo(() => {
-    const items = (convs ?? []).filter((c) => (!matchedIds || matchedIds.has(c.contact_id)) &&
-      (tab === "all" || (tab === "human" ? c.open_handoff : c.status === tab)) &&
-      (!agentId || (c.agent_id ?? defaultId) === agentId));
-    return oldest ? items.reverse() : items;
-  }, [convs, matchedIds, tab, agentId, defaultId, oldest]);
+  // 筛选的设备被关闭或忘记后回到全部设备
+  const filterGone = deviceFilter !== "all" && getHostConn().status.phase !== "connecting" && !enabled.some((c) => c.key === deviceFilter);
   useEffect(() => {
-    if (agentId && agents && !agents.some((a) => a.id === agentId)) setAgentId("");
-  }, [agents, agentId]);
-  const selected = convs?.find((c) => c.contact_id === routeId);
+    if (filterGone) setDeviceFilter("all");
+  }, [filterGone]);
+
+  // 员工编号各设备独立：筛选值用 refKey，按设备精确匹配
+  const agentOptions = useMemo(
+    () => (deviceFilter === "all" ? allAgents : allAgents.filter((a) => a.device === deviceFilter)),
+    [allAgents, deviceFilter],
+  );
+  const defaults = useMemo(() => {
+    const map: Partial<Record<DeviceKey, string>> = {};
+    for (const a of allAgents) if (a.default) map[a.device] = a.id;
+    return map;
+  }, [allAgents]);
+  useEffect(() => {
+    if (agentKey && !agentOptions.some((a) => a.refKey === agentKey)) setAgentKey("");
+  }, [agentOptions, agentKey]);
+
+  const counts = useMemo(() => countConvs(convs), [convs]);
+  const shown = useMemo(() => {
+    const byTab = (c: ScopedConversation) => tab === "all" || (tab === "human" ? c.open_handoff : c.status === tab);
+    const items = (convs ?? []).filter((c) => {
+      if (deviceFilter !== "all" && c.device !== deviceFilter) return false;
+      const matched = byDevice[c.device]?.matchedIds;
+      if (matched && !matched.has(c.contact_id)) return false;
+      if (!byTab(c)) return false;
+      const agentId = c.agent_id ?? defaults[c.device];
+      return !agentKey || (!!agentId && refKey(makeRef(c.device, agentId)) === agentKey);
+    });
+    return oldest ? items.reverse() : items;
+  }, [convs, byDevice, tab, deviceFilter, agentKey, defaults, oldest]);
+  const selected = routeId ? convs?.find((c) => c.contact_id === routeId && c.device === routeDevice) : undefined;
+  const troubled = multi ? enabled.filter(isBad) : [];
 
   const listBesideChat = compactDock && profileOpen ? false : !listHidden || (compactDock && listPreview);
   const showList = !routeId || (md && listBesideChat);
@@ -124,11 +161,21 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
               <Search className="search-icon" />
               <input type="search" name="conversation-search" className="input pl-8" placeholder="搜索姓名、手机号、消息…" aria-label="搜索会话" value={q} onChange={(e) => setQ(e.target.value)} />
             </label>
-            {agents && agents.length > 0 && <label className={cx("filter-select", agentId && "text-primary")} title="按 AI 员工筛选">
+            {multi && <label className={cx("filter-select", deviceFilter !== "all" && "text-primary")} title="按设备筛选">
+              <Monitor className="h-4 w-4" aria-hidden />
+              <select aria-label="按设备筛选" value={deviceFilter} onChange={(e) => setDeviceFilter(e.target.value)}>
+                <option value="all">所有设备</option>
+                {enabled.map((c) => {
+                  const state = PHASE_LABEL[c.status.phase];
+                  return <option key={c.key} value={c.key}>{c.name}{c.isLocal ? "（本机）" : ""}{state ? ` · ${state}` : ""}</option>;
+                })}
+              </select>
+            </label>}
+            {agentOptions.length > 0 && <label className={cx("filter-select", agentKey && "text-primary")} title="按 AI 员工筛选">
               <ListFilter className="h-4 w-4" aria-hidden />
-              <select aria-label="按 AI 员工筛选" value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+              <select aria-label="按 AI 员工筛选" value={agentKey} onChange={(e) => setAgentKey(e.target.value)}>
                 <option value="">全部员工</option>
-                {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+                {agentOptions.map((agent) => <option key={agent.refKey} value={agent.refKey}>{agent.name}{multi && deviceFilter === "all" ? ` · ${agent.deviceName}` : ""}</option>)}
               </select>
             </label>}
           </div>
@@ -148,29 +195,38 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
             ) : loadErr && !convs.length ? (
               <Empty icon={<InboxIcon className="h-6 w-6" />} title="会话加载失败">
                 <div className="text-2xs text-faint">{loadErr}</div>
-                <button className="btn-outline mt-1" onClick={loadConvs}>
+                <button className="btn-outline mt-1" onClick={() => void loadConvs()}>
                   重试
                 </button>
               </Empty>
             ) : shown.length === 0 ? (
-              <Empty icon={<InboxIcon className="h-6 w-6" />} title={dq || agentId ? "没有匹配的会话" : "暂无会话"} />
+              <Empty icon={<InboxIcon className="h-6 w-6" />} title={dq || agentKey || deviceFilter !== "all" ? "没有匹配的会话" : "暂无会话"} />
             ) : (
-              <ConvList items={shown} selected={routeId} onSelect={selectConversation} />
+              <ConvList items={shown} selectedId={routeId} selectedDevice={routeDevice} multi={multi} onSelect={selectConversation} />
             )}
           </div>
+          {troubled.length > 0 && (
+            <a href={href("environments")} className="flex shrink-0 items-center gap-2 border-t border-line px-4 py-2 text-2xs text-muted transition-colors hover:text-fg">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
+              <span className="min-w-0 flex-1 truncate">{troubled.map((c) => `${c.name} ${PHASE_LABEL[c.status.phase]}`).join(" / ")}</span>
+              <span className="shrink-0 text-primary">前往环境</span>
+            </a>
+          )}
         </section>
       )}
 
       {showChat && (
         <div className="flex min-h-0 min-w-0 flex-1">
           {routeId ? (
-            <ContactPane key={routeId} id={routeId} fallbackName={selected?.name} agents={agents ?? []}
-              docked={md} profileOpen={profileOpen} setProfileOpen={setProfileOpen}
-              onBack={() => { selectConversation(); go("inbox"); }}
-              onShowList={md && !showList ? () => {
-                setListHidden(false);
-                if (compactDock && profileOpen) setListPreview(true);
-              } : undefined} />
+            <DeviceContext.Provider value={routeDevice}>
+              <ContactPane key={refKey(makeRef(routeDevice, routeId))} id={routeId} fallbackName={selected?.name} agents={paneAgents ?? []}
+                docked={md} profileOpen={profileOpen} setProfileOpen={setProfileOpen}
+                onBack={() => { selectConversation(); go("inbox"); }}
+                onShowList={md && !showList ? () => {
+                  setListHidden(false);
+                  if (compactDock && profileOpen) setListPreview(true);
+                } : undefined} />
+            </DeviceContext.Provider>
           ) : (
             <div className="flex-1">
               <Empty icon={<InboxIcon className="h-8 w-8" />} title="选择一个会话" />
@@ -180,7 +236,7 @@ export default function Inbox({ routeId, agents, desktopFilters }: { routeId?: s
       )}
 
       <NewContactModal open={newOpen} onClose={() => setNewOpen(false)} />
-      <SimulateModal open={simOpen} onClose={() => setSimOpen(false)} convs={convs ?? []} current={routeId} />
+      <SimulateModal open={simOpen} onClose={() => setSimOpen(false)} convs={convs ?? []} current={routeId ? makeRef(routeDevice, routeId) : undefined} />
     </div>
   );
 }
@@ -201,20 +257,26 @@ function ListSkeleton() {
   );
 }
 
+
 const ConvList = memo(function ConvList({
   items,
-  selected,
+  selectedId,
+  selectedDevice,
+  multi,
   onSelect,
 }: {
-  items: ConversationItem[];
-  selected?: string;
+  items: ScopedConversation[];
+  selectedId?: string;
+  selectedDevice: DeviceKey;
+  multi: boolean;
   onSelect: () => void;
 }) {
   useMinuteTick();
   return (
     <ul className="space-y-1 p-2.5">
       {items.map((c) => (
-        <ConvRow key={c.contact_id} c={c} active={c.contact_id === selected} onSelect={onSelect} />
+        <ConvRow key={c.refKey} c={c} multi={multi}
+          active={!!selectedId && c.contact_id === selectedId && c.device === selectedDevice} onSelect={onSelect} />
       ))}
     </ul>
   );
@@ -222,10 +284,12 @@ const ConvList = memo(function ConvList({
 
 const ConvRow = memo(function ConvRow({
   c,
+  multi,
   active,
   onSelect,
 }: {
-  c: ConversationItem;
+  c: ScopedConversation;
+  multi: boolean;
   active: boolean;
   onSelect: () => void;
 }) {
@@ -235,19 +299,21 @@ const ConvRow = memo(function ConvRow({
   return (
     <li>
       <a
-        href={href("inbox", c.contact_id)}
+        href={href("inbox", c.contact_id, c.device)}
         onClick={(event) => {
-          if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onSelect();
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          onSelect();
         }}
         aria-current={active ? "true" : undefined}
         title={channel}
         className={cx(
           "conversation-row group flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left transition-colors",
-          active ? "bg-primary-soft" : "hover:bg-hover",
+          active ? "bg-select" : "hover:bg-hover",
+          multi && !c.deviceOnline && "opacity-60",
         )}
       >
         <span className="relative">
-          <Avatar name={c.name} size={32} />
+          <Avatar name={c.name} device={c.device} size={32} />
           {c.open_handoff && (
             <span
               className="absolute -right-0.5 -top-0.5 h-3 w-3 rounded-full border-2 border-panel bg-danger"
@@ -258,21 +324,22 @@ const ConvRow = memo(function ConvRow({
         <span className="min-w-0 flex-1">
           <span className="sr-only">{channel}</span>
           <span className="flex items-center gap-1.5">
-            <span className={cx("truncate text-[13.5px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
+            <span className={cx("truncate text-[14px]", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
             {c.has_draft && <span className="shrink-0 text-[11px] leading-4 text-primary">待审批</span>}
             <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(c.updated_at)}</span>
           </span>
           <span className="mt-0.5 flex items-center gap-2">
-            <span className={cx("min-w-0 flex-1 truncate text-[12.5px]", c.unread ? "text-fg" : "text-muted")}>
+            <span className={cx("min-w-0 flex-1 truncate text-[13px]", c.unread ? "text-fg" : "text-muted")}>
               {lastText && who && <span className="text-faint">{who}</span>}
-              {c.last_kind === "location" ? lastText.split("\n")[0] || "地点" : lastText || " "}
+              {c.last_kind === "location" ? lastText.split("\n")[0] || "地点" : lastText || " "}
             </span>
             {c.unread > 0 && (
-              <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[10.5px] font-semibold text-primary-fg">
+              <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[11px] font-semibold text-primary-fg">
                 {c.unread > 99 ? "99+" : c.unread}
               </span>
             )}
           </span>
+          {multi && <DeviceBadge name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} className="mt-0.5 max-w-full" />}
         </span>
       </a>
     </li>
@@ -280,29 +347,38 @@ const ConvRow = memo(function ConvRow({
 });
 
 export function NewContactModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const routeDevice = useDeviceKey();
+  const deviceFilter = useConvStore((s) => s.deviceFilter);
+  const usable = useConnections().filter((c) => c.canOperate);
   const [f, setF] = useState({ name: "", phone: "", channel: "web", city: "" });
+  const [device, setDevice] = useState<DeviceKey>("local");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
     if (open) {
       setF({ name: "", phone: "", channel: "web", city: "" });
+      setDevice(defaultTarget(usable, deviceFilter, routeDevice));
       setErr(null);
     }
+    // 只在打开时取默认设备
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
   const submit = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (!f.name.trim()) return setErr("请填写称呼");
+    const conn = getConn(device);
+    if (!conn) return setErr("该设备已不可用");
     setBusy(true);
     try {
-      const c: Contact = await api.createContact({
+      const c: Contact = await conn.client.createContact({
         name: f.name.trim(),
         phone: f.phone.trim() || undefined,
         channel: f.channel,
         city: f.city.trim() || undefined,
       });
-      emit({ type: "contact", contact_id: c.id });
+      conn.events.emit({ type: "contact", contact_id: c.id });
       onClose();
-      go("inbox", c.id);
+      go("inbox", c.id, device);
     } catch (e) {
       setErr(errText(e));
     } finally {
@@ -312,6 +388,7 @@ export function NewContactModal({ open, onClose }: { open: boolean; onClose: () 
   return (
     <Modal open={open} onClose={onClose} title="新建骑手">
       <form onSubmit={submit} className="space-y-3">
+        {usable.length >= 2 && <DeviceField value={device} onChange={setDevice} usable={usable} />}
         <Field label="称呼" required>
           <input className="input" data-autofocus value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} />
         </Field>
@@ -346,6 +423,16 @@ export function NewContactModal({ open, onClose }: { open: boolean; onClose: () 
   );
 }
 
+function DeviceField({ value, onChange, usable }: { value: DeviceKey; onChange: (v: DeviceKey) => void; usable: DeviceConn[] }) {
+  return (
+    <Field label="所在设备">
+      <select className="input" value={value} onChange={(e) => onChange(e.target.value)}>
+        {usable.map((c) => <option key={c.key} value={c.key}>{c.name}{c.isLocal ? "（本机）" : ""}</option>)}
+      </select>
+    </Field>
+  );
+}
+
 function SimulateModal({
   open,
   onClose,
@@ -354,30 +441,43 @@ function SimulateModal({
 }: {
   open: boolean;
   onClose: () => void;
-  convs: ConversationItem[];
-  current?: string;
+  convs: ScopedConversation[];
+  current?: Ref;
 }) {
+  const deviceFilter = useConvStore((s) => s.deviceFilter);
+  const connections = useConnections();
+  const usable = connections.filter((c) => c.canOperate);
+  const multi = connections.filter((c) => c.enabled).length > 1;
+  const currentKey = current ? refKey(current) : "";
   const [target, setTarget] = useState<string>("");
+  const [device, setDevice] = useState<DeviceKey>("local");
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (open) {
-      setTarget(current ?? "");
+      setTarget(currentKey && convs.some((c) => c.refKey === currentKey) ? currentKey : "");
+      setDevice(defaultTarget(usable, current?.device, deviceFilter));
       setText("");
       setName("");
     }
-  }, [open, current]);
+    // 只在打开或切换会话时重置
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, currentKey]);
+  const picked = target ? convs.find((c) => c.refKey === target) : undefined;
   const submit = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (busy || !text.trim()) return;
+    const targetDevice = picked?.device ?? device;
+    const conn = getConn(targetDevice);
+    if (!conn) return toast("该设备已不可用", "error");
     setBusy(true);
     try {
-      const { contact_id } = await api.inbound(target ? { contact_id: target, text: text.trim() } : { name: name.trim(), text: text.trim() });
+      const { contact_id } = await conn.client.inbound(picked ? { contact_id: picked.contact_id, text: text.trim() } : { name: name.trim(), text: text.trim() });
       toast("已发送", "ok");
       setText("");
       onClose();
-      go("inbox", contact_id);
+      go("inbox", contact_id, targetDevice);
     } catch (e) {
       toast(errText(e), "error");
     } finally {
@@ -391,13 +491,14 @@ function SimulateModal({
           <select className="input" value={target} onChange={(e) => setTarget(e.target.value)}>
             <option value="">新骑手</option>
             {convs.map((c) => (
-              <option key={c.contact_id} value={c.contact_id}>
-                {c.name}
+              <option key={c.refKey} value={c.refKey} disabled={!getConn(c.device)?.canOperate}>
+                {c.name}{multi ? ` · ${c.deviceName}` : ""}
               </option>
             ))}
           </select>
         </Field>
-        {!target && (
+        {!picked && usable.length >= 2 && <DeviceField value={device} onChange={setDevice} usable={usable} />}
+        {!picked && (
           <Field label="称呼" required>
             <input required className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="新骑手" />
           </Field>
@@ -420,7 +521,7 @@ function SimulateModal({
           <button type="button" className="btn-ghost" onClick={onClose}>
             关闭
           </button>
-          <button className="btn-primary" disabled={busy || !text.trim() || (!target && !name.trim())}>
+          <button className="btn-primary" disabled={busy || !text.trim() || (!picked && !name.trim())}>
             {busy && <Spinner className="h-3.5 w-3.5" />}
             发送
           </button>

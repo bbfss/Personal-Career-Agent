@@ -8,13 +8,15 @@ Web（浏览器）、Electron 桌面端和以后的 React Native 移动端共用
 | --- | --- |
 | `types.ts` | 后端 API 契约类型，字段名与 `core/server.py` 一致 |
 | `platform.ts` | 宿主适配接口 `Platform` 与 `setPlatform()` |
-| `api.ts` | 服务器地址解析、请求封装、`ApiError`、员工与模型服务管理、改派会话、工具调用、mock 注入 |
-| `events.ts` | SSE 事件总线：订阅、断线指数退避重连、回前台立即重连 |
-| `store.ts` | 会话列表、未读数与分配员工的 SSE 更新、后端健康状态 |
-| `contact.ts` | `useContact(id)` 加载骑手档案，随 SSE 刷新并处理会话状态切换 |
+| `devices.ts` | 设备目录、多路线 `DeviceConn` 连接注册表、身份校验与媒体票据、`DeviceContext` / `useClient` |
+| `routes.ts` | 平台无关的 `#/d/<device>/<page>/<id>` 路由解析与格式化 |
+| `api.ts` | 每设备独立的 `createApiClient()` 工厂、媒体白名单 URL 拼装、工具缓存、`ApiError` |
+| `events.ts` | 每设备独立的 SSE `EventBus`（订阅、状态与重连通知） |
+| `store.ts` | 每设备 `ConvStore` / `AgentStore` 及多设备合并选择器（`useMergedConvs`、`useAllAgents`、`useDeviceHealth`） |
+| `contact.ts` | `useContact(id, device?)` 按设备加载骑手档案，随对应设备 SSE 刷新并处理状态切换 |
 | `format.ts` | 纯函数：时间、文件大小、渠道名、消息摘要、气泡分组、消息合并 |
-| `attention.ts` | 后台时的新消息、转人工通知与未读角标；宿主不支持时自动跳过 |
-| `index.ts` | 统一出口，外部只 `import … from "./core"` |
+| `attention.ts` | 跨设备后台新消息/转人工通知、按设备隔离静音键与汇总未读角标 |
+| `index.ts` | 统一出口（不再导出无作用域的全局 `api`/`onEvent` 单例），外部只 `import … from "./core"` |
 
 ## 边界
 

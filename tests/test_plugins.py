@@ -36,7 +36,7 @@ def workspace(tmp_path, monkeypatch):
 @pytest.fixture
 def client(workspace):
     app = create_app()
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         client.state = app.state.pca
         yield client
 
@@ -111,14 +111,14 @@ def test_example_plugins_and_visibility(client, workspace):
     assert {t["function"]["name"] for t in tools_for(ctx, before)} == {"search_chat_history", "read_skill"}
     assert {t["function"]["name"] for t in tools_for(ctx, {})} == tool_names(client) | {"read_skill"}
 
-    with TestClient(create_app()) as restarted:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as restarted:
         assert "search_wiki" not in tool_names(restarted)
     assert yaml.safe_load((workspace / "workspace" / "plugins.yaml").read_text())["plugins"]["knowledge"] == {
         "enabled": False,
     }
     assert client.post("/api/plugins/knowledge/enable").json() == {"ok": True}
     assert run_tool(client, "search_wiki", query="骑手")["ok"]
-    assert events == [{"type": "plugin", "id": "knowledge"}] * 2
+    assert [(e["type"], e["id"]) for e in events] == [("plugin", "knowledge")] * 2
 
 
 def test_shared_secrets_and_amap_config(client, workspace, monkeypatch):
@@ -260,7 +260,7 @@ def test_oauth_pkce_callback_and_disconnect(client, workspace, provider, pid, ho
     assert plugin["status"] == "enabled" and plugin["account"] == account
     assert plugin["config"] == {"client_id": "***", "client_secret": "***"}
     assert {t["name"] for t in plugin["tools"]} <= tool_names(client)
-    assert events[-1] == {"type": "plugin", "id": pid}
+    assert {"type": "plugin", "id": pid}.items() <= events[-1].items()
     stored = json.loads((workspace / "data" / "secrets.json").read_text())
     assert stored["plugins"][pid]["token"]["refresh_token"] == "original-refresh"
     state = (workspace / "workspace" / "plugins.yaml").read_text()
@@ -356,7 +356,7 @@ def test_mcp_stdio_lifecycle_and_persistence(client, workspace):
     with pytest.raises(ProcessLookupError):
         os.kill(first["pid"], 0)
     assert name not in tool_names(client) and not run_tool(client, name, message="无会话")["ok"]
-    with TestClient(create_app()) as restarted:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as restarted:
         assert plugins(restarted)[pid]["status"] == "disabled"
         assert restarted.post(f"/api/plugins/{pid}/enable").status_code == 200
         second = run_tool(restarted, name, message="重连")["result"]["structuredContent"]
@@ -385,5 +385,5 @@ def test_mcp_connection_failure_does_not_break_console(client):
     assert plugins(client)[plugin["id"]]["status"] == "error"
     assert client.get("/api/health").status_code == 200
     assert run_tool(client, "search_wiki", query="骑手")["ok"]
-    with TestClient(create_app()) as restarted:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as restarted:
         assert plugins(restarted)[plugin["id"]]["status"] == "error"

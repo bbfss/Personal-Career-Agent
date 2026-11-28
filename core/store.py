@@ -11,6 +11,8 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -219,6 +221,13 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         self._importing = False
+        self.epoch = str(uuid.uuid4())
+        self._seq = 0
+        size = int(os.environ.get("PCA_EVENT_BUFFER_SIZE", "1000"))
+        if size < 1:
+            raise ValueError("PCA_EVENT_BUFFER_SIZE 必须大于 0")
+        self._history = deque(maxlen=size)
+        self._events_lock = threading.RLock()
         self._subscribers: list[Callable[[dict], None]] = []
         self._control_versions: dict[str, int] = {}
         self._state_versions: dict[str, int] = {}
@@ -380,15 +389,41 @@ class Store:
 
     # ---- 事件 ----
     def subscribe(self, fn: Callable[[dict], None]) -> Callable[[], None]:
-        self._subscribers.append(fn)
-        return lambda: self._subscribers.remove(fn)
+        with self._events_lock:
+            self._subscribers.append(fn)
+
+        def unsubscribe():
+            with self._events_lock:
+                self._subscribers.remove(fn)
+        return unsubscribe
+
+    def event_cursor(self) -> str:
+        with self._events_lock:
+            return f"{self.epoch}:{self._seq}"
+
+    def events_since(self, cursor: str) -> list[dict]:
+        epoch, _, raw_seq = cursor.partition(":")
+        try:
+            seq = int(raw_seq)
+        except ValueError:
+            seq = -1
+        with self._events_lock:
+            if epoch != self.epoch or not self._seq - len(self._history) <= seq <= self._seq:
+                return [{"type": "resync", "epoch": self.epoch, "seq": self._seq}]
+            if seq == self._seq:
+                return []
+            return [e for e in self._history if e["seq"] > seq]
 
     def publish(self, event: dict) -> None:
-        for fn in list(self._subscribers):
-            try:
-                fn(event)
-            except Exception:
-                pass
+        with self._events_lock:
+            self._seq += 1
+            event = {**event, "seq": self._seq, "epoch": self.epoch}
+            self._history.append(event)
+            for fn in list(self._subscribers):
+                try:
+                    fn(event)
+                except Exception:
+                    log.exception("事件订阅者回调失败")
 
     # ---- 会话 ----
     def _assign_for(self, channel: str, channel_account_id: str = "") -> str | None:

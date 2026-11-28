@@ -416,7 +416,7 @@ def test_proposal_review_endpoints(tmp_path, monkeypatch):
     monkeypatch.setenv("PCA_DB", str(tmp_path / "server.db"))
     monkeypatch.setenv("PCA_AUTO_PROPOSE", "false")
     app = create_app()
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         store, ws = app.state.pca.store, app.state.pca.ws
         ws.wiki_dir.mkdir(exist_ok=True)
         path = ws.wiki_dir / "rules.md"

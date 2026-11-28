@@ -2,16 +2,18 @@
 
 修改界面前先读本文件。控制台面向需要同时跟进多位骑手的招聘客服。会话借鉴 Chatwoot 的列表、聊天和档案分区，视觉采用 Linear 的中性色、细线和单一靛色，交互参考 Intercom 与 Front 的及时反馈与上下文操作。
 
-## 视觉 token
+## 视觉 token（默认 T3 Code 配色）
 
 | 角色 | 浅色 | 深色 |
 | --- | --- | --- |
-| 工作区 / 侧栏 / 内容 | `#f7f7f9` / `#f4f4f7` / `#ffffff` | `#16171c` / `#17181e` / `#1c1d24` |
-| 悬停 / 分隔线 | `#eeeef3` / `#e3e3ea` | `#282a34` / `#353642` |
-| 正文 / 次级 / 辅助 | `#20212a` / `#585b6b` / `#666980` | `#eeeef5` / `#afb1c1` / `#a0a2b7` |
-| 靛色 / 选中底 | `#515bc0` / `#eeeffc` | `#a3aeff` / `#2a304e` |
+| 侧栏 / 工作区 / 内容卡片 | `#fafafa` / `#fcfcfc` / `#ffffff` | `#000000` / `#0a0a0a` / `#111111` |
+| 悬停 / 选中 / 分隔线 | `#f4f4f5` / `#ededf0` / `#e4e4e7` | `#1c1c1e` / `#232326` / `#242426` |
+| 正文 / 次级 / 辅助 | `#27272a` / `#63636e` / `#676773` | `#f5f5f5` / `#a6a6a8` / `#969699` |
+| 强调色 / 强调文字 / 强调浅底 | `#1b4ed8` / `#1b4ed8` / `#e0e6f7` | `#346bf1` / `#51a2ff` / `#121b34` |
 
-使用本地系统字体，正文采用 14/22 px，行标题 14–16 px，元数据 12/16 px，设置页标题 24/32 px。数字使用等宽数字，代码与标识符使用系统等宽字体。间距采用 4、8、12、16、24、32、40 px。控件圆角 6 px，列表选中 8 px，气泡 12 px。弹层使用柔和阴影，常驻栏只用 1 px 分隔线。颜色过渡 120 ms，弹层入场 160 ms，尊重系统减少动态效果设置。
+主题模块（`src/theme.ts`）：外观（浅色 / 深色 / 跟随系统）、配色方案与 macOS 字体平滑分开保存。默认配色为 T3 Code，内置 T3 Code、T3 Chat、Grove、Ocean、Ember、Iris 六套与 T3 Code 对齐的完整角色表及「经典」（原 Linear 靛色）回退方案。每套配色独立定义侧栏（`sidebar*`）、主画布/卡片、气泡、输入框边线、语义色与前景色，保留 OKLCH 彩度与独立侧栏层级；文字/链接使用 `primary-ink` 保障对比度，主按钮使用 `primary` / `primary-fg`。为兼容 Chrome 109 构建目标，运行时将 OKLCH 换算为 sRGB 三元组以支持 Tailwind 透明度修饰符。首屏由外部同源脚本 `public/theme-boot.js` 同步写入初始外观以通过桌面端 CSP（`script-src 'self'`）。新增颜色一律走 token，不写死色值。
+
+字体对齐 T3 Code 并兼顾中文 Windows 清晰度：内置 `@fontsource-variable/inter`（`Inter Variable`），栈为 `-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Inter Variable", system-ui` + 本地中文系统字体（macOS 走 SF Pro + 苹方，Windows 走带 hinting 的 Segoe UI + 微软雅黑 UI，Linux 走 Inter Variable + Noto Sans CJK SC），代码与标识符使用 `SF Mono` / 系统等宽字体；macOS 高分屏（`>= 1.5x`）默认开启灰阶抗锯齿，外接低分屏默认关闭并随 DPR 变化自动更新，且仅在 macOS 设置中开放切换。静态栏不使用 `backdrop-filter`，避免非透明合成层导致文字发虚。正文采用 14/22 px，行标题 14–16 px，元数据 12/16 px，设置页标题 24/32 px。数字使用等宽数字。间距采用 4、8、12、16、24、32、40 px。控件圆角 8 px，列表选中 8 px，气泡 12 px。弹层使用柔和阴影，常驻栏只用 1 px 分隔线。颜色过渡 120 ms，弹层入场 160 ms，尊重系统减少动态效果设置。
 
 ## 页面与侧栏
 

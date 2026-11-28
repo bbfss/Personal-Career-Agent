@@ -75,8 +75,10 @@ flowchart TD
 | `outlook` | `outlook_list_messages`、`outlook_send_mail`、`outlook_list_events`、`outlook_create_event` |
 | `gmail` | `gmail_list_messages`、`gmail_send_mail` |
 | `web-channel` | 内置网页会话渠道，始终启用 |
-| `feishu`、`wecom` | 渠道接入开发中，缺少配置时显示需要授权 |
-| `qq-channel`、`wechat-channel` | 渠道接入开发中，默认停用 |
+| `feishu` | 飞书多账号渠道（长连接 PBBP2 / Webhook 加密回调 / `lark_cli` 本机托管） |
+| `dingtalk` | 钉钉多账号渠道（Stream 长连接 / Webhook 验签，支持单群聊） |
+| `wechat-channel` | 微信多账号渠道（MimicWX-Linux v0.6.1，支持多账号隔离与历史补拉） |
+| `wecom`、`qq-channel` | 渠道接入开发中，默认停用 |
 
 **编写插件。** 新建 `plugins/<id>/plugin.yaml`，填写 `id`、`name`、`icon`、`category`、`description`、`version`、`kind`、`auth`、`config_schema`、`default_enabled`。目录名须与 `id` 一致。类别键为 `knowledge`、`rider`、`communication`、`map`、`workflow`、`calendar`、`email`、`channel`、`mcp`。配置项在 `config_schema` 中声明 `name`、`label`、`type`，可选 `secret`、`required`、`options`。在同目录普通 Python 文件里定义工具并重启后端加载清单。
 
@@ -168,7 +170,7 @@ scripts/dev.sh --dev      # 前端热更新（:5173）+ 后端 --reload
 | 内核 | `core/workspace.py` · `core/store.py` · `core/tools.py` | Markdown+YAML 读写与字段校验、SQLite 会话/消息/转人工 + 事件广播、工具注册与调用 |
 | 工具插件 | `plugins/<id>/plugin.yaml` · `workspace/plugins.yaml` | 十个内置工具、Google Calendar、Gmail、Outlook、渠道及 MCP |
 | AI 接待 | `core/agent.py` · `core/llm.py` | 人设 + playbook + 档案摘要 → 最多 6 轮工具调用 → 回复按 `<sep>` 拆气泡发出（气泡内保留 `\n`）；已转人工不自动回复 |
-| 接口与渠道 | `core/server.py` · `core/channels.py` | REST + SSE；`POST /api/inbound` 是所有渠道的统一入口 |
+| 接口与渠道 | `core/server.py` · `core/channels_adapter.py` | REST + SSE；`ChannelAdapter` 多账号隔离，支持网页、飞书、钉钉、微信与 `POST /api/inbound` 统一入站 |
 | 控制台 | `web/`（React + TS + Vite + Tailwind） | Chatwoot 式三栏 + Linear 式侧栏；岗位、知识库、骑手档案、插件调试、设置（可配服务器地址） |
 | 多端 | `web/src/core/`（平台无关）· `desktop/`（Electron） | 桌面端 Electron（Win / macOS / Linux），移动端后续用 React Native 复用 `web/src/core/` |
 | AI 员工 | `core/agents.py` · `workspace/agents/<id>/` | 每个员工一个目录：`agent.yaml`（头像、模型/LoRA、工具白名单、认领渠道、是否默认）+ `persona.md` + `playbook.md` |

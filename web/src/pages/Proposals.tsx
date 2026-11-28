@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import {
-  api, ApiError, onEvent, onReconnect,
+  ApiError, useClient, useDeviceConn,
   type ProposalCategory, type Proposal, type ProposalStatus, type ProposalRun, type ProposalRunDetail, type ProposalRunItem, type ProposalRunStatus, type ProposalTarget,
 } from "../core";
 import { cx, errText, relTime, Spinner, toast } from "../ui";
@@ -51,21 +51,33 @@ const targetPill = (target: ProposalTarget, dataIssue: boolean) =>
 
 // ---------------------------------------------------------------- 数据
 
-function use提议(personaId: string) {
+function useReadOnly() {
+  const conn = useDeviceConn();
+  return !!conn && conn.status.phase === "online" && !conn.scopes.includes("operate");
+}
+
+function useProposals(personaId: string) {
+  const conn = useDeviceConn();
+  const client = useClient();
   const [runs, setRuns] = useState<ProposalRun[]>();
   const [proposals, setProposals] = useState<Proposal[]>();
   const [error, setError] = useState("");
-  const load = useCallback(() => Promise.all([api.proposalRuns({ persona_id: personaId, limit: 50 }), api.proposalProposals({ persona_id: personaId, limit: 200 })])
-    .then(([r, p]) => { setRuns(r); setProposals(p); setError(""); })
-    .catch((e) => setError(errText(e))), [personaId]);
+  const load = useCallback(() => {
+    const gen = conn?.generation;
+    return Promise.all([client.proposalRuns({ persona_id: personaId, limit: 50 }), client.proposalProposals({ persona_id: personaId, limit: 200 })])
+      .then(([r, p]) => { if (gen !== conn?.generation) return; setRuns(r); setProposals(p); setError(""); })
+      .catch((e) => { if (gen === conn?.generation) setError(errText(e)); });
+  }, [conn, client, personaId]);
+  useEffect(() => { setRuns(undefined); setProposals(undefined); setError(""); }, [client, personaId]);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
+    if (!conn) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void load(), 150); };
-    const offEvent = onEvent((e) => { if (e.type === "proposal" && e.persona_id === personaId) schedule(); });
-    const offReconnect = onReconnect(schedule);
+    const offEvent = conn.events.onEvent((e) => { if (e.type === "proposal" && e.persona_id === personaId) schedule(); });
+    const offReconnect = conn.events.onReconnect(schedule);
     return () => { clearTimeout(timer); offEvent(); offReconnect(); };
-  }, [personaId, load]);
+  }, [conn, personaId, load]);
   const upsertRun = (r: ProposalRun) => setRuns((rs) => [r, ...(rs ?? []).filter((x) => x.id !== r.id)].sort((a, b) => b.id - a.id));
   const updateProposal = (p: Proposal) => setProposals((ps) => ps?.map((x) => (x.id === p.id ? p : x)));
   return { runs, proposals, error, load, upsertRun, updateProposal };
@@ -74,7 +86,9 @@ function use提议(personaId: string) {
 // ---------------------------------------------------------------- 主体
 
 export function ProposalSections({ personaId, version, onTextChanged }: { personaId: string; version: string; onTextChanged: () => void }) {
-  const { runs, proposals, error, load, upsertRun, updateProposal } = use提议(personaId);
+  const client = useClient();
+  const readOnly = useReadOnly();
+  const { runs, proposals, error, load, upsertRun, updateProposal } = useProposals(personaId);
   const [runId, setRunId] = useState<number>();
   const [detail, setDetail] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -86,7 +100,7 @@ export function ProposalSections({ personaId, version, onTextChanged }: { person
   const start = async () => {
     setStarting(true);
     try {
-      const r = await api.triggerProposals(personaId, { version });
+      const r = await client.triggerProposals(personaId, { version });
       upsertRun(r);
       setRunId(r.id);
     } catch (e) {
@@ -104,7 +118,7 @@ export function ProposalSections({ personaId, version, onTextChanged }: { person
         <h2 id="proposal-heading">提议</h2>
         <div className="flex items-center gap-2">
           {active && <span role="status" className="flex items-center gap-1.5 text-[13px] text-muted"><Spinner />{RUN_STATUS[active.status].label}…</span>}
-          <button type="button" className="btn-outline" disabled={starting || !!active || !runs} onClick={start}>{starting && <Spinner />}立即整理</button>
+          <button type="button" className="btn-outline" disabled={readOnly || starting || !!active || !runs} onClick={start}>{starting && <Spinner />}立即整理</button>
         </div>
       </div>
       {error && !runs ? <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={() => void load()}>重试</button></p>
@@ -145,13 +159,17 @@ function RunSummary({ runs, run, onPick, open, onToggle }: { runs: ProposalRun[]
 // ---------------------------------------------------------------- 归因明细
 
 function RunDetail({ run }: { run: ProposalRun }) {
+  const client = useClient();
   const [data, setData] = useState<ProposalRunDetail>();
   const [error, setError] = useState("");
-  const load = useCallback(() => {
+  const [nonce, setNonce] = useState(0);
+  const load = useCallback(() => setNonce((n) => n + 1), []);
+  useEffect(() => {
+    let alive = true;
     setError("");
-    api.proposalRun(run.id).then(setData).catch((e) => setError(errText(e)));
-  }, [run.id]);
-  useEffect(load, [load, run.status]);
+    client.proposalRun(run.id).then((d) => alive && setData(d)).catch((e) => alive && setError(errText(e)));
+    return () => { alive = false; };
+  }, [client, run.id, run.status, nonce]);
   if (error) return <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={load}>重试</button></p>;
   if (!data || data.id !== run.id) return <Spinner />;
   if (!data.items.length) return <p className="text-[13px] text-muted">本次没有处理标注。</p>;
@@ -210,6 +228,8 @@ type ColumnProps = {
 };
 
 function ProposalColumn({ title, category, items, loaded, personaId, reload, onUpdate, onTextChanged }: ColumnProps) {
+  const client = useClient();
+  const readOnly = useReadOnly();
   const [bulk, setBulk] = useState(false);
   const id = `proposal-${category}`;
   const pending = items.filter((p) => p.status === "open").sort(byNewest);
@@ -222,7 +242,7 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
   const acceptAll = async () => {
     setBulk(true);
     try {
-      const r = await api.acceptAllProposals({ persona_id: personaId, category });
+      const r = await client.acceptAllProposals({ persona_id: personaId, category });
       const sensitive = r.skipped.filter((s) => s.reason === "sensitive").length;
       const manual = r.skipped.filter((s) => s.reason === "manual_required").length;
       const parts = [
@@ -245,7 +265,7 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
   return <section aria-labelledby={id}>
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h2 id={id}>{title}</h2>
-      <button type="button" className="btn-outline" disabled={!open || bulk} onClick={acceptAll}>
+      <button type="button" className="btn-outline" disabled={readOnly || !open || bulk} onClick={acceptAll}>
         {bulk && <Spinner />}一键全部接受{open > 0 && <span className="tabular-nums text-faint">{open}</span>}
       </button>
     </div>
@@ -267,13 +287,15 @@ const DONE: Record<Action, string> = { accept: "已接受", reject: "已忽略",
 type RowProps = { reload: () => Promise<unknown>; onUpdate: (p: Proposal) => void; onTextChanged: () => void };
 
 function useProposalAction(p: Proposal, { reload, onUpdate, onTextChanged }: RowProps) {
+  const client = useClient();
+  const readOnly = useReadOnly();
   const [busy, setBusy] = useState<Action | null>(null);
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
   const act = async (kind: Action) => {
     setBusy(kind);
     try {
-      const next = kind === "accept" ? await api.acceptProposal(p.id) : kind === "reject" ? await api.rejectProposal(p.id) : await api.revertProposal(p.id);
+      const next = kind === "accept" ? await client.acceptProposal(p.id) : kind === "reject" ? await client.rejectProposal(p.id) : await client.revertProposal(p.id);
       onUpdate(next);
       if (kind !== "reject" && TEXT_TARGETS.has(p.target)) onTextChanged();
       toast(kind === "accept" && next.applied_ref ? `已接受，写入 ${next.applied_ref}` : DONE[kind], "ok");
@@ -284,7 +306,7 @@ function useProposalAction(p: Proposal, { reload, onUpdate, onTextChanged }: Row
       if (mounted.current) setBusy(null);
     }
   };
-  return { busy, act };
+  return { busy, act, readOnly };
 }
 
 /** 已处理提议的折叠分组：默认收起成一行，展开后逐条列出。 */
@@ -306,7 +328,7 @@ function SettledGroup({ label, items, ...rowProps }: { label: string; items: Pro
 /** 已处理提议的一行：标题与时间一眼扫过，点开看改动；已接受的可直接撤回。 */
 function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
   const [open, setOpen] = useState(false);
-  const { busy, act } = useProposalAction(p, rowProps);
+  const { busy, act, readOnly } = useProposalAction(p, rowProps);
   const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
   const when = p.status === "reverted" ? p.reverted_at : p.decided_at ?? p.created_at;
   const note = p.status === "reverted" ? p.revert_note : p.decision_note;
@@ -319,7 +341,7 @@ function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
         <span className="min-w-0 truncate text-[13px]">{p.title}</span>
         {when && <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(when)}</span>}
       </button>
-      {p.status === "accepted" && <button type="button" className="btn-outline h-7 shrink-0 px-3 text-[12.5px]" disabled={!!busy} onClick={() => act("revert")}>
+      {p.status === "accepted" && <button type="button" className="btn-outline h-7 shrink-0 px-3 text-[12.5px]" disabled={readOnly || !!busy} onClick={() => act("revert")}>
         {busy === "revert" && <Spinner />}撤回<span className="sr-only">：{p.title}</span>
       </button>}
     </div>
@@ -336,7 +358,7 @@ function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
 }
 
 function ProposalCard({ p, ...rowProps }: { p: Proposal } & RowProps) {
-  const { busy, act } = useProposalAction(p, rowProps);
+  const { busy, act, readOnly } = useProposalAction(p, rowProps);
   const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
   const dataIssue = isDataIssue(p.target, p.payload);
   const faded = p.status === "reverted" || p.status === "rejected" || p.status === "stale";
@@ -357,15 +379,15 @@ function ProposalCard({ p, ...rowProps }: { p: Proposal } & RowProps) {
     {p.category === "example" ? <ExampleView p={p} /> : <Diff before={p.before_text} after={p.after_text} />}
     <div className="flex flex-wrap items-center gap-2">
       {p.status === "open" && <>
-        <button type="button" className="btn-primary h-7 px-3 text-[12.5px]" disabled={!!busy} onClick={() => act("accept")}>{busy === "accept" && <Spinner />}接受<span className="sr-only">：{p.title}</span></button>
-        <button type="button" className="btn-ghost h-7 px-3 text-[12.5px]" disabled={!!busy} onClick={() => act("reject")}>{busy === "reject" && <Spinner />}忽略<span className="sr-only">：{p.title}</span></button>
+        <button type="button" className="btn-primary h-7 px-3 text-[13px]" disabled={readOnly || !!busy} onClick={() => act("accept")}>{busy === "accept" && <Spinner />}接受<span className="sr-only">：{p.title}</span></button>
+        <button type="button" className="btn-ghost h-7 px-3 text-[13px]" disabled={readOnly || !!busy} onClick={() => act("reject")}>{busy === "reject" && <Spinner />}忽略<span className="sr-only">：{p.title}</span></button>
       </>}
       {p.status === "accepted" && <>
         <span className="min-w-0 text-2xs text-muted">
           {p.applied_ref === "manual" ? "已转人工处理" : <>已写入 <code className="font-mono">{p.applied_ref}</code></>}
           {p.decided_at && <> · {relTime(p.decided_at)}</>}
         </span>
-        <button type="button" className="btn-outline ml-auto h-7 px-3 text-[12.5px]" disabled={!!busy} onClick={() => act("revert")}>{busy === "revert" && <Spinner />}撤回<span className="sr-only">：{p.title}</span></button>
+        <button type="button" className="btn-outline ml-auto h-7 px-3 text-[13px]" disabled={readOnly || !!busy} onClick={() => act("revert")}>{busy === "revert" && <Spinner />}撤回<span className="sr-only">：{p.title}</span></button>
       </>}
       {p.status === "reverted" && <span className="text-2xs text-muted">已撤回{p.reverted_at && <> · {relTime(p.reverted_at)}</>}{p.revert_note && <> · {p.revert_note}</>}</span>}
       {p.status === "rejected" && <span className="text-2xs text-muted">已忽略{p.decided_at && <> · {relTime(p.decided_at)}</>}{p.decision_note && <> · {p.decision_note}</>}</span>}

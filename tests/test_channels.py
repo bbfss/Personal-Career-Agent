@@ -180,7 +180,7 @@ def client(tmp_path, monkeypatch, fake_drivers):
     for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "PCA_SECRETS"):
         monkeypatch.delenv(k, raising=False)
     app = create_app()
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         c.state = app.state.pca
         c.tmp_root = tmp_path
         yield c
@@ -515,7 +515,7 @@ def test_restart_persistence_and_sqlite_v4_migration(tmp_path, monkeypatch, fake
     for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "PCA_SECRETS"):
         monkeypatch.delenv(k, raising=False)
 
-    with TestClient(create_app()) as c1:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as c1:
         assert c1.post("/api/channels", json={
             "driver": "fake_im", "id": "persist-1", "name": "持久化号", "config": {"api_secret": "keep-me"},
         }).status_code == 200
@@ -524,7 +524,7 @@ def test_restart_persistence_and_sqlite_v4_migration(tmp_path, monkeypatch, fake
         }).status_code == 200
         cid = c1.get("/api/conversations", params={"account_id": "persist-1"}).json()[0]["contact_id"]
 
-    with TestClient(create_app()) as c2:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as c2:
         acc = c2.get("/api/channels/persist-1").json()
         assert acc["name"] == "持久化号" and acc["status"] == "connected"
         assert acc["config"]["api_secret"] == "***"

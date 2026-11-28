@@ -41,7 +41,7 @@ def app(tmp_path, monkeypatch):
 
 @pytest.fixture
 def client(app):
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         yield client
 
 
@@ -122,7 +122,8 @@ def test_wechat_turns_redaction_and_message_flags(client, app):
     batch = response.json()
     assert batch["label"] == "十一月对话" and batch["staff_name"] == "周小明"
     assert (batch["conversation_count"], batch["message_count"], batch["reply_count"]) == (1, 17, 4)
-    assert events == [{"type": "import_batch", "persona_id": PID, "batch_id": batch["id"]}]
+    assert len(events) == 1
+    assert {"type": "import_batch", "persona_id": PID, "batch_id": batch["id"]}.items() <= events[0].items()
     conv, = _detail(client, batch)["conversations"]
     cid = conv["contact_id"]
     assert conv["display_name"] == "张三"
@@ -309,7 +310,7 @@ def test_import_proposals_and_delete_preserves_history(client, app):
     assert S.store.get_proposal(prop["id"])["status"] == "accepted"
     assert S.store.get_proposal_run(run["id"]) == run
     assert S.store.get_proposal_run(current["id"]) == current
-    assert events[-1] == {"type": "import_batch", "persona_id": PID, "batch_id": batch["id"], "deleted": True}
+    assert {"type": "import_batch", "persona_id": PID, "batch_id": batch["id"], "deleted": True}.items() <= events[-1].items()
 
 
 def _enable_auto(monkeypatch, debounce="0"):
@@ -334,7 +335,7 @@ def _mock_execution(monkeypatch, *, label_fn=None, llm_fn=None):
 def test_learning_routes_auto_trigger_proposals(app, monkeypatch):
     _enable_auto(monkeypatch, "0.05")
     _mock_execution(monkeypatch)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         S = app.state.pca
 
         def assert_auto_runs(count):
@@ -378,7 +379,7 @@ def test_learning_routes_auto_trigger_proposals(app, monkeypatch):
 def test_auto_debounce_and_no_empty_run(app, monkeypatch):
     _enable_auto(monkeypatch, "0.05")
     _mock_execution(monkeypatch)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         S = app.state.pca
         # 写入一组样本后快速通知多次，只有一个提议运行应取得租约。
         _upload(client)
@@ -413,7 +414,7 @@ def test_auto_single_flight_and_dirty_follow_up(app, monkeypatch, first_trigger)
         return {"items": []}
 
     _mock_execution(monkeypatch, label_fn=label)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         S = app.state.pca
         manual_response = []
         manual = None
@@ -467,7 +468,7 @@ def test_auto_retries_when_start_races_with_another_run(app, monkeypatch):
         return real_start(*args, **kwargs)
 
     monkeypatch.setattr(proposing, "start_proposal_run", start)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         S = app.state.pca
         _upload(client)
         _wait_for(lambda: len(S.store.list_proposal_runs(PID)) == 1 and not S.auto_proposer.is_running(PID))
@@ -491,7 +492,7 @@ def test_auto_skips_when_model_unavailable(app, monkeypatch):
             raise
 
     monkeypatch.setattr(proposing, "start_proposal_run", start)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         S = app.state.pca
         assert _upload(client)["reply_count"] == 1
         assert skipped.wait(2)
@@ -504,7 +505,7 @@ def test_auto_shutdown_cancels_waiting_timer(app, monkeypatch):
     _enable_auto(monkeypatch, "0.2")
     started = threading.Event()
     monkeypatch.setattr(proposing, "start_proposal_run", lambda *a, **kw: started.set())
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         assert _upload(client)["pending_count"] == 1
         auto_proposer = app.state.pca.auto_proposer
     assert not auto_proposer.notify(PID)
@@ -523,7 +524,7 @@ def test_manual_proposal_cancels_pending_timer(app, monkeypatch):
         return real_start(*args, **kwargs)
 
     monkeypatch.setattr(proposing, "start_proposal_run", start)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         batch = _upload(client)
         response = client.post(f"/api/personas/{PID}/propose", json={"sync": True})
         assert response.status_code == 200 and response.json()["trigger"] == "manual"
@@ -535,7 +536,7 @@ def test_manual_proposal_cancels_pending_timer(app, monkeypatch):
 def test_auto_follows_run_started_outside_the_server(app, monkeypatch):
     _enable_auto(monkeypatch)
     _mock_execution(monkeypatch)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         S = app.state.pca
         external = S.store.create_proposal_run(PID, "v0", trigger="nightly")
         _upload(client)

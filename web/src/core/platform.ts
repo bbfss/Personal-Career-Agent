@@ -1,3 +1,4 @@
+import type { Ref } from "./devices";
 // 平台适配接口：core 只通过这里接触宿主环境（浏览器、Electron、React Native）
 // 启动时由宿主调用 setPlatform() 注入；core 内其他文件不得直接访问 window / document / localStorage。
 
@@ -27,14 +28,16 @@ export interface Platform {
   onForeground(cb: () => void): () => void;
   /** 构建期配置的默认服务器地址（Vite 的 VITE_API_BASE、RN 的 app config 等） */
   defaultApiBase?: string;
+  /** 浏览器页面的真实来源（用于判断空串同源地址是否处于回环网卡） */
+  origin?: string;
 
   // ---- 以下为可选能力，宿主不支持时留空，core 会跳过 ----
   /** 系统通知；用户点击后宿主应调用 onOpenConversation 注册的回调 */
-  notify?(n: { title: string; body: string; contactId?: string }): void;
+  notify?(n: { title: string; body: string; target?: Ref; contactId?: string }): void;
   /** 应用图标未读角标；0 表示清除 */
   setBadge?(count: number): void;
   /** 宿主请求打开某会话（点击通知等） */
-  onOpenConversation?(cb: (contactId: string) => void): () => void;
+  onOpenConversation?(cb: (target: Ref | string) => void): () => void;
   /** 保存文件到本地；不提供时由界面层按平台默认方式处理 */
   download?(url: string, filename?: string): void;
 }

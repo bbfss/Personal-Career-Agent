@@ -33,7 +33,7 @@ def make_client(tmp_path, monkeypatch, workspace=True):
     for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "PCA_SECRETS", "VLLM_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     app = create_app()
-    c = TestClient(app)
+    c = TestClient(app, client=("127.0.0.1", 50000))
     c.__enter__()
     c.state = app.state.pca
     return c
@@ -116,7 +116,7 @@ def test_channel_assignment_reassign_and_delete(client):
     r = client.post("/api/contacts/demo-r001/assign", json={"agent_id": "laozhan"}).json()
     unsub()
     assert r["conversation"]["agent_id"] == "laozhan"
-    assert {"type": "conversation", "contact_id": "demo-r001", "agent_id": "laozhan"} in events
+    assert any({"type": "conversation", "contact_id": "demo-r001", "agent_id": "laozhan"}.items() <= ev.items() for ev in events)
     assert client.post("/api/contacts/demo-r001/assign", json={"agent_id": "nope"}).status_code == 404
     client.post("/api/contacts/demo-r001/status", json={"status": "resolved"})
     counts = {a["id"]: a["conversations"] for a in client.get("/api/agents").json()}

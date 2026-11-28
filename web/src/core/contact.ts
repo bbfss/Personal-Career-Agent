@@ -1,39 +1,54 @@
 // 单个骑手档案的状态：加载、随 SSE 刷新、切换会话状态（乐观更新，失败回滚）
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, errText } from "./api";
-import { emit, onEvent, onReconnect } from "./events";
+import { useCallback, useEffect, useMemo, useState, type SetStateAction } from "react";
+import { errText } from "./api";
+import { useDeviceConn, type DeviceKey } from "./devices";
 import { handoffContact } from "./store";
 import type { Contact, ConvStatus } from "./types";
 
-export function useContact(id: string) {
-  const [contact, setContact] = useState<Contact | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const revision = useRef(0);
+export function useContact(id: string, device?: DeviceKey) {
+  const conn = useDeviceConn(device);
+  const scope = useMemo(() => ({ revision: 0 }), [conn, id]);
+  type State = { scope: typeof scope; contact: Contact | null; err: string | null };
+  const [state, setState] = useState<State>({ scope, contact: null, err: null });
+  if (state.scope !== scope) setState({ scope, contact: null, err: null });
+  const { contact, err } = state;
+  const setContact = useCallback((update: SetStateAction<Contact | null>) => {
+    setState(s => s.scope === scope
+      ? { ...s, contact: typeof update === "function" ? update(s.contact) : update }
+      : s);
+  }, [scope]);
+  const setErr = useCallback((err: string | null) => {
+    setState(s => s.scope === scope ? { ...s, err } : s);
+  }, [scope]);
 
   const reload = useCallback(async () => {
-    const current = ++revision.current;
+    if (!conn) return;
+    const generation = conn.generation;
+    const current = ++scope.revision;
     try {
-      const data = await api.contact(id);
-      if (current !== revision.current) return;
+      const data = await conn.client.contact(id);
+      if (current !== scope.revision || generation !== conn.generation) return;
       setContact(data);
       setErr(null);
     } catch (e) {
-      if (current === revision.current) setErr(errText(e));
+      if (current === scope.revision && generation === conn.generation) setErr(errText(e));
     }
-  }, [id]);
+  }, [id, conn, scope, setContact, setErr]);
   useEffect(() => {
-    reload();
-  }, [reload]);
+    void reload();
+    return () => { scope.revision++; };
+  }, [reload, scope]);
 
   useEffect(() => {
+    if (!conn) return;
     let t: ReturnType<typeof setTimeout> | undefined;
     const soon = () => {
-      revision.current++;
+      scope.revision++;
       clearTimeout(t);
       t = setTimeout(reload, 150);
     };
-    const offReconnect = onReconnect(soon);
-    const off = onEvent((e) => {
+    const offReconnect = conn.events.onReconnect(soon);
+    const off = conn.events.onEvent((e) => {
       if (e.type === "message") return;
       if (e.type === "agent") {
         if (e.deleted) soon();
@@ -80,25 +95,27 @@ export function useContact(id: string) {
       offReconnect();
       clearTimeout(t);
     };
-  }, [id, reload]);
+  }, [conn, id, reload, scope, setContact]);
 
   const prevStatus = contact?.conversation.status;
   /** 切换为 bot / human / resolved；后端同时关闭该骑手所有未处理的转人工请求。失败时回滚并抛出 */
   const setStatus = useCallback(
     async (s: ConvStatus) => {
+      if (!conn) throw new Error("设备未连接");
       const prev = prevStatus;
-      revision.current++;
+      const current = ++scope.revision, generation = conn.generation;
       setContact((c) => (c ? { ...c, conversation: { ...c.conversation, status: s } } : c));
       try {
-        const res = await api.setStatus(id, s);
+        const res = await conn.client.setStatus(id, s);
+        if (generation !== conn.generation || current !== scope.revision) return;
         if (res && typeof res === "object" && "schema" in res) setContact(res);
-        emit({ type: "conversation", contact_id: id, status: s });
+        conn.events.emit({ type: "conversation", contact_id: id, status: s });
       } catch (e) {
-        if (prev) setContact((c) => (c ? { ...c, conversation: { ...c.conversation, status: prev } } : c));
+        if (prev && generation === conn.generation && current === scope.revision) setContact((c) => (c ? { ...c, conversation: { ...c.conversation, status: prev } } : c));
         throw e;
       }
     },
-    [id, prevStatus],
+    [conn, id, prevStatus, scope, setContact],
   );
 
   return { contact, setContact, err, reload, setStatus };
