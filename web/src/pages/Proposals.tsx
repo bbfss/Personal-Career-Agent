@@ -1,17 +1,17 @@
-// 人格页「标注整理」：触发 Dreaming、逐条归因明细，以及「反馈机制」「示范样本」两个审阅栏目。
-// 提案接受即刻生效；待审阅的在上，已接受与已处理的折叠在下方，展开后可逐条查看、撤回。
+// 人格页「提议」：生成提议、逐条归因明细，以及「反馈机制」「示范样本」两个审阅栏目。
+// 提议接受即刻生效；待审阅的在上，已接受与已处理的折叠在下方，展开后可逐条查看、撤回。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import {
   api, ApiError, onEvent, onReconnect,
-  type DreamCategory, type DreamProposal, type DreamProposalStatus, type DreamRun, type DreamRunDetail, type DreamRunItem, type DreamRunStatus, type DreamTarget,
+  type ProposalCategory, type Proposal, type ProposalStatus, type ProposalRun, type ProposalRunDetail, type ProposalRunItem, type ProposalRunStatus, type ProposalTarget,
 } from "../core";
 import { cx, errText, relTime, Spinner, toast } from "../ui";
 
 // ---------------------------------------------------------------- 文案映射
 
-const ACTIVE = new Set<DreamRunStatus>(["queued", "attributing", "merging"]);
-const RUN_STATUS: Record<DreamRunStatus, { label: string; pill: string }> = {
+const ACTIVE = new Set<ProposalRunStatus>(["queued", "attributing", "merging"]);
+const RUN_STATUS: Record<ProposalRunStatus, { label: string; pill: string }> = {
   queued: { label: "排队中", pill: "pill-gray" },
   attributing: { label: "归因中", pill: "pill-blue" },
   merging: { label: "合并中", pill: "pill-blue" },
@@ -19,10 +19,10 @@ const RUN_STATUS: Record<DreamRunStatus, { label: string; pill: string }> = {
   no_change: { label: "无新标注", pill: "pill-gray" },
   failed: { label: "失败", pill: "pill-red" },
 };
-const TARGET_LABEL: Record<DreamTarget, string> = {
+const TARGET_LABEL: Record<ProposalTarget, string> = {
   persona_style: "言语风格", playbook_rule: "接待规则", skill_sop: "业务技能", wiki_fact: "知识核对", example: "示范样本",
 };
-const PROPOSAL_STATUS: Record<DreamProposalStatus, { label: string; pill: string }> = {
+const PROPOSAL_STATUS: Record<ProposalStatus, { label: string; pill: string }> = {
   open: { label: "待审阅", pill: "pill-blue" },
   accepted: { label: "已接受", pill: "pill-ok" },
   reverted: { label: "已撤回", pill: "pill-gray" },
@@ -41,40 +41,40 @@ const SOURCE_BADGE: Record<string, { label: string; pill: string }> = {
   human_reply: { label: "人工回复", pill: "pill-ok" },
 };
 /** 接受或撤回后会改动人设 / 接待规则正文的目标 */
-const TEXT_TARGETS = new Set<DreamTarget>(["persona_style", "playbook_rule"]);
+const TEXT_TARGETS = new Set<ProposalTarget>(["persona_style", "playbook_rule"]);
 
 const showText = (t: string) => t.replace(/<sep>/g, "\n");
-const isDataIssue = (target: DreamTarget, payload: Record<string, unknown> | undefined, flag?: boolean) =>
+const isDataIssue = (target: ProposalTarget, payload: Record<string, unknown> | undefined, flag?: boolean) =>
   target === "wiki_fact" && !!(flag ?? payload?.data_source_issue);
-const targetPill = (target: DreamTarget, dataIssue: boolean) =>
+const targetPill = (target: ProposalTarget, dataIssue: boolean) =>
   dataIssue ? <span className="pill pill-warn">数据源异常</span> : <span className="pill pill-gray">{TARGET_LABEL[target] ?? target}</span>;
 
 // ---------------------------------------------------------------- 数据
 
-function useDreaming(personaId: string) {
-  const [runs, setRuns] = useState<DreamRun[]>();
-  const [proposals, setProposals] = useState<DreamProposal[]>();
+function use提议(personaId: string) {
+  const [runs, setRuns] = useState<ProposalRun[]>();
+  const [proposals, setProposals] = useState<Proposal[]>();
   const [error, setError] = useState("");
-  const load = useCallback(() => Promise.all([api.dreamRuns({ persona_id: personaId, limit: 50 }), api.dreamProposals({ persona_id: personaId, limit: 200 })])
+  const load = useCallback(() => Promise.all([api.proposalRuns({ persona_id: personaId, limit: 50 }), api.proposalProposals({ persona_id: personaId, limit: 200 })])
     .then(([r, p]) => { setRuns(r); setProposals(p); setError(""); })
     .catch((e) => setError(errText(e))), [personaId]);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void load(), 150); };
-    const offEvent = onEvent((e) => { if (e.type === "dream" && e.persona_id === personaId) schedule(); });
+    const offEvent = onEvent((e) => { if (e.type === "proposal" && e.persona_id === personaId) schedule(); });
     const offReconnect = onReconnect(schedule);
     return () => { clearTimeout(timer); offEvent(); offReconnect(); };
   }, [personaId, load]);
-  const upsertRun = (r: DreamRun) => setRuns((rs) => [r, ...(rs ?? []).filter((x) => x.id !== r.id)].sort((a, b) => b.id - a.id));
-  const updateProposal = (p: DreamProposal) => setProposals((ps) => ps?.map((x) => (x.id === p.id ? p : x)));
+  const upsertRun = (r: ProposalRun) => setRuns((rs) => [r, ...(rs ?? []).filter((x) => x.id !== r.id)].sort((a, b) => b.id - a.id));
+  const updateProposal = (p: Proposal) => setProposals((ps) => ps?.map((x) => (x.id === p.id ? p : x)));
   return { runs, proposals, error, load, upsertRun, updateProposal };
 }
 
 // ---------------------------------------------------------------- 主体
 
-export function DreamingSections({ personaId, version, onTextChanged }: { personaId: string; version: string; onTextChanged: () => void }) {
-  const { runs, proposals, error, load, upsertRun, updateProposal } = useDreaming(personaId);
+export function ProposalSections({ personaId, version, onTextChanged }: { personaId: string; version: string; onTextChanged: () => void }) {
+  const { runs, proposals, error, load, upsertRun, updateProposal } = use提议(personaId);
   const [runId, setRunId] = useState<number>();
   const [detail, setDetail] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -86,7 +86,7 @@ export function DreamingSections({ personaId, version, onTextChanged }: { person
   const start = async () => {
     setStarting(true);
     try {
-      const r = await api.triggerDream(personaId, { version });
+      const r = await api.triggerProposals(personaId, { version });
       upsertRun(r);
       setRunId(r.id);
     } catch (e) {
@@ -99,32 +99,32 @@ export function DreamingSections({ personaId, version, onTextChanged }: { person
   const common = { personaId, reload: load, onUpdate: updateProposal, onTextChanged };
 
   return <>
-    <section aria-labelledby="dream-heading">
+    <section aria-labelledby="proposal-heading">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 id="dream-heading">标注整理</h2>
+        <h2 id="proposal-heading">提议</h2>
         <div className="flex items-center gap-2">
           {active && <span role="status" className="flex items-center gap-1.5 text-[13px] text-muted"><Spinner />{RUN_STATUS[active.status].label}…</span>}
-          <button type="button" className="btn-outline" disabled={starting || !!active || !runs} onClick={start}>{starting && <Spinner />}整理标注</button>
+          <button type="button" className="btn-outline" disabled={starting || !!active || !runs} onClick={start}>{starting && <Spinner />}生成提议</button>
         </div>
       </div>
       {error && !runs ? <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={() => void load()}>重试</button></p>
         : !runs ? <Spinner />
-        : !run ? <p className="text-[13px] text-muted">还没有整理过。在会话里标注 AI 回复后，点「整理标注」生成提案。</p>
+        : !run ? <p className="text-[13px] text-muted">还没有生成过提议。你在会话里改稿、批注或亲自回复后，点「生成提议」。</p>
         : <>
           <RunSummary runs={runs} run={run} onPick={(id) => setRunId(id)} open={detail} onToggle={() => setDetail((v) => !v)} />
           {run.status === "failed" && run.error && <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-[13px] text-danger">{run.error}</p>}
           {detail && <RunDetail run={run} />}
         </>}
     </section>
-    <ProposalColumn title="Dreaming 反馈机制" category="feedback" items={feedback} loaded={!!proposals} {...common} />
-    <ProposalColumn title="示范样本（Examples）" category="example" items={examples} loaded={!!proposals} {...common} />
+    <ProposalColumn title="规则与说话规律" category="feedback" items={feedback} loaded={!!proposals} {...common} />
+    <ProposalColumn title="示范" category="example" items={examples} loaded={!!proposals} {...common} />
   </>;
 }
 
-function RunSummary({ runs, run, onPick, open, onToggle }: { runs: DreamRun[]; run: DreamRun; onPick: (id: number) => void; open: boolean; onToggle: () => void }) {
+function RunSummary({ runs, run, onPick, open, onToggle }: { runs: ProposalRun[]; run: ProposalRun; onPick: (id: number) => void; open: boolean; onToggle: () => void }) {
   const st = RUN_STATUS[run.status] ?? { label: run.status, pill: "pill-gray" };
   const c = run.counts;
-  const full = `标注 ${c.total} · 归因 ${c.attributed} · 无法归因 ${c.unattributable} · 已覆盖 ${c.covered} · 线索 ${c.clues} · 已忽略 ${c.expired} · 提案 ${c.proposals} · 老板告警 ${c.boss_alerts}`;
+  const full = `标注 ${c.total} · 归因 ${c.attributed} · 无法归因 ${c.unattributable} · 已覆盖 ${c.covered} · 线索 ${c.clues} · 已忽略 ${c.expired} · 提议 ${c.proposals} · 老板告警 ${c.boss_alerts}`;
   return <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
     {runs.length > 1
       ? <select className="input h-8 w-auto py-0" aria-label="整理记录" value={run.id} onChange={(e) => onPick(Number(e.target.value))}>
@@ -143,12 +143,12 @@ function RunSummary({ runs, run, onPick, open, onToggle }: { runs: DreamRun[]; r
 
 // ---------------------------------------------------------------- 归因明细
 
-function RunDetail({ run }: { run: DreamRun }) {
-  const [data, setData] = useState<DreamRunDetail>();
+function RunDetail({ run }: { run: ProposalRun }) {
+  const [data, setData] = useState<ProposalRunDetail>();
   const [error, setError] = useState("");
   const load = useCallback(() => {
     setError("");
-    api.dreamRun(run.id).then(setData).catch((e) => setError(errText(e)));
+    api.proposalRun(run.id).then(setData).catch((e) => setError(errText(e)));
   }, [run.id]);
   useEffect(load, [load, run.status]);
   if (error) return <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={load}>重试</button></p>;
@@ -159,10 +159,10 @@ function RunDetail({ run }: { run: DreamRun }) {
   </ul>;
 }
 
-function AttributionItem({ item }: { item: DreamRunItem }) {
+function AttributionItem({ item }: { item: ProposalRunItem }) {
   const a = item.attribution;
   const attributed = a?.verdict === "attributed" && !!a.target;
-  const statusLabel = item.dream_status === "proposed" ? null : ITEM_STATUS[item.dream_status] ?? item.dream_status;
+  const statusLabel = item.proposal_status === "proposed" ? null : ITEM_STATUS[item.proposal_status] ?? item.proposal_status;
   const srcBadge = SOURCE_BADGE[item.source];
   return <li className="flex flex-col gap-2 rounded-lg border border-line p-3">
     <div className="flex flex-wrap items-center gap-1.5">
@@ -200,17 +200,17 @@ function AttributionItem({ item }: { item: DreamRunItem }) {
 
 // ---------------------------------------------------------------- 审阅栏目
 
-const ORDER: Record<DreamProposalStatus, number> = { open: 0, accepted: 1, stale: 2, reverted: 3, rejected: 4 };
-const byNewest = (a: DreamProposal, b: DreamProposal) => b.id - a.id;
+const ORDER: Record<ProposalStatus, number> = { open: 0, accepted: 1, stale: 2, reverted: 3, rejected: 4 };
+const byNewest = (a: Proposal, b: Proposal) => b.id - a.id;
 
 type ColumnProps = {
-  title: string; category: DreamCategory; items: DreamProposal[]; loaded: boolean; personaId: string;
-  reload: () => Promise<unknown>; onUpdate: (p: DreamProposal) => void; onTextChanged: () => void;
+  title: string; category: ProposalCategory; items: Proposal[]; loaded: boolean; personaId: string;
+  reload: () => Promise<unknown>; onUpdate: (p: Proposal) => void; onTextChanged: () => void;
 };
 
 function ProposalColumn({ title, category, items, loaded, personaId, reload, onUpdate, onTextChanged }: ColumnProps) {
   const [bulk, setBulk] = useState(false);
-  const id = `dream-${category}`;
+  const id = `proposal-${category}`;
   const pending = items.filter((p) => p.status === "open").sort(byNewest);
   const accepted = items.filter((p) => p.status === "accepted").sort(byNewest);
   const closed = items.filter((p) => p.status !== "open" && p.status !== "accepted")
@@ -221,7 +221,7 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
   const acceptAll = async () => {
     setBulk(true);
     try {
-      const r = await api.acceptAllDreamProposals({ persona_id: personaId, category });
+      const r = await api.acceptAllProposals({ persona_id: personaId, category });
       const sensitive = r.skipped.filter((s) => s.reason === "sensitive").length;
       const manual = r.skipped.filter((s) => s.reason === "manual_required").length;
       const parts = [
@@ -230,7 +230,7 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
         manual && `${manual} 条需人工确认`,
         r.failed.length && `${r.failed.length} 条失败：${r.failed[0].error}`,
       ].filter(Boolean);
-      toast(parts.join("；") || "没有可接受的提案", r.failed.length ? "error" : r.accepted.length ? "ok" : "info");
+      toast(parts.join("；") || "没有可接受的提议", r.failed.length ? "error" : r.accepted.length ? "ok" : "info");
       r.accepted.forEach(onUpdate);
       if (r.accepted.some((p) => TEXT_TARGETS.has(p.target))) onTextChanged();
     } catch (e) {
@@ -249,11 +249,11 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
       </button>
     </div>
     {!loaded ? <Spinner />
-      : !items.length ? <p className="text-[13px] text-muted">暂无提案，整理标注后出现在这里</p>
+      : !items.length ? <p className="text-[13px] text-muted">暂无提议，生成提议后出现在这里</p>
       : <>
         {pending.length ? <ul className="flex flex-col gap-3">
           {pending.map((p) => <ProposalCard key={p.id} p={p} {...rowProps} />)}
-        </ul> : <p className="text-[13px] text-muted">没有待审阅的提案</p>}
+        </ul> : <p className="text-[13px] text-muted">没有待审阅的提议</p>}
         <SettledGroup label="已接受" items={accepted} {...rowProps} />
         <SettledGroup label="已撤回、忽略或过期" items={closed} {...rowProps} />
       </>}
@@ -263,16 +263,16 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
 type Action = "accept" | "reject" | "revert";
 const DONE: Record<Action, string> = { accept: "已接受", reject: "已忽略", revert: "已撤回" };
 
-type RowProps = { reload: () => Promise<unknown>; onUpdate: (p: DreamProposal) => void; onTextChanged: () => void };
+type RowProps = { reload: () => Promise<unknown>; onUpdate: (p: Proposal) => void; onTextChanged: () => void };
 
-function useProposalAction(p: DreamProposal, { reload, onUpdate, onTextChanged }: RowProps) {
+function useProposalAction(p: Proposal, { reload, onUpdate, onTextChanged }: RowProps) {
   const [busy, setBusy] = useState<Action | null>(null);
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
   const act = async (kind: Action) => {
     setBusy(kind);
     try {
-      const next = kind === "accept" ? await api.acceptDreamProposal(p.id) : kind === "reject" ? await api.rejectDreamProposal(p.id) : await api.revertDreamProposal(p.id);
+      const next = kind === "accept" ? await api.acceptProposal(p.id) : kind === "reject" ? await api.rejectProposal(p.id) : await api.revertProposal(p.id);
       onUpdate(next);
       if (kind !== "reject" && TEXT_TARGETS.has(p.target)) onTextChanged();
       toast(kind === "accept" && next.applied_ref ? `已接受，写入 ${next.applied_ref}` : DONE[kind], "ok");
@@ -286,8 +286,8 @@ function useProposalAction(p: DreamProposal, { reload, onUpdate, onTextChanged }
   return { busy, act };
 }
 
-/** 已处理提案的折叠分组：默认收起成一行，展开后逐条列出。 */
-function SettledGroup({ label, items, ...rowProps }: { label: string; items: DreamProposal[] } & RowProps) {
+/** 已处理提议的折叠分组：默认收起成一行，展开后逐条列出。 */
+function SettledGroup({ label, items, ...rowProps }: { label: string; items: Proposal[] } & RowProps) {
   const [open, setOpen] = useState(false);
   if (!items.length) return null;
   return <div>
@@ -302,8 +302,8 @@ function SettledGroup({ label, items, ...rowProps }: { label: string; items: Dre
   </div>;
 }
 
-/** 已处理提案的一行：标题与时间一眼扫过，点开看改动；已接受的可直接撤回。 */
-function SettledRow({ p, ...rowProps }: { p: DreamProposal } & RowProps) {
+/** 已处理提议的一行：标题与时间一眼扫过，点开看改动；已接受的可直接撤回。 */
+function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
   const [open, setOpen] = useState(false);
   const { busy, act } = useProposalAction(p, rowProps);
   const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
@@ -327,14 +327,14 @@ function SettledRow({ p, ...rowProps }: { p: DreamProposal } & RowProps) {
       {p.category === "example" ? <ExampleView p={p} /> : <Diff before={p.before_text} after={p.after_text} />}
       <p className="text-2xs text-muted">
         {p.status === "accepted" ? (p.applied_ref === "manual" ? "已转人工处理" : <>已写入 <code className="font-mono">{p.applied_ref}</code></>)
-          : p.status === "stale" ? "目标内容已变化，提案过期" : st.label}
+          : p.status === "stale" ? "目标内容已变化，提议过期" : st.label}
         {note && <> · {note}</>}
       </p>
     </div>}
   </li>;
 }
 
-function ProposalCard({ p, ...rowProps }: { p: DreamProposal } & RowProps) {
+function ProposalCard({ p, ...rowProps }: { p: Proposal } & RowProps) {
   const { busy, act } = useProposalAction(p, rowProps);
   const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
   const dataIssue = isDataIssue(p.target, p.payload);
@@ -368,7 +368,7 @@ function ProposalCard({ p, ...rowProps }: { p: DreamProposal } & RowProps) {
       </>}
       {p.status === "reverted" && <span className="text-2xs text-muted">已撤回{p.reverted_at && <> · {relTime(p.reverted_at)}</>}{p.revert_note && <> · {p.revert_note}</>}</span>}
       {p.status === "rejected" && <span className="text-2xs text-muted">已忽略{p.decided_at && <> · {relTime(p.decided_at)}</>}{p.decision_note && <> · {p.decision_note}</>}</span>}
-      {p.status === "stale" && <span className="text-2xs text-warn">目标内容已变化，提案过期</span>}
+      {p.status === "stale" && <span className="text-2xs text-warn">目标内容已变化，提议过期</span>}
     </div>
   </li>;
 }
@@ -392,15 +392,17 @@ function DiffLine({ kind, label, children }: { kind: "del" | "add"; label?: stri
   </div>;
 }
 
-function ExampleView({ p }: { p: DreamProposal }) {
+function ExampleView({ p }: { p: Proposal }) {
   const situation = typeof p.payload.situation === "string" ? p.payload.situation : "";
-  const messages = (p.payload.example as { messages?: { role: string; content: string }[] } | undefined)?.messages ?? [];
-  const question = [...messages].reverse().find((m) => m.role === "user")?.content;
+  const action = typeof p.payload.action === "string" ? p.payload.action : "";
+  const example = p.payload.example as { source?: string; messages?: { role: string; content: string }[] } | undefined;
+  const question = [...(example?.messages ?? [])].reverse().find((m) => m.role === "user")?.content;
   return <>
-    {(situation || question) && <div className="flex flex-wrap items-center gap-2 text-[13px]">
-      {situation && <span className="pill pill-gray">情境 · {situation}</span>}
-      {question && <span className="min-w-0 truncate text-muted" title={showText(question)}>骑手：{showText(question)}</span>}
+    {question && <p className="text-[13px] text-muted">骑手：{showText(question)}</p>}
+    {(situation || action) && <div className="flex flex-wrap items-center gap-1.5 text-[13px]">
+      {situation && <span className="pill pill-gray">意图 · {situation}</span>}
+      {action && <span className="pill pill-gray">回应 · {action}</span>}
     </div>}
-    <Diff before={p.before_text} after={p.after_text} labels={["原回复", "优质改写"]} />
+    <Diff before={p.before_text} after={p.after_text} labels={["原回复", example?.source === "human" ? "人工回复" : "优质改写"]} />
   </>;
 }

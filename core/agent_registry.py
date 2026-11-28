@@ -311,10 +311,10 @@ class Staff:
                 self._make_default(aid)
         return self.get(aid, full=True)
 
-    def latest_dream_state(self, aid: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def latest_proposal_state(self, aid: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """员工所引用人格的最新版本线索与规则（数据管线按员工 id 调用，人格 id 与员工 id 同名时直接命中）。"""
         cur = self.get(aid)
-        return self.personas.latest_dream_state(cur["persona_id"] if cur and cur["persona_id"] else aid)
+        return self.personas.latest_proposal_state(cur["persona_id"] if cur and cur["persona_id"] else aid)
 
     def publish_version(self, aid: str, *, version: str, persona_md: str, playbook_md: str = "",
                         playbook_rules: list[dict[str, Any]] = (), clues: list[dict[str, Any]] = (),

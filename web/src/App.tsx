@@ -18,7 +18,7 @@ const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m
 
 // ---------------------------------------------------------------- 路由（hash）
 
-const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "agents", "models", "embeddings", "dreaming", "personas"] as const;
+const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "agents", "models", "embeddings", "proposals", "personas"] as const;
 type Page = (typeof PAGES)[number];
 type Route = { page: Page; id?: string };
 const CHANNEL_IDS = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
@@ -121,7 +121,7 @@ const SETTINGS_LINKS = [
   { page: "plugins", label: "插件", icon: Plug },
 ] as const;
 // 「模型服务」下的子页：对话模型（models）之外的标签页
-const MODEL_PAGES = new Set<Page>(["embeddings", "dreaming"]);
+const MODEL_PAGES = new Set<Page>(["embeddings", "proposals"]);
 
 const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSearch, onNew, reachable }: {
   route: Route; agents?: AgentSummary[]; collapsed: boolean; toggle: () => void; onSearch: () => void; onNew: () => void; reachable: boolean | null;
@@ -286,7 +286,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "MCP", run: () => go("mcp") },
     { label: "插件", run: () => go("plugins") },
     { label: "模型服务", run: () => go("models") },
-    { label: "反思模型", run: () => go("dreaming") },
+    { label: "提议模型", run: () => go("proposals") },
     { label: "设置", run: () => go("settings") },
   ];
   const kw = q.trim().toLowerCase();
@@ -413,7 +413,7 @@ export default function App() {
                   {route.page === "settings" && <Settings />}
                   {route.page === "models" && <Models tab="chat" routeId={route.id} />}
                   {route.page === "embeddings" && <Models tab="embeddings" routeId={route.id} />}
-                  {route.page === "dreaming" && <Models tab="dreaming" routeId={route.id} />}
+                  {route.page === "proposals" && <Models tab="proposals" routeId={route.id} />}
                 </SettingsLayout>
               )}
             </Suspense>

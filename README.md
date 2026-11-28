@@ -272,7 +272,7 @@ python3 -m data.cli --input data/raw/<员工> --out data/out/<员工> --intents 
 | **P0 · 插件内核 + 人格 + API 渠道** | `core/`、`persona.md`、一个模型插件、API 渠道插件、`profiles/` | curl 调接口得到带人格的回复；改配置即可启停插件，无需改代码 |
 | **P1 · Wiki + 客户档案 + 客服控制台** | `wiki/` 检索、`clients/*.md`、三栏控制台、三种会话模式 | 网页看到会话，点击客户右侧弹出资料；AI 草稿可批准 / 修改 / 打回；回复带 wiki 引用 |
 | **P2 · 自写渠道网关** | `ChannelAdapter` 基类 + 注册机制 → 飞书 → QQ 官方机器人 | 飞书 / QQ 消息进入同一收件箱，人工回复发回原平台；界面一键启停渠道 |
-| **P3 · Skill / Rule 持续进化 + 评测门** | `review` 采集埋点、`dreaming`（Rule）、`background_review` + `curator`（Skill）、`evals/` | 同类修改两次自动长出新 Rule；流程跑通自动生成 Skill；闲置 Skill 自动归档；注入冲突规则被评测拦截回滚 |
+| **P3 · Skill / Rule 持续进化 + 评测门** | `review` 采集埋点、`proposing`（提议：Rule / 说话规律 / 示范）、`background_review` + `curator`（Skill）、`evals/` | 同类修改两次自动长出新 Rule；流程跑通自动生成 Skill；闲置 Skill 自动归档；注入冲突规则被评测拦截回滚 |
 | **P4 · 员工聊天记录数据工程** | `data/` 清洗、脱敏、知识抽取、评测集、SFT 样本筛选 | wiki 明显扩充；产出干净的 `sft.jsonl` 与评测集 |
 | **P5 · 离线训练：一次 SFT + 日常 DPO** | `plugins/trainers/`、自训模型插件 | 新权重通过评测门后作为模型插件热切换上线，三层飞轮闭环 |
 

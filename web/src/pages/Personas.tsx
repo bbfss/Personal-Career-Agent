@@ -4,7 +4,7 @@ import { api, emit, onEvent, type Persona, type PersonaSummary } from "../core";
 import { Avatar, cx, Empty, errText, go, href, Markdown, Modal, Spinner, toast, useMedia } from "../ui";
 import { PersonaPicker } from "./Agents";
 import { DpoExportControl } from "./Annotate";
-import { DreamingSections } from "./Dreaming";
+import { ProposalSections } from "./Proposals";
 import { Field } from "./Inbox";
 
 // 路由：#/personas/<id> 或 #/personas/<id>@<版本>，#/personas/new 新建
@@ -141,7 +141,7 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
     return () => window.removeEventListener("beforeunload", warn);
   }, [dirty]);
 
-  // 整理提案接受 / 撤回会改写人设与接待规则：未手改时静默同步，有草稿时提示手动载入
+  // 提议接受 / 撤回会改写人设与接待规则：未手改时静默同步，有草稿时提示手动载入
   const [outdated, setOutdated] = useState(false);
   const live = useRef({ dirty, data });
   live.current = { dirty, data };
@@ -232,7 +232,7 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
     </header>
     {error && <p role="alert" className="bg-danger-soft px-5 py-2 text-danger">{error}</p>}
     {outdated && <div role="status" className="flex flex-wrap items-center gap-2 bg-warn-soft px-5 py-2 text-[13px] text-warn">
-      <span className="min-w-0 flex-1">整理提案已更新 {ver} 的人设或接待规则，直接保存会覆盖这次更新。</span>
+      <span className="min-w-0 flex-1">提议已更新 {ver} 的人设或接待规则，直接保存会覆盖这次更新。</span>
       <button type="button" className="btn-outline h-7 px-3 text-[12.5px]" onClick={() => {
         if (!window.confirm("放弃未保存的修改，载入最新内容？")) return;
         setOutdated(false);
@@ -275,7 +275,7 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
           <PromptEditor label="人设" text={draft.persona} onChange={(t) => setDraft((d) => ({ ...d, persona: t }))} />
           <PromptEditor label="接待规则" text={draft.playbook} onChange={(t) => setDraft((d) => ({ ...d, playbook: t }))} />
         </section>
-        <DreamingSections personaId={id} version={ver} onTextChanged={syncText} />
+        <ProposalSections personaId={id} version={ver} onTextChanged={syncText} />
         <section className="flex-row flex-wrap items-center justify-between gap-3">
           <h2>DPO 偏好数据</h2>
           <DpoExportControl personaId={id} />

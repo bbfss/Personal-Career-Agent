@@ -26,7 +26,7 @@ function useGroups() {
   }, [convs]);
 }
 
-// 标注整理发现的知识 / 工具错误（第 4 类），未阅的进老板助理简报
+// 提议机制发现的知识 / 工具错误（第 4 类），未阅的进老板助理简报
 function useBossAlerts() {
   const [alerts, setAlerts] = useState<BossAlert[]>([]);
   const load = useCallback(() => api.bossAlerts().then(setAlerts).catch(() => { /* 告警加载失败不影响简报 */ }), []);
@@ -34,7 +34,7 @@ function useBossAlerts() {
     void load();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => { clearTimeout(timer); timer = setTimeout(() => void load(), 150); };
-    const offEvent = onEvent((e) => { if (e.type === "boss_alert" || e.type === "dream") schedule(); });
+    const offEvent = onEvent((e) => { if (e.type === "boss_alert" || e.type === "proposal") schedule(); });
     const offReconnect = onReconnect(schedule);
     return () => { clearTimeout(timer); offEvent(); offReconnect(); };
   }, [load]);
@@ -197,7 +197,7 @@ function AlertCard({ a, onAck }: { a: BossAlert; onAck: (id: number) => void }) 
   };
   const show = (t: string) => t.replace(/<sep>/g, " ");
   return <Bubble>
-    <p><span className="font-medium">{a.persona_name || a.persona_id}</span> 的标注整理<span className="ml-2 text-2xs text-faint">{relTime(a.created_at)}</span></p>
+    <p><span className="font-medium">{a.persona_name || a.persona_id}</span> 的提议<span className="ml-2 text-2xs text-faint">{relTime(a.created_at)}</span></p>
     <div className="boss-ask" role="group" aria-label={kind}>
       <div className="mb-2 flex flex-wrap items-center gap-1.5">
         <span className={cx("pill", a.data_source_issue ? "pill-warn" : "pill-red")}>{kind}</span>

@@ -235,8 +235,8 @@ export interface Annotation {
   base_model: string | null;
   lora: string | null;
   prompt_sha: string | null;
-  dream_status: string;
-  dream_run_id: number | null;
+  proposal_status: string;
+  proposal_run_id: number | null;
   attribution: Record<string, unknown> | null;
   revision: number;
   created_at: number;
@@ -258,32 +258,32 @@ export type ServerEvent =
   /** 新建转人工带 handoff；人工切换会话状态后后端关闭全部未处理请求，发 resolved: true */
   | { type: "handoff"; contact_id?: string; handoff?: Handoff & { contact_id: string }; resolved?: boolean; [k: string]: unknown }
   | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown }
-  | { type: "dream"; persona_id: string; run_id: number; status: string; proposal_id?: number; contact_id?: never }
+  | { type: "proposal"; persona_id: string; run_id: number; status: string; proposal_id?: number; contact_id?: never }
   | { type: "boss_alert"; proposal_id: number; persona_id: string; acked?: boolean; contact_id?: never };
 
-// ---------------------------------------------------------------- Dreaming 标注整理
+// ---------------------------------------------------------------- 提议
 
-export interface DreamSettings {
+export interface ProposalSettings {
   provider: string | null;
   model: string | null;
   temperature: number;
   effective: { provider: string | null; model: string | null; usable: boolean };
 }
-export type DreamSettingsPatch = { provider?: string | null; model?: string | null; temperature?: number | null };
+export type ProposalSettingsPatch = { provider?: string | null; model?: string | null; temperature?: number | null };
 
-export type DreamRunStatus = "queued" | "attributing" | "merging" | "done" | "no_change" | "failed";
-export interface DreamRunCounts {
+export type ProposalRunStatus = "queued" | "attributing" | "merging" | "done" | "no_change" | "failed";
+export interface ProposalRunCounts {
   total: number; attributed: number; unattributable: number; covered: number; clues: number; expired: number;
   proposals: number; feedback_proposals: number; example_proposals: number; boss_alerts: number;
 }
-export interface DreamRun {
+export interface ProposalRun {
   id: number;
   persona_id: string;
   base_version: string;
-  status: DreamRunStatus;
+  status: ProposalRunStatus;
   trigger: string;
   annotation_ids: number[];
-  counts: DreamRunCounts;
+  counts: ProposalRunCounts;
   provider: string | null;
   model: string | null;
   error: string | null;
@@ -291,15 +291,15 @@ export interface DreamRun {
   finished_at: number | null;
 }
 
-export type DreamTarget = "persona_style" | "playbook_rule" | "skill_sop" | "wiki_fact" | "example";
-export interface DreamEvidence { from: "rejected" | "chosen" | "comment"; quote: string }
-export interface DreamAttribution {
+export type ProposalTarget = "persona_style" | "playbook_rule" | "skill_sop" | "wiki_fact" | "example";
+export interface ProposalEvidence { from: "rejected" | "chosen" | "comment"; quote: string }
+export interface ProposalAttribution {
   verdict: string;
-  target: DreamTarget | null;
+  target: ProposalTarget | null;
   reason_code: string | null;
   confidence: number | null;
   observed_error: string;
-  evidence: DreamEvidence[];
+  evidence: ProposalEvidence[];
   gate_failed: string | null;
   gate_note: string | null;
   sensitive: boolean;
@@ -307,9 +307,9 @@ export interface DreamAttribution {
   explicit: boolean;
   payload: Record<string, unknown>;
   /** 同一条标注拆出的其余独立归因（每条各成一条提议） */
-  more?: { target: DreamTarget | null; observed_error: string; payload: Record<string, unknown> }[];
+  more?: { target: ProposalTarget | null; observed_error: string; payload: Record<string, unknown> }[];
 }
-export interface DreamRunItem {
+export interface ProposalRunItem {
   annotation_id: number;
   contact_id: string;
   contact_hash: string;
@@ -320,21 +320,21 @@ export interface DreamRunItem {
   edit_ratio: number;
   tool_trace_count?: number;
   tool_feedback_count?: number;
-  dream_status: string;
-  attribution: DreamAttribution | null;
+  proposal_status: string;
+  attribution: ProposalAttribution | null;
   proposal_ids: number[];
 }
-export interface DreamRunDetail extends DreamRun { items: DreamRunItem[] }
+export interface ProposalRunDetail extends ProposalRun { items: ProposalRunItem[] }
 
-export type DreamCategory = "feedback" | "example";
-export type DreamProposalStatus = "open" | "accepted" | "reverted" | "rejected" | "stale";
-export interface DreamProposal {
+export type ProposalCategory = "feedback" | "example";
+export type ProposalStatus = "open" | "accepted" | "reverted" | "rejected" | "stale";
+export interface Proposal {
   id: number;
   run_id: number;
   persona_id: string;
   persona_version: string;
-  category: DreamCategory;
-  target: DreamTarget;
+  category: ProposalCategory;
+  target: ProposalTarget;
   target_ref: string | null;
   title: string;
   rationale: string;
@@ -346,7 +346,7 @@ export interface DreamProposal {
   signature: string;
   sensitive: boolean;
   source_annotation_ids: number[];
-  status: DreamProposalStatus;
+  status: ProposalStatus;
   decided_at: number | null;
   decision_note: string | null;
   applied_ref: string | null;
@@ -356,10 +356,10 @@ export interface DreamProposal {
   boss_ack_at: number | null;
   created_at: number;
 }
-export interface DreamAcceptAll {
-  accepted: DreamProposal[];
-  skipped: { proposal_id: number; title: string; target: DreamTarget; reason: "sensitive" | "manual_required" }[];
-  failed: { proposal_id: number; title: string; target: DreamTarget; error: string }[];
+export interface ProposalAcceptAll {
+  accepted: Proposal[];
+  skipped: { proposal_id: number; title: string; target: ProposalTarget; reason: "sensitive" | "manual_required" }[];
+  failed: { proposal_id: number; title: string; target: ProposalTarget; error: string }[];
 }
 
 export interface BossAlert {
@@ -369,7 +369,7 @@ export interface BossAlert {
   persona_id: string;
   persona_name: string;
   persona_version: string;
-  target: DreamTarget;
+  target: ProposalTarget;
   target_ref: string | null;
   title: string;
   rationale: string;
@@ -378,7 +378,7 @@ export interface BossAlert {
   sensitive: boolean;
   before_text: string | null;
   after_text: string | null;
-  status: DreamProposalStatus;
+  status: ProposalStatus;
   boss_ack_at: number | null;
   source_annotation_ids: number[];
   created_at: number;

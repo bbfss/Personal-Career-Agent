@@ -1,7 +1,7 @@
-"""Dreaming 全提案归因引擎：专用反思模型配置 + 逐条归因与 G1–G8 门禁 + 跨骑手合并 + 立即生效与单条撤回 + Boss Bot 告警。
+"""提议机制：专用提议模型配置 + 逐条归因与 G1–G8 门禁 + 跨骑手合并 + 立即生效与单条撤回 + Boss Bot 告警。
 
 核心原则：
-1. 100% 全提案起步：运行 Dreaming 只读分析脱敏 sample，绝不自动改 persona.md / playbook.md / examples.jsonl / SKILL.md / wiki/*.md，也不新建版本。
+1. 100% 全提议起步：运行 提议只读分析脱敏 sample，绝不自动改 persona.md / playbook.md / examples.jsonl / SKILL.md / wiki/*.md，也不新建版本。
 2. 唯一源头 4 桶（feedback）：persona_style / playbook_rule / skill_sop / wiki_fact（严禁独立 tool_policy 桶）；
    加上独立栏目 example（示范样本 Examples → examples.jsonl）。
 3. 接受即刻生效 + Git 式单条精准撤回（applied_patch）+ 墓碑去重（removed_rules.json + DB 签名）。
@@ -26,11 +26,11 @@ import yaml
 
 from data.persona import (
     CLUE_RETENTION_DAYS,
-    DREAM_BEGIN,
-    DREAM_END,
+    PROPOSAL_BEGIN,
+    PROPOSAL_END,
     MAX_CLUES,
     MAX_PLAYBOOK_RULES,
-    MAX_RULES_PER_DREAM_RUN,
+    MAX_RULES_PER_PROPOSAL_RUN,
     STYLE_PROPOSAL_MIN_CONTACTS,
     STYLE_PROPOSAL_WINDOW_DAYS,
     apply_playbook_managed_block,
@@ -70,7 +70,7 @@ SKILL_CREATE_MIN_CONTACTS = 2
 DEFAULT_TEMPERATURE = 0.2
 
 _SETTINGS_HEADER = (
-    "# Dreaming 反思模型配置（明文，不含 API key；密钥仍走 models.yaml + data/secrets.json）。\n"
+    "# 提议提议模型配置（明文，不含 API key；密钥仍走 models.yaml + data/secrets.json）。\n"
 )
 _WS_RE = re.compile(r"\s+")
 _REDACT_PLACEHOLDER_RE = re.compile(r"<(?:邮箱|链接|身份证|银行卡|手机号|电话|账号|地址|编号|姓名)>")
@@ -86,38 +86,44 @@ _active_lock = threading.Lock()
 _active_personas: set[str] = set()
 
 
-class DreamError(RuntimeError):
-    """Dreaming 基础异常。"""
+class ProposalError(RuntimeError):
+    """提议基础异常。"""
 
 
-class DreamNotFoundError(LookupError):
-    """目标人格、运行记录、提案或告警不存在。"""
+class ProposalNotFoundError(LookupError):
+    """目标人格、运行记录、提议或告警不存在。"""
 
 
-class DreamValidationError(ValueError):
-    """Dreaming 参数或配置不合法。"""
+class ProposalValidationError(ValueError):
+    """提议参数或配置不合法。"""
 
 
-class DreamBusyError(RuntimeError):
-    """同一人格已有运行中的 Dreaming 任务。"""
+class ProposalBusyError(RuntimeError):
+    """同一人格已有运行中的 提议任务。"""
 
 
-class DreamConflictError(RuntimeError):
-    """提案状态冲突、文件基线已变化（stale）或撤回冲突。"""
+class ProposalConflictError(RuntimeError):
+    """提议状态冲突、文件基线已变化（stale）或撤回冲突。"""
 
 
-class DreamModelUnavailableError(RuntimeError):
-    """未配置可用的 Dreaming 反思模型。"""
+class ProposalModelUnavailableError(RuntimeError):
+    """未配置可用的 提议提议模型。"""
 
 
-# ---- 专用反思模型配置（workspace/dreaming.yaml） ----
+# ---- 提议专用模型配置（workspace/proposals.yaml；旧名 dreaming.yaml 仍可读） ----
 
-class DreamSettings:
-    """Dreaming 反思模型配置（workspace/dreaming.yaml），每次读盘、不含 API key。"""
+class ProposalSettings:
+    """提议模型配置（workspace/proposals.yaml），每次读盘、不含 API key。"""
 
     def __init__(self, root: str | Path, secrets: str | Path | None = None):
         self.root = Path(root)
-        self.path = self.root / "dreaming.yaml"
+        self.path = self.root / "proposals.yaml"
+        legacy = self.root / "dreaming.yaml"
+        if not self.path.is_file() and legacy.is_file():
+            try:
+                legacy.rename(self.path)
+            except OSError:
+                self.path = legacy
         self.secrets_file = Path(secrets) if secrets else llm.secrets_path()
 
     @staticmethod
@@ -125,13 +131,13 @@ class DreamSettings:
         if raw in (None, ""):
             return default
         if isinstance(raw, bool):
-            raise DreamValidationError("temperature 必须是数字")
+            raise ProposalValidationError("temperature 必须是数字")
         try:
             value = float(raw)
         except (TypeError, ValueError):
-            raise DreamValidationError("temperature 必须是数字") from None
+            raise ProposalValidationError("temperature 必须是数字") from None
         if not 0.0 <= value <= 2.0:
-            raise DreamValidationError("temperature 需在 0 到 2 之间")
+            raise ProposalValidationError("temperature 需在 0 到 2 之间")
         return round(value, 4)
 
     def read(self) -> dict[str, Any]:
@@ -148,7 +154,7 @@ class DreamSettings:
         model = str(raw.get("model") or "").strip() or None
         try:
             temp = self._parse_temperature(raw.get("temperature"), default=DEFAULT_TEMPERATURE)
-        except DreamValidationError:
+        except ProposalValidationError:
             temp = DEFAULT_TEMPERATURE
         return {"provider": provider, "model": model, "temperature": temp}
 
@@ -187,7 +193,7 @@ class DreamSettings:
 
     def update(self, fields: dict[str, Any], models: llm.Models | None = None) -> dict[str, Any]:
         if not isinstance(fields, dict):
-            raise DreamValidationError("配置体必须是对象")
+            raise ProposalValidationError("配置体必须是对象")
         registry = models or llm.Models(self.root, self.secrets_file)
         cur = self.read()
 
@@ -196,7 +202,7 @@ class DreamSettings:
             raw_provider = fields.get("provider")
             provider = str(raw_provider or "").strip() or None
             if provider is not None and registry.get(provider) is None:
-                raise DreamValidationError(f"模型服务不存在：{provider}")
+                raise ProposalValidationError(f"模型服务不存在：{provider}")
 
         model = cur["model"]
         if "model" in fields:
@@ -243,7 +249,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def _safe_wiki_path(ws: Workspace, rel_path: str) -> tuple[str, Path]:
     raw = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
     if not raw or raw.endswith(".py") or not raw.endswith(".md") or ".." in Path(raw).parts:
-        raise DreamValidationError(f"非法 Wiki 路径：{rel_path!r}")
+        raise ProposalValidationError(f"非法 Wiki 路径：{rel_path!r}")
     root = ws.wiki_dir.resolve()
     candidates = [raw]
     if raw.startswith("wiki/"):
@@ -260,7 +266,7 @@ def _safe_wiki_path(ws: Workspace, rel_path: str) -> tuple[str, Path]:
     # 文件不存在时返回规范化后的第一个合法路径（由调用方检查 is_file）
     p = (ws.wiki_dir / raw).resolve()
     if root not in p.parents:
-        raise DreamValidationError(f"Wiki 路径越界：{rel_path!r}")
+        raise ProposalValidationError(f"Wiki 路径越界：{rel_path!r}")
     return p.relative_to(root).as_posix(), p
 
 
@@ -292,7 +298,7 @@ def _has_long_digits(*texts: str) -> bool:
 
 
 def _parse_llm_json(raw: Any) -> dict[str, Any]:
-    """健壮解析反思模型返回的 JSON（兼容 dict/list/Markdown fenced JSON/带前后解释文本）。"""
+    """健壮解析提议模型返回的 JSON（兼容 dict/list/Markdown fenced JSON/带前后解释文本）。"""
     if isinstance(raw, dict):
         if "items" in raw and isinstance(raw["items"], list):
             return raw
@@ -352,7 +358,7 @@ def _annotation_seen_at(ann: dict[str, Any], *, now_ts: float, now_override: boo
 
 # ---- Stage 1：逐条归因 Prompt 与 G1–G8 确定性门禁 ----
 
-ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（Dreaming 引擎第一阶段）。
+ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（提议机制第一阶段）。
 请逐条分析经过脱敏的客服标注快照，并输出严格 JSON。
 说明：`source="draft_edit"` 为人机交互模式发前实时审批/改稿/拒稿重试沉淀，`source="selection"` 或 `"message"` 为人机交互模式历史消息复盘标注，两者均为同等效力的人工监督信号；均附带 `tool_trace`（含只读查询结果与暂存写操作）以及人工对工具调用的拒绝/标错明细 `tool_feedback`（原因同时已汇总至 `comment` 供逐字引用）。
 
@@ -484,11 +490,11 @@ def _label_human_replies(
                 continue
             if aid not in out:
                 continue
-            sit = str(item.get("situation") or "").strip() or out[aid]["situation"]
+            sit = str(item.get("situation") or "").strip().rstrip("。.") or out[aid]["situation"]
             out[aid] = {
                 "keep": bool(item.get("keep")),
                 "situation": sit[:60],
-                "action": str(item.get("action") or "").strip()[:80],
+                "action": str(item.get("action") or "").strip().rstrip("。.")[:80],
             }
     return out
 
@@ -658,7 +664,7 @@ def _detect_tool_data_source_issue(
             if wp.is_file():
                 wiki_text = wp.read_text(encoding="utf-8")
                 wiki_has_quote = stale_quote in wiki_text or _compact_ws(stale_quote) in _compact_ws(wiki_text)
-        except DreamValidationError:
+        except ProposalValidationError:
             wiki_has_quote = False
 
     # 收集错误事实中的“差异数字”与关键词（出现在 stale_quote/rejected 但不在 correction/chosen）
@@ -1018,7 +1024,7 @@ def _apply_gates(raw_item: dict[str, Any] | None, ann: dict[str, Any], ws: Works
     elif target == "wiki_fact" and not data_source_issue:
         try:
             norm_rel, wpath = _safe_wiki_path(ws, str(payload.get("wiki_path") or ""))
-        except DreamValidationError:
+        except ProposalValidationError:
             return _demote(
                 ann_id, reason_code="insufficient_evidence", gate_failed="G7:invalid_wiki_path",
                 confidence=conf, observed_error=observed_error, evidence=evidence, explicit=explicit, payload=payload,
@@ -1100,7 +1106,7 @@ def _sync_manual_playbook_deletions(
     now_ts: float,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """检测人工从 playbook.md 托管块删掉的规则并自动记入 removed_rules.json 墓碑。"""
-    has_managed_block = DREAM_BEGIN in playbook_md and DREAM_END in playbook_md
+    has_managed_block = PROPOSAL_BEGIN in playbook_md and PROPOSAL_END in playbook_md
     managed_sigs = {
         normalize_rule_signature(sit, target="playbook_rule")
         for sit in extract_managed_rule_situations(playbook_md)
@@ -1112,7 +1118,7 @@ def _sync_manual_playbook_deletions(
             continue
         sit = str(r["situation"]).strip()
         sig = str(r.get("signature") or normalize_rule_signature(sit, target="playbook_rule"))
-        should_check = has_managed_block or r.get("source") == "dreaming"
+        should_check = has_managed_block or r.get("source") == "proposals"
         if should_check and sig not in managed_sigs:
             newly_tombstoned.add(sig)
             _append_tombstone(
@@ -1171,9 +1177,9 @@ def _merge_contact_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]
     return out
 
 
-# ---- 核心状态机：start_dream_run / execute_dream_run / run_dream ----
+# ---- 核心状态机：start_proposal_run / execute_proposal_run / run_proposals ----
 
-def start_dream_run(
+def start_proposal_run(
     store: Store,
     ws: Workspace,
     persona_id: str,
@@ -1184,31 +1190,31 @@ def start_dream_run(
     target: llm.Target | None = None,
     config: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], llm.Target | None]:
-    """校验人格/模型/并发并同步创建 queued 状态 dream_run（供异步 HTTP 202 与同步执行复用）。"""
+    """校验人格/模型/并发并同步创建 queued 状态 proposal_run（供异步 HTTP 202 与同步执行复用）。"""
     personas = Personas(ws.root)
     try:
         persona = personas.get(persona_id, version, full=True)
     except ValueError as e:
-        raise DreamValidationError(str(e)) from None
+        raise ProposalValidationError(str(e)) from None
     if persona is None:
-        raise DreamNotFoundError(f"人格不存在：{persona_id}")
+        raise ProposalNotFoundError(f"人格不存在：{persona_id}")
     base_version = str(persona["version"])
 
     resolved_target = target
     if llm_fn is None and resolved_target is None:
         secrets_file = (config or {}).get("secrets_path")
-        settings = DreamSettings(ws.root, secrets_file)
+        settings = ProposalSettings(ws.root, secrets_file)
         _, resolved_target = settings.resolve(llm.Models(ws.root, secrets_file))
     if llm_fn is None and (resolved_target is None or not resolved_target.usable):
-        raise DreamModelUnavailableError("反思模型未配置或不可用，请在模型服务中配置反思模型")
+        raise ProposalModelUnavailableError("提议模型未配置或不可用，请在模型服务中配置提议模型")
 
     with _active_lock:
-        if persona_id in _active_personas or store.has_active_dream_run(persona_id):
-            raise DreamBusyError(f"人格 {persona_id} 正在运行 Dreaming，请等待当前任务完成")
+        if persona_id in _active_personas or store.has_active_proposal_run(persona_id):
+            raise ProposalBusyError(f"人格 {persona_id} 正在运行 提议，请等待当前任务完成")
         _active_personas.add(persona_id)
 
     try:
-        run = store.create_dream_run(
+        run = store.create_proposal_run(
             persona_id,
             base_version,
             trigger=trigger,
@@ -1221,11 +1227,11 @@ def start_dream_run(
             _active_personas.discard(persona_id)
         raise
 
-    store.publish({"type": "dream", "persona_id": persona_id, "run_id": run["id"], "status": "queued"})
+    store.publish({"type": "proposal", "persona_id": persona_id, "run_id": run["id"], "status": "queued"})
     return run, resolved_target
 
 
-def execute_dream_run(
+def execute_proposal_run(
     store: Store,
     ws: Workspace,
     run_id: int,
@@ -1236,10 +1242,10 @@ def execute_dream_run(
     target: llm.Target | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """执行已创建的 Dreaming run（状态机：queued → attributing → merging → done | no_change | failed）。"""
-    run = store.get_dream_run(run_id)
+    """执行已创建的 提议run（状态机：queued → attributing → merging → done | no_change | failed）。"""
+    run = store.get_proposal_run(run_id)
     if run is None:
-        raise DreamNotFoundError(f"Dreaming 运行记录不存在：{run_id}")
+        raise ProposalNotFoundError(f"提议运行记录不存在：{run_id}")
     persona_id = str(run["persona_id"])
     base_version = str(run["base_version"])
     real_now = time.time()
@@ -1251,7 +1257,7 @@ def execute_dream_run(
         leased = store.lease_pending_annotations(persona_id, run_id)
         leased_ids = [int(a["id"]) for a in leased]
         if not leased:
-            finished = store.update_dream_run(
+            finished = store.update_proposal_run(
                 run_id,
                 status="no_change",
                 annotation_ids=[],
@@ -1263,16 +1269,16 @@ def execute_dream_run(
                 items_snapshot=[],
                 finished_at=time.time(),
             )
-            store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "no_change"})
+            store.publish({"type": "proposal", "persona_id": persona_id, "run_id": run_id, "status": "no_change"})
             return finished
 
-        store.update_dream_run(run_id, status="attributing", annotation_ids=leased_ids)
-        store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "attributing"})
+        store.update_proposal_run(run_id, status="attributing", annotation_ids=leased_ids)
+        store.publish({"type": "proposal", "persona_id": persona_id, "run_id": run_id, "status": "attributing"})
 
         personas = Personas(ws.root)
         persona = personas.get(persona_id, base_version, full=True)
         if persona is None:
-            raise DreamNotFoundError(f"人格不存在：{persona_id}")
+            raise ProposalNotFoundError(f"人格不存在：{persona_id}")
         cur_persona_md = str(persona.get("persona") or "")
         cur_playbook_md = str(persona.get("playbook") or "")
         speaking_bullets = extract_persona_speaking_bullets(cur_persona_md)
@@ -1335,8 +1341,8 @@ def execute_dream_run(
                 attributions[aid] = {**attribution_lists[aid][0], "more": attribution_lists[aid][1:]}
 
         # ---- Stage 2：合并、跨骑手独立计数、墓碑去重、线索池维护 ----
-        store.update_dream_run(run_id, status="merging")
-        store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "merging"})
+        store.update_proposal_run(run_id, status="merging")
+        store.publish({"type": "proposal", "persona_id": persona_id, "run_id": run_id, "status": "merging"})
 
         active_rules, newly_tombstoned = _sync_manual_playbook_deletions(
             personas, persona_id, base_version, cur_playbook_md, raw_rules, now_ts,
@@ -1346,7 +1352,7 @@ def execute_dream_run(
         tombstone_sigs.update(newly_tombstoned)
         rejected_proposals: list[dict[str, Any]] = []
         rejected_ids_by_sig: dict[str, list[int]] = {}
-        for prev_prop in store.list_dream_proposals(persona_id=persona_id, limit=1000):
+        for prev_prop in store.list_proposals(persona_id=persona_id, limit=1000):
             if prev_prop["status"] in ("rejected", "reverted"):
                 tombstone_sigs.add(prev_prop["signature"])
                 rejected_proposals.append(prev_prop)
@@ -1363,9 +1369,9 @@ def execute_dream_run(
             ids = sorted({int(x) for x in (rejected or []) if x})
             if rejected:
                 data = {**data, "payload": {**(data.get("payload") or {}), "previously_rejected": ids or True}}
-            return store.create_dream_proposal(data)
+            return store.create_proposal(data)
 
-        open_proposals = store.list_dream_proposals(persona_id=persona_id, status="open", limit=500)
+        open_proposals = store.list_proposals(persona_id=persona_id, status="open", limit=500)
         open_sigs = {p["signature"] for p in open_proposals}
         open_new_playbook_count = sum(
             1 for p in open_proposals
@@ -1645,7 +1651,7 @@ def execute_dream_run(
         for distinct_cnt, _, latest_ts, grp in eligible_playbook:
             sig = grp["signature"]
             is_update = grp["prev_rule"] is not None
-            over_run_cap = pb_proposed_count >= MAX_RULES_PER_DREAM_RUN
+            over_run_cap = pb_proposed_count >= MAX_RULES_PER_PROPOSAL_RUN
             over_total_cap = (not is_update) and (pb_new_projected >= MAX_PLAYBOOK_RULES)
             if over_run_cap or over_total_cap:
                 playbook_clues[sig] = {
@@ -2024,7 +2030,7 @@ def execute_dream_run(
             example_id = f"ex-{uuid.uuid4().hex[:10]}"
             example_row = {
                 "id": example_id,
-                "source": "dreaming",
+                "source": "proposals",
                 "annotation_id": aid,
                 "sample_sha": sample_sha,
                 "situation": sit_label,
@@ -2115,7 +2121,7 @@ def execute_dream_run(
                 "target": "example",
                 "target_ref": "examples.jsonl",
                 "title": f"新增示范样本：{user_q[:28]}",
-                "rationale": f"人工亲自发出的回复（{sit_label}）" + (f"：{lab['action']}" if lab.get("action") else ""),
+                "rationale": "人工亲自发出的回复",
                 "base_sha": None,
                 "before_text": "",
                 "after_text": reply,
@@ -2164,7 +2170,7 @@ def execute_dream_run(
         for ann in leased:
             aid = int(ann["id"])
             status_val = ann_final_status.get(aid, "unattributable")
-            store.set_annotation_dream(
+            store.set_annotation_proposal(
                 aid,
                 status_val,
                 attributions[aid],
@@ -2174,7 +2180,7 @@ def execute_dream_run(
             items_snapshot.append(
                 _format_run_item(
                     ann,
-                    dream_status=status_val,
+                    proposal_status=status_val,
                     raw_attr=attributions.get(aid),
                     proposal_ids=ann_to_proposals.get(aid, []),
                 )
@@ -2193,35 +2199,35 @@ def execute_dream_run(
             "boss_alerts": sum(1 for p in created_proposals if p["boss_notified"]),
         }
         final_status = "done" if created_proposals else "no_change"
-        finished = store.update_dream_run(
+        finished = store.update_proposal_run(
             run_id,
             status=final_status,
             counts=counts,
             items_snapshot=items_snapshot,
             finished_at=time.time(),
         )
-        store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": final_status})
+        store.publish({"type": "proposal", "persona_id": persona_id, "run_id": run_id, "status": final_status})
         return finished
     except Exception as exc:
-        log.exception("Dreaming 运行失败（persona_id=%s, run_id=%s）", persona_id, run_id)
+        log.exception("提议运行失败（persona_id=%s, run_id=%s）", persona_id, run_id)
         try:
             store.release_leased_annotations(run_id)
         except Exception:
-            log.warning("释放 Dreaming 租约失败（run_id=%s）", run_id, exc_info=True)
-        failed = store.update_dream_run(
+            log.warning("释放 提议租约失败（run_id=%s）", run_id, exc_info=True)
+        failed = store.update_proposal_run(
             run_id,
             status="failed",
             error=f"{type(exc).__name__}: {exc}",
             finished_at=time.time(),
         )
-        store.publish({"type": "dream", "persona_id": persona_id, "run_id": run_id, "status": "failed"})
+        store.publish({"type": "proposal", "persona_id": persona_id, "run_id": run_id, "status": "failed"})
         return failed
     finally:
         with _active_lock:
             _active_personas.discard(persona_id)
 
 
-def run_dream(
+def run_proposals(
     store: Store,
     ws: Workspace,
     persona_id: str,
@@ -2235,8 +2241,8 @@ def run_dream(
     config: dict[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """同步运行一次完整 Dreaming 归因流程，返回最终 dream_run 记录。"""
-    run, resolved_target = start_dream_run(
+    """同步运行一次完整 提议归因流程，返回最终 proposal_run 记录。"""
+    run, resolved_target = start_proposal_run(
         store,
         ws,
         persona_id,
@@ -2246,10 +2252,10 @@ def run_dream(
         target=target,
         config=config,
     )
-    return execute_dream_run(store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, label_fn=label_fn, target=resolved_target, now=now)
+    return execute_proposal_run(store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, label_fn=label_fn, target=resolved_target, now=now)
 
 
-# ---- 提案审阅操作：接受 / 忽略 / 单条精准撤回 / 一键全部接受 ----
+# ---- 提议审阅操作：接受 / 忽略 / 单条精准撤回 / 一键全部接受 ----
 
 def accept_proposal(
     store: Store,
@@ -2258,13 +2264,13 @@ def accept_proposal(
     *,
     note: str = "",
 ) -> dict[str, Any]:
-    """接受一条 open 提案：直接写入当前目标版本/文件立刻生效，保留记录并落盘结构化 applied_patch。"""
+    """接受一条 open 提议：直接写入当前目标版本/文件立刻生效，保留记录并落盘结构化 applied_patch。"""
     with _apply_lock:
-        prop = store.get_dream_proposal(proposal_id)
+        prop = store.get_proposal(proposal_id)
         if prop is None:
-            raise DreamNotFoundError(f"提案不存在：{proposal_id}")
+            raise ProposalNotFoundError(f"提议不存在：{proposal_id}")
         if prop["status"] != "open":
-            raise DreamConflictError(f"提案当前状态为 {prop['status']}，仅待审阅（open）提案可接受")
+            raise ProposalConflictError(f"提议当前状态为 {prop['status']}，仅待审阅（open）提议可接受")
 
         pid = prop["persona_id"]
         ver = prop["persona_version"]
@@ -2280,7 +2286,7 @@ def accept_proposal(
         if target == "persona_style":
             persona = personas.get(pid, ver, full=True)
             if persona is None:
-                raise DreamNotFoundError(f"人格不存在：{pid}")
+                raise ProposalNotFoundError(f"人格不存在：{pid}")
             cur_md = str(persona.get("persona") or "")
             cur_sha = _text_sha(cur_md)
             before_section = extract_persona_speaking_section(cur_md)
@@ -2290,9 +2296,9 @@ def accept_proposal(
             # 每条提议只增/换一条规律，基于接受时的最新 persona.md 应用，同批多条可依次接受；
             # 仅当这条规律已在文件里（人工或其他提议已写入）时判为过期，避免重复写入。
             if habit in cur_bullets:
-                store.update_dream_proposal(proposal_id, status="stale")
-                store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                raise DreamConflictError("persona.md 已包含这条说话规律，该提案已过期（stale）")
+                store.update_proposal(proposal_id, status="stale")
+                store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                raise ProposalConflictError("persona.md 已包含这条说话规律，该提议已过期（stale）")
             if replace_old and replace_old in cur_bullets:
                 added_bullets: list[str] = []
                 replaced_bullets = [{"old": replace_old, "new": habit}]
@@ -2320,7 +2326,7 @@ def accept_proposal(
         elif target == "playbook_rule":
             persona = personas.get(pid, ver, full=True)
             if persona is None:
-                raise DreamNotFoundError(f"人格不存在：{pid}")
+                raise ProposalNotFoundError(f"人格不存在：{pid}")
             cur_pb = str(persona.get("playbook") or "")
             raw_rules = personas.read_json(pid, ver, "playbook_rules.json", default=[])
             raw_rules = [r for r in raw_rules if isinstance(r, dict)] if isinstance(raw_rules, list) else []
@@ -2351,14 +2357,14 @@ def accept_proposal(
                     "action": act,
                     "count": max(int(prev_rule.get("count", 2) or 2), int(payload.get("count", 2) or 2)),
                     "signature": sig,
-                    "source": "dreaming",
+                    "source": "proposals",
                     "proposal_id": proposal_id,
                     "updated_at": now,
                 }
                 rules[existing_idx] = new_rule
             else:
                 if len(rules) >= MAX_PLAYBOOK_RULES:
-                    raise DreamConflictError(f"当前版本接待规则已达上限 {MAX_PLAYBOOK_RULES} 条，无法继续新增")
+                    raise ProposalConflictError(f"当前版本接待规则已达上限 {MAX_PLAYBOOK_RULES} 条，无法继续新增")
                 prev_rule = None
                 rule_id = f"rule-{uuid.uuid4().hex[:10]}"
                 new_rule = {
@@ -2367,7 +2373,7 @@ def accept_proposal(
                     "action": act,
                     "count": max(1, int(payload.get("count", 2) or 2)),
                     "signature": sig,
-                    "source": "dreaming",
+                    "source": "proposals",
                     "proposal_id": proposal_id,
                     "created_at": now,
                 }
@@ -2388,12 +2394,12 @@ def accept_proposal(
         elif target == "example":
             persona = personas.get(pid, ver, full=True)
             if persona is None:
-                raise DreamNotFoundError(f"人格不存在：{pid}")
+                raise ProposalNotFoundError(f"人格不存在：{pid}")
             examples = personas.read_examples(pid, ver)
             row = dict(payload.get("example") or {})
             sample_sha = str(row.get("sample_sha") or payload.get("sample_sha") or "")
             if sample_sha and any(str(r.get("sample_sha") or "") == sample_sha for r in examples):
-                raise DreamConflictError("该示范样本已存在于 examples.jsonl 中")
+                raise ProposalConflictError("该示范样本已存在于 examples.jsonl 中")
             example_id = str(row.get("id") or payload.get("example_id") or f"ex-{uuid.uuid4().hex[:10]}")
             row["id"] = example_id
             row["proposal_id"] = proposal_id
@@ -2415,13 +2421,13 @@ def accept_proposal(
             try:
                 spath = ws.skill_path(sid)
             except ValueError as e:
-                raise DreamConflictError(str(e)) from None
+                raise ProposalConflictError(str(e)) from None
 
             if action == "create":
                 if spath.exists():
-                    store.update_dream_proposal(proposal_id, status="stale")
-                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                    raise DreamConflictError(f"技能 {sid} 已存在，该新建提案已过期（stale）")
+                    store.update_proposal(proposal_id, status="stale")
+                    store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise ProposalConflictError(f"技能 {sid} 已存在，该新建提议已过期（stale）")
                 ws.create_skill(sid, {
                     "name": payload.get("name") or sid,
                     "description": payload.get("description") or "",
@@ -2441,15 +2447,15 @@ def accept_proposal(
                 }
             else:
                 if not spath.is_file():
-                    store.update_dream_proposal(proposal_id, status="stale")
-                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                    raise DreamConflictError(f"技能 {sid} 不存在，该提案已过期（stale）")
+                    store.update_proposal(proposal_id, status="stale")
+                    store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise ProposalConflictError(f"技能 {sid} 不存在，该提议已过期（stale）")
                 cur_raw = spath.read_text(encoding="utf-8")
                 cur_sha = _text_sha(cur_raw)
                 if prop.get("base_sha") and cur_sha != prop["base_sha"]:
-                    store.update_dream_proposal(proposal_id, status="stale")
-                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                    raise DreamConflictError(f"技能 {sid} 已被修改，该提案已过期（stale）")
+                    store.update_proposal(proposal_id, status="stale")
+                    store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise ProposalConflictError(f"技能 {sid} 已被修改，该提议已过期（stale）")
                 mode = str(payload.get("mode") or "snippet")
                 before_text = str(prop.get("before_text") or payload.get("before_text") or "")
                 after_text = str(prop.get("after_text") or payload.get("after_text") or "")
@@ -2493,22 +2499,22 @@ def accept_proposal(
             else:
                 try:
                     norm_rel, wpath = _safe_wiki_path(ws, wiki_rel)
-                except DreamValidationError as e:
-                    raise DreamConflictError(str(e)) from None
+                except ProposalValidationError as e:
+                    raise ProposalConflictError(str(e)) from None
                 if not wpath.is_file():
-                    store.update_dream_proposal(proposal_id, status="stale")
-                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                    raise DreamConflictError(f"Wiki 文档 {norm_rel} 不存在，该提案已过期（stale）")
+                    store.update_proposal(proposal_id, status="stale")
+                    store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise ProposalConflictError(f"Wiki 文档 {norm_rel} 不存在，该提议已过期（stale）")
                 cur_raw = wpath.read_text(encoding="utf-8")
                 cur_sha = _text_sha(cur_raw)
                 if prop.get("base_sha") and cur_sha != prop["base_sha"]:
-                    store.update_dream_proposal(proposal_id, status="stale")
-                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                    raise DreamConflictError(f"Wiki 文档 {norm_rel} 已被修改，该提案已过期（stale）")
+                    store.update_proposal(proposal_id, status="stale")
+                    store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise ProposalConflictError(f"Wiki 文档 {norm_rel} 已被修改，该提议已过期（stale）")
                 if cur_raw.count(before_text) != 1:
-                    store.update_dream_proposal(proposal_id, status="stale")
-                    store.publish({"type": "dream", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                    raise DreamConflictError(f"Wiki 文档 {norm_rel} 中无法唯一匹配待替换片段，该提案已过期（stale）")
+                    store.update_proposal(proposal_id, status="stale")
+                    store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
+                    raise ProposalConflictError(f"Wiki 文档 {norm_rel} 中无法唯一匹配待替换片段，该提议已过期（stale）")
                 new_raw = cur_raw.replace(before_text, after_text, 1)
                 _atomic_write_text(wpath, new_raw)
                 applied_ref = f"wiki/{norm_rel}"
@@ -2523,9 +2529,9 @@ def accept_proposal(
             sse_events.append({"type": "boss_alert", "proposal_id": proposal_id, "persona_id": pid})
 
         else:
-            raise DreamConflictError(f"不支持的提案目标类型：{target}")
+            raise ProposalConflictError(f"不支持的提议目标类型：{target}")
 
-        updated = store.update_dream_proposal(
+        updated = store.update_proposal(
             proposal_id,
             status="accepted",
             decided_at=now,
@@ -2537,7 +2543,7 @@ def accept_proposal(
         for ev in sse_events:
             store.publish(ev)
         store.publish({
-            "type": "dream",
+            "type": "proposal",
             "persona_id": pid,
             "run_id": prop["run_id"],
             "proposal_id": proposal_id,
@@ -2553,13 +2559,13 @@ def revert_proposal(
     *,
     note: str = "",
 ) -> dict[str, Any]:
-    """Git 式单条精准撤回已接受提案：不破坏后续其它提案改动；冲突时抛 DreamConflictError（409）。"""
+    """Git 式单条精准撤回已接受提议：不破坏后续其它提议改动；冲突时抛 ProposalConflictError（409）。"""
     with _apply_lock:
-        prop = store.get_dream_proposal(proposal_id)
+        prop = store.get_proposal(proposal_id)
         if prop is None:
-            raise DreamNotFoundError(f"提案不存在：{proposal_id}")
+            raise ProposalNotFoundError(f"提议不存在：{proposal_id}")
         if prop["status"] != "accepted":
-            raise DreamConflictError(f"提案当前状态为 {prop['status']}，仅已接受（accepted）提案可撤回")
+            raise ProposalConflictError(f"提议当前状态为 {prop['status']}，仅已接受（accepted）提议可撤回")
 
         pid = prop["persona_id"]
         patch = prop.get("applied_patch") or {}
@@ -2572,7 +2578,7 @@ def revert_proposal(
         if target == "playbook_rule":
             persona = personas.get(pid, ver, full=True)
             if persona is None:
-                raise DreamNotFoundError(f"人格不存在：{pid}")
+                raise ProposalNotFoundError(f"人格不存在：{pid}")
             cur_pb = str(persona.get("playbook") or "")
             rules = personas.read_json(pid, ver, "playbook_rules.json", default=[])
             rules = [r for r in rules if isinstance(r, dict)] if isinstance(rules, list) else []
@@ -2588,10 +2594,10 @@ def revert_proposal(
                 None,
             )
             if idx is None:
-                raise DreamConflictError("目标规则已不在 playbook_rules.json 中，无法撤回")
+                raise ProposalConflictError("目标规则已不在 playbook_rules.json 中，无法撤回")
             applied_rule = patch.get("rule") or {}
             if applied_rule.get("action") and rules[idx].get("action") != applied_rule.get("action"):
-                raise DreamConflictError("该条规则已被后续修改，无法安全撤回")
+                raise ProposalConflictError("该条规则已被后续修改，无法安全撤回")
             prev_rule = patch.get("prev_rule")
             if isinstance(prev_rule, dict):
                 rules[idx] = prev_rule
@@ -2616,12 +2622,12 @@ def revert_proposal(
         elif target == "example":
             persona = personas.get(pid, ver, full=True)
             if persona is None:
-                raise DreamNotFoundError(f"人格不存在：{pid}")
+                raise ProposalNotFoundError(f"人格不存在：{pid}")
             examples = personas.read_examples(pid, ver)
             example_id = str(patch.get("example_id") or "")
             remaining = [r for r in examples if str(r.get("id") or "") != example_id]
             if len(remaining) == len(examples):
-                raise DreamConflictError("目标示范样本已不在 examples.jsonl 中，无法撤回")
+                raise ProposalConflictError("目标示范样本已不在 examples.jsonl 中，无法撤回")
             personas.write_examples(pid, ver, remaining)
             _append_tombstone(
                 personas,
@@ -2638,12 +2644,12 @@ def revert_proposal(
         elif target == "persona_style":
             persona = personas.get(pid, ver, full=True)
             if persona is None:
-                raise DreamNotFoundError(f"人格不存在：{pid}")
+                raise ProposalNotFoundError(f"人格不存在：{pid}")
             cur_md = str(persona.get("persona") or "")
             cur_sha = _text_sha(cur_md)
             if patch.get("after_sha") and cur_sha == patch["after_sha"]:
                 if not patch.get("had_section"):
-                    # 该提案是从零新建了「## 说话规律」段落，整段干净移回
+                    # 该提议是从零新建了「## 说话规律」段落，整段干净移回
                     after_section = str(patch.get("after_section") or "")
                     idx = cur_md.rfind(after_section) if after_section else -1
                     if idx != -1:
@@ -2668,7 +2674,7 @@ def revert_proposal(
                         cur_md, patch.get("added_bullets") or [], patch.get("replaced_bullets") or [],
                     )
                 except ValueError as e:
-                    raise DreamConflictError(f"persona.md 中的目标习惯已被手工改动，无法安全撤回：{e}") from None
+                    raise ProposalConflictError(f"persona.md 中的目标习惯已被手工改动，无法安全撤回：{e}") from None
             personas.save_version(pid, ver, {"persona": restored_md})
             _append_tombstone(
                 personas,
@@ -2690,17 +2696,17 @@ def revert_proposal(
                 try:
                     spath = ws.skill_path(sid)
                 except ValueError as e:
-                    raise DreamConflictError(str(e)) from None
+                    raise ProposalConflictError(str(e)) from None
                 if patch.get("created"):
                     if not spath.is_file():
-                        raise DreamConflictError(f"新建技能 {sid} 已不存在，无法撤回")
+                        raise ProposalConflictError(f"新建技能 {sid} 已不存在，无法撤回")
                     cur_sha = _text_sha(spath.read_text(encoding="utf-8"))
                     if patch.get("after_sha") and cur_sha != patch["after_sha"]:
-                        raise DreamConflictError(f"技能 {sid} 已被手工修改，无法安全删除撤回")
+                        raise ProposalConflictError(f"技能 {sid} 已被手工修改，无法安全删除撤回")
                     ws.delete_skill(sid)
                 else:
                     if not spath.is_file():
-                        raise DreamConflictError(f"技能 {sid} 已不存在，无法撤回")
+                        raise ProposalConflictError(f"技能 {sid} 已不存在，无法撤回")
                     cur_raw = spath.read_text(encoding="utf-8")
                     cur_sha = _text_sha(cur_raw)
                     before_text = str(patch.get("before_text") or "")
@@ -2711,11 +2717,11 @@ def revert_proposal(
                         elif after_text and after_text in cur_raw:
                             restored = cur_raw.replace(after_text, before_text, 1)
                         else:
-                            raise DreamConflictError(f"技能 {sid} 无法匹配撤回片段")
+                            raise ProposalConflictError(f"技能 {sid} 无法匹配撤回片段")
                     elif after_text and cur_raw.count(after_text) == 1:
                         restored = cur_raw.replace(after_text, before_text, 1)
                     else:
-                        raise DreamConflictError(f"技能 {sid} 已被手工修改，目标片段无法唯一匹配，拒绝盲目覆盖")
+                        raise ProposalConflictError(f"技能 {sid} 已被手工修改，目标片段无法唯一匹配，拒绝盲目覆盖")
                     _atomic_write_text(spath, restored)
                 sse_events.append({"type": "skill", "skill_id": sid})
 
@@ -2726,10 +2732,10 @@ def revert_proposal(
                 wiki_rel = str(patch.get("wiki_path") or prop.get("target_ref") or "").strip()
                 try:
                     _, wpath = _safe_wiki_path(ws, wiki_rel)
-                except DreamValidationError as e:
-                    raise DreamConflictError(str(e)) from None
+                except ProposalValidationError as e:
+                    raise ProposalConflictError(str(e)) from None
                 if not wpath.is_file():
-                    raise DreamConflictError(f"Wiki 文档 {wiki_rel} 已不存在，无法撤回")
+                    raise ProposalConflictError(f"Wiki 文档 {wiki_rel} 已不存在，无法撤回")
                 cur_raw = wpath.read_text(encoding="utf-8")
                 cur_sha = _text_sha(cur_raw)
                 before_text = str(patch.get("before_text") or "")
@@ -2740,13 +2746,13 @@ def revert_proposal(
                     restored = cur_raw.replace(after_text, before_text, 1)
                     _atomic_write_text(wpath, restored)
                 else:
-                    raise DreamConflictError(f"Wiki 文档 {wiki_rel} 已被手工修改，目标片段无法唯一匹配，拒绝盲目覆盖")
+                    raise ProposalConflictError(f"Wiki 文档 {wiki_rel} 已被手工修改，目标片段无法唯一匹配，拒绝盲目覆盖")
             sse_events.append({"type": "boss_alert", "proposal_id": proposal_id, "persona_id": pid})
 
         else:
-            raise DreamConflictError(f"不支持撤回的提案类型：{target}")
+            raise ProposalConflictError(f"不支持撤回的提议类型：{target}")
 
-        updated = store.update_dream_proposal(
+        updated = store.update_proposal(
             proposal_id,
             status="reverted",
             reverted_at=now,
@@ -2755,7 +2761,7 @@ def revert_proposal(
         for ev in sse_events:
             store.publish(ev)
         store.publish({
-            "type": "dream",
+            "type": "proposal",
             "persona_id": pid,
             "run_id": prop["run_id"],
             "proposal_id": proposal_id,
@@ -2771,13 +2777,13 @@ def reject_proposal(
     *,
     note: str = "",
 ) -> dict[str, Any]:
-    """忽略一条 open 提案；playbook_rule 同步写入 removed_rules.json 墓碑防止重复提出。"""
+    """忽略一条 open 提议；playbook_rule 同步写入 removed_rules.json 墓碑防止重复提出。"""
     with _apply_lock:
-        prop = store.get_dream_proposal(proposal_id)
+        prop = store.get_proposal(proposal_id)
         if prop is None:
-            raise DreamNotFoundError(f"提案不存在：{proposal_id}")
+            raise ProposalNotFoundError(f"提议不存在：{proposal_id}")
         if prop["status"] != "open":
-            raise DreamConflictError(f"提案当前状态为 {prop['status']}，仅待审阅（open）提案可忽略")
+            raise ProposalConflictError(f"提议当前状态为 {prop['status']}，仅待审阅（open）提议可忽略")
         now = time.time()
         if prop["target"] == "playbook_rule":
             personas = Personas(ws.root)
@@ -2792,14 +2798,14 @@ def reject_proposal(
                     reason="rejected",
                     now_ts=now,
                 )
-        updated = store.update_dream_proposal(
+        updated = store.update_proposal(
             proposal_id,
             status="rejected",
             decided_at=now,
             decision_note=str(note or ""),
         )
         store.publish({
-            "type": "dream",
+            "type": "proposal",
             "persona_id": prop["persona_id"],
             "run_id": prop["run_id"],
             "proposal_id": proposal_id,
@@ -2818,13 +2824,13 @@ def accept_all_proposals(
     include_sensitive: bool = False,
     note: str = "",
 ) -> dict[str, list[dict[str, Any]]]:
-    """一键全部接受指定栏目下的 open 提案：默认跳过涉钱敏感项与 G8 人工排查单。"""
+    """一键全部接受指定栏目下的 open 提议：默认跳过涉钱敏感项与 G8 人工排查单。"""
     if category not in VALID_CATEGORIES:
-        raise DreamValidationError(f"category 只能取：{' / '.join(VALID_CATEGORIES)}")
+        raise ProposalValidationError(f"category 只能取：{' / '.join(VALID_CATEGORIES)}")
     if Personas(ws.root).get(persona_id) is None:
-        raise DreamNotFoundError(f"人格不存在：{persona_id}")
+        raise ProposalNotFoundError(f"人格不存在：{persona_id}")
 
-    pending = store.list_dream_proposals(
+    pending = store.list_proposals(
         persona_id=persona_id,
         category=category,
         status="open",
@@ -2859,7 +2865,7 @@ def accept_all_proposals(
         try:
             res = accept_proposal(store, ws, prop["id"], note=note)
             accepted.append(res)
-        except (DreamConflictError, DreamValidationError, DreamNotFoundError, OSError, ValueError) as exc:
+        except (ProposalConflictError, ProposalValidationError, ProposalNotFoundError, OSError, ValueError) as exc:
             failed.append({
                 "proposal_id": prop["id"],
                 "title": prop["title"],
@@ -2875,7 +2881,7 @@ def accept_all_proposals(
 def _format_run_item(
     ann: dict[str, Any],
     *,
-    dream_status: str,
+    proposal_status: str,
     raw_attr: dict[str, Any] | None,
     proposal_ids: list[int],
 ) -> dict[str, Any]:
@@ -2912,24 +2918,24 @@ def _format_run_item(
         "edit_ratio": float(sample.get("edit_ratio") or 0.0),
         "tool_trace_count": len(sample.get("tool_trace") or []),
         "tool_feedback_count": len(sample.get("tool_feedback") or []),
-        "dream_status": dream_status,
+        "proposal_status": proposal_status,
         "attribution": attr,
         "proposal_ids": sorted(set(proposal_ids)),
     }
 
 
 def get_run_detail(store: Store, run_id: int) -> dict[str, Any]:
-    """返回 dream_run 详情 + 该次运行处理过的每一条标注的脱敏归因明细 items（优先使用冻结的 items_snapshot）。"""
-    run = store.get_dream_run(run_id)
+    """返回 proposal_run 详情 + 该次运行处理过的每一条标注的脱敏归因明细 items（优先使用冻结的 items_snapshot）。"""
+    run = store.get_proposal_run(run_id)
     if run is None:
-        raise DreamNotFoundError(f"Dreaming 运行记录不存在：{run_id}")
+        raise ProposalNotFoundError(f"提议运行记录不存在：{run_id}")
 
     snap = run.get("items_snapshot")
     if isinstance(snap, list):
         return {**run, "items": snap}
 
     anns = store.annotations_by_ids(run.get("annotation_ids") or [], include_deleted=True)
-    proposals = store.list_dream_proposals(run_id=run_id, limit=500, order="asc")
+    proposals = store.list_proposals(run_id=run_id, limit=500, order="asc")
     ann_to_proposals: dict[int, list[int]] = {}
     for prop in proposals:
         for aid in prop.get("source_annotation_ids") or []:
@@ -2938,7 +2944,7 @@ def get_run_detail(store: Store, run_id: int) -> dict[str, Any]:
     items = [
         _format_run_item(
             ann,
-            dream_status=ann["dream_status"],
+            proposal_status=ann["proposal_status"],
             raw_attr=ann.get("attribution"),
             proposal_ids=ann_to_proposals.get(int(ann["id"]), []),
         )
@@ -2982,7 +2988,7 @@ def list_boss_alerts(
     limit: int = 100,
 ) -> list[dict[str, Any]]:
     if status is not None and status not in ("open", "all"):
-        raise DreamValidationError("status 只能取：open / all")
+        raise ProposalValidationError("status 只能取：open / all")
     rows = store.list_boss_alerts(include_acked=include_acked, status=status, limit=limit)
     names = {p["id"]: p["name"] for p in Personas(ws.root).list()}
     return [format_boss_alert(r, names) for r in rows]
@@ -2991,7 +2997,7 @@ def list_boss_alerts(
 def ack_boss_alert(store: Store, ws: Workspace, proposal_id: int) -> dict[str, Any]:
     updated = store.ack_boss_alert(proposal_id)
     if updated is None:
-        raise DreamNotFoundError(f"Boss 告警不存在：{proposal_id}")
+        raise ProposalNotFoundError(f"Boss 告警不存在：{proposal_id}")
     store.publish({
         "type": "boss_alert",
         "proposal_id": proposal_id,
@@ -3011,22 +3017,22 @@ __all__ = [
     "VALID_PROPOSAL_STATUSES",
     "VALID_REASON_CODES",
     "VALID_TARGETS",
-    "DreamBusyError",
-    "DreamConflictError",
-    "DreamError",
-    "DreamModelUnavailableError",
-    "DreamNotFoundError",
-    "DreamSettings",
-    "DreamValidationError",
+    "ProposalBusyError",
+    "ProposalConflictError",
+    "ProposalError",
+    "ProposalModelUnavailableError",
+    "ProposalNotFoundError",
+    "ProposalSettings",
+    "ProposalValidationError",
     "accept_all_proposals",
     "accept_proposal",
     "ack_boss_alert",
-    "execute_dream_run",
+    "execute_proposal_run",
     "format_boss_alert",
     "get_run_detail",
     "list_boss_alerts",
     "reject_proposal",
     "revert_proposal",
-    "run_dream",
-    "start_dream_run",
+    "run_proposals",
+    "start_proposal_run",
 ]

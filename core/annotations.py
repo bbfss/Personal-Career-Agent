@@ -1146,7 +1146,7 @@ def record_draft_edit(
     root = chain[0]
     is_retry_chain = len(chain) >= 2
 
-    # 期间有新骑手消息进来则上下文已变，严禁作为 DPO 偏好对（但显式批注/改稿仍可保留为 stale 复盘/Dreaming 记录）
+    # 期间有新骑手消息进来则上下文已变，严禁作为 DPO 偏好对（但显式批注/改稿仍可保留为 stale 复盘/提议记录）
     stale = store.latest_customer_message_id(contact_id) != root.get("last_customer_id")
     if stale and not allow_comment_only:
         return None
@@ -1353,7 +1353,7 @@ def record_draft_discard(
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """丢弃待审批方案时若人工填写了原因或此前有过拒稿重试，生成仅批注 draft_edit 记录供 Dreaming 归因（完整保留谱系反馈）。"""
+    """丢弃待审批方案时若人工填写了原因或此前有过拒稿重试，生成仅批注 draft_edit 记录供 提议归因（完整保留谱系反馈）。"""
     chain = [d for d in (lineage or [draft]) if isinstance(d, dict)] or [draft]
     root = chain[0]
     prior_reason_lines, norm_tool_feedback, _ = _collect_lineage_feedback(chain)
@@ -1514,7 +1514,7 @@ def update_annotation_feedback(
     redact_allow: Iterable[str] = (),
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """复盘编辑已有标注（含实时审批 draft_edit 的批注、工具标错与改写定稿），重新脱敏并重置 Dreaming 状态。"""
+    """复盘编辑已有标注（含实时审批 draft_edit 的批注、工具标错与改写定稿），重新脱敏并重置 提议状态。"""
     existing = store.annotation(annotation_id)
     if existing is None:
         raise AnnotationNotFoundError(f"标注不存在：{annotation_id}")
