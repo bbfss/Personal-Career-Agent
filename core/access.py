@@ -24,6 +24,8 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from starlette._utils import get_route_path
 
+from . import p3_types as protocol
+
 SESSION_TTL = 30 * 86400
 MEDIA_TTL = 3600
 Scope = Literal["read", "operate"]
@@ -77,9 +79,33 @@ class DeviceAccess:
             else:
                 self.device_id, raw = row
                 key = Ed25519PrivateKey.from_private_bytes(raw)
+            self._identity = key
+            db.execute("CREATE TABLE IF NOT EXISTS tunnel_sessions (pub TEXT PRIMARY KEY, sid TEXT UNIQUE REFERENCES sessions(id) ON DELETE CASCADE)")
             self.public_key = base64.b64encode(key.public_key().public_bytes_raw()).decode()
             # 媒体票据的 HMAC 密钥：由设备私钥派生，重启后不变，私钥本身不外流
             self._media_key = hashlib.sha256(b"pca-media:" + key.private_bytes_raw()).digest()
+
+    def sign_protocol(self, message: bytes) -> bytes:
+        return self._identity.sign(message)
+
+    def session_for_key(self, public_key: str, label: str, level: str) -> str:
+        if level not in {"operate", "read"}:
+            raise ValueError("Invalid level")
+        with self.transaction() as db:
+            row = db.execute("SELECT sid FROM tunnel_sessions WHERE pub=?", (public_key,)).fetchone()
+            now = time()
+            if row:
+                db.execute("UPDATE sessions SET used=?, level=? WHERE id=?", (now, level, row[0]))
+                return row[0]
+            sid = str(uuid.uuid4())
+            db.execute("INSERT INTO sessions VALUES (?,NULL,?,?,?,?)", (sid, label, level, now, now))
+            db.execute("INSERT INTO tunnel_sessions VALUES (?,?)", (public_key, sid))
+            return sid
+
+    def revoke_for_key(self, public_key: str) -> list[str]:
+        with self.transaction() as db:
+            return [r[0] for r in db.execute("DELETE FROM sessions WHERE id IN "
+                    "(SELECT sid FROM tunnel_sessions WHERE pub=?) RETURNING id", (public_key,))]
 
     @contextmanager
     def transaction(self, *, write=True):
@@ -189,6 +215,8 @@ class DeviceAccess:
 
 
 def direct_loopback(request: Request) -> bool:
+    if "pca.remote" in request.scope.get("extensions", {}):
+        return False
     if not request.client or "forwarded" in request.headers or "x-forwarded-for" in request.headers:
         return False
     try:
@@ -205,9 +233,53 @@ def is_media_path(path: str) -> bool:
     )
 
 
+def tunnel_forbidden(path):
+    path = path.rstrip("/")
+    return (any(path == prefix or path.startswith(prefix + "/")
+                for prefix in ("/api/peers", "/api/account", "/api/fleet", "/api/tunnel"))
+            or path.startswith("/api/auth/pair") or path == OAUTH_CALLBACK
+            or re.fullmatch(r"/api/channels/[^/]+/webhook", path) is not None)
+
+
 def authorize(request: Request):
     path = get_route_path(request.scope)
     method = request.method
+    state = request.app.state.pca
+    access = state.access
+    targets = request.headers.getlist("x-target-device-id") + request.query_params.getlist("target_device")
+    if "pca.remote" in request.scope.get("extensions", {}):
+        ctx = request.scope["extensions"]["pca.remote"]
+        if not isinstance(ctx, protocol.RemoteTunnelContext):
+            raise unauthorized()
+        if ctx.target_device_id != access.device_id or any(t != access.device_id for t in targets):
+            raise HTTPException(421, "目标设备身份不匹配")
+        if not path.startswith("/api/") or tunnel_forbidden(path):
+            raise HTTPException(403, "Local management route")
+        with access.transaction(write=False) as db:
+            valid = db.execute("SELECT 1 FROM tunnel_sessions JOIN sessions ON sid=id "
+                               "WHERE pub=? AND sid=? AND level=? AND used>?",
+                               (ctx.client_public_key, ctx.session_id, ctx.level, time()-SESSION_TTL)).fetchone()
+        if (not valid or ctx.client_fp != protocol.endpoint_fp_hex(protocol.b64d(ctx.client_public_key))
+                or state.fleet.metadata().get("account_id") != ctx.account_id
+                or state.fleet.member_scope_for_device(ctx.client_public_key, access.device_id) != ctx.level):
+            raise unauthorized()
+        if ctx.level != "operate" and method not in {"GET", "HEAD"}:
+            raise HTTPException(403, "需要 operate 权限")
+        request.state.session_id, request.state.level = ctx.session_id, ctx.level
+        return
+    if path.startswith("/api/peers/"):
+        if "authorization" in request.headers or not getattr(request.state, "trusted_origin", False):
+            raise HTTPException(403, "Local proxy only")
+        if not direct_loopback(request):
+            raise unauthorized()
+        if any(t != path.split("/")[3] for t in targets):
+            raise HTTPException(421, "目标设备身份不匹配")
+        request.state.session_id, request.state.level = None, "operate"
+        return
+    if method == "GET" and path == "/api/account/callback":
+        if not direct_loopback(request):
+            raise unauthorized()
+        return
     if not (path == "/api" or path.startswith("/api/")):
         return
     if (method, path) in {("GET", "/api/env/info"), ("POST", "/api/auth/pair")}:
@@ -215,7 +287,6 @@ def authorize(request: Request):
     # 渠道平台回调带不了我们的 Bearer，靠平台签名鉴权，由渠道驱动在 handle_webhook 里验签。
     if re.fullmatch(r"/api/channels/[^/]+/webhook", path):
         return
-    access = request.app.state.pca.access
     # 客户端声明期望的目标设备 ID 时，先核验再鉴权与放行：覆盖请求头（API）与查询参数（下载、SSE），避免回环换机瞬间请求误落到新设备。
     target_device = request.headers.get("x-target-device-id") or request.query_params.get("target_device")
     if target_device and target_device != access.device_id:
@@ -236,6 +307,8 @@ def authorize(request: Request):
     request.state.session_id = sid
     request.state.level = level
     mutating = method not in {"GET", "HEAD"} or path == OAUTH_CALLBACK
+    if path.startswith(("/api/account/", "/api/fleet/")) and level != "operate":
+        raise HTTPException(403, "需要 operate 权限")
     if mutating and not ticket_route and level != "operate":
         raise HTTPException(403, "需要 operate 权限")
 

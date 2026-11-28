@@ -1,0 +1,1171 @@
+"""Fleet account connector and authenticated in-process HTTP transport."""
+
+import argparse
+import asyncio
+import copy
+import hashlib
+import hmac
+import json
+import logging
+import os
+import platform
+import random
+import re
+import secrets
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from contextlib import closing, suppress
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import quote, unquote, urlencode, urlsplit
+
+import anyio
+import httpx
+import websockets
+from fastapi import APIRouter, HTTPException, Request, WebSocket
+from starlette.responses import HTMLResponse, StreamingResponse
+from starlette.websockets import WebSocketDisconnect
+
+from . import p3_types as p
+from .access import DeviceAccess, lan_addresses, tunnel_forbidden
+from .fleet import (
+    FleetStore,
+    build_enroll_qr,
+    compute_vps_join_mac,
+    verify_enroll_code,
+    verify_enroll_qr,
+)
+from .mux import MuxConnection
+from .securechannel import InitiatorHandshake, ResponderHandshake
+
+router = APIRouter()
+DEFAULT_CP = "https://careeragent.bbfss.net"
+REQUESTS = "/api/cp/fleet/requests"
+LOG = "/api/cp/fleet/log"
+METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+STRIP = set(
+    "connection keep-alive proxy-authenticate proxy-authorization te trailer transfer-encoding upgrade host forwarded authorization cookie proxy-connection".split()
+)
+
+
+def headers(pairs):
+    result = []
+    strip = STRIP.copy()
+    for k, v in pairs:
+        if k.lower() == "connection":
+            strip.update(s.strip().lower() for s in v.split(","))
+    for k, v in pairs:
+        k = k.lower()
+        if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9a-z-]+", k) or re.search(r"[\x00-\x08\x0a-\x1f\x7f]", v):
+            raise ValueError("Invalid HTTP header")
+        if k not in strip and not k.startswith("x-forwarded-"):
+            result.append((k.encode("ascii"), v.encode("latin1")))
+    return result
+
+
+async def dispatch(app, ctx, stream, meta):
+    try:
+        raw = meta["path"]
+        path = unquote(raw, errors="strict")
+        query = meta.get("query", "").encode("ascii")
+        method = meta["method"]
+        if (
+            method not in METHODS
+            or not raw.startswith("/api/")
+            or not path.startswith("/api/")
+            or re.search(r"[\\?#%\x00-\x1f\x7f]", path)
+            or "//" in path
+            or set(path.split("/")) & {".", ".."}
+            or re.search(rb"[\x00-\x1f\x7f]", query)
+        ):
+            raise ValueError("Invalid request target")
+        if tunnel_forbidden(path):
+            await stream.frame(p.MUX_HEADERS, b'{"status":403,"headers":[]}')
+            await stream.frame(p.MUX_END)
+            return
+        scope = dict(
+            type="http",
+            asgi={"version": "3.0", "spec_version": "2.3"},
+            http_version="1.1",
+            method=method,
+            scheme="http",
+            path=path,
+            raw_path=raw.encode(),
+            root_path="",
+            query_string=query,
+            headers=headers(meta["headers"]),
+            client=None,
+            server=("tunnel", 80),
+            extensions={"pca.remote": ctx},
+        )
+    except (ValueError, TypeError, AttributeError, KeyError):
+        await stream.frame(p.MUX_HEADERS, b'{"status":400,"headers":[]}')
+        await stream.frame(p.MUX_END)
+        return
+
+    async def receive():
+        try:
+            data = await stream.read()
+        except ConnectionError:
+            return {"type": "http.disconnect"}
+        return {"type": "http.request", "body": data or b"", "more_body": data is not None}
+
+    async def send(msg):
+        if msg["type"] == "http.response.start":
+            pairs = [[k.decode("latin1"), v.decode("latin1")] for k, v in msg["headers"]]
+            await stream.frame(p.MUX_HEADERS, p.jcs_bytes(dict(status=msg["status"], headers=pairs)))
+        elif msg["type"] == "http.response.body":
+            await stream.write(msg.get("body", b""))
+            if msg.get("more_body"):
+                await stream.writable()
+            else:
+                await stream.frame(p.MUX_END)
+
+    await app(scope, receive, send)
+
+
+class ManagedFleet(FleetStore):
+    on_remove = None
+
+    def verify_and_append(self, entries):
+        entries = list(entries)
+        result = super().verify_and_append(entries)
+        for e in entries:
+            if e["op"] == "remove" and self.on_remove:
+                self.on_remove(e["subject"]["public_key"])
+        return result
+
+    def members(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            return [
+                dict(
+                    public_key=r["pub"],
+                    device_id=r["device_id"],
+                    scopes=json.loads(r["scopes"]),
+                    targets=json.loads(r["targets"]),
+                )
+                for r in db.execute("SELECT * FROM fleet_members")
+            ]
+
+
+def fingerprint(pub):
+    return p.endpoint_fp_hex(p.b64d(pub))
+
+
+class Link:
+    def __init__(self, channel, transmit, dispatch_request=None, shutdown=None):
+        self.channel, self.shutdown = channel, shutdown
+
+        async def send(raw):
+            await transmit(channel.encrypt(raw))
+
+        self.mux = MuxConnection(send, dispatch_request)
+
+    async def close(self):
+        self.channel.close()
+        await self.mux.close()
+        if self.shutdown:
+            shutdown, self.shutdown = self.shutdown, None
+            await shutdown()
+
+
+class Connector:
+    def __init__(self, app, state):
+        self.app, self.state = app, state
+        self.access, self.fleet = state.access, state.fleet
+        self.fleet.on_remove = self.removed
+        self.loop = asyncio.get_running_loop()
+        self.path = self.access.path.parent / "cloud.json"
+        self.cloud = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.cp = self.cloud.get("control_plane_url") or os.getenv(
+            "PCA_CONTROL_PLANE_URL", DEFAULT_CP
+        ).rstrip("/")
+        self.http = httpx.AsyncClient()
+        self.room = self.worker = None
+        self.links = {}
+        self.hints = {}
+        self.pending = {}
+        self.waiters = {}
+        self.locks = {}
+        self.presence = {}
+        self.requests = []
+
+        self.oauth = {}
+        self.tasks = set()
+        self.sync_lock = asyncio.Lock()
+        self.refresh_lock = asyncio.Lock()
+
+    def background(self, coro):
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    def removed(self, pub):
+        self.access.revoke_for_key(pub)
+        for key, link in list(self.links.items()):
+            if key[0] == pub:
+                link.channel.close()
+                self.links.pop(key)
+                self.loop.call_soon_threadsafe(lambda link=link: self.background(link.close()))
+
+    def event(self, name, **fields):
+        if self.state.store:
+            self.state.store.publish({"type": name, **fields})
+
+    def save(self):
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False) as f:
+            json.dump(self.cloud, f)
+        os.replace(f.name, self.path)
+
+    async def api(self, method, path, body=None):
+        token = self.cloud.get("access_token")
+
+        async def call(token):
+            return await self.http.request(
+                method,
+                self.cp + path,
+                json=body,
+                headers={"Authorization": "Bearer " + token} if token else {},
+            )
+
+        res = await call(token)
+        if (
+            res.status_code == 401
+            and token
+            and self.cloud.get("refresh_token")
+            and path != "/api/auth/refresh"
+        ):
+            async with self.refresh_lock:
+                if self.cloud.get("access_token") == token:
+                    tokens = await self.api(
+                        "POST", "/api/auth/refresh", {"refresh_token": self.cloud["refresh_token"]}
+                    )
+                    self.cloud.update({key: tokens[key] for key in ("access_token", "refresh_token")})
+                    self.save()
+            res = await call(self.cloud.get("access_token"))
+        if res.is_error:
+            try:
+                obj = res.json()
+            except ValueError:
+                obj = {}
+            raise HTTPException(
+                res.status_code, obj.get("error") or obj.get("detail") or "Control plane unavailable"
+            )
+        return res.json() if res.content else {}
+
+    @property
+    def subject(self):
+        return dict(
+            public_key=self.access.public_key,
+            kind="device",
+            device_id=self.access.device_id,
+            label=self.access.name,
+            platform=platform.system().lower(),
+        )
+
+    def entry(self, op, subject, scopes, targets="*"):
+        seq, digest = self.fleet.head()
+        if op != "genesis":
+            grant = next((m for m in self.fleet.members() if m["public_key"] == self.access.public_key), None)
+            if not grant or "operate" not in grant["scopes"] or not set(scopes) <= set(grant["scopes"]):
+                raise HTTPException(403, "Insufficient fleet grant")
+            if (
+                op == "add"
+                and grant["targets"] != "*"
+                and (targets == "*" or not set(targets) <= set(grant["targets"]))
+            ):
+                raise HTTPException(403, "Invalid target grant")
+        entry = dict(
+            v=1,
+            account_id=self.cloud["account_id"],
+            seq=seq + 1,
+            prev_hash=digest,
+            op=op,
+            subject=subject,
+            scopes=scopes,
+            targets=targets,
+            ts=int(time.time()),
+            signer=self.access.public_key,
+        )
+        if op == "genesis":
+            entry["policy"] = {"require_approval": True}
+        entry["sig"] = p.b64e(self.access.sign_protocol(p.DOMAIN_FLEET_SIGN + p.jcs_bytes(entry)))
+        return entry
+
+    async def sync(self):
+        async with self.sync_lock:
+            seq, digest = self.fleet.head()
+            data = await self.api("GET", LOG + "?since=" + str(seq))
+            batch = [row.get("entry", row) for row in data["entries"]]
+            if any(e["account_id"] != self.cloud["account_id"] for e in batch):
+                raise ValueError("Wrong fleet account")
+            anchor = self.cloud.get("join_anchor")
+            if anchor and self.fleet.check_peer_head(anchor["seq"], anchor["hash"]) != "match":
+                if seq < anchor["seq"]:
+                    pinned = next((e for e in batch if e["seq"] == anchor["seq"]), None)
+                    if not pinned or hashlib.sha256(p.jcs_bytes(pinned)).hexdigest() != anchor["hash"]:
+                        raise ValueError("Enrollment anchor mismatch")
+                elif self.fleet.check_peer_head(anchor["seq"], anchor["hash"]) != "behind":
+                    raise ValueError("Enrollment anchor mismatch")
+            if batch:
+                self.fleet.verify_and_append(batch)
+                self.event("fleet.changed")
+            if self.fleet.head() != (data["head_seq"], data["head_hash"]):
+                raise ValueError("Fleet head mismatch")
+
+    async def login(self, result, *, enroll=True):
+        account = result["account"]
+        aid = account.get("id") or account["account_id"]
+        pinned = self.fleet.metadata().get("account_id")
+        if pinned and pinned != aid:
+            raise HTTPException(409, "Device bound to another fleet")
+        self.cloud.update(
+            control_plane_url=self.cp,
+            account_id=aid,
+            account_json=account,
+            display_name=account.get("display_name", ""),
+            identities=result.get("identities", []),
+            refresh_token=result["refresh_token"],
+            access_token=result.get("access_token") or result["session_token"],
+        )
+        self.save()
+        self.event("account.changed")
+        await self.register()
+        await self.sync()
+        seq, digest = self.fleet.head()
+        if seq == -1:
+            try:
+                await self.api("POST", LOG, self.entry("genesis", self.subject, ["read", "operate"]))
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+            await self.sync()
+        request = {}
+        if enroll and not self.fleet.member_scope_for_device(self.access.public_key, self.access.device_id):
+            seq, digest = self.fleet.head()
+            request = await self.api(
+                "POST", REQUESTS, dict(**self.subject, name=self.access.name, head_seq=seq, head_hash=digest)
+            )
+            request.update(head_seq=seq, head_hash=digest)
+        self.start()
+        return request
+
+    async def register(self):
+        ts = int(time.time())
+        msg = f"{self.cloud['account_id']}:{self.access.device_id}:{ts}".encode()
+        hints = []
+        if os.environ.get("PCA_BIND_HOST", "127.0.0.1") not in {"127.0.0.1", "::1", "localhost"}:
+            hints = [
+                {"kind": "lan", "url": f"http://{ip}:{os.environ.get('PORT', '8787')}"}
+                for ip in lan_addresses()
+            ]
+        await self.api(
+            "PUT",
+            "/api/cp/devices/" + self.access.device_id,
+            dict(
+                **self.subject,
+                name=self.access.name,
+                ts=ts,
+                route_hints=hints,
+                sig=p.b64e(self.access.sign_protocol(p.DOMAIN_REGISTER + msg)),
+            ),
+        )
+
+    async def pending_requests(self):
+        self.requests = (await self.api("GET", REQUESTS))["requests"]
+        grants = self.cloud.get("join_grants", {})
+        for row in self.requests:
+            proof = row.get("join_mac")
+            if (
+                not proof
+                or row["kind"] != "device"
+                or (row["head_seq"], row["head_hash"]) != self.fleet.head()
+            ):
+                continue
+            for key, grant in list(grants.items()):
+                if grant["expires_at"] <= time.time() or grant["head_hash"] != row["head_hash"]:
+                    continue
+                mac = compute_vps_join_mac(
+                    p.b64d(grant["secret"]), p.b64d(row["public_key"]), row["head_hash"]
+                )
+                if not hmac.compare_digest(p.b64e(mac), proof):
+                    continue
+                # Pin the verified key before posting the approval. A subsequent directory fetch cannot substitute it.
+                rid = row["id"]
+                nonce = os.urandom(16)
+                await self.api(
+                    "POST",
+                    f"{REQUESTS}/{quote(rid, safe='')}/challenge",
+                    {"challenge_nonce": p.b64e(nonce), "approver_public_key": self.access.public_key},
+                )
+                await resolve_add(self, row, grant["scopes"], grant["targets"])
+                grants.pop(key)
+                self.save()
+                break
+
+    def start(self):
+        if self.cloud.get("access_token") and not self.worker:
+            self.worker = asyncio.create_task(self.run())
+
+    async def stop(self):
+        if self.worker:
+            self.worker.cancel()
+            await asyncio.gather(self.worker, return_exceptions=True)
+            self.worker = None
+        for link in list(self.links.values()):
+            await link.close()
+        self.links.clear()
+        for task in list(self.tasks):
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        self.presence.clear()
+
+    async def close(self):
+        await self.stop()
+        await self.http.aclose()
+
+    async def run(self):
+        delay = 1
+        while True:
+            try:
+                await self.register()
+                await self.sync()
+                me = await self.api("GET", "/api/cp/me")
+                self.cloud["identities"] = me["identities"]
+                self.save()
+                await self.pending_requests()
+                ticket = await self.api(
+                    "POST",
+                    "/api/cp/room-ticket",
+                    dict(
+                        kind="device",
+                        device_id=self.access.device_id,
+                        endpoint_fp=fingerprint(self.access.public_key),
+                    ),
+                )
+                async with websockets.connect(
+                    ticket["room_url"] + "?" + urlencode({"ticket": ticket["ticket"]})
+                ) as ws:
+                    self.room = ws
+                    await self.sync()
+                    await self.pending_requests()
+                    delay = 1
+                    heartbeat = asyncio.create_task(self.heartbeat(ws))
+                    try:
+                        async for message in ws:
+                            await self.message(message)
+                    finally:
+                        heartbeat.cancel()
+                        await asyncio.gather(heartbeat, return_exceptions=True)
+            except Exception as err:
+                logging.getLogger(__name__).warning("Room connection interrupted (%s)", type(err).__name__)
+            finally:
+                self.room = None
+                self.presence.clear()
+                self.pending.clear()
+                for key, link in list(self.links.items()):
+                    if isinstance(key[1], str) and key[1].startswith("room"):
+                        self.links.pop(key, None)
+                        await link.close()
+            await asyncio.sleep(random.uniform(delay / 2, delay))
+            delay = min(60, delay * 2)
+
+    async def heartbeat(self, ws):
+        while True:
+            await asyncio.sleep(20)
+            await ws.send("ping")
+
+    def handshake(self, cls, device):
+        return cls(self.fleet, self.cloud["account_id"], device, self.access._identity)
+
+    async def finish_handshake(self, hs, method, message):
+        # A higher authenticated peer head requires a verified log pull before committing the handshake.
+        retry = copy.copy(hs)
+        try:
+            return hs, getattr(hs, method)(message)
+        except ValueError as exc:
+            if str(exc) != "Unverified peer fleet head":
+                raise
+        await self.sync()
+        return retry, getattr(retry, method)(message)
+
+    def incoming(self, hs, channel, transmit, shutdown=None):
+        pub = hs.peer_public_key
+        sid = self.access.session_for_key(pub, fingerprint(pub), hs.peer_scope)
+        ctx = p.RemoteTunnelContext(
+            self.cloud["account_id"],
+            fingerprint(pub),
+            pub,
+            sid,
+            hs.peer_scope,
+            self.access.device_id,
+            self.fleet.head()[0],
+        )
+        return Link(channel, transmit, partial(dispatch, self.app, ctx), shutdown)
+
+    async def envelope(self, fp, kind, payload):
+        if not self.room:
+            raise ConnectionError("Room offline")
+        await self.room.send(
+            bytes([kind]) + bytes.fromhex(fp) + bytes.fromhex(fingerprint(self.access.public_key)) + payload
+        )
+
+    async def message(self, raw):
+        if isinstance(raw, str):
+            if raw == "pong":
+                return
+            event = json.loads(raw)
+            kind = event.get("type") or event.get("t")
+            if kind == "presence.snapshot":
+                self.presence = {e["fp"]: e for e in event["endpoints"]}
+                self.event("fleet.changed")
+            elif kind == "presence.update":
+                if event["online"]:
+                    self.presence[event["fp"]] = event
+                else:
+                    self.presence.pop(event["fp"], None)
+                    for key, link in list(self.links.items()):
+                        if (
+                            isinstance(key[1], str)
+                            and key[1].startswith("room")
+                            and fingerprint(key[0]) == event["fp"]
+                        ):
+                            self.links.pop(key)
+                            await link.close()
+                self.event("fleet.changed")
+            elif kind == "fleet.updated":
+                await self.sync()
+            elif kind in {"fleet.enroll_request", "fleet.enroll_challenge", "fleet.enroll_resolved"}:
+                await self.pending_requests()
+                self.event(kind, request_id=event.get("request_id"))
+            return
+        if len(raw) < 34 or raw[1:17].hex() != fingerprint(self.access.public_key):
+            return
+        fp, data = raw[17:33].hex(), raw[33:]
+        try:
+            await self.room_payload(raw[0], fp, data)
+        except Exception as exc:
+            self.pending.pop(fp, None)
+            for key in list(self.links):
+                if isinstance(key[1], str) and key[1].startswith("room") and fingerprint(key[0]) == fp:
+                    await self.links.pop(key).close()
+            logging.getLogger(__name__).info("Peer tunnel closed (%s)", type(exc).__name__)
+
+    async def room_payload(self, kind, fp, data):
+        if kind == p.ROOM_BIN_HANDSHAKE:
+            msg = json.loads(data)
+            if msg["t"] == "s1":
+                future = self.waiters.get(fp)
+                if future and not future.done():
+                    future.set_result(msg)
+            elif msg["t"] == "c1":
+                hs = self.handshake(ResponderHandshake, self.access.device_id)
+                reply = hs.receive_c1(msg)
+                self.pending[fp] = hs
+                await self.envelope(fp, 1, p.jcs_bytes(reply))
+            elif msg["t"] == "c2":
+                hs = self.pending.pop(fp)
+                hs, channel = await self.finish_handshake(hs, "receive_c2", msg)
+                if fingerprint(hs.peer_public_key) != fp:
+                    channel.close()
+                    raise ValueError("Relay identity mismatch")
+                key = hs.peer_public_key, "room-in"
+                if key in self.links:
+                    await self.links[key].close()
+                self.links[key] = self.incoming(hs, channel, partial(self.envelope, fp, 2))
+        elif kind == p.ROOM_BIN_RECORD:
+            direction = "room-in" if data[1] == 0 else "room-out"
+            for (pub, route), link in self.links.items():
+                if direction == route and fingerprint(pub) == fp:
+                    await link.mux.feed(link.channel.decrypt(data))
+                    break
+
+    async def peer(self, device):
+        pub = self.fleet.device_public_key(device)
+        if not pub or not self.fleet.member_scope_for_device(self.access.public_key, device):
+            raise HTTPException(403, "Unknown or unauthorized fleet device")
+        async with self.locks.setdefault(pub, asyncio.Lock()):
+            for route in ("direct-out", "room-out"):
+                link = self.links.get((pub, route))
+                if link and not link.channel.closed:
+                    return link
+            fp = fingerprint(pub)
+            for hint in self.presence.get(fp, {}).get("route_hints") or self.hints.get(pub, []):
+                if hint.get("kind") not in ("lan", "tailscale", "ts"):
+                    continue
+                parts = urlsplit(hint["url"])
+                if parts.scheme not in ("http", "https", "ws", "wss"):
+                    continue
+                sock = None
+                try:
+                    url = (
+                        ("wss" if parts.scheme in ("https", "wss") else "ws")
+                        + "://"
+                        + parts.netloc
+                        + "/api/tunnel"
+                    )
+                    sock = await websockets.connect(url, open_timeout=2)
+                    hs = self.handshake(InitiatorHandshake, device)
+                    await sock.send(json.dumps(hs.start()))
+                    _, (c2, channel) = await self.finish_handshake(
+                        hs, "receive_s1", json.loads(await asyncio.wait_for(sock.recv(), 3))
+                    )
+                    await sock.send(json.dumps(c2))
+                    link = Link(channel, sock.send, shutdown=sock.close)
+                    self.links[pub, "direct-out"] = link
+                    self.background(self.read_direct(sock, link))
+                    return link
+                except Exception:
+                    if sock:
+                        await sock.close()
+            hs = self.handshake(InitiatorHandshake, device)
+            future = self.waiters[fp] = asyncio.get_running_loop().create_future()
+            try:
+                await self.envelope(fp, 1, p.jcs_bytes(hs.start()))
+                _, (c2, channel) = await self.finish_handshake(
+                    hs, "receive_s1", await asyncio.wait_for(future, 8)
+                )
+                link = Link(channel, partial(self.envelope, fp, 2))
+                self.links[pub, "room-out"] = link
+                await self.envelope(fp, 1, p.jcs_bytes(c2))
+                return link
+            finally:
+                self.waiters.pop(fp, None)
+
+    async def read_direct(self, sock, link):
+        try:
+            async for data in sock:
+                await link.mux.feed(link.channel.decrypt(data))
+        except Exception as exc:
+            logging.getLogger(__name__).info("Direct tunnel closed (%s)", type(exc).__name__)
+        finally:
+            await link.close()
+            for key in [key for key, active in self.links.items() if active is link]:
+                self.links.pop(key)
+
+
+@router.websocket("/api/tunnel")
+async def direct(ws: WebSocket):
+    c = ws.app.state.pca.connector
+    await ws.accept()
+    link = key = None
+    try:
+        hs = c.handshake(ResponderHandshake, c.access.device_id)
+        await ws.send_json(hs.receive_c1(await asyncio.wait_for(ws.receive_json(), 8)))
+        hs, channel = await c.finish_handshake(hs, "receive_c2", await asyncio.wait_for(ws.receive_json(), 8))
+        link = c.incoming(hs, channel, ws.send_bytes, ws.close)
+        key = hs.peer_public_key, ws
+        c.links[key] = link
+        while True:
+            await link.mux.feed(channel.decrypt(await ws.receive_bytes()))
+    except (TimeoutError, WebSocketDisconnect, RuntimeError, ValueError, KeyError):
+        pass
+    finally:
+        if link:
+            c.links.pop(key, None)
+            link.shutdown = None
+            await link.close()
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await ws.close()
+
+
+@router.api_route("/api/peers/{device}/{path:path}", methods=METHODS)
+async def proxy(request: Request, device: str, path: str):
+    c = request.app.state.pca.connector
+    try:
+        link = await c.peer(device)
+        outbound = [(k.decode("ascii"), v.decode("latin1")) for k, v in headers(request.headers.items())]
+        stream = await link.mux.open(
+            dict(
+                method=request.method,
+                path="/" + quote(path, safe="/"),
+                query=request.scope["query_string"].decode(),
+                headers=outbound,
+            )
+        )
+    except (ConnectionError, TimeoutError):
+        raise HTTPException(503, "Peer unavailable")
+
+    async def upload():
+        source = request.stream().__aiter__()
+        try:
+            while True:
+                await stream.writable()
+                try:
+                    chunk = await anext(source)
+                except StopAsyncIteration:
+                    break
+                await stream.write(chunk)
+            await stream.frame(p.MUX_END)
+        except Exception:
+            if not stream.closed:
+                await stream.release(cancel=True)
+
+    task = asyncio.create_task(upload())
+
+    async def disconnected_before_headers():
+        await asyncio.shield(task)
+        while not stream.headers.done():
+            if (await request.receive())["type"] == "http.disconnect":
+                await stream.release(cancel=True)
+                return
+
+    monitor = asyncio.create_task(disconnected_before_headers())
+
+    async def finish():
+        with anyio.CancelScope(shield=True):
+            monitor.cancel()
+            task.cancel()
+            await asyncio.gather(monitor, task, return_exceptions=True)
+            await stream.release(cancel=not stream.ended)
+
+    try:
+        meta = await stream.headers
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+        if not meta:
+            raise HTTPException(502, "Peer disconnected")
+    except BaseException:
+        await finish()
+        raise
+
+    async def body():
+        try:
+            while (chunk := await stream.read()) is not None:
+                yield chunk
+        finally:
+            await finish()
+
+    response = StreamingResponse(body(), status_code=meta["status"])
+    response.raw_headers = [(k, v) for k, v in headers(meta["headers"]) if k != b"set-cookie"]
+    return response
+
+
+def connector(req):
+    return req.app.state.pca.connector
+
+
+def status(c):
+    return dict(
+        logged_in=bool(c.cloud.get("access_token")),
+        account=c.cloud.get("account_json"),
+        account_id=c.cloud.get("account_id"),
+        identities=c.cloud.get("identities", []),
+        control_plane_url=c.cp,
+        room_connected=c.room is not None,
+        pending_requests=c.requests,
+        fleet_head=dict(zip(("seq", "hash"), c.fleet.head())),
+        members=c.fleet.members(),
+    )
+
+
+@router.get("/api/account/status")
+async def account_status(request: Request):
+    return status(connector(request))
+
+
+@router.get("/api/account/providers")
+async def providers(request: Request):
+    return await connector(request).api("GET", "/api/cp/providers")
+
+
+@router.post("/api/account/email/send")
+async def email_send(request: Request, body: dict):
+    return await connector(request).api("POST", "/api/auth/email/send", body)
+
+
+@router.post("/api/account/email/verify")
+async def email_verify(request: Request, body: dict):
+    c = connector(request)
+    result = await c.api("POST", "/api/auth/email/verify", {**body, "client_kind": "desktop"})
+    pending = await c.login(result)
+    return {**status(c), **pending}
+
+
+@router.post("/api/account/oauth/start")
+async def oauth_start(request: Request, body: dict):
+    c = connector(request)
+    provider = body.get("provider")
+    if provider not in {"wechat", "qq", "google"}:
+        raise HTTPException(400, "Unknown provider")
+    verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
+    redirect = f"http://127.0.0.1:{request.scope['server'][1] or 80}/api/account/callback"
+    c.oauth = {state: (verifier, redirect, time.monotonic() + 600)}
+    query = urlencode(
+        dict(
+            app_redirect_uri=redirect,
+            app_state=state,
+            app_code_challenge=p.b64u_encode(hashlib.sha256(verifier.encode()).digest()),
+        )
+    )
+    return {"authorize_url": f"{c.cp}/api/auth/oauth/{provider}/start?{query}"}
+
+
+@router.get("/api/account/callback")
+async def callback(request: Request, state: str, code: str):
+    c = connector(request)
+    tx = c.oauth.pop(state, None)
+    if not tx or tx[2] < time.monotonic():
+        raise HTTPException(400, "Invalid OAuth state")
+    await c.login(
+        await c.api(
+            "POST",
+            "/api/auth/app/exchange",
+            dict(code=code, code_verifier=tx[0], redirect_uri=tx[1], client_label=c.access.name),
+        )
+    )
+    return HTMLResponse("登录成功，可关闭此标签页并返回应用", headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/account/device/approve")
+async def device_approve(request: Request, body: dict):
+    return await connector(request).api("POST", "/api/auth/device/approve", {"decision": "approve", **body})
+
+
+@router.post("/api/account/logout")
+async def logout(request: Request):
+    c = connector(request)
+    await c.api("POST", "/api/auth/logout", {})
+    await c.stop()
+    c.cloud.clear()
+    c.path.unlink(missing_ok=True)
+    c.oauth.clear()
+    c.hints.clear()
+    c.requests.clear()
+    c.event("account.changed")
+    return status(c)
+
+
+@router.delete("/api/account/identities/{identity}")
+async def unlink(request: Request, identity: str):
+    c = connector(request)
+    result = await c.api("DELETE", "/api/auth/identities/" + quote(identity, safe=""))
+    c.cloud["identities"] = (await c.api("GET", "/api/cp/me"))["identities"]
+    c.save()
+    c.event("account.changed")
+    return result
+
+
+@router.get("/api/fleet/directory")
+async def directory(request: Request):
+    c = connector(request)
+    rows = (await c.api("GET", "/api/cp/devices"))["devices"]
+    for row in rows:
+        c.hints[row["public_key"]] = row.get("route_hints", [])
+        presence = c.presence.get(fingerprint(row["public_key"]))
+        row.update(
+            online=presence is not None,
+            member=c.fleet.device_public_key(row["device_id"]) == row["public_key"],
+        )
+        if presence:
+            row["route_hints"] = presence.get("route_hints", row["route_hints"])
+    return {"devices": rows}
+
+
+@router.get("/api/fleet/requests")
+async def requests(request: Request):
+    return await connector(request).api("GET", REQUESTS)
+
+
+async def challenge(c, rid):
+    await c.sync()
+    rows = (await c.api("GET", REQUESTS))["requests"]
+    row = next((r for r in rows if r["id"] == rid), None)
+    if not row or (row["head_seq"], row["head_hash"]) != c.fleet.head():
+        raise HTTPException(409, "Enrollment head changed or expired")
+    nonce = os.urandom(16)
+    await c.api(
+        "POST",
+        f"{REQUESTS}/{quote(rid, safe='')}/challenge",
+        dict(challenge_nonce=p.b64e(nonce), approver_public_key=c.access.public_key),
+    )
+    c.cloud.setdefault("challenges", {})[rid] = {**row, "challenge_nonce": p.b64e(nonce)}
+    c.save()
+    qr, code = build_enroll_qr(rid, *challenge_args(c, c.cloud["challenges"][rid]))
+    return dict(challenge_nonce=p.b64e(nonce), qr_uri=qr, short_code=code)
+
+
+def challenge_args(c, row):
+    return (
+        p.b64d(row["public_key"]),
+        p.b64d(c.access.public_key),
+        row["head_seq"],
+        row["head_hash"],
+        p.b64d(row["challenge_nonce"]),
+    )
+
+
+@router.post("/api/fleet/requests/{rid}/challenge")
+async def new_challenge(request: Request, rid: str):
+    return await challenge(connector(request), rid)
+
+
+async def approve(c, rid, body):
+    row = c.cloud.get("challenges", {}).get(rid)
+    if not row or (row["head_seq"], row["head_hash"]) != c.fleet.head() or row["expires_at"] <= time.time():
+        raise HTTPException(409, "Local challenge expired or unavailable")
+    args = challenge_args(c, row)
+    if not (verify_enroll_qr(body.get("qr_uri"), rid, *args) or verify_enroll_code(body.get("code"), *args)):
+        raise HTTPException(403, "Enrollment confirmation mismatch")
+    scopes = body.get("scopes", ["read", "operate"])
+    if scopes not in (["read"], ["operate"], ["read", "operate"]):
+        raise HTTPException(400, "Invalid scopes")
+    result = await resolve_add(c, row, scopes, body.get("targets", "*"))
+    c.cloud["challenges"].pop(rid)
+    c.save()
+    return result
+
+
+async def resolve_add(c, row, scopes, targets):
+    rid = row["id"]
+    if (row["head_seq"], row["head_hash"]) != c.fleet.head():
+        raise HTTPException(409, "Enrollment head changed")
+    subject = dict(
+        public_key=row["public_key"],
+        kind=row["kind"],
+        device_id=row.get("device_id"),
+        label=row["name"],
+        platform=row["platform"],
+    )
+    result = await c.api(
+        "POST",
+        f"{REQUESTS}/{quote(rid, safe='')}/resolve",
+        dict(status="approved", fleet_entry=c.entry("add", subject, scopes, targets)),
+    )
+    await c.sync()
+    return result
+
+
+@router.post("/api/fleet/requests/{rid}/approve")
+async def approve_request(request: Request, rid: str, body: dict):
+    return await approve(connector(request), rid, body)
+
+
+@router.post("/api/fleet/requests/{rid}/deny")
+async def deny(request: Request, rid: str):
+    return await connector(request).api(
+        "POST", f"{REQUESTS}/{quote(rid, safe='')}/resolve", {"status": "denied"}
+    )
+
+
+@router.post("/api/fleet/enroll-tokens")
+async def token(request: Request, body: dict | None = None):
+    c = connector(request)
+    result = await c.api(
+        "POST", "/api/cp/enroll-tokens", {**(body or {}), "approver_public_key": c.access.public_key}
+    )
+    seq, digest = c.fleet.head()
+    raw_token = result["enroll_token"]
+    secret = p.b64e(os.urandom(32))
+    grants = c.cloud.setdefault("join_grants", {})
+    for key in [key for key, grant in grants.items() if grant["expires_at"] <= time.time()]:
+        grants.pop(key)
+    grants[hashlib.sha256(raw_token.encode()).hexdigest()] = dict(
+        secret=secret,
+        expires_at=result["expires_at"],
+        scopes=(body or {}).get("scopes", ["read"]),
+        targets=(body or {}).get("targets", "*"),
+        head_hash=digest,
+    )
+    c.save()
+    # The approval secret travels only over the user's SSH channel. The room and token issuer never receive it.
+    token = p.b64u_encode(
+        p.jcs_bytes(
+            dict(
+                token=raw_token,
+                secret=secret,
+                head_hash=digest,
+                head_seq=seq,
+                account_id=c.cloud["account_id"],
+            )
+        )
+    )
+    cmd = "python -m core.connector join " + token
+    if c.cp != DEFAULT_CP:
+        cmd += " --control-plane " + shlex.quote(c.cp)
+    return {**result, "enroll_token": token, "command": cmd}
+
+
+@router.post("/api/fleet/members/{fp}/revoke")
+async def remove(request: Request, fp: str):
+    c = connector(request)
+    for member in c.fleet.members():
+        if fingerprint(member["public_key"]) == fp:
+            subject = dict(
+                public_key=member["public_key"],
+                device_id=member["device_id"],
+                kind="device" if member["device_id"] else "client",
+                label=fp,
+                platform="unknown",
+            )
+            result = await c.api("POST", LOG, c.entry("remove", subject, []))
+            await c.sync()
+            return result
+    raise HTTPException(404, "Unknown fleet member")
+
+
+@router.post("/api/fleet/join-phase2")
+async def join_phase2(request: Request, body: dict):
+    c = connector(request)
+    seq, digest = c.fleet.head()
+    return await c.api(
+        "POST",
+        REQUESTS,
+        dict(
+            public_key=body["public_key"],
+            name=body["name"],
+            kind="client",
+            platform=body.get("platform", "web"),
+            head_seq=seq,
+            head_hash=digest,
+        ),
+    )
+
+
+def print_qr(text):
+    print(text, flush=True)
+    try:
+        import qrcode
+    except ImportError:
+        qrencode = shutil.which("qrencode")
+        if qrencode:
+            subprocess.run([qrencode, "-t", "ANSIUTF8"], input=text, text=True, check=True)
+        else:
+            npm = shutil.which("npm")
+            if npm:
+                tool = Path(npm).resolve().parents[1] / "node_modules/qrcode-terminal/bin/qrcode-terminal.js"
+                if tool.is_file():
+                    subprocess.run(["node", str(tool)], input=text + "\n", text=True, check=True)
+        return
+    qr = qrcode.QRCode()
+    qr.add_data(text)
+    qr.print_ascii(invert=True)
+
+
+async def cli(c, args):
+    if args.control_plane:
+        if c.cloud and args.control_plane.rstrip("/") != c.cp:
+            raise ValueError("Control plane differs from stored account")
+        c.cp = args.control_plane.rstrip("/")
+    if args.action == "status":
+        return status(c)
+    if args.action == "approve":
+        if args.request_id not in c.cloud.get("challenges", {}):
+            await challenge(c, args.request_id)
+            raise ValueError("Challenge sent. Run approve with the code displayed on the enrolling device.")
+        return await approve(c, args.request_id, {"code": args.code, "scopes": [args.scopes]})
+    if args.action == "join":
+        grant = json.loads(p.b64u_decode(args.enroll_token))
+        if c.cloud and c.cloud.get("account_id") != grant["account_id"]:
+            raise ValueError("Enrollment account mismatch")
+        mac = compute_vps_join_mac(p.b64d(grant["secret"]), p.b64d(c.access.public_key), grant["head_hash"])
+        result = await c.api(
+            "POST",
+            REQUESTS,
+            dict(
+                **c.subject,
+                name=c.access.name,
+                head_seq=grant["head_seq"],
+                head_hash=grant["head_hash"],
+                enroll_token=grant["token"],
+                join_mac=p.b64e(mac),
+            ),
+        )
+        if "account" in result:
+            account = result["account"]
+            if (account.get("id") or account.get("account_id")) != grant["account_id"]:
+                raise ValueError("Enrollment account mismatch")
+            c.cloud["join_anchor"] = {"seq": grant["head_seq"], "hash": grant["head_hash"]}
+            await c.login(result, enroll=False)
+        elif not c.cloud.get("access_token"):
+            raise HTTPException(502, "Control plane did not issue device account credentials")
+        return {"request_id": result["request_id"]}
+    grant = await c.api("POST", "/api/auth/device/start", dict(**c.subject, device_name=c.access.name))
+    print_qr(grant["verification_uri_complete"])
+    print(grant["user_code"], flush=True)
+    end = time.monotonic() + grant["expires_in"]
+    interval = grant["interval"]
+    code = grant["device_code"]
+    sig = p.b64e(c.access.sign_protocol(p.DOMAIN_DEVICE_POLL + code.encode()))
+    while time.monotonic() < end:
+        await asyncio.sleep(interval)
+        try:
+            tokens = await c.api("POST", "/api/auth/device/token", dict(device_code=code, sig=sig))
+        except HTTPException as err:
+            if err.detail == "slow_down":
+                interval += 5
+            elif err.detail != "authorization_pending":
+                raise
+            continue
+        pending = await c.login(tokens)
+        rid = pending.get("request_id")
+        while rid and time.time() < pending["expires_at"]:
+            rows = (await c.api("GET", REQUESTS))["requests"]
+            row = next((r for r in rows if r["id"] == rid), None)
+            if not row:
+                break
+            if row.get("challenge_nonce"):
+                if (
+                    (row["head_seq"], row["head_hash"]) != (pending["head_seq"], pending["head_hash"])
+                    or row["public_key"] != c.access.public_key
+                    or not any(
+                        m["public_key"] == row["approver_public_key"] and "operate" in m["scopes"]
+                        for m in c.fleet.members()
+                    )
+                ):
+                    raise ValueError("Enrollment commitment or approver mismatch")
+                qr, short = build_enroll_qr(
+                    rid,
+                    p.b64d(c.access.public_key),
+                    p.b64d(row["approver_public_key"]),
+                    row["head_seq"],
+                    row["head_hash"],
+                    p.b64d(row["challenge_nonce"]),
+                )
+                print_qr(qr)
+                print(short, flush=True)
+                break
+            await asyncio.sleep(2)
+        return status(c)
+    raise ValueError("Device code expired")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="action", required=True)
+    for action in ("login", "join", "approve", "status"):
+        cmd = sub.add_parser(action)
+        cmd.add_argument("--control-plane")
+        if action == "join":
+            cmd.add_argument("enroll_token")
+        elif action == "approve":
+            cmd.add_argument("request_id")
+            cmd.add_argument("--code", required=True)
+            cmd.add_argument("--scopes", choices=["read", "operate"], default="operate")
+    args = parser.parse_args()
+
+    async def run():
+        directory = Path(
+            os.environ.get("PCA_DEVICE_DIR") or Path(os.environ.get("PCA_WORKSPACE", "workspace")) / ".device"
+        )
+        access = DeviceAccess(directory)
+        c = Connector(
+            None, SimpleNamespace(access=access, fleet=ManagedFleet(directory / "fleet.sqlite3"), store=None)
+        )
+        try:
+            print(json.dumps(await cli(c, args), ensure_ascii=False))
+        finally:
+            await c.close()
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()
