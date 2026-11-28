@@ -676,7 +676,7 @@ async def direct(ws: WebSocket):
             await ws.close()
 
 
-@router.api_route("/api/peers/{device}/{path:path}", methods=METHODS)
+@router.api_route("/api/peers/{device}/{path:path}", methods=METHODS, include_in_schema=False)
 async def proxy(request: Request, device: str, path: str):
     c = request.app.state.pca.connector
     try:
@@ -795,11 +795,15 @@ async def oauth_start(request: Request, body: dict):
     provider = body.get("provider")
     if provider not in {"wechat", "qq", "google"}:
         raise HTTPException(400, "Unknown provider")
+    intent = body.get("intent") or "login"
+    if intent not in {"login", "link"}:
+        raise HTTPException(400, "Invalid intent")
     verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
     redirect = f"http://127.0.0.1:{request.scope['server'][1] or 80}/api/account/callback"
     c.oauth = {state: (verifier, redirect, time.monotonic() + 600)}
     query = urlencode(
         dict(
+            intent=intent,
             app_redirect_uri=redirect,
             app_state=state,
             app_code_challenge=p.b64u_encode(hashlib.sha256(verifier.encode()).digest()),

@@ -1,9 +1,13 @@
 import type { Context, Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { Db } from '../db'
+import type { RoomHub } from '../hub'
 import type { Mailer } from '../mailer'
+import type { FleetNotice } from '../room/protocol'
+import type { RoomNamespace } from '../room/types'
 export interface Bindings {
   DB: D1Database
+  ACCOUNT_ROOM?: RoomNamespace
   JWT_PRIVATE_JWK: string
   OTP_SECRET: string
   RESEND_API_KEY: string
@@ -21,9 +25,15 @@ export interface Deps {
   now?: () => number
   mailer?: Mailer
   fetch?: typeof fetch
+  roomHub?: RoomHub
   onlineEndpoints?: (accountId: string, env: Bindings) => Promise<ReadonlySet<string>>
   roomHandler?: (request: Request, env: Bindings) => Promise<Response>
-  roomNotifier?: (accountId: string, event: Record<string, unknown>, env: Bindings) => Promise<void>
+  roomNotifier?: (
+    accountId: string,
+    event: Record<string, unknown>,
+    env: Bindings,
+    toFp?: string,
+  ) => Promise<void>
 }
 export type AppEnv = { Bindings: Bindings; Variables: { db: Db; now: number; deps: Deps } }
 export type Ctx = Context<AppEnv>
@@ -47,5 +57,16 @@ export function kind(s: unknown): 'device' | 'client' {
   return s
 }
 export const jwtKey = (c: Ctx): JsonWebKey => JSON.parse(c.env.JWT_PRIVATE_JWK)
-export const notify = (c: Ctx, id: string, event: Record<string, unknown>) =>
-  c.get('deps').roomNotifier?.(id, event, c.env)
+export async function notify(
+  c: Ctx,
+  id: string,
+  event: Record<string, unknown>,
+  toFp?: string,
+) {
+  const deps = c.get('deps')
+  if (deps.roomNotifier)
+    return toFp !== undefined
+      ? deps.roomNotifier(id, event, c.env, toFp)
+      : deps.roomNotifier(id, event, c.env)
+  if (deps.roomHub) return deps.roomHub.notify(id, event as FleetNotice, toFp)
+}

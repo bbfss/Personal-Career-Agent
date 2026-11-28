@@ -136,8 +136,9 @@ it('commits approval and matching fleet entry together and broadcasts challenge 
   ])
     expect(f.roomNotifier).toHaveBeenCalledWith(
       account,
-      expect.objectContaining({ t }),
+      expect.objectContaining({ t, type: t }),
       expect.anything(),
+      ...(t === 'fleet.enroll_challenge' ? [vectors.identities.initiator.fp_hex] : []),
     )
 })
 it('issues expiring, single-use enroll tokens and account-bound room tickets', async () => {

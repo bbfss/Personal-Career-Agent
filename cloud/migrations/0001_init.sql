@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS enroll_requests (
   head_hash TEXT NOT NULL,
   approver_public_key TEXT,
   challenge_nonce TEXT,
+  join_mac TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
   expires_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL,

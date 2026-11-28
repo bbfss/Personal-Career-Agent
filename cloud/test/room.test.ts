@@ -7,7 +7,9 @@ import { encodeEnvelope, decodeEnvelope, MAX_FRAME_BYTES } from "../src/room/pro
 import type { RoomIdentity, FleetNotice } from "../src/room/protocol.ts";
 import type { Attachment, CountRelay } from "../src/room/types.ts";
 
-const { test } = process.env.VITEST ? await import("vitest") : await import("node:test");
+const rawTest = process.env.VITEST ? (await import("vitest")).test : (await import("node:test")).test;
+const test = (name: string, fn: () => void | Promise<void>) =>
+  (rawTest as (n: string, f: () => void | Promise<void>) => unknown)(name, fn);
 const vectors = JSON.parse(readFileSync(new URL("../../protocol/phase3/vectors.json", import.meta.url), "utf8"));
 const a: string = vectors.identities.approver.fp_hex;
 const b: string = vectors.identities.initiator.fp_hex;
