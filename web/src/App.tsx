@@ -108,7 +108,7 @@ function NavLink({
       {avatar !== undefined && <Avatar name={label} image={avatar} size={20} />}
       {!collapsed && <span className="min-w-0 flex-1 truncate">{label}</span>}
       {status !== undefined && <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", status ? "bg-ok" : "bg-faint")} role="img" aria-label={status ? "已启用" : "未启用"} title={status ? "已启用" : "未启用"} />}
-      {count !== undefined && !collapsed && (count > 0 || status !== undefined) && <span className={cx("shrink-0 text-2xs tabular-nums", urgent ? "text-danger" : "text-faint")}>{count}</span>}
+      {count !== undefined && !collapsed && (count > 0 || status !== undefined) && <span className={cx("shrink-0 text-2xs tabular-nums", urgent ? "text-danger" : "text-sidebar-muted")}>{count}</span>}
       {urgent && collapsed && <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-danger" />}
     </a>
   );
@@ -145,20 +145,20 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
   const groupToggle = (key: keyof typeof groups, label: string, className?: string) => {
     if (collapsed) return null;
     const action = `${groups[key] ? "收起" : "展开"}${label}导航`;
-    return <button type="button" className={cx("icon-btn h-7 w-7 shrink-0", className)} aria-label={action} title={action}
+    return <button type="button" className={cx("sidebar-icon-btn shrink-0", className)} aria-label={action} title={action}
       aria-expanded={groups[key]} onClick={() => setGroups((previous) => ({ ...previous, [key]: !previous[key] }))}>
       <ChevronDown aria-hidden className={cx("h-3 w-3", !groups[key] && "-rotate-90")} />
     </button>;
   };
   return (
-    <nav aria-label="主导航" className={cx("hidden shrink-0 flex-col md:flex", collapsed ? "w-14" : "w-56")}>
+    <nav aria-label="主导航" className={cx("hidden shrink-0 flex-col text-sidebar-fg md:flex", collapsed ? "w-14" : "w-56")}>
       <div className={cx("relative flex h-16 shrink-0 items-center gap-2", collapsed ? "justify-center" : "px-4")}>
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-fg text-[12px] font-semibold text-panel" aria-hidden>骑</span>
+        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>骑</span>
         {!collapsed && <>
-          <button className="min-w-0 flex-1 truncate rounded text-left text-[14px] font-semibold" aria-expanded={workspaceOpen} aria-haspopup="menu"
+          <button className="min-w-0 flex-1 truncate rounded text-left text-[14px] font-semibold text-sidebar-fg" aria-expanded={workspaceOpen} aria-haspopup="menu"
             onClick={() => setWorkspaceOpen(!workspaceOpen)}>骑手招聘</button>
-          <button className="icon-btn h-7 w-7" onClick={onSearch} aria-label="快速跳转" title="快速跳转 ⌘K"><Search className="h-4 w-4" /></button>
-          <button className="icon-btn h-7 w-7" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" /></button>
+          <button className="sidebar-icon-btn" onClick={onSearch} aria-label="快速跳转" title="快速跳转 ⌘K"><Search className="h-4 w-4" /></button>
+          <button className="sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" /></button>
           <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-4 top-full w-44">
             <a className="popover-action" role="menuitem" tabIndex={-1} href={href("settings")} onClick={() => setWorkspaceOpen(false)}><SettingsIcon className="h-4 w-4" />工作区设置</a>
             <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); onNew(); }}><Plus className="h-4 w-4" />新建骑手</button>
@@ -184,7 +184,7 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
         <div>
           <div className="flex items-center gap-0.5">
             <NavLink page="agents" label="AI 员工" icon={Bot} collapsed={collapsed} active={route.page === "agents" && (collapsed || !route.id)} />
-            {!collapsed && <a className="icon-btn shrink-0" href={href("agents", "new")} aria-label="添加 AI 员工" title="添加 AI 员工"><Plus className="h-4 w-4" /></a>}
+            {!collapsed && <a className="sidebar-icon-btn shrink-0" href={href("agents", "new")} aria-label="添加 AI 员工" title="添加 AI 员工"><Plus className="h-4 w-4" /></a>}
             {groupToggle("agents", "AI 员工")}
           </div>
           {!collapsed && groups.agents && agents?.map((agent) => (
@@ -206,12 +206,12 @@ const Sidebar = memo(function Sidebar({ route, agents, collapsed, toggle, onSear
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
         </div>
       </div>
-      <div className={cx("flex min-h-6 items-center gap-1.5 px-2.5 text-2xs text-muted", collapsed ? "justify-center" : "mx-2")} role="status" title={`本机客服 · ${connection}`}>
+      <div className={cx("flex min-h-6 items-center gap-1.5 px-2.5 text-2xs text-sidebar-muted", collapsed ? "justify-center" : "mx-2")} role="status" title={`本机客服 · ${connection}`}>
         <span className={cx("h-1.5 w-1.5 rounded-full", reachable ? "bg-ok" : "bg-faint")} aria-hidden />
         <span className={cx(collapsed && "sr-only")}>本机客服 · {connection}</span>
         {isMock() && <span className={cx("ml-auto", collapsed && "sr-only")} title="当前使用演示数据">演示</span>}
       </div>
-      <div className="border-t border-line px-2.5 py-2">
+      <div className="border-t border-sidebar-border px-2.5 py-2">
         <div className="relative flex items-center gap-0.5">
           <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={collapsed && settings} />
           {groupToggle("settings", "设置", "absolute right-0")}

@@ -1,7 +1,7 @@
 // Electron 主进程：窗口、托盘、系统通知、未读角标、下载、外链、单实例。
 // 生产环境把打包进来的 web/dist 挂在 127.0.0.1 的固定端口上加载：页面来源是 http://127.0.0.1:<端口>，
 // 后端默认 CORS 规则即可放行；file:// 的来源是 "null"，会被拒绝。端口固定，设置页保存的服务器地址才能跨次启动保留。
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, session, shell, Tray, type IpcMainEvent } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, shell, Tray, type IpcMainEvent } from "electron";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -20,6 +20,11 @@ let appOrigin = "";
 let unread = 0;
 
 // ---------------------------------------------------------------- 单实例
+
+// Linux Wayland 下自动启用原生 Ozone，避免走 XWayland 缩放导致高分屏字体发虚
+if (process.platform === "linux") {
+  app.commandLine.appendSwitch("ozone-platform-hint", "auto");
+}
 
 app.setName(APP_NAME);
 if (process.platform === "win32") app.setAppUserModelId("com.pca.rider-console");
@@ -137,6 +142,7 @@ async function createWindow() {
     minHeight: 600,
     title: APP_NAME,
     show: false,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#fafafa",
     icon: resource("icon.png"),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
