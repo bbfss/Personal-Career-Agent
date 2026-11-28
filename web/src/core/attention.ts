@@ -1,50 +1,62 @@
-// 提醒：应用不在前台时，新的骑手消息或转人工发系统通知；未读总数同步到应用角标。
-// 只在宿主提供 platform.notify / setBadge 时生效（Electron 桌面端、以后的 RN），浏览器里什么也不做。
-import { onEvent } from "./events";
+import { getConnections, makeRef, subscribeDevices, type DeviceConn, type DeviceKey, type Ref } from "./devices";
 import { previewText } from "./format";
 import { platform } from "./platform";
 import { getConvState, handoffContact, subscribeConvs, totalUnread } from "./store";
 
-let started = false;
-const mutedKey = (contactId: string) => `pca:muted:${contactId}`;
-export const isMuted = (contactId: string) => platform().storage.get(mutedKey(contactId)) === "1";
-export function muteConversation(contactId: string, mute: boolean) {
-  if (mute) platform().storage.set(mutedKey(contactId), "1");
-  else platform().storage.remove(mutedKey(contactId));
+const mutedKey = (id: string, device: DeviceKey) => `pca:muted:${device}:${id}`;
+export function isMuted(id: string, device: DeviceKey = "local") {
+  const storage = platform().storage;
+  return (storage.get(mutedKey(id, device)) ?? (device === "local" && storage.get("pca:muted:" + id))) === "1";
 }
-
-/** @param open 用户点击通知或宿主请求打开会话时调用 */
-export function startAttention(open: (contactId: string) => void) {
-  if (started) return;
-  started = true;
-  const p = platform();
-  const nameOf = (id: string) => getConvState().convs?.find((c) => c.contact_id === id)?.name || id;
-
-  if (p.setBadge) {
-    let last = -1;
-    const sync = () => {
-      const n = totalUnread(getConvState().convs);
-      if (n !== last) p.setBadge!((last = n));
-    };
-    subscribeConvs(sync);
-    sync();
+export function muteConversation(id: string, mute: boolean, device: DeviceKey = "local") {
+  const storage = platform().storage;
+  if (mute) storage.set(mutedKey(id, device), "1");
+  else {
+    storage.remove(mutedKey(id, device));
+    if (device === "local") storage.remove("pca:muted:" + id);
   }
-
-  if (p.notify) {
-    onEvent((e) => {
-      if (p.isForeground()) return;
-      if (e.type === "message") {
-        const m = e.message;
-        if (m.role !== "customer" || m.kind === "event" || isMuted(m.contact_id)) return;
-        p.notify!({ title: nameOf(m.contact_id), body: previewText(m) || "发来一条消息", contactId: m.contact_id });
-      } else if (e.type === "handoff" && !e.resolved) {
-        const id = handoffContact(e);
-        if (!id || isMuted(id)) return;
-        const urgent = e.handoff?.urgency === "high";
-        p.notify!({ title: `${nameOf(id)} · 待人工${urgent ? "（紧急）" : ""}`, body: e.handoff?.reason || "AI 请求人工接手", contactId: id });
-      }
-    });
+}
+let stopPrevious: (() => void) | undefined;
+export function startAttention(open: (target: Ref) => void): () => void {
+  stopPrevious?.();
+  const p = platform(), subscriptions = new Map<DeviceConn, () => void>();
+  let last = -1;
+  const badge = () => {
+    if (!p.setBadge) return;
+    const count = totalUnread(getConvState().convs);
+    if (count !== last) p.setBadge(last = count);
+  };
+  const sync = () => {
+    const enabled = getConnections().filter(c => c.enabled);
+    for (const [c, off] of subscriptions) if (!enabled.includes(c)) { off(); subscriptions.delete(c); }
+    for (const c of enabled) {
+      if (!p.notify || subscriptions.has(c)) continue;
+      subscriptions.set(c, c.events.onEvent(e => {
+        if (p.isForeground()) return;
+        let id: string | undefined, suffix = "", body: string;
+        if (e.type === "message" && e.message.role === "customer" && e.message.kind !== "event") {
+          id = e.message.contact_id;
+          body = previewText(e.message) || "发来一条消息";
+        } else if (e.type === "handoff" && !e.resolved) {
+          id = handoffContact(e);
+          body = e.handoff?.reason || "AI 请求人工接手";
+          suffix = e.handoff?.urgency === "high" ? " · 待人工（紧急）" : " · 待人工";
+        } else return;
+        if (!id || isMuted(id, c.key)) return;
+        const name = c.convs.convs?.find(row => row.contact_id === id)?.name || id;
+        p.notify!({ title: name + suffix + (c.isLocal ? "" : " · " + c.name), body, target: makeRef(c.key, id), contactId: id });
+      }));
+    }
+  };
+  sync(); badge();
+  const offDevices = subscribeDevices(sync), offBadge = subscribeConvs(badge);
+  const offOpen = p.onOpenConversation?.(value => open(typeof value === "string" ? makeRef("local", value) : value));
+  function stop() {
+    offDevices(); offBadge(); offOpen?.();
+    subscriptions.forEach(off => off());
+    subscriptions.clear();
+    if (stopPrevious === stop) stopPrevious = undefined;
   }
-
-  p.onOpenConversation?.(open);
+  stopPrevious = stop;
+  return stop;
 }

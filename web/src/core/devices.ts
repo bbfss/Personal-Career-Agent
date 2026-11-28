@@ -1,8 +1,21 @@
-// 设备（Environment）目录：这台客户端能连哪些设备、各自凭据与在线状态，以及配对。
-// 参照 T3 Code 的 connection catalog：路线只是提示，连上后先核对 device_id 再发凭据。
-import { useSyncExternalStore } from "react";
+import { createContext, useContext, useSyncExternalStore } from "react";
+import { createApiClient, installMock, isMock, localBase, type ApiClient } from "./api";
+import { createEventBus, type ConnState, type EventBus } from "./events";
+import { createDeviceAgentStore, createDeviceConvStore, resetMergedState, type DeviceAgentStore, type DeviceConvStore } from "./store";
+import { formatHref, GLOBAL_PAGES, parseHash } from "./routes";
 import { platform } from "./platform";
+import type { ServerEvent } from "./types";
 
+export const LOCAL_DEVICE_ID = "local" as const;
+export type DeviceKey = typeof LOCAL_DEVICE_ID | (string & {});
+export interface Ref { device: DeviceKey; id: string }
+export const refKey = (r: Ref) => `${r.device}:${r.id}`;
+export const makeRef = (device: DeviceKey, id: string): Ref => ({ device, id });
+export const sameRef = (a?: Ref | null, b?: Ref | null) => !!a && !!b && a.device === b.device && a.id === b.id;
+export type DevicePlatform = "mac" | "windows" | "linux" | (string & {});
+export type DeviceScope = "read" | "operate";
+export type RouteKind = "loopback" | "lan" | "direct" | "tailscale" | "ssh" | "connect";
+export interface DeviceRoute { kind: RouteKind; url: string; label?: string; priority?: number }
 export interface EnvInfo {
   device_id: string;
   name: string;
@@ -10,6 +23,7 @@ export interface EnvInfo {
   version: string;
   capabilities: string[];
   epoch: string;
+  platform?: DevicePlatform;
 }
 
 export interface SavedDevice {
@@ -17,6 +31,9 @@ export interface SavedDevice {
   name: string;
   url: string;
   token: string;
+  scopes?: DeviceScope[];
+  platform?: DevicePlatform;
+  routes?: DeviceRoute[];
   enabled: boolean;
   addedAt: number;
 }
@@ -24,6 +41,8 @@ export interface SavedDevice {
 export type DevicePhase = "connecting" | "online" | "offline" | "unauthorized" | "mismatch" | "disabled";
 export interface DeviceStatus {
   phase: DevicePhase;
+  activeUrl?: string;
+  routeKind?: RouteKind;
   latencyMs?: number;
   lastSeen?: number;
 }
@@ -48,52 +67,13 @@ function write(key: string, value: unknown) {
   }
 }
 
-// ---------------------------------------------------------------- 订阅
-let devices: SavedDevice[] | null = null;
-let statuses: Record<string, DeviceStatus> = {};
-let snapshot: { devices: SavedDevice[]; statuses: Record<string, DeviceStatus> } | null = null;
-const subs = new Set<() => void>();
-const list = () => (devices ??= read<SavedDevice[]>(LIST_KEY, []));
-function changed() {
-  snapshot = null;
-  subs.forEach((fn) => fn());
-}
-function save(next: SavedDevice[]) {
-  devices = next;
-  write(LIST_KEY, next);
-  changed();
-}
-function setStatus(id: string, s: DeviceStatus) {
-  statuses = { ...statuses, [id]: s };
-  changed();
-}
-const getSnapshot = () => (snapshot ??= { devices: list(), statuses });
-const subscribe = (fn: () => void) => {
-  subs.add(fn);
-  return () => void subs.delete(fn);
-};
-export const useDevices = () => useSyncExternalStore(subscribe, getSnapshot);
-
-// ---------------------------------------------------------------- 凭据
-/** 某地址应带的 Bearer token：已保存设备优先，其次是本页经配对链接拿到的 token */
-export function tokenFor(base: string): string | null {
-  const b = norm(base);
-  const saved = list().find((d) => norm(d.url) === b);
-  if (saved) return saved.token;
-  return read<Record<string, string>>(SELF_KEY, {})[b] ?? null;
-}
-export const authHeaders = (base: string): Record<string, string> => {
-  const t = tokenFor(base);
-  return t ? { Authorization: `Bearer ${t}` } : {};
-};
-
-// ---------------------------------------------------------------- 请求
 async function call<T>(base: string, path: string, init: RequestInit = {}, timeoutMs = 8000): Promise<T> {
   const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = setTimeout(() => ctl?.abort(), timeoutMs);
   try {
     const res = await fetch(norm(base) + path, {
       ...init,
+      redirect: "error",
       signal: ctl?.signal,
       headers: { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(init.headers as Record<string, string>) },
     });
@@ -112,7 +92,11 @@ export class DeviceError extends Error {
     super(message);
   }
 }
-export const envInfo = (base: string) => call<EnvInfo>(base, "/api/env/info");
+export function envInfo(base: string): Promise<EnvInfo> {
+  if (!isMock()) return call<EnvInfo>(base, "/api/env/info");
+  if (norm(base) === localBase()) return getHostConn().client.envInfo();
+  return Promise.reject(new DeviceError(0, "演示模式未连接远端设备"));
+}
 
 // ---------------------------------------------------------------- 配对
 /** 配对链接：设备地址 + #pair=配对码。配对码放在 # 之后，不会随请求发给任何服务器 */
@@ -134,195 +118,406 @@ export function parsePairing(address: string, code = ""): { url: string; code: s
 }
 
 async function exchange(base: string, code: string, label: string) {
-  return call<{ session_id: string; token: string; scopes: string[] }>(base, "/api/auth/pair", {
+  return call<{ session_id: string; token: string; scopes: DeviceScope[] }>(base, "/api/auth/pair", {
     method: "POST",
     body: JSON.stringify({ code, client_label: label }),
   });
 }
 
-/** 添加设备：先认出对方是谁，再用配对码换取会话 token */
-export async function addDevice(url: string, code: string, opts: { localId?: string; label: string }): Promise<SavedDevice> {
+export function inferRoute(url: string): DeviceRoute {
   const base = norm(url);
-  const info = await envInfo(base);
-  if (opts.localId && info.device_id === opts.localId) throw new DeviceError(0, "这是本机，无需添加");
-  const { token } = await exchange(base, code, opts.label);
-  const existing = list().find((d) => d.id === info.device_id);
-  const device: SavedDevice = { id: info.device_id, name: info.name, url: base, token, enabled: true, addedAt: existing?.addedAt ?? Date.now() };
-  save([...list().filter((d) => d.id !== info.device_id), device]);
-  void probe(device);
-  return device;
+  let host = base;
+  try { host = new URL(base.includes("://") ? base : "http://" + base).hostname; } catch { /* bare IPv6 */ }
+  const [a, b] = /^\d+(?:\.\d+){3}$/.test(host) ? host.split(".").map(Number) : [];
+  let kind: RouteKind = "direct";
+  if (!base || ["localhost", "127.0.0.1", "::1", "[::1]"].includes(host)) kind = "loopback";
+  else if (host.endsWith(".ts.net") || (a === 100 && b >= 64 && b <= 127)) kind = "tailscale";
+  else if (host.endsWith(".local") || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)) kind = "lan";
+  return { kind, url: base };
+}
+export function routesOf(d: SavedDevice): DeviceRoute[] {
+  const seen = new Set<string>();
+  return [...(d.routes ?? []), inferRoute(d.url)]
+    .sort((a, b) => (a.priority ?? Infinity) - (b.priority ?? Infinity))
+    .map(r => ({ ...r, url: norm(r.url) }))
+    .filter(r => { if (seen.has(r.url)) return false; seen.add(r.url); return true; });
+}
+export interface DeviceConn {
+  readonly key: DeviceKey;
+  readonly isLocal: boolean;
+  readonly generation: number;
+  readonly info: EnvInfo | null;
+  readonly name: string;
+  readonly platform: DevicePlatform | null;
+  readonly base: string;
+  readonly token: string | null;
+  readonly scopes: DeviceScope[];
+  readonly canOperate: boolean;
+  readonly status: DeviceStatus;
+  readonly connState: ConnState;
+  readonly enabled: boolean;
+  readonly client: ApiClient;
+  readonly events: EventBus;
+  readonly convs: DeviceConvStore;
+  readonly agents: DeviceAgentStore;
+  readonly media: { param(): string | null; refresh(): Promise<void> };
 }
 
-export function forgetDevice(id: string) {
-  save(list().filter((d) => d.id !== id));
-  const { [id]: _, ...rest } = statuses;
-  statuses = rest;
-  changed();
+const defaultScopes: DeviceScope[] = ["read", "operate"];
+let devices: SavedDevice[] | null = null;
+const list = () => devices ??= read<SavedDevice[]>(LIST_KEY, []);
+function save(next: SavedDevice[]) { devices = next; write(LIST_KEY, next); }
+const registry = new Map<DeviceKey, Connection>();
+let running = false, hostProbed = false;
+let nextGeneration = 0;
+let stopForeground: (() => void) | undefined;
+let connections: DeviceConn[] | undefined;
+let deviceSnapshot: ReturnType<typeof buildSnapshot> | undefined;
+const listeners = new Set<() => void>();
+function changed() {
+  connections = undefined;
+  deviceSnapshot = undefined;
+  listeners.forEach(fn => fn());
+}
+export function subscribeDevices(fn: () => void) {
+  listeners.add(fn);
+  return () => void listeners.delete(fn);
 }
 
-export function setDeviceEnabled(id: string, enabled: boolean) {
-  save(list().map((d) => (d.id === id ? { ...d, enabled } : d)));
-  const d = list().find((x) => x.id === id);
-  if (d) void probe(d);
-}
-
-/**
- * 打开带 #pair= 的配对链接时自动配对本页所在的设备。
- * 成功返回 true；hash 由调用方清理（不留在地址栏和历史里）。
- */
-export async function consumePairingHash(hash: string, origin: string, label: string): Promise<boolean> {
-  const code = new URLSearchParams(hash.replace(/^#\/?/, "")).get("pair");
-  if (!code) return false;
-  const { token } = await exchange(origin, code.toUpperCase(), label);
-  // 本页与该设备同源：请求地址为空串（同源），按空串存
-  write(SELF_KEY, { ...read<Record<string, string>>(SELF_KEY, {}), "": token });
-  return true;
-}
-
-// ---------------------------------------------------------------- 探活
-/** 探测一台设备：地址只是提示，必须仍是同一个 device_id，且 token 仍有效 */
-export async function probe(d: SavedDevice) {
-  if (!d.enabled) return setStatus(d.id, { phase: "disabled", lastSeen: statuses[d.id]?.lastSeen });
-  const prev = statuses[d.id];
-  if (!prev) setStatus(d.id, { phase: "connecting" });
-  const started = Date.now();
-  try {
-    const info = await envInfo(d.url);
-    if (info.device_id !== d.id) return setStatus(d.id, { phase: "mismatch", lastSeen: prev?.lastSeen });
-    const latencyMs = Date.now() - started;
-    await call(d.url, "/api/auth/sessions", { headers: { Authorization: `Bearer ${d.token}` } });
-    if (info.name !== d.name) save(list().map((x) => (x.id === d.id ? { ...x, name: info.name } : x)));
-    setStatus(d.id, { phase: "online", latencyMs, lastSeen: Date.now() });
-  } catch (e) {
-    const phase = e instanceof DeviceError && e.status === 401 ? "unauthorized" : "offline";
-    setStatus(d.id, { phase, lastSeen: prev?.lastSeen });
+class Connection implements DeviceConn {
+  generation = ++nextGeneration;
+  info: EnvInfo | null = null;
+  status: DeviceStatus;
+  readonly events = createEventBus();
+  readonly client: ApiClient;
+  readonly convs: DeviceConvStore;
+  readonly agents: DeviceAgentStore;
+  private verified = false;
+  private retired = false;
+  private delay = 1000;
+  private cursor = "";
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private mediaTimer?: ReturnType<typeof setTimeout>;
+  private stream?: { close(): void } | null;
+  private ticket?: { media: string; expires_at: number };
+  private route?: DeviceRoute;
+  scopes: DeviceScope[];
+  constructor(readonly key: DeviceKey, private saved?: SavedDevice) {
+    this.scopes = this.storedScopes() ?? (this.isLocal && !this.token ? defaultScopes : []);
+    this.status = { phase: this.enabled ? "connecting" : "disabled" };
+    this.client = createApiClient({
+      device: key, base: () => this.base, token: () => this.token, media: () => this.media.param(),
+      available: () => !this.retired && (this.verified || (this.isLocal && !this.token && this.status.phase === "connecting")),
+      generation: () => this.generation, onUnauthorized: () => this.fail("unauthorized"),
+    });
+    const gen = () => this.generation;
+    this.convs = createDeviceConvStore(this.client, this.events, gen);
+    this.agents = createDeviceAgentStore(this.client, this.events, () => void this.convs.load(), gen);
   }
-}
-
-/** 页面挂载期间定时探活；返回停止函数 */
-export function watchDevices(intervalMs = 15000) {
-  const run = () => list().forEach((d) => void probe(d));
-  run();
-  const t = setInterval(run, intervalMs);
-  const off = platform().onForeground(run);
-  return () => {
-    clearInterval(t);
-    off();
+  get isLocal() { return this.key === LOCAL_DEVICE_ID; }
+  get enabled() { return this.saved?.enabled ?? true; }
+  get base() { return this.route?.url ?? this.saved?.url ?? localBase(); }
+  get token() { return this.saved ? this.saved.token : read<Record<string, string>>(SELF_KEY, {})[this.base] ?? null; }
+  get name() { return this.info?.name || this.saved?.name || "本机"; }
+  get platform() { return this.info?.platform ?? this.saved?.platform ?? null; }
+  private storedScopes(): DeviceScope[] | undefined {
+    return this.saved ? this.saved.scopes : read<Record<string, DeviceScope[]>>("device-self-scopes.v1", {})[localBase()];
+  }
+  get canOperate() { return this.enabled && this.scopes.includes("operate") && this.status.phase === "online"; }
+  get connState() { return this.events.getConnState(); }
+  private invalidate() {
+    this.generation = ++nextGeneration;
+    this.verified = false;
+    clearTimeout(this.retryTimer);
+    clearTimeout(this.mediaTimer);
+    this.ticket = undefined;
+    this.stream?.close();
+    this.stream = null;
+    this.client.clearToolsCache();
+  }
+  destroy() {
+    this.retired = true;
+    this.invalidate();
+    this.events.setConnState("down");
+    this.convs.destroy();
+    this.agents.destroy();
+  }
+  private fail(phase: "unauthorized" | "offline" | "mismatch") {
+    this.invalidate();
+    this.events.setConnState("down");
+    this.status = { phase, lastSeen: this.status.lastSeen };
+    if (phase === "offline" && !this.retired) {
+      this.retryTimer = setTimeout(() => void this.connect(), this.delay);
+      this.delay = Math.min(30000, this.delay * 2);
+    }
+    changed();
+  }
+  readonly media = {
+    param: () => this.ticket && this.ticket.expires_at * 1000 > Date.now() ? this.ticket.media : null,
+    refresh: async () => {
+      if (!this.verified || !this.token || isMock()) return;
+      const gen = this.generation;
+      try {
+        const ticket = await this.authorized<{ media: string; expires_at: number }>("/api/auth/media");
+        if (gen !== this.generation) return;
+        this.ticket = ticket;
+        const delay = Math.min(50 * 60000, ticket.expires_at * 1000 - Date.now() - 60000);
+        clearTimeout(this.mediaTimer);
+        this.mediaTimer = setTimeout(this.media.refresh, Math.max(1000, delay));
+        changed();
+      } catch (e) {
+        if (gen !== this.generation) return;
+        if (e instanceof DeviceError && e.status === 401) this.fail("unauthorized");
+        else this.mediaTimer = setTimeout(this.media.refresh, 60000);
+      }
+    },
   };
-}
-
-// ---------------------------------------------------------------- 当前设备
-// 选中哪台设备，现有页面就对着哪台工作（对应 T3 的环境选择器）。null = 本机。
-const ACTIVE_KEY = "device-active.v1";
-export const activeDeviceId = (): string | null => read<string | null>(ACTIVE_KEY, null);
-/** 当前设备的地址；本机或该设备已移除 / 已关闭时返回 null */
-export function activeDeviceUrl(): string | null {
-  const id = activeDeviceId();
-  const d = id ? list().find((x) => x.id === id && x.enabled) : undefined;
-  return d ? norm(d.url) : null;
-}
-/** 切换当前设备；调用方随后整页重载，让所有数据源对着新设备重建 */
-export function setActiveDevice(id: string | null) {
-  if (id) write(ACTIVE_KEY, id);
-  else platform().storage.remove(ACTIVE_KEY);
-}
-
-// ---------------------------------------------------------------- 媒体票据
-// <img>/<a> 带不了请求头：远端设备的图片、附件、导出链接附上只读、可复用的 media 票据
-const media = new Map<string, { value: string; expires: number }>();
-export function mediaParam(base: string): string | null {
-  const m = media.get(norm(base));
-  return m && m.expires * 1000 > Date.now() + 60_000 ? m.value : null;
-}
-export async function refreshMedia(base: string) {
-  const token = tokenFor(base);
-  if (!token) return;
-  try {
-    const r = await call<{ media: string; expires_at: number }>(base, "/api/auth/media", {
+  private authorized<T>(path: string) {
+    return call<T>(this.base, path, { method: "POST", headers: { Authorization: `Bearer ${this.token}` } });
+  }
+  private async sessionScopes(base: string, token: string, gen: number): Promise<DeviceScope[]> {
+    const headers = { Authorization: `Bearer ${token}` };
+    try {
+      return (await call<{ scopes: DeviceScope[] }>(base, "/api/auth/session", { headers })).scopes;
+    } catch (e) {
+      if (gen !== this.generation || !(e instanceof DeviceError && e.status === 404)) throw e;
+      await call(base, "/api/auth/sessions", { headers });
+      return this.storedScopes() ?? defaultScopes;
+    }
+  }
+  private async authenticate(base: string, token: string, gen: number) {
+    const scopes = await this.sessionScopes(base, token, gen);
+    if (gen !== this.generation) return;
+    const { ticket } = await call<{ ticket: string }>(base, "/api/auth/ticket", {
       method: "POST", headers: { Authorization: `Bearer ${token}` },
     });
-    media.set(norm(base), { value: r.media, expires: r.expires_at });
-  } catch {
-    /* 拿不到就不带，图片按无权限处理 */
+    return { ticket, scopes };
   }
-}
-
-// ---------------------------------------------------------------- 其他设备的会话
-// 每台非当前设备一条事件流：收到事件就重拉它的会话列表（会话列表合并显示用）
-export interface FeedTarget { id: string; name: string; url: string; token: string | null }
-export interface Feed<T> { items: T[] | null; error: string | null }
-type FeedState<T> = Record<string, Feed<T>>;
-
-export function startFeeds<T>(targets: FeedTarget[], path: string, onChange: (s: FeedState<T>) => void) {
-  let state: FeedState<T> = {};
-  const stops: (() => void)[] = [];
-  const set = (id: string, f: Feed<T>) => {
-    state = { ...state, [id]: f };
-    onChange(state);
-  };
-  for (const t of targets) {
-    let closed = false;
-    let stream: { close(): void } | null = null;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    let debounce: ReturnType<typeof setTimeout> | undefined;
-    let delay = 2000;
-    const headers: Record<string, string> = t.token ? { Authorization: `Bearer ${t.token}` } : {};
-    const load = async () => {
+  private async selectRoute(gen: number) {
+    let mismatch = false, matched = false;
+    const routes = this.saved ? routesOf(this.saved) : [inferRoute(localBase())];
+    for (const route of routes) {
+      const started = Date.now();
+      let authenticating = false;
       try {
-        set(t.id, { items: await call<T[]>(t.url, path, { headers }), error: null });
+        const info = await envInfo(route.url);
+        if (gen !== this.generation) return;
+        if (!info?.device_id) continue;
+        if (!this.isLocal && info.device_id !== this.key) { mismatch = true; continue; }
+        matched = true;
+        const latencyMs = Date.now() - started;
+        if (this.isLocal) {
+          this.info = info;
+          hostProbed = true;
+          reconcile();
+        }
+        const token = this.token;
+        authenticating = !!token;
+        const session = token && !isMock() ? await this.authenticate(route.url, token, gen) : undefined;
+        if (gen !== this.generation) return;
+        this.route = route;
+        this.info = info;
+        this.scopes = session?.scopes ?? [...defaultScopes];
+        this.verified = true;
+        this.status = { phase: "online", activeUrl: route.url, routeKind: route.kind, latencyMs, lastSeen: Date.now() };
+        if (this.saved) {
+          this.saved = { ...this.saved, scopes: this.scopes, name: this.name, platform: this.platform ?? undefined };
+          save(list().map(d => d.id === this.key ? this.saved! : d));
+        }
+        return { ticket: session?.ticket };
       } catch (e) {
-        set(t.id, { items: state[t.id]?.items ?? null, error: (e as Error).message });
+        if (gen !== this.generation) return;
+        if (e instanceof DeviceError && e.status === 401 && authenticating) {
+          this.fail("unauthorized");
+          return;
+        }
       }
-    };
-    const open = async () => {
-      if (closed) return;
-      try {
-        const q = new URLSearchParams();
-        if (t.token) q.set("ticket", (await call<{ ticket: string }>(t.url, "/api/auth/ticket", { method: "POST", headers })).ticket);
-        if (closed) return;
-        stream = platform().openEventStream(`${norm(t.url)}/api/events${q.toString() ? `?${q}` : ""}`, {
-          onOpen: () => {
-            delay = 2000;
-            void load();
-          },
-          onMessage: (data) => {
-            if (!data.startsWith("{")) return;
-            clearTimeout(debounce);
-            debounce = setTimeout(() => void load(), 400);
-          },
-          onError: () => {
-            stream?.close();
-            stream = null;
-            if (closed) return;
-            retry = setTimeout(() => void open(), delay);
-            delay = Math.min(delay * 2, 30000);
-          },
-        });
-      } catch {
-        set(t.id, { items: state[t.id]?.items ?? null, error: "无法连接" });
-        retry = setTimeout(() => void open(), delay);
-        delay = Math.min(delay * 2, 30000);
-      }
-    };
-    void load();
-    void open();
-    stops.push(() => {
-      closed = true;
-      clearTimeout(retry);
-      clearTimeout(debounce);
-      stream?.close();
-    });
+    }
+    this.fail(!matched && mismatch ? "mismatch" : "offline");
   }
-  return () => stops.forEach((f) => f());
+  async connect() {
+    if (this.retired || !this.enabled) return;
+    this.invalidate();
+    this.route = undefined;
+    const gen = this.generation;
+    this.events.setConnState("down");
+    this.events.setConnState("connecting");
+    this.status = { phase: "connecting", lastSeen: this.status.lastSeen };
+    changed();
+    try {
+      const route = await this.selectRoute(gen);
+      if (!route || gen !== this.generation) return;
+      const params = new URLSearchParams();
+      if (route.ticket) params.set("ticket", route.ticket);
+      if (this.cursor) params.set("since", this.cursor);
+      changed();
+      void this.media.refresh();
+      if (isMock()) { this.events.setConnState("open"); changed(); return; }
+      const stream = platform().openEventStream(this.base + "/api/events" + (params.size ? "?" + params : ""), {
+        onOpen: () => {
+          if (gen !== this.generation) return;
+          this.delay = 1000;
+          this.events.setConnState("open");
+          changed();
+        },
+        onError: () => { if (gen === this.generation) this.fail("offline"); },
+        onMessage: data => {
+          if (gen !== this.generation) return;
+          let e;
+          try { e = JSON.parse(data); } catch { return; }
+          if (!e || typeof e.type !== "string") return;
+          if (typeof e.epoch === "string" && typeof e.seq === "number") this.cursor = `${e.epoch}:${e.seq}`;
+          if (e.type === "resync") {
+            this.events.setConnState("down");
+            this.events.setConnState("open");
+          } else this.events.emit(e as ServerEvent);
+        },
+      });
+      if (gen !== this.generation) { stream?.close(); return; }
+      this.stream = stream;
+      if (this.connState !== "open") {
+        void this.convs.load();
+        void this.agents.refresh();
+      }
+    } catch {
+      if (gen === this.generation) this.fail("offline");
+    } finally {
+      if (running && this.isLocal && !this.retired && !hostProbed && this.status.phase !== "connecting") { hostProbed = true; reconcile(); }
+    }
+  }
+  async probe() {
+    if (this.status.phase === "offline") return this.connect();
+    if (this.status.phase !== "online" || isMock()) return;
+    const gen = this.generation;
+    try {
+      const info = await envInfo(this.base);
+      if (gen !== this.generation) return;
+      if (info.device_id === this.info?.device_id) {
+        const token = this.token;
+        const scopes = token ? await this.sessionScopes(this.base, token, gen) : defaultScopes;
+        if (gen !== this.generation) return;
+        this.scopes = scopes;
+        this.status = { ...this.status, lastSeen: Date.now() };
+        changed();
+        return;
+      }
+    } catch (e) {
+      if (gen !== this.generation) return;
+      if (e instanceof DeviceError && e.status === 401) return this.fail("unauthorized");
+    }
+    await this.connect();
+  }
 }
-
-/** 会话合并要订阅的设备：除当前设备外的所有已开启设备；当前是远端时，本机也算一台 */
-export function feedTargets(local: EnvInfo | null, localUrl: string): FeedTarget[] {
-  const active = activeDeviceId();
-  const out: FeedTarget[] = [];
-  if (active && local && active !== local.device_id) out.push({ id: local.device_id, name: local.name, url: localUrl, token: tokenFor(localUrl) });
-  for (const d of list()) {
-    if (d.enabled && d.id !== active && d.id !== local?.device_id) out.push({ id: d.id, name: d.name, url: d.url, token: d.token });
+export function normalizeDeviceKey(raw: string | null | undefined): DeviceKey {
+  return !raw || raw === registry.get("local")?.info?.device_id ? "local" : raw;
+}
+export function getHostConn(): DeviceConn {
+  let host = registry.get("local");
+  if (!host) { host = new Connection("local"); registry.set("local", host); }
+  return host;
+}
+function reconcile() {
+  const hostId = getHostConn().info?.device_id;
+  if (hostId && list().some(d => d.id === hostId)) save(list().filter(d => d.id !== hostId));
+  const wanted = new Map((isMock() || !hostProbed ? [] : list()).map(d => [d.id, d]));
+  for (const [key, c] of registry) {
+    if (key !== "local" && (!wanted.has(key) || wanted.get(key)?.enabled !== c.enabled)) {
+      c.destroy(); registry.delete(key);
+    }
   }
-  return out;
+  for (const [key, d] of wanted) {
+    if (registry.has(key)) continue;
+    const conn = new Connection(key, d);
+    registry.set(key, conn);
+    if (running && d.enabled) void conn.connect();
+  }
+  changed();
+}
+export function getConn(key: DeviceKey): DeviceConn | undefined {
+  const normalized = normalizeDeviceKey(key);
+  return normalized === "local" ? getHostConn() : registry.get(normalized);
+}
+export function getConnections(): DeviceConn[] {
+  getHostConn();
+  return connections ??= [...registry.values()];
+}
+function buildSnapshot() {
+  const connections = getConnections();
+  return { local: getHostConn(), devices: list(), statuses: Object.fromEntries(connections.map(c => [c.key, c.status])), connections };
+}
+export const useDevices = () => useSyncExternalStore(subscribeDevices, () => deviceSnapshot ??= buildSnapshot());
+export const useConnections = () => useSyncExternalStore(subscribeDevices, getConnections);
+export function useConn(key: DeviceKey) { useConnections(); return getConn(key); }
+export const DeviceContext = createContext<DeviceKey>("local");
+export const useDeviceKey = () => useContext(DeviceContext);
+export function useDeviceConn(key?: DeviceKey) { const context = useDeviceKey(); return useConn(key ?? context); }
+export function useClient(key?: DeviceKey) { return (useDeviceConn(key) ?? getHostConn()).client; }
+
+function stopDevices() {
+  running = false;
+  hostProbed = false;
+  stopForeground?.();
+  stopForeground = undefined;
+  registry.forEach(c => c.destroy());
+  registry.clear();
+  changed();
+}
+export function startDevices(): () => void {
+  if (running) return stopDevices;
+  running = true;
+  getHostConn();
+  stopForeground = platform().onForeground(() => {
+    for (const c of registry.values()) if (c.status.phase === "offline") void c.connect();
+  });
+  void registry.get("local")!.connect();
+  return stopDevices;
+}
+export function resetDevicesForTest() {
+  stopDevices();
+  installMock(null);
+  devices = null;
+  resetMergedState();
+  changed();
+}
+export async function addDevice(url: string, code: string, opts: { localId?: string; label: string }) {
+  if (isMock()) throw new DeviceError(0, "演示模式无法配对设备");
+  const base = norm(url);
+  const info = await envInfo(base);
+  if (info.device_id === opts.localId || info.device_id === getHostConn().info?.device_id) throw new DeviceError(0, "这是本机，无需添加");
+  const { token, scopes } = await exchange(base, code, opts.label);
+  const addedAt = list().find(d => d.id === info.device_id)?.addedAt ?? Date.now();
+  const device: SavedDevice = { id: info.device_id, name: info.name, platform: info.platform, scopes, url: base, routes: [inferRoute(base)], token, enabled: true, addedAt };
+  save([...list().filter(d => d.id !== device.id), device]);
+  registry.get(device.id)?.destroy();
+  registry.delete(device.id);
+  reconcile();
+  return device;
+}
+export function forgetDevice(id: string) { save(list().filter(d => d.id !== id)); reconcile(); }
+export function setDeviceEnabled(id: string, enabled: boolean) {
+  save(list().map(d => d.id === id ? { ...d, enabled } : d));
+  reconcile();
+}
+export function retryDevice(key: DeviceKey) { return registry.get(normalizeDeviceKey(key))?.connect(); }
+export function watchDevices(intervalMs = 15000) {
+  const timer = setInterval(() => { for (const c of registry.values()) void c.probe(); }, intervalMs);
+  return () => clearInterval(timer);
+}
+export async function consumePairingHash(hash: string, origin: string, label: string) {
+  const code = new URLSearchParams(hash.replace(/^#\/?/, "")).get("pair");
+  if (!code || isMock()) return false;
+  const { token, scopes } = await exchange(origin, code.toUpperCase(), label);
+  for (const [key, value] of [[SELF_KEY, token], ["device-self-scopes.v1", scopes]] as const) {
+    write(key, { ...read(key, {}), "": value, [norm(origin)]: value });
+  }
+  if (running) void retryDevice("local");
+  return true;
+}
+export function consumeLegacyActiveDevice(currentHash: string): string | null {
+  const key = "device-active.v1";
+  const id = read<string | null>(key, null);
+  platform().storage.remove(key);
+  if (!id || normalizeDeviceKey(id) === "local" || !list().some(d => d.id === id && d.enabled) || /^#?\/d\//.test(currentHash)) return null;
+  const route = parseHash(currentHash);
+  return GLOBAL_PAGES.has(route.page) ? null : formatHref(route.page, route.id, id);
 }

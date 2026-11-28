@@ -1133,6 +1133,8 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     return contactOut(id);
   }
 
+  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: "mock", capabilities: [], epoch: "mock", platform: "mac" };
+  if (p === "/api/auth/session") return { session_id: null, scopes: ["read", "operate"] };
   if (p === "/api/health") return { llm: true, amap: false, workspace: "examples/workspace" };
   if (p === "/api/conversations") {
     const st = q.get("status");
