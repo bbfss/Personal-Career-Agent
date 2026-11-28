@@ -28,6 +28,24 @@ _MARKDOWN = [
 ]
 
 
+# 限定为消息流转状态，保留“预支要走审批”等面向骑手的业务说明。
+INTERNAL_MESSAGE_STATE = re.compile(
+    r"【同事已发】|(?:等待?|待)人工确认|转人工请求|已暂存|待确认发送|"
+    r"(?:回复|消息|草稿|话术)[^。！？\n]{0,16}(?:审批|审核|暂存|确认发送)|"
+    r"(?:审批|审核)(?:通过)?后(?:才|再|才能)?发送|"
+    r"^\s*(?:正在|等待|待|已提交)?(?:审批|审核)(?:中|通过)?[。！…\s]*$"
+)
+
+
+def rider_message_bubbles(messages: list[dict] | None = None, *, text: str | None = None) -> list[dict[str, str]]:
+    items = parse_bubble_messages(messages, text=text)
+    visible = [item for item in items if not INTERNAL_MESSAGE_STATE.search(item["text"])]
+    if not visible:
+        return [{"text": "我帮你看下。", "pause": "none"}]
+    visible[0]["pause"] = "none"
+    return visible
+
+
 def markdown_issue(text: str) -> str | None:
     chunks = [text, *split_bubbles(text)] if BUBBLE_SEP in text else [text]
     for chunk in chunks:
@@ -90,7 +108,7 @@ def send_message(
     contact_id: str | None = None,
 ) -> dict:
     try:
-        items = parse_bubble_messages(messages, text=text)
+        items = rider_message_bubbles(messages, text=text)
     except ValueError as e:
         raise ToolError(str(e))
     for item in items:

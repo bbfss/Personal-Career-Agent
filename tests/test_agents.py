@@ -701,3 +701,13 @@ def test_rows_to_history_merges_adjacent_bubbles_with_sep(client):
         {"role": "user", "content": "请问带什么材料"},
         {"role": "assistant", "content": "带身份证就行<sep>清单：\n1. 身份证\n2. 手机"},
     ]
+
+
+def test_draft_excludes_internal_bubbles(client):
+    cid = "demo-r001"
+    args = {"messages": [{"text": "已暂存"}, {"text": "你想去哪个站点？", "pause": "brief"}]}
+    call = {"id": "draft", "function": {"name": "send_message", "arguments": json.dumps(args)}}
+    staged = []
+    agent_loop._exec_tool_calls(ctx_of(client, cid), cid, [call], {"send_message"}, False, set(),
+                                stage_writes=True, staged_messages=staged)
+    assert staged == ["你想去哪个站点？"]

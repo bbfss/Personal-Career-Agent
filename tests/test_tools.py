@@ -198,6 +198,24 @@ def test_send_message(ctx):
     assert saved == ["您好\n东站晚班还有名额", "好嘞", "地址如下：\n杭州东站西广场"]
 
 
+def test_send_message_drops_internal_bubbles_and_preserves_business_approval(ctx):
+    result = ok(call_tool(ctx, "send_message", {"messages": [
+        {"text": "回复还在等人工确认发送。", "pause": "none"},
+        {"text": "预支需要站长审批。", "pause": "natural"},
+        {"text": "消息正在审批。", "pause": "brief"},
+    ]}))
+    assert result["bubbles"] == 1
+    assert ctx.channels["web"].calls == [("text", "demo-r001", "预支需要站长审批。")]
+
+
+def test_send_message_legacy_all_internal_has_one_fallback(ctx):
+    result = ok(call_tool(ctx, "send_message", {
+        "text": "更正回复和转人工请求都在等人工确认。<sep>已暂存。<sep>审批中。"
+    }))
+    assert result["sent"] and result["bubbles"] == 1
+    assert ctx.channels["web"].calls == [("text", "demo-r001", "我帮你看下。")]
+
+
 @pytest.mark.parametrize(
     "text",
     [
