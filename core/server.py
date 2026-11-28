@@ -37,6 +37,7 @@ from pydantic import BaseModel, model_validator
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 
 from . import agent_loop, annotations, dreaming, llm
+from .connector import Connector, ManagedFleet, router as connector_router
 from .access import DeviceAccess, OAUTH_CALLBACK, authorize, router as access_router
 from .channels_adapter import (
     ChannelConflict,
@@ -434,7 +435,10 @@ def create_app() -> FastAPI:
             debounce=S.config["inbound_debounce"],
             max_wait=S.config["inbound_max_wait"],
         )
+        S.fleet = ManagedFleet(device_dir / "fleet.sqlite3")
+        S.connector = Connector(app, S)
         try:
+            S.connector.start()
             await run_in_threadpool(S.plugins.start)
             await run_in_threadpool(S.channels.start)
             print(f"[server] 工作区 {S.ws.root}；工具 {len(S.plugins.available())} 个；"
@@ -442,6 +446,7 @@ def create_app() -> FastAPI:
                   f"AI 员工 {len(S.staff.list())} 个；模型服务 {'可用' if S.models.any_usable() else '未配置'}")
             yield
         finally:
+            await S.connector.close()
             if S.debouncer is not None:
                 S.debouncer.close()
             if S.channels is not None:
@@ -450,6 +455,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="骑手招聘客服控制台", lifespan=lifespan)
     app.include_router(access_router)
+    app.include_router(connector_router)
     app.state.pca = S
     allowed_origins = os.environ.get(
         # 本地开发 + Tauri 2 桌面/移动壳（tauri://localhost、http(s)://tauri.localhost）；部署时可用 PCA_CORS_ORIGINS 覆盖

@@ -1,0 +1,18 @@
+{
+  "name": "pca-control-plane",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "hono": "4.13.23",
+    "oauth4webapi": "3.8.9"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "4.20260702.1",
+    "@types/node": "^22.0.0",
+    "typescript": "5.8.3",
+    "vitest": "5.1.2"
+  }
+}

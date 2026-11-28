@@ -1,0 +1,242 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { AccountRoom } from "../src/room/account_room.ts";
+import { DurableObjectRoomHub, MemoryRoomHub, RoomFull } from "../src/hub.ts";
+import { encodeEnvelope, decodeEnvelope, MAX_FRAME_BYTES } from "../src/room/protocol.ts";
+import type { RoomIdentity, FleetNotice } from "../src/room/protocol.ts";
+import type { Attachment, CountRelay } from "../src/room/types.ts";
+
+const rawTest = process.env.VITEST ? (await import("vitest")).test : (await import("node:test")).test;
+const test = (name: string, fn: () => void | Promise<void>) =>
+  (rawTest as (n: string, f: () => void | Promise<void>) => unknown)(name, fn);
+const vectors = JSON.parse(readFileSync(new URL("../../protocol/phase3/vectors.json", import.meta.url), "utf8"));
+const a: string = vectors.identities.approver.fp_hex;
+const b: string = vectors.identities.initiator.fp_hex;
+const forged = "ff".repeat(16);
+function identity(fp: string, account_id = "alpha"): RoomIdentity {
+  return { account_id, fp, device_id: "dev-" + fp, kind: "device",
+    route_hints: [{ kind: "lan", url: "https://lan.local" }] };
+}
+
+class Socket {
+  frames: (string | Uint8Array)[] = [];
+  attachment: Attachment | null = null;
+  code?: number;
+  send(frame: string | Uint8Array) { this.frames.push(frame); }
+  close(code: number) { this.code = code; }
+  serializeAttachment(data: Attachment | null) { this.attachment = structuredClone(data); }
+  deserializeAttachment() { return structuredClone(this.attachment); }
+  control() {
+    const frame = this.frames.shift();
+    assert.equal(typeof frame, "string");
+    return JSON.parse(frame as string);
+  }
+}
+
+class Pair {
+  request: string;
+  response: string;
+  constructor(request: string, response: string) { this.request = request; this.response = response; }
+}
+class MockState {
+  sockets = new Map<Socket, string[]>();
+  auto?: Pair;
+  acceptWebSocket(ws: Socket, tags: string[]) { this.sockets.set(ws, tags); }
+  getWebSockets() { return [...this.sockets.keys()].filter(ws => !ws.code); }
+  setWebSocketAutoResponse(pair: Pair) { this.auto = pair; }
+}
+
+function durable(count: CountRelay) {
+  Object.assign(globalThis, { WebSocketRequestResponsePair: Pair });
+  const accounts = new Map<string, { state: MockState; room: AccountRoom }>();
+  function get(account: string) {
+    let context = accounts.get(account);
+    if (!context) {
+      const state = new MockState();
+      context = { state, room: new AccountRoom(state, { countRelayBytes: count }) };
+      accounts.set(account, context);
+    }
+    return context;
+  }
+  const adapter = new DurableObjectRoomHub({
+    idFromName: name => name, get: account => ({ fetch: request => get(account).room.fetch(request) }),
+  });
+  return {
+    connect(id: RoomIdentity, socket: Socket) {
+      const ctx = get(id.account_id);
+      ctx.room.accept(socket, id);
+      return {
+        message: (frame: string | Uint8Array) => ctx.room.webSocketMessage(socket,
+          typeof frame === "string" ? frame : Uint8Array.from(frame).buffer),
+        close: () => ctx.room.webSocketClose(socket, 1000),
+      };
+    },
+    notify: adapter.notify.bind(adapter),
+    restore(account: string) {
+      const ctx = get(account);
+      ctx.room = new AccountRoom(ctx.state, { countRelayBytes: count });
+      return ctx.state;
+    },
+  };
+}
+
+for (const backend of ["memory", "durable"] as const) {
+  function setup() {
+    const charges: { account: string; day: string; bytes: number }[] = [];
+    const count: CountRelay = (account, day, bytes) => { charges.push({ account, day, bytes }); };
+    const hub = backend === "memory" ? new MemoryRoomHub(count) : durable(count);
+    function join(fp: string, account?: string) {
+      const socket = new Socket();
+      return { socket, ...hub.connect(identity(fp, account), socket) };
+    }
+    return { charges, hub, join };
+  }
+
+  test(backend + " sends snapshots, route hints and live join/leave", () => {
+    const { join } = setup();
+    const first = join(a);
+    const { account_id, ...ep } = identity(a);
+    assert.deepEqual(first.socket.control(), { type: "presence.snapshot", endpoints: [ep] });
+    const second = join(b);
+    const ep2 = { ...ep, fp: b, device_id: "dev-" + b };
+    assert.deepEqual(second.socket.control(), { type: "presence.snapshot", endpoints: [ep, ep2] });
+    assert.deepEqual(first.socket.control(), { type: "presence.update", ...ep2, online: true });
+    second.close();
+    assert.deepEqual(first.socket.control(), { type: "presence.update", ...ep2, online: false });
+  });
+
+  test(backend + " matches the frozen wire layout and isolates accounts with identical fingerprints", async () => {
+    const { join, charges } = setup();
+    const src = join(a), dst = join(b), foreign = join(b, "beta");
+    dst.socket.control();
+    foreign.socket.control();
+    for (const kind of [1, 2] as const) {
+      const payload = Buffer.from(vectors.records[0].wire_b64, "base64");
+      await src.message(encodeEnvelope(kind, b, forged, payload));
+      assert.deepEqual(Buffer.from(dst.socket.frames.shift() as Uint8Array),
+        Buffer.concat([Buffer.from([kind]), Buffer.from(b, "hex"), Buffer.from(a, "hex"), payload]));
+    }
+    await src.message(encodeEnvelope(2, forged, a, new Uint8Array()));
+    assert.equal(charges.length, 2);
+    assert.deepEqual(foreign.socket.frames, []);
+  });
+
+  test(backend + " delivers 10 MiB intact and accounts for every forwarded wire byte", async () => {
+    const { join, charges } = setup();
+    const src = join(a), dst = join(b);
+    dst.socket.control();
+    const payload = randomBytes(10 << 20);
+    const chunk = 64 << 10;
+    for (let i = 0; i < payload.length; i += chunk)
+      await src.message(encodeEnvelope(2, b, forged, payload.subarray(i, i + chunk)));
+    assert.deepEqual(Buffer.concat(dst.socket.frames.map(frame => decodeEnvelope(frame as Uint8Array).payload)), payload);
+    assert.equal(charges.length, 160);
+    for (const charge of charges) {
+      assert.equal(charge.account, "alpha");
+      assert.match(charge.day, /^\d{4}-\d{2}-\d{2}$/);
+      assert.equal(charge.bytes, chunk + 33);
+    }
+  });
+
+  test(backend + " enforces frame limit and envelope kind", async () => {
+    for (const invalid of [new Uint8Array(MAX_FRAME_BYTES + 1), new Uint8Array(32), new Uint8Array(33)]) {
+      const { join } = setup();
+      const src = join(a), dst = join(b);
+      dst.socket.control();
+      await src.message(encodeEnvelope(2, b, forged, new Uint8Array(MAX_FRAME_BYTES - 33)));
+      assert.equal((dst.socket.frames.shift() as Uint8Array).length, MAX_FRAME_BYTES);
+      await src.message(invalid);
+      assert.equal(src.socket.code, invalid.length > MAX_FRAME_BYTES ? 1009 : 1002);
+      assert.equal(dst.socket.control().online, false);
+      assert.deepEqual(dst.socket.frames, []);
+    }
+  });
+
+  test(backend + " caps each account at 20 sockets and releases capacity on close", () => {
+    const { join } = setup();
+    const first = join(a);
+    for (let i = 1; i < 20; i++) join(b);
+    assert.throws(() => join(forged), RoomFull);
+    join(forged, "beta");
+    first.close();
+    join(forged);
+  });
+
+  test(backend + " routes authenticated signals and control-plane fleet notifications", async () => {
+    const { join, hub } = setup();
+    const src = join(a), dst = join(b), foreign = join(b, "beta");
+    dst.socket.control();
+    foreign.socket.control();
+    src.socket.frames.length = 0;
+    const signal = { type: "signal", to_fp: b, from_fp: forged, candidate: "ice" };
+    await src.message(JSON.stringify(signal));
+    assert.deepEqual(dst.socket.control(), { ...signal, from_fp: a });
+    for (const type of ["fleet.updated", "fleet.enroll_request", "fleet.enroll_resolved", "fleet.enroll_challenge"] as const) {
+      const notice: FleetNotice = { type, request_id: "req", head_seq: 1, head_hash: vectors.fleet.add_hash };
+      const target = type === "fleet.enroll_challenge" ? b : undefined;
+      await hub.notify("alpha", notice, target);
+      assert.deepEqual(dst.socket.control(), notice);
+      if (!target) assert.deepEqual(src.socket.control(), notice);
+    }
+    assert.deepEqual(src.socket.frames, []);
+    assert.deepEqual(foreign.socket.frames, []);
+    await src.message(JSON.stringify({ type: "fleet.updated" }));
+    assert.equal(src.socket.code, 1002);
+  });
+
+  test(backend + " limits bursts per sender", async () => {
+    const { join } = setup();
+    const src = join(a), dst = join(b);
+    const signal = JSON.stringify({ type: "signal", to_fp: forged });
+    for (let i = 0; i < 1000 && !src.socket.code; i++) await src.message(signal);
+    assert.equal(src.socket.code, 1008);
+    assert.equal(dst.socket.code, undefined);
+  });
+}
+
+test("hibernation restores live sockets, route hints and token balances; registers ping/pong", async () => {
+  const hub = durable(() => {});
+  const src = new Socket(), dst = new Socket();
+  const sender = hub.connect(identity(a), src);
+  hub.connect(identity(b), dst);
+  dst.control();
+  await sender.message(encodeEnvelope(1, b, forged, new Uint8Array([1])));
+  dst.frames.length = 0;
+  const tokens = src.attachment!.tokens;
+  const state = hub.restore("alpha");
+  assert.deepEqual(state.auto, new Pair("ping", "pong"));
+  assert.deepEqual(state.sockets.get(src), ["device", a]);
+  assert.equal(src.attachment!.tokens, tokens);
+  await sender.message(encodeEnvelope(2, b, forged, new Uint8Array([2])));
+  assert.deepEqual(decodeEnvelope(dst.frames.shift() as Uint8Array), {
+    kind: 2, to_fp: b, from_fp: a, payload: new Uint8Array([2]),
+  });
+  const third = new Socket();
+  hub.connect(identity(forged), third);
+  assert.deepEqual(third.control().endpoints.map((ep: RoomIdentity) => [ep.fp, ep.route_hints]),
+    [a, b, forged].map(fp => [fp, identity(fp).route_hints]));
+  sender.close();
+  assert.equal(dst.control().fp, forged);
+  assert.deepEqual([dst.control().online, src.attachment], [false, null]);
+});
+
+test("upgrade selects the authenticated account and forwards only trusted identity", async () => {
+  let selected: unknown;
+  let forwarded: Request | undefined;
+  const hub = new DurableObjectRoomHub({
+    idFromName: name => name,
+    get(id) {
+      selected = id;
+      return { async fetch(req) { forwarded = req; return new Response(null); } };
+    },
+  });
+  const req = new Request("https://public/api/cp/room?ticket=used", { headers: {
+    Upgrade: "websocket", "X-Room-Identity": JSON.stringify(identity(forged, "other")),
+  } });
+  await hub.upgrade(req, identity(a));
+  assert.equal(selected, "alpha");
+  assert.equal(forwarded?.url, "https://room.internal/join");
+  assert.deepEqual(JSON.parse(decodeURIComponent(forwarded!.headers.get("X-Room-Identity")!)), identity(a));
+  assert.equal((await hub.upgrade(new Request(req.url), identity(a))).status, 426);
+});

@@ -1,0 +1,473 @@
+import { jcsDumps, type FleetEntryBody } from '../../../web/src/core/cp-types'
+import { hash, base64, decode, proof, random, utf8 } from '../jwt'
+import { binary, fail, kind, notify, required, type App, type Ctx } from '../auth/context'
+import { fingerprint } from '../directory/devices'
+import { issue, session } from '../auth/sessions'
+import type { Query } from '../db'
+const log = '/api/cp/fleet/log',
+  requests = '/api/cp/fleet/requests'
+const head = async (c: Ctx, id: string) =>
+  (
+    await c
+      .get('db')
+      .rows<{
+        head_seq: number
+        head_hash: string
+      }>('SELECT seq head_seq,hash head_hash FROM fleet_entries WHERE account_id=? ORDER BY seq DESC LIMIT 1', id)
+  )[0] ?? { head_seq: -1, head_hash: '' }
+const conflict = async (c: Ctx, id: string) =>
+  c.json({ detail: 'HEAD_CONFLICT', ...(await head(c, id)) }, 409)
+
+interface ActiveMember {
+  scopes: ('read' | 'operate')[]
+  targets: '*' | string[]
+  device_id?: string | null
+}
+
+async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetEntryBody) {
+  const { sig, ...unsigned } = e
+  const okSig = await proof(e.signer, sig, 'pca-fleet-v1:' + jcsDumps(unsigned))
+  if (!okSig) fail('INVALID_SIGNATURE', 403)
+  if ((e.op === 'genesis' || e.op === 'add') && e.subject?.kind === 'device' && !e.subject.device_id) {
+    fail('INVALID_GRANT')
+  }
+  if (e.op === 'genesis') return
+  const prior = await c
+    .get('db')
+    .rows<{ body_jcs: string }>(
+      'SELECT body_jcs FROM fleet_entries WHERE account_id=? AND seq<? ORDER BY seq ASC',
+      accountId,
+      e.seq,
+    )
+  const members = new Map<string, ActiveMember>()
+  for (const row of prior) {
+    const prev = JSON.parse(row.body_jcs) as FleetEntryBody
+    if ((prev.op === 'genesis' || prev.op === 'add') && prev.subject) {
+      members.set(prev.subject.public_key, {
+        scopes: prev.scopes ?? ['read'],
+        targets: prev.targets ?? '*',
+        device_id: prev.subject.device_id ?? null,
+      })
+    } else if (prev.op === 'remove' && prev.subject) {
+      members.delete(prev.subject.public_key)
+    }
+  }
+  const signer = members.get(e.signer)
+  if (!signer || !signer.scopes.includes('operate')) fail('UNAUTHORIZED_SIGNER', 403)
+  if (e.op === 'add' && e.subject) {
+    if (members.has(e.subject.public_key)) fail('DUPLICATE_MEMBER', 409)
+    if (
+      e.subject.device_id &&
+      [...members.values()].some((m) => m.device_id && m.device_id === e.subject!.device_id)
+    ) {
+      fail('DUPLICATE_DEVICE', 409)
+    }
+    const grantedScopes = e.scopes ?? []
+    const grantedTargets = e.targets ?? '*'
+    if (grantedScopes.some((s) => !signer.scopes.includes(s))) fail('UNAUTHORIZED_SIGNER', 403)
+    if (signer.targets !== '*') {
+      if (grantedTargets === '*' || grantedTargets.some((t) => !signer.targets.includes(t))) {
+        fail('UNAUTHORIZED_SIGNER', 403)
+      }
+    }
+  } else if (e.op === 'remove' && e.subject) {
+    if (!members.has(e.subject.public_key)) fail('UNKNOWN_MEMBER', 404)
+  } else if (e.op === 'set-policy' && signer.targets !== '*') {
+    fail('UNAUTHORIZED_SIGNER', 403)
+  }
+}
+async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string) {
+  if (
+    !e ||
+    e.account_id !== id ||
+    e.v !== 1 ||
+    !Number.isSafeInteger(e.seq) ||
+    e.seq < 0 ||
+    !Number.isSafeInteger(e.ts) ||
+    typeof e.prev_hash !== 'string'
+  )
+    fail('INVALID_ENTRY')
+  binary(e.signer, 32)
+  binary(e.sig, 64)
+  if (!['genesis', 'add', 'remove', 'set-policy'].includes(e.op)) fail('INVALID_OP')
+  if (e.op !== 'set-policy') {
+    binary(e.subject?.public_key, 32)
+    kind(e.subject?.kind)
+    required(e.subject?.label)
+    required(e.subject?.platform)
+  }
+  if (e.op === 'add' || e.op === 'genesis') {
+    if (
+      !Array.isArray(e.scopes) ||
+      !e.scopes.length ||
+      e.scopes.some((s) => s !== 'read' && s !== 'operate') ||
+      (e.targets !== '*' && !(Array.isArray(e.targets) && e.targets.every((t) => typeof t === 'string')))
+    )
+      fail('INVALID_GRANT')
+  }
+  if (
+    (e.seq === 0) !== (e.op === 'genesis') ||
+    (e.op === 'genesis' &&
+      (e.signer !== e.subject?.public_key ||
+        e.targets !== '*' ||
+        !e.scopes?.includes('operate') ||
+        !e.scopes.includes('read')))
+  )
+    fail('INVALID_GENESIS')
+  if ((e.policy || e.op === 'set-policy') && typeof e.policy?.require_approval !== 'boolean')
+    fail('INVALID_POLICY')
+  await verifyEntryCryptographically(c, id, e)
+  const body = jcsDumps(e),
+    entryHash = await hash(body),
+    now = c.get('now')
+  const insert: Query = [
+    `INSERT INTO fleet_entries SELECT ?,?,?,?,?,?
+    WHERE ?=COALESCE((SELECT MAX(seq)+1 FROM fleet_entries WHERE account_id=?),0)
+    AND ?=COALESCE((SELECT hash FROM fleet_entries WHERE account_id=? ORDER BY seq DESC LIMIT 1),'')`,
+    id,
+    e.seq,
+    e.prev_hash,
+    entryHash,
+    body,
+    now,
+    e.seq,
+    id,
+    e.prev_hash,
+    id,
+  ]
+  const queries = [insert]
+  if (requestId) {
+    if (e.op !== 'add') fail('INVALID_GRANT')
+    insert[0] += ` AND EXISTS(SELECT 1 FROM enroll_requests WHERE id=? AND account_id=? AND status='pending' AND expires_at>?
+      AND public_key=? AND kind=? AND device_id IS ? AND head_seq=? AND head_hash=? AND approver_public_key=? AND challenge_nonce IS NOT NULL)`
+    insert.push(
+      requestId,
+      id,
+      now,
+      e.subject!.public_key,
+      e.subject!.kind,
+      e.subject!.device_id ?? null,
+      e.seq - 1,
+      e.prev_hash,
+      e.signer,
+    )
+    queries.push([
+      "UPDATE enroll_requests SET status='approved',updated_at=? WHERE id=? AND changes()=1",
+      now,
+      requestId,
+    ])
+  }
+  const [written] = await c.get('db').batch(queries)
+  if (!written) return conflict(c, id)
+  const result = { head_seq: e.seq, head_hash: entryHash }
+  await notify(c, id, { type: 'fleet.updated', t: 'fleet.updated', ...result })
+  if (requestId)
+    await notify(c, id, {
+      type: 'fleet.enroll_resolved',
+      t: 'fleet.enroll_resolved',
+      request_id: requestId,
+      status: 'approved',
+    })
+  return c.json(result)
+}
+export function fleet(app: App) {
+  app.get(log, async (c) => {
+    const { account_id } = await session(c),
+      since = Number(c.req.query('since') ?? -1)
+    if (!Number.isSafeInteger(since)) fail('INVALID_SEQ')
+    // A single statement gives the entries and head the same SQLite snapshot.
+    const rows = await c
+      .get('db')
+      .rows<{
+        head_seq: number
+        head_hash: string
+        seq: number | null
+        prev_hash: string
+        hash: string
+        body_jcs: string
+      }>(
+        `SELECT h.seq head_seq,h.hash head_hash,e.seq,e.prev_hash,e.hash,e.body_jcs
+      FROM (SELECT seq,hash FROM fleet_entries WHERE account_id=? ORDER BY seq DESC LIMIT 1) h
+      LEFT JOIN fleet_entries e ON e.account_id=? AND e.seq>? ORDER BY e.seq`,
+        account_id,
+        account_id,
+        since,
+      )
+    return c.json({
+      head_seq: rows[0]?.head_seq ?? -1,
+      head_hash: rows[0]?.head_hash ?? '',
+      entries: rows
+        .filter((r) => r.seq !== null)
+        .map((r) => ({
+          seq: r.seq,
+          prev_hash: r.prev_hash,
+          hash: r.hash,
+          entry: JSON.parse(r.body_jcs),
+        })),
+    })
+  })
+  app.post(log, async (c) => append(c, (await session(c)).account_id, await c.req.json()))
+  app.post(requests, async (c) => {
+    const b = await c.req.json(),
+      now = c.get('now'),
+      id = crypto.randomUUID(),
+      fp = await fingerprint(b.public_key)
+    if (
+      !Number.isSafeInteger(b.head_seq) ||
+      b.head_seq < -1 ||
+      typeof b.head_hash !== 'string' ||
+      !(b.head_hash === '' || /^[0-9a-f]{64}$/.test(b.head_hash))
+    )
+      fail('INVALID_HEAD')
+    const hasAuth = !!(c.req.header('Authorization') || c.req.header('Cookie'))
+    const freshVpsJoin = !hasAuth && b.enroll_token !== undefined && b.join_mac !== undefined
+    let account_id: string
+    const queries: Query[] = []
+    let approver: string | null = null
+    let joinMac: string | null = null
+    if (freshVpsJoin) {
+      const tokenHash = await hash(binary(b.enroll_token, 32))
+      joinMac = binary(b.join_mac, 32)
+      const [grant] = await c
+        .get('db')
+        .rows<{
+          account_id: string
+          creator_public_key: string
+        }>(
+          'SELECT account_id,creator_public_key FROM enroll_tokens WHERE token_hash=? AND expires_at>? AND consumed_at IS NULL',
+          tokenHash,
+          now,
+        )
+      if (!grant) fail('INVALID_ENROLL_TOKEN')
+      account_id = grant.account_id
+      approver = grant.creator_public_key
+      queries.push([
+        'UPDATE enroll_tokens SET consumed_at=? WHERE token_hash=? AND account_id=? AND expires_at>? AND consumed_at IS NULL',
+        now,
+        tokenHash,
+        account_id,
+        now,
+      ])
+    } else {
+      account_id = (await session(c)).account_id
+      if (b.enroll_token !== undefined) {
+        const tokenHash = await hash(binary(b.enroll_token, 32))
+        if (b.join_mac !== undefined && b.join_proof === undefined) {
+          joinMac = binary(b.join_mac, 32)
+        } else {
+          const secret = decode(binary(b.enroll_token, 32)),
+            pub = decode(b.public_key)
+          const message = new Uint8Array(utf8('pca-vps-join-v1').length + 64)
+          message.set(utf8('pca-vps-join-v1'))
+          message.set(pub, message.length - 64)
+          if (b.head_hash)
+            message.set(
+              Uint8Array.from(b.head_hash.match(/../g) as string[], (h) => parseInt(h, 16)),
+              message.length - 32,
+            )
+          const key = await crypto.subtle.importKey(
+            'raw',
+            secret,
+            { name: 'HMAC', hash: 'SHA-256' },
+            false,
+            ['verify'],
+          )
+          const proof = decode(binary(b.join_proof, 32))
+          if (!(await crypto.subtle.verify('HMAC', key, proof, message))) fail('INVALID_JOIN_PROOF')
+        }
+        const [grant] = await c
+          .get('db')
+          .rows<{
+            creator_public_key: string
+          }>(
+            'SELECT creator_public_key FROM enroll_tokens WHERE token_hash=? AND account_id=?',
+            tokenHash,
+            account_id,
+          )
+        if (!grant) fail('INVALID_ENROLL_TOKEN')
+        approver = grant.creator_public_key
+        queries.push([
+          'UPDATE enroll_tokens SET consumed_at=? WHERE token_hash=? AND account_id=? AND expires_at>? AND consumed_at IS NULL',
+          now,
+          tokenHash,
+          account_id,
+          now,
+        ])
+      }
+    }
+    const pollToken = freshVpsJoin ? random() : null
+    const pollTokenHash = pollToken ? await hash(pollToken) : null
+    queries.push([
+      `INSERT INTO enroll_requests(id,account_id,public_key,endpoint_fp,kind,device_id,name,platform,head_seq,head_hash,status,expires_at,created_at,updated_at,approver_public_key,join_mac,poll_token_hash)
+      SELECT ?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?` + (approver ? ' WHERE changes()=1' : ''),
+      id,
+      account_id,
+      b.public_key,
+      fp,
+      kind(b.kind),
+      b.device_id ?? null,
+      required(b.name),
+      required(b.platform),
+      b.head_seq,
+      b.head_hash,
+      now + 300,
+      now,
+      now,
+      approver,
+      joinMac,
+      pollTokenHash,
+    ])
+    if (!(await c.get('db').batch(queries)).at(-1)) fail('INVALID_ENROLL_TOKEN')
+    await notify(c, account_id, {
+      type: 'fleet.enroll_request',
+      t: 'fleet.enroll_request',
+      request_id: id,
+      public_key: b.public_key,
+      head_seq: b.head_seq,
+      head_hash: b.head_hash,
+      ...(approver ? { approver_public_key: approver } : {}),
+      ...(b.join_proof ? { join_proof: b.join_proof } : {}),
+      ...(joinMac ? { join_mac: joinMac } : {}),
+    })
+    if (freshVpsJoin) {
+      return c.json({
+        id,
+        request_id: id,
+        status: 'pending',
+        expires_at: now + 300,
+        poll_token: pollToken,
+      })
+    }
+    return c.json({ id, request_id: id, expires_at: now + 300 })
+  })
+  app.post(requests + '/:id/claim', async (c) => {
+    const id = required(c.req.param('id')),
+      b = await c.req.json(),
+      now = c.get('now'),
+      db = c.get('db')
+    const pollHash = await hash(required(b.poll_token))
+    const [row] = await db.rows<{
+      id: string
+      account_id: string
+      public_key: string
+      device_id: string | null
+      name: string
+      status: string
+      expires_at: number
+      poll_token_hash: string | null
+      claimed_at: number | null
+    }>('SELECT * FROM enroll_requests WHERE id=?', id)
+    if (!row || !row.poll_token_hash || row.poll_token_hash !== pollHash) fail('UNAUTHORIZED', 401)
+    if (!(await proof(row.public_key, b.sig, 'pca-join-claim-v1:' + id))) fail('UNAUTHORIZED', 401)
+    if (row.claimed_at !== null || row.expires_at <= now) fail('expired_token')
+    if (row.status === 'denied') fail('access_denied', 403)
+    if (row.status === 'pending') fail('authorization_pending')
+    if (row.status !== 'approved') fail('expired_token')
+    const claimed = await db.run(
+      "UPDATE enroll_requests SET claimed_at=? WHERE id=? AND status='approved' AND claimed_at IS NULL AND expires_at>?",
+      now,
+      id,
+      now,
+    )
+    if (!claimed) fail('expired_token')
+    return c.json(await issue(c, row.account_id, 'device', row.name, row.device_id))
+  })
+  app.get(requests, async (c) => {
+    const { account_id } = await session(c)
+    return c.json({
+      requests: await c
+        .get('db')
+        .rows(
+          "SELECT * FROM enroll_requests WHERE account_id=? AND status='pending' AND expires_at>? ORDER BY created_at",
+          account_id,
+          c.get('now'),
+        ),
+    })
+  })
+  app.post(requests + '/:id/challenge', async (c) => {
+    const { account_id } = await session(c),
+      b = await c.req.json(),
+      id = required(c.req.param('id')),
+      now = c.get('now')
+    const nonce = binary(b.challenge_nonce, 16),
+      pub = binary(b.approver_public_key, 32)
+    const [updated] = await c
+      .get('db')
+      .rows<{ endpoint_fp: string }>(
+        "UPDATE enroll_requests SET challenge_nonce=?,approver_public_key=?,updated_at=? WHERE account_id=? AND id=? AND status='pending' AND expires_at>? AND challenge_nonce IS NULL AND (approver_public_key IS NULL OR approver_public_key=?) RETURNING endpoint_fp",
+        nonce,
+        pub,
+        now,
+        account_id,
+        id,
+        now,
+        pub,
+      )
+    if (!updated) fail('REQUEST_UNAVAILABLE', 409)
+    await notify(
+      c,
+      account_id,
+      {
+        type: 'fleet.enroll_challenge',
+        t: 'fleet.enroll_challenge',
+        request_id: id,
+        challenge_nonce: nonce,
+        approver_public_key: pub,
+      },
+      updated.endpoint_fp,
+    )
+    return c.json({ ok: true })
+  })
+  app.post(requests + '/:id/resolve', async (c) => {
+    const { account_id } = await session(c),
+      b = await c.req.json(),
+      id = required(c.req.param('id')),
+      now = c.get('now')
+    if (b.status === 'approved') return append(c, account_id, b.fleet_entry, id)
+    if (b.status !== 'denied') fail('INVALID_STATUS')
+    if (
+      !(await c
+        .get('db')
+        .run(
+          "UPDATE enroll_requests SET status='denied',updated_at=? WHERE account_id=? AND id=? AND status='pending' AND expires_at>?",
+          now,
+          account_id,
+          id,
+          now,
+        ))
+    )
+      fail('REQUEST_UNAVAILABLE', 409)
+    await notify(c, account_id, {
+      type: 'fleet.enroll_resolved',
+      t: 'fleet.enroll_resolved',
+      request_id: id,
+      status: 'denied',
+    })
+    return c.json({ ok: true })
+  })
+  app.post('/api/cp/enroll-tokens', async (c) => {
+    const { account_id } = await session(c),
+      b = await c.req.json(),
+      token = base64(crypto.getRandomValues(new Uint8Array(32))),
+      now = c.get('now')
+    const creator = binary(b.approver_public_key ?? b.preauth_grant_hint?.signer, 32)
+    await c
+      .get('db')
+      .run(
+        'INSERT INTO enroll_tokens(token_hash,account_id,creator_public_key,scopes_json,targets_json,expires_at,created_at) VALUES(?,?,?,?,?,?,?)',
+        await hash(token),
+        account_id,
+        creator,
+        JSON.stringify(b.scopes ?? ['read', 'operate']),
+        JSON.stringify(b.targets ?? '*'),
+        now + 900,
+        now,
+      )
+    return c.json({
+      enroll_token: token,
+      expires_at: now + 900,
+      approver_public_key: creator,
+      preauth_grant_hint: b.preauth_grant_hint,
+    })
+  })
+}
