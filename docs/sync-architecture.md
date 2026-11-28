@@ -50,8 +50,8 @@
    | `PCA_DEVICE_NAME` | 主机名 | 对外显示的设备名。 |
    | `PCA_EVENT_BUFFER_SIZE` | `1000` | 内存中保留的最近事件条数，正整数。 |
 
-2. **多设备客户端**：前端连接目录、并连多台、会话合并、按设备续传；先在局域网跑通。
-3. **控制面与连接**：Worker + D1 + Durable Object、邮箱登录、设备登记与批准、WebRTC 信令、P2P、加密中继。
+2. **多设备客户端**（入口：设置页新增“设备”分组）：前端连接目录、并连多台、会话合并、按设备续传；先在局域网跑通。
+3. **控制面与连接**（控制面域名 `careeragent.bbfss.net`，`bbfss.net` 托管在用户的 Cloudflare 账号；验证码邮件也从该域名发出）：Worker + D1 + Durable Object、邮箱登录、设备登记与批准、WebRTC 信令、P2P、加密中继。
 4. （可选）设备间 Agent 互相委派，对应 T3 的 Peer link。
 
 ## 参考实现
