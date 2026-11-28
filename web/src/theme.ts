@@ -62,7 +62,7 @@ export type Palette = {
 export const PALETTES: Palette[] = [
   {
     id: "t3-code",
-    name: "T3 Code",
+    name: "Slate",
     lightActiveRing: true,
     light: {
       app: "#fcfcfc",
@@ -141,7 +141,7 @@ export const PALETTES: Palette[] = [
   },
   {
     id: "t3-chat",
-    name: "T3 Chat",
+    name: "Blossom",
     light: {
       app: "oklch(0.982446 0.010114 325.653)",
       panel: "oklch(0.971835 0.012884 321.894)",
