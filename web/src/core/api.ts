@@ -1,3 +1,5 @@
+import type { DeviceTransport } from "./tunnel/transport";
+import { UnconfirmedMutation } from "./tunnel/mux";
 // API 客户端：服务器地址解析、请求封装、错误处理。只依赖全局 fetch（浏览器、Electron、RN 都有）。
 import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
@@ -111,6 +113,8 @@ export interface DpoExportParams {
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export interface ClientOptions {
+  transport?(): DeviceTransport | undefined;
+  unavailable?(): boolean;
   device: DeviceKey;
   base(): string;
   token?(): string | null;
@@ -126,11 +130,14 @@ export function createApiClient(options: ClientOptions) {
   const { device, base } = options;
   function absUrl(path: string) {
     if (!path.startsWith("/") || path.startsWith("//")) return path;
+    if (options.unavailable?.()) return "";
     const url = base() + path;
     const parsed = new URL(path, "http://local.invalid");
     const allowed = parsed.origin === "http://local.invalid" &&
       /^(?:\/api\/files\/.+|\/api\/contacts\/[^/]+\/export|\/api\/annotations\/export\.jsonl)$/.test(parsed.pathname);
     if (!allowed) return url;
+    const transport = options.transport?.();
+    if (transport?.mediaUrl) return transport.mediaUrl(path);
     const ticket = options.media?.();
     const targetId = options.expectedDeviceId?.();
     if (!ticket && !targetId) return url;
@@ -140,6 +147,7 @@ export function createApiClient(options: ClientOptions) {
   }
   async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
     const generation = options.generation?.();
+    if (options.unavailable?.()) throw new ApiError(0, "设备未连接");
     if (mock) {
       if (device !== "local") throw new ApiError(0, "演示模式未连接远端设备");
       const result = await mock(method, path, body);
@@ -161,8 +169,10 @@ export function createApiClient(options: ClientOptions) {
     }
     let res: Response;
     try {
-      res = await fetch(base() + path, init);
-    } catch {
+      const transport = options.transport?.();
+      res = await (transport ? transport.fetch(path, init) : fetch(base() + path, init));
+    } catch (e) {
+      if (e instanceof UnconfirmedMutation) throw e;
       throw new ApiError(0, "无法连接后端");
     }
     const text = await res.text();
