@@ -16,8 +16,10 @@ async function boot() {
   const params = new URLSearchParams(location.search);
   // 云端网页（或 ?control_only=1）只做控制端：同源 Worker 不是本机后端，设备一律经账号目录与加密隧道连接
   const controlOnly = params.get("control_only") === "1" || location.origin === CONTROL_ORIGIN;
-  // OAuth 回调带回的错误码：暂存给账号页显示一次，并从地址栏移除
+  // OAuth 回调带回的错误码 / VPS 设备码：暂存给账号页显示或预填一次，并从地址栏移除
   const authError = params.get("auth_error");
+  const deviceUserCode = params.get("user_code");
+  let urlDirty = false;
   if (authError) {
     try {
       sessionStorage.setItem("pca.auth_error", authError);
@@ -25,8 +27,21 @@ async function boot() {
       /* 隐私模式 */
     }
     params.delete("auth_error");
+    urlDirty = true;
+  }
+  if (deviceUserCode) {
+    try {
+      sessionStorage.setItem("pca.device_user_code", deviceUserCode.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 8));
+    } catch {
+      /* 隐私模式 */
+    }
+    params.delete("user_code");
+    urlDirty = true;
+  }
+  if (urlDirty) {
     const rest = params.toString();
-    history.replaceState(null, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
+    const nextHash = deviceUserCode && !location.hash ? "#/account" : location.hash;
+    history.replaceState(null, "", location.pathname + (rest ? "?" + rest : "") + nextHash);
   }
   // 演示模式：仅 dev 构建里可用，生产包不含 mock 数据
   if (import.meta.env.DEV && params.has("mock")) {

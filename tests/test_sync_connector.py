@@ -141,7 +141,7 @@ def test_remote_scope_and_revocation(tmp_path, monkeypatch):
             b.access.revoke(sid)
             assert await request("/api/conversations") == 401
             b.access.session_for_key(a.access.public_key, "peer", "read")
-            key = a.access.public_key, "room-in"
+            key = a.access.public_key, "room-in:" + fingerprint(a.access.public_key)
             inbound = b.links[key]
             b.fleet.verify_and_append([b.entry("remove", a.subject, [])])
             assert not b.access.sessions() and inbound.channel.closed and key not in b.links
@@ -368,12 +368,16 @@ def test_join_proof_pins_subject_before_approval(tmp_path, monkeypatch):
                         head_hash=hashlib.sha256(p.jcs_bytes(log[-1])).hexdigest(),
                     )
                 elif req.url.path.endswith("/requests") and req.method == "POST":
-                    # Models the device-token exchange required from the control plane for a fresh VPS.
+                    # Fresh VPS receives only a restricted poll_token; credentials are gated on approval.
                     assert "authorization" not in req.headers
                     assert body["enroll_token"] == "opaque" and "secret" not in body
                     requests.append({**body, "id": "pending"})
+                    res = dict(request_id="pending", status="pending", poll_token="poll-secret")
+                elif req.url.path.endswith("/claim") and req.method == "POST":
+                    assert body["poll_token"] == "poll-secret" and body.get("sig")
+                    if not issued:
+                        return httpx.Response(400, json={"error": "authorization_pending"})
                     res = dict(
-                        request_id="pending",
                         account={"id": "account"},
                         access_token="device",
                         refresh_token="refresh",
@@ -396,16 +400,20 @@ def test_join_proof_pins_subject_before_approval(tmp_path, monkeypatch):
                 c.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
                 monkeypatch.setattr(c, "start", lambda: None)
             grant = await token(Request({"type": "http", "app": apps[0]}), {"scopes": ["read"]})
-            await cli(
-                vps, SimpleNamespace(action="join", control_plane=None, enroll_token=grant["enroll_token"])
+            join_task = asyncio.create_task(
+                cli(vps, SimpleNamespace(action="join", control_plane=None, enroll_token=grant["enroll_token"]))
             )
+            while not requests:
+                await asyncio.sleep(0.02)
+            assert not vps.cloud.get("access_token")
             valid = requests[0]["join_mac"]
             requests[0]["join_mac"] = p.b64e(os.urandom(32))
             await owner.pending_requests()
-            assert issued == []
+            assert issued == [] and not vps.cloud.get("access_token")
             requests[0]["join_mac"] = valid
             await owner.pending_requests()
             assert issued == [vps.access.public_key]
+            await join_task
             assert (
                 owner.fleet.member_scope_for_device(vps.access.public_key, owner.access.device_id) == "read"
             )

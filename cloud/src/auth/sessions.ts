@@ -42,10 +42,16 @@ export async function session(c: Ctx, recent = false): Promise<Session> {
   if (recent && row.reauth_at + 300 <= now) fail('REAUTH_REQUIRED', 403)
   return row
 }
-export async function identityAccount(c: Ctx, i: Identity, link: string | null) {
+export async function identityAccount(
+  c: Ctx,
+  i: Identity,
+  link: string | null,
+  linkVerified = false,
+) {
   const db = c.get('db'),
     now = c.get('now')
-  if (link && (await session(c, true)).account_id !== link) fail('ACCOUNT_MISMATCH', 403)
+  if (link && !linkVerified && (await session(c, true)).account_id !== link)
+    fail('ACCOUNT_MISMATCH', 403)
   const lookup = async () =>
     (
       await db.rows<{ account_id: string }>(

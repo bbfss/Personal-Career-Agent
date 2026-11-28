@@ -32,12 +32,12 @@ export function deviceCodes(app: App) {
       now + 600,
       now,
     )
-    const verification_uri = issuer + '/device'
+    const verification_uri = issuer + '/#/account'
     return c.json({
       device_code,
       user_code,
       verification_uri,
-      verification_uri_complete: verification_uri + '?user_code=' + user_code,
+      verification_uri_complete: issuer + '/?user_code=' + encodeURIComponent(user_code) + '#/account',
       expires_in: 600,
       interval: 5,
     })

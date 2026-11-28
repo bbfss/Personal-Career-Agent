@@ -15,7 +15,7 @@ import type {
 import { localBase } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory } from "./devices";
 import { platform, isControlOnly, setControlOnly } from "./platform";
-import { b64, fingerprint, loadIdentity } from "./tunnel/crypto";
+import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
 import { enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
 import { AccountRoom, type RoomTicket } from "./tunnel/room";
 import { connectTunnel, prepareMedia } from "./tunnel/transport";
@@ -173,12 +173,24 @@ async function fetchFleet(account: string) {
 }
 async function installTunnel(account: string) {
   const id = await loadIdentity(account),
-    fp = await fingerprint(id.pub);
+    tabId = crypto.randomUUID(),
+    roomFp = hex((await sha("pca-tab:", raw(id.pub, 32), tabId)).slice(0, 16));
   if (state.account?.id !== account) return;
   if (!room) {
     room = new AccountRoom(
-      fp,
-      () => api<RoomTicket>("POST", "/api/cp/room-ticket", { endpoint_fp: fp, kind: "client" }),
+      roomFp,
+      async () => {
+        const ts = Math.floor(Date.now() / 1000);
+        const sig = await sign(id.privateKey, `pca-room-ticket-v1:${account}:client::${tabId}:${ts}`);
+        return api<RoomTicket>("POST", "/api/cp/room-ticket", {
+          public_key: id.pub,
+          endpoint_fp: roomFp,
+          kind: "client",
+          tab_id: tabId,
+          ts,
+          sig,
+        });
+      },
       cp(),
     );
     const updatePresence = (event: Event) => {

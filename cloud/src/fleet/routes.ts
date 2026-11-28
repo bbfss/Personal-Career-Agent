@@ -1,5 +1,5 @@
 import { jcsDumps, type FleetEntryBody } from '../../../web/src/core/cp-types'
-import { hash, base64, decode, utf8 } from '../jwt'
+import { hash, base64, decode, proof, random, utf8 } from '../jwt'
 import { binary, fail, kind, notify, required, type App, type Ctx } from '../auth/context'
 import { fingerprint } from '../directory/devices'
 import { issue, session } from '../auth/sessions'
@@ -17,6 +17,51 @@ const head = async (c: Ctx, id: string) =>
   )[0] ?? { head_seq: -1, head_hash: '' }
 const conflict = async (c: Ctx, id: string) =>
   c.json({ detail: 'HEAD_CONFLICT', ...(await head(c, id)) }, 409)
+
+interface ActiveMember {
+  scopes: ('read' | 'operate')[]
+  targets: '*' | string[]
+}
+
+async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetEntryBody) {
+  const { sig, ...unsigned } = e
+  const okSig = await proof(e.signer, sig, 'pca-fleet-v1:' + jcsDumps(unsigned))
+  if (!okSig) fail('INVALID_SIGNATURE', 403)
+  if (e.op === 'genesis') return
+  const prior = await c
+    .get('db')
+    .rows<{ body_jcs: string }>(
+      'SELECT body_jcs FROM fleet_entries WHERE account_id=? AND seq<? ORDER BY seq ASC',
+      accountId,
+      e.seq,
+    )
+  const members = new Map<string, ActiveMember>()
+  for (const row of prior) {
+    const prev = JSON.parse(row.body_jcs) as FleetEntryBody
+    if ((prev.op === 'genesis' || prev.op === 'add') && prev.subject) {
+      members.set(prev.subject.public_key, {
+        scopes: prev.scopes ?? ['read'],
+        targets: prev.targets ?? '*',
+      })
+    } else if (prev.op === 'remove' && prev.subject) {
+      members.delete(prev.subject.public_key)
+    }
+  }
+  const signer = members.get(e.signer)
+  if (!signer || !signer.scopes.includes('operate')) fail('UNAUTHORIZED_SIGNER', 403)
+  if (e.op === 'add') {
+    const grantedScopes = e.scopes ?? []
+    const grantedTargets = e.targets ?? '*'
+    if (grantedScopes.some((s) => !signer.scopes.includes(s))) fail('UNAUTHORIZED_SIGNER', 403)
+    if (signer.targets !== '*') {
+      if (grantedTargets === '*' || grantedTargets.some((t) => !signer.targets.includes(t))) {
+        fail('UNAUTHORIZED_SIGNER', 403)
+      }
+    }
+  } else if (e.op === 'set-policy' && signer.targets !== '*') {
+    fail('UNAUTHORIZED_SIGNER', 403)
+  }
+}
 async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string) {
   if (
     !e ||
@@ -57,6 +102,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
     fail('INVALID_GENESIS')
   if ((e.policy || e.op === 'set-policy') && typeof e.policy?.require_approval !== 'boolean')
     fail('INVALID_POLICY')
+  await verifyEntryCryptographically(c, id, e)
   const body = jcsDumps(e),
     entryHash = await hash(body),
     now = c.get('now')
@@ -235,9 +281,11 @@ export function fleet(app: App) {
         ])
       }
     }
+    const pollToken = freshVpsJoin ? random() : null
+    const pollTokenHash = pollToken ? await hash(pollToken) : null
     queries.push([
-      `INSERT INTO enroll_requests(id,account_id,public_key,endpoint_fp,kind,device_id,name,platform,head_seq,head_hash,status,expires_at,created_at,updated_at,approver_public_key,join_mac)
-      SELECT ?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?` + (approver ? ' WHERE changes()=1' : ''),
+      `INSERT INTO enroll_requests(id,account_id,public_key,endpoint_fp,kind,device_id,name,platform,head_seq,head_hash,status,expires_at,created_at,updated_at,approver_public_key,join_mac,poll_token_hash)
+      SELECT ?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?` + (approver ? ' WHERE changes()=1' : ''),
       id,
       account_id,
       b.public_key,
@@ -253,11 +301,9 @@ export function fleet(app: App) {
       now,
       approver,
       joinMac,
+      pollTokenHash,
     ])
     if (!(await c.get('db').batch(queries)).at(-1)) fail('INVALID_ENROLL_TOKEN')
-    const issued = freshVpsJoin
-      ? await issue(c, account_id, 'device', required(b.name), b.device_id ?? null)
-      : {}
     await notify(c, account_id, {
       type: 'fleet.enroll_request',
       t: 'fleet.enroll_request',
@@ -269,7 +315,50 @@ export function fleet(app: App) {
       ...(b.join_proof ? { join_proof: b.join_proof } : {}),
       ...(joinMac ? { join_mac: joinMac } : {}),
     })
-    return c.json({ id, request_id: id, expires_at: now + 300, ...issued })
+    if (freshVpsJoin) {
+      return c.json({
+        id,
+        request_id: id,
+        status: 'pending',
+        expires_at: now + 300,
+        poll_token: pollToken,
+      })
+    }
+    return c.json({ id, request_id: id, expires_at: now + 300 })
+  })
+  app.post(requests + '/:id/claim', async (c) => {
+    const id = required(c.req.param('id')),
+      b = await c.req.json(),
+      now = c.get('now'),
+      db = c.get('db')
+    const pollHash = await hash(required(b.poll_token))
+    const [row] = await db.rows<{
+      id: string
+      account_id: string
+      public_key: string
+      device_id: string | null
+      name: string
+      status: string
+      expires_at: number
+      poll_token_hash: string | null
+      claimed_at: number | null
+    }>('SELECT * FROM enroll_requests WHERE id=?', id)
+    if (!row || !row.poll_token_hash || row.poll_token_hash !== pollHash) fail('UNAUTHORIZED', 401)
+    if (!(await proof(row.public_key, b.sig, 'pca-join-claim-v1:' + id))) fail('UNAUTHORIZED', 401)
+    if (row.claimed_at !== null) fail('expired_token')
+    if (row.status === 'denied') fail('access_denied', 403)
+    if (row.status === 'pending') {
+      if (row.expires_at <= now) fail('expired_token')
+      fail('authorization_pending')
+    }
+    if (row.status !== 'approved') fail('expired_token')
+    const claimed = await db.run(
+      "UPDATE enroll_requests SET claimed_at=? WHERE id=? AND status='approved' AND claimed_at IS NULL",
+      now,
+      id,
+    )
+    if (!claimed) fail('expired_token')
+    return c.json(await issue(c, row.account_id, 'device', row.name, row.device_id))
   })
   app.get(requests, async (c) => {
     const { account_id } = await session(c)

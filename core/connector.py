@@ -28,7 +28,7 @@ import anyio
 import httpx
 import websockets
 from fastapi import APIRouter, HTTPException, Request, WebSocket
-from starlette.responses import HTMLResponse, StreamingResponse
+from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.websockets import WebSocketDisconnect
 
 from . import p3_types as p
@@ -441,13 +441,20 @@ class Connector:
                 self.cloud["identities"] = me["identities"]
                 self.save()
                 await self.pending_requests()
+                ticket_ts = int(time.time())
+                ticket_msg = (
+                    f"pca-room-ticket-v1:{self.cloud['account_id']}:device:{self.access.device_id}::{ticket_ts}".encode()
+                )
                 ticket = await self.api(
                     "POST",
                     "/api/cp/room-ticket",
                     dict(
                         kind="device",
                         device_id=self.access.device_id,
+                        public_key=self.access.public_key,
                         endpoint_fp=fingerprint(self.access.public_key),
+                        ts=ticket_ts,
+                        sig=p.b64e(self.access.sign_protocol(ticket_msg)),
                     ),
                 )
                 async with websockets.connect(
@@ -532,10 +539,9 @@ class Connector:
                 else:
                     self.presence.pop(event["fp"], None)
                     for key, link in list(self.links.items()):
-                        if (
-                            isinstance(key[1], str)
-                            and key[1].startswith("room")
-                            and fingerprint(key[0]) == event["fp"]
+                        if isinstance(key[1], str) and (
+                            key[1] == "room-in:" + event["fp"]
+                            or (key[1] == "room-out" and fingerprint(key[0]) == event["fp"])
                         ):
                             self.links.pop(key)
                             await link.close()
@@ -554,7 +560,10 @@ class Connector:
         except Exception as exc:
             self.pending.pop(fp, None)
             for key in list(self.links):
-                if isinstance(key[1], str) and key[1].startswith("room") and fingerprint(key[0]) == fp:
+                if isinstance(key[1], str) and (
+                    key[1] == "room-in:" + fp
+                    or (key[1] == "room-out" and fingerprint(key[0]) == fp)
+                ):
                     await self.links.pop(key).close()
             logging.getLogger(__name__).info("Peer tunnel closed (%s)", type(exc).__name__)
 
@@ -573,19 +582,25 @@ class Connector:
             elif msg["t"] == "c2":
                 hs = self.pending.pop(fp)
                 hs, channel = await self.finish_handshake(hs, "receive_c2", msg)
-                if fingerprint(hs.peer_public_key) != fp:
+                if hs.peer_kind == "device" and fingerprint(hs.peer_public_key) != fp:
                     channel.close()
                     raise ValueError("Relay identity mismatch")
-                key = hs.peer_public_key, "room-in"
+                key = hs.peer_public_key, "room-in:" + fp
                 if key in self.links:
                     await self.links[key].close()
                 self.links[key] = self.incoming(hs, channel, partial(self.envelope, fp, 2))
         elif kind == p.ROOM_BIN_RECORD:
-            direction = "room-in" if data[1] == 0 else "room-out"
-            for (pub, route), link in self.links.items():
-                if direction == route and fingerprint(pub) == fp:
-                    await link.mux.feed(link.channel.decrypt(data))
-                    break
+            if data[1] == 0:
+                want = "room-in:" + fp
+                for (pub, route), link in self.links.items():
+                    if route == want:
+                        await link.mux.feed(link.channel.decrypt(data))
+                        break
+            else:
+                for (pub, route), link in self.links.items():
+                    if route == "room-out" and fingerprint(pub) == fp:
+                        await link.mux.feed(link.channel.decrypt(data))
+                        break
 
     async def peer(self, device):
         pub = self.fleet.device_public_key(device)
@@ -731,6 +746,13 @@ async def proxy(request: Request, device: str, path: str):
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)
         if not meta:
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                await finish()
+                return JSONResponse(
+                    {"detail": "连接中断，结果待确认", "code": "UNCONFIRMED_MUTATION"},
+                    status_code=502,
+                    headers={"X-PCA-Unconfirmed-Mutation": "1"},
+                )
             raise HTTPException(502, "Peer disconnected")
     except BaseException:
         await finish()
@@ -800,13 +822,20 @@ async def oauth_start(request: Request, body: dict):
         raise HTTPException(400, "Invalid intent")
     verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
     redirect = f"http://127.0.0.1:{request.scope['server'][1] or 80}/api/account/callback"
+    challenge = p.b64u_encode(hashlib.sha256(verifier.encode()).digest())
     c.oauth = {state: (verifier, redirect, time.monotonic() + 600)}
+    if intent == "link":
+        return await c.api(
+            "POST",
+            f"/api/auth/oauth/{provider}/link-start",
+            dict(app_redirect_uri=redirect, app_state=state, app_code_challenge=challenge),
+        )
     query = urlencode(
         dict(
             intent=intent,
             app_redirect_uri=redirect,
             app_state=state,
-            app_code_challenge=p.b64u_encode(hashlib.sha256(verifier.encode()).digest()),
+            app_code_challenge=challenge,
         )
     )
     return {"authorize_url": f"{c.cp}/api/auth/oauth/{provider}/start?{query}"}
@@ -1082,6 +1111,28 @@ async def cli(c, args):
                 join_mac=p.b64e(mac),
             ),
         )
+        if "poll_token" in result and "account" not in result:
+            rid = result["request_id"]
+            poll_token = result["poll_token"]
+            claim_sig = p.b64e(c.access.sign_protocol(b"pca-join-claim-v1:" + rid.encode()))
+            deadline = time.time() + 300
+            claimed = None
+            while time.time() < deadline:
+                try:
+                    claimed = await c.api(
+                        "POST",
+                        f"{REQUESTS}/{quote(rid, safe='')}/claim",
+                        dict(poll_token=poll_token, sig=claim_sig),
+                    )
+                    break
+                except HTTPException as err:
+                    if err.detail == "authorization_pending":
+                        await asyncio.sleep(2)
+                        continue
+                    raise
+            if not claimed:
+                raise HTTPException(408, "Enrollment approval timed out")
+            result = {**result, **claimed}
         if "account" in result:
             account = result["account"]
             if (account.get("id") or account.get("account_id")) != grant["account_id"]:

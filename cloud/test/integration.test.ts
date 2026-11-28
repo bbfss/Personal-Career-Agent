@@ -5,12 +5,29 @@ import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { MemoryRoomHub } from '../src/hub'
 import type { RoomSocket } from '../src/room/types'
-import { base64, issuer, sign } from '../src/jwt'
+import { base64, b64url, digest, issuer, sign, utf8 } from '../src/jwt'
 
 const nodeSqlite = 'node:sqlite'
 const { DatabaseSync } = await import(nodeSqlite)
 const account = vectors.identities.account_id
 const v = vectors.fleet
+
+function importSeed(seedHex: string) {
+  return crypto.subtle.importKey(
+    'pkcs8',
+    Uint8Array.from([
+      0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+      ...seedHex.match(/../g)!.map((h) => parseInt(h, 16)),
+    ]),
+    'Ed25519',
+    false,
+    ['sign'],
+  )
+}
+
+async function signRaw(priv: CryptoKey, msg: string) {
+  return base64(new Uint8Array(await crypto.subtle.sign('Ed25519', priv, utf8(msg))))
+}
 
 class FakeSocket implements RoomSocket {
   sent: (string | Uint8Array)[] = []
@@ -23,12 +40,14 @@ class FakeSocket implements RoomSocket {
   }
 }
 
-it('integrates T1 control plane with T2 MemoryRoomHub and fresh-VPS join_mac redemption', async () => {
+it('integrates T1+T2 with signed room tickets, gated fresh-VPS join_mac claim, and multi-tab client fps', async () => {
   const now = v.genesis_entry.ts
   const db = sqliteDb(new DatabaseSync(':memory:'), migration)
   const key = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
   const jwk = await crypto.subtle.exportKey('jwk', key.privateKey)
   const env = { JWT_PRIVATE_JWK: JSON.stringify(jwk) } as Bindings
+  const approverPriv = await importSeed(vectors.identities.approver.ed25519_seed_hex)
+  const initPriv = await importSeed(vectors.identities.initiator.ed25519_seed_hex)
 
   const sockets: FakeSocket[] = []
   const hub = new MemoryRoomHub(undefined, async (_req, connect) => {
@@ -62,21 +81,31 @@ it('integrates T1 control plane with T2 MemoryRoomHub and fresh-VPS join_mac red
       env,
     )
 
-  // 1. Seed genesis and connect Mac & VPS sockets through real /api/cp/room-ticket + /api/cp/room
+  // 1. Seed genesis and connect Mac with signed room-ticket proof
   expect((await macCall('fleet/log', v.genesis_entry)).status).toBe(200)
+  const macTicketSig = await signRaw(
+    approverPriv,
+    `pca-room-ticket-v1:${account}:device:${vectors.identities.approver.device_id}::${now}`,
+  )
   const macTicket = await (
     await macCall('room-ticket', {
+      public_key: vectors.identities.approver.ed25519_pub_b64,
       endpoint_fp: vectors.identities.approver.fp_hex,
       kind: 'device',
       device_id: vectors.identities.approver.device_id,
+      ts: now,
+      sig: macTicketSig,
     })
   ).json<{ ticket: string }>()
-  const upgradeRes = await app.request(
-    issuer + '/api/cp/room?ticket=' + macTicket.ticket,
-    { headers: { Upgrade: 'websocket' } },
-    env,
-  )
-  expect(upgradeRes.status).toBe(200)
+  expect(
+    (
+      await app.request(
+        issuer + '/api/cp/room?ticket=' + macTicket.ticket,
+        { headers: { Upgrade: 'websocket' } },
+        env,
+      )
+    ).status,
+  ).toBe(200)
   // Reusing the same one-time ticket MUST fail with 401
   expect(
     (
@@ -89,7 +118,7 @@ it('integrates T1 control plane with T2 MemoryRoomHub and fresh-VPS join_mac red
   ).toBe(401)
   expect(sockets).toHaveLength(1)
 
-  // 2. Desktop mints VPS enroll token; fresh VPS redeems WITHOUT existing session & supplies opaque join_mac
+  // 2. Fresh VPS redeems enroll_token + join_mac: MUST NOT receive account tokens before approval!
   const { enroll_token } = await (
     await macCall('enroll-tokens', { approver_public_key: v.genesis_entry.signer })
   ).json<{ enroll_token: string }>()
@@ -117,59 +146,172 @@ it('integrates T1 control plane with T2 MemoryRoomHub and fresh-VPS join_mac red
   expect(freshRes.status).toBe(200)
   const freshJson = await freshRes.json<{
     request_id: string
-    account: { id: string }
-    access_token: string
-    refresh_token: string
+    status: string
+    poll_token: string
+    access_token?: string
+    refresh_token?: string
   }>()
-  expect(freshJson.account.id).toBe(account)
-  expect(freshJson.access_token).toBeTruthy()
-  expect(freshJson.refresh_token).toBeTruthy()
+  expect(freshJson.status).toBe('pending')
+  expect(freshJson.poll_token).toBeTruthy()
+  expect(freshJson.access_token).toBeUndefined()
+  expect(freshJson.refresh_token).toBeUndefined()
 
-  // Desktop sees join_mac persisted in GET /api/cp/fleet/requests AND received fleet.enroll_request over room
+  // Claiming before approver commits MUST return authorization_pending
+  const claimSig = await signRaw(initPriv, 'pca-join-claim-v1:' + freshJson.request_id)
+  const earlyClaim = await app.request(
+    issuer + `/api/cp/fleet/requests/${freshJson.request_id}/claim`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ poll_token: freshJson.poll_token, sig: claimSig }),
+    },
+    env,
+  )
+  expect(earlyClaim.status).toBe(400)
+  expect((await earlyClaim.json<{ error: string }>()).error).toBe('authorization_pending')
+
+  // Desktop sees join_mac persisted and receives fleet.enroll_request over room
   const pending = await (await macCall('fleet/requests')).json<{
     requests: { id: string; join_mac: string }[]
   }>()
   expect(pending.requests).toMatchObject([{ id: freshJson.request_id, join_mac: joinMac }])
   expect(sockets[0].sent.some((m) => typeof m === 'string' && m.includes('fleet.enroll_request'))).toBe(true)
 
-  // 3. Connect VPS to room via its freshly issued token, send challenge, verify targeted delivery to VPS only
-  const vpsTicket = await (
-    await app.request(
-      issuer + '/api/cp/room-ticket',
-      {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + freshJson.access_token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          endpoint_fp: vectors.identities.initiator.fp_hex,
-          kind: 'device',
-          device_id: vectors.identities.initiator.device_id,
-        }),
-      },
-      env,
-    )
-  ).json<{ ticket: string }>()
+  // Desktop issues challenge and commits signed add entry
+  expect(
+    (
+      await macCall(`fleet/requests/${freshJson.request_id}/challenge`, {
+        challenge_nonce: base64(new Uint8Array(16)),
+        approver_public_key: v.genesis_entry.signer,
+      })
+    ).status,
+  ).toBe(200)
+  expect(
+    (
+      await macCall(`fleet/requests/${freshJson.request_id}/resolve`, {
+        status: 'approved',
+        fleet_entry: v.add_entry,
+      })
+    ).status,
+  ).toBe(200)
+
+  // NOW VPS claims credentials once with Ed25519 proof; replay fails!
+  const claimed = await app.request(
+    issuer + `/api/cp/fleet/requests/${freshJson.request_id}/claim`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ poll_token: freshJson.poll_token, sig: claimSig }),
+    },
+    env,
+  )
+  expect(claimed.status).toBe(200)
+  const claimedJson = await claimed.json<{ account: { id: string }; access_token: string; refresh_token: string }>()
+  expect(claimedJson.account.id).toBe(account)
+  expect(claimedJson.access_token).toBeTruthy()
   expect(
     (
       await app.request(
-        issuer + '/api/cp/room?ticket=' + vpsTicket.ticket,
-        { headers: { Upgrade: 'websocket' } },
+        issuer + `/api/cp/fleet/requests/${freshJson.request_id}/claim`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ poll_token: freshJson.poll_token, sig: claimSig }),
+        },
         env,
       )
     ).status,
-  ).toBe(200)
-  expect(sockets).toHaveLength(2)
+  ).toBe(400)
 
-  const chalRes = await macCall(`fleet/requests/${freshJson.request_id}/challenge`, {
-    challenge_nonce: base64(new Uint8Array(16)),
-    approver_public_key: v.genesis_entry.signer,
+  // 3. Two browser tabs sharing the same client key get distinct per-tab room fingerprints
+  const tab1Sig = await signRaw(initPriv, `pca-room-ticket-v1:${account}:client::tab-1:${now}`)
+  const tab2Sig = await signRaw(initPriv, `pca-room-ticket-v1:${account}:client::tab-2:${now}`)
+  const t1 = await (
+    await macCall('room-ticket', {
+      public_key: vectors.identities.initiator.ed25519_pub_b64,
+      kind: 'client',
+      tab_id: 'tab-1',
+      ts: now,
+      sig: tab1Sig,
+    })
+  ).json<{ endpoint_fp: string }>()
+  const t2 = await (
+    await macCall('room-ticket', {
+      public_key: vectors.identities.initiator.ed25519_pub_b64,
+      kind: 'client',
+      tab_id: 'tab-2',
+      ts: now,
+      sig: tab2Sig,
+    })
+  ).json<{ endpoint_fp: string }>()
+  expect(t1.endpoint_fp).toMatch(/^[0-9a-f]{32}$/)
+  expect(t2.endpoint_fp).toMatch(/^[0-9a-f]{32}$/)
+  expect(t1.endpoint_fp).not.toBe(t2.endpoint_fp)
+})
+
+it('binds desktop OAuth linking to Bearer session without relying on browser account cookies', async () => {
+  const now = v.genesis_entry.ts
+  const db = sqliteDb(new DatabaseSync(':memory:'), migration)
+  const key = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const jwk = await crypto.subtle.exportKey('jwk', key.privateKey)
+  const env = {
+    JWT_PRIVATE_JWK: JSON.stringify(jwk),
+    WECHAT_APP_ID: 'wx-app',
+    WECHAT_APP_SECRET: 'wx-secret',
+  } as Bindings
+  const app = createControlPlaneApp({
+    db,
+    now: () => now,
+    fetch: async () => Response.json({ openid: 'wx-linked-1', unionid: 'u-linked' }),
   })
-  expect(chalRes.status).toBe(200)
-  expect(
-    sockets[1].sent.some((m) => typeof m === 'string' && m.includes('fleet.enroll_challenge')),
-  ).toBe(true)
-  expect(
-    sockets[0].sent.some((m) => typeof m === 'string' && m.includes('fleet.enroll_challenge')),
-  ).toBe(false)
+  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'desktop-user', 'u@example.com', now, now)
+  await db.run(
+    "INSERT INTO identities(id,account_id,provider,namespace,subject,email,email_verified_at,created_at) VALUES('id1',?,'email','pca-email','u@example.com','u@example.com',?,?)",
+    account,
+    now,
+    now,
+  )
+  await db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES('sid-desk',?,'h-desk','desktop','Mac',?,?,?,?)",
+    account,
+    now,
+    now + 3600,
+    now,
+    now,
+  )
+  const deskToken = await sign(jwk, account, 'sid-desk', now)
+  const verifier = 'v'.repeat(48)
+  const challenge = b64url(await digest(utf8(verifier)))
+  const startRes = await app.request(
+    issuer + '/api/auth/oauth/wechat/link-start',
+    {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + deskToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        app_redirect_uri: 'http://127.0.0.1:8787/api/account/callback',
+        app_code_challenge: challenge,
+        app_state: 'st1',
+      }),
+    },
+    env,
+  )
+  expect(startRes.status).toBe(200)
+  const { authorize_url } = await startRes.json<{ authorize_url: string }>()
+  // Browser opens authorize_url WITHOUT any existing account cookie!
+  const contRes = await app.request(authorize_url, {}, env)
+  expect(contRes.status).toBe(302)
+  const oauthCookie = contRes.headers.get('set-cookie')!.split(';')[0]
+  const state = new URL(contRes.headers.get('location')!).searchParams.get('state')!
+  const cbRes = await app.request(
+    issuer + `/api/auth/oauth/wechat/callback?code=ok&state=${state}`,
+    { headers: { Cookie: oauthCookie } },
+    env,
+  )
+  expect(cbRes.status).toBe(302)
+  expect(cbRes.headers.get('location')).toContain('http://127.0.0.1:8787/api/account/callback?code=')
+  const ids = await db.rows<{ provider: string; account_id: string }>('SELECT provider,account_id FROM identities')
+  expect(ids.map((r) => r.provider).sort()).toEqual(['email', 'wechat'])
+  expect(ids.every((r) => r.account_id === account)).toBe(true)
 })
 
 it('redirects browser HTML OAuth callbacks back to /#/account on success and /?auth_error= on failure', async () => {

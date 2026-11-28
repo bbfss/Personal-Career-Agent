@@ -211,6 +211,18 @@ export function VpsBind() {
   const [scope, setScope] = useState<"operate" | "read">("operate");
   const [token, setToken] = useState<{ cmd: string; expires_at: number } | null>(null);
   const countdown = useCountdown(token?.expires_at);
+  useEffect(() => {
+    if (!st.account) return;
+    try {
+      const saved = sessionStorage.getItem("pca.device_user_code");
+      if (saved) {
+        sessionStorage.removeItem("pca.device_user_code");
+        setUserCode(saved.length === 8 ? `${saved.slice(0, 4)}-${saved.slice(4)}` : saved);
+      }
+    } catch {
+      /* 隐私模式 */
+    }
+  }, [st.account]);
   if (!st.account) {
     return <SettingsRow title="先登录账号" description="服务器登录同一账号后才能接入"
       control={<a className="btn-primary" href={href("account")}>登录</a>} />;
@@ -262,7 +274,7 @@ export function VpsBind() {
         </form>
         {error && <p role="alert" className="mt-1.5 text-2xs text-danger">{error}</p>}
       </SettingsRow>
-      <SettingsRow title="一键接入命令" description={token && !expired ? `在服务器上粘贴运行 · ${countdown?.text} 后失效` : "生成后在服务器上粘贴运行，15 分钟内有效"}
+      {!isControlOnly() && <SettingsRow title="一键接入命令" description={token && !expired ? `在服务器上粘贴运行 · ${countdown?.text} 后失效` : "生成后在服务器上粘贴运行，15 分钟内有效"}
         control={<>
           <div className="seg" role="group" aria-label="服务器权限">
             {(["operate", "read"] as const).map((s) => (
@@ -279,7 +291,7 @@ export function VpsBind() {
             <CopyButton text={token.cmd} />
           </div>
         )}
-      </SettingsRow>
+      </SettingsRow>}
     </>
   );
 }

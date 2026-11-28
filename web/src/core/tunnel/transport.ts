@@ -42,17 +42,32 @@ export async function prepareMedia() {
         port.close();
         return;
       }
+      const ctl = new AbortController();
+      let settled = false;
+      const deadline = setTimeout(() => ctl.abort(), 30000);
+      port.onmessage = (msg) => {
+        if (msg.data?.type === "abort") ctl.abort();
+      };
       try {
         const res = await source.transport.fetch(source.path, {
           headers: event.data.range ? { Range: event.data.range } : {},
+          signal: ctl.signal,
         });
+        if (ctl.signal.aborted) {
+          void res.body?.cancel().catch(() => {});
+          return;
+        }
+        settled = true;
         port.postMessage(
           { status: res.status, headers: [...res.headers], body: res.body },
           res.body ? [res.body] : [],
         );
       } catch {
-        port.postMessage({ status: 502, headers: [], body: null });
+        if (!settled && !ctl.signal.aborted) {
+          port.postMessage({ status: 502, headers: [], body: null });
+        }
       } finally {
+        clearTimeout(deadline);
         port.close();
       }
     });

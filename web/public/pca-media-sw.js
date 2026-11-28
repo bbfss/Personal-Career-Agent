@@ -35,7 +35,12 @@ async function serve(handle, request) {
       channel.port1.close();
       resolve(new Response(body, { status, headers: mediaHeaders(headers) }));
     };
-    const timer = setTimeout(() => finish(504, [], null), 30000);
+    const timer = setTimeout(() => {
+      try {
+        channel.port1.postMessage({ type: "abort" });
+      } catch {}
+      finish(504, [], null);
+    }, 30000);
     channel.port1.onmessage = ({ data }) => finish(data.status, data.headers, data.body);
     client.postMessage({ handle, range: request.headers.get("range") }, [channel.port2]);
   });

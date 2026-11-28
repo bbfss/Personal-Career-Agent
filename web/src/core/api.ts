@@ -185,6 +185,12 @@ export function createApiClient(options: ClientOptions) {
       }
     }
     if (options.generation?.() !== generation) throw new ApiError(0, "连接已更改");
+    if (
+      res.headers.get("X-PCA-Unconfirmed-Mutation") === "1" ||
+      (data && typeof data === "object" && (data as { code?: unknown }).code === "UNCONFIRMED_MUTATION")
+    ) {
+      throw new UnconfirmedMutation();
+    }
     if (!publicInfo && res.status === 401) options.onUnauthorized?.();
     if (!publicInfo && res.status === 421) options.onMismatch?.();
     if (!res.ok) throw new ApiError(res.status, detailOf(data, `${res.status} ${res.statusText}`));

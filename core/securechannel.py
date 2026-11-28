@@ -204,5 +204,5 @@ class ResponderHandshake(_Handshake):
         scope = self.fleet.member_scope_for_device(c["i_pub"], self.device_id)
         if scope is None or c["client_kind"] not in ("device", "client"):
             raise ValueError("Unauthorized initiator")
-        self.peer_public_key, self.peer_scope = c["i_pub"], scope
+        self.peer_public_key, self.peer_scope, self.peer_kind = c["i_pub"], scope, c["client_kind"]
         return RecordChannel(*_application_keys(z, h2, plain), send_direction=1)

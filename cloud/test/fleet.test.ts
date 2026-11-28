@@ -98,10 +98,14 @@ it('performs atomic head CAS with frozen genesis and add hashes', async () => {
   expect(
     (await Promise.all([post(v.genesis_entry), post(v.genesis_entry)])).map((r) => r.status).sort(),
   ).toEqual([200, 409])
+  const badSig = await post({ ...v.add_entry, sig: base64(new Uint8Array(64)) })
+  expect(badSig.status).toBe(403)
   const fork = await post({ ...v.add_entry, prev_hash: '0'.repeat(64) })
-  expect(fork.status).toBe(409)
-  expect(await fork.json()).toMatchObject({ head_seq: 0, head_hash: v.genesis_hash })
+  expect(fork.status).toBe(403)
   expect(await (await post(v.add_entry)).json()).toMatchObject({ head_seq: 1, head_hash: v.add_hash })
+  const staleAdd = await post(v.add_entry)
+  expect(staleAdd.status).toBe(409)
+  expect(await staleAdd.json()).toMatchObject({ head_seq: 1, head_hash: v.add_hash })
   expect(await (await f.call('fleet/log?since=0')).json()).toEqual({
     head_seq: 1,
     head_hash: v.add_hash,
@@ -121,7 +125,7 @@ it('commits approval and matching fleet entry together and broadcasts challenge 
   expect((await f.call(endpoint + '/' + id + '/challenge', challenge)).status).toBe(409)
   const resolve = (entry: unknown) =>
     f.call(endpoint + '/' + id + '/resolve', { status: 'approved', fleet_entry: entry })
-  expect((await resolve({ ...v.add_entry, prev_hash: '1'.repeat(64) })).status).toBe(409)
+  expect((await resolve({ ...v.add_entry, prev_hash: '1'.repeat(64) })).status).toBe(403)
   expect(await (await f.call(endpoint)).json()).toMatchObject({
     requests: [{ id, status: 'pending', ...challenge }],
   })
@@ -171,11 +175,38 @@ it('issues expiring, single-use enroll tokens and account-bound room tickets', a
   ).toBe(400)
   const redeem = () => f.call('fleet/requests', { ...f.request, enroll_token, join_proof })
   expect((await Promise.all([redeem(), redeem()])).map((r) => r.status).sort()).toEqual([200, 400])
+  const initPriv = await crypto.subtle.importKey(
+    'pkcs8',
+    Uint8Array.from([
+      0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+      ...vectors.identities.initiator.ed25519_seed_hex.match(/../g)!.map((h) => parseInt(h, 16)),
+    ]),
+    'Ed25519',
+    false,
+    ['sign'],
+  )
+  const roomMsg = utf8(`pca-room-ticket-v1:${account}:device:${f.request.device_id}::${f.now}`)
+  const roomSig = base64(new Uint8Array(await crypto.subtle.sign('Ed25519', initPriv, roomMsg)))
+  expect(
+    (
+      await f.call('room-ticket', {
+        public_key: vectors.identities.initiator.ed25519_pub_b64,
+        endpoint_fp: vectors.identities.initiator.fp_hex,
+        kind: 'device',
+        device_id: f.request.device_id,
+        ts: f.now,
+        sig: base64(new Uint8Array(64)),
+      })
+    ).status,
+  ).toBe(403)
   const { ticket } = await (
     await f.call('room-ticket', {
+      public_key: vectors.identities.initiator.ed25519_pub_b64,
       endpoint_fp: vectors.identities.initiator.fp_hex,
       kind: 'device',
       device_id: f.request.device_id,
+      ts: f.now,
+      sig: roomSig,
     })
   ).json<{ ticket: string }>()
   expect(await f.db.rows('SELECT * FROM room_tickets')).toMatchObject([
