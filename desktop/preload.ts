@@ -9,12 +9,18 @@ const arg = (name: string) => {
 
 contextBridge.exposeInMainWorld("pcaDesktop", {
   defaultApiBase: arg("pca-api-base"),
-  notify: (title: string, body: string, contactId?: string) =>
-    ipcRenderer.send("pca:notify", { title: String(title), body: String(body), contactId: contactId ? String(contactId) : undefined }),
+  notify: (title: string, body: string, contactId?: string, device?: string) =>
+    ipcRenderer.send("pca:notify", {
+      title: String(title),
+      body: String(body),
+      contactId: contactId ? String(contactId) : undefined,
+      device: device ? String(device) : undefined,
+    }),
   setBadge: (count: number) => ipcRenderer.send("pca:badge", Math.max(0, Math.floor(Number(count) || 0))),
   download: (url: string, filename?: string) => ipcRenderer.send("pca:download", { url: String(url), filename: filename ? String(filename) : undefined }),
-  onOpenConversation: (cb: (contactId: string) => void) => {
-    const h = (_e: IpcRendererEvent, id: unknown) => cb(String(id));
+  onOpenConversation: (cb: (target: string | { device: string; id: string }) => void) => {
+    const h = (_e: IpcRendererEvent, p: string | { device: string; id: string }) =>
+      cb(typeof p === "string" ? p : { device: String(p.device), id: String(p.id) });
     ipcRenderer.on("pca:open", h);
     return () => void ipcRenderer.removeListener("pca:open", h);
   },

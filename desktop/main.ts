@@ -114,7 +114,7 @@ const isApp = (url: string) => {
 };
 const isWeb = (url: string) => /^https?:\/\//i.test(url);
 const isDownload = (url: string) => isWeb(url) &&
-  /\/api\/(?:files\/.+|contacts\/[^/]+\/export)$/.test(URL.parse(url)?.pathname ?? "");
+  /\/api\/(?:files\/.+|contacts\/[^/]+\/export|annotations\/export\.jsonl)$/.test(URL.parse(url)?.pathname ?? "");
 
 function openOutside(url: string) {
   if (!win) return;
@@ -228,7 +228,7 @@ function setBadge(n: number) {
 }
 
 const live = new Set<Notification>(); // 持有引用，避免点击前被回收（Windows 上的已知问题）
-function notify({ title, body, contactId }: { title: string; body: string; contactId?: string }) {
+function notify({ title, body, contactId, device }: { title: string; body: string; contactId?: string; device?: string }) {
   if (win?.isFocused() || !Notification.isSupported()) return;
   const n = new Notification({ title, body, silent: false });
   live.add(n);
@@ -236,7 +236,7 @@ function notify({ title, body, contactId }: { title: string; body: string; conta
   n.on("click", () => {
     drop();
     showWindow();
-    if (contactId) win?.webContents.send("pca:open", contactId);
+    if (contactId) win?.webContents.send("pca:open", device ? { device, id: contactId } : contactId);
   });
   n.on("close", drop);
   n.show();
@@ -247,12 +247,13 @@ const trusted = (e: IpcMainEvent) =>
   e.sender === win?.webContents && e.senderFrame === e.sender.mainFrame && isApp(e.senderFrame.url);
 
 function setupIpc() {
-  ipcMain.on("pca:notify", (e, p: { title?: unknown; body?: unknown; contactId?: unknown }) => {
+  ipcMain.on("pca:notify", (e, p: { title?: unknown; body?: unknown; contactId?: unknown; device?: unknown }) => {
     if (!trusted(e)) return;
     notify({
       title: String(p?.title ?? APP_NAME).slice(0, 120),
       body: String(p?.body ?? "").slice(0, 300),
       contactId: p?.contactId ? String(p.contactId) : undefined,
+      device: p?.device ? String(p.device).slice(0, 128) : undefined,
     });
   });
   ipcMain.on("pca:badge", (e, n: unknown) => {
