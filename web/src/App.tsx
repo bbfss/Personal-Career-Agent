@@ -1,12 +1,15 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 import {
-  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isMock, normalizeDeviceKey, parseHash, retryDevice, setTab, startAttention, startDevices,
-  useConn, useConnections, useConvStore, useDeviceAgents, useAllAgents, type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Tab,
+  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders, normalizeDeviceKey, parseHash, refreshDirectory,
+  retryDevice, setTab, startAttention, startDevices, useAccount, useConn, useConnections, useConvStore, useDeviceAgents, useAllAgents,
+  type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Tab,
 } from "./core";
 import { Avatar, cx, DeviceBadge, Empty, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
 import Inbox, { NewContactModal } from "./pages/Inbox";
 import Progress, { ProgressMark, useProgressUnseen } from "./pages/Progress";
+import ApprovalBanner from "./components/ApprovalBanner";
+import EnrollWait, { useEnrollDriver, useEnrollState } from "./components/EnrollWait";
 
 const Agents = lazy(() => import("./pages/Agents"));
 const Models = lazy(() => import("./pages/Models"));
@@ -20,6 +23,7 @@ const Contacts = lazy(() => import("./pages/Contacts"));
 const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m.Settings })));
 const Environments = lazy(() => import("./pages/Environments"));
 const Sharing = lazy(() => import("./pages/Environments").then((m) => ({ default: m.Sharing })));
+const Account = lazy(() => import("./pages/Account"));
 
 // ---------------------------------------------------------------- 路由（hash）
 
@@ -137,6 +141,7 @@ function NavLink({
 
 const SETTINGS_LINKS = [
   { page: "settings", label: "通用", icon: SettingsIcon },
+  { page: "account", label: "账号", icon: UserRound },
   { page: "models", label: "模型服务", icon: Server },
   { page: "channels", label: "渠道", icon: Globe },
   { page: "mcp", label: "MCP", icon: Workflow },
@@ -153,7 +158,12 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
   const enabled = useEnabledConns();
   const host = getHostConn();
   let text: string, dot: string;
-  if (enabled.length <= 1) {
+  if (isControlOnly()) {
+    // 网页控制端没有本机后端：只汇总账号下的远端设备
+    const online = enabled.filter((c) => c.status.phase === "online").length;
+    text = enabled.length ? `网页控制端 · ${online}/${enabled.length} 台在线` : "网页控制端";
+    dot = online ? "bg-ok" : "bg-faint";
+  } else if (enabled.length <= 1) {
     const phase = host.status.phase;
     const err = phase === "unauthorized" || phase === "mismatch";
     text = `本机客服 · ${phase === "online" ? "在线" : phase === "connecting" ? "连接中" : err ? "异常" : "离线"}`;
@@ -177,7 +187,7 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     {isMock() && <span className={cx("ml-auto", collapsed && "sr-only")} title="当前使用演示数据">演示</span>}
   </>;
   const cls = cx("flex min-h-6 items-center gap-1.5 px-2.5 text-2xs text-sidebar-muted", collapsed ? "justify-center" : "mx-2");
-  return enabled.length > 1
+  return enabled.length > 1 || isControlOnly()
     ? <a href={href("environments")} className={cx(cls, "rounded transition-colors hover:text-sidebar-fg")} title={text}>{body}</a>
     : <div className={cls} role="status" title={text}>{body}</div>;
 }
@@ -366,6 +376,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "模型服务", run: () => go("models") },
     { label: "反思模型", run: () => go("dreaming") },
     { label: "设置", run: () => go("settings") },
+    { label: "账号", run: () => go("account") },
     { label: "环境", run: () => go("environments") },
     { label: "共享与访问", run: () => go("sharing") },
     { label: "开发进度", run: () => go("progress") },
@@ -471,6 +482,28 @@ export default function App() {
   const { agents: scopedAgents, error: scopedAgentError, refresh: scopedAgentRefresh } = useDeviceAgents(route.device);
   const routeConn = useConn(route.device);
   const hostPending = getHostConn().status.phase === "connecting";
+  const controlOnly = isControlOnly();
+  const enroll = useEnrollState();
+  const remotes = useEnabledConns().filter((c) => !c.isLocal);
+  const [accountReady, setAccountReady] = useState(false);
+  useEnrollDriver();
+  useEffect(() => {
+    void loadProviders().catch(() => {});
+    void refreshDirectory().catch(() => {}).finally(() => setAccountReady(true));
+  }, []);
+  // 桌面端没有账号房间推送：登录后定时刷新目录与待批准请求
+  const accountId = useAccount().account?.id;
+  useEffect(() => {
+    if (!accountId) return;
+    const t = setInterval(() => void refreshDirectory().catch(() => {}), 15000);
+    return () => clearInterval(t);
+  }, [accountId]);
+  // 网页控制端打开设备页但没有指定设备：转到第一台可用的远端设备
+  const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page) && route.page !== "sharing";
+  const firstRemote = remotes.find((c) => c.status.phase === "online") ?? remotes[0];
+  useEffect(() => {
+    if (controlOnly && hostScoped && enroll.phase === "member" && firstRemote) location.replace(formatHref(route.page, route.id, firstRemote.key));
+  }, [controlOnly, hostScoped, enroll.phase, firstRemote, route.page, route.id]);
   useEffect(() => {
     const stopDevices = startDevices();
     const stopAttention = startAttention((target: Ref) => go("inbox", target.id, normalizeDeviceKey(target.device)));
@@ -495,6 +528,17 @@ export default function App() {
   const unknownDevice = route.device !== "local" && !routeConn?.enabled;
   const device = route.device;
   const scopeKey = routeConn?.identityKey ?? device;
+  const spinner = <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+  // 网页控制端：未登录先登录，未入组先等批准，入组后才进入设备页面
+  const controlGate = !controlOnly || route.page === "account" || route.page === "environments" || route.page === "progress" ? null
+    : !accountReady || enroll.phase === "loading" ? spinner
+    : enroll.phase === "signed-out" ? <Suspense fallback={spinner}><Account /></Suspense>
+    : enroll.phase === "waiting" || enroll.phase === "bootstrapping" ? <EnrollWait page />
+    : hostScoped ? (firstRemote ? spinner : (
+      <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的设备">
+        <a className="btn-outline mt-1" href={href("environments", "add")}>添加环境</a>
+      </Empty>
+    )) : null;
 
   return (
     <div className="app-shell">
@@ -503,9 +547,10 @@ export default function App() {
       <DeviceContext.Provider value={device}>
         <main id="main-content" tabIndex={-1} className="app-card">
           <DeviceBanner route={route} />
+          <ApprovalBanner />
           {isMock() && <div className="demo-indicator md:hidden" title="当前使用演示数据">演示</div>}
           <div className="min-h-0 flex-1">
-            {unknownDevice ? (
+            {controlGate ?? (unknownDevice ? (
               hostPending && !routeConn ? (
                 <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>
               ) : (
@@ -537,7 +582,8 @@ export default function App() {
                         <Tools key={scopeKey} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                       )}
                       {route.page === "settings" && <Settings />}
-                      {route.page === "environments" && <Environments />}
+                      {route.page === "environments" && <Environments routeId={route.id} />}
+                      {route.page === "account" && <Account />}
                       {route.page === "sharing" && <Sharing key={scopeKey} />}
                       {route.page === "models" && <Models key={scopeKey} tab="chat" routeId={route.id} />}
                       {route.page === "embeddings" && <Models key={scopeKey} tab="embeddings" routeId={route.id} />}
@@ -546,7 +592,7 @@ export default function App() {
                   )}
                 </Suspense>
               </Boundary>
-            )}
+            ))}
           </div>
           <MobileNav route={route} />
         </main>

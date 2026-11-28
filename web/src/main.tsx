@@ -5,19 +5,44 @@ import "./index.css";
 import App from "./App";
 import { installPlatform } from "./platform";
 import { initTheme } from "./theme";
-import { consumeLegacyActiveDevice, consumePairingHash } from "./core";
+import { configureAccountRuntime, consumeLegacyActiveDevice, consumePairingHash } from "./core";
+
+const CONTROL_ORIGIN = "https://careeragent.bbfss.net";
 
 async function boot() {
   // 先注入平台适配，core 里的存储、SSE、剪贴板都经由它
   installPlatform();
   initTheme();
-  // 演示模式：仅 dev 构建里可用，生产包不含 mock 数据
-  if (import.meta.env.DEV && new URLSearchParams(location.search).has("mock")) {
-    const { enableMock } = await import("./mock");
-    enableMock();
+  const params = new URLSearchParams(location.search);
+  // 云端网页（或 ?control_only=1）只做控制端：同源 Worker 不是本机后端，设备一律经账号目录与加密隧道连接
+  const controlOnly = params.get("control_only") === "1" || location.origin === CONTROL_ORIGIN;
+  // OAuth 回调带回的错误码：暂存给账号页显示一次，并从地址栏移除
+  const authError = params.get("auth_error");
+  if (authError) {
+    try {
+      sessionStorage.setItem("pca.auth_error", authError);
+    } catch {
+      /* 隐私模式 */
+    }
+    params.delete("auth_error");
+    const rest = params.toString();
+    history.replaceState(null, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
   }
-  // 打开别的设备给的配对链接（#pair=…）：用配对码换取本页的访问凭据，再把配对码从地址栏和历史里抹掉
-  if (/[#&]pair=/.test(location.hash)) {
+  // 演示模式：仅 dev 构建里可用，生产包不含 mock 数据
+  if (import.meta.env.DEV && params.has("mock")) {
+    const { enableMock } = await import("./mock");
+    await enableMock();
+  } else {
+    configureAccountRuntime({ controlOnly: controlOnly || undefined });
+  }
+  if (controlOnly && "serviceWorker" in navigator) {
+    // 远端设备的图片 / 音视频经隧道由 Service Worker 代理
+    void navigator.serviceWorker.register("/pca-media-sw.js").catch(() => {});
+  }
+  // 打开别的设备给的配对链接（#pair=…）：用配对码换取本页的访问凭据，再把配对码从地址栏和历史里抹掉。
+  // OAuth 回跳（code / state 参数）与云端控制端都不是配对链接，不处理
+  const oauthReturn = params.has("code") || params.has("state") || /[#&?](?:code|state|access_token)=/.test(location.hash);
+  if (!controlOnly && !oauthReturn && /^#\/?(?:[^#]*&)?pair=/.test(location.hash)) {
     const hash = location.hash;
     history.replaceState(null, "", location.pathname + location.search);
     try {
