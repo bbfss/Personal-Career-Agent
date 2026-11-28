@@ -469,12 +469,14 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   text-underline-offset: 3px;
 }
 
-/* 开发进度格：隐藏滚动条，两端渐隐暗示可继续拖动；鼠标按住拖动时显示抓手 */
+/* 开发进度格：隐藏滚动条，可滚动时两端渐隐并显示抓手 */
 .progress-strip {
   scrollbar-width: none;
-  -webkit-mask-image: linear-gradient(to right, transparent, #000 32px, #000 calc(100% - 32px), transparent);
-  mask-image: linear-gradient(to right, transparent, #000 32px, #000 calc(100% - 32px), transparent);
 }
 .progress-strip::-webkit-scrollbar { display: none; }
-@media (pointer: fine) { .progress-strip { cursor: grab; } }
+.progress-strip[data-scrollable] {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - 24px), transparent);
+}
+@media (pointer: fine) { .progress-strip[data-scrollable] { cursor: grab; } }
 .progress-strip[data-dragging], .progress-strip[data-dragging] * { cursor: grabbing; user-select: none; }

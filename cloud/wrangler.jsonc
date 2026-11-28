@@ -1,0 +1,23 @@
+{
+  "name": "pca-control-plane",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-10-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "pca-control-plane",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+    },
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "ACCOUNT_ROOM", "class_name": "AccountRoom" },
+    ],
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["AccountRoom"] },
+  ],
+  "ratelimits": [
+    { "name": "EMAIL_IP_LIMIT", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
+  ],
+}
