@@ -143,7 +143,18 @@ export interface FleetHead {
   hash: string;
 }
 
+export interface EnrollLocation {
+  city?: string;
+  region?: string;
+  country?: string;
+  lat?: number;
+  lon?: number;
+}
 export interface EnrollRequest {
+  location?: EnrollLocation | null;
+  response_proof?: { pin_tag: string; sig: string; attempt: number } | null;
+  verify_attempts?: number;
+  join_mac?: string | null;
   id: string;
   account_id: string;
   public_key: string;

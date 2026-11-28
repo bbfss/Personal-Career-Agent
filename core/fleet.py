@@ -11,6 +11,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from . import p3_types as p
+from .p3_types import compute_pin6_tag
 
 
 def sign_entry(entry_no_sig, priv_key):
@@ -36,6 +37,17 @@ def verify_enroll_code(input_code, n_pub, a_pub, head_seq, head_hash, challenge_
     code = p.compute_enroll_code(n_pub, a_pub, head_seq, head_hash, challenge_nonce)
     return (isinstance(input_code, str) and input_code.isascii() and
             hmac.compare_digest(code.replace("-", ""), input_code.upper().replace("-", "").replace(" ", "")))
+
+
+def verify_pin6_response(request_id, n_pub, a_pub, head_seq, head_hash, challenge_nonce,
+                         expected_pin, pin_tag_b64, sig_b64) -> bool:
+    try:
+        tag = p.b64d(pin_tag_b64)
+        Ed25519PublicKey.from_public_bytes(n_pub).verify(p.b64d(sig_b64), p.DOMAIN_ENROLL_PIN6_SIG + tag)
+        return hmac.compare_digest(tag, compute_pin6_tag(request_id, n_pub, a_pub, head_seq,
+                                                         head_hash, challenge_nonce, expected_pin))
+    except (InvalidSignature, ValueError, TypeError, AttributeError, OverflowError):
+        return False
 
 
 def compute_vps_join_mac(secret, n_pub, head_hash):

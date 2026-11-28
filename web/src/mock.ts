@@ -26,12 +26,12 @@ import {
   type DreamRun,
   type DreamRunItem,
   configureAccountRuntime,
-  installAccountMock,
+  installAccountMock, recordPinRejected,
   refreshDirectory,
 } from "./core";
 import type { CloudAccount, CloudDevice, CloudIdentity, CloudScope, EnrollRequest, FleetEntryBody, FleetSubject, ProviderId, RouteHint } from "./core/cp-types";
-import { b64, fingerprint, generateKey, hex, json, loadIdentity, sha, unhex, type Identity } from "./core/tunnel/crypto";
-import { signEntry } from "./core/tunnel/fleet";
+import { b64, fingerprint, generateKey, hex, json, loadIdentity, sha, sign, unhex, type Identity } from "./core/tunnel/crypto";
+import { computePin6Tag, DOMAIN_ENROLL_PIN6_SIG, verifyPin6Response, signEntry } from "./core/tunnel/fleet";
 import vectors from "../../protocol/phase3/vectors.json";
 
 const emit = (e: ServerEvent) => getHostConn().events.emit(e);
@@ -1676,9 +1676,9 @@ function splitBubbles(text: unknown): string[] {
 }
 
 // ---------------------------------------------------------------- 账号 / 信任组（Phase 3）
-// ?mock=1：未登录起步；邮箱验证码 12345678 或任一快捷登录后，本页已在信任组里，另有一台 iPhone 待批准（扫码 / 确认码）。
+// ?mock=1：未登录起步；邮箱验证码 12345678 或任一快捷登录后，本页已在信任组里，另有一台 iPhone 待批准（定位与六位码）。
 //   输入 taken@example.com 演示「邮箱已属于其他账号」；输入任意 8 位服务器设备码，稍后会出现一台待批准的 VPS。
-// ?mock=1&enroll=wait：本页是刚登录、等待批准的新设备，用冻结向量显示二维码与确认码 2BYP-A25P，20 秒后模拟被批准。
+// ?mock=1&enroll=wait：本页是刚登录、等待批准的新设备，用演示码 482916 验证。
 // 信任链条目都是真实签名，走与线上相同的校验路径。
 
 const accountErr = (code: string, status: number) => Object.assign(new Error(code), { status });
@@ -1722,6 +1722,7 @@ async function installAccountDemo(waiting: boolean) {
   const devices: CloudDevice[] = [];
   const requests: EnrollRequest[] = [];
   const live = new Set<string>(); // 未发起挑战的请求跟随最新链头，演示时不会过期
+  const candidates = new Map<string, Identity>();
   let signer: Identity | undefined;
   const cloudDevice = async (device_id: string, pub: string, name: string, platform: string, online: boolean, route_hints: RouteHint[], seenAgo = 0): Promise<CloudDevice> => ({
     device_id, public_key: pub, endpoint_fp: await fingerprint(pub), kind: "device", name, platform, capabilities: [], route_hints, online, last_seen_at: t - seenAgo,
@@ -1731,6 +1732,7 @@ async function installAccountDemo(waiting: boolean) {
   const request = async (pub: string, name: string, platform: string, kind: "device" | "client", device_id?: string): Promise<EnrollRequest> => {
     const r: EnrollRequest = {
       id: "req-" + Math.random().toString(36).slice(2, 8), account_id: accountId, public_key: pub, endpoint_fp: await fingerprint(pub), kind, device_id: device_id ?? null,
+      location: { country: "中国", region: "广东", city: "深圳", lat: 22.54, lon: 114.06 },
       name, platform, head_seq: head.seq, head_hash: head.hash, status: "pending", expires_at: now() + 300, created_at: now(),
     };
     live.add(r.id);
@@ -1751,6 +1753,7 @@ async function installAccountDemo(waiting: boolean) {
     }
     const [mac, win, vps, phone] = await Promise.all([generateKey("Ed25519"), generateKey("Ed25519"), generateKey("Ed25519"), generateKey("Ed25519")]);
     signer = mac;
+    candidates.set(phone.pub, phone);
     const me = await loadIdentity(accountId);
     await append(await signEntry({
       v: 1, account_id: accountId, seq: 0, prev_hash: "", op: "genesis",
@@ -1767,7 +1770,18 @@ async function installAccountDemo(waiting: boolean) {
     );
     requests.push(await request(phone.pub, "iPhone 15 · Safari", "ios", "client"));
   })().catch((e) => console.warn("账号演示数据初始化失败", e));
-  let approveTimer: ReturnType<typeof setTimeout> | undefined;
+  // The demo's second device signs locally, like the real requesting endpoint.
+  window.addEventListener("demo.enroll.input", async (event) => {
+    const {id, pin} = (event as CustomEvent).detail;
+    const r = requests.find((r) => r.id === id);
+    const device = r && candidates.get(r.public_key);
+    if (!r?.approver_public_key || !r.challenge_nonce || !device) return;
+    const tag = await computePin6Tag(id, device.pub, r.approver_public_key, head, r.challenge_nonce, pin);
+    r.verify_attempts = (r.verify_attempts ?? 0) + 1;
+    r.response_proof = {pin_tag: b64(tag), sig: await sign(device.privateKey, DOMAIN_ENROLL_PIN6_SIG, tag), attempt: r.verify_attempts};
+    await refreshDirectory();
+    await refreshDirectory();
+  });
   const handler = async (method: string, path: string, body?: unknown) => {
     await ready;
     await wait(120);
@@ -1813,23 +1827,21 @@ async function installAccountDemo(waiting: boolean) {
       }
       return { ok: true, head_seq: head.seq, head_hash: head.hash };
     }
-    if (p === "/api/cp/fleet/requests") {
-      // 等待批准演示：Mac-Studio 在 20 秒后用冻结向量里的 add 条目批准本页
-      if (waiting && !approveTimer) {
-        approveTimer = setTimeout(() => {
-          const r = requests.find((x) => x.id === "req-0001" && x.status === "pending");
-          if (!r) return;
-          void append(v.fleet.add_entry as FleetEntryBody).then(async () => {
-            r.status = "approved";
-            devices.push(await cloudDevice(r.device_id!, r.public_key, r.name, r.platform, true, []));
-            await refreshDirectory().catch(() => {});
-          });
-        }, 20000);
+    if (p === "/api/cp/fleet/requests" && method === "POST") {
+      const r = await request(b.public_key, b.name, b.platform, b.kind, b.device_id);
+      if (waiting) {
+        r.approver_public_key = v.identities.approver.ed25519_pub_b64;
+        r.challenge_nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
+        live.delete(r.id);
       }
+      requests.push(r);
+      return {request_id: r.id, id: r.id, expires_at: r.expires_at};
+    }
+    if (p === "/api/cp/fleet/requests") {
       const pending = requests.filter((r) => r.status === "pending");
       return { requests: pending.map((r) => (live.has(r.id) ? { ...r, head_seq: head.seq, head_hash: head.hash, expires_at: now() + 300 } : { ...r })) };
     }
-    const m = /^\/api\/cp\/fleet\/requests\/([^/]+)\/(challenge|resolve)$/.exec(p);
+    const m = /^\/api\/cp\/fleet\/requests\/([^/]+)\/(challenge|resolve|respond|reject-pin)$/.exec(p);
     if (m) {
       const r = requests.find((x) => x.id === decodeURIComponent(m[1]) && x.status === "pending");
       if (!r) throw accountErr("REQUEST_UNAVAILABLE", 409);
@@ -1837,6 +1849,23 @@ async function installAccountDemo(waiting: boolean) {
         Object.assign(r, { head_seq: head.seq, head_hash: head.hash, approver_public_key: b.approver_public_key, challenge_nonce: b.challenge_nonce, expires_at: now() + 300 });
         live.delete(r.id);
         return { ok: true };
+      }
+      if (m[2] === "respond" && waiting) {
+        r.verify_attempts = (r.verify_attempts ?? 0) + 1;
+        if (await verifyPin6Response(r.id, r.public_key, r.approver_public_key!, head, r.challenge_nonce!, "482916",
+            {pin_tag: b.pin_tag, sig: b.sig})) {
+          await append(v.fleet.add_entry as FleetEntryBody);
+          r.status = "approved";
+        } else if (r.verify_attempts === 3) {
+          r.status = "denied";
+          recordPinRejected(r.id, 0);
+        }
+        return {ok: true, attempt: r.verify_attempts};
+      }
+      if (m[2] === "reject-pin") {
+        r.response_proof = null;
+        if (r.verify_attempts === 3) r.status = "denied";
+        return {ok: true, denied: r.status === "denied", attempts_left: 3 - (r.verify_attempts ?? 0)};
       }
       if (b.status === "approved") {
         await append(b.fleet_entry as FleetEntryBody);
@@ -1852,6 +1881,7 @@ async function installAccountDemo(waiting: boolean) {
         // 服务器拿到账号会话后，会像其他新设备一样申请入组
         setTimeout(async () => {
           const k = await generateKey("Ed25519");
+          candidates.set(k.pub, k);
           requests.push(await request(k.pub, "VPS · 新加坡", "linux", "device", "dev-vps-" + Math.random().toString(36).slice(2, 6)));
           await refreshDirectory().catch(() => {});
         }, 1500);

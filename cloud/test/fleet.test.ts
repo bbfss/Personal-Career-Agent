@@ -2,15 +2,18 @@ import { it, expect, vi } from 'vitest'
 import vectors from '../../protocol/phase3/vectors.json'
 import mig01 from '../migrations/0001_init.sql?raw'
 import mig02 from '../migrations/0002_audit_columns.sql?raw'
-const migration = mig01 + '\n' + mig02
-import { createControlPlaneApp, type Bindings } from '../src'
+import mig03 from '../migrations/0003_enroll_location.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03
+import { CapturingMailer } from '../src/mailer'
+import { jcsDumps } from '../../web/src/core/cp-types'
+import { createControlPlaneApp, type Deps, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { base64, decode, issuer, utf8, hash, sign } from '../src/jwt'
 const nodeSqlite = 'node:sqlite'
 const { DatabaseSync } = await import(nodeSqlite)
 const account = vectors.identities.account_id
 const v = vectors.fleet
-async function fixture() {
+async function fixture(deps: Deps = {}) {
   const now = v.genesis_entry.ts,
     db = sqliteDb(new DatabaseSync(':memory:'), migration)
   const key = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
@@ -18,7 +21,7 @@ async function fixture() {
   const env = { JWT_PRIVATE_JWK: JSON.stringify(jwk) } as Bindings
   const roomNotifier = vi.fn(async () => {}),
     roomHandler = vi.fn(async () => new Response('room'))
-  const app = createControlPlaneApp({ db, now: () => now, roomNotifier, roomHandler })
+  const app = createControlPlaneApp({ db, now: () => now, roomNotifier, roomHandler, ...deps })
   await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'test', null, now, now)
   await db.run(
     "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,'device','test',?,?,?,?)",
@@ -255,4 +258,152 @@ it('issues expiring, single-use enroll tokens and account-bound room tickets', a
   ])
   expect(await (await f.call('room?ticket=' + ticket)).text()).toBe('room')
   expect(f.roomHandler).toHaveBeenCalledOnce()
+})
+
+async function vectorSigningKey(seed: string) {
+  const pkcs8 = '302e020100300506032b657004220420' + seed
+  return crypto.subtle.importKey(
+    'pkcs8',
+    Uint8Array.from(pkcs8.match(/../g)!, (h) => parseInt(h, 16)),
+    'Ed25519',
+    false,
+    ['sign'],
+  )
+}
+
+it('records only rounded location and alerts once on an automatic policy-approved login', async () => {
+  const mailer = new CapturingMailer()
+  const geo = {
+    country: 'CN',
+    region: 'Guangdong',
+    city: 'Shenzhen',
+    latitude: '22.54321',
+    longitude: '114.05786',
+    ip: '198.51.100.1',
+  }
+  const f = await fixture({ geo: () => geo, mailer })
+  await f.db.run('UPDATE accounts SET contact_email=? WHERE id=?', 'owner@example.org', account)
+  await f.call('fleet/log', v.genesis_entry)
+  const key = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
+  async function signed(body: object) {
+    return {
+      ...body,
+      sig: base64(
+        new Uint8Array(await crypto.subtle.sign('Ed25519', key, utf8('pca-fleet-v1:' + jcsDumps(body)))),
+      ),
+    }
+  }
+  const policy = await signed({
+    v: 1,
+    account_id: account,
+    op: 'set-policy',
+    seq: 1,
+    prev_hash: v.genesis_hash,
+    signer: v.genesis_entry.signer,
+    policy: { require_approval: false },
+    ts: f.now,
+  })
+  const head = await (await f.call('fleet/log', policy)).json<{ head_hash: string }>()
+  const { id } = await (
+    await f.call('fleet/requests', { ...f.request, head_seq: 1, head_hash: head.head_hash })
+  ).json<{ id: string }>()
+  const location = { country: 'CN', region: 'Guangdong', city: 'Shenzhen', lat: 22.54, lon: 114.06 }
+  expect(await (await f.call('fleet/requests')).json()).toMatchObject({
+    requests: [{ location, response_proof: null, verify_attempts: 0 }],
+  })
+  const [saved] = await f.db.rows<{ location_json: string }>(
+    'SELECT location_json FROM enroll_requests WHERE id=?',
+    id,
+  )
+  expect(JSON.parse(saved.location_json)).toEqual(location)
+  expect(f.roomNotifier).toHaveBeenCalledWith(
+    account,
+    expect.objectContaining({ type: 'fleet.enroll_request', location }),
+    expect.anything(),
+  )
+  const { sig, ...entry } = v.add_entry
+  const body = {
+    status: 'approved',
+    fleet_entry: await signed({ ...entry, seq: 2, prev_hash: head.head_hash }),
+  }
+  const resolve = () => f.call('fleet/requests/' + id + '/resolve', body)
+  expect((await resolve()).status).toBe(200)
+  expect((await resolve()).status).toBe(409)
+  await vi.waitFor(() => expect(mailer.alerts).toHaveLength(1))
+  expect(mailer.alerts[0]).toMatchObject({
+    email: 'owner@example.org',
+    subject: 'Career Agent 新设备已自动登录',
+  })
+  for (const value of [
+    f.request.name,
+    f.request.platform,
+    'CN / Guangdong / Shenzhen',
+    new Date(f.now * 1000).toISOString(),
+  ])
+    expect(mailer.alerts[0].text).toContain(value)
+})
+
+it('checks candidate signatures and atomically denies the third rejected proof', async () => {
+  const f = await fixture()
+  await f.call('fleet/log', v.genesis_entry)
+  const { id } = await (await f.call('fleet/requests', f.request)).json<{ id: string }>()
+  const path = 'fleet/requests/' + id
+  expect((await f.call(path + '/resolve', { status: 'approved', fleet_entry: v.add_entry })).status).toBe(409)
+  const approver = { approver_public_key: v.genesis_entry.signer }
+  await f.call(path + '/challenge', { ...approver, challenge_nonce: base64(new Uint8Array(16)) })
+  const key = await vectorSigningKey(vectors.identities.initiator.ed25519_seed_hex)
+  const tag = crypto.getRandomValues(new Uint8Array(32))
+  const sig = base64(
+    new Uint8Array(
+      await crypto.subtle.sign('Ed25519', key, Uint8Array.from([...utf8('pca-enroll-pin6-sig-v1:'), ...tag])),
+    ),
+  )
+  const response = { pin_tag: base64(tag), sig }
+  expect((await f.call(path + '/respond', { ...response, pin_tag: 'xx' })).status).toBe(400)
+  expect((await f.call(path + '/respond', { ...response, sig: base64(new Uint8Array(64)) })).status).toBe(403)
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    expect(await (await f.call(path + '/respond', response)).json()).toEqual({ ok: true, attempt })
+    expect(await (await f.call('fleet/requests')).json()).toMatchObject({
+      requests: [{ response_proof: { ...response, attempt }, verify_attempts: attempt }],
+    })
+    if (attempt === 3) expect((await f.call(path + '/respond', response)).status).toBe(429)
+    expect((await f.call(path + '/reject-pin', { ...approver, attempt: attempt - 1 })).status).toBe(409)
+    expect(await (await f.call(path + '/reject-pin', approver)).json()).toEqual({
+      ok: true,
+      denied: attempt === 3,
+      attempts_left: 3 - attempt,
+    })
+  }
+  expect(f.roomNotifier).toHaveBeenCalledWith(
+    account,
+    expect.objectContaining({ type: 'fleet.enroll_pin_rejected', attempts_left: 2 }),
+    expect.anything(),
+    vectors.identities.initiator.fp_hex,
+  )
+  expect(f.roomNotifier).toHaveBeenCalledWith(
+    account,
+    expect.objectContaining({ type: 'fleet.enroll_resolved', reason: 'TOO_MANY_ATTEMPTS' }),
+    expect.anything(),
+  )
+  expect((await f.call(path + '/resolve', { status: 'approved', fleet_entry: v.add_entry })).status).toBe(409)
+})
+
+it('targets browser PIN challenges at the requesting tab', async () => {
+  const { tabFingerprint } = await import('../src/directory/devices')
+  const f = await fixture()
+  const { id } = await (
+    await f.call('fleet/requests', { ...f.request, kind: 'client', device_id: null, tab_id: 'tab-a' })
+  ).json<{ id: string }>()
+  const fp = await tabFingerprint(f.request.public_key, 'tab-a')
+  const challenge = {
+    approver_public_key: v.genesis_entry.signer,
+    challenge_nonce: base64(new Uint8Array(16)),
+  }
+  expect((await f.call('fleet/requests/' + id + '/challenge', challenge)).status).toBe(200)
+  expect(f.roomNotifier).toHaveBeenCalledWith(
+    account,
+    expect.objectContaining({ type: 'fleet.enroll_challenge' }),
+    expect.anything(),
+    fp,
+  )
 })

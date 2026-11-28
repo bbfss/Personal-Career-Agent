@@ -1,12 +1,12 @@
-// 入组：本端在账号信任组中的状态（成员 / 等待批准）、自动提交入组申请，以及新设备上显示的二维码 + 8 位确认码。
-import { BellRing, RefreshCw } from "lucide-react";
+// 本端的信任组状态、入组申请与验证码输入。
+import { RefreshCw } from "lucide-react";
 import qrcode from "qrcode-generator";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
-  getEnrollConfirmation, isControlOnly, isMock, logout, refreshDirectory, submitEnrollRequest, useAccount, useConn,
+  getHostConn, recordPinRejected, submitEnrollPin, isControlOnly, isMock, logout, refreshDirectory, submitEnrollRequest, useAccount, useConn,
 } from "../core";
 import { loadIdentity } from "../core/tunnel/crypto";
-import { cx, href, Spinner, toast } from "../ui";
+import { cx, href, toast } from "../ui";
 
 /** T3 qr-code.tsx 的做法：按行合并深色模块，输出单条 SVG path */
 export const QRCode = memo(function QRCode({ value, size = 168, label = "二维码" }: { value: string; size?: number; label?: string }) {
@@ -103,11 +103,15 @@ export function useEnrollState() {
   const s = useAccount();
   const self = useSelfKey();
   const member = self ? s.members.find((m) => m.public_key === self) : undefined;
-  const own = self ? s.requests.find((r) => r.public_key === self && r.status === "pending") : undefined;
+  const own = self ? s.requests.slice().reverse().find((r) => r.public_key === self && r.status === "pending" && r.head_hash === s.fleetHead.hash) : undefined;
   const phase: EnrollPhase = !s.account ? "signed-out" : !self ? "loading" : member ? "member" : s.fleetHead.seq < 0 ? "bootstrapping" : "waiting";
   const canApprove = !!member?.scopes.includes("operate");
   const now = Date.now() / 1000;
-  const incoming = canApprove ? s.requests.filter((r) => r.status === "pending" && r.public_key !== self && r.expires_at > now) : [];
+  const incoming = canApprove && member?.targets === "*" && s.requireApproval
+    ? s.requests.filter((r) => r.status === "pending" && !r.join_mac && r.head_hash === s.fleetHead.hash &&
+        (!r.approver_public_key || r.approver_public_key === self) &&
+        !s.members.some((m) => m.public_key === r.public_key) && r.expires_at > now)
+    : [];
   return { ...s, self, member, own, phase, canApprove, incoming };
 }
 
@@ -131,10 +135,18 @@ export function useEnrollDriver() {
   }, []);
   const accountId = st.account?.id;
   useEffect(() => {
+    if (!viaHost()) return;
+    return getHostConn().events.onEvent((e) => {
+      if (e.type === "enroll.pin_rejected") recordPinRejected(e.request_id, e.attempts_left);
+      if (e.type === "account.changed" || e.type === "fleet.changed") void refreshDirectory().catch(() => {});
+    });
+  }, []);
+  useEffect(() => {
     if (!accountId || !st.self) return;
     // 信任组为空：网页端自建 genesis；桌面端由本机后端自行初始化
     const needs = (st.phase === "waiting" && !st.own) || (st.phase === "bootstrapping" && !viaHost());
     const key = `${accountId}:${st.self}:${st.fleetHead.seq}`;
+    if (st.own) submitted.add(key);
     if (!needs || submitted.has(key)) return;
     submitted.add(key);
     const name = viaHost() ? host?.name || "桌面端" : browserLabel();
@@ -156,61 +168,138 @@ export function useEnrollDriver() {
 // ---------------------------------------------------------------- 等待批准卡片
 
 export default function EnrollWait({ page }: { page?: boolean }) {
-  const st = useEnrollState();
-  const own = st.own;
-  const challenged = !!(own?.approver_public_key && own.challenge_nonce);
-  const [confirm, setConfirm] = useState<{ id: string; qrUri: string; code: string } | null>(null);
+  const st = useEnrollState(),
+    own = st.own;
+  const lastRequest = useRef(own?.id);
+  if (own) lastRequest.current = own.id;
+  const [input, setInput] = useState("");
+  const [error, setError] = useState("");
+  const [submittedAttempt, setSubmittedAttempt] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [slow, setSlow] = useState(false);
   useEffect(() => {
-    if (!own || !challenged) return setConfirm(null);
-    let live = true;
-    getEnrollConfirmation(own.id).then(
-      (r) => live && setConfirm({ id: own.id, qrUri: r.qrUri, code: r.code }),
-      () => live && setConfirm(null),
-    );
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [own?.id, own?.challenge_nonce, own?.approver_public_key, st.fleetHead.hash, challenged]);
+    setInput("");
+    setError("");
+    setSubmittedAttempt(null);
+  }, [own?.id]);
+  useEffect(() => {
+    setSlow(false);
+    if (st.requireApproval || st.phase !== "waiting") return;
+    const timer = setTimeout(() => setSlow(true), 10000);
+    return () => clearTimeout(timer);
+  }, [st.phase, st.requireApproval, own?.id]);
+  const rejected = st.pinRejected;
+  const left = rejected && rejected.requestId === own?.id ? rejected.attemptsLeft : null;
+  useEffect(() => {
+    if (left !== null) {
+      setInput("");
+      setSubmittedAttempt(null);
+      setError(`验证码错误（还可重试 ${left} 次）`);
+    }
+  }, [left, rejected?.seq]);
+  useEffect(() => {
+    if (
+      submittedAttempt !== null &&
+      own &&
+      (own.verify_attempts ?? 0) >= submittedAttempt &&
+      !own.response_proof
+    ) {
+      setSubmittedAttempt(null);
+      setInput("");
+      setError(`验证码错误（还可重试 ${3 - submittedAttempt} 次）`);
+    }
+  }, [own, submittedAttempt]);
+  const change = async (value: string) => {
+    const digits = value.replace(/[^0-9]/g, "").slice(0, 6);
+    setInput(digits);
+    setError("");
+    if (digits.length !== 6 || !own || busy) return;
+    setBusy(true);
+    try {
+      const r = await submitEnrollPin(own.id, digits);
+      setSubmittedAttempt(r.attempt);
+      await refreshDirectory();
+    } catch (e) {
+      setError(accountError(e));
+      setInput("");
+    } finally {
+      setBusy(false);
+    }
+  };
   if (st.phase !== "waiting") return null;
-  const notified = st.devices.filter((d) => d.kind === "device" && st.members.some((m) => m.public_key === d.public_key && m.scopes.includes("operate")));
-  const shown = confirm && confirm.id === own?.id ? confirm : null;
+  const retry = () => {
+    if (!own) return retryEnroll();
+    void submitEnrollRequest(own.name, own.platform).catch((e) => setError(accountError(e)));
+  };
+  const locked =
+    !own &&
+    !!st.pinRejected &&
+    st.pinRejected.requestId === lastRequest.current &&
+    st.pinRejected.attemptsLeft === 0;
   const card = (
-    <section aria-labelledby="enroll-wait-title"
-      className={cx("w-full overflow-hidden rounded-xl border border-line/60 bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.04)]", page && "max-w-[420px]")}>
-      <div className="px-5 pt-5">
-        <h2 id="enroll-wait-title" className="text-base font-semibold text-fg">等待批准</h2>
-        <p className="mt-0.5 truncate text-2xs text-muted">{st.account?.contact_email ?? st.account?.display_name}</p>
-      </div>
-      {shown ? (
-        <div className="flex flex-col items-center gap-3 px-5 pb-5 pt-4">
-          <div className="rounded-xl bg-white p-3"><QRCode value={shown.qrUri} size={208} label="入组二维码" /></div>
-          <div className="font-mono text-2xl font-semibold tracking-[0.2em] text-fg" aria-label={`确认码 ${shown.code.split("").join(" ")}`}>{shown.code}</div>
-          <p className="text-center text-2xs text-muted">在已登录的设备上扫码；没有摄像头时，输入上面的确认码</p>
-        </div>
-      ) : own ? (
-        <ol className="flex flex-col gap-2.5 px-5 pb-5 pt-4 text-sm text-fg">
-          <li className="flex gap-2.5"><Step n={1} />在已登录的设备上打开「批准新设备」提示</li>
-          <li className="flex gap-2.5"><Step n={2} />用它扫描这里出现的二维码</li>
-          <li className="flex items-center gap-2 pl-7 text-2xs text-muted"><Spinner className="h-3 w-3" />等待对方响应</li>
+    <section className={cx("w-full rounded-xl border border-line/60 bg-panel p-5", page && "max-w-[420px]")}>
+      <h2 className="text-base font-semibold">{st.requireApproval ? "等待批准" : "正在自动加入设备组…"}</h2>
+      {st.requireApproval && own && (
+        <ol className="my-4 space-y-2 text-sm">
+          <li>1. 在已登录设备上点击「允许」并选择权限</li>
+          <li>2. 在此输入对方显示的 6 位验证码</li>
         </ol>
-      ) : (
-        <div className="flex items-center justify-between gap-3 px-5 pb-5 pt-4">
-          <p className="text-sm text-muted">请求已过期</p>
-          <button className="btn-outline" onClick={retryEnroll}><RefreshCw className="h-4 w-4" />重新发起</button>
+      )}
+      {st.requireApproval && own?.challenge_nonce && (
+        <input
+          aria-label="6 位验证码"
+          className="input w-full text-center font-mono text-2xl tracking-widest"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          placeholder="000000"
+          value={input}
+          disabled={busy || submittedAttempt !== null}
+          onChange={(e) => void change(e.target.value)}
+        />
+      )}
+      {isMock() && own?.challenge_nonce && <p className="mt-2 text-2xs text-muted">演示验证码 482 916</p>}
+      {submittedAttempt !== null && (
+        <p role="status" className="mt-2 text-sm text-muted">
+          正在验证…
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="mt-2 text-sm text-danger">
+          {error}
+        </p>
+      )}
+      {((!st.requireApproval && slow) || (st.requireApproval && !own)) && (
+        <div className="my-3 flex items-center justify-between gap-3 text-sm">
+          <span>
+            {slow
+              ? "暂无在线设备，请打开任一已登录电脑"
+              : locked
+                ? "验证码错误（还可重试 0 次）"
+                : "请求已结束"}
+          </span>
+          <button className="btn-outline" onClick={retry}>
+            <RefreshCw className="h-4 w-4" />
+            重新发起
+          </button>
         </div>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-line/50 px-5 py-2.5 text-2xs text-muted">
-        <span className="flex min-w-0 items-center gap-1.5">
-          <BellRing className="h-3.5 w-3.5 shrink-0" aria-hidden />
-          <span className="truncate">{notified.length ? `已通知 ${notified.map((d) => d.name).join("、")}` : "已通知账号下的设备"}</span>
-        </span>
-        <span className="flex items-center gap-1">
-          <a className="text-action" href={href("environments", "lan")}>离线局域网配对</a>
-          {page && <button className="text-action" onClick={() => void logout().catch(() => {})}>退出登录</button>}
-        </span>
+      <div className="mt-4 flex justify-between text-2xs">
+        <a className="text-action" href={href("environments", "lan")}>
+          离线局域网配对
+        </a>
+        {page && (
+          <button className="text-action" onClick={() => void logout().catch(() => {})}>
+            退出登录
+          </button>
+        )}
       </div>
     </section>
   );
-  return page ? <div className="flex h-full items-center justify-center overflow-y-auto bg-app p-4">{card}</div> : card;
+  return page ? (
+    <div className="flex h-full items-center justify-center overflow-y-auto bg-app p-4">{card}</div>
+  ) : (
+    card
+  );
 }
 
 export function Step({ n }: { n: number }) {

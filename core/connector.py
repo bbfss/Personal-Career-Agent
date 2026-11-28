@@ -32,11 +32,12 @@ from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.websockets import WebSocketDisconnect
 
 from . import p3_types as p
-from .access import DeviceAccess, lan_addresses, tunnel_forbidden
+from .access import DeviceAccess, direct_loopback, lan_addresses, tunnel_forbidden
 from .fleet import (
     FleetStore,
     build_enroll_qr,
     compute_vps_join_mac,
+    verify_pin6_response,
     verify_enroll_code,
     verify_enroll_qr,
 )
@@ -270,12 +271,14 @@ class Connector:
             platform=platform.system().lower(),
         )
 
-    def entry(self, op, subject, scopes, targets="*"):
+    def entry(self, op, subject=None, scopes=(), targets="*", *, require_approval=None):
         seq, digest = self.fleet.head()
         if op != "genesis":
             grant = next((m for m in self.fleet.members() if m["public_key"] == self.access.public_key), None)
             if not grant or "operate" not in grant["scopes"] or not set(scopes) <= set(grant["scopes"]):
                 raise HTTPException(403, "Insufficient fleet grant")
+            if op == "set-policy" and grant["targets"] != "*":
+                raise HTTPException(403, "Invalid policy grant")
             if (
                 op == "add"
                 and grant["targets"] != "*"
@@ -295,7 +298,13 @@ class Connector:
             signer=self.access.public_key,
         )
         if op == "genesis":
-            entry["policy"] = {"require_approval": True}
+            entry["policy"] = {"require_approval": False}
+        elif op == "set-policy":
+            if type(require_approval) is not bool:
+                raise HTTPException(400, "Invalid policy")
+            for field in ("subject", "scopes", "targets"):
+                del entry[field]
+            entry["policy"] = {"require_approval": require_approval}
         entry["sig"] = p.b64e(self.access.sign_protocol(p.DOMAIN_FLEET_SIGN + p.jcs_bytes(entry)))
         return entry
 
@@ -380,6 +389,49 @@ class Connector:
 
     async def pending_requests(self):
         self.requests = (await self.api("GET", REQUESTS))["requests"]
+
+        def can_auto_join():
+            return self.fleet.metadata().get("require_approval", True) is False and any(
+                m["public_key"] == self.access.public_key and {"read", "operate"} <= set(m["scopes"]) and m["targets"] == "*"
+                for m in self.fleet.members()
+            )
+
+        if self.requests and can_auto_join() and platform.system() != "Linux":
+            await asyncio.sleep(random.uniform(0.4, 0.8))
+            await self.sync()
+            self.requests = (await self.api("GET", REQUESTS))["requests"]
+        challenges = self.cloud.get("pin_challenges", {})
+        pending_ids = {row["id"] for row in self.requests}
+        for rid in challenges.keys() - pending_ids:
+            del challenges[rid]
+            self.save()
+        for row in self.requests:
+            rid = row["id"]
+            if (row["head_seq"], row["head_hash"]) != self.fleet.head():
+                continue
+            ch = challenges.get(rid)
+            response = row.get("response_proof")
+            try:
+                if ch and response:
+                    if verify_pin6_response(rid, *challenge_args(self, ch), ch["pin"],
+                                            response["pin_tag"], response["sig"]):
+                        await resolve_add(self, ch, ch["scopes"], ch["targets"])
+                        del challenges[rid]
+                    else:
+                        result = await self.api("POST", f"{REQUESTS}/{quote(rid, safe='')}/reject-pin",
+                                                {"approver_public_key": self.access.public_key,
+                                                 "attempt": response["attempt"]})
+                        if result["denied"]:
+                            del challenges[rid]
+                    self.save()
+                    self.event("fleet.changed")
+                elif (not row.get("join_mac") and not row.get("approver_public_key") and can_auto_join()
+                      and all(m["public_key"] != row["public_key"] for m in self.fleet.members())):
+                    await resolve_add(self, row, ["read", "operate"], "*")
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                await self.sync()
         grants = self.cloud.get("join_grants", {})
         for row in self.requests:
             proof = row.get("join_mac")
@@ -548,8 +600,14 @@ class Connector:
                 self.event("fleet.changed")
             elif kind == "fleet.updated":
                 await self.sync()
-            elif kind in {"fleet.enroll_request", "fleet.enroll_challenge", "fleet.enroll_resolved"}:
+            elif kind == "fleet.enroll_pin_rejected":
+                self.event("enroll.pin_rejected", request_id=event["request_id"], attempts_left=event["attempts_left"])
+                self.event("account.changed")
+            elif kind in {"fleet.enroll_response", "fleet.enroll_request", "fleet.enroll_challenge", "fleet.enroll_resolved"}:
+                if event.get("reason") == "TOO_MANY_ATTEMPTS":
+                    self.event("enroll.pin_rejected", request_id=event["request_id"], attempts_left=0)
                 await self.pending_requests()
+                self.event("fleet.changed")
                 self.event(kind, request_id=event.get("request_id"))
             return
         if len(raw) < 34 or raw[1:17].hex() != fingerprint(self.access.public_key):
@@ -785,6 +843,7 @@ def status(c):
         pending_requests=c.requests,
         fleet_head=dict(zip(("seq", "hash"), c.fleet.head())),
         members=c.fleet.members(),
+        require_approval=c.fleet.metadata().get("require_approval", True),
     )
 
 
@@ -907,12 +966,73 @@ async def requests(request: Request):
     return await connector(request).api("GET", REQUESTS)
 
 
-async def challenge(c, rid):
+def local_connector(request):
+    if not direct_loopback(request):
+        raise HTTPException(403, "Local management route")
+    return connector(request)
+
+
+@router.post("/api/fleet/policy")
+async def set_policy(request: Request, body: dict):
+    c = local_connector(request)
+    await c.sync()
+    await c.api("POST", LOG, c.entry("set-policy", require_approval=body.get("require_approval")))
+    await c.sync()
+    return status(c)
+
+
+async def pending_row(c, rid):
     await c.sync()
     rows = (await c.api("GET", REQUESTS))["requests"]
     row = next((r for r in rows if r["id"] == rid), None)
     if not row or (row["head_seq"], row["head_hash"]) != c.fleet.head():
         raise HTTPException(409, "Enrollment head changed or expired")
+    return row
+
+
+@router.post("/api/fleet/requests/{rid}/pin-challenge")
+async def pin_challenge(request: Request, rid: str, body: dict):
+    c = local_connector(request)
+    row = await pending_row(c, rid)
+    scopes = body.get("scopes")
+    if scopes not in (["read"], ["read", "operate"]):
+        raise HTTPException(400, "Invalid scopes")
+    if not any(m["public_key"] == c.access.public_key and m["targets"] == "*" and
+               "operate" in m["scopes"] and set(scopes) <= set(m["scopes"]) for m in c.fleet.members()):
+        raise HTTPException(403, "Insufficient fleet grant")
+    prior = c.cloud.get("pin_challenges", {}).get(rid)
+    if prior and prior["challenge_nonce"] == row.get("challenge_nonce"):
+        if scopes != prior["scopes"]:
+            raise HTTPException(409, "权限已锁定，请使用原先选择的权限")
+        return {"pin": prior["pin"], "expires_at": row["expires_at"]}
+    nonce, pin = p.b64e(secrets.token_bytes(16)), f"{secrets.randbelow(1000000):06d}"
+    await c.api("POST", f"{REQUESTS}/{quote(rid, safe='')}/challenge",
+                {"challenge_nonce": nonce, "approver_public_key": c.access.public_key})
+    c.cloud.setdefault("pin_challenges", {})[rid] = dict(row, challenge_nonce=nonce, pin=pin,
+                                                         scopes=scopes, targets="*")
+    c.save()
+    return {"pin": pin, "expires_at": row["expires_at"]}
+
+
+@router.post("/api/fleet/requests/{rid}/respond-pin")
+async def respond_pin(request: Request, rid: str, body: dict):
+    c = local_connector(request)
+    pin = body.get("pin")
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{6}", pin):
+        raise HTTPException(400, "Invalid PIN")
+    row = await pending_row(c, rid)
+    approver = row.get("approver_public_key")
+    if (row["public_key"] != c.access.public_key or not row.get("challenge_nonce") or not any(
+            m["public_key"] == approver and "operate" in m["scopes"] for m in c.fleet.members())):
+        raise HTTPException(403, "No trusted enrollment challenge")
+    tag = p.compute_pin6_tag(rid, p.b64d(row["public_key"]), p.b64d(approver), row["head_seq"],
+                             row["head_hash"], p.b64d(row["challenge_nonce"]), pin)
+    return await c.api("POST", f"{REQUESTS}/{quote(rid, safe='')}/respond",
+                       {"pin_tag": p.b64e(tag), "sig": p.b64e(c.access.sign_protocol(p.DOMAIN_ENROLL_PIN6_SIG + tag))})
+
+
+async def challenge(c, rid):
+    row = await pending_row(c, rid)
     nonce = os.urandom(16)
     await c.api(
         "POST",
@@ -1048,6 +1168,8 @@ async def remove(request: Request, fp: str):
 async def join_phase2(request: Request, body: dict):
     c = connector(request)
     seq, digest = c.fleet.head()
+    if body.get("public_key", c.access.public_key) == c.access.public_key:
+        return await c.api("POST", REQUESTS, dict(**c.subject, name=c.access.name, head_seq=seq, head_hash=digest))
     return await c.api(
         "POST",
         REQUESTS,

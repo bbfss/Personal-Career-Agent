@@ -116,3 +116,51 @@ export function verifyEnrollment(
   )
     throw Error("Enrollment confirmation mismatch");
 }
+
+export const DOMAIN_ENROLL_PIN6_SIG = "pca-enroll-pin6-sig-v1:";
+export async function computePin6Tag(
+  id: string,
+  n: string,
+  a: string,
+  head: FleetHead,
+  nonce: string,
+  pin: string,
+) {
+  const hash = head.hash ? unhex(head.hash) : new Uint8Array(32);
+  if (!/^[0-9]{6}$/.test(pin) || !Number.isSafeInteger(head.seq) || head.seq < 0 || hash.length !== 32)
+    throw Error("Invalid PIN challenge");
+  const salt = await sha(
+    "pca-pin6-salt-v1:",
+    id,
+    ":",
+    raw(n, 32),
+    ":",
+    raw(a, 32),
+    uint64(BigInt(head.seq)),
+    hash,
+    raw(nonce, 16),
+  );
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, [
+    "deriveBits",
+  ]);
+  return new Uint8Array(
+    await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 100000 }, key, 256),
+  );
+}
+export async function verifyPin6Response(
+  id: string,
+  n: string,
+  a: string,
+  head: FleetHead,
+  nonce: string,
+  pin: string,
+  proof: { pin_tag: string; sig: string },
+) {
+  try {
+    const tag = raw(proof.pin_tag, 32);
+    await verify(n, proof.sig, DOMAIN_ENROLL_PIN6_SIG, tag);
+    return proof.pin_tag === b64(await computePin6Tag(id, n, a, head, nonce, pin));
+  } catch {
+    return false;
+  }
+}

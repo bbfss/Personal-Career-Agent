@@ -21,6 +21,7 @@ export interface Bindings {
   EMAIL_IP_LIMIT: { limit(input: { key: string }): Promise<{ success: boolean }> }
 }
 export interface Deps {
+  geo?: (request: Request) => Record<string, unknown> | undefined
   db?: Db
   now?: () => number
   mailer?: Mailer

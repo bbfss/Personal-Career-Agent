@@ -420,3 +420,121 @@ def test_join_proof_pins_subject_before_approval(tmp_path, monkeypatch):
             assert vps.cloud["access_token"] == "device"
 
     asyncio.run(asyncio.wait_for(run(), 8))
+
+
+def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
+    import hashlib
+    import time
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("old", "new")]
+            owner, candidate = [app.state.pca.connector for app in apps]
+            clients = [await stack.enter_async_context(httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                       base_url="http://localhost")) for app in apps]
+            for c in (owner, candidate):
+                c.cloud["account_id"] = "account"
+            entries = [owner.entry("genesis", owner.subject, ["read", "operate"])]
+            rows = {}
+
+            async def api(method, path, body=None):
+                if path.startswith("/api/cp/fleet/log?since="):
+                    since = int(path.split("=")[-1])
+                    return dict(entries=entries[since + 1:], head_seq=len(entries) - 1,
+                                head_hash=hashlib.sha256(p.jcs_bytes(entries[-1])).hexdigest())
+                if path.endswith("/log"):
+                    entries.append(body)
+                elif path.endswith("/requests"):
+                    return {"requests": list(rows.values())}
+                else:
+                    rid, op = path.split("/")[-2:]
+                    row = rows[rid]
+                    if op == "challenge":
+                        assert set(body) == {"challenge_nonce", "approver_public_key"}
+                        row.update(body)
+                    elif op == "respond":
+                        assert set(body) == {"sig", "pin_tag"}
+                        attempt = row.get("verify_attempts", 0) + 1
+                        row.update(verify_attempts=attempt, response_proof=dict(body, attempt=attempt))
+                        return {"ok": True, "attempt": attempt}
+                    elif op == "reject-pin":
+                        assert body["attempt"] == row["verify_attempts"]
+                        row["response_proof"] = None
+                        denied = row["verify_attempts"] == 3
+                        if denied:
+                            del rows[rid]
+                        return {"denied": denied}
+                    elif op == "resolve":
+                        entries.append(body["fleet_entry"])
+                        del rows[rid]
+                    else:
+                        raise AssertionError(op)
+                return {"ok": True}
+
+            for c in (owner, candidate):
+                monkeypatch.setattr(c, "api", api)
+                await c.sync()
+            assert owner.fleet.metadata()["require_approval"] is False
+            result = await clients[0].post("/api/fleet/policy", json={"require_approval": True})
+            assert result.status_code == 200 and result.json()["require_approval"] is True
+            assert entries[-1]["op"] == "set-policy" and not {"subject", "scopes", "targets"} & entries[-1].keys()
+            assert (await clients[1].post("/api/fleet/policy", json={"require_approval": False})).status_code == 403
+            for rid, valid in [("denied", False), ("accepted", True)]:
+                seq, digest = owner.fleet.head()
+                rows[rid] = dict(candidate.subject, id=rid, name="new", head_seq=seq, head_hash=digest,
+                                 expires_at=int(time.time()) + 300)
+                path = f"/api/fleet/requests/{rid}"
+                await owner.pending_requests()
+                assert rid in rows
+                challenge = await clients[0].post(path + "/pin-challenge", json={"scopes": ["read"]})
+                assert challenge.status_code == 200, challenge.text
+                pin = challenge.json()["pin"]
+                value = pin if valid else f"{(int(pin) + 1) % 1000000:06d}"
+                for attempt in range(1, 2 if valid else 4):
+                    result = await clients[1].post(path + "/respond-pin", json={"pin": value})
+                    assert result.json() == {"ok": True, "attempt": attempt}
+                    await owner.message(json.dumps({"type": "fleet.enroll_response", "request_id": rid}))
+                assert rid not in rows and rid not in owner.cloud["pin_challenges"]
+                assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == (
+                    "read" if valid else None)
+            entries.append(owner.entry("remove", candidate.subject, []))
+            result = await clients[0].post("/api/fleet/policy", json={"require_approval": False})
+            assert result.json()["require_approval"] is False
+            seq, digest = owner.fleet.head()
+            rows["automatic"] = dict(candidate.subject, id="automatic", name="new", head_seq=seq, head_hash=digest)
+            await owner.pending_requests()
+            assert not rows
+            assert entries[-1]["op"] == "add" and entries[-1]["scopes"] == ["read", "operate"]
+            assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
+
+    asyncio.run(run())
+
+
+def test_auto_join_rechecks_after_desktop_delay_and_syncs_on_conflict(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+
+    async def run():
+        async with app_at(tmp_path / "auto", monkeypatch) as app:
+            c = app.state.pca.connector
+            c.cloud["account_id"] = "fleet"
+            c.fleet.verify_and_append([c.entry("genesis", c.subject, ["read", "operate"])])
+            seq, digest = c.fleet.head()
+            row = dict(id="r", head_seq=seq, head_hash=digest, public_key=p.b64e(bytes(32)),
+                       kind="client", name="web", platform="web")
+            queue = AsyncMock(side_effect=[{"requests": [row]}, {"requests": []},
+                                           {"requests": [row]}, {"requests": [row]}])
+            monkeypatch.setattr(c, "api", queue)
+            monkeypatch.setattr(c, "sync", AsyncMock())
+            monkeypatch.setattr("core.connector.platform.system", lambda: "Darwin")
+            sleep = AsyncMock()
+            monkeypatch.setattr("core.connector.asyncio.sleep", sleep)
+            resolve = AsyncMock(side_effect=HTTPException(409))
+            monkeypatch.setattr("core.connector.resolve_add", resolve)
+            await c.pending_requests()
+            resolve.assert_not_called()
+            await c.pending_requests()
+            resolve.assert_awaited_once_with(c, row, ["read", "operate"], "*")
+            assert c.sync.await_count == 3 and sleep.await_count == 2
+
+    asyncio.run(run())

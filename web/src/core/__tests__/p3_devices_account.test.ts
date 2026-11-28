@@ -200,3 +200,148 @@ it("uses the desktop connector's verified status, local PKCE start and fleet app
   await approveEnrollRequest("id", { qrUri: "scanned" });
   expect(call.mock.calls.some(([url]) => url.endsWith("/id/approve"))).toBe(true);
 });
+
+it("signs policy changes and resolves a browser challenge after verifying the requesting device", async () => {
+  const { generateKey, loadIdentity, hex, sha, json, sign, b64 } = await import("../tunnel/crypto");
+  const { signEntry, computePin6Tag, DOMAIN_ENROLL_PIN6_SIG } = await import("../tunnel/fleet");
+  const { issueEnrollPinChallenge, setRequireApproval } = await import("../account");
+  const account = "policy-pin-flow",
+    owner = await loadIdentity(account),
+    candidate = await generateKey("Ed25519");
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: account,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", label: "owner", platform: "web", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      policy: { require_approval: false },
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const entries = [genesis];
+  let hash = hex(await sha(json(genesis)));
+  const requests: import("../cp-types").EnrollRequest[] = [];
+  let rejected = 0;
+  installAccountMock(async (method, path, data) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/requests")) return { requests };
+    if (path.includes("/log") && method === "GET")
+      return { entries, head_hash: hash, head_seq: entries.length - 1 };
+    if (path.endsWith("/challenge")) {
+      expect(Object.keys(data as object).sort()).toEqual(["approver_public_key", "challenge_nonce"]);
+      Object.assign(requests[0], data);
+    } else if (path.endsWith("/reject-pin")) {
+      rejected++;
+      requests[0].response_proof = null;
+    } else {
+      const entry = path.endsWith("/log")
+        ? (data as typeof genesis)
+        : (data as { fleet_entry: typeof genesis }).fleet_entry;
+      entries.push(entry);
+      hash = hex(await sha(json(entry)));
+      if (entry.op === "add") requests.pop();
+    }
+    return {};
+  });
+  await refreshDirectory();
+  expect(getAccountState().requireApproval).toBe(false);
+  await setRequireApproval(true);
+  expect(getAccountState().requireApproval).toBe(true);
+  const r: (typeof requests)[number] = {
+    id: "pin-flow",
+    account_id: account,
+    kind: "client",
+    public_key: candidate.pub,
+    endpoint_fp: "",
+    name: "candidate",
+    platform: "web",
+    head_seq: 1,
+    head_hash: hash,
+    created_at: 1,
+    status: "pending",
+    expires_at: Date.now() / 1000 + 300,
+  };
+  requests.push(r);
+  await refreshDirectory();
+  const { pin } = await issueEnrollPinChallenge(r.id, ["read"]);
+  expect(pin).toMatch(/^[0-9]{6}$/);
+  for (const [i, input] of [pin === "000000" ? "000001" : "000000", pin].entries()) {
+    const tag = await computePin6Tag(
+      r.id,
+      candidate.pub,
+      owner.pub,
+      { seq: 1, hash },
+      r.challenge_nonce!,
+      input,
+    );
+    r.response_proof = {
+      pin_tag: b64(tag),
+      sig: await sign(candidate.privateKey, DOMAIN_ENROLL_PIN6_SIG, tag),
+      attempt: i + 1,
+    };
+    await refreshDirectory();
+    expect(rejected).toBe(1);
+  }
+  await refreshDirectory();
+  expect(getAccountState().members.find((m) => m.public_key === candidate.pub)?.scopes).toEqual(["read"]);
+});
+
+it("submits only a signed PIN tag for the browser's own request and a verified approver", async () => {
+  const { generateKey, loadIdentity, hex, sha, json, b64 } = await import("../tunnel/crypto");
+  const { signEntry, verifyPin6Response } = await import("../tunnel/fleet");
+  const { submitEnrollPin } = await import("../account");
+  const account = "respond-pin",
+    owner = await generateKey("Ed25519"),
+    candidate = await loadIdentity(account);
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: account,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", label: "owner", platform: "web", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const head = { seq: 0, hash: hex(await sha(json(genesis))) };
+  const nonce = b64(new Uint8Array(16));
+  const row = {
+    id: "r",
+    account_id: account,
+    public_key: candidate.pub,
+    approver_public_key: owner.pub,
+    challenge_nonce: nonce,
+    head_seq: 0,
+    head_hash: head.hash,
+  };
+  const respond = vi.fn(async (body: unknown) => {
+    const proof = body as { pin_tag: string; sig: string };
+    expect(Object.keys(proof).sort()).toEqual(["pin_tag", "sig"]);
+    expect(await verifyPin6Response("r", candidate.pub, owner.pub, head, nonce, "012345", proof)).toBe(true);
+    return { ok: true, attempt: 1 };
+  });
+  installAccountMock((_method, path, data) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/requests")) return { requests: [row] };
+    if (path.includes("/log")) return { entries: [genesis], head_hash: head.hash, head_seq: 0 };
+    return respond(data);
+  });
+  await refreshDirectory();
+  expect(await submitEnrollPin("r", "012345")).toMatchObject({ attempt: 1 });
+  row.approver_public_key = candidate.pub;
+  await expect(submitEnrollPin("r", "012345")).rejects.toThrow("trusted enrollment");
+  expect(respond).toHaveBeenCalledOnce();
+});
