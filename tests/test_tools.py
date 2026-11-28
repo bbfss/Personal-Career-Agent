@@ -343,3 +343,10 @@ def test_unknown_headcount_is_available(ctx):
     assert r["ok"], r
     jobs = r["result"]["jobs"] if isinstance(r["result"], dict) else r["result"]
     assert jobs and jobs[0]["remaining"] is None and jobs[0]["quota"]
+
+
+def test_rider_bubbles_strip_copied_colleague_marker():
+    from plugins.messaging.send_message import rider_message_bubbles
+
+    items = rider_message_bubbles([{"text": "【同事已发】不需要交钱的", "pause": "none"}, {"text": "回复还在等人工确认发送", "pause": "brief"}])
+    assert items == [{"text": "不需要交钱的", "pause": "none"}]

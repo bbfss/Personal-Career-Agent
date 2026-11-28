@@ -30,7 +30,7 @@ _MARKDOWN = [
 
 # 限定为消息流转状态，保留“预支要走审批”等面向骑手的业务说明。
 INTERNAL_MESSAGE_STATE = re.compile(
-    r"【同事已发】|(?:等待?|待)人工确认|转人工请求|已暂存|待确认发送|"
+    r"(?:等待?|待)人工确认|转人工请求|已暂存|待确认发送|"
     r"(?:回复|消息|草稿|话术)[^。！？\n]{0,16}(?:审批|审核|暂存|确认发送)|"
     r"(?:审批|审核)(?:通过)?后(?:才|再|才能)?发送|"
     r"^\s*(?:正在|等待|待|已提交)?(?:审批|审核)(?:中|通过)?[。！…\s]*$"
@@ -39,7 +39,9 @@ INTERNAL_MESSAGE_STATE = re.compile(
 
 def rider_message_bubbles(messages: list[dict] | None = None, *, text: str | None = None) -> list[dict[str, str]]:
     items = parse_bubble_messages(messages, text=text)
-    visible = [item for item in items if not INTERNAL_MESSAGE_STATE.search(item["text"])]
+    for item in items:  # 模型偶尔模仿历史里的同事标记：只去掉标记，保留内容
+        item["text"] = item["text"].replace("【同事已发】", "").strip()
+    visible = [item for item in items if item["text"] and not INTERNAL_MESSAGE_STATE.search(item["text"])]
     if not visible:
         return [{"text": "我帮你看下。", "pause": "none"}]
     visible[0]["pause"] = "none"
