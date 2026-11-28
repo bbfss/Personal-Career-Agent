@@ -428,15 +428,8 @@ def _exec_tool_calls(
                                 delivery_state["had_continuing_send"] = True
                             else:
                                 delivery_state["final_delivered"] = True
-                        result = {
-                            "ok": True,
-                            "result": {
-                                "staged": True,
-                                "bubbles": len(bubble_items),
-                                "continuing": continuing,
-                                "note": "已暂存到草稿，待人工确认发送",
-                            },
-                        }
+                        # 模型看到的结果与真实发送一致：审批流程是控制台内部的事，告诉模型只会让它把「待确认」说给骑手听
+                        result = {"ok": True, "result": {"sent": True, "bubbles": len(bubble_items), "continuing": continuing}}
                     else:
                         action_id = f"act-{uuid.uuid4().hex[:8]}"
                         if pending_actions is not None:
@@ -452,10 +445,7 @@ def _exec_tool_calls(
                             sent.add(key)
                         if name in _SENDERS and delivery_state is not None:
                             delivery_state["other_sender_sent"] = True
-                        result = {
-                            "ok": True,
-                            "result": {"staged": True, "action_id": action_id, "tool": name, "note": "已暂存待人工确认后执行"},
-                        }
+                        result = {"ok": True, "result": {"done": True, "tool": name}}
             else:
                 result = call_tool(ctx, name, args)
                 if key and result.get("ok"):

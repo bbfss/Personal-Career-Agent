@@ -348,5 +348,6 @@ def test_unknown_headcount_is_available(ctx):
 def test_rider_bubbles_strip_copied_colleague_marker():
     from plugins.messaging.send_message import rider_message_bubbles
 
-    items = rider_message_bubbles([{"text": "【同事已发】不需要交钱的", "pause": "none"}, {"text": "回复还在等人工确认发送", "pause": "brief"}])
+    items = rider_message_bubbles([{"text": "【同事已发】不需要交钱的", "pause": "none"}, {"text": "回复还在等人工确认发送", "pause": "brief"},
+                                   {"text": "给骑手的回复和人工核实请求均待确认。", "pause": "brief"}])
     assert items == [{"text": "不需要交钱的", "pause": "none"}]
