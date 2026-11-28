@@ -1,0 +1,42 @@
+# 跨设备连接架构
+
+目标：Agent 跑在任意一台设备上；用户登录同一邮箱后，在手机、浏览器或另一台电脑上看到并操作所有设备的会话，调用会话所在设备的 LLM。开箱即用，用户无需装 Tailscale、买域名或自建服务器。
+
+确认日期：2026-11-28。先面向海外；中国大陆的可达性问题（Cloudflare/海外登录服务不稳）后续以可迁移的控制面单独解决。
+
+## 核心原则（参考 T3 Code）
+
+- **不复制数据，远程控制。** 每台设备是一个 Environment：自己运行 Agent、调用 LLM、保存会话与文件。客户端只显示和操作，同时直连多台设备，合并显示。
+- **账号负责找到设备，设备密钥负责信任。** 邮箱登录只回答“我名下有哪些设备”；每台设备持有自己的密钥、签发自己的会话、按权限范围放行。默认开启“新设备需批准”，邮箱被盗也无法直接操作设备。
+- **路线只是提示。** 连接后先核对对方的 device-id，再发送凭据。
+- **控制面不经手明文。** 正常流量走 P2P；仅打洞失败时经控制面中继，且端到端加密。
+
+## 三层结构
+
+| 层 | 运行位置 | 职责 |
+|---|---|---|
+| 客户端 | 桌面 Electron、手机浏览器 | 连接目录；每台设备一个连接负责者（选路、指数退避、探活后换路）；会话合并视图；每台设备一个 `seq` 续传游标，离线只读缓存 |
+| 控制面 | Cloudflare Worker（你部署一次，所有用户共用） | 邮箱验证码登录（Better Auth + Resend，数据在 D1）；设备登记（D1）；每账号一个 Durable Object 房间：在线状态、WebRTC 信令、加密中继兜底 |
+| 设备端 | 用户自己的电脑 | 现有 `core/server`（FastAPI）+ Connector：device-id、设备密钥、配对与权限、连房间、P2P（aiortc）与中继，只把本机 loopback API 暴露给已认证对端 |
+
+## 可达路线（按优先级）
+
+1. 局域网直连。
+2. WebRTC P2P：公共 STUN 打洞（主路）。
+3. 端到端加密中继：经账号房间 Durable Object 转发（兜底，必通）。
+
+## 分期
+
+1. **设备身份与访问控制**（仅设备端）：device-id、设备密钥、配对码换会话 token、只读/可操作两级权限、事件 `seq` 与 SSE 续传。loopback 本机访问保持现状。
+2. **多设备客户端**：前端连接目录、并连多台、会话合并、按设备续传；先在局域网跑通。
+3. **控制面与连接**：Worker + D1 + Durable Object、邮箱登录、设备登记与批准、WebRTC 信令、P2P、加密中继。
+4. （可选）设备间 Agent 互相委派，对应 T3 的 Peer link。
+
+## 参考实现
+
+- [pingdotgg/t3code](https://github.com/pingdotgg/t3code)（MIT）：`docs/internals/01_architecture.md`、`04_environment-auth.md`、`05_remote.md`、`06_t3-connect.md`、`09_connection-runtime.md`；`packages/client-runtime/src/connection/supervisor.ts`。
+- [slopus/happy](https://github.com/slopus/happy)（MIT）：`docs/encryption.md`、`docs/protocol.md`（每用户单调 `seq`、持久 update 与临时 ephemeral 分离）、`docs/realtime-sync-and-rpc.md`（按账号/设备分房间、RPC 路由）。
+- [aiortc/aiortc](https://github.com/aiortc/aiortc)（BSD）：Python 端 WebRTC。
+- [dmotz/trystero](https://github.com/dmotz/trystero)（MIT）：浏览器端 WebRTC 封装。
+- [cloudflare/partykit](https://github.com/cloudflare/partykit)（ISC）：Durable Object 房间写法。
+- 仅借鉴思路、不复制代码：rustdesk-server（AGPL）、PairDrop（GPL）。
