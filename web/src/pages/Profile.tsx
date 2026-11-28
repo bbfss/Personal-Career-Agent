@@ -6,19 +6,24 @@ import { Avatar, channelLabel, cx, errText, go, href, Markdown, Modal, Popover, 
 
 const STATUS = { bot: "AI 接待", draft: "人机交互", human: "人工接管", resolved: "已解决" } as const;
 const STATUS_TONE: Record<ConvStatus, Tone> = { bot: "blue", draft: "blue", human: "warn", resolved: "ok" };
+/** 会话状态显示规则：有未处理的转人工请求才是「待人工」（醒目）；已有人接手是「人工接管」（较安静） */
+export function convStatus(status: ConvStatus, openHandoff: boolean): { label: string; tone: Tone } {
+  return openHandoff ? { label: "待人工", tone: "danger" } : { label: STATUS[status], tone: STATUS_TONE[status] };
+}
 const APPOINTMENT_FIELDS = new Set(["interview_at", "interview_location"]);
 const PRIMARY_FIELDS = new Set(["stage", "city", "district", "address", "next_followup"]);
 // 关键信息栏标签列只有 76px，长标签用短名显示（读屏仍用完整标签）
 const SHORT_LABEL: Record<string, string> = { address: "常驻位置", interview_at: "时间", interview_location: "地点" };
 
-type Tone = "blue" | "warn" | "ok" | "gray";
+export type Tone = "blue" | "warn" | "danger" | "ok" | "gray";
 const TONE: Record<Tone, string> = {
   blue: "bg-primary-soft text-primary",
   warn: "bg-warn-soft text-warn",
+  danger: "bg-danger-soft text-danger",
   ok: "bg-ok-soft text-ok",
   gray: "bg-select text-muted",
 };
-const stageTone = (stage: string): Tone => stage === "已入职" ? "ok" : stage === "不合适" || stage === "流失" ? "gray" : "blue";
+export const stageTone = (stage: string): Tone => stage === "已入职" ? "ok" : stage === "不合适" || stage === "流失" ? "gray" : "blue";
 
 // 值单元格：28px 行高，悬停浅底，左侧负边距让文字与标签列对齐
 const CELL = "group/cell -ml-2 flex min-h-7 w-[calc(100%+0.5rem)] min-w-0 items-center rounded-md px-2 text-[13px] transition-colors [@media(pointer:coarse)]:min-h-11";
@@ -157,6 +162,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   };
   const message = !readOnly || !onMessage;
   const agentOptions = agents.filter((a) => a.enabled || a.id === owner?.id);
+  const status = convStatus(conversation.status, (contact.handoffs?.length ?? 0) > 0);
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <div className="flex h-[52px] shrink-0 items-center gap-1 border-b border-line pl-3 pr-2.5">
@@ -248,7 +254,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
           <dl className="space-y-0.5">
             <Property label="负责员工">
               {agents.length && !readOnly
-                ? <SelectCell label="负责的 AI 员工" value={owner?.id ?? ""} disabled={busy} onChange={assignAgent}
+                ? <SelectCell label="负责的 AI 员工" value={owner?.id ?? ""} disabled={busy} onChange={assignAgent} chevron
                     options={[...(owner ? [] : [["", "未分配"] as [string, string]]), ...agentOptions.map((a) => [a.id, a.name] as [string, string])]}>
                     <AgentLabel agent={owner} device={device} />
                   </SelectCell>
@@ -257,10 +263,10 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
             <Property label="状态">
               {onStatus && !readOnly
                 ? <SelectCell label="状态" value={conversation.status} disabled={busy} onChange={(value) => onStatus(value as ConvStatus)}
-                    options={Object.entries(STATUS)}>
-                    <Pill tone={STATUS_TONE[conversation.status]}>{STATUS[conversation.status]}</Pill>
+                    options={Object.entries(STATUS)} chevron>
+                    <Pill tone={status.tone}>{status.label}</Pill>
                   </SelectCell>
-                : <div className={CELL}><Pill tone={STATUS_TONE[conversation.status]}>{STATUS[conversation.status]}</Pill></div>}
+                : <div className={CELL}><Pill tone={status.tone}>{status.label}</Pill></div>}
             </Property>
           </dl>
         </Section>
@@ -326,7 +332,7 @@ function Property({ label, children }: { label: string; children: ReactNode }) {
   </div>;
 }
 
-function Pill({ tone, children }: { tone: Tone; children: ReactNode }) {
+export function Pill({ tone, children }: { tone: Tone; children: ReactNode }) {
   return <span className={cx("inline-flex h-[18px] max-w-full items-center truncate rounded-full px-1.5 text-[11px] font-medium leading-none", TONE[tone])}>{children}</span>;
 }
 
@@ -339,20 +345,22 @@ function AgentLabel({ agent, device }: { agent?: AgentSummary; device: ReturnTyp
 }
 
 // 原生 select 透明覆盖在展示内容上：外观是 pill/文字，交互与读屏仍是原生下拉
-function SelectCell({ label, value, options, onChange, disabled, invalid, children }: {
+function SelectCell({ label, value, options, onChange, disabled, invalid, chevron, children }: {
   label: string;
   value: string;
   options: [string, string][];
   onChange: (value: string) => void;
   disabled?: boolean;
   invalid?: boolean;
+  /** 常显下拉箭头，让可改的行一眼可点 */
+  chevron?: boolean;
   children: ReactNode;
 }) {
   return <div className={cx(CELL, "relative gap-1", !disabled && CELL_HOVER, disabled && "opacity-60",
     "has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-primary/60",
     invalid && "ring-1 ring-danger")}>
     <span className="flex min-w-0 flex-1 items-center">{children}</span>
-    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-faint opacity-0 transition-opacity group-hover/cell:opacity-100" aria-hidden />
+    <ChevronDown className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-opacity", !chevron && "opacity-0 group-hover/cell:opacity-100")} aria-hidden />
     <select aria-label={label} aria-invalid={invalid || undefined} disabled={disabled} value={value} onChange={(event) => onChange(event.target.value)}
       className="absolute inset-0 h-full w-full cursor-pointer appearance-none text-[16px] opacity-0 disabled:cursor-default">
       {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}

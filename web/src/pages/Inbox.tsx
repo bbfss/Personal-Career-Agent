@@ -1,6 +1,6 @@
 // 会话页：会话列表 + 聊天区 + 骑手档案。列表合并全部已启用设备的会话
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowDownUp, Inbox as InboxIcon, ListFilter, Monitor, MessageSquarePlus, PanelLeftClose, Plus, Search, SquarePen } from "lucide-react";
+import { ArrowDownUp, Check, Inbox as InboxIcon, ListFilter, Monitor, MessageSquarePlus, PanelLeftClose, Plus, Search, SlidersHorizontal, SquarePen } from "lucide-react";
 import {
   countConvs, DeviceContext, getConn, getHostConn, getQuery, loadConvs, makeRef, refKey, setDeviceFilter, setQuery, setTab,
   useAllAgents, useConnections, useConvStore, useDeviceAgents, useDeviceKey, useMergedConvs,
@@ -24,14 +24,16 @@ import {
   useMedia,
   useMinuteTick,
 } from "../ui";
+import { getDraft, useHasDraft } from "../core/drafts";
 import ContactPane from "./Chat";
 
+// 待人工提前：最需要处理的分类紧跟「全部」
 const TABS: { key: Tab; label: string }[] = [
-  { key: "bot", label: "AI 接待" },
-  { key: "draft", label: "人机交互" },
-  { key: "human", label: "待人工" },
-  { key: "resolved", label: "已解决" },
   { key: "all", label: "全部" },
+  { key: "human", label: "待人工" },
+  { key: "draft", label: "人机交互" },
+  { key: "bot", label: "AI 接待" },
+  { key: "resolved", label: "已解决" },
 ];
 
 const PROFILE_DOCK_KEY = "inbox-profile-dock";
@@ -55,6 +57,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
   const dq = useDebounced(q.trim(), 250);
   const [agentKey, setAgentKey] = useState("");
   const [actions, setActions] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [simOpen, setSimOpen] = useState(false);
   const [oldest, setOldest] = useState(false);
@@ -112,6 +115,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
   }, [agentOptions, agentKey]);
 
   const counts = useMemo(() => countConvs(convs), [convs]);
+  const filtering = oldest || !!agentKey || deviceFilter !== "all";
   const shown = useMemo(() => {
     const byTab = (c: ScopedConversation) => tab === "all" || (tab === "human" ? c.open_handoff : c.status === tab);
     const items = (convs ?? []).filter((c) => {
@@ -138,34 +142,79 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
           aria-label="会话列表"
           className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-[272px] xl:w-[304px]"
         >
-          <div className="flex h-14 shrink-0 items-center gap-0.5 pl-4 pr-2 md:h-[52px] md:border-b md:border-line md:pr-2.5">
-            <h1 className="min-w-0 flex-1 truncate text-[28px] font-bold tracking-tight md:text-[14px] md:font-semibold md:tracking-normal">{tab === "all" ? "会话" : TABS.find((t) => t.key === tab)?.label}</h1>
-            {multi && <label className={cx("filter-select", deviceFilter !== "all" && "text-primary")} title="按设备筛选">
-              <Monitor className="h-4 w-4" aria-hidden />
-              <select aria-label="按设备筛选" value={deviceFilter} onChange={(e) => setDeviceFilter(e.target.value)}>
-                <option value="all">所有设备</option>
-                {enabled.map((c) => {
-                  const state = PHASE_LABEL[c.status.phase];
-                  return <option key={c.key} value={c.key}>{c.name}{c.isLocal ? "（本机）" : ""}{state ? ` · ${state}` : ""}</option>;
-                })}
-              </select>
-            </label>}
-            {agentOptions.length > 0 && <label className={cx("filter-select", agentKey && "text-primary")} title="按 AI 员工筛选">
-              <ListFilter className="h-4 w-4" aria-hidden />
-              <select aria-label="按 AI 员工筛选" value={agentKey} onChange={(e) => setAgentKey(e.target.value)}>
-                <option value="">全部员工</option>
-                {agentOptions.map((agent) => <option key={agent.refKey} value={agent.refKey}>{agent.name}{multi && deviceFilter === "all" ? ` · ${agent.deviceName}` : ""}</option>)}
-              </select>
-            </label>}
-            <button className={cx("icon-btn", oldest && "bg-primary-soft text-primary")} aria-label={oldest ? "按最新消息排序" : "按最早消息排序"} title={oldest ? "最新优先" : "最早优先"}
-              aria-pressed={oldest} onClick={() => setOldest(!oldest)}><ArrowDownUp className="h-4 w-4" /></button>
-            {md && routeId && <button className="icon-btn" aria-label="收起会话列表" title="收起会话列表" onClick={() => {
-              setListHidden(true);
-              setListPreview(false);
-            }}><PanelLeftClose className="h-4 w-4" /></button>}
+          <div className="flex h-14 shrink-0 items-center gap-0.5 pl-4 pr-1.5 md:h-[52px] md:border-b md:border-line md:pr-2.5">
+            <h1 className="min-w-0 flex-1 truncate text-[22px] font-bold tracking-tight md:text-[14px] md:font-semibold md:tracking-normal">{!md || tab === "all" ? "会话" : TABS.find((t) => t.key === tab)?.label}</h1>
+            {md ? <>
+              {multi && <label className={cx("filter-select", deviceFilter !== "all" && "text-primary")} title="按设备筛选">
+                <Monitor className="h-4 w-4" aria-hidden />
+                <select aria-label="按设备筛选" value={deviceFilter} onChange={(e) => setDeviceFilter(e.target.value)}>
+                  <option value="all">所有设备</option>
+                  {enabled.map((c) => {
+                    const state = PHASE_LABEL[c.status.phase];
+                    return <option key={c.key} value={c.key}>{c.name}{c.isLocal ? "（本机）" : ""}{state ? ` · ${state}` : ""}</option>;
+                  })}
+                </select>
+              </label>}
+              {agentOptions.length > 0 && <label className={cx("filter-select", agentKey && "text-primary")} title="按 AI 员工筛选">
+                <ListFilter className="h-4 w-4" aria-hidden />
+                <select aria-label="按 AI 员工筛选" value={agentKey} onChange={(e) => setAgentKey(e.target.value)}>
+                  <option value="">全部员工</option>
+                  {agentOptions.map((agent) => <option key={agent.refKey} value={agent.refKey}>{agent.name}{multi && deviceFilter === "all" ? ` · ${agent.deviceName}` : ""}</option>)}
+                </select>
+              </label>}
+              <button className={cx("icon-btn", oldest && "bg-primary-soft text-primary")} aria-label={oldest ? "按最新消息排序" : "按最早消息排序"} title={oldest ? "最新优先" : "最早优先"}
+                aria-pressed={oldest} onClick={() => setOldest(!oldest)}><ArrowDownUp className="h-4 w-4" /></button>
+              {routeId && <button className="icon-btn" aria-label="收起会话列表" title="收起会话列表" onClick={() => {
+                setListHidden(true);
+                setListPreview(false);
+              }}><PanelLeftClose className="h-4 w-4" /></button>}
+            </> : (
+              <div className="relative">
+                <button className={cx("relative inline-flex h-11 w-11 items-center justify-center rounded-lg transition-colors active:bg-hover", filtering ? "text-primary" : "text-fg")}
+                  onClick={() => setFilterOpen((open) => !open)} aria-haspopup="menu" aria-expanded={filterOpen} aria-label={filtering ? "筛选与排序（已筛选）" : "筛选与排序"}>
+                  <SlidersHorizontal className="h-[22px] w-[22px]" strokeWidth={1.75} aria-hidden />
+                  {filtering && <span aria-hidden className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-primary" />}
+                </button>
+                <Popover open={filterOpen} onClose={() => setFilterOpen(false)} className="right-0 top-full max-h-[70vh] w-60 overflow-y-auto">
+                  <div className="px-2.5 pb-1 pt-1.5 text-2xs text-faint" aria-hidden>排序</div>
+                  {([[false, "最新优先"], [true, "最早优先"]] as const).map(([value, label]) => (
+                    <button key={label} className="popover-action" role="menuitemradio" aria-checked={oldest === value} tabIndex={-1}
+                      onClick={() => { setOldest(value); setFilterOpen(false); }}>
+                      <span className="flex-1 text-left">{label}</span>{oldest === value && <Check className="h-4 w-4 text-primary" aria-hidden />}
+                    </button>
+                  ))}
+                  {agentOptions.length > 0 && <>
+                    <div className="mx-1 my-1 h-px bg-line" aria-hidden />
+                    <div className="px-2.5 pb-1 pt-1.5 text-2xs text-faint" aria-hidden>AI 员工</div>
+                    {[{ refKey: "", name: "全部员工", deviceName: "" }, ...agentOptions].map((agent) => (
+                      <button key={agent.refKey || "all"} className="popover-action" role="menuitemradio" aria-checked={agentKey === agent.refKey} tabIndex={-1}
+                        onClick={() => { setAgentKey(agent.refKey); setFilterOpen(false); }}>
+                        <span className="min-w-0 flex-1 truncate text-left">{agent.name}{agent.refKey && multi && deviceFilter === "all" ? ` · ${agent.deviceName}` : ""}</span>
+                        {agentKey === agent.refKey && <Check className="h-4 w-4 shrink-0 text-primary" aria-hidden />}
+                      </button>
+                    ))}
+                  </>}
+                  {multi && <>
+                    <div className="mx-1 my-1 h-px bg-line" aria-hidden />
+                    <div className="px-2.5 pb-1 pt-1.5 text-2xs text-faint" aria-hidden>设备</div>
+                    {[{ key: "all", label: "所有设备" }, ...enabled.map((c) => {
+                      const state = PHASE_LABEL[c.status.phase];
+                      return { key: c.key, label: `${c.name}${c.isLocal ? "（本机）" : ""}${state ? ` · ${state}` : ""}` };
+                    })].map((item) => (
+                      <button key={item.key} className="popover-action" role="menuitemradio" aria-checked={deviceFilter === item.key} tabIndex={-1}
+                        onClick={() => { setDeviceFilter(item.key); setFilterOpen(false); }}>
+                        <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
+                        {deviceFilter === item.key && <Check className="h-4 w-4 shrink-0 text-primary" aria-hidden />}
+                      </button>
+                    ))}
+                  </>}
+                </Popover>
+              </div>
+            )}
             <div className="relative">
-              <button className="icon-btn" onClick={() => setActions((open) => !open)} aria-haspopup="menu" aria-label="会话操作" aria-expanded={actions} title="会话操作">
-                <SquarePen className="h-4 w-4" />
+              <button className={md ? "icon-btn" : "inline-flex h-11 w-11 items-center justify-center rounded-lg text-fg transition-colors active:bg-hover"}
+                onClick={() => setActions((open) => !open)} aria-haspopup="menu" aria-label="会话操作" aria-expanded={actions} title="会话操作">
+                <SquarePen className={md ? "h-4 w-4" : "h-[22px] w-[22px]"} strokeWidth={md ? 2 : 1.75} />
               </button>
               <Popover open={actions} onClose={() => setActions(false)} className="right-0 top-full w-44">
                 <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setNewOpen(true); }}><Plus className="h-4 w-4" />新建骑手</button>
@@ -175,26 +224,41 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
           </div>
           <div className="shrink-0 md:border-b md:border-line md:pb-2">
             <label className="relative flex h-11 items-center px-4 md:h-auto md:px-2.5 md:pt-2.5">
-              <Search className="search-icon left-7 h-[17px] w-[17px] md:left-[18px] md:mt-[5px] md:h-3.5 md:w-3.5" />
-              <input type="search" name="conversation-search" placeholder="搜索姓名、手机号、消息…" aria-label="搜索会话" value={q} onChange={(e) => setQ(e.target.value)}
-                className="h-[38px] w-full min-w-0 rounded-[10px] border border-transparent bg-hover pl-10 pr-3 text-[16px] text-fg outline-none transition-colors placeholder:text-faint focus:border-line focus:bg-panel focus:ring-2 focus:ring-primary/15 md:h-8 md:rounded-lg md:pl-8 md:text-[13px] [@media(pointer:coarse)]:text-[16px]" />
+              <Search className="search-icon left-[26px] h-[17px] w-[17px] md:left-[18px] md:mt-[5px] md:h-3.5 md:w-3.5" />
+              <input type="search" name="conversation-search" placeholder={md ? "搜索姓名、手机号、消息…" : "搜索"} aria-label="搜索会话（姓名、手机号、消息）" value={q} onChange={(e) => setQ(e.target.value)}
+                className="h-9 w-full min-w-0 rounded-[10px] border border-transparent bg-hover pl-[34px] pr-3 text-[16px] text-fg outline-none transition-colors placeholder:text-faint focus:border-line focus:bg-panel focus:ring-2 focus:ring-primary/15 md:h-8 md:rounded-lg md:pl-8 md:text-[13px] [@media(pointer:coarse)]:text-[16px]" />
             </label>
-            {(!desktopFilters || !md) && (
+            {!md ? (
               <div role="group" aria-label="会话状态"
-                className="flex gap-1.5 overflow-x-auto px-4 [scrollbar-width:none] md:gap-0.5 md:px-2.5 md:pt-2 [&::-webkit-scrollbar]:hidden">
-                {[TABS[TABS.length - 1], ...TABS.slice(0, -1)].map((t) => {
+                className="mt-1 flex gap-5 overflow-x-auto border-b border-line px-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {TABS.map((t) => {
+                  const on = tab === t.key;
+                  const n = t.key === "human" ? counts.human : 0;
+                  return (
+                    <button key={t.key} aria-pressed={on} onClick={() => setTab(t.key)}
+                      className={cx("relative flex h-11 shrink-0 items-center gap-1 whitespace-nowrap text-[15px] transition-colors", on ? "font-semibold text-fg" : "text-faint active:text-muted")}>
+                      {t.label}
+                      {n > 0 && <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-warn px-1 text-[11px] font-semibold tabular-nums leading-none text-panel">
+                        {n > 99 ? "99+" : n}<span className="sr-only"> 个待人工</span>
+                      </span>}
+                      {on && <span aria-hidden className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-fg" />}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : !desktopFilters && (
+              <div role="group" aria-label="会话状态" className="flex gap-0.5 px-2.5 pt-2">
+                {TABS.map((t) => {
                   const on = tab === t.key;
                   const n = counts[t.key];
                   return (
-                    <button key={t.key} aria-pressed={on} onClick={() => setTab(t.key)} className="group flex h-11 shrink-0 items-center md:h-auto md:min-w-0 md:flex-1">
+                    <button key={t.key} aria-pressed={on} onClick={() => setTab(t.key)} className="group flex min-w-0 flex-1 items-center">
                       <span className={cx(
-                        "flex h-8 items-center gap-1 whitespace-nowrap rounded-full border px-3.5 text-[14px] transition-colors md:h-[26px] md:w-full md:justify-center md:rounded-md md:border-0 md:px-1 md:text-[12px]",
-                        on
-                          ? "border-fg bg-fg text-panel md:bg-select md:font-medium md:text-fg"
-                          : "border-line text-muted group-hover:text-fg md:group-hover:bg-hover",
+                        "flex h-[26px] w-full items-center justify-center gap-1 whitespace-nowrap rounded-md px-1 text-[12px] transition-colors",
+                        on ? "bg-select font-medium text-fg" : "text-muted group-hover:bg-hover group-hover:text-fg",
                       )}>
                         {t.label}
-                        {n > 0 && <span className={cx("text-[12px] tabular-nums md:text-[11px]", on ? "opacity-70 md:text-muted md:opacity-100" : t.key === "human" ? "text-warn" : "text-faint")}>{n}</span>}
+                        {n > 0 && <span className={cx("text-[11px] tabular-nums", on ? "text-muted" : t.key === "human" ? "text-warn" : "text-faint")}>{n}</span>}
                       </span>
                     </button>
                   );
@@ -215,7 +279,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
             ) : shown.length === 0 ? (
               <Empty icon={<InboxIcon className="h-6 w-6" />} title={dq || agentKey || deviceFilter !== "all" ? "没有匹配的会话" : "暂无会话"} />
             ) : (
-              <ConvList items={shown} selectedId={routeId} selectedDevice={routeDevice} multi={multi} avatarSize={md ? 32 : 44} onSelect={selectConversation} />
+              <ConvList items={shown} selectedId={routeId} selectedDevice={routeDevice} multi={multi} phone={!md} onSelect={selectConversation} />
             )}
           </div>
           {troubled.length > 0 && (
@@ -258,8 +322,8 @@ function ListSkeleton() {
   return (
     <div className="md:p-1.5" aria-busy>
       {Array.from({ length: 6 }, (_, i) => (
-        <div key={i} className="flex animate-pulse items-center gap-3 px-4 py-3 md:gap-2.5 md:px-2.5 md:py-[9px]">
-          <div className="h-11 w-11 shrink-0 rounded-full bg-hover md:h-8 md:w-8" />
+        <div key={i} className="flex h-[72px] animate-pulse items-center gap-3 px-4 md:h-auto md:gap-2.5 md:px-2.5 md:py-[9px]">
+          <div className="h-[46px] w-[46px] shrink-0 rounded-xl bg-hover md:h-8 md:w-8 md:rounded-full" />
           <div className="flex-1 space-y-2">
             <div className="h-3 w-1/3 rounded bg-hover" />
             <div className="h-3 w-3/4 rounded bg-hover" />
@@ -275,36 +339,39 @@ const ConvList = memo(function ConvList({
   selectedId,
   selectedDevice,
   multi,
-  avatarSize,
+  phone,
   onSelect,
 }: {
   items: ScopedConversation[];
   selectedId?: string;
   selectedDevice: DeviceKey;
   multi: boolean;
-  avatarSize: number;
+  phone: boolean;
   onSelect: () => void;
 }) {
   useMinuteTick();
   return (
     <ul className="md:space-y-px md:p-1.5">
       {items.map((c) => (
-        <ConvRow key={c.refKey} c={c} multi={multi} avatarSize={avatarSize}
+        <ConvRow key={c.refKey} c={c} multi={multi} phone={phone}
           active={!!selectedId && c.contact_id === selectedId && c.device === selectedDevice} onSelect={onSelect} />
       ))}
     </ul>
   );
 });
 
-/** 头像角标：沿用聊天顶栏的状态配色（待人工/人工接管 橙、人机交互 强调色、已解决 绿、AI 接待 灰） */
-function statusMark(c: ScopedConversation): { dot: string; label: string } {
-  if (c.open_handoff) return { dot: "bg-warn", label: "待人工处理" };
+/**
+ * 会话状态（与聊天顶栏一致）：有开放转人工请求才算「待人工」；已有人接手为「人工接管」。
+ * 手机在第二行开头显示文字；电脑用头像角标，AI 接待是默认状态不加角标。
+ */
+function statusMark(c: ScopedConversation): { label: string; text: string; dot: string } {
+  if (c.open_handoff) return { label: "待人工", text: "font-medium text-warn", dot: "bg-warn" };
   switch (c.status) {
-    case "human": return { dot: "bg-warn", label: "人工接管" };
-    case "draft": return { dot: "bg-primary", label: "人机交互" };
-    case "resolved": return { dot: "bg-ok", label: "已解决" };
-    case "bot": return { dot: "bg-faint", label: "AI 接待" };
-    default: return { dot: "", label: "" };
+    case "human": return { label: "人工接管", text: "text-warn", dot: "bg-warn" };
+    case "draft": return { label: "人机交互", text: "text-primary", dot: "bg-primary" };
+    case "resolved": return { label: "已解决", text: "text-faint", dot: "bg-ok" };
+    case "bot": return { label: "AI 接待", text: "text-faint", dot: "" };
+    default: return { label: "", text: "", dot: "" };
   }
 }
 
@@ -312,22 +379,26 @@ const ConvRow = memo(function ConvRow({
   c,
   multi,
   active,
-  avatarSize,
+  phone,
   onSelect,
 }: {
   c: ScopedConversation;
   multi: boolean;
   active: boolean;
-  avatarSize: number;
+  phone: boolean;
   onSelect: () => void;
 }) {
   const lastText = c.last_text;
   const who = c.last_role === "agent" ? "AI：" : c.last_role === "human" ? "我：" : "";
   const channel = channelLabel(c.channel);
   const mark = statusMark(c);
+  // 未发送的回复草稿：正在编辑的会话不提示（内容随输入变化，离开后再显示最新内容）
+  const hasDraft = useHasDraft(c.device, c.contact_id) && !active;
+  const draft = hasDraft ? getDraft(c.device, c.contact_id).replace(/\s+/g, " ").trim() : "";
+  const preview = c.last_kind === "location" ? lastText.split("\n")[0] || "地点" : lastText;
   return (
     <li className="relative">
-      <span aria-hidden className="absolute left-[72px] right-0 top-0 h-px bg-line md:hidden [li:first-child>&]:hidden" />
+      <span aria-hidden className="absolute left-[74px] right-0 top-0 h-px bg-line md:hidden [li:first-child>&]:hidden" />
       <a
         href={href("inbox", c.contact_id, c.device)}
         onClick={(event) => {
@@ -337,33 +408,39 @@ const ConvRow = memo(function ConvRow({
         aria-current={active ? "true" : undefined}
         title={channel}
         className={cx(
-          "conversation-row group flex w-full items-center gap-3 px-4 py-3 text-left transition-colors md:gap-2.5 md:rounded-lg md:px-2.5 md:py-[9px]",
+          "conversation-row group flex w-full items-center gap-3 px-4 text-left transition-colors md:gap-2.5 md:rounded-lg md:px-2.5 md:py-[9px]",
+          phone && "h-[72px]",
           active ? "bg-select" : "active:bg-hover md:hover:bg-hover",
           multi && !c.deviceOnline && "opacity-60",
         )}
       >
         <span className="relative shrink-0">
-          <Avatar name={c.name} device={c.device} size={avatarSize} />
-          {mark.dot && (
+          <Avatar name={c.name} device={c.device} size={phone ? 46 : 32} shape={phone ? "rounded" : "circle"} />
+          {!phone && mark.dot && (
             <span
-              className={cx("absolute bottom-0 right-0 h-3 w-3 rounded-full border-2 md:-bottom-px md:-right-px md:h-2.5 md:w-2.5",
-                active ? "border-select" : "border-panel", mark.dot)}
+              className={cx("absolute -bottom-px -right-px h-2.5 w-2.5 rounded-full border-2", active ? "border-select" : "border-panel", mark.dot)}
               role="img"
               aria-label={mark.label}
             />
           )}
         </span>
         <span className="min-w-0 flex-1">
-          <span className="sr-only">{channel}</span>
+          <span className="sr-only">{channel}{phone || mark.dot ? "" : `，${mark.label}`}</span>
           <span className="flex items-baseline gap-1.5">
             <span className={cx("truncate text-[16px] leading-[22px] md:text-[13px] md:leading-5", c.unread ? "font-semibold" : "font-medium")}>{c.name}</span>
             {c.has_draft && <span className="shrink-0 text-[12px] leading-4 text-primary md:text-[11px]">待审批</span>}
-            <span className="ml-auto shrink-0 text-[13px] tabular-nums text-faint md:text-[11px]">{relTime(c.updated_at)}</span>
+            <span className="ml-auto shrink-0 text-[12px] tabular-nums text-faint md:text-[11px]">{relTime(c.updated_at)}</span>
           </span>
-          <span className="mt-0.5 flex items-center gap-2 md:mt-px">
+          <span className="mt-[3px] flex items-center gap-2 md:mt-px">
             <span className={cx("min-w-0 flex-1 truncate text-[14px] leading-5 md:text-[12px] md:leading-[18px]", c.unread ? "text-fg" : "text-muted")}>
-              {lastText && who && <span className="text-faint">{who}</span>}
-              {c.last_kind === "location" ? lastText.split("\n")[0] || "地点" : lastText || " "}
+              {hasDraft ? <>
+                {phone && <span className="sr-only">{mark.label}，</span>}
+                <span className="mr-1.5 font-medium text-danger">[草稿]</span>{draft}
+              </> : <>
+                {phone && mark.label && <span className={cx("mr-1.5 text-[12px] md:text-[11px]", mark.text)}>{mark.label}</span>}
+                {lastText && who && <span className="text-faint">{who}</span>}
+                {preview || " "}
+              </>}
             </span>
             {c.unread > 0 && (
               <span className="flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-primary px-1 text-[11px] font-semibold tabular-nums text-primary-fg">

@@ -157,7 +157,8 @@ export function useDebounced<T>(v: T, ms = 250) {
 
 // ---------------------------------------------------------------- 头像、徽章
 
-export const Avatar = memo(function Avatar({ name, size = 36, image, device }: { name: string; size?: number; image?: string; device?: DeviceKey }) {
+/** shape="rounded"：圆角方块（手机会话列表），默认圆形 */
+export const Avatar = memo(function Avatar({ name, size = 36, image, device, shape = "circle" }: { name: string; size?: number; image?: string; device?: DeviceKey; shape?: "circle" | "rounded" }) {
   const [failed, setFailed] = useState<string>();
   const retriedRef = useRef<string | undefined>();
   const conn = useDeviceConn(device);
@@ -170,8 +171,8 @@ export const Avatar = memo(function Avatar({ name, size = 36, image, device }: {
   const initial = digits ? digits.slice(-2) : Array.from((name || "?").trim())[0]?.toUpperCase() || "?";
   const mark = image && !isImage ? Array.from(image).slice(0, 2).join("") : initial;
   return (
-    <span aria-hidden className="flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-hover font-semibold tabular-nums text-muted"
-      style={{ width: size, height: size, fontSize: Math.max(9, Math.round(size * (digits && mark === initial ? 0.36 : 0.4))) }}>
+    <span aria-hidden className={cx("flex shrink-0 items-center justify-center overflow-hidden bg-hover font-semibold tabular-nums text-muted", shape === "rounded" ? "" : "rounded-full border border-line")}
+      style={{ width: size, height: size, borderRadius: shape === "rounded" ? Math.round(size * 0.26) : undefined, fontSize: Math.max(9, Math.round(size * (digits && mark === initial ? (shape === "rounded" ? 0.33 : 0.36) : 0.4))) }}>
       {isImage && failed !== src
         ? <img src={src} alt="" width={size} height={size} className="h-full w-full object-cover" onError={() => {
           setFailed(src);

@@ -3,11 +3,12 @@ import { useEffect, useMemo, useState } from "react";
 import { Briefcase, ChevronRight, Search, X } from "lucide-react";
 import { useClient, useDeviceKey, type DeviceKey, type Job } from "../core";
 import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, Spinner, useMedia } from "../ui";
+import { Pill, type Tone } from "./Profile";
 
-const STATUS: Record<string, { label: string; tone: string }> = {
-  open: { label: "在招", tone: "bg-ok-soft text-ok" },
-  paused: { label: "暂停", tone: "bg-warn-soft text-warn" },
-  closed: { label: "已关闭", tone: "bg-hover text-faint" },
+const STATUS: Record<string, { label: string; tone: Tone }> = {
+  open: { label: "在招", tone: "ok" },
+  paused: { label: "暂停", tone: "warn" },
+  closed: { label: "已关闭", tone: "gray" },
 };
 
 export default function Jobs({ routeId }: { routeId?: string }) {
@@ -55,9 +56,9 @@ export default function Jobs({ routeId }: { routeId?: string }) {
 
   return (
     <div className="flex h-full min-h-0">
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-3 sm:px-6">
-          <h1 className="mr-2 text-[16px] font-semibold">岗位</h1>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
+        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 sm:min-h-[52px] sm:px-5">
+          <h1 className="mr-1 text-[15px] font-semibold">岗位</h1>
           <DeviceScopeSelect page="jobs" />
           <a href={href("wiki", undefined, device)} className="btn-ghost md:hidden">通用文档</a>
           <div role="group" aria-label="岗位状态" className="flex flex-wrap gap-0.5">
@@ -66,12 +67,10 @@ export default function Jobs({ routeId }: { routeId?: string }) {
                 key={k}
                 aria-pressed={status === k}
                 onClick={() => setStatus(k)}
-                className={cx(
-                  "filter-button", status === k && "filter-active",
-                )}
+                className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg aria-pressed:bg-select aria-pressed:font-medium aria-pressed:text-fg [@media(pointer:coarse)]:min-h-11"
               >
                 {label}
-                {k && counts[k] ? <span className="ml-1 text-faint">{counts[k]}</span> : null}
+                {k && counts[k] ? <span className="text-[12px] font-normal tabular-nums text-faint">{counts[k]}</span> : null}
               </button>
             ))}
           </div>
@@ -83,11 +82,11 @@ export default function Jobs({ routeId }: { routeId?: string }) {
           </select>
           <label className="relative ml-auto block w-full sm:w-56">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
-            <input className="input pl-8" placeholder="搜索岗位、站点、区县" aria-label="搜索岗位" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索岗位、站点、区县" aria-label="搜索岗位" value={q} onChange={(e) => setQ(e.target.value)} />
           </label>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto bg-panel px-4 sm:px-6">
+        <div className="min-h-0 flex-1 overflow-y-auto">
           {jobs === null ? (
             <div className="flex h-40 items-center justify-center text-muted">
               <Spinner />
@@ -102,7 +101,7 @@ export default function Jobs({ routeId }: { routeId?: string }) {
           ) : shown.length === 0 ? (
             <Empty icon={<Briefcase className="h-6 w-6" />} title="没有符合条件的岗位" />
           ) : (
-            <ul className="divide-y divide-line">
+            <ul>
               {shown.map((j) => (
                 <JobCard key={j.id} job={j} active={j.id === routeId} device={device} />
               ))}
@@ -143,19 +142,21 @@ function Quota({ job }: { job: Job }) {
 }
 
 function JobCard({ job, active, device }: { job: Job; active: boolean; device: DeviceKey }) {
-  const state = STATUS[job.status]?.label ?? job.status;
+  const st = STATUS[job.status] ?? { label: job.status, tone: "gray" as Tone };
   const quota = job.remaining == null ? "名额待确认" : job.remaining <= 0 ? "已招满" : `剩 ${job.remaining} 个名额`;
   return <li>
     <a href={href("jobs", job.id, device)} aria-current={active ? "page" : undefined}
-      className={cx("data-row min-h-[74px] px-3", active && "bg-select")}>
-      <Briefcase className="hidden h-4 w-4 shrink-0 text-faint sm:block" aria-hidden />
+      className={cx("flex min-h-[64px] items-center gap-3 border-b border-line px-4 py-2.5 transition-colors sm:px-5", active ? "bg-select" : "hover:bg-hover")}>
       <div className="min-w-0 flex-1">
-        <p className="truncate font-medium">{job.title}</p>
-        <p className="mt-0.5 truncate text-[13px] text-muted">{[job.company, job.city, job.district].filter(Boolean).join(" · ")}</p>
+        <p className="truncate text-[14px] font-medium">{job.title}</p>
+        <p className="mt-0.5 truncate text-[12px] text-muted">{[job.company, job.city, job.district].filter(Boolean).join(" · ")}</p>
       </div>
-      <div className="max-w-[44%] shrink-0 text-right text-[13px]">
-        <p className="truncate font-medium">{job.salary || "薪资面议"}</p>
-        <p className="mt-0.5 truncate text-2xs text-muted">{state} · {quota}</p>
+      <div className="flex max-w-[44%] shrink-0 flex-col items-end gap-1 text-right">
+        <p className="max-w-full truncate text-[13px] font-medium">{job.salary || "薪资面议"}</p>
+        <p className="flex max-w-full items-center gap-1.5 text-[12px] text-faint">
+          <Pill tone={st.tone}>{st.label}</Pill>
+          <span className="truncate">{quota}</span>
+        </p>
       </div>
       <ChevronRight className="hidden h-4 w-4 shrink-0 text-faint sm:block" />
     </a>
@@ -170,7 +171,7 @@ function JobDetail({ job, device, onClose }: { job: Job; device: DeviceKey; onCl
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   }, [desktop, onClose]);
-  const st = STATUS[job.status] ?? { label: job.status, tone: "bg-hover text-muted" };
+  const st = STATUS[job.status] ?? { label: job.status, tone: "gray" as Tone };
   const rows: [string, string][] = [
     ["编号", job.id],
     ["合作方", job.company],
@@ -217,7 +218,7 @@ function JobDetail({ job, device, onClose }: { job: Job; device: DeviceKey; onCl
     ? <aside aria-label="岗位详情" className="flex w-[360px] shrink-0 flex-col border-l border-line bg-panel xl:w-[410px]">
         <header className="flex items-start gap-2 border-b border-line px-5 py-4">
           <h2 className="min-w-0 flex-1 break-words text-[15px] font-semibold">{job.title}</h2>
-          <span className={cx("rounded px-1.5 text-2xs font-medium leading-5", st.tone)}>{st.label}</span>
+          <span className="mt-0.5"><Pill tone={st.tone}>{st.label}</Pill></span>
           <button className="icon-btn -mr-1" onClick={onClose} aria-label="关闭详情"><X className="h-4 w-4" /></button>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{content}</div>
