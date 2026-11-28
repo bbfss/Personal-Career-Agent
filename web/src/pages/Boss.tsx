@@ -395,19 +395,21 @@ function Board({ enabled, agents, staff, multi }: { enabled: DeviceConn[]; agent
   return <>
     <header className="shrink-0 px-6 pt-5">
       <h1 className="text-[20px] font-semibold leading-7">骑手总表</h1>
-      <div className="mt-3 flex items-center gap-1 border-b border-line">
-        {views.map(([k, l, n]) => <button key={k} type="button" aria-pressed={filter === k} onClick={() => setFilter(k)}
-          className={cx("view-tab", filter === k && "view-tab-on")}>{l}{n !== undefined && n > 0 && <span className={cx("tabular-nums", k === "need" ? "text-warn" : "text-faint")}>{n}</span>}</button>)}
-        <div className="ml-auto flex items-center gap-1.5 pb-1.5">
-          {multi && <select className="tool-btn" aria-label="设备" value={device} onChange={(e) => setDevice(e.target.value)}>
+      <div className="mt-3 flex flex-wrap items-center gap-x-1 gap-y-1.5 border-b border-line">
+        <div className="flex shrink-0 items-center gap-1">
+          {views.map(([k, l, n]) => <button key={k} type="button" aria-pressed={filter === k} onClick={() => setFilter(k)}
+            className={cx("view-tab shrink-0 whitespace-nowrap", filter === k && "view-tab-on")}>{l}{n !== undefined && n > 0 && <span className={cx("tabular-nums", k === "need" ? "text-warn" : "text-faint")}>{n}</span>}</button>)}
+        </div>
+        <div className="ml-auto flex flex-wrap items-center gap-1.5 pb-1.5">
+          {multi && <select className="tool-btn max-w-[128px]" aria-label="设备" value={device} onChange={(e) => setDevice(e.target.value)}>
             <option value="all">全部设备</option>
             {enabled.map((c) => <option key={c.key} value={c.key}>{c.name}</option>)}
           </select>}
-          <select className="tool-btn" aria-label="负责员工" value={agent ?? ""} onChange={(e) => setAgent(e.target.value || null)}>
+          <select className="tool-btn max-w-[140px]" aria-label="负责员工" value={agent ?? ""} onChange={(e) => setAgent(e.target.value || null)}>
             <option value="">全部员工</option>
             {agents.filter((a) => device === "all" || a.device === device).map((a) => <option key={a.refKey} value={a.refKey}>{multi && device === "all" ? `${a.name} · ${a.deviceName}` : a.name}</option>)}
           </select>
-          <label className="tool-btn w-44 gap-1.5"><Search className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+          <label className="tool-btn w-36 gap-1.5"><Search className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
             <input className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-faint" placeholder="搜索" aria-label="搜索骑手" value={q} onChange={(e) => setQ(e.target.value)} /></label>
         </div>
       </div>

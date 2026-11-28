@@ -123,8 +123,14 @@ def test_auth_session_endpoint(clients):
         session = pair(remote, pairing(local, level)).json()
         auth = bearer(session)
         assert remote.get(path, headers=auth).json() == {"session_id": session["session_id"], "scopes": expected}
+        # 即使走 loopback（例如本机多实例或 SSH 端口转发），显式携带 Bearer 时必须按凭据本身鉴权，不得提权为免鉴权 operate
+        assert local.get(path, headers=auth).json() == {"session_id": session["session_id"], "scopes": expected}
+        if level == "read":
+            assert local.post("/api/inbound", headers=auth, json={"name": "x", "text": "hi"}).status_code == 403
         media = remote.post("/api/auth/media", headers=auth).json()["media"]
         assert remote.get(path, params={"media": media}).status_code == 401
+    # loopback 上携带无效/已吊销 Bearer 不得回退为免鉴权
+    assert local.get(path, headers={"Authorization": "Bearer invalid-token"}).status_code == 401
 
 
 def test_narrowing_sessions_and_read_only_messages(clients):

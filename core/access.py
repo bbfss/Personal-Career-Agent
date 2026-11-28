@@ -221,7 +221,8 @@ def authorize(request: Request):
         sid, level = access.authenticate(request.query_params["ticket"], ticket=True)
     elif method == "GET" and "media" in request.query_params and is_media_path(path):
         sid, level = access.authenticate_media(request.query_params["media"])
-    elif direct_loopback(request) and getattr(request.state, "trusted_origin", True) and not ticket_route:
+    elif (direct_loopback(request) and getattr(request.state, "trusted_origin", True)
+          and not ticket_route and not request.headers.get("authorization")):
         sid, level = None, "operate"
     else:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
