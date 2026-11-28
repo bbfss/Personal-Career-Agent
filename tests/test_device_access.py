@@ -98,6 +98,8 @@ def test_api_coverage_and_direct_peer(app):
             for method in methods:
                 if (method, path) in {("get", "/api/env/info"), ("post", "/api/auth/pair")}:
                     continue
+                if path == "/api/channels/{account_id}/webhook":
+                    continue
                 assert remote.request(method, path).status_code == 401, (method, path)
         assert remote.get("/").status_code != 401
         assert local.post("/api/auth/ticket").status_code == 401
@@ -115,7 +117,8 @@ def test_narrowing_sessions_and_read_only_messages(clients):
     for path in ("/api/auth/pairings", "/api/inbound"):
         assert remote.post(path, headers=auth).status_code == 403
     assert remote.get("/api/plugins/oauth/callback", headers=auth).status_code == 403
-    assert remote.get("/api/channels/x/webhook", headers=auth).status_code == 403
+    # Webhook 不走 Bearer：无凭据的外部平台回调能到达渠道驱动（此处账号不存在）
+    assert remote.post("/api/channels/x/webhook").status_code not in {401, 403}
     rows = remote.get("/api/auth/sessions", headers=auth).json()
     assert all(set(r) == {"id", "client_label", "scopes", "created_at", "last_used_at"} for r in rows)
     assert session["token"].encode() not in local.app.state.pca.access.path.read_bytes()

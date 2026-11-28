@@ -39,7 +39,7 @@
    | `POST /api/auth/ticket` | Bearer read，含本机 | 返回事件流专用的 `ticket` 和 `expires_at`，60 秒内可用一次。 |
    | `GET /api/events` | read 或一次性 `?ticket=` | SSE 的 `id` 为 `<epoch>:<seq>`。重连优先取 `Last-Event-ID`，其次取同格式的 `?since=`；首次订阅从当前进度开始。 |
 
-   远端请求用 `Authorization: Bearer <token>`。operate 包含 read，会话连续 30 天未使用即失效。除表中的公开接口外，只读 GET 需要 read，修改操作（含 OAuth 回调与渠道 webhook）需要 operate。只读会话查看消息时保留未读数。直连 loopback 且没有 `X-Forwarded-For` 和 `Forwarded` 头时，桌面端继续免鉴权；本机反向代理须写入转发头，以便后端识别远端请求。
+   远端请求用 `Authorization: Bearer <token>`。operate 包含 read，会话连续 30 天未使用即失效。除表中的公开接口外，只读 GET 需要 read，修改操作（含 OAuth 回调）需要 operate；渠道 webhook 不走 Bearer，由渠道驱动校验平台签名。只读会话查看消息时保留未读数。直连 loopback 且没有 `X-Forwarded-For` 和 `Forwarded` 头时，桌面端继续免鉴权；本机反向代理须写入转发头，以便后端识别远端请求。
 
    事件只在当前服务进程内缓存。epoch 改变、游标无效或缓存已无法补齐时，首条数据事件为 `type=resync`，携带当前游标；客户端应全量重拉并接续后续事件。EventSource 每次重连前须重新取票并传回最近游标。设备端使用单个服务进程。
 

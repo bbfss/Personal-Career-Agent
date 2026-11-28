@@ -178,6 +178,9 @@ def authorize(request: Request):
         return
     if (method, path) in {("GET", "/api/env/info"), ("POST", "/api/auth/pair")}:
         return
+    # 渠道平台回调带不了我们的 Bearer，靠平台签名鉴权，由渠道驱动在 handle_webhook 里验签。
+    if re.fullmatch(r"/api/channels/[^/]+/webhook", path):
+        return
     access = request.app.state.pca.access
     ticket_route = method == "POST" and path == "/api/auth/ticket"
     if method == "GET" and path == "/api/events" and "ticket" in request.query_params:
@@ -191,8 +194,7 @@ def authorize(request: Request):
         sid, level = access.authenticate(token)
     request.state.session_id = sid
     request.state.level = level
-    mutating = method not in {"GET", "HEAD"} or path == OAUTH_CALLBACK or re.fullmatch(
-        r"/api/channels/[^/]+/webhook", path)
+    mutating = method not in {"GET", "HEAD"} or path == OAUTH_CALLBACK
     if mutating and not ticket_route and level != "operate":
         raise HTTPException(403, "需要 operate 权限")
 
