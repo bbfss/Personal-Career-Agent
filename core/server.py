@@ -271,10 +271,16 @@ class ProposalRunBody(BaseModel):
 
 class ProposalDecisionBody(BaseModel):
     note: str = ""
+    edits: dict[str, Any] | None = None
+
+
+class ProposalConflictBody(ProposalDecisionBody):
+    choice: Literal["wiki", "chat", "scoped"]
 
 
 class ProposalAcceptAllBody(BaseModel):
-    persona_id: str
+    persona_id: str | None = None
+    scope: Literal["persona", "company"] = "persona"
     category: Literal["feedback", "example"]
     run_id: int | None = None
     include_sensitive: bool = False
@@ -443,7 +449,9 @@ def create_app() -> FastAPI:
             debounce=S.config["inbound_debounce"],
             max_wait=S.config["inbound_max_wait"],
         )
-        S.auto_proposer = proposing.AutoProposer(S.store, S.ws, config=S.config)
+        S.auto_proposer = proposing.AutoProposer(
+            S.store, S.ws, config=S.config, available_tools=lambda: list(S.plugins.available()),
+        )
         try:
             await run_in_threadpool(S.plugins.start)
             await run_in_threadpool(S.channels.start)
@@ -1790,7 +1798,9 @@ def create_app() -> FastAPI:
 
         def execute():
             try:
-                return proposing.execute_proposal_run(store, ws, run["id"], target=target)
+                return proposing.execute_proposal_run(
+                    store, ws, run["id"], target=target, available_tools=list(S.plugins.available()),
+                )
             finally:
                 auto_proposer.on_external_run_finished(pid)
 
@@ -1817,6 +1827,8 @@ def create_app() -> FastAPI:
         category: str | None = None,
         status: str | None = None,
         run_id: int | None = None,
+        scope: Literal["persona", "company"] | None = None,
+        target: str | None = None,
         limit: int = Query(200, ge=1, le=500),
     ):
         if category and category not in proposing.VALID_CATEGORIES:
@@ -1828,6 +1840,8 @@ def create_app() -> FastAPI:
             category=category,
             status=status,
             run_id=run_id,
+            scope=scope,
+            target=target,
             limit=limit,
         )
 
@@ -1838,6 +1852,8 @@ def create_app() -> FastAPI:
                 S.store,
                 S.ws,
                 persona_id=body.persona_id,
+                scope=body.scope,
+                _legacy="scope" not in body.model_fields_set,
                 category=body.category,
                 run_id=body.run_id,
                 include_sensitive=body.include_sensitive,
@@ -1851,7 +1867,29 @@ def create_app() -> FastAPI:
     @app.post("/api/proposals/{proposal_id}/accept")
     def accept_proposal(proposal_id: int, body: ProposalDecisionBody | None = None):
         try:
-            return proposing.accept_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+            return proposing.accept_proposal(
+                S.store, S.ws, proposal_id, note=body.note if body else "",
+                edits=body.edits if body else None,
+            )
+        except proposing.ProposalNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except proposing.ProposalConflictError as e:
+            raise HTTPException(409, str(e)) from None
+        except proposing.ProposalValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.get("/api/proposals/{proposal_id}/evidence")
+    def proposal_evidence(proposal_id: int):
+        if S.store.get_proposal(proposal_id) is None:
+            raise HTTPException(404, f"提议不存在：{proposal_id}")
+        return S.store.get_proposal_evidence(proposal_id)
+
+    @app.post("/api/proposals/{proposal_id}/resolve-conflict")
+    def resolve_proposal_conflict(proposal_id: int, body: ProposalConflictBody):
+        try:
+            return proposing.resolve_conflict_proposal(
+                S.store, S.ws, proposal_id, choice=body.choice, edits=body.edits, note=body.note,
+            )
         except proposing.ProposalNotFoundError as e:
             raise HTTPException(404, str(e)) from None
         except proposing.ProposalConflictError as e:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import re
@@ -130,8 +131,13 @@ def import_history(
                 display_name = f"{name} ({suffix})"
                 suffix += 1
             used_names.add(display_name)
+            sequence = [(message.role, " ".join(message.text.split())) for message in messages]
+            source_conv_key = hashlib.sha256(
+                json.dumps(sequence, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:16]
             store.create_imported_conversation(
-                cid, batch_id=batch_id, display_name=display_name, created_at=messages[0].time.timestamp()
+                cid, batch_id=batch_id, display_name=display_name, created_at=messages[0].time.timestamp(),
+                source_conv_key=source_conv_key,
             )
             ids = [
                 store.add_message(

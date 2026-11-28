@@ -125,6 +125,30 @@ CREATE TABLE IF NOT EXISTS proposal_runs (
   finished_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_proposal_runs_persona ON proposal_runs(persona_id, id DESC);
+CREATE TABLE IF NOT EXISTS observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    annotation_id INTEGER,
+    contact_id TEXT NOT NULL,
+    source_conv_key TEXT NOT NULL DEFAULT '',
+    persona_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    quotes TEXT NOT NULL DEFAULT '[]',
+    observed_at REAL NOT NULL,
+    cluster_id TEXT,
+    run_id INTEGER,
+    created_at REAL NOT NULL,
+    deleted_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_obs_persona_kind ON observations(persona_id, kind, cluster_id) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_obs_kind_cluster ON observations(kind, cluster_id) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_obs_contact ON observations(contact_id, kind) WHERE deleted_at IS NULL;
+CREATE TABLE IF NOT EXISTS proposal_evidence (
+    proposal_id INTEGER NOT NULL,
+    observation_id INTEGER NOT NULL,
+    PRIMARY KEY (proposal_id, observation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_prop_evidence_obs ON proposal_evidence(observation_id);
 CREATE TABLE IF NOT EXISTS proposals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id INTEGER NOT NULL,
@@ -256,6 +280,32 @@ class Store:
             proposal_run_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(proposal_runs)")}
             if "items_snapshot" not in proposal_run_cols:
                 self._db.execute("ALTER TABLE proposal_runs ADD COLUMN items_snapshot TEXT")
+
+            if "kind" not in proposal_run_cols:
+                self._db.execute("ALTER TABLE proposal_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'correct'")
+            for name, definition in (
+                ("source_conv_key", "TEXT NOT NULL DEFAULT ''"),
+                ("distilled_until_id", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in cols:
+                    self._db.execute(f"ALTER TABLE conversations ADD COLUMN {name} {definition}")
+            proposal_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(proposals)")}
+            for name, definition in (
+                ("scope", "TEXT NOT NULL DEFAULT 'persona'"),
+                ("source_persona_ids", "TEXT NOT NULL DEFAULT '[]'"),
+                ("evidence", "TEXT NOT NULL DEFAULT '[]'"),
+                ("flags", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if name not in proposal_cols:
+                    self._db.execute(f"ALTER TABLE proposals ADD COLUMN {name} {definition}")
+            self._db.execute(
+                """UPDATE proposals SET scope='company',
+                   source_persona_ids=CASE WHEN source_persona_ids='[]' THEN json_array(persona_id)
+                                           ELSE source_persona_ids END
+                   WHERE target IN ('wiki_fact', 'skill_sop')
+                     AND (scope!='company' OR source_persona_ids='[]')"""
+            )
+            self._db.execute("CREATE INDEX IF NOT EXISTS idx_proposals_scope ON proposals(scope, status, id DESC)")
 
             draft_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(ai_drafts)")}
             legacy_draft_status_added = "status" not in draft_cols
@@ -453,13 +503,13 @@ class Store:
             self._commit_unless_importing()
 
     def create_imported_conversation(self, contact_id: str, *, batch_id: str,
-                                     display_name: str, created_at: float) -> None:
+                                     display_name: str, created_at: float, source_conv_key: str = '') -> None:
         with self._lock:
             self._db.execute(
                 """INSERT INTO conversations(contact_id, channel, status, unread, agent_id,
-                                             source, import_batch_id, display_name, updated_at)
-                   VALUES (?, 'import', 'resolved', 0, NULL, 'import', ?, ?, ?)""",
-                (contact_id, batch_id, display_name, created_at),
+                                             source, import_batch_id, display_name, updated_at, source_conv_key)
+                   VALUES (?, 'import', 'resolved', 0, NULL, 'import', ?, ?, ?, ?)""",
+                (contact_id, batch_id, display_name, created_at, source_conv_key),
             )
             self._commit_unless_importing()
 
@@ -523,6 +573,11 @@ class Store:
             kept = self._db.execute(
                 f"SELECT COUNT(*) FROM annotations WHERE contact_id IN ({contacts})", (batch_id,)
             ).fetchone()[0]
+            self._db.execute(
+                f"""DELETE FROM observations WHERE contact_id IN ({contacts})
+                    AND NOT EXISTS (SELECT 1 FROM proposal_evidence WHERE observation_id=observations.id)""",
+                (batch_id,),
+            )
             self._db.execute(f"DELETE FROM messages WHERE contact_id IN ({contacts})", (batch_id,))
             conversations = self._db.execute(
                 "DELETE FROM conversations WHERE import_batch_id=? AND source='import'", (batch_id,)
@@ -1632,6 +1687,8 @@ class Store:
         d["payload"] = json.loads(d.get("payload") or "{}")
         d["applied_patch"] = json.loads(d["applied_patch"]) if d.get("applied_patch") else None
         d["source_annotation_ids"] = json.loads(d.get("source_annotation_ids") or "[]")
+        for field in ("source_persona_ids", "evidence", "flags"):
+            d[field] = json.loads(d[field])
         d["sensitive"] = bool(d.get("sensitive"))
         d["boss_notified"] = bool(d.get("boss_notified"))
         return d
@@ -1643,6 +1700,7 @@ class Store:
         *,
         trigger: str = "manual",
         status: str = "queued",
+        kind: str = "correct",
         provider: str | None = None,
         model: str | None = None,
     ) -> dict:
@@ -1651,16 +1709,16 @@ class Store:
             cur = self._db.execute(
                 """INSERT INTO proposal_runs(
                     persona_id, base_version, status, trigger, annotation_ids, counts,
-                    provider, model, error, started_at, finished_at
-                ) VALUES (?,?,?,?,'[]','{}',?,?,NULL,?,NULL)""",
-                (persona_id, base_version, status, trigger, provider, model, now),
+                    provider, model, error, started_at, finished_at, kind
+                ) VALUES (?,?,?,?,'[]','{}',?,?,NULL,?,NULL,?)""",
+                (persona_id, base_version, status, trigger, provider, model, now, kind),
             )
             self._db.commit()
             row = self._db.execute("SELECT * FROM proposal_runs WHERE id=?", (cur.lastrowid,)).fetchone()
         return self._proposal_run_row(row)
 
     def update_proposal_run(self, run_id: int, **fields: Any) -> dict | None:
-        allowed = {"status", "annotation_ids", "counts", "provider", "model", "error", "items_snapshot", "finished_at"}
+        allowed = {"kind", "status", "annotation_ids", "counts", "provider", "model", "error", "items_snapshot", "finished_at"}
         updates: list[str] = []
         args: list[Any] = []
         for key, val in fields.items():
@@ -1780,6 +1838,97 @@ class Store:
         by_id = {int(r["id"]): self._annotation_row(r) for r in rows}
         return [by_id[i] for i in clean_ids if i in by_id]
 
+    @staticmethod
+    def _observation_row(row) -> dict:
+        result = dict(row)
+        result["payload"] = json.loads(result["payload"])
+        result["quotes"] = json.loads(result["quotes"])
+        return result
+
+    def add_observations(self, observations: list[dict]) -> list[dict]:
+        result = []
+        with self._lock, self._db:
+            for obs in observations:
+                cursor = self._db.execute(
+                    """INSERT INTO observations(
+                        annotation_id, contact_id, source_conv_key, persona_id, kind,
+                        payload, quotes, observed_at, run_id, created_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING *""",
+                    (
+                        obs.get("annotation_id"), obs["contact_id"], obs.get("source_conv_key", ""),
+                        obs["persona_id"], obs["kind"], json.dumps(obs["payload"], ensure_ascii=False),
+                        json.dumps(obs.get("quotes", []), ensure_ascii=False), obs["observed_at"],
+                        obs.get("run_id"), time.time(),
+                    ),
+                )
+                result.append(self._observation_row(cursor.fetchone()))
+        return result
+
+    def list_human_replies(self, persona_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT a.*, COALESCE(c.source_conv_key, '') AS source_conv_key,
+                          COALESCE((SELECT max(m.created_at) FROM messages m
+                                    WHERE m.id IN (SELECT value FROM json_each(a.message_ids))),
+                                   a.created_at) AS observed_at
+                   FROM annotations a LEFT JOIN conversations c USING (contact_id)
+                   WHERE a.persona_id=? AND a.deleted_at IS NULL AND a.source='human_reply'
+                   ORDER BY a.id""",
+                (persona_id,),
+            ).fetchall()
+        return [self._annotation_row(row) for row in rows]
+
+    def list_observations(self, *, persona_id: str | None = None, kind: str | None = None,
+                          contact_id: str | None = None) -> list[dict]:
+        sql = "SELECT * FROM observations WHERE deleted_at IS NULL"
+        args = []
+        for field, value in (("persona_id", persona_id), ("kind", kind), ("contact_id", contact_id)):
+            if value is not None:
+                sql += f" AND {field}=?"
+                args.append(value)
+        with self._lock:
+            return [self._observation_row(row) for row in self._db.execute(sql + " ORDER BY id", args)]
+
+    def assign_observation_cluster(self, observation_id: int, cluster_id: str, relation: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE observations SET cluster_id=?, payload=json_set(payload, '$.relation', ?) WHERE id=?",
+                (cluster_id, relation, observation_id),
+            )
+
+    def link_proposal_evidence(self, proposal_id: int, observation_ids: list[int]) -> None:
+        with self._lock, self._db:
+            self._db.executemany(
+                "INSERT OR IGNORE INTO proposal_evidence VALUES (?,?)",
+                ((proposal_id, observation_id) for observation_id in observation_ids),
+            )
+
+    def get_proposal_evidence(self, proposal_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT o.id AS observation_id, o.contact_id, o.persona_id, o.kind,
+                          o.quotes, o.observed_at, o.payload
+                   FROM observations o JOIN proposal_evidence pe ON pe.observation_id=o.id
+                   WHERE pe.proposal_id=? ORDER BY o.id""",
+                (proposal_id,),
+            )
+            return [self._observation_row(row) for row in rows]
+
+    def update_distilled_until(self, contact_id: str, message_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "UPDATE conversations SET distilled_until_id=max(distilled_until_id, ?) WHERE contact_id=?",
+                (message_id, contact_id),
+            )
+
+    def delete_unlinked_observations_for_contacts(self, contact_ids: list[str]) -> None:
+        with self._lock, self._db:
+            self._db.executemany(
+                """DELETE FROM observations WHERE contact_id=?
+                   AND NOT EXISTS (SELECT 1 FROM proposal_evidence WHERE observation_id=observations.id)""",
+                ((cid,) for cid in contact_ids),
+            )
+
     def create_proposal(self, data: dict[str, Any]) -> dict:
         now = float(data.get("created_at") or time.time())
         payload_json = (
@@ -1795,6 +1944,8 @@ class Store:
             applied_patch if isinstance(applied_patch, (str, type(None)))
             else json.dumps(applied_patch, ensure_ascii=False)
         )
+        scope = "company" if data["target"] in ("wiki_fact", "skill_sop") else "persona"
+        sources = data.get("source_persona_ids") or [data["persona_id"]]
         with self._lock:
             cur = self._db.execute(
                 """INSERT INTO proposals(
@@ -1802,8 +1953,8 @@ class Store:
                     title, rationale, base_sha, before_text, after_text, payload, applied_patch,
                     signature, sensitive, source_annotation_ids, status,
                     decided_at, decision_note, applied_ref, reverted_at, revert_note,
-                    boss_notified, boss_ack_at, created_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    boss_notified, boss_ack_at, created_at, scope, source_persona_ids, evidence, flags
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     int(data["run_id"]),
                     str(data["persona_id"]),
@@ -1830,6 +1981,10 @@ class Store:
                     1 if data.get("boss_notified") else 0,
                     data.get("boss_ack_at"),
                     now,
+                    scope,
+                    json.dumps(sources, ensure_ascii=False),
+                    json.dumps(data.get("evidence") or [], ensure_ascii=False),
+                    json.dumps(data.get("flags") or [], ensure_ascii=False),
                 ),
             )
             self._db.commit()
@@ -1841,6 +1996,19 @@ class Store:
             row = self._db.execute("SELECT * FROM proposals WHERE id=?", (int(proposal_id),)).fetchone()
         return self._proposal_row(row) if row else None
 
+    @staticmethod
+    def _filter_proposal_scope(sql, args, persona_id, scope):
+        if scope is not None:
+            sql += " AND scope=?"
+            args.append(scope)
+        if persona_id and scope == "persona":
+            sql += " AND persona_id=?"
+            args.append(persona_id)
+        elif persona_id and scope is None:
+            sql += " AND (persona_id=? OR EXISTS (SELECT 1 FROM json_each(source_persona_ids) WHERE value=?))"
+            args.extend((persona_id, persona_id))
+        return sql, args
+
     def list_proposals(
         self,
         *,
@@ -1850,12 +2018,15 @@ class Store:
         run_id: int | None = None,
         limit: int = 200,
         order: str = "desc",
+        scope: str | None = None,
+        target: str | None = None,
     ) -> list[dict]:
         sql = "SELECT * FROM proposals WHERE 1=1"
         args: list[Any] = []
-        if persona_id:
-            sql += " AND persona_id=?"
-            args.append(persona_id)
+        sql, args = self._filter_proposal_scope(sql, args, persona_id, scope)
+        if target:
+            sql += " AND target=?"
+            args.append(target)
         if category:
             sql += " AND category=?"
             args.append(category)
@@ -1876,13 +2047,14 @@ class Store:
             "status", "decided_at", "decision_note", "applied_ref", "applied_patch",
             "reverted_at", "revert_note", "boss_notified", "boss_ack_at",
             "base_sha", "before_text", "after_text", "payload", "title", "rationale", "sensitive",
+            "scope", "source_persona_ids", "source_annotation_ids", "evidence", "flags",
         }
         updates: list[str] = []
         args: list[Any] = []
         for key, val in fields.items():
             if key not in allowed:
                 raise ValueError(f"不支持更新 proposals 字段：{key}")
-            if key in ("payload", "applied_patch") and val is not None and not isinstance(val, str):
+            if key in ("payload", "applied_patch", "source_persona_ids", "source_annotation_ids", "evidence", "flags") and val is not None and not isinstance(val, str):
                 val = json.dumps(val, ensure_ascii=False)
             elif key in ("sensitive", "boss_notified"):
                 val = 1 if val else 0
@@ -1903,9 +2075,11 @@ class Store:
         signature: str,
         *,
         statuses: tuple[str, ...] | list[str] | None = None,
+        scope: str | None = None,
     ) -> dict | None:
-        sql = "SELECT * FROM proposals WHERE persona_id=? AND signature=?"
-        args: list[Any] = [persona_id, signature]
+        sql, args = self._filter_proposal_scope(
+            "SELECT * FROM proposals WHERE signature=?", [signature], persona_id, scope,
+        )
         if statuses:
             placeholders = ",".join("?" for _ in statuses)
             sql += f" AND status IN ({placeholders})"
