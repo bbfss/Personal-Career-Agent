@@ -5,6 +5,7 @@ import { Avatar, cx, Empty, errText, go, href, Markdown, Modal, Spinner, toast, 
 import { PersonaPicker } from "./Agents";
 import { DpoExportControl } from "./Annotate";
 import { ProposalSections } from "./Proposals";
+import { HistoryImports } from "./PersonaImports";
 import { Field } from "./Inbox";
 
 // 路由：#/personas/<id> 或 #/personas/<id>@<版本>，#/personas/new 新建
@@ -276,6 +277,7 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
           <PromptEditor label="接待规则" text={draft.playbook} onChange={(t) => setDraft((d) => ({ ...d, playbook: t }))} />
         </section>
         <ProposalSections personaId={id} version={ver} onTextChanged={syncText} />
+        <HistoryImports personaId={id} />
         <section className="flex-row flex-wrap items-center justify-between gap-3">
           <h2>DPO 偏好数据</h2>
           <DpoExportControl personaId={id} />

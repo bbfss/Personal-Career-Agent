@@ -24,6 +24,9 @@ import {
   type Proposal,
   type ProposalRun,
   type ProposalRunItem,
+  type ImportBatch,
+  type ImportConversation,
+  type ImportedMessage,
 } from "./core";
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -678,6 +681,83 @@ const bossAlertOut = (p: Proposal) => ({
   before_text: p.before_text, after_text: p.after_text, status: p.status, boss_ack_at: p.boss_ack_at, source_annotation_ids: p.source_annotation_ids, created_at: p.created_at,
 });
 
+// ---------------------------------------------------------------- 历史导入
+type MockImport = ImportBatch & { conversations: ImportConversation[] };
+const importBatches: MockImport[] = [];
+let importMsgId = 1;
+const importScript: [ImportedMessage["role"], string][] = [
+  ["human", "上午10:30-11点可以吗？"], ["customer", "那个车是免费的对吧不收钱"], ["human", "还是说下午？"], ["human", "对"],
+  ["customer", "要准备什么材料吗"], ["human", "身份证就好了"],
+];
+function mockImportConversation(contactId: string, name: string, start: number, learned: boolean): ImportConversation {
+  const messages: ImportedMessage[] = importScript.map(([role, text], i) => ({
+    id: importMsgId++, contact_id: contactId, role, kind: "text", text, meta: {}, created_at: start + i * 40 + (i >= 4 ? 3600 : 0),
+    learned: learned && role === "human" && i > 0, annotation_id: null, turn_last: false,
+  }));
+  if (learned) messages.forEach((m, i) => { if (m.learned && messages[i + 1]?.role !== "human") m.turn_last = true; });
+  return { contact_id: contactId, display_name: name, message_count: messages.length, reply_count: 2, messages };
+}
+function mockImportBatch(pid: string, label: string, staff: string, files: string[], learned: boolean, created = now()): MockImport {
+  const id = `imp-${crypto.randomUUID().slice(0, 8)}`;
+  const conversations = files.map((f, i) => mockImportConversation(`${id}-c${i}`, f.replace(/\.(csv|jsonl|ndjson)$/i, ""), created - 86400 * 180 + i * 7200, learned));
+  const reply = conversations.reduce((n, c) => n + c.reply_count, 0);
+  return {
+    id, persona_id: pid, label, staff_name: staff, file_names: files, conversation_count: conversations.length,
+    message_count: conversations.reduce((n, c) => n + c.message_count, 0), reply_count: reply,
+    pending_count: learned ? 0 : reply, proposed_count: learned ? reply - 1 : 0, processed_count: learned ? 1 : 0, running: false, created_at: created, conversations,
+  };
+}
+{
+  const pid = [...personas.keys()][0];
+  if (pid) importBatches.push(mockImportBatch(pid, "微信导出 r001–r005", "小周", ["r001.csv", "r002.csv", "r003.csv", "r004.csv", "r005.csv"], true, T - 3600));
+}
+const importOut = ({ conversations: _c, ...b }: MockImport): ImportBatch => structuredClone(b);
+
+function handleImports(method: string, p: string, body: any): unknown {
+  const m = p.match(/^\/api\/personas\/([^/]+)\/imports(?:\/([^/]+))?$/);
+  if (!m) return undefined;
+  const pid = decodeURIComponent(m[1]);
+  if (!personas.has(pid)) throw new ApiError(404, `人格不存在：${pid}`);
+  const bid = m[2] ? decodeURIComponent(m[2]) : undefined;
+  if (!bid) {
+    if (method === "GET") return importBatches.filter((b) => b.persona_id === pid).sort((a, b) => b.created_at - a.created_at).map(importOut);
+    if (method !== "POST") throw new ApiError(405, "不支持的方法");
+    const files = body instanceof FormData ? (body.getAll("files") as File[]) : [];
+    if (!files.length) throw new ApiError(422, "请选择至少一个聊天记录文件");
+    const bad = files.find((f) => !/\.(csv|jsonl|ndjson)$/i.test(f.name));
+    if (bad) throw new ApiError(422, `不支持的文件格式：${bad.name}（仅支持 CSV、JSONL）`);
+    const names = files.map((f) => f.name);
+    const label = String(body.get("label") ?? "").trim() || (names.length > 1 ? `${names[0]} 等 ${names.length} 个文件` : names[0]);
+    const batch = mockImportBatch(pid, label, String(body.get("staff_name") ?? "").trim(), names, false);
+    batch.running = true;
+    importBatches.push(batch);
+    const ping = () => emit({ type: "import_batch", persona_id: pid, batch_id: batch.id });
+    setTimeout(() => {
+      if (!importBatches.includes(batch)) return;
+      batch.pending_count = 0;
+      batch.proposed_count = Math.max(0, batch.reply_count - 1);
+      batch.processed_count = batch.reply_count - batch.proposed_count;
+      batch.running = false;
+      batch.conversations.forEach((c) => c.messages.forEach((x, i, all) => {
+        x.learned = x.role === "human" && i > 0;
+        x.turn_last = x.learned && all[i + 1]?.role !== "human";
+      }));
+      ping();
+    }, 2500);
+    return importOut(batch);
+  }
+  const idx = importBatches.findIndex((b) => b.id === bid && b.persona_id === pid);
+  if (idx < 0) throw new ApiError(404, `导入批次不存在：${bid}`);
+  const batch = importBatches[idx];
+  if (method === "GET") return structuredClone(batch);
+  if (method === "DELETE") {
+    importBatches.splice(idx, 1);
+    emit({ type: "import_batch", persona_id: pid, batch_id: bid, deleted: true });
+    return { ok: true, id: bid, deleted_conversations: batch.conversation_count, deleted_pending_annotations: batch.pending_count, kept_annotations: batch.proposed_count + batch.processed_count };
+  }
+  throw new ApiError(405, "不支持的方法");
+}
+
 async function handleProposals(method: string, p: string, q: URLSearchParams, body: any): Promise<unknown> {
   let m: RegExpMatchArray | null;
   if (p === "/api/proposals/settings") {
@@ -764,6 +844,8 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   const p = u.pathname;
   const q = u.searchParams;
   let m: RegExpMatchArray | null;
+  const importRes = handleImports(method, p, body);
+  if (importRes !== undefined) return importRes;
   const proposalRes = await handleProposals(method, p, q, body);
   if (proposalRes !== undefined) return proposalRes;
 

@@ -259,7 +259,8 @@ export type ServerEvent =
   | { type: "handoff"; contact_id?: string; handoff?: Handoff & { contact_id: string }; resolved?: boolean; [k: string]: unknown }
   | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown }
   | { type: "proposal"; persona_id: string; run_id: number; status: string; proposal_id?: number; contact_id?: never }
-  | { type: "boss_alert"; proposal_id: number; persona_id: string; acked?: boolean; contact_id?: never };
+  | { type: "boss_alert"; proposal_id: number; persona_id: string; acked?: boolean; contact_id?: never }
+  | { type: "import_batch"; persona_id: string; batch_id: string; deleted?: boolean; contact_id?: never };
 
 // ---------------------------------------------------------------- 提议
 
@@ -270,6 +271,53 @@ export interface ProposalSettings {
   effective: { provider: string | null; model: string | null; usable: boolean };
 }
 export type ProposalSettingsPatch = { provider?: string | null; model?: string | null; temperature?: number | null };
+
+// ---------------------------------------------------------------- 历史导入
+
+export interface ImportBatch {
+  id: string;
+  persona_id: string;
+  label: string;
+  staff_name: string;
+  file_names: string[];
+  conversation_count: number;
+  message_count: number;
+  reply_count: number;
+  pending_count: number;
+  proposed_count: number;
+  /** 已处理但未产出提议（无法归因 / 已覆盖等） */
+  processed_count: number;
+  running: boolean;
+  created_at: number;
+}
+export interface ImportedMessage {
+  id: number;
+  contact_id: string;
+  role: "customer" | "human" | "agent" | "system";
+  kind: string;
+  text: string;
+  meta: Record<string, unknown>;
+  created_at: number;
+  learned: boolean;
+  annotation_id: number | null;
+  /** 已学习的人工回复轮次的最后一个气泡 */
+  turn_last: boolean;
+}
+export interface ImportConversation {
+  contact_id: string;
+  display_name: string;
+  message_count: number;
+  reply_count: number;
+  messages: ImportedMessage[];
+}
+export interface ImportBatchDetail extends ImportBatch { conversations: ImportConversation[] }
+export interface ImportBatchDeleteResult {
+  ok: boolean;
+  id: string;
+  deleted_conversations: number;
+  deleted_pending_annotations: number;
+  kept_annotations: number;
+}
 
 export type ProposalRunStatus = "queued" | "attributing" | "merging" | "done" | "no_change" | "failed";
 export interface ProposalRunCounts {

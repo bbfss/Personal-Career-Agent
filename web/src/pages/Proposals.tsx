@@ -1,4 +1,4 @@
-// 人格页「提议」：生成提议、逐条归因明细，以及「反馈机制」「示范样本」两个审阅栏目。
+// 人格页「提议」：自动整理（可手动立即整理）、逐条归因明细，以及「反馈机制」「示范样本」两个审阅栏目。
 // 提议接受即刻生效；待审阅的在上，已接受与已处理的折叠在下方，展开后可逐条查看、撤回。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -104,12 +104,12 @@ export function ProposalSections({ personaId, version, onTextChanged }: { person
         <h2 id="proposal-heading">提议</h2>
         <div className="flex items-center gap-2">
           {active && <span role="status" className="flex items-center gap-1.5 text-[13px] text-muted"><Spinner />{RUN_STATUS[active.status].label}…</span>}
-          <button type="button" className="btn-outline" disabled={starting || !!active || !runs} onClick={start}>{starting && <Spinner />}生成提议</button>
+          <button type="button" className="btn-outline" disabled={starting || !!active || !runs} onClick={start}>{starting && <Spinner />}立即整理</button>
         </div>
       </div>
       {error && !runs ? <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={() => void load()}>重试</button></p>
         : !runs ? <Spinner />
-        : !run ? <p className="text-[13px] text-muted">还没有生成过提议。你在会话里改稿、批注或亲自回复后，点「生成提议」。</p>
+        : !run ? <p className="text-[13px] text-muted">暂无提议记录，有新人工回复、改稿或批注时会自动整理</p>
         : <>
           <RunSummary runs={runs} run={run} onPick={(id) => setRunId(id)} open={detail} onToggle={() => setDetail((v) => !v)} />
           {run.status === "failed" && run.error && <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-[13px] text-danger">{run.error}</p>}
@@ -128,10 +128,11 @@ function RunSummary({ runs, run, onPick, open, onToggle }: { runs: ProposalRun[]
   return <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
     {runs.length > 1
       ? <select className="input h-8 w-auto py-0" aria-label="整理记录" value={run.id} onChange={(e) => onPick(Number(e.target.value))}>
-        {runs.map((r) => <option key={r.id} value={r.id}>#{r.id} · {r.base_version} · {relTime(r.started_at)} · {RUN_STATUS[r.status]?.label ?? r.status}</option>)}
+        {runs.map((r) => <option key={r.id} value={r.id}>#{r.id} · {r.base_version} · {relTime(r.started_at)}{r.trigger === "auto" ? " · 自动" : ""} · {RUN_STATUS[r.status]?.label ?? r.status}</option>)}
       </select>
       : <span className="text-muted"><span className="font-mono">#{run.id}</span> · {run.base_version} · {relTime(run.started_at)}</span>}
     <span className={cx("pill", st.pill)}>{st.label}</span>
+    {run.trigger === "auto" && <span className="pill pill-gray">自动</span>}
     {!ACTIVE.has(run.status) && <span className="tabular-nums text-muted" title={full}>
       {c.total} 条标注 · 归因 {c.attributed} · 反馈 {c.feedback_proposals} · 示范 {c.example_proposals}
     </span>}
@@ -249,7 +250,7 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
       </button>
     </div>
     {!loaded ? <Spinner />
-      : !items.length ? <p className="text-[13px] text-muted">暂无提议，生成提议后出现在这里</p>
+      : !items.length ? <p className="text-[13px] text-muted">暂无提议</p>
       : <>
         {pending.length ? <ul className="flex flex-col gap-3">
           {pending.map((p) => <ProposalCard key={p.id} p={p} {...rowProps} />)}

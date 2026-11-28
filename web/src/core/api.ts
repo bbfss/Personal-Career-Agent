@@ -8,6 +8,7 @@ import type {
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
   SkillSummary, ToolDef, ToolResult, WikiDoc, WikiEntry, WikiHit,
   BossAlert, ProposalAcceptAll, ProposalCategory, Proposal, ProposalStatus, ProposalRun, ProposalRunDetail, ProposalSettings, ProposalSettingsPatch,
+  ImportBatch, ImportBatchDetail, ImportBatchDeleteResult,
 } from "./types";
 
 // ---------------------------------------------------------------- 服务器地址
@@ -165,6 +166,17 @@ export const api = {
     req<Persona>("PUT", `/api/personas/${enc(id)}/versions/${enc(version)}`, body),
   newPersonaVersion: (id: string, fromVersion?: string) => req<Persona>("POST", `/api/personas/${enc(id)}/versions`, fromVersion ? { from_version: fromVersion } : {}),
   deletePersona: (id: string) => req<{ ok: boolean }>("DELETE", `/api/personas/${enc(id)}`),
+  personaImports: (pid: string) => req<ImportBatch[]>("GET", `/api/personas/${enc(pid)}/imports`),
+  personaImportDetail: (pid: string, batchId: string) => req<ImportBatchDetail>("GET", `/api/personas/${enc(pid)}/imports/${enc(batchId)}`),
+  uploadPersonaImports: (pid: string, files: Upload[], opts: { staff_name?: string; label?: string } = {}) => {
+    const fd = new FormData();
+    for (const f of files) fd.append("files", f as Blob);
+    if (opts.staff_name?.trim()) fd.append("staff_name", opts.staff_name.trim());
+    if (opts.label?.trim()) fd.append("label", opts.label.trim());
+    return req<ImportBatch>("POST", `/api/personas/${enc(pid)}/imports`, fd);
+  },
+  deletePersonaImport: (pid: string, batchId: string) =>
+    req<ImportBatchDeleteResult>("DELETE", `/api/personas/${enc(pid)}/imports/${enc(batchId)}`),
   embeddings: () => req<EmbeddingService[]>("GET", "/api/embeddings"),
   createEmbedding: (body: EmbeddingCreate) => req<EmbeddingService>("POST", "/api/embeddings", body),
   patchEmbedding: (id: string, body: EmbeddingPatch) => req<EmbeddingService>("PATCH", `/api/embeddings/${enc(id)}`, body),
