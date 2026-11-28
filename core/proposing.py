@@ -13,6 +13,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import os
 import re
 import threading
 import time
@@ -2253,6 +2255,118 @@ def run_proposals(
         config=config,
     )
     return execute_proposal_run(store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, label_fn=label_fn, target=resolved_target, now=now)
+
+
+class AutoProposer:
+    """按人格合并学习更新，串行运行提议任务。"""
+
+    def __init__(self, store: Store, ws: Workspace, *, config: dict[str, Any] | None = None):
+        self.store = store
+        self.ws = ws
+        self.config = config
+        self.enabled = os.getenv("PCA_AUTO_PROPOSE", "true").strip().lower() not in {"0", "false", "off", "no"}
+        try:
+            debounce = float(os.getenv("PCA_AUTO_PROPOSE_DEBOUNCE", "3"))
+        except ValueError:
+            debounce = 3.0
+        self.debounce = max(0.0, debounce) if math.isfinite(debounce) else 3.0
+        self._lock = threading.Lock()
+        self._timers: dict[str, threading.Timer] = {}
+        self._running: dict[str, threading.Thread] = {}
+        self._dirty: set[str] = set()
+        self._closed = False
+
+    def _schedule(self, persona_id: str, delay: float) -> None:
+        old = self._timers.pop(persona_id, None)
+        if old is not None:
+            old.cancel()
+        timer = threading.Timer(delay, self._work, args=(persona_id,))
+        timer.daemon = True
+        self._timers[persona_id] = timer
+        timer.start()
+
+    def notify(self, persona_id: str | None) -> bool:
+        with self._lock:
+            if not self.enabled or self._closed or not persona_id:
+                return False
+            if persona_id in self._running:
+                self._dirty.add(persona_id)
+            elif self.store.has_active_proposal_run(persona_id):
+                self._dirty.add(persona_id)
+                # CLI runs can share the DB and have no HTTP completion callback.
+                if persona_id not in self._timers:
+                    self._schedule(persona_id, max(self.debounce, 0.2))
+            else:
+                self._schedule(persona_id, self.debounce)
+            return True
+
+    def cancel_pending(self, persona_id: str) -> None:
+        with self._lock:
+            timer = self._timers.pop(persona_id, None)
+            if timer is not None:
+                timer.cancel()
+
+    def on_external_run_finished(self, persona_id: str) -> None:
+        with self._lock:
+            if self._closed or persona_id in self._running or persona_id not in self._dirty:
+                return
+            self._dirty.discard(persona_id)
+            if self.store.has_pending_annotations(persona_id):
+                self._schedule(persona_id, self.debounce)
+
+    def is_running(self, persona_id: str) -> bool:
+        with self._lock:
+            return persona_id in self._running or self.store.has_active_proposal_run(persona_id)
+
+    def close(self, wait: bool = False) -> None:
+        with self._lock:
+            self._closed = True
+            for timer in self._timers.values():
+                timer.cancel()
+            self._timers.clear()
+            self._dirty.clear()
+            workers = list(self._running.values())
+        if wait:
+            for worker in workers:
+                if worker is not threading.current_thread():
+                    worker.join()
+
+    def _work(self, persona_id: str) -> None:
+        worker = threading.current_thread()
+        with self._lock:
+            if self._closed or self._timers.get(persona_id) is not worker:
+                return
+            del self._timers[persona_id]
+            self._running[persona_id] = worker
+            self._dirty.discard(persona_id)
+
+        while True:
+            busy = self._run_once(persona_id)
+            with self._lock:
+                dirty = persona_id in self._dirty
+                self._dirty.discard(persona_id)
+                if not self._closed and dirty and not busy:
+                    continue
+                del self._running[persona_id]
+                if busy and not self._closed:
+                    self._dirty.add(persona_id)
+                    self._schedule(persona_id, max(self.debounce, 0.2))
+                return
+
+    def _run_once(self, persona_id: str) -> bool:
+        """返回是否被另一运行占用，需要延迟重试。"""
+        try:
+            if not self.store.has_pending_annotations(persona_id):
+                return False
+            run, target = start_proposal_run(self.store, self.ws, persona_id, trigger="auto", config=self.config)
+            execute_proposal_run(self.store, self.ws, run["id"], target=target)
+        except ProposalBusyError:
+            return True
+        except (ProposalModelUnavailableError, ProposalNotFoundError, ProposalValidationError) as exc:
+            log.debug("跳过自动提议（persona_id=%s）：%s", persona_id, exc)
+        except Exception:
+            log.warning("自动提议失败（persona_id=%s）", persona_id, exc_info=True)
+        return False
 
 
 # ---- 提议审阅操作：接受 / 忽略 / 单条精准撤回 / 一键全部接受 ----

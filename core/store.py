@@ -11,6 +11,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -32,8 +33,23 @@ CREATE TABLE IF NOT EXISTS conversations (
   agent_id           TEXT,                       -- 负责的 AI 员工（workspace/agents/<id>）；NULL = default 员工
   prompt_baselines   TEXT,                       -- JSON：{key: frozen_snapshot}，供静态头基线与增量更新复用
   compacted_summary  TEXT,                       -- 长会话锚定式滚动压缩摘要（供 messages[1] 注入）
-  compacted_until_id INTEGER NOT NULL DEFAULT 0  -- 已纳入压缩摘要的最后一条消息 id
+  compacted_until_id INTEGER NOT NULL DEFAULT 0, -- 已纳入压缩摘要的最后一条消息 id
+  source             TEXT NOT NULL DEFAULT 'live',
+  import_batch_id    TEXT,
+  display_name       TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS import_batches (
+  id                 TEXT PRIMARY KEY,
+  persona_id         TEXT NOT NULL,
+  label              TEXT NOT NULL,
+  staff_name         TEXT NOT NULL DEFAULT '',
+  file_names         TEXT NOT NULL DEFAULT '[]',
+  conversation_count INTEGER NOT NULL DEFAULT 0,
+  message_count      INTEGER NOT NULL DEFAULT 0,
+  reply_count        INTEGER NOT NULL DEFAULT 0,
+  created_at         REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_import_batches_persona ON import_batches(persona_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id  TEXT NOT NULL,
@@ -98,7 +114,7 @@ CREATE TABLE IF NOT EXISTS proposal_runs (
   persona_id TEXT NOT NULL,
   base_version TEXT NOT NULL,
   status TEXT NOT NULL,      -- queued|attributing|merging|done|no_change|failed
-  trigger TEXT NOT NULL,     -- manual | nightly
+  trigger TEXT NOT NULL,     -- manual | auto | nightly
   annotation_ids TEXT NOT NULL DEFAULT '[]',
   counts TEXT NOT NULL DEFAULT '{}',
   provider TEXT,
@@ -178,6 +194,7 @@ class Store:
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
+        self._importing = False
         self._subscribers: list[Callable[[dict], None]] = []
         self._control_versions: dict[str, int] = {}
         self._state_versions: dict[str, int] = {}
@@ -221,6 +238,16 @@ class Store:
                 self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_summary TEXT")
             if "compacted_until_id" not in cols:
                 self._db.execute("ALTER TABLE conversations ADD COLUMN compacted_until_id INTEGER NOT NULL DEFAULT 0")
+            if "source" not in cols:
+                self._db.execute("ALTER TABLE conversations ADD COLUMN source TEXT NOT NULL DEFAULT 'live'")
+            if "import_batch_id" not in cols:
+                self._db.execute("ALTER TABLE conversations ADD COLUMN import_batch_id TEXT")
+            if "display_name" not in cols:
+                self._db.execute("ALTER TABLE conversations ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_conversations_import_batch "
+                "ON conversations(import_batch_id) WHERE import_batch_id IS NOT NULL"
+            )
 
             ann_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(annotations)")}
             if "tool_feedback" not in ann_cols:
@@ -370,19 +397,139 @@ class Store:
             row = self._db.execute("SELECT * FROM conversations WHERE contact_id=?", (contact_id,)).fetchone()
         return dict(row) if row else None
 
-    def conversations(self, status: str | None = None) -> list[dict]:
+    def conversations(self, status: str | None = None, *, source: str | None = "live") -> list[dict]:
         """会话列表，附最后一条消息，按更新时间倒序。"""
         sql = ("SELECT c.contact_id, c.channel, c.channel_account_id, c.status, c.unread, c.agent_id, "
+               "c.source, c.import_batch_id, c.display_name, "
                "COALESCE(m.created_at, c.updated_at) AS updated_at, "
                "m.text AS last_text, m.role AS last_role, m.kind AS last_kind FROM conversations c "
                "LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages "
                "WHERE contact_id=c.contact_id AND kind != 'event')")
-        args: tuple = ()
+        filters, args = [], []
         if status:
-            sql += " WHERE c.status=?"
-            args = (status,)
+            filters.append("c.status=?")
+            args.append(status)
+        if source is not None:
+            filters.append("c.source=?")
+            args.append(source)
+        if filters:
+            sql += " WHERE " + " AND ".join(filters)
         with self._lock:
             return [dict(r) for r in self._db.execute(sql + " ORDER BY updated_at DESC", args)]
+
+    # ---- 历史导入 ----
+    @contextmanager
+    def import_transaction(self):
+        """整批提交，避免提议任务读取尚未导完的标注。"""
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            self._importing = True
+            try:
+                yield
+            finally:
+                self._importing = False
+
+    def _commit_unless_importing(self) -> None:
+        if not self._importing:
+            self._db.commit()
+
+    def create_import_batch(self, batch_id: str, persona_id: str, label: str, *,
+                            staff_name: str, file_names: list[str]) -> None:
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO import_batches(id, persona_id, label, staff_name, file_names, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (batch_id, persona_id, label, staff_name, json.dumps(file_names, ensure_ascii=False), time.time()),
+            )
+            self._commit_unless_importing()
+
+    def update_import_batch_counts(self, batch_id: str, conversation_count: int,
+                                   message_count: int, reply_count: int) -> None:
+        with self._lock:
+            self._db.execute(
+                "UPDATE import_batches SET conversation_count=?, message_count=?, reply_count=? WHERE id=?",
+                (conversation_count, message_count, reply_count, batch_id),
+            )
+            self._commit_unless_importing()
+
+    def create_imported_conversation(self, contact_id: str, *, batch_id: str,
+                                     display_name: str, created_at: float) -> None:
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO conversations(contact_id, channel, status, unread, agent_id,
+                                             source, import_batch_id, display_name, updated_at)
+                   VALUES (?, 'import', 'resolved', 0, NULL, 'import', ?, ?, ?)""",
+                (contact_id, batch_id, display_name, created_at),
+            )
+            self._commit_unless_importing()
+
+    def _import_batches(self, *, persona_id: str | None, batch_id: str | None = None) -> list[dict]:
+        filters, args = [], []
+        for field, value in (("persona_id", persona_id), ("id", batch_id)):
+            if value is not None:
+                filters.append(f"b.{field}=?")
+                args.append(value)
+        where = "WHERE " + " AND ".join(filters) if filters else ""
+        with self._lock:
+            rows = self._db.execute(
+                f"""SELECT b.*, COUNT(a.id) AS live_reply_count,
+                          COUNT(CASE WHEN a.proposal_status='pending' THEN 1 END) AS pending_count,
+                          COUNT(CASE WHEN a.proposal_status='proposed' THEN 1 END) AS proposed_count,
+                          COUNT(CASE WHEN a.proposal_status NOT IN ('pending','leased','proposed')
+                                     THEN 1 END) AS processed_count
+                   FROM import_batches b
+                   LEFT JOIN conversations c ON c.import_batch_id=b.id AND c.source='import'
+                   LEFT JOIN annotations a ON a.contact_id=c.contact_id AND a.source='human_reply'
+                                          AND a.deleted_at IS NULL
+                   {where}
+                   GROUP BY b.id ORDER BY b.created_at DESC, b.id DESC""",
+                args,
+            ).fetchall()
+            running = bool(rows) and self.has_active_proposal_run(rows[0]["persona_id"])
+            batches = []
+            for row in rows:
+                batch = dict(row)
+                batch["file_names"] = json.loads(batch["file_names"])
+                batch["reply_count"] = batch.pop("live_reply_count")
+                batch["running"] = running
+                batches.append(batch)
+            return batches
+
+    def get_import_batch(self, batch_id: str, persona_id: str | None = None) -> dict | None:
+        batches = self._import_batches(persona_id=persona_id, batch_id=batch_id)
+        return batches[0] if batches else None
+
+    def list_import_batches(self, persona_id: str) -> list[dict]:
+        return self._import_batches(persona_id=persona_id)
+
+    def import_batch_conversations(self, batch_id: str) -> list[dict]:
+        with self._lock:
+            return [dict(row) for row in self._db.execute(
+                "SELECT * FROM conversations WHERE import_batch_id=? AND source='import' ORDER BY rowid",
+                (batch_id,),
+            )]
+
+    def delete_import_batch(self, batch_id: str, *, persona_id: str | None = None) -> dict | None:
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if self.get_import_batch(batch_id, persona_id) is None:
+                return None
+            contacts = "SELECT contact_id FROM conversations WHERE import_batch_id=? AND source='import'"
+            deleted = self._db.execute(
+                f"""DELETE FROM annotations WHERE contact_id IN ({contacts})
+                    AND proposal_status='pending' AND proposal_run_id IS NULL""",
+                (batch_id,),
+            ).rowcount
+            kept = self._db.execute(
+                f"SELECT COUNT(*) FROM annotations WHERE contact_id IN ({contacts})", (batch_id,)
+            ).fetchone()[0]
+            self._db.execute(f"DELETE FROM messages WHERE contact_id IN ({contacts})", (batch_id,))
+            conversations = self._db.execute(
+                "DELETE FROM conversations WHERE import_batch_id=? AND source='import'", (batch_id,)
+            ).rowcount
+            self._db.execute("DELETE FROM import_batches WHERE id=?", (batch_id,))
+            return {"id": batch_id, "deleted_conversations": conversations,
+                    "deleted_pending_annotations": deleted, "kept_annotations": kept}
 
     def turn_version(self, contact_id: str) -> int:
         with self._lock:
@@ -749,7 +896,7 @@ class Store:
 
     def reassign(self, old_agent_id: str | None, new_agent_id: str) -> int:
         """old_agent_id 名下全部会话改派给 new_agent_id；old 为 None 时处理未分配的会话。"""
-        cond = "agent_id IS NULL" if old_agent_id is None else "agent_id=?"
+        cond = "source='live' AND " + ("agent_id IS NULL" if old_agent_id is None else "agent_id=?")
         args = () if old_agent_id is None else (old_agent_id,)
         with self._lock:
             ids = [r[0] for r in self._db.execute(f"SELECT contact_id FROM conversations WHERE {cond}", args)]
@@ -764,7 +911,7 @@ class Store:
         """各员工负责的会话数。"""
         with self._lock:
             return {r[0]: r[1] for r in self._db.execute(
-                "SELECT agent_id, COUNT(*) FROM conversations GROUP BY agent_id")}
+                "SELECT agent_id, COUNT(*) FROM conversations WHERE source='live' GROUP BY agent_id")}
 
     def mark_read(self, contact_id: str, through_id: int) -> None:
         with self._lock:
@@ -782,24 +929,27 @@ class Store:
 
     # ---- 消息 ----
     def add_message(self, contact_id: str, role: str, text: str = "", kind: str = "text",
-                    meta: dict[str, Any] | None = None, *, turn_version: int | None = None) -> dict:
+                    meta: dict[str, Any] | None = None, *, turn_version: int | None = None,
+                    created_at: float | None = None, publish: bool = True) -> dict:
         with self._lock:
             if turn_version is not None and self.turn_version(contact_id) != turn_version:
                 return {}
-            self.ensure_conversation(contact_id)
-            now = time.time()
+            conv = self.ensure_conversation(contact_id)
+            now = time.time() if created_at is None else created_at
+            live_customer = role == "customer" and conv["source"] == "live" and kind != "event"
             cur = self._db.execute(
                 "INSERT INTO messages(contact_id, role, kind, text, meta, created_at) VALUES (?,?,?,?,?,?)",
                 (contact_id, role, kind, text, json.dumps(meta or {}, ensure_ascii=False), now))
             if kind != "event":
                 self._db.execute(
                     "UPDATE conversations SET updated_at=?, unread=unread+? WHERE contact_id=?",
-                    (now, 1 if role == "customer" else 0, contact_id))
-            self._db.commit()
-            if role == "customer" and kind != "event":
+                    (now, int(live_customer and publish), contact_id))
+            self._commit_unless_importing()
+            if live_customer:
                 self._invalidate_turn(contact_id, control=False)
             msg = self._row(self._db.execute("SELECT * FROM messages WHERE id=?", (cur.lastrowid,)).fetchone())
-            self.publish({"type": "message", "message": msg, "unread": self.conversation(contact_id)["unread"]})
+            if publish:
+                self.publish({"type": "message", "message": msg, "unread": self.conversation(contact_id)["unread"]})
         return msg
 
     def messages(self, contact_id: str, limit: int = 200, before_id: int | None = None,
@@ -873,13 +1023,16 @@ class Store:
         terms = [t for t in query.split() if t]
         if not terms:
             return []
-        sql = "SELECT * FROM messages WHERE kind='text'" + "".join(" AND text LIKE ?" for _ in terms)
+        sql = "SELECT m.* FROM messages m"
+        if contact_id is None:
+            sql += " JOIN conversations c ON c.contact_id=m.contact_id AND c.source='live'"
+        sql += " WHERE m.kind='text'" + "".join(" AND m.text LIKE ?" for _ in terms)
         args: list[Any] = [f"%{t}%" for t in terms]
-        if contact_id:
-            sql += " AND contact_id=?"
+        if contact_id is not None:
+            sql += " AND m.contact_id=?"
             args.append(contact_id)
         with self._lock:
-            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+            rows = self._db.execute(sql + " ORDER BY m.id DESC LIMIT ?", (*args, limit)).fetchall()
         return [self._row(r) for r in rows]
 
     # ---- 转人工 ----
@@ -1008,7 +1161,7 @@ class Store:
                         new_rev, now, existing["id"],
                     ),
                 )
-                self._db.commit()
+                self._commit_unless_importing()
                 row = self._db.execute("SELECT * FROM annotations WHERE id=?", (existing["id"],)).fetchone()
                 return self._annotation_row(row)
 
@@ -1030,7 +1183,7 @@ class Store:
                     data.get("lora"), data.get("prompt_sha"), now, now,
                 ),
             )
-            self._db.commit()
+            self._commit_unless_importing()
             row = self._db.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
             return self._annotation_row(row)
 
@@ -1549,6 +1702,14 @@ class Store:
                 (persona_id,),
             ).fetchone()
         return row is not None
+
+    def has_pending_annotations(self, persona_id: str) -> bool:
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM annotations WHERE persona_id=? AND proposal_status='pending' "
+                "AND deleted_at IS NULL LIMIT 1",
+                (persona_id,),
+            ).fetchone() is not None
 
     def lease_pending_annotations(self, persona_id: str, run_id: int) -> list[dict]:
         with self._lock:

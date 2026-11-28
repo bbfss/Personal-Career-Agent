@@ -4,7 +4,8 @@
 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
 secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（基准气泡间隔秒，默认 0.8，实际按字数与随机抖动发送；设 0 关闭）、
 PCA_INBOUND_DEBOUNCE（入站防抖合并窗口秒，默认 3.0；设 0 关闭）、PCA_INBOUND_MAX_WAIT（入站合并最长等待秒，默认 10.0）、
-PCA_WEB_DIST（前端构建目录，默认 web/dist）。
+PCA_WEB_DIST（前端构建目录，默认 web/dist）、PCA_AUTO_PROPOSE（默认启用）、
+PCA_AUTO_PROPOSE_DEBOUNCE（自动提议防抖秒数，默认 3.0）。
 AI 员工见 core/agent_registry.py，模型服务见 core/llm.py。
 """
 
@@ -32,11 +33,13 @@ from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ValidationError, model_validator
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 
-from . import agent_loop, annotations, llm, proposing
+from . import agent_loop, annotations, history_import, llm, proposing
 from .channels_adapter import (
     ChannelConflict,
     ChannelDeliveryError,
@@ -244,6 +247,17 @@ class AnnotationPatchBody(BaseModel):
     revision: int | None = None
 
 
+class HistoryFileBody(BaseModel):
+    filename: str
+    content: str
+
+
+class HistoryImportBody(BaseModel):
+    label: str = ""
+    staff_name: str = ""
+    files: list[HistoryFileBody]
+
+
 class ProposalSettingsBody(BaseModel):
     provider: str | None = None
     model: str | None = None
@@ -381,6 +395,7 @@ def create_app() -> FastAPI:
         plugins=None,
         channels=None,
         debouncer=None,
+        auto_proposer=None,
     )
     assignment_lock = threading.Lock()
     contact_creation_lock = threading.Lock()
@@ -428,6 +443,7 @@ def create_app() -> FastAPI:
             debounce=S.config["inbound_debounce"],
             max_wait=S.config["inbound_max_wait"],
         )
+        S.auto_proposer = proposing.AutoProposer(S.store, S.ws, config=S.config)
         try:
             await run_in_threadpool(S.plugins.start)
             await run_in_threadpool(S.channels.start)
@@ -436,6 +452,7 @@ def create_app() -> FastAPI:
                   f"AI 员工 {len(S.staff.list())} 个；模型服务 {'可用' if S.models.any_usable() else '未配置'}")
             yield
         finally:
+            S.auto_proposer.close()
             if S.debouncer is not None:
                 S.debouncer.close()
             if S.channels is not None:
@@ -467,6 +484,12 @@ def create_app() -> FastAPI:
         )
         return ToolContext(workspace=S.ws, store=S.store, channels=channels,
                            contact_id=contact_id, actor=actor, config=S.config, plugins=S.plugins)
+
+    def schedule_auto_propose(persona_id: str | None) -> None:
+        S.auto_proposer.notify(persona_id)
+
+    def is_imported(cid: str) -> bool:
+        return (S.store.conversation(cid) or {}).get("source") == "import"
 
     def get_doc(cid: str) -> Doc:
         try:
@@ -790,6 +813,8 @@ def create_app() -> FastAPI:
     @app.get("/api/contacts/{cid}/messages")
     def get_messages(cid: str, limit: int = Query(200, ge=1, le=1000), before_id: int | None = None,
                      after_id: int | None = None):
+        if is_imported(cid):
+            raise HTTPException(404, f"骑手不存在：{cid}")
         if before_id is not None and after_id is not None:
             raise HTTPException(422, "只能指定一个消息游标")
         msgs = S.store.messages(cid, limit=limit, before_id=before_id, after_id=after_id)
@@ -799,6 +824,8 @@ def create_app() -> FastAPI:
 
     @app.post("/api/contacts/{cid}/read", status_code=204)
     def mark_read(cid: str, body: ReadBody):
+        if is_imported(cid):
+            raise HTTPException(404, f"骑手不存在：{cid}")
         S.store.mark_read(cid, body.through_id)
 
     @app.post("/api/contacts/{cid}/messages")
@@ -858,6 +885,7 @@ def create_app() -> FastAPI:
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+                    schedule_auto_propose(ann.get("persona_id"))
             except Exception:
                 logging.getLogger(__name__).warning("记录草稿改写标注失败（contact_id=%s）", cid, exc_info=True)
             rem = S.store.active_draft(cid)
@@ -869,7 +897,7 @@ def create_app() -> FastAPI:
             })
         else:  # 人工亲自打字发出的回复：记为学习材料
             try:
-                owner = S.staff.get(S.store.conversation(cid).get("agent_id")) or {}
+                owner = S.staff.resolve(S.store.conversation(cid).get("agent_id"))
                 ann = annotations.record_human_reply(
                     S.store, S.ws, cid, sent,
                     staff_meta={"agent_id": owner.get("id"), "persona_id": owner.get("persona_id"),
@@ -878,6 +906,7 @@ def create_app() -> FastAPI:
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+                    schedule_auto_propose(ann.get("persona_id"))
             except Exception:
                 logging.getLogger(__name__).warning("记录人工回复学习样本失败（contact_id=%s）", cid, exc_info=True)
         return sent
@@ -983,6 +1012,8 @@ def create_app() -> FastAPI:
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
         cid = body.contact_id
+        if cid and is_imported(cid):
+            raise HTTPException(409, "导入的历史对话为只读，不能写入新消息")
         with contact_creation_lock:
             if cid:
                 try:
@@ -1274,6 +1305,7 @@ def create_app() -> FastAPI:
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+                    schedule_auto_propose(ann.get("persona_id"))
             except Exception:
                 logging.getLogger(__name__).warning("记录人机交互审批标注失败（contact_id=%s）", cid, exc_info=True)
 
@@ -1377,6 +1409,7 @@ def create_app() -> FastAPI:
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+                    schedule_auto_propose(ann.get("persona_id"))
             except Exception:
                 logging.getLogger(__name__).warning("记录草稿丢弃批注失败（contact_id=%s）", cid, exc_info=True)
         S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
@@ -1410,6 +1443,8 @@ def create_app() -> FastAPI:
         except annotations.AnnotationValidationError as e:
             raise HTTPException(422, str(e)) from None
         S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+        if ann is not None and ann.get("proposal_status") == "pending":
+            schedule_auto_propose(ann.get("persona_id"))
         return ann
 
     @app.patch("/api/annotations/{aid}")
@@ -1432,6 +1467,8 @@ def create_app() -> FastAPI:
         except annotations.AnnotationValidationError as e:
             raise HTTPException(422, str(e)) from None
         S.store.publish({"type": "annotation", "contact_id": ann["contact_id"], "annotation": ann})
+        if ann is not None and ann.get("proposal_status") == "pending":
+            schedule_auto_propose(ann.get("persona_id"))
         return ann
 
     @app.delete("/api/annotations/{aid}", status_code=204)
@@ -1646,6 +1683,72 @@ def create_app() -> FastAPI:
         return {"ok": True}
 
     # ---- 提议归因引擎与 Boss Bot 错误汇报 ----
+    @app.post("/api/personas/{pid}/imports", status_code=201)
+    async def upload_history(pid: str, request: Request):
+        persona = get_persona_or_404(pid)
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        try:
+            if content_type == "multipart/form-data":
+                async with request.form() as form:
+                    files = []
+                    for field, item in form.multi_items():
+                        if field in ("files", "file"):
+                            if not isinstance(item, UploadFile) or not item.filename:
+                                raise history_import.HistoryImportValidationError("请在 files 或 file 字段上传文件")
+                            files.append((item.filename, await item.read()))
+                    label = form.get("label", "")
+                    staff_name = form.get("staff_name", "")
+                    if not isinstance(label, str) or not isinstance(staff_name, str):
+                        raise history_import.HistoryImportValidationError("批次名称和员工姓名必须是文本")
+            elif content_type == "application/json":
+                body = HistoryImportBody.model_validate(await request.json())
+                label, staff_name = body.label, body.staff_name
+                files = [(item.filename, item.content.encode("utf-8")) for item in body.files]
+            else:
+                raise history_import.HistoryImportValidationError("请使用表单上传文件或提交 JSON")
+            batch = await run_in_threadpool(
+                history_import.import_history, S.store, S.ws, pid, persona["version"], files,
+                label=label, staff_name=staff_name, config=S.config,
+            )
+        except history_import.HistoryImportValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        except (ValidationError, ValueError, StarletteHTTPException):
+            raise HTTPException(422, "上传内容无效，请检查文件名、文件内容和表单字段") from None
+        if batch["reply_count"] > 0:
+            schedule_auto_propose(pid)
+        return batch
+
+    @app.get("/api/personas/{pid}/imports")
+    def list_history_imports(pid: str):
+        get_persona_or_404(pid)
+        batches = S.store.list_import_batches(pid)
+        running = S.auto_proposer.is_running(pid)
+        for batch in batches:
+            batch["running"] = running
+        return batches
+
+    @app.get("/api/personas/{pid}/imports/{batch_id}")
+    def get_history_import(pid: str, batch_id: str):
+        get_persona_or_404(pid)
+        batch = S.store.get_import_batch(batch_id, pid)
+        if batch is None:
+            raise HTTPException(404, "导入批次不存在")
+        batch["running"] = S.auto_proposer.is_running(pid)
+        batch["conversations"] = [
+            history_import.batch_conversation_detail(S.store, conv)
+            for conv in S.store.import_batch_conversations(batch_id)
+        ]
+        return batch
+
+    @app.delete("/api/personas/{pid}/imports/{batch_id}")
+    def delete_history_import(pid: str, batch_id: str):
+        get_persona_or_404(pid)
+        summary = S.store.delete_import_batch(batch_id, persona_id=pid)
+        if summary is None:
+            raise HTTPException(404, "导入批次不存在")
+        S.store.publish({"type": "import_batch", "persona_id": pid, "batch_id": batch_id, "deleted": True})
+        return {"ok": True, **summary}
+
     def proposal_settings_store() -> proposing.ProposalSettings:
         return proposing.ProposalSettings(S.ws.root, S.config.get("secrets_path"))
 
@@ -1663,6 +1766,7 @@ def create_app() -> FastAPI:
     @app.post("/api/personas/{pid}/propose")
     def trigger_persona_proposal(pid: str, body: ProposalRunBody | None = None):
         req = body or ProposalRunBody()
+        S.auto_proposer.cancel_pending(pid)
         try:
             run, target = proposing.start_proposal_run(
                 S.store,
@@ -1681,15 +1785,19 @@ def create_app() -> FastAPI:
         except proposing.ProposalModelUnavailableError as e:
             raise HTTPException(503, str(e)) from None
 
-        if req.sync:
-            return proposing.execute_proposal_run(S.store, S.ws, run["id"], target=target)
+        auto_proposer = S.auto_proposer
+        store, ws = S.store, S.ws
 
-        threading.Thread(
-            target=proposing.execute_proposal_run,
-            args=(S.store, S.ws, run["id"]),
-            kwargs={"target": target},
-            daemon=True,
-        ).start()
+        def execute():
+            try:
+                return proposing.execute_proposal_run(store, ws, run["id"], target=target)
+            finally:
+                auto_proposer.on_external_run_finished(pid)
+
+        if req.sync:
+            return execute()
+
+        threading.Thread(target=execute, daemon=True).start()
         return JSONResponse(run, status_code=202)
 
     @app.get("/api/proposals/runs")
@@ -1995,10 +2103,12 @@ def create_app() -> FastAPI:
 
     @app.post("/api/tools/{name}")
     def run_tool(name: str, body: ToolCallBody):
+        target_cid = body.arguments.get("contact_id") or body.contact_id
+        if isinstance(target_cid, str) and is_imported(target_cid):
+            raise HTTPException(404, f"骑手不存在：{target_cid}")
         try:
             res = call_tool(ctx("human", body.contact_id), name, body.arguments)
             if res.get("ok") and name in ("handoff_human", "send_message"):
-                target_cid = (body.arguments or {}).get("contact_id") or body.contact_id
                 if target_cid:
                     cancel_debounce(str(target_cid))
             return res

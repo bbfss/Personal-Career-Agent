@@ -96,6 +96,8 @@ def target_of(ctx: ToolContext, staff: dict[str, Any]) -> llm.Target:
 
 
 def can_auto_reply(ctx: ToolContext, contact_id: str) -> bool:
+    if (ctx.store.conversation(contact_id) or {}).get("source") == "import":
+        return False
     staff = staff_of(ctx, contact_id)
     return staff["enabled"] and target_of(ctx, staff).usable
 
@@ -851,6 +853,8 @@ def _prepare_turn(
 
 def run_turn(ctx: ToolContext, contact_id: str, force: bool = False, *, mode: str | None = None) -> dict:
     """让 AI 执行一轮完整流程（自动发送或草稿模式）。同一骑手正在运行中时，新请求排队合并为再跑一轮。"""
+    if (ctx.store.conversation(contact_id) or {}).get("source") == "import":
+        return {"ok": True, "skipped": "import"}
     key = (ctx.store, contact_id)
     def publish(active: bool):
         ctx.store.publish({"type": "agent_turn", "contact_id": contact_id, "active": active})
@@ -882,6 +886,8 @@ def run_turn(ctx: ToolContext, contact_id: str, force: bool = False, *, mode: st
 def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | None = None) -> dict:
     ctx = replace(ctx, contact_id=contact_id, actor="agent", turn_version=ctx.store.turn_version(contact_id))
     conv = ctx.store.ensure_conversation(contact_id)
+    if conv.get("source") == "import":
+        return {"ok": True, "skipped": "import"}
     if not force and conv["status"] in ("human", "resolved"):
         return {"ok": True, "skipped": conv["status"]}
     effective_mode = mode or ("draft" if conv["status"] == "draft" else "bot")
