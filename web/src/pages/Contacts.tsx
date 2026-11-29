@@ -1,5 +1,5 @@
 // 客户档案页：动态字段总表、筛选与右侧详情；通用设置页
-import { lazy, Suspense, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronRight, ListFilter, Plus, Search, TableProperties, Users, X } from "lucide-react";
 import {
   createTargetState, DeviceContext, envApiBase, errText, filterValues, formatValue, isEmptyValue, localBase, matchesFilters, platform, probeHealth,
@@ -9,12 +9,12 @@ import {
   type AgentSummary, type CloseBehavior, type Contact, type DeviceConn, type DeviceKey, type FieldFilters, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
 import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
-import { Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, go, href, Modal, relTime, Spinner, Switch, toast, useMedia } from "../ui";
+import { Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, go, href, Modal, Optional, relTime, Spinner, Switch, toast, useMedia } from "../ui";
 import { NewContactModal } from "./Inbox";
 import Profile, { convStatus, optionTone, Pill, resolveAgent, type Tone } from "./Profile";
 
-// 云端托管构建在编译期剔除开发进度入口
-const ProgressSettingsSection = import.meta.env.VITE_PCA_HOSTED === "1" ? null : lazy(() => import("./Progress").then((m) => ({ default: m.ProgressSettingsSection })));
+// 开发进度入口按需懒加载：托管构建下随工作台一起受认证门与私有资源鉴权保护
+const ProgressSettingsSection = lazy(() => import("./Progress").then((m) => ({ default: m.ProgressSettingsSection })));
 
 // ---------------------------------------------------------------- 总表数据
 
@@ -621,7 +621,7 @@ export function Settings() {
         {!platform().managedHost && <ServerAddress />}
         <CloseBehaviorSettings />
         <AppearanceSettings />
-        {ProgressSettingsSection && <Suspense fallback={null}><ProgressSettingsSection /></Suspense>}
+        <Optional><ProgressSettingsSection /></Optional>
         <section>
           <h2>健康状态</h2>
           <dl className="divide-y divide-line">
