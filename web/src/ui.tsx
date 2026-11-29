@@ -1,5 +1,6 @@
 // 共享的小组件与工具函数
 import {
+  Component,
   lazy,
   memo,
   Suspense,
@@ -1408,6 +1409,17 @@ export function toast(text: string, tone: Toast["tone"] = "info") {
     toastSubs.forEach((f) => f(toasts));
   }, tone === "error" ? 5000 : 2500);
 }
+/** 可选懒加载入口边界：自带静默 Suspense 与错误隔离，分块 404/401 失效时仅隐藏自身，不拖垮侧栏或设置页 */
+export class Optional extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? null : <Suspense fallback={null}>{this.props.children}</Suspense>;
+  }
+}
+
 export function Toaster() {
   const [list, setList] = useState<Toast[]>([]);
   useEffect(() => {

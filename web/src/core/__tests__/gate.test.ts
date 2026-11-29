@@ -1,18 +1,19 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { build } from "vite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { configureAccountRuntime, getAccountState, installAccountMock, logout, refreshDirectory } from "../account";
 import { resetDevicesForTest } from "../devices";
 import Gate, {
   deriveGate, detectMode, GateErrorBoundary, GateScreen, isExpiredDeviceCodeError, type GateInput, type GateState, type Mode,
 } from "../../Gate";
+import { Optional } from "../../ui";
 import { identityError, retryEnroll, runEnrollSubmit } from "../../components/EnrollWait";
 import appSource from "../../App.tsx?raw";
 import contactsSource from "../../pages/Contacts.tsx?raw";
 import enrollSource from "../../components/EnrollWait.tsx?raw";
 import gateSource from "../../Gate.tsx?raw";
 import mainSource from "../../main.tsx?raw";
-import viteConfigSource from "../../../vite.config.ts?raw";
 
 vi.mock("react", async (original) => ({
   ...(await original<typeof import("react")>()),
@@ -319,15 +320,66 @@ describe("bundle boundaries", () => {
     expect(mainSource).not.toContain("serviceWorker");
     expect(gateSource).not.toMatch(/if\s*\(\s*hint\b[^)]*\)\s*void\s+loadApp/);
   });
-  it("hosted builds keep the lazy progress module alongside updates while preserving manifest isolation", () => {
+  it("Optional isolates lazy chunk failures so sibling settings and navigation stay usable", () => {
+    const okHtml = renderToStaticMarkup(createElement(Optional, null, createElement("span", null, "progress-entry")));
+    expect(okHtml).toContain("progress-entry");
+    expect(Optional.getDerivedStateFromError()).toEqual({ failed: true });
+    const failed = new Optional({ children: createElement("span", null, "progress-entry") });
+    failed.state = { failed: true };
+    const settingsHtml = renderToStaticMarkup(
+      createElement("div", null,
+        createElement("section", null, "外观"),
+        failed.render(),
+        createElement("section", null, "健康状态"),
+      ),
+    );
+    expect(settingsHtml).toContain("外观");
+    expect(settingsHtml).toContain("健康状态");
+    expect(settingsHtml).not.toContain("progress-entry");
+    expect(appSource).toMatch(/<Optional>\s*<ProgressNavLink\b/);
+    expect(appSource).toMatch(/<Optional>\s*<ProgressMoreDot\b/);
+    expect(appSource).toMatch(/<Optional>\s*<ProgressMenuItem\b/);
+    expect(contactsSource).toMatch(/<Optional>\s*<ProgressSettingsSection\b/);
+  });
+
+  it("hosted build emits the lazy progress chunk and screenshots as private assets outside public-manifest.json", async () => {
     expect(appSource).not.toContain("VITE_PCA_HOSTED");
     expect(contactsSource).not.toContain("VITE_PCA_HOSTED");
     expect(staticImports(appSource).some((p) => /Progress/.test(p))).toBe(false);
     expect(staticImports(contactsSource).some((p) => /Progress/.test(p))).toBe(false);
     expect(appSource).toContain("<ProgressNavLink");
     expect(appSource).toContain("<UpdateButton");
-    expect(viteConfigSource).not.toContain("pca-hosted-strip");
-    expect(viteConfigSource).not.toContain("hostedStrip");
-    expect(viteConfigSource).toContain("publicManifest()");
-  });
+
+    vi.stubEnv("VITE_PCA_HOSTED", "1");
+    try {
+      const result = await build({
+        configFile: "vite.config.ts",
+        mode: "production",
+        logLevel: "silent",
+        build: { write: false },
+      });
+      const outputs = (Array.isArray(result) ? result : "output" in result ? [result] : []).flatMap((r) => r.output);
+      const manifestAsset = outputs.find((o) => o.type === "asset" && o.fileName === "public-manifest.json");
+      expect(manifestAsset).toBeDefined();
+      const raw = manifestAsset && manifestAsset.type === "asset"
+        ? (typeof manifestAsset.source === "string" ? manifestAsset.source : new TextDecoder().decode(manifestAsset.source))
+        : "";
+      const manifest = JSON.parse(raw) as { version: number; public: string[] };
+      expect(manifest.version).toBe(1);
+      const pub = new Set(manifest.public);
+
+      const progressChunks = outputs.filter((o) => o.type === "chunk" && /^assets\/Progress-.*\.js$/.test(o.fileName));
+      const appChunks = outputs.filter((o) => o.type === "chunk" && /^assets\/App-.*\.js$/.test(o.fileName));
+      const pngAssets = outputs.filter((o) => o.type === "asset" && /^assets\/.*\.png$/.test(o.fileName));
+
+      expect(progressChunks).toHaveLength(1);
+      expect(appChunks).toHaveLength(1);
+      expect(pngAssets.length).toBeGreaterThanOrEqual(19);
+      for (const item of [...progressChunks, ...appChunks, ...pngAssets]) {
+        expect(pub.has("/" + item.fileName)).toBe(false);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
 });

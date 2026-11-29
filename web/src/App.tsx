@@ -8,7 +8,7 @@ import {
   useConn, useConnections, useConvStore, useDesktopHostState, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision, workspaceTitle,
   type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
 } from "./core";
-import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Popover, Spinner, toast, useMedia } from "./ui";
+import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Optional, Popover, Spinner, toast, useMedia } from "./ui";
 import Inbox, { NewContactModal } from "./pages/Inbox";
 import ApprovalBanner from "./components/ApprovalBanner";
 import { useEnrollState } from "./components/EnrollWait";
@@ -126,17 +126,6 @@ class Boundary extends Component<{ children: ReactNode }, { err: Error | null }>
         </button>
       </div>
     );
-  }
-}
-
-/** 导航栏内的可选懒加载入口：旧页资源失效时静默降级，不拖垮侧栏和更新按钮 */
-class Optional extends Component<{ children: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-  render() {
-    return this.state.failed ? null : this.props.children;
   }
 }
 
@@ -422,7 +411,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
       <div className="shrink-0 space-y-1.5 pt-1.5">
         <div className={cx("flex gap-0.5", collapsed && "flex-col")}>
           <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={settings} />
-          <Optional><Suspense fallback={null}><ProgressNavLink collapsed={collapsed} active={route.page === "progress"} /></Suspense></Optional>
+          <Optional><ProgressNavLink collapsed={collapsed} active={route.page === "progress"} /></Optional>
           <UpdateButton collapsed={collapsed} onOpen={onUpdates} />
           {collapsed && <button className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏"><PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} /></button>}
         </div>
@@ -476,7 +465,7 @@ function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }
         <button type="button" className={cx(tabCls(moreActive || more), "w-full")} aria-haspopup="menu" aria-expanded={more} onClick={() => setMore((v) => !v)}>
           <Ellipsis className="h-[22px] w-[22px] shrink-0" strokeWidth={moreActive ? 2.1 : 1.6} aria-hidden />
           <span className="max-w-full truncate">更多</span>
-          <Optional><Suspense fallback={null}><ProgressMoreDot /></Suspense></Optional>
+          <Optional><ProgressMoreDot /></Optional>
           <UpdateMoreDot />
         </button>
         <Popover open={more} onClose={() => setMore(false)} className="bottom-full right-0 mb-2 max-h-[75vh] w-56 overflow-y-auto">
@@ -489,7 +478,7 @@ function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }
             return <a key={page} className={cx("popover-action", active && "font-medium")} role="menuitem" tabIndex={-1} href={href(page)} aria-current={active ? "page" : undefined}
               onClick={() => setMore(false)}><Icon className="h-4 w-4 text-muted" aria-hidden />{label}</a>;
           })}
-          <Optional><Suspense fallback={null}><ProgressMenuItem active={route.page === "progress"} onClick={() => setMore(false)} /></Suspense></Optional>
+          <Optional><ProgressMenuItem active={route.page === "progress"} onClick={() => setMore(false)} /></Optional>
           <UpdateMenuItem onOpen={onUpdates} onClick={() => setMore(false)} />
         </Popover>
       </div>
