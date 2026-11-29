@@ -435,7 +435,6 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   const schema = useSchema(device);
   const conn = targetState.conn ?? getConn(device);
   const operable = targetState.canWrite;
-  const showPicker = targetState.showPicker;
   const modern = supports(conn, "client_schema_v1") === true;
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
@@ -479,18 +478,7 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   };
   return (
     <form onSubmit={submit} className="space-y-3">
-      {showPicker && <DeviceField value={device} onChange={setPickedDevice} usable={targetState.usable} selectedConn={conn} />}
-      {targetState.showTarget && !showPicker && conn && (
-        <div className="flex items-center justify-between rounded-lg bg-sunken px-3 py-2 text-[13px]">
-          <span className="text-muted">写入目标</span>
-          <span className="min-w-0 truncate font-medium text-fg">{workspaceTitle(conn)} · {conn.name}</span>
-        </div>
-      )}
-      {!operable && (
-        <p className="rounded-lg bg-warn-soft px-3 py-2 text-[13px] text-warn" role="alert">
-          {showPicker ? "所选写入目标不可写入（只读或离线），请先切换目标后再提交" : "当前工作区不可写入（只读或离线）"}
-        </p>
-      )}
+      <WriteTargetField target={targetState} onChange={setPickedDevice} />
       {operable && (ready ? shown.map((f, i) => (
         <FormRow key={`${device}:${f.name}`} label={f.label} required={f.required}>
           <FieldInput spec={f} value={valueOf(f)} onChange={(v) => setValues((s) => ({ ...s, [f.name]: v }))} autoFocus={i === 0} />
@@ -512,27 +500,53 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** 工作区未命名时只显示设备名 */
+const targetLabel = (conn: DeviceConn) => [...new Set([workspaceTitle(conn), conn.name])].join(" · ");
+
+/** 新建表单的写入目标：能改选时显示选择器，只有一台可写时直接标明，不可写时提示 */
+export function WriteTargetField({ target, onChange, disabled }: {
+  target: ReturnType<typeof resolveWriteTarget>; onChange: (device: DeviceKey) => void; disabled?: boolean;
+}) {
+  const { device, conn, usable, showPicker, showTarget, canWrite } = target;
+  return <>
+    {showPicker && <DeviceField value={device} onChange={onChange} usable={usable} selectedConn={conn} disabled={disabled} />}
+    {showTarget && !showPicker && conn && (
+      <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2 text-[13px]">
+        <span className="shrink-0 text-muted">写入目标</span>
+        <span className="min-w-0 truncate font-medium text-fg">{targetLabel(conn)}</span>
+      </div>
+    )}
+    {!canWrite && (
+      <p className="rounded-lg bg-warn-soft px-3 py-2 text-[13px] text-warn" role="alert">
+        {showPicker ? "所选写入目标不可写入（只读或离线），请先切换目标后再提交" : "当前工作区不可写入（只读或离线）"}
+      </p>
+    )}
+  </>;
+}
+
 function DeviceField({
   value,
   onChange,
   usable,
   selectedConn,
+  disabled,
 }: {
   value: DeviceKey;
   onChange: (v: DeviceKey) => void;
   usable: DeviceConn[];
   selectedConn?: DeviceConn | null;
+  disabled?: boolean;
 }) {
   const missingFromUsable = !usable.some((c) => c.key === value);
   return (
     <Field label="写入目标">
-      <select className="input" value={value} onChange={(e) => onChange(e.target.value)}>
+      <select className="input" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value)}>
         {missingFromUsable && (
           <option value={value} disabled>
-            {selectedConn ? `${workspaceTitle(selectedConn)} · ${selectedConn.name}（不可写入）` : `${value}（不可写入）`}
+            {selectedConn ? `${targetLabel(selectedConn)}（不可写入）` : `${value}（不可写入）`}
           </option>
         )}
-        {usable.map((c) => <option key={c.key} value={c.key}>{workspaceTitle(c)} · {c.name}{c.isLocal ? "（本机）" : ""}</option>)}
+        {usable.map((c) => <option key={c.key} value={c.key}>{targetLabel(c)}{c.isLocal ? "（本机）" : ""}</option>)}
       </select>
     </Field>
   );

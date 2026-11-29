@@ -1,20 +1,23 @@
 // 知识库：左侧分类与文档目录，右侧阅读或编辑；手机为「目录 → 阅读 → 编辑」
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, BookOpen, ChevronLeft, ChevronRight, Copy, Network, Pencil, Plus, Search, Tags, Trash2, Undo2, X } from "lucide-react";
 import {
-  adaptLegacyDoc, adaptLegacyWiki, ApiError, errCode, errText, fmtSize, isUnconfirmed, legacyWikiCategories, mergeCategories, platform, requestIds,
-  supports, useDeviceConn, useDeviceKey, useWorkspace, utf8Bytes, WIKI_MAX_BYTES,
-  type DeviceConn, type DeviceKey, type WikiCategoriesPayload, type WikiCategory, type WikiDoc, type WikiEntry, type WikiHit,
+  adaptLegacyDoc, adaptLegacyWiki, ApiError, carryCategory, createTargetState, DeviceContext, errCode, errText, fmtSize, groupByCategory, isUnconfirmed,
+  keepSelected, legacyWikiCategories, makeRef, mergeCategories, mergeSources, platform, refKey, requestIds, supports, useConnections, useConvStore, useDeviceKey,
+  useDeviceResources, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
+  type DeviceConn, type DeviceKey, type ResourceSource, type ResourceSpec, type Sourced, type WikiCategoriesPayload, type WikiCategory, type WikiDoc,
+  type WikiEntry, type WikiHit, type WriteTarget,
 } from "../core";
 import {
-  cx, DeviceScopeSelect, Empty, go, guardLeave, href, Markdown, Modal, Spinner, Switch, toast, useDebounced, useLeaveGuard, useMedia,
+  cx, Empty, go, guardLeave, href, Markdown, Modal, NoWriteTarget, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useDebounced,
+  useLeaveGuard, useMedia,
 } from "../ui";
-import { Field } from "./Inbox";
+import { Field, WriteTargetField } from "./Inbox";
 
 const NEW_DOC = "new";
 const UNSORTED = "未分类";
 
-// 上次阅读的文档，按设备身份记在内存里
+// 上次阅读的文档，按设备身份记在内存里，最近读过的排在最后
 const lastRead = new Map<string, string>();
 
 // 未保存的草稿，按设备身份 + 路径记在内存里；页面重建后仍在，刷新即清空
@@ -24,81 +27,79 @@ const draftKey = (conn: DeviceConn, path: string) => `${conn.identityKey}\u0000$
 
 interface Library { entries: WikiEntry[]; categories: WikiCategoriesPayload }
 
-/** 目录与分类；随知识库事件和重连刷新 */
-function useLibrary(conn: DeviceConn | undefined) {
-  const [library, setLibrary] = useState<Library | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [tick, setTick] = useState(0);
-  const reload = useCallback(() => setTick((n) => n + 1), []);
-  const generation = conn?.generation, online = conn?.status.phase === "online";
-  useEffect(() => {
-    if (!conn || !online) return;
-    let alive = true;
-    const valid = () => alive && generation === conn.generation;
-    const read = async (): Promise<Library> => {
-      if (supports(conn, "wiki_write_v1")) {
-        const [entries, categories] = await Promise.all([conn.client.wiki(), conn.client.wikiCategories()]);
-        return { entries, categories };
-      }
-      const entries = (await conn.client.wiki()).map((e) => adaptLegacyWiki(e));
-      return { entries, categories: { revision: "", items: legacyWikiCategories(entries) } };
-    };
-    read().then((next) => { if (valid()) { setLibrary(next); setError(null); } }, (e) => { if (valid()) setError(errText(e)); });
-    return () => { alive = false; };
-  }, [conn, generation, online, tick]);
-  useEffect(() => {
-    if (!conn) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const soon = () => { clearTimeout(timer); timer = setTimeout(reload, 200); };
-    const offs = [conn.events.onEvent((e) => { if (e.type === "wiki") soon(); }), conn.events.onReconnect(soon)];
-    return () => { clearTimeout(timer); offs.forEach((off) => off()); };
-  }, [conn, reload]);
-  return { library, error, reload, setCategories: (categories: WikiCategoriesPayload) => setLibrary((l) => l && { ...l, categories }) };
-}
+/** 每台设备的目录与分类 */
+const LIBRARY: ResourceSpec<Library> = {
+  stale: (e) => e.type === "wiki",
+  async load(conn) {
+    if (supports(conn, "wiki_write_v1")) {
+      const [entries, categories] = await Promise.all([conn.client.wiki(), conn.client.wikiCategories()]);
+      return { entries, categories };
+    }
+    const entries = (await conn.client.wiki()).map((e) => adaptLegacyWiki(e));
+    return { entries, categories: { revision: "", items: legacyWikiCategories(entries) } };
+  },
+};
+/** 每台设备各自搜索，先返回的先显示 */
+const searchSpec = (q: string): ResourceSpec<WikiHit[]> => ({
+  stale: (e) => e.type === "wiki",
+  load: async (conn) => {
+    const r = await conn.client.wikiSearch(q);
+    return r.ok ? r.result ?? [] : [];
+  },
+});
+const NO_CONNS: DeviceConn[] = [];
+const NO_CATEGORIES: WikiCategory[] = [];
+const canWriteWiki = (conn: DeviceConn) => conn.canOperate && supports(conn, "wiki_write_v1") === true;
+const isOutdated = (conn: DeviceConn) => supports(conn, "wiki_write_v1") === false;
 
 export default function Wiki({ routeId }: { routeId?: string }) {
-  const device = useDeviceKey();
-  const conn = useDeviceConn();
-  const { modules } = useWorkspace();
-  const { library, error, reload, setCategories } = useLibrary(conn);
+  const routeDevice = useDeviceKey();
+  const connections = useConnections();
+  const scope = useConvStore((s) => s.scope);
+  const create = createTargetState(connections, scope, routeDevice, canWriteWiki);
+  const conns = useScopedConns();
+  const { sources, reload, update } = useDeviceResources(conns, LIBRARY);
   const [q, setQ] = useState("");
   const dq = useDebounced(q.trim(), 300);
-  const [hits, setHits] = useState<WikiHit[] | null>(null);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const search = useDeviceResources(dq ? conns : NO_CONNS, useMemo(() => searchSpec(dq), [dq]));
+  const hits = useMemo(
+    () => mergeSources(search.sources, (list) => list, (h) => h.path).sort((a, b) => b.score - a.score),
+    [search.sources],
+  );
   const [managing, setManaging] = useState(false);
   const md = useMedia("(min-width: 768px)");
-  const canWrite = !!conn?.canOperate && supports(conn, "wiki_write_v1") === true;
-  const online = conn?.status.phase === "online" || conn?.status.phase === "connecting";
 
-  useEffect(() => {
-    setHits(null);
-    setSearchError(null);
-    if (!dq || !conn) return;
-    let alive = true;
-    conn.client.wikiSearch(dq)
-      .then((r) => alive && setHits(r.ok ? r.result ?? [] : []))
-      .catch((e) => alive && setSearchError(errText(e)));
-    return () => { alive = false; };
-  }, [conn, dq]);
-
-  // 启用岗位模块时，岗位文档在岗位页查看
-  const entries = useMemo(
-    () => (library?.entries ?? []).filter((e) => !(modules.includes("jobs") && e.path.startsWith("jobs/"))),
-    [library, modules],
+  // 启用岗位模块的设备，岗位文档在岗位页查看
+  const entries = useMemo(() => mergeSources(
+    sources,
+    (library, conn) => workspaceView(conn).modules.includes("jobs") ? library.entries.filter((e) => !e.path.startsWith("jobs/")) : library.entries,
+    (e) => e.path,
+  ), [sources]);
+  const libraryOf = (device?: DeviceKey) => sources.find((s) => s.conn.key === device)?.data ?? null;
+  const groups = useMemo(
+    () => groupByCategory(entries, (device) => sources.find((s) => s.conn.key === device)?.data?.categories.items ?? NO_CATEGORIES),
+    [entries, sources],
   );
-  const categories = library?.categories.items ?? [];
-  const groups = useMemo(() => {
-    const names = new Map(categories.map((c) => [c.id, c.name]));
-    for (const e of entries) if (e.category && !names.has(e.category)) names.set(e.category, e.category);
-    names.set("", UNSORTED);
-    return [...names].map(([id, name]) => ({ id, name, docs: entries.filter((e) => (e.category || "") === id) })).filter((g) => g.docs.length);
-  }, [categories, entries]);
 
+  // 地址指定的文档按地址里的设备打开；没有指定时，电脑恢复上次阅读的文档，手机先看目录
+  const fallback = useRef<string>();
+  const restored = routeId || !md ? undefined : keepSelected(
+    fallback.current, entries,
+    [...lastRead].reverse().flatMap(([identity, path]) => entries.find((e) => e.conn.identityKey === identity && e.path === path) ?? [])[0],
+  );
+  if (restored) fallback.current = restored.refKey;
+  else if (routeId && routeId !== NEW_DOC) fallback.current = refKey(makeRef(routeDevice, routeId));
+  const device = routeId ? routeDevice : restored?.device ?? routeDevice;
+  const current = routeId ?? restored?.path;
+  const conn = connections.find((c) => c.key === device);
   const identity = conn?.identityKey ?? device;
-  const remembered = lastRead.get(identity);
-  // 电脑进入时恢复上次阅读的文档；手机先看目录
-  const current = routeId ?? (md && remembered && entries.some((e) => e.path === remembered) ? remembered : undefined);
-  useEffect(() => { if (routeId && routeId !== NEW_DOC) lastRead.set(identity, routeId); }, [identity, routeId]);
+  useEffect(() => {
+    if (!routeId || routeId === NEW_DOC) return;
+    lastRead.delete(identity);
+    lastRead.set(identity, routeId);
+  }, [identity, routeId]);
+  const isCurrent = (doc: { device: DeviceKey; path: string }) => doc.device === device && doc.path === current;
+  const newHref = href("wiki", NEW_DOC, create.defaultDevice);
   const back = !md ? () => go("wiki", undefined, device) : undefined;
 
   return (
@@ -107,11 +108,12 @@ export default function Wiki({ routeId }: { routeId?: string }) {
         <aside aria-label="文档目录" className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-72">
           <div className="flex h-[52px] shrink-0 items-center gap-1 border-b border-line pl-4 pr-2">
             <h1 className="mr-auto text-[15px] font-semibold">知识库</h1>
-            {canWrite && library && <button type="button" className="icon-btn" aria-label="管理分类" title="管理分类" onClick={() => setManaging(true)}><Tags className="h-4 w-4" aria-hidden /></button>}
-            {canWrite && <a className="btn-outline" href={href("wiki", NEW_DOC, device)}><Plus className="h-4 w-4" aria-hidden />新建文档</a>}
+            {create.canCreate && <>
+              <button type="button" className="icon-btn" aria-label="管理分类" title="管理分类" onClick={() => setManaging(true)}><Tags className="h-4 w-4" aria-hidden /></button>
+              <a className="btn-outline" href={newHref}><Plus className="h-4 w-4" aria-hidden />新建文档</a>
+            </>}
           </div>
-          <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
-            <DeviceScopeSelect page="wiki" className="max-w-full" />
+          <div className="px-3 pb-2 pt-3">
             <label className="relative block">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" aria-hidden />
               <input className="input h-8 border-transparent bg-hover pl-8 pr-7 focus:bg-panel" type="search" name="wiki-search" placeholder="搜索" aria-label="搜索知识库" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -123,55 +125,55 @@ export default function Wiki({ routeId }: { routeId?: string }) {
             </label>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-            {dq ? (
-              searchError ? <p role="alert" className="p-4 text-center text-2xs text-danger">{searchError}</p>
-                : !hits ? <div className="flex justify-center p-6 text-muted"><Spinner /></div>
-                : !hits.length ? <p className="p-4 text-center text-2xs text-faint">没有结果</p>
+            {dq ? <>
+              <SourceErrors sources={search.sources} onRetry={(c) => void search.reload(c)} />
+              {!hits.length ? <SourceEmpty sources={search.sources} icon={<Search className="h-6 w-6" />} title="没有结果" />
                 : <ul className="space-y-0.5">
                   {hits.map((h) => (
-                    <li key={h.path}>
-                      <a href={href("wiki", h.path, device)} aria-current={current === h.path ? "page" : undefined}
-                        className={cx("block w-full rounded-lg px-3 py-2.5 text-left transition-colors", current === h.path ? "bg-select" : "hover:bg-hover")}>
+                    <li key={h.refKey}>
+                      <a href={href("wiki", h.path, h.device)} aria-current={isCurrent(h) ? "page" : undefined}
+                        className={cx("block w-full rounded-lg px-3 py-2.5 text-left transition-colors", isCurrent(h) ? "bg-select" : "hover:bg-hover")}>
                         <span className="line-clamp-2 text-[13px] font-medium leading-5">{h.title}</span>
                         <span className="mt-1 line-clamp-2 text-[12px] leading-4 text-muted">{h.snippet}</span>
+                        <SourceBadge conn={h.conn} className="mt-1 max-w-full" />
                       </a>
                     </li>
                   ))}
-                </ul>
-            ) : <>
-              {error && <p role="alert" className="p-4 text-center text-2xs text-danger">{error}
-                <button type="button" className="btn-outline mt-2 w-full" onClick={reload}>重试</button></p>}
-              {library === null
-                ? !error && (online ? <div className="flex justify-center p-6 text-muted"><Spinner /></div> : <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />)
-                : !entries.length
-                  ? !error && <Empty icon={<BookOpen className="h-6 w-6" />} title="还没有文档">
-                    {canWrite && <a className="btn-outline mt-1" href={href("wiki", NEW_DOC, device)}>新建文档</a>}
-                  </Empty>
-                  : groups.map((g) => <CategoryGroup key={g.id} name={g.name} docs={g.docs} current={current} device={device} flat={groups.length === 1 && !g.id} />)}
+                </ul>}
+            </> : <>
+              <SourceErrors sources={sources} onRetry={(c) => void reload(c)} />
+              {!entries.length
+                ? <SourceEmpty sources={sources} icon={<BookOpen className="h-6 w-6" />} title="还没有文档">
+                  {create.canCreate && <a className="btn-outline mt-1" href={newHref}>新建文档</a>}
+                </SourceEmpty>
+                : groups.map((g) => <CategoryGroup key={g.name} name={g.name || UNSORTED} docs={g.docs} isCurrent={isCurrent} flat={groups.length === 1 && !g.name} />)}
             </>}
           </div>
         </aside>
       )}
       {(md || routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
-          {!conn || !current ? <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />
-            : current !== NEW_DOC ? <DocPane key={`${identity}:${current}`} conn={conn} path={current} categories={categories} canWrite={canWrite} onBack={back} onChanged={reload} />
-            : canWrite ? <DocEditor key={`${identity}:new`} conn={conn} base={null} categories={categories}
-                onCancel={() => go("wiki", undefined, device)}
-                onSaved={(doc) => { reload(); go("wiki", doc.path, device); }} />
-            : <Empty icon={<BookOpen className="h-8 w-8" />}
-                title={!online ? "设备未连接" : supports(conn, "wiki_write_v1") === false ? "更新此设备后可新建文档" : "只读访问，不能新建文档"} />}
+          {current === NEW_DOC ? <NewDoc conns={conns} categoriesOf={(target) => libraryOf(target)?.categories.items ?? NO_CATEGORIES}
+            onCancel={() => go("wiki", undefined, routeDevice)} onSaved={(target, doc) => { void reload(target); go("wiki", doc.path, target.key); }} />
+            : !conn || !current ? <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />
+            : <DeviceContext.Provider value={device}>
+              <DocPane key={`${identity}:${current}`} conn={conn} path={current} categories={libraryOf(device)?.categories.items ?? NO_CATEGORIES}
+                canWrite={canWriteWiki(conn)} onBack={back} onChanged={() => void reload(conn)} />
+            </DeviceContext.Provider>}
         </div>
       )}
-      {managing && conn && library && <CategoryManager conn={conn} payload={library.categories} entries={library.entries}
-        onClose={() => setManaging(false)} onSaved={(payload) => { setCategories(payload); reload(); setManaging(false); }} />}
+      {managing && <CategoryDialog preferred={conn && canWriteWiki(conn) ? device : create.defaultDevice} sources={sources}
+        onRetry={(c) => void reload(c)} onClose={() => setManaging(false)}
+        onSaved={(target, categories) => { update(target, (library) => ({ ...library, categories })); void reload(target); setManaging(false); }} />}
     </div>
   );
 }
 
-function CategoryGroup({ name, docs, current, device, flat }: { name: string; docs: WikiEntry[]; current?: string; device: DeviceKey; flat: boolean }) {
+function CategoryGroup({ name, docs, isCurrent, flat }: {
+  name: string; docs: Sourced<WikiEntry>[]; isCurrent: (doc: Sourced<WikiEntry>) => boolean; flat: boolean;
+}) {
   const [open, setOpen] = useState(true);
-  const active = docs.some((d) => d.path === current);
+  const active = docs.some(isCurrent);
   useEffect(() => { if (active) setOpen(true); }, [active]);
   return <section aria-label={name}>
     {!flat && <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open}
@@ -181,10 +183,11 @@ function CategoryGroup({ name, docs, current, device, flat }: { name: string; do
       <span className="ml-auto font-normal tabular-nums">{docs.length}</span>
     </button>}
     {(open || flat) && docs.map((d) => (
-      <a key={d.path} href={href("wiki", d.path, device)} aria-current={current === d.path ? "page" : undefined}
+      <a key={d.refKey} href={href("wiki", d.path, d.device)} aria-current={isCurrent(d) ? "page" : undefined}
         className={cx("block w-full rounded-lg py-2.5 pr-3 text-left text-[13px] leading-5 text-fg transition-colors [@media(pointer:coarse)]:min-h-11",
-          flat ? "pl-3" : "pl-[26px]", current === d.path ? "bg-select font-medium" : "hover:bg-hover")}>
+          flat ? "pl-3" : "pl-[26px]", isCurrent(d) ? "bg-select font-medium" : "hover:bg-hover")}>
         <span className="line-clamp-2">{d.title}</span>
+        <SourceBadge conn={d.conn} className="max-w-full font-normal" />
       </a>
     ))}
   </section>;
@@ -250,6 +253,7 @@ function DocPane({ conn, path, categories, canWrite, onBack, onChanged }: {
           <span aria-hidden className="shrink-0 text-faint">/</span>
           <span aria-current="page" className="min-w-0 truncate font-medium">{doc?.title ?? path}</span>
         </nav>
+        <SourceBadge conn={conn} className="max-w-[30%] shrink-0" />
         {editable && !gone && <>
           <button type="button" className="btn-ghost shrink-0" onClick={() => setEditing(true)}><Pencil className="h-4 w-4" aria-hidden />编辑</button>
           <button type="button" className="icon-btn shrink-0" aria-label="删除文档" title="删除文档" onClick={() => setRemoving(true)}><Trash2 className="h-4 w-4" aria-hidden /></button>
@@ -324,8 +328,21 @@ const fromDoc = (base: WikiDoc | null): Draft => ({
   base, title: base?.title ?? "", category: base?.category ?? "", agent_access: base?.agent_access ?? true, body: base?.body ?? "",
 });
 
-function DocEditor({ conn, base: initial, latest, gone, locked, categories, onCancel, onSaved, onConflict }: {
-  conn: DeviceConn; base: WikiDoc | null; latest?: WikiDoc | null; gone?: boolean; locked?: boolean; categories: WikiCategory[];
+/** 新建：写入目标在表单打开期间固定，改选时保留已填内容 */
+function NewDoc({ conns, categoriesOf, onCancel, onSaved }: {
+  conns: readonly DeviceConn[]; categoriesOf: (device: DeviceKey) => WikiCategory[]; onCancel: () => void; onSaved: (conn: DeviceConn, doc: WikiDoc) => void;
+}) {
+  const target = useWriteTarget(useDeviceKey(), canWriteWiki);
+  const conn = target?.conn;
+  if (!target || !conn) return <NoWriteTarget conns={conns} label="文档" outdated={isOutdated} onBack={onCancel} />;
+  return <DeviceContext.Provider value={conn.key}>
+    <DocEditor conn={conn} base={null} target={target} locked={!target.canWrite} categories={categoriesOf(conn.key)}
+      onCancel={onCancel} onSaved={(doc) => onSaved(conn, doc)} />
+  </DeviceContext.Provider>;
+}
+
+function DocEditor({ conn, base: initial, target, latest, gone, locked, categories, onCancel, onSaved, onConflict }: {
+  conn: DeviceConn; base: WikiDoc | null; target?: WriteTarget; latest?: WikiDoc | null; gone?: boolean; locked?: boolean; categories: WikiCategory[];
   onCancel: () => void; onSaved: (doc: WikiDoc) => void; onConflict?: () => void;
 }) {
   const key = draftKey(conn, initial?.path ?? NEW_DOC);
@@ -343,6 +360,15 @@ function DocEditor({ conn, base: initial, latest, gone, locked, categories, onCa
   const outdated = !!base && !!latest && latest.revision !== base.revision;
   const load = (doc: WikiDoc | null) => { drafts.delete(key); setDraft(fromDoc(doc)); setErr(""); };
   const release = useLeaveGuard(dirty, () => load(base));
+  // 改选写入目标：内容跟着走，旧目标不留草稿，分类换成新设备的同名分类
+  const previous = useRef({ key, categories });
+  useEffect(() => {
+    const { key: oldKey, categories: from } = previous.current;
+    previous.current = { key, categories };
+    if (oldKey === key) return;
+    drafts.delete(oldKey);
+    setDraft((d) => ({ ...d, category: carryCategory(d.category, from, categories) }));
+  }, [key, categories]);
   useEffect(() => {
     if (dirty) drafts.set(key, draft);
     else drafts.delete(key);
@@ -388,7 +414,10 @@ function DocEditor({ conn, base: initial, latest, gone, locked, categories, onCa
     <form onSubmit={save} className="flex h-full min-h-0 flex-col max-md:fixed max-md:inset-0 max-md:z-30 max-md:bg-panel">
       <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line px-2 md:px-6">
         <button type="button" className="btn-ghost shrink-0 px-2" onClick={() => guardLeave(onCancel)}>取消</button>
-        <h1 className="min-w-0 flex-1 truncate text-center text-[14px] font-semibold md:text-left">{base ? "编辑文档" : "新建文档"}</h1>
+        <div className="flex min-w-0 flex-1 flex-col items-center md:items-start">
+          <h1 className="max-w-full truncate text-[14px] font-semibold">{base ? "编辑文档" : "新建文档"}</h1>
+          {!target?.showTarget && <SourceBadge conn={conn} className="max-w-full" />}
+        </div>
         <button className="btn-primary shrink-0" disabled={busy || gone || locked || tooLarge || !draft.title.trim() || (!!base && !dirty)}>
           {busy && <Spinner className="h-3.5 w-3.5" />}保存</button>
       </header>
@@ -402,6 +431,7 @@ function DocEditor({ conn, base: initial, latest, gone, locked, categories, onCa
             </div>
           </div>}
           {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
+          {target && <WriteTargetField target={target} onChange={target.pick} disabled={busy} />}
           <Field label="标题" required>
             <input className="input" name="wiki-title" data-autofocus autoComplete="off" value={draft.title} onChange={(e) => set({ title: e.target.value })} />
           </Field>
@@ -455,8 +485,32 @@ interface RemovedRow { id: string; name: string; to: string }
 let rowKey = 0;
 const toRows = (items: { id?: string; name: string }[]): CategoryRow[] => items.map((c) => ({ key: ++rowKey, id: c.id, name: c.name }));
 
-function CategoryManager({ conn, payload, entries, onClose, onSaved }: {
-  conn: DeviceConn; payload: WikiCategoriesPayload; entries: WikiEntry[]; onClose: () => void; onSaved: (payload: WikiCategoriesPayload) => void;
+/** 分类属于单台设备：先确定目标设备，再编辑它的分类。目标在弹窗打开期间固定 */
+function CategoryDialog({ preferred, sources, onRetry, onClose, onSaved }: {
+  preferred: DeviceKey; sources: readonly ResourceSource<Library>[]; onRetry: (conn: DeviceConn) => void; onClose: () => void;
+  onSaved: (conn: DeviceConn, payload: WikiCategoriesPayload) => void;
+}) {
+  const target = useWriteTarget(preferred, canWriteWiki);
+  const conn = target?.conn;
+  const source = sources.find((s) => s.conn === conn);
+  const picker = (disabled: boolean) => target && <>
+    <WriteTargetField target={target} onChange={target.pick} disabled={disabled} />
+    {!target.showTarget && <SourceBadge conn={conn} className="max-w-full" />}
+  </>;
+  if (target && conn && source?.data) return <CategoryManager key={conn.identityKey} conn={conn} library={source.data} locked={!target.canWrite}
+    picker={picker} onClose={onClose} onSaved={(payload) => onSaved(conn, payload)} />;
+  return <Modal open onClose={onClose} title="管理分类" width={480}>
+    <div className="space-y-3">
+      {picker(false)}
+      {source ? <><SourceErrors sources={[source]} onRetry={onRetry} /><SourceEmpty sources={[source]} icon={<Tags className="h-6 w-6" />} title="还没有分类" /></>
+        : <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />}
+    </div>
+  </Modal>;
+}
+
+function CategoryManager({ conn, library: { categories: payload, entries }, locked, picker, onClose, onSaved }: {
+  conn: DeviceConn; library: Library; locked: boolean; picker: (disabled: boolean) => ReactNode;
+  onClose: () => void; onSaved: (payload: WikiCategoriesPayload) => void;
 }) {
   const [base, setBase] = useState(payload);
   const [rows, setRows] = useState(() => toRows(payload.items));
@@ -490,7 +544,7 @@ function CategoryManager({ conn, payload, entries, onClose, onSaved }: {
   };
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy || !dirty) return;
+    if (busy || locked || !dirty) return;
     if (items.some((c) => !c.name)) return setErr("分类名称不能为空");
     if (new Set(items.map((c) => c.name)).size !== items.length || items.some((c) => c.name === UNSORTED)) return setErr("分类名称不能重复");
     setBusy(true);
@@ -521,6 +575,8 @@ function CategoryManager({ conn, payload, entries, onClose, onSaved }: {
   };
   return <Modal open onClose={close} title="管理分类" width={480}>
     <form onSubmit={save} className="space-y-3">
+      {/* 有未保存的修改时不能换设备，避免带着一台设备的分类去改另一台 */}
+      <div className="mb-4 space-y-3 empty:hidden">{picker(busy || dirty)}</div>
       <fieldset disabled={busy} className="contents">
         <ul className="flex flex-col gap-1.5">
           {rows.map((r, i) => <li key={r.key} className="flex items-center gap-1">
@@ -549,7 +605,7 @@ function CategoryManager({ conn, payload, entries, onClose, onSaved }: {
         {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
         <div className="flex justify-end gap-2 pt-1">
           <button type="button" className="btn-ghost" onClick={close}>取消</button>
-          <button className="btn-primary" disabled={!dirty || busy}>{busy && <Spinner className="h-3.5 w-3.5" />}保存</button>
+          <button className="btn-primary" disabled={!dirty || busy || locked}>{busy && <Spinner className="h-3.5 w-3.5" />}保存</button>
         </div>
       </fieldset>
     </form>

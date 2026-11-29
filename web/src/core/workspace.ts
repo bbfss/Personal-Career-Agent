@@ -1,11 +1,11 @@
 // 工作区资料与客户字段：每条连接一份内存缓存、能力协商与旧服务端回退，以及字段工具函数。
 // 公司名、字段定义属于客户公司的数据，只放内存，不写入任何持久化存储。
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { errText, type ApiClient } from "./api";
 import { useConnections, useDeviceConn, type DeviceConn, type DeviceKey, type EnvInfo } from "./devices";
 import type { EventBus } from "./events";
 import { channelLabel } from "./format";
-import { getConvState, notifyStores, subscribeConvs, useMergedConvs } from "./store";
+import { getConvState, notifyStores, subscribeConvs, useMergedConvs, type Scope } from "./store";
 import type { ClientSchemaPayload, FieldAiAccess, FieldOrderItem, FieldPlacement, FieldSpec, FieldType, OptionTone, WikiCategory, WikiDoc, WikiEntry, WorkspaceInfo } from "./types";
 
 // ---------------------------------------------------------------- 能力协商
@@ -247,12 +247,15 @@ export function rowFieldCompatible(conns: readonly DeviceConn[], deviceKey: Devi
   const own = fields.find((f) => f.name === spec.name && !f.hidden);
   return !!own && own.type === spec.type;
 }
-/** 新建客户/模拟消息的写入目标：单公司范围锁定当前设备（不可写时禁止回退到其他公司），「全部」范围在多设备下始终显示实际目标 */
-export function createTargetState(connections: readonly DeviceConn[], scope: DeviceKey | "all", routeDevice?: DeviceKey) {
+/** 设备能否写入；默认看操作权限和在线状态，需要特定能力的页面自行收紧 */
+export type Writable = (conn: DeviceConn) => boolean;
+const canOperate: Writable = (c) => c.canOperate;
+/** 新建内容的写入目标：单公司范围锁定当前设备（不可写时禁止回退到其他公司），「全部」范围在多设备下始终显示实际目标 */
+export function createTargetState(connections: readonly DeviceConn[], scope: Scope, routeDevice?: DeviceKey, writable: Writable = canOperate) {
   const enabled = connections.filter((c) => c.enabled);
   if (scope !== "all") {
     const scoped = enabled.find((c) => c.key === scope) ?? connections.find((c) => c.key === scope) ?? null;
-    const usable = scoped?.canOperate ? [scoped] : [];
+    const usable = scoped && writable(scoped) ? [scoped] : [];
     return {
       locked: true as const,
       usable,
@@ -261,7 +264,7 @@ export function createTargetState(connections: readonly DeviceConn[], scope: Dev
       showTarget: false,
     };
   }
-  const usable = enabled.filter((c) => c.canOperate);
+  const usable = enabled.filter(writable);
   const defaultDevice = (routeDevice && usable.find((c) => c.key === routeDevice)?.key) ?? usable[0]?.key ?? "local";
   return {
     locked: false as const,
@@ -274,16 +277,62 @@ export function createTargetState(connections: readonly DeviceConn[], scope: Dev
 /** 表单打开期间固定已选设备，失去写权限时不自动漂移到另一家公司，必须由操作者显式改选 */
 export function resolveWriteTarget(
   connections: readonly DeviceConn[],
-  scope: DeviceKey | "all",
+  scope: Scope,
   pinnedDevice: DeviceKey,
   routeDevice?: DeviceKey,
+  writable: Writable = canOperate,
 ) {
-  const base = createTargetState(connections, scope, routeDevice);
+  const base = createTargetState(connections, scope, routeDevice, writable);
   const device = base.locked ? base.defaultDevice : pinnedDevice;
   const conn = connections.find((c) => c.key === device) ?? null;
-  const canWrite = !!conn?.canOperate;
+  const canWrite = !!conn && writable(conn);
   const showPicker = base.showTarget && (base.usable.length >= 2 || (base.usable.length >= 1 && !canWrite));
   return { ...base, device, conn, canWrite, showPicker };
+}
+
+/** 打开表单时记下的范围、设备和设备身份；自动范围变化或设备换了身份都不会改写目标 */
+export interface PinnedTarget { scope: Scope; device: DeviceKey; identity: string }
+/** 有可写设备时固定目标；preferred 首次连接还没有结果时先等它，返回 null */
+export function pinWriteTarget(connections: readonly DeviceConn[], scope: Scope, preferred: DeviceKey, writable?: Writable): PinnedTarget | null {
+  const wanted = connections.find((c) => c.key === preferred);
+  if (wanted?.enabled && wanted.status.phase === "connecting" && !wanted.info) return null;
+  const { canCreate, defaultDevice: device } = createTargetState(connections, scope, preferred, writable);
+  const conn = connections.find((c) => c.key === device);
+  return canCreate && conn ? { scope, device, identity: conn.identityKey } : null;
+}
+export function resolvePinnedTarget(connections: readonly DeviceConn[], pinned: PinnedTarget, writable?: Writable) {
+  const state = resolveWriteTarget(connections, pinned.scope, pinned.device, undefined, writable);
+  return !state.conn || state.conn.identityKey === pinned.identity ? state
+    : { ...state, canWrite: false, showPicker: state.showTarget && state.usable.length > 0 };
+}
+/** 新建表单的写入目标；组件挂载期间固定。没有任何可写设备时为 null */
+export function useWriteTarget(preferred: DeviceKey, writable?: Writable) {
+  useWorkspaceRevision();
+  const { scope } = useMergedConvs();
+  const connections = useConnections();
+  const [pinned, setPinned] = useState<PinnedTarget | null>(null);
+  const current = pinned ?? pinWriteTarget(connections, scope, preferred, writable);
+  if (current !== pinned) setPinned(current);
+  if (!current) return null;
+  return {
+    ...resolvePinnedTarget(connections, current, writable),
+    /** 由操作者改选 */
+    pick(device: DeviceKey) {
+      const conn = connections.find((c) => c.key === device);
+      if (conn) setPinned({ ...current, device, identity: conn.identityKey });
+    },
+  };
+}
+export type WriteTarget = NonNullable<ReturnType<typeof useWriteTarget>>;
+
+/** 一组设备能否使用某模块：任意一台启用即可；反复重连的离线设备不拖住其他设备的结论，全部没连上才算离线 */
+export function moduleGate(conns: readonly DeviceConn[], name: string): "ready" | "loading" | "error" | "disabled" | "offline" {
+  const views = conns.map(workspaceView);
+  if (views.some((v) => v.modules.includes(name))) return "ready";
+  const known = views.some((v) => v.info);
+  if (views.some((v, i) => v.status === "loading" && (conns[i].status.phase === "online" || !known))) return "loading";
+  if (views.some((v) => v.status === "error")) return "error";
+  return known ? "disabled" : "offline";
 }
 /** 当前范围内是否有设备启用某模块 */
 export function useScopeModule(name: string): boolean {

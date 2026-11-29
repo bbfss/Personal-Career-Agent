@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, ExternalLink, Plus, Search, Sparkles, X } from "lucide-react";
-import { useClient, useDeviceConn, useDeviceKey, type DeviceKey, type Plugin, type Skill, type SkillSummary } from "../core";
-import { usePlugins, useSkills } from "../management";
-import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, ReadOnlyBadge, Spinner, Switch, toast, useMedia } from "../ui";
-import { Field } from "./Inbox";
+import { ArrowLeft, ExternalLink, Network, Plus, Search, Sparkles, X } from "lucide-react";
+import {
+  createTargetState, DeviceContext, keepSelected, mergeSources, useClient, useConnections, useConvStore, useDeviceConn, useDeviceKey, useDeviceResources,
+  useScopedConns, useWriteTarget,
+  type DeviceConn, type Plugin, type ResourceSpec, type Skill, type SkillSummary, type Sourced, type WriteTarget,
+} from "../core";
+import {
+  cx, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useMedia,
+} from "../ui";
+import { Field, WriteTargetField } from "./Inbox";
+
+const SKILLS: ResourceSpec<SkillSummary[]> = { load: (conn) => conn.client.skills(), stale: (e) => e.type === "skill" };
+const PLUGINS: ResourceSpec<Plugin[]> = { load: (conn) => conn.client.plugins(), stale: (e) => e.type === "plugin" };
 
 const emptySkill: Skill = {
   id: "",
@@ -37,19 +45,30 @@ function useScope() {
 }
 
 export default function Skills({ routeId }: { routeId?: string }) {
-  const { device, readOnly } = useScope();
-  const { skills, error, reload } = useSkills();
-  const { plugins } = usePlugins();
+  const routeDevice = useDeviceKey();
+  const scope = useConvStore((s) => s.scope);
+  const create = createTargetState(useConnections(), scope, routeDevice);
+  const conns = useScopedConns();
+  const { sources, reload } = useDeviceResources(conns, SKILLS);
   const [q, setQ] = useState("");
   const md = useMedia("(min-width: 768px)");
 
+  const skills = useMemo(() => mergeSources(sources, (list) => list, (s) => s.id), [sources]);
   const filtered = useMemo(() => {
     const kw = q.trim().toLowerCase();
-    return skills?.filter((s) => !kw || [s.name, s.id, s.description, ...s.tools].join(" ").toLowerCase().includes(kw));
+    return skills.filter((s) => !kw || [s.name, s.id, s.description, ...s.tools].join(" ").toLowerCase().includes(kw));
   }, [skills, q]);
 
-  const activeId = routeId ?? (md ? filtered?.[0]?.id ?? skills?.[0]?.id : undefined);
+  // 地址指定的条目按地址里的设备打开；没有指定时电脑端默认打开一项
+  const fallback = useRef<string>();
+  const first = routeId || !md ? undefined : keepSelected(fallback.current, skills, filtered[0] ?? skills[0]);
+  if (first) fallback.current = first.refKey;
+  const activeDevice = routeId ? routeDevice : first?.device ?? routeDevice;
+  const activeId = routeId ?? first?.id;
   const showList = md || !routeId;
+  const online = conns.filter((c) => c.status.phase === "online");
+  const readOnly = online.length > 0 && !create.canCreate;
+  const newHref = href("skills", "new", create.defaultDevice);
 
   return (
     <div className="flex h-full min-h-0 bg-panel">
@@ -58,9 +77,8 @@ export default function Skills({ routeId }: { routeId?: string }) {
           <div className="px-4 pb-3 pt-4">
             <div className="mb-3 flex items-center gap-2">
               <h1 className="mr-auto text-[16px] font-semibold">技能</h1>
-              <DeviceScopeSelect page="skills" />
-              {readOnly ? <ReadOnlyBadge /> : (
-                <a href={href("skills", "new", device)} className="btn-primary">
+              {readOnly ? <ReadOnlyBadge /> : create.canCreate && (
+                <a href={newHref} className="btn-primary">
                   <Plus className="h-4 w-4" />
                   新建
                 </a>
@@ -90,19 +108,15 @@ export default function Skills({ routeId }: { routeId?: string }) {
             </label>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-            {error && !skills ? (
-              <div className="p-4 text-center text-2xs text-danger" role="alert">
-                {error}
-                <button className="btn-outline mt-2 w-full" onClick={reload}>重试</button>
-              </div>
-            ) : !filtered ? (
-              <div className="flex justify-center p-6 text-muted"><Spinner /></div>
+            <SourceErrors sources={sources} onRetry={(conn) => void reload(conn)} />
+            {!skills.length ? (
+              <SourceEmpty sources={sources} icon={<Sparkles className="h-6 w-6" />} title="暂无技能" />
             ) : !filtered.length ? (
-              <Empty icon={<Sparkles className="h-6 w-6" />} title={q.trim() ? "没有匹配的技能" : "暂无技能"} />
+              <Empty icon={<Sparkles className="h-6 w-6" />} title="没有匹配的技能" />
             ) : (
               <ul className="space-y-0.5">
                 {filtered.map((s) => (
-                  <SkillRow key={s.id} skill={s} active={activeId === s.id} device={device} />
+                  <SkillRow key={s.refKey} skill={s} active={activeId === s.id && activeDevice === s.device} />
                 ))}
               </ul>
             )}
@@ -111,18 +125,16 @@ export default function Skills({ routeId }: { routeId?: string }) {
       )}
       {(md || !!routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
-          {activeId ? (
-            <SkillEditor
-              key={`${device}:${activeId}`}
-              id={activeId}
-              plugins={plugins}
-              reloadList={reload}
-              onBack={!md ? () => go("skills", undefined, device) : undefined}
-            />
+          {activeId === "new" ? (
+            <NewSkill conns={conns} reloadList={reload} onBack={!md ? () => go("skills", undefined, routeDevice) : undefined} />
+          ) : activeId ? (
+            <DeviceContext.Provider value={activeDevice}>
+              <SkillPane id={activeId} reloadList={reload} onBack={!md ? () => go("skills", undefined, activeDevice) : undefined} />
+            </DeviceContext.Provider>
           ) : (
-            <Empty icon={<Sparkles className="h-8 w-8" />} title={readOnly ? "选择一项技能" : "选择或新建一项技能"}>
-              {!readOnly && (
-                <a href={href("skills", "new", device)} className="btn-primary mt-1">
+            <Empty icon={<Sparkles className="h-8 w-8" />} title={create.canCreate ? "选择或新建一项技能" : "选择一项技能"}>
+              {create.canCreate && (
+                <a href={newHref} className="btn-primary mt-1">
                   <Plus className="h-4 w-4" />
                   新建技能
                 </a>
@@ -135,11 +147,11 @@ export default function Skills({ routeId }: { routeId?: string }) {
   );
 }
 
-function SkillRow({ skill, active, device }: { skill: SkillSummary; active: boolean; device: DeviceKey }) {
+function SkillRow({ skill, active }: { skill: Sourced<SkillSummary>; active: boolean }) {
   return (
     <li>
       <a
-        href={href("skills", skill.id, device)}
+        href={href("skills", skill.id, skill.device)}
         aria-current={active ? "page" : undefined}
         className={cx(
           "block rounded-lg px-3 py-2.5 transition-colors",
@@ -161,24 +173,35 @@ function SkillRow({ skill, active, device }: { skill: SkillSummary; active: bool
         {skill.description && (
           <p className="mt-1 line-clamp-2 pl-3.5 text-2xs text-muted">{skill.description}</p>
         )}
+        <span className="mt-1 flex pl-3.5 empty:hidden"><SourceBadge conn={skill.conn} /></span>
       </a>
     </li>
   );
 }
 
-function SkillEditor({
-  id,
-  plugins,
-  reloadList,
-  onBack,
-}: {
-  id: string;
-  plugins?: Plugin[];
-  reloadList: () => Promise<void>;
-  onBack?: () => void;
-}) {
-  const { device, conn, client, guard, readOnly } = useScope();
-  const isNew = id === "new";
+interface PaneProps { reloadList: (conn: DeviceConn) => Promise<void>; onBack?: () => void }
+
+/** 新建：写入目标在表单打开期间固定，改选时保留已填内容 */
+function NewSkill({ conns, ...rest }: PaneProps & { conns: readonly DeviceConn[] }) {
+  const target = useWriteTarget(useDeviceKey());
+  if (!target) return <NoWriteTarget conns={conns} label="技能" onBack={rest.onBack} />;
+  return <DeviceContext.Provider value={target.device}><SkillPane id="new" target={target} {...rest} /></DeviceContext.Provider>;
+}
+
+function SkillPane({ id, target, ...rest }: PaneProps & { id: string; target?: WriteTarget }) {
+  const device = useDeviceKey();
+  const conn = useDeviceConn();
+  const conns = useMemo(() => (conn ? [conn] : []), [conn]);
+  const plugins = useDeviceResources(conns, PLUGINS).sources[0]?.data ?? undefined;
+  return <SkillEditor key={target ? "new" : `${conn?.identityKey ?? device}:${id}`} id={id} target={target} plugins={plugins} {...rest} />;
+}
+
+function SkillEditor({ id, target, plugins, reloadList, onBack }: PaneProps & { id: string; target?: WriteTarget; plugins?: Plugin[] }) {
+  const { device, conn, client, guard, readOnly: viewOnly } = useScope();
+  const isNew = !!target;
+  // 新建时只锁提交：目标中途离线仍保留已填内容，可改选后再创建
+  const readOnly = !isNew && viewOnly;
+  const online = conn?.status.phase === "online", generation = conn?.generation;
   const [saved, setSaved] = useState<Skill | null>(isNew ? emptySkill : null);
   const [draft, setDraft] = useState<Skill | null>(isNew ? emptySkill : null);
   const [loadError, setLoadError] = useState("");
@@ -193,14 +216,19 @@ function SkillEditor({
     return JSON.stringify(draft) !== JSON.stringify(saved);
   }, [draft, saved]);
 
+  // 连上或重新连上后读取；有未保存的修改时保留
+  const edited = useRef(dirty);
+  edited.current = dirty;
+  const request = useRef(0);
   const load = () => {
-    if (isNew) return;
-    const live = guard();
+    if (isNew || !online || edited.current) return;
+    const live = guard(), mine = ++request.current;
+    const valid = () => live() && mine === request.current && !edited.current;
     setLoadError("");
-    client.skill(id).then((s) => { if (live()) { setSaved(s); setDraft(s); } }).catch((e) => { if (live()) setLoadError(errText(e)); });
+    client.skill(id).then((s) => { if (valid()) { setSaved(s); setDraft(s); } }).catch((e) => { if (valid()) setLoadError(errText(e)); });
   };
 
-  useEffect(load, [id, isNew]);
+  useEffect(load, [id, isNew, online, generation]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!dirty) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
@@ -220,16 +248,19 @@ function SkillEditor({
     return (plugins ?? []).filter((p) => p.tools.length > 0 && p.category !== "channel");
   }, [plugins]);
 
-  if (loadError) {
+  if (!draft) {
     return (
       <div className="page-content">
         {onBack && <button type="button" className="btn-ghost -ml-2 mb-3" onClick={onBack}><ArrowLeft className="h-4 w-4" />技能</button>}
-        <p role="alert" className="mb-3 text-danger">{loadError}</p>
-        <button className="btn-outline" onClick={load}>重试</button>
+        {!online && conn?.status.phase !== "connecting"
+          ? <Empty icon={<Network className="h-6 w-6" />} title="设备未连接"><SourceBadge conn={conn} /></Empty>
+          : loadError ? <>
+            <p role="alert" className="mb-3 text-danger">{loadError}</p>
+            <button className="btn-outline" onClick={load}>重试</button>
+          </> : <Spinner className="h-4 w-4 text-muted" />}
       </div>
     );
   }
-  if (!draft) return <div className="page-content text-muted"><Spinner /></div>;
 
   const update = <K extends keyof Skill>(key: K, value: Skill[K]) =>
     setDraft((prev) => prev && { ...prev, [key]: value });
@@ -241,7 +272,7 @@ function SkillEditor({
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || !conn || (target && !target.canWrite)) return;
     const name = draft.name.trim();
     if (!name) {
       setError("请输入技能名称");
@@ -260,10 +291,11 @@ function SkillEditor({
       const res = isNew
         ? await client.createSkill({ ...payload, ...(draft.id.trim() ? { id: draft.id.trim() } : {}) })
         : await client.putSkill(id, payload);
+      request.current++; // 作废保存前发出的读取
       setSaved(res);
       setDraft(res);
-      await reloadList();
-      conn?.events.emit({ type: "skill", skill_id: res.id });
+      await reloadList(conn);
+      conn.events.emit({ type: "skill", skill_id: res.id });
       if (isNew) go("skills", res.id, device);
       toast(isNew ? "技能已创建" : "技能已保存", "ok");
     } catch (e) {
@@ -274,11 +306,12 @@ function SkillEditor({
   };
 
   const confirmDelete = async () => {
+    if (!conn) return;
     setBusy(true);
     try {
       await client.deleteSkill(id);
-      await reloadList();
-      conn?.events.emit({ type: "skill", skill_id: id, deleted: true });
+      await reloadList(conn);
+      conn.events.emit({ type: "skill", skill_id: id, deleted: true });
       go("skills", undefined, device);
       toast("技能已删除", "ok");
     } catch (e) {
@@ -297,13 +330,16 @@ function SkillEditor({
             <ArrowLeft className="h-4 w-4" />
           </button>
         )}
-        <h1 className="min-w-0 flex-1 truncate">{isNew ? "新建技能" : saved?.name || draft.name}</h1>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <h1 className="truncate">{isNew ? "新建技能" : saved?.name || draft.name}</h1>
+          {!target?.showTarget && <SourceBadge conn={conn} />}
+        </div>
         {!isNew && <span className="hidden font-mono text-2xs text-faint sm:inline">{id}</span>}
         <div className="flex items-center gap-2 text-[13px] text-muted">
           <Switch label="启用技能" disabled={readOnly} checked={draft.enabled} onChange={(v) => update("enabled", v)} />
           <span className="hidden sm:inline">{draft.enabled ? "已启用" : "已停用"}</span>
         </div>
-        <button form="skill-form" className="btn-primary" disabled={readOnly || busy || (!isNew && !dirty)}>
+        <button form="skill-form" className="btn-primary" disabled={readOnly || busy || (target ? !target.canWrite : !dirty)}>
           {busy && <Spinner />}
           {isNew ? "创建" : "保存"}
         </button>
@@ -316,6 +352,7 @@ function SkillEditor({
       <div className="min-h-0 flex-1 overflow-y-auto">
         <form id="skill-form" onSubmit={save} className="page-content settings-form">
           <section>
+            {target && <WriteTargetField target={target} onChange={target.pick} disabled={busy} />}
             <div className={cx("grid gap-4", isNew && "sm:grid-cols-[1fr_220px]")}>
               <Field label="名称" required>
                 <input

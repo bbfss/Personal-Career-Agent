@@ -1,8 +1,11 @@
 // 岗位页：卡片网格，按城市和状态筛选，点开看详情
 import { useEffect, useMemo, useState } from "react";
 import { Briefcase, Check, ChevronRight, Search, Send, X } from "lucide-react";
-import { useClient, useDeviceConn, useDeviceKey, type Contact, type DeviceKey, type Job } from "../core";
-import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, Spinner, toast, useMedia } from "../ui";
+import {
+  DeviceContext, mergeSources, useClient, useDeviceConn, useDeviceKey, useDeviceResources, useScopedConns, workspaceView,
+  type Contact, type Job, type ResourceSpec, type Sourced,
+} from "../core";
+import { cx, Empty, errText, go, href, Markdown, Modal, SourceBadge, SourceEmpty, SourceErrors, Spinner, toast, useMedia } from "../ui";
 import { Pill, type Tone } from "./Profile";
 
 const STATUS: Record<string, { label: string; tone: Tone }> = {
@@ -11,36 +14,28 @@ const STATUS: Record<string, { label: string; tone: Tone }> = {
   closed: { label: "已关闭", tone: "gray" },
 };
 
+// 岗位文档存放在知识库的 jobs/ 目录
+const JOBS: ResourceSpec<Job[]> = {
+  load: (conn) => conn.client.jobs(),
+  stale: (e) => e.type === "wiki" && (!e.path || e.path.startsWith("jobs/")),
+};
+
 export default function Jobs({ routeId }: { routeId?: string }) {
-  const device = useDeviceKey();
-  const client = useClient();
-  const [jobs, setJobs] = useState<Job[] | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const [city, setCity] = useState("");
+  const routeDevice = useDeviceKey();
+  const scoped = useScopedConns();
+  // 只读取启用了岗位模块的设备
+  const conns = useMemo(() => scoped.filter((c) => workspaceView(c).modules.includes("jobs")), [scoped]);
+  const { sources, reload } = useDeviceResources(conns, JOBS);
+  const [cityChoice, setCity] = useState("");
   const [status, setStatus] = useState("open");
   const [q, setQ] = useState("");
 
-  const [reload, setReload] = useState(0);
-  const load = () => setReload((n) => n + 1);
-  useEffect(() => { setJobs(null); setCity(""); }, [client]);
-  useEffect(() => {
-    let alive = true;
-    setErr(null);
-    client
-      .jobs()
-      .then((j) => alive && setJobs(j))
-      .catch((e) => {
-        if (!alive) return;
-        setErr(errText(e));
-        setJobs((j) => j ?? []);
-      });
-    return () => { alive = false; };
-  }, [client, reload]);
-
-  const cities = useMemo(() => [...new Set((jobs ?? []).map((j) => j.city).filter(Boolean))].sort(), [jobs]);
+  const jobs = useMemo(() => mergeSources(sources, (list) => list, (j) => j.id), [sources]);
+  const cities = useMemo(() => [...new Set(jobs.map((j) => j.city).filter(Boolean))].sort(), [jobs]);
+  const city = cities.includes(cityChoice) ? cityChoice : "";
   const shown = useMemo(() => {
     const kw = q.trim();
-    return (jobs ?? []).filter(
+    return jobs.filter(
       (j) =>
         (!city || j.city === city) &&
         (!status || j.status === status) &&
@@ -49,17 +44,16 @@ export default function Jobs({ routeId }: { routeId?: string }) {
   }, [jobs, city, status, q]);
   const counts = useMemo(() => {
     const n: Record<string, number> = {};
-    for (const j of jobs ?? []) if (!city || j.city === city) n[j.status] = (n[j.status] ?? 0) + 1;
+    for (const j of jobs) if (!city || j.city === city) n[j.status] = (n[j.status] ?? 0) + 1;
     return n;
   }, [jobs, city]);
-  const open = jobs?.find((j) => j.id === routeId);
+  const open = jobs.find((j) => j.device === routeDevice && j.id === routeId);
 
   return (
     <div className="flex h-full min-h-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
         <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 sm:min-h-[52px] sm:px-5">
           <h1 className="mr-1 text-[15px] font-semibold">岗位</h1>
-          <DeviceScopeSelect page="jobs" />
           <div role="group" aria-label="岗位状态" className="flex flex-wrap gap-0.5">
             {[["open", "在招"], ["paused", "暂停"], ["closed", "已关闭"], ["", "全部"]].map(([k, label]) => (
               <button
@@ -86,30 +80,24 @@ export default function Jobs({ routeId }: { routeId?: string }) {
         </header>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
-          {jobs === null ? (
-            <div className="flex h-40 items-center justify-center text-muted">
-              <Spinner />
-            </div>
-          ) : err && !jobs.length ? (
-            <Empty icon={<Briefcase className="h-6 w-6" />} title="岗位加载失败">
-              <div className="text-2xs text-faint">{err}</div>
-              <button className="btn-outline mt-1" onClick={load}>
-                重试
-              </button>
-            </Empty>
+          <SourceErrors sources={sources} onRetry={(conn) => void reload(conn)} />
+          {!jobs.length ? (
+            <SourceEmpty sources={sources} icon={<Briefcase className="h-6 w-6" />} title="还没有岗位" />
           ) : shown.length === 0 ? (
             <Empty icon={<Briefcase className="h-6 w-6" />} title="没有符合条件的岗位" />
           ) : (
             <ul>
               {shown.map((j) => (
-                <JobCard key={j.id} job={j} active={j.id === routeId} device={device} />
+                <JobCard key={j.refKey} job={j} active={j === open} />
               ))}
             </ul>
           )}
         </div>
       </div>
 
-      {open && <JobDetail job={open} device={device} onClose={() => go("jobs", undefined, device)} />}
+      {open && <DeviceContext.Provider value={open.device}>
+        <JobDetail key={open.refKey} job={open} onClose={() => go("jobs", undefined, open.device)} />
+      </DeviceContext.Provider>}
     </div>
   );
 }
@@ -140,15 +128,16 @@ function Quota({ job }: { job: Job }) {
   );
 }
 
-function JobCard({ job, active, device }: { job: Job; active: boolean; device: DeviceKey }) {
+function JobCard({ job, active }: { job: Sourced<Job>; active: boolean }) {
   const st = STATUS[job.status] ?? { label: job.status, tone: "gray" as Tone };
   const quota = job.remaining == null ? "名额待确认" : job.remaining <= 0 ? "已招满" : `剩 ${job.remaining} 个名额`;
   return <li>
-    <a href={href("jobs", job.id, device)} aria-current={active ? "page" : undefined}
+    <a href={href("jobs", job.id, job.device)} aria-current={active ? "page" : undefined}
       className={cx("flex min-h-[64px] items-center gap-3 border-b border-line px-4 py-2.5 transition-colors sm:px-5", active ? "bg-select" : "hover:bg-hover")}>
       <div className="min-w-0 flex-1">
         <p className="truncate text-[14px] font-medium">{job.title}</p>
         <p className="mt-0.5 truncate text-[12px] text-muted">{[job.company, job.city, job.district].filter(Boolean).join(" · ")}</p>
+        <SourceBadge conn={job.conn} className="mt-0.5 max-w-full" />
       </div>
       <div className="flex max-w-[44%] shrink-0 flex-col items-end gap-1 text-right">
         <p className="max-w-full truncate text-[13px] font-medium">{job.salary || "薪资面议"}</p>
@@ -162,7 +151,7 @@ function JobCard({ job, active, device }: { job: Job; active: boolean; device: D
   </li>;
 }
 
-function JobDetail({ job, device, onClose }: { job: Job; device: DeviceKey; onClose: () => void }) {
+function JobDetail({ job, onClose }: { job: Sourced<Job>; onClose: () => void }) {
   const desktop = useMedia("(min-width: 1024px)");
   useEffect(() => {
     if (!desktop) return;
@@ -182,6 +171,7 @@ function JobDetail({ job, device, onClose }: { job: Job; device: DeviceKey; onCl
   ];
   const content = (
     <>
+      <SourceBadge conn={job.conn} className="mb-3 max-w-full" />
       <dl className="grid grid-cols-[64px_1fr] gap-x-3 gap-y-2 text-[13px]">
         {rows.map(([k, v]) => (
           <div key={k} className="contents">
@@ -208,7 +198,7 @@ function JobDetail({ job, device, onClose }: { job: Job; device: DeviceKey; onCl
       )}
       {job.body && (
         <div className="mt-5 border-t border-line pt-4">
-          <Markdown text={job.body} className="text-[14px]" device={device} />
+          <Markdown text={job.body} className="text-[14px]" device={job.device} />
         </div>
       )}
     </>

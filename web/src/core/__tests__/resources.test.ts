@@ -1,0 +1,361 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  bannerDevice, carryCategory, createResourceStore, emptyState, followDevice, getConn, getConnections, getConvState, groupByCategory, isAggregateList,
+  keepSelected, landingDevice, mergeSources, moduleGate, parseHash, pinWriteTarget, resolvePinnedTarget, resourceSources, retryDevice, setDeviceEnabled,
+  setScope, sourceLabel, supports,
+  type DeviceConn, type Page, type ResourceSpec, type SkillSummary, type WikiEntry,
+} from "../index";
+import { ALL_CAPS, createHarness, reply, workspaceOf, type FakeDevice } from "./harness";
+
+let h: ReturnType<typeof createHarness>;
+beforeEach(() => { h = createHarness(); h.start(); });
+afterEach(() => h.stop());
+
+const doc = (path: string, title: string, category = ""): WikiEntry => ({ path, title, category, updated: "", agent_access: true, revision: "r", readonly: false });
+const skill = (name: string): SkillSummary => ({ id: "greet", name, description: "", enabled: true, tools: [] });
+const device = (key: string, name: string, extra: Partial<FakeDevice> = {}, modules: string[] = []) => h.add(key, {
+  caps: ALL_CAPS, ...extra,
+  routes: {
+    "GET /api/workspace": () => reply(workspaceOf(name, { modules })),
+    "GET /api/client-schema": () => reply({ revision: "s", fields: [], effective_fields: [] }),
+    "GET /api/wiki": () => reply([doc("faq.md", `${key} 的常见问题`)]),
+    "GET /api/skills": () => reply([skill(`${key} 的问候`)]),
+    "GET /api/personas": () => reply([{ id: "warm", name: `${key} 的人格`, description: "", versions: ["v0"], users: [] }]),
+    ...extra.routes,
+  },
+});
+const WIKI: ResourceSpec<WikiEntry[]> = { load: (c) => c.client.wiki(), stale: (e) => e.type === "wiki" };
+const SKILLS: ResourceSpec<SkillSummary[]> = { load: (c) => c.client.skills(), stale: (e) => e.type === "skill" };
+const settle = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+const conn = (key: string) => getConn(key)!;
+/** 等同于页面挂载后的加载结果 */
+async function mount<T>(spec: ResourceSpec<T>, conns: readonly DeviceConn[] = getConnections()) {
+  const store = createResourceStore(spec);
+  store.sync(conns);
+  await settle(300);
+  return { store, sources: () => resourceSources(conns, store.getSnapshot()) };
+}
+/** 用户遇到的情形：本机与一台远端离线，只有 vps 在线 */
+async function bootTwoOffline(vps: Partial<FakeDevice> = {}, modules: string[] = []) {
+  device("local", "", { down: true });
+  device("laptop", "", { down: true });
+  device("vps", "", vps, modules);
+  await h.boot();
+  await settle(100);
+}
+
+describe("merged resources", () => {
+  it("keeps same-named documents, skills and personas apart and labels where they come from", async () => {
+    device("local", "甲");
+    device("b", "乙");
+    await h.boot();
+    const wiki = mergeSources((await mount(WIKI)).sources(), (l) => l, (d) => d.path);
+    expect(wiki.map((d) => [d.refKey, d.device, d.title, sourceLabel(d.conn, getConnections())])).toEqual([
+      ["local:faq.md", "local", "local 的常见问题", "甲"], ["b:faq.md", "b", "b 的常见问题", "乙"],
+    ]);
+    const skills = mergeSources((await mount(SKILLS)).sources(), (l) => l, (s) => s.id);
+    expect(skills.map((s) => [s.refKey, s.name])).toEqual([["local:greet", "local 的问候"], ["b:greet", "b 的问候"]]);
+    const personas = mergeSources((await mount({ load: (c) => c.client.personas(), stale: () => false })).sources(), (l) => l, (p) => p.id);
+    expect(personas.map((p) => [p.refKey, p.name])).toEqual([["local:warm", "local 的人格"], ["b:warm", "b 的人格"]]);
+
+    // 读写只到条目所属的设备
+    h.devices.get("b")!.routes["PUT /api/skills/greet"] = () => reply({ ...skill("新名称"), body: "" });
+    h.calls.length = 0;
+    await skills[1].conn.client.putSkill(skills[1].id, { name: "新名称" });
+    expect(h.calls.map((c) => [c.device, c.method, c.path])).toEqual([["b", "PUT", "/api/skills/greet"]]);
+  });
+  it("falls back to device names when workspaces share a name", async () => {
+    device("local", "甲");
+    device("b", "甲");
+    device("c", "丙");
+    await h.boot();
+    expect(getConnections().map((c) => sourceLabel(c, getConnections()))).toEqual(["HOST-UUID", "B", "丙"]);
+  });
+  it("shows the online device's content while two others are offline", async () => {
+    await bootTwoOffline();
+    expect(getConnections().map((c) => [c.key, c.status.phase])).toEqual([["local", "offline"], ["laptop", "offline"], ["vps", "online"]]);
+    const { sources } = await mount(WIKI);
+    expect(mergeSources(sources(), (l) => l, (d) => d.path).map((d) => d.refKey)).toEqual(["vps:faq.md"]);
+    expect(sources().map((s) => [s.conn.key, s.loading, s.error])).toEqual([["local", false, null], ["laptop", false, null], ["vps", false, null]]);
+    expect(emptyState(sources())).not.toBe("offline");
+  });
+  it("treats an empty online device as empty, and only reports offline when nothing is reachable", async () => {
+    await bootTwoOffline({ routes: { "GET /api/wiki": () => reply([]) } });
+    expect(emptyState((await mount(WIKI)).sources())).toBe("empty");
+    expect(emptyState((await mount(WIKI, [conn("local"), conn("laptop")])).sources())).toBe("offline");
+    expect(emptyState([])).toBe("offline");
+  });
+  it("does not let a slow or failing device hold back the others", async () => {
+    device("local", "甲", { routes: { "GET /api/wiki": () => new Promise<Response>(() => {}) } });
+    device("b", "乙", { routes: { "GET /api/wiki": () => reply({ detail: "读取失败" }, 500) } });
+    device("c", "丙");
+    await h.boot();
+    const { store, sources } = await mount(WIKI);
+    expect(mergeSources(sources(), (l) => l, (d) => d.path).map((d) => d.refKey)).toEqual(["c:faq.md"]);
+    expect(sources().map((s) => [s.loading, s.error])).toEqual([[true, null], [false, "读取失败"], [false, null]]);
+    h.devices.get("b")!.routes["GET /api/wiki"] = () => reply([doc("b.md", "乙")]);
+    h.calls.length = 0;
+    await store.reload(conn("b"));
+    expect(sources()[1]).toMatchObject({ error: null, data: [{ path: "b.md" }] });
+    expect(h.calls.map((c) => c.device)).toEqual(["b"]);
+  });
+  it("searches every online device and labels each hit", async () => {
+    const hit = (score: number) => ({ path: "faq.md", title: "退款", snippet: "", score, meta: {} });
+    const search = (score: number) => ({ routes: { "GET /api/wiki/search": (_: RequestInit, url: URL) => reply({ ok: true, result: url.searchParams.get("q") === "退款" ? [hit(score)] : [] }) } });
+    device("local", "甲", { down: true });
+    device("b", "乙", search(1));
+    device("c", "丙", search(2));
+    await h.boot();
+    const { sources } = await mount({ load: async (c) => (await c.client.wikiSearch("退款")).result, stale: () => false });
+    expect(mergeSources(sources(), (l) => l, (x) => x.path).sort((a, b) => b.score - a.score).map((x) => x.refKey)).toEqual(["c:faq.md", "b:faq.md"]);
+  });
+});
+
+describe("live updates", () => {
+  it("reloads only the device that changed, then stops listening once removed", async () => {
+    device("local", "甲");
+    device("b", "乙");
+    await h.boot();
+    const { store } = await mount(WIKI);
+    const reads = () => [h.count("/api/wiki", "local"), h.count("/api/wiki", "b")];
+    let [local, b] = reads();
+    conn("b").events.emit({ type: "wiki", path: "faq.md" });
+    conn("b").events.emit({ type: "wiki", categories: true });
+    conn("b").events.emit({ type: "skill", skill_id: "greet" });
+    await settle(300);
+    expect(reads()).toEqual([local, b + 1]);
+
+    conn("local").events.setConnState("down");
+    conn("local").events.setConnState("open");
+    await settle(300);
+    expect(reads()).toEqual([local + 1, b + 1]);
+
+    [local, b] = reads();
+    conn("b").events.emit({ type: "wiki", path: "faq.md" }); // 已排队的刷新也要取消
+    store.sync([]);
+    conn("local").events.emit({ type: "wiki", path: "faq.md" });
+    conn("local").events.setConnState("down");
+    conn("local").events.setConnState("open");
+    await settle(1000);
+    expect(reads()).toEqual([local, b]);
+    expect(store.getSnapshot().size).toBe(0);
+  });
+  it("reads a device when it comes online and keeps its last content after it drops", async () => {
+    await bootTwoOffline();
+    const conns = getConnections();
+    const { store, sources } = await mount(WIKI, conns);
+    h.devices.get("laptop")!.down = false;
+    await retryDevice("laptop");
+    store.sync(conns);
+    await settle(300);
+    expect(mergeSources(sources(), (l) => l, (d) => d.path).map((d) => d.refKey)).toEqual(["laptop:faq.md", "vps:faq.md"]);
+    h.devices.get("laptop")!.down = true;
+    await retryDevice("laptop");
+    store.sync(conns);
+    await settle();
+    expect(sources()[1]).toMatchObject({ error: null, loading: false, data: [{ path: "faq.md" }] });
+  });
+  it("ignores answers from an earlier connection, an older request, or before a local write", async () => {
+    const pending: ((r: Response) => void)[] = [];
+    device("local", "甲", { routes: { "GET /api/wiki": () => new Promise<Response>((done) => { pending.push(done); }) } });
+    await h.boot();
+    const conns = getConnections();
+    const { store, sources } = await mount(WIKI, conns);
+    const titles = () => sources()[0].data?.map((d) => d.title);
+    void store.reload();
+    await settle();
+    pending.pop()!(reply([doc("a", "新")]));
+    await settle();
+    pending.splice(0).forEach((done) => done(reply([doc("a", "旧请求")])));
+    await settle();
+    expect(titles()).toEqual(["新"]);
+
+    void store.reload();
+    await settle();
+    await retryDevice("local");
+    pending.splice(0).forEach((done) => done(reply([doc("a", "旧连接")])));
+    await settle();
+    expect(titles()).toEqual(["新"]);
+
+    void store.reload();
+    await settle();
+    store.update(conn("local"), () => [doc("a", "刚保存")]);
+    pending.splice(0).forEach((done) => done(reply([doc("a", "保存前")])));
+    await settle();
+    expect(titles()).toEqual(["刚保存"]);
+  });
+  it("drops cached content when the host becomes another device", async () => {
+    const host = device("local", "甲");
+    await h.boot();
+    const conns = getConnections();
+    const { sources } = await mount(WIKI, conns);
+    expect(sources()[0].data).toHaveLength(1);
+    host.id = "host-other";
+    await retryDevice("local");
+    await retryDevice("local");
+    expect(sources()[0].data).toBeNull();
+  });
+});
+
+describe("write target", () => {
+  const writable = (c: DeviceConn) => c.canOperate && supports(c, "wiki_write_v1") === true;
+  it("locks a single scope, and picks the only writable device across all", async () => {
+    await bootTwoOffline();
+    expect(pinWriteTarget(getConnections(), "laptop", "vps")).toBeNull();
+    const pinned = pinWriteTarget(getConnections(), "all", "laptop")!;
+    expect(pinned.device).toBe("vps");
+    expect(resolvePinnedTarget(getConnections(), pinned)).toMatchObject({ device: "vps", canWrite: true, showTarget: true, showPicker: false });
+  });
+  it("offers a picker for several devices, skips ones that cannot store documents, and never drifts", async () => {
+    device("local", "甲", { caps: ALL_CAPS.filter((c) => c !== "wiki_write_v1") });
+    device("b", "乙");
+    device("c", "丙");
+    await h.boot();
+    expect(pinWriteTarget(getConnections(), "local", "local", writable)).toBeNull();
+    const pinned = pinWriteTarget(getConnections(), "all", "c", writable)!;
+    expect(pinned.device).toBe("c");
+    expect(resolvePinnedTarget(getConnections(), pinned, writable)).toMatchObject({ showPicker: true, canWrite: true });
+    expect(resolvePinnedTarget(getConnections(), pinned, writable).usable.map((c) => c.key)).toEqual(["b", "c"]);
+
+    h.devices.get("c")!.down = true;
+    await retryDevice("c");
+    expect(resolvePinnedTarget(getConnections(), pinned, writable)).toMatchObject({ device: "c", canWrite: false, showPicker: true });
+    // 目标被移除时也不改到别的设备
+    setDeviceEnabled("c", false);
+    expect(resolvePinnedTarget(getConnections(), pinned, writable)).toMatchObject({ device: "c", canWrite: false, showPicker: true });
+  });
+  it("keeps the target when the automatic scope changes, and refuses a host that changed identity", async () => {
+    const host = device("local", "甲");
+    device("b", "甲");
+    await h.boot();
+    expect(getConvState().scope).toBe("all");
+    const pinned = pinWriteTarget(getConnections(), getConvState().scope, "b")!;
+    conn("b").workspace.applyWorkspace(workspaceOf("乙"));
+    expect(getConvState().scope).toBe("local");
+    expect(resolvePinnedTarget(getConnections(), pinned)).toMatchObject({ device: "b", canWrite: true });
+
+    const onHost = pinWriteTarget(getConnections(), "all", "local")!;
+    host.id = "host-other";
+    await retryDevice("local");
+    await retryDevice("local");
+    await settle();
+    expect(conn("local").canOperate).toBe(true);
+    expect(resolvePinnedTarget(getConnections(), onHost)).toMatchObject({ device: "local", canWrite: false, showPicker: true });
+  });
+  it("waits for the device named in the address before choosing another", async () => {
+    let answer!: (r: Response) => void;
+    device("local", "甲");
+    device("b", "乙", { routes: { "GET /api/env/info": () => new Promise<Response>((done) => { answer = done; }) } });
+    await h.boot();
+    expect(conn("b").status.phase).toBe("connecting");
+    expect(pinWriteTarget(getConnections(), "all", "b")).toBeNull();
+    answer(reply({ device_id: "b", name: "B", public_key: "", version: "1", epoch: "e", capabilities: ALL_CAPS }));
+    await settle();
+    expect(pinWriteTarget(getConnections(), "all", "b")?.device).toBe("b");
+  });
+});
+
+describe("module gate", () => {
+  it("opens when any device has the module, even if another is offline", async () => {
+    await bootTwoOffline({}, ["jobs"]);
+    expect(moduleGate(getConnections(), "jobs")).toBe("ready");
+    expect(moduleGate([conn("local"), conn("vps")], "jobs")).toBe("ready");
+    expect(moduleGate([conn("local"), conn("laptop")], "jobs")).toBe("offline");
+    expect(moduleGate([], "jobs")).toBe("offline");
+  });
+  it("tells disabled, failed and unreachable apart", async () => {
+    await bootTwoOffline();
+    expect(moduleGate(getConnections(), "jobs")).toBe("disabled");
+    h.devices.get("vps")!.routes["GET /api/workspace"] = () => reply({ detail: "读取失败" }, 500);
+    await conn("vps").workspace.loadWorkspace();
+    expect(moduleGate(getConnections(), "jobs")).toBe("error");
+  });
+});
+
+describe("landing and banner", () => {
+  const route = (hash: string) => parseHash(hash);
+  it("lands on an online device and waits while the first connections are pending", async () => {
+    await bootTwoOffline();
+    const all = getConnections();
+    expect(landingDevice(all, "laptop", true)?.key).toBe("vps");
+    expect(landingDevice(all, "vps", true)?.key).toBe("vps");
+    const offline = [conn("local"), conn("laptop")];
+    expect(landingDevice(offline, "laptop", true)?.key).toBe("laptop");
+    expect(landingDevice([], "laptop", true)).toBeUndefined();
+    const connecting = { key: "x", status: { phase: "connecting" } } as DeviceConn;
+    expect(landingDevice([...offline, connecting], "laptop", true)).toBeUndefined();
+    expect(landingDevice([...offline, connecting], "laptop", false)?.key).toBe("laptop");
+    expect(landingDevice([connecting, conn("vps")], "x", true)?.key).toBe("vps");
+  });
+  it("does not lock the scope to an offline device named by a list address", async () => {
+    await bootTwoOffline();
+    for (const page of ["wiki", "jobs", "skills", "personas"] as Page[]) {
+      const list = route(`#/d/laptop/${page}`);
+      expect(isAggregateList(list)).toBe(true);
+      followDevice(list.device, !isAggregateList(list));
+      expect(getConvState()).toMatchObject({ scope: "vps", device: "vps" });
+    }
+    // 具体条目仍按所属设备打开
+    const item = route("#/d/laptop/wiki/faq.md");
+    followDevice(item.device, !isAggregateList(item));
+    expect(getConvState().scope).toBe("laptop");
+  });
+  it("keeps the all scope when an item is opened", async () => {
+    await bootTwoOffline();
+    setScope("all");
+    const item = route("#/d/vps/skills/greet");
+    followDevice(item.device, !isAggregateList(item));
+    expect(getConvState()).toMatchObject({ scope: "all", device: "vps" });
+  });
+  it("uses the offline banner only for a page that belongs to that one device", async () => {
+    await bootTwoOffline();
+    const all = getConnections(), vps = [conn("vps")];
+    for (const page of ["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills", "personas"]) {
+      expect(bannerDevice(route(`#/d/laptop/${page}`), all)).toBeNull();
+      // 范围只有在线设备时，地址里残留的离线设备不再触发告警
+      expect(bannerDevice(route(`#/d/laptop/${page}`), vps)).not.toBe("laptop");
+    }
+    expect(bannerDevice(route("#/d/vps/wiki"), [conn("laptop")])).toBe("laptop");
+    expect(bannerDevice(route("#/d/laptop/wiki/faq.md"), all)).toBe("laptop");
+    expect(bannerDevice(route("#/d/laptop/models"), all)).toBe("laptop");
+    expect(bannerDevice(route("#/environments"), all)).toBeNull();
+  });
+});
+
+describe("lists", () => {
+  it("merges categories by name across devices and leaves unsorted documents last", () => {
+    const docs = [
+      { device: "a", category: "1", id: "a1" }, { device: "a", category: "", id: "a2" }, { device: "b", category: "1", id: "b1" },
+      { device: "b", category: "9", id: "b2" }, { device: "b", category: "lost", id: "b3" },
+    ];
+    const categories: Record<string, { id: string; name: string }[]> = {
+      a: [{ id: "1", name: "售后" }, { id: "2", name: "空分类" }], b: [{ id: "1", name: "价格" }, { id: "9", name: "售后" }],
+    };
+    expect(groupByCategory(docs, (d) => categories[d]).map((g) => [g.name, g.docs.map((d) => d.id)])).toEqual([
+      ["售后", ["a1", "b2"]], ["价格", ["b1"]], ["lost", ["b3"]], ["", ["a2"]],
+    ]);
+    // 同一编号在两台设备是不同分类：换设备时按名称对应
+    expect(carryCategory("1", categories.a, categories.b)).toBe("9");
+    expect(carryCategory("2", categories.a, categories.b)).toBe("");
+    expect(carryCategory("", categories.a, categories.b)).toBe("");
+  });
+  it("keeps the default selection when another device's items arrive first in the list", () => {
+    const b = { refKey: "b:1" }, a = { refKey: "a:1" };
+    expect(keepSelected(undefined, [b], b)).toBe(b);
+    expect(keepSelected("b:1", [a, b], a)).toBe(b);
+    expect(keepSelected("b:1", [a], a)).toBe(a);
+    expect(keepSelected("b:1", [], undefined)).toBeUndefined();
+  });
+});
+
+describe("resource pages", () => {
+  const pages = import.meta.glob("../../pages/{Wiki,Jobs,Skills,Personas}.tsx", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+  it("stay merged across devices and bind details to the owning device", () => {
+    expect(Object.keys(pages)).toHaveLength(4);
+    for (const [path, text] of Object.entries(pages)) {
+      expect(text, path).not.toContain("DeviceScopeSelect");
+      for (const part of ["useDeviceResources(", "useScopedConns(", "<DeviceContext.Provider value=", "<SourceBadge ", ".refKey}"]) expect(text, path).toContain(part);
+    }
+    for (const [path, text] of Object.entries(pages)) if (!path.includes("Jobs")) expect(text, path).toContain("useWriteTarget(");
+  });
+});

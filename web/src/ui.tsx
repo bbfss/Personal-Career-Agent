@@ -1,22 +1,27 @@
 // 共享的小组件与工具函数
 import { lazy, memo, Suspense, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Laptop, Loader2, Monitor, Server, X } from "lucide-react";
+import { Check, ChevronDown, Laptop, Loader2, Monitor, Network, Server, X } from "lucide-react";
 import {
   channelLabel,
+  emptyState,
   fieldKind,
   formatHref,
   getConvState,
   normalizeDeviceKey,
   parseFieldText,
+  sourceLabel,
   useClient,
   useConnections,
   useDeviceConn,
   useDeviceKey,
+  useWorkspaceRevision,
+  type DeviceConn,
   type DeviceKey,
   type DevicePhase,
   type DevicePlatform,
   type FieldSpec,
+  type ResourceSource,
 } from "./core";
 
 export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
@@ -122,6 +127,49 @@ export function DeviceBadge({
       {!compact && <span className="truncate">{name}</span>}
     </span>
   );
+}
+
+/** 条目所属的工作区或设备；只有一台设备时不显示 */
+export function SourceBadge({ conn, className }: { conn?: DeviceConn | null; className?: string }) {
+  useWorkspaceRevision();
+  const enabled = useConnections().filter((c) => c.enabled);
+  if (!conn || enabled.length <= 1) return null;
+  return <DeviceBadge name={sourceLabel(conn, enabled)} platform={conn.platform} offline={conn.status.phase !== "online"} className={className} />;
+}
+
+/** 某台设备读取失败时单独提示，不影响其余设备的内容 */
+export function SourceErrors({ sources, onRetry }: { sources: readonly ResourceSource<unknown>[]; onRetry: (conn: DeviceConn) => void }) {
+  return <>{sources.filter((s) => s.error).map(({ conn, error }) => (
+    <div key={conn.key} role="alert" className="flex items-center gap-2 px-3 py-2 text-2xs text-danger">
+      <span className="min-w-0 flex-1">
+        <SourceBadge conn={conn} className="max-w-full" />
+        <span className="block break-words">{error}</span>
+      </span>
+      <button type="button" className="btn-outline shrink-0" onClick={() => onRetry(conn)}>重试</button>
+    </div>
+  ))}</>;
+}
+
+/** 汇总列表没有条目时的占位；读取失败由 SourceErrors 说明 */
+export function SourceEmpty({ sources, icon, title, children }: { sources: readonly ResourceSource<unknown>[]; icon: ReactNode; title: string; children?: ReactNode }) {
+  switch (emptyState(sources)) {
+    case "loading": return <div className="flex justify-center p-6 text-muted"><Spinner /></div>;
+    case "offline": return <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />;
+    case "error": return null;
+    default: return <Empty icon={icon} title={title}>{children}</Empty>;
+  }
+}
+
+/** 不能新建时说明原因；还在连接时先等结果 */
+export function NoWriteTarget({ conns, label, outdated, onBack }: {
+  conns: readonly DeviceConn[]; label: string; outdated?: (conn: DeviceConn) => boolean; onBack?: () => void;
+}) {
+  const online = conns.filter((c) => c.status.phase === "online");
+  if (!online.length && conns.some((c) => c.status.phase === "connecting")) return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+  return <Empty icon={<Network className="h-6 w-6" />}
+    title={!online.length ? "设备未连接" : outdated && online.every(outdated) ? `更新此设备后可新建${label}` : `只读访问，不能新建${label}`}>
+    {onBack && <button type="button" className="btn-outline mt-1" onClick={onBack}>返回</button>}
+  </Empty>;
 }
 
 const SCOPE_PHASE_LABEL: Partial<Record<DevicePhase, string>> = {
