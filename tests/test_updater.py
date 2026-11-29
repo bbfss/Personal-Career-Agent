@@ -464,3 +464,42 @@ def test_preflight_stages_offline_wheels(checkout):
                         python=sys.executable, db=":memory:"), r.u.folder)
     assert (r.u.folder / "wheels-offline" / wheel).is_file()
     assert not (r.repo / ".venv").exists()
+
+
+def test_cache_invalidation_intermediate_disk_and_rollback_clear(checkout):
+    r = checkout
+    r.u.check(True)
+    # Simulate stale cache from a previous commit after restart.
+    stale_cache = runner.read(r.u.cachefile)
+    stale_cache["base_commit"] = "0" * 40
+    runner.save(r.u.cachefile, stale_cache)
+    restarted = updater.Updater(r.repo, r.u.folder.parent, r.u.store, r.u.gate, lambda _: 0)
+    assert restarted.cache["latest"] is None
+    assert restarted.cache["checked_at"] is None
+
+    # Intermediate disk commit between running commit and origin/main must surface an explicit blocker.
+    (r.author / "extra.txt").write_text("more\n")
+    third = commit(r.author, "third")
+    git(r.author, "push", "origin", "main")
+    git(r.repo, "merge", "--ff-only", r.target)  # disk is at r.target, running is r.old, origin/main is third
+    snap = r.u.check(True, force=True)
+    assert snap["latest"]["commit"] == third
+    assert snap["disk_commit"] == r.target
+    assert snap["apply"]["ready"] is False
+    assert any("磁盘代码与运行版本不一致" in b["message"] for b in snap["apply"]["blockers"])
+
+    # rollback_failed stays sticky on from/target commit, and clears once cleanly booted onto a third commit.
+    runner.save(r.u.jobfile, dict(
+        id="rb1", request_id="req-rb1", from_commit=r.old, from_version="0.3.0",
+        target_commit=r.target, target_version="0.3.1", phase="rollback_failed",
+        error="boom", error_code="ROLLBACK_FAILED", web_notice=None,
+        started_at=1.0, updated_at=2.0, finished_at=2.0,
+    ))
+    same_commit = updater.Updater(r.repo, r.u.folder.parent, r.u.store, r.u.gate, lambda _: 0)
+    same_commit.ready()
+    assert runner.read(r.u.jobfile)["phase"] == "rollback_failed"
+
+    git(r.repo, "merge", "--ff-only", third)
+    recovered = updater.Updater(r.repo, r.u.folder.parent, r.u.store, r.u.gate, lambda _: 0)
+    recovered.ready()
+    assert not r.u.jobfile.exists()

@@ -108,7 +108,7 @@ def prepare(m, folder):
             changed = git(repo, "diff", "--name-only", "-z", m["from_commit"], m["target_commit"]).split("\0")
             python = m["python"]
             if "requirements.txt" in changed:
-                run([python, "-m", "venv", home + "/venv"], env=env)
+                run([sys.executable, "-m", "venv", home + "/venv"], env=env)
                 python = home + "/venv/bin/python"
                 wheels.mkdir()
                 run([python, "-m", "pip", "wheel", "-w", str(wheels), "-r", "requirements.txt"],
@@ -130,11 +130,19 @@ def prepare(m, folder):
             run([python, "-c", "from core.server import create_app; create_app()"], tree, env)
             if m["db"] != ":memory:":
                 copy = Path(home) / "migration.db"
-                with sqlite3.connect(Path(m["db"]).as_uri() + "?mode=ro", uri=True) as src, sqlite3.connect(copy) as dst:
+                try:
+                    src = sqlite3.connect(Path(m["db"]).as_uri() + "?mode=ro", uri=True)
+                except sqlite3.OperationalError:
+                    src = sqlite3.connect(m["db"])
+                with src, sqlite3.connect(copy) as dst:
                     src.backup(dst)
                 run([python, "-c", "from core.store import Store; import sys; Store(sys.argv[1])", str(copy)], tree, env)
     finally:
-        git(repo, "worktree", "remove", "--force", str(tree))
+        try:
+            if tree.exists():
+                git(repo, "worktree", "remove", "--force", str(tree))
+        except Exception:
+            pass
 
 
 def install(python, tree, wheels, env=None):

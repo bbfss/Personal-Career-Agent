@@ -121,8 +121,14 @@ class Updater:
                             dirty=self.is_checkout and bool(local_git(repo, "status", "--porcelain", "-uno")))
         self.started = time.time()
         self.cachefile = self.folder / "cache.json"
-        self.cache = runner.read(self.cachefile, dict(latest=None, desktop_release=None, checked_at=None,
-                                                       check_error=None))
+        cached = runner.read(self.cachefile, {})
+        if not isinstance(cached, dict) or cached.get("base_commit") != self.current["commit"]:
+            cached = dict(base_commit=self.current["commit"], latest=None, desktop_release=None,
+                          checked_at=None, check_error=None)
+        self.cache = dict(base_commit=self.current["commit"], latest=cached.get("latest"),
+                          desktop_release=cached.get("desktop_release"), checked_at=cached.get("checked_at"),
+                          check_error=cached.get("check_error"), failures=cached.get("failures", 0),
+                          failed_at=cached.get("failed_at", 0), retry_at=cached.get("retry_at", 0))
         self.checking = False
         self.worker = None
         self.jobfile = self.folder / "job.json"
@@ -145,7 +151,11 @@ class Updater:
             drain.unlink()
         runner.save(self.folder / "running.json", dict(commit=self.current["commit"], version=VERSION,
                     epoch=self.store.epoch, pid=os.getpid(), started_at=self.started))
-        self.job()
+        job = self.job()
+        if (job and job.get("phase") == "rollback_failed" and self.current["commit"]
+                and self.current["commit"] == self.disk_commit()
+                and self.current["commit"] not in (job.get("from_commit"), job.get("target_commit"))):
+            self.jobfile.unlink(missing_ok=True)
 
     def job(self):
         job = runner.read(self.jobfile)
@@ -202,8 +212,8 @@ class Updater:
     def _refresh(self):
         try:
             latest, desktop = self.discover()
-            result = dict(latest=latest, desktop_release=desktop, checked_at=time.time(),
-                          check_error=None, failures=0, retry_at=0)
+            result = dict(base_commit=self.current["commit"], latest=latest, desktop_release=desktop,
+                          checked_at=time.time(), check_error=None, failures=0, retry_at=0)
         except Exception as exc:
             code = (str(exc) if isinstance(exc, RemoteError) else
                     "REMOTE_UNREACHABLE" if isinstance(exc, subprocess.TimeoutExpired) else "CHECK_FAILED")
@@ -241,16 +251,26 @@ class Updater:
             codes = runner.blockers(self.repo, target) if self.is_checkout else ["NOT_GIT"]
             if not service:
                 codes.append("UNMANAGED")
-            command = None
-            if not service and target:
-                command = (f"cd {shlex.quote(str(self.repo))} && git -c core.hooksPath=/dev/null merge"
-                           f" --ff-only --no-overwrite-ignore {target}  # 完成后重启服务")
             job = self.job()
             disk = self.disk_commit()
+            blockers = [dict(code=c, message=MESSAGES[c]) for c in codes]
+            if target and disk and disk not in (self.current["commit"], target) and "DIVERGED" not in codes:
+                blockers.append(dict(code="LOCAL_CHANGES", message="磁盘代码与运行版本不一致，请先重启服务"))
+            command = None
+            if not service and target:
+                if disk == target and disk != self.current["commit"]:
+                    command = None
+                elif os.name == "nt":
+                    quoted = subprocess.list2cmdline([str(self.repo)])
+                    command = (f"cd /d {quoted} && git -c core.hooksPath=/dev/null fetch --no-tags origin main && "
+                               f"git -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore {target}")
+                else:
+                    command = (f"cd {shlex.quote(str(self.repo))} && git -c core.hooksPath=/dev/null fetch --no-tags origin main && "
+                               f"git -c core.hooksPath=/dev/null merge --ff-only --no-overwrite-ignore {target}  # 完成后重启服务")
             ready = bool(target and disk in (self.current["commit"], target) and target != self.current["commit"]
-                         and not codes and not self.cache["check_error"] and (job or {}).get("phase") not in ACTIVE)
+                         and not blockers and not self.cache["check_error"] and (job or {}).get("phase") not in ACTIVE)
             apply = dict(mode="systemd" if service else "manual", ready=ready,
-                         blockers=[dict(code=c, message=MESSAGES[c]) for c in codes],
+                         blockers=blockers,
                          command=command, service_name=service[0] if service else None,
                          web_notice=(job or {}).get("web_notice"))
             return dict(current=self.current, disk_commit=disk, checking=self.checking, apply=apply, job=job,
@@ -343,8 +363,9 @@ class Updater:
             self.gate.drain(self.store, self.turns, drain)
             job.update(phase="switching", updated_at=time.time())
             runner.save(self.jobfile, job)
+            systemctl = shutil.which("systemctl") or "/bin/systemctl"
             runner.run(base + ["--unit=pca-updater-" + name, "-p", "Type=exec",
-                               "-p", "ExecStopPost=/bin/systemctl start " + name,
+                               "-p", f"ExecStopPost={systemctl} start {name}",
                                *command, "switch", str(manifest)])
             handed = True
         except Exception as exc:
@@ -361,4 +382,4 @@ class Updater:
                     shutil.rmtree(folder / (prefix + key), ignore_errors=True)
                 tree = folder / ("worktree-" + key)
                 if tree.exists():
-                    runner.git(self.repo, "worktree", "remove", "--force", str(tree))
+                    local_git(self.repo, "worktree", "remove", "--force", str(tree))
