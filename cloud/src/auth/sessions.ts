@@ -17,7 +17,17 @@ export interface Identity {
   email?: string
   union_id?: string
 }
-export async function session(c: Ctx, recent = false): Promise<Session> {
+export async function webSession(c: Ctx): Promise<Session | undefined> {
+  if (c.req.raw.headers.has('Authorization')) return
+  const token = getCookie(c, cookie)
+  if (!token) return
+  const [row] = await c.get('db').rows<Session>(
+    "SELECT * FROM sessions WHERE refresh_hash=? AND client_kind='web' AND revoked_at IS NULL AND expires_at>?",
+    await hash(token), c.get('now'),
+  )
+  return row
+}
+async function findSession(c: Ctx): Promise<Session | undefined> {
   const auth = c.req.header('Authorization'),
     db = c.get('db'),
     now = c.get('now')
@@ -31,15 +41,11 @@ export async function session(c: Ctx, recent = false): Promise<Session> {
         claims.sub,
         now,
       )
-  } else if (!auth) {
-    const token = getCookie(c, cookie)
-    if (token)
-      [row] = await db.rows(
-        "SELECT * FROM sessions WHERE refresh_hash=? AND client_kind='web' AND revoked_at IS NULL AND expires_at>?",
-        await hash(token),
-        now,
-      )
-  }
+  } else if (auth === undefined) return webSession(c)
+  return row
+}
+export async function session(c: Ctx, recent = false): Promise<Session> {
+  const row = await findSession(c), now = c.get('now')
   if (!row) fail('UNAUTHORIZED', 401)
   if (recent && row.reauth_at + 300 <= now) fail('REAUTH_REQUIRED', 403)
   return row
@@ -247,8 +253,9 @@ export function sessions(app: App) {
     })
   })
   app.post('/api/auth/logout', async (c) => {
-    const s = await session(c)
-    await c.get('db').run('UPDATE sessions SET revoked_at=? WHERE id=?', c.get('now'), s.id)
+    const s = await findSession(c)
+    if (!s && c.req.raw.headers.has('Authorization')) fail('UNAUTHORIZED', 401)
+    if (s) await c.get('db').run('UPDATE sessions SET revoked_at=? WHERE id=?', c.get('now'), s.id)
     deleteCookie(c, cookie, { path: '/', secure: true })
     return c.json({ ok: true })
   })

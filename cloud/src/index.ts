@@ -3,6 +3,7 @@ import { HTTPException } from 'hono/http-exception'
 import { d1Db } from './db'
 import { hash, issuer, publicJwk } from './jwt'
 import { jwtKey, type AppEnv, type Deps } from './auth/context'
+import { hostedAssets } from './assets'
 import { sessions } from './auth/sessions'
 import { emailRoutes } from './auth/email'
 import { oauthRoutes } from './auth/oauth'
@@ -15,6 +16,11 @@ export { AccountRoom } from './room/account_room'
 export type { Bindings, Deps } from './auth/context'
 export function createControlPlaneApp(deps: Deps = {}) {
   const app = new Hono<AppEnv>()
+  app.use('/api/*', async (c, next) => {
+    await next()
+    // Hono copies the final Response (including the Workers webSocket) before editing headers.
+    c.header('Cache-Control', 'private, no-store')
+  })
   app.use('*', async (c, next) => {
     const resolvedDeps: Deps =
       !deps.roomHub && c.env?.ACCOUNT_ROOM
@@ -23,7 +29,8 @@ export function createControlPlaneApp(deps: Deps = {}) {
     c.set('db', resolvedDeps.db ?? d1Db(c.env.DB))
     c.set('deps', resolvedDeps)
     c.set('now', resolvedDeps.now?.() ?? Math.floor(Date.now() / 1000))
-    c.header('Cache-Control', 'no-store')
+    if (c.env?.ASSETS && !c.req.path.startsWith('/api/'))
+      return hostedAssets(c, c.env.ASSETS)
     const origin = c.req.header('Origin')
     if (
       !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) &&

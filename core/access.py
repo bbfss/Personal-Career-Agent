@@ -225,6 +225,11 @@ def direct_loopback(request: Request) -> bool:
         return False
 
 
+def open_loopback(request: Request) -> bool:
+    return (direct_loopback(request) and getattr(request.state, "trusted_origin", True)
+            and "authorization" not in request.headers)
+
+
 def is_media_path(path: str) -> bool:
     return (
         (path.startswith("/api/files/") and len(path) > len("/api/files/"))
@@ -296,8 +301,7 @@ def authorize(request: Request):
         sid, level = access.authenticate(request.query_params["ticket"], ticket=True)
     elif method == "GET" and "media" in request.query_params and is_media_path(path):
         sid, level = access.authenticate_media(request.query_params["media"])
-    elif (direct_loopback(request) and getattr(request.state, "trusted_origin", True)
-          and not ticket_route and "authorization" not in request.headers):
+    elif not ticket_route and open_loopback(request):
         sid, level = None, "operate"
     else:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -320,7 +324,8 @@ def info(request: Request):
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
             "platform": {"Darwin": "mac", "Windows": "windows", "Linux": "linux"}.get(system, system.lower() or "unknown"),
             "version": request.app.version, "capabilities": ["pairing", "scoped_sessions", "sse_ticket", "sse_resume"],
-            "epoch": state.store.epoch}
+            "epoch": state.store.epoch, "access": "open" if open_loopback(request) else "token-required",
+            "lan_pairing": True, "workspace_name": os.environ.get("PCA_WORKSPACE_NAME") or "骑手招聘"}
 
 
 class Network(BaseModel):

@@ -6,6 +6,8 @@ import type { Mailer } from '../mailer'
 import type { FleetNotice } from '../room/protocol'
 import type { RoomNamespace } from '../room/types'
 export interface Bindings {
+  ASSETS?: Fetcher
+  DESKTOP_DOWNLOAD_URL?: string
   DB: D1Database
   ACCOUNT_ROOM?: RoomNamespace
   JWT_PRIVATE_JWK: string
