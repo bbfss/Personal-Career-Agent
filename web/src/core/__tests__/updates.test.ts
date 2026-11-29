@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  acknowledgeUpdates, checkUpdates, compareVersions, getConn, getUpdatesView, hasReplyDrafts, isDeviceUpdating, mergeDirectory, parseHash, reloadWeb,
+  acknowledgeUpdates, checkUpdates, checkWebBuild, compareVersions, getConn, getUpdatesView, hasReplyDrafts, isDeviceUpdating, mergeDirectory, parseHash, reloadWeb,
   resetUpdatesForTest, retryUpdate, startDevices, startUpdates, triggerUpdates, updateAll, updateDevice,
   type DeviceUpdateRow, type Platform, type UpdateApplyRequest, type UpdateJob, type UpdatePhase, type UpdateSnapshot,
 } from "../index";
@@ -404,24 +404,36 @@ describe("parallel updates", () => {
     await settle(4000);
     expect(phases.length).toBe(before);
   });
-  it("marks success only on the target commit with a new process, or when the job says so on that commit", async () => {
+  it("marks success only when matched job succeeded on the target commit with a new process epoch", async () => {
     start();
-    const local = backend("local"), b = backend("b");
+    const local = backend("local"), b = backend("b"), c = backend("c"), d = backend("d"), e = backend("e");
     await boot();
     await updateAll();
     // 已跑在新版本上，但仍在稳定期，可能回滚
     local.runs(NEW);
     local.phase("switching");
+    // 任务声称成功但未切到目标提交
     b.phase("succeeded");
+    // 任务声称成功且切到目标提交，但 epoch 未变化（未重启到新进程）
+    c.state.current = { ...c.state.current, commit: NEW, version: "0.4.0" };
+    c.state.disk_commit = NEW;
+    c.phase("succeeded");
+    // 已跑在新版本且 epoch 变化，但设备丢失了对应任务记录
+    d.runs(NEW);
+    d.state.job = null;
+    // 只有在匹配任务为 succeeded、提交为目标、且 epoch 已变化时才判成功
+    e.succeed();
     await settle(3000);
-    expect(states()).toEqual({ local: "switching", b: "failed" });
-    local.phase("interrupted");
+    expect(states()).toEqual({ local: "switching", b: "failed", c: "failed", d: "preparing", e: "succeeded" });
+    expect(row("c").reasons).toEqual(["服务未重启到新进程"]);
+    // 即使已经跑在目标提交且 epoch 变化，interrupted 也不得显示成功
+    local.phase("interrupted", "更新进程已退出");
     await settle(3000);
-    expect(row("local").state).toBe("succeeded");
+    expect(row("local").state).toBe("interrupted");
     // 之后手动换到别的版本，不改变这次的结果
-    local.runs(NEXT);
+    e.runs(NEXT);
     await checkUpdates();
-    expect(row("local").state).toBe("succeeded");
+    expect(row("e").state).toBe("succeeded");
   });
 });
 
@@ -737,6 +749,9 @@ describe("web build and desktop app", () => {
     fetchBuildInfo.mockResolvedValue(null);
     await checkUpdates();
     expect(getUpdatesView().web).toBe("available");
+    // vite:preloadError 使用 fresh 探测：断网或 401 时必须返回 unknown，不得沿用缓存的 available 触发刷新循环
+    expect(await checkWebBuild(true)).toBe("unknown");
+    expect(mainSource).toContain("checkWebBuild(true)");
 
     vi.stubGlobal("window", { addEventListener: () => {}, removeEventListener: () => {} });
     effects.run = true;

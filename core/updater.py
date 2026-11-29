@@ -5,6 +5,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import uuid
@@ -27,8 +28,33 @@ MESSAGES = {
     "NOT_GIT": "当前安装不在 Git 仓库中", "WRONG_BRANCH": "当前分支不是 main",
     "LOCAL_CHANGES": "已跟踪文件有本地修改", "DIVERGED": "目标无法快进合并",
     "GIT_BUSY": "Git 正在执行其他操作", "IGNORED_CONFLICT": "更新会覆盖本地文件",
+    "UNVERIFIED_SIGNATURE": "目标提交未通过签名校验",
     "UNMANAGED": "需要手动重启服务", "LOW_DISK": "可用磁盘空间不足 512 MiB",
 }
+
+
+def _systemd_quote(arg: str) -> str:
+    if arg and re.fullmatch(r"[\w./:=@+-]+", arg):
+        return arg
+    return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _sandbox_account() -> tuple[int, int]:
+    try:
+        import pwd
+        pw = pwd.getpwnam("nobody")
+        return pw.pw_uid, pw.pw_gid
+    except (ImportError, KeyError):
+        return 65534, 65534
+
+
+def _host_site_dirs() -> list[str]:
+    dirs: list[str] = []
+    for key in ("purelib", "platlib"):
+        raw = sysconfig.get_path(key)
+        if raw and Path(raw).is_dir() and raw not in dirs:
+            dirs.append(raw)
+    return dirs
 
 
 class ApplyBody(BaseModel):
@@ -58,8 +84,8 @@ def service_info():
             return None
         name = match[1]
         props = dict(line.split("=", 1) for line in runner.run([
-            "systemctl", "show", name, "-p", "Restart", "-p", "MainPID", "-p", "ExecStart"
-        ]).splitlines())
+            "systemctl", "show", name, "-p", "Restart", "-p", "MainPID", "-p", "ExecStart", "-p", "Environment"
+        ]).splitlines() if "=" in line)
         if props["Restart"] != "always" or int(props["MainPID"]) != os.getpid():
             return None
         if os.geteuid():
@@ -68,6 +94,8 @@ def service_info():
                 runner.run(["pkcheck", "--action-id", "org.freedesktop.systemd1.manage-units",
                             "--process", str(os.getpid()), "--detail", "unit", unit, "--detail", "verb", verb])
         port = re.search(r"(?:^|\s)--port(?:\s+|=)(\d+)", props["ExecStart"])
+        if not port:
+            port = re.search(r"(?:^|\s)PORT=(\d+)(?:\s|$)", props.get("Environment", ""))
         return name, int(port[1]) if port else 8787
     except (OSError, KeyError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return None
@@ -140,15 +168,36 @@ class Updater:
 
     def ready(self):
         drain = self.folder / "drain_state.json"
-        state = runner.read(drain)
-        if state:
-            ids = set(state.get("pending", [])) | set(self.store.customer_contacts_since(state["drained_at"]))
-            for cid in ids:
-                version = self.store.turn_version(cid)
-                started = last_started_version(self.store, cid)
-                if started is None or started < version:
-                    self.gate.schedule(cid, version)
-            drain.unlink()
+        to_schedule = []
+        with self.lock:
+            state = runner.read(drain)
+            if state:
+                raw_pending = state.get("pending", [])
+                raw_versions = state.get("versions") if isinstance(state.get("versions"), dict) else {}
+                done = dict(state.get("done") or {}) if isinstance(state.get("done"), dict) else {}
+                drained_at = state["drained_at"]
+                ids = sorted(set(raw_pending) | set(self.store.customer_contacts_since(drained_at)))
+                remaining = []
+                versions = {}
+                for cid in ids:
+                    conv = self.store.conversation(cid)
+                    if not conv or conv["status"] not in ("bot", "draft"):
+                        continue
+                    version = self.store.turn_version(cid)
+                    if done.get(cid, -1) >= version:
+                        continue
+                    started = last_started_version(self.store, cid)
+                    if started is not None and started >= version:
+                        continue
+                    remaining.append(cid)
+                    versions[cid] = max(int(raw_versions.get(cid, 0)), version)
+                    to_schedule.append((cid, version))
+                if remaining:
+                    runner.save(drain, dict(drained_at=drained_at, pending=remaining, versions=versions, done=done))
+                else:
+                    drain.unlink(missing_ok=True)
+        for cid, version in to_schedule:
+            self.gate.schedule(cid, version)
         runner.save(self.folder / "running.json", dict(commit=self.current["commit"], version=VERSION,
                     epoch=self.store.epoch, pid=os.getpid(), started_at=self.started))
         job = self.job()
@@ -156,6 +205,32 @@ class Updater:
                 and self.current["commit"] == self.disk_commit()
                 and self.current["commit"] not in (job.get("from_commit"), job.get("target_commit"))):
             self.jobfile.unlink(missing_ok=True)
+
+    def acknowledge_catchup(self, cid, version=None):
+        """Remove a contact from persistent drain_state.json only after its outcome is persisted."""
+        drain = self.folder / "drain_state.json"
+        with self.lock:
+            state = runner.read(drain)
+            if not state:
+                return
+            pending = list(state.get("pending") or [])
+            if cid not in pending:
+                return
+            versions = dict(state.get("versions") or {})
+            done = dict(state.get("done") or {})
+            target_ver = versions.get(cid)
+            conv = self.store.conversation(cid)
+            inactive = not conv or conv["status"] not in ("bot", "draft")
+            handled_ver = self.store.turn_version(cid) if version is None else version
+            if not inactive and target_ver is not None and handled_ver < target_ver:
+                return
+            pending = [item for item in pending if item != cid]
+            versions.pop(cid, None)
+            done[cid] = max(int(done.get(cid, -1)), int(handled_ver))
+            if pending:
+                runner.save(drain, dict(drained_at=state["drained_at"], pending=pending, versions=versions, done=done))
+            else:
+                drain.unlink(missing_ok=True)
 
     def job(self):
         job = runner.read(self.jobfile)
@@ -248,7 +323,7 @@ class Updater:
             latest = self.cache["latest"]
             target = latest["commit"] if latest else None
             service = service_info()
-            codes = runner.blockers(self.repo, target) if self.is_checkout else ["NOT_GIT"]
+            codes = runner.blockers(self.repo, target, self.folder, current=self.current["commit"]) if self.is_checkout else ["NOT_GIT"]
             if not service:
                 codes.append("UNMANAGED")
             job = self.job()
@@ -342,30 +417,82 @@ class Updater:
         drain = folder / "drain_state.json"
         gated = False
         handed = False
+        stage_root = None
         try:
             service = service_info()
             if not service:
                 raise RuntimeError("服务管理配置已改变")
+            if not runner.verify_signature(self.repo, job["target_commit"], folder):
+                raise RuntimeError(MESSAGES["UNVERIFIED_SIGNATURE"])
             name, port = service
             db = self.store.path
-            runner.save(manifest, dict(**job, repo=str(self.repo), from_epoch=self.store.epoch,
-                        disk_commit=disk_commit, service=name, port=port, python=sys.executable,
-                        db=str(Path(db).resolve()) if db != ":memory:" else db))
+            manifest_data = dict(**job, repo=str(self.repo), from_epoch=self.store.epoch,
+                                 disk_commit=disk_commit, service=name, port=port, python=sys.executable,
+                                 db=str(Path(db).resolve()) if db != ":memory:" else db)
+            runner.save(manifest, manifest_data)
             shutil.copyfile(Path(runner.__file__), script)
-            base = ["systemd-run", "--collect", "--no-ask-password", f"--uid={os.getuid()}",
-                    f"--gid={os.getgid()}"]
+            uid = os.getuid()
+            gid = os.getgid()
+            base = ["systemd-run", "--collect", "--no-ask-password", f"--uid={uid}", f"--gid={gid}"]
             command = [sys._base_executable, "-I", str(script)]
-            runner.run(base + ["--unit=pca-preflight-" + name, "--wait", "-p", "MemoryMax=1G", "-p", "Nice=10", "-p", "RuntimeMaxSec=1200",
-                               *command, "prepare", str(manifest)], timeout=1230)
+            host_sites = _host_site_dirs()
+            if uid == 0:
+                sandbox_uid, sandbox_gid = _sandbox_account()
+                preflight_base = Path(os.environ.get("PCA_PREFLIGHT_DIR") or "/var/cache/pca-preflight")
+                preflight_base.mkdir(mode=0o755, parents=True, exist_ok=True)
+                os.chmod(preflight_base, 0o755)
+                stage_root, stage_script, prep_manifest, work_dir, site_binds = runner.stage_prepare(
+                    manifest_data, folder,
+                    stage_root=preflight_base / ("run-" + key),
+                    owner_uid=sandbox_uid, owner_gid=sandbox_gid,
+                    host_site_dirs=host_sites, sandbox_python=sys._base_executable,
+                )
+                preflight_cmd = [
+                    "systemd-run", "--collect", "--no-ask-password",
+                    "--unit=pca-preflight-" + name, "--wait",
+                    "-p", f"User={sandbox_uid}", "-p", f"Group={sandbox_gid}",
+                    "-p", "ProtectSystem=strict", "-p", "ProtectHome=yes",
+                    "-p", "PrivateDevices=yes", "-p", "PrivateTmp=yes",
+                    "-p", "NoNewPrivileges=yes", "-p", "CapabilityBoundingSet=",
+                    "-p", f"ReadWritePaths={work_dir}",
+                    *[arg for src_s, dst_s in site_binds for arg in ("-p", f"BindReadOnlyPaths={src_s}:{dst_s}")],
+                    "-p", "MemoryMax=1G", "-p", "Nice=10", "-p", "RuntimeMaxSec=1200",
+                    sys._base_executable, "-I", str(stage_script), "prepare", str(prep_manifest),
+                ]
+            else:
+                stage_root, stage_script, prep_manifest, work_dir, site_binds = runner.stage_prepare(
+                    manifest_data, folder,
+                    stage_root=folder / ("stage-" + key),
+                    host_site_dirs=host_sites, sandbox_python=sys._base_executable,
+                )
+                inaccessible = []
+                git_dir = self.repo / ".git"
+                if git_dir.exists():
+                    inaccessible = ["-p", f"InaccessiblePaths={git_dir}"]
+                preflight_cmd = [
+                    *base, "--unit=pca-preflight-" + name, "--wait",
+                    "-p", "ProtectSystem=strict", "-p", "PrivateDevices=yes", "-p", "PrivateTmp=yes",
+                    "-p", "NoNewPrivileges=yes", "-p", "CapabilityBoundingSet=",
+                    "-p", f"ReadWritePaths={work_dir}",
+                    *inaccessible,
+                    *[arg for src_s, dst_s in site_binds for arg in ("-p", f"BindReadOnlyPaths={src_s}:{dst_s}")],
+                    "-p", "MemoryMax=1G", "-p", "Nice=10", "-p", "RuntimeMaxSec=1200",
+                    sys._base_executable, "-I", str(stage_script), "prepare", str(prep_manifest),
+                ]
+            runner.run(preflight_cmd, timeout=1230)
+            runner.collect_prepare(stage_root, folder, key)
+            shutil.rmtree(stage_root, ignore_errors=True)
+            stage_root = None
             job.update(phase="draining", updated_at=time.time(), web_notice=runner.read(folder / ("notice-" + key + ".json")))
             runner.save(self.jobfile, job)
             gated = True
             self.gate.drain(self.store, self.turns, drain)
             job.update(phase="switching", updated_at=time.time())
             runner.save(self.jobfile, job)
-            systemctl = shutil.which("systemctl") or "/bin/systemctl"
+            recover_cmd = " ".join(_systemd_quote(x) for x in (sys._base_executable, "-I", str(script), "recover", str(manifest)))
             runner.run(base + ["--unit=pca-updater-" + name, "-p", "Type=exec",
-                               "-p", f"ExecStopPost={systemctl} start {name}",
+                               "-p", "TimeoutStopSec=180",
+                               "-p", f"ExecStopPost={recover_cmd}",
                                *command, "switch", str(manifest)])
             handed = True
         except Exception as exc:
@@ -376,10 +503,13 @@ class Updater:
                        updated_at=time.time(), finished_at=time.time())
             runner.save(self.jobfile, job)
         finally:
+            if stage_root is not None:
+                shutil.rmtree(stage_root, ignore_errors=True)
             lockfile.close()
             if not handed:
                 for prefix in ("wheels-", "web-dist-"):
                     shutil.rmtree(folder / (prefix + key), ignore_errors=True)
+                (folder / ("recovery-" + key + ".json")).unlink(missing_ok=True)
                 tree = folder / ("worktree-" + key)
                 if tree.exists():
                     local_git(self.repo, "worktree", "remove", "--force", str(tree))

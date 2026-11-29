@@ -20,7 +20,7 @@ import secrets
 import threading
 import time
 from collections import Counter
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -209,10 +209,12 @@ class InboundDebouncer:
             with self._lock:
                 self._running -= 1
 
-    def start_reply(self, callback, *, force=False):
+    def start_reply(self, callback, *, force=False, cancel_cid: str | None = None):
         with self._lock:
             if self._draining and force:
                 raise HTTPException(409, "正在排空回复以更新服务")
+            if cancel_cid is not None:
+                self._cancel_locked(cancel_cid)
             self._running += 1
         def run():
             try:
@@ -236,11 +238,13 @@ class InboundDebouncer:
             with self._lock:
                 if not (self.pending_count() or turns(store) or store.sending_draft_count()):
                     pending = []
+                    versions = {}
                     for cid, version in self._deferred.items():
                         started = agent_loop.last_started_version(store, cid)
                         if started is None or version is None or started < version:
                             pending.append(cid)
-                    updater.runner.save(path, dict(drained_at=time.time(), pending=pending))
+                            versions[cid] = store.turn_version(cid) if version is None else version
+                    updater.runner.save(path, dict(drained_at=time.time(), pending=pending, versions=versions))
                     return
             if time.monotonic() >= deadline:
                 raise TimeoutError("消息排空超时")
@@ -253,14 +257,17 @@ class InboundDebouncer:
         for cid, version in pending.items():
             self.schedule(cid, version)
 
+    def _cancel_locked(self, contact_id: str) -> bool:
+        self._deferred.pop(contact_id, None)
+        entry = self._entries.pop(contact_id, None)
+        if entry is None:
+            return False
+        entry["timer"].cancel()
+        return True
+
     def cancel(self, contact_id: str) -> bool:
         with self._lock:
-            self._deferred.pop(contact_id, None)
-            entry = self._entries.pop(contact_id, None)
-            if entry is None:
-                return False
-            entry["timer"].cancel()
-            return True
+            return self._cancel_locked(contact_id)
 
     def pending(self, contact_id: str) -> bool:
         with self._lock:
@@ -497,6 +504,7 @@ def create_app() -> FastAPI:
         plugins=None,
         channels=None,
         debouncer=None,
+        updater=None,
     )
     assignment_lock = threading.Lock()
     contact_creation_lock = threading.Lock()
@@ -888,8 +896,15 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"Embedding 服务不存在：{eid}")
         return e
 
-    def start_turn(cid: str, force: bool = False, *, mode: str | None = None) -> None:
-        S.debouncer.start_reply(lambda: agent_loop.run_turn(ctx("agent", cid), cid, force, mode=mode), force=force)
+    def start_turn(cid: str, force: bool = False, *, mode: str | None = None,
+                   cancel_cid: str | None = None, catchup_version: int | None = None) -> None:
+        def run():
+            ver = S.store.turn_version(cid) if catchup_version is None else catchup_version
+            res = agent_loop.run_turn(ctx("agent", cid), cid, force, mode=mode)
+            if S.updater is not None and isinstance(res, dict) and res.get("skipped") != "busy":
+                acked = max(ver, S.store.turn_version(cid)) if res.get("ok") else ver
+                S.updater.acknowledge_catchup(cid, acked)
+        S.debouncer.start_reply(run, force=force, cancel_cid=cancel_cid)
 
     def cancel_debounce(cid: str) -> None:
         if S.debouncer is not None:
@@ -901,17 +916,25 @@ def create_app() -> FastAPI:
         if version is not None:
             started_ver = agent_loop.last_started_version(S.store, cid)
             if started_ver is not None and started_ver >= version:
+                if S.updater is not None:
+                    S.updater.acknowledge_catchup(cid, version)
                 return
         try:
             if S.ws.client(cid) is None:
+                if S.updater is not None:
+                    S.updater.acknowledge_catchup(cid, version)
                 return
         except ValueError:
             return
         conv = S.store.conversation(cid)
         if not conv or conv["status"] not in ("bot", "draft"):
+            if S.updater is not None:
+                S.updater.acknowledge_catchup(cid, version)
             return
         if agent_loop.can_auto_reply(ctx("agent", cid), cid):
-            start_turn(cid)
+            start_turn(cid, catchup_version=version)
+        elif S.updater is not None:
+            S.updater.acknowledge_catchup(cid, version)
 
     # ---- 基础 ----
     @app.get("/api/health")
@@ -984,6 +1007,8 @@ def create_app() -> FastAPI:
             cancel_debounce(cid)
             if not S.ws.delete_client(cid, S.store.delete_contact):
                 raise HTTPException(404, "骑手档案不存在")
+        if S.updater is not None:
+            S.updater.acknowledge_catchup(cid)
         S.store.publish({"type": "contact", "contact_id": cid, "deleted": True})
 
     @app.patch("/api/contacts/{cid}")
@@ -1024,11 +1049,11 @@ def create_app() -> FastAPI:
         S.store.mark_read(cid, body.through_id)
 
     @app.post("/api/contacts/{cid}/messages")
+    @message_activity()
     def post_message(cid: str, body: TextBody):
         get_doc(cid)
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
-        cancel_debounce(cid)
         c = ctx("human", cid)
         claimed_draft: dict[str, Any] | None = None
         if body.draft_id:
@@ -1046,6 +1071,7 @@ def create_app() -> FastAPI:
                     if claimed_draft is None:
                         raise HTTPException(409, "草稿已被其他操作处理，请刷新")
 
+        cancel_debounce(cid)
         try:
             sent = c.channel_for(cid, account_id=body.account_id).send_text(cid, body.text)
         except (ChannelDeliveryError, RuntimeError) as e:
@@ -1089,6 +1115,8 @@ def create_app() -> FastAPI:
                 "draft": annotations.format_public_draft(S.store, rem) if rem else None,
                 "cleared_id": body.draft_id,
             })
+        if S.updater is not None:
+            S.updater.acknowledge_catchup(cid)
         return sent
 
     @app.get("/api/contacts/{cid}/export")
@@ -1114,40 +1142,45 @@ def create_app() -> FastAPI:
 
     @app.post("/api/contacts/{cid}/files")
     async def post_file(cid: str, request: Request):
-        get_doc(cid)
-        c = ctx("human", cid)
-        if request.headers.get("content-type", "").startswith("multipart/"):
-            form = await request.form()
-            up = form.get("file")
-            if up is None or not hasattr(up, "read"):
-                raise HTTPException(422, "缺少文件字段 file")
-            name = re.sub(r"[^\w.\-()一-鿿]+", "_", Path(up.filename or "file").name).strip("._") or "file"
-            dest_dir = S.ws.files_dir / "uploads"
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            if dest_dir.resolve().parent != S.ws.files_dir.resolve():
-                raise HTTPException(400, "上传目录无效")
-            buf = await up.read()
-            dest = dest_dir / name
-            n = 1
-            while True:
-                try:
-                    with dest.open("xb") as output:
-                        output.write(buf)
-                    break
-                except FileExistsError:
-                    dest = dest_dir / f"{Path(name).stem}-{n}{Path(name).suffix}"
-                    n += 1
-            rel = dest.relative_to(S.ws.files_dir).as_posix()
-            caption = str(form.get("caption") or "")
-        else:
-            data = await request.json()
-            rel, caption = str(data.get("path") or ""), str(data.get("caption") or "")
-        try:
-            return await run_in_threadpool(c.channel_for(cid).send_file, cid, rel, caption)
-        except ValueError as e:
-            raise HTTPException(404, str(e))
-        except (ChannelDeliveryError, RuntimeError) as e:
-            raise HTTPException(502, str(e) or "文件发送失败")
+        with (S.debouncer.activity() if S.debouncer is not None else nullcontext()):
+            get_doc(cid)
+            c = ctx("human", cid)
+            if request.headers.get("content-type", "").startswith("multipart/"):
+                form = await request.form()
+                up = form.get("file")
+                if up is None or not hasattr(up, "read"):
+                    raise HTTPException(422, "缺少文件字段 file")
+                name = re.sub(r"[^\w.\-()一-鿿]+", "_", Path(up.filename or "file").name).strip("._") or "file"
+                dest_dir = S.ws.files_dir / "uploads"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                if dest_dir.resolve().parent != S.ws.files_dir.resolve():
+                    raise HTTPException(400, "上传目录无效")
+                buf = await up.read()
+                dest = dest_dir / name
+                n = 1
+                while True:
+                    try:
+                        with dest.open("xb") as output:
+                            output.write(buf)
+                        break
+                    except FileExistsError:
+                        dest = dest_dir / f"{Path(name).stem}-{n}{Path(name).suffix}"
+                        n += 1
+                rel = dest.relative_to(S.ws.files_dir).as_posix()
+                caption = str(form.get("caption") or "")
+            else:
+                data = await request.json()
+                rel, caption = str(data.get("path") or ""), str(data.get("caption") or "")
+            try:
+                sent = await run_in_threadpool(c.channel_for(cid).send_file, cid, rel, caption)
+                cancel_debounce(cid)
+                if S.updater is not None:
+                    S.updater.acknowledge_catchup(cid)
+                return sent
+            except ValueError as e:
+                raise HTTPException(404, str(e))
+            except (ChannelDeliveryError, RuntimeError) as e:
+                raise HTTPException(502, str(e) or "文件发送失败")
 
     @app.get("/api/files")
     def list_files():
@@ -1184,6 +1217,8 @@ def create_app() -> FastAPI:
             for cleared_id in S.store.supersede_open_drafts(cid):
                 S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
         cancel_debounce(cid)
+        if body.status not in ("bot", "draft") and S.updater is not None:
+            S.updater.acknowledge_catchup(cid)
         return contact_payload(cid)
 
     # ---- 入口：骑手消息 ----
@@ -1218,8 +1253,7 @@ def create_app() -> FastAPI:
     @app.post("/api/contacts/{cid}/agent/reply")
     def agent_reply(cid: str):
         get_doc(cid)
-        cancel_debounce(cid)
-        start_turn(cid, force=True, mode="bot")
+        start_turn(cid, force=True, mode="bot", cancel_cid=cid)
         return {"started": True}
 
     @app.get("/api/contacts/{cid}/draft")
@@ -1232,10 +1266,10 @@ def create_app() -> FastAPI:
     @message_activity()
     def agent_draft(cid: str):
         get_doc(cid)
-        cancel_debounce(cid)
         c = ctx("agent", cid)
         if not agent_loop.target_of(c, agent_loop.staff_of(c, cid)).usable:
             raise HTTPException(503, "LLM 未配置：该员工的模型服务不可用")
+        cancel_debounce(cid)
         try:
             draft_res = agent_loop.draft_reply_with_meta(c, cid)
         except llm.LLMError as e:
@@ -1263,6 +1297,8 @@ def create_app() -> FastAPI:
         pub = annotations.format_public_draft(S.store, saved) if saved else None
         if pub is not None:
             S.store.publish({"type": "draft", "contact_id": cid, "draft": pub})
+        if S.updater is not None:
+            S.updater.acknowledge_catchup(cid)
         return {
             "draft": text,
             "draft_id": saved["id"] if saved else None,
@@ -1272,9 +1308,9 @@ def create_app() -> FastAPI:
         }
 
     @app.post("/api/contacts/{cid}/drafts/{draft_id}/send")
+    @message_activity()
     def send_draft(cid: str, draft_id: str, body: DraftSendBody):
         get_doc(cid)
-        cancel_debounce(cid)
         peek = S.store.get_draft(draft_id)
         if peek is None or peek["contact_id"] != cid:
             raise HTTPException(404, "草稿不存在或已处理")
@@ -1303,6 +1339,7 @@ def create_app() -> FastAPI:
         draft = S.debouncer.claim_draft(S.store, draft_id, cid)
         if draft is None:
             raise HTTPException(409, "草稿已被其他操作处理，请刷新")
+        cancel_debounce(cid)
 
         raw_rejected = join_bubbles(split_bubbles(draft.get("text") or ""))
         is_text_edited = bool(final_text) and annotations._compact_ws(final_text) != annotations._compact_ws(raw_rejected)
@@ -1489,6 +1526,8 @@ def create_app() -> FastAPI:
                 logging.getLogger(__name__).warning("记录人机交互审批标注失败（contact_id=%s）", cid, exc_info=True)
 
         S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
+        if S.updater is not None:
+            S.updater.acknowledge_catchup(cid)
         return {"messages": sent_messages, "action_results": action_results, "annotation": ann}
 
     @app.post("/api/contacts/{cid}/drafts/{draft_id}/retry")
@@ -2181,6 +2220,7 @@ def create_app() -> FastAPI:
         return [{**t.schema(), "writes": t.writes} for t in S.plugins.available().values()]
 
     @app.post("/api/tools/{name}")
+    @message_activity()
     def run_tool(name: str, body: ToolCallBody):
         try:
             res = call_tool(ctx("human", body.contact_id), name, body.arguments)
@@ -2188,6 +2228,8 @@ def create_app() -> FastAPI:
                 target_cid = (body.arguments or {}).get("contact_id") or body.contact_id
                 if target_cid:
                     cancel_debounce(str(target_cid))
+                    if S.updater is not None:
+                        S.updater.acknowledge_catchup(str(target_cid))
             return res
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
@@ -2378,6 +2420,8 @@ def create_app() -> FastAPI:
         with contact_creation_lock:
             moved = S.store.merge_contact_into(src, cid)
             S.ws.client_path(src).unlink(missing_ok=True)
+        if S.updater is not None:
+            S.updater.acknowledge_catchup(src)
         return {"ok": True, "moved": moved, "contact": contact_payload(cid)}
 
     # ---- 实时事件 ----

@@ -317,10 +317,12 @@ function reconcile(conn: DeviceConn, snapshot: UpdateSnapshot) {
 function isHandled(job: UpdateJob, { current, disk_commit }: UpdateSnapshot) {
   return current.commit !== job.from_commit && current.commit !== job.target_commit && current.commit === disk_commit;
 }
-/** 历史失败是否仍需处理：已运行到目标版本、或目标已换新时不再提示 */
+/** 历史失败是否仍需处理：已运行到目标版本、或目标已换新时不再提示；未确认的 interrupted 始终保留至用户处理 */
 function isOpenFailure(job: UpdateJob, snapshot: UpdateSnapshot) {
   if (job.phase === "rollback_failed") return !isHandled(job, snapshot);
-  return FAILED.has(job.phase) && snapshot.current.commit !== job.target_commit && snapshot.latest?.commit === job.target_commit;
+  return FAILED.has(job.phase)
+    && (job.phase === "interrupted" || snapshot.current.commit !== job.target_commit)
+    && snapshot.latest?.commit === job.target_commit;
 }
 
 function settle(run: Run, snapshot: UpdateSnapshot) {
@@ -331,7 +333,6 @@ function settle(run: Run, snapshot: UpdateSnapshot) {
   const { job } = run;
   if (!run.matched || !job) {
     if (run.state === "lost") run.state = "unconfirmed";
-    if (isRunning(run) && onTarget && restarted) run.state = "succeeded";
     // 后端已清除失败记录
     else if (!snapshot.job && job && FAILED.has(job.phase)) runs.delete(run.key);
     return;
@@ -342,15 +343,17 @@ function settle(run: Run, snapshot: UpdateSnapshot) {
   run.state = job.phase;
   run.error = job.error;
   run.seen = !ACTIVE_PHASES.has(job.phase) && marks[run.key]?.job === job.id;
-  if (job.phase === "succeeded" && !onTarget) {
-    run.state = "failed";
-    run.error = "运行版本与目标版本不一致";
-  } else if (job.phase === "interrupted" && onTarget && restarted) {
-    run.state = "succeeded";
-    run.error = null;
+  if (job.phase === "succeeded") {
+    if (!onTarget) {
+      run.state = "failed";
+      run.error = "运行版本与目标版本不一致";
+    } else if (!restarted) {
+      run.state = "failed";
+      run.error = "服务未重启到新进程";
+    }
   } else if (job.phase === "rollback_failed") {
     if (isHandled(job, snapshot)) runs.delete(run.key);
-  } else if (FAILED.has(job.phase) && (onTarget || (run.seen && latest && latest.commit !== run.target))) {
+  } else if (FAILED.has(job.phase) && ((job.phase !== "interrupted" && onTarget) || (run.seen && latest && latest.commit !== run.target))) {
     runs.delete(run.key);
   }
 }
@@ -643,12 +646,20 @@ const webSupported = () => {
   const { isDesktop, buildId, fetchBuildInfo } = platform();
   return !isDesktop && !!buildId && !!fetchBuildInfo;
 };
-/** 比较服务器上的网页构建与当前页面；桌面端不检查 */
-export function checkWebBuild(): Promise<WebBuildState> {
+/** 比较服务器上的网页构建与当前页面；桌面端不检查。fresh=true 时本次探测失败直接返回 unknown，不沿用旧缓存 */
+export function checkWebBuild(fresh = false): Promise<WebBuildState> {
   const { buildId, fetchBuildInfo } = platform();
   if (!webSupported() || !fetchBuildInfo) return Promise.resolve("hidden");
-  return webTask ??= withTimeout((signal) => fetchBuildInfo(signal), READ_TIMEOUT)
-    .catch(() => null)
+  const probe = () => withTimeout((signal) => fetchBuildInfo(signal), READ_TIMEOUT).catch(() => null);
+  if (fresh) {
+    return probe().then((info) => {
+      if (!info) return "unknown";
+      web = info.buildId === buildId ? "current" : "available";
+      changed();
+      return web;
+    });
+  }
+  return webTask ??= probe()
     .then((info) => {
       webTask = null;
       // 已确认有新版本后，偶发的读取失败不撤回提示

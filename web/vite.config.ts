@@ -81,9 +81,9 @@ function appVersion(): string {
  * 不会被 immutable 缓存的旧入口卡住。build.json 不进 public-manifest.json，Worker 仍要求会话并返回 private, no-store。
  */
 const BUILD_ID_SLOT = "__PCA_BUILD_ID_SLOT__";
-function buildIdentity(version: string): Plugin {
-  const commit = git("rev-parse", "HEAD");
-  const dirty = !!git("status", "--porcelain");
+function buildIdentity(version: string, envCommit = ""): Plugin {
+  const commit = /^[0-9a-f]{40}$/i.test(envCommit) ? envCommit : git("rev-parse", "HEAD");
+  const dirty = envCommit ? false : !!git("status", "--porcelain");
   let buildId = "";
   return {
     name: "pca-build-identity",
@@ -98,7 +98,7 @@ function buildIdentity(version: string): Plugin {
         // 样式、图片等资源经插件转换后不留在模块代码里，直接取源文件
         if (!/\.[cm]?[jt]sx?$/.test(file) && existsSync(file)) hash.update(readFileSync(file));
       }
-      buildId = [version, commit?.slice(0, 12) ?? "nogit", hash.digest("hex").slice(0, 16)].join("-");
+      buildId = [version, hash.digest("hex").slice(0, 16)].join("-");
     },
     renderChunk(code) {
       return code.includes(BUILD_ID_SLOT) ? { code: code.replaceAll(BUILD_ID_SLOT, buildId), map: null } : null;
@@ -135,9 +135,10 @@ function hostedStrip(): Plugin {
 export default defineConfig(({ mode, command }) => {
   // VITE_PCA_HOSTED=1：云端托管构建，输出到 dist-hosted；默认构建供本地桌面端使用
   const hosted = loadEnv(mode, ".", "VITE_").VITE_PCA_HOSTED === "1";
+  const envCommit = (loadEnv(mode, ".", "PCA_").PCA_BUILD_COMMIT || "").trim();
   const version = appVersion();
   return {
-    plugins: [...(hosted ? [hostedStrip()] : []), react(), buildIdentity(version), publicManifest()],
+    plugins: [...(hosted ? [hostedStrip()] : []), react(), buildIdentity(version, envCommit), publicManifest()],
     define: {
       __PCA_BUILD_ID__: JSON.stringify(command === "build" ? BUILD_ID_SLOT : ""),
       __PCA_APP_VERSION__: JSON.stringify(version),

@@ -36,11 +36,17 @@ def checkout(tmp_path, monkeypatch):
         monkeypatch.setenv(f"GIT_{name}_NAME", "Updater Test")
         monkeypatch.setenv(f"GIT_{name}_EMAIL", "updater@example.test")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    key = tmp_path / "signing_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    pub = Path(str(key) + ".pub").read_text().strip()
     origin = tmp_path / "origin.git"
     author = tmp_path / "author"
     repo = tmp_path / "service"
     git(tmp_path, "init", "--bare", "-b", "main", str(origin))
     git(tmp_path, "clone", str(origin), str(author))
+    git(author, "config", "gpg.format", "ssh")
+    git(author, "config", "user.signingkey", str(key))
+    git(author, "config", "commit.gpgsign", "true")
     (author / "VERSION").write_text("0.3.0\n")
     (author / ".gitignore").write_text("ignored\nweb/dist/\n.venv/\n")
     (author / "requirements.txt").write_text("")
@@ -53,9 +59,10 @@ def checkout(tmp_path, monkeypatch):
     store = Store(tmp_path / "real.db")
     gate = InboundDebouncer(lambda *_: None)
     u = updater.Updater(repo, tmp_path / "device", store, gate, agent_loop.active_turn_count)
+    (u.folder / "allowed_signers").write_text(f"updater@example.test {pub}\n")
     monkeypatch.setattr(updater, "service_info", lambda: ("test.service", 8787))
     u.ready()
-    yield SimpleNamespace(origin=origin, author=author, repo=repo, old=old, target=target, u=u)
+    yield SimpleNamespace(origin=origin, author=author, repo=repo, old=old, target=target, u=u, signing_key=key)
     gate.close()
 
 
@@ -169,7 +176,7 @@ def test_checks_merge_and_back_off(checkout, monkeypatch):
 def test_blockers_and_git_merge_protection(checkout, tmp_path, monkeypatch):
     r = checkout
     def blocked():
-        return runner.blockers(r.repo, target)
+        return runner.blockers(r.repo, target, r.u.folder)
     (r.author / "ignored").write_text("new")
     git(r.author, "add", "-f", "ignored")
     target = commit(r.author, "add ignored path")
@@ -191,7 +198,67 @@ def test_blockers_and_git_merge_protection(checkout, tmp_path, monkeypatch):
     assert {"DIVERGED", "GIT_BUSY", "WRONG_BRANCH"} <= set(blocked())
     monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=1))
     assert "LOW_DISK" in blocked()
-    assert runner.blockers(tmp_path, target) == ["NOT_GIT"]
+    assert runner.blockers(tmp_path, target, r.u.folder) == ["NOT_GIT"]
+
+
+def test_signature_verification_fail_closed(checkout, tmp_path, monkeypatch):
+    r = checkout
+    r.u.check(True)
+    assert runner.verify_signature(r.repo, r.target, r.u.folder)
+    # Fail closed when trust store is absent.
+    signers = r.u.folder / "allowed_signers"
+    saved_signers = signers.read_text()
+    signers.unlink()
+    assert "UNVERIFIED_SIGNATURE" in runner.blockers(r.repo, r.target, r.u.folder)
+    data = conflict(r.u, body(r), "UPDATE_BLOCKED")
+    assert any(b["code"] == "UNVERIFIED_SIGNATURE" for b in data["blockers"])
+    signers.write_text(saved_signers)
+
+    # Unsigned commit must be rejected.
+    (r.author / "unsigned.txt").write_text("unsigned\n")
+    git(r.author, "add", "unsigned.txt")
+    git(r.author, "commit", "--no-gpg-sign", "-m", "unsigned release")
+    unsigned_sha = git(r.author, "rev-parse", "HEAD")
+    git(r.author, "push", "origin", "main")
+    r.u.check(True, force=True)
+    assert "UNVERIFIED_SIGNATURE" in runner.blockers(r.repo, unsigned_sha, r.u.folder)
+    assert not runner.verify_signature(r.repo, unsigned_sha, r.u.folder)
+
+    # Commit signed by an untrusted SSH key must be rejected.
+    rogue_key = tmp_path / "rogue_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(rogue_key)], check=True)
+    (r.author / "rogue.txt").write_text("rogue\n")
+    git(r.author, "add", "rogue.txt")
+    git(r.author, "-c", f"user.signingkey={rogue_key}", "commit", "-S", "-m", "rogue signed")
+    rogue_sha = git(r.author, "rev-parse", "HEAD")
+    git(r.author, "push", "origin", "main")
+    r.u.check(True, force=True)
+    assert "UNVERIFIED_SIGNATURE" in runner.blockers(r.repo, rogue_sha, r.u.folder)
+
+    # GPG keyring verification when gpg is available (use short /tmp dir to stay within gpg-agent sun_path limit).
+    if shutil.which("gpg"):
+        import tempfile
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="pca-gpg-") as gnupg:
+            os.chmod(gnupg, 0o700)
+            gpg_env = {**os.environ, "GNUPGHOME": gnupg}
+            subprocess.run(
+                ["gpg", "--batch", "--passphrase", "", "--quick-gen-key", "Updater GPG <updater@example.test>", "default", "default", "never"],
+                env=gpg_env, check=True, capture_output=True,
+            )
+            (r.author / "gpg.txt").write_text("gpg\n")
+            git(r.author, "add", "gpg.txt")
+            subprocess.run(
+                ["git", "-c", "gpg.format=openpgp", "-c", "user.signingkey=updater@example.test",
+                 "-c", f"gpg.program={shutil.which('gpg')}", "commit", "-S", "-m", "gpg signed"],
+                cwd=r.author, env=gpg_env, check=True, capture_output=True,
+            )
+            gpg_sha = git(r.author, "rev-parse", "HEAD")
+            git(r.author, "push", "origin", "main")
+            r.u.check(True, force=True)
+            signers.unlink()
+            monkeypatch.setenv("PCA_UPDATE_GPG_HOMEDIR", gnupg)
+            assert runner.verify_signature(r.repo, gpg_sha, r.u.folder)
+            assert not runner.verify_signature(r.repo, rogue_sha, r.u.folder)
 
 
 def test_conflicts_idempotency_and_downloaded_target(checkout, monkeypatch):
@@ -263,11 +330,103 @@ def test_drain_and_replay(checkout):
         store.add_message(cid, "customer", "more")
     store.set_status("human", "human")
     recovered = []
-    u.gate = InboundDebouncer(lambda cid, v: recovered.append(cid), debounce=0)
+    u.gate = InboundDebouncer(lambda cid, v: recovered.append((cid, v)), debounce=0)
+    # Add a second post-drain contact to verify partial catch-up + rollback does not double-replay done contacts.
+    store.ensure_conversation("late2")
+    store.add_message("late2", "customer", "second")
     u.ready()
-    u.ready()
-    assert recovered == ["late"]
+    assert [cid for cid, _ in recovered] == ["late", "late2"]
+    # drain_state.json must persist until catch-up outcomes are acknowledged (survives rollback before timer fires).
+    assert path.exists()
+    # Acknowledge only "late", then simulate rollback -> fresh Updater must replay ONLY "late2"!
+    late_ver = dict(recovered)["late"]
+    late2_ver = dict(recovered)["late2"]
+    u.acknowledge_catchup("late", late_ver)
+    assert runner.read(path)["pending"] == ["late2"]
+    recovered.clear()
+    u2 = updater.Updater(checkout.repo, u.folder.parent, store, u.gate, agent_loop.active_turn_count)
+    u2.ready()
+    assert [cid for cid, _ in recovered] == ["late2"]
+    u2.acknowledge_catchup("late2", late2_ver)
+    assert not path.exists()
+    recovered.clear()
+    u2.ready()
+    assert recovered == []
     gate.close()
+
+
+def test_drain_preserves_deferred_and_gates_human_outbound(tmp_path, monkeypatch):
+    for name, path in (("WORKSPACE", "ws"), ("DB", "db.sqlite"), ("DEVICE_DIR", "device")):
+        monkeypatch.setenv("PCA_" + name, str(tmp_path / path))
+    monkeypatch.setenv("PCA_INBOUND_DEBOUNCE", "5.0")
+    app = create_app()
+    with TestClient(app, client=("127.0.0.1", 12)) as client:
+        S = app.state.pca
+        cid = client.post("/api/contacts", json={"name": "张三"}).json()["id"]
+        S.store.add_message(cid, "customer", "在吗")
+        ver = S.store.turn_version(cid)
+        # Window 1: during drain, manual agent_reply / post_message / send_draft / post_file return 409
+        # and MUST NOT wipe _deferred[cid].
+        draft = S.store.save_draft("d1", cid, "待发草稿", {}, None, {})
+        S.debouncer._draining = True
+        S.debouncer.schedule(cid, ver)
+        assert cid in S.debouncer._deferred
+        assert client.post(f"/api/contacts/{cid}/agent/reply").status_code == 409
+        assert cid in S.debouncer._deferred
+        assert client.post(f"/api/contacts/{cid}/messages", json={"text": "人工回复"}).status_code == 409
+        assert cid in S.debouncer._deferred
+        assert client.post(f"/api/contacts/{cid}/drafts/{draft['id']}/send", json={"text": "发送"}).status_code == 409
+        assert cid in S.debouncer._deferred
+        assert client.post(f"/api/contacts/{cid}/files", json={"path": "nope.txt"}).status_code == 409
+        assert cid in S.debouncer._deferred
+
+        # Complete drain: deferred contact is persisted in drain_state.json.
+        drain_path = S.updater.folder / "drain_state.json"
+        S.debouncer.drain(S.store, agent_loop.active_turn_count, drain_path, timeout=2)
+        assert runner.read(drain_path)["pending"] == [cid]
+
+        # Window 2: after ready() schedules a 5s timer, drain_state.json stays on disk so rollback before timer
+        # fires does not drop the pending message; once acknowledged, drain_state.json is removed.
+        S.debouncer.resume()
+        S.debouncer.cancel(cid)
+        S.updater.ready()
+        assert drain_path.exists()
+        assert S.debouncer.pending(cid)
+        S.debouncer.cancel(cid)
+        assert drain_path.exists()  # still durable for next boot after rollback!
+        S.updater.acknowledge_catchup(cid, ver)
+        assert not drain_path.exists()
+
+        # Window 3: in-flight human outbound post_message blocks drain() until send_text finishes.
+        entered = threading.Event()
+        release = threading.Event()
+        orig_send = S.channels.bound_channels("human")["web"].send_text
+
+        def slow_send(self_ch, contact_id, text):
+            entered.set()
+            assert release.wait(5)
+            return orig_send(contact_id, text)
+
+        from core.channels_adapter import WebChannel
+        monkeypatch.setattr(WebChannel, "send_text", slow_send)
+        drain_done = threading.Event()
+
+        def do_post():
+            resp = client.post(f"/api/contacts/{cid}/messages", json={"text": "正在发送"})
+            assert resp.status_code == 200
+
+        t_send = threading.Thread(target=do_post)
+        t_send.start()
+        assert entered.wait(5)
+        t_drain = threading.Thread(target=lambda: (S.debouncer.drain(S.store, agent_loop.active_turn_count, drain_path, timeout=5), drain_done.set()))
+        t_drain.start()
+        time.sleep(0.2)
+        assert not drain_done.is_set()
+        release.set()
+        t_send.join(5)
+        t_drain.join(5)
+        assert drain_done.is_set()
+        S.debouncer.resume()
 
 
 @pytest.mark.parametrize("outcome", ["succeeded", "rolled_back", "unstable", "rollback_failed"])
@@ -403,24 +562,141 @@ def test_handoff_failure_reopens_gate(checkout, monkeypatch):
     r = checkout
     r.u.check(True)
     before = runner.run
+    seen_preflight = []
+    seen_updater = []
+
     def run(args, *pos, **kw):
         if args[0] != "systemd-run":
             return before(args, *pos, **kw)
         if "--wait" in args:
+            seen_preflight.append(list(args))
             assert "MemoryMax=1G" in args and "Nice=10" in args
+            assert "ProtectSystem=strict" in args
+            assert "PrivateDevices=yes" in args and "PrivateTmp=yes" in args
+            assert "NoNewPrivileges=yes" in args and "CapabilityBoundingSet=" in args
+            assert any(a.startswith("ReadWritePaths=") for a in args)
+            if os.getuid() == 0:
+                assert "ProtectHome=yes" in args
+                assert any(a.startswith("User=") and a != "User=0" for a in args)
             return ""
+        seen_updater.append(list(args))
         assert "--unit=pca-updater-test.service" in args
-        assert "ExecStopPost=/bin/systemctl start test.service" in args
+        assert "TimeoutStopSec=180" in args
+        assert any(a.startswith("ExecStopPost=") and " recover " in a for a in args)
         assert runner.read(r.u.folder / "drain_state.json")["drained_at"] > 0
         r.u.gate.schedule("requeue", 1)
         raise RuntimeError("handoff failed")
+
     monkeypatch.setattr(runner, "run", run)
     assert r.u.apply(body(r))["phase"] == "preparing"
     r.u.worker.join(5)
+    assert seen_preflight and seen_updater
     assert r.u.job()["phase"] == "failed"
     assert r.u.gate.pending("requeue")
     assert not (r.u.folder / "drain_state.json").exists()
     assert git(r.repo, "rev-parse", "HEAD") == r.old
+
+
+def test_switch_crash_recovery_rolls_back_git_and_backups(checkout, tmp_path):
+    r = checkout
+    r.u.check(True)
+    folder = r.u.folder
+    key = "crash1"
+    dist = r.repo / "web/dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("old-ui")
+    venv = r.repo / ".venv"
+    venv.mkdir()
+    (venv / "marker").write_text("old-venv")
+    # Simulate crash mid-switch AFTER git merge & .venv/dist renames, leaving job in switching!
+    git(r.repo, "merge", "--ff-only", r.target)
+    venv_bak = venv.with_name(".venv.bak-" + key)
+    venv.rename(venv_bak)
+    venv.mkdir()
+    (venv / "marker").write_text("partial-new-venv")
+    dist_bak = dist.with_name("dist.bak-" + key)
+    dist.rename(dist_bak)
+    dist.mkdir()
+    (dist / "index.html").write_text("partial-new-ui")
+    # Also include a backup entry recorded BEFORE rename happened (backup does not exist) — must NOT delete untouched dir!
+    untouched = r.repo / "untouched-dir"
+    untouched.mkdir()
+    (untouched / "keep.txt").write_text("safe")
+    runner.save(folder / ("recovery-" + key + ".json"), dict(
+        id=key, mutating=True,
+        backups=[
+            [str(venv_bak), str(venv)],
+            [str(dist_bak), str(dist)],
+            [str(r.repo / "untouched.bak"), str(untouched)],
+        ],
+    ))
+
+    ctl = tmp_path / "systemctl"
+    ctl.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+path = pathlib.Path(os.environ['TEST_MANIFEST'])
+m = json.loads(path.read_text())
+if sys.argv[1] == 'start':
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=m['repo'], text=True).strip()
+    (path.parent / 'running.json').write_text(json.dumps(dict(pid=77, epoch='recovered-epoch', commit=commit)))
+elif sys.argv[1] == 'reset-failed':
+    # Real systemd 255 exits 1 when resetting a unit that is cleanly stopped (not failed).
+    sys.exit(1)
+elif sys.argv[1] == 'show':
+    print('77')
+""")
+    ctl.chmod(0o755)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"epoch":"recovered-epoch"}')
+        def log_message(self, *args):
+            pass
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = threading.Thread(target=http.serve_forever, daemon=True)
+    server.start()
+    manifest = folder / "manifest.json"
+    runner.save(manifest, dict(id=key, repo=str(r.repo), service="mock.service", port=http.server_port,
+                from_commit=r.old, disk_commit=r.old, target_commit=r.target, from_epoch="old",
+                db=str(r.u.store.path), stability_seconds=.1, health_timeout=3))
+    runner.save(r.u.jobfile, dict(id=key, phase="switching"))
+    script = folder / "runner.py"
+    shutil.copyfile(runner.__file__, script)
+    try:
+        subprocess.run([sys.executable, "-I", str(script), "recover", str(manifest)], check=True, timeout=30,
+                       env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+                            "TEST_MANIFEST": str(manifest)})
+        # Second recover call after job is already terminal must be a strict no-op.
+        job_after = runner.read(r.u.jobfile)
+        subprocess.run([sys.executable, "-I", str(script), "recover", str(manifest)], check=True, timeout=30,
+                       env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+                            "TEST_MANIFEST": str(manifest)})
+    finally:
+        http.shutdown()
+        server.join()
+        http.server_close()
+
+    assert job_after["phase"] == "rolled_back"
+    assert runner.read(r.u.jobfile) == job_after
+    assert git(r.repo, "rev-parse", "HEAD") == r.old
+    assert (dist / "index.html").read_text() == "old-ui"
+    assert (venv / "marker").read_text() == "old-venv"
+    assert (untouched / "keep.txt").read_text() == "safe"
+    assert not (folder / ("recovery-" + key + ".json")).exists()
+
+
+def test_collect_prepare_rejects_symlinks(tmp_path):
+    stage = tmp_path / "stage"
+    out = stage / "work/out/web-dist"
+    out.mkdir(parents=True)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("topsecret")
+    (out / "index.html").symlink_to(secret)
+    with pytest.raises(RuntimeError, match="non-regular|symlink"):
+        runner.collect_prepare(stage, tmp_path / "folder", "k1")
 
 
 def test_systemd_admission(monkeypatch):
@@ -431,6 +707,9 @@ def test_systemd_admission(monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setattr(runner, "run", lambda _: props)
     assert updater.service_info() == ("device.service", 3210)
+    env_props = f"MainPID={pid}\nRestart=always\nExecStart={{ argv[]=/bin/bash scripts/dev.sh ; }}\nEnvironment=FOO=1 PORT=9090 BAR=2"
+    monkeypatch.setattr(runner, "run", lambda _: env_props)
+    assert updater.service_info() == ("device.service", 9090)
     for bad in (props.replace("always", "on-failure"), props.replace(str(pid), "0", 1)):
         monkeypatch.setattr(runner, "run", lambda _, value=bad: value)
         assert updater.service_info() is None

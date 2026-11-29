@@ -4,8 +4,10 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -53,7 +55,63 @@ def git(repo, *args):
                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
 
 
-def blockers(repo, target):
+def verify_signature(repo, target, folder=None):
+    """Fail-closed commit signature verification against trusted local signers/keyring."""
+    if not target or not re.fullmatch(r"[0-9a-f]{40}", str(target)):
+        return False
+    base = Path(folder) if folder else None
+    signers_env = os.environ.get("PCA_UPDATE_ALLOWED_SIGNERS")
+    signers = Path(signers_env) if signers_env else (base / "allowed_signers" if base else None)
+    gnupg_env = os.environ.get("PCA_UPDATE_GPG_HOMEDIR")
+    gnupg = Path(gnupg_env) if gnupg_env else (base / "gnupg" if base else None)
+    clean_env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "LC_ALL": "C",
+    }
+    if signers and signers.is_file() and signers.stat().st_size > 0:
+        ssh_keygen = shutil.which("ssh-keygen")
+        if ssh_keygen:
+            res = subprocess.run(
+                [
+                    "git", "-c", "core.hooksPath=/dev/null",
+                    "-c", "gpg.format=ssh",
+                    "-c", f"gpg.ssh.program={ssh_keygen}",
+                    "-c", f"gpg.ssh.allowedSignersFile={signers}",
+                    "verify-commit", "--raw", target,
+                ],
+                cwd=repo, env=clean_env, capture_output=True, timeout=30, check=False,
+            )
+            if res.returncode == 0 and b'Good "git" signature' in res.stderr:
+                return True
+    if gnupg and gnupg.is_dir():
+        gpg_bin = shutil.which("gpg")
+        if gpg_bin:
+            res = subprocess.run(
+                [
+                    "git", "-c", "core.hooksPath=/dev/null",
+                    "-c", "gpg.format=openpgp",
+                    "-c", f"gpg.program={gpg_bin}",
+                    "-c", "gpg.minTrustLevel=fully",
+                    "verify-commit", "--raw", target,
+                ],
+                cwd=repo, env={**clean_env, "GNUPGHOME": str(gnupg)},
+                capture_output=True, timeout=30, check=False,
+            )
+            if (
+                res.returncode == 0
+                and b"[GNUPG:] GOODSIG " in res.stderr
+                and b"[GNUPG:] VALIDSIG " in res.stderr
+                and (b"[GNUPG:] TRUST_FULLY" in res.stderr or b"[GNUPG:] TRUST_ULTIMATE" in res.stderr)
+            ):
+                return True
+    return False
+
+
+def blockers(repo, target, folder=None, current=None):
     try:
         head = git(repo, "rev-parse", "--verify", "HEAD")
     except (OSError, RuntimeError):
@@ -88,61 +146,244 @@ def blockers(repo, target):
                 if os.path.lexists(candidate) and git(repo, "ls-files", "--others", "-z", "--", str(candidate)):
                     found.append("IGNORED_CONFLICT")
                     break
+    need_verify = bool(target and target != (current if current is not None else head))
+    if need_verify and not verify_signature(repo, target, folder):
+        found.append("UNVERIFIED_SIGNATURE")
     if shutil.disk_usage(repo).free < 512 * 1024**2:
         found.append("LOW_DISK")
     return found
 
 
-def prepare(m, folder):
+def _export_archive(repo, target, dest):
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".tar", delete=False) as tmp:
+        tar_path = Path(tmp.name)
+    try:
+        with tar_path.open("wb") as out:
+            res = subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", "archive", "--format=tar", target],
+                cwd=repo, stdout=out, stderr=subprocess.PIPE,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
+                timeout=120, check=False,
+            )
+        if res.returncode:
+            raise RuntimeError(f"git archive failed ({res.returncode})")
+        with tarfile.open(tar_path, "r:") as archive:
+            if hasattr(tarfile, "data_filter"):
+                archive.extractall(dest, filter="data")
+            else:
+                root = dest.resolve()
+                for member in archive.getmembers():
+                    if not (member.isreg() or member.isdir()):
+                        raise RuntimeError("Unsupported archive member")
+                    resolved = (dest / member.name).resolve()
+                    if root != resolved and root not in resolved.parents:
+                        raise RuntimeError("Archive path escapes staging directory")
+                archive.extractall(dest)
+    finally:
+        tar_path.unlink(missing_ok=True)
+
+
+def _chown_tree(root, uid, gid):
+    os.chown(root, uid, gid, follow_symlinks=False)
+    for base, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs:
+            os.chown(os.path.join(base, name), uid, gid, follow_symlinks=False)
+        for name in files:
+            os.chown(os.path.join(base, name), uid, gid, follow_symlinks=False)
+
+
+def _copy_regular_tree(src, dst):
+    if src.is_symlink() or not src.is_dir():
+        raise RuntimeError("Invalid staged output directory")
+    dst.mkdir(parents=True, exist_ok=True)
+    for base, dirs, files in os.walk(src, followlinks=False):
+        base_path = Path(base)
+        rel = base_path.relative_to(src)
+        target_dir = dst / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name in dirs:
+            entry = base_path / name
+            if entry.is_symlink():
+                raise RuntimeError("Refusing symlink in staged output")
+        for name in files:
+            entry = base_path / name
+            st = os.lstat(entry)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("Refusing non-regular file in staged output")
+            shutil.copyfile(entry, target_dir / name)
+
+
+def stage_prepare(m, folder, *, stage_root=None, owner_uid=None, owner_gid=None,
+                  host_site_dirs=None, sandbox_python=None):
+    """Trusted staging step: exports candidate archive & DB copy without executing candidate code."""
     repo = Path(m["repo"])
     key = m["id"]
-    tree = folder / ("worktree-" + key)
-    wheels = folder / ("wheels-" + key)
-    staged = folder / ("web-dist-" + key)
-    git(repo, "worktree", "add", "--detach", str(tree), m["target_commit"])
-    try:
-        with tempfile.TemporaryDirectory(dir=folder) as home:
-            env = dict(PATH=os.defpath + os.pathsep + str(Path(sys.executable).parent), HOME=home,
-                       PCA_WORKSPACE=home + "/workspace", PCA_DEVICE_DIR=home + "/device",
-                       PCA_DB=home + "/scratch.db", GIT_TERMINAL_PROMPT="0", PIP_DISABLE_PIP_VERSION_CHECK="1")
-            changed = git(repo, "diff", "--name-only", "-z", m["from_commit"], m["target_commit"]).split("\0")
-            python = m["python"]
-            if "requirements.txt" in changed:
-                run([sys.executable, "-m", "venv", home + "/venv"], env=env)
-                python = home + "/venv/bin/python"
-                wheels.mkdir()
-                run([python, "-m", "pip", "wheel", "-w", str(wheels), "-r", "requirements.txt"],
-                    tree, env, timeout=600)
-                install(python, tree, wheels, env)
-            if (repo / "web/dist/index.html").is_file() and any(
-                f == "VERSION" or f.startswith(("web/", "docs/screenshots/")) for f in changed
-            ):
-                npm = shutil.which("npm")
-                if npm:
-                    env["PATH"] = str(Path(npm).parent) + os.pathsep + env["PATH"]
-                    run([npm, "ci"], tree / "web", env, timeout=600)
-                    run([npm, "run", "build"], tree / "web", env, timeout=600)
-                    if not (tree / "web/dist/index.html").is_file():
-                        raise RuntimeError("Missing built index.html")
-                    shutil.move(tree / "web/dist", staged)
-                else:
-                    save(folder / ("notice-" + key + ".json"), "此设备网页未更新")
-            run([python, "-c", "from core.server import create_app; create_app()"], tree, env)
-            if m["db"] != ":memory:":
-                copy = Path(home) / "migration.db"
-                try:
-                    src = sqlite3.connect(Path(m["db"]).as_uri() + "?mode=ro", uri=True)
-                except sqlite3.OperationalError:
-                    src = sqlite3.connect(m["db"])
-                with src, sqlite3.connect(copy) as dst:
-                    src.backup(dst)
-                run([python, "-c", "from core.store import Store; import sys; Store(sys.argv[1])", str(copy)], tree, env)
-    finally:
+    root = Path(stage_root) if stage_root else (Path(folder) / ("stage-" + key))
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    os.chmod(root, 0o755)
+    work = root / "work"
+    src = work / "src"
+    home = work / "home"
+    out = work / "out"
+    for d in (work, home, out):
+        d.mkdir(parents=True, exist_ok=True)
+    _export_archive(repo, m["target_commit"], src)
+    changed = git(repo, "diff", "--name-only", "-z", m["from_commit"], m["target_commit"]).split("\0")
+    requirements_changed = "requirements.txt" in changed
+    build_web = bool(
+        (repo / "web/dist/index.html").is_file()
+        and any(f == "VERSION" or f.startswith(("web/", "docs/screenshots/")) for f in changed)
+    )
+    db_copy = None
+    if m["db"] != ":memory:":
+        copy_path = work / "migration.db"
         try:
-            if tree.exists():
-                git(repo, "worktree", "remove", "--force", str(tree))
-        except Exception:
-            pass
+            src_conn = sqlite3.connect(Path(m["db"]).as_uri() + "?mode=ro", uri=True)
+        except sqlite3.OperationalError:
+            src_conn = sqlite3.connect(m["db"])
+        with src_conn, sqlite3.connect(copy_path) as dst_conn:
+            src_conn.backup(dst_conn)
+        db_copy = str(copy_path)
+    site_binds = []
+    site_dirs = []
+    for idx, host_dir in enumerate(host_site_dirs or ()):
+        host_path = Path(host_dir)
+        if host_path.is_dir():
+            mountpoint = root / f"site-{idx}"
+            mountpoint.mkdir(mode=0o755, exist_ok=True)
+            os.chmod(mountpoint, 0o755)
+            site_binds.append((str(host_path), str(mountpoint)))
+            site_dirs.append(str(mountpoint))
+    prep_manifest = root / "prepare-manifest.json"
+    stage_script = root / "runner.py"
+    shutil.copyfile(Path(__file__), stage_script)
+    os.chmod(stage_script, 0o644)
+    save(prep_manifest, dict(
+        id=key,
+        target_commit=m["target_commit"],
+        src=str(src),
+        home=str(home),
+        out=str(out),
+        db_copy=db_copy,
+        requirements_changed=requirements_changed,
+        build_web=build_web,
+        python=str(sandbox_python or m["python"]),
+        site_dirs=site_dirs,
+        npm=shutil.which("npm"),
+    ))
+    os.chmod(prep_manifest, 0o644)
+    if owner_uid is not None and owner_gid is not None:
+        _chown_tree(work, owner_uid, owner_gid)
+        os.chmod(work, 0o700)
+    return root, stage_script, prep_manifest, work, site_binds
+
+
+def run_prepare(pm):
+    """Sandboxed candidate verification step: never touches production checkout, DB, or secrets."""
+    src = Path(pm["src"])
+    home = Path(pm["home"])
+    out = Path(pm["out"])
+    out.mkdir(parents=True, exist_ok=True)
+    tmp_dir = home / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    python = pm["python"]
+    site_dirs = list(pm.get("site_dirs") or [])
+    path_parts = [os.defpath, str(Path(python).parent)]
+    npm = pm.get("npm")
+    if npm:
+        path_parts.insert(0, str(Path(npm).parent))
+    env = dict(
+        PATH=os.pathsep.join(path_parts),
+        HOME=str(home),
+        TMPDIR=str(tmp_dir),
+        PCA_WORKSPACE=str(home / "workspace"),
+        PCA_DEVICE_DIR=str(home / "device"),
+        PCA_DB=str(home / "scratch.db"),
+        PCA_BUILD_COMMIT=str(pm.get("target_commit") or ""),
+        GIT_TERMINAL_PROMPT="0",
+        PIP_DISABLE_PIP_VERSION_CHECK="1",
+    )
+    if pm.get("requirements_changed"):
+        venv_dir = home / "venv"
+        run([python, "-m", "venv", str(venv_dir)], env=env)
+        python = str(venv_dir / "bin/python")
+        site_dirs = []
+        wheels = out / "wheels"
+        wheels.mkdir(parents=True, exist_ok=True)
+        run([python, "-m", "pip", "wheel", "-w", str(wheels), "-r", "requirements.txt"],
+            src, env, timeout=600)
+        install(python, src, wheels, env)
+    if pm.get("build_web"):
+        if npm:
+            run([npm, "ci"], src / "web", env, timeout=600)
+            run([npm, "run", "build"], src / "web", env, timeout=600)
+            if not (src / "web/dist/index.html").is_file():
+                raise RuntimeError("Missing built index.html")
+            shutil.move(str(src / "web/dist"), str(out / "web-dist"))
+        else:
+            save(out / "notice.json", "此设备网页未更新")
+    import_paths = json.dumps([str(src), *site_dirs])
+    run(
+        [python, "-I", "-c",
+         "import json, sys; sys.path[:0] = json.loads(sys.argv[1]); from core.server import create_app; create_app()",
+         import_paths],
+        src, env,
+    )
+    if pm.get("db_copy"):
+        run(
+            [python, "-I", "-c",
+             "import json, sys; sys.path[:0] = json.loads(sys.argv[1]); from core.store import Store; Store(sys.argv[2])",
+             import_paths, pm["db_copy"]],
+            src, env,
+        )
+
+
+def collect_prepare(stage_root, folder, key):
+    """Trusted collector: validates and copies preflight outputs out of sandbox work/out."""
+    out = Path(stage_root) / "work/out"
+    folder = Path(folder)
+    wheels_src = out / "wheels"
+    wheels_dst = folder / ("wheels-" + key)
+    shutil.rmtree(wheels_dst, ignore_errors=True)
+    if wheels_src.exists():
+        if wheels_src.is_symlink() or not wheels_src.is_dir():
+            raise RuntimeError("Invalid staged wheels directory")
+        wheels_dst.mkdir(parents=True, exist_ok=True)
+        for entry in sorted(wheels_src.iterdir()):
+            st = os.lstat(entry)
+            if not stat.S_ISREG(st.st_mode) or entry.suffix != ".whl":
+                raise RuntimeError("Invalid staged wheel artifact")
+            shutil.copyfile(entry, wheels_dst / entry.name)
+    web_src = out / "web-dist"
+    web_dst = folder / ("web-dist-" + key)
+    shutil.rmtree(web_dst, ignore_errors=True)
+    if web_src.exists():
+        _copy_regular_tree(web_src, web_dst)
+        if not (web_dst / "index.html").is_file():
+            raise RuntimeError("Missing built index.html")
+    notice_src = out / "notice.json"
+    if notice_src.exists():
+        st = os.lstat(notice_src)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError("Invalid staged notice file")
+        notice = read(notice_src)
+        if isinstance(notice, str):
+            save(folder / ("notice-" + key + ".json"), notice)
+
+
+def prepare(m, folder):
+    if "src" in m and "out" in m:
+        run_prepare(m)
+        return
+    stage_root, _, prep_manifest, _, _ = stage_prepare(m, folder)
+    try:
+        run_prepare(read(prep_manifest))
+        collect_prepare(stage_root, folder, m["id"])
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def install(python, tree, wheels, env=None):
@@ -154,7 +395,7 @@ def install(python, tree, wheels, env=None):
             tree, env, timeout=600)
 
 
-def health(m, folder, commit):
+def health(m, folder, commit, *, require_new_epoch=True):
     deadline = time.monotonic() + m.get("health_timeout", 90)
     stable = None
     identity = None
@@ -163,7 +404,8 @@ def health(m, folder, commit):
         try:
             pid = int(run(["systemctl", "show", "-p", "MainPID", "--value", m["service"]], timeout=3))
             running = read(folder / "running.json", {})
-            if pid and running.get("pid") == pid and running["commit"] == commit and running["epoch"] != m["from_epoch"]:
+            epoch_ok = (not require_new_epoch) or (running["epoch"] != m["from_epoch"])
+            if pid and running.get("pid") == pid and running["commit"] == commit and epoch_ok:
                 with opener.open(f"http://127.0.0.1:{m['port']}/api/env/info", timeout=2) as response:
                     if json.load(response)["epoch"] == running["epoch"]:
                         current = (pid, running["epoch"])
@@ -183,88 +425,139 @@ def health(m, folder, commit):
     raise RuntimeError("Service health check failed")
 
 
+def _recovery_path(folder, key):
+    return Path(folder) / ("recovery-" + key + ".json")
+
+
+def _rollback(m, folder, rec, cause):
+    repo = Path(m["repo"])
+    service = m["service"]
+    mutating = bool(rec and rec.get("mutating"))
+    backups = list((rec or {}).get("backups") or [])
+
+    def ctl(action):
+        run(["systemctl", action, service])
+
+    try:
+        if mutating:
+            ctl("stop")
+            git(repo, "reset", "--keep", m["from_commit"])
+            for backup_raw, orig_raw in reversed(backups):
+                backup = Path(backup_raw) if backup_raw else None
+                original = Path(orig_raw)
+                if backup is not None:
+                    if backup.exists():
+                        if original.exists():
+                            shutil.rmtree(original)
+                        backup.rename(original)
+                else:
+                    if original.exists():
+                        shutil.rmtree(original)
+        subprocess.run(["systemctl", "reset-failed", service], capture_output=True, timeout=60, check=False)
+        ctl("start")
+        health(m, folder, m["from_commit"], require_new_epoch=mutating)
+        return ("rolled_back" if mutating else "failed"), cause
+    except Exception as rollback_err:
+        return "rollback_failed", redact(f"{cause}; {rollback_err}")
+
+
+def _cleanup_staging(folder, key, *, keep_recovery=False):
+    for prefix in ("web-dist-", "wheels-"):
+        shutil.rmtree(Path(folder) / (prefix + key), ignore_errors=True)
+    if not keep_recovery:
+        _recovery_path(folder, key).unlink(missing_ok=True)
+
+
 def switch(m, folder):
     repo = Path(m["repo"])
     jobfile = folder / "job.json"
     job = read(jobfile)
-    if job["id"] != m["id"] or job["phase"] != "switching":
+    if not job or job["id"] != m["id"] or job["phase"] != "switching":
         raise RuntimeError("Update job no longer owns the handoff")
     service = m["service"]
+    rec_path = _recovery_path(folder, job["id"])
 
     def ctl(action):
         run(["systemctl", action, service])
-    backups = []
+
+    rec = {"id": job["id"], "mutating": False, "backups": []}
     phase = "failed"
     error = None
-    mutating = False
     try:
         ctl("stop")
         head = git(repo, "rev-parse", "HEAD")
         target = m["target_commit"]
-        blocked = blockers(repo, target)
+        blocked = blockers(repo, target, folder, current=m["from_commit"])
         if head not in (m["disk_commit"], target) or blocked:
             raise RuntimeError("Checkout changed: " + ", ".join(blocked))
+        rec["mutating"] = True
+        save(rec_path, rec)
         if head != target:
             git(repo, "merge", "--ff-only", "--no-overwrite-ignore", target)
-        mutating = True
         wheels = folder / ("wheels-" + job["id"])
         venv = repo / ".venv"
         if wheels.exists():
             backup = venv.with_name(".venv.bak-" + job["id"])
             if venv.exists():
+                rec["backups"].append([str(backup), str(venv)])
+                save(rec_path, rec)
                 venv.rename(backup)
-                backups.append((backup, venv))
             else:
-                backups.append((None, venv))
+                rec["backups"].append([None, str(venv)])
+                save(rec_path, rec)
             run([sys.executable, "-m", "venv", str(venv)])
             install(venv / "bin/python", repo, wheels)
         staged = folder / ("web-dist-" + job["id"])
         dist = repo / "web/dist"
         if staged.exists():
             backup = dist.with_name("dist.bak-" + job["id"])
-            dist.rename(backup)
-            backups.append((backup, dist))
-            shutil.move(staged, dist)
+            if dist.exists():
+                rec["backups"].append([str(backup), str(dist)])
+                save(rec_path, rec)
+                dist.rename(backup)
+            else:
+                rec["backups"].append([None, str(dist)])
+                save(rec_path, rec)
+            shutil.move(str(staged), str(dist))
         ctl("start")
-        health(m, folder, target)
+        health(m, folder, target, require_new_epoch=True)
         phase = "succeeded"
     except Exception as exc:
         error = redact(str(exc))
-        try:
-            if mutating:
-                ctl("stop")
-                git(repo, "reset", "--keep", m["from_commit"])
-                for backup, original in reversed(backups):
-                    if original.exists():
-                        shutil.rmtree(original)
-                    if backup:
-                        backup.rename(original)
-            ctl("reset-failed")
-            ctl("start")
-            if mutating:
-                health(m, folder, m["from_commit"])
-                phase = "rolled_back"
-        except Exception as rollback:
-            phase, error = "rollback_failed", redact(f"{error}; {rollback}")
+        phase, error = _rollback(m, folder, rec, error)
     job.update(phase=phase, error=error, error_code=phase.upper() if error else None,
                updated_at=time.time(), finished_at=time.time())
     save(jobfile, job)
     if phase == "succeeded":
-        for backup, _ in backups:
-            if backup:
-                shutil.rmtree(backup)
-    for prefix in ("web-dist-", "wheels-"):
-        shutil.rmtree(folder / (prefix + job["id"]), ignore_errors=True)
+        for backup_raw, _ in rec["backups"]:
+            if backup_raw:
+                shutil.rmtree(Path(backup_raw), ignore_errors=True)
+    _cleanup_staging(folder, job["id"], keep_recovery=(phase == "rollback_failed"))
+
+
+def recover(m, folder):
+    """Independent crash-recovery entry point invoked by systemd ExecStopPost."""
+    jobfile = folder / "job.json"
+    job = read(jobfile)
+    if not job or job.get("id") != m["id"] or job.get("phase") != "switching":
+        return
+    rec = read(_recovery_path(folder, job["id"]))
+    phase, error = _rollback(m, folder, rec, "更新切换进程意外退出")
+    job.update(phase=phase, error=error, error_code=phase.upper() if error else None,
+               updated_at=time.time(), finished_at=time.time())
+    save(jobfile, job)
+    _cleanup_staging(folder, job["id"], keep_recovery=(phase == "rollback_failed"))
 
 
 if __name__ == "__main__":
     action, manifest = sys.argv[1:]
     path = Path(manifest)
-    if action == "switch":
+    if action in ("switch", "recover"):
         import fcntl
         with (path.parent / "apply.lock").open("a") as lockfile:
             fcntl.flock(lockfile, fcntl.LOCK_EX)
-            switch(read(path), path.parent)
+            fn = switch if action == "switch" else recover
+            fn(read(path), path.parent)
     elif action == "prepare":
         prepare(read(path), path.parent)
     else:

@@ -17,7 +17,7 @@ const RELOADED_KEY = "pca.preload_reload";
 function reloadOnStaleChunk() {
   window.addEventListener("vite:preloadError", async () => {
     const { buildId } = platform();
-    if (!buildId || (await checkWebBuild()) !== "available" || hasUnsaved() || hasReplyDrafts()) return;
+    if (!buildId || (await checkWebBuild(true)) !== "available" || hasUnsaved() || hasReplyDrafts()) return;
     try {
       if (sessionStorage.getItem(RELOADED_KEY) === buildId) return;
       sessionStorage.setItem(RELOADED_KEY, buildId);

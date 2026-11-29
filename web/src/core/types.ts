@@ -724,7 +724,7 @@ export type UpdatePhase =
 
 export type UpdateBlockerCode =
   | "NOT_GIT" | "WRONG_BRANCH" | "LOCAL_CHANGES" | "DIVERGED"
-  | "GIT_BUSY" | "IGNORED_CONFLICT" | "UNMANAGED" | "LOW_DISK";
+  | "GIT_BUSY" | "IGNORED_CONFLICT" | "UNVERIFIED_SIGNATURE" | "UNMANAGED" | "LOW_DISK";
 
 export type UpdateCheckErrorCode = "REMOTE_AUTH" | "REMOTE_UNREACHABLE" | "CHECK_FAILED";
 
