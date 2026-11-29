@@ -21,6 +21,10 @@ import {
   type Plugin,
   type ServerEvent,
   type Skill,
+  type UpdateApplyRequest,
+  type UpdateJob,
+  type UpdatePhase,
+  type UpdateSnapshot,
   type ConvStatus,
   type FieldOrderItem,
   type FieldSpec,
@@ -1521,7 +1525,9 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     return contactOut(id);
   }
 
-  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: "mock", capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1"], epoch: "mock", platform: "mac", workspace_name: workspaceState.name || null };
+  if (p === "/api/update" || p === "/api/update/check") return updateSnapshot(p.endsWith("/check"));
+  if (p === "/api/update/apply") return { job: applyUpdate(body as unknown as UpdateApplyRequest) };
+  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
   if (p === "/api/auth/session") return { session_id: null, scopes: ["read", "operate"] };
   if (p === "/api/health") return { llm: models.length > 0, amap: false, workspace: "examples/workspace" };
   if (p === "/api/conversations") {
@@ -2300,6 +2306,78 @@ async function installAccountDemo(waiting: boolean) {
   });
   installAccountMock(handler);
   await ready;
+}
+
+// ---------------------------------------------------------------- 更新
+// ?update=current 已是最新 / manual 需手动更新 / rollback 更新后回滚 / broken 回滚失败；默认可以一键更新并成功
+
+const UPDATE_DEMO = new URLSearchParams(location.search).get("update") ?? "";
+const demoCommit = (seed: string) => seed.repeat(40).slice(0, 40);
+const updateTarget = { version: "0.4.0", commit: demoCommit("b7e2") };
+const updateState: UpdateSnapshot = {
+  current: { version: "0.3.0", commit: demoCommit("8189"), dirty: false, epoch: "mock-1" },
+  disk_commit: demoCommit("8189"),
+  latest: {
+    ...updateTarget, behind: 3,
+    changes: [
+      { commit: updateTarget.commit, subject: "feat: 会话列表支持批量标记已读" },
+      { commit: demoCommit("5c01"), subject: "fix: 修复知识库分类排序" },
+      { commit: demoCommit("93fa"), subject: "perf: 加快客户表加载" },
+    ],
+  },
+  desktop_release: { version: "0.4.0", tag: "v0.4.0", url: "https://github.com/example/serviceagent/releases/tag/v0.4.0" },
+  checked_at: Date.now() / 1000, checking: false, check_error: null,
+  apply: { mode: "systemd", ready: true, blockers: [], command: null, service_name: "serviceagent.service", web_notice: null },
+  job: null,
+};
+if (UPDATE_DEMO === "current") {
+  updateState.latest = { version: "0.3.0", commit: updateState.current.commit!, behind: 0, changes: [] };
+  updateState.desktop_release = { version: "0.3.0", tag: "v0.3.0", url: "https://github.com/example/serviceagent/releases/tag/v0.3.0" };
+  updateState.apply.ready = false;
+}
+if (UPDATE_DEMO === "manual") updateState.apply = {
+  ...updateState.apply, mode: "manual", ready: false, service_name: null,
+  blockers: [{ code: "LOCAL_CHANGES", message: "已跟踪文件有本地修改" }, { code: "UNMANAGED", message: "需要手动重启服务" }],
+  command: "git merge --ff-only origin/main",
+};
+function updateSnapshot(check: boolean): UpdateSnapshot {
+  if (check) updateState.checked_at = Date.now() / 1000;
+  return structuredClone(updateState);
+}
+function applyUpdate(body: UpdateApplyRequest): UpdateJob {
+  const { current, latest, job: last } = updateState;
+  if (last?.request_id === body.request_id) return structuredClone(last);
+  if (last && !last.finished_at) throw new ApiError(409, "UPDATE_RUNNING", "UPDATE_RUNNING", { job: structuredClone(last) });
+  const conflict = (code: string) => new ApiError(409, code, code, { current, latest, blockers: updateState.apply.blockers, snapshot: updateSnapshot(false) });
+  if (body.expected_current !== current.commit) throw conflict("CURRENT_CHANGED");
+  if (body.target === current.commit) throw conflict("ALREADY_CURRENT");
+  if (body.target !== latest?.commit) throw conflict("TARGET_MOVED");
+  if (!updateState.apply.ready) throw conflict("UPDATE_BLOCKED");
+  const at = () => Date.now() / 1000;
+  const job: UpdateJob = {
+    id: "job-" + body.request_id.slice(0, 8), request_id: body.request_id, from_commit: current.commit, from_version: current.version,
+    target_commit: body.target, target_version: latest.version, phase: "preparing", error: null, error_code: null, web_notice: null,
+    started_at: at(), updated_at: at(), finished_at: null,
+  };
+  updateState.job = job;
+  const move = (ms: number, phase: UpdatePhase, extra: () => void = () => {}) => setTimeout(() => {
+    job.phase = phase;
+    job.updated_at = at();
+    extra();
+  }, ms);
+  move(3000, "draining");
+  move(6000, "switching");
+  const error = UPDATE_DEMO === "rollback" || UPDATE_DEMO === "broken" ? "Service health check failed" : null;
+  move(10000, UPDATE_DEMO === "rollback" ? "rolled_back" : UPDATE_DEMO === "broken" ? "rollback_failed" : "succeeded", () => {
+    job.error = error;
+    job.finished_at = at();
+    current.epoch = "mock-" + job.id;
+    if (error) return;
+    Object.assign(current, updateTarget);
+    updateState.disk_commit = updateTarget.commit;
+    updateState.apply.ready = false;
+  });
+  return structuredClone(job);
 }
 
 export async function enableMock() {

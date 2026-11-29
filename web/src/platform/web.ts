@@ -59,4 +59,20 @@ export const webPlatform: Platform = {
   },
   defaultApiBase: String(import.meta.env.VITE_API_BASE ?? ""),
   origin: typeof location !== "undefined" ? location.origin : undefined,
+  isDesktop: false,
+  appVersion: __PCA_APP_VERSION__,
+  buildId: __PCA_BUILD_ID__ || undefined,
+  async fetchBuildInfo(signal) {
+    try {
+      const res = await fetch("./assets/build.json", { cache: "no-store", signal });
+      const info = res.ok ? await res.json() : null;
+      return info && typeof info.buildId === "string" && info.buildId ? info : null;
+    } catch {
+      return null;
+    }
+  },
+  // 推迟到当前事件之后：放弃修改时编辑页先解除 beforeunload 提示，不重复询问
+  reload: () => void setTimeout(() => location.reload(), 0),
+  // 桌面端由主进程拦截新窗口并交给系统浏览器
+  openExternal: (url) => void window.open(url, "_blank", "noopener,noreferrer"),
 };

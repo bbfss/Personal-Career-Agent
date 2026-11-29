@@ -13,3 +13,4 @@ export * from "./devices";
 export * from "./routes";
 export * from "./account";
 export * from "./drafts";
+export * from "./updates";

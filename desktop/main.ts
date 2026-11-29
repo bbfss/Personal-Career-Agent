@@ -153,7 +153,7 @@ async function createWindow() {
       sandbox: true,
       webSecurity: true,
       spellcheck: false,
-      additionalArguments: [`--pca-api-base=${DEFAULT_API}`],
+      additionalArguments: [`--pca-api-base=${DEFAULT_API}`, `--pca-app-version=${app.getVersion()}`],
     },
   });
   win.once("ready-to-show", () => win?.show());

@@ -5,6 +5,8 @@ import type { Platform, Ref } from "../core";
 export interface PcaDesktop {
   /** 打包版的默认服务器地址（设置页未填写时使用）；开发模式为空串，走 Vite 代理 */
   defaultApiBase: string;
+  /** 安装包版本（app.getVersion()） */
+  appVersion: string;
   notify(title: string, body: string, contactId?: string, device?: string): void;
   setBadge(count: number): void;
   download(url: string, filename?: string): void;
@@ -31,5 +33,10 @@ export function withDesktop(base: Platform): Platform {
     setBadge: (c) => d.setBadge(c),
     download: (url, name) => d.download(new URL(url, window.location.href).href, name),
     onOpenConversation: (cb) => d.onOpenConversation(cb),
+    isDesktop: true,
+    appVersion: d.appVersion,
+    // 加载的是安装包内的静态网页，没有可比较的服务器构建
+    buildId: undefined,
+    fetchBuildInfo: undefined,
   };
 }
