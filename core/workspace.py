@@ -510,7 +510,11 @@ def _private_doc_phrases(doc: Doc) -> list[str]:
 
     def _keep(s: str) -> None:
         text = s.strip()
-        if len(text) >= 4 and text not in phrases:
+        if len(text) < 4:
+            return
+        if text.isdigit() and len(text) < 6:
+            return
+        if text not in phrases:
             phrases.append(text)
 
     title = str(doc.meta.get("title") or "").strip()
@@ -524,8 +528,10 @@ def _private_doc_phrases(doc: Doc) -> list[str]:
         for line in body.splitlines():
             clean = re.sub(r"^(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+)", "", line).strip()
             _keep(clean)
-            for seg in re.split(r"[。！？!?；;：:,，]", clean):
+            for seg in re.split(r"[。！？!?；;：:,，、]", clean):
                 _keep(seg)
+                for tok in re.split(r"[\s（）()【】\[\]\"'“”‘’]+", seg):
+                    _keep(tok)
     return phrases
 
 

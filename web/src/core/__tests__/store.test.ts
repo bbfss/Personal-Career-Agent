@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   countConvs, createTargetState, defaultScope, filterValues, followDevice, getConn, getConnections, getConvState, getHostConn, intersectFields, matchesFilters,
-  resetScope, retryDevice, rowFieldCompatible, scopeFields, scopeTitle, setDeviceEnabled, setScope, stageField, stageOrder, toggleFilter, totalUnread, UNFILLED,
+  resetScope, resolveWriteTarget, retryDevice, rowFieldCompatible, scopeFields, scopeTitle, setDeviceEnabled, setScope, stageField, stageOrder, toggleFilter, totalUnread, UNFILLED,
   type FieldSpec, type ScopeCandidate,
 } from "../index";
 import { ALL_CAPS, createHarness, field, reply, schemaOf, workspaceOf } from "./harness";
@@ -172,6 +172,14 @@ describe("fields shared by a scope", () => {
     expect(scopedAll.canCreate).toBe(true);
     expect(scopedAll.showTarget).toBe(true);
     expect(scopedAll.defaultDevice).toBe("b");
+    // 弹窗已选定 A 后若 A 在填写期间离线/只读，不得自动漂移到 B，必须保持锁定在 A 并禁用提交直到显式切换
+    const pinnedOffline = resolveWriteTarget(getConnections(), "all", "local", "b");
+    expect(pinnedOffline.device).toBe("local");
+    expect(pinnedOffline.canWrite).toBe(false);
+    expect(pinnedOffline.showPicker).toBe(true);
+    const switchedToB = resolveWriteTarget(getConnections(), "all", "b", "local");
+    expect(switchedToB.device).toBe("b");
+    expect(switchedToB.canWrite).toBe(true);
   });
   it("lists configured stages first and keeps leftover values", () => {
     expect(stageOrder(stage(["新", "成交"]), ["旧阶段", "成交", "", "旧阶段"])).toEqual(["新", "成交", "旧阶段"]);

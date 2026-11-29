@@ -356,7 +356,7 @@ def sse_format(event: dict) -> str:
 def init_workspace() -> Workspace:
     ws = Workspace(os.environ.get("PCA_WORKSPACE") or "workspace")
     from .workspace_config import initialize
-    initialize(ws.root, ROOT / "examples/workspace")
+    ws._freshly_initialized = initialize(ws.root, ROOT / "examples/workspace")
     from .workspace_files import recover
     recover(ws.root)
     return ws
@@ -375,16 +375,15 @@ def web_dist(ws: Workspace) -> Path | None:
 
 
 def _default_db_path(ws: Workspace) -> str | Path:
-    """解析默认 SQLite 路径：新工作区按目录隔离，存量仅设 PCA_WORKSPACE 的旧部署保留既有 data/console.db。"""
+    """解析默认 SQLite 路径：新工作区与演示工作区隔离至 <ws>/.data/，仅已识别的存量 rider 工作区回退既有 data/console.db。"""
     if os.environ.get("PCA_DB"):
         return os.environ["PCA_DB"]
-    if not os.getenv("PCA_WORKSPACE"):
-        return "data/console.db"
     isolated = ws.root / ".data/console.db"
     if isolated.exists():
         return isolated
     legacy_db = Path("data/console.db")
-    if ws.preset == "rider" and os.getenv("PCA_DEMO_PRESET") != "rider" and legacy_db.exists():
+    fresh = bool(getattr(ws, "_freshly_initialized", False))
+    if not fresh and ws.preset == "rider" and os.getenv("PCA_DEMO_PRESET") != "rider" and legacy_db.exists():
         return "data/console.db"
     return isolated
 

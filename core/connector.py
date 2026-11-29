@@ -186,9 +186,11 @@ class Connector:
         self.path = self.access.path.parent / "cloud.json"
         self.cloud = json.loads(self.path.read_text()) if self.path.exists() else {}
         env_cp = os.getenv("PCA_CONTROL_PLANE_URL", DEFAULT_CP).rstrip("/")
+        if env_cp == LEGACY_DEFAULT_CP:
+            env_cp = DEFAULT_CP
         saved_cp = str(self.cloud.get("control_plane_url") or "").rstrip("/")
         if saved_cp == LEGACY_DEFAULT_CP:
-            self.cp = env_cp
+            self.cp = DEFAULT_CP
             self.cloud["control_plane_url"] = self.cp
             self.save()
         else:

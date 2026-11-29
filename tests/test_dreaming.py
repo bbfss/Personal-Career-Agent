@@ -1279,6 +1279,43 @@ def test_dream_ignores_old_tool_results_for_private_document(client):
     assert run["counts"]["proposals"] == 0
     assert run["counts"]["unattributable"] == 2
 
+    # 文档公开期间生成的待接受 example 提案，在文档撤回为仅内部后不得被接受写入 examples.jsonl
+    pub_path = s.ws.wiki_dir / "promo.md"
+    pub_path.write_text("---\nagent_access: true\n---\n绝密返现口令：内部渠道补贴八千八", encoding="utf-8")
+    body_ann = _seed_annotation(
+        s.store, s.ws, contact_id="promo-body-only",
+        chosen="可以给您申请内部渠道补贴八千八。",
+        comment="按政策回复",
+        tool_trace=[],
+    )
+    personas = Personas(s.ws.root)
+    ver = personas.get("xiaoqi")["versions"][-1]
+    ex_run = s.store.create_dream_run("xiaoqi", ver)
+    ex_prop = s.store.create_dream_proposal(
+        {
+            "run_id": ex_run["id"],
+            "persona_id": "xiaoqi",
+            "persona_version": ver,
+            "category": "feedback",
+            "target": "example",
+            "target_ref": "examples.jsonl",
+            "title": "补贴示范",
+            "rationale": "依据公开政策",
+            "signature": "promo-example-sig",
+            "source_annotation_ids": [body_ann["id"]],
+            "payload": {
+                "scenario": "询问返现",
+                "context": [{"role": "user", "content": "有返现吗？"}],
+                "reply": "可以给您申请内部渠道补贴八千八。",
+            },
+            "status": "open",
+        }
+    )
+    pub_path.write_text("---\nagent_access: false\n---\n绝密返现口令：内部渠道补贴八千八", encoding="utf-8")
+    with pytest.raises(dreaming.DreamConflictError):
+        dreaming.accept_proposal(s.store, s.ws, ex_prop["id"])
+    assert personas.read_examples("xiaoqi", ver) == []
+
 
 def test_revert_legacy_accepted_job_wiki_proposal(client):
     from core.workspace_files import sha

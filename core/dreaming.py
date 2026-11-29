@@ -2019,13 +2019,45 @@ def accept_proposal(
         if prop["status"] != "open":
             raise DreamConflictError(f"提案当前状态为 {prop['status']}，仅待审阅（open）提案可接受")
 
-        private_paths = [d.path.relative_to(ws.wiki_dir).as_posix() for d in ws.wiki_docs(metadata_only=True)
-                         if d.meta.get("agent_access") is False]
-        if private_paths:
+        from .workspace import private_wiki_docs, text_references_private_wiki
+        private_docs = private_wiki_docs(ws)
+        if private_docs:
+            prop_blob = json.dumps(
+                {
+                    "target_ref": prop.get("target_ref"),
+                    "title": prop.get("title"),
+                    "rationale": prop.get("rationale"),
+                    "before_text": prop.get("before_text"),
+                    "after_text": prop.get("after_text"),
+                    "payload": prop.get("payload"),
+                },
+                ensure_ascii=False,
+                default=str,
+            )
+            if text_references_private_wiki(ws, prop_blob, private_docs):
+                raise DreamConflictError("提案内容引用了仅内部可见文档，无法接受生效")
             for aid in prop.get("source_annotation_ids") or []:
                 source = store.annotation(aid, include_deleted=True) or {}
-                sample = json.dumps(source.get("sample") or {}, ensure_ascii=False)
-                if any(path in sample for path in private_paths):
+                sample_obj = source.get("sample") if isinstance(source.get("sample"), dict) else {}
+                src_blob = json.dumps(
+                    {"sample": sample_obj, "comment": source.get("comment"), "edits": source.get("edits")},
+                    ensure_ascii=False,
+                    default=str,
+                )
+                src_trajs = [
+                    *(sample_obj.get("trajectory") or ()),
+                    *(sample_obj.get("shared_tool_prefix") or ()),
+                    *(sample_obj.get("rejected_trajectory") or ()),
+                    *(sample_obj.get("chosen_trajectory") or ()),
+                ]
+                if text_references_private_wiki(
+                    ws,
+                    src_blob,
+                    private_docs,
+                    wiki_sources=sample_obj.get("wiki_sources"),
+                    tool_trace=sample_obj.get("tool_trace"),
+                    trajectory=src_trajs or None,
+                ):
                     raise DreamConflictError("提案来源文档已设为仅内部使用")
         pid = prop["persona_id"]
         ver = prop["persona_version"]

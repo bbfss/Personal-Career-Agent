@@ -2,7 +2,7 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDownUp, Check, Inbox as InboxIcon, ListFilter, MessageSquarePlus, PanelLeftClose, Plus, Search, SlidersHorizontal, SquarePen } from "lucide-react";
 import {
-  countConvs, createTargetState, DeviceContext, getConn, getQuery, isUnconfirmed, loadConvs, makeRef, refKey, setQuery, setTab, supports,
+  countConvs, createTargetState, DeviceContext, getConn, getQuery, isUnconfirmed, loadConvs, makeRef, refKey, resolveWriteTarget, setQuery, setTab, supports,
   useConnections, useConvStore, useDeviceAgents, useDeviceKey, useMergedConvs, useSchema, useScopedAgents, validateField, workspaceTitle,
   type AgentSummary, type Contact, type DeviceConn, type DeviceKey, type DevicePhase, type FieldSpec, type Ref, type ScopedConversation, type Tab,
 } from "../core";
@@ -428,14 +428,14 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   const routeDevice = useDeviceKey();
   const scope = useConvStore((s) => s.scope);
   const connections = useConnections();
-  const targetState = createTargetState(connections, scope, routeDevice);
-  const [pickedDevice, setPickedDevice] = useState<DeviceKey>(() => targetState.defaultDevice);
-  const device = targetState.locked
-    ? targetState.defaultDevice
-    : (targetState.usable.some((c) => c.key === pickedDevice) ? pickedDevice : targetState.defaultDevice);
+  const initialTarget = createTargetState(connections, scope, routeDevice);
+  const [pickedDevice, setPickedDevice] = useState<DeviceKey>(() => initialTarget.defaultDevice);
+  const targetState = resolveWriteTarget(connections, scope, pickedDevice, routeDevice);
+  const device = targetState.device;
   const schema = useSchema(device);
-  const conn = getConn(device);
-  const operable = !!conn?.canOperate;
+  const conn = targetState.conn ?? getConn(device);
+  const operable = targetState.canWrite;
+  const showPicker = targetState.showPicker;
   const modern = supports(conn, "client_schema_v1") === true;
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
@@ -479,14 +479,18 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   };
   return (
     <form onSubmit={submit} className="space-y-3">
-      {targetState.showTarget && targetState.usable.length >= 2 && <DeviceField value={device} onChange={setPickedDevice} usable={targetState.usable} />}
-      {targetState.showTarget && targetState.usable.length === 1 && (
+      {showPicker && <DeviceField value={device} onChange={setPickedDevice} usable={targetState.usable} selectedConn={conn} />}
+      {targetState.showTarget && !showPicker && conn && (
         <div className="flex items-center justify-between rounded-lg bg-sunken px-3 py-2 text-[13px]">
           <span className="text-muted">写入目标</span>
-          <span className="min-w-0 truncate font-medium text-fg">{workspaceTitle(targetState.usable[0])} · {targetState.usable[0].name}</span>
+          <span className="min-w-0 truncate font-medium text-fg">{workspaceTitle(conn)} · {conn.name}</span>
         </div>
       )}
-      {!operable && <p className="rounded-lg bg-warn-soft px-3 py-2 text-[13px] text-warn" role="alert">当前工作区不可写入（只读或离线）</p>}
+      {!operable && (
+        <p className="rounded-lg bg-warn-soft px-3 py-2 text-[13px] text-warn" role="alert">
+          {showPicker ? "所选写入目标不可写入（只读或离线），请先切换目标后再提交" : "当前工作区不可写入（只读或离线）"}
+        </p>
+      )}
       {operable && (ready ? shown.map((f, i) => (
         <FormRow key={`${device}:${f.name}`} label={f.label} required={f.required}>
           <FieldInput spec={f} value={valueOf(f)} onChange={(v) => setValues((s) => ({ ...s, [f.name]: v }))} autoFocus={i === 0} />
@@ -508,10 +512,26 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   );
 }
 
-function DeviceField({ value, onChange, usable }: { value: DeviceKey; onChange: (v: DeviceKey) => void; usable: DeviceConn[] }) {
+function DeviceField({
+  value,
+  onChange,
+  usable,
+  selectedConn,
+}: {
+  value: DeviceKey;
+  onChange: (v: DeviceKey) => void;
+  usable: DeviceConn[];
+  selectedConn?: DeviceConn | null;
+}) {
+  const missingFromUsable = !usable.some((c) => c.key === value);
   return (
     <Field label="写入目标">
       <select className="input" value={value} onChange={(e) => onChange(e.target.value)}>
+        {missingFromUsable && (
+          <option value={value} disabled>
+            {selectedConn ? `${workspaceTitle(selectedConn)} · ${selectedConn.name}（不可写入）` : `${value}（不可写入）`}
+          </option>
+        )}
         {usable.map((c) => <option key={c.key} value={c.key}>{workspaceTitle(c)} · {c.name}{c.isLocal ? "（本机）" : ""}</option>)}
       </select>
     </Field>
@@ -531,31 +551,31 @@ function SimulateModal({
 }) {
   const scope = useConvStore((s) => s.scope);
   const connections = useConnections();
-  const targetState = createTargetState(connections, scope, current?.device);
+  const initialTarget = createTargetState(connections, scope, current?.device);
+  const [pickedDevice, setPickedDevice] = useState<DeviceKey>(initialTarget.defaultDevice);
+  const targetState = resolveWriteTarget(connections, scope, pickedDevice, current?.device);
   const usable = targetState.usable;
-  const multi = new Set(convs.map((c) => c.device)).size > 1;
+  const multi = targetState.showTarget || new Set(convs.map((c) => c.device)).size > 1;
   const currentKey = current ? refKey(current) : "";
   const [target, setTarget] = useState<string>("");
-  const [pickedDevice, setPickedDevice] = useState<DeviceKey>(targetState.defaultDevice);
-  const device = targetState.locked
-    ? targetState.defaultDevice
-    : (usable.some((c) => c.key === pickedDevice) ? pickedDevice : targetState.defaultDevice);
+  const device = targetState.device;
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (open) {
       setTarget(currentKey && convs.some((c) => c.refKey === currentKey) ? currentKey : "");
-      setPickedDevice(targetState.defaultDevice);
+      setPickedDevice(initialTarget.defaultDevice);
       setText("");
       setName("");
     }
-    // 只在打开或切换会话时重置
+    // 只在打开或切换会话时重置，打开期间保持选定设备不自动漂移
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, currentKey]);
   const picked = target ? convs.find((c) => c.refKey === target) : undefined;
-  const targetConn = getConn(picked?.device ?? device);
+  const targetConn = picked ? getConn(picked.device) : (targetState.conn ?? getConn(device));
   const canSend = !!targetConn?.canOperate;
+  const showDevicePicker = !picked && targetState.showPicker;
   const submit = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (busy || !text.trim()) return;
@@ -581,19 +601,27 @@ function SimulateModal({
         <Field label="发送人">
           <select className="input" value={target} onChange={(e) => setTarget(e.target.value)}>
             <option value="">新客户</option>
-            {convs.map((c) => (
-              <option key={c.refKey} value={c.refKey} disabled={!getConn(c.device)?.canOperate}>
-                {c.name}{multi ? ` · ${c.deviceName}` : ""}
-              </option>
-            ))}
+            {convs.map((c) => {
+              const cc = getConn(c.device);
+              return (
+                <option key={c.refKey} value={c.refKey} disabled={!cc?.canOperate}>
+                  {c.name}{multi ? ` · ${cc ? `${workspaceTitle(cc)} · ${cc.name}` : c.deviceName}` : ""}
+                </option>
+              );
+            })}
           </select>
         </Field>
-        {!picked && targetState.showTarget && usable.length >= 2 && <DeviceField value={device} onChange={setPickedDevice} usable={usable} />}
-        {!picked && targetState.showTarget && usable.length === 1 && (
+        {showDevicePicker && <DeviceField value={device} onChange={setPickedDevice} usable={usable} selectedConn={targetConn} />}
+        {!showDevicePicker && (targetState.showTarget || multi) && targetConn && (
           <div className="flex items-center justify-between rounded-lg bg-sunken px-3 py-2 text-[13px]">
             <span className="text-muted">写入目标</span>
-            <span className="min-w-0 truncate font-medium text-fg">{workspaceTitle(usable[0])} · {usable[0].name}</span>
+            <span className="min-w-0 truncate font-medium text-fg">{workspaceTitle(targetConn)} · {targetConn.name}</span>
           </div>
+        )}
+        {!canSend && (
+          <p className="rounded-lg bg-warn-soft px-3 py-2 text-[13px] text-warn" role="alert">
+            {showDevicePicker ? "所选写入目标不可写入（只读或离线），请先切换目标后再发送" : "当前工作区不可写入（只读或离线）"}
+          </p>
         )}
         {!picked && (
           <Field label="称呼" required>

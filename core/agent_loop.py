@@ -968,10 +968,18 @@ def draft_retry_with_meta(
             else:
                 parts.append(f"{aname}({json.dumps(a.get('arguments') or {}, ensure_ascii=False)})")
         lines.append("上一版被拒绝的写操作：" + "；".join(parts))
-    cleaned_prior = [str(r).strip() for r in (prior_reasons or []) if str(r).strip()]
+    def _sanitize_feedback_reason(raw_reason: Any) -> str:
+        s = str(raw_reason or "").strip()
+        if not s:
+            return ""
+        if private_docs and text_references_private_wiki(ctx.workspace, s, private_docs):
+            return "原驳回理由涉及已调整为仅内部可见的资料，已隐藏；请严格依据当前可用知识重新检索并生成回复。"
+        return s
+
+    cleaned_prior = [] if tainted_by_private_wiki else [r for r in (_sanitize_feedback_reason(x) for x in (prior_reasons or [])) if r]
     if cleaned_prior:
         lines.append("此前审批驳回记录：" + " | ".join(cleaned_prior))
-    lines.append(f"本次人工拒绝原因：{str(reason or '').strip()}")
+    lines.append(f"本次人工拒绝原因：{_sanitize_feedback_reason(reason)}")
     lines.append("</human-review-feedback>")
 
     retry_messages = [*prepared["messages"], {"role": "system", "content": "\n".join(lines)}]

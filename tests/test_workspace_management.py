@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
+import shutil
 
 import pytest
 import yaml
@@ -551,6 +552,25 @@ def test_legacy_workspace_upgrade_preserves_existing_db_and_secrets(tmp_path, mo
         assert Path(c.state.config["secrets_path"]).resolve() == (tmp_path / "data" / "secrets.json").resolve()
         assert not (old_ws / ".data" / "console.db").exists()
 
+    # 未设 PCA_WORKSPACE 时，全新默认 general 工作区不得读取既有 data/console.db
+    monkeypatch.delenv("PCA_WORKSPACE", raising=False)
+    with server() as c:
+        assert c.state.ws.preset == "general"
+        assert c.state.store.conversations() == []
+        assert (tmp_path / "workspace" / ".data" / "console.db").exists()
+
+    # 未设 PCA_WORKSPACE 且启用 PCA_DEMO_PRESET=rider 时，全新演示工作区也必须隔离到 workspace/.data/
+    demo_cwd = tmp_path / "demo_run"
+    demo_cwd.mkdir()
+    monkeypatch.chdir(demo_cwd)
+    (demo_cwd / "data").mkdir()
+    shutil.copy2(legacy_db, demo_cwd / "data" / "console.db")
+    monkeypatch.setenv("PCA_DEMO_PRESET", "rider")
+    with server() as c:
+        assert c.state.ws.preset == "rider"
+        assert c.state.store.messages("r001") == []
+        assert (demo_cwd / "workspace" / ".data" / "console.db").exists()
+
 
 def test_deleted_private_field_does_not_reexpose_history_in_rider_tool(root, monkeypatch):
     monkeypatch.setenv("PCA_DEMO_PRESET", "rider")
@@ -558,15 +578,20 @@ def test_deleted_private_field_does_not_reexpose_history_in_rider_tool(root, mon
     with server() as c:
         created = field(c, dict(name="floor_price", label="底价", type="string", ai_access="none"))
         assert created["created"]["ai_access"] == "none"
+        field(c, dict(name="memo", label="备注", type="string", ai_access="read"))
         cid = "demo-r001"
-        ok(c.patch(f"/api/contacts/{cid}", json={"updates": {"floor_price": "SECRET_FLOOR_8888"}}))
+        ok(c.patch(f"/api/contacts/{cid}", json={"updates": {"floor_price": "SECRET_FLOOR_8888", "memo": "沟通记录：底价：999"}}))
+        # 先改私有字段标签，再停用并删除，旧标签历史必须一并清除，且不得误删其他字段含「：底价：」的历史行
+        ok(change(c, "floor_price", {"label": "内部成本"}))
         hidden = ok(change(c, "floor_price", {"hidden": True}))
-        ok(c.delete("/api/client-schema/fields/floor_price", params={"rev": hidden["revision"], "confirm_name": "底价"}))
+        ok(c.delete("/api/client-schema/fields/floor_price", params={"rev": hidden["revision"], "confirm_name": "内部成本"}))
         ctx = ToolContext(c.state.ws, c.state.store, contact_id=cid, actor="agent", plugins=c.state.plugins)
         profile = c.state.plugins.call(ctx, "get_rider_profile", {})["result"]
         assert "SECRET_FLOOR_8888" not in json.dumps(profile, ensure_ascii=False)
         assert "变更记录" not in profile["body"]
-        assert "SECRET_FLOOR_8888" not in c.state.ws.client(cid).body
+        raw_body = c.state.ws.client(cid).body
+        assert "SECRET_FLOOR_8888" not in raw_body
+        assert "备注：None → 沟通记录：底价：999" in raw_body
 
 
 def test_revoked_wiki_hidden_from_draft_retry_and_body_only_dreaming(root, monkeypatch):
@@ -601,10 +626,16 @@ def test_revoked_wiki_hidden_from_draft_retry_and_body_only_dreaming(root, monke
 
         monkeypatch.setattr(llm, "chat", fake_chat)
         ctx = ToolContext(c.state.ws, c.state.store, contact_id=cid, plugins=c.state.plugins)
-        agent_loop.draft_retry_with_meta(ctx, cid, parent, reason="重新核实政策")
+        agent_loop.draft_retry_with_meta(
+            ctx,
+            cid,
+            parent,
+            reason="请按秘密条款内部专享返现 9999 元重说",
+            prior_reasons=["上次漏提内部专享返现 9999 元"],
+        )
         assert captured, "draft_retry_with_meta should invoke llm.chat"
         prompt_blob = json.dumps(captured[0], ensure_ascii=False)
-        assert "9999" not in prompt_blob and "内部专享返现" not in prompt_blob and "仅内部可见" in prompt_blob
+        assert "9999" not in prompt_blob and "内部专享返现" not in prompt_blob and "秘密条款" not in prompt_blob and "仅内部可见" in prompt_blob
 
         # 旧版草稿（无 wiki_sources / tool_trace，仅正文引用短语）同样隐藏上一版内容
         captured.clear()
@@ -618,6 +649,25 @@ def test_revoked_wiki_hidden_from_draft_retry_and_body_only_dreaming(root, monke
         assert captured
         legacy_blob = json.dumps(captured[0], ensure_ascii=False)
         assert "秘密条款" not in legacy_blob and "仅内部可见" in legacy_blob
+
+        # 即使上一版草稿本身未污染，驳回理由或历次驳回理由引用已撤回文档短语也必须被替换
+        captured.clear()
+        clean_parent = {
+            "id": "clean-draft",
+            "text": "请以门店标准公告为准。",
+            "tool_trace": [],
+            "sample": {"context": [{"role": "user", "content": "有没有返现政策？"}], "wiki_sources": []},
+        }
+        agent_loop.draft_retry_with_meta(
+            ctx,
+            cid,
+            clean_parent,
+            reason="按正常口径补充",
+            prior_reasons=["上次漏提内部专享返现 9999 元"],
+        )
+        assert captured
+        prior_blob = json.dumps(captured[0], ensure_ascii=False)
+        assert "9999" not in prior_blob and "内部专享返现" not in prior_blob and "仅内部可见" in prior_blob
 
 
 def test_cross_alias_retry_blocks_inconsistent_tool_dpo_export(root):
@@ -680,13 +730,31 @@ def test_cross_alias_retry_blocks_inconsistent_tool_dpo_export(root):
             annotations.format_dpo_record(bad_ann, fmt="trl", include_tools=True)
 
 
-def test_connector_migrates_legacy_control_plane_url(root):
+def test_connector_migrates_legacy_control_plane_url(root, monkeypatch):
     import asyncio
     import httpx
 
     device_dir = root / ".device"
     device_dir.mkdir(parents=True, exist_ok=True)
     cloud_file = device_dir / "cloud.json"
+    # 即使环境变量仍指向旧官方域名或其它自定义主机，已保存的旧官方地址也必须固定迁移到 DEFAULT_CP
+    for env_val in ("https://careeragent.bbfss.net", "https://custom-other.example.com"):
+        monkeypatch.setenv("PCA_CONTROL_PLANE_URL", env_val)
+        cloud_file.write_text(
+            json.dumps(
+                {
+                    "control_plane_url": "https://careeragent.bbfss.net",
+                    "account_id": "acc_1",
+                    "access_token": "old-iss-jwt",
+                    "refresh_token": "opaque-refresh-1",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with server() as c:
+            assert c.state.connector.cp == "https://serviceagent.bbfss.net"
+            assert json.loads(cloud_file.read_text(encoding="utf-8"))["control_plane_url"] == "https://serviceagent.bbfss.net"
+    monkeypatch.delenv("PCA_CONTROL_PLANE_URL", raising=False)
     cloud_file.write_text(
         json.dumps(
             {

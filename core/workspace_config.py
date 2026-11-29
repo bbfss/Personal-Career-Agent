@@ -42,11 +42,12 @@ def config(root: Path) -> dict:
     return data
 
 
-def initialize(root: Path, example: Path) -> None:
+def initialize(root: Path, example: Path) -> bool:
+    """初始化工作区配置；若本次是全新创建的非存量工作区返回 True，存量或已初始化返回 False。"""
     path = root / "workspace.yaml"
     if path.exists() or path.is_symlink():
         config(root)
-        return
+        return False
     legacy = any(
         any(root.glob(p))
         for p in (
@@ -82,3 +83,4 @@ def initialize(root: Path, example: Path) -> None:
         name=name,
     )
     atomic(path, yaml.safe_dump(data, allow_unicode=True))
+    return not legacy

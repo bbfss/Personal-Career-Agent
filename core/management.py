@@ -382,20 +382,70 @@ def patch_field(name: str, request: Request, body: ChangeField):
         if new.get("default") is None:
             new.pop("default", None)
         writes = []
+        label_renamed = bool(old.get("label") and new.get("label") and old["label"] != new["label"])
         if used:
             transitional = {**old, "options": list(dict.fromkeys(old["options"] + new["options"]))}
             writes.append((schema_path(s), dump({"fields": [transitional if f is old else f for f in fields]})))
+        if used or label_renamed:
             for doc in s.ws.clients():
-                val = doc.meta.get(name)
-                vals = val if isinstance(val, list) else [val]
-                if not any(isinstance(v, str) and v in used for v in vals):
-                    continue
-                mapped = [body.replacements.get(v, v) for v in vals]
-                doc.meta[name] = (
-                    list(dict.fromkeys(v for v in mapped if v is not None)) if isinstance(val, list) else mapped[0]
-                )
-                writes.append((doc.path, dump_doc(doc)))
+                changed = False
+                if used:
+                    val = doc.meta.get(name)
+                    vals = val if isinstance(val, list) else [val]
+                    if any(isinstance(v, str) and v in used for v in vals):
+                        mapped = [body.replacements.get(v, v) for v in vals]
+                        doc.meta[name] = (
+                            list(dict.fromkeys(v for v in mapped if v is not None)) if isinstance(val, list) else mapped[0]
+                        )
+                        changed = True
+                if label_renamed:
+                    new_body = _rewrite_changelog_label(doc.body, str(old["label"]), str(new["label"]))
+                    if new_body != doc.body:
+                        doc.body = new_body
+                        changed = True
+                if changed:
+                    writes.append((doc.path, dump_doc(doc)))
         return save_schema(s, [new if f is old else f for f in fields], writes)
+
+
+_CHANGELOG_PREFIX_RE = re.compile(r"^(- \d{4}-\d{2}-\d{2} \d{2}:\d{2} [^：]+：)(.*)$")
+
+
+def _rewrite_changelog_label(body: str, old_label: str, new_label: str) -> str:
+    if "## 变更记录" not in body or not old_label or not new_label or old_label == new_label:
+        return body
+    head, sep, tail = body.partition("## 变更记录")
+    prefix = f"{old_label}："
+    changed = False
+    out_lines: list[str] = []
+    for line in tail.splitlines():
+        m = _CHANGELOG_PREFIX_RE.match(line)
+        if m and m.group(2).startswith(prefix):
+            out_lines.append(m.group(1) + f"{new_label}：" + m.group(2)[len(prefix):])
+            changed = True
+        else:
+            out_lines.append(line)
+    if not changed:
+        return body
+    return head + sep + "\n".join(out_lines) + ("\n" if tail.endswith("\n") else "")
+
+
+def _strip_changelog_field(body: str, labels: tuple[str, ...]) -> str:
+    if "## 变更记录" not in body:
+        return body
+    prefixes = tuple(f"{lbl}：" for lbl in dict.fromkeys(labels) if lbl)
+    if not prefixes:
+        return body
+    head, sep, tail = body.partition("## 变更记录")
+    kept_lines: list[str] = []
+    for line in tail.splitlines():
+        m = _CHANGELOG_PREFIX_RE.match(line)
+        if m and m.group(2).startswith(prefixes):
+            continue
+        kept_lines.append(line)
+    if any(line.strip() for line in kept_lines):
+        return head + sep + "\n".join(kept_lines) + ("\n" if tail.endswith("\n") else "")
+    return head.rstrip() + "\n"
 
 
 @router.put("/client-schema/order")
@@ -425,23 +475,15 @@ def delete_field(name: str, rev: str, request: Request, confirm_name: str = ""):
         if usage(s, f)["filled"] and confirm_name != f["label"]:
             raise Problem("确认标签不匹配", "CONFIRM_NAME_MISMATCH")
         writes = []
-        label_tokens = tuple(f"：{tok}：" for tok in dict.fromkeys((f["label"], name)) if tok)
         for doc in s.ws.clients():
             changed = False
             if name in doc.meta:
                 del doc.meta[name]
                 changed = True
-            if "## 变更记录" in doc.body:
-                head, sep, tail = doc.body.partition("## 变更记录")
-                kept_lines = [
-                    line for line in tail.splitlines()
-                    if not any(tok in line for tok in label_tokens)
-                ]
-                new_tail = "\n".join(kept_lines)
-                new_body = (head + sep + new_tail + ("\n" if tail.endswith("\n") else "")) if any(l.strip() for l in kept_lines) else head.rstrip() + "\n"
-                if new_body != doc.body:
-                    doc.body = new_body
-                    changed = True
+            new_body = _strip_changelog_field(doc.body, (str(f.get("label") or ""), name))
+            if new_body != doc.body:
+                doc.body = new_body
+                changed = True
             if changed:
                 writes.append((doc.path, dump_doc(doc)))
         return save_schema(s, [field for field in fields if field is not f], writes)

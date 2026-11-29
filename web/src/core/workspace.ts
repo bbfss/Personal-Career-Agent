@@ -271,6 +271,20 @@ export function createTargetState(connections: readonly DeviceConn[], scope: Dev
     showTarget: enabled.length >= 2,
   };
 }
+/** 表单打开期间固定已选设备，失去写权限时不自动漂移到另一家公司，必须由操作者显式改选 */
+export function resolveWriteTarget(
+  connections: readonly DeviceConn[],
+  scope: DeviceKey | "all",
+  pinnedDevice: DeviceKey,
+  routeDevice?: DeviceKey,
+) {
+  const base = createTargetState(connections, scope, routeDevice);
+  const device = base.locked ? base.defaultDevice : pinnedDevice;
+  const conn = connections.find((c) => c.key === device) ?? null;
+  const canWrite = !!conn?.canOperate;
+  const showPicker = base.showTarget && (base.usable.length >= 2 || (base.usable.length >= 1 && !canWrite));
+  return { ...base, device, conn, canWrite, showPicker };
+}
 /** 当前范围内是否有设备启用某模块 */
 export function useScopeModule(name: string): boolean {
   useWorkspaceRevision();
