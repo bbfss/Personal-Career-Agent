@@ -3,7 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { configureAccountRuntime, getAccountState, installAccountMock, logout, refreshDirectory } from "../account";
 import { resetDevicesForTest } from "../devices";
-import Gate, { deriveGate, detectMode, GateScreen, type GateInput, type GateState, type Mode } from "../../Gate";
+import Gate, {
+  deriveGate, detectMode, GateErrorBoundary, GateScreen, isExpiredDeviceCodeError, type GateInput, type GateState, type Mode,
+} from "../../Gate";
+import { retryEnroll, runEnrollSubmit } from "../../components/EnrollWait";
 import gateSource from "../../Gate.tsx?raw";
 import mainSource from "../../main.tsx?raw";
 
@@ -208,6 +211,56 @@ describe("gate screens never render the workspace shell", () => {
     const html = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "signed-out" }, mode: "hosted", userCode: "ABCD1234" }));
     expect(html).toContain("登录后批准服务器");
     expect(html).toContain("ABCD-1234");
+  });
+  it("joining with enrollError renders retryable error card instead of infinite spinner", () => {
+    const html = renderToStaticMarkup(createElement(GateScreen, {
+      gate: { s: "joining" }, mode: "hosted", email: "demo@example.com", enrollError: "服务暂时不可用",
+    }));
+    expect(html).toContain("加入信任组失败");
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("服务暂时不可用");
+    expect(html).toContain("重试");
+    expect(html).not.toContain('aria-label="主导航"');
+  });
+});
+
+describe("enrollment failure recovery and error boundary", () => {
+  it("releases submitted key on genesis/join failure so retry runs again", async () => {
+    retryEnroll();
+    const key = "acct-1:pub-1:-1";
+    const failSubmit = vi.fn().mockRejectedValueOnce(new Error("503"));
+    await expect(runEnrollSubmit(key, failSubmit)).rejects.toThrow("503");
+    expect(failSubmit).toHaveBeenCalledTimes(1);
+    const okSubmit = vi.fn().mockResolvedValue(undefined);
+    await expect(runEnrollSubmit(key, okSubmit)).resolves.toBeUndefined();
+    expect(okSubmit).toHaveBeenCalledTimes(1);
+    // Succeeded key stays deduplicated until explicit retryEnroll()
+    expect(runEnrollSubmit(key, okSubmit)).toBeNull();
+    retryEnroll();
+    await expect(runEnrollSubmit(key, okSubmit)).resolves.toBeUndefined();
+    expect(okSubmit).toHaveBeenCalledTimes(2);
+    retryEnroll();
+  });
+
+  it("maps expired_token and INVALID_CODE device approval errors to expired state", () => {
+    expect(isExpiredDeviceCodeError(Object.assign(new Error("INVALID_CODE"), { status: 404 }))).toBe(true);
+    expect(isExpiredDeviceCodeError(Object.assign(new Error("expired_token"), { status: 400 }))).toBe(true);
+    expect(isExpiredDeviceCodeError(Object.assign(new Error("INTERNAL_ERROR"), { status: 500 }))).toBe(false);
+    expect(isExpiredDeviceCodeError(new TypeError("Failed to fetch"))).toBe(false);
+  });
+
+  it("GateErrorBoundary renders reload card on chunk/render failure without leaking workspace", () => {
+    const okHtml = renderToStaticMarkup(createElement(GateErrorBoundary, null, createElement("span", null, "ok")));
+    expect(okHtml).toContain("ok");
+    expect(GateErrorBoundary.getDerivedStateFromError()).toEqual({ failed: true });
+    const boundary = new GateErrorBoundary({ children: createElement("span", null, "ok") });
+    boundary.state = { failed: true };
+    const fallbackHtml = renderToStaticMarkup(boundary.render() as ReturnType<typeof createElement>);
+    expect(fallbackHtml).toContain("加载失败");
+    expect(fallbackHtml).toContain('role="alert"');
+    expect(fallbackHtml).toContain("重新加载");
+    expect(fallbackHtml).not.toContain('aria-label="主导航"');
+    expect(gateSource).toContain("<GateErrorBoundary>");
   });
 });
 

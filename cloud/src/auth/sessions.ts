@@ -256,7 +256,8 @@ export function sessions(app: App) {
     const s = await findSession(c)
     if (!s && c.req.raw.headers.has('Authorization')) fail('UNAUTHORIZED', 401)
     if (s) await c.get('db').run('UPDATE sessions SET revoked_at=? WHERE id=?', c.get('now'), s.id)
-    deleteCookie(c, cookie, { path: '/', secure: true })
+    if (!c.req.raw.headers.has('Authorization') && getCookie(c, cookie) !== undefined)
+      deleteCookie(c, cookie, { path: '/', secure: true })
     return c.json({ ok: true })
   })
 }

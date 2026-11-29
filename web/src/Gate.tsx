@@ -1,7 +1,7 @@
 // 认证门：在挂载工作台之前决议登录 / 入组 / 配对状态。未通过时只渲染独立页壳，
 // 不挂侧栏、底部导航、快速跳转与 Service Worker；工作台（App）在 ready 后才懒加载。
 import { Mail } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   approveDeviceCode, consumePairingHash, DeviceError, envInfo, getAccountState, isControlOnly, isMock, loadProviders, localBase, logout,
   lookupDeviceCode, normalizeUserCode, parsePairing, refreshDirectory, retryDevice, sendEmailOtp, startDevices, startOAuthLogin, useAccount,
@@ -9,7 +9,7 @@ import {
 } from "./core";
 import type { DeviceCodeLookup, ProviderId } from "./core/cp-types";
 import { cx, Spinner, toast, Toaster } from "./ui";
-import EnrollWait, { accountError, browserLabel, useEnrollDriver, useEnrollState, type EnrollPhase } from "./components/EnrollWait";
+import EnrollWait, { accountError, browserLabel, retryEnroll, useEnrollDriver, useEnrollState, type EnrollPhase } from "./components/EnrollWait";
 
 export const PRODUCT_NAME = "Career Agent";
 export const CONTROL_ORIGIN = "https://careeragent.bbfss.net";
@@ -381,6 +381,8 @@ const fmtCode = (c: string) => (c.length === 8 ? `${c.slice(0, 4)}-${c.slice(4)}
 const PLATFORM_TEXT: Record<string, string> = { mac: "Mac", windows: "Windows", linux: "Linux", ios: "iPhone", android: "Android", web: "网页" };
 const fmtTime = (t: number) => new Date(t < 1e12 ? t * 1000 : t).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const httpStatus = (e: unknown) => (e as { status?: number } | null)?.status;
+export const isExpiredDeviceCodeError = (e: unknown) =>
+  httpStatus(e) === 404 || /INVALID_CODE|expired_token/i.test(String((e as Error | null)?.message ?? e ?? ""));
 
 function ApproveDevice({ userCode, onDone }: { userCode: string; onDone: () => void }) {
   const [info, setInfo] = useState<DeviceCodeLookup | null>(null);
@@ -393,7 +395,7 @@ function ApproveDevice({ userCode, onDone }: { userCode: string; onDone: () => v
     setState("loading");
     lookupDeviceCode(userCode).then(
       (r) => { if (live) { setInfo(r); setState("ready"); } },
-      (e) => { if (live) setState(httpStatus(e) === 404 ? "invalid" : "error"); },
+      (e) => { if (live) setState(isExpiredDeviceCodeError(e) ? "invalid" : "error"); },
     );
     return () => { live = false; };
   }, [userCode, nonce]);
@@ -406,7 +408,7 @@ function ApproveDevice({ userCode, onDone }: { userCode: string; onDone: () => v
       void refreshDirectory().catch(() => {});
       onDone();
     } catch (e) {
-      if (httpStatus(e) === 404 || /INVALID_CODE/.test(String((e as Error)?.message))) setState("invalid");
+      if (isExpiredDeviceCodeError(e)) setState("invalid");
       else setError(accountError(e));
     } finally {
       setBusy("");
@@ -516,9 +518,28 @@ function LanPair({ revoked, name, initialError }: { revoked: boolean; name?: str
   );
 }
 
+/** 捕获工作台/引导分块 404（如发布更新期间）或渲染异常，避免白屏；重载保留当前地址与会话 */
+export class GateErrorBoundary extends Component<{ children: ReactNode; onReload?: () => void }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    const reload = this.props.onReload ?? (() => location.reload());
+    return (
+      <Standalone title="加载失败">
+        <p role="alert" className="text-sm text-muted">页面资源可能已更新，请重新加载。</p>
+        <button type="button" className="btn-primary h-10" onClick={reload}>重新加载</button>
+      </Standalone>
+    );
+  }
+}
+
 /** 未通过认证时的界面（不含工作台）；测试也直接渲染它 */
-export function GateScreen({ gate, mode, email, userCode, onRetry, onApproved }: {
-  gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; userCode?: string | null; onRetry?: () => void; onApproved?: () => void;
+export function GateScreen({ gate, mode, email, userCode, enrollError, onRetry, onApproved }: {
+  gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; userCode?: string | null;
+  enrollError?: string | null; onRetry?: () => void; onApproved?: () => void;
 }) {
   const signedIn = mode === "hosted" && gate.s !== "signed-out" && gate.s !== "unreachable";
   const aside = signedIn ? email ?? undefined : undefined;
@@ -527,6 +548,14 @@ export function GateScreen({ gate, mode, email, userCode, onRetry, onApproved }:
     case "checking":
       return <BootSplash />;
     case "joining":
+      if (enrollError) {
+        return (
+          <Standalone title="加入信任组失败" aside={aside} footer={footer}>
+            <p role="alert" className="text-sm text-danger">{enrollError}</p>
+            <button type="button" className="btn-primary h-10" onClick={onRetry}>重试</button>
+          </Standalone>
+        );
+      }
       return <BootSplash text="正在加入…" />;
     case "unreachable": {
       const title = gate.target === "cp" ? "无法连接账号服务" : mode === "lan" ? `无法连接 ${gate.name || "该设备"}` : "本机服务未响应";
@@ -544,7 +573,7 @@ export function GateScreen({ gate, mode, email, userCode, onRetry, onApproved }:
         </Standalone>
       );
     case "waiting":
-      return <EnrollWait frame={({ title, children }) => <Standalone title={title} aside={aside} footer={footer}>{children}</Standalone>} />;
+      return <EnrollWait submitError={enrollError} frame={({ title, children }) => <Standalone title={title} aside={aside} footer={footer}>{children}</Standalone>} />;
     case "approve-device":
       return (
         <Standalone title="批准服务器登录" aside={aside} footer={footer}>
@@ -635,7 +664,7 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
     const t = setInterval(() => void refreshDirectory().catch(() => {}), 15000);
     return () => clearInterval(t);
   }, [accountEnabled, accountId]);
-  useEnrollDriver();
+  const enrollError = useEnrollDriver();
 
   // 设备连接：本机端立即；局域网有令牌（或服务端开放）时；云端网页入组后
   const runDevices = mode === "local" || (mode === "lan" && (hasToken || probe.info?.access === "open")) || (mode === "hosted" && st.phase === "member");
@@ -694,10 +723,11 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
   }, [gate.s]);
 
   useEffect(() => {
-    if (!ready) document.title = TITLES[gate.s];
-  }, [ready, gate.s]);
+    if (!ready) document.title = gate.s === "joining" && enrollError ? `加入信任组失败 · ${PRODUCT_NAME}` : TITLES[gate.s];
+  }, [ready, gate.s, enrollError]);
 
   const retry = () => {
+    if (gate.s === "joining") return retryEnroll();
     if (gate.s === "unreachable" && gate.target === "cp") return void refreshDirectory().catch(() => {});
     setTimerNonce((n) => n + 1);
     if (!lanUntrusted) void retryDevice("local");
@@ -709,13 +739,15 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
 
   return (
     <>
-      {ready ? (
-        <Suspense fallback={<BootSplash />}>
-          <App key={mode === "hosted" ? accountId ?? "anon" : "local"} />
-        </Suspense>
-      ) : (
-        <GateScreen gate={gate} mode={mode} email={st.account?.contact_email ?? st.account?.display_name} userCode={userCode} onRetry={retry} onApproved={approved} />
-      )}
+      <GateErrorBoundary>
+        {ready ? (
+          <Suspense fallback={<BootSplash />}>
+            <App key={mode === "hosted" ? accountId ?? "anon" : "local"} />
+          </Suspense>
+        ) : (
+          <GateScreen gate={gate} mode={mode} email={st.account?.contact_email ?? st.account?.display_name} userCode={userCode} enrollError={enrollError} onRetry={retry} onApproved={approved} />
+        )}
+      </GateErrorBoundary>
       <Toaster />
     </>
   );

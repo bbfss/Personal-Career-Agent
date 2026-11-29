@@ -20,7 +20,7 @@ from time import time
 from typing import Literal
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from starlette._utils import get_route_path
 
@@ -318,9 +318,10 @@ def authorize(request: Request):
 
 
 @router.get("/api/env/info")
-def info(request: Request):
+def info(request: Request, response: Response):
     state = request.app.state.pca
     system = platform.system()
+    response.headers["Cache-Control"] = "no-store"
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
             "platform": {"Darwin": "mac", "Windows": "windows", "Linux": "linux"}.get(system, system.lower() or "unknown"),
             "version": request.app.version, "capabilities": ["pairing", "scoped_sessions", "sse_ticket", "sse_resume"],

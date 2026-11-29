@@ -602,7 +602,7 @@ it('applies private cache policy to API success, redirects, middleware failures 
   check(await f.call('/api/cp/me', undefined, cookie), 500)
 })
 
-it('clears missing, revoked and expired browser sessions on logout and rejects invalid Authorization', async () => {
+it('clears present browser sessions on logout without emitting Set-Cookie for anonymous or bearer requests', async () => {
   const f = fixture()
   const login = async (email: string) => (await f.verify(await f.challenge(email))).headers.get('Set-Cookie')!.split(';')[0]
   const logout = async (cookie: string) => {
@@ -615,12 +615,33 @@ it('clears missing, revoked and expired browser sessions on logout and rejects i
   for (const Authorization of ['', 'Basic invalid', 'Bearer invalid']) {
     const r = await f.app.request(issuer + '/api/auth/logout', { method: 'POST', headers: { Cookie: cookie, Authorization } }, f.env)
     expect(r.status).toBe(401)
+    expect(r.headers.get('Set-Cookie')).toBeNull()
   }
+  // Cross-site top-level POST without SameSite=Lax cookie must not emit Set-Cookie to log out the victim.
+  for (const headers of [{}, { Origin: 'https://evil.example' }] as Record<string, string>[]) {
+    const r = await f.app.request(issuer + '/api/auth/logout', { method: 'POST', headers }, f.env)
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ ok: true })
+    expect(r.headers.get('Set-Cookie')).toBeNull()
+  }
+  const crossWithCookie = await f.app.request(
+    issuer + '/api/auth/logout',
+    { method: 'POST', headers: { Cookie: cookie, Origin: 'https://evil.example' } },
+    f.env,
+  )
+  expect(crossWithCookie.status).toBe(403)
+  expect(crossWithCookie.headers.get('Set-Cookie')).toBeNull()
   expect((await f.call('/api/cp/me', undefined, cookie)).status).toBe(200)
+  // Valid bearer logout revokes bearer session without touching web cookies.
+  const desktop = await (await f.verify({ ...(await f.challenge('desktop@example.com')), client_kind: 'desktop' })).json<{ access_token: string }>()
+  const bearerLogout = await f.call('/api/auth/logout', {}, '', 'POST', desktop.access_token)
+  expect(bearerLogout.status).toBe(200)
+  expect(bearerLogout.headers.get('Set-Cookie')).toBeNull()
+  expect((await f.call('/api/cp/me', undefined, '', 'GET', desktop.access_token)).status).toBe(401)
+  // Valid, already-revoked, and expired browser cookies are cleared on same-origin logout.
   await logout(cookie)
   expect((await f.call('/api/cp/me', undefined, cookie)).status).toBe(401)
   await logout(cookie)
-  await logout('')
   const expired = await login('next@example.com')
   f.clock.now += 2592000
   await logout(expired)

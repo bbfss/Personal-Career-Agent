@@ -118,12 +118,16 @@ def test_env_platform(clients, monkeypatch, system, expected):
 def test_env_access_and_workspace(clients, monkeypatch):
     local, remote = clients
     monkeypatch.delenv("PCA_WORKSPACE_NAME", raising=False)
-    info = local.get("/api/env/info").json()
+    local_res = local.get("/api/env/info")
+    assert local_res.headers["cache-control"] == "no-store"
+    info = local_res.json()
     assert info["access"] == "open"
     assert info["lan_pairing"] is True
     assert info["workspace_name"] == "骑手招聘"
     monkeypatch.setenv("PCA_WORKSPACE_NAME", "上海")
-    info = remote.get("/api/env/info").json()
+    remote_res = remote.get("/api/env/info")
+    assert remote_res.headers["cache-control"] == "no-store"
+    info = remote_res.json()
     assert info["workspace_name"] == "上海"
     assert info["access"] == "token-required"
     for header in ({"Authorization": ""}, {"Origin": "https://other.example"}, {"Forwarded": "for=localhost"}):

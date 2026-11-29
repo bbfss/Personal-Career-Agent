@@ -116,25 +116,49 @@ export function useEnrollState() {
   return { ...s, self, member, own, phase, canApprove, incoming };
 }
 
-// 每个账号 + 身份 + 链头只自动提交一次；过期后由用户点「重新发起」
+// 每个账号 + 身份 + 链头只自动提交一次；提交失败后释放标记，供用户重试或下次重试触发
 const submitted = new Set<string>();
 const retryListeners = new Set<() => void>();
 export function retryEnroll() {
   submitted.clear();
   retryListeners.forEach((f) => f());
 }
+export function runEnrollSubmit(key: string, submit: () => Promise<unknown>): Promise<void> | null {
+  if (submitted.has(key)) return null;
+  submitted.add(key);
+  return Promise.resolve().then(submit).then(
+    () => undefined,
+    (e) => {
+      submitted.delete(key);
+      throw e;
+    },
+  );
+}
 
-/** 在 Gate 中挂载一次：自动提交入组申请、等待期间轮询、入组成功提示 */
-export function useEnrollDriver() {
+/** 在 Gate 中挂载一次：自动提交入组申请、等待期间轮询、入组成功提示；返回当前未恢复的提交错误 */
+export function useEnrollDriver(): string | null {
   const st = useEnrollState();
   const host = useConn("local");
   const [nonce, setNonce] = useState(0);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const attemptRef = useRef(0);
   useEffect(() => {
-    const f = () => setNonce((n) => n + 1);
+    const f = () => {
+      attemptRef.current++;
+      setSubmitError(null);
+      setNonce((n) => n + 1);
+    };
     retryListeners.add(f);
     return () => void retryListeners.delete(f);
   }, []);
   const accountId = st.account?.id;
+  useEffect(() => {
+    attemptRef.current++;
+    setSubmitError(null);
+  }, [accountId]);
+  useEffect(() => {
+    if (st.phase === "member" || st.own) setSubmitError(null);
+  }, [st.phase, st.own?.id]);
   useEffect(() => {
     if (!viaHost()) return;
     return getHostConn().events.onEvent((e) => {
@@ -148,10 +172,18 @@ export function useEnrollDriver() {
     const needs = (st.phase === "waiting" && !st.own) || (st.phase === "bootstrapping" && !viaHost());
     const key = `${accountId}:${st.self}:${st.fleetHead.seq}`;
     if (st.own) submitted.add(key);
-    if (!needs || submitted.has(key)) return;
-    submitted.add(key);
+    if (!needs) return;
     const name = viaHost() ? host?.name || "桌面端" : browserLabel();
-    void submitEnrollRequest(name, viaHost() ? host?.platform ?? "desktop" : "web").catch((e) => toast(accountError(e), "error"));
+    const pending = runEnrollSubmit(key, () => submitEnrollRequest(name, viaHost() ? host?.platform ?? "desktop" : "web"));
+    if (!pending) return;
+    const attempt = ++attemptRef.current;
+    setSubmitError(null);
+    void pending.catch((e) => {
+      if (attempt !== attemptRef.current) return;
+      const msg = accountError(e);
+      setSubmitError(msg);
+      toast(msg, "error");
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId, st.self, st.phase, st.own?.id, st.fleetHead.seq, nonce]);
   useEffect(() => {
@@ -164,6 +196,7 @@ export function useEnrollDriver() {
     if (prev.current === "waiting" && st.phase === "member") toast("已加入信任组", "ok");
     prev.current = st.phase;
   }, [st.phase]);
+  return submitError;
 }
 
 // ---------------------------------------------------------------- 等待批准卡片
@@ -171,7 +204,7 @@ export function useEnrollDriver() {
 /** 认证门传入独立页壳；不传时渲染为账号页内的卡片 */
 export type EnrollFrame = (p: { title: string; children: ReactNode }) => ReactNode;
 
-export default function EnrollWait({ frame }: { frame?: EnrollFrame }) {
+export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame; submitError?: string | null }) {
   const st = useEnrollState(),
     own = st.own;
   const lastRequest = useRef(own?.id);
@@ -295,23 +328,25 @@ export default function EnrollWait({ frame }: { frame?: EnrollFrame }) {
           正在验证…
         </p>
       )}
-      {error && (
+      {(error || (!own && submitError)) && (
         <p role="alert" className="text-sm text-danger">
-          {error}
+          {error || submitError}
         </p>
       )}
-      {((!needsManual && slow) || (needsManual && !own)) && (
+      {((!needsManual && slow) || (needsManual && !own) || (!own && !!submitError)) && (
         <div className="flex items-center justify-between gap-3 text-sm">
           <span>
-            {slow
-              ? "没有在线的已登录设备"
-              : locked
-                ? "验证码错误（还可重试 0 次）"
-                : "请求已结束"}
+            {!own && submitError
+              ? "入组请求提交失败"
+              : slow
+                ? "没有在线的已登录设备"
+                : locked
+                  ? "验证码错误（还可重试 0 次）"
+                  : "请求已结束"}
           </span>
           <button className="btn-outline" onClick={retry}>
             <RefreshCw className="h-4 w-4" />
-            重新发起
+            {!own && submitError ? "重试" : "重新发起"}
           </button>
         </div>
       )}
