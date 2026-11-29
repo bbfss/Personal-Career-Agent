@@ -801,7 +801,7 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
     return () => clearTimeout(t);
   }, [mode, timerNonce]);
 
-  const deviceCount = st.devices.filter((d) => d.kind === "device").length;
+  const deviceCount = st.devices.filter((d) => d.kind === "device" && !d.capabilities?.includes("remote_only")).length;
   const desktopManaged = mode === "local" && !!platform().isDesktop && !!platform().managedHost;
   const desktopLoading = desktopManaged && !desktopHost.loaded;
   const desktopNeedsSetup = desktopManaged && desktopHost.loaded && !!desktopHost.state?.managed && desktopHost.state.role === null;

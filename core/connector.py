@@ -483,6 +483,20 @@ class Connector:
         self.event("fleet.changed")
         return True
 
+    async def _ensure_genesis(self):
+        """账号尚无信任组时，由已登录的客服服务端自动初始化创世条目（409 表示并发已被他端初始化）。"""
+        if self.remote_only:
+            return
+        seq, _ = self.fleet.head()
+        if seq != -1:
+            return
+        try:
+            await self.api("POST", LOG, self.entry("genesis", self.subject, ["read", "operate"]))
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+        await self.sync()
+
     async def login(self, result, *, enroll=True):
         account = result["account"]
         aid = account.get("id") or account["account_id"]
@@ -502,17 +516,10 @@ class Connector:
         self.event("account.changed")
         await self.register()
         await self.sync()
-        seq, digest = self.fleet.head()
-        if seq == -1 and not self.remote_only:
-            try:
-                await self.api("POST", LOG, self.entry("genesis", self.subject, ["read", "operate"]))
-            except HTTPException as exc:
-                if exc.status_code != 409:
-                    raise
-            await self.sync()
+        await self._ensure_genesis()
         request = {}
-        if enroll and not self.fleet.member_scope_for_device(self.access.public_key, self.access.device_id):
-            seq, digest = self.fleet.head()
+        seq, digest = self.fleet.head()
+        if enroll and seq >= 0 and not self.fleet.member_scope_for_device(self.access.public_key, self.access.device_id):
             request = await self.api(
                 "POST",
                 REQUESTS,
@@ -667,6 +674,7 @@ class Connector:
             try:
                 await self.register()
                 await self.sync()
+                await self._ensure_genesis()
                 me = await self.api("GET", "/api/cp/me")
                 self.cloud["identities"] = me["identities"]
                 self.save()

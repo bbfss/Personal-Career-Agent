@@ -218,6 +218,7 @@ function mergedDevices(): SavedDevice[] {
   for (const d of directory) {
     if (
       d.kind !== "device" ||
+      d.capabilities?.includes("remote_only") ||
       d.device_id === "local" ||
       d.device_id === registry.get("local")?.info?.device_id
     )
@@ -271,7 +272,8 @@ export function mergeDirectory(next: CloudDevice[], trustChanged = false) {
       previous.public_key === current.public_key &&
       previous.endpoint_fp === current.endpoint_fp &&
       previous.kind === current.kind &&
-      previous.platform === current.platform
+      previous.platform === current.platform &&
+      Boolean(previous.capabilities?.includes("remote_only")) === Boolean(current.capabilities?.includes("remote_only"))
     ) {
       if (previous.name !== current.name) {
         const target =

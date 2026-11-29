@@ -2,11 +2,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  getConnections,
   getDesktopHostSnapshot,
   getHostConn,
   isLocalHostTarget,
   localBase,
   localTokenHeaders,
+  mergeDirectory,
   resetDevicesForTest,
   saveApiBase,
   setDesktopCloseBehavior,
@@ -18,6 +20,7 @@ import {
   type DesktopRole,
   type Platform,
 } from "../index";
+import type { CloudDevice } from "../cp-types";
 import { deriveGate, GateScreen, type GateInput } from "../../Gate";
 
 function makePlatform(over: Partial<Platform> = {}): Platform {
@@ -212,5 +215,34 @@ describe("desktop first-launch setup gate", () => {
     expect(html).toContain("运行客服服务端");
     expect(html).toContain("仅远程遥控");
     expect(html).toContain("客服 Agent");
+  });
+});
+
+describe("remote-only peers excluded from service targets", () => {
+  it("filters remote_only peers out of service targets and reconciles on role transitions", () => {
+    setPlatform(makePlatform({ controlOnly: true }));
+    const mk = (id: string, capabilities: string[]): CloudDevice => ({
+      device_id: id,
+      public_key: `pub-${id}`,
+      endpoint_fp: `fp-${id}`,
+      kind: "device",
+      name: `设备 ${id}`,
+      platform: "mac",
+      capabilities,
+      route_hints: [],
+      online: true,
+      last_seen_at: 1000,
+    });
+
+    mergeDirectory([mk("peer-remote", ["remote_only"]), mk("peer-agent", ["client_schema_v1"])]);
+    expect(getConnections().filter((c) => c.enabled).map((c) => c.key)).toEqual(["peer-agent"]);
+
+    // Peer switches from remote_only to agent -> appears as service target
+    mergeDirectory([mk("peer-remote", ["client_schema_v1"]), mk("peer-agent", ["client_schema_v1"])]);
+    expect(getConnections().filter((c) => c.enabled).map((c) => c.key).sort()).toEqual(["peer-agent", "peer-remote"]);
+
+    // Peer switches back to remote_only -> removed from service targets
+    mergeDirectory([mk("peer-remote", ["remote_only"]), mk("peer-agent", ["client_schema_v1"])]);
+    expect(getConnections().filter((c) => c.enabled).map((c) => c.key)).toEqual(["peer-agent"]);
   });
 });

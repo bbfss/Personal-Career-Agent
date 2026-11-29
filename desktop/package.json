@@ -12,13 +12,14 @@
     "dev:electron": "tsc -p . && wait-on http-get://localhost:5173 && electron . --dev",
     "build:web": "npm --prefix ../web run build",
     "stage:backend": "python3 ../scripts/stage_desktop_backend.py --dest stage/backend",
+    "stage:resources": "python3 ../scripts/stage_desktop_backend.py --dest stage/backend --python-dest stage/python",
     "build": "npm run build:web && tsc -p .",
     "start": "npm run build && electron .",
-    "pack": "npm run build && electron-builder --dir",
-    "dist": "npm run build && electron-builder",
-    "dist:mac": "npm run build && electron-builder --mac",
-    "dist:win": "npm run build && electron-builder --win",
-    "dist:linux": "npm run build && electron-builder --linux"
+    "pack": "npm run build && npm run stage:resources && electron-builder --dir",
+    "dist": "npm run build && npm run stage:resources && electron-builder",
+    "dist:mac": "npm run build && npm run stage:resources && electron-builder --mac",
+    "dist:win": "npm run build && npm run stage:resources && electron-builder --win",
+    "dist:linux": "npm run build && npm run stage:resources && electron-builder --linux"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

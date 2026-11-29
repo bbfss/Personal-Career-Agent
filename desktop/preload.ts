@@ -58,6 +58,8 @@ contextBridge.exposeInMainWorld("pcaDesktop", {
   respondClosePrompt: (action: "minimize" | "quit" | "cancel", remember: boolean) =>
     ipcRenderer.send("pca:close-prompt-reply", { action, remember: Boolean(remember) }),
   ackClosePrompt: () => ipcRenderer.send("pca:close-prompt-shown"),
+  ackQuitGuard: (hasUnsaved: boolean) => ipcRenderer.send("pca:quit-guard-shown", { hasUnsaved: Boolean(hasUnsaved) }),
+  replyQuitGuard: (proceed: boolean) => ipcRenderer.send("pca:quit-guard-reply", { proceed: Boolean(proceed) }),
   adoptLegacyData: () => ipcRenderer.invoke("pca:adopt-legacy-data") as Promise<{ ok: boolean; path?: string; error?: string }>,
   onDesktopState: (cb: (state: DesktopHostState) => void) => {
     const h = (_e: IpcRendererEvent, state: DesktopHostState) => cb(state);
@@ -68,5 +70,10 @@ contextBridge.exposeInMainWorld("pcaDesktop", {
     const h = () => cb();
     ipcRenderer.on("pca:close-prompt", h);
     return () => void ipcRenderer.removeListener("pca:close-prompt", h);
+  },
+  onQuitGuard: (cb: () => void) => {
+    const h = () => cb();
+    ipcRenderer.on("pca:quit-guard", h);
+    return () => void ipcRenderer.removeListener("pca:quit-guard", h);
   },
 });

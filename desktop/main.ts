@@ -19,7 +19,7 @@ import {
 } from "electron";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
-import { copyFileSync, cpSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import type { CloseBehavior, DesktopHostState, DesktopRole } from "./preload";
@@ -102,6 +102,8 @@ let activeApiBase = process.env.PCA_API_BASE ?? (DEV ? "" : `http://127.0.0.1:${
 let powerBlockerId: number | null = null;
 let roleSwitchChain: Promise<DesktopHostState> = Promise.resolve(currentDesktopState());
 let closePromptFallbackTimer: NodeJS.Timeout | null = null;
+let quitGuardPending = false;
+let quitGuardFallbackTimer: NodeJS.Timeout | null = null;
 
 function currentDesktopState(): DesktopHostState {
   return {
@@ -388,13 +390,13 @@ async function startHost(mode: DesktopRole): Promise<void> {
   broadcastDesktopState();
 }
 
-function switchRole(nextRole: DesktopRole): Promise<DesktopHostState> {
+function switchRole(nextRole: DesktopRole, opts?: { forceRestart?: boolean }): Promise<DesktopHostState> {
   roleSwitchChain = roleSwitchChain
     .catch(() => currentDesktopState())
     .then(async () => {
       const prevRole = config.role;
       const prevActive = activeRole;
-      if (config.role === nextRole && activeRole === nextRole && (hostStatus === "ready" || !managedHost)) {
+      if (!opts?.forceRestart && config.role === nextRole && activeRole === nextRole && (hostStatus === "ready" || !managedHost)) {
         return currentDesktopState();
       }
       if (!managedHost) {
@@ -425,9 +427,34 @@ function switchRole(nextRole: DesktopRole): Promise<DesktopHostState> {
   return roleSwitchChain;
 }
 
+function clearQuitGuard() {
+  quitGuardPending = false;
+  if (quitGuardFallbackTimer) {
+    clearTimeout(quitGuardFallbackTimer);
+    quitGuardFallbackTimer = null;
+  }
+}
+
+/** 退出前先向渲染层核实是否有未保存草稿（useLeaveGuard）；无未保存内容则秒级退出，有则交由 LeaveDialog 确认 */
+function requestQuitWithUnsavedGuard() {
+  if (quitting || quitDone) return;
+  if (!win || win.isDestroyed() || win.webContents.isLoading()) {
+    void quitGracefully();
+    return;
+  }
+  if (quitGuardPending) return;
+  quitGuardPending = true;
+  win.webContents.send("pca:quit-guard");
+  quitGuardFallbackTimer = setTimeout(() => {
+    clearQuitGuard();
+    void quitGracefully();
+  }, 1500);
+}
+
 async function quitGracefully(): Promise<void> {
   if (quitInFlight) return quitInFlight;
   quitting = true;
+  clearQuitGuard();
   if (closePromptFallbackTimer) {
     clearTimeout(closePromptFallbackTimer);
     closePromptFallbackTimer = null;
@@ -569,19 +596,19 @@ async function showNativeCloseDialog() {
     broadcastDesktopState();
   }
   if (action === "minimize") win?.hide();
-  else void quitGracefully();
+  else requestQuitWithUnsavedGuard();
 }
 
 function handleWindowClose(e: Electron.Event) {
   if (quitting) return;
   const isAgentMode = config.role === "agent" && activeRole === "agent";
   if (!isAgentMode) {
-    // 纯遥控模式绝不弹后台运行确认窗：macOS 按系统习惯隐藏窗口，Windows/Linux 直接退出
+    // 纯遥控模式绝不弹后台运行确认窗：macOS 按系统习惯隐藏窗口，Windows/Linux 先核验未保存草稿后直接退出
     e.preventDefault();
     if (process.platform === "darwin") {
       win?.hide();
     } else {
-      void quitGracefully();
+      requestQuitWithUnsavedGuard();
     }
     return;
   }
@@ -592,7 +619,7 @@ function handleWindowClose(e: Electron.Event) {
     return;
   }
   if (config.closeBehavior === "quit") {
-    void quitGracefully();
+    requestQuitWithUnsavedGuard();
     return;
   }
   if (win && !win.webContents.isDestroyed() && !win.webContents.isLoading()) {
@@ -702,7 +729,7 @@ function refreshTrayMenu() {
       { type: "separator" },
       { label: "显示窗口", click: showWindow },
       { type: "separator" },
-      { label: "完全退出", click: () => void quitGracefully() },
+      { label: "完全退出", click: () => requestQuitWithUnsavedGuard() },
     ]),
   );
 }
@@ -789,6 +816,19 @@ function setupIpc() {
       closePromptFallbackTimer = null;
     }
   });
+  ipcMain.on("pca:quit-guard-shown", (e, p: { hasUnsaved?: unknown }) => {
+    if (!trusted(e)) return;
+    if (quitGuardFallbackTimer) {
+      clearTimeout(quitGuardFallbackTimer);
+      quitGuardFallbackTimer = null;
+    }
+    if (p?.hasUnsaved === true) showWindow();
+  });
+  ipcMain.on("pca:quit-guard-reply", (e, p: { proceed?: unknown }) => {
+    if (!trusted(e)) return;
+    clearQuitGuard();
+    if (p?.proceed === true) void quitGracefully();
+  });
   ipcMain.on("pca:close-prompt-reply", (e, p: { action?: unknown; remember?: unknown }) => {
     if (!trusted(e)) return;
     if (closePromptFallbackTimer) {
@@ -804,7 +844,7 @@ function setupIpc() {
       broadcastDesktopState();
     }
     if (action === "minimize") win?.hide();
-    else void quitGracefully();
+    else requestQuitWithUnsavedGuard();
   });
   ipcMain.handle("pca:adopt-legacy-data", async (e) => {
     if (!trusted(e) || !win) throw new Error("Untrusted caller");
@@ -814,21 +854,63 @@ function setupIpc() {
     });
     if (picked.canceled || !picked.filePaths[0]) return { ok: false };
     const srcDir = picked.filePaths[0];
+    const managedDeviceDir = path.join(app.getPath("userData"), "agent", "device");
     const backupDir = path.join(app.getPath("userData"), "agent", "backups", String(Date.now()));
     mkdirSync(backupDir, { recursive: true });
-    const devDir = path.join(srcDir, ".device");
-    if (existsSync(devDir)) cpSync(devDir, path.join(backupDir, ".device"), { recursive: true });
-    for (const candidate of [path.join(srcDir, ".data", "console.db"), path.join(path.dirname(srcDir), "data", "console.db")]) {
-      if (existsSync(candidate)) {
-        copyFileSync(candidate, path.join(backupDir, "console.db"));
-        break;
-      }
-    }
-    config = { ...config, legacyDataDir: srcDir };
-    saveConfig(config);
-    if (managedHost) {
-      await switchRole("agent");
-    }
+
+    // 串行停服后再复制旧版 .device 身份与凭据，确保沿用原有 device_id / 密钥 / fleet 信任链
+    roleSwitchChain = roleSwitchChain
+      .catch(() => currentDesktopState())
+      .then(async () => {
+        const prevConfig = { ...config };
+        const prevActive = activeRole;
+        const hadPrevDevice = existsSync(managedDeviceDir);
+        const prevBackup = path.join(backupDir, "previous-device");
+        try {
+          if (managedHost) await stopHost();
+          if (hadPrevDevice) {
+            cpSync(managedDeviceDir, prevBackup, { recursive: true });
+          }
+          const legacyDevDir = path.join(srcDir, ".device");
+          if (existsSync(legacyDevDir)) {
+            cpSync(legacyDevDir, path.join(backupDir, "legacy-device"), { recursive: true });
+            rmSync(managedDeviceDir, { recursive: true, force: true });
+            cpSync(legacyDevDir, managedDeviceDir, { recursive: true });
+            rmSync(path.join(managedDeviceDir, ".host.lock"), { force: true });
+          }
+          for (const candidate of [path.join(srcDir, ".data", "console.db"), path.join(path.dirname(srcDir), "data", "console.db")]) {
+            if (existsSync(candidate)) {
+              copyFileSync(candidate, path.join(backupDir, "console.db"));
+              break;
+            }
+          }
+          config = { ...config, legacyDataDir: srcDir, role: "agent" };
+          saveConfig(config);
+          if (managedHost) {
+            await startHost("agent");
+          } else {
+            activeRole = "agent";
+            broadcastDesktopState();
+          }
+          return currentDesktopState();
+        } catch (err) {
+          config = prevConfig;
+          saveConfig(config);
+          if (hadPrevDevice && existsSync(prevBackup)) {
+            rmSync(managedDeviceDir, { recursive: true, force: true });
+            cpSync(prevBackup, managedDeviceDir, { recursive: true });
+          }
+          if (managedHost) {
+            try {
+              await startHost(prevActive);
+            } catch {
+              /* 保持 error 状态 */
+            }
+          }
+          throw err;
+        }
+      });
+    await roleSwitchChain;
     return { ok: true, path: srcDir };
   });
 }
@@ -879,11 +961,13 @@ async function start() {
 
 app.on("before-quit", (e) => {
   if (quitDone) return;
-  quitting = true;
-  if (hostProc) {
-    e.preventDefault();
-    void quitGracefully();
+  if (quitting) {
+    if (hostProc) e.preventDefault();
+    return;
   }
+  // ⌘Q 等系统退出请求先经过未保存草稿保护，再优雅停服
+  e.preventDefault();
+  requestQuitWithUnsavedGuard();
 });
 app.on("activate", () => showWindow());
 app.on("window-all-closed", () => {

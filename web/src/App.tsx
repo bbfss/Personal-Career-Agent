@@ -699,6 +699,22 @@ function CloseConfirmModal() {
       setOpen(true);
     });
   }, []);
+  useEffect(() => {
+    const sub = platform().onQuitGuard;
+    if (!sub) return;
+    return sub(() => {
+      const dirty = hasUnsaved();
+      platform().ackQuitGuard?.(dirty);
+      if (!dirty) {
+        platform().replyQuitGuard?.(true);
+        return;
+      }
+      guardLeave(
+        () => platform().replyQuitGuard?.(true),
+        () => platform().replyQuitGuard?.(false),
+      );
+    });
+  }, []);
   const reply = (action: "minimize" | "quit" | "cancel") => {
     setOpen(false);
     platform().respondClosePrompt?.(action, action === "cancel" ? false : remember);

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""将 ServiceAgent 后端白名单源码打包到 desktop/stage/backend，并强制检查严防任何真实客户数据/密钥泄漏进安装包。
+"""将 ServiceAgent 后端白名单源码及可选独立 Python 运行时打包到 desktop/stage/，
+并强制执行数据/密钥防泄漏校验以及脱离仓库目录的 `--check` 冒烟验证。
 
 只允许打入 Git 已追踪的白名单路径：
   - VERSION
@@ -13,6 +14,9 @@ from __future__ import annotations
 
 import argparse
 import compileall
+import hashlib
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -23,8 +27,7 @@ WHITELIST_PREFIXES = (
     "VERSION",
     "core/",
     "plugins/",
-    "data/__init__.py",
-    "data/ingest.py",
+    "data/",
     "examples/workspace/",
 )
 FORBIDDEN_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm", ".log", ".env", ".pem", ".key")
@@ -53,7 +56,7 @@ def verify_no_leaks(stage_dir: Path) -> None:
         raise RuntimeError(f"打包安全校验失败：检测到禁止打包的数据或密钥文件：{leaks}")
 
 
-def stage(dest: Path) -> None:
+def stage_backend(dest: Path) -> None:
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -70,11 +73,105 @@ def stage(dest: Path) -> None:
     print(f"[stage_desktop_backend] staged {len(files)} whitelisted files -> {dest}")
 
 
+def bundled_python_binary(python_dest: Path) -> Path:
+    return python_dest / ("python.exe" if os.name == "nt" else Path("bin") / "python3")
+
+
+def _requirements_fingerprint(python_spec: str) -> str:
+    req = (ROOT / "requirements.txt").read_bytes()
+    return hashlib.sha256(python_spec.encode("utf-8") + b"\0" + req).hexdigest()
+
+
+def stage_python(python_dest: Path, *, python_spec: str = "3.13") -> Path:
+    py_bin = bundled_python_binary(python_dest)
+    marker = python_dest / ".pca-staged.json"
+    expected_fp = _requirements_fingerprint(python_spec)
+    if py_bin.is_file() and marker.is_file():
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+            if meta.get("fingerprint") == expected_fp:
+                print(f"[stage_desktop_backend] reusing staged python runtime -> {python_dest}")
+                return py_bin
+        except Exception:
+            pass
+
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        raise RuntimeError(
+            f"未找到 uv，且缺少已准备好的内置 Python 运行时（{py_bin}）。"
+            "请先安装 uv（https://docs.astral.sh/uv/）后重试打包。"
+        )
+
+    if python_dest.exists():
+        shutil.rmtree(python_dest)
+    tmp_install = python_dest.parent / f".{python_dest.name}.install"
+    if tmp_install.exists():
+        shutil.rmtree(tmp_install)
+    tmp_install.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.check_call(
+            [uv_bin, "python", "install", python_spec, "--install-dir", str(tmp_install)],
+            cwd=ROOT,
+        )
+        candidates = sorted(
+            p for p in tmp_install.iterdir()
+            if p.is_dir() and bundled_python_binary(p).is_file()
+        )
+        if not candidates:
+            candidates = sorted(
+                p.parent.parent if os.name != "nt" else p.parent
+                for p in tmp_install.rglob("python.exe" if os.name == "nt" else "python3")
+                if p.is_file()
+            )
+        if not candidates:
+            raise RuntimeError(f"uv python install 未在 {tmp_install} 生成独立 Python 目录")
+        shutil.move(str(candidates[0]), str(python_dest))
+    finally:
+        if tmp_install.exists():
+            shutil.rmtree(tmp_install, ignore_errors=True)
+
+    py_bin = bundled_python_binary(python_dest)
+    if not py_bin.is_file():
+        raise RuntimeError(f"打包后的 Python 可执行文件不存在：{py_bin}")
+    subprocess.check_call(
+        [uv_bin, "pip", "install", "--python", str(py_bin), "--no-cache", "-r", str(ROOT / "requirements.txt")],
+        cwd=ROOT,
+    )
+    marker.write_text(
+        json.dumps({"python_spec": python_spec, "fingerprint": expected_fp}, indent=2),
+        encoding="utf-8",
+    )
+    print(f"[stage_desktop_backend] staged relocatable python ({python_spec}) -> {python_dest}")
+    return py_bin
+
+
+def smoke_check_staged(py_bin: Path, backend_dest: Path) -> None:
+    """在 staged backend 目录内脱离源码仓库运行 --check，确保打包树自身完整可用。"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(backend_dest),
+        "PYTHONNOUSERSITE": "1",
+    }
+    for mode in ("remote", "agent"):
+        subprocess.check_call(
+            [str(py_bin), "-m", "core.host", "--mode", mode, "--check"],
+            cwd=str(backend_dest),
+            env=env,
+        )
+    print(f"[stage_desktop_backend] smoke check passed from staged backend ({backend_dest})")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Stage whitelisted backend source for Electron packaging")
+    parser = argparse.ArgumentParser(description="Stage whitelisted backend source and optional relocatable Python for Electron packaging")
     parser.add_argument("--dest", type=Path, default=ROOT / "desktop" / "stage" / "backend")
+    parser.add_argument("--python-dest", type=Path, default=None, help="同时准备独立可迁移 Python 运行时并执行打包树冒烟检查")
+    parser.add_argument("--python-spec", default="3.13", help="传给 uv python install 的版本/架构规格，例如 cpython-3.13-macos-aarch64-none")
     args = parser.parse_args(argv)
-    stage(args.dest.resolve())
+    backend_dest = args.dest.resolve()
+    stage_backend(backend_dest)
+    if args.python_dest is not None:
+        py_bin = stage_python(args.python_dest.resolve(), python_spec=args.python_spec)
+        smoke_check_staged(py_bin, backend_dest)
     return 0
 
 

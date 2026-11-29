@@ -148,16 +148,10 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf desktop/stage
-          mkdir -p desktop/stage
-          uv python install "${{ matrix.uv_python }}" --install-dir desktop/stage/py-install
-          PY_SRC="$(find desktop/stage/py-install -maxdepth 2 -mindepth 1 -type d | head -n 1)"
-          mv "$PY_SRC" desktop/stage/python
-          rm -rf desktop/stage/py-install
-          PY_BIN="$PWD/desktop/stage/python/${{ matrix.py_rel }}"
-          uv pip install --python "$PY_BIN" --no-cache -r requirements.txt
-          "$PY_BIN" scripts/stage_desktop_backend.py --dest desktop/stage/backend
-          PYTHONPATH="$PWD/desktop/stage/backend" "$PY_BIN" -m core.host --mode remote --check
-          PYTHONPATH="$PWD/desktop/stage/backend" "$PY_BIN" -m core.host --mode agent --check
+          uv run --no-project python scripts/stage_desktop_backend.py \
+            --dest desktop/stage/backend \
+            --python-dest desktop/stage/python \
+            --python-spec "${{ matrix.uv_python }}"
 
       - name: Build web & Electron main process
         run: npm --prefix desktop run build

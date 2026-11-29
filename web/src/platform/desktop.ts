@@ -18,9 +18,12 @@ export interface PcaDesktop {
   setCloseBehavior?(behavior: CloseBehavior): Promise<DesktopHostState>;
   respondClosePrompt?(action: "minimize" | "quit" | "cancel", remember: boolean): void;
   ackClosePrompt?(): void;
+  ackQuitGuard?(hasUnsaved: boolean): void;
+  replyQuitGuard?(proceed: boolean): void;
   adoptLegacyData?(): Promise<{ ok: boolean; path?: string; error?: string }>;
   onDesktopState?(cb: (state: DesktopHostState) => void): () => void;
   onClosePrompt?(cb: () => void): () => void;
+  onQuitGuard?(cb: () => void): () => void;
 }
 
 declare global {
@@ -52,9 +55,12 @@ export function withDesktop(base: Platform): Platform {
     setCloseBehavior: d.setCloseBehavior ? (behavior) => d.setCloseBehavior!(behavior) : undefined,
     respondClosePrompt: d.respondClosePrompt ? (action, remember) => d.respondClosePrompt!(action, remember) : undefined,
     ackClosePrompt: d.ackClosePrompt ? () => d.ackClosePrompt!() : undefined,
+    ackQuitGuard: d.ackQuitGuard ? (hasUnsaved) => d.ackQuitGuard!(hasUnsaved) : undefined,
+    replyQuitGuard: d.replyQuitGuard ? (proceed) => d.replyQuitGuard!(proceed) : undefined,
     adoptLegacyData: d.adoptLegacyData ? () => d.adoptLegacyData!() : undefined,
     onDesktopState: d.onDesktopState ? (cb) => d.onDesktopState!(cb) : undefined,
     onClosePrompt: d.onClosePrompt ? (cb) => d.onClosePrompt!(cb) : undefined,
+    onQuitGuard: d.onQuitGuard ? (cb) => d.onQuitGuard!(cb) : undefined,
     // 加载的是安装包内的静态网页，没有可比较的服务器构建
     buildId: undefined,
     fetchBuildInfo: undefined,

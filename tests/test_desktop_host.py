@@ -128,3 +128,88 @@ def test_host_subprocess_ready_and_stdin_graceful_shutdown(tmp_path, trigger):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_prepare_graceful_stop_writes_updater_drain_state_and_stops_receiving(tmp_path):
+    from types import SimpleNamespace
+    from core.host import prepare_graceful_stop
+
+    upd_folder = tmp_path / "update"
+    upd_folder.mkdir()
+    calls: list[str] = []
+
+    class FakeChannels:
+        def stop_receiving(self):
+            calls.append("stop_receiving")
+
+    class FakeDebouncer:
+        def drain(self, store, turns, path, timeout=15.0):
+            calls.append(f"drain:{path}")
+            Path(path).write_text(json.dumps({"drained_at": 1, "pending": ["c-1"]}), encoding="utf-8")
+
+    fake_app = SimpleNamespace(
+        state=SimpleNamespace(
+            pca=SimpleNamespace(
+                remote_only=False,
+                channels=FakeChannels(),
+                debouncer=FakeDebouncer(),
+                store=object(),
+                updater=SimpleNamespace(folder=upd_folder),
+            )
+        )
+    )
+    prepare_graceful_stop(fake_app, drain_timeout=5.0)
+    assert calls[0] == "stop_receiving"
+    drain_file = upd_folder / "drain_state.json"
+    assert calls[1] == f"drain:{drain_file}"
+    assert json.loads(drain_file.read_text(encoding="utf-8"))["pending"] == ["c-1"]
+
+
+def test_connector_ensure_genesis_initializes_fleet_when_switching_from_remote_to_agent(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from core.access import DeviceAccess
+    from core.connector import Connector, LOG, ManagedFleet
+
+    device_dir = tmp_path / "device"
+    access = DeviceAccess(device_dir)
+    fleet = ManagedFleet(device_dir / "fleet.sqlite3")
+    posted: list[tuple[str, str, dict]] = []
+    synced = [0]
+
+    async def scenario():
+        async def fake_api(method, path, body=None):
+            posted.append((method, path, body))
+            return {"ok": True}
+
+        async def fake_sync():
+            synced[0] += 1
+
+        # 1) Remote-only host skips genesis
+        remote_state = SimpleNamespace(access=access, fleet=fleet, remote_only=True, store=None)
+        remote_conn = Connector(SimpleNamespace(), remote_state)
+        remote_conn.cloud.update(account_id="acc-1", access_token="tok-1")
+        remote_conn.api = fake_api
+        remote_conn.sync = fake_sync
+        try:
+            await remote_conn._ensure_genesis()
+        finally:
+            await remote_conn.close()
+        assert posted == []
+
+        # 2) Same signed-in device restarted in agent mode runs genesis automatically
+        agent_state = SimpleNamespace(access=access, fleet=fleet, remote_only=False, store=None)
+        agent_conn = Connector(SimpleNamespace(), agent_state)
+        agent_conn.cloud.update(account_id="acc-1", access_token="tok-1")
+        agent_conn.api = fake_api
+        agent_conn.sync = fake_sync
+        try:
+            await agent_conn._ensure_genesis()
+        finally:
+            await agent_conn.close()
+
+    asyncio.run(scenario())
+    assert len(posted) == 1
+    assert posted[0][0] == "POST" and posted[0][1] == LOG
+    assert posted[0][2]["op"] == "genesis"
+    assert synced[0] == 1

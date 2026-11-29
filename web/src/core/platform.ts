@@ -75,12 +75,18 @@ export interface Platform {
   respondClosePrompt?(action: "minimize" | "quit" | "cancel", remember: boolean): void;
   /** 通知主进程前端已弹出关闭确认框，取消原生兜底弹窗计时 */
   ackClosePrompt?(): void;
+  /** 通知主进程前端已收到退出前未保存检查请求 */
+  ackQuitGuard?(hasUnsaved: boolean): void;
+  /** 回复主进程的退出前未保存检查结果 */
+  replyQuitGuard?(proceed: boolean): void;
   /** 选择旧版工作区目录并备份沿用 */
   adoptLegacyData?(): Promise<{ ok: boolean; path?: string; error?: string }>;
   /** 订阅桌面端宿主状态推送 */
   onDesktopState?(cb: (state: DesktopHostState) => void): () => void;
   /** 订阅主进程触发的关闭窗口确认事件 */
   onClosePrompt?(cb: () => void): () => void;
+  /** 订阅主进程触发的退出前未保存草稿检查事件 */
+  onQuitGuard?(cb: () => void): () => void;
   /** 正在运行的网页构建标识；没有构建身份的环境（开发服务器）留空 */
   buildId?: string;
   /** 读取服务器上的网页构建身份；读不到时返回 null */

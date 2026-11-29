@@ -56,16 +56,16 @@ export { channelLabel, clock, dayLabel, errText, fmtSize, relTime } from "./core
 // 编辑页登记未保存的草稿；应用内跳转（含浏览器前进后退）和切换范围先确认，关闭或刷新页面走浏览器提示。
 
 const leaveGuards = new Set<{ discard(): void }>();
-let pendingLeave: (() => void) | null = null;
+let pendingLeave: { action: () => void; onCancel?: () => void } | null = null;
 const leaveSubs = new Set<() => void>();
-function setPendingLeave(action: (() => void) | null) {
-  pendingLeave = action;
+function setPendingLeave(next: { action: () => void; onCancel?: () => void } | null) {
+  pendingLeave = next;
   leaveSubs.forEach((f) => f());
 }
 export const hasUnsaved = () => leaveGuards.size > 0;
 /** 没有未保存内容时立即执行，否则等用户确认放弃 */
-export function guardLeave(action: () => void) {
-  if (hasUnsaved()) setPendingLeave(action);
+export function guardLeave(action: () => void, onCancel?: () => void) {
+  if (hasUnsaved()) setPendingLeave({ action, onCancel });
   else action();
 }
 /** dirty 期间登记；用户确认放弃时调用 discard，调用方须清掉草稿。返回的函数用于保存成功后、跳转前立即解除 */
@@ -88,20 +88,26 @@ export function useLeaveGuard(dirty: boolean, discard: () => void): () => void {
   return () => { if (active.current) leaveGuards.delete(active.current); };
 }
 export function LeaveDialog() {
-  const action = useSyncExternalStore(
+  const pending = useSyncExternalStore(
     (f) => { leaveSubs.add(f); return () => void leaveSubs.delete(f); },
     () => pendingLeave,
   );
+  const cancel = () => {
+    const onCancel = pending?.onCancel;
+    setPendingLeave(null);
+    onCancel?.();
+  };
   const leave = () => {
+    const action = pending?.action;
     const guards = [...leaveGuards];
     leaveGuards.clear();
     setPendingLeave(null);
     guards.forEach((g) => g.discard());
     action?.();
   };
-  return <Modal open={!!action} onClose={() => setPendingLeave(null)} title="放弃未保存的修改？">
+  return <Modal open={!!pending} onClose={cancel} title="放弃未保存的修改？">
     <div className="flex justify-end gap-2">
-      <button type="button" className="btn-ghost" data-autofocus onClick={() => setPendingLeave(null)}>继续编辑</button>
+      <button type="button" className="btn-ghost" data-autofocus onClick={cancel}>继续编辑</button>
       <button type="button" className="btn-danger" onClick={leave}>放弃修改</button>
     </div>
   </Modal>;

@@ -201,7 +201,8 @@ class DingTalkChannelAdapter(ChannelAdapter):
         )
         self._ws_thread.start()
 
-    def stop(self) -> None:
+    def stop_receiving(self) -> None:
+        """仅停止 Stream 入站连接，保留 access_token、session_webhooks 与 _http 以便在途回复发出。"""
         self._stop_event.set()
         loop = self._ws_loop
         conn = self._ws_conn
@@ -221,6 +222,9 @@ class DingTalkChannelAdapter(ChannelAdapter):
         self._ws_thread = None
         self._ws_conn = None
         self._ws_loop = None
+
+    def stop(self) -> None:
+        self.stop_receiving()
         with self._token_lock:
             self._access_token = ""
             self._token_expires_at = 0.0

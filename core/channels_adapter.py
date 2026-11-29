@@ -712,8 +712,8 @@ class ChannelManager:
         self._load_accounts()
 
     def _dispatch_inbound(self, event: InboundEvent) -> dict[str, Any]:
-        if not self._accepting_inbound:
-            return {"ignored": True, "reason": "shutting_down"}
+        # 不在分发层静默丢弃：已在途或 webhook 到达的消息必须落库并交由 InboundDebouncer.drain() 持久化，
+        # 下次启动时由 Updater.ready() 自动补发，避免外部游标前进后永久漏消息。
         if self._on_inbound is not None:
             res = self._on_inbound(event)
             return res if isinstance(res, dict) else {}

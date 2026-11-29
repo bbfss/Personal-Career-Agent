@@ -251,7 +251,9 @@ def prepare_graceful_stop(app: FastAPI, *, drain_timeout: float = 15.0) -> None:
     debouncer = getattr(state, "debouncer", None)
     store = getattr(state, "store", None)
     if debouncer is not None and store is not None and not getattr(state, "remote_only", False):
-        drain_path = resolve_device_dir() / "drain-pending.json"
+        upd = getattr(state, "updater", None)
+        drain_folder = getattr(upd, "folder", None) or (resolve_device_dir() / "update")
+        drain_path = Path(drain_folder) / "drain_state.json"
         try:
             debouncer.drain(store, agent_loop.active_turn_count, drain_path, timeout=drain_timeout)
         except TimeoutError:
