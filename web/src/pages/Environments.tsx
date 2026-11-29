@@ -210,22 +210,11 @@ export function VpsBind() {
   const [scope, setScope] = useState<"operate" | "read">("operate");
   const [token, setToken] = useState<{ cmd: string; expires_at: number } | null>(null);
   const countdown = useCountdown(token?.expires_at);
-  useEffect(() => {
-    if (!st.account) return;
-    try {
-      const saved = sessionStorage.getItem("pca.device_user_code");
-      if (saved) {
-        sessionStorage.removeItem("pca.device_user_code");
-        setUserCode(saved.length === 8 ? `${saved.slice(0, 4)}-${saved.slice(4)}` : saved);
-      }
-    } catch {
-      /* 隐私模式 */
-    }
-  }, [st.account]);
   if (!st.account) {
     return <SettingsRow title="先登录账号" description="服务器登录同一账号后才能接入"
       control={<a className="btn-primary" href={href("account")}>登录</a>} />;
   }
+  // 批准设备码只需账号会话；生成接入命令需要本端已入组且可操作
   const blocked = !st.canApprove;
   const approve = async () => {
     const c = userCode.toUpperCase().replace(/[^0-9A-Z]/g, "");
@@ -261,15 +250,15 @@ export function VpsBind() {
   const expired = countdown?.left === 0;
   return (
     <>
-      <SettingsRow title="输入服务器设备码" description={blocked ? "本机加入信任组后才能批准" : "在服务器运行下方命令后，输入屏幕显示的 8 位设备码"}>
+      <SettingsRow title="输入服务器设备码" description="在服务器运行下方命令后，输入屏幕显示的 8 位设备码">
         <div className="mt-2 flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
           <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg">python -m core.connector login</code>
           <CopyButton text="python -m core.connector login" />
         </div>
         <form className="mt-2.5 flex gap-2" onSubmit={(e) => { e.preventDefault(); void approve(); }}>
           <input className="input min-w-0 flex-1 font-mono uppercase tracking-[0.15em]" aria-label="服务器设备码" placeholder="XXXX-XXXX"
-            value={userCode} onChange={(e) => setUserCode(e.target.value.toUpperCase().slice(0, 9))} spellCheck={false} autoCapitalize="characters" autoComplete="off" disabled={blocked} />
-          <button type="submit" className="btn-primary" disabled={blocked || busy === "code"}>{busy === "code" ? <Spinner /> : "批准"}</button>
+            value={userCode} onChange={(e) => setUserCode(e.target.value.toUpperCase().slice(0, 9))} spellCheck={false} autoCapitalize="characters" autoComplete="off" />
+          <button type="submit" className="btn-primary" disabled={busy === "code"}>{busy === "code" ? <Spinner /> : "批准"}</button>
         </form>
         {error && <p role="alert" className="mt-1.5 text-2xs text-danger">{error}</p>}
       </SettingsRow>
@@ -332,7 +321,7 @@ function AddEnvironmentModal({ open, onClose, onLan }: { open: boolean; onClose:
         <div role="tabpanel" className="min-h-[188px]">
           {tab === "computer" && (
             <div className="flex flex-col gap-4">
-              <Steps items={["在另一台 Mac 或 Windows 电脑上打开骑手招聘", who, "按账号设置完成新设备验证"]} />
+              <Steps items={["在另一台 Mac 或 Windows 电脑上打开桌面端", who, "按账号设置完成新设备验证"]} />
               {!st.account && <a className="btn-primary self-start" href={href("account")} onClick={onClose}>登录账号</a>}
             </div>
           )}

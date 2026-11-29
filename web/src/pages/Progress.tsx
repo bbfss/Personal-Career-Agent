@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { createPortal } from "react-dom";
 import { ArrowDown, ChevronLeft, ChevronRight, X } from "lucide-react";
 import { platform } from "../core";
-import { cx } from "../ui";
+import { cx, href } from "../ui";
 
 // ---------------------------------------------------------------- 数据（最新在前）
 
@@ -430,6 +430,49 @@ export function ProgressMark({ className }: { className?: string }) {
     <span aria-hidden className={cx("grid h-4 w-4 shrink-0 grid-cols-3 gap-[2px]", className)}>
       {cells.map((l, i) => <span key={i} className={cx("rounded-[1px]", l ? FILL[l] : "bg-faint/25")} />)}
     </span>
+  );
+}
+
+// 以下入口由工作台懒加载；云端托管构建在编译期整体剔除本文件
+
+/** 侧栏「设置」旁的入口：有未看过的更新时带圆点 */
+export function ProgressNavLink({ collapsed, active }: { collapsed: boolean; active: boolean }) {
+  const unseen = useProgressUnseen();
+  const label = unseen ? "开发进度，有新更新" : "开发进度";
+  return (
+    <a href={href("progress")} aria-current={active ? "page" : undefined} aria-label={label} title={label}
+      className={cx("nav-link nav-collapsed", !collapsed && "w-[30px] shrink-0", active && "nav-active")}>
+      <ProgressMark />
+      {unseen && <span aria-hidden className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary" />}
+    </a>
+  );
+}
+
+/** 手机「更多」菜单项 */
+export function ProgressMenuItem({ active, onClick }: { active: boolean; onClick: () => void }) {
+  const unseen = useProgressUnseen();
+  return (
+    <a className={cx("popover-action", active && "font-medium")} role="menuitem" tabIndex={-1} href={href("progress")} aria-current={active ? "page" : undefined}
+      onClick={onClick}><ProgressMark />开发进度{unseen && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-primary" role="img" aria-label="有新更新" />}</a>
+  );
+}
+
+/** 手机「更多」按钮上的新更新圆点 */
+export function ProgressMoreDot() {
+  return useProgressUnseen() ? <span aria-hidden className="absolute left-[calc(50%+8px)] top-2 h-1.5 w-1.5 rounded-full bg-primary" /> : null;
+}
+
+/** 设置 › 通用（手机）里的入口 */
+export function ProgressSettingsSection() {
+  return (
+    <section className="md:hidden">
+      <h2>开发进度</h2>
+      <a href={href("progress")} className="row-link -mt-1 text-[13px]">
+        <ProgressMark />
+        <span className="flex-1">更新记录与开发预告</span>
+        <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
+      </a>
+    </section>
   );
 }
 

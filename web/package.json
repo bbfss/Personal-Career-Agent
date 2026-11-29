@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:hosted": "tsc --noEmit && VITE_PCA_HOSTED=1 vite build",
     "test": "vitest run",
     "preview": "vite preview"
   },
