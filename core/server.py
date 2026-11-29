@@ -576,7 +576,7 @@ def create_app() -> FastAPI:
         try:
             S.connector.start()
             await run_in_threadpool(S.plugins.start)
-            await run_in_threadpool(S.channels.start)
+            await run_in_threadpool(S.channels.start, external=not S.connector.is_revoked())
             print(f"[server] 工作区 {S.ws.root}；工具 {len(S.plugins.available())} 个；"
                   f"渠道账号 {len(S.channels.list())} 个；"
                   f"AI 员工 {len(S.staff.list())} 个；模型服务 {'可用' if S.models.any_usable() else '未配置'}")

@@ -968,12 +968,27 @@ def test_verified_removal_proof_stops_channels_and_lan_guest_proxy_with_global_k
                 assert ep_res.status_code == 200
                 assert ep_res.json()["endpoints"][0]["name"] == "香港VPS"
 
-                # LAN guest can read VPS conversations via host's E2EE tunnel
+                # LAN guest can read VPS conversations, session scope, and mint host-local ticket & media for peer
                 conv_res = await lan_http.get(
                     prefix + "/api/conversations",
                     headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
                 )
                 assert conv_res.status_code == 200
+                sess_res = await lan_http.get(
+                    prefix + "/api/auth/session",
+                    headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                )
+                assert sess_res.status_code == 200 and sess_res.json()["scopes"] == ["read"]
+                ticket_res = await lan_http.post(
+                    prefix + "/api/auth/ticket",
+                    headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                )
+                assert ticket_res.status_code == 200 and ticket_res.json().get("ticket")
+                media_res = await lan_http.post(
+                    prefix + "/api/auth/media",
+                    headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                )
+                assert media_res.status_code == 200 and media_res.json().get("media")
 
                 # Read-only LAN guest is blocked from mutating VPS (403) and blocked from management routes (403)
                 assert (

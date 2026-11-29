@@ -508,7 +508,7 @@ export function directory(app: App) {
     if (!hostMember || hostMember.kind !== 'device' || hostMember.device_id !== deviceId) {
       fail('UNAUTHORIZED_SIGNER', 403)
     }
-    const guests: {
+    const signedGuests: {
       session_id: string
       label: string
       scopes: ('read' | 'operate')[]
@@ -516,7 +516,7 @@ export function directory(app: App) {
       last_seen_at: number
     }[] = rawGuests.map((g: Record<string, unknown>) => {
       const sid = required(g.session_id)
-      const label = sanitizeEndpointName(g.label) || '临时局域网设备'
+      const rawLabel = typeof g.label === 'string' ? g.label : ''
       const scopes = Array.isArray(g.scopes)
         ? g.scopes.filter((x): x is 'read' | 'operate' => x === 'read' || x === 'operate')
         : ['read']
@@ -529,16 +529,20 @@ export function directory(app: App) {
       const lastSeenAt = Number.isSafeInteger(g.last_seen_at) ? Number(g.last_seen_at) : now
       return {
         session_id: sid,
-        label,
+        label: rawLabel,
         scopes: scopes.length ? scopes : ['read'],
         expires_at: expiresAt,
         last_seen_at: lastSeenAt,
       }
     })
-    const guestsHash = await hash(jcsDumps(guests))
+    const guestsHash = await hash(jcsDumps(signedGuests))
     const msg =
       DOMAIN_LAN_GUEST_SYNC + jcsDumps({ account_id, device_id: deviceId, guests_hash: guestsHash, ts: b.ts })
     if (!(await proof(pub, b.sig, msg))) fail('INVALID_SIGNATURE', 403)
+    const guests = signedGuests.map((g) => ({
+      ...g,
+      label: sanitizeEndpointName(g.label) || '临时局域网设备',
+    }))
 
     const hostKeyFp = await fingerprint(pub)
     const db = c.get('db')
@@ -638,6 +642,19 @@ export function directory(app: App) {
       )
       if (!existing.length) fail('NOT_FOUND', 404)
     }
+    const deps = c.get('deps')
+    let hostOnline = false
+    if (row?.host_key_fp) {
+      try {
+        const snap = deps.roomHub?.onlineSnapshot ? await deps.roomHub.onlineSnapshot(account_id) : null
+        if (snap) {
+          hostOnline = snap.online_key_fps.includes(row.host_key_fp) || snap.online_fps.includes(row.host_key_fp)
+        }
+      } catch {
+        hostOnline = false
+      }
+    }
+    let pushed = false
     try {
       await notify(c, account_id, {
         type: 'fleet.lan_guest_revoked',
@@ -645,6 +662,7 @@ export function directory(app: App) {
         host_device_id: hostDeviceId,
         session_id: sessionId,
       })
+      pushed = hostOnline
     } catch (err) {
       console.error('Room lan_guest_revoked notify failed', err)
     }
@@ -657,6 +675,6 @@ export function directory(app: App) {
     } catch (err) {
       console.error('Room endpoint_updated notify failed after lan_guest revoke', err)
     }
-    return c.json({ ok: true })
+    return c.json({ ok: true, delivery: pushed ? 'pushed' : 'queued' })
   })
 }

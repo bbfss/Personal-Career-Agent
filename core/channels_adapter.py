@@ -888,10 +888,13 @@ class ChannelManager:
 
     # ---- 生命周期 ----
 
-    def start(self) -> None:
+    def start(self, *, external: bool = True) -> None:
         with self._lock:
             self._started = True
             for aid in list(self._accounts):
+                if not external and not self._accounts[aid].get("builtin"):
+                    self._states[aid] = LoginState(status="disabled", error="设备已移出账号，已停止对外渠道")
+                    continue
                 self._start_account_unlocked(aid)
 
     def close(self) -> None:

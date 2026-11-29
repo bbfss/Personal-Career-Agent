@@ -879,14 +879,18 @@ export async function revokeMember(pub: string) {
   await api("POST", "/api/cp/fleet/log", entry);
   return refreshDirectory();
 }
-export async function revokeLanGuest(hostDeviceId: string, sessionId: string) {
+export async function revokeLanGuest(
+  hostDeviceId: string,
+  sessionId: string,
+): Promise<{ delivery: "pushed" | "queued" }> {
   if (desktop()) {
-    await api(
+    const res = await api<{ ok?: boolean; delivery?: "pushed" | "queued" }>(
       "POST",
       "/api/fleet/lan-guests/" + encodeURIComponent(hostDeviceId) + "/" + encodeURIComponent(sessionId) + "/revoke",
       {},
     );
-    return refreshDirectory();
+    await refreshDirectory();
+    return { delivery: res?.delivery ?? "pushed" };
   }
   const account = currentAccount();
   const a = await loadIdentity(account);
@@ -898,12 +902,13 @@ export async function revokeLanGuest(hostDeviceId: string, sessionId: string) {
     a.privateKey,
     DOMAIN_LAN_GUEST_REVOKE + jcsDumps({ account_id: account, host_device_id: hostDeviceId, session_id: sessionId, ts }),
   );
-  await api(
+  const res = await api<{ ok?: boolean; delivery?: "pushed" | "queued" }>(
     "POST",
     "/api/cp/lan-guests/" + encodeURIComponent(hostDeviceId) + "/" + encodeURIComponent(sessionId) + "/revoke",
     { signer: a.pub, ts, sig },
   );
-  return refreshDirectory();
+  await refreshDirectory();
+  return { delivery: res?.delivery ?? "queued" };
 }
 const BIDI_AND_CTRL = /[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 export function sanitizeEndpointName(raw: string): string {

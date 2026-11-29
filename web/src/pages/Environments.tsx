@@ -229,10 +229,18 @@ export function AccountEndpointsList({
 }) {
   const kick = async (ep: CloudEndpoint) => {
     if (ep.role === "lan_guest" && ep.host_device_id && ep.session_id) {
-      if (!window.confirm(`踢出临时局域网设备「${ep.name}」？\n它会立即断开连接，无法继续查看或操作账号设备。`)) return;
+      const disconnectNote = ep.online
+        ? "它会立即断开连接，无法继续查看或操作账号设备。"
+        : "当前宿主机离线，待宿主机恢复联网后将自动断开该临时访问。";
+      if (!window.confirm(`踢出临时局域网设备「${ep.name}」？\n${disconnectNote}`)) return;
       try {
-        await revokeLanGuest(ep.host_device_id, ep.session_id);
-        toast(`已踢出 ${ep.name}`, "ok");
+        const res = await revokeLanGuest(ep.host_device_id, ep.session_id);
+        toast(
+          res.delivery === "queued"
+            ? `已登记踢出 ${ep.name}，待宿主机恢复联网后自动断开`
+            : `已踢出 ${ep.name}`,
+          "ok",
+        );
       } catch (e) {
         toast(accountError(e), "error");
       }

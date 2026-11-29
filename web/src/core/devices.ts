@@ -365,11 +365,12 @@ class Connection implements DeviceConn {
     const route = this.route ?? (this.saved && routesOf(this.saved)[0]);
     return !!route && !route.url.startsWith("pca://") && !!this.proxyRoute(route);
   }
+  private proxySelfToken(route?: DeviceRoute) {
+    if (!route || !this.proxyRoute(route) || route.url.startsWith("pca://")) return null;
+    return read<Record<string, string>>(SELF_KEY, {})[localBase()] ?? null;
+  }
   get token() {
-    if (this.proxyRoute(this.route)) {
-      if (this.route?.url.startsWith("pca://")) return null;
-      return read<Record<string, string>>(SELF_KEY, {})[localBase()] ?? null;
-    }
+    if (this.proxyRoute(this.route)) return this.proxySelfToken(this.route);
     return this.saved ? this.saved.token : read<Record<string, string>>(SELF_KEY, {})[this.base] ?? null;
   }
   setDirectoryName(name?: string | null): boolean {
@@ -506,7 +507,12 @@ class Connection implements DeviceConn {
           if(gen!==this.generation){transport.close?.();return;}
           transport.onMediaReady=changed;this.transport=transport;
         }
-        const info = this.transport ? await call<EnvInfo>("","/api/env/info",{},8000,this.transport) : await envInfo(route.url);
+        const proxyTok = this.proxySelfToken(route);
+        const info = this.transport
+          ? await call<EnvInfo>("", "/api/env/info", {}, 8000, this.transport)
+          : proxyTok
+            ? await call<EnvInfo>(route.url, "/api/env/info", { headers: this.authHeaders(proxyTok) })
+            : await envInfo(route.url);
         if (gen !== this.generation) return;
         if (!info?.device_id) continue;
         if (!this.isLocal && info.device_id !== this.key) { sawMismatch = true; continue; }
@@ -519,7 +525,7 @@ class Connection implements DeviceConn {
           hostProbed = true;
           reconcile();
         }
-        const token = this.proxyRoute(route) ? "" : this.token;
+        const token = this.proxyRoute(route) ? (proxyTok ?? "") : this.token;
         authenticating = !!token || route.kind === "connect";
         const session = authenticating && !isMock() ? await this.authenticate(route, token ?? "", gen) : undefined;
         if (gen !== this.generation) return;
@@ -612,7 +618,12 @@ class Connection implements DeviceConn {
     if (this.status.phase !== "online" || isMock()) return;
     const gen = this.generation;
     try {
-      const info = this.transport ? await call<EnvInfo>("","/api/env/info",{},8000,this.transport) : await envInfo(this.base);
+      const proxyTok = this.proxySelfToken(this.route);
+      const info = this.transport
+        ? await call<EnvInfo>("", "/api/env/info", {}, 8000, this.transport)
+        : proxyTok
+          ? await call<EnvInfo>(this.base, "/api/env/info", { headers: this.authHeaders(proxyTok) })
+          : await envInfo(this.base);
       if (gen !== this.generation) return;
       if (info.device_id === this.info?.device_id) {
         const token = this.token;

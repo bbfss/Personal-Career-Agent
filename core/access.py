@@ -483,7 +483,8 @@ def authorize(request: Request):
             raise HTTPException(403, "Local proxy only")
         if tunnel_forbidden(sub_path):
             raise HTTPException(403, "Local management route")
-        if method not in {"GET", "HEAD"} and level != "operate":
+        peer_ticket_route = method == "POST" and sub_path in {"/api/auth/ticket", "/api/auth/media"}
+        if method not in {"GET", "HEAD"} and not peer_ticket_route and level != "operate":
             raise HTTPException(403, "需要 operate 权限")
         request.state.session_id, request.state.level = sid, level
         return

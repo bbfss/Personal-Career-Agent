@@ -1286,10 +1286,12 @@ it('enforces full-member removal guards, atomic device hiding, signed removal-pr
   })
   expect((await f.call('fleet/log', restrictedRemove)).status).toBe(403)
 
-  // 3. Host syncs a temporary LAN guest -> visible in /api/cp/endpoints -> full member kicks it
+  // 3. Host syncs a temporary LAN guest (including >40 UTF-16 code units of emoji) -> visible in /api/cp/endpoints -> full member kicks it
   const hostDevId = v.genesis_entry.subject.device_id!
+  const emojiLabel = '🚀'.repeat(35)
   const guests = [
     { session_id: 'lan-sid-1', label: '财务室平板', scopes: ['read'], expires_at: f.now + 3600, last_seen_at: f.now },
+    { session_id: 'lan-sid-emoji', label: emojiLabel, scopes: ['read'], expires_at: f.now + 3600, last_seen_at: f.now },
   ]
   const guestsHash = await hash(jcsDumps(guests))
   const syncSig = await signMsg(
@@ -1317,7 +1319,7 @@ it('enforces full-member removal guards, atomic device hiding, signed removal-pr
     name: '财务室平板',
   })
 
-  // Full member revokes the LAN guest
+  // Full member revokes the LAN guest (host offline -> delivery: 'queued')
   const revokeGuestSig = await signMsg(
     approverPriv,
     DOMAIN_LAN_GUEST_REVOKE +
@@ -1329,6 +1331,7 @@ it('enforces full-member removal guards, atomic device hiding, signed removal-pr
     'POST',
   )
   expect(revokeGuestRes.status).toBe(200)
+  expect(await revokeGuestRes.json()).toEqual({ ok: true, delivery: 'queued' })
   const epsAfter = await (await f.call('endpoints')).json<{ endpoints: { session_id?: string }[] }>()
   expect(epsAfter.endpoints.find((e) => e.session_id === 'lan-sid-1')).toBeUndefined()
 

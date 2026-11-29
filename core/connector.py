@@ -374,6 +374,18 @@ class Connector:
             if self.fleet.head() != (data["head_seq"], data["head_hash"]):
                 raise ValueError("Fleet head mismatch")
             self.last_auth_sync = time.monotonic()
+            if self.cloud.get("revoked") and any(
+                m["public_key"] == self.access.public_key for m in self.fleet.members()
+            ):
+                self.cloud.pop("revoked", None)
+                self.save()
+                channels = getattr(self.state, "channels", None)
+                if channels is not None:
+                    await asyncio.to_thread(channels.start, external=True)
+                self.event("account.changed")
+
+    def is_revoked(self) -> bool:
+        return bool(self.cloud.get("revoked"))
 
     def schedule_lan_guest_sync(self):
         if not self.cloud.get("access_token") or not self.cloud.get("account_id"):
@@ -476,7 +488,6 @@ class Connector:
         pinned = self.fleet.metadata().get("account_id")
         if pinned and pinned != aid:
             raise HTTPException(409, "Device bound to another fleet")
-        self.cloud.pop("revoked", None)
         self.cloud.update(
             control_plane_url=self.cp,
             account_id=aid,
@@ -967,6 +978,20 @@ async def direct(ws: WebSocket):
 async def proxy(request: Request, device: str, path: str):
     c = request.app.state.pca.connector
     guest_sid = getattr(request.state, "session_id", None)
+    guest_level = getattr(request.state, "level", "operate")
+    sub_path = "/" + path.lstrip("/")
+    if guest_sid:
+        # 临时局域网访客通过宿主代理时，票据、媒体凭证和会话权限由宿主本地签发与裁定（取访客权限与宿主对目标设备权限的交集）
+        if request.method == "POST" and sub_path == "/api/auth/ticket":
+            return c.access.issue_ticket(guest_sid)
+        if request.method == "POST" and sub_path == "/api/auth/media":
+            return c.access.issue_media(guest_sid)
+        if request.method == "GET" and sub_path == "/api/auth/session":
+            peer_scope = c.fleet.member_scope_for_device(c.access.public_key, device)
+            if not peer_scope:
+                raise HTTPException(403, "Unknown or unauthorized fleet device")
+            eff = ["read", "operate"] if guest_level == "operate" and peer_scope == "operate" else ["read"]
+            return {"session_id": guest_sid, "scopes": eff}
     raw_query = request.scope["query_string"].decode()
     if guest_sid and raw_query:
         # 剥离宿主本地的 ticket / media 鉴权参数，避免透传给目标设备
@@ -1236,23 +1261,27 @@ async def fleet_endpoints(request: Request):
 async def revoke_fleet_lan_guest(request: Request, host_device_id: str, session_id: str):
     c = local_connector(request)
     account_id = c.cloud.get("account_id")
-    if host_device_id == c.access.device_id:
+    local_revoked = host_device_id == c.access.device_id
+    if local_revoked:
         c.access.revoke_if_exists(session_id)
+    delivery = "pushed" if local_revoked else "queued"
     if account_id and c.cloud.get("access_token"):
         ts = int(time.time())
         payload = dict(account_id=account_id, host_device_id=host_device_id, session_id=session_id, ts=ts)
         sig = p.b64e(c.access.sign_protocol(p.DOMAIN_LAN_GUEST_REVOKE + p.jcs_bytes(payload)))
         try:
-            await c.api(
+            res = await c.api(
                 "POST",
                 f"/api/cp/lan-guests/{quote(host_device_id, safe='')}/{quote(session_id, safe='')}/revoke",
                 dict(signer=c.access.public_key, ts=ts, sig=sig),
             )
+            if not local_revoked and isinstance(res, dict) and res.get("delivery") in {"pushed", "queued"}:
+                delivery = res["delivery"]
         except HTTPException as exc:
-            if not (host_device_id == c.access.device_id and exc.status_code == 404):
+            if not (local_revoked and exc.status_code == 404):
                 raise
     c.event("fleet.changed")
-    return {"ok": True}
+    return {"ok": True, "delivery": delivery}
 
 
 @router.patch("/api/fleet/endpoints/{fp}/name")
