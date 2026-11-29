@@ -392,9 +392,15 @@ def coerce(spec: dict[str, Any], value: Any) -> Any:
         except (TypeError, ValueError):
             raise ValueError(f"{spec.get('label', spec['name'])}需要填整数") from None
     if kind == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float, str)) or not math.isfinite(float(value)):
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
             raise ValueError("需要填写有限数字")
-        return float(value)
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("需要填写有限数字") from None
+        if not math.isfinite(num):
+            raise ValueError("需要填写有限数字")
+        return num
     if kind == "bool":
         if str(value).lower() not in ("true", "false", "0", "1", "yes", "no", "是", "否"):
             raise ValueError("需要填写布尔值")

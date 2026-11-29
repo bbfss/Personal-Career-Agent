@@ -479,3 +479,43 @@ def test_saved_rider_alias_approved_in_general_workspace(root):
             )
         )
         assert s.ws.client(cid).meta["stage"] == "跟进中"
+
+
+def test_management_hardening_guards_and_defaults(root):
+    with server() as c:
+        schema = ok(c.get("/api/client-schema"))
+        # fields 和 effective_fields 均补齐系统与显示默认值，含动态渠道选项
+        by_name = {f["name"]: f for f in schema["fields"]}
+        assert by_name["name"]["required"] is True and by_name["name"]["placement"] == "key"
+        assert "channel" in by_name and by_name["channel"]["system"] is True
+        # 不存在的字段返回 404
+        problem(c.get("/api/client-schema/fields/missing_key/usage"), 404, "NOT_FOUND")
+        # name="" 自动生成合法 ASCII key，且新建字段默认 in_table=False
+        created = field(c, dict(name="", label=" 意向车型 ", type="enum", options=["SUV", "轿车"], required=True))
+        key = created["created"]["name"]
+        assert re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key)
+        assert created["created"]["label"] == "意向车型" and created["created"]["in_table"] is False
+        # 系统字段保护：name 不可取消必填/不可停用；channel 不可停用/不可改选项/不可编辑
+        problem(change(c, "name", {"required": False}), 422, "VALIDATION_ERROR")
+        problem(change(c, "name", {"hidden": True}), 422, "VALIDATION_ERROR")
+        problem(change(c, "channel", {"hidden": True}), 422, "VALIDATION_ERROR")
+        problem(change(c, "channel", {"editable": True}), 422, "VALIDATION_ERROR")
+        problem(change(c, "channel", {"options": ["web"]}), 422, "VALIDATION_ERROR")
+        # 必填字段删除使用中选项不允许替换为 None
+        ok(c.post("/api/contacts", json=dict(name="客户", fields={key: "SUV"})))
+        problem(change(c, key, {"options": ["轿车"]}, replacements={"SUV": None}), 422, "VALIDATION_ERROR")
+        ok(change(c, key, {"options": ["轿车"]}, replacements={"SUV": "轿车"}))
+        # 非法 number 文本报错为中文提示
+        with pytest.raises(ValueError, match="有限数字"):
+            coerce(dict(name="price", type="number"), "abc")
+        # jobs/*.md 默认归入 jobs 分类且禁止创建名为 jobs 的用户分类
+        jobs_dir = root / "wiki" / "jobs"
+        jobs_dir.mkdir(parents=True, exist_ok=True)
+        (jobs_dir / "j1.md").write_text("---\ntitle: 测试岗位\n---\n正文", encoding="utf-8")
+        listing = {item["path"]: item for item in ok(c.get("/api/wiki"))}
+        assert listing["jobs/j1.md"]["category"] == "jobs" and listing["jobs/j1.md"]["readonly"] is True
+        cat_rev = ok(c.get("/api/wiki/categories"))["revision"]
+        problem(c.put("/api/wiki/categories", json=dict(revision=cat_rev, items=[dict(id="jobs", name="岗位")])), 422, "VALIDATION_ERROR")
+        # 分类 id="" 自动生成
+        cats = ok(c.put("/api/wiki/categories", json=dict(revision=cat_rev, items=[dict(id="", name="常见问题")])))
+        assert len(cats["items"]) == 1 and cats["items"][0]["id"].startswith("cat_")

@@ -170,18 +170,20 @@ def schema_path(s):
 
 def schema_info(s, fields=None, rev=None):
     fields = s.ws.client_schema() if fields is None else fields
-    all_fields = [dict(f, system=f["name"] in SYSTEM_FIELDS) for f in fields]
-    effective = [dict(f) for f in all_fields if not f.get("hidden")]
     rider = s.ws.preset == "rider"
     primary = (
-        ("stage", "city", "district", "address", "next_followup")
+        ("name", "phone", "channel", "stage", "city", "district", "address", "intended_job", "interview_at", "interview_location", "next_followup")
         if rider
-        else ("name", "stage", "phone", "channel")
+        else ("name", "phone", "channel", "stage")
     )
-    for f in effective:
+    all_fields = []
+    for raw in fields:
+        f = dict(raw, system=raw["name"] in SYSTEM_FIELDS)
         f.setdefault("placement", "key" if f["name"] in primary else "more")
         f.setdefault("in_table", f["name"] not in ("id", "name"))
         f.setdefault("ai_access", "write" if f.get("editable") else "read")
+        if f["name"] == "name":
+            f["required"] = True
         if f["name"] == "stage" and rider:
             tones = {"待面试": "warn", "已入职": "ok", "不合适": "danger", "流失": "danger"}
             f.setdefault("option_tones", {o: tones.get(o, "blue") for o in f.get("options", [])})
@@ -194,6 +196,8 @@ def schema_info(s, fields=None, rev=None):
                     ]
                 )
             )
+        all_fields.append(f)
+    effective = [dict(f) for f in all_fields if not f.get("hidden")]
     return dict(fields=all_fields, effective_fields=effective, revision=rev or revision(schema_path(s)))
 
 
@@ -208,7 +212,7 @@ def find_field(fields, key):
     for f in fields:
         if f["name"] == key:
             return f
-    raise Problem("字段不存在")
+    raise Problem("字段不存在", "NOT_FOUND", 404)
 
 
 def usage(s, field):
@@ -279,7 +283,20 @@ def create_field(request: Request, body: CreateField):
             return previous
         check(body.revision, revision(schema_path(s)))
         fields = s.ws.client_schema()
-        field = {"name": "f_" + uuid4().hex, "editable": True, "ai_access": "none", **body.field}
+        raw = dict(body.field)
+        if raw.get("name") in (None, ""):
+            raw["name"] = "f_" + uuid4().hex[:12]
+        if isinstance(raw.get("label"), str):
+            raw["label"] = raw["label"].strip()
+        field = {
+            "editable": True,
+            "required": False,
+            "placement": "more",
+            "in_table": False,
+            "hidden": False,
+            "ai_access": "none",
+            **raw,
+        }
         key = field["name"]
         if (
             not isinstance(key, str)
@@ -302,18 +319,25 @@ def patch_field(name: str, request: Request, body: ChangeField):
         old = find_field(fields, name)
         if {"name", "system"} & body.changes.keys():
             raise Problem("字段编号和系统标志为只读")
-        new = {**old, **body.changes}
+        changes = dict(body.changes)
+        if isinstance(changes.get("label"), str):
+            changes["label"] = changes["label"].strip()
+        new = {**old, **changes}
         if new["type"] != old["type"]:
-            if new["type"] not in ("list", "enum") and "options" not in body.changes:
+            if new["type"] not in ("list", "enum") and "options" not in changes:
                 new.pop("options", None)
-            if new["type"] != "enum" and "option_tones" not in body.changes:
+            if new["type"] != "enum" and "option_tones" not in changes:
                 new.pop("option_tones", None)
         stats = usage(s, old)
         if stats["filled"] and old["type"] != new["type"] and (old["type"], new["type"]) != ("int", "number"):
             raise Problem("已有值的字段不能更改类型", "TYPE_LOCKED", 409, filled=stats["filled"])
         if name in SYSTEM_FIELDS and old["type"] != new["type"]:
             raise Problem("系统字段类型固定")
-        if name == "id" and new.get("editable") or name in ("name", "id") and new.get("hidden"):
+        if (
+            (name == "id" and (new.get("editable") or new.get("hidden")))
+            or (name == "name" and (new.get("hidden") or not new.get("editable", True) or ("required" in changes and not new.get("required"))))
+            or (name == "channel" and (new.get("hidden") or new.get("editable") or "options" in changes))
+        ):
             raise Problem("系统字段配置无效")
         try:
             FieldSpec.model_validate(new)
@@ -330,14 +354,21 @@ def patch_field(name: str, request: Request, body: ChangeField):
             for k, v in body.replacements.items()
         ):
             raise Problem("选项替换无效")
-        if new["type"] == "enum" and "option_tones" not in body.changes and "option_tones" in old:
+        if new.get("required") and any(body.replacements.get(k) is None for k in used):
+            raise Problem("必填字段的选项替换不能为空")
+        if new["type"] == "enum" and "option_tones" not in changes and "option_tones" in old:
             new["option_tones"] = {k: v for k, v in old["option_tones"].items() if k not in removed}
-        if "default" not in body.changes and isinstance(old.get("default"), str) and old["default"] in removed:
-            replacement = body.replacements.get(old["default"])
-            if replacement is None:
-                new.pop("default")
-            else:
-                new["default"] = replacement
+        if "default" not in changes:
+            old_default = old.get("default")
+            if isinstance(old_default, str) and old_default in removed:
+                replacement = body.replacements.get(old_default)
+                if replacement is None:
+                    new.pop("default", None)
+                else:
+                    new["default"] = replacement
+            elif isinstance(old_default, list) and any(isinstance(v, str) and v in removed for v in old_default):
+                mapped_def = [body.replacements.get(v, v) for v in old_default]
+                new["default"] = list(dict.fromkeys(v for v in mapped_def if v is not None))
         validate_field(new, fields)
         writes = []
         if used:
@@ -400,10 +431,11 @@ def safe_path(ws, path, *, write=False):
 def wiki_info(ws, doc, rev=None):
     path = doc.path.relative_to(ws.wiki_dir).as_posix()
     heading = re.search(r"^#\s+(.+)$", doc.body, re.M)
+    category = str(doc.meta.get("category") or ("jobs" if path.startswith("jobs/") else ""))
     return dict(
         path=path,
         title=doc.meta.get("title") or (heading[1] if heading else doc.path.stem),
-        category=doc.meta.get("category") or "",
+        category=category,
         updated=str(doc.meta.get("updated") or ""),
         agent_access=doc.meta.get("agent_access") is not False,
         readonly=path.startswith("jobs/"),
@@ -443,8 +475,13 @@ def categories_path(ws):
 def categories(ws):
     path = categories_path(ws)
     if path.exists():
-        return yaml.safe_load(path.read_text())["categories"]
-    names = sorted({str(d.meta["category"]) for d in ws.wiki_docs() if d.meta.get("category")})
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return list(data.get("categories", []))
+    names = sorted({
+        str(d.meta["category"])
+        for d in ws.wiki_docs()
+        if d.meta.get("category") and not d.path.relative_to(ws.wiki_dir).as_posix().startswith("jobs/")
+    })
     return [dict(id=n, name=n) for n in names]
 
 
@@ -497,11 +534,12 @@ def delete_doc(request: Request, path: str, rev: str):
     with s.ws.transaction():
         doc = wiki_doc(s.ws, path, write=True)
         check(rev, revision(doc.path))
-        trash = local_path(s.ws.root, Path(".trash") / uuid4().hex / path)
+        rel = doc.path.relative_to(s.ws.wiki_dir).as_posix()
+        trash = local_path(s.ws.root, Path(".trash") / uuid4().hex / rel)
         trash.parent.mkdir(parents=True, exist_ok=True)
         doc.path.replace(trash)
-        s.store.publish(dict(type="wiki", path=path, deleted=True))
-        return dict(ok=True, path=path)
+        s.store.publish(dict(type="wiki", path=rel, deleted=True))
+        return dict(ok=True, path=rel)
 
 
 @router.get("/wiki/categories")
@@ -519,11 +557,14 @@ def update_categories(request: Request, body: Categories):
     with ws.transaction():
         current = get_categories(request)
         check(body.revision, current["revision"])
-        items = [dict(id=c.id if c.id is not None else uuid4().hex, name=c.name.strip()) for c in body.items]
+        items = [
+            dict(id=c.id.strip() if (c.id and c.id.strip()) else f"cat_{uuid4().hex[:8]}", name=c.name.strip())
+            for c in body.items
+        ]
         ids = {c["id"] for c in items}
         names = {c["name"] for c in items}
-        if "" in ids or "" in names or len(ids) != len(items) or len(names) != len(items):
-            raise Problem("分类编号和名称不能为空或重复")
+        if "" in ids or "jobs" in ids or "" in names or len(ids) != len(items) or len(names) != len(items):
+            raise Problem("分类编号和名称不能为空、保留名或重复")
         removed = {c["id"] for c in current["items"]} - ids
         if any(k not in removed or v not in ids | {""} for k, v in body.moves.items()):
             raise Problem("分类迁移目标无效")
