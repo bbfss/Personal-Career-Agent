@@ -191,6 +191,7 @@ class Link:
 class Connector:
     def __init__(self, app, state):
         self.app, self.state = app, state
+        self.remote_only = bool(getattr(state, "remote_only", False))
         self.access, self.fleet = state.access, state.fleet
         self.fleet.on_remove = self.removed
         self.loop = asyncio.get_running_loop()
@@ -502,7 +503,7 @@ class Connector:
         await self.register()
         await self.sync()
         seq, digest = self.fleet.head()
-        if seq == -1:
+        if seq == -1 and not self.remote_only:
             try:
                 await self.api("POST", LOG, self.entry("genesis", self.subject, ["read", "operate"]))
             except HTTPException as exc:
@@ -525,7 +526,7 @@ class Connector:
         ts = int(time.time())
         msg = f"{self.cloud['account_id']}:{self.access.device_id}:{ts}".encode()
         hints = []
-        if os.environ.get("PCA_BIND_HOST", "127.0.0.1") not in {"127.0.0.1", "::1", "localhost"}:
+        if not self.remote_only and os.environ.get("PCA_BIND_HOST", "127.0.0.1") not in {"127.0.0.1", "::1", "localhost"}:
             hints = [
                 {"kind": "lan", "url": f"http://{ip}:{os.environ.get('PORT', '8787')}"}
                 for ip in lan_addresses()
@@ -537,6 +538,7 @@ class Connector:
                 **self.subject,
                 name=self.access.name,
                 ts=ts,
+                capabilities=["remote_only"] if self.remote_only else [],
                 route_hints=hints,
                 sig=p.b64e(self.access.sign_protocol(p.DOMAIN_REGISTER + msg)),
             ),
@@ -759,6 +761,9 @@ class Connector:
         return retry, getattr(retry, method)(message)
 
     def incoming(self, hs, channel, transmit, shutdown=None):
+        if self.remote_only:
+            channel.close()
+            raise ValueError("Remote-only host does not accept inbound tunnels")
         if (
             self.cloud.get("access_token")
             and self.last_auth_sync > 0

@@ -102,14 +102,15 @@ jobs:
           MATRIX_JSON="$(node -e '
             const mode = process.argv[1];
             const all = [
-              { id: "mac", os: "macos-latest", args: "--mac dmg --arm64 --x64" },
-              { id: "win", os: "windows-latest", args: "--win nsis --x64" },
-              { id: "linux", os: "ubuntu-latest", args: "--linux AppImage deb --x64" },
+              { id: "mac-arm64", group: "mac", os: "macos-latest", args: "--mac dmg --arm64", uv_python: "3.13", py_rel: "bin/python3" },
+              { id: "mac-x64", group: "mac", os: "macos-15-intel", args: "--mac dmg --x64", uv_python: "3.13", py_rel: "bin/python3" },
+              { id: "win-x64", group: "win", os: "windows-latest", args: "--win nsis --x64", uv_python: "3.13", py_rel: "python.exe" },
+              { id: "linux-x64", group: "linux", os: "ubuntu-latest", args: "--linux AppImage deb --x64", uv_python: "3.13", py_rel: "bin/python3" },
             ];
             const wanted = mode === "all" ? ["mac", "win", "linux"]
               : mode === "mac+win" ? ["mac", "win"]
               : [mode];
-            console.log(JSON.stringify({ include: all.filter((x) => wanted.includes(x.id)) }));
+            console.log(JSON.stringify({ include: all.filter((x) => wanted.includes(x.group)) }));
           ' "$PLATFORMS")"
           echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
           echo "Release v$RAW_VERSION targets: $PLATFORMS"
@@ -138,6 +139,25 @@ jobs:
 
       - name: Install desktop dependencies
         run: npm --prefix desktop ci
+
+      - name: Setup uv (relocatable CPython bundler)
+        uses: astral-sh/setup-uv@v5
+
+      - name: Bundle relocatable Python runtime and whitelisted backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf desktop/stage
+          mkdir -p desktop/stage
+          uv python install "${{ matrix.uv_python }}" --install-dir desktop/stage/py-install
+          PY_SRC="$(find desktop/stage/py-install -maxdepth 2 -mindepth 1 -type d | head -n 1)"
+          mv "$PY_SRC" desktop/stage/python
+          rm -rf desktop/stage/py-install
+          PY_BIN="$PWD/desktop/stage/python/${{ matrix.py_rel }}"
+          uv pip install --python "$PY_BIN" --no-cache -r requirements.txt
+          "$PY_BIN" scripts/stage_desktop_backend.py --dest desktop/stage/backend
+          PYTHONPATH="$PWD/desktop/stage/backend" "$PY_BIN" -m core.host --mode remote --check
+          PYTHONPATH="$PWD/desktop/stage/backend" "$PY_BIN" -m core.host --mode agent --check
 
       - name: Build web & Electron main process
         run: npm --prefix desktop run build

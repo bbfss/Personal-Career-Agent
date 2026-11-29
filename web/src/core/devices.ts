@@ -1,12 +1,12 @@
 import type { CloudDevice } from "./cp-types";
 import { HttpTransport, type DeviceTransport } from "./tunnel/transport";
 import { createContext, useContext, useSyncExternalStore } from "react";
-import { createApiClient, installMock, isMock, localBase, type ApiClient } from "./api";
+import { createApiClient, installMock, isLocalHostTarget, isMock, localBase, localTokenHeaders, setManagedApiBase, type ApiClient } from "./api";
 import { createEventBus, type ConnState, type EventBus } from "./events";
 import { createDeviceAgentStore, createDeviceConvStore, resetMergedState, resetScope, type DeviceAgentStore, type DeviceConvStore } from "./store";
 import { createDeviceWorkspaceStore, type DeviceWorkspaceStore } from "./workspace";
 import { formatHref, GLOBAL_PAGES, parseHash } from "./routes";
-import { isControlOnly, platform } from "./platform";
+import { isControlOnly, platform, type CloseBehavior, type DesktopHostState, type DesktopRole } from "./platform";
 import type { ServerEvent } from "./types";
 
 export const LOCAL_DEVICE_ID = "local" as const;
@@ -84,7 +84,11 @@ async function call<T>(base: string, path: string, init: RequestInit = {}, timeo
       ...init,
       redirect: "error",
       signal: ctl?.signal,
-      headers: { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(init.headers as Record<string, string>) },
+      headers: {
+        ...(transport ? {} : localTokenHeaders(base)),
+        ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...(init.headers as Record<string, string>),
+      },
     });
     const data = await res.json().catch(() => null);
     if (!res.ok) throw new DeviceError(res.status, (data && typeof data.detail === "string" && data.detail) || `${res.status}`);
@@ -187,6 +191,8 @@ export interface DeviceConn {
   readonly status: DeviceStatus;
   readonly connState: ConnState;
   readonly enabled: boolean;
+  /** 桌面端处于仅远程遥控模式：本机后端只做账号代理，不作为客服服务端目标 */
+  readonly isRemoteOnly: boolean;
   /** 经本机后端的 /api/peers 代理连接（断线重试期间按首选线路判断）：本机重启时会一起断开 */
   readonly isProxyRoute: boolean;
   readonly client: ApiClient;
@@ -352,13 +358,15 @@ class Connection implements DeviceConn {
       generation: () => this.generation, supports: cap => !!this.info?.capabilities?.includes(cap), onUnauthorized: () => this.fail("unauthorized"), onMismatch: () => this.fail("mismatch"),
     });
     const gen = () => this.generation;
-    this.convs = createDeviceConvStore(this.client, this.events, gen);
-    this.agents = createDeviceAgentStore(this.client, this.events, () => void this.convs.load(), gen);
-    this.workspace = createDeviceWorkspaceStore(this.client, this.events, gen, () => this.info);
+    const active = () => this.enabled;
+    this.convs = createDeviceConvStore(this.client, this.events, gen, active);
+    this.agents = createDeviceAgentStore(this.client, this.events, () => void this.convs.load(), gen, active);
+    this.workspace = createDeviceWorkspaceStore(this.client, this.events, gen, () => this.info, active);
   }
   get identityKey() { return `${this.key}:${this.identityVersion}`; }
   get isLocal() { return this.key === LOCAL_DEVICE_ID; }
-  get enabled() { if (this.isLocal && isControlOnly()) return false; return this.saved?.enabled ?? true; }
+  get isRemoteOnly() { return this.isLocal && !!this.info?.capabilities?.includes("remote_only"); }
+  get enabled() { if (this.isLocal && (isControlOnly() || this.isRemoteOnly)) return false; return this.saved?.enabled ?? true; }
   get base() { return this.route?.url ?? this.saved?.url ?? localBase(); }
   private proxyRoute(route?:DeviceRoute) {return route?.kind==="connect"&&(route.url.startsWith("pca://")||route.url===localBase()+"/api/peers/"+encodeURIComponent(this.key));}
   get isProxyRoute() {
@@ -559,7 +567,7 @@ class Connection implements DeviceConn {
     this.fail(sawMismatch && !sawReachable ? "mismatch" : legacyLoopback && !sawReachable ? "unauthorized" : "offline");
   }
   async connect() {
-    if (this.retired || !this.enabled) return;
+    if (this.retired || (!this.isLocal && !this.enabled) || (this.isLocal && isControlOnly())) return;
     this.invalidate();
     this.route = undefined;
     const gen = this.generation;
@@ -572,6 +580,9 @@ class Connection implements DeviceConn {
       if (!route || gen !== this.generation) return;
       const params = new URLSearchParams();
       if (route.ticket) params.set("ticket", route.ticket);
+      if (!this.transport && isLocalHostTarget(this.base) && platform().localToken) {
+        params.set("local_token", platform().localToken!);
+      }
       const targetId = this.isLocal ? this.expectedId : this.key;
       if (targetId) params.set("target_device", targetId);
       if (this.cursor) params.set("since", this.cursor);
@@ -602,7 +613,13 @@ class Connection implements DeviceConn {
       });
       if (gen !== this.generation) { stream?.close(); return; }
       this.stream = stream;
-      if (this.connState !== "open") {
+      if (this.isRemoteOnly) {
+        this.convs.reset();
+        this.agents.reset();
+        this.workspace.reset();
+        resetScope();
+        changed();
+      } else if (this.connState !== "open") {
         void this.convs.load();
         void this.agents.refresh();
         void this.workspace.load();
@@ -625,7 +642,8 @@ class Connection implements DeviceConn {
           ? await call<EnvInfo>(this.base, "/api/env/info", { headers: this.authHeaders(proxyTok) })
           : await envInfo(this.base);
       if (gen !== this.generation) return;
-      if (info.device_id === this.info?.device_id) {
+      const sameRole = Boolean(info.capabilities?.includes("remote_only")) === Boolean(this.info?.capabilities?.includes("remote_only"));
+      if (info.device_id === this.info?.device_id && sameRole) {
         const token = this.token;
         const route = this.route ?? inferRoute(this.base);
         const scopes = token || route.kind === "connect" ? await this.sessionScopes(route, token ?? "", gen) : defaultScopes;
@@ -724,7 +742,77 @@ export function resetDevicesForTest() {
   installMock(null);
   devices = null; directory=[];
   resetMergedState();
+  resetDesktopHostState();
   changed();
+}
+
+// ---------------------------------------------------------------- 桌面端宿主角色与状态
+
+const NON_DESKTOP_SNAPSHOT: { state: DesktopHostState | null; loaded: boolean } = { state: null, loaded: true };
+let desktopSnapshot: { state: DesktopHostState | null; loaded: boolean } = { state: null, loaded: false };
+let desktopSubbed = false;
+let stopDesktopSub: (() => void) | undefined;
+const desktopListeners = new Set<() => void>();
+function emitDesktop(next: { state: DesktopHostState | null; loaded: boolean }) {
+  desktopSnapshot = next;
+  desktopListeners.forEach((fn) => fn());
+}
+function applyDesktopState(next: DesktopHostState) {
+  const prev = desktopSnapshot.state;
+  if (next.managed && next.apiBase) setManagedApiBase(next.apiBase);
+  emitDesktop({ state: next, loaded: true });
+  const roleOrBaseChanged = !!prev && (prev.activeRole !== next.activeRole || prev.apiBase !== next.apiBase);
+  const becameReady = !!prev && (prev.hostStatus === "switching" || prev.hostStatus === "starting") && next.hostStatus === "ready";
+  if (running && (roleOrBaseChanged || becameReady) && next.hostStatus === "ready") {
+    void retryDevice("local");
+  }
+}
+function ensureDesktopHostInit() {
+  if (desktopSubbed) return;
+  const p = platform();
+  if (!p.isDesktop || !p.getDesktopState) {
+    desktopSubbed = true;
+    return;
+  }
+  desktopSubbed = true;
+  stopDesktopSub = p.onDesktopState?.((st) => applyDesktopState(st));
+  void p.getDesktopState().then(
+    (st) => applyDesktopState(st),
+    () => emitDesktop({ state: desktopSnapshot.state, loaded: true }),
+  );
+}
+function resetDesktopHostState() {
+  stopDesktopSub?.();
+  stopDesktopSub = undefined;
+  desktopSubbed = false;
+  setManagedApiBase("");
+  desktopSnapshot = { state: null, loaded: false };
+}
+export function subscribeDesktopHost(fn: () => void) {
+  ensureDesktopHostInit();
+  desktopListeners.add(fn);
+  return () => void desktopListeners.delete(fn);
+}
+export function getDesktopHostSnapshot() {
+  const p = platform();
+  if (!p.isDesktop || !p.getDesktopState) return NON_DESKTOP_SNAPSHOT;
+  return desktopSnapshot;
+}
+export const useDesktopHostState = () => useSyncExternalStore(subscribeDesktopHost, getDesktopHostSnapshot);
+export async function setDesktopRole(role: DesktopRole): Promise<DesktopHostState> {
+  const fn = platform().setRole;
+  if (!fn) throw new Error("当前环境不支持切换本机角色");
+  const next = await fn(role);
+  applyDesktopState(next);
+  if (running) await retryDevice("local");
+  return next;
+}
+export async function setDesktopCloseBehavior(behavior: CloseBehavior): Promise<DesktopHostState> {
+  const fn = platform().setCloseBehavior;
+  if (!fn) throw new Error("当前环境不支持修改关闭行为");
+  const next = await fn(behavior);
+  applyDesktopState(next);
+  return next;
 }
 export async function addDevice(url: string, code: string, opts: { localId?: string; label: string }) {
   if (isMock()) throw new DeviceError(0, "演示模式无法配对设备");

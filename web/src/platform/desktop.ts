@@ -1,5 +1,5 @@
-// Electron 桌面端：仅当 preload 注入了 window.pcaDesktop 时启用通知、角标、下载与通知跳转；浏览器里不生效
-import type { Platform, Ref } from "../core";
+// Electron 桌面端：仅当 preload 注入了 window.pcaDesktop 时启用桌面宿主托管、通知、角标、下载与通知跳转；浏览器里不生效
+import type { CloseBehavior, DesktopHostState, DesktopRole, Platform, Ref } from "../core";
 
 /** 与 desktop/preload.ts 暴露的 API 保持一致 */
 export interface PcaDesktop {
@@ -7,10 +7,20 @@ export interface PcaDesktop {
   defaultApiBase: string;
   /** 安装包版本（app.getVersion()） */
   appVersion: string;
+  localToken?: string;
+  managedHost?: boolean;
   notify(title: string, body: string, contactId?: string, device?: string): void;
   setBadge(count: number): void;
   download(url: string, filename?: string): void;
   onOpenConversation(cb: (target: string | Ref) => void): () => void;
+  getDesktopState?(): Promise<DesktopHostState>;
+  setRole?(role: DesktopRole): Promise<DesktopHostState>;
+  setCloseBehavior?(behavior: CloseBehavior): Promise<DesktopHostState>;
+  respondClosePrompt?(action: "minimize" | "quit" | "cancel", remember: boolean): void;
+  ackClosePrompt?(): void;
+  adoptLegacyData?(): Promise<{ ok: boolean; path?: string; error?: string }>;
+  onDesktopState?(cb: (state: DesktopHostState) => void): () => void;
+  onClosePrompt?(cb: () => void): () => void;
 }
 
 declare global {
@@ -28,13 +38,23 @@ export function withDesktop(base: Platform): Platform {
   if (!d) return base;
   return {
     ...base,
-    defaultApiBase: base.defaultApiBase || d.defaultApiBase,
+    defaultApiBase: d.managedHost ? (d.defaultApiBase || base.defaultApiBase) : (base.defaultApiBase || d.defaultApiBase),
     notify: (n) => d.notify(n.title, n.body, n.target?.id ?? n.contactId, n.target?.device),
     setBadge: (c) => d.setBadge(c),
     download: (url, name) => d.download(new URL(url, window.location.href).href, name),
     onOpenConversation: (cb) => d.onOpenConversation(cb),
     isDesktop: true,
     appVersion: d.appVersion,
+    localToken: d.localToken,
+    managedHost: !!d.managedHost,
+    getDesktopState: d.getDesktopState ? () => d.getDesktopState!() : undefined,
+    setRole: d.setRole ? (role) => d.setRole!(role) : undefined,
+    setCloseBehavior: d.setCloseBehavior ? (behavior) => d.setCloseBehavior!(behavior) : undefined,
+    respondClosePrompt: d.respondClosePrompt ? (action, remember) => d.respondClosePrompt!(action, remember) : undefined,
+    ackClosePrompt: d.ackClosePrompt ? () => d.ackClosePrompt!() : undefined,
+    adoptLegacyData: d.adoptLegacyData ? () => d.adoptLegacyData!() : undefined,
+    onDesktopState: d.onDesktopState ? (cb) => d.onDesktopState!(cb) : undefined,
+    onClosePrompt: d.onClosePrompt ? (cb) => d.onClosePrompt!(cb) : undefined,
     // 加载的是安装包内的静态网页，没有可比较的服务器构建
     buildId: undefined,
     fetchBuildInfo: undefined,

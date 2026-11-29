@@ -21,7 +21,7 @@ import {
   type ProvidersResponse,
   type DeviceCodeLookup,
 } from "./cp-types";
-import { localBase } from "./api";
+import { localBase, localTokenHeaders } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory, syncEndpointNames } from "./devices";
 import { resetScope } from "./store";
 import { platform, isControlOnly, setControlOnly } from "./platform";
@@ -124,7 +124,9 @@ function endpoint(path: string) {
 async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   if (mock) return (await mock(method, path, body)) as T;
   const hostTok = desktop() && !runtime.desktopBase ? getHostConn().token : null;
-  const reqHeaders: Record<string, string> = {};
+  const reqHeaders: Record<string, string> = desktop()
+    ? { ...localTokenHeaders(runtime.desktopBase ?? localBase()) }
+    : {};
   if (body !== undefined) reqHeaders["content-type"] = "application/json";
   if (hostTok) reqHeaders.authorization = "Bearer " + hostTok;
   const res = await fetch(endpoint(path), {

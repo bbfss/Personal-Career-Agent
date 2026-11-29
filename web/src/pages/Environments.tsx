@@ -8,7 +8,8 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   addDevice, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, pairingLink, parsePairing, platform,
-  refreshDirectory, renameEndpoint, retryDevice, revokeLanGuest, revokeMember, setDeviceEnabled, setScope, useClient, useDeviceConn, useDevices, watchDevices,
+  refreshDirectory, renameEndpoint, retryDevice, revokeLanGuest, revokeMember, setDesktopRole, setDeviceEnabled, setScope, useClient, useDesktopHostState,
+  useDeviceConn, useDevices, watchDevices,
   type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind, type SavedDevice,
 } from "../core";
 import type { CloudDevice, CloudEndpoint, EnrollRequest } from "../core/cp-types";
@@ -819,10 +820,75 @@ function FleetMap({ client, rows, selected, onSelect }: {
 
 const VIEW_KEY = "environments-view";
 
+function DesktopRoleCard({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolean }) {
+  const { state } = useDesktopHostState();
+  const [busy, setBusy] = useState(false);
+  if (!platform().isDesktop || !platform().setRole) return null;
+  const isAgent = state ? state.activeRole === "agent" : true;
+  const switching = busy || state?.hostStatus === "switching" || state?.hostStatus === "starting";
+
+  const toggle = async (nextAgent: boolean) => {
+    if (switching) return;
+    if (nextAgent && hasOtherOnlineServer) {
+      if (
+        !window.confirm(
+          "账号下已有其他在线客服服务端。\n开启后本机将独立运行客服 Agent（数据与远端分开），请避免在两台设备上同时登录同一外部渠道账号。确认开启？",
+        )
+      ) {
+        return;
+      }
+    } else if (!nextAgent) {
+      if (
+        !window.confirm(
+          "关闭后将停止本机客服服务端，本地资料与配置会保留在磁盘上，可随时重新开启。确认切换为仅远程遥控？",
+        )
+      ) {
+        return;
+      }
+    }
+    setBusy(true);
+    try {
+      await setDesktopRole(nextAgent ? "agent" : "remote");
+      toast(nextAgent ? "已开启本机客服服务端" : "已切换为仅远程遥控", "ok");
+      void refreshDirectory().catch(() => {});
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const desc = switching ? (
+    "正在切换本机角色…"
+  ) : state?.hostStatus === "error" && state.error ? (
+    <span className="text-danger">{state.error}</span>
+  ) : isAgent ? (
+    "客服 Agent 正在本机运行"
+  ) : (
+    "远程遥控同账号其他设备上的客服服务端"
+  );
+
+  return (
+    <SettingsSection title="本机角色">
+      <SettingsRow
+        title="在这台电脑运行客服服务端"
+        description={desc}
+        control={
+          <>
+            {switching && <Spinner className="h-3.5 w-3.5" />}
+            <Switch checked={isAgent} disabled={switching} onChange={(v) => void toggle(v)} label="在这台电脑运行客服服务端" />
+          </>
+        }
+      />
+    </SettingsSection>
+  );
+}
+
 export default function Environments({ routeId }: { routeId?: string }) {
   const { local, devices, statuses } = useDevices();
   const st = useEnrollState();
   const controlOnly = isControlOnly();
+  const localIsServer = !controlOnly && !local.isRemoteOnly;
   const [adding, setAdding] = useState(routeId === "add");
   const [lan, setLan] = useState(routeId === "lan");
   useEffect(() => {
@@ -849,6 +915,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const others = devices.filter((d) => d.id !== info?.device_id);
   const statusOf = (d: SavedDevice) => statuses[d.id] ?? cloudStatus(cloudById.get(d.id));
   const anyRemote = others.some((d) => d.enabled);
+  const hasOtherOnlineServer = others.some((d) => d.enabled && statusOf(d)?.phase === "online");
   const pending = st.incoming;
   const row = (d: SavedDevice) => {
     const status = statusOf(d);
@@ -868,7 +935,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
   };
   const localStatus = statuses.local;
   const localErr = localStatus?.phase === "unauthorized" || localStatus?.phase === "mismatch";
-  const localRow = controlOnly ? null : (
+  const localRow = !localIsServer ? null : (
     <EnvironmentRow icon={<Laptop />} dot={statusDotOf(true, localStatus)}
       label={<InlineEndpointName endpoint={localEndpoint} fallbackName={local.name} canEdit={!!localEndpoint} />}
       subtitle={localErr
@@ -878,7 +945,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
     </EnvironmentRow>
   );
   const mapRows: MapRow[] = [
-    ...(controlOnly ? [] : [{
+    ...(!localIsServer ? [] : [{
       id: "local", name: local.name, icon: <Laptop />, wire: wireState(true, localStatus), dot: statusDotOf(true, localStatus), pill: "本机",
       sub: localStatus?.phase === "online" ? "本机" : PHASE_TEXT[localStatus?.phase ?? "connecting"], bad: localErr,
       dashed: localStatus?.phase === "offline",
@@ -896,6 +963,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const selectedRequest = selected?.startsWith("req:") ? pending.filter((r) => "req:" + r.id === selected) : [];
   return (
     <Page title="环境">
+      <DesktopRoleCard hasOtherOnlineServer={hasOtherOnlineServer} />
       <AccountCard />
       {!controlOnly && <EnrollWait />}
       <SettingsSection title="环境"
@@ -916,8 +984,11 @@ export default function Environments({ routeId }: { routeId?: string }) {
             {others.map(row)}
             <PendingRows requests={pending} />
             {others.length === 0 && pending.length === 0 && (
-              <SettingsRow title="还没有其他设备" description="添加一台设备后，可以在这里查看和操作它的会话。"
-                control={<button className="btn-outline" onClick={() => setAdding(true)}><Plus className="h-4 w-4" />添加环境</button>} />
+              <SettingsRow
+                title={localIsServer ? "还没有其他设备" : "还没有可连接的客服服务端"}
+                description={localIsServer ? "添加一台设备后，可以在这里查看和操作它的会话。" : "可在上方开启本机客服服务端，或添加其他设备。"}
+                control={<button className="btn-outline" onClick={() => setAdding(true)}><Plus className="h-4 w-4" />添加环境</button>}
+              />
             )}
           </>
         )}
@@ -1056,18 +1127,24 @@ export function Sharing() {
       <DeviceScopeSelect page="sharing" />
     </div>
   );
+  const hideLocalLan = !!conn?.isLocal && (isControlOnly() || conn.isRemoteOnly);
+  if (hideLocalLan) {
+    return (
+      <Page title="共享与访问">
+        <FleetSection />
+      </Page>
+    );
+  }
   if (!conn || !online) {
     return (
       <Page title="共享与访问">
         <FleetSection />
-        {!(isControlOnly() && conn?.isLocal) && (
-          <SettingsSection title="临时局域网配对" headerAction={header}>
-            {phase === "connecting"
-              ? <SettingsRow title={<Spinner />} />
-              : <SettingsRow title={conn ? `${conn.name} 未连接` : "未找到该设备"} description={phase ? PHASE_TEXT[phase] : undefined}
-                control={conn?.enabled && <button className="btn-outline" onClick={() => void retryDevice(conn.key)}><RefreshCw className="h-4 w-4" />重试</button>} />}
-          </SettingsSection>
-        )}
+        <SettingsSection title="临时局域网配对" headerAction={header}>
+          {phase === "connecting"
+            ? <SettingsRow title={<Spinner />} />
+            : <SettingsRow title={conn ? `${conn.name} 未连接` : "未找到该设备"} description={phase ? PHASE_TEXT[phase] : undefined}
+              control={conn?.enabled && <button className="btn-outline" onClick={() => void retryDevice(conn.key)}><RefreshCw className="h-4 w-4" />重试</button>} />}
+        </SettingsSection>
       </Page>
     );
   }

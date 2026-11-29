@@ -11,6 +11,7 @@
     "dev": "concurrently -k -n web,electron -c blue,green \"npm --prefix ../web run dev -- --host localhost --port 5173 --strictPort\" \"npm run dev:electron\"",
     "dev:electron": "tsc -p . && wait-on http-get://localhost:5173 && electron . --dev",
     "build:web": "npm --prefix ../web run build",
+    "stage:backend": "python3 ../scripts/stage_desktop_backend.py --dest stage/backend",
     "build": "npm run build:web && tsc -p .",
     "start": "npm run build && electron .",
     "pack": "npm run build && electron-builder --dir",
@@ -39,6 +40,8 @@
     "files": ["dist/**/*", "package.json"],
     "extraResources": [
       { "from": "../web/dist", "to": "web", "filter": ["**/*"] },
+      { "from": "stage/backend", "to": "backend", "filter": ["**/*"] },
+      { "from": "stage/python", "to": "python", "filter": ["**/*"] },
       { "from": "build/icon.png", "to": "icon.png" },
       { "from": "build/tray.png", "to": "tray.png" },
       { "from": "build/tray@2x.png", "to": "tray@2x.png" }
