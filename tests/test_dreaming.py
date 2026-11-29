@@ -950,6 +950,8 @@ def test_wiki_boss_alerts_and_accept_all_skipping(client):
     pid = S.staff.get("xiaoqi")["persona_id"]
     onboarding_path = S.ws.wiki_dir / "入职流程.md"
     faq_path = S.ws.wiki_dir / "骑手招聘FAQ.md"
+    wiki_events = []
+    S.store.subscribe(lambda event: wiki_events.append(event) if event["type"] == "wiki" else None)
     orig_onboarding = onboarding_path.read_text(encoding="utf-8")
     orig_faq = faq_path.read_text(encoding="utf-8")
 
@@ -1040,6 +1042,7 @@ def test_wiki_boss_alerts_and_accept_all_skipping(client):
     # 撤回非敏感 wiki_fact → 恢复原文档
     assert client.post(f"/api/dream/proposals/{ok_wiki_alert['proposal_id']}/revert").status_code == 200
     assert onboarding_path.read_text(encoding="utf-8") == orig_onboarding
+    assert [e["path"] for e in wiki_events] == [onboarding_path.name] * 2
 
     # 单独接受涉钱敏感 wiki_fact 与 G8 告警 → 仅人工确认（applied_ref="manual"），绝不改涉钱数字或源码
     acc_money = client.post(f"/api/dream/proposals/{money_alert['proposal_id']}/accept").json()
@@ -1257,3 +1260,16 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
     assert len(res_part["failed"]) == 1
     assert res_part["failed"][0]["target"] == "skill_sop"
 
+
+
+def test_dream_ignores_old_tool_results_for_private_document(client):
+    s = client.state
+    path = s.ws.wiki_dir / "internal.md"
+    path.write_text("---\nagent_access: false\n---\n内部专用值")
+    _seed_annotation(
+        s.store, s.ws, contact_id="private-source", comment="请修正口径",
+        tool_trace=[dict(name="search_wiki", result=[dict(path="internal.md", snippet="内部专用值")])],
+    )
+    run = dreaming.run_dream(s.store, s.ws, "xiaoqi", llm_fn=lambda _: pytest.fail("内部文档进入归因模型"))
+    assert run["counts"]["proposals"] == 0
+    assert run["counts"]["unattributable"] == 1

@@ -26,6 +26,7 @@ END = "2026-12-03T12:00:00+08:00"
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("PCA_DEMO_PRESET", "rider")
     monkeypatch.setenv("PCA_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("PCA_DB", str(tmp_path / "data" / "console.db"))
     for name in ("PCA_SECRETS", "PCA_OAUTH_REDIRECT_URI", "AMAP_KEY"):
@@ -60,7 +61,7 @@ def run_tool(client, name, **arguments):
 def test_example_plugins_and_visibility(client, workspace):
     catalog = plugins(client)
     assert set(catalog) == {
-        "knowledge", "riders", "messaging", "handoff", "amap", "google-calendar", "gmail", "outlook",
+        "knowledge", "riders", "customers", "messaging", "handoff", "amap", "google-calendar", "gmail", "outlook",
         "feishu", "dingtalk", "wecom", "web-channel", "qq-channel", "wechat-channel",
     }
     assert {p: catalog[p]["status"] for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")} == {

@@ -26,6 +26,7 @@ REMOTE = ("192.0.2.1", 50000)
 
 @pytest.fixture
 def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("PCA_DEMO_PRESET", "rider")
     monkeypatch.setenv("PCA_WORKSPACE", str(tmp_path / "workspace"))
     monkeypatch.setenv("PCA_DB", str(tmp_path / "console.db"))
     monkeypatch.setenv("PCA_DEVICE_DIR", str(tmp_path / "device"))
@@ -124,11 +125,16 @@ def test_env_access_and_workspace(clients, monkeypatch):
     assert info["access"] == "open"
     assert info["lan_pairing"] is True
     assert info["workspace_name"] == "骑手招聘"
-    monkeypatch.setenv("PCA_WORKSPACE_NAME", "上海")
+    config = local.get("/api/workspace").json()
+    assert local.patch("/api/workspace", json={"revision": config["revision"], "name": "上海"}).status_code == 200
     remote_res = remote.get("/api/env/info")
     assert remote_res.headers["cache-control"] == "no-store"
     info = remote_res.json()
-    assert info["workspace_name"] == "上海"
+    assert info["workspace_name"] is None
+    session = pair(remote, pairing(local, "read")).json()
+    assert remote.get("/api/env/info", headers=bearer(session)).json()["workspace_name"] == "上海"
+    assert remote.get("/api/workspace", headers=bearer(session)).status_code == 200
+    assert remote.patch("/api/workspace", headers=bearer(session), json={}).status_code == 403
     assert info["access"] == "token-required"
     for header in ({"Authorization": ""}, {"Origin": "https://other.example"}, {"Forwarded": "for=localhost"}):
         assert local.get("/api/env/info", headers=header).json()["access"] == "token-required"
