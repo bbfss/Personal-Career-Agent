@@ -29,6 +29,13 @@ export function createControlPlaneApp(deps: Deps = {}) {
     c.set('db', resolvedDeps.db ?? d1Db(c.env.DB))
     c.set('deps', resolvedDeps)
     c.set('now', resolvedDeps.now?.() ?? Math.floor(Date.now() / 1000))
+    const reqUrl = new URL(c.req.url)
+    if (
+      reqUrl.hostname === 'careeragent.bbfss.net' &&
+      !c.req.path.startsWith('/api/') &&
+      (c.req.method === 'GET' || c.req.method === 'HEAD')
+    )
+      return c.redirect(issuer + reqUrl.pathname + reqUrl.search, 301)
     if (c.env?.ASSETS && !c.req.path.startsWith('/api/'))
       return hostedAssets(c, c.env.ASSETS)
     const origin = c.req.header('Origin')

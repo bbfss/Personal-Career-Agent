@@ -6,7 +6,8 @@ import { createReadStream, existsSync, statSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 
-const APP_NAME = "骑手招聘客服";
+const LEGACY_APP_NAME = "骑手招聘客服";
+const APP_NAME = "ServiceAgent";
 const DEV = !app.isPackaged && process.argv.includes("--dev");
 const DEV_URL = process.env.PCA_DEV_URL || "http://localhost:5173";
 const PORT = Number(process.env.PCA_DESKTOP_PORT) || 47821;
@@ -21,7 +22,13 @@ let unread = 0;
 
 // ---------------------------------------------------------------- 单实例
 
+// 改名为 ServiceAgent 时保留旧版 userData 目录，避免老用户丢失已保存的服务器连接与登录态。
+const legacyUserData = path.join(app.getPath("appData"), LEGACY_APP_NAME);
+const nextUserData = path.join(app.getPath("appData"), APP_NAME);
 app.setName(APP_NAME);
+if (existsSync(legacyUserData) && !existsSync(nextUserData)) {
+  app.setPath("userData", legacyUserData);
+}
 if (process.platform === "win32") app.setAppUserModelId("com.pca.rider-console");
 
 if (!app.requestSingleInstanceLock()) {

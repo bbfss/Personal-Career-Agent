@@ -45,7 +45,7 @@ from .mux import MuxConnection
 from .securechannel import InitiatorHandshake, ResponderHandshake
 
 router = APIRouter()
-DEFAULT_CP = "https://careeragent.bbfss.net"
+DEFAULT_CP = "https://serviceagent.bbfss.net"
 REQUESTS = "/api/cp/fleet/requests"
 LOG = "/api/cp/fleet/log"
 METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]

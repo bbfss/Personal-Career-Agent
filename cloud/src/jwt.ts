@@ -20,7 +20,7 @@ export async function proofBytes(pub: string, sig: string, msg: Uint8Array) {
     return false
   }
 }
-export const issuer = 'https://careeragent.bbfss.net'
+export const issuer = 'https://serviceagent.bbfss.net'
 const audience = 'pca-control-plane'
 export function publicJwk(jwk: JsonWebKey) {
   return { kty: 'OKP', crv: 'Ed25519', x: jwk.x, alg: 'EdDSA', use: 'sig', kid: jwk.x }

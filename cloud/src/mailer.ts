@@ -18,7 +18,7 @@ export class ResendMailer implements Mailer {
     private from: string,
   ) {}
   async send(email: string, code: string) {
-    return this.sendAlert(email, 'Career Agent verification code', 'Your verification code is ' + code + '. It expires in five minutes.')
+    return this.sendAlert(email, 'ServiceAgent verification code', 'Your verification code is ' + code + '. It expires in five minutes.')
   }
   async sendAlert(email: string, subject: string, text: string) {
     const response = await fetch('https://api.resend.com/emails', {

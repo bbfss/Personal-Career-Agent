@@ -687,3 +687,10 @@ it('returns only live pending grant details and limits lookups by account and IP
   const { access_token } = await (await f.call('/api/auth/device/token', { device_code, sig })).json<{ access_token: string }>()
   expect((await f.call(path, undefined, '', 'GET', access_token)).status).toBe(403)
 })
+
+it('redirects legacy careeragent.bbfss.net browser pages to serviceagent.bbfss.net', async () => {
+  const f = fixture()
+  const r = await f.app.request('https://careeragent.bbfss.net/?user_code=ABCD-EFGH', { method: 'GET' }, f.env)
+  expect(r.status).toBe(301)
+  expect(r.headers.get('location')).toBe('https://serviceagent.bbfss.net/?user_code=ABCD-EFGH')
+})

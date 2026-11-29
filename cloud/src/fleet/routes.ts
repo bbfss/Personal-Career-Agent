@@ -294,7 +294,7 @@ async function sendAutoAlert(c: Ctx, account: string, id: string, now: number) {
   const place = [loc?.country, loc?.region, loc?.city].filter(Boolean).join(' / ') || '位置未知'
   await mailer.sendAlert(
     row.alert_email,
-    'Career Agent 新设备已自动登录',
+    'ServiceAgent 新设备已自动登录',
     `设备：${row.name}（${row.platform}）\n大概位置：${place}\nUTC 时间：${new Date(now * 1000).toISOString()}\n如非本人操作请前往设置 › 账号移除该设备`,
   )
 }

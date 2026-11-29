@@ -454,7 +454,7 @@ def create_app() -> FastAPI:
                 await run_in_threadpool(S.channels.close)
             await run_in_threadpool(S.plugins.close)
 
-    app = FastAPI(title="骑手招聘客服控制台", lifespan=lifespan)
+    app = FastAPI(title="ServiceAgent", lifespan=lifespan)
     app.include_router(management.router)
 
     @app.exception_handler(HTTPException)
