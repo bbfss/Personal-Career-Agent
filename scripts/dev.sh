@@ -60,4 +60,4 @@ if [ "$MODE" = build ]; then
 fi
 
 echo "控制台：http://$HOST:$PORT"
-exec "$PY" -m uvicorn core.server:app --host "$HOST" --port "$PORT"
+exec "$PY" -m uvicorn core.server:app --host "$HOST" --port "$PORT" --timeout-graceful-shutdown 10
