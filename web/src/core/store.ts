@@ -3,9 +3,12 @@ import { errText, type ApiClient } from "./api";
 import type { EventBus } from "./events";
 import { getConnections, subscribeDevices, useDeviceConn, makeRef, refKey, type DeviceKey, type DevicePlatform, type Ref } from "./devices";
 import { previewText } from "./format";
+import { companyName } from "./workspace";
 import type { AgentSummary, ConversationItem, ConvStatus, Health, ServerEvent } from "./types";
 
 export type Tab = ConvStatus | "all";
+/** 全局范围：「全部」或某一台设备（一台设备对应一家公司的工作区） */
+export type Scope = DeviceKey | "all";
 interface ConvData {
   convs: ConversationItem[] | null;
   matchedIds: Set<string> | null;
@@ -27,27 +30,37 @@ export interface ScopedAgent extends AgentSummary {
   refKey: string;
 }
 export interface MergedConvState {
+  /** 全部已启用设备的会话，供系统提醒和角标使用 */
   convs: ScopedConversation[] | null;
+  /** 当前范围内的会话，界面一律用它 */
+  scoped: ScopedConversation[] | null;
   byDevice: Record<DeviceKey, ConvData>;
   q: string;
   tab: Tab;
-  deviceFilter: DeviceKey | "all";
+  scope: Scope;
+  /** 打开设备级页面时使用的设备：单台范围即该设备，「全部」时为最近访问的设备 */
+  device: DeviceKey;
+  /** 当前范围内的加载错误 */
   error: string | null;
   matchedIds: Set<string> | null;
 }
-let q = "", tab: Tab = "all", deviceFilter: DeviceKey | "all" = "all";
+let q = "", tab: Tab = "all";
+let scopeChoice: Scope | null = null; // 手动选择；null 为自动
+let currentDevice: DeviceKey = "local"; // 最近访问的设备
 const listeners = new Set<() => void>();
 let revision = 0;
 function changed() {
   revision++;
   listeners.forEach(fn => fn());
 }
+/** workspace.ts 的缓存变化也走同一条通知：自动范围取决于工作区名称 */
+export const notifyStores = () => changed();
 export function subscribeConvs(fn: () => void) {
   listeners.add(fn);
   const off = subscribeDevices(fn);
   return () => { listeners.delete(fn); off(); };
 }
-/** 转人工事件里的骑手 id：顶层 contact_id，旧格式回退到 handoff.contact_id */
+/** 转人工事件里的客户 id：顶层 contact_id，旧格式回退到 handoff.contact_id */
 export const handoffContact = (e: Extract<ServerEvent, { type: "handoff" }>): string | undefined =>
   e.contact_id ?? e.handoff?.contact_id;
 
@@ -102,6 +115,11 @@ export function createDeviceConvStore(api: ApiClient, events: EventBus, getGener
   const offReconnect = events.onReconnect(() => void load());
   const offEvent = events.onEvent((e) => {
     if (e.type === "message" && e.message.kind === "event") return;
+    // 改名或删除阶段选项会批量改写客户的阶段，列表里的阶段要重新读取
+    if (e.type === "client_schema") {
+      eventRevision++;
+      return reloadSoon();
+    }
     if (e.type !== "message" && e.type !== "contact" && e.type !== "conversation" && e.type !== "handoff" && e.type !== "draft") return;
     eventRevision++;
     if (state.q) reloadSoon();
@@ -222,17 +240,38 @@ export function createDeviceAgentStore(client: ApiClient, events: EventBus, onAg
 }
 export interface DeviceAgentStore extends ReturnType<typeof createDeviceAgentStore> {}
 
+export interface ScopeCandidate { key: DeviceKey; online: boolean; /** 已有数据在合并列表里 */ loaded: boolean; name: string }
+/** 自动范围：工作区都已命名且名称相同时看全部，否则只看一家（当前设备，其次第一台在线设备） */
+export function defaultScope(candidates: readonly ScopeCandidate[], current: DeviceKey): Scope {
+  // 短暂离线的设备仍有数据在列表里，一并参与判断，避免把两家公司混在一起
+  const active = candidates.filter((c) => c.online || c.loaded);
+  if (!active.length) return (candidates.find((c) => c.key === current) ?? candidates[0])?.key ?? "all";
+  if (active.length > 1 && active[0].name && active.every((c) => c.name === active[0].name)) return "all";
+  return (active.find((c) => c.key === current) ?? active.find((c) => c.online) ?? active[0]).key;
+}
+
 function mergedSnapshot() {
   const byDevice: MergedConvState["byDevice"] = Object.create(null);
   const conversations: ScopedConversation[] = [];
   const agents: ScopedAgent[] = [];
-  let loaded = false, error: string | null = null;
-  for (const c of getConnections()) {
-    if (!c.enabled) continue;
+  const enabled = getConnections().filter((c) => c.enabled);
+  const scope = scopeChoice && (scopeChoice === "all" || enabled.some((c) => c.key === scopeChoice))
+    ? scopeChoice
+    : defaultScope(enabled.map((c) => ({
+      key: c.key, online: c.status.phase === "online", name: companyName(c),
+      loaded: c.convs.convs !== null || c.workspace.state.workspace.data !== null,
+    })), currentDevice);
+  const device = scope !== "all" ? scope : enabled.some((c) => c.key === currentDevice) ? currentDevice : enabled[0]?.key ?? "local";
+  const inScope = (key: DeviceKey) => scope === "all" || scope === key;
+  let loaded = false, scopeLoaded = false, error: string | null = null;
+  for (const c of enabled) {
     const { convs, matchedIds, error: deviceError } = c.convs;
     byDevice[c.key] = { convs, matchedIds, error: deviceError };
-    error ??= deviceError;
     loaded ||= convs !== null;
+    if (inScope(c.key)) {
+      error ??= deviceError;
+      scopeLoaded ||= convs !== null;
+    }
     const scoped = (id: string) => {
       const ref = makeRef(c.key, id);
       return { device: c.key, deviceName: c.name, devicePlatform: c.platform, ref, refKey: refKey(ref) };
@@ -241,8 +280,12 @@ function mergedSnapshot() {
     for (const agent of c.agents.agents ?? []) agents.push({ ...agent, ...scoped(agent.id) });
   }
   conversations.sort((a, b) => b.updated_at - a.updated_at);
-  const state: MergedConvState = { q, tab, deviceFilter, convs: loaded ? conversations : null, error, byDevice, matchedIds: byDevice.local?.matchedIds ?? null };
-  return { state, agents };
+  const state: MergedConvState = {
+    q, tab, scope, device, error, byDevice, matchedIds: byDevice.local?.matchedIds ?? null,
+    convs: loaded ? conversations : null,
+    scoped: scopeLoaded ? conversations.filter((c) => inScope(c.device)) : null,
+  };
+  return { state, agents, scopedAgents: agents.filter((a) => inScope(a.device)) };
 }
 let cache: ReturnType<typeof mergedSnapshot> | undefined;
 let previousConnections: ReturnType<typeof getConnections>, previousRevision = -1;
@@ -259,6 +302,7 @@ export const getConvState = () => snapshot().state;
 export const useMergedConvs = () => useSyncExternalStore(subscribeConvs, getConvState);
 export function useConvStore<T>(sel: (s: MergedConvState) => T): T { return sel(useMergedConvs()); }
 export const useAllAgents = () => useSyncExternalStore(subscribeConvs, () => snapshot().agents);
+export const useScopedAgents = () => useSyncExternalStore(subscribeConvs, () => snapshot().scopedAgents);
 const emptyAgents = { agents: undefined, error: "", refresh: async () => {} };
 export function useDeviceAgents(device?: DeviceKey) {
   const conn = useDeviceConn(device);
@@ -267,7 +311,30 @@ export function useDeviceAgents(device?: DeviceKey) {
   return { agents, error, refresh };
 }
 export function setTab(value: Tab) { tab = value; changed(); }
-export function setDeviceFilter(value: DeviceKey | "all") { deviceFilter = value; changed(); }
+/** 手动切换范围 */
+export function setScope(value: Scope) {
+  scopeChoice = value;
+  if (value !== "all") currentDevice = value;
+  changed();
+}
+/**
+ * 打开某台设备的页面：记为当前设备；正在看单家公司时范围跟着切换，「全部」保持不变。
+ * explicit 表示地址明确指向该设备（带设备前缀、具体条目或设备级页面），自动范围也要跟过去，即使设备离线。
+ */
+export function followDevice(device: DeviceKey, explicit: boolean) {
+  const { scope } = snapshot().state;
+  const follow = scope !== "all" && scope !== device && (explicit || scopeChoice !== null);
+  if (device === currentDevice && !follow) return;
+  currentDevice = device;
+  if (follow) scopeChoice = device;
+  changed();
+}
+/** 账号切换或设备身份变化：回到自动范围 */
+export function resetScope() {
+  scopeChoice = null;
+  currentDevice = "local";
+  changed();
+}
 export const getQuery = () => q;
 export function setQuery(value: string) {
   q = value;
@@ -305,6 +372,5 @@ export function useDeviceHealth(device?: DeviceKey): HealthState {
 export function resetMergedState() {
   q = "";
   tab = "all";
-  deviceFilter = "all";
-  changed();
+  resetScope();
 }

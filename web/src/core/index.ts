@@ -4,6 +4,7 @@ export * from "./platform";
 export * from "./api";
 export * from "./events";
 export * from "./store";
+export * from "./workspace";
 export * from "./contact";
 export * from "./format";
 export * from "./attention";
