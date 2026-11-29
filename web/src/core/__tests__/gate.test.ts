@@ -6,7 +6,8 @@ import { resetDevicesForTest } from "../devices";
 import Gate, {
   deriveGate, detectMode, GateErrorBoundary, GateScreen, isExpiredDeviceCodeError, type GateInput, type GateState, type Mode,
 } from "../../Gate";
-import { retryEnroll, runEnrollSubmit } from "../../components/EnrollWait";
+import { identityError, retryEnroll, runEnrollSubmit } from "../../components/EnrollWait";
+import enrollSource from "../../components/EnrollWait.tsx?raw";
 import gateSource from "../../Gate.tsx?raw";
 import mainSource from "../../main.tsx?raw";
 
@@ -212,7 +213,7 @@ describe("gate screens never render the workspace shell", () => {
     expect(html).toContain("登录后批准服务器");
     expect(html).toContain("ABCD-1234");
   });
-  it("joining with enrollError renders retryable error card instead of infinite spinner", () => {
+  it("joining with enrollError renders retryable error card with sign-out instead of infinite spinner", () => {
     const html = renderToStaticMarkup(createElement(GateScreen, {
       gate: { s: "joining" }, mode: "hosted", email: "demo@example.com", enrollError: "服务暂时不可用",
     }));
@@ -220,17 +221,29 @@ describe("gate screens never render the workspace shell", () => {
     expect(html).toContain('role="alert"');
     expect(html).toContain("服务暂时不可用");
     expect(html).toContain("重试");
+    expect(html).toContain("退出登录");
     expect(html).not.toContain('aria-label="主导航"');
   });
 });
 
 describe("enrollment failure recovery and error boundary", () => {
-  it("releases submitted key on genesis/join failure so retry runs again", async () => {
+  it("releases submitted key on genesis/join failure and blocks duplicate submits while in-flight", async () => {
     retryEnroll();
     const key = "acct-1:pub-1:-1";
-    const failSubmit = vi.fn().mockRejectedValueOnce(new Error("503"));
-    await expect(runEnrollSubmit(key, failSubmit)).rejects.toThrow("503");
-    expect(failSubmit).toHaveBeenCalledTimes(1);
+    let rejectFirst!: (err: Error) => void;
+    const deferred = new Promise<void>((_, rej) => { rejectFirst = rej; });
+    const firstSubmit = vi.fn().mockImplementationOnce(() => deferred);
+    const firstPending = runEnrollSubmit(key, firstSubmit);
+    expect(firstPending).not.toBeNull();
+    // Clicking retry while first submit is still in-flight must NOT fire a duplicate submit
+    retryEnroll();
+    const dupSubmit = vi.fn().mockResolvedValue(undefined);
+    expect(runEnrollSubmit(key, dupSubmit)).toBeNull();
+    expect(dupSubmit).not.toHaveBeenCalled();
+    // Once first submit fails, key is released and retry runs cleanly
+    rejectFirst(new Error("503"));
+    await expect(firstPending).rejects.toThrow("503");
+    expect(firstSubmit).toHaveBeenCalledTimes(1);
     const okSubmit = vi.fn().mockResolvedValue(undefined);
     await expect(runEnrollSubmit(key, okSubmit)).resolves.toBeUndefined();
     expect(okSubmit).toHaveBeenCalledTimes(1);
@@ -240,6 +253,14 @@ describe("enrollment failure recovery and error boundary", () => {
     await expect(runEnrollSubmit(key, okSubmit)).resolves.toBeUndefined();
     expect(okSubmit).toHaveBeenCalledTimes(2);
     retryEnroll();
+  });
+
+  it("translates browser identity init errors (Ed25519 / IndexedDB) and surfaces them in EnrollWait", () => {
+    expect(identityError(new DOMException("Unrecognized algorithm Ed25519", "NotSupportedError"))).toContain("不支持所需加密功能");
+    expect(identityError(new DOMException("IndexedDB blocked", "SecurityError"))).toContain("本地存储");
+    expect(identityError(new Error("boom"))).toContain("boom");
+    expect(enrollSource).toContain("identityError(e)");
+    expect(enrollSource).not.toMatch(/loadIdentity\([^)]*\)\.then\([^)]*,\s*\(\)\s*=>\s*\{\s*\}\s*\)/);
   });
 
   it("maps expired_token and INVALID_CODE device approval errors to expired state", () => {

@@ -664,7 +664,7 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
     const t = setInterval(() => void refreshDirectory().catch(() => {}), 15000);
     return () => clearInterval(t);
   }, [accountEnabled, accountId]);
-  const enrollError = useEnrollDriver();
+  const enrollError = useEnrollDriver(st);
 
   // 设备连接：本机端立即；局域网有令牌（或服务端开放）时；云端网页入组后
   const runDevices = mode === "local" || (mode === "lan" && (hasToken || probe.info?.access === "open")) || (mode === "hosted" && st.phase === "member");

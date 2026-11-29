@@ -82,26 +82,51 @@ export function browserLabel() {
   return `${os} · ${browser}`;
 }
 
-/** 本端在信任组里的公钥 */
-export function useSelfKey(): string | null {
+export function identityError(e: unknown): string {
+  const name = e instanceof Error ? e.name : "";
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  const text = `${name} ${msg}`;
+  if (/NotSupportedError|Ed25519|algorithm|subtle/i.test(text)) return "当前浏览器不支持所需加密功能，请升级浏览器后重试";
+  if (/IndexedDB|IDB|SecurityError|InvalidStateError|QuotaExceeded|AbortError|UnknownError/i.test(text)) return "无法访问浏览器本地存储，请检查隐私模式设置后重试";
+  return msg ? `浏览器身份初始化失败：${msg}` : "浏览器身份初始化失败，请重试";
+}
+
+/** 本端在信任组里的公钥及初始化错误（订阅 retryEnroll，失败后可重试） */
+export function useSelfIdentity(): { pub: string | null; error: string | null } {
   const { account } = useAccount();
   const hostPub = useConn("local")?.info?.public_key || null;
   const host = viaHost();
-  const [browser, setBrowser] = useState<{ account: string; pub: string } | null>(null);
+  const [nonce, setNonce] = useState(0);
+  const [browser, setBrowser] = useState<{ account: string; pub: string | null; error: string | null } | null>(null);
+  useEffect(() => {
+    const f = () => setNonce((n) => n + 1);
+    retryListeners.add(f);
+    return () => void retryListeners.delete(f);
+  }, []);
   useEffect(() => {
     if (!account || host) return;
     let live = true;
-    loadIdentity(account.id).then((id) => live && setBrowser({ account: account.id, pub: id.pub }), () => {});
+    setBrowser((prev) => (prev?.account === account.id && prev.pub ? prev : { account: account.id, pub: null, error: null }));
+    loadIdentity(account.id).then(
+      (id) => live && setBrowser({ account: account.id, pub: id.pub, error: null }),
+      (e) => live && setBrowser({ account: account.id, pub: null, error: identityError(e) }),
+    );
     return () => { live = false; };
-  }, [account?.id, host]);
-  if (!account) return null;
-  return host ? hostPub : browser?.account === account.id ? browser.pub : null;
+  }, [account?.id, host, nonce]);
+  if (!account) return { pub: null, error: null };
+  if (host) return { pub: hostPub, error: null };
+  return browser?.account === account.id ? { pub: browser.pub, error: browser.error } : { pub: null, error: null };
+}
+
+/** 本端在信任组里的公钥 */
+export function useSelfKey(): string | null {
+  return useSelfIdentity().pub;
 }
 
 export type EnrollPhase = "signed-out" | "loading" | "member" | "waiting" | "bootstrapping";
 export function useEnrollState() {
   const s = useAccount();
-  const self = useSelfKey();
+  const { pub: self, error: selfError } = useSelfIdentity();
   const member = self ? s.members.find((m) => m.public_key === self) : undefined;
   const own = self ? s.requests.slice().reverse().find((r) => r.public_key === self && r.status === "pending" && r.head_hash === s.fleetHead.hash) : undefined;
   const phase: EnrollPhase = !s.account ? "signed-out" : !self ? "loading" : member ? "member" : s.fleetHead.seq < 0 ? "bootstrapping" : "waiting";
@@ -113,38 +138,45 @@ export function useEnrollState() {
         (!r.approver_public_key || r.approver_public_key === self) &&
         !s.members.some((m) => m.public_key === r.public_key) && r.expires_at > now)
     : [];
-  return { ...s, self, member, own, phase, canApprove, incoming };
+  return { ...s, self, selfError, member, own, phase, canApprove, incoming };
 }
 
-// 每个账号 + 身份 + 链头只自动提交一次；提交失败后释放标记，供用户重试或下次重试触发
+// 每个账号 + 身份 + 链头只自动提交一次；进行中请求不允许重试重复提交，失败后释放标记
 const submitted = new Set<string>();
+const inFlight = new Set<string>();
 const retryListeners = new Set<() => void>();
 export function retryEnroll() {
-  submitted.clear();
+  for (const key of [...submitted]) {
+    if (!inFlight.has(key)) submitted.delete(key);
+  }
   retryListeners.forEach((f) => f());
 }
 export function runEnrollSubmit(key: string, submit: () => Promise<unknown>): Promise<void> | null {
-  if (submitted.has(key)) return null;
+  if (submitted.has(key) || inFlight.has(key)) return null;
   submitted.add(key);
+  inFlight.add(key);
   return Promise.resolve().then(submit).then(
-    () => undefined,
+    () => {
+      inFlight.delete(key);
+      return undefined;
+    },
     (e) => {
+      inFlight.delete(key);
       submitted.delete(key);
       throw e;
     },
   );
 }
 
-/** 在 Gate 中挂载一次：自动提交入组申请、等待期间轮询、入组成功提示；返回当前未恢复的提交错误 */
-export function useEnrollDriver(): string | null {
-  const st = useEnrollState();
+/** 在 Gate 中挂载一次：自动提交入组申请、等待期间轮询、入组成功提示；返回当前未恢复的身份或提交错误 */
+export function useEnrollDriver(st: ReturnType<typeof useEnrollState>): string | null {
   const host = useConn("local");
   const [nonce, setNonce] = useState(0);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const attemptRef = useRef(0);
   useEffect(() => {
     const f = () => {
-      attemptRef.current++;
+      if (inFlight.size === 0) attemptRef.current++;
       setSubmitError(null);
       setNonce((n) => n + 1);
     };
@@ -196,7 +228,7 @@ export function useEnrollDriver(): string | null {
     if (prev.current === "waiting" && st.phase === "member") toast("已加入信任组", "ok");
     prev.current = st.phase;
   }, [st.phase]);
-  return submitError;
+  return st.selfError ?? submitError;
 }
 
 // ---------------------------------------------------------------- 等待批准卡片
