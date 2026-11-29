@@ -6,7 +6,7 @@ import {
   type DeviceConn, type HeldSelection, type Plugin, type ResourceSpec, type Skill, type SkillSummary, type Sourced, type WriteTarget,
 } from "../core";
 import {
-  cx, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useLeaveGuard,
+  cx, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, Select, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useLeaveGuard,
   useMedia,
 } from "../ui";
 import { Field, WriteTargetField } from "./Inbox";
@@ -441,27 +441,21 @@ function SkillEditor({ id, target, plugins, reloadList, onEditingChange, onBack 
               </div>
             )}
             {!readOnly && <div className="flex flex-wrap gap-2">
-              <select
-                className="input w-full sm:w-64"
+              <Select
+                wrapperClassName="w-full sm:w-64"
                 aria-label="选择底座工具"
                 value=""
-                onChange={(e) => {
-                  if (e.target.value) addTool(e.target.value);
+                placeholder="从插件或 MCP 添加工具…"
+                emptyText="暂无可添加工具"
+                onChange={(v) => {
+                  if (v) addTool(v);
                 }}
-              >
-                <option value="">从插件或 MCP 添加工具…</option>
-                {availableGroups.map((p) => {
+                options={availableGroups.flatMap((p) => {
                   const rest = p.tools.filter((t) => !draft.tools.includes(t.name));
-                  if (!rest.length) return null;
-                  return (
-                    <optgroup key={p.id} label={`${p.name}${p.kind === "mcp" ? " (MCP)" : ""}`}>
-                      {rest.map((t) => (
-                        <option key={t.name} value={t.name}>{t.name}</option>
-                      ))}
-                    </optgroup>
-                  );
+                  const group = `${p.name}${p.kind === "mcp" ? " (MCP)" : ""}`;
+                  return rest.map((t) => ({ value: t.name, label: t.name, group }));
                 })}
-              </select>
+              />
               <div className="flex flex-1 items-center gap-2">
                 <input
                   className="input min-w-40 flex-1 font-mono"

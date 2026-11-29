@@ -1,12 +1,12 @@
 // 客户档案与会话操作
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Calendar, CalendarDays, Check, ChevronDown, ChevronRight, Copy, Ellipsis, ExternalLink, Info, Pencil, Send, Sparkles, Trash2, X } from "lucide-react";
+import { Calendar, CalendarDays, Check, ChevronRight, Copy, Ellipsis, ExternalLink, Info, Pencil, Send, Sparkles, Trash2, X } from "lucide-react";
 import {
   adaptLegacySchema, errText, formatValue, isEmptyValue, isUnconfirmed, parseFieldText, placementOf, platform, supports, useClient, useDeviceConn,
   useDeviceKey, useWorkspace, validateField, valueProblem,
   type AgentSummary, type Contact, type ConvStatus, type DeviceConn, type FieldSpec, type OptionTone,
 } from "../core";
-import { Avatar, channelLabel, cx, go, href, Markdown, Modal, MultiSelect, Popover, Spinner, TagInput, toast } from "../ui";
+import { Avatar, channelLabel, cx, go, href, Markdown, Modal, MultiSelect, Popover, Select, Spinner, TagInput, toast, type SelectOption } from "../ui";
 
 // 仅启用岗位模块的工作区才加载
 const RecommendedJobs = lazy(() => import("./Jobs").then((m) => ({ default: m.RecommendedJobs })));
@@ -18,6 +18,9 @@ export function convStatus(status: ConvStatus, openHandoff: boolean): { label: s
   return openHandoff ? { label: "待人工", tone: "danger" } : { label: STATUS[status], tone: STATUS_TONE[status] };
 }
 const APPOINTMENT_FIELDS = new Set(["interview_at", "interview_location"]);
+// 字段主编辑入口：只匹配输入框、下拉、日期触发器，绝不误选标签移除按钮或字段清除按钮
+const FIELD_EDITOR_SELECTOR =
+  '[data-field-editor]:not([disabled]), input:not([disabled]):not([type=hidden]):not([tabindex="-1"]), textarea:not([disabled]), [role="combobox"]:not([disabled]), [aria-haspopup="menu"]:not([disabled])';
 
 export type Tone = OptionTone;
 const TONE: Record<Tone, string> = {
@@ -128,10 +131,10 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
     if (!target) return;
     target.open = true;
     target.scrollIntoView({ block: "nearest" });
-    if (focus) target.querySelector<HTMLElement>("input, select, textarea")?.focus({ preventScroll: true });
+    if (focus) target.querySelector<HTMLElement>(FIELD_EDITOR_SELECTOR)?.focus({ preventScroll: true });
   };
   const editFields = () => {
-    const target = keyList.current?.querySelector<HTMLElement>("input, select, textarea, button");
+    const target = keyList.current?.querySelector<HTMLElement>(FIELD_EDITOR_SELECTOR);
     if (!target) return show(fields.current, true);
     target.scrollIntoView({ block: "nearest" });
     target.focus({ preventScroll: true });
@@ -279,7 +282,10 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
             <Property label="负责员工">
               {agents.length && !readOnly
                 ? <SelectCell label="负责的 AI 员工" value={owner?.id ?? ""} disabled={busy} onChange={assignAgent} chevron
-                    options={[...(owner ? [] : [["", "未分配"] as [string, string]]), ...agentOptions.map((a) => [a.id, a.name] as [string, string])]}>
+                    options={[
+                      ...(owner ? [] : [{ value: "", label: "未分配", muted: true }]),
+                      ...agentOptions.map((a) => ({ value: a.id, label: a.name, content: <AgentLabel agent={a} device={device} /> })),
+                    ]}>
                     <AgentLabel agent={owner} device={device} />
                   </SelectCell>
                 : <div className={CELL}><AgentLabel agent={owner} device={device} /></div>}
@@ -287,7 +293,11 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
             <Property label="状态">
               {onStatus && !readOnly
                 ? <SelectCell label="状态" value={conversation.status} disabled={busy} onChange={(value) => onStatus(value as ConvStatus)}
-                    options={Object.entries(STATUS)} chevron>
+                    options={(Object.entries(STATUS) as [ConvStatus, string][]).map(([k, label]) => ({
+                      value: k,
+                      label,
+                      content: <Pill tone={STATUS_TONE[k]}>{label}</Pill>,
+                    }))} chevron>
                     <Pill tone={status.tone}>{status.label}</Pill>
                   </SelectCell>
                 : <div className={CELL}><Pill tone={status.tone}>{status.label}</Pill></div>}
@@ -370,11 +380,11 @@ function AgentLabel({ agent, device }: { agent?: AgentSummary; device: ReturnTyp
   </span>;
 }
 
-// 原生 select 透明覆盖在展示内容上：外观是 pill/文字，交互与读屏仍是原生下拉
+// 行内自定义下拉单元格：外观与属性行一致，弹层使用统一 glass-pop + Portal 定位
 function SelectCell({ label, value, options, onChange, disabled, invalid, chevron, children }: {
   label: string;
   value: string;
-  options: [string, string][];
+  options: readonly SelectOption[];
   onChange: (value: string) => void;
   disabled?: boolean;
   invalid?: boolean;
@@ -382,16 +392,21 @@ function SelectCell({ label, value, options, onChange, disabled, invalid, chevro
   chevron?: boolean;
   children: ReactNode;
 }) {
-  return <div className={cx(CELL, "relative gap-1", !disabled && CELL_HOVER, disabled && "opacity-60",
-    "has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-primary/60",
-    invalid && "ring-1 ring-danger")}>
-    <span className="flex min-w-0 flex-1 items-center">{children}</span>
-    <ChevronDown className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-opacity", !chevron && "opacity-0 group-hover/cell:opacity-100")} aria-hidden />
-    <select aria-label={label} aria-invalid={invalid || undefined} disabled={disabled} value={value} onChange={(event) => onChange(event.target.value)}
-      className="absolute inset-0 h-full w-full cursor-pointer appearance-none text-[16px] opacity-0 disabled:cursor-default">
-      {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-    </select>
-  </div>;
+  return (
+    <Select
+      variant="inline"
+      aria-label={label}
+      value={value}
+      options={options}
+      onChange={onChange}
+      disabled={disabled}
+      invalid={invalid}
+      chevron={chevron ? true : "hover"}
+      className={cx(CELL, "gap-1", !disabled && CELL_HOVER, disabled && "opacity-60", invalid && "ring-1 ring-danger")}
+    >
+      {children}
+    </Select>
+  );
 }
 
 // ---------------------------------------------------------------- 字段
@@ -503,16 +518,20 @@ function Editor({
   invalid: boolean;
 }) {
   if (spec.type === "bool" || spec.type === "enum") {
-    const options: [string, string][] = spec.type === "bool"
-      ? [["true", "是"], ["false", "否"]]
-      : (spec.options ?? []).map((o) => [o, spec.name === "channel" ? channelLabel(o) : o]);
+    const options: SelectOption[] = spec.type === "bool"
+      ? [{ value: "true", label: "是" }, { value: "false", label: "否" }]
+      : (spec.options ?? []).map((o) => {
+          const text = spec.name === "channel" ? channelLabel(o) : o;
+          const tone = optionTone(spec, o);
+          return { value: o, label: text, content: tone ? <Pill tone={tone}>{text}</Pill> : undefined };
+        });
     const current = isEmptyValue(value) ? "" : typeof value === "boolean" || typeof value === "string" ? String(value) : display(spec, value);
     // 不在选项里的旧值也列出来，否则下拉框会误选到别的选项
-    if (current && !options.some(([v]) => v === current)) options.unshift([current, `${current}（格式不符）`]);
+    if (current && !options.some((o) => o.value === current)) options.unshift({ value: current, label: `${current}（格式不符）`, muted: true });
     return (
       <SelectCell label={spec.label} invalid={invalid} value={current}
         onChange={(v) => void commit(v === "" ? null : spec.type === "bool" ? v === "true" : v)}
-        options={[["", EMPTY], ...options]}>
+        options={[{ value: "", label: EMPTY, muted: true }, ...options]}>
         <ChoiceText spec={spec} value={value} />
       </SelectCell>
     );
@@ -522,7 +541,7 @@ function Editor({
     const list = Array.isArray(value) ? value.map(String) : isEmptyValue(value) ? [] : [String(value)];
     return (
       <MultiSelect label={spec.label} value={list} options={spec.options} onChange={(v) => void commit(v)}
-        className={cx(CELL, CELL_HOVER, "gap-1 text-left", invalid && "ring-1 ring-danger")}>
+        className={cx(CELL, CELL_HOVER, "select-inline gap-1 text-left", invalid && "ring-1 ring-danger")}>
         {list.length
           ? <span className="flex flex-wrap gap-1 py-[3px]">{list.map((t) => <Chip key={t}>{t}</Chip>)}</span>
           : <span className="text-faint">{EMPTY}</span>}
@@ -589,7 +608,7 @@ function DateEditor({
 
   if (!editing)
     return (
-      <button type="button" className={cx(CELL, CELL_HOVER, "gap-1.5 text-left", !server && "text-faint", invalid && "ring-1 ring-danger")}
+      <button type="button" data-field-editor className={cx(CELL, CELL_HOVER, "gap-1.5 text-left", !server && "text-faint", invalid && "ring-1 ring-danger")}
         aria-label={`${spec.label}：${server ? formatDate(server) : "未设置"}`} onClick={() => setEditing(true)}>
         <Calendar className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
         <span className="truncate">{server ? formatDate(server) : "设置日期"}</span>

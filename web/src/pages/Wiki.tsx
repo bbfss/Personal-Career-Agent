@@ -9,7 +9,7 @@ import {
   type WikiDoc, type WikiEntry, type WikiHit, type WriteTarget,
 } from "../core";
 import {
-  cx, Empty, go, guardLeave, href, Markdown, Modal, NoWriteTarget, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useDebounced,
+  cx, Empty, go, guardLeave, href, Markdown, Modal, NoWriteTarget, Select, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useDebounced,
   useLeaveGuard, useMedia,
 } from "../ui";
 import { Field, WriteTargetField } from "./Inbox";
@@ -449,10 +449,14 @@ function DocEditor({ conn, base: initial, target, latest, gone, locked, categori
           <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
             <div className="min-w-48 flex-1">
               <Field label="分类">
-                <select className="input" value={draft.category} onChange={(e) => set({ category: e.target.value })}>
-                  <option value="">{UNSORTED}</option>
-                  {options.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                </select>
+                <Select
+                  value={draft.category}
+                  onChange={(v) => set({ category: v })}
+                  options={[
+                    { value: "", label: UNSORTED, muted: true },
+                    ...options.map((c) => ({ value: c.id, label: c.name })),
+                  ]}
+                />
               </Field>
             </div>
             <div className="flex h-9 items-center gap-3 text-[13px] [@media(pointer:coarse)]:h-11">
@@ -608,11 +612,16 @@ function CategoryManager({ conn, library: { categories: payload, entries }, lock
             <span className="min-w-0 truncate text-muted line-through">{r.name}</span>
             {counts[r.id] > 0 && <label className="flex min-w-0 flex-1 items-center gap-2">
               <span className="shrink-0">{counts[r.id]} 篇文档移到</span>
-              <select className="input min-w-0 flex-1" aria-label={`${r.name} 的文档移到`} value={r.to}
-                onChange={(e) => setRemoved((list) => list.map((x) => (x.id === r.id ? { ...x, to: e.target.value } : x)))}>
-                <option value="">{UNSORTED}</option>
-                {rows.filter((x) => x.id).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
-              </select>
+              <Select
+                wrapperClassName="min-w-0 flex-1"
+                aria-label={`${r.name} 的文档移到`}
+                value={r.to}
+                onChange={(v) => setRemoved((list) => list.map((x) => (x.id === r.id ? { ...x, to: v } : x)))}
+                options={[
+                  { value: "", label: UNSORTED, muted: true },
+                  ...rows.flatMap((x) => (x.id ? [{ value: x.id, label: x.name }] : [])),
+                ]}
+              />
             </label>}
             <button type="button" className="icon-btn ml-auto shrink-0" aria-label={`恢复 ${r.name}`} title="恢复" onClick={() => restore(r)}><Undo2 className="h-4 w-4" aria-hidden /></button>
           </li>)}

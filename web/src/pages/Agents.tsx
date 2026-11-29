@@ -6,7 +6,7 @@ import {
   type ModelTest, type Persona, type PersonaSummary, type Plugin, type SkillSummary,
 } from "../core";
 import { CHANNELS, useChannels, usePlugins, useSkills } from "../management";
-import { Avatar, cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, ReadOnlyBadge, Spinner, Switch, toast } from "../ui";
+import { Avatar, cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, ReadOnlyBadge, Select, Spinner, Switch, toast, type SelectOption } from "../ui";
 import { DpoExportControl } from "./Annotate";
 import { Field } from "./Inbox";
 import { ChannelMark, ChannelStatusBadge } from "./Tools";
@@ -230,21 +230,32 @@ function AgentEditor({ id }: { id: string }) {
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="对话模型">
-                <select className="input" name="provider" value={draft.model.provider ?? ""} disabled={!models}
-                  onChange={(e) => updateModel({ provider: e.target.value || null, model: null, lora: null })}>
-                  <option value="">系统默认{!draft.model.provider && provider ? `（${provider.label}）` : ""}</option>
-                  <KindOptions items={models} current={draft.model.provider} />
-                </select>
+                <Select
+                  name="provider"
+                  value={draft.model.provider ?? ""}
+                  disabled={!models}
+                  onChange={(v) => updateModel({ provider: v || null, model: null, lora: null })}
+                  options={kindSelectOptions(
+                    models,
+                    draft.model.provider,
+                    `系统默认${!draft.model.provider && provider ? `（${provider.label}）` : ""}`,
+                  )}
+                />
               </Field>
               <Field label="模型名">
                 <input className="input font-mono" name="model" list="agent-models" autoComplete="off" spellCheck={false} value={draft.model.model ?? ""} placeholder={provider?.model || "服务默认模型"} onChange={(e) => updateModel({ model: e.target.value || null })} />
                 <datalist id="agent-models">{provider?.model && <option value={provider.model} />}</datalist>
               </Field>
-              {provider?.supports_lora && <Field label="LoRA"><select className="input" name="lora" value={selectedLora} onChange={(e) => updateModel({ lora: e.target.value || null })}>
-                <option value="">不使用</option>
-                {selectedLora && !provider.loras.some((x) => x.name === selectedLora) && <option value={selectedLora}>{selectedLora}</option>}
-                {provider.loras.map((lora) => <option value={lora.name} key={lora.name}>{lora.label}</option>)}
-              </select></Field>}
+              {provider?.supports_lora && <Field label="LoRA"><Select
+                name="lora"
+                value={selectedLora}
+                onChange={(v) => updateModel({ lora: v || null })}
+                options={[
+                  { value: "", label: "不使用", muted: true },
+                  ...(selectedLora && !provider.loras.some((x) => x.name === selectedLora) ? [{ value: selectedLora, label: selectedLora }] : []),
+                  ...provider.loras.map((lora) => ({ value: lora.name, label: lora.label })),
+                ]}
+              /></Field>}
               <Field label="采样温度"><input className="input" name="temperature" type="number" min={0} max={2} step="any" value={draft.model.temperature ?? ""} placeholder="系统默认" onChange={(e) => updateModel({ temperature: e.target.value === "" ? null : e.target.valueAsNumber })} /></Field>
             </div>
             <div className="flex flex-wrap items-center gap-3">
@@ -252,11 +263,18 @@ function AgentEditor({ id }: { id: string }) {
               <ModelFeedback result={result} />
             </div>
             <Field label="向量模型">
-              <select className="input sm:max-w-[calc(50%-0.5rem)]" name="embedding" value={draft.model.embedding ?? ""} disabled={!embeddings}
-                onChange={(e) => updateModel({ embedding: e.target.value || null })}>
-                <option value="">系统默认{activeEmbedding ? `（${activeEmbedding.label}）` : ""}</option>
-                <KindOptions items={embeddings} current={draft.model.embedding} />
-              </select>
+              <Select
+                wrapperClassName="sm:max-w-[calc(50%-0.5rem)]"
+                name="embedding"
+                value={draft.model.embedding ?? ""}
+                disabled={!embeddings}
+                onChange={(v) => updateModel({ embedding: v || null })}
+                options={kindSelectOptions(
+                  embeddings,
+                  draft.model.embedding,
+                  `系统默认${activeEmbedding ? `（${activeEmbedding.label}）` : ""}`,
+                )}
+              />
             </Field>
           </section>
           {pid && pver && <section>
@@ -565,17 +583,25 @@ function ReadOnlyText({ label, text, device }: { label: string; text: string; de
 const KIND_GROUP: Record<ModelKind, string> = { local: "本地", remote: "远程" };
 
 // 只列出已启用的模型；当前已选但已停用的保留一项，避免下拉框静默改值。
-export function KindOptions({ items, current }: { items?: { id: string; label: string; kind: ModelKind; enabled?: boolean }[]; current?: string | null }) {
-  if (!items) return current ? <option value={current}>{current}</option> : null;
+export function kindSelectOptions(
+  items: { id: string; label: string; kind: ModelKind; enabled?: boolean }[] | undefined,
+  current: string | null | undefined,
+  defaultLabel: string,
+): SelectOption[] {
+  const options: SelectOption[] = [{ value: "", label: defaultLabel }];
+  if (!items) {
+    if (current) options.push({ value: current, label: current });
+    return options;
+  }
   const selected = current ? items.find((x) => x.id === current) : undefined;
-  return <>
-    {current && !selected && <option value={current}>{current}（不存在）</option>}
-    {selected && selected.enabled === false && <option value={selected.id}>{selected.label}（已停用）</option>}
-    {(["local", "remote"] as const).map((k) => {
-      const list = items.filter((x) => x.kind === k && x.enabled !== false);
-      return list.length > 0 && <optgroup key={k} label={KIND_GROUP[k]}>{list.map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}</optgroup>;
-    })}
-  </>;
+  if (current && !selected) options.push({ value: current, label: `${current}（不存在）` });
+  if (selected && selected.enabled === false) options.push({ value: selected.id, label: `${selected.label}（已停用）` });
+  for (const k of ["local", "remote"] as const) {
+    for (const x of items) {
+      if (x.kind === k && x.enabled !== false) options.push({ value: x.id, label: x.label, group: KIND_GROUP[k] });
+    }
+  }
+  return options;
 }
 
 export function ModelFeedback({ result }: { result?: ModelTest }) {

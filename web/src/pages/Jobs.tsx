@@ -5,7 +5,7 @@ import {
   DeviceContext, mergeSources, useClient, useDeviceConn, useDeviceKey, useDeviceResources, useScopedConns, workspaceView,
   type Contact, type Job, type ResourceSpec, type Sourced,
 } from "../core";
-import { cx, Empty, errText, go, href, Markdown, Modal, SourceBadge, SourceEmpty, SourceErrors, Spinner, toast, useMedia } from "../ui";
+import { cx, Empty, errText, go, href, Markdown, Modal, Select, SourceBadge, SourceEmpty, SourceErrors, Spinner, toast, useMedia } from "../ui";
 import { Pill, type Tone } from "./Profile";
 
 const STATUS: Record<string, { label: string; tone: Tone }> = {
@@ -67,12 +67,17 @@ export default function Jobs({ routeId }: { routeId?: string }) {
               </button>
             ))}
           </div>
-          <select className="input h-8 w-auto" value={city} onChange={(e) => setCity(e.target.value)} aria-label="城市">
-            <option value="">全部城市</option>
-            {cities.map((c) => (
-              <option key={c}>{c}</option>
-            ))}
-          </select>
+          <Select
+            variant="compact"
+            aria-label="城市"
+            menuClassName="min-w-32"
+            value={city}
+            onChange={setCity}
+            options={[
+              { value: "", label: "全部城市" },
+              ...cities.map((c) => ({ value: c, label: c })),
+            ]}
+          />
           <label className="relative ml-auto block w-full sm:w-56">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
             <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索岗位、站点、区县" aria-label="搜索岗位" value={q} onChange={(e) => setQ(e.target.value)} />

@@ -238,11 +238,36 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .draft-bubble { @apply whitespace-pre-wrap break-words rounded-[14px] border border-dashed border-primary/35 bg-primary-soft/45 px-3 py-2 text-[15px] leading-[22px] text-fg sm:text-[13.5px] sm:leading-[21px]; }
   .select-trigger { @apply inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-panel px-2.5 text-[13px] text-fg transition-colors duration-100 hover:bg-hover; }
   .select-trigger[aria-expanded="true"] { @apply bg-hover; }
+  .select-input {
+    @apply flex h-9 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-input-line bg-panel px-3 text-left text-[13px] text-fg
+      outline-none transition-[border-color,box-shadow,background-color] duration-100 hover:border-faint/55
+      focus-visible:border-primary/60 focus-visible:ring-2 focus-visible:ring-primary/15
+      disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:border-input-line;
+  }
+  .select-input[aria-expanded="true"] { @apply border-primary/60 ring-2 ring-primary/15; }
+  .select-input[aria-invalid="true"] { @apply border-danger focus-visible:border-danger focus-visible:ring-danger/15; }
+  .select-compact {
+    @apply inline-flex h-8 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border border-input-line bg-panel px-2.5 text-left text-[13px] text-fg
+      outline-none transition-[border-color,box-shadow,background-color] duration-100 hover:bg-hover
+      focus-visible:border-primary/60 focus-visible:ring-2 focus-visible:ring-primary/15
+      disabled:cursor-not-allowed disabled:opacity-60;
+  }
+  .select-compact[aria-expanded="true"] { @apply border-primary/60 bg-hover ring-2 ring-primary/15; }
+  .select-inline {
+    @apply cursor-pointer text-left outline-none focus-visible:ring-2 focus-visible:ring-primary/45 disabled:cursor-default;
+  }
+  .select-inline[aria-expanded="true"] { @apply bg-hover ring-1 ring-line; }
+  .select-menu { @apply anim-in glass-pop fixed z-[55] max-w-[min(calc(100vw-1rem),24rem)] overflow-y-auto overscroll-contain rounded-xl p-1 outline-none; }
+  .select-group-label { @apply select-none px-2.5 pb-1 pt-1.5 text-[11px] font-medium text-faint; }
+  .select-option {
+    @apply flex min-h-8 w-full cursor-pointer select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] leading-5 text-fg transition-colors duration-75;
+  }
+  .select-option[data-active="true"] { @apply bg-hover; }
+  .select-option[aria-selected="true"] { @apply bg-select/75 font-medium; }
+  .select-option[aria-selected="true"][data-active="true"] { @apply bg-select; }
+  .select-option[aria-disabled="true"] { @apply cursor-not-allowed opacity-45; }
   .filter-button { @apply h-8 rounded-md px-2.5 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg; }
   .filter-button.filter-active { @apply bg-hover text-fg; }
-  .filter-select { @apply relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-fg focus-within:ring-2 focus-within:ring-primary/50; }
-  @media (pointer: coarse) { .filter-select { min-width: 44px; } }
-  .filter-select select { @apply absolute inset-0 h-full w-full cursor-pointer opacity-0; }
   .search-icon { @apply pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint; }
   .quiet-badge { @apply inline-flex shrink-0 items-center rounded bg-hover px-1.5 py-0.5 text-2xs font-medium text-muted; }
   .data-row { @apply flex min-h-12 items-center gap-3 rounded-lg px-3 py-2 transition-colors hover:bg-hover; }
@@ -268,7 +293,6 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .view-tab { @apply -mb-px flex h-9 items-center gap-1.5 border-b-2 border-transparent px-2 text-[13px] text-muted transition-colors hover:text-fg; }
   .view-tab-on { @apply border-fg font-medium text-fg; }
   .tool-btn { @apply flex h-7 items-center rounded-md px-2 text-[13px] text-muted transition-colors hover:bg-hover focus-within:bg-hover; }
-  select.tool-btn { @apply cursor-pointer bg-transparent pr-6; }
   .db-table { @apply table-fixed border-separate border-spacing-0 text-[13px]; }
   .db-table th { @apply sticky top-0 z-10 h-9 border-b border-r border-line bg-panel px-2 text-left font-normal text-faint last:border-r-0; }
   .db-table td { @apply h-[38px] max-w-0 truncate whitespace-nowrap border-b border-r border-line bg-panel px-2 last:border-r-0; }
@@ -398,9 +422,9 @@ code, pre, .font-mono { font-family: var(--font-mono); }
 @media (pointer: coarse) {
   .btn, .btn-primary, .btn-ghost, .btn-outline, .btn-danger { min-height: 44px; }
   .icon-btn { min-height: 44px; min-width: 44px; }
-  .input, select.input { min-height: 44px; font-size: 16px; }
+  .input { min-height: 44px; font-size: 16px; }
   textarea { font-size: 16px !important; }
-  nav button, .nav-link, .check-row, .filter-button, .filter-select, .popover-action, .select-trigger { min-height: 44px; }
+  nav button, .nav-link, .check-row, .filter-button, .popover-action, .select-trigger, .select-input, .select-compact, .select-option { min-height: 44px; }
   .seg-item, .text-action { min-height: 36px; }
   .flag-trigger { min-height: 32px; }
   /* 视觉尺寸较小的控件：用伪元素扩大可点区域 */
