@@ -670,6 +670,7 @@ it("reuses, extends and revalidates signed history including servers that ignore
   installAccountMock((_, path) => {
     if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
     if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/endpoints")) return { endpoints: [] };
     if (path.endsWith("/requests")) return { requests: [] };
     reads.push(path.split("=")[1]);
     return history.shift();
@@ -680,7 +681,7 @@ it("reuses, extends and revalidates signed history including servers that ignore
   expect(reads).toEqual(["-1", "0", "0", "1", "1", "-1", "1", "-1"]);
 });
 
-it("checks me alone on first login and starts all four reads together on subsequent refreshes", async () => {
+it("checks me alone on first login and starts directory reads together on subsequent refreshes", async () => {
   let account = "first";
   let release!: () => void;
   const paths: string[] = [];
@@ -691,6 +692,7 @@ it("checks me alone on first login and starts all four reads together on subsequ
       return { account: { id: account }, identities: [] };
     }
     if (path.endsWith("/devices")) return { devices: [cloudDevice(account)] };
+    if (path.endsWith("/endpoints")) return { endpoints: [] };
     if (path.endsWith("/requests")) return { requests: [] };
     return { entries: [], head_seq: -1, head_hash: "" };
   });
@@ -700,7 +702,7 @@ it("checks me alone on first login and starts all four reads together on subsequ
   await first;
   paths.length = 0;
   const second = refreshDirectory();
-  expect(paths).toEqual(["/api/cp/me", "/api/cp/devices", "/api/cp/fleet/requests", "/api/cp/fleet/log?since=-1"]);
+  expect(paths).toEqual(["/api/cp/me", "/api/cp/devices", "/api/cp/fleet/requests", "/api/cp/fleet/log?since=-1", "/api/cp/endpoints"]);
   account = "second";
   release();
   await second;
@@ -761,4 +763,41 @@ it.each([
   mergeDirectory([cloudDevice("peer")]);
   startDevices();
   await vi.waitFor(() => expect(getConn("peer")?.status.phase).toBe(phase));
+});
+
+it("runs a queued followUp refresh after a transient failure, but stops on 401", async () => {
+  let attempt = 0;
+  let releaseFirst!: () => void;
+  installAccountMock(async (_, path) => {
+    if (path.endsWith("/me")) {
+      attempt++;
+      if (attempt === 1) {
+        await new Promise<void>(resolve => { releaseFirst = resolve; });
+        throw Object.assign(Error("Service Unavailable"), { status: 503 });
+      }
+      if (attempt === 2) return { account: { id: "recovered" }, identities: [] };
+      if (attempt === 3) {
+        await new Promise<void>(resolve => { releaseFirst = resolve; });
+        throw Object.assign(Error("UNAUTHORIZED"), { status: 401 });
+      }
+      return { account: { id: "should-not-run" }, identities: [] };
+    }
+    if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/requests")) return { requests: [] };
+    return { entries: [], head_seq: -1, head_hash: "" };
+  });
+  const bg = refreshDirectory({ followUp: false });
+  const explicit = refreshDirectory({ followUp: true });
+  releaseFirst();
+  await expect(Promise.all([bg, explicit])).resolves.toBeTruthy();
+  expect(getAccountState()).toMatchObject({ session: "ok", account: { id: "recovered" } });
+  expect(attempt).toBe(2);
+
+  const authFail = refreshDirectory({ followUp: false });
+  const queuedAfter401 = refreshDirectory({ followUp: true });
+  releaseFirst();
+  await expect(authFail).rejects.toMatchObject({ status: 401 });
+  await expect(queuedAfter401).rejects.toMatchObject({ status: 401 });
+  expect(getAccountState()).toMatchObject({ session: "unauthorized", account: null });
+  expect(attempt).toBe(3);
 });

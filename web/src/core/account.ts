@@ -436,14 +436,29 @@ export function refreshDirectory({ followUp = true } = {}) {
     if (followUp) refreshFlight.queued = true;
     return refreshFlight.promise;
   }
-  const flight = { epoch, queued: false, promise: run() };
+  const flight: { epoch: number; queued: boolean; promise: Promise<AccountState> } = {
+    epoch,
+    queued: false,
+    promise: Promise.resolve(state),
+  };
   refreshFlight = flight;
+  flight.promise = run();
   return flight.promise;
   async function run(): Promise<AccountState> {
     try {
-      await refreshOnce(epoch);
-      if (flight.epoch === sessionEpoch && flight.queued) await refreshOnce(flight.epoch);
-      return state;
+      while (true) {
+        try {
+          await refreshOnce(flight.epoch);
+        } catch (err) {
+          if (flight.epoch === sessionEpoch && flight.queued) {
+            flight.queued = false;
+            continue;
+          }
+          throw err;
+        }
+        if (flight.epoch !== sessionEpoch || !flight.queued) return state;
+        flight.queued = false;
+      }
     } finally {
       if (refreshFlight === flight) refreshFlight = undefined;
     }

@@ -96,7 +96,7 @@ export function createDeviceConvStore(api: ApiClient, events: EventBus, getGener
       set({ convs: list, matchedIds: matches && new Set(matches.map((c) => c.contact_id)), error: null });
     } catch (e) {
       if (destroyed || my !== seq || generation !== getGeneration()) return;
-      set((s) => ({ error: errText(controller.signal.reason ?? e), convs: s.convs ?? [] }));
+      set((s) => ({ error: errText(controller.signal.aborted ? controller.signal.reason : e), convs: s.convs ?? [] }));
       if (events.getConnState() === "open") {
         clearTimeout(reloadT);
         reloadT = setTimeout(() => {

@@ -261,7 +261,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
               <ConvList items={shown} selectedId={routeId} selectedDevice={routeDevice} multi={multi} phone={!md} onSelect={selectConversation} />
             )}
           </div>
-          {convs !== null && multi && troubled.length > 0 && (
+          {convs !== null && troubled.length > 0 && (
             <a href={href("environments")} className="flex shrink-0 items-center gap-2 border-t border-line px-4 py-2 text-2xs text-muted transition-colors hover:text-fg">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
               <span className="min-w-0 flex-1 truncate">{troubled.map((c) => `${c.name} ${PHASE_LABEL[c.status.phase]}`).join(" / ")}</span>
@@ -300,12 +300,23 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
 export function InitialConversationList({ devices }: { devices: DeviceConn[] }) {
   if (devices.some(c => c.status.phase === "online" || c.status.phase === "connecting")) return <ListSkeleton />;
   const failed = devices.filter(isBad);
+  if (failed.length === 1) {
+    const c = failed[0];
+    return (
+      <Empty icon={<InboxIcon className="h-6 w-6" />} title={`${c.name} · ${PHASE_LABEL[c.status.phase]}`}>
+        <div className="mt-1 flex items-center gap-2">
+          <button className="btn-outline" onClick={() => void retryDevice(c.key)}>重试连接</button>
+          <a className="text-action" href={href("environments")}>前往环境</a>
+        </div>
+      </Empty>
+    );
+  }
   return (
     <Empty icon={<InboxIcon className="h-6 w-6" />} title={failed.length ? "设备连接失败" : "暂无可用设备"}>
       {failed.map(c => (
-        <div className="flex items-center gap-2" key={c.key}>
-          <span>{c.name} · {PHASE_LABEL[c.status.phase]}</span>
-          <button className="btn-outline" onClick={() => void retryDevice(c.key)}>重试连接</button>
+        <div className="flex w-full max-w-[228px] items-center justify-between gap-2" key={c.key}>
+          <span className="min-w-0 truncate">{c.name} · {PHASE_LABEL[c.status.phase]}</span>
+          <button className="btn-outline shrink-0" onClick={() => void retryDevice(c.key)}>重试连接</button>
         </div>
       ))}
       <a className="text-action" href={href("environments")}>前往环境</a>

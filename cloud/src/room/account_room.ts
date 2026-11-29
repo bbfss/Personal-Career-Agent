@@ -38,7 +38,7 @@ export class AccountRoom {
   private buffer(key: string, bytes: number) {
     this.pending.set(key, (this.pending.get(key) ?? 0) + bytes);
     this.pendingBytes += bytes;
-    this.timer ??= setTimeout(() => this.flush(), 5000);
+    if (this.room.members.size > 0) this.timer ??= setTimeout(() => this.flush(), 5000);
   }
 
   private flush() {
@@ -102,14 +102,14 @@ export class AccountRoom {
   }
 
   webSocketClose(ws: HibernatingSocket, code: number) {
-    this.flush();
     this.room.leave(ws);
+    this.flush();
     ws.close(code === 1005 || code === 1006 ? 1000 : code, "");
   }
 
   webSocketError(ws: HibernatingSocket) {
-    this.flush();
     this.room.leave(ws);
+    this.flush();
     ws.close(1011, "WebSocket error");
   }
 }

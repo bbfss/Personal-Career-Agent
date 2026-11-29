@@ -19,6 +19,7 @@ export class AccountRoom extends EventTarget {
   isPeerOnline(fp: string) { return this.onlineFps.has(fp); }
   private resetPresence() {
     clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
     this.onlineFps.clear();
     this.presenceSynced = false;
   }
@@ -49,7 +50,9 @@ export class AccountRoom extends EventTarget {
     const aborted = new Promise<never>((_, reject) =>
       controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }));
     try {
-      const ticket = await Promise.race([this.ticket(), aborted]);
+      const ticketPromise = this.ticket();
+      void ticketPromise.catch(() => {});
+      const ticket = await Promise.race([ticketPromise, aborted]);
       controller.signal.throwIfAborted();
       const url = new URL(ticket.room_url, this.base);
       url.protocol = url.protocol === "http:" || url.protocol === "ws:" ? "ws:" : "wss:";
@@ -60,7 +63,10 @@ export class AccountRoom extends EventTarget {
       const opened = new Promise<void>((resolve, reject) => {
         ws.onopen = () => {
           this.delay = 500;
-          this.heartbeat = setInterval(() => { if (ws.readyState === 1) ws.send("ping"); }, 25000);
+          this.heartbeat = setInterval(() => {
+            if (ws.readyState !== 1) return;
+            try { ws.send("ping"); } catch { ws.close(); }
+          }, 25000);
           resolve();
         };
         ws.onerror = () => reject(Error("Room connection failed"));

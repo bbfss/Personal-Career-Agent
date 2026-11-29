@@ -413,16 +413,18 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
           {error || submitError}
         </p>
       )}
-      {((!needsManual && slow) || (needsManual && !own) || (!own && !!submitError)) && (
+      {((!needsManual && (slow || expired)) || (needsManual && (!own || expired)) || (!own && !!submitError)) && (
         <div className="flex items-center justify-between gap-3 text-sm">
           <span>
             {!own && submitError
               ? "入组请求提交失败"
-              : slow
-                ? waitMessage
-                : locked
-                  ? "验证码错误（还可重试 0 次）"
-                  : "请求已结束"}
+              : expired
+                ? "入组请求已过期"
+                : slow
+                  ? waitMessage
+                  : locked
+                    ? "验证码错误（还可重试 0 次）"
+                    : "请求已结束"}
           </span>
           <button className="btn-outline" onClick={syncRetry ? () => void refreshDirectory().catch(() => {}) : retry}>
             <RefreshCw className="h-4 w-4" />
