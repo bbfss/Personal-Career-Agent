@@ -11,10 +11,23 @@ export class AccountRoom extends EventTarget {
   private stopped = false;
   private timer?: ReturnType<typeof setTimeout>;
   private delay = 500;
+  private heartbeat?: ReturnType<typeof setInterval>;
+  private onlineFps = new Set<string>();
+  private presenceSynced = false;
+  private cancelOpen?: () => void;
+  get hasPresence() { return this.presenceSynced; }
+  isPeerOnline(fp: string) { return this.onlineFps.has(fp); }
+  private resetPresence() {
+    clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
+    this.onlineFps.clear();
+    this.presenceSynced = false;
+  }
   constructor(
     readonly fp: string,
     private ticket: () => Promise<RoomTicket>,
     private base: string,
+    private connectTimeoutMs = 10000,
   ) {
     super();
   }
@@ -31,64 +44,131 @@ export class AccountRoom extends EventTarget {
       }));
   }
   private async open() {
-    const ticket = await this.ticket();
-    if (this.stopped) throw Error("Room closed");
-    const url = new URL(ticket.room_url, this.base);
-    url.protocol = url.protocol === "http:" || url.protocol === "ws:" ? "ws:" : "wss:";
-    url.searchParams.set("ticket", ticket.ticket);
-    const ws = new WebSocket(url);
-    this.socket = ws;
-    ws.binaryType = "arraybuffer";
-    await new Promise<void>((resolve, reject) => {
-      ws.onopen = () => {
-        this.delay = 500;
-        resolve();
-      };
-      ws.onerror = () => reject(Error("Room connection failed"));
-      ws.onclose = (ev) => {
-        reject(Error("Room closed"));
-        if (ev?.code === 4003) {
-          this.stopped = true;
-          clearTimeout(this.timer);
-          this.dispatchEvent(new CustomEvent("evicted", { detail: { code: ev.code, reason: ev.reason } }));
-          return;
-        }
+    const controller = new AbortController();
+    this.cancelOpen = () => controller.abort(Error("Room closed"));
+    const timeout = setTimeout(() => controller.abort(Error("Room connection timed out")), this.connectTimeoutMs);
+    const aborted = new Promise<never>((_, reject) =>
+      controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }));
+    let ws: WebSocket | undefined;
+    let wsHeartbeat: ReturnType<typeof setInterval> | undefined;
+    const stopWsHeartbeat = () => {
+      clearInterval(wsHeartbeat);
+      wsHeartbeat = undefined;
+    };
+    try {
+      const ticketPromise = this.ticket();
+      void ticketPromise.catch(() => {});
+      const ticket = await Promise.race([ticketPromise, aborted]);
+      controller.signal.throwIfAborted();
+      const url = new URL(ticket.room_url, this.base);
+      url.protocol = url.protocol === "http:" || url.protocol === "ws:" ? "ws:" : "wss:";
+      url.searchParams.set("ticket", ticket.ticket);
+      const prev = this.socket;
+      if (prev) {
+        this.resetPresence();
+        this.socket = undefined;
         this.dispatchEvent(new Event("disconnect"));
-        this.retry();
-      };
-      ws.onmessage = ({ data }) => {
-        try {
-          if (typeof data === "string") {
-            if (data === "pong") return;
-            const message = JSON.parse(data),
-              type = message.type ?? message.t;
-            if (typeof type === "string" && /^(presence\.|fleet\.|signal$)/.test(type))
-              this.dispatchEvent(new CustomEvent(type, { detail: message }));
-          } else {
-            const b = new Uint8Array(data);
-            if (
-              b.length < 33 ||
-              b.length > ROOM_MAX_FRAME_BYTES ||
-              ![1, 2].includes(b[0]) ||
-              hex(b.slice(1, 17)) !== this.fp
-            )
-              throw Error("Invalid envelope");
-            this.dispatchEvent(
-              new CustomEvent("binary", {
-                detail: { from: hex(b.slice(17, 33)), kind: b[0], payload: b.slice(33) },
-              }),
-            );
+      }
+      ws = new WebSocket(url);
+      const current = ws;
+      this.socket = current;
+      current.binaryType = "arraybuffer";
+      const opened = new Promise<void>((resolve, reject) => {
+        current.onopen = () => {
+          if (this.socket !== current) {
+            stopWsHeartbeat();
+            current.close();
+            reject(Error("Room closed"));
+            return;
           }
-        } catch {
-          ws.close(1002);
+          this.delay = 500;
+          wsHeartbeat = setInterval(() => {
+            if (this.socket !== current || current.readyState !== 1) {
+              stopWsHeartbeat();
+              return;
+            }
+            try { current.send("ping"); } catch { current.close(); }
+          }, 25000);
+          this.heartbeat = wsHeartbeat;
+          resolve();
+        };
+        current.onerror = () => {
+          if (this.socket === current) reject(Error("Room connection failed"));
+        };
+        current.onclose = (ev) => {
+          stopWsHeartbeat();
+          reject(Error("Room closed"));
+          if (this.socket !== current) return;
+          this.resetPresence();
+          this.socket = undefined;
+          if (ev?.code === 4003) {
+            this.stopped = true;
+            clearTimeout(this.timer);
+            this.dispatchEvent(new CustomEvent("evicted", { detail: { code: ev.code, reason: ev.reason } }));
+            return;
+          }
+          this.dispatchEvent(new Event("disconnect"));
+          this.retry();
+        };
+        current.onmessage = ({ data }) => {
+          if (this.socket !== current) return;
+          try {
+            if (typeof data === "string") {
+              if (data === "pong") return;
+              const message = JSON.parse(data),
+                type = message.type ?? message.t;
+              if (type === "presence.snapshot") {
+                this.onlineFps = new Set(message.endpoints.map((e: { fp: string }) => e.fp));
+                this.presenceSynced = true;
+              } else if (type === "presence.update") {
+                if (message.online) this.onlineFps.add(message.fp);
+                else this.onlineFps.delete(message.fp);
+              }
+              if (typeof type === "string" && /^(presence\.|fleet\.|signal$)/.test(type))
+                this.dispatchEvent(new CustomEvent(type, { detail: message }));
+            } else {
+              const b = new Uint8Array(data);
+              if (
+                b.length < 33 ||
+                b.length > ROOM_MAX_FRAME_BYTES ||
+                ![1, 2].includes(b[0]) ||
+                hex(b.slice(1, 17)) !== this.fp
+              )
+                throw Error("Invalid envelope");
+              this.dispatchEvent(
+                new CustomEvent("binary", {
+                  detail: { from: hex(b.slice(17, 33)), kind: b[0], payload: b.slice(33) },
+                }),
+              );
+            }
+          } catch {
+            current.close(1002);
+          }
+        };
+      });
+      await Promise.race([opened, aborted]);
+    } catch (error) {
+      stopWsHeartbeat();
+      if (ws) {
+        ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
+        if (this.socket === ws) {
+          this.socket = undefined;
+          this.resetPresence();
         }
-      };
-    });
+        ws.close();
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+      this.cancelOpen = undefined;
+    }
   }
   private retry() {
-    if (this.stopped) return;
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => void this.connect().catch(() => {}), this.delay);
+    if (this.stopped || this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.connect().catch(() => {});
+    }, this.delay);
     this.delay = Math.min(30000, this.delay * 2);
   }
   send(kind: 1 | 2, to: string, data: Uint8Array) {
@@ -104,6 +184,8 @@ export class AccountRoom extends EventTarget {
   }
   close() {
     this.stopped = true;
+    this.resetPresence();
+    this.cancelOpen?.();
     clearTimeout(this.timer);
     this.socket?.close();
   }

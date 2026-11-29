@@ -246,7 +246,7 @@ export function useEnrollDriver(st: ReturnType<typeof useEnrollState>): string |
   }, [accountId, st.self, st.phase, st.own?.id, st.fleetHead.seq, nonce]);
   useEffect(() => {
     if (st.phase !== "waiting") return;
-    const t = setInterval(() => void refreshDirectory().catch(() => {}), 4000);
+    const t = setInterval(() => void refreshDirectory({ followUp: false }).catch(() => {}), 4000);
     return () => clearInterval(t);
   }, [st.phase]);
   const prev = useRef(st.phase);
@@ -262,11 +262,72 @@ export function useEnrollDriver(st: ReturnType<typeof useEnrollState>): string |
 /** 认证门传入独立页壳；不传时渲染为账号页内的卡片 */
 export type EnrollFrame = (p: { title: string; children: ReactNode }) => ReactNode;
 
+export function slowEnrollmentMessage(expired: boolean, session: string, presenceKnown: boolean,
+  devices: ReturnType<typeof useAccount>["devices"]) {
+  if (expired) return "入组请求已过期";
+  if (session === "error") return "账号状态同步失败";
+  if (presenceKnown && !devices.some(d => d.kind === "device" && d.online)) return "没有在线的已登录设备";
+  return "等待已登录设备确认";
+}
+
+export interface EnrollRecoveryState {
+  message: string;
+  action: "refresh" | "resubmit";
+  buttonLabel: string;
+}
+
+export function resolveEnrollRecovery(input: {
+  hasOwn: boolean;
+  samePreviousRequest: boolean;
+  needsManual: boolean;
+  slow: boolean;
+  expired: boolean;
+  locked: boolean;
+  hasSubmitError: boolean;
+  session: string;
+  presenceKnown: boolean;
+  devices: ReturnType<typeof useAccount>["devices"];
+}): EnrollRecoveryState | null {
+  const ended = !input.hasOwn && !input.hasSubmitError && input.samePreviousRequest;
+  if (
+    !(
+      (!input.hasOwn && input.hasSubmitError) ||
+      input.locked ||
+      input.expired ||
+      ended ||
+      (input.needsManual && !input.hasOwn) ||
+      (!input.needsManual && input.slow)
+    )
+  ) {
+    return null;
+  }
+  if (!input.hasOwn && input.hasSubmitError) {
+    return { message: "入组请求提交失败", action: "resubmit", buttonLabel: "重试" };
+  }
+  if (input.locked) {
+    return { message: "验证码错误（还可重试 0 次）", action: "resubmit", buttonLabel: "重新发起" };
+  }
+  if (input.expired) {
+    return { message: "入组请求已过期", action: "resubmit", buttonLabel: "重新发起" };
+  }
+  if (ended || (input.needsManual && !input.hasOwn)) {
+    return { message: "请求已结束", action: "resubmit", buttonLabel: "重新发起" };
+  }
+  const waitMessage = slowEnrollmentMessage(false, input.session, input.presenceKnown, input.devices);
+  if (input.hasOwn) {
+    return { message: waitMessage, action: "refresh", buttonLabel: "重试" };
+  }
+  return { message: waitMessage, action: "resubmit", buttonLabel: "重新发起" };
+}
+
 export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame; submitError?: string | null }) {
   const st = useEnrollState(),
     own = st.own;
-  const lastRequest = useRef(own?.id);
-  if (own) lastRequest.current = own.id;
+  const lastRequest = useRef(own);
+  if (own) lastRequest.current = own;
+  const previous = lastRequest.current;
+  const sameRequest = previous?.account_id === st.account?.id && previous?.public_key === st.self &&
+    previous?.head_hash === st.fleetHead.hash;
   const [input, setInput] = useState("");
   const [error, setError] = useState("");
   const [submittedAttempt, setSubmittedAttempt] = useState<number | null>(null);
@@ -353,9 +414,23 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
   const locked =
     !own &&
     !!st.pinRejected &&
-    st.pinRejected.requestId === lastRequest.current &&
+    st.pinRejected.requestId === previous?.id &&
     st.pinRejected.attemptsLeft === 0;
   const title = needsManual ? "等待批准" : "正在加入…";
+  const expiresAt = own?.expires_at ?? (sameRequest ? previous?.expires_at : undefined);
+  const expired = expiresAt !== undefined && expiresAt <= Date.now() / 1000;
+  const recovery = resolveEnrollRecovery({
+    hasOwn: !!own,
+    samePreviousRequest: sameRequest,
+    needsManual,
+    slow,
+    expired,
+    locked,
+    hasSubmitError: !!submitError,
+    session: st.session,
+    presenceKnown: viaHost() || st.presenceReady,
+    devices: st.devices,
+  });
   const body = (
     <>
       {needsManual && own && !isLegacyChallenge && (
@@ -398,20 +473,15 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
           {error || submitError}
         </p>
       )}
-      {((!needsManual && slow) || (needsManual && !own) || (!own && !!submitError)) && (
+      {recovery && (
         <div className="flex items-center justify-between gap-3 text-sm">
-          <span>
-            {!own && submitError
-              ? "入组请求提交失败"
-              : slow
-                ? "没有在线的已登录设备"
-                : locked
-                  ? "验证码错误（还可重试 0 次）"
-                  : "请求已结束"}
-          </span>
-          <button className="btn-outline" onClick={retry}>
+          <span>{recovery.message}</span>
+          <button
+            className="btn-outline"
+            onClick={recovery.action === "refresh" ? () => void refreshDirectory().catch(() => {}) : retry}
+          >
             <RefreshCw className="h-4 w-4" />
-            {!own && submitError ? "重试" : "重新发起"}
+            {recovery.buttonLabel}
           </button>
         </div>
       )}

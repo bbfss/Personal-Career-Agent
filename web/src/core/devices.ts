@@ -211,7 +211,22 @@ const registry = new Map<DeviceKey, Connection>();
 let directory: CloudDevice[] = [];
 let openTunnel: ((d: CloudDevice) => Promise<DeviceTransport>) | undefined;
 export function setTunnelFactory(factory?: typeof openTunnel) {
+  const becameReady = factory && !openTunnel;
   openTunnel = factory;
+  if (running && becameReady && isControlOnly()) {
+    for (const d of directory) {
+      const conn = registry.get(d.device_id);
+      if (conn?.enabled && (!conn.hasStarted || conn.status.phase === "offline")) conn.wake();
+    }
+  }
+}
+export function notifyPresenceOnline(endpointFps: Iterable<string>) {
+  if (!running) return;
+  const online = new Set(endpointFps);
+  for (const d of directory) {
+    const conn = registry.get(d.device_id);
+    if (online.has(d.endpoint_fp) && conn?.status.phase === "offline") conn.wake();
+  }
 }
 function mergedDevices(): SavedDevice[] {
   const merged = new Map(list().map((d) => [d.id, d]));
@@ -338,6 +353,12 @@ class Connection implements DeviceConn {
   private transport?: DeviceTransport;
   private verified = false;
   private retired = false;
+  private started = false;
+  get hasStarted() { return this.started; }
+  wake() {
+    this.delay = 1000;
+    void this.connect();
+  }
   private expectedId: string | null = null;
   private identityVersion = 0;
   private delay = 1000;
@@ -481,12 +502,17 @@ class Connection implements DeviceConn {
     }
   }
   private async authenticate(route: DeviceRoute, token: string, gen: number) {
-    const scopes = await this.sessionScopes(route, token, gen);
+    const requestTicket = () => call<{ ticket?: string } | null>(route.url, "/api/auth/ticket", {
+      method: "POST", headers: this.authHeaders(token),
+    }, 8000, this.transport);
+    const session = this.sessionScopes(route, token, gen);
+    const parallel = route.kind === "connect" ? await Promise.allSettled([session, requestTicket()] as const) : undefined;
+    if (parallel?.[0].status === "rejected") throw parallel[0].reason;
+    const scopes = parallel ? parallel[0].value : await session;
     if (gen !== this.generation) return;
     try {
-      const { ticket } = await call<{ ticket: string }>(route.url, "/api/auth/ticket", {
-        method: "POST", headers: this.authHeaders(token),
-      }, 8000, this.transport);
+      if (parallel?.[1].status === "rejected") throw parallel[1].reason;
+      const ticket = (parallel ? parallel[1].value : await requestTicket())?.ticket;
       if (!ticket) throw new DeviceError(401, "Missing session ticket");
       return { ticket, scopes };
     } catch (error) {
@@ -570,6 +596,7 @@ class Connection implements DeviceConn {
   }
   async connect() {
     if (this.retired || (!this.isLocal && !this.enabled) || (this.isLocal && isControlOnly())) return;
+    this.started = true;
     this.invalidate();
     this.route = undefined;
     const gen = this.generation;
@@ -692,10 +719,12 @@ function reconcile() {
     }
   }
   for (const [key, d] of wanted) {
-    if (registry.has(key)) continue;
-    const conn = new Connection(key, d);
-    registry.set(key, conn);
-    if (running && d.enabled) void conn.connect();
+    let conn = registry.get(key);
+    if (!conn) {
+      conn = new Connection(key, d);
+      registry.set(key, conn);
+    }
+    if (running && d.enabled && !conn.hasStarted) void conn.connect();
   }
   changed();
 }

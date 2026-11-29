@@ -2,7 +2,7 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDownUp, Check, Inbox as InboxIcon, ListFilter, MessageSquarePlus, PanelLeftClose, Plus, Search, SlidersHorizontal, SquarePen } from "lucide-react";
 import {
-  countConvs, createTargetState, DeviceContext, getConn, getQuery, isUnconfirmed, loadConvs, makeRef, refKey, resolveWriteTarget, setQuery, setTab, supports,
+  countConvs, createTargetState, DeviceContext, getConn, getQuery, isUnconfirmed, loadConvs, makeRef, refKey, resolveWriteTarget, retryDevice, setQuery, setTab, supports,
   useConnections, useConvStore, useDeviceAgents, useDeviceKey, useMergedConvs, useSchema, useScopedAgents, validateField, workspaceTitle,
   type AgentSummary, type Contact, type DeviceConn, type DeviceKey, type DevicePhase, type FieldSpec, type Ref, type ScopedConversation, type Tab,
 } from "../core";
@@ -116,7 +116,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
     return oldest ? items.reverse() : items;
   }, [convs, byDevice, tab, agentKey, defaults, oldest]);
   const selected = routeId ? convs?.find((c) => c.contact_id === routeId && c.device === routeDevice) : undefined;
-  const troubled = multi ? enabled.filter(isBad) : [];
+  const troubled = enabled.filter(isBad);
 
   const listBesideChat = compactDock && profileOpen ? false : !listHidden || (compactDock && listPreview);
   const showList = !routeId || (md && listBesideChat);
@@ -247,7 +247,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto">
             {convs === null ? (
-              <ListSkeleton />
+              <InitialConversationList devices={enabled} />
             ) : loadErr && !convs.length ? (
               <Empty icon={<InboxIcon className="h-6 w-6" />} title="会话加载失败">
                 <div className="text-2xs text-faint">{loadErr}</div>
@@ -261,7 +261,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
               <ConvList items={shown} selectedId={routeId} selectedDevice={routeDevice} multi={multi} phone={!md} onSelect={selectConversation} />
             )}
           </div>
-          {troubled.length > 0 && (
+          {convs !== null && troubled.length > 0 && (
             <a href={href("environments")} className="flex shrink-0 items-center gap-2 border-t border-line px-4 py-2 text-2xs text-muted transition-colors hover:text-fg">
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" aria-hidden />
               <span className="min-w-0 flex-1 truncate">{troubled.map((c) => `${c.name} ${PHASE_LABEL[c.status.phase]}`).join(" / ")}</span>
@@ -294,6 +294,33 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
       <NewContactModal open={newOpen} onClose={() => setNewOpen(false)} />
       <SimulateModal open={simOpen} onClose={() => setSimOpen(false)} convs={convs ?? []} current={routeId ? makeRef(routeDevice, routeId) : undefined} />
     </div>
+  );
+}
+
+export function InitialConversationList({ devices }: { devices: DeviceConn[] }) {
+  if (devices.some(c => c.status.phase === "online" || c.status.phase === "connecting")) return <ListSkeleton />;
+  const failed = devices.filter(isBad);
+  if (failed.length === 1) {
+    const c = failed[0];
+    return (
+      <Empty icon={<InboxIcon className="h-6 w-6" />} title={`${c.name} · ${PHASE_LABEL[c.status.phase]}`}>
+        <div className="mt-1 flex items-center gap-2">
+          <button className="btn-outline" onClick={() => void retryDevice(c.key)}>重试连接</button>
+          <a className="text-action" href={href("environments")}>前往环境</a>
+        </div>
+      </Empty>
+    );
+  }
+  return (
+    <Empty icon={<InboxIcon className="h-6 w-6" />} title={failed.length ? "设备连接失败" : "暂无可用设备"}>
+      {failed.map(c => (
+        <div className="flex w-full max-w-[228px] items-center justify-between gap-2" key={c.key}>
+          <span className="min-w-0 truncate">{c.name} · {PHASE_LABEL[c.status.phase]}</span>
+          <button className="btn-outline shrink-0" onClick={() => void retryDevice(c.key)}>重试连接</button>
+        </div>
+      ))}
+      <a className="text-action" href={href("environments")}>前往环境</a>
+    </Empty>
   );
 }
 

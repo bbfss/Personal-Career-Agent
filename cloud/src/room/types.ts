@@ -16,7 +16,16 @@ export interface HibernatingSocket extends RoomSocket {
   deserializeAttachment(): Attachment | null;
 }
 
+export interface RoomStorage {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put(key: string, value: unknown): Promise<void>;
+  delete(key: string): Promise<boolean | void>;
+  setAlarm?(scheduledTime: number | Date): Promise<void>;
+}
+
 export interface RoomState {
+  waitUntil?(promise: Promise<unknown>): void;
+  storage?: RoomStorage;
   getWebSockets(tag?: string): HibernatingSocket[];
   acceptWebSocket(socket: HibernatingSocket, tags: string[]): void;
   setWebSocketAutoResponse(pair: { request: string; response: string }): void;

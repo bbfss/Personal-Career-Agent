@@ -165,6 +165,8 @@ export async function connectTunnel(
   authorize: (pub: string, head: FleetHead) => Promise<void | FleetHead>,
 ) {
   await room.connect();
+  const offline = () => room.hasPresence && !room.isPeerOnline(to);
+  if (offline()) throw Error("Peer offline");
   const start = await begin(account, device);
   return new Promise<TunnelTransport>((resolve, reject) => {
     let channel: RecordChannel | undefined,
@@ -176,11 +178,23 @@ export async function connectTunnel(
       if (closed) return;
       closed = true;
       clearTimeout(timer);
+      stopPresence();
       room.removeEventListener("binary", message);
       room.removeEventListener("disconnect", close);
       channel?.close();
       transport?.close();
       reject(cause instanceof Error ? cause : Error("Tunnel disconnected"));
+    };
+    const presence = (event: Event) => {
+      const msg = (event as CustomEvent).detail;
+      const gone = event.type === "presence.snapshot"
+        ? !msg.endpoints.some((e: { fp: string }) => e.fp === to)
+        : msg.fp === to && msg.online === false;
+      if (!channel && gone) close(Error("Peer offline"));
+    };
+    const stopPresence = () => {
+      room.removeEventListener("presence.snapshot", presence);
+      room.removeEventListener("presence.update", presence);
     };
     const timer = setTimeout(close, 15000);
     const message = (event: Event) => {
@@ -192,6 +206,7 @@ export async function connectTunnel(
           if (kind === 1 && !channel) {
             const result = await finishClient(start, parse(payload), id, "client", head, authorize);
             if (closed) return;
+            stopPresence();
             channel = new RecordChannel(result.keys, 0);
             room.send(1, to, json(result.c2));
             const mux = new MuxClient(
@@ -211,6 +226,9 @@ export async function connectTunnel(
         })
         .catch(close);
     };
+    if (offline()) return close(Error("Peer offline"));
+    room.addEventListener("presence.snapshot", presence);
+    room.addEventListener("presence.update", presence);
     room.addEventListener("binary", message);
     room.addEventListener("disconnect", close);
     try {

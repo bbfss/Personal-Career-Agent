@@ -181,7 +181,14 @@ it("obtains fresh room tickets on reconnect and routes binary and presence event
       kind: 2,
       payload: Uint8Array.of(77),
     });
+    expect(room.hasPresence).toBe(true);
+    socket.onmessage?.({ data: JSON.stringify({ type: "presence.update", fp: "peer", online: true }) });
+    expect(room.isPeerOnline("peer")).toBe(true);
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(socket.send).toHaveBeenCalledWith("ping");
     socket.close();
+    expect(room.hasPresence).toBe(false);
+    expect(room.isPeerOnline("peer")).toBe(false);
     await vi.advanceTimersByTimeAsync(500);
     expect(ticket).toHaveBeenCalledTimes(2);
   } finally {
@@ -202,4 +209,113 @@ it("revokes fallback Blob URLs and neutralizes active MIME types", async () => {
   transport.close();
   expect(revoke).toHaveBeenCalledWith(link);
   revoke.mockRestore();
+});
+
+it.each(["ticket", "socket"])("uses one deadline for room ticket and socket (%s hangs)", async phase => {
+  const { AccountRoom } = await import("../tunnel/room");
+  vi.useFakeTimers();
+  const close = vi.fn();
+  const construct = vi.fn();
+  vi.stubGlobal("WebSocket", class { close = close; constructor() { construct(); } });
+  let deliver!: (ticket: { ticket: string; room_url: string }) => void;
+  const ticket = vi.fn(() => new Promise<{ ticket: string; room_url: string }>(resolve => { deliver = resolve; }));
+  const room = new AccountRoom("self", ticket, "https://cp.example", 100);
+  try {
+    const result = expect(room.connect()).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(80);
+    const grant = { ticket: "token", room_url: "/room" };
+    if (phase === "socket") deliver(grant);
+    await vi.advanceTimersByTimeAsync(20);
+    await result;
+    if (phase === "ticket") deliver(grant);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(close).toHaveBeenCalledTimes(phase === "socket" ? 1 : 0);
+    expect(construct).toHaveBeenCalledTimes(phase === "socket" ? 1 : 0);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ticket).toHaveBeenCalledTimes(2);
+  } finally {
+    room.close();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(["known", "presence.snapshot", "presence.update"])("abandons offline peer immediately: %s", async mode => {
+  const { connectTunnel } = await import("../tunnel/transport");
+  const { generateKey } = await import("../tunnel/crypto");
+  const peer = "bb".repeat(16);
+  const room = Object.assign(new EventTarget(), {
+    connect: async () => {}, hasPresence: mode === "known", isPeerOnline: () => false,
+    send: vi.fn(() => room.dispatchEvent(new CustomEvent(mode, { detail: { endpoints: [], fp: peer, online: false } }))),
+  });
+  const remove = vi.spyOn(room, "removeEventListener");
+  await expect(connectTunnel(room as unknown as import("../tunnel/room").AccountRoom, peer, "account", "device",
+    await generateKey("Ed25519"), { seq: 0, hash: "" }, async () => {})).rejects.toThrow("Peer offline");
+  expect(room.send).toHaveBeenCalledTimes(mode === "known" ? 0 : 1);
+  if (mode !== "known") expect(remove.mock.calls.map(([name]) => name).sort())
+    .toEqual(["binary", "disconnect", "presence.snapshot", "presence.update"]);
+});
+
+it.each([1000, 4003] as const)("ignores a stale socket close (%s) after a replacement socket is already open", async closeCode => {
+  const { AccountRoom } = await import("../tunnel/room");
+  vi.useFakeTimers();
+  class Socket {
+    static opened: Socket[] = [];
+    readyState = 0;
+    binaryType = "";
+    onopen?: () => void;
+    onclose?: (ev?: { code: number; reason: string }) => void;
+    onmessage?: (msg: { data: unknown }) => void;
+    send = vi.fn();
+    close() { this.readyState = 3; }
+    constructor(readonly url: URL) {
+      Socket.opened.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  const ticket = vi.fn(async () => ({ ticket: "tok-" + Socket.opened.length, room_url: "/api/cp/room" }));
+  const room = new AccountRoom("aa".repeat(16), ticket, "https://control.example");
+  const onDisconnect = vi.fn();
+  const onEvicted = vi.fn();
+  room.addEventListener("disconnect", onDisconnect);
+  room.addEventListener("evicted", onEvicted);
+  try {
+    await room.connect();
+    const first = Socket.opened[0];
+    // Old socket enters CLOSING before its onclose fires; another retry reconnects and opens socket #2.
+    first.readyState = 2;
+    await room.connect();
+    // Replacing the closing socket must immediately notify old tunnels to close and re-handshake.
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+    onDisconnect.mockClear();
+
+    const second = Socket.opened[1];
+    expect(second.readyState).toBe(1);
+    second.onmessage?.({ data: JSON.stringify({ type: "presence.snapshot", endpoints: [{ fp: "bb".repeat(16) }] }) });
+    expect(room.hasPresence).toBe(true);
+
+    // Now the stale socket finishes closing (normal 1000 or 4003): must NOT clobber socket #2 or new tunnels.
+    first.readyState = 3;
+    first.onclose?.({ code: closeCode, reason: "stale" });
+
+    expect(onDisconnect).not.toHaveBeenCalled();
+    expect(onEvicted).not.toHaveBeenCalled();
+    expect(room.hasPresence).toBe(true);
+    expect(room.isPeerOnline("bb".repeat(16))).toBe(true);
+    room.send(2, "bb".repeat(16), Uint8Array.of(9));
+    expect(second.send).toHaveBeenCalledTimes(1);
+
+    // Advance heartbeat interval: only socket #2 receives ping, stale socket #1 heartbeat was stopped.
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(first.send).not.toHaveBeenCalledWith("ping");
+    expect(second.send).toHaveBeenCalledWith("ping");
+  } finally {
+    room.close();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
 });
