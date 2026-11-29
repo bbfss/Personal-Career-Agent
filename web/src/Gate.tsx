@@ -517,8 +517,8 @@ function LanPair({ revoked, name, initialError }: { revoked: boolean; name?: str
 }
 
 /** 未通过认证时的界面（不含工作台）；测试也直接渲染它 */
-export function GateScreen({ gate, mode, email, onRetry, onApproved }: {
-  gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; onRetry?: () => void; onApproved?: () => void;
+export function GateScreen({ gate, mode, email, userCode, onRetry, onApproved }: {
+  gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; userCode?: string | null; onRetry?: () => void; onApproved?: () => void;
 }) {
   const signedIn = mode === "hosted" && gate.s !== "signed-out" && gate.s !== "unreachable";
   const aside = signedIn ? email ?? undefined : undefined;
@@ -537,7 +537,12 @@ export function GateScreen({ gate, mode, email, onRetry, onApproved }: {
       );
     }
     case "signed-out":
-      return <Standalone title="登录"><LoginForm authError={gate.authError} /></Standalone>;
+      return (
+        <Standalone title="登录">
+          {userCode && <p className="text-2xs text-muted">登录后批准服务器 <span className="font-mono text-fg">{fmtCode(userCode)}</span></p>}
+          <LoginForm authError={gate.authError} />
+        </Standalone>
+      );
     case "waiting":
       return <EnrollWait frame={({ title, children }) => <Standalone title={title} aside={aside} footer={footer}>{children}</Standalone>} />;
     case "approve-device":
@@ -636,13 +641,15 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
   const runDevices = mode === "local" || (mode === "lan" && (hasToken || probe.info?.access === "open")) || (mode === "hosted" && st.phase === "member");
   useEffect(() => (runDevices ? startDevices() : undefined), [runDevices]);
 
-  // 有登录提示位、或本机 / 已配对：并行预取工作台，避免瀑布加载
+  // 仅在服务端会话确认、本机或已配对时预取工作台；避免云端 Cookie 失效时预拉私有 chunk 触发 401 污染浏览器 ES 模块缓存
+  const session = st.session;
   useEffect(() => {
-    if (hint || mode === "local" || (mode === "lan" && hasToken)) void loadApp().catch(() => {});
-  }, []);
+    if (mode === "local" || (mode === "lan" && hasToken) || (mode === "hosted" && session === "ok")) {
+      void loadApp().catch(() => {});
+    }
+  }, [mode, hasToken, session]);
 
   // 登录提示位（仅布尔，非机密）；其他标签页退出时回到登录页
-  const session = st.session;
   useEffect(() => {
     if (mode !== "hosted") return;
     if (session === "ok" && accountId) writeKey("local", HINT_KEY, "1");
@@ -664,14 +671,17 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
     prevSession.current = session;
   }, [session, accountId]);
 
-  // OAuth 成功回跳 #/account：还原发起前的地址
+  // OAuth 成功回跳 #/account：还原发起前的地址并触发 hashchange 同步工作台路由
   useEffect(() => {
-    if (!ready || mode !== "hosted") return;
+    if (mode !== "hosted" || session !== "ok") return;
     const back = readKey("session", RETURN_KEY);
     if (back === null) return;
     writeKey("session", RETURN_KEY, null);
-    if (/^#\/account\/?$/.test(location.hash) && back !== location.hash) history.replaceState(null, "", location.pathname + location.search + back);
-  }, [ready, mode]);
+    if (/^#\/account\/?$/.test(location.hash) && back !== location.hash) {
+      history.replaceState(null, "", location.pathname + location.search + back);
+      window.dispatchEvent(new Event("hashchange"));
+    }
+  }, [mode, session]);
 
   // 首台设备上线：自动进入工作台
   const prevGate = useRef(gate.s);
@@ -704,7 +714,7 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
           <App key={mode === "hosted" ? accountId ?? "anon" : "local"} />
         </Suspense>
       ) : (
-        <GateScreen gate={gate} mode={mode} email={st.account?.contact_email ?? st.account?.display_name} onRetry={retry} onApproved={approved} />
+        <GateScreen gate={gate} mode={mode} email={st.account?.contact_email ?? st.account?.display_name} userCode={userCode} onRetry={retry} onApproved={approved} />
       )}
       <Toaster />
     </>

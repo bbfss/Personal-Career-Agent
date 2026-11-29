@@ -204,6 +204,11 @@ describe("gate screens never render the workspace shell", () => {
     expect(html).not.toContain("只读");
     expect(html).not.toContain("可操作");
   });
+  it("signed-out shows the pending server device code hint when present", () => {
+    const html = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "signed-out" }, mode: "hosted", userCode: "ABCD1234" }));
+    expect(html).toContain("登录后批准服务器");
+    expect(html).toContain("ABCD-1234");
+  });
 });
 
 describe("Gate first render", () => {
@@ -231,9 +236,10 @@ describe("bundle boundaries", () => {
       expect(staticImports(src).some((p) => /Progress|pages\//.test(p))).toBe(false);
     }
   });
-  it("the gate binds no global shortcuts and registers no service worker", () => {
+  it("the gate binds no global shortcuts, registers no service worker, and does not prefetch App before hosted session ok", () => {
     expect(gateSource).not.toMatch(/addEventListener\(\s*["']keydown/);
     expect(gateSource).not.toContain("serviceWorker");
     expect(mainSource).not.toContain("serviceWorker");
+    expect(gateSource).not.toMatch(/if\s*\(\s*hint\b[^)]*\)\s*void\s+loadApp/);
   });
 });
