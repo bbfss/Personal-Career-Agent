@@ -1,12 +1,15 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, FileText, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 import {
-  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isMock, normalizeDeviceKey, parseHash, retryDevice, setTab, startAttention, startDevices,
-  useConn, useConnections, useConvStore, useDeviceAgents, useAllAgents, type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Tab,
+  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders, normalizeDeviceKey, parseHash, refreshDirectory,
+  retryDevice, setTab, startAttention, startDevices, useAccount, useConn, useConnections, useConvStore, useDeviceAgents, useAllAgents,
+  type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Tab,
 } from "./core";
 import { Avatar, cx, DeviceBadge, Empty, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
 import Inbox, { NewContactModal } from "./pages/Inbox";
 import Progress, { ProgressMark, useProgressUnseen } from "./pages/Progress";
+import ApprovalBanner from "./components/ApprovalBanner";
+import EnrollWait, { useEnrollDriver, useEnrollState } from "./components/EnrollWait";
 
 const Agents = lazy(() => import("./pages/Agents"));
 const Models = lazy(() => import("./pages/Models"));
@@ -20,6 +23,7 @@ const Contacts = lazy(() => import("./pages/Contacts"));
 const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m.Settings })));
 const Environments = lazy(() => import("./pages/Environments"));
 const Sharing = lazy(() => import("./pages/Environments").then((m) => ({ default: m.Sharing })));
+const Account = lazy(() => import("./pages/Account"));
 
 // ---------------------------------------------------------------- 路由（hash）
 
@@ -124,19 +128,20 @@ function NavLink({
     <a href={href(page, id, device)} onClick={onClick} aria-current={active ? "page" : undefined}
       aria-label={collapsed ? label : undefined} title={collapsed ? label : undefined}
       className={cx("nav-link", active && "nav-active", inset && "nav-inset", collapsed && "nav-collapsed")}>
-      {Icon && <Icon aria-hidden className="h-4 w-4 shrink-0" />}
-      {avatar !== undefined && <Avatar name={label} image={avatar} device={device} size={20} />}
+      {Icon && <Icon aria-hidden className="h-4 w-4 shrink-0" strokeWidth={1.75} />}
+      {avatar !== undefined && <Avatar name={label} image={avatar} device={device} size={18} />}
       {!collapsed && <span className="min-w-0 flex-1 truncate">{label}</span>}
       {!collapsed && badge}
       {status !== undefined && <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", status ? "bg-ok" : "bg-faint")} role="img" aria-label={status ? "已启用" : "未启用"} title={status ? "已启用" : "未启用"} />}
-      {count !== undefined && !collapsed && (count > 0 || status !== undefined) && <span className={cx("shrink-0 text-2xs tabular-nums", urgent ? "text-danger" : "text-sidebar-muted")}>{count}</span>}
-      {urgent && collapsed && <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-danger" />}
+      {count !== undefined && !collapsed && (count > 0 || status !== undefined) && <span className={cx("min-w-3 shrink-0 text-right text-[11px] tabular-nums", urgent && count > 0 ? "font-semibold text-warn" : "text-sidebar-muted")}>{count}</span>}
+      {urgent && collapsed && <span className="absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full bg-warn" />}
     </a>
   );
 }
 
 const SETTINGS_LINKS = [
   { page: "settings", label: "通用", icon: SettingsIcon },
+  { page: "account", label: "账号", icon: UserRound },
   { page: "models", label: "模型服务", icon: Server },
   { page: "channels", label: "渠道", icon: Globe },
   { page: "mcp", label: "MCP", icon: Workflow },
@@ -147,16 +152,22 @@ const SETTINGS_LINKS = [
 // 「模型服务」下的子页：对话模型（models）之外的标签页
 const MODEL_PAGES = new Set<Page>(["embeddings", "proposals"]);
 const isSettingsPage = (page: Page) => SETTINGS_LINKS.some((item) => item.page === page) || MODEL_PAGES.has(page);
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
-/** 左下角连接状态：单设备显示本机，多设备汇总并直达环境页 */
+/** 左栏底部设备卡片：单设备显示本机状态，多设备汇总并直达环境页 */
 function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
   const enabled = useEnabledConns();
   const host = getHostConn();
   let text: string, dot: string;
-  if (enabled.length <= 1) {
+  if (isControlOnly()) {
+    // 网页控制端没有本机后端：只汇总账号下的远端设备
+    const online = enabled.filter((c) => c.status.phase === "online").length;
+    text = enabled.length ? `${online}/${enabled.length} 台在线` : "未连接设备";
+    dot = online ? "bg-ok" : "bg-faint";
+  } else if (enabled.length <= 1) {
     const phase = host.status.phase;
     const err = phase === "unauthorized" || phase === "mismatch";
-    text = `本机客服 · ${phase === "online" ? "在线" : phase === "connecting" ? "连接中" : err ? "异常" : "离线"}`;
+    text = phase === "online" ? `在线 · ${Math.max(1, enabled.length)} 台设备` : phase === "connecting" ? "连接中" : err ? "异常" : "离线";
     dot = phase === "online" ? "bg-ok" : err ? "bg-danger" : "bg-faint";
   } else {
     const bad = enabled.filter(isBad);
@@ -171,22 +182,35 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
       dot = "bg-ok";
     }
   }
-  const body = <>
-    <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", dot)} aria-hidden />
-    <span className={cx("min-w-0 truncate", collapsed && "sr-only")}>{text}</span>
-    {isMock() && <span className={cx("ml-auto", collapsed && "sr-only")} title="当前使用演示数据">演示</span>}
-  </>;
-  const cls = cx("flex min-h-6 items-center gap-1.5 px-2.5 text-2xs text-sidebar-muted", collapsed ? "justify-center" : "mx-2");
-  return enabled.length > 1
-    ? <a href={href("environments")} className={cx(cls, "rounded transition-colors hover:text-sidebar-fg")} title={text}>{body}</a>
-    : <div className={cls} role="status" title={text}>{body}</div>;
+  const controlOnly = isControlOnly();
+  const link = enabled.length > 1 || controlOnly;
+  const name = controlOnly ? "网页控制端" : "本机客服";
+  const label = `${name} · ${text}`;
+  const body = collapsed
+    ? <span className={cx("h-[7px] w-[7px] rounded-full", dot, dot === "bg-ok" && "ring-[3px] ring-ok/20")} aria-hidden />
+    : <>
+      <span className={cx("h-[7px] w-[7px] shrink-0 rounded-full", dot, dot === "bg-ok" && "ring-[3px] ring-ok/20")} aria-hidden />
+      <span className="min-w-0 flex-1 leading-4">
+        <span className="block truncate text-[12px] font-medium text-sidebar-fg">{name}</span>
+        <span className="block truncate text-[11px] leading-[14px] text-sidebar-muted">{text}</span>
+      </span>
+      {isMock() && <span className="shrink-0 text-[11px] text-sidebar-muted" title="当前使用演示数据">演示</span>}
+      {link && <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sidebar-muted" aria-hidden />}
+    </>;
+  const sr = collapsed && <span className="sr-only">{label}</span>;
+  const cls = collapsed
+    ? "mx-auto flex h-8 w-8 items-center justify-center rounded-lg"
+    : "flex min-h-[46px] items-center gap-2.5 rounded-lg border border-line bg-panel px-2.5 py-2";
+  return link
+    ? <a href={href("environments")} className={cx(cls, "transition-colors hover:bg-hover")} title={label}>{body}{sr}</a>
+    : <div className={cls} role="status" title={label}>{body}{sr}</div>;
 }
 
 const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNew }: {
   route: Route; collapsed: boolean; toggle: () => void; onSearch: () => void; onNew: () => void;
 }) {
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [groups, setGroups] = useState({ inbox: true, agents: true, wiki: true, settings: true });
+  const [groups, setGroups] = useState({ inbox: true, agents: true });
   const convs = useConvStore((s) => s.convs);
   const tab = useConvStore((s) => s.tab);
   const agents = useAllAgents();
@@ -195,7 +219,6 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
   const inbox = route.page === "inbox";
   const inboxId = inbox ? route.id : undefined;
   const inboxDevice = inbox ? route.device : undefined;
-  const knowledge = route.page === "jobs" || route.page === "wiki";
   const settings = isSettingsPage(route.page);
   const filters: { key: Tab; label: string; icon: LucideIcon }[] = [
     { key: "bot", label: "AI 接待", icon: Bot },
@@ -203,135 +226,198 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
     { key: "human", label: "待人工", icon: Hand },
     { key: "resolved", label: "已解决", icon: CheckCircle2 },
   ];
+  // 分组折叠按钮：平时隐藏，悬停或键盘聚焦该组时出现
   const groupToggle = (key: keyof typeof groups, label: string, className?: string) => {
-    if (collapsed) return null;
     const action = `${groups[key] ? "收起" : "展开"}${label}导航`;
-    return <button type="button" className={cx("sidebar-icon-btn shrink-0", className)} aria-label={action} title={action}
+    return <button type="button" className={cx("sidebar-icon-btn h-5 w-5 shrink-0 opacity-0 focus-visible:opacity-100 group-hover/grp:opacity-100", !groups[key] && "opacity-100", className)} aria-label={action} title={action}
       aria-expanded={groups[key]} onClick={() => setGroups((previous) => ({ ...previous, [key]: !previous[key] }))}>
       <ChevronDown aria-hidden className={cx("h-3 w-3", !groups[key] && "-rotate-90")} />
     </button>;
   };
+  const divider = <div className="mx-3 my-2 h-px bg-sidebar-border" aria-hidden />;
   return (
-    <nav aria-label="主导航" className={cx("hidden shrink-0 flex-col text-sidebar-fg md:flex", collapsed ? "w-14" : "w-56")}>
-      <div className={cx("relative flex h-16 shrink-0 items-center gap-2", collapsed ? "justify-center" : "px-4")}>
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>骑</span>
+    <nav aria-label="主导航" className={cx("hidden h-full shrink-0 flex-col py-2.5 text-sidebar-fg md:flex", collapsed ? "w-14 px-2" : "w-56 px-2")}>
+      <div className={cx("relative flex h-8 shrink-0 items-center gap-2", collapsed ? "justify-center" : "pl-2 pr-0.5")}>
+        <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>骑</span>
         {!collapsed && <>
-          <button className="min-w-0 flex-1 truncate rounded text-left text-[14px] font-semibold text-sidebar-fg" aria-expanded={workspaceOpen} aria-haspopup="menu"
+          <button className="min-w-0 flex-1 truncate rounded text-left text-[13px] font-semibold text-sidebar-fg" aria-expanded={workspaceOpen} aria-haspopup="menu"
             onClick={() => setWorkspaceOpen(!workspaceOpen)}>骑手招聘</button>
-          <button className="sidebar-icon-btn" onClick={onSearch} aria-label="快速跳转" title="快速跳转 ⌘K"><Search className="h-4 w-4" /></button>
-          <button className="sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" /></button>
-          <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-4 top-full w-44">
+          <button className="sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" strokeWidth={1.75} /></button>
+          <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-1 top-full mt-1 w-44">
             <a className="popover-action" role="menuitem" tabIndex={-1} href={href("settings")} onClick={() => setWorkspaceOpen(false)}><SettingsIcon className="h-4 w-4" />工作区设置</a>
             <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); onNew(); }}><Plus className="h-4 w-4" />新建骑手</button>
             <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); toggle(); }}><PanelLeftClose className="h-4 w-4" />收起侧边栏</button>
           </Popover>
         </>}
       </div>
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2.5 pb-4">
-        {collapsed && <button className="nav-link nav-collapsed" onClick={onSearch} aria-label="快速跳转" title="快速跳转 ⌘K"><Search className="h-4 w-4" /></button>}
-        <NavLink page="boss" label="老板台" icon={Crown} collapsed={collapsed} active={route.page === "boss"} />
-        <div>
-          <div className="relative flex items-center gap-0.5">
-            <NavLink page="inbox" id={inboxId} device={inboxDevice} label="会话" icon={MessagesSquare} collapsed={collapsed} active={inbox && (collapsed ? tab !== "human" : tab === "all")} urgent={collapsed && counts.human > 0} onClick={() => setTab("all")} />
-            {groupToggle("inbox", "会话", "absolute right-0")}
+      <div className="shrink-0 pb-2 pt-2.5">
+        {collapsed
+          ? <button className="nav-link nav-collapsed" onClick={onSearch} aria-label="快速跳转" title={`快速跳转 ${IS_MAC ? "⌘K" : "Ctrl K"}`}><Search className="h-4 w-4" strokeWidth={1.75} /></button>
+          : <button type="button" onClick={onSearch} aria-label="快速跳转" aria-keyshortcuts={IS_MAC ? "Meta+K" : "Control+K"}
+            className="flex h-[30px] w-full items-center gap-2 rounded-[7px] border border-line bg-panel px-2 text-[13px] text-faint transition-colors hover:border-input-line hover:text-muted">
+            <Search className="h-4 w-4 shrink-0" strokeWidth={1.75} aria-hidden />
+            <span className="flex-1 text-left">搜索</span>
+            <kbd className="font-mono text-[11px] text-faint">{IS_MAC ? "⌘K" : "Ctrl K"}</kbd>
+          </button>}
+      </div>
+      <div className="-mx-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-3">
+        <div className="space-y-px">
+          <NavLink page="boss" label="老板台" icon={Crown} collapsed={collapsed} active={route.page === "boss"} />
+          <div className="group/grp relative">
+            <NavLink page="inbox" id={inboxId} device={inboxDevice} label="会话" icon={MessagesSquare} collapsed={collapsed} active={inbox && (collapsed ? tab !== "human" : tab === "all")}
+              count={collapsed || !groups.inbox ? undefined : counts.all} urgent={collapsed && counts.human > 0} onClick={() => setTab("all")} />
+            {!collapsed && !groups.inbox && groupToggle("inbox", "会话", "absolute right-1 top-[5px]")}
+            {!collapsed && groups.inbox && groupToggle("inbox", "会话", "absolute right-6 top-[5px]")}
           </div>
           {!collapsed && groups.inbox && filters.map(({ key, label, icon }) => (
             <NavLink key={key} page="inbox" id={inboxId} device={inboxDevice} label={label} icon={icon} inset active={inbox && tab === key}
-              count={counts[key]} urgent={key === "human"} onClick={() => setTab(key)} />
+              count={key === "resolved" ? undefined : counts[key]} urgent={key === "human"} onClick={() => setTab(key)} />
           ))}
-          {(collapsed || !groups.inbox) && <NavLink page="inbox" id={inboxId} device={inboxDevice} label="待人工" icon={Hand} collapsed={collapsed} active={inbox && tab === "human"}
+          {(collapsed || !groups.inbox) && <NavLink page="inbox" id={inboxId} device={inboxDevice} label="待人工" icon={Hand} collapsed={collapsed} inset={!collapsed} active={inbox && tab === "human"}
             count={counts.human} urgent={counts.human > 0} onClick={() => setTab("human")} />}
         </div>
-        <div>
-          <div className="flex items-center gap-0.5">
-            <NavLink page="agents" label="AI 员工" icon={Bot} collapsed={collapsed} active={route.page === "agents" && (collapsed || !route.id)} />
-            {!collapsed && <a className="sidebar-icon-btn shrink-0" href={href("agents", "new")} aria-label="添加 AI 员工" title="添加 AI 员工"><Plus className="h-4 w-4" /></a>}
+        {collapsed ? <>
+          {divider}
+          <NavLink page="agents" label="AI 员工" icon={Bot} collapsed active={route.page === "agents"} />
+          {divider}
+        </> : <>
+          <div className="nav-group group/grp mt-3">
+            <a href={href("agents")} aria-current={route.page === "agents" && !route.id ? "page" : undefined}
+              className={cx("min-w-0 flex-1 truncate rounded transition-colors hover:text-sidebar-fg", route.page === "agents" && !route.id && "text-sidebar-fg")}>AI 员工</a>
             {groupToggle("agents", "AI 员工")}
+            <a className="sidebar-icon-btn h-5 w-5 shrink-0" href={href("agents", "new")} aria-label="添加 AI 员工" title="添加 AI 员工"><Plus className="h-3.5 w-3.5" /></a>
           </div>
-          {!collapsed && groups.agents && agents.map((agent) => (
-            <NavLink key={agent.refKey} page="agents" id={agent.id} device={agent.device} label={agent.name} avatar={agent.avatar} status={agent.enabled}
-              count={agent.conversations} inset active={route.page === "agents" && route.id === agent.id && route.device === agent.device}
-              badge={multi ? <DeviceBadge name={agent.deviceName} platform={agent.devicePlatform} compact /> : undefined} />
-          ))}
-        </div>
-        <NavLink page="personas" label="人格" icon={Drama} collapsed={collapsed} active={route.page === "personas"} />
-        <div>
+          {groups.agents && <div className="space-y-px">
+            {agents.map((agent) => (
+              <NavLink key={agent.refKey} page="agents" id={agent.id} device={agent.device} label={agent.name} avatar={agent.avatar} status={agent.enabled}
+                count={agent.conversations} active={route.page === "agents" && route.id === agent.id && route.device === agent.device}
+                badge={multi ? <DeviceBadge name={agent.deviceName} platform={agent.devicePlatform} compact /> : undefined} />
+            ))}
+          </div>}
+          <div className="nav-group mt-3">资料</div>
+        </>}
+        <div className="space-y-px">
           <NavLink page="contacts" label="骑手档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
-          <div className="relative flex items-center gap-0.5">
-            <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={collapsed && knowledge} />
-            {groupToggle("wiki", "知识库", "absolute right-0")}
-          </div>
-          {!collapsed && groups.wiki && <>
-            <NavLink page="jobs" label="岗位" icon={Briefcase} inset active={route.page === "jobs"} />
-            <NavLink page="wiki" label="通用文档" icon={FileText} inset active={route.page === "wiki"} />
-          </>}
+          <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />
+          <NavLink page="wiki" label="通用文档" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
+          <NavLink page="personas" label="人格" icon={Drama} collapsed={collapsed} active={route.page === "personas"} />
         </div>
       </div>
-      <ConnectionStatus collapsed={collapsed} />
-      <div className="border-t border-sidebar-border px-2.5 py-2">
-        <div className="relative flex items-center gap-0.5">
-          <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={collapsed && settings} />
-          {groupToggle("settings", "设置", "absolute right-0")}
+      <div className="shrink-0 space-y-1.5 pt-1.5">
+        <div className={cx("flex gap-0.5", collapsed && "flex-col")}>
+          <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={settings} />
+          <ProgressLink collapsed={collapsed} active={route.page === "progress"} />
+          {collapsed && <button className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏"><PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} /></button>}
         </div>
-        {!collapsed && groups.settings && SETTINGS_LINKS.map(({ page, label, icon }) => <NavLink key={page} page={page} device={settings ? route.device : undefined} label={label} icon={icon} inset active={route.page === page || (page === "models" && MODEL_PAGES.has(route.page))} />)}
-        <ProgressLink collapsed={collapsed} active={route.page === "progress"} />
-        {collapsed && <button className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏"><PanelLeftOpen className="h-4 w-4" /></button>}
+        <ConnectionStatus collapsed={collapsed} />
       </div>
     </nav>
   );
 });
 
 
-// 左下角的开发进度入口：图标是最近 9 天的小方格，有未看过的更新时带圆点
+// 开发进度入口：低调放在「设置」旁，图标是最近 9 项更新的小方格，有未看过的更新时带圆点
 function ProgressLink({ collapsed, active }: { collapsed: boolean; active: boolean }) {
   const unseen = useProgressUnseen();
   const label = unseen ? "开发进度，有新更新" : "开发进度";
   return (
-    <a href={href("progress")} aria-current={active ? "page" : undefined} aria-label={collapsed ? label : undefined} title={collapsed ? label : undefined}
-      className={cx("nav-link mt-1", active && "nav-active", collapsed && "nav-collapsed")}>
+    <a href={href("progress")} aria-current={active ? "page" : undefined} aria-label={label} title={label}
+      className={cx("nav-link nav-collapsed", !collapsed && "w-[30px] shrink-0", active && "nav-active")}>
       <ProgressMark />
-      {!collapsed && <span className="min-w-0 flex-1 truncate">开发进度</span>}
-      {unseen && <span aria-hidden className={cx("h-1.5 w-1.5 shrink-0 rounded-full bg-primary", collapsed && "absolute right-2 top-2")} />}
-      {unseen && !collapsed && <span className="sr-only">，有新更新</span>}
+      {unseen && <span aria-hidden className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary" />}
     </a>
   );
 }
 
+// 手机底部一级导航：老板台、会话、档案、知识库，其余入口收进「更多」
+const MORE_LINKS = [
+  { page: "agents", label: "AI 员工", icon: Bot },
+  { page: "skills", label: "技能", icon: Sparkles },
+  { page: "personas", label: "人格", icon: Drama },
+  { page: "settings", label: "设置", icon: SettingsIcon },
+] as const;
+
 function MobileNav({ route }: { route: Route }) {
   const human = useConvStore((s) => countConvs(s.convs).human);
+  const unseen = useProgressUnseen();
+  const [more, setMore] = useState(false);
+  useEffect(() => setMore(false), [route.page, route.id]);
   if (route.page === "inbox" && route.id) return null;
   const items = [
-    { page: "inbox", label: "会话", icon: MessagesSquare, active: route.page === "inbox", dot: human > 0 },
-    { page: "agents", label: "AI 员工", icon: Bot, active: route.page === "agents" },
-    { page: "contacts", label: "骑手档案", icon: Users, active: route.page === "contacts" },
+    { page: "boss", label: "老板台", icon: Crown, active: route.page === "boss" },
+    { page: "inbox", label: "会话", icon: MessagesSquare, active: route.page === "inbox", count: human },
+    { page: "contacts", label: "档案", icon: Users, active: route.page === "contacts" },
     { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" || route.page === "jobs" },
-    { page: "skills", label: "技能", icon: Sparkles, active: route.page === "skills" },
-    { page: "settings", label: "设置", icon: SettingsIcon, active: SETTINGS_LINKS.some((x) => x.page === route.page) || MODEL_PAGES.has(route.page) || route.page === "progress" },
   ] as const;
+  const moreActive = isSettingsPage(route.page) || route.page === "progress" || MORE_LINKS.some((x) => x.page === route.page);
+  const tabCls = (active: boolean) => cx("relative flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-[3px] px-0.5 text-[11px] transition-colors", active ? "font-medium text-primary" : "text-faint");
   return (
-    <nav aria-label="主导航" className="flex shrink-0 justify-around border-t border-line bg-panel pb-[env(safe-area-inset-bottom)] md:hidden">
+    <nav aria-label="主导航" className="flex shrink-0 border-t border-line bg-panel px-2 pb-[env(safe-area-inset-bottom)] md:hidden">
       {items.map((item) => {
         const Icon = item.icon;
-        const dot = "dot" in item && item.dot;
+        const count = "count" in item ? item.count : 0;
         return (
-          <a key={item.page} href={href(item.page)} aria-current={item.active ? "page" : undefined}
-            className={cx("relative flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-1 px-0.5 text-[11px]", item.active ? "font-semibold text-primary" : "text-muted")}>
-            <Icon className="h-[18px] w-[18px] shrink-0" aria-hidden />
+          <a key={item.page} href={href(item.page)} aria-current={item.active ? "page" : undefined} className={tabCls(item.active)}>
+            <Icon className="h-[22px] w-[22px] shrink-0" strokeWidth={item.active ? 2.1 : 1.6} aria-hidden />
             <span className="max-w-full truncate">{item.label}</span>
-            {dot && <span className="absolute right-[calc(50%-14px)] top-2 h-1.5 w-1.5 rounded-full bg-danger" />}
+            {count > 0 && <span className="absolute left-[calc(50%+4px)] top-1 min-w-4 rounded-full bg-warn px-[5px] text-center text-[10px] font-semibold leading-4 tabular-nums text-panel ring-2 ring-panel">
+              {count > 99 ? "99+" : count}<span className="sr-only"> 个待人工</span>
+            </span>}
           </a>
         );
       })}
+      <div className="relative flex min-w-0 flex-1">
+        <button type="button" className={cx(tabCls(moreActive || more), "w-full")} aria-haspopup="menu" aria-expanded={more} onClick={() => setMore((v) => !v)}>
+          <Ellipsis className="h-[22px] w-[22px] shrink-0" strokeWidth={moreActive ? 2.1 : 1.6} aria-hidden />
+          <span className="max-w-full truncate">更多</span>
+          {unseen && <span aria-hidden className="absolute left-[calc(50%+8px)] top-2 h-1.5 w-1.5 rounded-full bg-primary" />}
+        </button>
+        <Popover open={more} onClose={() => setMore(false)} className="bottom-full right-0 mb-2 w-48">
+          {MORE_LINKS.map(({ page, label, icon: Icon }) => {
+            const active = page === "settings" ? isSettingsPage(route.page) : route.page === page;
+            return <a key={page} className={cx("popover-action", active && "font-medium")} role="menuitem" tabIndex={-1} href={href(page)} aria-current={active ? "page" : undefined}
+              onClick={() => setMore(false)}><Icon className="h-4 w-4 text-muted" aria-hidden />{label}</a>;
+          })}
+          <a className={cx("popover-action", route.page === "progress" && "font-medium")} role="menuitem" tabIndex={-1} href={href("progress")} aria-current={route.page === "progress" ? "page" : undefined}
+            onClick={() => setMore(false)}><ProgressMark />开发进度{unseen && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-primary" role="img" aria-label="有新更新" />}</a>
+        </Popover>
+      </div>
     </nav>
   );
 }
 
-// 设置二级导航：切换标签保留当前设备；通用与环境是全局页，自动回到本机
-function SettingsLayout({ page, device, children, collapsed }: { page: Page; device: DeviceKey; children: ReactNode; collapsed: boolean }) {
+// 设置二级导航：桌面与手机都显示在页面顶部（左栏只保留「设置」一个入口）；切换标签保留当前设备，通用与环境是全局页，自动回到本机
+// 窄屏横滑：选中项自动滚入可见区，两端还有内容时渐隐提示
+function SettingsLayout({ page, device, children }: { page: Page; device: DeviceKey; children: ReactNode }) {
+  const navRef = useRef<HTMLElement>(null);
+  const [edges, setEdges] = useState({ start: false, end: false });
+  const measure = () => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const start = nav.scrollLeft > 1;
+    const end = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 1;
+    setEdges((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+  };
+  useEffect(() => {
+    navRef.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    measure();
+  }, [page]);
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, []);
+  const fade = (on: boolean) => (on ? "transparent" : "black");
+  const mask = edges.start || edges.end
+    ? `linear-gradient(to right, ${fade(edges.start)}, black 28px, black calc(100% - 28px), ${fade(edges.end)})`
+    : undefined;
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
-      <nav className={cx("page-tabs", !collapsed && "md:hidden")} aria-label="设置">
+      <nav ref={navRef} className="page-tabs scroll-px-5 [scrollbar-width:none] sm:scroll-px-8 [&::-webkit-scrollbar]:hidden" aria-label="设置" onScroll={measure}
+        style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}>
         {SETTINGS_LINKS.map(({ page: dest, label }) => <a key={dest} href={href(dest, undefined, device)} aria-current={page === dest || (dest === "models" && MODEL_PAGES.has(page)) ? "page" : undefined}>{label}</a>)}
       </nav>
       <div className="min-h-0 flex-1">{children}</div>
@@ -366,6 +452,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "模型服务", run: () => go("models") },
     { label: "提议模型", run: () => go("proposals") },
     { label: "设置", run: () => go("settings") },
+    { label: "账号", run: () => go("account") },
     { label: "环境", run: () => go("environments") },
     { label: "共享与访问", run: () => go("sharing") },
     { label: "开发进度", run: () => go("progress") },
@@ -471,6 +558,28 @@ export default function App() {
   const { agents: scopedAgents, error: scopedAgentError, refresh: scopedAgentRefresh } = useDeviceAgents(route.device);
   const routeConn = useConn(route.device);
   const hostPending = getHostConn().status.phase === "connecting";
+  const controlOnly = isControlOnly();
+  const enroll = useEnrollState();
+  const remotes = useEnabledConns().filter((c) => !c.isLocal);
+  const [accountReady, setAccountReady] = useState(false);
+  useEnrollDriver();
+  useEffect(() => {
+    void loadProviders().catch(() => {});
+    void refreshDirectory().catch(() => {}).finally(() => setAccountReady(true));
+  }, []);
+  // 桌面端没有账号房间推送：登录后定时刷新目录与待批准请求
+  const accountId = useAccount().account?.id;
+  useEffect(() => {
+    if (!accountId) return;
+    const t = setInterval(() => void refreshDirectory().catch(() => {}), 15000);
+    return () => clearInterval(t);
+  }, [accountId]);
+  // 网页控制端打开设备页但没有指定设备：转到第一台可用的远端设备
+  const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page) && route.page !== "sharing";
+  const firstRemote = remotes.find((c) => c.status.phase === "online") ?? remotes[0];
+  useEffect(() => {
+    if (controlOnly && hostScoped && enroll.phase === "member" && firstRemote) location.replace(formatHref(route.page, route.id, firstRemote.key));
+  }, [controlOnly, hostScoped, enroll.phase, firstRemote, route.page, route.id]);
   useEffect(() => {
     const stopDevices = startDevices();
     const stopAttention = startAttention((target: Ref) => go("inbox", target.id, normalizeDeviceKey(target.device)));
@@ -495,6 +604,17 @@ export default function App() {
   const unknownDevice = route.device !== "local" && !routeConn?.enabled;
   const device = route.device;
   const scopeKey = routeConn?.identityKey ?? device;
+  const spinner = <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+  // 网页控制端：未登录先登录，未入组先等批准，入组后才进入设备页面
+  const controlGate = !controlOnly || route.page === "account" || route.page === "environments" || route.page === "progress" ? null
+    : !accountReady || enroll.phase === "loading" ? spinner
+    : enroll.phase === "signed-out" ? <Suspense fallback={spinner}><Account /></Suspense>
+    : enroll.phase === "waiting" || enroll.phase === "bootstrapping" ? <EnrollWait page />
+    : hostScoped ? (firstRemote ? spinner : (
+      <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的设备">
+        <a className="btn-outline mt-1" href={href("environments", "add")}>添加环境</a>
+      </Empty>
+    )) : null;
 
   return (
     <div className="app-shell">
@@ -503,9 +623,10 @@ export default function App() {
       <DeviceContext.Provider value={device}>
         <main id="main-content" tabIndex={-1} className="app-card">
           <DeviceBanner route={route} />
+          <ApprovalBanner />
           {isMock() && <div className="demo-indicator md:hidden" title="当前使用演示数据">演示</div>}
           <div className="min-h-0 flex-1">
-            {unknownDevice ? (
+            {controlGate ?? (unknownDevice ? (
               hostPending && !routeConn ? (
                 <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>
               ) : (
@@ -532,12 +653,13 @@ export default function App() {
                   {route.page === "progress" && <Progress />}
                   {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} agents={scopedAgents} error={scopedAgentError} refresh={scopedAgentRefresh} />}
                   {isSettingsPage(route.page) && (
-                    <SettingsLayout page={route.page} device={device} collapsed={collapsed}>
+                    <SettingsLayout page={route.page} device={device}>
                       {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
                         <Tools key={scopeKey} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                       )}
                       {route.page === "settings" && <Settings />}
-                      {route.page === "environments" && <Environments />}
+                      {route.page === "environments" && <Environments routeId={route.id} />}
+                      {route.page === "account" && <Account />}
                       {route.page === "sharing" && <Sharing key={scopeKey} />}
                       {route.page === "models" && <Models key={scopeKey} tab="chat" routeId={route.id} />}
                       {route.page === "embeddings" && <Models key={scopeKey} tab="embeddings" routeId={route.id} />}
@@ -546,7 +668,7 @@ export default function App() {
                   )}
                 </Suspense>
               </Boundary>
-            )}
+            ))}
           </div>
           <MobileNav route={route} />
         </main>

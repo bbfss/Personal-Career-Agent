@@ -1,8 +1,8 @@
 import type { DeviceKey } from "./devices";
 
-export const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "environments", "sharing", "agents", "models", "embeddings", "proposals", "personas", "progress"] as const;
+export const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "environments", "sharing", "agents", "models", "embeddings", "proposals", "personas", "progress", "account"] as const;
 export type Page = (typeof PAGES)[number];
-export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress"]);
+export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);
 export interface Route { device: DeviceKey; page: Page; id?: string }
 const channels = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
 const defaultDevice = (raw: string): DeviceKey => raw || "local";

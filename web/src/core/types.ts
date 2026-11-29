@@ -245,6 +245,8 @@ export interface Annotation {
 }
 
 export type ServerEvent =
+  | { type: "account.changed" | "fleet.changed"; contact_id?: never }
+  | { type: "enroll.pin_rejected"; request_id: string; attempts_left: number; contact_id?: never }
   | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
   | { type: "persona"; persona_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }

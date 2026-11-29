@@ -1,0 +1,335 @@
+// 本端的信任组状态、入组申请与验证码输入。
+import { RefreshCw } from "lucide-react";
+import qrcode from "qrcode-generator";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  getEnrollConfirmation, getHostConn, recordPinRejected, submitEnrollPin, isControlOnly, isMock, logout, refreshDirectory, submitEnrollRequest, useAccount, useConn,
+} from "../core";
+import { loadIdentity } from "../core/tunnel/crypto";
+import { cx, href, toast } from "../ui";
+
+/** T3 qr-code.tsx 的做法：按行合并深色模块，输出单条 SVG path */
+export const QRCode = memo(function QRCode({ value, size = 168, label = "二维码" }: { value: string; size?: number; label?: string }) {
+  const { d, n } = useMemo(() => {
+    const qr = qrcode(0, "M");
+    qr.addData(value);
+    qr.make();
+    const count = qr.getModuleCount();
+    const cmds: string[] = [];
+    for (let y = 0; y < count; y++) {
+      let start = -1;
+      for (let x = 0; x <= count; x++) {
+        const dark = x < count && qr.isDark(y, x);
+        if (dark && start < 0) start = x;
+        else if (!dark && start >= 0) {
+          cmds.push(`M${start} ${y}h${x - start}v1H${start}z`);
+          start = -1;
+        }
+      }
+    }
+    return { d: cmds.join(""), n: count };
+  }, [value]);
+  return (
+    <svg role="img" aria-label={label} viewBox={`0 0 ${n} ${n}`} width={size} height={size} shapeRendering="crispEdges">
+      <rect width={n} height={n} fill="#fff" />
+      <path d={d} fill="#000" />
+    </svg>
+  );
+});
+
+// ---------------------------------------------------------------- 错误文案
+
+const ERRORS: Record<string, string> = {
+  EMAIL_EXISTS_USE_EXISTING_LOGIN: "该邮箱已属于另一个账号。请用原来的方式登录，再到「登录方式」里绑定。",
+  IDENTITY_IN_USE: "这个登录方式已绑定其他账号",
+  LAST_IDENTITY: "至少保留一种登录方式",
+  REAUTH_REQUIRED: "需要重新验证身份，请退出后重新登录再操作",
+  INVALID_CODE: "验证码错误或已过期",
+  INVALID_EMAIL: "邮箱格式不正确",
+  RATE_LIMIT: "操作太频繁，请稍后再试",
+  PROVIDER_DISABLED: "该登录方式暂不可用",
+  INVALID_STATE: "登录已超时，请重新发起",
+  INVALID_PROVIDER_RESPONSE: "第三方登录失败，请重试",
+  REQUEST_UNAVAILABLE: "请求已失效，请让新设备重新登录",
+  INVALID_ENROLL_TOKEN: "接入命令已失效，请重新生成",
+  UNAUTHORIZED: "登录已失效，请重新登录",
+  "Enrollment confirmation mismatch": "确认码不一致，请核对新设备屏幕上的码",
+  "Enrollment expired or stale": "请求已过期，请让新设备重新登录",
+  "Enrollment head or approver mismatch": "信任组已变化或本机无批准权限，请刷新后重试",
+  "Unauthorized grant": "不能授予超出本机的权限",
+  "Unauthorized removal": "本机没有移除设备的权限",
+  "Fleet fork": "信任链校验失败，已停止连接",
+};
+export function accountError(e: unknown): string {
+  const raw = e instanceof Error ? e.message : String(e ?? "");
+  const key = Object.keys(ERRORS).find((k) => raw.includes(k));
+  if (key) return ERRORS[key];
+  const status = (e as { status?: number })?.status;
+  if (status === 0 || /fetch|network/i.test(raw)) return "无法连接账号服务";
+  return raw && raw.length < 60 ? raw : "操作失败";
+}
+
+// ---------------------------------------------------------------- 状态
+
+/** 桌面端由本机后端代表加入信任组；网页控制端与演示模式用浏览器自己的身份 */
+const viaHost = () => !isMock() && !isControlOnly();
+
+export function browserLabel() {
+  const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
+  const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
+    : /Mac OS X/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "设备";
+  const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "浏览器";
+  return `${os} · ${browser}`;
+}
+
+/** 本端在信任组里的公钥 */
+export function useSelfKey(): string | null {
+  const { account } = useAccount();
+  const hostPub = useConn("local")?.info?.public_key || null;
+  const host = viaHost();
+  const [browser, setBrowser] = useState<{ account: string; pub: string } | null>(null);
+  useEffect(() => {
+    if (!account || host) return;
+    let live = true;
+    loadIdentity(account.id).then((id) => live && setBrowser({ account: account.id, pub: id.pub }), () => {});
+    return () => { live = false; };
+  }, [account?.id, host]);
+  if (!account) return null;
+  return host ? hostPub : browser?.account === account.id ? browser.pub : null;
+}
+
+export type EnrollPhase = "signed-out" | "loading" | "member" | "waiting" | "bootstrapping";
+export function useEnrollState() {
+  const s = useAccount();
+  const self = useSelfKey();
+  const member = self ? s.members.find((m) => m.public_key === self) : undefined;
+  const own = self ? s.requests.slice().reverse().find((r) => r.public_key === self && r.status === "pending" && r.head_hash === s.fleetHead.hash) : undefined;
+  const phase: EnrollPhase = !s.account ? "signed-out" : !self ? "loading" : member ? "member" : s.fleetHead.seq < 0 ? "bootstrapping" : "waiting";
+  const canApprove = !!member?.scopes.includes("operate");
+  const now = Date.now() / 1000;
+  const incoming = canApprove && member?.targets === "*"
+    ? s.requests.filter((r) => r.status === "pending" && !r.join_mac && r.head_hash === s.fleetHead.hash &&
+        (s.requireApproval || r.auto_eligible === false) &&
+        (!r.approver_public_key || r.approver_public_key === self) &&
+        !s.members.some((m) => m.public_key === r.public_key) && r.expires_at > now)
+    : [];
+  return { ...s, self, member, own, phase, canApprove, incoming };
+}
+
+// 每个账号 + 身份 + 链头只自动提交一次；过期后由用户点「重新发起」
+const submitted = new Set<string>();
+const retryListeners = new Set<() => void>();
+export function retryEnroll() {
+  submitted.clear();
+  retryListeners.forEach((f) => f());
+}
+
+/** 在 App 中挂载一次：自动提交入组申请、等待期间轮询、入组成功提示 */
+export function useEnrollDriver() {
+  const st = useEnrollState();
+  const host = useConn("local");
+  const [nonce, setNonce] = useState(0);
+  useEffect(() => {
+    const f = () => setNonce((n) => n + 1);
+    retryListeners.add(f);
+    return () => void retryListeners.delete(f);
+  }, []);
+  const accountId = st.account?.id;
+  useEffect(() => {
+    if (!viaHost()) return;
+    return getHostConn().events.onEvent((e) => {
+      if (e.type === "enroll.pin_rejected") recordPinRejected(e.request_id, e.attempts_left);
+      if (e.type === "account.changed" || e.type === "fleet.changed") void refreshDirectory().catch(() => {});
+    });
+  }, []);
+  useEffect(() => {
+    if (!accountId || !st.self) return;
+    // 信任组为空：网页端自建 genesis；桌面端由本机后端自行初始化
+    const needs = (st.phase === "waiting" && !st.own) || (st.phase === "bootstrapping" && !viaHost());
+    const key = `${accountId}:${st.self}:${st.fleetHead.seq}`;
+    if (st.own) submitted.add(key);
+    if (!needs || submitted.has(key)) return;
+    submitted.add(key);
+    const name = viaHost() ? host?.name || "桌面端" : browserLabel();
+    void submitEnrollRequest(name, viaHost() ? host?.platform ?? "desktop" : "web").catch((e) => toast(accountError(e), "error"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accountId, st.self, st.phase, st.own?.id, st.fleetHead.seq, nonce]);
+  useEffect(() => {
+    if (st.phase !== "waiting") return;
+    const t = setInterval(() => void refreshDirectory().catch(() => {}), 4000);
+    return () => clearInterval(t);
+  }, [st.phase]);
+  const prev = useRef(st.phase);
+  useEffect(() => {
+    if (prev.current === "waiting" && st.phase === "member") toast("已加入信任组", "ok");
+    prev.current = st.phase;
+  }, [st.phase]);
+}
+
+// ---------------------------------------------------------------- 等待批准卡片
+
+export default function EnrollWait({ page }: { page?: boolean }) {
+  const st = useEnrollState(),
+    own = st.own;
+  const lastRequest = useRef(own?.id);
+  if (own) lastRequest.current = own.id;
+  const [input, setInput] = useState("");
+  const [error, setError] = useState("");
+  const [submittedAttempt, setSubmittedAttempt] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [slow, setSlow] = useState(false);
+  const [legacyConfirm, setLegacyConfirm] = useState<{ qrUri: string; code: string } | null>(null);
+  const needsManual = st.requireApproval || own?.auto_eligible === false;
+  const isLegacyChallenge = !!own?.challenge_nonce && own.challenge_mode !== "pin6";
+  useEffect(() => {
+    setInput("");
+    setError("");
+    setSubmittedAttempt(null);
+    setLegacyConfirm(null);
+  }, [own?.id]);
+  useEffect(() => {
+    if (!own || !isLegacyChallenge) {
+      setLegacyConfirm(null);
+      return;
+    }
+    let live = true;
+    void getEnrollConfirmation(own.id)
+      .then((c) => live && setLegacyConfirm({ qrUri: c.qrUri, code: c.code }))
+      .catch((e) => live && setError(accountError(e)));
+    return () => {
+      live = false;
+    };
+  }, [own?.id, own?.challenge_nonce, own?.challenge_mode, isLegacyChallenge]);
+  useEffect(() => {
+    setSlow(false);
+    if (needsManual || st.phase !== "waiting") return;
+    const timer = setTimeout(() => setSlow(true), 10000);
+    return () => clearTimeout(timer);
+  }, [st.phase, needsManual, own?.id]);
+  const rejected = st.pinRejected;
+  const left = rejected && rejected.requestId === own?.id ? rejected.attemptsLeft : null;
+  useEffect(() => {
+    if (left !== null) {
+      setInput("");
+      setSubmittedAttempt(null);
+      setError(`验证码错误（还可重试 ${left} 次）`);
+    }
+  }, [left, rejected?.seq]);
+  useEffect(() => {
+    if (
+      submittedAttempt !== null &&
+      own &&
+      (own.verify_attempts ?? 0) >= submittedAttempt &&
+      !own.response_proof
+    ) {
+      setSubmittedAttempt(null);
+      setInput("");
+      setError(`验证码错误（还可重试 ${3 - submittedAttempt} 次）`);
+    }
+  }, [own, submittedAttempt]);
+  const change = async (value: string) => {
+    const digits = value.replace(/[^0-9]/g, "").slice(0, 6);
+    setInput(digits);
+    setError("");
+    if (digits.length !== 6 || !own || busy) return;
+    setBusy(true);
+    try {
+      const r = await submitEnrollPin(own.id, digits);
+      setSubmittedAttempt(r.attempt);
+      await refreshDirectory();
+    } catch (e) {
+      setError(accountError(e));
+      setInput("");
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (st.phase !== "waiting") return null;
+  const retry = () => {
+    if (!own) return retryEnroll();
+    void submitEnrollRequest(own.name, own.platform).catch((e) => setError(accountError(e)));
+  };
+  const locked =
+    !own &&
+    !!st.pinRejected &&
+    st.pinRejected.requestId === lastRequest.current &&
+    st.pinRejected.attemptsLeft === 0;
+  const card = (
+    <section className={cx("w-full rounded-xl border border-line/60 bg-panel p-5", page && "max-w-[420px]")}>
+      <h2 className="text-base font-semibold">{needsManual ? "等待批准" : "正在自动加入设备组…"}</h2>
+      {needsManual && own && !isLegacyChallenge && (
+        <ol className="my-4 space-y-2 text-sm">
+          <li>1. 在已登录设备上点击「允许」并选择权限</li>
+          <li>2. 在此输入对方显示的 6 位验证码</li>
+        </ol>
+      )}
+      {needsManual && own?.challenge_nonce && !isLegacyChallenge && (
+        <input
+          aria-label="6 位验证码"
+          className="input w-full text-center font-mono text-2xl tracking-widest"
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          placeholder="000000"
+          value={input}
+          disabled={busy || submittedAttempt !== null}
+          onChange={(e) => void change(e.target.value)}
+        />
+      )}
+      {needsManual && isLegacyChallenge && legacyConfirm && (
+        <div className="my-4 flex flex-col items-center gap-3">
+          <div className="rounded-lg bg-white p-2">
+            <QRCode value={legacyConfirm.qrUri} size={160} label="入组确认二维码" />
+          </div>
+          <p className="font-mono text-2xl tracking-wider">{legacyConfirm.code}</p>
+        </div>
+      )}
+      {isMock() && own?.challenge_nonce && !isLegacyChallenge && (
+        <p className="mt-2 text-2xs text-muted">演示验证码 482 916</p>
+      )}
+      {submittedAttempt !== null && (
+        <p role="status" className="mt-2 text-sm text-muted">
+          正在验证…
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="mt-2 text-sm text-danger">
+          {error}
+        </p>
+      )}
+      {((!needsManual && slow) || (needsManual && !own)) && (
+        <div className="my-3 flex items-center justify-between gap-3 text-sm">
+          <span>
+            {slow
+              ? "暂无在线设备，请打开任一已登录电脑"
+              : locked
+                ? "验证码错误（还可重试 0 次）"
+                : "请求已结束"}
+          </span>
+          <button className="btn-outline" onClick={retry}>
+            <RefreshCw className="h-4 w-4" />
+            重新发起
+          </button>
+        </div>
+      )}
+      <div className="mt-4 flex justify-between text-2xs">
+        <a className="text-action" href={href("environments", "lan")}>
+          离线局域网配对
+        </a>
+        {page && (
+          <button className="text-action" onClick={() => void logout().catch(() => {})}>
+            退出登录
+          </button>
+        )}
+      </div>
+    </section>
+  );
+  return page ? (
+    <div className="flex h-full items-center justify-center overflow-y-auto bg-app p-4">{card}</div>
+  ) : (
+    card
+  );
+}
+
+export function Step({ n }: { n: number }) {
+  return <span aria-hidden className="mt-px flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-hover text-[11px] font-medium text-muted">{n}</span>;
+}

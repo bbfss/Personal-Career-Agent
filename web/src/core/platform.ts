@@ -30,6 +30,7 @@ export interface Platform {
   defaultApiBase?: string;
   /** 浏览器页面的真实来源（用于判断空串同源地址是否处于回环网卡） */
   origin?: string;
+  controlOnly?: boolean;
 
   // ---- 以下为可选能力，宿主不支持时留空，core 会跳过 ----
   /** 系统通知；用户点击后宿主应调用 onOpenConversation 注册的回调 */
@@ -61,3 +62,7 @@ export function setPlatform(p: Platform) {
   current = p;
 }
 export const platform = () => current;
+
+let controlOverride: boolean | undefined;
+export function setControlOnly(value?: boolean) { controlOverride = value; }
+export function isControlOnly() { return controlOverride ?? platform().controlOnly ?? (platform().origin === "https://careeragent.bbfss.net"); }

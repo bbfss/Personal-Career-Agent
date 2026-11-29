@@ -1,0 +1,80 @@
+import { RoomFull, RoomRouter } from "../hub.ts";
+import type { FleetNotice, RoomIdentity } from "./protocol.ts";
+import type { CountRelay, HibernatingSocket, RoomState } from "./types.ts";
+
+declare const WebSocketPair: new () => { 0: WebSocket; 1: HibernatingSocket };
+declare const WebSocketRequestResponsePair: new (request: string, response: string) =>
+  { request: string; response: string };
+
+interface RoomEnv {
+  countRelayBytes?: CountRelay;
+  DB?: { prepare(sql: string): { bind(...params: (string | number)[]): { run(): Promise<unknown> } } };
+}
+
+export class AccountRoom {
+  private state: RoomState;
+  private room: RoomRouter<HibernatingSocket>;
+
+  constructor(state: RoomState, env: RoomEnv) {
+    this.state = state;
+    const db = env.DB;
+    const count = env.countRelayBytes ?? (db && (async (account, day, bytes) => {
+      await db.prepare(
+        "INSERT INTO usage_daily(account_id, day, relay_bytes) VALUES (?, ?, ?) " +
+        "ON CONFLICT(account_id, day) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes"
+      ).bind(account, day, bytes).run();
+    }));
+    this.room = new RoomRouter(count, (ws, data) => ws.serializeAttachment(data));
+    for (const ws of state.getWebSockets()) {
+      const data = ws.deserializeAttachment();
+      if (data) this.room.members.set(ws, data);
+    }
+    state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  accept(socket: HibernatingSocket, identity: RoomIdentity) {
+    this.room.join(socket, identity, () => this.state.acceptWebSocket(socket, [identity.kind, identity.fp]));
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    if (path === "/notify" && request.method === "POST") {
+      const { account, notice, to_fp } = await request.json() as {
+        account: string; notice: FleetNotice; to_fp?: string;
+      };
+      this.room.notify(account, notice, to_fp);
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/evict" && request.method === "POST") {
+      const { account, fp, device_id } = await request.json() as {
+        account: string; fp: string; device_id?: string | null;
+      };
+      this.room.evict(account, fp, device_id);
+      return new Response(null, { status: 204 });
+    }
+    if (path !== "/join" || request.method !== "GET") return new Response(null, { status: 404 });
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response(null, { status: 426 });
+    const pair = new WebSocketPair();
+    try {
+      const identity = JSON.parse(decodeURIComponent(request.headers.get("X-Room-Identity") ?? ""));
+      this.accept(pair[1], identity);
+    } catch (error) {
+      return new Response("Room admission failed", { status: error instanceof RoomFull ? 429 : 400 });
+    }
+    return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit);
+  }
+
+  webSocketMessage(ws: HibernatingSocket, message: string | ArrayBuffer) {
+    return this.room.receive(ws, message);
+  }
+
+  webSocketClose(ws: HibernatingSocket, code: number) {
+    this.room.leave(ws);
+    ws.close(code === 1005 || code === 1006 ? 1000 : code, "");
+  }
+
+  webSocketError(ws: HibernatingSocket) {
+    this.room.leave(ws);
+    ws.close(1011, "WebSocket error");
+  }
+}

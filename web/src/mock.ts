@@ -28,7 +28,14 @@ import {
   type ImportBatch,
   type ImportConversation,
   type ImportedMessage,
+  configureAccountRuntime,
+  installAccountMock, recordPinRejected,
+  refreshDirectory,
 } from "./core";
+import type { CloudAccount, CloudDevice, CloudIdentity, CloudScope, EnrollRequest, FleetEntryBody, FleetSubject, ProviderId, RouteHint } from "./core/cp-types";
+import { b64, fingerprint, generateKey, hex, json, loadIdentity, sha, sign, unhex, type Identity } from "./core/tunnel/crypto";
+import { computePin6Tag, pin6SigParts, verifyPin6Response, signEntry } from "./core/tunnel/fleet";
+import vectors from "../../protocol/phase3/vectors.json";
 
 const emit = (e: ServerEvent) => getHostConn().events.emit(e);
 
@@ -1911,10 +1918,263 @@ function splitBubbles(text: unknown): string[] {
     .filter(Boolean);
 }
 
-export function enableMock() {
+// ---------------------------------------------------------------- 账号 / 信任组（Phase 3）
+// ?mock=1：未登录起步；邮箱验证码 12345678 或任一快捷登录后，本页已在信任组里，另有一台 iPhone 待批准（定位与六位码）。
+//   输入 taken@example.com 演示「邮箱已属于其他账号」；输入任意 8 位服务器设备码，稍后会出现一台待批准的 VPS。
+// ?mock=1&enroll=wait：本页是刚登录、等待批准的新设备，用演示码 482916 验证。
+// 信任链条目都是真实签名，走与线上相同的校验路径。
+
+const accountErr = (code: string, status: number) => Object.assign(new Error(code), { status });
+const maskEmail = (e: string) => e.replace(/^(.{1,2})[^@]*/, "$1***");
+
+/** 把冻结向量里的设备私钥放进浏览器身份库，让本页扮演向量中的新设备 */
+async function seedIdentity(account: string, seedHex: string, pub: string) {
+  const privateKey = await crypto.subtle.importKey("pkcs8", unhex("302e020100300506032b657004220420" + seedHex), "Ed25519", false, ["sign"]);
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open("pca-fleet-keys", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("identities");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("identities", "readwrite");
+      tx.objectStore("identities").put({ pub, privateKey }, account);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function installAccountDemo(waiting: boolean) {
+  const t = now();
+  const v = vectors;
+  const accountId = waiting ? v.identities.account_id : "acc-demo-0001";
+  let signedIn = waiting;
+  const account: CloudAccount = { id: accountId, display_name: "黄师傅", contact_email: "demo@example.com", created_at: t - 86400 * 40 };
+  const identities: CloudIdentity[] = [{ id: "idn-email", provider: "email", subject_masked: maskEmail("demo@example.com"), email: "demo@example.com", created_at: t - 86400 * 40 }];
+  const entries: FleetEntryBody[] = [];
+  let head = { seq: -1, hash: "" };
+  const append = async (e: FleetEntryBody) => {
+    if (e.seq !== head.seq + 1 || e.prev_hash !== head.hash) throw accountErr("INVALID_SEQ", 409);
+    entries.push(e);
+    head = { seq: e.seq, hash: hex(await sha(json(e))) };
+  };
+  const devices: CloudDevice[] = [];
+  const requests: EnrollRequest[] = [];
+  const live = new Set<string>(); // 未发起挑战的请求跟随最新链头，演示时不会过期
+  const candidates = new Map<string, Identity>();
+  let signer: Identity | undefined;
+  const cloudDevice = async (device_id: string, pub: string, name: string, platform: string, online: boolean, route_hints: RouteHint[], seenAgo = 0): Promise<CloudDevice> => ({
+    device_id, public_key: pub, endpoint_fp: await fingerprint(pub), kind: "device", name, platform, capabilities: [], route_hints, online, last_seen_at: t - seenAgo,
+  });
+  const add = async (subject: FleetSubject, scopes: CloudScope[] = ["read", "operate"]) =>
+    append(await signEntry({ v: 1, account_id: accountId, seq: head.seq + 1, prev_hash: head.hash, op: "add", subject, scopes, targets: "*", ts: t - 3600, signer: signer!.pub }, signer!.privateKey));
+  const request = async (pub: string, name: string, platform: string, kind: "device" | "client", device_id?: string): Promise<EnrollRequest> => {
+    const r: EnrollRequest = {
+      id: "req-" + Math.random().toString(36).slice(2, 8), account_id: accountId, public_key: pub, endpoint_fp: await fingerprint(pub), kind, device_id: device_id ?? null,
+      location: { country: "中国", region: "广东", city: "深圳", lat: 22.54, lon: 114.06 },
+      auto_eligible: true, supports_pin6: true, challenge_mode: null,
+      name, platform, head_seq: head.seq, head_hash: head.hash, status: "pending", expires_at: now() + 300, created_at: now(),
+    };
+    live.add(r.id);
+    return r;
+  };
+  const ready = (async () => {
+    if (waiting) {
+      const { approver: a, initiator: n } = v.identities;
+      await seedIdentity(accountId, n.ed25519_seed_hex, n.ed25519_pub_b64);
+      await append(v.fleet.genesis_entry as FleetEntryBody);
+      devices.push(await cloudDevice(a.device_id, a.ed25519_pub_b64, "Mac-Studio", "mac", true, [{ kind: "lan", url: "http://192.168.1.20:8787" }]));
+      requests.push({
+        id: "req-0001", account_id: accountId, public_key: n.ed25519_pub_b64, endpoint_fp: n.fp_hex, kind: "device", device_id: n.device_id, name: "Windows-Lenovo",
+        platform: "windows", head_seq: v.enroll.head_seq, head_hash: v.enroll.head_hash, approver_public_key: a.ed25519_pub_b64,
+        challenge_nonce: b64(unhex(v.enroll.challenge_nonce_hex)), challenge_mode: "pin6", supports_pin6: true, auto_eligible: true,
+        status: "pending", expires_at: t + 600, created_at: t,
+      });
+      return;
+    }
+    const [mac, win, vps, phone] = await Promise.all([generateKey("Ed25519"), generateKey("Ed25519"), generateKey("Ed25519"), generateKey("Ed25519")]);
+    signer = mac;
+    candidates.set(phone.pub, phone);
+    const me = await loadIdentity(accountId);
+    await append(await signEntry({
+      v: 1, account_id: accountId, seq: 0, prev_hash: "", op: "genesis",
+      subject: { public_key: mac.pub, kind: "device", device_id: "dev-mac", label: "Mac Studio", platform: "mac" },
+      scopes: ["read", "operate"], targets: "*", policy: { require_approval: true }, ts: t - 86400 * 30, signer: mac.pub,
+    }, mac.privateKey));
+    await add({ public_key: win.pub, kind: "device", device_id: "dev-win", label: "Windows-Lenovo", platform: "windows" });
+    await add({ public_key: vps.pub, kind: "device", device_id: "dev-vps", label: "腾讯云 VPS", platform: "linux" });
+    await add({ public_key: me.pub, kind: "client", label: "这台浏览器", platform: "web" });
+    devices.push(
+      await cloudDevice("dev-mac", mac.pub, "Mac Studio", "mac", true, [{ kind: "lan", url: "http://192.168.1.20:8787" }]),
+      await cloudDevice("dev-win", win.pub, "Windows-Lenovo", "windows", true, [{ kind: "tailscale", url: "http://100.88.12.7:8787" }]),
+      await cloudDevice("dev-vps", vps.pub, "腾讯云 VPS", "linux", false, [{ kind: "direct", url: "https://vps.example.com" }], 7200),
+    );
+    requests.push(await request(phone.pub, "iPhone 15 · Safari", "ios", "client"));
+  })().catch((e) => console.warn("账号演示数据初始化失败", e));
+  // The demo's second device signs locally, like the real requesting endpoint.
+  window.addEventListener("demo.enroll.input", async (event) => {
+    const {id, pin} = (event as CustomEvent).detail;
+    const r = requests.find((r) => r.id === id);
+    const device = r && candidates.get(r.public_key);
+    if (!r?.approver_public_key || !r.challenge_nonce || !device) return;
+    const tag = await computePin6Tag(id, device.pub, r.approver_public_key, head, r.challenge_nonce, pin);
+    r.verify_attempts = (r.verify_attempts ?? 0) + 1;
+    r.response_proof = {
+      pin_tag: b64(tag),
+      sig: await sign(device.privateKey, ...pin6SigParts(id, r.challenge_nonce, r.verify_attempts, tag)),
+      attempt: r.verify_attempts,
+    };
+    await refreshDirectory();
+    await refreshDirectory();
+  });
+  const handler = async (method: string, path: string, body?: unknown) => {
+    await ready;
+    await wait(120);
+    const b = (body ?? {}) as Record<string, any>;
+    const p = path.split("?")[0];
+    if (p === "/api/cp/providers") {
+      const providers = (["wechat", "qq", "google", "email"] as const).map((id) => ({ id, enabled: true, mode: id === "email" ? "otp" as const : "oauth" as const }));
+      return { providers, control_plane_url: "https://careeragent.bbfss.net" };
+    }
+    if (p === "/api/auth/email/send") {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(b.email ?? ""))) throw accountErr("INVALID_EMAIL", 400);
+      return { ok: true, challenge_id: "chl-" + Date.now(), expires_in: 300, cooldown: 60 };
+    }
+    if (p === "/api/auth/email/verify") {
+      if (b.code !== "12345678") throw accountErr("INVALID_CODE", 400);
+      const email = String(b.email).trim().toLowerCase();
+      if (email === "taken@example.com") throw accountErr("EMAIL_EXISTS_USE_EXISTING_LOGIN", 409);
+      if (signedIn) {
+        if (!identities.some((i) => i.provider === "email" && i.email === email))
+          identities.push({ id: "idn-" + Date.now(), provider: "email", subject_masked: maskEmail(email), email, created_at: now() });
+      } else {
+        signedIn = true;
+        if (!identities.some((i) => i.email === email)) {
+          account.contact_email = email;
+          identities[0] = { ...identities[0], email, subject_masked: maskEmail(email) };
+        }
+      }
+      return { ok: true };
+    }
+    if (p === "/api/auth/logout") {
+      signedIn = false;
+      return { ok: true };
+    }
+    if (!signedIn) throw accountErr("UNAUTHORIZED", 401);
+    if (p === "/api/cp/me") return { account: { ...account }, identities: [...identities] };
+    if (p === "/api/cp/devices") return { devices: [...devices] };
+    if (p === "/api/cp/fleet/log" && method === "GET") return { entries: [...entries], head_seq: head.seq, head_hash: head.hash };
+    if (p === "/api/cp/fleet/log") {
+      await append(b as FleetEntryBody);
+      if (b.op === "remove") {
+        const i = devices.findIndex((d) => d.public_key === b.subject?.public_key);
+        if (i >= 0) devices.splice(i, 1);
+      }
+      return { ok: true, head_seq: head.seq, head_hash: head.hash };
+    }
+    if (p === "/api/cp/fleet/requests" && method === "POST") {
+      const r = await request(b.public_key, b.name, b.platform, b.kind, b.device_id);
+      if (waiting) {
+        r.approver_public_key = v.identities.approver.ed25519_pub_b64;
+        r.challenge_nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
+        r.challenge_mode = "pin6";
+        live.delete(r.id);
+      }
+      requests.push(r);
+      return {request_id: r.id, id: r.id, expires_at: r.expires_at};
+    }
+    if (p === "/api/cp/fleet/requests") {
+      const pending = requests.filter((r) => r.status === "pending");
+      return { requests: pending.map((r) => (live.has(r.id) ? { ...r, head_seq: head.seq, head_hash: head.hash, expires_at: now() + 300 } : { ...r })) };
+    }
+    const m = /^\/api\/cp\/fleet\/requests\/([^/]+)\/(challenge|resolve|respond|reject-pin)$/.exec(p);
+    if (m) {
+      const r = requests.find((x) => x.id === decodeURIComponent(m[1]) && x.status === "pending");
+      if (!r) throw accountErr("REQUEST_UNAVAILABLE", 409);
+      if (m[2] === "challenge") {
+        Object.assign(r, { head_seq: head.seq, head_hash: head.hash, approver_public_key: b.approver_public_key, challenge_nonce: b.challenge_nonce, challenge_mode: b.mode ?? "qr", expires_at: now() + 300 });
+        live.delete(r.id);
+        return { ok: true };
+      }
+      if (m[2] === "respond" && waiting) {
+        r.verify_attempts = (r.verify_attempts ?? 0) + 1;
+        if (await verifyPin6Response(r.id, r.public_key, r.approver_public_key!, head, r.challenge_nonce!, "482916",
+            {pin_tag: b.pin_tag, sig: b.sig, attempt: b.attempt ?? r.verify_attempts})) {
+          await append(v.fleet.add_entry as FleetEntryBody);
+          r.status = "approved";
+        } else if (r.verify_attempts === 3) {
+          r.status = "denied";
+          recordPinRejected(r.id, 0);
+        }
+        return {ok: true, attempt: r.verify_attempts};
+      }
+      if (m[2] === "reject-pin") {
+        r.response_proof = null;
+        if (r.verify_attempts === 3) r.status = "denied";
+        return {ok: true, denied: r.status === "denied", attempts_left: 3 - (r.verify_attempts ?? 0)};
+      }
+      if (b.status === "approved") {
+        await append(b.fleet_entry as FleetEntryBody);
+        r.status = "approved";
+        if (r.kind === "device" && r.device_id) devices.push(await cloudDevice(r.device_id, r.public_key, r.name, r.platform, true, []));
+      } else r.status = "denied";
+      return { ok: true };
+    }
+    if (p === "/api/cp/enroll-tokens") return { enroll_token: b64(crypto.getRandomValues(new Uint8Array(32))), expires_at: now() + 900 };
+    if (p === "/api/auth/device/approve") {
+      if (!/^[0-9A-Z]{8}$/.test(String(b.user_code ?? ""))) throw accountErr("INVALID_CODE", 400);
+      if (b.decision === "approve") {
+        // 服务器拿到账号会话后，会像其他新设备一样申请入组
+        setTimeout(async () => {
+          const k = await generateKey("Ed25519");
+          candidates.set(k.pub, k);
+          requests.push(await request(k.pub, "VPS · 新加坡", "linux", "device", "dev-vps-" + Math.random().toString(36).slice(2, 6)));
+          await refreshDirectory().catch(() => {});
+        }, 1500);
+      }
+      return { ok: true };
+    }
+    const idn = /^\/api\/auth\/identities\/(.+)$/.exec(p);
+    if (idn && method === "DELETE") {
+      if (identities.length <= 1) throw accountErr("LAST_IDENTITY", 409);
+      const i = identities.findIndex((x) => x.id === decodeURIComponent(idn[1]));
+      if (i >= 0) identities.splice(i, 1);
+      return { ok: true };
+    }
+    throw accountErr("NOT_FOUND", 404);
+  };
+  configureAccountRuntime({
+    // 快捷登录不离开页面：模拟第三方授权完成后回到这里
+    navigate: (url) => {
+      const m = /oauth\/(wechat|qq|google)\/start\?intent=(login|link)/.exec(url);
+      if (!m) return;
+      const provider = m[1] as ProviderId;
+      setTimeout(() => {
+        if (!identities.some((i) => i.provider === provider)) {
+          identities.push({
+            id: "idn-" + provider, provider, created_at: now(),
+            subject_masked: provider === "google" ? "demo***@gmail.com" : "o_***" + Math.random().toString(16).slice(2, 6),
+            email: provider === "google" ? "demo.rider@gmail.com" : null,
+          });
+        }
+        signedIn = true;
+        void refreshDirectory().catch(() => {});
+      }, 500);
+    },
+  });
+  installAccountMock(handler);
+  await ready;
+}
+
+export async function enableMock() {
   installMock((method, path, body) => handle(method, path, body));
   // 演示：40 秒后一位新骑手发来消息
   setTimeout(() => {
     handle("POST", "/api/inbound", { name: "刘洋", text: "你好，滨江这边还招人吗？" }).catch(() => {});
   }, 40000);
+  await installAccountDemo(new URLSearchParams(location.search).get("enroll") === "wait");
 }

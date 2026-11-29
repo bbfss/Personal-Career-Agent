@@ -1,0 +1,749 @@
+import asyncio
+import json
+import os
+from contextlib import AsyncExitStack, asynccontextmanager
+from types import SimpleNamespace
+
+import httpx
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from core import p3_types as p
+from core.connector import cli, fingerprint
+from core.fleet import compute_vps_join_mac
+from core.mux import MuxConnection
+from core.server import create_app
+
+
+@asynccontextmanager
+async def app_at(path, monkeypatch):
+    for key, name in (("PCA_WORKSPACE", "workspace"), ("PCA_DB", "console.db"), ("PCA_DEVICE_DIR", "device")):
+        monkeypatch.setenv(key, str(path / name))
+    path.mkdir()
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        yield app
+
+
+class RoomSocket:
+    def __init__(self, peer):
+        self.peer = peer
+        self.queue = asyncio.Queue()
+
+    async def send(self, raw):
+        self.queue.put_nowait(raw)
+
+    async def deliver(self):
+        while True:
+            await self.peer.message(await self.queue.get())
+
+
+@asynccontextmanager
+async def pair(tmp, monkeypatch, level="operate"):
+    async with AsyncExitStack() as stack:
+        apps = [await stack.enter_async_context(app_at(tmp / n, monkeypatch)) for n in ("a", "b")]
+        a, b = [app.state.pca.connector for app in apps]
+        for c in (a, b):
+            c.cloud["account_id"] = "fleet"
+        for op, subject, scopes in (("genesis", b.subject, ["read", "operate"]), ("add", a.subject, [level])):
+            entry = b.entry(op, subject, scopes)
+            for c in (a, b):
+                c.fleet.verify_and_append([entry])
+        for src, dst in ((a, b), (b, a)):
+            src.room = RoomSocket(dst)
+            src.background(src.room.deliver())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=apps[0]), base_url="http://localhost"
+        ) as http:
+            yield a, b, http, "/api/peers/" + b.access.device_id
+
+
+def test_peer_proxy_and_sse(tmp_path, monkeypatch):
+    async def run():
+        async with pair(tmp_path, monkeypatch) as (a, b, http, prefix):
+            headers = {"X-Target-Device-Id": b.access.device_id}
+            r = await http.get(prefix + "/api/conversations", headers=headers)
+            assert r.status_code == 200
+            assert isinstance(r.json(), list)
+            path = prefix + "/api/contacts"
+            r = await http.post(path, json={"name": "connector"}, headers=headers)
+            assert r.status_code == 200
+            cid = r.json()["id"]
+            data = os.urandom(330001)
+            r = await http.post(f"{path}/{cid}/files", files={"file": ("sample.bin", data)}, headers=headers)
+            assert r.status_code == 200, r.text
+            url = prefix + r.json()["meta"]["url"]
+            assert (await http.get(url)).content == data
+            r = await http.get(url, headers={"Range": "bytes=63120-67000"})
+            assert r.status_code == 206 and r.content == data[63120:67001]
+            assert (await http.get(url, headers={"Authorization": "Bearer unused"})).status_code == 403
+            assert (
+                await http.get(url, params={"target_device": "wrong"}, headers=headers)
+            ).status_code == 421
+            assert (await http.get(url, headers={"Origin": "https://other.example"})).status_code == 403
+            link = await a.peer(b.access.device_id)
+            cursor = b.state.store.event_cursor()
+            b.state.store.publish({"type": "fleet.changed"})
+            stream = await link.mux.open(
+                dict(method="GET", path="/api/events", query="", headers=[["Last-Event-ID", cursor]])
+            )
+            await stream.frame(p.MUX_END)
+            assert (await stream.headers)["status"] == 200
+            event = await stream.read()
+            while b"fleet.changed" not in event:
+                event += await stream.read()
+            assert b"id: " + b.state.store.epoch.encode() + b":" in event
+            assert len(b.state.store._subscribers) == 1
+            await stream.release(cancel=True)
+            for _ in range(100):
+                if not b.state.store._subscribers:
+                    break
+                await asyncio.sleep(0.01)
+            assert not b.state.store._subscribers
+
+    asyncio.run(asyncio.wait_for(run(), 20))
+
+
+def test_remote_scope_and_revocation(tmp_path, monkeypatch):
+    async def run():
+        async with pair(tmp_path, monkeypatch, "read") as (a, b, http, prefix):
+            link = await a.peer(b.access.device_id)
+
+            async def request(path, method="GET", extra=()):
+                fake = [
+                    ["Host", "localhost"],
+                    ["X-Forwarded-For", "127.0.0.1"],
+                    ["Authorization", "Bearer invented"],
+                ]
+                stream = await link.mux.open(
+                    dict(method=method, path=path, query="", headers=fake + list(extra))
+                )
+                await stream.frame(p.MUX_END)
+                meta = await stream.headers
+                while await stream.read() is not None:
+                    pass
+                await stream.release()
+                return meta["status"]
+
+            for method in ("POST", "PUT", "DELETE"):
+                assert await request("/api/contacts", method) == 403
+            for path in (
+                "peers/abc/api/health",
+                "account/status",
+                "fleet/directory",
+                "auth/pairings",
+                "channels/example/webhook",
+                "plugins/oauth/callback",
+            ):
+                assert await request("/api/" + path) == 403
+            assert await request("/api/%2e%2e/") == 400
+            assert await request("/api/conversations", extra=[["X-Target-Device-Id", "bad"]]) == 421
+            sid = b.access.sessions()[0]["id"]
+            b.access.revoke(sid)
+            assert await request("/api/conversations") == 401
+            b.access.session_for_key(a.access.public_key, "peer", "read")
+            key = a.access.public_key, "room-in:" + fingerprint(a.access.public_key)
+            inbound = b.links[key]
+            b.fleet.verify_and_append([b.entry("remove", a.subject, [])])
+            assert not b.access.sessions() and inbound.channel.closed and key not in b.links
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+
+
+def test_credit_backpressure():
+    async def run():
+        client = server = None
+        produced = []
+        gate = asyncio.Event()
+        data = os.urandom(300001)
+
+        async def respond(stream, meta):
+            await gate.wait()
+            await stream.frame(p.MUX_HEADERS, b'{"status":200,"headers":[]}')
+            while (chunk := await stream.read()) is not None:
+                produced.append(chunk)
+            await stream.frame(p.MUX_END)
+
+        client = MuxConnection(lambda raw: server.feed(raw))
+        server = MuxConnection(lambda raw: client.feed(raw), respond)
+        stream = await client.open({})
+        sender = asyncio.create_task(stream.write(data))
+        await asyncio.sleep(0.02)
+        assert not sender.done() and stream.credit == 0
+        assert server.streams[1].remaining == 0
+        gate.set()
+        await sender
+        await stream.frame(p.MUX_END)
+        assert await stream.read() is None
+        assert b"".join(produced) == data and max(map(len, produced)) <= 16384
+        await client.close()
+        await server.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_device_code_and_authenticated_join(tmp_path, monkeypatch):
+    async def run():
+        async with app_at(tmp_path / "cli", monkeypatch) as app:
+            c = app.state.pca.connector
+            entries = []
+            polls = []
+            secret = os.urandom(32)
+
+            def handle(req):
+                body = json.loads(req.content or "{}")
+                path = req.url.path
+                if path.endswith("/start"):
+                    response = dict(
+                        device_code="device-code",
+                        user_code="CODE",
+                        verification_uri_complete="https://example.org/device",
+                        expires_in=60,
+                        interval=0,
+                    )
+                elif path.endswith("/token"):
+                    polls.append(body)
+                    Ed25519PublicKey.from_public_bytes(p.b64d(c.access.public_key)).verify(
+                        p.b64d(body["sig"]), p.DOMAIN_DEVICE_POLL + b"device-code"
+                    )
+                    if len(polls) == 1:
+                        return httpx.Response(400, json={"error": "authorization_pending"})
+                    response = dict(access_token="access", refresh_token="refresh", account={"id": "account"})
+                elif path.endswith("/log") and req.method == "GET":
+                    import hashlib
+
+                    response = dict(
+                        entries=entries[int(req.url.params["since"]) + 1 :],
+                        head_seq=len(entries) - 1,
+                        head_hash=hashlib.sha256(p.jcs_bytes(entries[-1])).hexdigest() if entries else "",
+                    )
+                elif path.endswith("/log"):
+                    entries.append(body)
+                    response = {}
+                elif path.endswith("/requests"):
+                    assert req.headers["Authorization"] == "Bearer access"
+                    assert p.b64d(body["join_mac"]) == compute_vps_join_mac(
+                        secret, p.b64d(c.access.public_key), c.fleet.head()[1]
+                    )
+                    response = {"request_id": "request"}
+                else:
+                    assert path.endswith(c.access.device_id)
+                    response = {}
+                return httpx.Response(200, json=response)
+
+            await c.http.aclose()
+            c.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+            monkeypatch.setattr(c, "start", lambda: None)
+            assert (await cli(c, SimpleNamespace(action="login", control_plane="https://example.org")))[
+                "logged_in"
+            ]
+            assert c.path.stat().st_mode & 0o777 == 0o600
+            assert len(polls) == 2
+            seq, digest = c.fleet.head()
+            token = p.b64u_encode(
+                p.jcs_bytes(
+                    dict(
+                        secret=p.b64e(secret),
+                        token="opaque",
+                        account_id="account",
+                        head_seq=seq,
+                        head_hash=digest,
+                    )
+                )
+            )
+            assert (await cli(c, SimpleNamespace(action="join", control_plane=None, enroll_token=token)))[
+                "request_id"
+            ] == "request"
+
+    asyncio.run(run())
+
+
+def test_proxy_sse_disconnect(tmp_path, monkeypatch):
+    async def run():
+        async with pair(tmp_path, monkeypatch) as (a, b, http, prefix):
+            path = prefix + "/api/events"
+            scope = dict(
+                type="http",
+                asgi={"version": "3.0", "spec_version": "2.3"},
+                scheme="http",
+                http_version="1.1",
+                method="GET",
+                path=path,
+                root_path="",
+                raw_path=path.encode(),
+                query_string=b"",
+                headers=[],
+                client=("127.0.0.1", 1234),
+                server=("localhost", 80),
+            )
+            incoming = asyncio.Queue()
+            incoming.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+            chunks = []
+
+            async def send(message):
+                if message["type"] == "http.response.body" and message.get("body"):
+                    chunks.append(message["body"])
+                    incoming.put_nowait({"type": "http.disconnect"})
+
+            await a.app(scope, incoming.get, send)
+            for _ in range(100):
+                if not b.state.store._subscribers:
+                    break
+                await asyncio.sleep(0.01)
+            assert chunks == [b": connected\n\n"]
+            assert not b.state.store._subscribers
+            assert not (await a.peer(b.access.device_id)).mux.streams
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_direct_websocket_and_disconnect(tmp_path, monkeypatch):
+    import socket
+
+    import uvicorn
+
+    async def run():
+        async with pair(tmp_path, monkeypatch) as (a, b, http, prefix):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                server = uvicorn.Server(uvicorn.Config(b.app, lifespan="off", log_level="error"))
+                task = asyncio.create_task(server.serve(sockets=[sock]))
+                try:
+                    while not server.started:
+                        await asyncio.sleep(0.01)
+                    a.presence[fingerprint(b.access.public_key)] = {
+                        "route_hints": [{"kind": "lan", "url": f"http://127.0.0.1:{sock.getsockname()[1]}"}]
+                    }
+                    a.room = None
+                    result = await http.get(prefix + "/api/auth/session")
+                    assert result.status_code == 200
+                    assert result.json()["scopes"] == ["read", "operate"]
+                    link = a.links[b.access.public_key, "direct-out"]
+                    stream = await link.mux.open(dict(method="GET", path="/api/events", query="", headers=[]))
+                    await stream.frame(p.MUX_END)
+                    assert await stream.read() == b": connected\n\n"
+                    b.fleet.verify_and_append([b.entry("remove", a.subject, [])])
+                    for _ in range(100):
+                        if link.channel.closed and not b.state.store._subscribers:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert link.channel.closed and not b.state.store._subscribers
+                finally:
+                    server.should_exit = True
+                    await task
+
+    asyncio.run(asyncio.wait_for(run(), 12))
+
+
+def test_join_proof_pins_subject_before_approval(tmp_path, monkeypatch):
+    import time
+
+    from starlette.requests import Request
+
+    from core.connector import token
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [
+                await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("desktop", "vps")
+            ]
+            owner, vps = (app.state.pca.connector for app in apps)
+            owner.cloud.update(account_id="account", access_token="owner-session")
+            genesis = owner.entry("genesis", owner.subject, ["read", "operate"])
+            owner.fleet.verify_and_append([genesis])
+            log = [genesis]
+            requests = []
+            issued = []
+
+            def handle(req):
+                import hashlib
+
+                body = json.loads(req.content or "{}")
+                if req.url.path.endswith("/enroll-tokens"):
+                    res = {"enroll_token": "opaque", "expires_at": int(time.time()) + 900}
+                elif req.url.path.endswith("/log"):
+                    since = int(req.url.params["since"])
+                    res = dict(
+                        entries=log[since + 1 :],
+                        head_seq=len(log) - 1,
+                        head_hash=hashlib.sha256(p.jcs_bytes(log[-1])).hexdigest(),
+                    )
+                elif req.url.path.endswith("/requests") and req.method == "POST":
+                    # Fresh VPS receives only a restricted poll_token; credentials are gated on approval.
+                    assert "authorization" not in req.headers
+                    assert body["enroll_token"] == "opaque" and "secret" not in body
+                    requests.append({**body, "id": "pending"})
+                    res = dict(request_id="pending", status="pending", poll_token="poll-secret")
+                elif req.url.path.endswith("/claim") and req.method == "POST":
+                    assert body["poll_token"] == "poll-secret" and body.get("sig")
+                    if not issued:
+                        return httpx.Response(400, json={"error": "authorization_pending"})
+                    res = dict(
+                        account={"id": "account"},
+                        access_token="device",
+                        refresh_token="refresh",
+                    )
+                elif req.url.path.endswith("/requests"):
+                    res = {"requests": requests}
+                elif req.url.path.endswith("/challenge"):
+                    res = {"ok": True}
+                elif req.url.path.endswith("/resolve"):
+                    log.append(body["fleet_entry"])
+                    issued.append(body["fleet_entry"]["subject"]["public_key"])
+                    res = {"ok": True}
+                else:
+                    assert req.method == "PUT"
+                    res = {}
+                return httpx.Response(200, json=res)
+
+            for c in (owner, vps):
+                await c.http.aclose()
+                c.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+                monkeypatch.setattr(c, "start", lambda: None)
+            grant = await token(Request({"type": "http", "app": apps[0]}), {"scopes": ["read"]})
+            join_task = asyncio.create_task(
+                cli(vps, SimpleNamespace(action="join", control_plane=None, enroll_token=grant["enroll_token"]))
+            )
+            while not requests:
+                await asyncio.sleep(0.02)
+            assert not vps.cloud.get("access_token")
+            valid = requests[0]["join_mac"]
+            requests[0]["join_mac"] = p.b64e(os.urandom(32))
+            await owner.pending_requests()
+            assert issued == [] and not vps.cloud.get("access_token")
+            requests[0]["join_mac"] = valid
+            await owner.pending_requests()
+            assert issued == [vps.access.public_key]
+            await join_task
+            assert (
+                owner.fleet.member_scope_for_device(vps.access.public_key, owner.access.device_id) == "read"
+            )
+            assert vps.cloud["access_token"] == "device"
+
+    asyncio.run(asyncio.wait_for(run(), 8))
+
+
+def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
+    import hashlib
+    import time
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("old", "new")]
+            owner, candidate = [app.state.pca.connector for app in apps]
+            clients = [await stack.enter_async_context(httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                       base_url="http://localhost")) for app in apps]
+            for c in (owner, candidate):
+                c.cloud["account_id"] = "account"
+            entries = [owner.entry("genesis", owner.subject, ["read", "operate"])]
+            rows = {}
+
+            async def api(method, path, body=None):
+                if path.startswith("/api/cp/fleet/log?since="):
+                    since = int(path.split("=")[-1])
+                    return dict(entries=entries[since + 1:], head_seq=len(entries) - 1,
+                                head_hash=hashlib.sha256(p.jcs_bytes(entries[-1])).hexdigest())
+                if path.endswith("/log"):
+                    entries.append(body)
+                elif path.endswith("/requests"):
+                    return {"requests": list(rows.values())}
+                else:
+                    rid, op = path.split("/")[-2:]
+                    row = rows[rid]
+                    if op == "challenge":
+                        assert set(body) == {"challenge_nonce", "approver_public_key", "approver_sig", "mode"}
+                        assert body["mode"] == "pin6"
+                        Ed25519PublicKey.from_public_bytes(p.b64d(body["approver_public_key"])).verify(
+                            p.b64d(body["approver_sig"]),
+                            p.DOMAIN_CHALLENGE + f"{rid}:pin6:{body['challenge_nonce']}".encode(),
+                        )
+                        row.update(
+                            challenge_nonce=body["challenge_nonce"],
+                            approver_public_key=body["approver_public_key"],
+                            challenge_mode=body["mode"],
+                        )
+                    elif op == "respond":
+                        assert set(body) == {"sig", "pin_tag", "attempt"}
+                        attempt = row.get("verify_attempts", 0) + 1
+                        assert body["attempt"] == attempt
+                        row.update(verify_attempts=attempt, response_proof=dict(body, attempt=attempt))
+                        return {"ok": True, "attempt": attempt}
+                    elif op == "reject-pin":
+                        assert body["attempt"] == row["verify_attempts"]
+                        Ed25519PublicKey.from_public_bytes(p.b64d(body["approver_public_key"])).verify(
+                            p.b64d(body["approver_sig"]),
+                            p.DOMAIN_REJECT_PIN + f"{rid}:{body['attempt']}".encode(),
+                        )
+                        row["response_proof"] = None
+                        denied = row["verify_attempts"] == 3
+                        if denied:
+                            del rows[rid]
+                        return {"denied": denied}
+                    elif op == "resolve":
+                        if body["status"] == "denied":
+                            Ed25519PublicKey.from_public_bytes(p.b64d(body["approver_public_key"])).verify(
+                                p.b64d(body["approver_sig"]),
+                                p.DOMAIN_DENY + rid.encode(),
+                            )
+                            del rows[rid]
+                        else:
+                            entries.append(body["fleet_entry"])
+                            del rows[rid]
+                    else:
+                        raise AssertionError(op)
+                return {"ok": True}
+
+            for c in (owner, candidate):
+                monkeypatch.setattr(c, "api", api)
+                await c.sync()
+            assert owner.fleet.metadata()["require_approval"] is False
+            result = await clients[0].post("/api/fleet/policy", json={"require_approval": True})
+            assert result.status_code == 200 and result.json()["require_approval"] is True
+            assert entries[-1]["op"] == "set-policy" and not {"subject", "scopes", "targets"} & entries[-1].keys()
+            assert (await clients[1].post("/api/fleet/policy", json={"require_approval": False})).status_code == 403
+            for rid, valid in [("denied", False), ("accepted", True)]:
+                seq, digest = owner.fleet.head()
+                rows[rid] = dict(candidate.subject, id=rid, name="new", head_seq=seq, head_hash=digest,
+                                 expires_at=int(time.time()) + 300, supports_pin6=True, auto_eligible=True)
+                path = f"/api/fleet/requests/{rid}"
+                await owner.pending_requests()
+                assert rid in rows
+                challenge = await clients[0].post(path + "/pin-challenge", json={"scopes": ["read"]})
+                assert challenge.status_code == 200, challenge.text
+                pin = challenge.json()["pin"]
+                resumed = await clients[0].post(path + "/pin-challenge", json={"resume": True})
+                assert resumed.status_code == 200 and resumed.json()["pin"] == pin and resumed.json()["scopes"] == ["read"]
+                value = pin if valid else f"{(int(pin) + 1) % 1000000:06d}"
+                for attempt in range(1, 2 if valid else 4):
+                    result = await clients[1].post(path + "/respond-pin", json={"pin": value})
+                    assert result.json() == {"ok": True, "attempt": attempt}
+                    await owner.message(json.dumps({"type": "fleet.enroll_response", "request_id": rid}))
+                assert rid not in rows and rid not in owner.cloud["pin_challenges"]
+                assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == (
+                    "read" if valid else None)
+            # Explicit deny sends signed approver_sig
+            seq, digest = owner.fleet.head()
+            rows["manual-deny"] = dict(candidate.subject, id="manual-deny", name="new", head_seq=seq, head_hash=digest,
+                                       expires_at=int(time.time()) + 300)
+            assert (await clients[0].post("/api/fleet/requests/manual-deny/deny")).status_code == 200
+            assert "manual-deny" not in rows
+            entries.append(owner.entry("remove", candidate.subject, []))
+            result = await clients[0].post("/api/fleet/policy", json={"require_approval": False})
+            assert result.json()["require_approval"] is False
+            seq, digest = owner.fleet.head()
+            # Non-auto_eligible request (e.g. delegated device session) MUST NOT be auto-approved
+            rows["non-auto"] = dict(candidate.subject, id="non-auto", name="new", head_seq=seq, head_hash=digest,
+                                    auto_eligible=False)
+            await owner.pending_requests()
+            assert "non-auto" in rows
+            del rows["non-auto"]
+            rows["automatic"] = dict(candidate.subject, id="automatic", name="new", head_seq=seq, head_hash=digest,
+                                     auto_eligible=True)
+            await owner.pending_requests()
+            assert not rows
+            assert entries[-1]["op"] == "add" and entries[-1]["scopes"] == ["read", "operate"]
+            assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
+
+    asyncio.run(run())
+
+
+def test_auto_join_rechecks_after_desktop_delay_and_syncs_on_conflict(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+
+    async def run():
+        async with app_at(tmp_path / "auto", monkeypatch) as app:
+            c = app.state.pca.connector
+            c.cloud["account_id"] = "fleet"
+            c.fleet.verify_and_append([c.entry("genesis", c.subject, ["read", "operate"])])
+            seq, digest = c.fleet.head()
+            row = dict(id="r", head_seq=seq, head_hash=digest, public_key=p.b64e(bytes(32)),
+                       kind="client", name="web", platform="web", auto_eligible=True)
+            queue = AsyncMock(side_effect=[{"requests": [row]}, {"requests": []},
+                                           {"requests": [row]}, {"requests": [row]}])
+            monkeypatch.setattr(c, "api", queue)
+            monkeypatch.setattr(c, "sync", AsyncMock())
+            monkeypatch.setattr("core.connector.platform.system", lambda: "Darwin")
+            sleep = AsyncMock()
+            monkeypatch.setattr("core.connector.asyncio.sleep", sleep)
+            resolve = AsyncMock(side_effect=HTTPException(409))
+            monkeypatch.setattr("core.connector.resolve_add", resolve)
+            await c.pending_requests()
+            resolve.assert_not_called()
+            await c.pending_requests()
+            resolve.assert_awaited_once_with(c, row, ["read", "operate"], "*")
+            assert c.sync.await_count == 3 and sleep.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_cli_login_completes_pin6_challenge(tmp_path, monkeypatch):
+    import hashlib
+    import time
+
+    from core.fleet import verify_pin6_response
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("owner", "cli")]
+            owner, candidate = [app.state.pca.connector for app in apps]
+            owner.cloud["account_id"] = "account"
+            genesis = owner.entry("genesis", owner.subject, ["read", "operate"])
+            owner.fleet.verify_and_append([genesis])
+            set_pol = owner.entry("set-policy", require_approval=True)
+            owner.fleet.verify_and_append([set_pol])
+            entries = [genesis, set_pol]
+            head_seq, head_hash = owner.fleet.head()
+            nonce = p.b64e(os.urandom(16))
+            expected_pin = "042916"
+            req_row = {}
+
+            def handle(req):
+                body = json.loads(req.content or "{}")
+                path = req.url.path
+                if path.endswith("/start"):
+                    return httpx.Response(200, json=dict(
+                        device_code="dc", user_code="UC", verification_uri_complete="https://e/d",
+                        expires_in=60, interval=0,
+                    ))
+                if path.endswith("/token"):
+                    return httpx.Response(200, json=dict(
+                        access_token="at", refresh_token="rt", account={"id": "account"},
+                    ))
+                if path.endswith("/log") and req.method == "GET":
+                    since = int(req.url.params["since"])
+                    return httpx.Response(200, json=dict(
+                        entries=entries[since + 1:],
+                        head_seq=len(entries) - 1,
+                        head_hash=hashlib.sha256(p.jcs_bytes(entries[-1])).hexdigest(),
+                    ))
+                if path.endswith("/requests") and req.method == "POST":
+                    assert body.get("supports_pin6") is True
+                    req_row.update(
+                        body,
+                        id="req-cli-pin6",
+                        approver_public_key=owner.access.public_key,
+                        challenge_nonce=nonce,
+                        challenge_mode="pin6",
+                        verify_attempts=0,
+                        response_proof=None,
+                        expires_at=int(time.time()) + 300,
+                    )
+                    return httpx.Response(200, json={"request_id": "req-cli-pin6", "expires_at": req_row["expires_at"]})
+                if path.endswith("/requests") and req.method == "GET":
+                    return httpx.Response(200, json={"requests": [req_row] if req_row else []})
+                if path.endswith("/respond") and req.method == "POST":
+                    req_row["verify_attempts"] += 1
+                    ok = verify_pin6_response(
+                        "req-cli-pin6",
+                        p.b64d(candidate.access.public_key),
+                        p.b64d(owner.access.public_key),
+                        head_seq,
+                        head_hash,
+                        p.b64d(nonce),
+                        expected_pin,
+                        body["pin_tag"],
+                        body["sig"],
+                        body["attempt"],
+                    )
+                    if ok:
+                        add = owner.entry("add", candidate.subject, ["read", "operate"])
+                        owner.fleet.verify_and_append([add])
+                        entries.append(add)
+                        req_row.clear()
+                    else:
+                        req_row["response_proof"] = None
+                    return httpx.Response(200, json={"ok": True, "attempt": req_row.get("verify_attempts", 2)})
+                return httpx.Response(200, json={})
+
+            await candidate.http.aclose()
+            candidate.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+            monkeypatch.setattr(candidate, "start", lambda: None)
+            inputs = iter(["111111", "042 916"])
+            monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+            real_sleep = asyncio.sleep
+            monkeypatch.setattr("core.connector.asyncio.sleep", lambda _s: real_sleep(0))
+            st = await cli(candidate, SimpleNamespace(action="login", control_plane="https://example.org"))
+            assert st["logged_in"] is True
+            assert candidate.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_cli_login_qr_fallback_approved_by_approver(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import re
+    import time
+
+    from core.connector import approve, challenge
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("owner", "cli")]
+            owner, candidate = [app.state.pca.connector for app in apps]
+            owner.cloud["account_id"] = "account"
+            genesis = owner.entry("genesis", owner.subject, ["read", "operate"])
+            owner.fleet.verify_and_append([genesis])
+            set_pol = owner.entry("set-policy", require_approval=True)
+            owner.fleet.verify_and_append([set_pol])
+            entries = [genesis, set_pol]
+            req_row = {}
+
+            def handle(req):
+                body = json.loads(req.content or "{}")
+                path = req.url.path
+                if path.endswith("/start"):
+                    return httpx.Response(200, json=dict(
+                        device_code="dc", user_code="UC", verification_uri_complete="https://e/d",
+                        expires_in=60, interval=0,
+                    ))
+                if path.endswith("/token"):
+                    return httpx.Response(200, json=dict(
+                        access_token="at", refresh_token="rt", account={"id": "account"},
+                    ))
+                if path.endswith("/log") and req.method == "GET":
+                    since = int(req.url.params["since"])
+                    return httpx.Response(200, json=dict(
+                        entries=entries[since + 1:],
+                        head_seq=len(entries) - 1,
+                        head_hash=hashlib.sha256(p.jcs_bytes(entries[-1])).hexdigest(),
+                    ))
+                if path.endswith("/requests") and req.method == "POST":
+                    req_row.update(body, id="req-cli-qr", expires_at=int(time.time()) + 300)
+                    return httpx.Response(200, json={"request_id": "req-cli-qr", "expires_at": req_row["expires_at"]})
+                if path.endswith("/requests") and req.method == "GET":
+                    return httpx.Response(200, json={"requests": [req_row] if req_row else []})
+                if path.endswith("/challenge") and req.method == "POST":
+                    req_row.update(
+                        challenge_nonce=body["challenge_nonce"],
+                        approver_public_key=body["approver_public_key"],
+                        challenge_mode=body.get("mode", "qr"),
+                    )
+                    return httpx.Response(200, json={"ok": True})
+                if path.endswith("/resolve") and req.method == "POST":
+                    entries.append(body["fleet_entry"])
+                    req_row.clear()
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(200, json={})
+
+            for c in (owner, candidate):
+                await c.http.aclose()
+                c.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+                monkeypatch.setattr(c, "start", lambda: None)
+            real_sleep = asyncio.sleep
+            monkeypatch.setattr("core.connector.asyncio.sleep", lambda _s: real_sleep(0.01))
+
+            login_task = asyncio.create_task(
+                cli(candidate, SimpleNamespace(action="login", control_plane="https://example.org"))
+            )
+            while not req_row:
+                await real_sleep(0.01)
+            await challenge(owner, "req-cli-qr")
+            st = await login_task
+            assert st["logged_in"] is True
+            out = capsys.readouterr().out
+            m = re.search(r"\b([0-9A-Z]{4}-[0-9A-Z]{4})\b", out)
+            assert m, f"Expected 8-char confirmation code in CLI output, got: {out!r}"
+            await approve(owner, "req-cli-qr", {"code": m.group(1), "scopes": ["read", "operate"]})
+            assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
+
+    asyncio.run(asyncio.wait_for(run(), 10))

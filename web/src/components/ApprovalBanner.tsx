@@ -1,0 +1,356 @@
+import { Monitor, ShieldCheck, Smartphone } from "lucide-react";
+import { useEffect, useState } from "react";
+import {
+  approveEnrollRequest,
+  denyEnrollRequest,
+  isControlOnly,
+  isMock,
+  issueEnrollChallenge,
+  issueEnrollPinChallenge,
+  platform,
+  resumeEnrollPinChallenge,
+  useAccount,
+} from "../core";
+import type { CloudScope, EnrollRequest } from "../core/cp-types";
+import { cx, href, Modal, Spinner, toast } from "../ui";
+import { accountError, useEnrollState, useSelfKey } from "./EnrollWait";
+
+// ---------------------------------------------------------------- 成员名称（信任链只存公钥，批准时记下名字供列表显示）
+
+const LABELS_KEY = "fleet-member-labels.v1";
+export function memberLabel(pub: string): string | null {
+  try {
+    return (JSON.parse(platform().storage.get(LABELS_KEY) ?? "{}") as Record<string, string>)[pub] ?? null;
+  } catch {
+    return null;
+  }
+}
+function rememberLabel(pub: string, name: string) {
+  try {
+    const all = JSON.parse(platform().storage.get(LABELS_KEY) ?? "{}") as Record<string, string>;
+    platform().storage.set(LABELS_KEY, JSON.stringify({ ...all, [pub]: name }));
+  } catch {
+    /* 存储不可用 */
+  }
+}
+
+const PLATFORM_TEXT: Record<string, string> = { mac: "Mac", windows: "Windows", linux: "Linux", ios: "iPhone", android: "Android", web: "网页" };
+const platformText = (p: string) => PLATFORM_TEXT[p] ?? p;
+export const requestIcon = (r: EnrollRequest) => (r.kind === "client" && /ios|android|iphone/i.test(r.platform + r.name) ? <Smartphone /> : <Monitor />);
+
+function useSecondsLeft(until?: number) {
+  const [now, setNow] = useState(() => Date.now() / 1000);
+  useEffect(() => {
+    if (!until) return;
+    const t = setInterval(() => setNow(Date.now() / 1000), 1000);
+    return () => clearInterval(t);
+  }, [until]);
+  return until ? Math.max(0, Math.round(until - now)) : 0;
+}
+
+export function ApprovalModal({ request, onClose }: { request: EnrollRequest | null; onClose: () => void }) {
+  return request ? <ApprovalSteps key={request.id} request={request} onClose={onClose} /> : null;
+}
+
+function ApprovalSteps({ request, onClose }: { request: EnrollRequest; onClose: () => void }) {
+  const state = useAccount();
+  const self = useSelfKey();
+  const [step, setStep] = useState(1);
+  const [pin, setPin] = useState("");
+  const [legacyCode, setLegacyCode] = useState("");
+  const [lostChallenge, setLostChallenge] = useState(false);
+  const [scope, setScope] = useState<"operate" | "read">("operate");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const left = useSecondsLeft(request.expires_at);
+  const latest = state.requests.find((r) => r.id === request.id) ?? request;
+  const legacyQr =
+    latest.supports_pin6 === false ||
+    (!!latest.challenge_nonce && latest.challenge_mode === "qr");
+  const member = state.members.some((m) => m.public_key === request.public_key);
+  const pending = state.requests.some((r) => r.id === request.id);
+  const policyTurnedOff = !state.requireApproval && latest.auto_eligible !== false;
+  const headChanged = latest.head_hash !== state.fleetHead.hash;
+  useEffect(() => {
+    if (member && step === 3) {
+      rememberLabel(request.public_key, request.name);
+      toast(`已批准 ${request.name}`, "ok");
+    }
+    if (member || !pending || policyTurnedOff || headChanged) onClose();
+  }, [member, pending, policyTurnedOff, headChanged, step, request, onClose]);
+  useEffect(() => {
+    if (!latest.challenge_nonce || latest.approver_public_key !== self || latest.challenge_mode !== "pin6")
+      return;
+    let live = true;
+    void resumeEnrollPinChallenge(request.id)
+      .then((res) => {
+        if (!live) return;
+        if (res) {
+          setScope(res.scopes.includes("operate") ? "operate" : "read");
+          setPin(res.pin);
+          setStep(3);
+        } else {
+          setLostChallenge(true);
+        }
+      })
+      .catch(() => live && setLostChallenge(true));
+    return () => {
+      live = false;
+    };
+  }, [request.id, latest.challenge_nonce, latest.approver_public_key, latest.challenge_mode, self]);
+  const submit = async (allow: boolean) => {
+    setBusy(true);
+    setError("");
+    try {
+      if (allow) {
+        const scopes: CloudScope[] = scope === "operate" ? ["read", "operate"] : ["read"];
+        if (legacyQr) {
+          if (!latest.challenge_nonce) await issueEnrollChallenge(request.id);
+          setStep(3);
+        } else {
+          const result = await issueEnrollPinChallenge(request.id, scopes);
+          setPin(result.pin);
+          setStep(3);
+        }
+      } else {
+        await denyEnrollRequest(request.id);
+        onClose();
+      }
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const submitLegacyApprove = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const scopes: CloudScope[] = scope === "operate" ? ["read", "operate"] : ["read"];
+      await approveEnrollRequest(request.id, { code: legacyCode.trim(), scopes });
+      rememberLabel(request.public_key, request.name);
+      toast(`已批准 ${request.name}`, "ok");
+      onClose();
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const loc = request.location;
+  const country = loc?.country && /^[A-Z]{2}$/.test(loc.country)
+    ? new Intl.DisplayNames(["zh-CN"], { type: "region" }).of(loc.country)
+    : loc?.country;
+  const place = [country, loc?.region, loc?.city].filter(Boolean).join(" · ");
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={
+        lostChallenge
+          ? "验证码已失效"
+          : step === 1
+            ? "允许新设备登录？"
+            : step === 2
+              ? "设备权限"
+              : legacyQr
+                ? "核对确认码"
+                : "登录验证码"
+      }
+      width={400}
+    >
+      <div className="flex flex-col gap-4">
+        {lostChallenge ? (
+          <>
+            <p className="text-sm text-muted">
+              当前页面刷新后未保留原验证码，请先拒绝此请求，再让新设备重新发起。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button disabled={busy} className="btn-primary" onClick={() => void submit(false)}>
+                {busy ? <Spinner /> : "拒绝并重来"}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+        {step === 1 && (
+          <>
+            <div className="overflow-hidden rounded-lg bg-sunken">
+              {loc?.lat != null && loc.lon != null && (
+                <svg
+                  viewBox="0 0 360 180"
+                  className="h-28 w-full text-muted"
+                  aria-label="近似位置经纬网"
+                  role="img"
+                >
+                  <path
+                    d="M0 30h360M0 60h360M0 90h360M0 120h360M0 150h360M60 0v180M120 0v180M180 0v180M240 0v180M300 0v180"
+                    stroke="currentColor"
+                    opacity=".22"
+                  />
+                  <path
+                    d="m12 37 30-20 52 3 33 15-17 15-23 4-15 23-19-7-16-26Zm65 40 29 5 16 18-13 29-19 27-9-37Zm66-31 28-18 33-4 12-10 57 5 54 19-13 20-28 1-15 27-15-11-9-15-30 2-18-9-18 5Zm17 16 37-3 19 21-12 28-15 18-12-22-10-16Zm109 53 27-10 20 14-6 16-31-3Z"
+                    fill="currentColor"
+                    opacity=".28"
+                  />
+                  <circle
+                    cx={180 + loc.lon}
+                    cy={90 - loc.lat}
+                    r="9"
+                    fill="currentColor"
+                    className="text-primary"
+                    opacity=".22"
+                  />
+                  <circle
+                    cx={180 + loc.lon}
+                    cy={90 - loc.lat}
+                    r="4"
+                    fill="currentColor"
+                    className="text-primary"
+                  />
+                </svg>
+              )}
+              <p className="px-3 py-2 text-sm font-medium">
+                {place
+                  ? place + "附近"
+                  : loc?.lat != null && loc.lon != null
+                    ? `${loc.lat}°, ${loc.lon}° 附近`
+                    : "位置未知"}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              {requestIcon(request)}
+              <div>
+                <p className="font-medium">{request.name}</p>
+                <p className="text-2xs text-muted">
+                  {platformText(request.platform)} · 指纹 {request.endpoint_fp.slice(0, 8)} ·{" "}
+                  {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")} 后失效
+                </p>
+              </div>
+            </div>
+          </>
+        )}
+        {step === 2 && (
+          <div className="seg" role="group" aria-label="权限">
+            {(["operate", "read"] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                aria-pressed={scope === s}
+                className={cx("seg-item flex-1", scope === s && "seg-on")}
+                onClick={() => setScope(s)}
+              >
+                {s === "operate" ? "可操作" : "只读"}
+              </button>
+            ))}
+          </div>
+        )}
+        {step === 3 && legacyQr ? (
+          <div className="flex flex-col gap-3">
+            <input
+              aria-label="8 位确认码"
+              className="input w-full text-center font-mono text-xl uppercase tracking-widest"
+              placeholder="XXXX-XXXX"
+              value={legacyCode}
+              disabled={busy}
+              onChange={(e) => setLegacyCode(e.target.value)}
+            />
+            <div className="flex justify-end gap-2">
+              <button disabled={busy} className="btn-ghost" onClick={() => void submit(false)}>
+                不允许
+              </button>
+              <button
+                disabled={!left || busy || !legacyCode.trim()}
+                className="btn-primary"
+                onClick={() => void submitLegacyApprove()}
+              >
+                {busy ? <Spinner /> : "批准"}
+              </button>
+            </div>
+          </div>
+        ) : step === 3 ? (
+          <div className="py-4 text-center">
+            <p className="font-mono text-4xl tracking-widest">
+              {pin.slice(0, 3)} {pin.slice(3)}
+            </p>
+            <p role="status" className="mt-4 flex items-center justify-center gap-2 text-sm text-muted">
+              {left ? (
+                <>
+                  <Spinner />
+                  等待新设备输入验证码
+                </>
+              ) : (
+                "验证码已过期"
+              )}
+            </p>
+            {isMock() && (
+              <button
+                className="btn-ghost mt-3"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent("demo.enroll.input", { detail: { id: request.id, pin } }),
+                  )
+                }
+              >
+                模拟新设备输入
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="flex justify-end gap-2">
+            <button
+              disabled={busy}
+              className="btn-ghost"
+              onClick={() => (step === 1 ? void submit(false) : setStep(1))}
+            >
+              {step === 1 ? "不允许" : "返回"}
+            </button>
+            <button
+              disabled={!left || busy}
+              className="btn-primary"
+              onClick={() => (step === 1 ? setStep(2) : void submit(true))}
+            >
+              {busy ? <Spinner /> : step === 1 ? "允许" : "继续"}
+            </button>
+          </div>
+        )}
+          </>
+        )}
+        {error && (
+          <p role="alert" className="text-sm text-danger">
+            {error}
+          </p>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------- 顶部提示条
+
+export default function ApprovalBanner() {
+  const st = useEnrollState();
+  const [open, setOpen] = useState<EnrollRequest | null>(null);
+  const first = st.incoming[0];
+  // 弹窗打开期间请求可能被别的设备处理掉：以最新列表为准
+  const waiting = st.phase === "waiting" && !isControlOnly() && !/^#\/account(?:\/|$)/.test(location.hash);
+  if (!first && !waiting && !open) return null;
+  return (
+    <>
+      {first ? (
+        <div role="status" className="flex min-h-9 shrink-0 items-center justify-center gap-2 bg-primary-soft px-3 py-1.5 text-2xs font-medium text-fg">
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
+          <span className="truncate">{st.incoming.length === 1 ? `「${first.name}」请求加入你的设备` : `${st.incoming.length} 台设备请求加入`}</span>
+          <button type="button" className="shrink-0 underline underline-offset-2" onClick={() => setOpen(first)}>{st.incoming.length === 1 ? "批准" : "查看"}</button>
+        </div>
+      ) : waiting ? (
+        <div role="status" className="flex min-h-9 shrink-0 items-center justify-center gap-2 bg-warn-soft px-3 py-1.5 text-2xs font-medium text-warn">
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden />
+          <span className="truncate">本机等待加入信任组</span>
+          <a className="shrink-0 underline underline-offset-2" href={href("account")}>查看进度</a>
+        </div>
+      ) : null}
+      <ApprovalModal request={open} onClose={() => setOpen(null)} />
+    </>
+  );
+}

@@ -1,0 +1,389 @@
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  configureAccountRuntime,
+  getAccountState,
+  installAccountMock,
+  loadProviders,
+  refreshDirectory,
+  logout,
+} from "../account";
+import {
+  getConn,
+  getHostConn,
+  mergeDirectory,
+  resetDevicesForTest,
+  routesOf,
+  startDevices,
+  useClient,
+} from "../devices";
+import { platform, setPlatform } from "../platform";
+vi.mock("react", async (original) => ({
+  ...(await original<typeof import("react")>()),
+  useContext: () => "local",
+  useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
+}));
+const original = platform();
+afterEach(() => {
+  installAccountMock(null);
+  configureAccountRuntime({});
+  resetDevicesForTest();
+  setPlatform(original);
+  vi.unstubAllGlobals();
+});
+it("explicit missing remote rejects both public and private calls", async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  const c = useClient("missing-remote");
+  expect(c).not.toBe(getHostConn().client);
+  await expect(c.envInfo()).rejects.toThrow();
+  await expect(c.authSessions()).rejects.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+});
+it("control-only worker never receives a host device probe and HTTPS omits insecure LAN", async () => {
+  setPlatform({ ...original, origin: "https://careeragent.bbfss.net" });
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  startDevices();
+  await expect(getHostConn().client.envInfo()).rejects.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(
+    routesOf({
+      id: "d",
+      name: "test",
+      url: "http://192.168.1.1",
+      token: "",
+      enabled: true,
+      addedAt: 0,
+      routes: [{ kind: "direct", url: "https://remote" }],
+    }),
+  ).toEqual([{ kind: "direct", url: "https://remote" }]);
+});
+it.each([200, 403])("reads proxy session scopes with empty token and ticket status %s", async (status) => {
+  const id = "demo",
+    remote = "/api/peers/demo";
+  const fetch = vi.fn(async (url: string) => {
+    if (url.endsWith("/info"))
+      return Response.json({ device_id: url.startsWith(remote) ? id : "host", name: "device" });
+    if (url.endsWith("/session")) return Response.json({ scopes: ["read"] });
+    if (url.endsWith("/ticket")) return Response.json({ ticket: "once" }, { status });
+    return Response.json([]);
+  });
+  vi.stubGlobal("fetch", fetch);
+  platform().storage.set(
+    "devices.v1",
+    JSON.stringify([
+      { id: "manual", url: "https://manual", name: "Manual", token: "manual", enabled: false, addedAt: 0 },
+    ]),
+  );
+  mergeDirectory([
+    {
+      device_id: id,
+      name: id,
+      kind: "device",
+      public_key: "",
+      endpoint_fp: "",
+      platform: "linux",
+      online: true,
+      capabilities: [],
+      route_hints: [],
+      last_seen_at: 0,
+    },
+  ]);
+  startDevices();
+  await vi.waitFor(() => expect(getConn(id)?.status.phase).toBe("online"));
+  expect(getConn(id)?.scopes).toEqual(["read"]);
+  expect(getConn(id)?.canOperate).toBe(false);
+  expect(fetch.mock.calls.map(([url]) => url)).toContain(remote + "/api/auth/ticket");
+  mergeDirectory([]);
+  expect(getConn(id)).toBeUndefined();
+  expect(getConn("manual")).toBeDefined();
+  platform().storage.remove("devices.v1");
+});
+it("account mock uses the store and logout clears directory state", async () => {
+  const account = { id: "a", display_name: "A", contact_email: null, created_at: 0 };
+  installAccountMock((_method, path) => {
+    if (path.endsWith("providers")) return { providers: [{ id: "email", enabled: true, mode: "otp" }] };
+    if (path.endsWith("me")) return { account, identities: [] };
+    if (path.endsWith("devices")) return { devices: [] };
+    if (path.endsWith("requests")) return { requests: [] };
+    if (path.includes("/log")) return { entries: [], head_seq: -1, head_hash: "" };
+    return {};
+  });
+  await loadProviders();
+  await refreshDirectory();
+  expect(getAccountState().account).toEqual(account);
+  expect(getAccountState().providers[0].enabled).toBe(true);
+  await logout();
+  expect(getAccountState().account).toBeNull();
+});
+
+it.each(["code", "qrUri"] as const)("approves only the locally committed request via %s", async (kind) => {
+  const { loadIdentity, generateKey } = await import("../tunnel/crypto");
+  const { signEntry } = await import("../tunnel/fleet");
+  const { issueEnrollChallenge, approveEnrollRequest } = await import("../account");
+  const acc = "approval-" + kind,
+    owner = await loadIdentity(acc),
+    candidate = await generateKey("Ed25519");
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: acc,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", platform: "web", label: "owner", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const { hex, sha, json } = await import("../tunnel/crypto"),
+    hash = hex(await sha(json(genesis)));
+  const request = {
+    id: "request",
+    public_key: candidate.pub,
+    kind: "client",
+    platform: "web",
+    name: "candidate",
+    head_seq: 0,
+    head_hash: hash,
+    expires_at: Date.now() / 1000 + 300,
+  };
+  let submission: unknown;
+  installAccountMock((_method, path, body) => {
+    if (path.endsWith("/me")) return { account: { id: acc }, identities: [] };
+    if (path.endsWith("devices")) return { devices: [] };
+    if (path.endsWith("requests")) return { requests: [request] };
+    if (path.includes("/log")) return { entries: [genesis], head_hash: hash, head_seq: 0 };
+    if (path.endsWith("/resolve")) submission = body;
+    return {};
+  });
+  await refreshDirectory();
+  const proof = await issueEnrollChallenge(request.id);
+  await expect(approveEnrollRequest(request.id, { [kind]: "wrong" })).rejects.toThrow();
+  expect(submission).toBeUndefined();
+  await approveEnrollRequest(request.id, { [kind]: proof[kind] });
+  expect(submission).toMatchObject({
+    status: "approved",
+    fleet_entry: { op: "add", signer: owner.pub, subject: { public_key: candidate.pub } },
+  });
+});
+
+it("uses the desktop connector's verified status, local PKCE start and fleet approval", async () => {
+  const { startOAuthLogin, approveEnrollRequest } = await import("../account");
+  const navigate = vi.fn();
+  configureAccountRuntime({ controlOnly: false, navigate });
+  const call = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === "/api/account/status")
+      return Response.json({
+        logged_in: true,
+        account: { id: "desktop" },
+        identities: [],
+        fleet_head: { seq: 0, hash: "verified" },
+      });
+    if (url === "/api/fleet/directory") return Response.json({ devices: [] });
+    if (url === "/api/fleet/requests") return Response.json({ requests: [] });
+    if (url === "/api/account/oauth/start") return Response.json({ authorize_url: "https://cp.example/start" });
+    if (url === "/api/fleet/requests/id/approve") {
+      expect(JSON.parse(String(init?.body))).toEqual({ qr_uri: "scanned", scopes: ["read"] });
+      return Response.json({ ok: true });
+    }
+    throw Error(url);
+  });
+  vi.stubGlobal("fetch", call);
+  await refreshDirectory();
+  expect(getAccountState().account?.id).toBe("desktop");
+  await startOAuthLogin("google");
+  expect(navigate).toHaveBeenCalledWith("https://cp.example/start");
+  await approveEnrollRequest("id", { qrUri: "scanned" });
+  expect(call.mock.calls.some(([url]) => url.endsWith("/id/approve"))).toBe(true);
+});
+
+it("signs policy changes and resolves a browser challenge after verifying the requesting device", async () => {
+  const { generateKey, loadIdentity, hex, sha, json, sign, b64, verify } = await import("../tunnel/crypto");
+  const { signEntry, computePin6Tag, pin6SigParts } = await import("../tunnel/fleet");
+  const { DOMAIN_CHALLENGE, DOMAIN_DENY, DOMAIN_REJECT_PIN } = await import("../cp-types");
+  const { denyEnrollRequest, issueEnrollPinChallenge, resumeEnrollPinChallenge, setRequireApproval } = await import("../account");
+  const account = "policy-pin-flow",
+    owner = await loadIdentity(account),
+    candidate = await generateKey("Ed25519");
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: account,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", label: "owner", platform: "web", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      policy: { require_approval: false },
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const entries = [genesis];
+  let hash = hex(await sha(json(genesis)));
+  const requests: import("../cp-types").EnrollRequest[] = [];
+  let rejected = 0;
+  let deniedCalls = 0;
+  installAccountMock(async (method, path, data) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/requests")) return { requests };
+    if (path.includes("/log") && method === "GET")
+      return { entries, head_hash: hash, head_seq: entries.length - 1 };
+    if (path.endsWith("/challenge")) {
+      const b = data as { approver_public_key: string; approver_sig: string; challenge_nonce: string; mode: string };
+      expect(Object.keys(b).sort()).toEqual(["approver_public_key", "approver_sig", "challenge_nonce", "mode"]);
+      expect(b.mode).toBe("pin6");
+      await verify(b.approver_public_key, b.approver_sig, `${DOMAIN_CHALLENGE}${requests[0].id}:pin6:${b.challenge_nonce}`);
+      Object.assign(requests[0], {
+        approver_public_key: b.approver_public_key,
+        challenge_nonce: b.challenge_nonce,
+        challenge_mode: b.mode,
+      });
+    } else if (path.endsWith("/reject-pin")) {
+      const b = data as { approver_public_key: string; approver_sig: string; attempt: number };
+      await verify(b.approver_public_key, b.approver_sig, `${DOMAIN_REJECT_PIN}${requests[0].id}:${b.attempt}`);
+      rejected++;
+      requests[0].response_proof = null;
+    } else if (path.endsWith("/resolve") && (data as { status: string }).status === "denied") {
+      const b = data as { approver_public_key: string; approver_sig: string };
+      const id = path.split("/").slice(-2)[0];
+      await verify(b.approver_public_key, b.approver_sig, `${DOMAIN_DENY}${id}`);
+      deniedCalls++;
+      requests.splice(0, requests.length);
+    } else {
+      const entry = path.endsWith("/log")
+        ? (data as typeof genesis)
+        : (data as { fleet_entry: typeof genesis }).fleet_entry;
+      entries.push(entry);
+      hash = hex(await sha(json(entry)));
+      if (entry.op === "add") requests.pop();
+    }
+    return {};
+  });
+  await refreshDirectory();
+  expect(getAccountState().requireApproval).toBe(false);
+  // Request with auto_eligible: false MUST NOT be auto-approved even when requireApproval is false
+  requests.push({
+    id: "blocked-auto",
+    account_id: account,
+    kind: "device",
+    public_key: candidate.pub,
+    endpoint_fp: "",
+    name: "ro-vps",
+    platform: "linux",
+    head_seq: 0,
+    head_hash: hash,
+    auto_eligible: false,
+    created_at: 1,
+    status: "pending",
+    expires_at: Date.now() / 1000 + 300,
+  });
+  await refreshDirectory();
+  expect(requests).toHaveLength(1);
+  await denyEnrollRequest("blocked-auto");
+  expect(deniedCalls).toBe(1);
+  await setRequireApproval(true);
+  expect(getAccountState().requireApproval).toBe(true);
+  const r: (typeof requests)[number] = {
+    id: "pin-flow",
+    account_id: account,
+    kind: "client",
+    public_key: candidate.pub,
+    endpoint_fp: "",
+    name: "candidate",
+    platform: "web",
+    head_seq: 1,
+    head_hash: hash,
+    supports_pin6: true,
+    created_at: 1,
+    status: "pending",
+    expires_at: Date.now() / 1000 + 300,
+  };
+  requests.push(r);
+  await refreshDirectory();
+  const { pin } = await issueEnrollPinChallenge(r.id, ["read"]);
+  expect(pin).toMatch(/^[0-9]{6}$/);
+  expect(await resumeEnrollPinChallenge(r.id)).toMatchObject({ pin, scopes: ["read"] });
+  for (const [i, input] of [pin === "000000" ? "000001" : "000000", pin].entries()) {
+    const tag = await computePin6Tag(
+      r.id,
+      candidate.pub,
+      owner.pub,
+      { seq: 1, hash },
+      r.challenge_nonce!,
+      input,
+    );
+    r.response_proof = {
+      pin_tag: b64(tag),
+      sig: await sign(candidate.privateKey, ...pin6SigParts(r.id, r.challenge_nonce!, i + 1, tag)),
+      attempt: i + 1,
+    };
+    await refreshDirectory();
+    expect(rejected).toBe(1);
+  }
+  await refreshDirectory();
+  expect(getAccountState().members.find((m) => m.public_key === candidate.pub)?.scopes).toEqual(["read"]);
+});
+
+it("submits only a signed PIN tag for the browser's own request and a verified approver", async () => {
+  const { generateKey, loadIdentity, hex, sha, json, b64 } = await import("../tunnel/crypto");
+  const { signEntry, verifyPin6Response } = await import("../tunnel/fleet");
+  const { submitEnrollPin } = await import("../account");
+  const account = "respond-pin",
+    owner = await generateKey("Ed25519"),
+    candidate = await loadIdentity(account);
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: account,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", label: "owner", platform: "web", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const head = { seq: 0, hash: hex(await sha(json(genesis))) };
+  const nonce = b64(new Uint8Array(16));
+  const row = {
+    id: "r",
+    account_id: account,
+    public_key: candidate.pub,
+    approver_public_key: owner.pub,
+    challenge_nonce: nonce,
+    head_seq: 0,
+    head_hash: head.hash,
+  };
+  const respond = vi.fn(async (body: unknown) => {
+    const proof = body as { pin_tag: string; sig: string; attempt: number };
+    expect(Object.keys(proof).sort()).toEqual(["attempt", "pin_tag", "sig"]);
+    expect(proof.attempt).toBe(1);
+    expect(await verifyPin6Response("r", candidate.pub, owner.pub, head, nonce, "012345", proof)).toBe(true);
+    // Replaying the same signature on attempt 2 MUST fail verification
+    expect(await verifyPin6Response("r", candidate.pub, owner.pub, head, nonce, "012345", { ...proof, attempt: 2 })).toBe(false);
+    return { ok: true, attempt: 1 };
+  });
+  installAccountMock((_method, path, data) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/requests")) return { requests: [row] };
+    if (path.includes("/log")) return { entries: [genesis], head_hash: head.hash, head_seq: 0 };
+    return respond(data);
+  });
+  await refreshDirectory();
+  expect(await submitEnrollPin("r", "012345")).toMatchObject({ attempt: 1 });
+  row.approver_public_key = candidate.pub;
+  await expect(submitEnrollPin("r", "012345")).rejects.toThrow("trusted enrollment");
+  expect(respond).toHaveBeenCalledOnce();
+});

@@ -1,0 +1,205 @@
+import { expect, it, vi } from "vitest";
+import * as P from "../cp-types";
+import { MuxClient } from "../tunnel/mux";
+import { TunnelTransport } from "../tunnel/transport";
+import { json, utf, parse } from "../tunnel/crypto";
+import worker from "../../../public/pca-media-sw.js?raw";
+function setup() {
+  const frames: ReturnType<typeof P.decodeMuxFrame>[] = [];
+  const mux = new MuxClient((bytes) => {
+    frames.push(P.decodeMuxFrame(bytes));
+  });
+  const receive = (type: number, id: number, data?: Uint8Array) =>
+    mux.receive(P.encodeMuxFrame(type, id, data));
+  const headers = (id = 1) => receive(P.MUX_HEADERS, id, json({ status: 200, headers: [] }));
+  return { frames, mux, receive, headers };
+}
+it("streams uploads within both credits and replenishes download credit only on consumption", async () => {
+  const { mux, frames, receive, headers } = setup();
+  const bytes = new Uint8Array(70000).fill(7),
+    pending = mux.fetch("/api/files/upload", { method: "POST", body: bytes });
+  const uploaded = () => frames.filter((f) => f.type === P.MUX_DATA).reduce((n, f) => n + f.payload.length, 0);
+  await vi.waitFor(() => expect(uploaded()).toBe(65536));
+  receive(P.MUX_WINDOW, 1, new Uint8Array([0, 1, 0, 0]));
+  await vi.waitFor(() => expect(uploaded()).toBe(bytes.length));
+  expect(frames.filter((f) => f.type === P.MUX_DATA).every((f) => f.payload.length <= 16384)).toBe(true);
+  headers();
+  for (let n = 0; n < 4; n++) receive(P.MUX_DATA, 1, bytes.slice(0, 16384));
+  expect(frames.filter((f) => f.type === P.MUX_WINDOW)).toHaveLength(0);
+  const body = (await pending).arrayBuffer();
+  await vi.waitFor(() => expect(frames.filter((f) => f.type === P.MUX_WINDOW)).toHaveLength(8));
+  receive(P.MUX_DATA, 1, bytes.slice(65536));
+  receive(P.MUX_END, 1);
+  expect(new Uint8Array(await body)).toEqual(bytes);
+  mux.drop();
+});
+it("stalls at the aggregate connection window until connection credit arrives", async () => {
+  const { mux, frames, receive } = setup();
+  const calls = Array.from({ length: 16 }, () =>
+    mux.fetch("/api/upload", { method: "PUT", body: new Uint8Array(65537) }).catch(() => {}),
+  );
+  const chunks = () => frames.filter((f) => f.type === P.MUX_DATA).length;
+  await vi.waitFor(() => expect(chunks()).toBe(64));
+  receive(P.MUX_WINDOW, 1, new Uint8Array([0, 0, 0, 1]));
+  await Promise.resolve();
+  expect(chunks()).toBe(64);
+  receive(P.MUX_WINDOW, 0, new Uint8Array([0, 0, 0, 1]));
+  await vi.waitFor(() => expect(chunks()).toBe(65));
+  mux.drop();
+  await Promise.all(calls);
+});
+it.each(["POST", "PUT", "DELETE"])("reports dropped %s exactly once", async (method) => {
+  const { mux, frames } = setup();
+  const pending = mux.fetch("/api/contact", { method });
+  mux.drop();
+  await expect(pending).rejects.toMatchObject({ code: "UNCONFIRMED_MUTATION" });
+  expect(frames.filter((f) => f.type === P.MUX_OPEN)).toHaveLength(1);
+});
+it("resumes SSE with its cursor and cancels a partial stream", async () => {
+  const { mux, receive, headers, frames } = setup();
+  const handlers = { onOpen: vi.fn(), onMessage: vi.fn(), onError: vi.fn() };
+  const t = new TunnelTransport(mux),
+    s = t.openEventStream("/api/events?since=alpha%3A9", handlers);
+  expect(parse(frames[0].payload).query).toBe("since=alpha%3A9");
+  headers();
+  for (const b of utf('data: {"epoch":"alpha","seq":10,"text":"中"}\r\n\r\n'))
+    receive(P.MUX_DATA, 1, Uint8Array.of(b));
+  await vi.waitFor(() =>
+    expect(handlers.onMessage).toHaveBeenCalledWith('{"epoch":"alpha","seq":10,"text":"中"}'),
+  );
+  s.close();
+  expect(frames.filter((f) => f.type === P.MUX_CANCEL)).toHaveLength(1);
+  expect(handlers.onError).not.toHaveBeenCalled();
+  t.close();
+});
+it("worker preserves Range status and only allows safe media inline", () => {
+  const headers = new Function("self", worker + "\nreturn mediaHeaders;")({ addEventListener: vi.fn() }) as (
+    h: Record<string, string>,
+  ) => Headers;
+  for (const type of [
+    "text/html",
+    "image/svg+xml",
+    "application/javascript",
+    "image/png",
+    "application/pdf",
+    "video/mp4",
+    "audio/ogg",
+  ]) {
+    const h = headers({ "Content-Type": type, "Content-Range": "bytes 0-1/3" });
+    expect(h.get("content-range")).toBe("bytes 0-1/3");
+    expect(h.get("cache-control")).toBe("no-store");
+    expect(h.get("x-content-type-options")).toBe("nosniff");
+    expect(h.get("content-disposition")).toBe(
+      ["text/html", "image/svg+xml", "application/javascript"].includes(type) ? "attachment" : null,
+    );
+  }
+});
+
+it.each([206, 416])("worker forwards the owning window's %s response and Range", async (status) => {
+  const origin = "https://web.example",
+    handle = "window1." + crypto.randomUUID();
+  const callbacks = new Map<string, (event: unknown) => void>();
+  const owner = {
+    id: "window1",
+    type: "window",
+    postMessage: (message: { range: string }, ports: MessagePort[]) => {
+      expect(message.range).toBe("bytes=2-4");
+      ports[0].postMessage({
+        status,
+        headers: [
+          ["content-range", status === 206 ? "bytes 2-4/10" : "bytes */2"],
+          ["content-type", "video/mp4"],
+        ],
+        body: status === 206 ? "abc" : null,
+      });
+      ports[0].close();
+    },
+  };
+  const clientLookup = vi.fn(async () => owner);
+  new Function("self", worker)({
+    location: { origin },
+    clients: { get: clientLookup },
+    addEventListener: (name: string, cb: (event: unknown) => void) => callbacks.set(name, cb),
+  });
+  const response = await new Promise<Response>((resolve) =>
+    callbacks.get("fetch")!({
+      request: new Request(origin + "/__pca_media/" + handle, { headers: { Range: "bytes=2-4" } }),
+      respondWith: resolve,
+    }),
+  );
+  expect(clientLookup).toHaveBeenCalledWith(owner.id);
+  expect(response.status).toBe(status);
+  expect(response.headers.get("content-range")).toBe(status === 206 ? "bytes 2-4/10" : "bytes */2");
+  expect(await response.text()).toBe(status === 206 ? "abc" : "");
+});
+
+it("obtains fresh room tickets on reconnect and routes binary and presence events", async () => {
+  const { AccountRoom } = await import("../tunnel/room");
+  const { hex } = await import("../tunnel/crypto");
+  vi.useFakeTimers();
+  class Socket {
+    static opened: Socket[] = [];
+    readyState = 0;
+    binaryType = "";
+    onopen?: () => void;
+    onclose?: () => void;
+    onmessage?: (msg: { data: unknown }) => void;
+    send = vi.fn();
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    constructor(readonly url: URL) {
+      Socket.opened.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  const ticket = vi.fn(async () => ({ ticket: "one-shot", room_url: "/api/cp/room" }));
+  const room = new AccountRoom("aa".repeat(16), ticket, "https://control.example");
+  try {
+    await room.connect();
+    const socket = Socket.opened[0],
+      presence = vi.fn(),
+      binary = vi.fn();
+    expect(socket.url.toString()).toBe("wss://control.example/api/cp/room?ticket=one-shot");
+    room.addEventListener("presence.snapshot", presence);
+    room.addEventListener("binary", binary);
+    socket.onmessage?.({ data: '{"type":"presence.snapshot","endpoints":[]}' });
+    expect(presence).toHaveBeenCalledTimes(1);
+    room.send(2, "bb".repeat(16), Uint8Array.of(77));
+    const bytes = socket.send.mock.calls[0][0] as Uint8Array;
+    expect(hex(bytes)).toBe("02" + "bb".repeat(16) + "aa".repeat(16) + "4d");
+    bytes.fill(0xaa, 1, 17);
+    bytes.fill(0xbb, 17, 33);
+    socket.onmessage?.({ data: bytes.buffer });
+    expect(binary.mock.calls[0][0].detail).toMatchObject({
+      from: "bb".repeat(16),
+      kind: 2,
+      payload: Uint8Array.of(77),
+    });
+    socket.close();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ticket).toHaveBeenCalledTimes(2);
+  } finally {
+    room.close();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+it("revokes fallback Blob URLs and neutralizes active MIME types", async () => {
+  const { mux } = setup(),
+    transport = new TunnelTransport(mux);
+  vi.spyOn(transport, "fetch").mockResolvedValue(
+    new Response("<svg/>", { headers: { "content-type": "image/svg+xml" } }),
+  );
+  const revoke = vi.spyOn(URL, "revokeObjectURL");
+  const link = await transport.blobUrl("/api/files/test.svg");
+  expect((await fetch(link)).headers.get("content-type")).toBe("application/octet-stream");
+  transport.close();
+  expect(revoke).toHaveBeenCalledWith(link);
+  revoke.mockRestore();
+});
