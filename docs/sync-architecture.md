@@ -55,7 +55,7 @@
 2. **多设备客户端**（入口：设置页新增“环境”和“共享与访问”）：前端连接目录、并连多台、全视图合并、按设备直发请求与续传；先在局域网跑通。
    已完成（2026-11-28，局域网双端验证）：参照 T3 Code 去掉全局“切换当前设备”与整页重载——每台设备独立 `DeviceConn`（多路线 `DeviceRoute[]` 监督器支持 `loopback` / `lan` / `direct` / `tailscale` / `ssh` / `connect`，先核对 `device_id` 再发凭据，401 停重试，独立 `ApiClient`、`EventBus` `<epoch>:<seq>` 续传、`ConvStore`、`AgentStore`、工具缓存与后台媒体票据）；路由 `#/d/<deviceId>/<page>/<id>`（本机省略前缀）与 `DeviceContext` 严格隔离；会话列表、骑手档案、老板台（含单一合并骑手总表）、侧栏与 AI 员工列表、⌘K 全部混合展示并附带小设备标识，点开即直连目标设备；新建骑手/模拟消息/新建员工按需选择目标设备；配置与工作区页提供页头设备选择器与只读态；设置 › 环境（地图 / 列表，支持查看会话与重试）与 共享与访问（按设备作用域管理）。
 
-3. **控制面与多传输连接**（控制面域名 `careeragent.bbfss.net`，`bbfss.net` 托管在用户的 Cloudflare 账号；验证码邮件也从该域名发出）：Worker + D1 + Durable Object、邮箱登录、设备登记与批准、多路线扩展（直连、Tailscale、SSH 隧道、WebRTC P2P 与 Cloud Connect 加密中继）。
+3. **控制面与多传输连接**（控制面域名 `serviceagent.bbfss.net`，`bbfss.net` 托管在用户的 Cloudflare 账号；验证码邮件也从该域名发出）：Worker + D1 + Durable Object、邮箱登录、设备登记与批准、多路线扩展（直连、Tailscale、SSH 隧道、WebRTC P2P 与 Cloud Connect 加密中继）。
 4. （可选）设备间 Agent 互相委派，对应 T3 的 Peer link。
 
 ## 参考实现

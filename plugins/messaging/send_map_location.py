@@ -31,7 +31,7 @@ from ..riders.check_job_available import _parse_loc
 )
 def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = None) -> dict:
     cid = resolve_cid(ctx, contact_id)
-    job = next((job for job in ctx.workspace.jobs() if job.id == job_id), None)
+    job = next((job for job in ctx.workspace.jobs(actor=ctx.actor) if job.id == job_id), None)
     if job is None:
         raise ToolError(f"岗位不存在：{job_id}")
 

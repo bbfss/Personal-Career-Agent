@@ -24,6 +24,7 @@ from . import oauth
 from .mcp_client import MCPClient, error_detail
 from .secrets import read_secrets, set_secret
 from .store import Store
+from .workspace_config import config as workspace_config
 from .workspace import Workspace
 
 
@@ -47,6 +48,16 @@ class ToolContext:
     plugins: PluginRegistry | None = None
     turn_version: int | None = None
     control_version: int | None = None
+
+    def registry(self) -> PluginRegistry:
+        if self.plugins is not None:
+            return self.plugins
+        registry = getattr(self.workspace, "_standalone_plugins", None)
+        if registry is None:
+            registry = PluginRegistry(self.workspace.root)
+            registry.start()
+            self.workspace._standalone_plugins = registry
+        return registry
 
     def turn_current(self) -> bool:
         if self.turn_version is not None and self.store.turn_version(self.contact_id) != self.turn_version:
@@ -144,12 +155,37 @@ def _read_skill(ctx: ToolContext, skill_id: str = "") -> dict[str, Any]:
 READ_SKILL_TOOL: Tool = _read_skill.__tool__
 
 
+def general_tool(t: Tool) -> Tool:
+    from copy import deepcopy
+
+    descriptions = {
+        "search_wiki": "按关键词检索公司知识库，返回相关文档小节，必要时用 read_wiki 核实上下文。",
+        "search_chat_history": "按关键词查找客户聊天记录，AI 只可查询当前会话。",
+        "send_message": "向当前客户发送需要立即送达的文字。普通答复直接输出即可。",
+        "send_file": "列出可发送的文件，或向当前客户发送指定文件。",
+        "handoff_human": "客户要求人工服务、投诉或问题超出授权时，说明原因并转交人工。",
+        "amap_query": "查询地址、周边设施、距离与出行路线。",
+    }
+    if t.name not in descriptions:
+        return t
+    params = deepcopy(t.parameters)
+    props = params["properties"]
+    for prop in props.values():
+        if "description" in prop:
+            prop["description"] = prop["description"].replace("骑手", "客户").replace("入职须知", "服务说明")
+    if t.name == "search_wiki":
+        props["category"] = {"type": ["string", "null"], "description": "按分类编号筛选"}
+        props["query"]["description"] = "业务关键词或问题"
+    return replace(t, description=descriptions[t.name], parameters=params)
+
+
 class PluginRegistry:
     """每个工作区独立维护启停状态和工具。模块导入只声明工具，不直接开放调用。"""
 
     def __init__(self, root: Path | None = None, secrets_file: Path | None = None,
                  publish: Callable[[dict], None] | None = None):
         self.path = root / "plugins.yaml" if root is not None else None
+        self.preset = workspace_config(root)["preset"] if root else "rider"
         self.secrets_file = secrets_file
         self._publish = publish
         self._lock = threading.RLock()
@@ -189,7 +225,10 @@ class PluginRegistry:
 
     def _enabled(self, plugin: dict) -> bool:
         pid = plugin["id"]
-        return pid == "web-channel" or self._state.get(pid, {}).get("enabled", plugin["default_enabled"])
+        default = plugin["default_enabled"]
+        if pid in ("riders", "customers"):
+            default = pid == ("riders" if self.preset == "rider" else "customers")
+        return pid == "web-channel" or self._state.get(pid, {}).get("enabled", default)
 
     def _plugin(self, pid: str) -> dict:
         if pid not in self._plugins:
@@ -255,8 +294,24 @@ class PluginRegistry:
 
     def available(self) -> dict[str, Tool]:
         with self._lock:
-            return {name: tool for plugin in self._plugins.values()
-                    for name, tool in self._active_tools(plugin).items()}
+            tools = {name: tool for plugin in self._plugins.values()
+                     for name, tool in self._active_tools(plugin).items()}
+            for action in ("get", "update"):
+                rider, customer = f"{action}_rider_profile", f"{action}_customer_profile"
+                if rider in tools and customer in tools:
+                    del tools[customer if self.preset == "rider" else rider]
+            return tools
+
+    def resolve(self, name: str) -> str:
+        for action in ("get", "update"):
+            rider = f"{action}_rider_profile"
+            customer = f"{action}_customer_profile"
+            if name in (rider, customer):
+                available = self.available()
+                other = customer if name == rider else rider
+                if name not in available and other in available:
+                    return other
+        return name
 
     def external_tool(self, name: str) -> bool:
         with self._lock:
@@ -297,6 +352,7 @@ class PluginRegistry:
             self._publish({"type": "plugin", "id": pid})
 
     def call(self, ctx: ToolContext, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        name = self.resolve(name)
         if name == READ_SKILL_TOOL.name:
             return READ_SKILL_TOOL(replace(ctx, plugins=self), **(arguments or {}))
         with self._lock:
@@ -334,6 +390,11 @@ class PluginRegistry:
                         definition = getattr(value, "__tool__", None)
                         if isinstance(definition, Tool) and value.__module__ == module.__name__:
                             tools[definition.name] = definition
+            if self.preset == "rider" and pid == "knowledge":
+                tools.pop("read_wiki", None)
+            if self.preset == "general":
+                tools.pop("send_map_location", None)
+                tools = {n: general_tool(t) for n, t in tools.items()}
             names = {name for other, definitions in self._tools.items() if other != pid for name in definitions}
             duplicates = names.intersection(tools)
             if duplicates:
@@ -588,6 +649,4 @@ def load_tools() -> dict[str, Tool]:
 
 
 def call_tool(ctx: ToolContext, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    if ctx.plugins is not None:
-        return ctx.plugins.call(ctx, name, arguments)
-    return _default_plugins().call(ctx, name, arguments)
+    return ctx.registry().call(ctx, name, arguments)

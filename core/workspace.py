@@ -12,9 +12,11 @@
 from __future__ import annotations
 
 import os
+import math
 import re
 import shutil
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -22,6 +24,9 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
 import yaml
+
+from .workspace_config import config
+from .workspace_files import recover
 
 _FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
 _SKILL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -55,6 +60,33 @@ def parse_doc(path: Path) -> Doc:
     return Doc(path, meta if isinstance(meta, dict) else {}, m.group(2))
 
 
+def parse_wiki(path: Path, *, actor="human", metadata_only=False) -> Doc | None:
+    """Check visibility in frontmatter before consuming the document body."""
+    with path.open(encoding="utf-8") as stream:
+        first = stream.readline()
+        meta = {}
+        if first.rstrip() == "---":
+            lines = []
+            for line in stream:
+                if line.rstrip() == "---":
+                    parsed = yaml.safe_load("".join(lines))
+                    meta = parsed if isinstance(parsed, dict) else {}
+                    break
+                lines.append(line)
+            else:
+                stream.seek(0)
+        else:
+            stream.seek(0)
+        if actor != "human" and meta.get("agent_access") is False:
+            return None
+        return Doc(path, meta, "" if metadata_only else stream.read())
+
+
+def dump_wiki(doc: Doc) -> str:
+    head = yaml.safe_dump(doc.meta, allow_unicode=True, sort_keys=False).rstrip()
+    return f"---\n{head}\n---\n{doc.body}"
+
+
 def dump_doc(doc: Doc) -> str:
     head = yaml.safe_dump(doc.meta, allow_unicode=True, sort_keys=False).strip()
     return f"---\n{head}\n---\n{doc.body.lstrip()}"
@@ -74,7 +106,31 @@ def write_doc(doc: Doc) -> None:
 class Workspace:
     def __init__(self, root: str | Path | None = None):
         self.root = Path(root or os.environ.get("PCA_WORKSPACE", "workspace")).resolve()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def transaction(self):
+        with self._lock:
+            recover(self.root)
+            yield
+
+    @property
+    def preset(self):
+        return config(self.root)["preset"]
+
+    def wiki_path(self, rel: str, *, write=False, allow_jobs=False) -> Path:
+        parts = rel.split("/")
+        if (not rel.endswith(".md") or chr(92) in rel or ":" in rel or any(ord(c) < 32 or ord(c) == 127 for c in rel)
+                or any(not p or p.startswith(".") for p in parts) or (write and not allow_jobs and parts[0] == "jobs")):
+            raise ValueError("非法或只读的知识库路径")
+        path = self.wiki_dir
+        for part in parts:
+            if path.is_symlink():
+                raise ValueError("非法的知识库链接")
+            path = path / part
+        if path.is_symlink():
+            raise ValueError("非法的知识库链接")
+        return path
 
     # ---- 路径 ----
     @property
@@ -98,13 +154,23 @@ class Workspace:
         return self.root / "skills"
 
     # ---- wiki ----
-    def wiki_docs(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.wiki_dir.rglob("*.md"))
-                if self.wiki_dir.resolve() in p.resolve().parents]
+    def wiki_docs(self, *, actor="human", metadata_only=False, jobs_only=False) -> list[Doc]:
+        with self.transaction():
+            docs = []
+            paths = self.jobs_dir.glob("*.md") if jobs_only else self.wiki_dir.rglob("*.md")
+            for path in sorted(paths):
+                try:
+                    self.wiki_path(path.relative_to(self.wiki_dir).as_posix())
+                except ValueError:
+                    continue
+                if path.is_file():
+                    doc = parse_wiki(path, actor=actor, metadata_only=metadata_only)
+                    if doc is not None:
+                        docs.append(doc)
+            return docs
 
-    def jobs(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.jobs_dir.glob("*.md"))
-                if self.jobs_dir.resolve() in p.resolve().parents]
+    def jobs(self, *, actor="human") -> list[Doc]:
+        return self.wiki_docs(actor=actor, jobs_only=True)
 
     # ---- skills ----
     def skill_path(self, skill_id: str) -> Path:
@@ -225,9 +291,10 @@ class Workspace:
 
     # ---- 客户 ----
     def client_schema(self) -> list[dict[str, Any]]:
-        p = self.clients_dir / "_schema.yaml"
-        data = yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else {}
-        return list((data or {}).get("fields", []))
+        with self.transaction():
+            p = self.clients_dir / "_schema.yaml"
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else {}
+            return list((data or {}).get("fields", []))
 
     def client_path(self, client_id: str) -> Path:
         if not re.fullmatch(r"[\w\-.]+", client_id) or client_id.startswith("."):
@@ -238,7 +305,8 @@ class Workspace:
         return path
 
     def clients(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.clients_dir.glob("*.md")) if not p.is_symlink()]
+        with self.transaction():
+            return [parse_doc(p) for p in sorted(self.clients_dir.glob("*.md")) if not p.is_symlink()]
 
     def create_client(self, client_id: str, meta: dict, body: str) -> bool:
         path = self.client_path(client_id)
@@ -264,13 +332,14 @@ class Workspace:
             return True
 
     def client(self, client_id: str) -> Doc | None:
-        p = self.client_path(client_id)
-        return parse_doc(p) if p.exists() else None
+        with self.transaction():
+            p = self.client_path(client_id)
+            return parse_doc(p) if p.exists() else None
 
-    def update_client(self, client_id: str, updates: dict[str, Any], actor: str = "agent") -> Doc:
+    def update_client(self, client_id: str, updates: dict[str, Any], actor: str = "agent", *, ai_tool=False) -> Doc:
         """按 schema 校验后写回头部字段，并在正文末尾追加变更记录。只能改 editable 字段。"""
-        schema = {f["name"]: f for f in self.client_schema()}
-        with self._lock:
+        with self.transaction():
+            schema = {f["name"]: f for f in self.client_schema()}
             doc = self.client(client_id)
             if doc is None:
                 raise KeyError(f"客户不存在：{client_id}")
@@ -278,8 +347,8 @@ class Workspace:
             for key, value in updates.items():
                 spec = schema.get(key)
                 if spec is None:
-                    raise ValueError(f"未知字段：{key}；可用字段：{', '.join(schema)}")
-                if not spec.get("editable", False):
+                    raise ValueError(f"未知字段：{key}")
+                if spec.get("hidden") or not spec.get("editable", False) or ((ai_tool or actor != "human") and not ai_writable(spec)):
                     raise ValueError(f"字段不可修改：{key}")
                 value = coerce(spec, value)
                 old = doc.meta.get(key)
@@ -306,6 +375,8 @@ class Workspace:
 
 def coerce(spec: dict[str, Any], value: Any) -> Any:
     kind = spec.get("type", "string")
+    if spec.get("required") and value in (None, "", []):
+        raise ValueError(f"{spec['name']} 为必填字段")
     if value is None:
         return None
     if kind == "enum":
@@ -315,16 +386,233 @@ def coerce(spec: dict[str, Any], value: Any) -> Any:
         return value
     if kind == "int":
         try:
+            if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+                raise ValueError
             return int(value)
         except (TypeError, ValueError):
             raise ValueError(f"{spec.get('label', spec['name'])}需要填整数") from None
+    if kind == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ValueError("需要填写有限数字")
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("需要填写有限数字") from None
+        if not math.isfinite(num):
+            raise ValueError("需要填写有限数字")
+        return num
     if kind == "bool":
+        if str(value).lower() not in ("true", "false", "0", "1", "yes", "no", "是", "否"):
+            raise ValueError("需要填写布尔值")
         return value if isinstance(value, bool) else str(value).lower() in {"1", "true", "yes", "是"}
     if kind == "date":
         text = value.isoformat() if isinstance(value, (date, datetime)) else str(value).strip()
         if text and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
             raise ValueError(f"{spec['name']} 日期格式应为 YYYY-MM-DD")
-        return text or None
+        return date.fromisoformat(text).isoformat() if text else None
     if kind == "list":
-        return value if isinstance(value, list) else [s.strip() for s in str(value).split(",") if s.strip()]
+        if not isinstance(value, (list, str)):
+            raise ValueError("需要填写列表")
+        items = value if isinstance(value, list) else [s.strip() for s in str(value).split(",") if s.strip()]
+        if any(not isinstance(i, str) or spec.get("options") and i not in spec["options"] for i in items):
+            raise ValueError("列表选项无效")
+        return items
     return str(value)
+
+
+def ai_readable(field):
+    return not field.get("hidden") and field.get("ai_access", "read") in ("read", "write")
+
+
+def ai_writable(field):
+    return ai_readable(field) and field.get("editable", False) and field.get("ai_access", "write") == "write"
+
+
+def extract_wiki_sources(tool_trace: Any = None, trajectory: Any = None) -> list[str]:
+    """从工具轨迹提取曾引用的 wiki 文档相对路径。"""
+    import json as _json
+
+    found: list[str] = []
+
+    def _add(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        p = raw.strip().removeprefix("wiki/")
+        if p and p not in found:
+            found.append(p)
+
+    def _parse_maybe_json(val: Any) -> Any:
+        if not isinstance(val, str):
+            return val
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return _json.loads(s)
+        except Exception:
+            return val
+
+    def _inspect_result(name: str, args: Any, res: Any) -> None:
+        if name not in ("read_wiki", "search_wiki"):
+            return
+        if name == "read_wiki" and isinstance(args, dict):
+            _add(args.get("path"))
+        parsed = _parse_maybe_json(res)
+        if isinstance(parsed, str):
+            for m in re.finditer(r'"path"\s*:\s*"([^"]+)"', parsed):
+                _add(m.group(1))
+            return
+        inner = parsed.get("result") if isinstance(parsed, dict) and "result" in parsed else parsed
+        if name == "read_wiki":
+            if isinstance(inner, dict):
+                _add(inner.get("path"))
+            elif isinstance(parsed, dict):
+                _add(parsed.get("path"))
+        elif name == "search_wiki":
+            items = inner if isinstance(inner, list) else None
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        _add(item.get("path"))
+
+    if isinstance(tool_trace, list):
+        for ev in tool_trace:
+            if isinstance(ev, dict):
+                if isinstance(ev.get("wiki_sources"), list):
+                    for s in ev["wiki_sources"]:
+                        _add(s)
+                _inspect_result(str(ev.get("name") or ""), ev.get("arguments"), ev.get("result"))
+    if isinstance(trajectory, list):
+        for msg in trajectory:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                for tc in msg["tool_calls"]:
+                    fn = (tc or {}).get("function") or {}
+                    if fn.get("name") == "read_wiki":
+                        try:
+                            args = _json.loads(fn.get("arguments") or "{}")
+                        except Exception:
+                            args = {}
+                        _inspect_result("read_wiki", args, None)
+            elif msg.get("role") == "tool" and msg.get("name") in ("search_wiki", "read_wiki"):
+                _inspect_result(str(msg.get("name")), None, msg.get("content"))
+    return found
+
+
+def private_wiki_docs(ws: Workspace) -> list[Doc]:
+    """返回当前工作区所有标记为仅内部（agent_access: false）的文档。"""
+    return [d for d in ws.wiki_docs(actor="human") if d.meta.get("agent_access") is False]
+
+
+def _private_doc_phrases(doc: Doc) -> list[str]:
+    phrases: list[str] = []
+
+    def _keep(s: str) -> None:
+        text = s.strip()
+        if len(text) < 4:
+            return
+        if text.isdigit() and len(text) < 6:
+            return
+        if text not in phrases:
+            phrases.append(text)
+
+    title = str(doc.meta.get("title") or "").strip()
+    if title:
+        _keep(title)
+    body = (doc.body or "").strip()
+    if body:
+        if len(body) < 12:
+            if body not in phrases:
+                phrases.append(body)
+        for line in body.splitlines():
+            clean = re.sub(r"^(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+)", "", line).strip()
+            _keep(clean)
+            for seg in re.split(r"[。！？!?；;：:,，、]", clean):
+                _keep(seg)
+                for tok in re.split(r"[\s（）()【】\[\]\"'“”‘’]+", seg):
+                    _keep(tok)
+    return phrases
+
+
+def _has_unverifiable_wiki_trace(tool_trace: Any, trajectory: Any = None) -> bool:
+    import json as _json
+
+    if isinstance(tool_trace, list):
+        for ev in tool_trace:
+            if not isinstance(ev, dict):
+                continue
+            name = str(ev.get("name") or "")
+            if name not in ("search_wiki", "read_wiki"):
+                continue
+            if ev.get("ok") is False:
+                continue
+            if isinstance(ev.get("wiki_sources"), list):
+                continue
+            if name == "read_wiki":
+                args = ev.get("arguments")
+                res = ev.get("result")
+                has_path = (isinstance(args, dict) and bool(args.get("path"))) or (isinstance(res, dict) and bool(res.get("path")))
+                if not has_path:
+                    return True
+            elif name == "search_wiki":
+                res = ev.get("result")
+                if res is None:
+                    return True
+                if isinstance(res, str):
+                    if res.endswith("…") or "已截断" in res:
+                        return True
+                    try:
+                        parsed = _json.loads(res)
+                    except Exception:
+                        return True
+                    res = parsed.get("result") if isinstance(parsed, dict) and "result" in parsed else parsed
+                if isinstance(res, list) and any(not isinstance(item, dict) or not item.get("path") for item in res):
+                    return True
+                if not isinstance(res, list):
+                    return True
+    if isinstance(trajectory, list):
+        for msg in trajectory:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "tool" and msg.get("name") in ("search_wiki", "read_wiki"):
+                content = msg.get("content")
+                if isinstance(content, str) and (content.endswith("…") or "已截断" in content):
+                    return True
+    return False
+
+
+def text_references_private_wiki(
+    ws: Workspace,
+    payload_text: str,
+    private_docs: list[Doc] | None = None,
+    *,
+    wiki_sources: Any = None,
+    tool_trace: Any = None,
+    trajectory: Any = None,
+) -> bool:
+    """判断草稿/标注材料是否引用了已设为仅内部的文档（按来源路径、正文片段或无法核验的历史检索轨迹）。"""
+    docs = private_wiki_docs(ws) if private_docs is None else private_docs
+    if not docs:
+        return False
+    wiki_root = ws.wiki_dir.resolve()
+    private_paths = {d.path.resolve().relative_to(wiki_root).as_posix() for d in docs}
+    sources = {str(s).strip().removeprefix("wiki/") for s in (wiki_sources or ()) if str(s).strip()}
+    if sources & private_paths:
+        return True
+    for src in extract_wiki_sources(tool_trace, trajectory):
+        if src in private_paths:
+            return True
+    if wiki_sources is None and _has_unverifiable_wiki_trace(tool_trace, trajectory):
+        return True
+    blob = str(payload_text or "")
+    if not blob:
+        return False
+    for p in private_paths:
+        if p in blob:
+            return True
+    for d in docs:
+        for phrase in _private_doc_phrases(d):
+            if phrase in blob:
+                return True
+    return False

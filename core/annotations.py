@@ -726,6 +726,8 @@ def _normalize_tool_trace(tool_trace: list[dict[str, Any]] | None) -> list[dict[
             item["tool_call_id"] = str(ev["tool_call_id"])
         if ev.get("staged"):
             item["staged"] = True
+        if isinstance(ev.get("wiki_sources"), list):
+            item["wiki_sources"] = [str(s) for s in ev["wiki_sources"] if isinstance(s, str) and s]
         out.append(item)
     return out
 
@@ -1024,6 +1026,13 @@ def prepare_draft_record(
     }
     if sanitized_tools:
         frozen_sample["tools"] = sanitized_tools
+    from .workspace import extract_wiki_sources
+    wiki_sources = extract_wiki_sources(norm_trace, norm_traj)
+    if wiki_sources or any(
+        isinstance(ev, dict) and ev.get("name") in ("search_wiki", "read_wiki") and isinstance(ev.get("wiki_sources"), list)
+        for ev in norm_trace
+    ):
+        frozen_sample["wiki_sources"] = wiki_sources
     return {
         "draft_id": draft_id,
         "text": cleaned,
@@ -1090,6 +1099,62 @@ def create_draft(
         trajectory=prepared["trajectory"],
         supersede_open=supersede_open,
     )
+
+
+def _declared_tool_names(tools: Any) -> set[str]:
+    names: set[str] = set()
+    if isinstance(tools, list):
+        for item in tools:
+            if isinstance(item, dict):
+                fn = item.get("function")
+                if isinstance(fn, dict) and fn.get("name"):
+                    names.add(str(fn["name"]))
+    return names
+
+
+def _called_tool_names(messages: Any) -> set[str]:
+    names: set[str] = set()
+    if not isinstance(messages, list):
+        return names
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+            for tc in msg["tool_calls"]:
+                fn = (tc or {}).get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    names.add(str(fn["name"]))
+        elif msg.get("role") == "tool" and msg.get("name"):
+            names.add(str(msg["name"]))
+    return names
+
+
+def _trajectory_tools_consistent(branches: Sequence[Any], tools: Any, *, root_tools: Any = None) -> bool:
+    called: set[str] = set()
+    for branch in branches:
+        called.update(_called_tool_names(branch))
+    if not called:
+        return True
+    declared = _declared_tool_names(tools)
+    if declared and not called.issubset(declared):
+        return False
+    if root_tools is not None:
+        root_declared = _declared_tool_names(root_tools)
+        if root_declared and declared and (called - root_declared or called - declared):
+            return False
+    return True
+
+
+def _merge_wiki_sources(*samples: dict[str, Any]) -> list[str]:
+    from .workspace import extract_wiki_sources
+    merged: list[str] = []
+    for s in samples:
+        if not isinstance(s, dict):
+            continue
+        for p in (*(s.get("wiki_sources") or ()), *extract_wiki_sources(s.get("tool_trace"), s.get("trajectory"))):
+            if p and p not in merged:
+                merged.append(p)
+    return merged
 
 
 def record_draft_edit(
@@ -1230,12 +1295,23 @@ def record_draft_edit(
         (bool(raw_chosen) and agent_loop._unsafe_text(raw_chosen))
         or (bool(final_branch_text) and agent_loop._unsafe_text(final_branch_text))
     )
+    root_ro_trace = [
+        ev for ev in (root_sample.get("tool_trace") or [])
+        if isinstance(ev, dict) and not ev.get("staged")
+    ]
+    frozen_tools = final_sample.get("tools") or root_sample.get("tools")
+    tools_consistent = _trajectory_tools_consistent(
+        [clean_shared, clean_rejected_branch, clean_chosen_branch, _readonly_trace_to_openai_messages(root_ro_trace)],
+        frozen_tools,
+        root_tools=root_sample.get("tools") if is_retry_chain else None,
+    )
     tool_dpo_eligible = (
         not stale
         and not edit_exceeded_max
         and not chosen_has_rejected_action
         and not has_leak
         and not unsafe_final
+        and tools_consistent
         and bool(redacted_context)
         and redacted_context[-1].get("role") == "user"
         and bool(clean_rejected_branch)
@@ -1253,11 +1329,9 @@ def record_draft_edit(
     for k, v in redactor.counts.items():
         merged_redaction[k] = merged_redaction.get(k, 0) + v
 
-    root_ro_trace = [
-        ev for ev in (root_sample.get("tool_trace") or [])
-        if isinstance(ev, dict) and not ev.get("staged")
-    ]
-    frozen_tools = final_sample.get("tools") or root_sample.get("tools")
+    chain_samples = [d.get("sample") or {} for d in chain]
+    wiki_sources = _merge_wiki_sources(*chain_samples)
+    has_verified_wiki_sources = bool(wiki_sources) or any(isinstance(s.get("wiki_sources"), list) for s in chain_samples if isinstance(s, dict))
 
     sample: dict[str, Any] = {
         "v": 1,
@@ -1275,15 +1349,19 @@ def record_draft_edit(
         "retry_count": max(0, len(chain) - 1),
         "redaction": merged_redaction,
     }
+    if has_verified_wiki_sources:
+        sample["wiki_sources"] = wiki_sources
     if stale:
         sample["stale"] = True
     if chosen_has_rejected_action:
         sample["chosen_has_rejected_action"] = True
+    if not tools_consistent:
+        sample["tool_contract_mismatch"] = True
     if frozen_tools:
         sample["tools"] = list(frozen_tools)
     if is_retry_chain:
         sample["lineage_draft_ids"] = [str(d["id"]) for d in chain]
-    if divergence == "tool_path" and clean_rejected_branch and clean_chosen_branch:
+    if divergence == "tool_path" and tools_consistent and clean_rejected_branch and clean_chosen_branch:
         sample["rejected_trajectory"] = clean_rejected_branch
         sample["chosen_trajectory"] = clean_chosen_branch
     if rej_names:
@@ -1715,12 +1793,20 @@ def format_dpo_record(
         and bool(sample.get("chosen_trajectory"))
         and bool(sample.get("rejected_trajectory"))
     )
-
+    if include_tools and sample.get("tool_contract_mismatch"):
+        raise AnnotationValidationError("工具轨迹与声明的工具契约不一致")
     if include_tools and has_tool_path_trajs:
+        if not _trajectory_tools_consistent(
+            [shared_prefix, sample["chosen_trajectory"], sample["rejected_trajectory"]],
+            sample.get("tools"),
+        ):
+            raise AnnotationValidationError("工具轨迹与声明的工具契约不一致")
         ro_msgs = shared_prefix
         prompt_msgs = [*base_prompt_msgs, *shared_prefix]
     elif include_tools:
         ro_msgs = shared_prefix if shared_prefix else _readonly_trace_to_openai_messages(sample.get("tool_trace"))
+        if ro_msgs and not _trajectory_tools_consistent([ro_msgs], sample.get("tools")):
+            raise AnnotationValidationError("工具前缀与声明的工具契约不一致")
         prompt_msgs = [*base_prompt_msgs, *ro_msgs]
     else:
         ro_msgs = []

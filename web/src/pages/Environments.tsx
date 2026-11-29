@@ -8,7 +8,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   addDevice, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, pairingLink, parsePairing, platform,
-  refreshDirectory, retryDevice, revokeMember, setDeviceEnabled, setDeviceFilter, useClient, useDeviceConn, useDevices, watchDevices,
+  refreshDirectory, retryDevice, revokeMember, setDeviceEnabled, setScope, useClient, useDeviceConn, useDevices, watchDevices,
   type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind, type SavedDevice,
 } from "../core";
 import type { CloudDevice, EnrollRequest } from "../core/cp-types";
@@ -16,7 +16,7 @@ import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Spinner
 import { ApprovalModal, requestIcon } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, QRCode, Step, useEnrollState } from "../components/EnrollWait";
 
-export const CONTROL_URL = "https://careeragent.bbfss.net";
+export const CONTROL_URL = "https://serviceagent.bbfss.net";
 
 // ---------------------------------------------------------------- 布局原件（对应 T3 settingsLayout / SettingsGroup）
 
@@ -119,8 +119,8 @@ const ROUTE_TEXT: Record<RouteKind, string> = { loopback: "本机", lan: "局域
 const routeText = (url: string, status?: DeviceStatus) => (status?.routeKind ? ROUTE_TEXT[status.routeKind] : routeLabel(url));
 const isTroubled = (status?: DeviceStatus) => status?.phase === "offline" || status?.phase === "unauthorized" || status?.phase === "mismatch";
 const viewConversations = (id: DeviceKey) => {
-  setDeviceFilter(id);
-  go("inbox");
+  setScope(id);
+  go("inbox", undefined, id);
 };
 const deviceIcon = (d: SavedDevice) =>
   d.platform === "linux" ? <Server /> : d.platform === "mac" || d.platform === "windows" || isPrivateHost(safeHost(d.url)) ? <Monitor /> : <Server />;

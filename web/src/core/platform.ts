@@ -65,4 +65,4 @@ export const platform = () => current;
 
 let controlOverride: boolean | undefined;
 export function setControlOnly(value?: boolean) { controlOverride = value; }
-export function isControlOnly() { return controlOverride ?? platform().controlOnly ?? (platform().origin === "https://careeragent.bbfss.net"); }
+export function isControlOnly() { return controlOverride ?? platform().controlOnly ?? (platform().origin === "https://serviceagent.bbfss.net"); }

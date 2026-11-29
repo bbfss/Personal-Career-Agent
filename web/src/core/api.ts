@@ -6,10 +6,12 @@ import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
   ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
   Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity,
-  Contact, ConversationItem, ConvStatus, FileEntry, Health, Job,
+  ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
+  FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
-  SkillSummary, ToolDef, ToolResult, WikiDoc, WikiEntry, WikiHit,
+  SkillSummary, ToolDef, ToolResult, WikiCategoriesPayload, WikiCategoriesPut, WikiDoc, WikiDocCreate, WikiDocUpdate, WikiEntry, WikiHit,
+  WorkspaceInfo, WorkspacePatch,
   BossAlert, DreamAcceptAll, DreamCategory, DreamProposal, DreamProposalStatus, DreamRun, DreamRunDetail, DreamSettings, DreamSettingsPatch,
 } from "./types";
 
@@ -38,7 +40,8 @@ export function saveApiBase(u: string) {
   }
 }
 export class ApiError extends Error {
-  constructor(public status: number, public detail: string) {
+  /** code / data 来自新版错误信封 { detail, code, data }；旧服务端只返回 detail */
+  constructor(public status: number, public detail: string, public code?: string, public data?: Record<string, unknown>) {
     super(detail);
   }
 }
@@ -81,6 +84,31 @@ function detailOf(data: unknown, fallback: string): string {
   return fallback;
 }
 
+function apiError(status: number, body: unknown, fallback: string): ApiError {
+  const { code, data } = (body && typeof body === "object" ? body : {}) as { code?: unknown; data?: unknown };
+  return new ApiError(
+    status, detailOf(body, fallback),
+    typeof code === "string" ? code : undefined,
+    data && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : undefined,
+  );
+}
+export const errCode = (e: unknown) => (e instanceof ApiError ? e.code : undefined);
+/** 写操作已发出但连接中断：结果未知，调用方须重新读取后由用户决定，不得自动重试 */
+export const isUnconfirmed = (e: unknown): boolean => e instanceof UnconfirmedMutation;
+
+/** 幂等编号：同一份内容沿用同一编号，内容变化后换新。randomUUID 在局域网 http 页面不可用，改用 getRandomValues */
+export function requestIds() {
+  let key = "", id = "";
+  return (payload: unknown) => {
+    const next = JSON.stringify(payload);
+    if (next !== key || !id) {
+      key = next;
+      id = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    return id;
+  };
+}
+
 const qs = (p: Record<string, string | number | undefined | null>) => {
   const s = new URLSearchParams();
   for (const [k, v] of Object.entries(p)) if (v !== undefined && v !== null && v !== "") s.set(k, String(v));
@@ -110,7 +138,8 @@ export interface DpoExportParams {
   include_tools?: 0 | 1;
 }
 
-export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export const errText = (e: unknown) =>
+  isUnconfirmed(e) ? "连接中断，结果待确认，请核对后再操作" : e instanceof Error ? e.message : String(e);
 
 export interface ClientOptions {
   transport?(): DeviceTransport | undefined;
@@ -122,6 +151,8 @@ export interface ClientOptions {
   expectedDeviceId?(): string | null;
   available?(): boolean;
   generation?(): number;
+  /** 目标设备声明的能力（env/info.capabilities） */
+  supports?(capability: string): boolean;
   onUnauthorized?(): void;
   onMismatch?(): void;
 }
@@ -193,7 +224,7 @@ export function createApiClient(options: ClientOptions) {
     if (options.generation?.() !== generation) throw new ApiError(0, "连接已更改");
     if (!publicInfo && res.status === 401) options.onUnauthorized?.();
     if (!publicInfo && res.status === 421) options.onMismatch?.();
-    if (!res.ok) throw new ApiError(res.status, detailOf(data, `${res.status} ${res.statusText}`));
+    if (!res.ok) throw apiError(res.status, data, `${res.status} ${res.statusText}`);
     return data as T;
   }
 
@@ -260,12 +291,24 @@ export function createApiClient(options: ClientOptions) {
     health: () => req<Health>("GET", "/api/health"),
     conversations: (p: { status?: ConvStatus; q?: string; account_id?: string } = {}) =>
       req<ConversationItem[]>("GET", `/api/conversations${qs(p)}`),
+    workspace: () => req<WorkspaceInfo>("GET", "/api/workspace"),
+    patchWorkspace: (body: WorkspacePatch) => req<WorkspaceInfo>("PATCH", "/api/workspace", body),
+    clientSchema: () => req<ClientSchemaPayload>("GET", "/api/client-schema"),
+    fieldUsage: (name: string) => req<FieldUsage>("GET", `/api/client-schema/fields/${enc(name)}/usage`),
+    createField: (body: FieldCreate) => req<ClientSchemaPayload & { created: FieldSpec }>("POST", "/api/client-schema/fields", body),
+    patchField: (name: string, body: FieldPatch) => req<ClientSchemaPayload>("PATCH", `/api/client-schema/fields/${enc(name)}`, body),
+    reorderFields: (body: { revision: string; items: FieldOrderItem[] }) => req<ClientSchemaPayload>("PUT", "/api/client-schema/order", body),
+    deleteField: (name: string, rev: string, confirmName?: string) =>
+      req<ClientSchemaPayload>("DELETE", `/api/client-schema/fields/${enc(name)}${qs({ rev, confirm_name: confirmName })}`),
     board: () => req<Board>("GET", "/api/board"),
     contact: (id: string) => req<Contact>("GET", `/api/contacts/${enc(id)}`),
     patchContact: (id: string, updates: Record<string, unknown>) =>
       req<Contact>("PATCH", `/api/contacts/${enc(id)}`, { updates }),
-    createContact: (b: { name: string; phone?: string; channel?: string; city?: string }) =>
-      req<Contact>("POST", "/api/contacts", b),
+    /** 旧服务端会静默丢弃 fields，因此只允许发给声明了 client_schema_v1 的设备 */
+    createContact: async (b: ContactCreate) => {
+      if (b.fields && !options.supports?.("client_schema_v1")) throw new ApiError(0, "需更新此设备后才能填写自定义字段");
+      return req<Contact>("POST", "/api/contacts", b);
+    },
     messages: (id: string, p: { limit?: number; before_id?: number; after_id?: number } = {}) =>
       req<Message[]>("GET", `/api/contacts/${enc(id)}/messages${qs(p)}`),
     markRead: (id: string, through_id: number) =>
@@ -354,7 +397,12 @@ export function createApiClient(options: ClientOptions) {
     jobs: (status?: string) => req<Job[]>("GET", `/api/jobs${qs({ status })}`),
     wiki: () => req<WikiEntry[]>("GET", "/api/wiki"),
     wikiDoc: (path: string) => req<WikiDoc>("GET", `/api/wiki/doc${qs({ path })}`),
-    wikiSearch: (q: string) => req<{ ok: boolean; result: WikiHit[] }>("GET", `/api/wiki/search${qs({ q })}`),
+    createWikiDoc: (body: WikiDocCreate) => req<WikiDoc>("POST", "/api/wiki/doc", body),
+    updateWikiDoc: (body: WikiDocUpdate) => req<WikiDoc>("PUT", "/api/wiki/doc", body),
+    deleteWikiDoc: (path: string, rev: string) => req<{ ok: boolean; path: string }>("DELETE", `/api/wiki/doc${qs({ path, rev })}`),
+    wikiCategories: () => req<WikiCategoriesPayload>("GET", "/api/wiki/categories"),
+    updateWikiCategories: (body: WikiCategoriesPut) => req<WikiCategoriesPayload>("PUT", "/api/wiki/categories", body),
+    wikiSearch: (q: string, top_k?: number) => req<{ ok: boolean; result: WikiHit[] }>("GET", `/api/wiki/search${qs({ q, top_k })}`),
     skills: () => req<SkillSummary[]>("GET", "/api/skills"),
     skill: (id: string) => req<Skill>("GET", `/api/skills/${enc(id)}`),
     createSkill: (body: SkillCreate) => req<Skill>("POST", "/api/skills", body),

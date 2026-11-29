@@ -11,8 +11,8 @@ import type { DeviceCodeLookup, ProviderId } from "./core/cp-types";
 import { cx, Spinner, toast, Toaster } from "./ui";
 import EnrollWait, { accountError, browserLabel, retryEnroll, useEnrollDriver, useEnrollState, type EnrollPhase } from "./components/EnrollWait";
 
-export const PRODUCT_NAME = "Career Agent";
-export const CONTROL_ORIGIN = "https://careeragent.bbfss.net";
+export const PRODUCT_NAME = "ServiceAgent";
+export const CONTROL_ORIGIN = "https://serviceagent.bbfss.net";
 
 const loadApp = () => import("./App");
 const App = lazy(loadApp);

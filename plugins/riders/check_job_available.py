@@ -105,7 +105,7 @@ def _summary(job: Doc) -> dict:
 def check_job_available(ctx: ToolContext, job_id: str | None = None, city: str | None = None,
                         district: str | None = None, keyword: str | None = None, near: str | None = None,
                         max_km: float | None = None, shift: str | None = None, limit: int = 5) -> dict:
-    jobs = ctx.workspace.jobs()
+    jobs = ctx.workspace.jobs(actor=ctx.actor)
     notes: list[str] = []
     if job_id:
         jobs = [j for j in jobs if j.id == job_id]

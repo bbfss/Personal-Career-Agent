@@ -652,6 +652,12 @@ class Store:
             self._db.commit()
             return cur.rowcount == 1
 
+    def release_inbound_event(self, account_id: str, external_event_id: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM channel_inbound_events WHERE account_id=? AND external_event_id=?",
+                             (account_id, str(external_event_id or "").strip()))
+            self._db.commit()
+
     def update_inbound_event(self, account_id: str, external_event_id: str, contact_id: str, message_id: int | None) -> None:
         eid = str(external_event_id or "").strip()
         if not eid:

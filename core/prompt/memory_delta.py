@@ -7,6 +7,8 @@ import re
 from datetime import date, datetime
 from typing import Any, Sequence
 
+from core.workspace import ai_readable, ai_writable
+
 _H2_RE = re.compile(r"^##\s+.+")
 
 
@@ -45,6 +47,7 @@ def build_profile_snapshot(
     contact_id: str,
     doc: Any | None,
     schema: Sequence[dict[str, Any]],
+    preset: str = "rider",
 ) -> dict[str, Any]:
     """将骑手档案与字段 schema 规范化为可持久化对比的快照结构。"""
     if doc is None:
@@ -59,13 +62,15 @@ def build_profile_snapshot(
     fields: dict[str, dict[str, Any]] = {}
     empty: list[str] = []
     for spec in schema:
+        if not ai_readable(spec):
+            continue
         name = str(spec["name"])
         label = str(spec.get("label") or name)
         val = meta.get(name)
         if val not in (None, "", []):
             fields[name] = {"label": label, "value": _normalize_value(val)}
-        elif spec.get("editable"):
-            empty.append(name)
+        elif ai_writable(spec):
+            empty.append(f"{label} ({name})" if preset == "general" else name)
 
     cid = str(getattr(doc, "id", None) or contact_id)
     return {
@@ -81,15 +86,16 @@ def render_profile_snapshot(snapshot: dict[str, Any] | None) -> str:
     if not snapshot:
         return ""
     cid = str(snapshot.get("contact_id") or "")
+    subject = "客户" if snapshot.get("preset") == "general" else "骑手"
     if not snapshot.get("exists"):
-        return f"当前骑手：{cid}（还没有档案）"
+        return f"当前{subject}：{cid}（还没有档案）"
 
     fields = snapshot.get("fields") or {}
     lines = [
         f"- {info.get('label', name)}（{name}）：{_format_field_value(info.get('value'))}"
         for name, info in fields.items()
     ]
-    text = f"当前骑手档案（编号 {cid}）：\n" + ("\n".join(lines) or "- 暂无信息")
+    text = f"当前{subject}档案（编号 {cid}）：\n" + ("\n".join(lines) or "- 暂无信息")
     empty = [str(x) for x in (snapshot.get("empty") or [])]
     if empty:
         text += f"\n尚未了解的字段：{', '.join(empty)}"
@@ -106,13 +112,14 @@ def diff_profile_snapshot(
     if baseline is None:
         return render_profile_snapshot(current)
 
+    subject = "客户" if current.get("preset") == "general" else "骑手"
     base_exists = bool(baseline.get("exists"))
     curr_exists = bool(current.get("exists"))
     if not base_exists and not curr_exists:
         return ""
     if base_exists and not curr_exists:
         cid = str(current.get("contact_id") or baseline.get("contact_id") or "")
-        return f"骑手档案已删除或暂不可用（编号 {cid}）。"
+        return f"{subject}档案已删除或暂不可用（编号 {cid}）。"
 
     base_fields: dict[str, dict[str, Any]] = baseline.get("fields") or {}
     curr_fields: dict[str, dict[str, Any]] = current.get("fields") or {}
@@ -143,9 +150,9 @@ def diff_profile_snapshot(
 
     cid = str(current.get("contact_id") or baseline.get("contact_id") or "")
     header = (
-        f"骑手档案最新更新（编号 {cid}）："
+        f"{subject}档案最新更新（编号 {cid}）："
         if base_exists
-        else f"骑手档案已新建（编号 {cid}）："
+        else f"{subject}档案已新建（编号 {cid}）："
     )
     parts = [header]
     if changes:

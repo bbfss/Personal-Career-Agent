@@ -1,12 +1,13 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders, normalizeDeviceKey, parseHash,
-  retryDevice, setTab, startAttention, useConn, useConnections, useConvStore, useDeviceAgents, useAllAgents,
-  type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Tab,
+  canonicalHash, companyName, countConvs, createTargetState, DeviceContext, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders,
+  normalizeDeviceKey, parseHash, retryDevice, scopeTitle, setScope, setTab, startAttention, useConn, useConnections, useConvStore,
+  useDeviceAgents, useScopedAgents, useScopeModule, useWorkspace, useWorkspaceRevision, workspaceTitle,
+  type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
 } from "./core";
-import { Avatar, cx, DeviceBadge, Empty, go, href, Modal, Popover, Spinner, useMedia } from "./ui";
+import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Popover, Spinner, useMedia } from "./ui";
 import Inbox, { NewContactModal } from "./pages/Inbox";
 import ApprovalBanner from "./components/ApprovalBanner";
 import { useEnrollState } from "./components/EnrollWait";
@@ -30,6 +31,8 @@ const Personas = lazy(() => import("./pages/Personas"));
 const Boss = lazy(() => import("./pages/Boss"));
 const Tools = lazy(() => import("./pages/Tools"));
 const Contacts = lazy(() => import("./pages/Contacts"));
+const Fields = lazy(() => import("./pages/Fields"));
+const WorkspaceSettings = lazy(() => import("./pages/Fields").then((m) => ({ default: m.WorkspaceSettings })));
 const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m.Settings })));
 const Environments = lazy(() => import("./pages/Environments"));
 const Sharing = lazy(() => import("./pages/Environments").then((m) => ({ default: m.Sharing })));
@@ -38,6 +41,9 @@ const Account = lazy(() => import("./pages/Account"));
 // ---------------------------------------------------------------- 路由（hash）
 
 const readRoute = (): Route => {
+  // 旧地址就地改写为规范地址：不新增历史记录，返回键不会绕回旧地址
+  const canonical = canonicalHash(location.hash);
+  if (canonical) history.replaceState(null, "", canonical);
   const route = parseHash(location.hash, normalizeDeviceKey);
   return HOSTED && route.page === "progress" ? { device: "local", page: "inbox" } : route;
 };
@@ -49,8 +55,21 @@ function useRoute() {
   const hostId = host.info?.device_id;
   const hostIdentity = host.identityKey;
   const lastHostIdentity = useRef(hostIdentity);
+  const current = useRef({ route: r, hash: location.hash });
+  if (current.current.route !== r) current.current = { route: r, hash: location.hash };
   useEffect(() => {
-    const on = () => setR((prev) => { const next = readRoute(); return sameRoute(prev, next) ? prev : next; });
+    const on = () => {
+      const next = readRoute();
+      if (sameRoute(current.current.route, next)) return;
+      if (hasUnsaved()) {
+        // 有未保存的修改：先退回原地址，确认放弃后再跳转
+        const target = location.hash;
+        history.replaceState(null, "", current.current.hash);
+        guardLeave(() => { location.hash = target; });
+        return;
+      }
+      setR(next);
+    };
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
   }, []);
@@ -77,6 +96,9 @@ function useRoute() {
   }, [hostId]);
   return r;
 }
+
+// 汇总当前范围内各设备数据的页面
+const AGGREGATE_PAGES = new Set<Page>(["home", "inbox", "contacts", "agents"]);
 
 // ---------------------------------------------------------------- 错误边界
 
@@ -153,14 +175,16 @@ function NavLink({
 }
 
 const SETTINGS_LINKS = [
+  { page: "workspace", label: "工作区", icon: Building2 },
+  { page: "fields", label: "客户字段", icon: TableProperties },
   { page: "settings", label: "通用", icon: SettingsIcon },
-  { page: "account", label: "账号", icon: UserRound },
   { page: "models", label: "模型服务", icon: Server },
   { page: "channels", label: "渠道", icon: Globe },
   { page: "mcp", label: "MCP", icon: Workflow },
   { page: "plugins", label: "插件", icon: Plug },
   { page: "environments", label: "环境", icon: Network },
   { page: "sharing", label: "共享与访问", icon: ShieldCheck },
+  { page: "account", label: "账号", icon: UserRound },
 ] as const;
 // 「模型服务」下的子页：对话模型（models）之外的标签页
 const MODEL_PAGES = new Set<Page>(["embeddings", "dreaming"]);
@@ -219,22 +243,63 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     : <div className={cls} role="status" title={label}>{body}{sr}</div>;
 }
 
-/** 工作区名称：取自设备 env/info，取不到时用中性产品名 */
-function useWorkspaceName(device: DeviceKey) {
-  const conn = useConn(device);
-  return conn?.info?.workspace_name || getHostConn().info?.workspace_name || PRODUCT_NAME;
+/** 当前范围的名称：工作区名，未命名时用设备名 */
+function useScopeTitle() {
+  useWorkspaceRevision();
+  useConvStore((s) => s.scope);
+  const enabled = useEnabledConns();
+  return (enabled.length && scopeTitle(enabled)) || PRODUCT_NAME;
+}
+
+const PHASE_LABEL: Partial<Record<DeviceConn["status"]["phase"], string>> = {
+  offline: "离线", unauthorized: "授权失效", mismatch: "身份不匹配", connecting: "连接中",
+};
+
+/** 范围切换菜单项：每台设备一项，多台时加「全部」。离开设备级页面前先确认未保存的修改 */
+function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
+  useWorkspaceRevision();
+  const enabled = useEnabledConns();
+  const scope = useConvStore((s) => s.scope);
+  const pick = (next: Scope) => {
+    onPick();
+    if (next === "all" || GLOBAL_PAGES.has(route.page) || route.device === next) return setScope(next);
+    guardLeave(() => {
+      setScope(next);
+      go(route.page, undefined, next);
+    });
+  };
+  const item = (key: Scope, label: ReactNode, sub = "") => (
+    <button key={key} type="button" className="popover-action" role="menuitemradio" aria-checked={scope === key} tabIndex={-1} onClick={() => pick(key)}>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{label}</span>
+        {sub && <span className="block truncate text-2xs text-faint">{sub}</span>}
+      </span>
+      {scope === key && <Check className="h-4 w-4 shrink-0 text-primary" aria-hidden />}
+    </button>
+  );
+  return <>
+    {enabled.map((c) => {
+      const phase = PHASE_LABEL[c.status.phase];
+      const sub = [companyName(c) && c.name, phase].filter(Boolean).join(" · ");
+      return item(c.key, workspaceTitle(c), sub);
+    })}
+    {enabled.length > 1 && item("all", "全部")}
+  </>;
 }
 
 const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNew }: {
   route: Route; collapsed: boolean; toggle: () => void; onSearch: () => void; onNew: () => void;
 }) {
-  const workspace = useWorkspaceName(route.device);
+  const workspace = useScopeTitle();
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [groups, setGroups] = useState({ inbox: true, agents: true });
-  const convs = useConvStore((s) => s.convs);
+  const convs = useConvStore((s) => s.scoped);
   const tab = useConvStore((s) => s.tab);
-  const agents = useAllAgents();
-  const multi = useEnabledConns().length > 1;
+  const scope = useConvStore((s) => s.scope);
+  const agents = useScopedAgents();
+  const multi = useEnabledConns().length > 1 && scope === "all";
+  const jobs = useScopeModule("jobs");
+  const canCreate = createTargetState(useConnections(), scope, route.device).canCreate;
   const counts = useMemo(() => countConvs(convs), [convs]);
   const inbox = route.page === "inbox";
   const inboxId = inbox ? route.id : undefined;
@@ -258,17 +323,21 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
   return (
     <nav aria-label="主导航" className={cx("hidden h-full shrink-0 flex-col py-2.5 text-sidebar-fg md:flex", collapsed ? "w-14 px-2" : "w-56 px-2")}>
       <div className={cx("relative flex h-8 shrink-0 items-center gap-2", collapsed ? "justify-center" : "pl-2 pr-0.5")}>
-        <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>{[...workspace][0]}</span>
-        {!collapsed && <>
-          <button className="min-w-0 flex-1 truncate rounded text-left text-[13px] font-semibold text-sidebar-fg" aria-expanded={workspaceOpen} aria-haspopup="menu"
-            onClick={() => setWorkspaceOpen(!workspaceOpen)}>{workspace}</button>
-          <button className="sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" strokeWidth={1.75} /></button>
-          <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-1 top-full mt-1 w-44">
-            <a className="popover-action" role="menuitem" tabIndex={-1} href={href("settings")} onClick={() => setWorkspaceOpen(false)}><SettingsIcon className="h-4 w-4" />工作区设置</a>
-            <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); onNew(); }}><Plus className="h-4 w-4" />新建骑手</button>
-            <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); toggle(); }}><PanelLeftClose className="h-4 w-4" />收起侧边栏</button>
-          </Popover>
-        </>}
+        <button type="button" className={cx("flex min-w-0 items-center gap-2 rounded-md text-left", !collapsed && "flex-1")} aria-expanded={workspaceOpen} aria-haspopup="menu"
+          aria-label={`切换工作区，当前 ${workspace}`} title={workspace} onClick={() => setWorkspaceOpen(!workspaceOpen)}>
+          <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>{[...workspace][0]}</span>
+          {!collapsed && <>
+            <span className="min-w-0 truncate text-[13px] font-semibold text-sidebar-fg">{workspace}</span>
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sidebar-muted" aria-hidden />
+          </>}
+        </button>
+        {!collapsed && <button className="sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" strokeWidth={1.75} /></button>}
+        <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-1 top-full mt-1 max-h-[70vh] w-60 overflow-y-auto">
+          <ScopeItems route={route} onPick={() => setWorkspaceOpen(false)} />
+          <div role="separator" className="-mx-1 my-1 h-px bg-line" />
+          <a className="popover-action" role="menuitem" tabIndex={-1} href={href("workspace")} onClick={() => setWorkspaceOpen(false)}><SettingsIcon className="h-4 w-4" />工作区设置</a>
+          {canCreate && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); onNew(); }}><Plus className="h-4 w-4" />新建客户</button>}
+        </Popover>
       </div>
       <div className="shrink-0 pb-2 pt-2.5">
         {collapsed
@@ -282,7 +351,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
       </div>
       <div className="-mx-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-3">
         <div className="space-y-px">
-          <NavLink page="boss" label="老板台" icon={Crown} collapsed={collapsed} active={route.page === "boss"} />
+          <NavLink page="home" label="工作台" icon={LayoutDashboard} collapsed={collapsed} active={route.page === "home"} />
           <div className="group/grp relative">
             <NavLink page="inbox" id={inboxId} device={inboxDevice} label="会话" icon={MessagesSquare} collapsed={collapsed} active={inbox && (collapsed ? tab !== "human" : tab === "all")}
               count={collapsed || !groups.inbox ? undefined : counts.all} urgent={collapsed && counts.human > 0} onClick={() => setTab("all")} />
@@ -317,9 +386,9 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
           <div className="nav-group mt-3">资料</div>
         </>}
         <div className="space-y-px">
-          <NavLink page="contacts" label="骑手档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
-          <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />
-          <NavLink page="wiki" label="通用文档" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
+          <NavLink page="contacts" label="客户档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
+          <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
+          {jobs && <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />}
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
           <NavLink page="personas" label="人格" icon={Drama} collapsed={collapsed} active={route.page === "personas"} />
         </div>
@@ -337,24 +406,27 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
 });
 
 
-// 手机底部一级导航：老板台、会话、档案、知识库，其余入口收进「更多」
+// 手机底部一级导航：工作台、会话、客户、知识库，其余入口收进「更多」
 const MORE_LINKS = [
   { page: "agents", label: "AI 员工", icon: Bot },
+  { page: "jobs", label: "岗位", icon: Briefcase },
   { page: "skills", label: "技能", icon: Sparkles },
   { page: "personas", label: "人格", icon: Drama },
   { page: "settings", label: "设置", icon: SettingsIcon },
 ] as const;
 
 function MobileNav({ route }: { route: Route }) {
-  const human = useConvStore((s) => countConvs(s.convs).human);
+  const human = useConvStore((s) => countConvs(s.scoped).human);
+  const jobs = useScopeModule("jobs");
+  const multi = useEnabledConns().length > 1;
   const [more, setMore] = useState(false);
   useEffect(() => setMore(false), [route.page, route.id]);
   if (route.page === "inbox" && route.id) return null;
   const items = [
-    { page: "boss", label: "老板台", icon: Crown, active: route.page === "boss" },
+    { page: "home", label: "工作台", icon: LayoutDashboard, active: route.page === "home" },
     { page: "inbox", label: "会话", icon: MessagesSquare, active: route.page === "inbox", count: human },
-    { page: "contacts", label: "档案", icon: Users, active: route.page === "contacts" },
-    { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" || route.page === "jobs" },
+    { page: "contacts", label: "客户", icon: Users, active: route.page === "contacts" },
+    { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" },
   ] as const;
   const moreActive = isSettingsPage(route.page) || route.page === "progress" || MORE_LINKS.some((x) => x.page === route.page);
   const tabCls = (active: boolean) => cx("relative flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-[3px] px-0.5 text-[11px] transition-colors", active ? "font-medium text-primary" : "text-faint");
@@ -379,8 +451,12 @@ function MobileNav({ route }: { route: Route }) {
           <span className="max-w-full truncate">更多</span>
           {ProgressMoreDot && <Suspense fallback={null}><ProgressMoreDot /></Suspense>}
         </button>
-        <Popover open={more} onClose={() => setMore(false)} className="bottom-full right-0 mb-2 w-48">
-          {MORE_LINKS.map(({ page, label, icon: Icon }) => {
+        <Popover open={more} onClose={() => setMore(false)} className="bottom-full right-0 mb-2 max-h-[75vh] w-56 overflow-y-auto">
+          {multi && <>
+            <ScopeItems route={route} onPick={() => setMore(false)} />
+            <div role="separator" className="-mx-1 my-1 h-px bg-line" />
+          </>}
+          {MORE_LINKS.filter(({ page }) => page !== "jobs" || jobs).map(({ page, label, icon: Icon }) => {
             const active = page === "settings" ? isSettingsPage(route.page) : route.page === page;
             return <a key={page} className={cx("popover-action", active && "font-medium")} role="menuitem" tabIndex={-1} href={href(page)} aria-current={active ? "page" : undefined}
               onClick={() => setMore(false)}><Icon className="h-4 w-4 text-muted" aria-hidden />{label}</a>;
@@ -392,9 +468,10 @@ function MobileNav({ route }: { route: Route }) {
   );
 }
 
-// 设置二级导航：桌面与手机都显示在页面顶部（左栏只保留「设置」一个入口）；切换标签保留当前设备，通用与环境是全局页，自动回到本机
+// 设置二级导航：桌面与手机都显示在页面顶部（左栏只保留「设置」一个入口）；切换标签保留当前范围的设备；通用、环境与账号是全局页，不带设备
 // 窄屏横滑：选中项自动滚入可见区，两端还有内容时渐隐提示
-function SettingsLayout({ page, device, children }: { page: Page; device: DeviceKey; children: ReactNode }) {
+function SettingsLayout({ page, children }: { page: Page; children: ReactNode }) {
+  const device = useConvStore((s) => s.device);
   const navRef = useRef<HTMLElement>(null);
   const [edges, setEdges] = useState({ start: false, end: false });
   const measure = () => {
@@ -432,8 +509,10 @@ function SettingsLayout({ page, device, children }: { page: Page; device: Device
 
 // ⌘K 快速跳转
 function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const convs = useConvStore((s) => s.convs);
-  const multi = useEnabledConns().length > 1;
+  const convs = useConvStore((s) => s.scoped);
+  const scope = useConvStore((s) => s.scope);
+  const multi = useEnabledConns().length > 1 && scope === "all";
+  const jobs = useScopeModule("jobs");
   const [q, setQ] = useState("");
   const [i, setI] = useState(0);
   useEffect(() => {
@@ -443,12 +522,12 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     }
   }, [open]);
   const pages: { label: string; run: () => void }[] = [
-    { label: "老板台", run: () => go("boss") },
+    { label: "工作台", run: () => go("home") },
     { label: "会话", run: () => go("inbox") },
     { label: "AI 员工", run: () => go("agents") },
-    { label: "骑手档案", run: () => go("contacts") },
+    { label: "客户档案", run: () => go("contacts") },
     { label: "知识库", run: () => go("wiki") },
-    { label: "岗位", run: () => go("jobs") },
+    ...(jobs ? [{ label: "岗位", run: () => go("jobs") }] : []),
     { label: "技能", run: () => go("skills") },
     { label: "人格", run: () => go("personas") },
     { label: "渠道", run: () => go("channels") },
@@ -457,6 +536,8 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "模型服务", run: () => go("models") },
     { label: "反思模型", run: () => go("dreaming") },
     { label: "设置", run: () => go("settings") },
+    { label: "工作区", run: () => go("workspace") },
+    { label: "客户字段", run: () => go("fields") },
     { label: "账号", run: () => go("account") },
     { label: "环境", run: () => go("environments") },
     { label: "共享与访问", run: () => go("sharing") },
@@ -483,7 +564,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
       <input
         data-autofocus
         className="input h-9"
-        placeholder="骑手姓名、编号或页面"
+        placeholder="客户姓名、编号或页面"
         aria-label="快速跳转"
         value={q}
         onChange={(e) => {
@@ -522,6 +603,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
 function DeviceBanner({ route }: { route: Route }) {
   const enabled = useEnabledConns();
   const conn = useConn(route.device);
+  const view = useWorkspace(route.device);
   if (!conn?.enabled) return null;
   const single = enabled.length <= 1 && conn.isLocal;
   if (!single && (GLOBAL_PAGES.has(route.page) || (route.page === "inbox" && !route.id))) return null;
@@ -534,6 +616,12 @@ function DeviceBanner({ route }: { route: Route }) {
     text = single ? "实时连接已断开，正在重连" : `${conn.name} 实时连接已断开，正在重连`;
     warn = true;
   }
+  if (!text && view.status === "error" && !GLOBAL_PAGES.has(route.page)) return (
+    <div role="alert" className="flex min-h-8 shrink-0 items-center justify-center gap-2 bg-danger-soft px-4 py-1 text-2xs font-medium text-danger">
+      <span className="min-w-0 truncate">工作区信息加载失败：{view.error}</span>
+      <button type="button" className="shrink-0 underline underline-offset-2" onClick={() => void conn.workspace.loadWorkspace()}>重试</button>
+    </div>
+  );
   if (!text) return null;
   return (
     <div role="status" className={cx("flex h-8 shrink-0 items-center justify-center gap-2 text-2xs font-medium", warn ? "bg-warn-soft text-warn" : "bg-danger-soft text-danger")}>
@@ -552,6 +640,15 @@ function DeviceBanner({ route }: { route: Route }) {
   );
 }
 
+/** 岗位页只在启用岗位模块的工作区可用；状态未确定前不下结论 */
+function JobsGate({ device, routeId }: { device: DeviceKey; routeId?: string }) {
+  const view = useWorkspace(device);
+  if (view.modules.includes("jobs")) return <Jobs routeId={routeId} />;
+  if (view.status === "loading") return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+  const title = view.info && view.status !== "error" ? "此工作区未启用岗位" : view.status === "error" ? "工作区信息加载失败" : "设备未连接";
+  return <Empty icon={<Briefcase className="h-6 w-6" />} title={title} />;
+}
+
 // ---------------------------------------------------------------- 外壳
 
 export default function App() {
@@ -566,7 +663,8 @@ export default function App() {
   const controlOnly = isControlOnly();
   const enroll = useEnrollState();
   const remotes = useEnabledConns().filter((c) => !c.isLocal);
-  const workspace = useWorkspaceName(route.device);
+  const workspace = useScopeTitle();
+  const scopeDevice = useConvStore((s) => s.device);
   useEffect(() => {
     document.title = workspace;
   }, [workspace]);
@@ -577,7 +675,13 @@ export default function App() {
   }, []);
   // 网页控制端打开设备页但没有指定设备：转到第一台可用的远端设备
   const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page) && route.page !== "sharing";
-  const firstRemote = remotes.find((c) => c.status.phase === "online") ?? remotes[0];
+  const firstRemote = remotes.find((c) => c.key === scopeDevice) ?? remotes.find((c) => c.status.phase === "online") ?? remotes[0];
+  // 打开其他设备的深链接时范围跟着切换；不带编号的汇总页（工作台、会话、客户、员工）没有明确指向本机
+  const explicit = route.device !== "local" || !!route.id || !AGGREGATE_PAGES.has(route.page);
+  const routeEnabled = !!routeConn?.enabled;
+  useEffect(() => {
+    if (routeEnabled && !GLOBAL_PAGES.has(route.page)) followDevice(route.device, explicit);
+  }, [routeEnabled, route.device, route.page, route.id, explicit]);
   useEffect(() => {
     if (controlOnly && hostScoped && enroll.phase === "member" && firstRemote) location.replace(formatHref(route.page, route.id, firstRemote.key));
   }, [controlOnly, hostScoped, enroll.phase, firstRemote, route.page, route.id]);
@@ -598,6 +702,9 @@ export default function App() {
   const unknownDevice = route.device !== "local" && !routeConn?.enabled;
   const device = route.device;
   const scopeKey = routeConn?.identityKey ?? device;
+  // 汇总页按范围重建：换公司后不沿用上一家的筛选和缓存；同一范围内打开不同设备的客户不重建
+  const range = useConvStore((s) => s.scope);
+  const rangeKey = useConn(range)?.identityKey ?? range;
   const spinner = <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
   // 网页控制端没有本机后端：设备页等待跳转到远端设备
   const controlGate = !controlOnly || !hostScoped ? null : firstRemote ? spinner : (
@@ -633,17 +740,19 @@ export default function App() {
                     </div>
                   }
                 >
-                  {route.page === "boss" && <Boss key={scopeKey} routeId={route.id} agents={scopedAgents} />}
+                  {route.page === "home" && <Boss key={rangeKey} routeId={route.id} agents={scopedAgents} />}
                   {route.page === "inbox" && <Inbox routeId={route.id} agents={hostAgents} desktopFilters={!collapsed} />}
-                  {route.page === "contacts" && <Contacts key={scopeKey} routeId={route.id} agents={scopedAgents} />}
-                  {route.page === "jobs" && <Jobs key={scopeKey} routeId={route.id} />}
+                  {route.page === "contacts" && <Contacts key={rangeKey} routeId={route.id} agents={scopedAgents} />}
+                  {route.page === "jobs" && <JobsGate key={scopeKey} device={device} routeId={route.id} />}
                   {route.page === "wiki" && <Wiki key={scopeKey} routeId={route.id} />}
                   {route.page === "skills" && <Skills key={scopeKey} routeId={route.id} />}
                   {route.page === "personas" && <Personas key={scopeKey} routeId={route.id} />}
                   {route.page === "progress" && Progress && <Progress />}
                   {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} agents={scopedAgents} error={scopedAgentError} refresh={scopedAgentRefresh} />}
                   {isSettingsPage(route.page) && (
-                    <SettingsLayout page={route.page} device={device}>
+                    <SettingsLayout page={route.page}>
+                      {route.page === "workspace" && <WorkspaceSettings key={scopeKey} />}
+                      {route.page === "fields" && <Fields key={scopeKey} />}
                       {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
                         <Tools key={scopeKey} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                       )}
@@ -665,6 +774,7 @@ export default function App() {
         <NewContactModal open={newContact} onClose={() => setNewContact(false)} />
       </DeviceContext.Provider>
       <QuickJump open={jump} onClose={() => setJump(false)} />
+      <LeaveDialog />
     </div>
   );
 }

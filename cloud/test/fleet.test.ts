@@ -355,7 +355,7 @@ it('records only rounded location and alerts once on an automatic policy-approve
   await vi.waitFor(() => expect(mailer.alerts).toHaveLength(1))
   expect(mailer.alerts[0]).toMatchObject({
     email: 'owner@example.org',
-    subject: 'Career Agent 新设备已自动登录',
+    subject: 'ServiceAgent 新设备已自动登录',
   })
   for (const value of [
     f.request.name,

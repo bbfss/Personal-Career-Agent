@@ -1,4 +1,4 @@
-// 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂骑手档案
+// 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂客户档案
 import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { autoUpdate, computePosition, flip, offset, shift, type Placement } from "@floating-ui/dom";
@@ -50,6 +50,7 @@ import {
   useDeviceAgents,
   useDeviceConn,
   useDeviceKey,
+  useSchema,
   type ActiveDraft,
   type AgentSummary,
   type Annotation,
@@ -399,7 +400,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
             </button>}
           </div>}
           <button ref={profileToggle} className={cx("icon-btn shrink-0", mobile ? "h-11 w-11 text-fg" : "h-7 w-7")} onClick={() => setProfileOpen(!profileOpen)}
-            aria-label={profileOpen ? "收起骑手档案" : "展开骑手档案"} aria-expanded={profileOpen} title="骑手档案"
+            aria-label={profileOpen ? "收起客户档案" : "展开客户档案"} aria-expanded={profileOpen} title="客户档案"
             aria-controls={docked && profileOpen ? profileId : undefined} aria-haspopup={docked ? undefined : "dialog"}>
             {mobile ? <UserRound className="h-[22px] w-[22px]" strokeWidth={1.6} /> : profileOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
           </button>
@@ -448,7 +449,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
           hidden={showDraftDock}
           onReturnToDraft={hasDraft && manualReply ? returnToDraft : undefined}
           onDraftCreated={setActiveDraft}
-          riderName={name}
+          contactName={name}
           ownerName={owner?.name}
           draftOnly={status === "human" || openHandoffs.length > 0 || hasDraft}
         />
@@ -456,11 +457,11 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
       </section>
 
       {profileOpen && (docked
-        ? <aside id={profileId} ref={profileDock} tabIndex={-1} aria-label="骑手档案"
+        ? <aside id={profileId} ref={profileDock} tabIndex={-1} aria-label="客户档案"
             className="flex min-h-0 w-64 shrink-0 flex-col border-l border-line bg-panel xl:w-[320px]">
             <Profile {...profileProps} onClose={closeDock} />
           </aside>
-        : <Modal open fullScreen title="骑手档案" onClose={() => setProfileOpen(false)}>
+        : <Modal open fullScreen title="客户档案" onClose={() => setProfileOpen(false)}>
             <Profile {...profileProps} />
           </Modal>)}
     </div>
@@ -1378,7 +1379,7 @@ function ToolFlag({ label, flag }: { label: string; flag: NonNullable<ToolStep["
 function ToolStepRow({ step, rail }: { step: ToolStep; rail?: "mid" | "last" }) {
   const [open, setOpen] = useState(false);
   const { label, icon: Icon } = toolMeta(step.name);
-  const brief = toolArgsBrief(step.name, step.args);
+  const brief = toolArgsBrief(step.name, step.args, useSchema().fields);
   const hasOutput = step.result !== undefined || step.error !== undefined;
   return (
     <div className="group/step relative">
@@ -1637,7 +1638,7 @@ function ActionDecisionRow({
 }) {
   const rejectRef = useRef<HTMLButtonElement>(null);
   const { label, icon: Icon } = toolMeta(act.name);
-  const brief = toolArgsBrief(act.name, act.arguments);
+  const brief = toolArgsBrief(act.name, act.arguments, useSchema().fields);
   const finish = () => {
     onClose();
     rejectRef.current?.focus({ preventScroll: true });
@@ -2319,12 +2320,12 @@ const Composer = forwardRef<
     hidden?: boolean;
     onReturnToDraft?: () => void;
     onDraftCreated: (d: ActiveDraft | null) => void;
-    riderName: string;
+    contactName: string;
     ownerName?: string;
     /** 人工接管、待人工或有待审批方案时，AI 只能生成审批方案，不提供直发 */
     draftOnly: boolean;
   }
->(function Composer({ id, status, aiPending, hidden, onReturnToDraft, onDraftCreated, riderName, ownerName, draftOnly }, ref) {
+>(function Composer({ id, status, aiPending, hidden, onReturnToDraft, onDraftCreated, contactName, ownerName, draftOnly }, ref) {
   const device = useDeviceKey();
   const conn = useDeviceConn();
   const client = useClient();
@@ -2522,12 +2523,12 @@ const Composer = forwardRef<
     <Popover open={aiOpen} onClose={() => setAiOpen(false)} className={cx("bottom-full mb-1 w-48", mobile ? "right-0" : "left-0")}>
       <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>生成审批方案</button>
       {!draftOnly && <button className="popover-action" role="menuitem" tabIndex={-1} aria-haspopup="dialog" disabled={aiPending}
-        onClick={() => { setAiOpen(false); setConfirmReply(true); }}>让 AI 直接发给骑手</button>}
+        onClick={() => { setAiOpen(false); setConfirmReply(true); }}>让 AI 直接发给客户</button>}
     </Popover>
   );
   const replyConfirm = (
-    <Modal open={confirmReply && !draftOnly} onClose={() => setConfirmReply(false)} title={`让 AI 直接发给 ${riderName}？`}
-      description={`${ownerName ? `「${ownerName}」` : "AI"}会立即生成回复并直接发送给 ${riderName}，不经过审批。`}>
+    <Modal open={confirmReply && !draftOnly} onClose={() => setConfirmReply(false)} title={`让 AI 直接发给 ${contactName}？`}
+      description={`${ownerName ? `「${ownerName}」` : "AI"}会立即生成回复并直接发送给 ${contactName}，不经过审批。`}>
       <div className="mt-4 flex justify-end gap-2">
         <button className="btn-ghost" onClick={() => setConfirmReply(false)}>取消</button>
         <button className="btn-primary" data-autofocus onClick={() => void reply()}>直接发送</button>
@@ -2562,7 +2563,7 @@ const Composer = forwardRef<
           send();
         }
       }}
-      placeholder="回复骑手…"
+      placeholder="回复客户…"
       aria-label="消息内容"
       className={mobile
         ? "block max-h-[160px] min-w-0 flex-1 resize-none bg-transparent py-[9px] text-[16px] leading-[22px] outline-none placeholder:text-faint focus-visible:outline-none"

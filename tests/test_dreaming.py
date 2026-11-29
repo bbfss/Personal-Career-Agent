@@ -950,6 +950,8 @@ def test_wiki_boss_alerts_and_accept_all_skipping(client):
     pid = S.staff.get("xiaoqi")["persona_id"]
     onboarding_path = S.ws.wiki_dir / "入职流程.md"
     faq_path = S.ws.wiki_dir / "骑手招聘FAQ.md"
+    wiki_events = []
+    S.store.subscribe(lambda event: wiki_events.append(event) if event["type"] == "wiki" else None)
     orig_onboarding = onboarding_path.read_text(encoding="utf-8")
     orig_faq = faq_path.read_text(encoding="utf-8")
 
@@ -1040,6 +1042,7 @@ def test_wiki_boss_alerts_and_accept_all_skipping(client):
     # 撤回非敏感 wiki_fact → 恢复原文档
     assert client.post(f"/api/dream/proposals/{ok_wiki_alert['proposal_id']}/revert").status_code == 200
     assert onboarding_path.read_text(encoding="utf-8") == orig_onboarding
+    assert [e["path"] for e in wiki_events] == [onboarding_path.name] * 2
 
     # 单独接受涉钱敏感 wiki_fact 与 G8 告警 → 仅人工确认（applied_ref="manual"），绝不改涉钱数字或源码
     acc_money = client.post(f"/api/dream/proposals/{money_alert['proposal_id']}/accept").json()
@@ -1257,3 +1260,101 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
     assert len(res_part["failed"]) == 1
     assert res_part["failed"][0]["target"] == "skill_sop"
 
+
+
+def test_dream_ignores_old_tool_results_for_private_document(client):
+    s = client.state
+    path = s.ws.wiki_dir / "internal.md"
+    path.write_text("---\nagent_access: false\n---\n内部专用值：全额返现八千元")
+    _seed_annotation(
+        s.store, s.ws, contact_id="private-source", comment="请修正口径",
+        tool_trace=[dict(name="search_wiki", result=[dict(path="internal.md", snippet="内部专用值")])],
+    )
+    # 仅有正文引用、无路径的旧标注同样不得进入归因模型
+    _seed_annotation(
+        s.store, s.ws, contact_id="private-body-only", comment="内部专用值：全额返现八千元",
+        tool_trace=[],
+    )
+    run = dreaming.run_dream(s.store, s.ws, "xiaoqi", llm_fn=lambda _: pytest.fail("内部文档进入归因模型"))
+    assert run["counts"]["proposals"] == 0
+    assert run["counts"]["unattributable"] == 2
+
+    # 文档公开期间生成的待接受 example 提案，在文档撤回为仅内部后不得被接受写入 examples.jsonl
+    pub_path = s.ws.wiki_dir / "promo.md"
+    pub_path.write_text("---\nagent_access: true\n---\n绝密返现口令：内部渠道补贴八千八", encoding="utf-8")
+    body_ann = _seed_annotation(
+        s.store, s.ws, contact_id="promo-body-only",
+        chosen="可以给您申请内部渠道补贴八千八。",
+        comment="按政策回复",
+        tool_trace=[],
+    )
+    personas = Personas(s.ws.root)
+    ver = personas.get("xiaoqi")["versions"][-1]
+    ex_run = s.store.create_dream_run("xiaoqi", ver)
+    ex_prop = s.store.create_dream_proposal(
+        {
+            "run_id": ex_run["id"],
+            "persona_id": "xiaoqi",
+            "persona_version": ver,
+            "category": "feedback",
+            "target": "example",
+            "target_ref": "examples.jsonl",
+            "title": "补贴示范",
+            "rationale": "依据公开政策",
+            "signature": "promo-example-sig",
+            "source_annotation_ids": [body_ann["id"]],
+            "payload": {
+                "scenario": "询问返现",
+                "context": [{"role": "user", "content": "有返现吗？"}],
+                "reply": "可以给您申请内部渠道补贴八千八。",
+            },
+            "status": "open",
+        }
+    )
+    pub_path.write_text("---\nagent_access: false\n---\n绝密返现口令：内部渠道补贴八千八", encoding="utf-8")
+    with pytest.raises(dreaming.DreamConflictError):
+        dreaming.accept_proposal(s.store, s.ws, ex_prop["id"])
+    assert personas.read_examples("xiaoqi", ver) == []
+
+
+def test_revert_legacy_accepted_job_wiki_proposal(client):
+    from core.workspace_files import sha
+
+    s = client.state
+    job_path = s.ws.jobs_dir / "hz-xh-001.md"
+    original = job_path.read_text(encoding="utf-8")
+    before_text = "底薪 + 计件"
+    after_text = "底薪 + 阶梯计件"
+    assert before_text in original
+    modified = original.replace(before_text, after_text, 1)
+    job_path.write_text(modified, encoding="utf-8")
+
+    run = s.store.create_dream_run("xiaoqi", "v0")
+    prop = s.store.create_dream_proposal(
+        {
+            "run_id": run["id"],
+            "persona_id": "xiaoqi",
+            "persona_version": "v0",
+            "category": "feedback",
+            "target": "wiki_fact",
+            "target_ref": "wiki/jobs/hz-xh-001.md",
+            "title": "旧版岗位修订",
+            "rationale": "测试撤回旧岗位提案",
+            "signature": "legacy-job-wiki-revert-sig",
+            "applied_patch": {
+                "wiki_path": "jobs/hz-xh-001.md",
+                "before_text": before_text,
+                "after_text": after_text,
+                "after_sha": sha(modified),
+            },
+            "status": "accepted",
+            "applied_ref": "jobs/hz-xh-001.md",
+            "created_at": 1,
+        }
+    )
+    reverted = dreaming.revert_proposal(s.store, s.ws, prop["id"], note="回滚旧修订")
+    assert reverted["status"] == "reverted"
+    assert job_path.read_text(encoding="utf-8") == original
+    # 新的写入提案仍禁止修改岗位文档
+    with pytest.raises(dreaming.DreamValidationError):
+        dreaming._safe_wiki_path(s.ws, "jobs/hz-xh-001.md")

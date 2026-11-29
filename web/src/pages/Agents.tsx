@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Drama, Plus } from "lucide-react";
 import {
-  makeRef, refKey, useAllAgents, useClient, useConnections, useDeviceAgents, useDeviceConn, useDeviceKey,
+  makeRef, refKey, useClient, useConnections, useDeviceAgents, useDeviceConn, useDeviceKey, useMergedConvs, useScopedAgents,
   type Agent, type AgentModel, type AgentSummary, type ApiClient, type DeviceKey, type EmbeddingService, type ModelKind, type ModelService,
   type ModelTest, type Persona, type PersonaSummary, type Plugin, type SkillSummary,
 } from "../core";
@@ -27,26 +27,18 @@ export default function Agents({ routeId }: {
 }
 
 function AgentList() {
-  const route = useDeviceKey();
-  const all = useAllAgents();
-  const enabled = useConnections().filter((c) => c.enabled);
-  const multi = enabled.length > 1 || route !== "local";
-  const [filter, setFilter] = useState<DeviceKey | "all">("all");
-  const scope = multi ? enabled.filter((c) => filter === "all" || c.key === filter) : enabled.filter((c) => c.isLocal);
-  const agents = useMemo(() => all.filter((a) => filter === "all" || a.device === filter), [all, filter]);
+  const agents = useScopedAgents();
+  const { scope: range, device: target } = useMergedConvs();
+  const scope = useConnections().filter((c) => c.enabled && (range === "all" || c.key === range));
+  const multi = scope.length > 1;
   const failed = scope.filter((c) => c.agents.error && !c.agents.agents);
   const loading = scope.some((c) => !c.agents.agents && !c.agents.error && (c.status.phase === "online" || c.status.phase === "connecting"));
-  const target = filter === "all" ? "local" : filter;
   return (
     <div className="h-full overflow-y-auto bg-panel">
       <div className="page-content">
         <header className="page-heading">
           <h1>AI 员工</h1>
           <div className="flex items-center gap-2">
-            {multi && <select className="input h-8 w-auto" aria-label="设备" value={filter} onChange={(e) => setFilter(e.target.value)}>
-              <option value="all">全部设备</option>
-              {enabled.map((c) => <option key={c.key} value={c.key}>{c.name}</option>)}
-            </select>}
             <a href={href("agents", "new", target)} className="btn-primary"><Plus className="h-4 w-4" />添加员工</a>
           </div>
         </header>

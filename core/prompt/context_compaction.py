@@ -94,6 +94,7 @@ def is_dialog_message(row: dict[str, Any]) -> bool:
 def format_messages_for_compaction(
     rows: Sequence[dict[str, Any]],
     *,
+    preset: str = "rider",
     max_chars_per_message: int = MAX_MESSAGE_CHARS,
 ) -> str:
     """对历史消息做规则预清洗并格式化为压缩输入文本。"""
@@ -102,7 +103,7 @@ def format_messages_for_compaction(
         if not is_dialog_message(row):
             continue
         role = str(row.get("role") or "")
-        label = _ROLE_LABELS.get(role, f"[{role}]")
+        label = "[客户]" if preset == "general" and role == "customer" else _ROLE_LABELS.get(role, f"[{role}]")
         kind = row.get("kind") or "text"
         meta = _row_meta(row)
         if kind == "file":
@@ -122,11 +123,15 @@ def format_messages_for_compaction(
 def build_compaction_messages(
     existing_summary: str,
     rows: Sequence[dict[str, Any]],
+    preset: str = "rider",
 ) -> list[dict[str, str]]:
     """拼装供压缩 LLM 调用的 [system, user] 消息对，对旧摘要和外部历史做防注入转义。"""
     prev = (existing_summary or "").strip()
     prev_block = escape_prompt_text(prev) if prev else "（无，本次为首次压缩）"
-    transcript = format_messages_for_compaction(rows)
+    transcript = format_messages_for_compaction(rows, preset=preset)
+    instruction = COMPACTION_SYSTEM_PROMPT
+    if preset == "general":
+        instruction = instruction.replace("招聘客服", "客服").replace("骑手", "客户").replace("意向与站点", "客户需求与事项").replace("站名", "事项")
     transcript_block = escape_prompt_text(transcript) if transcript else "（无新增对话记录）"
 
     user_content = (
@@ -142,7 +147,7 @@ def build_compaction_messages(
         "请按系统指令，将【已有交接摘要】与【新增对话记录】增量合并为最新的 5 个 `## 栏目` 交接摘要（总字数 ≤ 350 字）。"
     )
     return [
-        {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
+        {"role": "system", "content": instruction},
         {"role": "user", "content": user_content},
     ]
 
@@ -161,6 +166,7 @@ def maybe_compact_conversation(
     contact_id: str,
     *,
     summarize_fn: Callable[[list[dict[str, str]]], Any],
+    preset: str = "rider",
     trigger_count: int = COMPACT_TRIGGER_COUNT,
     keep_recent: int = COMPACT_KEEP_RECENT,
 ) -> tuple[str, int, bool]:
@@ -179,7 +185,7 @@ def maybe_compact_conversation(
         return existing_summary, until_id, False
 
     cutoff_id = int(to_compact[-1]["id"])
-    compaction_messages = build_compaction_messages(existing_summary, to_compact)
+    compaction_messages = build_compaction_messages(existing_summary, to_compact, preset=preset)
 
     try:
         raw = summarize_fn(compaction_messages)
