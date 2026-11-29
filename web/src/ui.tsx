@@ -488,6 +488,16 @@ export function resolveSelectFormValue(options: readonly SelectOption[], value: 
   return resolveSelectOption(options, value) !== undefined ? value : "";
 }
 
+/** 将多选弹窗期间用户实际增删的差分应用到最新值，避免外部刷新（如 SSE）被未修改的旧快照覆盖 */
+export function applyMultiSelectEdits(base: readonly string[], edits: ReadonlyMap<string, boolean>): string[] {
+  if (!edits.size) return [...base];
+  const next = base.filter((v) => edits.get(v) !== false);
+  for (const [opt, checked] of edits) {
+    if (checked && !next.includes(opt)) next.push(opt);
+  }
+  return next;
+}
+
 /** 按原有顺序归组，连续同组归入同一区块，保持全局索引不变 */
 export function groupSelectOptions(options: readonly SelectOption[]): SelectGroupBucket[] {
   const groups: SelectGroupBucket[] = [];
@@ -1000,38 +1010,55 @@ export function Select({
   );
 }
 
-/** 多选下拉：按钮显示已选项，键盘与读屏可操作；关闭时一次性提交。extra 是不在选项里的旧值，可取消勾选 */
+/** 多选下拉：按钮显示已选项，键盘与读屏可操作；关闭时一次性按差分提交到最新值，不覆盖外部并发更新 */
 export function MultiSelect({ value, options, onChange, label, disabled, className, children }: {
   value: string[]; options: string[]; onChange: (v: string[]) => void; label: string; disabled?: boolean; className?: string; children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(value);
+  const [edits, setEdits] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   const openRef = useRef(open);
-  const draftRef = useRef(draft);
+  const editsRef = useRef(edits);
   const valueRef = useRef(value);
   const onChangeRef = useRef(onChange);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   openRef.current = open;
-  draftRef.current = draft;
+  editsRef.current = edits;
   valueRef.current = value;
   onChangeRef.current = onChange;
 
   const isTriggerDisabled = () => !!disabled || !!triggerRef.current?.matches(":disabled");
+  const effective = useMemo(() => applyMultiSelectEdits(value, edits), [value, edits]);
+
   const toggle = (o: string) => {
     if (isTriggerDisabled()) {
+      const empty = new Map<string, boolean>();
+      editsRef.current = empty;
+      setEdits(empty);
       openRef.current = false;
       setOpen(false);
       return;
     }
-    setDraft((d) => (d.includes(o) ? d.filter((x) => x !== o) : [...d, o]));
+    const baseHas = valueRef.current.includes(o);
+    const curHas = applyMultiSelectEdits(valueRef.current, editsRef.current).includes(o);
+    const nextHas = !curHas;
+    const nextEdits = new Map(editsRef.current);
+    if (nextHas === baseHas) nextEdits.delete(o);
+    else nextEdits.set(o, nextHas);
+    editsRef.current = nextEdits;
+    setEdits(nextEdits);
   };
   const close = () => {
     if (!openRef.current) return;
     openRef.current = false;
+    const pending = editsRef.current;
+    const empty = new Map<string, boolean>();
+    editsRef.current = empty;
+    setEdits(empty);
     setOpen(false);
-    if (!isTriggerDisabled() && JSON.stringify(draftRef.current) !== JSON.stringify(valueRef.current)) {
-      onChangeRef.current(draftRef.current);
+    if (!isTriggerDisabled() && pending.size > 0) {
+      const next = applyMultiSelectEdits(valueRef.current, pending);
+      if (JSON.stringify(next) !== JSON.stringify(valueRef.current)) onChangeRef.current(next);
     }
   };
   const closeRef = useRef(close);
@@ -1053,6 +1080,9 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
   });
 
   useCloseWhenTriggerDisabled(open, disabled, triggerRef, () => {
+    const empty = new Map<string, boolean>();
+    editsRef.current = empty;
+    setEdits(empty);
     openRef.current = false;
     setOpen(false);
   });
@@ -1116,7 +1146,11 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
     };
   }, [open]);
 
-  const all = [...options, ...value.filter((v) => !options.includes(v))];
+  const all = [
+    ...options,
+    ...value.filter((v) => !options.includes(v)),
+    ...[...edits.keys()].filter((k) => !options.includes(k) && !value.includes(k)),
+  ];
   return <div className="relative min-w-0">
     <button ref={triggerRef} type="button" disabled={disabled} aria-haspopup="menu" aria-expanded={open}
       aria-label={`${label}：${value.join("、") || "未填写"}`}
@@ -1124,7 +1158,13 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
       onClick={() => {
         if (isTriggerDisabled()) return;
         if (open) close();
-        else { setDraft(value); openRef.current = true; setOpen(true); }
+        else {
+          const empty = new Map<string, boolean>();
+          editsRef.current = empty;
+          setEdits(empty);
+          openRef.current = true;
+          setOpen(true);
+        }
       }}>
       <span className="min-w-0 flex-1">{children ?? <span className={cx("block truncate", !value.length && "text-faint")}>{value.join("、") || "未填写"}</span>}</span>
       <ChevronDown className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-transform duration-150", open && "rotate-180 text-muted")} aria-hidden />
@@ -1132,7 +1172,7 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
     {open && typeof document !== "undefined" && createPortal(
       <div ref={menuRef} role="menu" tabIndex={-1} className="select-menu min-w-44" style={{ top: 0, left: 0, visibility: "hidden" }}>
         {all.map((o) => {
-          const on = draft.includes(o);
+          const on = effective.includes(o);
           return <button key={o} type="button" role="menuitemcheckbox" data-keep-open aria-checked={on} tabIndex={-1}
             className="select-option hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
             onClick={(e) => { e.stopPropagation(); toggle(o); }}>
@@ -1226,6 +1266,7 @@ export function Modal({
     const initial = panel.querySelector<HTMLElement>("[data-autofocus]");
     if (!panel.contains(previous)) (initial ?? focusable()[0] ?? panel).focus();
     const handleKey = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
       if (dialogs[dialogs.length - 1] !== panel) return;
       if (event.key === "Escape" && !event.defaultPrevented && !document.activeElement?.closest('[role="menu"], [role="listbox"]')) {

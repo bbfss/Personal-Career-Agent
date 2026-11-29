@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findTypeaheadIndex, groupSelectOptions, resolveSelectFormValue, resolveSelectOption, stepSelectIndex, type SelectOption } from "../../ui";
+import { applyMultiSelectEdits, findTypeaheadIndex, groupSelectOptions, resolveSelectFormValue, resolveSelectOption, stepSelectIndex, type SelectOption } from "../../ui";
 
 const sources = import.meta.glob("../../**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
 const srcFiles = Object.entries(sources)
@@ -27,6 +27,17 @@ describe("Select helpers", () => {
     expect(resolveSelectFormValue(reqOptions, "v1")).toBe("v1");
     expect(resolveSelectFormValue(reqOptions, "")).toBe("");
     expect(resolveSelectFormValue(reqOptions, "removed_option")).toBe("");
+  });
+
+  it("applies MultiSelect deltas onto latest external value without overwriting SSE refreshes", () => {
+    // External SSE refreshed ["A"] -> ["B"] while open, user made no edits -> keeps ["B"]
+    expect(applyMultiSelectEdits(["B"], new Map())).toEqual(["B"]);
+    // User added "C" while SSE refreshed ["A"] -> ["B"] -> preserves both ["B", "C"]
+    expect(applyMultiSelectEdits(["B"], new Map([["C", true]]))).toEqual(["B", "C"]);
+    // User removed "A" and added "C" on ["A", "B"] -> ["B", "C"]
+    expect(applyMultiSelectEdits(["A", "B"], new Map([["A", false], ["C", true]]))).toEqual(["B", "C"]);
+    // User added "B" that SSE also added -> no duplicates
+    expect(applyMultiSelectEdits(["B"], new Map([["B", true]]))).toEqual(["B"]);
   });
 
   it("groups consecutive options while preserving global indices", () => {
@@ -109,6 +120,10 @@ describe("custom Select adoption guard", () => {
     expect(ui).toContain("MutationObserver");
     expect(ui).toContain("onPositioned: focusMenu");
     expect(ui).toContain("event.isComposing");
+    expect(ui).toContain("applyMultiSelectEdits");
+    const modalIdx = ui.indexOf("export function Modal(");
+    expect(modalIdx).toBeGreaterThan(-1);
+    expect(ui.slice(modalIdx, modalIdx + 1600)).toContain("if (event.isComposing) return;");
     const profile = srcFiles.find(([p]) => p === "pages/Profile.tsx")?.[1] ?? "";
     expect(profile).toContain("<Select");
     expect(profile).not.toContain("<select");
