@@ -687,3 +687,24 @@ it('returns only live pending grant details and limits lookups by account and IP
   const { access_token } = await (await f.call('/api/auth/device/token', { device_code, sig })).json<{ access_token: string }>()
   expect((await f.call(path, undefined, '', 'GET', access_token)).status).toBe(403)
 })
+
+it('allows passwordless demo alias login only when configured via env and never for link intent', async () => {
+  const f = fixture()
+  // 未配置 DEMO_LOGIN_ALIAS 时普通别名仍被拒
+  expect((await f.call('/api/auth/email/send', { email: 'yingdian' })).status).toBe(400)
+  f.env.DEMO_LOGIN_ALIAS = 'yingdian'
+  f.env.DEMO_LOGIN_EMAIL = 'demo@example.com'
+  const res = await f.call('/api/auth/email/send', { email: 'YingDian' })
+  expect(res.status).toBe(200)
+  const cookie = res.headers.get('Set-Cookie')
+  expect(cookie).toContain('__Host-pca_session=')
+  const body = await res.json<{ ok: boolean; direct_login: boolean; account: { contact_email: string }; access_token: string }>()
+  expect(body.ok).toBe(true)
+  expect(body.direct_login).toBe(true)
+  expect(body.account.contact_email).toBe('demo@example.com')
+  expect(f.mailer.messages).toHaveLength(0)
+  // 已获得有效会话，可直接调 /api/cp/me
+  expect((await f.call('/api/cp/me', undefined, cookie!.split(';')[0])).status).toBe(200)
+  // link 意图绝不走免密分支
+  expect((await f.call('/api/auth/email/send', { email: 'yingdian', intent: 'link' }, cookie!.split(';')[0])).status).toBe(400)
+})

@@ -122,11 +122,21 @@ export async function loadProviders() {
   patch({ providers: result.providers, desktopDownloadUrl: result.desktop_download_url || null });
   return result;
 }
-export const sendEmailOtp = (email: string, intent: "login" | "link" = "login") =>
-  api<{ challenge_id: string; expires_in: number; cooldown: number }>("POST", "/api/auth/email/send", {
-    email,
-    intent,
-  });
+export async function sendEmailOtp(email: string, intent: "login" | "link" = "login") {
+  const res = await api<{ challenge_id?: string; expires_in?: number; cooldown?: number; direct_login?: boolean }>(
+    "POST",
+    "/api/auth/email/send",
+    {
+      email,
+      intent,
+      client_kind: isControlOnly() ? "web" : "desktop",
+    },
+  );
+  if (res.direct_login) {
+    await refreshDirectory();
+  }
+  return res;
+}
 export async function verifyEmailOtp(email: string, challenge_id: string, code: string) {
   await api("POST", "/api/auth/email/verify", {
     email,

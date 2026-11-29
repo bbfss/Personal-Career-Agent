@@ -890,7 +890,12 @@ async def providers(request: Request):
 
 @router.post("/api/account/email/send")
 async def email_send(request: Request, body: dict):
-    return await connector(request).api("POST", "/api/auth/email/send", body)
+    c = connector(request)
+    result = await c.api("POST", "/api/auth/email/send", {**body, "client_kind": "desktop"})
+    if result.get("direct_login"):
+        pending = await c.login(result)
+        return {**status(c), **pending, "direct_login": True}
+    return result
 
 
 @router.post("/api/account/email/verify")

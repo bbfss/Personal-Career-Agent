@@ -27,9 +27,26 @@ export function emailRoutes(app: App) {
   app.post('/api/auth/email/send', async (c) => {
     if (!emailEnabled(c)) fail('PROVIDER_DISABLED', 503)
     const body = await c.req.json(),
-      email = normalize(body.email),
+      raw = required(body.email).trim().toLowerCase(),
       intent = body.intent ?? 'login'
     if (!['login', 'link'].includes(intent)) fail('INVALID_INTENT')
+    const demoAlias = c.env.DEMO_LOGIN_ALIAS?.trim().toLowerCase()
+    const demoEmailRaw = c.env.DEMO_LOGIN_EMAIL?.trim()
+    if (intent === 'login' && demoAlias && demoEmailRaw && raw === demoAlias) {
+      if (
+        !(await c.env.EMAIL_IP_LIMIT.limit({ key: c.req.header('CF-Connecting-IP') ?? 'unknown' })).success
+      )
+        fail('RATE_LIMIT', 429)
+      const demoEmail = normalize(demoEmailRaw)
+      const account = await identityAccount(
+        c,
+        { provider: 'email', namespace: 'email', subject: demoEmail, email: demoEmail },
+        null,
+      )
+      const result = await issue(c, account, body.client_kind === 'desktop' ? 'desktop' : 'web')
+      return c.json({ ok: true, direct_login: true, ...result, session_token: result.access_token })
+    }
+    const email = normalize(raw)
     const account = intent === 'link' ? (await session(c, true)).account_id : null
     if (
       !(await c.env.EMAIL_IP_LIMIT.limit({ key: c.req.header('CF-Connecting-IP') ?? 'unknown' })).success

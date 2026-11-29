@@ -260,12 +260,18 @@ export function EmailOtp({ intent, onDone }: { intent: "login" | "link"; onDone?
   }, [cooldown]);
   const send = async () => {
     const addr = email.trim();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr)) return setError("请输入有效的邮箱地址");
+    const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr);
+    const validAlias = intent === "login" && /^[a-z0-9._-]{2,64}$/i.test(addr);
+    if (!validEmail && !validAlias) return setError("请输入有效的邮箱地址");
     setBusy(true);
     setError("");
     try {
       const r = await sendEmailOtp(addr, intent);
-      setChallenge(r.challenge_id);
+      if (r.direct_login) {
+        onDone?.();
+        return;
+      }
+      setChallenge(r.challenge_id ?? null);
       setCode("");
       setCooldown(r.cooldown ?? 60);
     } catch (e) {
@@ -292,7 +298,7 @@ export function EmailOtp({ intent, onDone }: { intent: "login" | "link"; onDone?
     return (
       <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); void send(); }}>
         <label className="sr-only" htmlFor={`otp-email-${intent}`}>邮箱</label>
-        <input id={`otp-email-${intent}`} className="input h-10" type="email" inputMode="email" autoComplete="email" placeholder="邮箱"
+        <input id={`otp-email-${intent}`} className="input h-10" type="text" inputMode="email" autoComplete="username email" placeholder="邮箱"
           value={email} onChange={(e) => setEmail(e.target.value)} />
         {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
         <button type="submit" className="btn-primary h-10" disabled={busy || !email.trim()}>{busy ? <Spinner /> : "发送验证码"}</button>
