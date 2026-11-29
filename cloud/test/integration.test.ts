@@ -1,6 +1,9 @@
 import { it, expect } from 'vitest'
 import vectors from '../../protocol/phase3/vectors.json'
-import migration from '../migrations/0001_init.sql?raw'
+import mig01 from '../migrations/0001_init.sql?raw'
+import mig02 from '../migrations/0002_audit_columns.sql?raw'
+import mig03 from '../migrations/0003_enroll_location.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { MemoryRoomHub } from '../src/hub'
@@ -198,11 +201,15 @@ it('integrates T1+T2 with signed room tickets, gated fresh-VPS join_mac claim, a
   expect(sockets[0].sent.some((m) => typeof m === 'string' && m.includes('fleet.enroll_request'))).toBe(true)
 
   // Desktop issues challenge and commits signed add entry
+  const chNonce = base64(new Uint8Array(16))
+  const chSig = await signRaw(approverPriv, `pca-challenge-v1:${freshJson.request_id}:qr:${chNonce}`)
   expect(
     (
       await macCall(`fleet/requests/${freshJson.request_id}/challenge`, {
-        challenge_nonce: base64(new Uint8Array(16)),
+        challenge_nonce: chNonce,
         approver_public_key: v.genesis_entry.signer,
+        approver_sig: chSig,
+        mode: 'qr',
       })
     ).status,
   ).toBe(200)
@@ -267,6 +274,44 @@ it('integrates T1+T2 with signed room tickets, gated fresh-VPS join_mac claim, a
   expect(t1.endpoint_fp).toMatch(/^[0-9a-f]{32}$/)
   expect(t2.endpoint_fp).toMatch(/^[0-9a-f]{32}$/)
   expect(t1.endpoint_fp).not.toBe(t2.endpoint_fp)
+
+  // Connect tab-1 to AccountRoom and keep tab-2 ticket unconsumed, then remove initiator:
+  // BOTH live tab-1 socket MUST be evicted AND unconsumed tab-2 ticket MUST be invalidated!
+  expect(
+    (
+      await app.request(
+        issuer + '/api/cp/room?ticket=' + (t1 as unknown as { ticket: string }).ticket,
+        { headers: { Upgrade: 'websocket' } },
+        env,
+      )
+    ).status,
+  ).toBe(200)
+  expect(sockets).toHaveLength(2)
+  expect(sockets[1].closed).toBe(false)
+  const { jcsDumps } = await import('../../web/src/core/cp-types')
+  const remUnsigned = {
+    v: 1,
+    account_id: account,
+    seq: 2,
+    prev_hash: v.add_hash,
+    op: 'remove',
+    subject: v.add_entry.subject,
+    ts: now,
+    signer: v.genesis_entry.signer,
+  }
+  const remSig = await signRaw(approverPriv, 'pca-fleet-v1:' + jcsDumps(remUnsigned))
+  expect((await macCall('fleet/log', { ...remUnsigned, sig: remSig })).status).toBe(200)
+  expect(sockets[1].closed).toBe(true)
+  expect(sockets[0].closed).toBe(false)
+  expect(
+    (
+      await app.request(
+        issuer + '/api/cp/room?ticket=' + (t2 as unknown as { ticket: string }).ticket,
+        { headers: { Upgrade: 'websocket' } },
+        env,
+      )
+    ).status,
+  ).toBe(401)
 })
 
 it('binds desktop OAuth linking to Bearer session without relying on browser account cookies', async () => {
@@ -375,9 +420,8 @@ it('redirects browser HTML OAuth callbacks back to /#/account on success and /?a
   expect(errRes.headers.get('location')).toBe('/?auth_error=INVALID_PROVIDER_RESPONSE#/account')
 })
 
-it('rejects duplicate active Fleet members, expired approved claims, and applies 0002 forward migration', async () => {
+it('rejects duplicate active Fleet members, expired approved claims, and applies all forward migrations', async () => {
   const { jcsDumps } = await import('../../web/src/core/cp-types')
-  const { default: mig02 } = await import('../migrations/0002_audit_columns.sql?raw')
   let clock = v.genesis_entry.ts
   const db = sqliteDb(new DatabaseSync(':memory:'), migration)
   const key = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
@@ -460,19 +504,36 @@ it('rejects duplicate active Fleet members, expired approved claims, and applies
   expect(lateClaim.status).toBe(400)
   expect((await lateClaim.json<{ error: string }>()).error).toBe('expired_token')
 
-  // Forward migration 0002_audit_columns.sql cleanly upgrades a legacy 0001 DB missing the 5 columns
-  const legacySql = migration
-    .replace(/\s+link_session_id TEXT,\n/, '\n')
-    .replace(/\s+link_token_hash TEXT,\n/, '\n')
-    .replace(/\s+join_mac TEXT,\n/, '\n')
-    .replace(/\s+poll_token_hash TEXT,\n/, '\n')
-    .replace(/\s+claimed_at INTEGER,\n/, '\n')
-  const legacyDb = new DatabaseSync(':memory:')
-  legacyDb.exec(legacySql)
-  legacyDb.exec(mig02)
-  const cols = legacyDb
+  // Sequential migrations 0001 -> 0002 -> 0003 apply cleanly on a fresh D1 DB
+  const freshDb = new DatabaseSync(':memory:')
+  freshDb.exec(mig01)
+  freshDb.exec(mig02)
+  freshDb.exec(mig03)
+  const cols = freshDb
     .prepare('PRAGMA table_info(enroll_requests)')
     .all()
     .map((r: Record<string, unknown>) => r.name)
-  expect(cols).toEqual(expect.arrayContaining(['join_mac', 'poll_token_hash', 'claimed_at']))
+  expect(cols).toEqual(
+    expect.arrayContaining([
+      'join_mac',
+      'poll_token_hash',
+      'claimed_at',
+      'location_json',
+      'response_proof_json',
+      'verify_attempts',
+      'auto_eligible',
+      'supports_pin6',
+      'challenge_mode',
+    ]),
+  )
+  const txCols = freshDb
+    .prepare('PRAGMA table_info(login_transactions)')
+    .all()
+    .map((r: Record<string, unknown>) => r.name)
+  expect(txCols).toEqual(expect.arrayContaining(['link_session_id', 'link_token_hash']))
+  const rtCols = freshDb
+    .prepare('PRAGMA table_info(room_tickets)')
+    .all()
+    .map((r: Record<string, unknown>) => r.name)
+  expect(rtCols).toContain('key_fp')
 })

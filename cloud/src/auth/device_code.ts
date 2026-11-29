@@ -1,5 +1,6 @@
 import { issuer, random, hash, proof } from '../jwt'
 import { binary, fail, required, type App } from './context'
+import { fingerprint } from '../directory/devices'
 import { issue, session } from './sessions'
 interface Grant {
   status: string
@@ -46,6 +47,7 @@ export function deviceCodes(app: App) {
     const s = await session(c),
       b = await c.req.json(),
       now = c.get('now')
+    if (s.client_kind === 'device') fail('FORBIDDEN', 403)
     if (b.decision !== 'approve' && b.decision !== 'deny') fail('INVALID_DECISION')
     if (
       !(await c
@@ -98,7 +100,14 @@ export function deviceCodes(app: App) {
     )
     if (!approved) fail('invalid_grant')
     return c.json(
-      await issue(c, approved.account_id, 'device', approved.device_name, approved.device_id),
+      await issue(
+        c,
+        approved.account_id,
+        'device',
+        approved.device_name,
+        approved.device_id,
+        await fingerprint(approved.public_key),
+      ),
     )
   })
 }

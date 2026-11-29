@@ -3,10 +3,10 @@
 import { LogOut, Mail, Monitor, Plus, Server, Smartphone, Wifi } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 import {
-  isControlOnly, isMock, loadProviders, logout, revokeMember, sendEmailOtp, startOAuthLogin, unlinkIdentity, useAccount, useConn, verifyEmailOtp,
+  isControlOnly, isMock, loadProviders, logout, revokeMember, setRequireApproval, sendEmailOtp, startOAuthLogin, unlinkIdentity, useAccount, useConn, verifyEmailOtp,
 } from "../core";
 import type { CloudIdentity, ProviderId } from "../core/cp-types";
-import { cx, href, Spinner, toast } from "../ui";
+import { cx, href, Spinner, Switch, toast } from "../ui";
 import { memberLabel } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, useEnrollState } from "../components/EnrollWait";
 import { AccountAvatar, EnvironmentRow, Page, PendingRows, SettingsRow, SettingsSection, VpsBind } from "./Environments";
@@ -259,6 +259,13 @@ function Identities() {
 
 function Members() {
   const st = useEnrollState();
+  const [changing, setChanging] = useState(false);
+  const toggle = async () => {
+    setChanging(true);
+    try { await setRequireApproval(!st.requireApproval); }
+    catch (e) { toast(accountError(e), "error"); }
+    finally { setChanging(false); }
+  };
   const host = useConn("local");
   const byDevice = new Map(st.devices.map((d) => [d.device_id, d]));
   const byKey = new Map(st.devices.map((d) => [d.public_key, d]));
@@ -273,6 +280,9 @@ function Members() {
   };
   return (
     <SettingsSection title="信任组设备">
+      <SettingsRow title="新设备二次验证" description={st.requireApproval ? "开启：新设备需已有设备批准并核对 6 位码" : "关闭：新设备验证后自动加入"}
+        control={<>{changing && <Spinner />}<Switch label="新设备二次验证" checked={st.requireApproval}
+          disabled={changing || !st.canApprove || st.member?.targets !== "*"} onChange={() => void toggle()} /></>} />
       {st.members.map((m) => {
         const d = (m.device_id && byDevice.get(m.device_id)) || byKey.get(m.public_key);
         const self = m.public_key === st.self;

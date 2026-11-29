@@ -16,6 +16,11 @@ SUITE_ID = "PCA3-SIGMA-AES256GCM-V1"
 # Domain separation prefixes (frozen — must match web/src/core/cp-types.ts byte-for-byte)
 DOMAIN_FLEET_SIGN = b"pca-fleet-v1:"
 DOMAIN_ENROLL = b"pca-enroll-v1"
+DOMAIN_ENROLL_PIN6_SALT = b"pca-pin6-salt-v1:"
+DOMAIN_ENROLL_PIN6_SIG = b"pca-enroll-pin6-sig-v1:"
+DOMAIN_CHALLENGE = b"pca-challenge-v1:"
+DOMAIN_REJECT_PIN = b"pca-reject-pin-v1:"
+DOMAIN_DENY = b"pca-deny-v1:"
 DOMAIN_VPS_JOIN = b"pca-vps-join-v1"
 DOMAIN_REGISTER = b"pca-register-v1:"
 DOMAIN_DEVICE_POLL = b"pca-device-poll-v1:"
@@ -216,3 +221,31 @@ class RemoteTunnelContext:
     level: Literal["read", "operate"]
     target_device_id: str
     generation: int
+
+
+
+def pin6_sig_message(request_id: str, challenge_nonce: bytes, attempt: int, pin_tag: bytes) -> bytes:
+    if len(challenge_nonce) != 16 or len(pin_tag) != 32 or type(attempt) is not int or not (1 <= attempt <= 3):
+        raise ValueError("Invalid PIN signature inputs")
+    return (
+        DOMAIN_ENROLL_PIN6_SIG
+        + request_id.encode("utf-8")
+        + b":"
+        + challenge_nonce
+        + b":"
+        + str(attempt).encode("ascii")
+        + b":"
+        + pin_tag
+    )
+
+
+def compute_pin6_tag(request_id: str, n_pub: bytes, a_pub: bytes, head_seq: int,
+                     head_hash: str, challenge_nonce: bytes, pin: str) -> bytes:
+    digest = bytes.fromhex(head_hash) if head_hash else bytes(32)
+    if (len(n_pub), len(a_pub), len(digest), len(challenge_nonce)) != (32, 32, 32, 16):
+        raise ValueError("Invalid PIN challenge")
+    if not isinstance(pin, str) or len(pin) != 6 or not pin.isascii() or not pin.isdigit():
+        raise ValueError("Expected six decimal digits")
+    salt = hashlib.sha256(DOMAIN_ENROLL_PIN6_SALT + request_id.encode() + b":" + n_pub + b":" +
+                          a_pub + head_seq.to_bytes(8, "big") + digest + challenge_nonce).digest()
+    return hashlib.pbkdf2_hmac("sha256", pin.encode("ascii"), salt, 100000, dklen=32)

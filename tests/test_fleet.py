@@ -128,3 +128,10 @@ def test_read_grant_cannot_delegate(tmp_path, vectors):
     remove = signed(member, private(ids["initiator"]), signer=pub, seq=seq + 1, prev_hash=digest, op="remove")
     with pytest.raises(ValueError, match="Unauthorized"):
         store.verify_and_append([remove])
+
+
+def test_pin6_tag_matches_webcrypto_vector():
+    from core.fleet import compute_pin6_tag
+    tag = compute_pin6_tag("请求-7", bytes(range(32)), bytes(reversed(range(32))),
+                           258, "ab" * 32, bytes(range(16)), "004209")
+    assert tag.hex() == "37c58ef447a6c7bef61c2970c51a77580b3adb007681e4d7b3fd25aa61a63265"
