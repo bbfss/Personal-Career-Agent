@@ -215,6 +215,7 @@ class Connector:
         self.locks = {}
         self.presence = {}
         self.requests = []
+        self.endpoint_names = {}
 
         self.oauth = {}
         self.tasks = set()
@@ -292,6 +293,9 @@ class Connector:
         )
 
     def peer_label(self, pub: str) -> str:
+        cached = sanitize_device_name(self.endpoint_names.get(pub))
+        if cached and not is_raw_fingerprint(cached):
+            return cached
         info = self.fleet.member_info(pub)
         if info:
             label = sanitize_device_name(info.get("label"))
@@ -661,6 +665,16 @@ class Connector:
                 self.event("fleet.changed")
             elif kind == "fleet.updated":
                 await self.sync()
+            elif kind == "fleet.endpoint_updated":
+                fp = event.get("key_fp")
+                name = sanitize_device_name(str(event.get("name") or ""))
+                if isinstance(fp, str) and len(fp) == 32 and name:
+                    for m in self.fleet.members():
+                        if fingerprint(m["public_key"]) == fp:
+                            self.endpoint_names[m["public_key"]] = name
+                            self.access.refresh_tunnel_session_labels({m["public_key"]: name})
+                            break
+                self.event("fleet.changed")
             elif kind == "fleet.enroll_pin_rejected":
                 self.event("enroll.pin_rejected", request_id=event["request_id"], attempts_left=event["attempts_left"])
                 self.event("account.changed")
@@ -1017,14 +1031,76 @@ async def directory(request: Request):
     rows = (await c.api("GET", "/api/cp/devices"))["devices"]
     for row in rows:
         c.hints[row["public_key"]] = row.get("route_hints", [])
-        presence = c.presence.get(fingerprint(row["public_key"]))
+        if row.get("name"):
+            c.endpoint_names[row["public_key"]] = row["name"]
+        fp = fingerprint(row["public_key"])
+        presence = c.presence.get(fp)
         row.update(
-            online=presence is not None,
+            online=bool(presence is not None or row.get("online")),
             member=c.fleet.device_public_key(row["device_id"]) == row["public_key"],
         )
         if presence:
             row["route_hints"] = presence.get("route_hints", row["route_hints"])
+    if c.endpoint_names:
+        c.access.refresh_tunnel_session_labels(c.endpoint_names)
     return {"devices": rows}
+
+
+@router.get("/api/fleet/endpoints")
+async def fleet_endpoints(request: Request):
+    c = connector(request)
+    data = await c.api("GET", "/api/cp/endpoints")
+    rows = data.get("endpoints", [])
+    presence_counts: dict[str, int] = {}
+    for entry in c.presence.values():
+        kfp = entry.get("key_fp") or entry.get("fp")
+        if kfp:
+            presence_counts[kfp] = presence_counts.get(kfp, 0) + 1
+    for row in rows:
+        pub = row.get("public_key")
+        name = row.get("name")
+        if pub and name:
+            c.endpoint_names[pub] = name
+        kfp = row.get("key_fp")
+        if kfp and presence_counts.get(kfp):
+            row["online"] = True
+            row["status"] = "online"
+            row["connections"] = max(int(row.get("connections") or 0), presence_counts[kfp])
+    if c.endpoint_names:
+        c.access.refresh_tunnel_session_labels(c.endpoint_names)
+    return {"snapshot_ts": data.get("snapshot_ts", int(time.time())), "endpoints": rows}
+
+
+@router.patch("/api/fleet/endpoints/{fp}/name")
+async def rename_fleet_endpoint(request: Request, fp: str, body: dict):
+    c = connector(request)
+    account_id = c.cloud.get("account_id")
+    if not account_id:
+        raise HTTPException(401, "Not logged in")
+    raw_custom = body.get("custom_name")
+    if raw_custom is not None and not isinstance(raw_custom, str):
+        raise HTTPException(400, "INVALID_NAME")
+    normalized = "" if raw_custom is None or not raw_custom.strip() else sanitize_device_name(raw_custom)
+    if raw_custom is not None and raw_custom.strip() and not normalized:
+        raise HTTPException(400, "INVALID_NAME")
+    base_rev = body.get("base_rev", 0)
+    if type(base_rev) is not int or base_rev < 0:
+        raise HTTPException(400, "INVALID_FIELD")
+    ts = int(time.time())
+    payload = dict(account_id=account_id, base_rev=base_rev, custom_name=normalized, fp=fp, ts=ts)
+    sig = p.b64e(c.access.sign_protocol(p.DOMAIN_ENDPOINT_RENAME + p.jcs_bytes(payload)))
+    res = await c.api(
+        "PATCH",
+        "/api/cp/endpoints/" + quote(fp, safe="") + "/name",
+        dict(custom_name=normalized, base_rev=base_rev, signer=c.access.public_key, ts=ts, sig=sig),
+    )
+    for m in c.fleet.members():
+        if fingerprint(m["public_key"]) == fp and res.get("name"):
+            c.endpoint_names[m["public_key"]] = res["name"]
+            c.access.refresh_tunnel_session_labels({m["public_key"]: res["name"]})
+            break
+    c.event("fleet.changed")
+    return res
 
 
 @router.get("/api/fleet/requests")

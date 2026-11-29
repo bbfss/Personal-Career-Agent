@@ -59,6 +59,9 @@ const ERRORS: Record<string, string> = {
   "Unauthorized grant": "不能授予超出本机的权限",
   "Unauthorized removal": "本机没有移除设备的权限",
   "Fleet fork": "信任链校验失败，已停止连接",
+  NAME_CONFLICT: "设备名称已被其他端修改，已自动刷新，请重试",
+  INVALID_NAME: "名称格式无效（限 1–40 个字符）",
+  UNKNOWN_MEMBER: "该设备已不在账号中",
 };
 export function accountError(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e ?? "");

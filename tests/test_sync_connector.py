@@ -800,3 +800,99 @@ def test_incoming_tunnel_uses_fleet_label_and_revoke_preserves_metadata(tmp_path
 
     asyncio.run(run())
 
+
+def test_fleet_endpoints_and_signed_inline_rename(tmp_path, monkeypatch):
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("mac", "vps")]
+            mac, vps = [app.state.pca.connector for app in apps]
+            mac.access.name = "黄十七的Mac mini"
+            vps.access.name = "greencloud.vps.bbfss.net"
+            mac.cloud["account_id"] = vps.cloud["account_id"] = "acct"
+
+            genesis = mac.entry("genesis", mac.subject, ["read", "operate"])
+            mac.fleet.verify_and_append([genesis])
+            add_vps = mac.entry("add", vps.subject, ["read", "operate"])
+            mac.fleet.verify_and_append([add_vps])
+
+            vps_fp = fingerprint(vps.access.public_key)
+            # Legacy hex session label exists before endpoints fetch
+            mac.access.session_for_key(vps.access.public_key, vps_fp, "operate")
+            assert mac.access.sessions()[0]["client_label"] == vps_fp
+
+            endpoints_payload = [
+                {
+                    "key_fp": vps_fp,
+                    "public_key": vps.access.public_key,
+                    "device_id": vps.access.device_id,
+                    "role": "server",
+                    "name": "香港客服机",
+                    "reported_name": "greencloud.vps.bbfss.net",
+                    "custom_name": "香港客服机",
+                    "name_rev": 1,
+                    "platform": "linux",
+                    "scopes": ["read", "operate"],
+                    "targets": "*",
+                    "online": True,
+                    "connections": 1,
+                    "status": "online",
+                    "last_seen_at": 123,
+                }
+            ]
+            verified_sig = False
+
+            async def fake_api(method, path, body=None):
+                nonlocal verified_sig
+                if method == "GET" and path == "/api/cp/endpoints":
+                    return {"endpoints": endpoints_payload}
+                if method == "PATCH" and path == f"/api/cp/endpoints/{vps_fp}/name":
+                    msg = p.DOMAIN_ENDPOINT_RENAME + p.jcs_bytes(
+                        {
+                            "account_id": "acct",
+                            "base_rev": body["base_rev"],
+                            "custom_name": body["custom_name"],
+                            "fp": vps_fp,
+                            "ts": body["ts"],
+                        }
+                    )
+                    Ed25519PublicKey.from_public_bytes(p.b64d(body["signer"])).verify(p.b64d(body["sig"]), msg)
+                    verified_sig = True
+                    endpoints_payload[0]["name"] = body["custom_name"]
+                    endpoints_payload[0]["custom_name"] = body["custom_name"]
+                    endpoints_payload[0]["name_rev"] = 2
+                    return {
+                        "ok": True,
+                        "key_fp": vps_fp,
+                        "custom_name": body["custom_name"],
+                        "name_rev": 2,
+                        "name": body["custom_name"],
+                    }
+                raise AssertionError(f"unexpected {method} {path}")
+
+            monkeypatch.setattr(mac, "api", fake_api)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=apps[0], client=("127.0.0.1", 50000)),
+                base_url="http://127.0.0.1:8787",
+            ) as client:
+                r1 = await client.get("/api/fleet/endpoints")
+                assert r1.status_code == 200
+                assert r1.json()["endpoints"][0]["name"] == "香港客服机"
+                # Session label healed from hex fingerprint to custom name
+                assert mac.access.sessions()[0]["client_label"] == "香港客服机"
+
+                r2 = await client.patch(
+                    f"/api/fleet/endpoints/{vps_fp}/name",
+                    json={"custom_name": "备用客服机", "base_rev": 1},
+                )
+                assert r2.status_code == 200
+                assert verified_sig is True
+                assert r2.json()["name"] == "备用客服机"
+                assert mac.peer_label(vps.access.public_key) == "备用客服机"
+
+            # Receiving fleet.endpoint_updated room notice refreshes local endpoint name cache & session labels
+            await mac.message(json.dumps({"type": "fleet.endpoint_updated", "key_fp": vps_fp, "name": "最终主机名", "name_rev": 3}))
+            assert mac.peer_label(vps.access.public_key) == "最终主机名"
+            assert mac.access.sessions()[0]["client_label"] == "最终主机名"
+
+    asyncio.run(run())
+

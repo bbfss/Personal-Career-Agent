@@ -8,10 +8,10 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   addDevice, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, pairingLink, parsePairing, platform,
-  refreshDirectory, retryDevice, revokeMember, setDeviceEnabled, setScope, useClient, useDeviceConn, useDevices, watchDevices,
+  refreshDirectory, renameEndpoint, retryDevice, revokeMember, setDeviceEnabled, setScope, useClient, useDeviceConn, useDevices, watchDevices,
   type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind, type SavedDevice,
 } from "../core";
-import type { CloudDevice, EnrollRequest } from "../core/cp-types";
+import type { CloudDevice, CloudEndpoint, EnrollRequest } from "../core/cp-types";
 import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Spinner, Switch, toast, useMedia } from "../ui";
 import { ApprovalModal, requestIcon } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, QRCode, Step, useEnrollState } from "../components/EnrollWait";
@@ -56,19 +56,239 @@ export function SettingsRow({ title, description, control, children }: {
   );
 }
 
-export function EnvironmentRow({ icon, label, subtitle, dimmed, children }: {
-  icon: ReactNode; label: string; subtitle: ReactNode; dimmed?: boolean; children?: ReactNode;
+export type StatusDot = "online" | "offline" | "connecting";
+
+const STATUS_DOT_META: Record<StatusDot, { cls: string; label: string }> = {
+  online: { cls: "bg-ok", label: "在线" },
+  offline: { cls: "bg-danger", label: "离线" },
+  connecting: { cls: "bg-warn", label: "连接中" },
+};
+
+function DeviceIconBadge({ icon, dot, dimmed }: { icon: ReactNode; dot?: StatusDot; dimmed?: boolean }) {
+  const meta = dot ? STATUS_DOT_META[dot] : null;
+  return (
+    <span className="relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sunken/80">
+      <span className={cx("text-muted [&>svg]:h-4 [&>svg]:w-4", dimmed && "opacity-60")}>{icon}</span>
+      {meta && (
+        <span
+          role="img"
+          aria-label={meta.label}
+          title={meta.label}
+          className={cx("absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-panel", meta.cls)}
+        />
+      )}
+    </span>
+  );
+}
+
+function statusDotOf(enabled: boolean, st?: DeviceStatus): StatusDot {
+  if (!enabled) return "offline";
+  switch (st?.phase) {
+    case "online":
+      return "online";
+    case "connecting":
+      return "connecting";
+    default:
+      return "offline";
+  }
+}
+
+export function EnvironmentRow({ icon, dot, label, subtitle, dimmed, children }: {
+  icon: ReactNode; dot?: StatusDot; label: ReactNode; subtitle: ReactNode; dimmed?: boolean; children?: ReactNode;
 }) {
   return (
     <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 px-3 py-2.5 sm:px-4">
-      {/* 只淡化身份信息，关闭的开关仍清晰可读 */}
-      <span className={cx("text-muted [&>svg]:h-4 [&>svg]:w-4", dimmed && "opacity-60")}>{icon}</span>
+      {/* 只淡化身份信息，关闭的开关与在线状态点仍清晰可读 */}
+      <DeviceIconBadge icon={icon} dot={dot} dimmed={dimmed} />
       <div className={cx("min-w-0", dimmed && "opacity-60")}>
-        <p className="truncate text-sm font-medium text-fg">{label}</p>
+        <div className="truncate text-sm font-medium text-fg">{label}</div>
         <div className="truncate text-2xs text-muted">{subtitle}</div>
       </div>
       <div className="flex shrink-0 items-center gap-1">{children}</div>
     </div>
+  );
+}
+
+/** 点击设备名直接行内修改；Enter/失焦保存（防中文输入法误提交与重复提交），Esc 取消，留空恢复自动名 */
+export function InlineEndpointName({
+  endpoint,
+  fallbackName,
+  canEdit,
+}: {
+  endpoint?: CloudEndpoint | null;
+  fallbackName: string;
+  canEdit: boolean;
+}) {
+  const displayName = endpoint?.name || fallbackName;
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(displayName);
+  const [busy, setBusy] = useState(false);
+  const composingRef = useRef(false);
+  const submittedRef = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  if (!endpoint || !canEdit) {
+    return <span className="truncate">{displayName}</span>;
+  }
+
+  const startEdit = () => {
+    setDraft(endpoint.custom_name ?? displayName);
+    submittedRef.current = false;
+    setEditing(true);
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    });
+  };
+
+  const commit = async () => {
+    if (submittedRef.current || busy) return;
+    submittedRef.current = true;
+    const next = draft.trim();
+    const currentComparable = endpoint.custom_name ?? endpoint.name;
+    if (next === currentComparable && (next !== "" || !endpoint.custom_name)) {
+      setEditing(false);
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await renameEndpoint(endpoint.key_fp, next, endpoint.name_rev);
+      setEditing(false);
+      toast(next ? `已重命名为 ${res.name}` : `已恢复默认名称 ${res.name}`, "ok");
+    } catch (e) {
+      submittedRef.current = false;
+      toast(accountError(e), "error");
+      void refreshDirectory().catch(() => {});
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <input
+        ref={inputRef}
+        type="text"
+        aria-label="修改设备名称"
+        className="input h-7 max-w-[240px] px-2 py-0 text-sm font-medium"
+        maxLength={40}
+        disabled={busy}
+        placeholder={endpoint.reported_name || "留空恢复默认名"}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onCompositionStart={() => { composingRef.current = true; }}
+        onCompositionEnd={() => { composingRef.current = false; }}
+        onBlur={() => { void commit(); }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            submittedRef.current = true;
+            setEditing(false);
+            return;
+          }
+          if (e.key === "Enter" && !composingRef.current && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            void commit();
+          }
+        }}
+      />
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      title="点击修改设备名"
+      onClick={startEdit}
+      className="inline-flex max-w-full cursor-text items-center truncate rounded px-0.5 text-left text-sm font-medium text-fg underline-offset-4 hover:bg-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+    >
+      <span className="truncate">{displayName}</span>
+    </button>
+  );
+}
+
+const ENDPOINT_STATUS_TEXT: Record<CloudEndpoint["status"], string> = {
+  online: "在线",
+  offline: "离线",
+  signed_out: "已退出登录",
+};
+
+/** 账号下全部接入设备与遥控端统一列表（支持点击名称改名与任意端一键踢出） */
+export function AccountEndpointsList({
+  endpoints,
+  selfKey,
+  canManageAll,
+}: {
+  endpoints: CloudEndpoint[];
+  selfKey: string | null;
+  canManageAll: boolean;
+}) {
+  const kick = async (ep: CloudEndpoint) => {
+    const roleHint = ep.role === "server" ? "\n它是客服服务端，移出后将停止对外服务。" : "";
+    if (!window.confirm(`把「${ep.name}」踢出账号？\n它将立即断开连接，需重新批准才能再连。${roleHint}`)) return;
+    try {
+      await revokeMember(ep.public_key);
+      toast(`已踢出 ${ep.name}`, "ok");
+    } catch (e) {
+      toast(accountError(e), "error");
+    }
+  };
+  if (!endpoints.length) return null;
+  return (
+    <>
+      {endpoints.map((ep) => {
+        const self = ep.public_key === selfKey;
+        const canEdit = self || canManageAll;
+        const plat = (ep.platform || "").toLowerCase();
+        const icon =
+          plat === "linux" ? (
+            <Server />
+          ) : /iphone|ipad|android|ios/i.test(ep.name + plat) ? (
+            <Smartphone />
+          ) : plat === "mac" ? (
+            <Laptop />
+          ) : (
+            <Monitor />
+          );
+        const roleLabel = ep.role === "server" ? "客服服务端" : "遥控端";
+        const statusText =
+          ep.status === "online" && ep.connections > 1
+            ? `在线 · ${ep.connections} 个连接`
+            : ENDPOINT_STATUS_TEXT[ep.status];
+        const parts = [
+          self ? "本机" : null,
+          roleLabel,
+          statusText,
+          ep.status !== "online" && ep.last_seen_at ? `${ago(ms(ep.last_seen_at))}在线` : null,
+          ep.scopes.includes("operate") ? "可操作" : "只读",
+        ].filter(Boolean);
+        return (
+          <EnvironmentRow
+            key={ep.key_fp}
+            icon={icon}
+            dot={ep.online ? "online" : "offline"}
+            label={<InlineEndpointName endpoint={ep} fallbackName={ep.name} canEdit={canEdit} />}
+            subtitle={parts.join(" · ")}
+          >
+            {ep.role === "server" && ep.device_id && (
+              <button
+                className="icon-btn h-7 w-7"
+                aria-label="查看会话"
+                title="查看会话"
+                onClick={() => viewConversations(self ? "local" : ep.device_id!)}
+              >
+                <MessagesSquare className="h-4 w-4" />
+              </button>
+            )}
+            {!self && canManageAll && (
+              <button className="text-action text-danger" onClick={() => void kick(ep)}>
+                踢出
+              </button>
+            )}
+          </EnvironmentRow>
+        );
+      })}
+    </>
   );
 }
 
@@ -486,7 +706,7 @@ function wireState(enabled: boolean, st?: DeviceStatus): WireState {
   }
 }
 
-interface MapRow { id: string; name: string; icon: ReactNode; wire: WireState; pill: string; sub: string; bad?: boolean; dashed?: boolean; dim?: boolean }
+interface MapRow { id: string; name: string; icon: ReactNode; wire: WireState; dot: StatusDot; pill: string; sub: string; bad?: boolean; dashed?: boolean; dim?: boolean }
 const NODE_W = 200, NODE_H = 52, COL_GAP = 168, ROW_GAP = 16, PAD = 24;
 
 function FleetMap({ client, rows, selected, onSelect }: {
@@ -531,10 +751,10 @@ function FleetMap({ client, rows, selected, onSelect }: {
         </div>
         {rows.map((r, i) => (
           <button key={r.id} type="button" onClick={() => onSelect(selected === r.id ? null : r.id)} aria-pressed={selected === r.id}
-            className={cx("absolute flex items-center gap-2.5 rounded-lg border bg-panel px-3 text-left shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-colors hover:bg-hover",
+            className={cx("absolute flex items-center gap-2.5 rounded-lg border bg-panel px-2.5 text-left shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-colors hover:bg-hover",
               selected === r.id ? "border-primary ring-2 ring-primary/20" : "border-line", r.dashed && "border-dashed")}
             style={{ left: NODE_W + COL_GAP, top: colY(i), width: NODE_W, height: NODE_H }}>
-            <span className={cx("text-muted [&>svg]:h-4 [&>svg]:w-4", r.dim && "opacity-60")}>{r.icon}</span>
+            <DeviceIconBadge icon={r.icon} dot={r.dot} dimmed={r.dim} />
             <span className={cx("min-w-0 flex-1", r.dim && "opacity-60")}>
               <span className="block truncate text-sm font-medium">{r.name}</span>
               <span className={cx("block truncate text-2xs", r.bad ? "text-danger" : r.wire === "trying" && r.pill === "待批准" ? "text-warn" : "text-muted")}>{r.sub}</span>
@@ -580,6 +800,9 @@ export default function Environments({ routeId }: { routeId?: string }) {
   useEffect(() => watchDevices(), []);
   const info = local.info;
   const cloudById = new Map(st.devices.map((d) => [d.device_id, d]));
+  const endpointByDevice = new Map(st.endpoints.filter((e) => e.device_id).map((e) => [e.device_id!, e]));
+  const localEndpoint = (info?.device_id && endpointByDevice.get(info.device_id)) || st.endpoints.find((e) => e.public_key === st.self);
+  const canManageAll = st.canApprove && st.member?.targets === "*";
   const others = devices.filter((d) => d.id !== info?.device_id);
   const statusOf = (d: SavedDevice) => statuses[d.id] ?? cloudStatus(cloudById.get(d.id));
   const anyRemote = others.some((d) => d.enabled);
@@ -587,9 +810,11 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const row = (d: SavedDevice) => {
     const status = statusOf(d);
     const cloud = cloudById.get(d.id);
+    const ep = endpointByDevice.get(d.id);
     const cloudOnly = !!cloud && !d.token;
     return (
-      <EnvironmentRow key={d.id} icon={deviceIcon(d)} label={d.name}
+      <EnvironmentRow key={d.id} icon={deviceIcon(d)} dot={statusDotOf(d.enabled, status)}
+        label={<InlineEndpointName endpoint={ep} fallbackName={d.name} canEdit={canManageAll || ep?.public_key === st.self} />}
         subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{deviceSubtitle(d, status)}</span>}
         dimmed={!d.enabled}>
         <DeviceActions id={d.id} enabled={d.enabled} status={status} />
@@ -601,27 +826,28 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const localStatus = statuses.local;
   const localErr = localStatus?.phase === "unauthorized" || localStatus?.phase === "mismatch";
   const localRow = controlOnly ? null : (
-    <EnvironmentRow icon={<Laptop />} label={local.name}
+    <EnvironmentRow icon={<Laptop />} dot={statusDotOf(true, localStatus)}
+      label={<InlineEndpointName endpoint={localEndpoint} fallbackName={local.name} canEdit={!!localEndpoint} />}
       subtitle={localErr
         ? <span className="text-danger">{PHASE_TEXT[localStatus.phase]}</span>
-        : info ? `本机 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
+        : info ? `本机 · 客服服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
       {(anyRemote || isTroubled(localStatus)) && <DeviceActions id="local" enabled status={localStatus} />}
     </EnvironmentRow>
   );
   const mapRows: MapRow[] = [
     ...(controlOnly ? [] : [{
-      id: "local", name: local.name, icon: <Laptop />, wire: "in-use" as WireState, pill: "本机",
+      id: "local", name: local.name, icon: <Laptop />, wire: wireState(true, localStatus), dot: statusDotOf(true, localStatus), pill: "本机",
       sub: localStatus?.phase === "online" ? "本机" : PHASE_TEXT[localStatus?.phase ?? "connecting"], bad: localErr,
       dashed: localStatus?.phase === "offline",
     }]),
     ...others.map((d): MapRow => {
       const s = statusOf(d);
       return {
-        id: d.id, name: d.name, icon: deviceIcon(d), wire: wireState(d.enabled, s), pill: routeText(d.url, s), dim: !d.enabled, dashed: s?.phase === "offline",
+        id: d.id, name: d.name, icon: deviceIcon(d), wire: wireState(d.enabled, s), dot: statusDotOf(d.enabled, s), pill: routeText(d.url, s), dim: !d.enabled, dashed: s?.phase === "offline",
         sub: !d.enabled ? PHASE_TEXT.disabled : s?.phase === "online" ? (s.latencyMs !== undefined ? `已连接 · ${s.latencyMs} ms` : "已连接") : PHASE_TEXT[s?.phase ?? "connecting"],
       };
     }),
-    ...pending.map((r): MapRow => ({ id: "req:" + r.id, name: r.name, icon: requestIcon(r), wire: "trying", pill: "待批准", sub: "待批准 · 点击处理", dashed: true })),
+    ...pending.map((r): MapRow => ({ id: "req:" + r.id, name: r.name, icon: requestIcon(r), wire: "trying", dot: "connecting", pill: "待批准", sub: "待批准 · 点击处理", dashed: true })),
   ];
   const selectedDevice = selected ? others.find((d) => d.id === selected) : undefined;
   const selectedRequest = selected?.startsWith("req:") ? pending.filter((r) => "req:" + r.id === selected) : [];
@@ -653,6 +879,11 @@ export default function Environments({ routeId }: { routeId?: string }) {
           </>
         )}
       </SettingsSection>
+      {st.account && st.endpoints.length > 0 && (
+        <SettingsSection title="账号下所有设备">
+          <AccountEndpointsList endpoints={st.endpoints} selfKey={st.self} canManageAll={canManageAll} />
+        </SettingsSection>
+      )}
       <AddEnvironmentModal open={adding} onClose={() => { setAdding(false); leaveRoute(); }} onLan={() => { setAdding(false); setLan(true); }} />
       <LanPairDialog open={lan} onClose={() => { setLan(false); leaveRoute(); }} localId={info?.device_id} localName={info?.name} />
     </Page>
@@ -661,13 +892,14 @@ export default function Environments({ routeId }: { routeId?: string }) {
 
 // ---------------------------------------------------------------- 共享与访问
 
-/** 信任组：同账号设备经批准后互联；待批准请求放在最上面 */
+/** 账号访问控制：登录同一账号即可控制账号下全部设备，不需要时随时踢出 */
 function FleetSection() {
   const st = useEnrollState();
+  const canManageAll = st.canApprove && st.member?.targets === "*";
   if (!st.account) {
     return (
-      <SettingsSection title="信任组">
-        <SettingsRow title="登录账号" description="同账号的设备批准后即可互联，无需配对码"
+      <SettingsSection title="账号访问">
+        <SettingsRow title="登录账号" description="登录同一账号即可控制全部客服服务端，无需逐台配对"
           control={<a className="btn-outline" href={href("account")}>登录</a>} />
       </SettingsSection>
     );
@@ -675,22 +907,25 @@ function FleetSection() {
   return (
     <>
       <EnrollWait />
-      <SettingsSection title="信任组" headerAction={<a className="text-action" href={href("account")}>管理<ChevronRight className="h-3.5 w-3.5" /></a>}>
-        <SettingsRow title={`${st.members.length} 台设备已加入`} description={st.account.contact_email ?? st.account.display_name} />
+      <SettingsSection title="已接入账号的设备" headerAction={<a className="text-action" href={href("account")}>安全设置<ChevronRight className="h-3.5 w-3.5" /></a>}>
+        <AccountEndpointsList endpoints={st.endpoints} selfKey={st.self} canManageAll={canManageAll} />
+        {st.endpoints.length === 0 && (
+          <SettingsRow title={`${st.members.length} 台设备已加入`} description={st.account.contact_email ?? st.account.display_name} />
+        )}
         <PendingRows requests={st.incoming} />
       </SettingsSection>
     </>
   );
 }
 
-function PairingPanel({ network, base, self, readOnly }: { network: NetworkAccess | null; base: string; self: string; readOnly: boolean }) {
+function PairingPanel({ network, base, readOnly }: { network: NetworkAccess; base: string; readOnly: boolean }) {
   const client = useClient();
   const [pairing, setPairing] = useState<PairingCode | null>(null);
   const [busy, setBusy] = useState(false);
   const countdown = useCountdown(pairing?.expires_at);
   const expired = countdown?.left === 0;
   // 配对链接用对方能访问到的地址：局域网地址优先，其次当前设备地址
-  const link = pairing ? pairingLink(network?.addresses[0] ?? base, pairing.code) : "";
+  const link = pairing ? pairingLink(network.addresses[0] ?? base, pairing.code) : "";
   const create = async () => {
     setBusy(true);
     try {
@@ -719,7 +954,6 @@ function PairingPanel({ network, base, self, readOnly }: { network: NetworkAcces
           <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted">{link}</code>
           <CopyButton text={link} />
         </div>
-        {network && !network.listening && <p className="text-2xs text-warn">局域网访问未开启，其他设备暂时连不上{self}。</p>}
         <button className="text-action" onClick={() => void create()} disabled={readOnly}><RefreshCw className="h-3.5 w-3.5" />重新生成</button>
       </div>
       <div className="w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start"><QRCode value={link} label="配对二维码" /></div>
@@ -795,7 +1029,9 @@ export function Sharing() {
           description={pendingRestart ? <span className="text-warn">重启服务后生效</span>
             : network?.listening ? network.addresses.join(" · ") || "已开启" : `允许同一网络的设备连接${self}`}
           control={<Switch checked={!!network?.lan} disabled={!network || readOnly} onChange={(v) => void toggleLan(v)} label="局域网访问" />} />
-        <PairingPanel network={network} base={base} self={self} readOnly={readOnly} />
+        {network?.lan && network.listening && (
+          <PairingPanel key={conn.key} network={network} base={base} readOnly={readOnly} />
+        )}
       </SettingsSection>
       <SettingsSection title="已授权的客户端">
         {sessions === null ? <SettingsRow title={<Spinner />} />

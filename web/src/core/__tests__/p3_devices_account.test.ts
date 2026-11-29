@@ -381,6 +381,7 @@ it("submits only a signed PIN tag for the browser's own request and a verified a
   installAccountMock((_method, path, data) => {
     if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
     if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/endpoints")) return { endpoints: [] };
     if (path.endsWith("/requests")) return { requests: [row] };
     if (path.includes("/log")) return { entries: [genesis], head_hash: head.hash, head_seq: 0 };
     return respond(data);
@@ -390,4 +391,100 @@ it("submits only a signed PIN tag for the browser's own request and a verified a
   row.approver_public_key = candidate.pub;
   await expect(submitEnrollPin("r", "012345")).rejects.toThrow("trusted enrollment");
   expect(respond).toHaveBeenCalledOnce();
+});
+
+it("updates directory device name in place without reconnecting and signs endpoint renames", async () => {
+  setPlatform({ ...original, origin: "https://serviceagent.bbfss.net" });
+  const { loadIdentity, hex, sha, json, verify, fingerprint } = await import("../tunnel/crypto");
+  const { signEntry } = await import("../tunnel/fleet");
+  const { renameEndpoint } = await import("../account");
+  const { DOMAIN_ENDPOINT_RENAME, jcsDumps } = await import("../cp-types");
+  const { getConn, mergeDirectory } = await import("../devices");
+  const account = "rename-acct",
+    owner = await loadIdentity(account),
+    ownerFp = await fingerprint(owner.pub);
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: account,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", label: "Mac · Chrome", platform: "web", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const head = { seq: 0, hash: hex(await sha(json(genesis))) };
+  const baseDev = {
+    device_id: "dev-vps",
+    kind: "device" as const,
+    name: "greencloud.vps.bbfss.net",
+    platform: "linux",
+    public_key: owner.pub,
+    endpoint_fp: ownerFp,
+    capabilities: [] as string[],
+    route_hints: [],
+    online: true,
+    last_seen_at: 100,
+  };
+  mergeDirectory([baseDev]);
+  const connBefore = getConn("dev-vps");
+  expect(connBefore?.name).toBe("greencloud.vps.bbfss.net");
+  const genBefore = connBefore?.generation;
+  // Pure name change must NOT destroy or bump generation on existing Connection
+  mergeDirectory([{ ...baseDev, name: "香港客服机" }]);
+  const connAfter = getConn("dev-vps");
+  expect(connAfter).toBe(connBefore);
+  expect(connAfter?.generation).toBe(genBefore);
+  expect(connAfter?.name).toBe("香港客服机");
+
+  let verifiedSig = false;
+  let endpoints = [
+    {
+      key_fp: ownerFp,
+      public_key: owner.pub,
+      device_id: "dev-vps",
+      role: "server" as const,
+      name: "香港客服机",
+      reported_name: "greencloud.vps.bbfss.net",
+      custom_name: "香港客服机",
+      name_rev: 1,
+      platform: "linux",
+      scopes: ["read", "operate"] as const,
+      targets: "*" as const,
+      online: true,
+      connections: 1,
+      status: "online" as const,
+      last_seen_at: 100,
+    },
+  ];
+  installAccountMock(async (method, path, data) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [{ ...baseDev, name: endpoints[0].name }] };
+    if (path.endsWith("/requests")) return { requests: [] };
+    if (path.includes("/log")) return { entries: [genesis], head_hash: head.hash, head_seq: 0 };
+    if (path.endsWith("/endpoints")) return { endpoints };
+    if (method === "PATCH" && path.endsWith(`/endpoints/${ownerFp}/name`)) {
+      const body = data as { custom_name: string; base_rev: number; signer: string; ts: number; sig: string };
+      const msg =
+        DOMAIN_ENDPOINT_RENAME +
+        jcsDumps({ account_id: account, base_rev: body.base_rev, custom_name: body.custom_name, fp: ownerFp, ts: body.ts });
+      await verify(owner.pub, body.sig, msg);
+      verifiedSig = true;
+      endpoints = [{ ...endpoints[0], name: body.custom_name, custom_name: body.custom_name, name_rev: 2 }];
+      return { ok: true, key_fp: ownerFp, custom_name: body.custom_name, name_rev: 2, name: body.custom_name };
+    }
+    throw new Error(`unexpected ${method} ${path}`);
+  });
+  await refreshDirectory();
+  const res = await renameEndpoint(ownerFp, "深圳主客服机", 1);
+  expect(verifiedSig).toBe(true);
+  expect(res.name).toBe("深圳主客服机");
+  expect(res.name_rev).toBe(2);
+  expect(getAccountState().endpoints[0]?.name).toBe("深圳主客服机");
+  expect(getConn("dev-vps")?.name).toBe("深圳主客服机");
 });

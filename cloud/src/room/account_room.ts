@@ -52,6 +52,9 @@ export class AccountRoom {
       this.room.evict(account, fp, device_id);
       return new Response(null, { status: 204 });
     }
+    if (path === "/online" && request.method === "GET") {
+      return Response.json(this.room.onlineSnapshot());
+    }
     if (path !== "/join" || request.method !== "GET") return new Response(null, { status: 404 });
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response(null, { status: 426 });
     const pair = new WebSocketPair();

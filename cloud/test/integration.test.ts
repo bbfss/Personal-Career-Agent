@@ -3,7 +3,8 @@ import vectors from '../../protocol/phase3/vectors.json'
 import mig01 from '../migrations/0001_init.sql?raw'
 import mig02 from '../migrations/0002_audit_columns.sql?raw'
 import mig03 from '../migrations/0003_enroll_location.sql?raw'
-const migration = mig01 + '\n' + mig02 + '\n' + mig03
+import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { MemoryRoomHub } from '../src/hub'

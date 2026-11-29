@@ -19,13 +19,17 @@ const head = async (c: Ctx, id: string) =>
 const conflict = async (c: Ctx, id: string) =>
   c.json({ detail: 'HEAD_CONFLICT', ...(await head(c, id)) }, 409)
 
-interface ActiveMember {
+export interface ActiveMember {
+  public_key: string
   scopes: ('read' | 'operate')[]
   targets: '*' | string[]
   device_id?: string | null
+  kind: 'device' | 'client'
+  label: string
+  platform: string
 }
 
-async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
+export async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
   const prior = await c
     .get('db')
     .rows<{ body_jcs: string; created_at: number }>(
@@ -43,9 +47,13 @@ async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
     if (prev.op === 'genesis' || prev.op === 'set-policy') requireApproval = prev.policy?.require_approval ?? true
     if ((prev.op === 'genesis' || prev.op === 'add') && prev.subject) {
       members.set(prev.subject.public_key, {
+        public_key: prev.subject.public_key,
         scopes: prev.scopes ?? ['read'],
         targets: prev.targets ?? '*',
         device_id: prev.subject.device_id ?? null,
+        kind: prev.subject.kind,
+        label: prev.subject.label ?? '',
+        platform: prev.subject.platform ?? 'unknown',
       })
     } else if (prev.op === 'remove' && prev.subject) {
       members.delete(prev.subject.public_key)

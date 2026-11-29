@@ -3,7 +3,8 @@ import vectors from '../../protocol/phase3/vectors.json'
 import mig01 from '../migrations/0001_init.sql?raw'
 import mig02 from '../migrations/0002_audit_columns.sql?raw'
 import mig03 from '../migrations/0003_enroll_location.sql?raw'
-const migration = mig01 + '\n' + mig02 + '\n' + mig03
+import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04
 import { CapturingMailer } from '../src/mailer'
 import { jcsDumps } from '../../web/src/core/cp-types'
 import { createControlPlaneApp, type Deps, type Bindings } from '../src'
@@ -1021,4 +1022,123 @@ it('does not revoke on 409 remove conflict, ignores forged remove device_id, blo
     requests: { id: string; auto_eligible: boolean }[]
   }>()
   expect(listAfter.requests.find((r) => r.id === preReq.id)?.auto_eligible).toBe(false)
+})
+
+it('serves unified /api/cp/endpoints with live room online state, protects custom_name on reconnect, and enforces signed CAS rename', async () => {
+  const { MemoryRoomHub } = await import('../src/hub')
+  const { DOMAIN_ENDPOINT_RENAME, DOMAIN_ENDPOINT_REPORT } = await import('../../web/src/core/cp-types')
+  const hub = new MemoryRoomHub()
+  const f = await fixture({ roomHub: hub })
+  const importSeed = (seedHex: string) =>
+    crypto.subtle.importKey(
+      'pkcs8',
+      Uint8Array.from([
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ...seedHex.match(/../g)!.map((h) => parseInt(h, 16)),
+      ]),
+      'Ed25519',
+      false,
+      ['sign'],
+    )
+  const approverPriv = await importSeed(vectors.identities.approver.ed25519_seed_hex)
+  const initPriv = await importSeed(vectors.identities.initiator.ed25519_seed_hex)
+  const signMsg = async (priv: CryptoKey, msg: string) =>
+    base64(new Uint8Array(await crypto.subtle.sign('Ed25519', priv, utf8(msg))))
+
+  // Seed genesis (device) + add (client)
+  expect((await f.call('fleet/log', v.genesis_entry)).status).toBe(200)
+  const addClientBody = {
+    v: 1,
+    account_id: account,
+    seq: 1,
+    prev_hash: v.genesis_hash,
+    op: 'add',
+    subject: {
+      public_key: vectors.identities.initiator.ed25519_pub_b64,
+      kind: 'client',
+      label: 'iPhone · Safari',
+      platform: 'web',
+    },
+    scopes: ['read', 'operate'],
+    targets: '*',
+    ts: f.now,
+    signer: vectors.identities.approver.ed25519_pub_b64,
+  }
+  const addClientEntry = {
+    ...addClientBody,
+    sig: await signMsg(approverPriv, 'pca-fleet-v1:' + jcsDumps(addClientBody)),
+  }
+  expect((await f.call('fleet/log', addClientEntry)).status).toBe(200)
+
+  const approverFp = vectors.identities.approver.fp_hex
+  const initFp = vectors.identities.initiator.fp_hex
+
+  // Connect 2 client tabs sharing initFp to MemoryRoomHub
+  const dummySock = () => ({ send() {}, close() {} })
+  const tab1 = hub.connect(
+    { account_id: account, fp: '1'.repeat(32), key_fp: initFp, kind: 'client', device_id: null, route_hints: [] },
+    dummySock(),
+  )
+  const tab2 = hub.connect(
+    { account_id: account, fp: '2'.repeat(32), key_fp: initFp, kind: 'client', device_id: null, route_hints: [] },
+    dummySock(),
+  )
+
+  // List unified endpoints -> client shows online with 2 connections, server shows offline
+  const initial = await (await f.call('endpoints')).json<{ endpoints: { key_fp: string; name: string; role: string; online: boolean; connections: number; name_rev: number }[] }>()
+  const clientEp = initial.endpoints.find((e) => e.key_fp === initFp)
+  const serverEp = initial.endpoints.find((e) => e.key_fp === approverFp)
+  expect(clientEp).toMatchObject({ role: 'remote', online: true, connections: 2 })
+  expect(serverEp).toMatchObject({ role: 'server', online: false, connections: 0 })
+
+  // Approver (full member) renames client via signed PATCH /api/cp/endpoints/:fp/name
+  const renamePayload = { account_id: account, base_rev: 0, custom_name: '老板的手机', fp: initFp, ts: f.now }
+  const renameSig = await signMsg(approverPriv, DOMAIN_ENDPOINT_RENAME + jcsDumps(renamePayload))
+  const renamed = await f.call(
+    `endpoints/${initFp}/name`,
+    { custom_name: '老板的手机', base_rev: 0, signer: vectors.identities.approver.ed25519_pub_b64, ts: f.now, sig: renameSig },
+    'PATCH',
+  )
+  expect(renamed.status).toBe(200)
+  expect(await renamed.json()).toMatchObject({ name: '老板的手机', name_rev: 1 })
+
+  // Stale base_rev returns 409 NAME_CONFLICT
+  const conflictPayload = { account_id: account, base_rev: 0, custom_name: '冲突名', fp: initFp, ts: f.now }
+  const conflictSig = await signMsg(approverPriv, DOMAIN_ENDPOINT_RENAME + jcsDumps(conflictPayload))
+  const conflictRes = await f.call(
+    `endpoints/${initFp}/name`,
+    { custom_name: '冲突名', base_rev: 0, signer: vectors.identities.approver.ed25519_pub_b64, ts: f.now, sig: conflictSig },
+    'PATCH',
+  )
+  expect(conflictRes.status).toBe(409)
+
+  // Client reports its auto OS name -> MUST NOT overwrite custom_name!
+  const reportPayload = { account_id: account, fp: initFp, platform: 'web', reported_name: 'iPhone · Safari', ts: f.now }
+  const reportSig = await signMsg(initPriv, DOMAIN_ENDPOINT_REPORT + jcsDumps(reportPayload))
+  const reportRes = await f.call(
+    `endpoints/${initFp}/report`,
+    { public_key: vectors.identities.initiator.ed25519_pub_b64, reported_name: 'iPhone · Safari', platform: 'web', ts: f.now, sig: reportSig },
+    'PUT',
+  )
+  expect(reportRes.status).toBe(200)
+  const afterReport = await (await f.call('endpoints')).json<{ endpoints: { key_fp: string; name: string; reported_name: string; custom_name: string }[] }>()
+  expect(afterReport.endpoints.find((e) => e.key_fp === initFp)).toMatchObject({
+    name: '老板的手机',
+    custom_name: '老板的手机',
+    reported_name: 'iPhone · Safari',
+  })
+
+  // Clearing custom_name (empty string) restores automatic reported_name
+  const clearPayload = { account_id: account, base_rev: 1, custom_name: '', fp: initFp, ts: f.now }
+  const clearSig = await signMsg(initPriv, DOMAIN_ENDPOINT_RENAME + jcsDumps(clearPayload))
+  const cleared = await f.call(
+    `endpoints/${initFp}/name`,
+    { custom_name: '', base_rev: 1, signer: vectors.identities.initiator.ed25519_pub_b64, ts: f.now, sig: clearSig },
+    'PATCH',
+  )
+  expect(cleared.status).toBe(200)
+  expect(await cleared.json()).toMatchObject({ name: 'iPhone · Safari', custom_name: null, name_rev: 2 })
+
+  tab1.close()
+  tab2.close()
 })

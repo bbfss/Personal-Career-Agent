@@ -254,6 +254,7 @@ export function mergeDirectory(next: CloudDevice[], trustChanged = false) {
   const old = new Map(directory.map((d) => [d.device_id, d]));
   const fresh = new Map(next.map((d) => [d.device_id, d]));
   directory = next;
+  let metaUpdated = false;
   for (const id of changedIds) {
     const previous = old.get(id),
       current = fresh.get(id);
@@ -264,17 +265,42 @@ export function mergeDirectory(next: CloudDevice[], trustChanged = false) {
       previous.public_key === current.public_key &&
       previous.endpoint_fp === current.endpoint_fp &&
       previous.kind === current.kind &&
-      previous.name === current.name &&
       previous.platform === current.platform
-    )
+    ) {
+      if (previous.name !== current.name) {
+        const target =
+          id === registry.get("local")?.info?.device_id ? registry.get("local") : registry.get(id);
+        if (target) {
+          target.setDirectoryName(current.name);
+          metaUpdated = true;
+        }
+      }
       continue;
+    }
     const conn = registry.get(id);
     if (conn && !conn.isLocal) {
       conn.destroy();
       registry.delete(id);
     }
   }
+  const localDevId = registry.get("local")?.info?.device_id;
+  if (localDevId) {
+    const localRow = fresh.get(localDevId);
+    if (localRow && registry.get("local")?.setDirectoryName(localRow.name)) metaUpdated = true;
+  }
   reconcile();
+  if (metaUpdated) changed();
+}
+
+export function syncEndpointNames(endpoints: { device_id?: string | null; name: string }[]) {
+  let updated = false;
+  const localDevId = registry.get("local")?.info?.device_id;
+  for (const ep of endpoints) {
+    if (!ep.device_id || !ep.name) continue;
+    const target = ep.device_id === localDevId ? registry.get("local") : registry.get(ep.device_id);
+    if (target?.setDirectoryName(ep.name)) updated = true;
+  }
+  if (updated) changed();
 }
 let running = false, hostProbed = false;
 let nextGeneration = 0;
@@ -313,6 +339,7 @@ class Connection implements DeviceConn {
   private stream?: { close(): void } | null;
   private ticket?: { media: string; expires_at: number };
   private route?: DeviceRoute;
+  private directoryName?: string;
   scopes: DeviceScope[];
   constructor(readonly key: DeviceKey, private saved?: SavedDevice) {
     this.scopes = this.storedScopes() ?? (this.isLocal && !this.token ? defaultScopes : []);
@@ -339,7 +366,14 @@ class Connection implements DeviceConn {
     return !!route && !route.url.startsWith("pca://") && !!this.proxyRoute(route);
   }
   get token() { if(this.proxyRoute(this.route))return null; return this.saved ? this.saved.token : read<Record<string, string>>(SELF_KEY, {})[this.base] ?? null; }
-  get name() { return this.info?.name || this.saved?.name || "本机"; }
+  setDirectoryName(name?: string | null): boolean {
+    const clean = name?.trim() || undefined;
+    if (this.directoryName === clean) return false;
+    this.directoryName = clean;
+    if (this.saved && clean) this.saved = { ...this.saved, name: clean };
+    return true;
+  }
+  get name() { return this.directoryName || this.info?.name || this.saved?.name || "本机"; }
   get platform() { return this.info?.platform ?? this.saved?.platform ?? null; }
   private storedScopes(): DeviceScope[] | undefined {
     return this.saved ? this.saved.scopes : read<Record<string, DeviceScope[]>>("device-self-scopes.v1", {})[localBase()];

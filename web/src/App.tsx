@@ -214,7 +214,7 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     // 网页控制端没有本机后端：只汇总账号下的远端设备
     const online = enabled.filter((c) => c.status.phase === "online").length;
     text = restarting.length ? "正在更新" : enabled.length ? `${online}/${enabled.length} 台在线` : "未连接设备";
-    dot = restarting.length ? "bg-primary" : online ? "bg-ok" : "bg-faint";
+    dot = restarting.length ? "bg-primary" : online ? "bg-ok" : enabled.length ? "bg-danger" : "bg-faint";
   } else if (restarting.length && !enabled.some((c) => isBad(c) && !restarting.includes(c))) {
     text = "正在更新";
     dot = "bg-primary";
@@ -222,7 +222,7 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     const phase = host.status.phase;
     const err = phase === "unauthorized" || phase === "mismatch";
     text = phase === "online" ? `在线 · ${Math.max(1, enabled.length)} 台设备` : phase === "connecting" ? "连接中" : err ? "异常" : "离线";
-    dot = phase === "online" ? "bg-ok" : err ? "bg-danger" : "bg-faint";
+    dot = phase === "online" ? "bg-ok" : phase === "connecting" ? "bg-warn" : "bg-danger";
   } else {
     const bad = enabled.filter((c) => isBad(c) && !restarting.includes(c));
     if (bad.length) {
@@ -230,7 +230,7 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
       dot = "bg-danger";
     } else if (enabled.some((c) => c.status.phase === "connecting")) {
       text = `连接中 · ${enabled.length} 台设备`;
-      dot = "bg-faint";
+      dot = "bg-warn";
     } else {
       text = `在线 · ${enabled.length} 台设备`;
       dot = "bg-ok";

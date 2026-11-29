@@ -1074,7 +1074,8 @@ function ChannelsView({ routeId }: { routeId?: string }) {
   const [addDriver, setAddDriver] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const current = accounts?.find((a) => a.id === routeId);
+  const externalAccounts = accounts?.filter((a) => !a.builtin);
+  const current = externalAccounts?.find((a) => a.id === routeId);
   if (current) {
     const driver = drivers?.find((d) => d.id === current.driver);
     return <ChannelAccountDetail key={current.id} account={current} driver={driver} reload={reload} />;
@@ -1084,7 +1085,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
   const creatableDrivers = externalDrivers.filter((d) => d.implemented);
   const pendingDrivers = externalDrivers.filter((d) => !d.implemented);
   const keyword = q.trim().toLowerCase();
-  const filteredAccounts = accounts?.filter((a) => {
+  const filteredAccounts = externalAccounts?.filter((a) => {
     if (!keyword) return true;
     return [a.name, a.id, a.driver_name, a.channel_type, a.login_state.account_label ?? ""].join(" ").toLowerCase().includes(keyword);
   });
@@ -1134,7 +1135,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
             <span className="min-w-0 flex-1">{error}</span>
             <button type="button" className="btn-outline" onClick={reload}>重试</button>
           </div>
-        ) : !filteredAccounts || !accounts ? (
+        ) : !filteredAccounts || !externalAccounts ? (
           <Spinner />
         ) : routeId ? (
           <Empty title="未找到渠道账号">
@@ -1142,13 +1143,14 @@ function ChannelsView({ routeId }: { routeId?: string }) {
           </Empty>
         ) : (
           <div className="flex flex-col gap-10">
+            {externalAccounts.length > 0 && (
             <section aria-labelledby="channel-accounts">
               <div className="channel-section-head">
                 <h2 id="channel-accounts">
                   已接入账号
-                  <span className="channel-count">{accounts.length}</span>
+                  <span className="channel-count">{externalAccounts.length}</span>
                 </h2>
-                {accounts.length > 2 && (
+                {externalAccounts.length > 2 && (
                   <label className="relative block w-full sm:w-60">
                     <Search className="search-icon" />
                     <input
@@ -1177,16 +1179,14 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                       <li key={acc.id} className={cx("channel-card", !acc.enabled && "channel-card-off")}>
                         <div className="channel-card-edge">
                           <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={36} muted={!acc.enabled} />
-                          {acc.builtin ? <span className="text-2xs text-muted">内置</span> : (
-                            <div className="channel-card-control">
-                              <Switch
-                                label={`启用 ${acc.name}`}
-                                checked={acc.enabled}
-                                disabled={readOnly || busy}
-                                onChange={(on) => runQuick(acc, on ? "enable" : "disable")}
-                              />
-                            </div>
-                          )}
+                          <div className="channel-card-control">
+                            <Switch
+                              label={`启用 ${acc.name}`}
+                              checked={acc.enabled}
+                              disabled={readOnly || busy}
+                              onChange={(on) => runQuick(acc, on ? "enable" : "disable")}
+                            />
+                          </div>
                         </div>
                         <div className="min-w-0">
                           <a className="channel-card-link" href={href("channels", acc.id, device)} title={acc.name}>
@@ -1200,18 +1200,16 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                         </div>
                         <div className="channel-card-edge">
                           <ChannelStatusBadge status={acc.status} />
-                          {!acc.builtin && (
-                            <button
-                              type="button"
-                              className="icon-btn channel-card-control -my-1 h-8 w-8"
-                              disabled={readOnly || busy || !acc.enabled}
-                              aria-label={`重连 ${acc.name}`}
-                              title="重连"
-                              onClick={() => runQuick(acc, "reconnect")}
-                            >
-                              <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="icon-btn channel-card-control -my-1 h-8 w-8"
+                            disabled={readOnly || busy || !acc.enabled}
+                            aria-label={`重连 ${acc.name}`}
+                            title="重连"
+                            onClick={() => runQuick(acc, "reconnect")}
+                          >
+                            <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
+                          </button>
                         </div>
                       </li>
                     );
@@ -1219,6 +1217,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                 </ul>
               )}
             </section>
+            )}
 
             {externalDrivers.length > 0 && (
               <section aria-labelledby="channel-drivers">
