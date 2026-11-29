@@ -488,3 +488,85 @@ it("updates directory device name in place without reconnecting and signs endpoi
   expect(getAccountState().endpoints[0]?.name).toBe("深圳主客服机");
   expect(getConn("dev-vps")?.name).toBe("深圳主客服机");
 });
+
+it("stops AccountRoom reconnect on 4003 eviction and signs LAN guest revocation", async () => {
+  setPlatform({ ...original, origin: "https://serviceagent.bbfss.net" });
+  const { AccountRoom } = await import("../tunnel/room");
+  const { loadIdentity, hex, sha, json, verify } = await import("../tunnel/crypto");
+  const { signEntry } = await import("../tunnel/fleet");
+  const { revokeLanGuest } = await import("../account");
+  const { DOMAIN_LAN_GUEST_REVOKE, jcsDumps } = await import("../cp-types");
+
+  // 1. AccountRoom MUST stop reconnecting on close code 4003 and dispatch "evicted"
+  let created = 0;
+  let lastWs: { onopen?: () => void; onclose?: (e: { code: number; reason: string }) => void; close: () => void } | null = null;
+  class FakeWebSocket {
+    readyState = 1;
+    binaryType = "arraybuffer";
+    onopen?: () => void;
+    onerror?: () => void;
+    onclose?: (e: { code: number; reason: string }) => void;
+    onmessage?: (e: { data: unknown }) => void;
+    constructor() {
+      created++;
+      lastWs = this;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send() {}
+    close() {}
+  }
+  vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+  const ticketFn = vi.fn(async () => ({ ticket: "t", room_url: "wss://example.org/room" }));
+  const r = new AccountRoom("a".repeat(32), ticketFn, "https://example.org");
+  let evictedCode = 0;
+  r.addEventListener("evicted", (e) => {
+    evictedCode = (e as CustomEvent).detail.code;
+  });
+  await r.connect();
+  expect(created).toBe(1);
+  lastWs!.onclose?.({ code: 4003, reason: "revoked" });
+  expect(evictedCode).toBe(4003);
+  await expect(r.connect()).rejects.toThrow("Room closed");
+  expect(ticketFn).toHaveBeenCalledOnce();
+
+  // 2. revokeLanGuest signs DOMAIN_LAN_GUEST_REVOKE with full-member key
+  const account = "lan-kick-acct";
+  const owner = await loadIdentity(account);
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: account,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", label: "Mac · Chrome", platform: "web", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const head = { seq: 0, hash: hex(await sha(json(genesis))) };
+  let verifiedRevoke = false;
+  installAccountMock(async (method, path, data) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/requests")) return { requests: [] };
+    if (path.includes("/log")) return { entries: [genesis], head_hash: head.hash, head_seq: 0 };
+    if (path.endsWith("/endpoints")) return { endpoints: [] };
+    if (method === "POST" && path.endsWith("/lan-guests/dev-a/sid-9/revoke")) {
+      const b = data as { signer: string; ts: number; sig: string };
+      const msg =
+        DOMAIN_LAN_GUEST_REVOKE +
+        jcsDumps({ account_id: account, host_device_id: "dev-a", session_id: "sid-9", ts: b.ts });
+      await verify(owner.pub, b.sig, msg);
+      verifiedRevoke = true;
+      return { ok: true };
+    }
+    throw new Error(`unexpected ${method} ${path}`);
+  });
+  await refreshDirectory();
+  await revokeLanGuest("dev-a", "sid-9");
+  expect(verifiedRevoke).toBe(true);
+});

@@ -896,3 +896,169 @@ def test_fleet_endpoints_and_signed_inline_rename(tmp_path, monkeypatch):
 
     asyncio.run(run())
 
+
+def test_verified_removal_proof_stops_channels_and_lan_guest_proxy_with_global_kick(tmp_path, monkeypatch):
+    import hashlib
+    from unittest.mock import MagicMock
+    from fastapi import HTTPException
+
+    async def run():
+        async with pair(tmp_path, monkeypatch) as (host, vps, loopback_http, prefix):
+            # 1. Upgraded temporary LAN guest (read-only) paired onto host sees account devices and proxies read requests to VPS
+            pairing = (await loopback_http.post("/api/auth/pairings", json={"scopes": ["read"], "expires_in_seconds": 3600})).json()
+            exchanged = (
+                await loopback_http.post(
+                    "/api/auth/pair",
+                    json={"code": pairing["code"], "client_label": "财务室离线平板"},
+                )
+            ).json()
+            guest_sid = exchanged["session_id"]
+            guest_headers = {"Authorization": f"Bearer {exchanged['token']}"}
+
+            # Simulate non-loopback LAN client
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=host.app, client=("192.168.31.88", 52000)),
+                base_url="http://192.168.31.10:8787",
+            ) as lan_http:
+                # Seed host cached directory & endpoints so even offline LAN guest gets full account view
+                host.cached_directory = [
+                    {
+                        "device_id": vps.access.device_id,
+                        "public_key": vps.access.public_key,
+                        "endpoint_fp": fingerprint(vps.access.public_key),
+                        "kind": "device",
+                        "name": "香港VPS",
+                        "platform": "linux",
+                        "capabilities": [],
+                        "route_hints": [],
+                        "online": True,
+                        "last_seen_at": 100,
+                    }
+                ]
+                host.cached_endpoints = [
+                    {
+                        "key_fp": fingerprint(vps.access.public_key),
+                        "public_key": vps.access.public_key,
+                        "device_id": vps.access.device_id,
+                        "kind": "device",
+                        "role": "server",
+                        "name": "香港VPS",
+                        "reported_name": "香港VPS",
+                        "custom_name": None,
+                        "name_rev": 0,
+                        "platform": "linux",
+                        "scopes": ["read", "operate"],
+                        "targets": "*",
+                        "online": True,
+                        "connections": 1,
+                        "status": "online",
+                        "last_seen_at": 100,
+                    }
+                ]
+                # Even if cloud API fails temporarily, LAN guest gets host's cached account-wide view
+                async def fail_api(*_a, **_kw):
+                    raise HTTPException(503, "offline")
+
+                monkeypatch.setattr(host, "api", fail_api)
+                dir_res = await lan_http.get("/api/fleet/directory", headers=guest_headers)
+                assert dir_res.status_code == 200
+                assert dir_res.json()["devices"][0]["name"] == "香港VPS"
+
+                ep_res = await lan_http.get("/api/fleet/endpoints", headers=guest_headers)
+                assert ep_res.status_code == 200
+                assert ep_res.json()["endpoints"][0]["name"] == "香港VPS"
+
+                # LAN guest can read VPS conversations via host's E2EE tunnel
+                conv_res = await lan_http.get(
+                    prefix + "/api/conversations",
+                    headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                )
+                assert conv_res.status_code == 200
+
+                # Read-only LAN guest is blocked from mutating VPS (403) and blocked from management routes (403)
+                assert (
+                    await lan_http.post(
+                        prefix + "/api/contacts",
+                        json={"name": "nope"},
+                        headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                    )
+                ).status_code == 403
+                assert (
+                    await lan_http.get(
+                        prefix + "/api/account/status",
+                        headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                    )
+                ).status_code == 403
+
+                # Remote kick via AccountRoom fleet.lan_guest_revoked immediately revokes LAN guest
+                await host.message(
+                    json.dumps(
+                        {
+                            "type": "fleet.lan_guest_revoked",
+                            "host_device_id": host.access.device_id,
+                            "session_id": guest_sid,
+                        }
+                    )
+                )
+                assert (
+                    await lan_http.get(
+                        prefix + "/api/conversations",
+                        headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                    )
+                ).status_code == 401
+
+            # 2. Verified removal proof stops external channels; plain errors / false proof NEVER stop channels
+            stop_spy = MagicMock(return_value=1)
+            monkeypatch.setattr(vps.state.channels, "stop_external_channels", stop_spy)
+            vps.cloud["access_token"] = "tok-vps"
+            vps.cloud["refresh_token"] = "ref-vps"
+
+            # Case A: Cloud returns 500 -> MUST NOT stop channels or clear tokens
+            vps.http = httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _req: httpx.Response(500, json={"error": "boom"}))
+            )
+            assert await vps.check_removal_and_self_stop() is False
+            stop_spy.assert_not_called()
+            assert vps.cloud.get("access_token") == "tok-vps"
+
+            # Case B: Cloud returns { removed: false } -> MUST NOT stop channels
+            vps.http = httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"removed": False}))
+            )
+            assert await vps.check_removal_and_self_stop() is False
+            stop_spy.assert_not_called()
+
+            # Case C: Cloud returns genuine signed remove entry -> verifies Ed25519 + hash chain, stops external channels!
+            remove_entry = host.entry("remove", vps.subject, [])
+            rem_hash = hashlib.sha256(p.jcs_bytes(remove_entry)).hexdigest()
+
+            def proof_handler(req: httpx.Request):
+                body = json.loads(req.content)
+                msg = p.DOMAIN_REMOVAL_PROOF + p.jcs_bytes(
+                    {
+                        "account_id": body["account_id"],
+                        "public_key": body["public_key"],
+                        "since_seq": body["since_seq"],
+                        "ts": body["ts"],
+                    }
+                )
+                Ed25519PublicKey.from_public_bytes(p.b64d(body["public_key"])).verify(p.b64d(body["sig"]), msg)
+                return httpx.Response(
+                    200,
+                    json={
+                        "removed": True,
+                        "head_seq": remove_entry["seq"],
+                        "head_hash": rem_hash,
+                        "entries": [{"seq": remove_entry["seq"], "entry": remove_entry}],
+                    },
+                )
+
+            vps.http = httpx.AsyncClient(transport=httpx.MockTransport(proof_handler))
+            assert await vps.check_removal_and_self_stop() is True
+            stop_spy.assert_called_once()
+            assert vps.cloud.get("revoked") is True
+            assert "access_token" not in vps.cloud
+            assert all(m["public_key"] != vps.access.public_key for m in vps.fleet.members())
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+

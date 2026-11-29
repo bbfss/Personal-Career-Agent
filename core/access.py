@@ -36,8 +36,9 @@ router = APIRouter()
 
 
 class Pairing(BaseModel):
-    # 默认配对即授予可操作权限；只读仅在显式指定时使用。
+    # 默认配对即授予可操作权限；只读仅在显式指定时使用。可选设置临时会话有效期（秒）。
     scopes: list[Scope] = Field(default_factory=lambda: ["operate"], min_length=1)
+    expires_in_seconds: int | None = Field(default=None, ge=60, le=30 * 86400)
 
 
 class Exchange(BaseModel):
@@ -157,9 +158,16 @@ class DeviceAccess:
         with self.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), "
                        "device_id TEXT NOT NULL, private_key BLOB NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS pairings (hash TEXT PRIMARY KEY, level TEXT, expires REAL)")
+            db.execute("CREATE TABLE IF NOT EXISTS pairings (hash TEXT PRIMARY KEY, level TEXT, expires REAL, session_ttl REAL)")
             db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, hash TEXT UNIQUE, "
-                       "label TEXT, level TEXT, created REAL, used REAL)")
+                       "label TEXT, level TEXT, created REAL, used REAL, expires REAL)")
+            for tbl, col, ddl in (
+                ("pairings", "session_ttl", "REAL"),
+                ("sessions", "expires", "REAL"),
+            ):
+                cols = {r[1] for r in db.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                if col not in cols:
+                    db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}")
             db.execute("CREATE TABLE IF NOT EXISTS tickets (hash TEXT PRIMARY KEY, expires REAL, "
                        "session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE)")
             row = db.execute("SELECT device_id, private_key FROM identity").fetchone()
@@ -195,7 +203,8 @@ class DeviceAccess:
                 return row[0]
             sid = str(uuid.uuid4())
             stored_label = clean_label or "未命名设备"
-            db.execute("INSERT INTO sessions VALUES (?,NULL,?,?,?,?)", (sid, stored_label, level, now, now))
+            db.execute("INSERT INTO sessions(id, hash, label, level, created, used, expires) VALUES (?,NULL,?,?,?,?,NULL)",
+                       (sid, stored_label, level, now, now))
             db.execute("INSERT INTO tunnel_sessions VALUES (?,?)", (public_key, sid))
             return sid
 
@@ -238,14 +247,17 @@ class DeviceAccess:
         level = "operate" if "operate" in body.scopes else "read"
         with self.transaction() as db:
             db.execute("DELETE FROM pairings WHERE expires <= ?", (now,))
-            db.execute("INSERT INTO pairings VALUES (?,?,?)", (digest(code), level, now + 600))
+            db.execute(
+                "INSERT INTO pairings(hash, level, expires, session_ttl) VALUES (?,?,?,?)",
+                (digest(code), level, now + 600, body.expires_in_seconds),
+            )
         return {"code": code, "scopes": scopes(level), "expires_at": now + 600}
 
     def exchange(self, body: Exchange):
         with self.transaction() as db:
             now = time()
             hashed = digest(body.code.strip().upper())
-            row = db.execute("SELECT level FROM pairings WHERE hash=? AND expires>?", (hashed, now)).fetchone()
+            row = db.execute("SELECT level, session_ttl FROM pairings WHERE hash=? AND expires>?", (hashed, now)).fetchone()
             if row is None:
                 raise unauthorized()
             granted = scopes(row["level"])
@@ -254,9 +266,12 @@ class DeviceAccess:
                 raise HTTPException(403, "超出配对码权限")
             level = "operate" if "operate" in requested else "read"
             token, session_id = secrets.token_urlsafe(32), str(uuid.uuid4())
+            session_expires = (now + float(row["session_ttl"])) if row["session_ttl"] else None
             db.execute("DELETE FROM pairings WHERE hash=?", (hashed,))
-            db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?)",
-                       (session_id, digest(token), body.client_label, level, now, now))
+            db.execute(
+                "INSERT INTO sessions(id, hash, label, level, created, used, expires) VALUES (?,?,?,?,?,?,?)",
+                (session_id, digest(token), sanitize_device_name(body.client_label) or body.client_label, level, now, now, session_expires),
+            )
         return {"session_id": session_id, "token": token, "scopes": scopes(level)}
 
     def authenticate(self, credential: str, *, ticket=False):
@@ -272,8 +287,8 @@ class DeviceAccess:
                 lookup, value = "id", row["session_id"]
             else:
                 lookup, value = "hash", digest(credential)
-            row = db.execute(f"SELECT id, level FROM sessions WHERE {lookup}=? AND used>?",
-                             (value, now - SESSION_TTL)).fetchone()
+            row = db.execute(f"SELECT id, level FROM sessions WHERE {lookup}=? AND used>? AND (expires IS NULL OR expires>?)",
+                             (value, now - SESSION_TTL, now)).fetchone()
             if row is None:
                 raise unauthorized()
             db.execute("UPDATE sessions SET used=? WHERE id=?", (now, row["id"]))
@@ -282,16 +297,18 @@ class DeviceAccess:
     def touch_session(self, session_id: str) -> bool:
         with self.transaction() as db:
             now = time()
-            return bool(db.execute("UPDATE sessions SET used=? WHERE id=? AND used>?",
-                                   (now, session_id, now - SESSION_TTL)).rowcount)
+            return bool(db.execute("UPDATE sessions SET used=? WHERE id=? AND used>? AND (expires IS NULL OR expires>?)",
+                                   (now, session_id, now - SESSION_TTL, now)).rowcount)
 
     def issue_ticket(self, session_id: str):
         ticket = secrets.token_urlsafe(32)
         with self.transaction() as db:
             now = time()
             db.execute("DELETE FROM tickets WHERE expires <= ?", (now,))
-            inserted = db.execute("INSERT INTO tickets SELECT ?, ?, id FROM sessions WHERE id=? AND used>?",
-                                  (digest(ticket), now + 60, session_id, now - SESSION_TTL))
+            inserted = db.execute(
+                "INSERT INTO tickets SELECT ?, ?, id FROM sessions WHERE id=? AND used>? AND (expires IS NULL OR expires>?)",
+                (digest(ticket), now + 60, session_id, now - SESSION_TTL, now),
+            )
             if not inserted.rowcount:
                 raise unauthorized()
         return {"ticket": ticket, "expires_at": now + 60}
@@ -306,26 +323,69 @@ class DeviceAccess:
     def authenticate_media(self, media: str):
         session_id, _, rest = media.partition(".")
         expires, _, sig = rest.partition(".")
+        now = time()
         good = hmac.new(self._media_key, f"{session_id}.{expires}".encode(), hashlib.sha256).hexdigest()[:32]
-        if not (expires.isdigit() and int(expires) > time() and hmac.compare_digest(sig, good)):
+        if not (expires.isdigit() and int(expires) > now and hmac.compare_digest(sig, good)):
             raise unauthorized()
         with self.transaction(write=False) as db:
-            row = db.execute("SELECT id FROM sessions WHERE id=? AND used>?", (session_id, time() - SESSION_TTL)).fetchone()
+            row = db.execute(
+                "SELECT id FROM sessions WHERE id=? AND used>? AND (expires IS NULL OR expires>?)",
+                (session_id, now - SESSION_TTL, now),
+            ).fetchone()
         if row is None:
             raise unauthorized()  # 会话被吊销或过期，媒体票据随之失效
         return session_id, "read"
 
     def sessions(self):
+        now = time()
         with self.transaction(write=False) as db:
-            rows = db.execute("SELECT id, label, level, created, used FROM sessions WHERE used>? ORDER BY created",
-                              (time() - SESSION_TTL,))
+            rows = db.execute(
+                "SELECT id, label, level, created, used FROM sessions WHERE used>? AND (expires IS NULL OR expires>?) ORDER BY created",
+                (now - SESSION_TTL, now),
+            )
             return [{"id": r["id"], "client_label": r["label"], "scopes": scopes(r["level"]),
                      "created_at": r["created"], "last_used_at": r["used"]} for r in rows]
+
+    def lan_guest_sessions(self) -> list[dict]:
+        """返回活跃的临时局域网配对会话（不含云端/直连隧道会话），用于上报云端与跨端一键踢出。"""
+        now = time()
+        with self.transaction(write=False) as db:
+            rows = db.execute(
+                "SELECT s.id, s.label, s.level, s.used, s.expires "
+                "FROM sessions s LEFT JOIN tunnel_sessions ts ON ts.sid = s.id "
+                "WHERE ts.sid IS NULL AND s.hash IS NOT NULL AND s.used > ? AND (s.expires IS NULL OR s.expires > ?) "
+                "ORDER BY s.created",
+                (now - SESSION_TTL, now),
+            ).fetchall()
+            return [
+                {
+                    "session_id": r["id"],
+                    "label": sanitize_device_name(r["label"]) or "临时局域网设备",
+                    "scopes": scopes(r["level"]),
+                    "expires_at": int(r["expires"]) if r["expires"] is not None else None,
+                    "last_seen_at": int(r["used"]),
+                }
+                for r in rows
+            ]
+
+    def is_lan_guest_session(self, session_id: str) -> bool:
+        now = time()
+        with self.transaction(write=False) as db:
+            row = db.execute(
+                "SELECT 1 FROM sessions s LEFT JOIN tunnel_sessions ts ON ts.sid = s.id "
+                "WHERE s.id=? AND ts.sid IS NULL AND s.hash IS NOT NULL AND s.used > ? AND (s.expires IS NULL OR s.expires > ?)",
+                (session_id, now - SESSION_TTL, now),
+            ).fetchone()
+            return row is not None
 
     def revoke(self, session_id: str):
         with self.transaction() as db:
             if not db.execute("DELETE FROM sessions WHERE id=?", (session_id,)).rowcount:
                 raise HTTPException(404, "会话不存在")
+
+    def revoke_if_exists(self, session_id: str) -> bool:
+        with self.transaction() as db:
+            return bool(db.execute("DELETE FROM sessions WHERE id=?", (session_id,)).rowcount)
 
 
 def direct_loopback(request: Request) -> bool:
@@ -387,13 +447,45 @@ def authorize(request: Request):
         request.state.session_id, request.state.level = ctx.session_id, ctx.level
         return
     if path.startswith("/api/peers/"):
-        if "authorization" in request.headers or not getattr(request.state, "trusted_origin", False):
+        if not getattr(request.state, "trusted_origin", False):
             raise HTTPException(403, "Local proxy only")
-        if not direct_loopback(request):
-            raise unauthorized()
-        if any(t != path.split("/")[3] for t in targets):
+        parts = path.split("/")
+        peer_dev = parts[3] if len(parts) > 3 else ""
+        sub_path = "/" + "/".join(parts[4:]) if len(parts) > 4 else "/"
+        if any(t != peer_dev for t in targets):
             raise HTTPException(421, "目标设备身份不匹配")
-        request.state.session_id, request.state.level = None, "operate"
+        if direct_loopback(request) and "authorization" not in request.headers and "ticket" not in request.query_params and "media" not in request.query_params:
+            request.state.session_id, request.state.level = None, "operate"
+            return
+        # 升级版临时局域网配对：仅允许已鉴权且活跃的局域网临时会话在所授 scope 内通过宿主代理访问同账号设备
+        sid = level = None
+        if method == "GET" and sub_path == "/api/events" and "ticket" in request.query_params:
+            try:
+                sid, level = access.authenticate(request.query_params["ticket"], ticket=True)
+            except HTTPException:
+                raise HTTPException(403, "Local proxy only") if direct_loopback(request) else unauthorized()
+        elif method == "GET" and "media" in request.query_params and is_media_path(sub_path):
+            try:
+                sid, level = access.authenticate_media(request.query_params["media"])
+            except HTTPException:
+                raise HTTPException(403, "Local proxy only") if direct_loopback(request) else unauthorized()
+        elif "authorization" in request.headers:
+            scheme, _, token = request.headers.get("authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not token:
+                raise HTTPException(403, "Local proxy only") if direct_loopback(request) else unauthorized()
+            try:
+                sid, level = access.authenticate(token)
+            except HTTPException:
+                raise HTTPException(403, "Local proxy only") if direct_loopback(request) else unauthorized()
+        else:
+            raise unauthorized()
+        if not sid or not access.is_lan_guest_session(sid):
+            raise HTTPException(403, "Local proxy only")
+        if tunnel_forbidden(sub_path):
+            raise HTTPException(403, "Local management route")
+        if method not in {"GET", "HEAD"} and level != "operate":
+            raise HTTPException(403, "需要 operate 权限")
+        request.state.session_id, request.state.level = sid, level
         return
     if method == "GET" and path == "/api/account/callback":
         if not direct_loopback(request):
@@ -425,7 +517,8 @@ def authorize(request: Request):
     request.state.session_id = sid
     request.state.level = level
     mutating = method not in {"GET", "HEAD"} or path == OAUTH_CALLBACK
-    if path.startswith(("/api/account/", "/api/fleet/")) and level != "operate":
+    lan_readonly_fleet = method == "GET" and path in {"/api/fleet/directory", "/api/fleet/endpoints"}
+    if path.startswith(("/api/account/", "/api/fleet/")) and level != "operate" and not lan_readonly_fleet:
         raise HTTPException(403, "需要 operate 权限")
     if mutating and not ticket_route and level != "operate":
         raise HTTPException(403, "需要 operate 权限")
@@ -504,7 +597,11 @@ def create_pairing(request: Request, body: Pairing | None = None):
 
 @router.post("/api/auth/pair")
 def exchange(body: Exchange, request: Request):
-    return request.app.state.pca.access.exchange(body)
+    res = request.app.state.pca.access.exchange(body)
+    connector = getattr(request.app.state.pca, "connector", None)
+    if connector is not None:
+        connector.schedule_lan_guest_sync()
+    return res
 
 
 @router.post("/api/auth/ticket")
@@ -530,3 +627,6 @@ def sessions(request: Request):
 @router.delete("/api/auth/sessions/{session_id}", status_code=204)
 def revoke(session_id: str, request: Request):
     request.app.state.pca.access.revoke(session_id)
+    connector = getattr(request.app.state.pca, "connector", None)
+    if connector is not None:
+        connector.schedule_lan_guest_sync()

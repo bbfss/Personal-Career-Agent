@@ -900,6 +900,21 @@ class ChannelManager:
             for aid in list(self._adapters):
                 self._stop_account_unlocked(aid)
 
+    def stop_external_channels(self) -> int:
+        """停止全部非内置外部渠道适配器（用于账号移除证明核验后的自动停服）。"""
+        stopped = 0
+        with self._lock:
+            for aid in list(self._adapters):
+                acct = self._accounts.get(aid)
+                if acct and acct.get("builtin"):
+                    continue
+                self._stop_account_unlocked(aid)
+                if acct is not None:
+                    self._states[aid] = LoginState(status="disabled", error="设备已移出账号，已停止对外渠道")
+                    self._notify(aid)
+                stopped += 1
+        return stopped
+
     # ---- 查询 ----
 
     def drivers(self) -> list[dict[str, Any]]:

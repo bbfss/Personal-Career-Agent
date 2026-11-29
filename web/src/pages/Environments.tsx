@@ -8,7 +8,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   addDevice, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, pairingLink, parsePairing, platform,
-  refreshDirectory, renameEndpoint, retryDevice, revokeMember, setDeviceEnabled, setScope, useClient, useDeviceConn, useDevices, watchDevices,
+  refreshDirectory, renameEndpoint, retryDevice, revokeLanGuest, revokeMember, setDeviceEnabled, setScope, useClient, useDeviceConn, useDevices, watchDevices,
   type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind, type SavedDevice,
 } from "../core";
 import type { CloudDevice, CloudEndpoint, EnrollRequest } from "../core/cp-types";
@@ -228,8 +228,24 @@ export function AccountEndpointsList({
   canManageAll: boolean;
 }) {
   const kick = async (ep: CloudEndpoint) => {
-    const roleHint = ep.role === "server" ? "\n它是客服服务端，移出后将停止对外服务。" : "";
-    if (!window.confirm(`把「${ep.name}」踢出账号？\n它将立即断开连接，需重新批准才能再连。${roleHint}`)) return;
+    if (ep.role === "lan_guest" && ep.host_device_id && ep.session_id) {
+      if (!window.confirm(`踢出临时局域网设备「${ep.name}」？\n它会立即断开连接，无法继续查看或操作账号设备。`)) return;
+      try {
+        await revokeLanGuest(ep.host_device_id, ep.session_id);
+        toast(`已踢出 ${ep.name}`, "ok");
+      } catch (e) {
+        toast(accountError(e), "error");
+      }
+      return;
+    }
+    const roleHint = ep.role === "server" ? "\n它是客服服务端，移出后将自动停止对外回复。" : "";
+    const identityLine = `平台：${ep.platform || "unknown"} · 指纹：${ep.key_fp.slice(0, 8)}`;
+    if (
+      !window.confirm(
+        `把「${ep.name}」踢出账号？\n${identityLine}\n它将立即断开连接，需重新批准才能再连。${roleHint}`,
+      )
+    )
+      return;
     try {
       await revokeMember(ep.public_key);
       toast(`已踢出 ${ep.name}`, "ok");
@@ -241,20 +257,26 @@ export function AccountEndpointsList({
   return (
     <>
       {endpoints.map((ep) => {
-        const self = ep.public_key === selfKey;
-        const canEdit = self || canManageAll;
+        const isLanGuest = ep.role === "lan_guest" || ep.temporary === true;
+        const self = !isLanGuest && ep.public_key === selfKey;
+        const canEdit = !isLanGuest && (self || canManageAll);
         const plat = (ep.platform || "").toLowerCase();
-        const icon =
-          plat === "linux" ? (
-            <Server />
-          ) : /iphone|ipad|android|ios/i.test(ep.name + plat) ? (
-            <Smartphone />
-          ) : plat === "mac" ? (
-            <Laptop />
-          ) : (
-            <Monitor />
-          );
-        const roleLabel = ep.role === "server" ? "客服服务端" : "遥控端";
+        const icon = isLanGuest ? (
+          <Wifi />
+        ) : plat === "linux" ? (
+          <Server />
+        ) : /iphone|ipad|android|ios/i.test(ep.name + plat) ? (
+          <Smartphone />
+        ) : plat === "mac" ? (
+          <Laptop />
+        ) : (
+          <Monitor />
+        );
+        const roleLabel = isLanGuest
+          ? `经由 ${ep.host_name || "局域网主机"}`
+          : ep.role === "server"
+            ? "客服服务端"
+            : "遥控端";
         const statusText =
           ep.status === "online" && ep.connections > 1
             ? `在线 · ${ep.connections} 个连接`
@@ -271,7 +293,16 @@ export function AccountEndpointsList({
             key={ep.key_fp}
             icon={icon}
             dot={ep.online ? "online" : "offline"}
-            label={<InlineEndpointName endpoint={ep} fallbackName={ep.name} canEdit={canEdit} />}
+            label={
+              <span className="inline-flex max-w-full items-center gap-1.5">
+                <InlineEndpointName endpoint={ep} fallbackName={ep.name} canEdit={canEdit} />
+                {isLanGuest && (
+                  <span className="shrink-0 rounded bg-warn-soft px-1.5 py-px text-[10px] font-medium text-warn">
+                    临时
+                  </span>
+                )}
+              </span>
+            }
             subtitle={parts.join(" · ")}
           >
             {ep.role === "server" && ep.device_id && (
@@ -883,7 +914,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
           </>
         )}
       </SettingsSection>
-      {st.account && st.endpoints.length > 0 && (
+      {st.endpoints.length > 0 && (
         <SettingsSection title="账号下所有设备">
           <AccountEndpointsList endpoints={st.endpoints} selfKey={st.self} canManageAll={canManageAll} />
         </SettingsSection>
@@ -924,6 +955,7 @@ function FleetSection() {
 
 function PairingPanel({ network, base, readOnly }: { network: NetworkAccess; base: string; readOnly: boolean }) {
   const client = useClient();
+  const [scope, setScope] = useState<"operate" | "read">("operate");
   const [pairing, setPairing] = useState<PairingCode | null>(null);
   const [busy, setBusy] = useState(false);
   const countdown = useCountdown(pairing?.expires_at);
@@ -933,7 +965,7 @@ function PairingPanel({ network, base, readOnly }: { network: NetworkAccess; bas
   const create = async () => {
     setBusy(true);
     try {
-      setPairing(await client.createPairing());
+      setPairing(await client.createPairing([scope]));
     } catch (e) {
       toast(errText(e), "error");
     } finally {
@@ -942,15 +974,24 @@ function PairingPanel({ network, base, readOnly }: { network: NetworkAccess; bas
   };
   if (!pairing || expired) {
     return (
-      <SettingsRow title="配对链接" description={expired ? "配对链接已过期" : "生成一次性链接，10 分钟内有效，只能用一次"}
-        control={<button className="btn-outline" onClick={() => void create()} disabled={busy || readOnly}>{busy ? <Spinner /> : <Link2 className="h-4 w-4" />}创建配对链接</button>} />
+      <SettingsRow title="临时配对链接" description={expired ? "配对链接已过期" : "免密码扫码连入局域网，可随时在任意端踢出"}
+        control={<>
+          <div className="seg" role="group" aria-label="临时访客权限">
+            {(["operate", "read"] as const).map((s) => (
+              <button key={s} type="button" className={cx("seg-item", scope === s && "seg-on")} aria-pressed={scope === s} onClick={() => setScope(s)}>
+                {s === "operate" ? "可操作" : "只读"}
+              </button>
+            ))}
+          </div>
+          <button className="btn-outline" onClick={() => void create()} disabled={busy || readOnly}>{busy ? <Spinner /> : <Link2 className="h-4 w-4" />}创建配对链接</button>
+        </>} />
     );
   }
   return (
     <div className="flex flex-col gap-4 px-3 py-3 sm:flex-row sm:items-start sm:justify-between sm:px-4">
       <div className="min-w-0 flex-1 space-y-3">
         <div>
-          <p className="text-sm font-medium text-fg">配对链接</p>
+          <p className="text-sm font-medium text-fg">临时配对链接</p>
           <p className="text-2xs text-muted">扫码或复制链接到另一台设备 · {countdown?.text} 后失效</p>
         </div>
         <div className="font-mono text-lg tracking-[0.15em] text-fg">{pairing.code}</div>
@@ -966,6 +1007,7 @@ function PairingPanel({ network, base, readOnly }: { network: NetworkAccess; bas
 }
 
 export function Sharing() {
+  const st = useEnrollState();
   const conn = useDeviceConn();
   const client = useClient();
   const phase = conn?.status.phase;
@@ -980,9 +1022,9 @@ export function Sharing() {
     setNetwork(null);
     setSessions(null);
     client.network().then(setNetwork, () => setNetwork(null));
-    void loadSessions();
+    if (!st.account) void loadSessions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, online, generation]);
+  }, [client, online, generation, !!st.account]);
   const toggleLan = async (lan: boolean) => {
     try {
       setNetwork(await client.setNetwork(lan));
@@ -1011,7 +1053,7 @@ export function Sharing() {
       <Page title="共享与访问">
         <FleetSection />
         {!(isControlOnly() && conn?.isLocal) && (
-          <SettingsSection title="无账号局域网配对" headerAction={header}>
+          <SettingsSection title="临时局域网配对" headerAction={header}>
             {phase === "connecting"
               ? <SettingsRow title={<Spinner />} />
               : <SettingsRow title={conn ? `${conn.name} 未连接` : "未找到该设备"} description={phase ? PHASE_TEXT[phase] : undefined}
@@ -1027,7 +1069,7 @@ export function Sharing() {
   return (
     <Page title="共享与访问">
       <FleetSection />
-      <SettingsSection title="无账号局域网配对" headerAction={header}>
+      <SettingsSection title="临时局域网配对" headerAction={header}>
         <SettingsRow title={info?.name ?? conn.name} description={info ? `设备 ID ${info.device_id}` : undefined} />
         <SettingsRow title="局域网访问"
           description={pendingRestart ? <span className="text-warn">重启服务后生效</span>
@@ -1037,16 +1079,18 @@ export function Sharing() {
           <PairingPanel key={conn.key} network={network} base={base} readOnly={readOnly} />
         )}
       </SettingsSection>
-      <SettingsSection title="已授权的客户端">
-        {sessions === null ? <SettingsRow title={<Spinner />} />
-          : sessions.length === 0 ? <SettingsRow title={`还没有其他设备连接${self}`} />
-          : sessions.map((s) => (
-            <EnvironmentRow key={s.id} icon={<Monitor />} label={s.client_label}
-              subtitle={`${s.scopes.includes("operate") ? "可操作" : "只读"} · ${ago(s.last_used_at * 1000)}使用`}>
-              <button className="text-action text-danger" disabled={readOnly} onClick={() => void revoke(s)}>撤销</button>
-            </EnvironmentRow>
-          ))}
-      </SettingsSection>
+      {!st.account && (
+        <SettingsSection title="已配对的局域网设备">
+          {sessions === null ? <SettingsRow title={<Spinner />} />
+            : sessions.length === 0 ? <SettingsRow title={`还没有其他设备连接${self}`} />
+            : sessions.map((s) => (
+              <EnvironmentRow key={s.id} icon={<Wifi />} dot="online" label={s.client_label}
+                subtitle={`${s.scopes.includes("operate") ? "可操作" : "只读"} · ${ago(s.last_used_at * 1000)}使用`}>
+                <button className="text-action text-danger" disabled={readOnly} onClick={() => void revoke(s)}>踢出</button>
+              </EnvironmentRow>
+            ))}
+        </SettingsSection>
+      )}
     </Page>
   );
 }

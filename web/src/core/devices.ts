@@ -365,7 +365,13 @@ class Connection implements DeviceConn {
     const route = this.route ?? (this.saved && routesOf(this.saved)[0]);
     return !!route && !route.url.startsWith("pca://") && !!this.proxyRoute(route);
   }
-  get token() { if(this.proxyRoute(this.route))return null; return this.saved ? this.saved.token : read<Record<string, string>>(SELF_KEY, {})[this.base] ?? null; }
+  get token() {
+    if (this.proxyRoute(this.route)) {
+      if (this.route?.url.startsWith("pca://")) return null;
+      return read<Record<string, string>>(SELF_KEY, {})[localBase()] ?? null;
+    }
+    return this.saved ? this.saved.token : read<Record<string, string>>(SELF_KEY, {})[this.base] ?? null;
+  }
   setDirectoryName(name?: string | null): boolean {
     const clean = name?.trim() || undefined;
     if (this.directoryName === clean) return false;

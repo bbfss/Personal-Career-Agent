@@ -4,7 +4,8 @@ import mig01 from '../migrations/0001_init.sql?raw'
 import mig02 from '../migrations/0002_audit_columns.sql?raw'
 import mig03 from '../migrations/0003_enroll_location.sql?raw'
 import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
-const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04
+import mig05 from '../migrations/0005_stage3_kick_and_lan_guests.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05
 import { CapturingMailer } from '../src/mailer'
 import { jcsDumps } from '../../web/src/core/cp-types'
 import { createControlPlaneApp, type Deps, type Bindings } from '../src'
@@ -1182,4 +1183,228 @@ it('serves unified /api/cp/endpoints with live room online state, protects custo
 
   tab1.close()
   tab2.close()
+})
+
+it('enforces full-member removal guards, atomic device hiding, signed removal-proof, and temporary LAN guest sync/revoke', async () => {
+  const { MemoryRoomHub } = await import('../src/hub')
+  const {
+    DOMAIN_LAN_GUEST_REVOKE,
+    DOMAIN_LAN_GUEST_SYNC,
+    DOMAIN_REMOVAL_PROOF,
+    DOMAIN_SESSION_REVOKE,
+  } = await import('../../web/src/core/cp-types')
+  const hub = new MemoryRoomHub()
+  const f = await fixture({ roomHub: hub })
+  const importSeed = (seedHex: string) =>
+    crypto.subtle.importKey(
+      'pkcs8',
+      Uint8Array.from([
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ...seedHex.match(/../g)!.map((h) => parseInt(h, 16)),
+      ]),
+      'Ed25519',
+      false,
+      ['sign'],
+    )
+  const approverPriv = await importSeed(vectors.identities.approver.ed25519_seed_hex)
+  const initPriv = await importSeed(vectors.identities.initiator.ed25519_seed_hex)
+  const signMsg = async (priv: CryptoKey, msg: string) =>
+    base64(new Uint8Array(await crypto.subtle.sign('Ed25519', priv, utf8(msg))))
+  const signFleet = async (priv: CryptoKey, body: Record<string, unknown>) => ({
+    ...body,
+    sig: await signMsg(priv, 'pca-fleet-v1:' + jcsDumps(body)),
+  })
+
+  // 1. Genesis only -> cannot remove the last full member (409 LAST_FULL_MEMBER)
+  expect((await f.call('fleet/log', v.genesis_entry)).status).toBe(200)
+  const removeLast = await signFleet(approverPriv, {
+    v: 1,
+    account_id: account,
+    seq: 1,
+    prev_hash: v.genesis_hash,
+    op: 'remove',
+    subject: v.genesis_entry.subject,
+    ts: f.now,
+    signer: vectors.identities.approver.ed25519_pub_b64,
+  })
+  expect((await f.call('fleet/log', removeLast)).status).toBe(409)
+
+  // 2. Register initiator device (using its own session) & add as restricted member (targets != '*')
+  await f.db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES('sid-init',?,'h-init','desktop','branch',?,?,?,?)",
+    account,
+    f.now,
+    f.now + 900,
+    f.now,
+    f.now,
+  )
+  const jwkOwner = await crypto.subtle.exportKey('jwk', f.key.privateKey)
+  const initTok = await sign(jwkOwner, account, 'sid-init', f.now)
+  const devId = v.add_entry.subject.device_id!
+  const regMsg = `pca-register-v1:${account}:${devId}:${f.now}`
+  expect(
+    (
+      await f.call(
+        `devices/${devId}`,
+        {
+          kind: 'device',
+          name: '分支客服机',
+          platform: 'linux',
+          ts: f.now,
+          public_key: vectors.identities.initiator.ed25519_pub_b64,
+          sig: await signMsg(initPriv, regMsg),
+        },
+        'PUT',
+        initTok,
+      )
+    ).status,
+  ).toBe(200)
+  const addRestricted = await signFleet(approverPriv, {
+    v: 1,
+    account_id: account,
+    seq: 1,
+    prev_hash: v.genesis_hash,
+    op: 'add',
+    subject: v.add_entry.subject,
+    scopes: ['read', 'operate'],
+    targets: [devId],
+    ts: f.now,
+    signer: vectors.identities.approver.ed25519_pub_b64,
+  })
+  const h1 = await (await f.call('fleet/log', addRestricted)).json<{ head_hash: string }>()
+
+  // Restricted member CANNOT remove approver (403 UNAUTHORIZED_SIGNER)
+  const restrictedRemove = await signFleet(initPriv, {
+    v: 1,
+    account_id: account,
+    seq: 2,
+    prev_hash: h1.head_hash,
+    op: 'remove',
+    subject: v.genesis_entry.subject,
+    ts: f.now,
+    signer: vectors.identities.initiator.ed25519_pub_b64,
+  })
+  expect((await f.call('fleet/log', restrictedRemove)).status).toBe(403)
+
+  // 3. Host syncs a temporary LAN guest -> visible in /api/cp/endpoints -> full member kicks it
+  const hostDevId = v.genesis_entry.subject.device_id!
+  const guests = [
+    { session_id: 'lan-sid-1', label: '财务室平板', scopes: ['read'], expires_at: f.now + 3600, last_seen_at: f.now },
+  ]
+  const guestsHash = await hash(jcsDumps(guests))
+  const syncSig = await signMsg(
+    approverPriv,
+    DOMAIN_LAN_GUEST_SYNC + jcsDumps({ account_id: account, device_id: hostDevId, guests_hash: guestsHash, ts: f.now }),
+  )
+  const syncRes = await f.call(
+    'lan-guests',
+    {
+      device_id: hostDevId,
+      public_key: vectors.identities.approver.ed25519_pub_b64,
+      guests,
+      ts: f.now,
+      sig: syncSig,
+    },
+    'PUT',
+  )
+  expect(syncRes.status).toBe(200)
+  expect(await syncRes.json()).toEqual({ ok: true, revoked_session_ids: [] })
+
+  const epsBefore = await (await f.call('endpoints')).json<{ endpoints: { role: string; temporary?: boolean; session_id?: string; name: string }[] }>()
+  expect(epsBefore.endpoints.find((e) => e.session_id === 'lan-sid-1')).toMatchObject({
+    role: 'lan_guest',
+    temporary: true,
+    name: '财务室平板',
+  })
+
+  // Full member revokes the LAN guest
+  const revokeGuestSig = await signMsg(
+    approverPriv,
+    DOMAIN_LAN_GUEST_REVOKE +
+      jcsDumps({ account_id: account, host_device_id: hostDevId, session_id: 'lan-sid-1', ts: f.now }),
+  )
+  const revokeGuestRes = await f.call(
+    `lan-guests/${hostDevId}/lan-sid-1/revoke`,
+    { signer: vectors.identities.approver.ed25519_pub_b64, ts: f.now, sig: revokeGuestSig },
+    'POST',
+  )
+  expect(revokeGuestRes.status).toBe(200)
+  const epsAfter = await (await f.call('endpoints')).json<{ endpoints: { session_id?: string }[] }>()
+  expect(epsAfter.endpoints.find((e) => e.session_id === 'lan-sid-1')).toBeUndefined()
+
+  // Next host sync receives revoked_session_ids so host deletes the local session even if WS push missed
+  const syncRes2 = await f.call(
+    'lan-guests',
+    {
+      device_id: hostDevId,
+      public_key: vectors.identities.approver.ed25519_pub_b64,
+      guests,
+      ts: f.now,
+      sig: syncSig,
+    },
+    'PUT',
+  )
+  expect(await syncRes2.json()).toEqual({ ok: true, revoked_session_ids: ['lan-sid-1'] })
+
+  // 4. Full member removes initiator -> devices row atomically hidden AND unauthenticated removal-proof works!
+  const removeInit = await signFleet(approverPriv, {
+    v: 1,
+    account_id: account,
+    seq: 2,
+    prev_hash: h1.head_hash,
+    op: 'remove',
+    subject: v.add_entry.subject,
+    ts: f.now,
+    signer: vectors.identities.approver.ed25519_pub_b64,
+  })
+  expect((await f.call('fleet/log', removeInit)).status).toBe(200)
+  const devsAfterRemove = await (await f.call('devices')).json<{ devices: { device_id: string }[] }>()
+  expect(devsAfterRemove.devices.find((d) => d.device_id === devId)).toBeUndefined()
+
+  // Unauthenticated POST /api/cp/fleet/removal-proof with initiator's Ed25519 signature returns verified remove entry
+  const rpPayload = {
+    account_id: account,
+    public_key: vectors.identities.initiator.ed25519_pub_b64,
+    since_seq: 1,
+    ts: f.now,
+  }
+  const rpSig = await signMsg(initPriv, DOMAIN_REMOVAL_PROOF + jcsDumps(rpPayload))
+  const rpRes = await f.call('fleet/removal-proof', { ...rpPayload, sig: rpSig }, 'POST', '')
+  expect(rpRes.status).toBe(200)
+  const rpBody = await rpRes.json<{ removed: boolean; head_seq: number; entries: { seq: number; entry: { op: string } }[] }>()
+  expect(rpBody.removed).toBe(true)
+  expect(rpBody.head_seq).toBe(2)
+  expect(rpBody.entries).toHaveLength(1)
+  expect(rpBody.entries[0].entry.op).toBe('remove')
+
+  // Active member gets { removed: false }
+  const activePayload = {
+    account_id: account,
+    public_key: vectors.identities.approver.ed25519_pub_b64,
+    since_seq: 0,
+    ts: f.now,
+  }
+  const activeSig = await signMsg(approverPriv, DOMAIN_REMOVAL_PROOF + jcsDumps(activePayload))
+  const activeRp = await f.call('fleet/removal-proof', { ...activePayload, sig: activeSig }, 'POST', '')
+  expect(await activeRp.json()).toEqual({ removed: false })
+
+  // 5. Signed DELETE /api/cp/sessions/:id revokes unjoined session
+  await f.db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES('sid-unjoined',?,'h-u','web','Stranger',?,?,?,?)",
+    account,
+    f.now,
+    f.now + 900,
+    f.now,
+    f.now,
+  )
+  const delSig = await signMsg(
+    approverPriv,
+    DOMAIN_SESSION_REVOKE + jcsDumps({ account_id: account, session_id: 'sid-unjoined', ts: f.now }),
+  )
+  const delRes = await f.call(
+    'sessions/sid-unjoined',
+    { signer: vectors.identities.approver.ed25519_pub_b64, ts: f.now, sig: delSig },
+    'DELETE',
+  )
+  expect(delRes.status).toBe(200)
 })

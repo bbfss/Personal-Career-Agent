@@ -4,6 +4,7 @@ import {
   DOMAIN_DENY,
   DOMAIN_ENDPOINT_RENAME,
   DOMAIN_ENDPOINT_REPORT,
+  DOMAIN_LAN_GUEST_REVOKE,
   DOMAIN_REJECT_PIN,
   jcsDumps,
   type CloudAccount,
@@ -42,6 +43,7 @@ export interface AccountMember {
 }
 export interface AccountState {
   session: SessionStatus;
+  revoked: boolean;
   desktopDownloadUrl: string | null;
   requireApproval: boolean;
   pinRejected?: { requestId: string; attemptsLeft: number; seq: number } | null;
@@ -57,6 +59,7 @@ export interface AccountState {
 }
 const empty: AccountState = {
   session: "unknown",
+  revoked: false,
   desktopDownloadUrl: null,
   requireApproval: true,
   pinRejected: null,
@@ -120,11 +123,15 @@ function endpoint(path: string) {
 }
 async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   if (mock) return (await mock(method, path, body)) as T;
+  const hostTok = desktop() && !runtime.desktopBase ? getHostConn().token : null;
+  const reqHeaders: Record<string, string> = {};
+  if (body !== undefined) reqHeaders["content-type"] = "application/json";
+  if (hostTok) reqHeaders.authorization = "Bearer " + hostTok;
   const res = await fetch(endpoint(path), {
     method,
     credentials: "include",
     redirect: "error",
-    headers: body === undefined ? {} : { "content-type": "application/json" },
+    headers: reqHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => null);
@@ -321,12 +328,18 @@ async function installTunnel(account: string) {
     for (const type of [
       "fleet.updated",
       "fleet.endpoint_updated",
+      "fleet.lan_guest_revoked",
       "fleet.enroll_response",
       "fleet.enroll_request",
       "fleet.enroll_challenge",
       "fleet.enroll_resolved",
     ])
       room.addEventListener(type, refresh);
+    room.addEventListener("evicted", () => {
+      if (state.account?.id !== account) return;
+      clearSession();
+      patch({ session: "unauthorized", revoked: true, error: "此设备已被移出账号" });
+    });
     room.addEventListener("fleet.enroll_resolved", (event) => {
       const {request_id, reason} = (event as CustomEvent).detail;
       if (reason === "TOO_MANY_ATTEMPTS") recordPinRejected(request_id, 0);
@@ -378,8 +391,30 @@ export async function refreshDirectory() {
   const epoch = ++revision;
   try {
     if (desktop()) {
+      const hostTok = !runtime.desktopBase ? getHostConn().token : null;
+      if (hostTok) {
+        // 升级版临时局域网访客：通过宿主节点代理同步全账号设备目录与实时在线状态（即使本机断外网也能看到所有设备）
+        const [devicesRes, endpointsRes] = await Promise.all([
+          api<{ devices: CloudDevice[] }>("GET", "/api/fleet/directory").catch(() => null),
+          api<{ endpoints: CloudEndpoint[] }>("GET", "/api/fleet/endpoints").catch(() => null),
+        ]);
+        if (epoch !== revision) return state;
+        const devs = devicesRes?.devices ?? [];
+        const eps = endpointsRes?.endpoints ?? [];
+        patch({
+          devices: devs,
+          endpoints: eps,
+          session: "unauthorized",
+          revoked: false,
+          error: null,
+        });
+        mergeDirectory(devs, false);
+        if (eps.length) syncEndpointNames(eps);
+        return state;
+      }
       const status = await api<{
         logged_in: boolean;
+        revoked?: boolean;
         require_approval?: boolean;
         account: CloudAccount;
         identities: CloudIdentity[];
@@ -389,7 +424,11 @@ export async function refreshDirectory() {
       if (epoch !== revision) return state;
       if (!status.logged_in) {
         clearSession();
-        patch({ session: "unauthorized" });
+        patch({
+          session: "unauthorized",
+          revoked: Boolean(status.revoked),
+          error: status.revoked ? "此设备已被移出账号" : null,
+        });
         return state;
       }
       const [devices, requests, endpointsRes] = await Promise.all([
@@ -404,6 +443,7 @@ export async function refreshDirectory() {
       const endpoints = endpointsRes?.endpoints ?? (sameAccount ? state.endpoints : []);
       patch({
         account: status.account,
+        revoked: false,
         requireApproval: status.require_approval ?? true,
         identities: status.identities,
         devices: devices.devices,
@@ -837,6 +877,32 @@ export async function revokeMember(pub: string) {
     a.privateKey,
   );
   await api("POST", "/api/cp/fleet/log", entry);
+  return refreshDirectory();
+}
+export async function revokeLanGuest(hostDeviceId: string, sessionId: string) {
+  if (desktop()) {
+    await api(
+      "POST",
+      "/api/fleet/lan-guests/" + encodeURIComponent(hostDeviceId) + "/" + encodeURIComponent(sessionId) + "/revoke",
+      {},
+    );
+    return refreshDirectory();
+  }
+  const account = currentAccount();
+  const a = await loadIdentity(account);
+  if (!trusted?.members.get(a.pub)?.scopes.includes("operate") || trusted.members.get(a.pub)?.targets !== "*") {
+    throw Error("Unauthorized removal");
+  }
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = await sign(
+    a.privateKey,
+    DOMAIN_LAN_GUEST_REVOKE + jcsDumps({ account_id: account, host_device_id: hostDeviceId, session_id: sessionId, ts }),
+  );
+  await api(
+    "POST",
+    "/api/cp/lan-guests/" + encodeURIComponent(hostDeviceId) + "/" + encodeURIComponent(sessionId) + "/revoke",
+    { signer: a.pub, ts, sig },
+  );
   return refreshDirectory();
 }
 const BIDI_AND_CTRL = /[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;

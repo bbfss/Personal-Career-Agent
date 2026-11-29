@@ -1,6 +1,8 @@
 import {
   DOMAIN_ENDPOINT_RENAME,
   DOMAIN_ENDPOINT_REPORT,
+  DOMAIN_LAN_GUEST_REVOKE,
+  DOMAIN_LAN_GUEST_SYNC,
   jcsDumps,
   type CloudEndpoint,
 } from '../../../web/src/core/cp-types'
@@ -151,7 +153,7 @@ export function directory(app: App) {
     const now = c.get('now')
     const db = c.get('db')
     const deps = c.get('deps')
-    const [{ members }, profileRows, deviceRows, sessionRows, roomSnap, fallbackOnline] = await Promise.all([
+    const [{ members }, profileRows, deviceRows, sessionRows, lanGuestRows, roomSnap, fallbackOnline] = await Promise.all([
       activeFleetState(c, account_id),
       db.rows<{
         key_fp: string
@@ -186,6 +188,19 @@ export function directory(app: App) {
       }>(
         'SELECT endpoint_fp,device_id,revoked_at,expires_at,last_used_at FROM sessions WHERE account_id=?',
         account_id,
+      ),
+      db.rows<{
+        host_device_id: string
+        host_key_fp: string
+        session_id: string
+        label: string
+        scopes_json: string
+        expires_at: number | null
+        last_seen_at: number
+      }>(
+        'SELECT host_device_id,host_key_fp,session_id,label,scopes_json,expires_at,last_seen_at FROM lan_guests WHERE account_id=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)',
+        account_id,
+        now,
       ),
       deps.roomHub?.onlineSnapshot ? deps.roomHub.onlineSnapshot(account_id) : Promise.resolve(null),
       deps.onlineEndpoints ? deps.onlineEndpoints(account_id, c.env) : Promise.resolve(new Set<string>()),
@@ -242,8 +257,41 @@ export function directory(app: App) {
         route_hints: hints,
       })
     }
+    const hostNames = new Map(
+      endpoints.filter((e) => e.device_id).map((e) => [e.device_id!, { name: e.name, online: e.online }]),
+    )
+    for (const g of lanGuestRows) {
+      const host = hostNames.get(g.host_device_id)
+      const guestOnline = host ? host.online : onlineKeyFps.has(g.host_key_fp)
+      const scopes = JSON.parse(g.scopes_json) as ('read' | 'operate')[]
+      const guestName = cleanDisplay(g.label) ?? '临时局域网设备'
+      endpoints.push({
+        key_fp: `lan:${g.host_device_id}:${g.session_id}`,
+        public_key: '',
+        device_id: null,
+        kind: 'lan_guest',
+        role: 'lan_guest',
+        temporary: true,
+        host_device_id: g.host_device_id,
+        host_name: host?.name ?? g.host_device_id.slice(0, 8),
+        session_id: g.session_id,
+        expires_at: g.expires_at,
+        name: guestName,
+        reported_name: guestName,
+        custom_name: null,
+        name_rev: 0,
+        platform: 'lan',
+        scopes,
+        targets: '*',
+        online: guestOnline,
+        connections: guestOnline ? 1 : 0,
+        status: guestOnline ? 'online' : 'offline',
+        last_seen_at: g.last_seen_at,
+      })
+    }
+    const roleRank = { server: 0, remote: 1, lan_guest: 2 } as const
     endpoints.sort((a, b) => {
-      if (a.role !== b.role) return a.role === 'server' ? -1 : 1
+      if (a.role !== b.role) return roleRank[a.role] - roleRank[b.role]
       if (a.online !== b.online) return a.online ? -1 : 1
       return a.name.localeCompare(b.name, 'zh-CN')
     })
@@ -445,5 +493,170 @@ export function directory(app: App) {
       expires_at: now + 30,
       room_url: issuer.replace('https:', 'wss:') + '/api/cp/room',
     })
+  })
+  app.put('/api/cp/lan-guests', async (c) => {
+    const { account_id } = await session(c)
+    const b = await c.req.json()
+    const now = c.get('now')
+    const deviceId = required(b.device_id)
+    const pub = binary(b.public_key, 32)
+    if (!Number.isSafeInteger(b.ts) || Math.abs(now - b.ts) > 300) fail('INVALID_PROOF', 403)
+    const rawGuests = Array.isArray(b.guests) ? b.guests : null
+    if (!rawGuests || rawGuests.length > 64) fail('INVALID_FIELD')
+    const { members } = await activeFleetState(c, account_id)
+    const hostMember = members.get(pub)
+    if (!hostMember || hostMember.kind !== 'device' || hostMember.device_id !== deviceId) {
+      fail('UNAUTHORIZED_SIGNER', 403)
+    }
+    const guests: {
+      session_id: string
+      label: string
+      scopes: ('read' | 'operate')[]
+      expires_at: number | null
+      last_seen_at: number
+    }[] = rawGuests.map((g: Record<string, unknown>) => {
+      const sid = required(g.session_id)
+      const label = sanitizeEndpointName(g.label) || '临时局域网设备'
+      const scopes = Array.isArray(g.scopes)
+        ? g.scopes.filter((x): x is 'read' | 'operate' => x === 'read' || x === 'operate')
+        : ['read']
+      const expiresAt =
+        g.expires_at === null || g.expires_at === undefined
+          ? null
+          : Number.isSafeInteger(g.expires_at)
+            ? Number(g.expires_at)
+            : fail('INVALID_FIELD')
+      const lastSeenAt = Number.isSafeInteger(g.last_seen_at) ? Number(g.last_seen_at) : now
+      return {
+        session_id: sid,
+        label,
+        scopes: scopes.length ? scopes : ['read'],
+        expires_at: expiresAt,
+        last_seen_at: lastSeenAt,
+      }
+    })
+    const guestsHash = await hash(jcsDumps(guests))
+    const msg =
+      DOMAIN_LAN_GUEST_SYNC + jcsDumps({ account_id, device_id: deviceId, guests_hash: guestsHash, ts: b.ts })
+    if (!(await proof(pub, b.sig, msg))) fail('INVALID_SIGNATURE', 403)
+
+    const hostKeyFp = await fingerprint(pub)
+    const db = c.get('db')
+    const existingRows = await db.rows<{ session_id: string; revoked_at: number | null; label: string }>(
+      'SELECT session_id,revoked_at,label FROM lan_guests WHERE account_id=? AND host_device_id=?',
+      account_id,
+      deviceId,
+    )
+    const existingById = new Map(existingRows.map((r) => [r.session_id, r]))
+    const reportedIds = new Set(guests.map((g) => g.session_id))
+    const revokedIds: string[] = []
+    let changed = false
+
+    for (const g of guests) {
+      const prev = existingById.get(g.session_id)
+      if (prev?.revoked_at !== null && prev?.revoked_at !== undefined) {
+        revokedIds.push(g.session_id)
+        continue
+      }
+      if (!prev || prev.label !== g.label) changed = true
+      await db.run(
+        `INSERT INTO lan_guests(account_id,host_device_id,host_key_fp,session_id,label,scopes_json,expires_at,last_seen_at,revoked_at,created_at)
+         VALUES(?,?,?,?,?,?,?,?,NULL,?)
+         ON CONFLICT(account_id,host_device_id,session_id) DO UPDATE SET
+           host_key_fp=excluded.host_key_fp,
+           label=excluded.label,
+           scopes_json=excluded.scopes_json,
+           expires_at=excluded.expires_at,
+           last_seen_at=excluded.last_seen_at
+         WHERE lan_guests.revoked_at IS NULL`,
+        account_id,
+        deviceId,
+        hostKeyFp,
+        g.session_id,
+        g.label,
+        JSON.stringify(g.scopes),
+        g.expires_at,
+        g.last_seen_at,
+        now,
+      )
+    }
+    for (const row of existingRows) {
+      if (!reportedIds.has(row.session_id) && row.revoked_at === null) {
+        changed = true
+        await db.run(
+          'DELETE FROM lan_guests WHERE account_id=? AND host_device_id=? AND session_id=? AND revoked_at IS NULL',
+          account_id,
+          deviceId,
+          row.session_id,
+        )
+      }
+    }
+    if (changed) {
+      try {
+        await notify(c, account_id, {
+          type: 'fleet.endpoint_updated',
+          t: 'fleet.endpoint_updated',
+          key_fp: hostKeyFp,
+        })
+      } catch (err) {
+        console.error('Room notify failed after lan_guests sync', err)
+      }
+    }
+    return c.json({ ok: true, revoked_session_ids: revokedIds })
+  })
+  app.post('/api/cp/lan-guests/:host_device_id/:session_id/revoke', async (c) => {
+    const { account_id } = await session(c)
+    const hostDeviceId = required(c.req.param('host_device_id'))
+    const sessionId = required(c.req.param('session_id'))
+    const b = await c.req.json()
+    const now = c.get('now')
+    const signerPub = binary(b.signer, 32)
+    if (!Number.isSafeInteger(b.ts) || Math.abs(now - b.ts) > 300) fail('INVALID_PROOF', 403)
+    const { members } = await activeFleetState(c, account_id)
+    const signer = members.get(signerPub)
+    if (!signer || !signer.scopes.includes('operate') || signer.targets !== '*') {
+      fail('UNAUTHORIZED_SIGNER', 403)
+    }
+    const msg =
+      DOMAIN_LAN_GUEST_REVOKE +
+      jcsDumps({ account_id, host_device_id: hostDeviceId, session_id: sessionId, ts: b.ts })
+    if (!(await proof(signerPub, b.sig, msg))) fail('INVALID_SIGNATURE', 403)
+    const db = c.get('db')
+    const [row] = await db.rows<{ host_key_fp: string }>(
+      'UPDATE lan_guests SET revoked_at=? WHERE account_id=? AND host_device_id=? AND session_id=? AND revoked_at IS NULL RETURNING host_key_fp',
+      now,
+      account_id,
+      hostDeviceId,
+      sessionId,
+    )
+    if (!row) {
+      const existing = await db.rows(
+        'SELECT 1 FROM lan_guests WHERE account_id=? AND host_device_id=? AND session_id=?',
+        account_id,
+        hostDeviceId,
+        sessionId,
+      )
+      if (!existing.length) fail('NOT_FOUND', 404)
+    }
+    try {
+      await notify(c, account_id, {
+        type: 'fleet.lan_guest_revoked',
+        t: 'fleet.lan_guest_revoked',
+        host_device_id: hostDeviceId,
+        session_id: sessionId,
+      })
+    } catch (err) {
+      console.error('Room lan_guest_revoked notify failed', err)
+    }
+    try {
+      await notify(c, account_id, {
+        type: 'fleet.endpoint_updated',
+        t: 'fleet.endpoint_updated',
+        key_fp: row?.host_key_fp ?? '',
+      })
+    } catch (err) {
+      console.error('Room endpoint_updated notify failed after lan_guest revoke', err)
+    }
+    return c.json({ ok: true })
   })
 }

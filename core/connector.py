@@ -22,7 +22,7 @@ from contextlib import closing, suppress
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 import anyio
 import httpx
@@ -216,6 +216,9 @@ class Connector:
         self.presence = {}
         self.requests = []
         self.endpoint_names = {}
+        self.cached_directory = []
+        self.cached_endpoints = []
+        self.last_auth_sync = 0.0
 
         self.oauth = {}
         self.tasks = set()
@@ -370,6 +373,102 @@ class Connector:
                 self.event("fleet.changed")
             if self.fleet.head() != (data["head_seq"], data["head_hash"]):
                 raise ValueError("Fleet head mismatch")
+            self.last_auth_sync = time.monotonic()
+
+    def schedule_lan_guest_sync(self):
+        if not self.cloud.get("access_token") or not self.cloud.get("account_id"):
+            return
+        try:
+            self.loop.call_soon_threadsafe(lambda: self.background(self.sync_lan_guests()))
+        except RuntimeError:
+            pass
+
+    async def sync_lan_guests(self):
+        account_id = self.cloud.get("account_id")
+        if not account_id or not self.cloud.get("access_token"):
+            return
+        if not any(m["public_key"] == self.access.public_key for m in self.fleet.members()):
+            return
+        guests = self.access.lan_guest_sessions()
+        guests_hash = hashlib.sha256(p.jcs_bytes(guests)).hexdigest()
+        ts = int(time.time())
+        msg = p.DOMAIN_LAN_GUEST_SYNC + p.jcs_bytes(
+            dict(account_id=account_id, device_id=self.access.device_id, guests_hash=guests_hash, ts=ts)
+        )
+        sig = p.b64e(self.access.sign_protocol(msg))
+        try:
+            res = await self.api(
+                "PUT",
+                "/api/cp/lan-guests",
+                dict(
+                    device_id=self.access.device_id,
+                    public_key=self.access.public_key,
+                    guests=guests,
+                    ts=ts,
+                    sig=sig,
+                ),
+            )
+        except Exception:
+            return
+        revoked_any = False
+        for sid in res.get("revoked_session_ids") or []:
+            if isinstance(sid, str) and self.access.revoke_if_exists(sid):
+                revoked_any = True
+        if revoked_any:
+            self.event("fleet.changed")
+
+    async def check_removal_and_self_stop(self) -> bool:
+        """收到 401 / 4003 时凭设备私钥向云端拉取并验签移除证明；仅在密码学验签通过后停止对外渠道与账号连接。"""
+        account_id = self.cloud.get("account_id")
+        if not account_id:
+            return False
+        seq, _ = self.fleet.head()
+        ts = int(time.time())
+        payload = dict(account_id=account_id, public_key=self.access.public_key, since_seq=seq, ts=ts)
+        sig = p.b64e(self.access.sign_protocol(p.DOMAIN_REMOVAL_PROOF + p.jcs_bytes(payload)))
+        try:
+            res = await self.http.post(
+                self.cp + "/api/cp/fleet/removal-proof",
+                json={**payload, "sig": sig},
+            )
+            if res.status_code != 200:
+                return False
+            data = res.json()
+        except Exception:
+            return False
+        if not data or data.get("removed") is not True:
+            return False
+        batch = [row.get("entry", row) for row in data.get("entries", [])]
+        if any(e.get("account_id") != account_id for e in batch):
+            return False
+        try:
+            if batch:
+                self.fleet.verify_and_append(batch)
+        except Exception:
+            return False
+        if self.fleet.head() != (data.get("head_seq"), data.get("head_hash")):
+            return False
+        if any(m["public_key"] == self.access.public_key for m in self.fleet.members()):
+            return False
+        # 密码学移除证明已核验通过：持久化移除状态、清除云端令牌、关闭全部隧道并停止外部渠道自动回复
+        self.cloud["revoked"] = True
+        self.cloud.pop("access_token", None)
+        self.cloud.pop("refresh_token", None)
+        self.save()
+        channels = getattr(self.state, "channels", None)
+        if channels is not None and hasattr(channels, "stop_external_channels"):
+            try:
+                await asyncio.to_thread(channels.stop_external_channels)
+            except Exception:
+                logging.getLogger(__name__).warning("Failed stopping external channels after removal", exc_info=True)
+        for key, link in list(self.links.items()):
+            self.links.pop(key, None)
+            await link.close()
+        self.presence.clear()
+        self.event("account.revoked")
+        self.event("account.changed")
+        self.event("fleet.changed")
+        return True
 
     async def login(self, result, *, enroll=True):
         account = result["account"]
@@ -377,6 +476,7 @@ class Connector:
         pinned = self.fleet.metadata().get("account_id")
         if pinned and pinned != aid:
             raise HTTPException(409, "Device bound to another fleet")
+        self.cloud.pop("revoked", None)
         self.cloud.update(
             control_plane_url=self.cp,
             account_id=aid,
@@ -579,6 +679,7 @@ class Connector:
                 ) as ws:
                     self.room = ws
                     await self.sync()
+                    await self.sync_lan_guests()
                     await self.pending_requests()
                     delay = 1
                     heartbeat = asyncio.create_task(self.heartbeat(ws))
@@ -588,8 +689,20 @@ class Connector:
                     finally:
                         heartbeat.cancel()
                         await asyncio.gather(heartbeat, return_exceptions=True)
+                        if getattr(ws, "close_code", None) == 4003:
+                            if await self.check_removal_and_self_stop():
+                                return
+            except HTTPException as err:
+                logging.getLogger(__name__).warning("Room connection interrupted (%s %s)", type(err).__name__, err.status_code)
+                if err.status_code == 401:
+                    if await self.check_removal_and_self_stop():
+                        return
             except Exception as err:
                 logging.getLogger(__name__).warning("Room connection interrupted (%s)", type(err).__name__)
+                close_code = getattr(getattr(err, "rcvd", None), "code", None) or getattr(err, "code", None)
+                if close_code == 4003:
+                    if await self.check_removal_and_self_stop():
+                        return
             finally:
                 self.room = None
                 self.presence.clear()
@@ -602,9 +715,23 @@ class Connector:
             delay = min(60, delay * 2)
 
     async def heartbeat(self, ws):
+        ticks = 0
         while True:
             await asyncio.sleep(20)
             await ws.send("ping")
+            ticks += 1
+            if ticks % 3 == 0:
+                try:
+                    await self.sync()
+                    await self.sync_lan_guests()
+                except HTTPException as err:
+                    if err.status_code == 401:
+                        if await self.check_removal_and_self_stop():
+                            with suppress(Exception):
+                                await ws.close(4003)
+                            return
+                except Exception:
+                    pass
 
     def handshake(self, cls, device):
         return cls(self.fleet, self.cloud["account_id"], device, self.access._identity)
@@ -621,6 +748,13 @@ class Connector:
         return retry, getattr(retry, method)(message)
 
     def incoming(self, hs, channel, transmit, shutdown=None):
+        if (
+            self.cloud.get("access_token")
+            and self.last_auth_sync > 0
+            and (time.monotonic() - self.last_auth_sync) > 300
+        ):
+            channel.close()
+            raise ValueError("Auth sync stale")
         pub = hs.peer_public_key
         sid = self.access.session_for_key(pub, self.peer_label(pub), hs.peer_scope)
         ctx = p.RemoteTunnelContext(
@@ -675,6 +809,11 @@ class Connector:
                             self.access.refresh_tunnel_session_labels({m["public_key"]: name})
                             break
                 self.event("fleet.changed")
+            elif kind == "fleet.lan_guest_revoked":
+                if event.get("host_device_id") == self.access.device_id:
+                    sid = event.get("session_id")
+                    if isinstance(sid, str) and self.access.revoke_if_exists(sid):
+                        self.event("fleet.changed")
             elif kind == "fleet.enroll_pin_rejected":
                 self.event("enroll.pin_rejected", request_id=event["request_id"], attempts_left=event["attempts_left"])
                 self.event("account.changed")
@@ -827,6 +966,11 @@ async def direct(ws: WebSocket):
 @router.api_route("/api/peers/{device}/{path:path}", methods=METHODS, include_in_schema=False)
 async def proxy(request: Request, device: str, path: str):
     c = request.app.state.pca.connector
+    guest_sid = getattr(request.state, "session_id", None)
+    raw_query = request.scope["query_string"].decode()
+    if guest_sid and raw_query:
+        # 剥离宿主本地的 ticket / media 鉴权参数，避免透传给目标设备
+        raw_query = urlencode([(k, v) for k, v in parse_qsl(raw_query, keep_blank_values=True) if k not in {"ticket", "media"}])
     try:
         link = await c.peer(device)
         outbound = [(k.decode("ascii"), v.decode("latin1")) for k, v in headers(request.headers.items())]
@@ -834,7 +978,7 @@ async def proxy(request: Request, device: str, path: str):
             dict(
                 method=request.method,
                 path="/" + quote(path, safe="/"),
-                query=request.scope["query_string"].decode(),
+                query=raw_query,
                 headers=outbound,
             )
         )
@@ -894,6 +1038,8 @@ async def proxy(request: Request, device: str, path: str):
     async def body():
         try:
             while (chunk := await stream.read()) is not None:
+                if guest_sid and not c.access.touch_session(guest_sid):
+                    break
                 yield chunk
         finally:
             await finish()
@@ -910,6 +1056,7 @@ def connector(req):
 def status(c):
     return dict(
         logged_in=bool(c.cloud.get("access_token")),
+        revoked=bool(c.cloud.get("revoked")),
         account=c.cloud.get("account_json"),
         account_id=c.cloud.get("account_id"),
         identities=c.cloud.get("identities", []),
@@ -1028,7 +1175,12 @@ async def unlink(request: Request, identity: str):
 @router.get("/api/fleet/directory")
 async def directory(request: Request):
     c = connector(request)
-    rows = (await c.api("GET", "/api/cp/devices"))["devices"]
+    try:
+        rows = (await c.api("GET", "/api/cp/devices"))["devices"]
+    except Exception:
+        if not c.cached_directory:
+            raise
+        rows = [dict(r) for r in c.cached_directory]
     for row in rows:
         c.hints[row["public_key"]] = row.get("route_hints", [])
         if row.get("name"):
@@ -1041,6 +1193,7 @@ async def directory(request: Request):
         )
         if presence:
             row["route_hints"] = presence.get("route_hints", row["route_hints"])
+    c.cached_directory = [dict(r) for r in rows]
     if c.endpoint_names:
         c.access.refresh_tunnel_session_labels(c.endpoint_names)
     return {"devices": rows}
@@ -1049,8 +1202,15 @@ async def directory(request: Request):
 @router.get("/api/fleet/endpoints")
 async def fleet_endpoints(request: Request):
     c = connector(request)
-    data = await c.api("GET", "/api/cp/endpoints")
-    rows = data.get("endpoints", [])
+    try:
+        data = await c.api("GET", "/api/cp/endpoints")
+        rows = data.get("endpoints", [])
+        snapshot_ts = data.get("snapshot_ts", int(time.time()))
+    except Exception:
+        if not c.cached_endpoints:
+            raise
+        rows = [dict(r) for r in c.cached_endpoints]
+        snapshot_ts = int(time.time())
     presence_counts: dict[str, int] = {}
     for entry in c.presence.values():
         kfp = entry.get("key_fp") or entry.get("fp")
@@ -1066,9 +1226,33 @@ async def fleet_endpoints(request: Request):
             row["online"] = True
             row["status"] = "online"
             row["connections"] = max(int(row.get("connections") or 0), presence_counts[kfp])
+    c.cached_endpoints = [dict(r) for r in rows]
     if c.endpoint_names:
         c.access.refresh_tunnel_session_labels(c.endpoint_names)
-    return {"snapshot_ts": data.get("snapshot_ts", int(time.time())), "endpoints": rows}
+    return {"snapshot_ts": snapshot_ts, "endpoints": rows}
+
+
+@router.post("/api/fleet/lan-guests/{host_device_id}/{session_id}/revoke")
+async def revoke_fleet_lan_guest(request: Request, host_device_id: str, session_id: str):
+    c = local_connector(request)
+    account_id = c.cloud.get("account_id")
+    if host_device_id == c.access.device_id:
+        c.access.revoke_if_exists(session_id)
+    if account_id and c.cloud.get("access_token"):
+        ts = int(time.time())
+        payload = dict(account_id=account_id, host_device_id=host_device_id, session_id=session_id, ts=ts)
+        sig = p.b64e(c.access.sign_protocol(p.DOMAIN_LAN_GUEST_REVOKE + p.jcs_bytes(payload)))
+        try:
+            await c.api(
+                "POST",
+                f"/api/cp/lan-guests/{quote(host_device_id, safe='')}/{quote(session_id, safe='')}/revoke",
+                dict(signer=c.access.public_key, ts=ts, sig=sig),
+            )
+        except HTTPException as exc:
+            if not (host_device_id == c.access.device_id and exc.status_code == 404):
+                raise
+    c.event("fleet.changed")
+    return {"ok": True}
 
 
 @router.patch("/api/fleet/endpoints/{fp}/name")

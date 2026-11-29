@@ -45,8 +45,14 @@ export class AccountRoom extends EventTarget {
         resolve();
       };
       ws.onerror = () => reject(Error("Room connection failed"));
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         reject(Error("Room closed"));
+        if (ev?.code === 4003) {
+          this.stopped = true;
+          clearTimeout(this.timer);
+          this.dispatchEvent(new CustomEvent("evicted", { detail: { code: ev.code, reason: ev.reason } }));
+          return;
+        }
         this.dispatchEvent(new Event("disconnect"));
         this.retry();
       };
