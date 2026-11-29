@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
   bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
@@ -38,7 +38,6 @@ const Fields = lazy(() => import("./pages/Fields"));
 const WorkspaceSettings = lazy(() => import("./pages/Fields").then((m) => ({ default: m.WorkspaceSettings })));
 const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m.Settings })));
 const Environments = lazy(() => import("./pages/Environments"));
-const Sharing = lazy(() => import("./pages/Environments").then((m) => ({ default: m.Sharing })));
 const Account = lazy(() => import("./pages/Account"));
 
 // ---------------------------------------------------------------- 路由（hash）
@@ -195,8 +194,7 @@ const SETTINGS_LINKS = [
   { page: "mcp", label: "MCP", icon: Workflow },
   { page: "plugins", label: "插件", icon: Plug },
   { page: "environments", label: "环境", icon: Network },
-  { page: "sharing", label: "共享与访问", icon: ShieldCheck },
-  { page: "account", label: "账号", icon: UserRound },
+  { page: "account", label: "账号与访问", icon: UserRound },
 ] as const;
 // 「模型服务」下的子页：对话模型（models）之外的标签页
 const MODEL_PAGES = new Set<Page>(["embeddings", "proposals"]);
@@ -560,9 +558,8 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "设置", run: () => go("settings") },
     { label: "工作区", run: () => go("workspace") },
     { label: "客户字段", run: () => go("fields") },
-    { label: "账号", run: () => go("account") },
+    { label: "账号与访问", run: () => go("account") },
     { label: "环境", run: () => go("environments") },
-    { label: "共享与访问", run: () => go("sharing") },
     ...(HOSTED ? [] : [{ label: "开发进度", run: () => go("progress") }]),
   ];
   const kw = q.trim().toLowerCase();
@@ -768,7 +765,7 @@ export default function App() {
     if (controlOnly) void prepareMedia().catch(() => {});
   }, []);
   // 网页控制端或桌面遥控模式打开设备页但没有指定设备：转到在线的远端设备；首次连接最多等 8 秒
-  const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page) && route.page !== "sharing";
+  const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page);
   const landing = noLocalAgent && hostScoped && remotes.length > 0;
   const [waited, setWaited] = useState(false);
   useEffect(() => {
@@ -882,7 +879,6 @@ export default function App() {
                       {route.page === "settings" && <Settings />}
                       {route.page === "environments" && <Environments routeId={route.id} />}
                       {route.page === "account" && <Account />}
-                      {route.page === "sharing" && <Sharing key={scopeKey} />}
                       {route.page === "models" && <Models key={scopeKey} tab="chat" routeId={route.id} />}
                       {route.page === "embeddings" && <Models key={scopeKey} tab="embeddings" routeId={route.id} />}
                       {route.page === "proposals" && <Models key={scopeKey} tab="proposals" routeId={route.id} />}

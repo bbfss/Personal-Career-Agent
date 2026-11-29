@@ -527,7 +527,7 @@ function LanPair({ revoked, name, initialError }: { revoked: boolean; name?: str
   return (
     <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
       {revoked && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-2xs text-danger">此浏览器的配对已失效</p>}
-      <p className="text-sm text-muted">在 {name || "该设备"} 上打开 设置 › 环境，生成配对码。</p>
+      <p className="text-sm text-muted">在 {name || "该设备"} 上打开 设置 › 账号与访问，开启局域网访问并生成配对码。</p>
       <label className="sr-only" htmlFor="lan-pair-code">配对码或链接</label>
       <input id="lan-pair-code" className="input h-10 font-mono" placeholder="配对码或链接" autoComplete="off" autoCapitalize="characters" spellCheck={false}
         value={value} onChange={(e) => setValue(e.target.value)} />

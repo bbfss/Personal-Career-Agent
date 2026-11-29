@@ -55,4 +55,9 @@ describe("canonical routes", () => {
     expect(parseHash("#/wiki/new")).toEqual({ device: "local", page: "wiki", id: "new" });
     expect(parseHash("#/jobs/j1")).toEqual({ device: "local", page: "jobs", id: "j1" });
   });
+  it("removes the old sharing page after merging into account", () => {
+    expect(PAGES).not.toContain("sharing");
+    expect(PAGES).toContain("account");
+    expect(GLOBAL_PAGES.has("account")).toBe(true);
+  });
 });

@@ -1,6 +1,6 @@
 import type { DeviceKey } from "./devices";
 
-export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "workspace", "fields", "settings", "environments", "sharing", "agents", "models", "embeddings", "proposals", "personas", "progress", "account"] as const;
+export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "workspace", "fields", "settings", "environments", "agents", "models", "embeddings", "proposals", "personas", "progress", "account"] as const;
 export type Page = (typeof PAGES)[number];
 /** 与设备无关的页面，地址不带 /d/:device。workspace、fields 属于设备，不能放进来 */
 export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);

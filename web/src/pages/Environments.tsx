@@ -1,5 +1,5 @@
-// 设置 › 环境 / 共享与访问。布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、
-// AuthorizedClientsSettings：分组卡片 + 设备行；「环境」管这台客户端连哪些设备，「共享与访问」管谁能连本机。
+// 设置 › 环境（以及提供给「账号与访问」复用的临时局域网配对区）。布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow：
+// 分组卡片 + 设备行；「环境」管本机角色与跨设备连接拓扑，「账号与访问」统一管理账号设备与局域网临时配对。
 // 账号目录里的设备（云端）与离线配对的设备（Phase 2）合并显示；添加环境按电脑 / 服务器 / 手机分别引导。
 import {
   Check, ChevronRight, Copy, Ellipsis, Laptop, Link2, MessagesSquare, Monitor, Plus, RefreshCw, Server, SlidersHorizontal, Smartphone, Terminal,
@@ -8,9 +8,9 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   addDevice, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, pairingLink, parsePairing, platform,
-  refreshDirectory, renameEndpoint, retryDevice, revokeLanGuest, revokeMember, setDesktopRole, setDeviceEnabled, setScope, useClient, useDesktopHostState,
-  useDeviceConn, useDevices, watchDevices,
-  type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind, type SavedDevice,
+  refreshDirectory, renameEndpoint, retryDevice, revokeLanGuest, revokeMember, setDesktopRole, setDeviceEnabled, setScope, useDesktopHostState,
+  useDevices, watchDevices,
+  type ApiClient, type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind, type SavedDevice,
 } from "../core";
 import type { CloudDevice, CloudEndpoint, EnrollRequest } from "../core/cp-types";
 import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Spinner, Switch, toast, useMedia } from "../ui";
@@ -659,7 +659,7 @@ function LanPairDialog({ open, onClose, localId, localName }: {
               placeholder="XXXXX-XXXXX" spellCheck={false} autoCapitalize="characters" />
           </label>
         )}
-        <p className="text-2xs text-muted">在对方设备的「设置 › 共享与访问」创建配对链接。</p>
+        <p className="text-2xs text-muted">在对方设备的「设置 › 账号与访问」开启局域网访问并创建配对链接。</p>
         {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
         <div className="flex justify-end gap-2">
           <button type="button" className="btn-ghost" onClick={onClose}>取消</button>
@@ -1004,36 +1004,9 @@ export default function Environments({ routeId }: { routeId?: string }) {
   );
 }
 
-// ---------------------------------------------------------------- 共享与访问
+// ---------------------------------------------------------------- 临时局域网配对（合并在「账号与访问」页内）
 
-/** 账号访问控制：登录同一账号即可控制账号下全部设备，不需要时随时踢出 */
-function FleetSection() {
-  const st = useEnrollState();
-  const canManageAll = st.canApprove && st.member?.targets === "*";
-  if (!st.account) {
-    return (
-      <SettingsSection title="账号访问">
-        <SettingsRow title="登录账号" description="登录同一账号即可控制全部客服服务端，无需逐台配对"
-          control={<a className="btn-outline" href={href("account")}>登录</a>} />
-      </SettingsSection>
-    );
-  }
-  return (
-    <>
-      <EnrollWait />
-      <SettingsSection title="已接入账号的设备" headerAction={<a className="text-action" href={href("account")}>安全设置<ChevronRight className="h-3.5 w-3.5" /></a>}>
-        <AccountEndpointsList endpoints={st.endpoints} selfKey={st.self} canManageAll={canManageAll} />
-        {st.endpoints.length === 0 && (
-          <SettingsRow title={`${st.members.length} 台设备已加入`} description={st.account.contact_email ?? st.account.display_name} />
-        )}
-        <PendingRows requests={st.incoming} />
-      </SettingsSection>
-    </>
-  );
-}
-
-function PairingPanel({ network, base, readOnly }: { network: NetworkAccess; base: string; readOnly: boolean }) {
-  const client = useClient();
+function PairingPanel({ client, network, base, readOnly }: { client: ApiClient; network: NetworkAccess; base: string; readOnly: boolean }) {
   const [scope, setScope] = useState<"operate" | "read">("operate");
   const [pairing, setPairing] = useState<PairingCode | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1085,25 +1058,34 @@ function PairingPanel({ network, base, readOnly }: { network: NetworkAccess; bas
   );
 }
 
-export function Sharing() {
+/** 临时局域网共享与配对区：自动选择可用客服服务端，多台服务端时可在右上角切换 */
+export function LanSharingSection() {
   const st = useEnrollState();
-  const conn = useDeviceConn();
-  const client = useClient();
+  const { connections } = useDevices();
+  const servers = connections.filter((c) => c.enabled);
+  const [picked, setPicked] = useState<DeviceKey | null>(null);
+  const conn =
+    (picked ? servers.find((c) => c.key === picked) : undefined) ??
+    servers.find((c) => c.isLocal) ??
+    servers.find((c) => c.status.phase === "online") ??
+    servers[0];
+  const client = conn?.client;
   const phase = conn?.status.phase;
   const online = phase === "online";
   const readOnly = !!conn && online && !conn.scopes.includes("operate");
   const generation = conn?.generation;
   const [network, setNetwork] = useState<NetworkAccess | null>(null);
   const [sessions, setSessions] = useState<AuthSession[] | null>(null);
-  const loadSessions = () => client.authSessions().then(setSessions, () => setSessions([]));
+  const loadSessions = () => client?.authSessions().then(setSessions, () => setSessions([]));
   useEffect(() => {
-    if (!online) return;
+    if (!online || !client) return;
     setNetwork(null);
     setSessions(null);
     client.network().then(setNetwork, () => setNetwork(null));
     if (!st.account) void loadSessions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, online, generation, !!st.account]);
+  if (!conn || !client) return null;
   const toggleLan = async (lan: boolean) => {
     try {
       setNetwork(await client.setNetwork(lan));
@@ -1120,40 +1102,28 @@ export function Sharing() {
       toast(errText(e), "error");
     }
   };
-  const self = !conn || conn.isLocal ? "本机" : conn.name;
+  const self = conn.isLocal ? "本机" : conn.name;
   const header = (
     <div className="flex items-center gap-2">
       {readOnly && <ReadOnlyBadge />}
-      <DeviceScopeSelect page="sharing" />
+      {servers.length > 1 && <DeviceScopeSelect page="account" device={conn.key} onChange={setPicked} />}
     </div>
   );
-  const hideLocalLan = !!conn?.isLocal && (isControlOnly() || conn.isRemoteOnly);
-  if (hideLocalLan) {
+  if (!online) {
     return (
-      <Page title="共享与访问">
-        <FleetSection />
-      </Page>
-    );
-  }
-  if (!conn || !online) {
-    return (
-      <Page title="共享与访问">
-        <FleetSection />
-        <SettingsSection title="临时局域网配对" headerAction={header}>
-          {phase === "connecting"
-            ? <SettingsRow title={<Spinner />} />
-            : <SettingsRow title={conn ? `${conn.name} 未连接` : "未找到该设备"} description={phase ? PHASE_TEXT[phase] : undefined}
-              control={conn?.enabled && <button className="btn-outline" onClick={() => void retryDevice(conn.key)}><RefreshCw className="h-4 w-4" />重试</button>} />}
-        </SettingsSection>
-      </Page>
+      <SettingsSection title="临时局域网配对" headerAction={header}>
+        {phase === "connecting"
+          ? <SettingsRow title={<Spinner />} />
+          : <SettingsRow title={`${conn.name} 未连接`} description={phase ? PHASE_TEXT[phase] : undefined}
+            control={<button className="btn-outline" onClick={() => void retryDevice(conn.key)}><RefreshCw className="h-4 w-4" />重试</button>} />}
+      </SettingsSection>
     );
   }
   const info = conn.info;
   const base = client.base() || (typeof location !== "undefined" ? location.origin : "");
   const pendingRestart = network && network.lan !== network.listening;
   return (
-    <Page title="共享与访问">
-      <FleetSection />
+    <>
       <SettingsSection title="临时局域网配对" headerAction={header}>
         <SettingsRow title={info?.name ?? conn.name} description={info ? `设备 ID ${info.device_id}` : undefined} />
         <SettingsRow title="局域网访问"
@@ -1161,7 +1131,7 @@ export function Sharing() {
             : network?.listening ? network.addresses.join(" · ") || "已开启" : `允许同一网络的设备连接${self}`}
           control={<Switch checked={!!network?.lan} disabled={!network || readOnly} onChange={(v) => void toggleLan(v)} label="局域网访问" />} />
         {network?.lan && network.listening && (
-          <PairingPanel key={conn.key} network={network} base={base} readOnly={readOnly} />
+          <PairingPanel key={conn.key} client={client} network={network} base={base} readOnly={readOnly} />
         )}
       </SettingsSection>
       {!st.account && (
@@ -1176,7 +1146,7 @@ export function Sharing() {
             ))}
         </SettingsSection>
       )}
-    </Page>
+    </>
   );
 }
 

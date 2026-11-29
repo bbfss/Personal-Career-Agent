@@ -1,5 +1,5 @@
-// 设置 › 账号：本机端未登录时显示登录卡片（登录组件与认证门共用，见 Gate.tsx）；
-// 登录后管理登录方式、信任组设备、待批准请求和无界面服务器接入。
+// 设置 › 账号与访问：统一管理登录方式、已接入账号的设备（改名/踢出/二次验证）、
+// 临时局域网配对（含未登录时的离线局域网共享）以及无界面服务器接入。
 import { LogOut, Monitor, Plus, Server, Smartphone, Wifi } from "lucide-react";
 import { useState } from "react";
 import { isControlOnly, isMock, revokeMember, setRequireApproval, unlinkIdentity, useAccount, useConn } from "../core";
@@ -8,22 +8,23 @@ import { href, Spinner, Switch, toast } from "../ui";
 import { memberLabel } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, useEnrollState } from "../components/EnrollWait";
 import { EmailOtp, LoginForm, OAuthButtons, PROVIDER, signOut, useProviders } from "../Gate";
-import { AccountAvatar, AccountEndpointsList, EnvironmentRow, Page, PendingRows, SettingsRow, SettingsSection, VpsBind } from "./Environments";
+import { AccountAvatar, AccountEndpointsList, EnvironmentRow, LanSharingSection, Page, PendingRows, SettingsRow, SettingsSection, VpsBind } from "./Environments";
 
-/** 本机端可选登录；云端网页由认证门处理，不会走到这里 */
+/** 本机端可选登录；未登录时仍可在下方管理本机局域网配对 */
 function LoginCard() {
   return (
-    <div className="flex min-h-full items-center justify-center py-6">
-      <div className="flex w-full max-w-[420px] flex-col gap-4 rounded-xl border border-line/60 bg-panel p-6 shadow-[0_1px_2px_rgb(0_0_0/0.04)]">
-        <h2 className="text-lg font-semibold text-fg">登录</h2>
-        <LoginForm />
+    <SettingsSection title="登录账号">
+      <div className="flex flex-col gap-4 px-3 py-4 sm:px-4">
+        <div className="max-w-[380px] space-y-3">
+          <LoginForm />
+        </div>
         {!isControlOnly() && (
           <div className="border-t border-line/50 pt-3">
-            <a className="text-action" href={href("environments", "lan")}><Wifi className="h-3.5 w-3.5" />离线局域网配对（无需账号）</a>
+            <a className="text-action" href={href("environments", "lan")}><Wifi className="h-3.5 w-3.5" />连接到局域网中的其他设备</a>
           </div>
         )}
       </div>
-    </div>
+    </SettingsSection>
   );
 }
 
@@ -138,15 +139,15 @@ export default function Account() {
   const st = useEnrollState();
   if (!st.account) {
     return (
-      <div className="h-full overflow-y-auto bg-app px-4">
-        <h1 className="sr-only">账号</h1>
+      <Page title="账号与访问">
         <LoginCard />
-      </div>
+        <LanSharingSection />
+      </Page>
     );
   }
   const a = st.account;
   return (
-    <Page title="账号">
+    <Page title="账号与访问">
       <div className="flex items-center gap-3 rounded-xl border border-line/60 bg-panel px-4 py-4 shadow-[0_1px_2px_rgb(0_0_0/0.04)]">
         <AccountAvatar name={a.display_name} size={44} />
         <div className="min-w-0 flex-1">
@@ -158,6 +159,7 @@ export default function Account() {
       <EnrollWait />
       <Identities />
       <Members />
+      <LanSharingSection />
       <SettingsSection title="绑定无界面服务器（VPS）">
         <VpsBind />
       </SettingsSection>
