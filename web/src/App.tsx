@@ -17,13 +17,12 @@ import { RefreshButton, UpdateButton, UpdateMenuItem, UpdateMoreDot, UpdatesDial
 import { prepareMedia } from "./core/tunnel/transport";
 import { PRODUCT_NAME } from "./Gate";
 
-// 云端托管构建（VITE_PCA_HOSTED=1）在编译期剔除开发进度页、入口与截图；桌面端懒加载
-const HOSTED = import.meta.env.VITE_PCA_HOSTED === "1";
+// 开发进度页与入口按需懒加载：云端托管构建下随工作台一起受认证门与私有资源鉴权保护
 const progressPage = () => import("./pages/Progress");
-const Progress = HOSTED ? null : lazy(progressPage);
-const ProgressNavLink = HOSTED ? null : lazy(() => progressPage().then((m) => ({ default: m.ProgressNavLink })));
-const ProgressMenuItem = HOSTED ? null : lazy(() => progressPage().then((m) => ({ default: m.ProgressMenuItem })));
-const ProgressMoreDot = HOSTED ? null : lazy(() => progressPage().then((m) => ({ default: m.ProgressMoreDot })));
+const Progress = lazy(progressPage);
+const ProgressNavLink = lazy(() => progressPage().then((m) => ({ default: m.ProgressNavLink })));
+const ProgressMenuItem = lazy(() => progressPage().then((m) => ({ default: m.ProgressMenuItem })));
+const ProgressMoreDot = lazy(() => progressPage().then((m) => ({ default: m.ProgressMoreDot })));
 
 const Agents = lazy(() => import("./pages/Agents"));
 const Models = lazy(() => import("./pages/Models"));
@@ -46,8 +45,7 @@ const readRoute = (): Route => {
   // 旧地址就地改写为规范地址：不新增历史记录，返回键不会绕回旧地址
   const canonical = canonicalHash(location.hash);
   if (canonical) history.replaceState(null, "", canonical);
-  const route = parseHash(location.hash, normalizeDeviceKey);
-  return HOSTED && route.page === "progress" ? { device: "local", page: "inbox" } : route;
+  return parseHash(location.hash, normalizeDeviceKey);
 };
 const sameRoute = (a: Route, b: Route) => a.device === b.device && a.page === b.page && a.id === b.id;
 function useRoute() {
@@ -128,6 +126,17 @@ class Boundary extends Component<{ children: ReactNode }, { err: Error | null }>
         </button>
       </div>
     );
+  }
+}
+
+/** 导航栏内的可选懒加载入口：旧页资源失效时静默降级，不拖垮侧栏和更新按钮 */
+class Optional extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? null : this.props.children;
   }
 }
 
@@ -413,7 +422,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
       <div className="shrink-0 space-y-1.5 pt-1.5">
         <div className={cx("flex gap-0.5", collapsed && "flex-col")}>
           <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={settings} />
-          {ProgressNavLink && <Suspense fallback={null}><ProgressNavLink collapsed={collapsed} active={route.page === "progress"} /></Suspense>}
+          <Optional><Suspense fallback={null}><ProgressNavLink collapsed={collapsed} active={route.page === "progress"} /></Suspense></Optional>
           <UpdateButton collapsed={collapsed} onOpen={onUpdates} />
           {collapsed && <button className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏"><PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} /></button>}
         </div>
@@ -467,7 +476,7 @@ function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }
         <button type="button" className={cx(tabCls(moreActive || more), "w-full")} aria-haspopup="menu" aria-expanded={more} onClick={() => setMore((v) => !v)}>
           <Ellipsis className="h-[22px] w-[22px] shrink-0" strokeWidth={moreActive ? 2.1 : 1.6} aria-hidden />
           <span className="max-w-full truncate">更多</span>
-          {ProgressMoreDot && <Suspense fallback={null}><ProgressMoreDot /></Suspense>}
+          <Optional><Suspense fallback={null}><ProgressMoreDot /></Suspense></Optional>
           <UpdateMoreDot />
         </button>
         <Popover open={more} onClose={() => setMore(false)} className="bottom-full right-0 mb-2 max-h-[75vh] w-56 overflow-y-auto">
@@ -480,7 +489,7 @@ function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }
             return <a key={page} className={cx("popover-action", active && "font-medium")} role="menuitem" tabIndex={-1} href={href(page)} aria-current={active ? "page" : undefined}
               onClick={() => setMore(false)}><Icon className="h-4 w-4 text-muted" aria-hidden />{label}</a>;
           })}
-          {ProgressMenuItem && <Suspense fallback={null}><ProgressMenuItem active={route.page === "progress"} onClick={() => setMore(false)} /></Suspense>}
+          <Optional><Suspense fallback={null}><ProgressMenuItem active={route.page === "progress"} onClick={() => setMore(false)} /></Suspense></Optional>
           <UpdateMenuItem onOpen={onUpdates} onClick={() => setMore(false)} />
         </Popover>
       </div>
@@ -560,7 +569,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "客户字段", run: () => go("fields") },
     { label: "账号与访问", run: () => go("account") },
     { label: "环境", run: () => go("environments") },
-    ...(HOSTED ? [] : [{ label: "开发进度", run: () => go("progress") }]),
+    { label: "开发进度", run: () => go("progress") },
   ];
   const kw = q.trim().toLowerCase();
   const results: { key: string; label: string; sub?: string; avatar?: DeviceKey; badge?: ReactNode; run: () => void }[] = [
@@ -867,7 +876,7 @@ export default function App() {
                   {route.page === "wiki" && <Wiki routeId={route.id} />}
                   {route.page === "skills" && <Skills routeId={route.id} />}
                   {route.page === "personas" && <Personas routeId={route.id} />}
-                  {route.page === "progress" && Progress && <Progress />}
+                  {route.page === "progress" && <Progress />}
                   {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} agents={scopedAgents} error={scopedAgentError} refresh={scopedAgentRefresh} />}
                   {isSettingsPage(route.page) && (
                     <SettingsLayout page={route.page}>

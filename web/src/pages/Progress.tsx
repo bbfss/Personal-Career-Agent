@@ -433,7 +433,7 @@ export function ProgressMark({ className }: { className?: string }) {
   );
 }
 
-// 以下入口由工作台懒加载；云端托管构建在编译期整体剔除本文件
+// 以下入口由工作台懒加载；云端托管构建下随工作台一起受认证门与私有资源鉴权保护
 
 /** 侧栏「设置」旁的入口：有未看过的更新时带圆点 */
 export function ProgressNavLink({ collapsed, active }: { collapsed: boolean; active: boolean }) {

@@ -7,9 +7,12 @@ import Gate, {
   deriveGate, detectMode, GateErrorBoundary, GateScreen, isExpiredDeviceCodeError, type GateInput, type GateState, type Mode,
 } from "../../Gate";
 import { identityError, retryEnroll, runEnrollSubmit } from "../../components/EnrollWait";
+import appSource from "../../App.tsx?raw";
+import contactsSource from "../../pages/Contacts.tsx?raw";
 import enrollSource from "../../components/EnrollWait.tsx?raw";
 import gateSource from "../../Gate.tsx?raw";
 import mainSource from "../../main.tsx?raw";
+import viteConfigSource from "../../../vite.config.ts?raw";
 
 vi.mock("react", async (original) => ({
   ...(await original<typeof import("react")>()),
@@ -315,5 +318,16 @@ describe("bundle boundaries", () => {
     expect(gateSource).not.toContain("serviceWorker");
     expect(mainSource).not.toContain("serviceWorker");
     expect(gateSource).not.toMatch(/if\s*\(\s*hint\b[^)]*\)\s*void\s+loadApp/);
+  });
+  it("hosted builds keep the lazy progress module alongside updates while preserving manifest isolation", () => {
+    expect(appSource).not.toContain("VITE_PCA_HOSTED");
+    expect(contactsSource).not.toContain("VITE_PCA_HOSTED");
+    expect(staticImports(appSource).some((p) => /Progress/.test(p))).toBe(false);
+    expect(staticImports(contactsSource).some((p) => /Progress/.test(p))).toBe(false);
+    expect(appSource).toContain("<ProgressNavLink");
+    expect(appSource).toContain("<UpdateButton");
+    expect(viteConfigSource).not.toContain("pca-hosted-strip");
+    expect(viteConfigSource).not.toContain("hostedStrip");
+    expect(viteConfigSource).toContain("publicManifest()");
   });
 });

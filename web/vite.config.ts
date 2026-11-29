@@ -109,36 +109,13 @@ function buildIdentity(version: string, envCommit = ""): Plugin {
   };
 }
 
-/**
- * 托管构建剔除开发进度页：代码里的懒加载分支虽在编译期被摇树，但 Progress.tsx 的截图 glob 在加载阶段就会产出资源，
- * 因此在解析阶段把它换成空模块；万一仍有模块引用 docs/screenshots，直接让构建失败。
- */
-const HOSTED_STUB = "\0pca-hosted-stub";
-function hostedStrip(): Plugin {
-  return {
-    name: "pca-hosted-strip",
-    apply: "build",
-    enforce: "pre",
-    async resolveId(source, importer, options) {
-      if (!/(?:^|\/)Progress(?:\.tsx)?$/.test(source)) return null;
-      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      return resolved && /\/src\/pages\/Progress\.tsx$/.test(resolved.id) ? HOSTED_STUB : null;
-    },
-    load(id) {
-      if (id === HOSTED_STUB) return "export {};";
-      if (id.includes("/docs/screenshots/")) this.error(`托管构建不得包含开发截图：${id}`);
-      return null;
-    },
-  };
-}
-
 export default defineConfig(({ mode, command }) => {
   // VITE_PCA_HOSTED=1：云端托管构建，输出到 dist-hosted；默认构建供本地桌面端使用
   const hosted = loadEnv(mode, ".", "VITE_").VITE_PCA_HOSTED === "1";
   const envCommit = (loadEnv(mode, ".", "PCA_").PCA_BUILD_COMMIT || "").trim();
   const version = appVersion();
   return {
-    plugins: [...(hosted ? [hostedStrip()] : []), react(), buildIdentity(version, envCommit), publicManifest()],
+    plugins: [react(), buildIdentity(version, envCommit), publicManifest()],
     define: {
       __PCA_BUILD_ID__: JSON.stringify(command === "build" ? BUILD_ID_SLOT : ""),
       __PCA_APP_VERSION__: JSON.stringify(version),

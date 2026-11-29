@@ -543,14 +543,16 @@ describe('hosted assets', () => {
     })).json<{ access_token: string; refresh_token: string }>()
     await f.get(f.entry)
     f.fetchAsset.mockClear()
-    const expectDenied = async (headers: Record<string, string>, method = 'GET') => {
-      const r = await f.get(f.chunk, headers, method)
+    const expectDenied = async (headers: Record<string, string>, method = 'GET', path = f.chunk) => {
+      const r = await f.get(path, headers, method)
       expect(r.status).toBe(401)
       expect(r.headers.get('Vary')).toBe('Cookie')
       expect(r.headers.get('Cache-Control')).toBe('private, no-store')
       expect(f.fetchAsset).not.toHaveBeenCalled()
     }
     await expectDenied({})
+    await expectDenied({}, 'GET', '/assets/Progress-test.js')
+    await expectDenied({}, 'GET', '/assets/inbox-test.png')
     await expectDenied({}, 'HEAD')
     await expectDenied({ Range: 'bytes=0-3' })
     await expectDenied({ 'If-None-Match': '"asset"' })
@@ -559,6 +561,8 @@ describe('hosted assets', () => {
     await expectDenied({ Cookie: '__Host-pca_session=' + refresh_token })
     for (const [method, headers, path, status] of [
       ['GET', {}, f.chunk, 200], ['HEAD', {}, f.chunk, 200],
+      ['GET', {}, '/assets/Progress-test.js', 200],
+      ['GET', {}, '/assets/inbox-test.png', 200],
       ['GET', { Range: 'bytes=0-3' }, f.chunk, 206],
       ['GET', { 'If-None-Match': '"asset"' }, f.chunk, 304],
       ['GET', {}, '/assets/missing.js', 404],

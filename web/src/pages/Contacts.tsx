@@ -13,8 +13,8 @@ import { Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, go, href, Mod
 import { NewContactModal } from "./Inbox";
 import Profile, { convStatus, optionTone, Pill, resolveAgent, type Tone } from "./Profile";
 
-// 云端托管构建在编译期剔除开发进度入口
-const ProgressSettingsSection = import.meta.env.VITE_PCA_HOSTED === "1" ? null : lazy(() => import("./Progress").then((m) => ({ default: m.ProgressSettingsSection })));
+// 开发进度入口按需懒加载：托管构建下随工作台一起受认证门与私有资源鉴权保护
+const ProgressSettingsSection = lazy(() => import("./Progress").then((m) => ({ default: m.ProgressSettingsSection })));
 
 // ---------------------------------------------------------------- 总表数据
 
@@ -621,7 +621,7 @@ export function Settings() {
         {!platform().managedHost && <ServerAddress />}
         <CloseBehaviorSettings />
         <AppearanceSettings />
-        {ProgressSettingsSection && <Suspense fallback={null}><ProgressSettingsSection /></Suspense>}
+        <Suspense fallback={null}><ProgressSettingsSection /></Suspense>
         <section>
           <h2>健康状态</h2>
           <dl className="divide-y divide-line">
