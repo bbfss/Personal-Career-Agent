@@ -9,6 +9,7 @@ const arg = (name: string) => {
 
 contextBridge.exposeInMainWorld("pcaDesktop", {
   defaultApiBase: arg("pca-api-base"),
+  appVersion: arg("pca-app-version"),
   notify: (title: string, body: string, contactId?: string, device?: string) =>
     ipcRenderer.send("pca:notify", {
       title: String(title),

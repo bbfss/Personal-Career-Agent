@@ -6,11 +6,32 @@ import "./index.css";
 import Gate, { detectMode, type GateIntents } from "./Gate";
 import { installPlatform, isDesktop } from "./platform";
 import { initTheme } from "./theme";
-import { configureAccountRuntime, consumeLegacyActiveDevice, consumePairingHash, normalizeUserCode } from "./core";
+import { checkWebBuild, configureAccountRuntime, consumeLegacyActiveDevice, consumePairingHash, hasReplyDrafts, normalizeUserCode, platform } from "./core";
+import { hasUnsaved } from "./ui";
+
+/**
+ * 网页更新后，旧页面引用的懒加载文件已不存在：确认服务器上是新构建后自动刷新一次。
+ * 断网、登录失效或有未保存内容、未发送的回复时不刷新，由错误页的「刷新页面」处理；每个构建最多自动刷新一次，避免循环。
+ */
+const RELOADED_KEY = "pca.preload_reload";
+function reloadOnStaleChunk() {
+  window.addEventListener("vite:preloadError", async () => {
+    const { buildId } = platform();
+    if (!buildId || (await checkWebBuild()) !== "available" || hasUnsaved() || hasReplyDrafts()) return;
+    try {
+      if (sessionStorage.getItem(RELOADED_KEY) === buildId) return;
+      sessionStorage.setItem(RELOADED_KEY, buildId);
+    } catch {
+      return; // 记不住刷新过，就不自动刷新
+    }
+    platform().reload?.();
+  });
+}
 
 async function boot() {
   // 先注入平台适配，core 里的存储、SSE、剪贴板都经由它
   installPlatform();
+  reloadOnStaleChunk();
   initTheme();
   const params = new URLSearchParams(location.search);
   // 云端网页（托管构建、云端域名或 ?control_only=1）只做控制端：同源 Worker 不是本机后端，设备一律经账号目录与加密隧道连接

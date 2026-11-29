@@ -17,6 +17,9 @@ export interface StreamHandlers {
   onError(): void;
 }
 
+/** 服务器上当前网页构建的身份（assets/build.json） */
+export interface BuildInfo { buildId: string; version: string; commit: string | null; dirty: boolean }
+
 export interface Platform {
   storage: KVStorage;
   /** 打开 SSE 连接；返回 null 表示当前环境不支持 */
@@ -41,6 +44,18 @@ export interface Platform {
   onOpenConversation?(cb: (target: Ref | string) => void): () => void;
   /** 保存文件到本地；不提供时由界面层按平台默认方式处理 */
   download?(url: string, filename?: string): void;
+  /** 桌面安装包：网页随安装包发布，不检查网页构建，只比较安装包版本 */
+  isDesktop?: boolean;
+  /** 桌面端为安装包版本，网页端为网页版本 */
+  appVersion?: string;
+  /** 正在运行的网页构建标识；没有构建身份的环境（开发服务器）留空 */
+  buildId?: string;
+  /** 读取服务器上的网页构建身份；读不到时返回 null */
+  fetchBuildInfo?(signal?: AbortSignal): Promise<BuildInfo | null>;
+  /** 重新加载应用 */
+  reload?(): void;
+  /** 用系统浏览器打开外部链接 */
+  openExternal?(url: string): void;
 }
 
 const memory = new Map<string, string>();
