@@ -5,7 +5,6 @@
   "workers_dev": false,
   "routes": [
     { "pattern": "serviceagent.bbfss.net", "custom_domain": true },
-    { "pattern": "careeragent.bbfss.net", "custom_domain": true },
   ],
   "assets": {
     "directory": "../web/dist-hosted",

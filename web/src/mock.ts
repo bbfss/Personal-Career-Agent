@@ -2164,7 +2164,7 @@ async function installAccountDemo(waiting: boolean) {
     const p = path.split("?")[0];
     if (p === "/api/cp/providers") {
       const providers = (["wechat", "qq", "google", "email"] as const).map((id) => ({ id, enabled: true, mode: id === "email" ? "otp" as const : "oauth" as const }));
-      return { providers, control_plane_url: "https://careeragent.bbfss.net", desktop_download_url: "https://example.com/career-agent/download" };
+      return { providers, control_plane_url: "https://serviceagent.bbfss.net", desktop_download_url: "https://example.com/serviceagent/download" };
     }
     if (p === "/api/auth/email/send") {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(b.email ?? ""))) throw accountErr("INVALID_EMAIL", 400);

@@ -176,11 +176,16 @@ def schema_info(s, fields=None, rev=None):
         if rider
         else ("name", "phone", "channel", "stage")
     )
+    table_defaults = (
+        ("stage", "city", "intended_job", "has_ebike", "health_cert", "next_followup")
+        if rider
+        else ("stage", "channel")
+    )
     all_fields = []
     for raw in fields:
         f = dict(raw, system=raw["name"] in SYSTEM_FIELDS)
         f.setdefault("placement", "key" if f["name"] in primary else "more")
-        f.setdefault("in_table", f["name"] not in ("id", "name"))
+        f.setdefault("in_table", f["name"] in table_defaults)
         f.setdefault("ai_access", "write" if f.get("editable") else "read")
         if f["name"] == "name":
             f["required"] = True
@@ -370,6 +375,12 @@ def patch_field(name: str, request: Request, body: ChangeField):
                 mapped_def = [body.replacements.get(v, v) for v in old_default]
                 new["default"] = list(dict.fromkeys(v for v in mapped_def if v is not None))
         validate_field(new, fields)
+        if new["type"] not in ("enum", "list") and not new.get("options"):
+            new.pop("options", None)
+        if new["type"] != "enum" and not new.get("option_tones"):
+            new.pop("option_tones", None)
+        if new.get("default") is None:
+            new.pop("default", None)
         writes = []
         if used:
             transitional = {**old, "options": list(dict.fromkeys(old["options"] + new["options"]))}

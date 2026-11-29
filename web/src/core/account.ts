@@ -95,7 +95,7 @@ export function configureAccountRuntime(config: AccountRuntime) {
   setControlOnly(config.controlOnly);
 }
 const desktop = () => !mock && !isControlOnly();
-const cp = () => runtime.controlPlaneUrl ?? platform().origin ?? "https://careeragent.bbfss.net";
+const cp = () => runtime.controlPlaneUrl ?? platform().origin ?? "https://serviceagent.bbfss.net";
 function endpoint(path: string) {
   if (path.startsWith("/api/account/") || path.startsWith("/api/fleet/"))
     return (runtime.desktopBase ?? localBase()) + path;

@@ -16,7 +16,7 @@ import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Spinner
 import { ApprovalModal, requestIcon } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, QRCode, Step, useEnrollState } from "../components/EnrollWait";
 
-export const CONTROL_URL = "https://careeragent.bbfss.net";
+export const CONTROL_URL = "https://serviceagent.bbfss.net";
 
 // ---------------------------------------------------------------- 布局原件（对应 T3 settingsLayout / SettingsGroup）
 

@@ -42,7 +42,7 @@ describe("detectMode", () => {
   it("hosted build, control origin and ?control_only=1 are hosted", () => {
     expect(detectMode({ ...env, hostedBuild: true })).toBe("hosted");
     expect(detectMode({ ...env, controlOnlyParam: true })).toBe("hosted");
-    expect(detectMode({ ...env, origin: "https://careeragent.bbfss.net", protocol: "https:", hostname: "careeragent.bbfss.net" })).toBe("hosted");
+    expect(detectMode({ ...env, origin: "https://serviceagent.bbfss.net", protocol: "https:", hostname: "serviceagent.bbfss.net" })).toBe("hosted");
   });
   it("loopback, desktop shell and custom protocols are local; other http origins are lan", () => {
     expect(detectMode({ ...env, origin: "http://127.0.0.1:8787", hostname: "127.0.0.1" })).toBe("local");
