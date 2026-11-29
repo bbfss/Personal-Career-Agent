@@ -15,6 +15,75 @@ type Preview = { id: string; tag: string; stage: string; title: string; status: 
 
 const UPDATES: Update[] = [
   {
+    id: "mobile-conversation-workflow", area: "会话", title: "手机会话与 AI 回复流程改版",
+    points: [
+      "手机会话列表重排筛选、状态和未读提示，聊天顶栏集中管理接待状态与员工改派",
+      "未发送回复按设备和会话暂存，切换回来可继续编辑，刷新页面后清空",
+      "人工接管、待人工或待审批时，AI 只能生成审批方案；可直发时需二次确认才发送给骑手",
+    ],
+    commits: ["8e25565", "3062cc9"],
+  },
+  {
+    id: "boss-task-assignment", area: "界面", title: "老板台待办与 AI 改派",
+    points: [
+      "电脑端改为分类导航与待办队列，主按钮按类型显示「查看并接管」「去审批」或「继续跟进」",
+      "手机端改为分组列表，可查看全部待办与骑手总表，会话与老板台统一状态用词",
+      "待办可选「交给 AI」，指定会话所属设备的员工接手并恢复 AI 接待",
+    ],
+    commits: ["8e25565"],
+  },
+  {
+    id: "rider-doc-layout", area: "界面", title: "骑手档案与通用文档布局调整",
+    points: [
+      "骑手档案改用阶段标签筛选，表格新增负责员工列，窄屏切换为列表",
+      "通用文档只有一个分组时直接平铺，标题最多显示两行；宽屏打开上次阅读的文档，手机从目录进入",
+    ],
+    commits: ["8e25565"],
+  },
+  {
+    id: "new-device-verification", area: "跨设备", title: "新设备二次验证与位置提示",
+    points: [
+      "开启时由已有设备批准；关闭时，符合条件的新设备在近期登录验证后自动入组，有已验证邮箱及邮件服务时发送提醒",
+      "审批页显示网络估算的国家、地区或城市，有坐标时在示意图上标注",
+      "支持 6 位码的新设备在申请有效期内输入已有设备显示的验证码，校验通过后按所选权限入组，输错 3 次拒绝申请",
+    ],
+    commits: ["cb7e5ea"],
+  },
+  {
+    id: "control-plane-deploy-config", area: "跨设备", title: "公网控制面部署配置",
+    points: [
+      "为 careeragent.bbfss.net 配置自定义域名、网页静态资源和 API 路由",
+      "将审计新增字段放入后续 D1 迁移，由初始建表到补充字段按顺序应用",
+    ],
+    commits: ["cc96ca5"],
+  },
+  {
+    id: "desktop-mobile-shell-refresh", area: "界面", title: "桌面与手机界面改版",
+    points: [
+      "桌面重排可折叠侧栏的搜索与分组，手机调整底部导航和单栏聊天布局",
+      "两套配色更名为 Slate 和 Blossom，禁用的主按钮改用中性色",
+    ],
+    commits: ["3062cc9", "161e035", "5ba913e"],
+  },
+  {
+    id: "account-encrypted-relay", area: "跨设备", title: "端到端加密中继与安全审计修复",
+    points: [
+      "同账号设备通过 WebSocket 房间中继端到端密文，远程请求、事件流和附件可走加密隧道",
+      "设备端优先尝试可用的局域网或 Tailscale 路线，直连失败回落加密中继",
+      "审计后补强登录方式绑定、设备移除后的会话和入房票据撤销，以及隧道附件的下载与缓存限制",
+    ],
+    commits: ["deaaac5", "3184620", "2c697cf", "279e293", "c00439e", "2a7c0bc", "6d7dd70", "fdb75ef"],
+  },
+  {
+    id: "account-device-onboarding", area: "跨设备", title: "统一登录与账号设备目录",
+    points: [
+      "账号页集中提供邮箱验证码及已配置的微信、QQ、Google 登录，授权失败后返回账号页显示错误",
+      "登录后查看名下设备、待批准请求与信任组，可将设备移出信任组",
+      "添加环境按电脑、手机和 VPS 提供接入引导，手机可扫码打开网页版，服务器可用命令行发起登录",
+    ],
+    commits: ["e811fe4", "786442d", "2f8ce78"],
+  },
+  {
     id: "multi-device-workspace", area: "跨设备", title: "多设备合并工作台与零重载路由",
     points: [
       "会话列表、老板台、骑手档案、AI 员工与快速跳转自动合并多台在线设备并标注来源",
@@ -302,8 +371,8 @@ const PREVIEWS: Preview[] = [
     points: ["补齐企业微信与 QQ 官方机器人多账号适配器，消息统一进入同一收件箱", "在渠道栏目统一配置账号与一键启停，在 AI 员工页多选认领入站渠道"],
   },
   {
-    id: "cloud-relay", tag: "同步", stage: "跨设备", title: "公网控制面与加密中继", status: "计划中",
-    points: ["支持邮箱登录自动发现名下设备与新设备批准机制", "局域网外优先 WebRTC P2P 直连，穿透受限时回落端到端加密中继"],
+    id: "cloud-relay", tag: "同步", stage: "跨设备", title: "WebRTC P2P 直连", status: "计划中",
+    points: ["为浏览器与设备端接入 WebRTC，支持局域网外优先尝试 P2P 直连", "直连失败时复用现有端到端加密中继"],
   },
   {
     id: "evals", tag: "P3", stage: "持续进化", title: "防退化评测门", status: "计划中",
