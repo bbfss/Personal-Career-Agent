@@ -317,8 +317,8 @@ export function createApiClient(options: ClientOptions) {
     assignAgent: (id: string, agent_id: string) =>
       req<Contact>("POST", `/api/contacts/${enc(id)}/assign`, { agent_id }),
     health: () => req<Health>("GET", "/api/health"),
-    conversations: (p: { status?: ConvStatus; q?: string; account_id?: string } = {}) =>
-      req<ConversationItem[]>("GET", `/api/conversations${qs(p)}`),
+    conversations: (p: { status?: ConvStatus; q?: string; account_id?: string } = {}, signal?: AbortSignal) =>
+      req<ConversationItem[]>("GET", `/api/conversations${qs(p)}`, undefined, signal),
     workspace: () => req<WorkspaceInfo>("GET", "/api/workspace"),
     patchWorkspace: (body: WorkspacePatch) => req<WorkspaceInfo>("PATCH", "/api/workspace", body),
     clientSchema: () => req<ClientSchemaPayload>("GET", "/api/client-schema"),

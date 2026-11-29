@@ -11,6 +11,8 @@ import {
   getConn,
   getHostConn,
   mergeDirectory,
+  notifyPresenceOnline,
+  setTunnelFactory,
   resetDevicesForTest,
   routesOf,
   startDevices,
@@ -61,10 +63,12 @@ it("control-only worker never receives a host device probe and HTTPS omits insec
 it.each([200, 403])("reads proxy session scopes with empty token and ticket status %s", async (status) => {
   const id = "demo",
     remote = "/api/peers/demo";
+  let finishSession!: () => void;
+  const sessionGate = new Promise<void>(resolve => { finishSession = resolve; });
   const fetch = vi.fn(async (url: string) => {
     if (url.endsWith("/info"))
       return Response.json({ device_id: url.startsWith(remote) ? id : "host", name: "device" });
-    if (url.endsWith("/session")) return Response.json({ scopes: ["read"] });
+    if (url.endsWith("/session")) { await sessionGate; return Response.json({ scopes: ["read"] }); }
     if (url.endsWith("/ticket")) return Response.json({ ticket: "once" }, { status });
     return Response.json([]);
   });
@@ -90,6 +94,8 @@ it.each([200, 403])("reads proxy session scopes with empty token and ticket stat
     },
   ]);
   startDevices();
+  await vi.waitFor(() => expect(fetch.mock.calls.map(([url]) => url)).toContain(remote + "/api/auth/ticket"));
+  finishSession();
   await vi.waitFor(() => expect(getConn(id)?.status.phase).toBe("online"));
   expect(getConn(id)?.scopes).toEqual(["read"]);
   expect(getConn(id)?.canOperate).toBe(false);
@@ -569,4 +575,190 @@ it("stops AccountRoom reconnect on 4003 eviction and signs LAN guest revocation"
   await refreshDirectory();
   await revokeLanGuest("dev-a", "sid-9");
   expect(verifiedRevoke).toBe(true);
+});
+
+function cloudDevice(id: string) {
+  return { device_id: id, name: id, kind: "device" as const, public_key: id, endpoint_fp: id,
+    platform: "linux", online: false, capabilities: [], route_hints: [], last_seen_at: 0 };
+}
+
+it.each(["directory first", "start first", "repeated directory"])("starts each hosted connection once: %s", order => {
+  configureAccountRuntime({ controlOnly: true });
+  const dial = vi.fn(() => new Promise<never>(() => {}));
+  setTunnelFactory(dial);
+  const devices = ["a", "b", "c"].map(cloudDevice);
+  if (order === "start first") startDevices();
+  mergeDirectory(devices);
+  startDevices();
+  if (order === "repeated directory") mergeDirectory(devices);
+  expect(dial.mock.calls).toEqual(devices.map(d => [d]));
+});
+
+it("wakes a hosted device when its factory arrives and again when its endpoint comes online", async () => {
+  configureAccountRuntime({ controlOnly: true });
+  mergeDirectory([cloudDevice("peer")]);
+  startDevices();
+  expect(getConn("peer")?.status.phase).toBe("offline");
+  const dial = vi.fn().mockRejectedValue(Error("unavailable"));
+  setTunnelFactory(dial);
+  await vi.waitFor(() => expect(getConn("peer")?.status.phase).toBe("offline"));
+  notifyPresenceOnline(["other"]);
+  expect(dial).toHaveBeenCalledTimes(1);
+  notifyPresenceOnline(["peer"]);
+  expect(dial).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])("coalesces overlapping directory reads, followUp=%s", async followUp => {
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  let reads = 0;
+  installAccountMock(async (_, path) => {
+    if (path.endsWith("/me")) {
+      reads++;
+      if (reads === 1) await slow;
+      else expect(getAccountState().session).toBe("ok");
+      return { account: { id: "coalesced" }, identities: [] };
+    }
+    if (path.endsWith("devices")) return { devices: [] };
+    if (path.endsWith("requests")) return { requests: [] };
+    return { entries: [], head_seq: -1, head_hash: "" };
+  });
+  const first = refreshDirectory();
+  for (let i = 0; i < 4; i++) expect(refreshDirectory({ followUp })).toBe(first);
+  expect(reads).toBe(1);
+  release();
+  await first;
+  expect(getAccountState().session).toBe("ok");
+  expect(reads).toBe(followUp ? 2 : 1);
+});
+
+it("logout invalidates the result and queued refresh", async () => {
+  let release!: (result: unknown) => void;
+  const api = vi.fn((_: string, path: string) => path.endsWith("/me")
+    ? new Promise(resolve => { release = resolve; }) : {});
+  installAccountMock(api);
+  const pending = refreshDirectory();
+  refreshDirectory();
+  await logout();
+  release({ account: { id: "previous" } });
+  await pending;
+  expect(getAccountState()).toMatchObject({ account: null, session: "unauthorized" });
+  expect(api).toHaveBeenCalledTimes(2);
+});
+
+it("reuses, extends and revalidates signed history including servers that ignore since", async () => {
+  const { loadIdentity, hex, sha, json } = await import("../tunnel/crypto");
+  const { signEntry } = await import("../tunnel/fleet");
+  const account = "delta", owner = await loadIdentity(account);
+  const genesis = await signEntry({ v: 1, account_id: account, seq: 0, prev_hash: "", op: "genesis",
+    subject: { kind: "client", platform: "web", label: "owner", public_key: owner.pub },
+    scopes: ["read", "operate"], targets: "*", ts: 1, signer: owner.pub }, owner.privateKey);
+  const genesisHash = hex(await sha(json(genesis)));
+  const policy = await signEntry({ v: 1, account_id: account, seq: 1, prev_hash: genesisHash, op: "set-policy",
+    policy: { require_approval: false }, ts: 2, signer: owner.pub }, owner.privateKey);
+  const policyHash = hex(await sha(json(policy)));
+  const full = { entries: [genesis, policy], head_seq: 1, head_hash: policyHash };
+  const history = [
+    { entries: [genesis], head_seq: 0, head_hash: genesisHash },
+    { entries: [], head_seq: 0, head_hash: genesisHash },
+    { ...full, entries: [policy] }, full,
+    { entries: [], head_seq: 0, head_hash: genesisHash }, full,
+    { ...full, entries: [], head_hash: "fork" },
+    { entries: [genesis], head_seq: 0, head_hash: genesisHash },
+  ];
+  const reads: string[] = [];
+  installAccountMock((_, path) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/requests")) return { requests: [] };
+    reads.push(path.split("=")[1]);
+    return history.shift();
+  });
+  for (let i = 0; i < 5; i++) await refreshDirectory();
+  expect(getAccountState()).toMatchObject({ requireApproval: false, fleetHead: { seq: 1, hash: policyHash } });
+  await expect(refreshDirectory()).rejects.toThrow(/fork/i);
+  expect(reads).toEqual(["-1", "0", "0", "1", "1", "-1", "1", "-1"]);
+});
+
+it("checks me alone on first login and starts all four reads together on subsequent refreshes", async () => {
+  let account = "first";
+  let release!: () => void;
+  const paths: string[] = [];
+  installAccountMock(async (_, path) => {
+    paths.push(path);
+    if (path.endsWith("/me")) {
+      await new Promise<void>(resolve => { release = resolve; });
+      return { account: { id: account }, identities: [] };
+    }
+    if (path.endsWith("/devices")) return { devices: [cloudDevice(account)] };
+    if (path.endsWith("/requests")) return { requests: [] };
+    return { entries: [], head_seq: -1, head_hash: "" };
+  });
+  const first = refreshDirectory();
+  expect(paths).toEqual(["/api/cp/me"]);
+  release();
+  await first;
+  paths.length = 0;
+  const second = refreshDirectory();
+  expect(paths).toEqual(["/api/cp/me", "/api/cp/devices", "/api/cp/fleet/requests", "/api/cp/fleet/log?since=-1"]);
+  account = "second";
+  release();
+  await second;
+  expect(getAccountState()).toMatchObject({ account: { id: "second" }, devices: [cloudDevice("second")] });
+  expect(paths.filter(p => p.endsWith("since=-1"))).toHaveLength(2);
+});
+
+it("keeps hosted presence authoritative across directory polls until the room disconnects", async () => {
+  configureAccountRuntime({ controlOnly: true, controlPlaneUrl: "https://cp.example" });
+  let socket!: Socket;
+  class Socket {
+    readyState = 0;
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    onclose?: () => void;
+    constructor() {
+      socket = this;
+      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+    }
+    close() { this.readyState = 3; this.onclose?.(); }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/me")) return Response.json({ account: { id: "live" }, identities: [] });
+    if (path.endsWith("/devices")) return Response.json({ devices: [cloudDevice("peer")] });
+    if (path.endsWith("/requests")) return Response.json({ requests: [] });
+    if (path.endsWith("/room-ticket")) return Response.json({ ticket: "once", room_url: "/room" });
+    return Response.json({ entries: [], head_seq: -1, head_hash: "" });
+  });
+  await refreshDirectory();
+  expect(getAccountState().presenceReady).toBe(false);
+  await vi.waitFor(() => expect(socket?.readyState).toBe(1));
+  socket.onmessage?.({ data: JSON.stringify({ type: "presence.snapshot", endpoints: [{ fp: "peer" }] }) });
+  await refreshDirectory();
+  expect(getAccountState()).toMatchObject({ presenceReady: true, devices: [{ online: true }] });
+  socket.onmessage?.({ data: JSON.stringify({ type: "presence.update", fp: "peer", online: false }) });
+  expect(getAccountState().devices[0].online).toBe(false);
+  socket.close();
+  expect(getAccountState().presenceReady).toBe(false);
+});
+
+it.each([
+  [401, 421, "unauthorized"],
+  [421, 401, "mismatch"],
+  [200, 200, "unauthorized"],
+] as const)("prioritizes connect session %s over ticket %s and rejects missing tickets", async (session, ticket, phase) => {
+  configureAccountRuntime({ controlOnly: true });
+  setTunnelFactory(async () => ({
+    fetch: async path => {
+      if (path.endsWith("/info")) return Response.json({ device_id: "peer" });
+      if (path.endsWith("/session")) return Response.json({ scopes: ["read"] }, { status: session });
+      if (path.endsWith("/ticket")) return Response.json(null, { status: ticket });
+      throw Error(path);
+    },
+    openEventStream: () => null,
+  }));
+  mergeDirectory([cloudDevice("peer")]);
+  startDevices();
+  await vi.waitFor(() => expect(getConn("peer")?.status.phase).toBe(phase));
 });

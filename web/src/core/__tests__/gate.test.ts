@@ -1,3 +1,7 @@
+import { InitialConversationList } from "../../pages/Inbox";
+import { slowEnrollmentMessage } from "../../components/EnrollWait";
+import type { DeviceConn } from "../devices";
+import type { CloudDevice } from "../cp-types";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -316,4 +320,48 @@ describe("bundle boundaries", () => {
     expect(mainSource).not.toContain("serviceWorker");
     expect(gateSource).not.toMatch(/if\s*\(\s*hint\b[^)]*\)\s*void\s+loadApp/);
   });
+});
+
+it.each([["offline", "离线"], ["unauthorized", "授权失效"], ["mismatch", "身份不匹配"]] as const)(
+  "renders retry for a single %s device", (phase, label) => {
+    const devices = [{ key: "dev", name: "Mac", status: { phase } } as DeviceConn];
+    const html = renderToStaticMarkup(createElement(InitialConversationList, { devices }));
+    for (const value of ["Mac", label, "重试连接", "前往环境"]) expect(html).toContain(value);
+    expect(html).not.toContain("aria-busy");
+  });
+
+it("only shows the first-load skeleton while a scoped device can still load", () => {
+  const render = (devices: DeviceConn[]) => renderToStaticMarkup(createElement(InitialConversationList, { devices }));
+  expect(render([])).toContain("暂无可用设备");
+  const devices = ["offline", "unauthorized"].map(phase => ({ key: phase, status: { phase } }) as DeviceConn);
+  expect(render(devices).match(/重试连接/g)).toHaveLength(2);
+  for (const phase of ["connecting", "online"]) {
+    expect(render([...devices, { status: { phase } } as DeviceConn])).toContain("aria-busy");
+  }
+});
+
+it("distinguishes slow enrollment from a confirmed lack of online devices", () => {
+  const online = { kind: "device", online: true } as CloudDevice;
+  expect(slowEnrollmentMessage(false, "ok", false, [])).toBe("等待已登录设备确认");
+  expect(slowEnrollmentMessage(false, "ok", true, [online])).toBe("等待已登录设备确认");
+  expect(slowEnrollmentMessage(false, "ok", true, [{ ...online, kind: "client" }])).toBe("没有在线的已登录设备");
+  expect(slowEnrollmentMessage(false, "error", true, [])).toBe("账号状态同步失败");
+  expect(slowEnrollmentMessage(true, "error", true, [])).toBe("入组请求已过期");
+});
+
+it("reports a timed out account request without clearing the verified session", async () => {
+  configureAccountRuntime({ controlOnly: false, requestTimeoutMs: 25 });
+  const fetch = vi.fn(async (url: string) => Response.json(url.endsWith("status")
+    ? { logged_in: true, account: { id: "slow" }, fleet_head: { seq: -1, hash: "" } }
+    : { devices: [], requests: [] }));
+  vi.stubGlobal("fetch", fetch);
+  try {
+    await refreshDirectory();
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) => new Promise((_, reject) =>
+      init.signal!.addEventListener("abort", () => reject(init.signal!.reason))));
+    await expect(refreshDirectory()).rejects.toMatchObject({ status: 0, message: "账号请求超时" });
+    expect(getAccountState()).toMatchObject({ session: "error", account: { id: "slow" } });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

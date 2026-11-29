@@ -76,28 +76,37 @@ export function createDeviceConvStore(api: ApiClient, events: EventBus, getGener
   };
   let seq = 0;
   let eventRevision = 0;
+  let pending: AbortController | undefined;
   async function load() {
     if (destroyed || !isEnabled()) return;
     const generation = getGeneration();
     const my = ++seq;
     const revision = eventRevision;
     const query = state.q;
+    pending?.abort();
+    const controller = new AbortController();
+    pending = controller;
+    const timer = setTimeout(() => controller.abort(Error("会话加载超时")), 15000);
     try {
       const [list, matches] = await Promise.all([
-        api.conversations(), query ? api.conversations({ q: query }) : null,
+        api.conversations({}, controller.signal), query ? api.conversations({ q: query }, controller.signal) : null,
       ]);
       if (destroyed || my !== seq || generation !== getGeneration()) return;
       if (eventRevision !== revision) return reloadSoon();
       set({ convs: list, matchedIds: matches && new Set(matches.map((c) => c.contact_id)), error: null });
     } catch (e) {
       if (destroyed || my !== seq || generation !== getGeneration()) return;
-      set((s) => ({ error: errText(e), convs: s.convs ?? [] }));
+      set((s) => ({ error: errText(controller.signal.reason ?? e), convs: s.convs ?? [] }));
       if (events.getConnState() === "open") {
         clearTimeout(reloadT);
         reloadT = setTimeout(() => {
           if (generation === getGeneration() && my === seq) void load();
         }, 5000);
       }
+    } finally {
+      clearTimeout(timer);
+      controller.abort(); // Cancel the other read if list or search failed first.
+      if (pending === controller) pending = undefined;
     }
   }
 
@@ -180,12 +189,14 @@ export function createDeviceConvStore(api: ApiClient, events: EventBus, getGener
     },
     reset() {
       seq++;
+      pending?.abort();
       clearTimeout(reloadT);
       state = { convs: null, error: null, matchedIds: null, q };
       changed();
     },
     destroy() {
       destroyed = true;
+      pending?.abort();
       clearTimeout(reloadT);
       offReconnect();
       offEvent();

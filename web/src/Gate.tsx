@@ -826,7 +826,7 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
   }, [accountEnabled]);
   useEffect(() => {
     if (!accountEnabled || !accountId) return;
-    const t = setInterval(() => void refreshDirectory().catch(() => {}), 15000);
+    const t = setInterval(() => void refreshDirectory({ followUp: false }).catch(() => {}), 15000);
     return () => clearInterval(t);
   }, [accountEnabled, accountId]);
   const enrollError = useEnrollDriver(st);

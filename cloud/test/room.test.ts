@@ -263,3 +263,68 @@ test("upgrade selects the authenticated account and forwards only trusted identi
   assert.deepEqual(JSON.parse(decodeURIComponent(forwarded!.headers.get("X-Room-Identity")!)), identity(a));
   assert.equal((await hub.upgrade(new Request(req.url), identity(a))).status, 426);
 });
+
+test("D1 metering lets frames through while a batch is pending and retries only failed bytes on close", async () => {
+  Object.assign(globalThis, { WebSocketRequestResponsePair: Pair });
+  const pending: Promise<unknown>[] = [];
+  const state = Object.assign(new MockState(), { waitUntil: (p: Promise<unknown>) => pending.push(p) });
+  const charges: number[] = [];
+  let fail!: () => void;
+  const room = new AccountRoom(state, { DB: { prepare(sql) {
+    assert.match(sql, /INSERT INTO usage_daily/);
+    return { bind(account, day, bytes) {
+      assert.equal(account, "alpha");
+      assert.match(String(day), /^\d{4}-\d{2}-\d{2}$/);
+      return { async run() {
+        charges.push(Number(bytes));
+        if (charges.length === 1) await new Promise((_, reject) => { fail = () => reject(Error("D1 unavailable")); });
+      } };
+    } };
+  } } });
+  const src = new Socket(), dst = new Socket();
+  room.accept(src, identity(a));
+  room.accept(dst, identity(b));
+  dst.control();
+  const frame = encodeEnvelope(2, b, a, new Uint8Array(16 << 10));
+  for (let i = 0; i < 19; i++) await room.webSocketMessage(src, new Uint8Array(frame).buffer);
+  assert.equal(dst.frames.length, 19);
+  assert.deepEqual(charges, [16 * frame.length]);
+  fail();
+  await Promise.all(pending);
+  room.webSocketClose(src, 1000);
+  await Promise.all(pending);
+  assert.deepEqual(charges, [16 * frame.length, 19 * frame.length]);
+  room.webSocketError(dst);
+  assert.equal(pending.length, 2);
+});
+
+test("flushes a partial D1 batch on the timer or socket error", async () => {
+  const { mock } = await import("node:test");
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    Object.assign(globalThis, { WebSocketRequestResponsePair: Pair });
+    const writes: number[] = [];
+    const pending: Promise<unknown>[] = [];
+    const state = Object.assign(new MockState(), { waitUntil: (p: Promise<unknown>) => pending.push(p) });
+    const room = new AccountRoom(state, { DB: { prepare: () => ({
+      bind: (_account, _day, bytes) => ({ run: async () => { writes.push(Number(bytes)); } }),
+    }) } });
+    const src = new Socket(), dst = new Socket();
+    room.accept(src, identity(a));
+    room.accept(dst, identity(b));
+    const frame = encodeEnvelope(2, b, a, new Uint8Array(1));
+    const send = () => room.webSocketMessage(src, new Uint8Array(frame).buffer);
+    await send();
+    await send();
+    assert.equal(writes.length, 0);
+    mock.timers.tick(5000);
+    await Promise.all(pending);
+    assert.deepEqual(writes, [2 * frame.length]);
+    await send();
+    room.webSocketError(src);
+    await Promise.all(pending);
+    assert.deepEqual(writes, [2 * frame.length, frame.length]);
+  } finally {
+    mock.timers.reset();
+  }
+});

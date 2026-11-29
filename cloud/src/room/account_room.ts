@@ -15,14 +15,17 @@ export class AccountRoom {
   private state: RoomState;
   private room: RoomRouter<HibernatingSocket>;
 
+  private pending = new Map<string, number>();
+  private pendingBytes = 0;
+  private timer?: ReturnType<typeof setTimeout>;
+  private db?: RoomEnv["DB"];
+
   constructor(state: RoomState, env: RoomEnv) {
     this.state = state;
-    const db = env.DB;
-    const count = env.countRelayBytes ?? (db && (async (account, day, bytes) => {
-      await db.prepare(
-        "INSERT INTO usage_daily(account_id, day, relay_bytes) VALUES (?, ?, ?) " +
-        "ON CONFLICT(account_id, day) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes"
-      ).bind(account, day, bytes).run();
+    this.db = env.DB;
+    const count: CountRelay | undefined = env.countRelayBytes ?? (this.db && ((account, day, bytes) => {
+      this.buffer(account + "\0" + day, bytes);
+      if (this.pendingBytes >= 256 * 1024) this.flush();
     }));
     this.room = new RoomRouter(count, (ws, data) => ws.serializeAttachment(data));
     for (const ws of state.getWebSockets()) {
@@ -30,6 +33,33 @@ export class AccountRoom {
       if (data) this.room.members.set(ws, data);
     }
     state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  private buffer(key: string, bytes: number) {
+    this.pending.set(key, (this.pending.get(key) ?? 0) + bytes);
+    this.pendingBytes += bytes;
+    this.timer ??= setTimeout(() => this.flush(), 5000);
+  }
+
+  private flush() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (!this.pending.size) return;
+    const batch = this.pending;
+    this.pending = new Map();
+    this.pendingBytes = 0;
+    const writes = Promise.all([...batch].map(async ([key, bytes]) => {
+      const [account, day] = key.split("\0");
+      try {
+        await this.db!.prepare(
+          "INSERT INTO usage_daily(account_id, day, relay_bytes) VALUES (?, ?, ?) " +
+          "ON CONFLICT(account_id, day) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes"
+        ).bind(account, day, bytes).run();
+      } catch {
+        this.buffer(key, bytes);
+      }
+    }));
+    this.state.waitUntil?.(writes);
   }
 
   accept(socket: HibernatingSocket, identity: RoomIdentity) {
@@ -72,11 +102,13 @@ export class AccountRoom {
   }
 
   webSocketClose(ws: HibernatingSocket, code: number) {
+    this.flush();
     this.room.leave(ws);
     ws.close(code === 1005 || code === 1006 ? 1000 : code, "");
   }
 
   webSocketError(ws: HibernatingSocket) {
+    this.flush();
     this.room.leave(ws);
     ws.close(1011, "WebSocket error");
   }

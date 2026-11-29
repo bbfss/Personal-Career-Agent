@@ -17,6 +17,7 @@ export interface HibernatingSocket extends RoomSocket {
 }
 
 export interface RoomState {
+  waitUntil?(promise: Promise<unknown>): void;
   getWebSockets(tag?: string): HibernatingSocket[];
   acceptWebSocket(socket: HibernatingSocket, tags: string[]): void;
   setWebSocketAutoResponse(pair: { request: string; response: string }): void;

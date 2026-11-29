@@ -13,11 +13,18 @@ export async function signEntry(entry: Omit<FleetEntryBody, "sig">, key: CryptoK
   return { ...entry, sig: await sign(key, DOMAIN_FLEET_SIGN, json(entry)) };
 }
 export type Member = { subject: FleetSubject; scopes: CloudScope[]; targets: "*" | string[] };
-export async function verifyFleet(account: string, entries: FleetEntryBody[], pin?: FleetHead) {
-  const members = new Map<string, Member>(),
-    hashes: string[] = [];
-  let head: FleetHead = { seq: -1, hash: "" },
-    policy = { require_approval: true };
+interface VerifiedFleet {
+  account: string;
+  members: Map<string, Member>;
+  hashes: string[];
+  head: FleetHead;
+  policy: { require_approval: boolean };
+}
+export async function verifyFleet(account: string, entries: FleetEntryBody[], pin?: FleetHead, base?: VerifiedFleet) {
+  if (base && base.account !== account) throw Error("Fleet account mismatch");
+  const members = new Map(base?.members), hashes = [...(base?.hashes ?? [])];
+  let head = base?.head ?? { seq: -1, hash: "" },
+    policy = base?.policy ?? { require_approval: true };
   for (const entry of entries) {
     const { sig, ...body } = entry,
       { subject, scopes, targets, op } = body;
@@ -80,7 +87,7 @@ export async function verifyFleet(account: string, entries: FleetEntryBody[], pi
     hashes.push(head.hash);
   }
   if (pin && pin.seq >= 0 && hashes[pin.seq] !== pin.hash) throw Error("Fleet fork or missing history");
-  return { members, head, hashes, policy };
+  return { account, members, head, hashes, policy };
 }
 export async function enrollment(id: string, n: string, a: string, head: FleetHead, nonce: string) {
   const hash = head.hash ? unhex(head.hash) : new Uint8Array(32);

@@ -212,3 +212,29 @@ describe("customer filters", () => {
     expect(performance.now() - started).toBeLessThan(200);
   });
 });
+
+it("cancels superseded conversation loads and exits the initial loading state at the deadline", async () => {
+  const signals: AbortSignal[] = [];
+  h.add("local", { routes: { "GET /api/conversations": init => new Promise((_, reject) => {
+    const signal = init.signal!;
+    signals.push(signal);
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }) } });
+  await h.boot();
+  const store = getHostConn().convs;
+  expect(store.convs).toBeNull();
+  const first = signals[signals.length - 1];
+  const pending = store.load();
+  expect(first.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(15000);
+  await pending;
+  expect(store.error).toContain("超时");
+  expect(store.convs).toEqual([]);
+  for (const clear of [store.reset, store.destroy]) {
+    const next = store.load();
+    clear();
+    expect(signals[signals.length - 1].aborted).toBe(true);
+    await next;
+    expect(store.error).toBeNull();
+  }
+});
