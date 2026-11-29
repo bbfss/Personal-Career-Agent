@@ -36,6 +36,9 @@ import {
 } from "lucide-react";
 import {
   buildItems,
+  clearDraft,
+  getDraft,
+  setDraft,
   isMuted,
   mergeMessage,
   muteConversation,
@@ -228,6 +231,10 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   const statusDot = openHandoffs.length || status === "human"
     ? "bg-warn"
     : status === "resolved" ? "bg-ok" : isCollab ? "bg-primary" : "bg-faint";
+  // 手机顶栏状态文字：待人工醒目（紧急用 danger），人工接管用 warn，其余中性
+  const statusTone = openHandoffs.length
+    ? cx("font-medium", openHandoffs.some((h) => h.urgency === "high") ? "text-danger" : "text-warn")
+    : status === "human" ? "text-warn" : "text-muted";
   void conn?.media.param();
   const exportUrl = client.exportUrl(id);
   const triggerExport = (event: React.MouseEvent) => {
@@ -269,6 +276,13 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
         onClick={() => { setStatusOpen(false); void setStatus(status === "resolved" ? "bot" : "resolved"); }}>
         {status === "resolved" ? "重新打开" : "标记已解决"}
       </button>}
+      {!locked && mobile && agents.length > 0 && <button className="popover-action" role="menuitem" tabIndex={-1} aria-haspopup="menu"
+        disabled={assigning} aria-label={`改派员工${owner ? `，当前 ${owner.name}` : ""}`}
+        onClick={() => { setStatusOpen(false); setAgentOpen(true); }}>
+        <span className="shrink-0">改派员工</span>
+        <span className="min-w-0 flex-1 truncate text-right text-muted">{owner?.name ?? "未分配"}</span>
+        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+      </button>}
       {!locked && <div className="my-1 border-t border-line" />}
       <button
         className="popover-action"
@@ -293,33 +307,44 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
       )}
     </Popover>
   );
+  // 改派 AI 员工：桌面挂在负责人 chip 下，手机由状态菜单「改派员工」打开
+  const agentMenu = (position: string) => (
+    <Popover open={agentOpen} onClose={() => setAgentOpen(false)} className={position}>
+      {agents.filter((agent) => agent.enabled || agent.id === owner?.id).map((agent) => (
+        <button className="popover-action" role="menuitem" tabIndex={-1} key={agent.id} disabled={agent.id === owner?.id}
+          onClick={() => { setAgentOpen(false); void assign(agent.id); }}>
+          <Avatar name={agent.name} image={agent.avatar} size={22} device={device} />
+          <span className="min-w-0 flex-1 truncate">{agent.name}</span>
+          {agent.id === owner?.id && <span className="shrink-0 text-2xs text-muted">当前</span>}
+        </button>
+      ))}
+    </Popover>
+  );
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1">
       <section aria-label="聊天" className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
-        <header className="chat-header" style={{ containerType: "inline-size" }}>
-          {!docked && <button className="icon-btn shrink-0" onClick={onBack} aria-label="返回会话列表">{mobile ? <ChevronLeft className="h-6 w-6" /> : <ArrowLeft className="h-[18px] w-[18px]" />}</button>}
+        <header className={cx("chat-header", mobile && "h-12 px-1.5")} style={{ containerType: "inline-size" }}>
+          {!docked && <button className={cx("icon-btn shrink-0", mobile && "h-11 w-11 text-fg")} onClick={onBack} aria-label="返回会话列表">{mobile ? <ChevronLeft className="h-7 w-7" strokeWidth={1.8} /> : <ArrowLeft className="h-[18px] w-[18px]" />}</button>}
           {onShowList && <button className="icon-btn shrink-0" onClick={onShowList} aria-label="展开会话列表"><PanelLeftOpen className="h-[18px] w-[18px]" /></button>}
           {mobile ? (
             <h2 className="min-w-0 flex-1">
-              {/* 手机顶栏：居中姓名，下方「● 状态 · 渠道」即会话状态菜单入口；档案从右侧按钮打开 */}
+              {/* 手机顶栏：居中姓名，下方「状态 · 渠道 ⌄」即会话状态菜单入口（含改派员工）；档案从右侧按钮打开 */}
               <div className="relative mx-auto w-fit max-w-full">
                 <button type="button" className="flex min-h-11 max-w-full flex-col items-center justify-center rounded-lg px-2"
-                  aria-expanded={statusOpen} aria-haspopup="menu"
+                  aria-expanded={statusOpen || agentOpen} aria-haspopup="menu"
                   aria-label={`${name}${openHandoffs.length > 0 ? "，待人工处理" : ""}，会话状态，当前${statusLabel}`}
-                  onClick={() => setStatusOpen((v) => !v)} disabled={!contact || statusBusy}>
-                  <span className="flex max-w-full items-center gap-1 text-[16px] font-semibold leading-5">
-                    <span className="truncate">{name}</span>
-                    {openHandoffs.length > 0 && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
-                  </span>
-                  <span className="mt-0.5 flex max-w-full items-center gap-1 text-2xs text-muted">
-                    <span className={cx("h-1.5 w-1.5 shrink-0 rounded-full", statusDot)} aria-hidden />
+                  onClick={() => { if (agentOpen) setAgentOpen(false); else setStatusOpen((v) => !v); }} disabled={!contact || statusBusy}>
+                  <span className="max-w-full truncate text-[16.5px] font-semibold leading-[22px]">{name}</span>
+                  <span className={cx("flex max-w-full items-center gap-1 text-2xs leading-4", statusTone)}>
                     <span className="shrink-0">{statusLabel}</span>
-                    {channel && <><span aria-hidden className="text-faint">·</span><span className="truncate">{channelLabel(channel)}</span></>}
-                    {showDevice && conn && <><span aria-hidden className="text-faint">·</span><DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} /></>}
+                    {channel && <><span aria-hidden>·</span><span className="truncate">{channelLabel(channel)}</span></>}
+                    {showDevice && conn && <><span aria-hidden>·</span><DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} /></>}
+                    <ChevronDown className="h-3 w-3 shrink-0" strokeWidth={2.4} aria-hidden />
                   </span>
                 </button>
-                {statusMenu("left-1/2 top-full w-48 -translate-x-1/2")}
+                {statusMenu("left-1/2 top-full w-56 -translate-x-1/2")}
+                {agentMenu("left-1/2 top-full max-h-72 w-56 -translate-x-1/2 overflow-y-auto")}
               </div>
             </h2>
           ) : (
@@ -344,16 +369,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
                 <span className="hidden max-w-[9rem] truncate [@container(min-width:520px)]:inline">{owner?.name ?? "负责人"}</span>
                 <ChevronDown className="h-3 w-3 shrink-0 text-faint" aria-hidden />
               </button>
-              <Popover open={agentOpen} onClose={() => setAgentOpen(false)} className="right-0 top-full max-h-64 w-52 overflow-y-auto">
-                {agents.filter((agent) => agent.enabled || agent.id === owner?.id).map((agent) => (
-                  <button className="popover-action" role="menuitem" tabIndex={-1} key={agent.id} disabled={agent.id === owner?.id}
-                    onClick={() => { setAgentOpen(false); void assign(agent.id); }}>
-                    <Avatar name={agent.name} image={agent.avatar} size={22} device={device} />
-                    <span className="min-w-0 flex-1 truncate">{agent.name}</span>
-                    {agent.id === owner?.id && <span className="shrink-0 text-2xs text-muted">当前</span>}
-                  </button>
-                ))}
-              </Popover>
+              {agentMenu("right-0 top-full max-h-64 w-52 overflow-y-auto")}
             </div>}
             <div className="relative">
               <button
@@ -382,15 +398,15 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
               {status === "resolved" ? "已解决" : "解决"}
             </button>}
           </div>}
-          <button ref={profileToggle} className="icon-btn h-7 w-7 shrink-0" onClick={() => setProfileOpen(!profileOpen)}
+          <button ref={profileToggle} className={cx("icon-btn shrink-0", mobile ? "h-11 w-11 text-fg" : "h-7 w-7")} onClick={() => setProfileOpen(!profileOpen)}
             aria-label={profileOpen ? "收起骑手档案" : "展开骑手档案"} aria-expanded={profileOpen} title="骑手档案"
             aria-controls={docked && profileOpen ? profileId : undefined} aria-haspopup={docked ? undefined : "dialog"}>
-            {mobile ? <UserRound className="h-5 w-5" /> : profileOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
+            {mobile ? <UserRound className="h-[22px] w-[22px]" strokeWidth={1.6} /> : profileOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
           </button>
         </header>
 
         {deviceAlert && <div role="status" className={cx("shrink-0 border-b px-4 py-2 text-2xs", phase === "offline" ? "border-warn/20 bg-warn-soft text-warn" : "border-danger/20 bg-danger-soft text-danger")}>{deviceAlert}</div>}
-        {contact && openHandoffs.length > 0 && <HandoffBanner list={openHandoffs} onTake={locked ? undefined : () => setStatus("human")} busy={statusBusy} />}
+        {contact && openHandoffs.length > 0 && <HandoffBanner list={openHandoffs} onTake={locked ? undefined : () => setStatus("human")} busy={statusBusy} mobile={mobile} />}
         {contact && mobile && !openHandoffs.length && status === "human" && <TakeoverBanner onRelease={locked ? undefined : () => void setStatus("bot")} busy={statusBusy} />}
         {err && !contact && <div className="bg-danger-soft px-4 py-2 text-2xs text-danger" role="alert">
           档案加载失败：{err} <button className="btn-outline" onClick={reload}>重试</button>
@@ -432,6 +448,9 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
           hidden={showDraftDock}
           onReturnToDraft={hasDraft && manualReply ? returnToDraft : undefined}
           onDraftCreated={setActiveDraft}
+          riderName={name}
+          ownerName={owner?.name}
+          draftOnly={status === "human" || openHandoffs.length > 0 || hasDraft}
         />
         </fieldset>}
       </section>
@@ -448,47 +467,66 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   );
 }
 
-function HandoffBanner({ list: raw, onTake, busy }: { list: Handoff[]; onTake?: () => void; busy: boolean }) {
+// 待人工横幅：状态一行、原因另起一行（默认两行，超出可展开）；手机为全宽细横条，桌面为居中浅底条
+function HandoffBanner({ list: raw, onTake, busy, mobile }: { list: Handoff[]; onTake?: () => void; busy: boolean; mobile: boolean }) {
   const list = [...raw].sort((a, b) => b.created_at - a.created_at);
   const h = list[0];
   const high = list.some((x) => x.urgency === "high");
+  const reasonRef = useRef<HTMLParagraphElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [overflow, setOverflow] = useState(false);
+  useLayoutEffect(() => {
+    const el = reasonRef.current;
+    if (!el) return;
+    const check = () => setOverflow(expanded || el.scrollHeight > el.clientHeight + 1);
+    check();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [h.reason, expanded]);
+  const reasonId = useId();
+  const body = (
+    <>
+      <AlertTriangle className={cx("mt-0.5 h-4 w-4 shrink-0", high ? "text-danger" : "text-warn")} aria-hidden />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline gap-1.5">
+          <span className={cx("font-semibold", high ? "text-danger" : "text-warn")}>待人工{high ? " · 紧急" : ""}</span>
+          {list.length > 1 && <span className="text-2xs text-muted">另有 {list.length - 1} 条</span>}
+        </div>
+        {h.reason && <p ref={reasonRef} id={reasonId} className={cx("mt-0.5 whitespace-pre-wrap break-words leading-5 text-fg", !expanded && "line-clamp-2")}>{h.reason}</p>}
+        {overflow && <button type="button" className="mt-0.5 text-2xs font-medium text-muted hover:text-fg" aria-expanded={expanded} aria-controls={reasonId}
+          onClick={() => setExpanded((v) => !v)}>{expanded ? "收起" : "展开"}</button>}
+      </div>
+      {onTake && <button className={cx("shrink-0 font-semibold disabled:opacity-50", mobile ? "-my-2 h-11 px-1 text-warn" : "btn h-7 px-2 text-fg hover:bg-fg/5")}
+        onClick={onTake} disabled={busy}>我来接手</button>}
+    </>
+  );
+  if (mobile) {
+    return (
+      <div role="alert" className={cx("flex shrink-0 items-start gap-2 border-b px-4 py-2 text-[13.5px]", high ? "border-danger/15 bg-danger-soft" : "border-warn/15 bg-warn-soft")}>
+        {body}
+      </div>
+    );
+  }
   return (
     <div className="shrink-0 px-3.5 pb-1 pt-2 sm:px-6">
-      <div
-        role="alert"
-        className={cx(
-          "mx-auto flex max-w-[760px] items-center gap-2 rounded-xl py-1.5 pl-3 pr-1.5 text-[13px]",
-          high ? "bg-danger-soft" : "bg-warn-soft",
-        )}
-      >
-        <AlertTriangle className={cx("h-4 w-4 shrink-0", high ? "text-danger" : "text-warn")} aria-hidden />
-        <div className="min-w-0 flex-1 truncate py-0.5">
-          <span className={cx("font-semibold", high ? "text-danger" : "text-warn")}>
-            待人工{high ? " · 紧急" : ""}
-          </span>
-          <span className="mx-1.5 text-faint">·</span>
-          <span className="text-fg" title={h.reason}>{h.reason}</span>
-          {list.length > 1 && <span className="ml-1.5 text-2xs text-muted">另有 {list.length - 1} 条</span>}
-        </div>
-        {onTake && <button className="btn h-7 shrink-0 px-2 font-semibold text-fg hover:bg-fg/5" onClick={onTake} disabled={busy}>
-          我来接手
-        </button>}
+      <div role="alert" className={cx("mx-auto flex max-w-[760px] items-start gap-2 rounded-xl py-2 pl-3 pr-1.5 text-[13px]", high ? "bg-danger-soft" : "bg-warn-soft")}>
+        {body}
       </div>
     </div>
   );
 }
 
-// 人工接管中（手机）：提示 AI 已暂停，可一键交还 AI 接待
+// 人工接管中（手机）：全宽细横条提示 AI 已暂停，可一键交还 AI 接待
 function TakeoverBanner({ onRelease, busy }: { onRelease?: () => void; busy: boolean }) {
   return (
-    <div className="shrink-0 px-3.5 pb-1 pt-2">
-      <div role="status" className="flex items-center gap-2 rounded-xl bg-warn-soft py-1.5 pl-3 pr-1.5 text-[13px] text-muted">
-        <Hand className="h-4 w-4 shrink-0 text-warn" aria-hidden />
-        <span className="min-w-0 flex-1 truncate py-0.5">你正在接管，AI 暂停回复</span>
-        {onRelease && <button className="btn h-7 shrink-0 px-2 font-semibold text-fg hover:bg-fg/5" onClick={onRelease} disabled={busy}>
-          交还 AI
-        </button>}
-      </div>
+    <div role="status" className="flex min-h-10 shrink-0 items-center gap-2 border-b border-warn/15 bg-warn-soft px-4 text-[13.5px] text-fg">
+      <Hand className="h-4 w-4 shrink-0 text-warn" aria-hidden />
+      <span className="min-w-0 flex-1 truncate">你在接管，AI 已暂停</span>
+      {onRelease && <button className="-my-1 h-11 shrink-0 px-1 font-semibold text-warn disabled:opacity-50" onClick={onRelease} disabled={busy}>
+        交还 AI
+      </button>}
     </div>
   );
 }
@@ -844,11 +882,15 @@ function Thread({
             )}
             {rows.map((it) =>
               it.t === "day" ? (
-                <div key={it.key} className="my-4 flex items-center gap-2.5 text-[11px] leading-4 text-faint">
-                  <div className="h-px flex-1 bg-line/70" />
-                  {it.label}
-                  <div className="h-px flex-1 bg-line/70" />
-                </div>
+                mobile ? (
+                  <div key={it.key} className="mb-2 mt-5 text-center text-2xs tabular-nums text-faint">{it.label}</div>
+                ) : (
+                  <div key={it.key} className="my-4 flex items-center gap-2.5 text-[11px] leading-4 text-faint">
+                    <div className="h-px flex-1 bg-line/70" />
+                    {it.label}
+                    <div className="h-px flex-1 bg-line/70" />
+                  </div>
+                )
               ) : it.t === "tools" ? (
                 <HistoryTools
                   key={it.key}
@@ -870,6 +912,7 @@ function Thread({
                   onAnnotate={openTurnAnnot}
                   onOpenDraftAnnot={openDraftAnnot}
                   readOnly={readOnly}
+                  mobile={mobile}
                 />
               ),
             )}
@@ -933,6 +976,7 @@ const MessageRow = memo(function MessageRow({
   onAnnotate,
   onOpenDraftAnnot,
   readOnly,
+  mobile,
 }: {
   m: Message;
   first: boolean;
@@ -944,6 +988,7 @@ const MessageRow = memo(function MessageRow({
   onAnnotate?: (mid: number) => void;
   onOpenDraftAnnot?: (mid: number, annotationId: number) => void;
   readOnly?: boolean;
+  mobile?: boolean;
 }) {
   const s = side(m);
   if (s === "c") return <SystemRow m={m} />;
@@ -951,15 +996,17 @@ const MessageRow = memo(function MessageRow({
   const isAiText = m.role === "agent" && m.kind === "text";
   const isDraftAnnot = annotation?.source === "draft_edit";
   const tone = left ? "bg-bubble" : "bg-primary-soft";
-  // 发言组首个气泡靠头像一侧收成小圆角，其余 14px
-  const radius = cx("rounded-[14px]", first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"));
+  // 桌面：发言组首个气泡靠头像一侧收成小圆角，其余 14px；手机（iOS 式）：18px 圆角，组内后续气泡靠发言一侧上角收小，连成一组
+  const radius = mobile
+    ? cx("rounded-[18px]", !first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"))
+    : cx("rounded-[14px]", first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"));
   const showAnnotMark = isAiText && !!annotation && (isDraftAnnot ? !!onOpenDraftAnnot : !!onAnnotate);
   return (
-    <div className={cx("group flex gap-2.5", left ? "justify-start" : "justify-end", first ? "mt-4" : "mt-[3px]")}>
-      {left && <div className="w-7 shrink-0">{first && <Avatar name={name} size={28} />}</div>}
-      <div className={cx("flex min-w-0 max-w-[82%] flex-col sm:max-w-[72%]", left ? "items-start" : "items-end")}>
+    <div className={cx("group flex gap-2.5", left ? "justify-start" : "justify-end", first ? (mobile ? "mt-3" : "mt-4") : (mobile ? "mt-1" : "mt-[3px]"))}>
+      {left && !mobile && <div className="w-7 shrink-0">{first && <Avatar name={name} size={28} />}</div>}
+      <div className={cx("flex min-w-0 flex-col", mobile ? "max-w-[78%]" : "max-w-[82%] sm:max-w-[72%]", left ? "items-start" : "items-end")}>
         {first && (
-          <div className="mb-[3px] flex items-center gap-1.5 px-0.5 text-[11px] leading-4 text-faint sm:gap-1.5">
+          <div className={cx("mb-[3px] flex items-center gap-1.5 px-1 leading-4 text-faint", mobile ? "text-2xs" : "text-[11px]")}>
             {left
               ? <span className="hidden font-medium text-muted sm:inline">{name}</span>
               : <span className="font-medium text-muted">{m.role === "agent" ? "AI" : "人工"}<span className="font-normal text-faint sm:hidden"> ·</span></span>}
@@ -995,7 +1042,8 @@ const MessageRow = memo(function MessageRow({
               data-mid={m.id}
               data-role={m.role}
               className={cx(
-                "min-w-0 whitespace-pre-wrap break-words px-3 py-2 text-[15px] leading-[22px] text-fg sm:text-[13.5px] sm:leading-[21px]",
+                "min-w-0 whitespace-pre-wrap break-words px-3 py-2 text-fg",
+                mobile ? "text-[16px] leading-[22px]" : "text-[15px] leading-[22px] sm:text-[13.5px] sm:leading-[21px]",
                 tone,
                 radius,
                 isAiText && annotation && fallbackHighlight && "annot-fallback",
@@ -2271,11 +2319,21 @@ const Composer = forwardRef<
     hidden?: boolean;
     onReturnToDraft?: () => void;
     onDraftCreated: (d: ActiveDraft | null) => void;
+    riderName: string;
+    ownerName?: string;
+    /** 人工接管、待人工或有待审批方案时，AI 只能生成审批方案，不提供直发 */
+    draftOnly: boolean;
   }
->(function Composer({ id, status, aiPending, hidden, onReturnToDraft, onDraftCreated }, ref) {
+>(function Composer({ id, status, aiPending, hidden, onReturnToDraft, onDraftCreated, riderName, ownerName, draftOnly }, ref) {
+  const device = useDeviceKey();
   const conn = useDeviceConn();
   const client = useClient();
-  const [text, setText] = useState("");
+  // 未发送的手写内容按「设备 + 会话」保存，切换会话再回来时恢复
+  const [text, setText] = useState(() => getDraft(device, id));
+  useEffect(() => { setDraft(device, id, text); }, [device, id, text]);
+  // 发送 / AI 操作失败：在输入框上方显示错误条，保留原文，可重试
+  const [failure, setFailure] = useState<{ text: string; retry?: "send" | (() => void) } | null>(null);
+  const [confirmReply, setConfirmReply] = useState(false);
   const draftIdRef = useRef<string | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
   const [busy, setBusy] = useState<null | "send" | "draft" | "reply" | "file">(null);
@@ -2320,8 +2378,10 @@ const Composer = forwardRef<
       pushMsg(sent);
       draftIdRef.current = null;
       setText("");
+      clearDraft(device, id);
+      setFailure(null);
     } catch (e) {
-      if (live()) toast(`发送失败：${errText(e)}`, "error");
+      if (live()) setFailure({ text: `发送失败：${errText(e)}`, retry: "send" });
     } finally {
       setBusy(null);
       ta.current?.focus();
@@ -2329,6 +2389,7 @@ const Composer = forwardRef<
   };
   const draft = async () => {
     setBusy("draft");
+    setFailure(null);
     const live = pin(conn);
     try {
       const res = await client.agentDraft(id);
@@ -2340,21 +2401,24 @@ const Composer = forwardRef<
         setText(res.draft);
         ta.current?.focus();
       } else {
-        toast("未生成新的待审批方案", "error");
+        setFailure({ text: "未生成新的待审批方案", retry: () => void draft() });
       }
     } catch (e) {
-      if (live()) toast(`生成失败：${errText(e)}`, "error");
+      if (live()) setFailure({ text: `生成失败：${errText(e)}`, retry: () => void draft() });
     } finally {
       setBusy(null);
     }
   };
   const reply = async () => {
+    setConfirmReply(false);
+    if (draftOnly) return;
     setBusy("reply");
+    setFailure(null);
     const live = pin(conn);
     try {
       await client.agentReply(id);
     } catch (e) {
-      if (live()) toast(`AI 回复失败：${errText(e)}`, "error");
+      if (live()) setFailure({ text: `AI 回复失败：${errText(e)}` });
     } finally {
       setBusy(null);
     }
@@ -2363,11 +2427,12 @@ const Composer = forwardRef<
     setAttachOpen(false);
     setBusy("file");
     const live = pin(conn);
+    setFailure(null);
     try {
       const sent = await client.uploadFile(id, f);
       if (live()) pushMsg(sent);
     } catch (e) {
-      if (live()) toast(`上传失败：${errText(e)}`, "error");
+      if (live()) setFailure({ text: `上传失败：${errText(e)}`, retry: () => void upload(f) });
     } finally {
       setBusy(null);
     }
@@ -2376,11 +2441,12 @@ const Composer = forwardRef<
     setAttachOpen(false);
     setBusy("file");
     const live = pin(conn);
+    setFailure(null);
     try {
       const sent = await client.sendExistingFile(id, path);
       if (live()) pushMsg(sent);
     } catch (e) {
-      if (live()) toast(`发送失败：${errText(e)}`, "error");
+      if (live()) setFailure({ text: `发送失败：${errText(e)}`, retry: () => void sendExisting(path) });
     } finally {
       setBusy(null);
     }
@@ -2451,11 +2517,33 @@ const Composer = forwardRef<
       }}
     />
   );
+  // AI 菜单：生成审批方案始终可用；直发只在 AI 接待 / 人机交互且无待审批时出现，并需二次确认
   const aiMenu = (
-    <Popover open={aiOpen} onClose={() => setAiOpen(false)} className={cx("bottom-full w-40", mobile ? "right-0" : "left-0")}>
+    <Popover open={aiOpen} onClose={() => setAiOpen(false)} className={cx("bottom-full mb-1 w-48", mobile ? "right-0" : "left-0")}>
       <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>生成审批方案</button>
-      <button className="popover-action" role="menuitem" tabIndex={-1} disabled={aiPending} onClick={() => { setAiOpen(false); void reply(); }}>直接回复</button>
+      {!draftOnly && <button className="popover-action" role="menuitem" tabIndex={-1} aria-haspopup="dialog" disabled={aiPending}
+        onClick={() => { setAiOpen(false); setConfirmReply(true); }}>让 AI 直接发给骑手</button>}
     </Popover>
+  );
+  const replyConfirm = (
+    <Modal open={confirmReply && !draftOnly} onClose={() => setConfirmReply(false)} title={`让 AI 直接发给 ${riderName}？`}
+      description={`${ownerName ? `「${ownerName}」` : "AI"}会立即生成回复并直接发送给 ${riderName}，不经过审批。`}>
+      <div className="mt-4 flex justify-end gap-2">
+        <button className="btn-ghost" onClick={() => setConfirmReply(false)}>取消</button>
+        <button className="btn-primary" data-autofocus onClick={() => void reply()}>直接发送</button>
+      </div>
+    </Modal>
+  );
+  const failureBar = failure && (
+    <div role="alert" className={cx("flex items-center gap-2 rounded-xl bg-danger-soft py-1 pl-3 pr-1 text-[13px] text-danger", mobile ? "mb-2" : "mb-2")}>
+      <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
+      <span className="min-w-0 flex-1 break-words py-1">{failure.text}</span>
+      {failure.retry && <button type="button" className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-2 font-medium hover:bg-danger/10 disabled:opacity-50 max-sm:h-11"
+        disabled={!!busy || (failure.retry === "send" && !text.trim())} onClick={failure.retry === "send" ? () => void send() : failure.retry}><RotateCcw className="h-3.5 w-3.5" aria-hidden />重试</button>}
+      <button type="button" className="icon-btn h-8 w-8 shrink-0 text-danger hover:bg-danger/10" aria-label="关闭错误提示" onClick={() => setFailure(null)}>
+        <X className="h-4 w-4" />
+      </button>
+    </div>
   );
   const aiIcon = busy === "draft" || busy === "reply" ? <Spinner className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />;
   const textarea = (
@@ -2496,35 +2584,38 @@ const Composer = forwardRef<
   );
 
   if (mobile) {
-    // 手机：左侧 + 附件（含表情），圆角输入框内嵌 AI，右侧 40px 圆形发送
+    // 手机（iOS 式）：⊕ 附件（含表情） + 圆角输入框（有内容时内嵌发送） + ✨ AI；顶部细线分隔，不用渐隐
     return (
-      <div className={cx("chat-composer shrink-0 px-3", hidden && "hidden")}>
+      <div className={cx("chat-composer mt-0 border-t border-line/70 bg-panel bg-none px-1.5 pt-1.5", hidden && "hidden")}>
+        {failureBar && <div className="px-1.5">{failureBar}</div>}
         {returnBar}
         {aiPending && pendingStatus}
-        <div className="flex items-end gap-1.5">
+        <div className="flex items-end gap-0.5">
           <div className="relative shrink-0">
-            <button className="icon-btn rounded-full text-fg" onClick={openAttach} aria-label="附件和表情" title="附件和表情" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy}>
-              {busy === "file" ? <Spinner /> : <PlusCircle className="h-6 w-6" strokeWidth={1.5} />}
+            <button className="icon-btn h-11 w-11 rounded-full text-muted" onClick={openAttach} aria-label="附件和表情" title="附件和表情" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy}>
+              {busy === "file" ? <Spinner /> : <PlusCircle className="h-[26px] w-[26px]" strokeWidth={1.5} />}
             </button>
             {attachMenu("bottom-full left-0 mb-1")}
             {fileField}
           </div>
           <div className="mb-0.5 flex min-h-10 min-w-0 flex-1 items-end rounded-[20px] border border-input-line bg-panel pl-3.5 pr-1 transition-colors focus-within:border-primary/40">
             {textarea}
-            <div className="relative mb-[5px] shrink-0">
-              <button className="inline-flex h-[30px] items-center gap-1 rounded-full bg-primary-soft px-2.5 text-[13px] text-primary disabled:opacity-50"
-                onClick={() => setAiOpen((v) => !v)} disabled={!!busy} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 回复操作">
-                {aiIcon}AI
+            {(text.trim() || busy === "send") && (
+              <button className="mb-[5px] flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-primary text-primary-fg disabled:opacity-50"
+                onClick={send} disabled={!canSend} aria-label="发送">
+                {busy === "send" ? <Spinner className="h-4 w-4" /> : <ArrowUp className="h-[18px] w-[18px]" strokeWidth={2.2} />}
               </button>
-              {aiMenu}
-            </div>
+            )}
           </div>
-          <button className="flex h-11 w-11 shrink-0 items-center justify-center disabled:cursor-not-allowed" onClick={send} disabled={!canSend} aria-label="发送">
-            <span className={cx("flex h-10 w-10 items-center justify-center rounded-full bg-fg text-panel transition-opacity", !canSend && "opacity-30")}>
-              {busy === "send" ? <Spinner className="h-4 w-4" /> : <ArrowUp className="h-5 w-5" />}
-            </span>
-          </button>
+          <div className="relative shrink-0">
+            <button className="icon-btn h-11 w-11 rounded-full text-primary disabled:opacity-50"
+              onClick={() => setAiOpen((v) => !v)} disabled={!!busy} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 帮写">
+              {busy === "draft" || busy === "reply" ? <Spinner /> : <Sparkles className="h-6 w-6" strokeWidth={1.6} aria-hidden />}
+            </button>
+            {aiMenu}
+          </div>
         </div>
+        {replyConfirm}
       </div>
     );
   }
@@ -2532,6 +2623,7 @@ const Composer = forwardRef<
   return (
     <div className={cx("chat-composer shrink-0 px-3 sm:px-6", hidden && "hidden")}>
       <div className="mx-auto max-w-[760px]">
+        {failureBar}
         <div className="dock">
           {returnBar}
           {textarea}
@@ -2570,6 +2662,7 @@ const Composer = forwardRef<
           </div>
         </div>
       </div>
+      {replyConfirm}
     </div>
   );
 });

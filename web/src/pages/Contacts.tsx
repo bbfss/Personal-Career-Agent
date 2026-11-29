@@ -1,109 +1,164 @@
 // 骑手档案页：全部骑手表格 + 右侧档案；设置页
 import { useMemo, useState } from "react";
-import { ChevronRight, Search, Users } from "lucide-react";
+import { ChevronRight, Plus, Search, Users } from "lucide-react";
 import {
   DeviceContext, envApiBase, localBase, makeRef, probeHealth, refKey, saveApiBase, storedApiBase,
-  useConnections, useContact, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs,
-  type AgentSummary, type DeviceKey,
+  useAllAgents, useConnections, useContact, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs,
+  type AgentSummary, type DeviceKey, type ScopedAgent,
 } from "../core";
 import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
-import { Avatar, ChannelTag, cx, DeviceBadge, Empty, errText, go, href, Modal, relTime, Spinner, StageBadge, Switch, useMedia } from "../ui";
-import Profile from "./Profile";
+import { Avatar, ChannelTag, cx, DeviceBadge, Empty, errText, go, href, Modal, relTime, Spinner, Switch, useMedia } from "../ui";
+import { NewContactModal } from "./Inbox";
+import Profile, { convStatus, Pill, resolveAgent, stageTone, type Tone } from "./Profile";
 import { ProgressMark } from "./Progress";
 
-const STATUS_LABEL = { bot: "AI 接待", draft: "人机交互", human: "待人工", resolved: "已解决" } as const;
+// 仅用于排序阶段标签；数据里出现的其他阶段排在后面
+const STAGE_ORDER = ["新线索", "沟通中", "已推荐岗位", "待面试", "已入职", "不合适", "流失"];
+const stageRank = (s: string) => (STAGE_ORDER.indexOf(s) + 1) || 99;
+const TONE_TEXT: Record<Tone, string> = { danger: "text-danger", warn: "text-warn", blue: "text-muted", ok: "text-muted", gray: "text-muted" };
+// 表格列随列表宽度出现（右侧档案停靠时列表变窄）；类名须写全，Tailwind 才能扫描到
+const COL_AGENT = "hidden [@container(min-width:720px)]:table-cell";
+const COL_CHANNEL = "hidden [@container(min-width:880px)]:table-cell";
 
 export default function Contacts({ routeId }: { routeId?: string; agents?: AgentSummary[] }) {
   const convs = useMergedConvs().convs;
+  const allAgents = useAllAgents();
   const routeDevice = useDeviceKey();
-  const enabled = useConnections().filter((c) => c.enabled);
+  const connections = useConnections();
+  const enabled = connections.filter((c) => c.enabled);
+  const canCreate = enabled.some((c) => c.canOperate);
   const multi = enabled.length > 1 || routeDevice !== "local";
   const [q, setQ] = useState("");
   const [stage, setStage] = useState("");
   const [device, setDevice] = useState<DeviceKey | "all">("all");
+  const [creating, setCreating] = useState(false);
   const docked = useMedia("(min-width: 768px)");
 
-  const stages = useMemo(() => [...new Set((convs ?? []).map((c) => c.stage).filter(Boolean))], [convs]);
-  const shown = useMemo(() => {
+  const agentsByDevice = useMemo(() => {
+    const m = new Map<DeviceKey, ScopedAgent[]>();
+    for (const a of allAgents) m.set(a.device, [...(m.get(a.device) ?? []), a]);
+    return m;
+  }, [allAgents]);
+  const showAgent = allAgents.length > 0;
+  // 设备与关键词先过滤，阶段标签的数量基于这一层
+  const scoped = useMemo(() => {
     const kw = q.trim();
-    return (convs ?? []).filter((c) => (device === "all" || c.device === device) && (!stage || c.stage === stage) && (!kw || `${c.name} ${c.contact_id}`.includes(kw)));
-  }, [convs, q, stage, device]);
+    return (convs ?? []).filter((c) => (device === "all" || c.device === device) && (!kw || `${c.name} ${c.contact_id}`.includes(kw)));
+  }, [convs, q, device]);
+  const stages = useMemo(() => {
+    const n = new Map<string, number>();
+    for (const c of scoped) if (c.stage) n.set(c.stage, (n.get(c.stage) ?? 0) + 1);
+    if (stage && !n.has(stage)) n.set(stage, 0);
+    return [...n].sort((a, b) => stageRank(a[0]) - stageRank(b[0]));
+  }, [scoped, stage]);
+  const shown = useMemo(() => (stage ? scoped.filter((c) => c.stage === stage) : scoped), [scoped, stage]);
   const detailKey = routeId ? refKey(makeRef(routeDevice, routeId)) : "";
+
+  const rows = shown.map((c) => ({
+    c,
+    selected: routeId === c.contact_id && routeDevice === c.device,
+    link: href("contacts", c.contact_id, c.device),
+    status: convStatus(c.status, c.open_handoff),
+    owner: resolveAgent(agentsByDevice.get(c.device), c.agent_id),
+  }));
 
   return (
     <div className="flex h-full min-h-0">
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-3 sm:px-6">
-          <h1 className="mr-2 text-[16px] font-semibold">骑手档案</h1>
-          <span className="text-2xs text-muted">{convs?.length ?? 0} 人</span>
-          {multi && <select className="input ml-auto h-8 w-auto" value={device} onChange={(e) => setDevice(e.target.value)} aria-label="设备">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
+        <header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-2 border-b border-line px-4 py-2.5 sm:min-h-[52px] sm:flex-nowrap sm:px-5 sm:py-0">
+          <h1 className="text-[15px] font-semibold">骑手档案</h1>
+          <span className="text-[13px] tabular-nums text-faint">{convs?.length ?? 0} 人</span>
+          <span className="flex-1" />
+          {multi && <select className="input h-8 w-auto" value={device} onChange={(e) => setDevice(e.target.value)} aria-label="设备">
             <option value="all">全部设备</option>
             {enabled.map((c) => <option key={c.key} value={c.key}>{c.name}</option>)}
           </select>}
-          <select className={cx("input h-8 w-auto", !multi && "ml-auto")} value={stage} onChange={(e) => setStage(e.target.value)} aria-label="招聘阶段">
-            <option value="">全部阶段</option>
-            {stages.map((s) => (
-              <option key={s}>{s}</option>
-            ))}
-          </select>
-          <label className="relative block w-full sm:w-56">
+          <label className="relative order-last block w-full sm:order-none sm:w-64">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
-            <input className="input pl-8" placeholder="搜索姓名、编号" aria-label="搜索骑手" name="rider-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索姓名、编号" aria-label="搜索骑手" name="rider-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} />
           </label>
+          {canCreate && <button className="btn-outline h-8 shrink-0" onClick={() => setCreating(true)}>
+            <Plus className="h-4 w-4" aria-hidden />新建
+          </button>}
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto bg-panel">
+        {stages.length > 0 && <div role="group" aria-label="招聘阶段"
+          className="flex shrink-0 gap-0.5 overflow-x-auto border-b border-line px-3 py-2 sm:px-4">
+          {[["", "全部", scoped.length] as const, ...stages.map(([s, n]) => [s, s, n] as const)].map(([key, label, n]) => (
+            <button key={key || "all"} type="button" aria-pressed={stage === key} onClick={() => setStage(key)}
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg aria-pressed:bg-select aria-pressed:font-medium aria-pressed:text-fg [@media(pointer:coarse)]:min-h-11">
+              {label}
+              {n > 0 && <span className="text-[12px] font-normal tabular-nums text-faint">{n}</span>}
+            </button>
+          ))}
+        </div>}
+        <div className="min-h-0 flex-1 overflow-y-auto [container-type:inline-size]">
           {convs === null ? (
             <div className="flex h-40 items-center justify-center text-muted">
               <Spinner />
             </div>
           ) : shown.length === 0 ? (
             <Empty icon={<Users className="h-6 w-6" />} title="没有骑手" />
-          ) : (
-            <table className="w-full text-[13px]">
-              <thead className="sticky top-0 z-10 bg-panel text-left text-2xs text-faint">
-                <tr className="border-b border-line">
-                  <th className="px-4 py-2 font-medium sm:px-6">姓名</th>
-                  <th className="px-2 py-2 font-medium">阶段</th>
-                  <th className="hidden px-2 py-2 font-medium md:table-cell">接待</th>
-                  <th className="hidden px-2 py-2 font-medium sm:table-cell">渠道</th>
-                  <th className="px-4 py-2 text-right font-medium sm:px-6">最近</th>
+          ) : (<>
+            <table className="hidden w-full text-[13px] [@container(min-width:560px)]:table">
+              <thead className="sticky top-0 z-10 bg-panel text-left text-[12px] text-faint">
+                <tr className="h-9 border-b border-line">
+                  <th className="pl-5 pr-2 font-normal">姓名</th>
+                  <th className="px-2 font-normal">阶段</th>
+                  <th className="px-2 font-normal">接待</th>
+                  {showAgent && <th className={cx("px-2 font-normal", COL_AGENT)}>负责员工</th>}
+                  <th className={cx("px-2 font-normal", COL_CHANNEL)}>渠道</th>
+                  <th className="pl-2 pr-5 text-right font-normal">最近</th>
                 </tr>
               </thead>
               <tbody>
-                {shown.map((c) => {
-                  const selected = routeId === c.contact_id && routeDevice === c.device;
-                  return <tr
-                    key={c.refKey}
-                    className={cx(
-                      "relative border-b border-line/60 transition-colors",
-                      selected ? "bg-select" : "hover:bg-hover",
-                    )}
-                  >
-                    <td className="px-4 py-2.5 sm:px-6">
-                      <a href={href("contacts", c.contact_id, c.device)} aria-current={selected ? "page" : undefined}
-                        className="inline-flex max-w-full items-center gap-2.5 rounded font-medium after:absolute after:inset-0 hover:underline">
-                        <Avatar name={c.name} size={28} />
-                        <span className="min-w-0">
-                          <span className="block truncate">{c.name}</span>
-                          {multi && <DeviceBadge name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} className="font-normal" />}
-                        </span>
-                      </a>
-                    </td>
-                    <td className="px-2 py-2.5">
-                      <StageBadge stage={c.stage} />
-                    </td>
-                    <td className={cx("hidden px-2 py-2.5 text-2xs md:table-cell", c.status === "human" ? "text-danger" : c.status === "draft" ? "text-primary" : "text-muted")}>
-                      {STATUS_LABEL[c.status]}
-                    </td>
-                    <td className="hidden px-2 py-2.5 sm:table-cell">
-                      <ChannelTag channel={c.channel} />
-                    </td>
-                    <td className="px-4 py-2.5 text-right text-2xs text-faint sm:px-6">{relTime(c.updated_at)}</td>
-                  </tr>;
-                })}
+                {rows.map(({ c, selected, link, status, owner }) => <tr
+                  key={c.refKey}
+                  className={cx("relative h-[52px] border-b border-line transition-colors", selected ? "bg-select" : "hover:bg-hover")}
+                >
+                  <td className="max-w-0 pl-5 pr-2">
+                    <a href={link} aria-current={selected ? "page" : undefined}
+                      className="inline-flex max-w-full items-center gap-2.5 rounded font-medium outline-none after:absolute after:inset-0 focus-visible:after:rounded-sm focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-primary/60">
+                      <Avatar name={c.name} size={30} />
+                      <span className="min-w-0">
+                        <span className="block truncate">{c.name}</span>
+                        {multi && <DeviceBadge name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} className="font-normal" />}
+                      </span>
+                    </a>
+                  </td>
+                  <td className="px-2">{c.stage && <Pill tone={stageTone(c.stage)}>{c.stage}</Pill>}</td>
+                  <td className="px-2"><Pill tone={status.tone}>{status.label}</Pill></td>
+                  {showAgent && <td className={cx("max-w-0 px-2", COL_AGENT)}>
+                    {owner ? <span className="flex min-w-0 items-center gap-1.5">
+                      <Avatar name={owner.name} image={owner.avatar} size={20} device={c.device} />
+                      <span className="truncate">{owner.name}</span>
+                    </span> : <span className="text-faint">未分配</span>}
+                  </td>}
+                  <td className={cx("px-2", COL_CHANNEL)}><ChannelTag channel={c.channel} /></td>
+                  <td className="whitespace-nowrap pl-2 pr-5 text-right text-[12px] tabular-nums text-faint">{relTime(c.updated_at)}</td>
+                </tr>)}
               </tbody>
             </table>
-          )}
+            <ul className="[@container(min-width:560px)]:hidden">
+              {rows.map(({ c, selected, link, status }) => <li key={c.refKey}>
+                <a href={link} aria-current={selected ? "page" : undefined}
+                  className={cx("flex min-h-16 items-center gap-3 px-4 transition-colors", selected ? "bg-select" : "active:bg-hover")}>
+                  <Avatar name={c.name} size={40} />
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5 border-b border-line py-3">
+                    <span className="flex items-baseline gap-2">
+                      <span className="min-w-0 flex-1 truncate text-[15px] font-medium">{c.name}</span>
+                      <span className="shrink-0 text-[12px] tabular-nums text-faint">{relTime(c.updated_at)}</span>
+                    </span>
+                    <span className="flex min-w-0 items-center gap-1.5 text-[13px] text-muted">
+                      {c.stage && <span className="shrink-0">{c.stage}</span>}
+                      {c.stage && <span aria-hidden className="text-faint">·</span>}
+                      <span className={cx("shrink-0", TONE_TEXT[status.tone])}>{status.label}</span>
+                      {multi && <DeviceBadge name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} className="ml-auto min-w-0" />}
+                    </span>
+                  </span>
+                </a>
+              </li>)}
+            </ul>
+          </>)}
         </div>
       </div>
       {routeId && <DeviceContext.Provider value={routeDevice}>
@@ -115,6 +170,7 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
               <ContactDetail key={detailKey} id={routeId} device={routeDevice} />
             </Modal>}
       </DeviceContext.Provider>}
+      {canCreate && <NewContactModal open={creating} onClose={() => setCreating(false)} />}
     </div>
   );
 }

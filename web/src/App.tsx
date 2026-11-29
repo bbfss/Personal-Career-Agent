@@ -351,7 +351,7 @@ function MobileNav({ route }: { route: Route }) {
     { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" || route.page === "jobs" },
   ] as const;
   const moreActive = isSettingsPage(route.page) || route.page === "progress" || MORE_LINKS.some((x) => x.page === route.page);
-  const tabCls = (active: boolean) => cx("relative flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-[3px] px-0.5 text-[11px]", active ? "font-medium text-fg" : "text-faint");
+  const tabCls = (active: boolean) => cx("relative flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-[3px] px-0.5 text-[11px] transition-colors", active ? "font-medium text-primary" : "text-faint");
   return (
     <nav aria-label="主导航" className="flex shrink-0 border-t border-line bg-panel px-2 pb-[env(safe-area-inset-bottom)] md:hidden">
       {items.map((item) => {
@@ -359,9 +359,9 @@ function MobileNav({ route }: { route: Route }) {
         const count = "count" in item ? item.count : 0;
         return (
           <a key={item.page} href={href(item.page)} aria-current={item.active ? "page" : undefined} className={tabCls(item.active)}>
-            <Icon className="h-5 w-5 shrink-0" strokeWidth={item.active ? 2 : 1.75} aria-hidden />
+            <Icon className="h-[22px] w-[22px] shrink-0" strokeWidth={item.active ? 2.1 : 1.6} aria-hidden />
             <span className="max-w-full truncate">{item.label}</span>
-            {count > 0 && <span className="absolute left-[calc(50%+4px)] top-1.5 min-w-4 rounded-full bg-warn px-[5px] text-center text-[10px] font-semibold leading-[15px] tabular-nums text-panel">
+            {count > 0 && <span className="absolute left-[calc(50%+4px)] top-1 min-w-4 rounded-full bg-warn px-[5px] text-center text-[10px] font-semibold leading-4 tabular-nums text-panel ring-2 ring-panel">
               {count > 99 ? "99+" : count}<span className="sr-only"> 个待人工</span>
             </span>}
           </a>
@@ -369,7 +369,7 @@ function MobileNav({ route }: { route: Route }) {
       })}
       <div className="relative flex min-w-0 flex-1">
         <button type="button" className={cx(tabCls(moreActive || more), "w-full")} aria-haspopup="menu" aria-expanded={more} onClick={() => setMore((v) => !v)}>
-          <Ellipsis className="h-5 w-5 shrink-0" strokeWidth={moreActive ? 2 : 1.75} aria-hidden />
+          <Ellipsis className="h-[22px] w-[22px] shrink-0" strokeWidth={moreActive ? 2.1 : 1.6} aria-hidden />
           <span className="max-w-full truncate">更多</span>
           {unseen && <span aria-hidden className="absolute left-[calc(50%+8px)] top-2 h-1.5 w-1.5 rounded-full bg-primary" />}
         </button>
@@ -388,10 +388,36 @@ function MobileNav({ route }: { route: Route }) {
 }
 
 // 设置二级导航：桌面与手机都显示在页面顶部（左栏只保留「设置」一个入口）；切换标签保留当前设备，通用与环境是全局页，自动回到本机
+// 窄屏横滑：选中项自动滚入可见区，两端还有内容时渐隐提示
 function SettingsLayout({ page, device, children }: { page: Page; device: DeviceKey; children: ReactNode }) {
+  const navRef = useRef<HTMLElement>(null);
+  const [edges, setEdges] = useState({ start: false, end: false });
+  const measure = () => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const start = nav.scrollLeft > 1;
+    const end = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 1;
+    setEdges((prev) => (prev.start === start && prev.end === end ? prev : { start, end }));
+  };
+  useEffect(() => {
+    navRef.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    measure();
+  }, [page]);
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, []);
+  const fade = (on: boolean) => (on ? "transparent" : "black");
+  const mask = edges.start || edges.end
+    ? `linear-gradient(to right, ${fade(edges.start)}, black 28px, black calc(100% - 28px), ${fade(edges.end)})`
+    : undefined;
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
-      <nav className="page-tabs" aria-label="设置">
+      <nav ref={navRef} className="page-tabs scroll-px-5 [scrollbar-width:none] sm:scroll-px-8 [&::-webkit-scrollbar]:hidden" aria-label="设置" onScroll={measure}
+        style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}>
         {SETTINGS_LINKS.map(({ page: dest, label }) => <a key={dest} href={href(dest, undefined, device)} aria-current={page === dest || (dest === "models" && MODEL_PAGES.has(page)) ? "page" : undefined}>{label}</a>)}
       </nav>
       <div className="min-h-0 flex-1">{children}</div>
