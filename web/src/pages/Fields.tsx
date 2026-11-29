@@ -7,7 +7,7 @@ import {
   type DeviceConn, type FieldAiAccess, type FieldCreate, type FieldKind, type FieldOrderItem, type FieldPlacement, type FieldSpec, type FieldUsage,
   type OptionRow, type OptionTone, type WorkspaceInfo,
 } from "../core";
-import { cx, DeviceScopeSelect, Empty, FieldInput, guardLeave, Modal, Popover, ReadOnlyBadge, Spinner, Switch, toast, useLeaveGuard, useMedia } from "../ui";
+import { cx, DeviceScopeSelect, Empty, FieldInput, guardLeave, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast, useLeaveGuard, useMedia } from "../ui";
 import { Field, FormRow } from "./Inbox";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -533,9 +533,12 @@ function FieldEditor({ conn, fields, revision, name, readOnly, onCreated, onClos
             <input className="input" name="field-label" data-autofocus={isNew || undefined} autoComplete="off" maxLength={LABEL_MAX} value={draft.label} onChange={(e) => set({ label: e.target.value })} />
           </Field>
           <Field label="类型">
-            <select className="input" value={draft.kind} disabled={kinds.length < 2} onChange={(e) => setKind(e.target.value as FieldKind)}>
-              {kinds.map((k) => <option key={k} value={k}>{FIELD_KIND_LABEL[k]}</option>)}
-            </select>
+            <Select
+              value={draft.kind}
+              disabled={kinds.length < 2}
+              onChange={(v) => setKind(v as FieldKind)}
+              options={kinds.map((k) => ({ value: k, label: FIELD_KIND_LABEL[k] }))}
+            />
           </Field>
           {!isNew && !readOnly && !system && (usageError
             ? <p className="-mt-2 text-2xs text-danger" role="alert">{usageError} <button type="button" className="underline underline-offset-2" onClick={() => void loadUsage().catch(() => {})}>重试</button></p>
@@ -543,12 +546,31 @@ function FieldEditor({ conn, fields, revision, name, readOnly, onCreated, onClos
           {hasOptions(draft.kind) && !isChannel && <FormRow label="选项" required>
             <ul className="flex flex-col gap-1.5">
               {draft.options.map((o, i) => <li key={o.id} className="flex items-center gap-1">
-                {draft.kind === "enum" && <label className="relative flex h-9 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-hover has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-primary/60" title="颜色">
-                  <span aria-hidden className={cx("h-3 w-3 rounded-full", TONES.find(([t]) => t === o.tone)?.[2])} />
-                  <select aria-label={`${o.value || `选项 ${i + 1}`} 的颜色`} className="absolute inset-0 cursor-pointer opacity-0" value={o.tone} onChange={(e) => editOption(o, { tone: e.target.value as OptionTone })}>
-                    {TONES.map(([tone, label]) => <option key={tone} value={tone}>{label}</option>)}
-                  </select>
-                </label>}
+                {draft.kind === "enum" && (
+                  <Select
+                    variant="custom"
+                    chevron={false}
+                    matchWidth={false}
+                    menuClassName="w-28"
+                    title="颜色"
+                    aria-label={`${o.value || `选项 ${i + 1}`} 的颜色`}
+                    className="flex h-9 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-hover aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-60 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:w-10"
+                    value={o.tone}
+                    onChange={(v) => editOption(o, { tone: v as OptionTone })}
+                    options={TONES.map(([tone, label, dot]) => ({
+                      value: tone,
+                      label,
+                      content: (
+                        <span className="flex items-center gap-2">
+                          <span aria-hidden className={cx("h-2.5 w-2.5 shrink-0 rounded-full", dot)} />
+                          <span>{label}</span>
+                        </span>
+                      ),
+                    }))}
+                  >
+                    <span aria-hidden className={cx("h-3 w-3 rounded-full", TONES.find(([t]) => t === o.tone)?.[2])} />
+                  </Select>
+                )}
                 <input className="input min-w-0 flex-1" aria-label={`选项 ${i + 1}`} value={o.value} onChange={(e) => editOption(o, { value: e.target.value })}
                   onKeyDown={(e) => {
                     if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
@@ -568,15 +590,20 @@ function FieldEditor({ conn, fields, revision, name, readOnly, onCreated, onClos
               spec={{ name: "default", label: "默认值", type: props.type, options: hasOptions(draft.kind) ? props.options.filter(Boolean) : undefined }} />
           </FormRow>}
           <Field label="位置">
-            <select className="input" value={draft.placement} onChange={(e) => set({ placement: e.target.value as FieldPlacement })}>
-              {GROUPS.map(([p, label]) => <option key={p} value={p}>{label}</option>)}
-            </select>
+            <Select
+              value={draft.placement}
+              onChange={(v) => set({ placement: v as FieldPlacement })}
+              options={GROUPS.map(([p, label]) => ({ value: p, label }))}
+            />
           </Field>
           <Field label="AI 权限">
-            <select className="input" value={draft.ai_access} onChange={(e) => set({ ai_access: e.target.value as FieldAiAccess })}>
-              {(Object.keys(AI_ACCESS_LABEL) as FieldAiAccess[]).filter((a) => a !== "write" || !spec || spec.editable || draft.ai_access === a)
-                .map((a) => <option key={a} value={a}>{AI_ACCESS_LABEL[a]}</option>)}
-            </select>
+            <Select
+              value={draft.ai_access}
+              onChange={(v) => set({ ai_access: v as FieldAiAccess })}
+              options={(Object.keys(AI_ACCESS_LABEL) as FieldAiAccess[])
+                .filter((a) => a !== "write" || !spec || spec.editable || draft.ai_access === a)
+                .map((a) => ({ value: a, label: AI_ACCESS_LABEL[a] }))}
+            />
           </Field>
           <div>
             {!isChannel && toggle("required", "必填", readOnly || busy || isName)}
@@ -608,11 +635,16 @@ function ReplaceDialog({ affected, options, required, busy, onClose, onConfirm }
   return <Modal open onClose={() => !busy && onClose()} title="选项正在使用">
     <div className="space-y-3">
       {affected.map((a) => <Field key={a.option} label={`${a.option}（${a.count} 位客户）`}>
-        <select className="input" value={picks[a.option]} disabled={busy} onChange={(e) => setPicks({ ...picks, [a.option]: e.target.value })}>
-          <option value="" disabled>请选择</option>
-          {options.map((o) => <option key={o} value={o}>替换为 {o}</option>)}
-          {!required && <option value={CLEAR}>清空</option>}
-        </select>
+        <Select
+          value={picks[a.option]}
+          placeholder="请选择"
+          disabled={busy}
+          onChange={(v) => setPicks({ ...picks, [a.option]: v })}
+          options={[
+            ...options.map((o) => ({ value: o, label: `替换为 ${o}` })),
+            ...(!required ? [{ value: CLEAR, label: "清空", muted: true }] : []),
+          ]}
+        />
       </Field>)}
       <div className="flex justify-end gap-2 pt-1">
         <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>

@@ -9,6 +9,7 @@ Web（浏览器）、Electron 桌面端和以后的 React Native 移动端共用
 | `types.ts` | 后端 API 契约类型，字段名与 `core/server.py` 一致 |
 | `platform.ts` | 宿主适配接口 `Platform` 与 `setPlatform()` |
 | `workspace.ts` | 工作区与字段：能力协商、旧服务端回退、每设备内存缓存（`conn.workspace`）、`useWorkspace` / `useSchema` / `useScopeFields`，以及字段校验、格式化、排序、筛选和分类合并等纯函数 |
+| `resources.ts` | 资料页的多设备汇总：`createResourceStore()` / `useDeviceResources()` 按设备独立读取、随事件和重连刷新，`mergeSources` 给条目带上所属设备，`useScopedConns`、来源名称、空状态和跨设备分类归组 |
 | `devices.ts` | 设备目录、多路线 `DeviceConn` 连接注册表、身份校验与媒体票据、`DeviceContext` / `useClient` |
 | `routes.ts` | 平台无关的 `#/d/<device>/<page>/<id>` 路由解析与格式化；`canonicalHash()` 把旧地址改写为规范地址 |
 | `api.ts` | 每设备独立的 `createApiClient()` 工厂、媒体白名单 URL 拼装、工具缓存、`ApiError`（含 `code` / `data`）、`isUnconfirmed()`、幂等编号 `requestIds()` |

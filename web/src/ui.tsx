@@ -1,22 +1,42 @@
 // 共享的小组件与工具函数
-import { lazy, memo, Suspense, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Laptop, Loader2, Monitor, Server, X } from "lucide-react";
+import { autoUpdate, computePosition, flip, hide, offset, shift, size, type Placement } from "@floating-ui/dom";
+import { Check, ChevronDown, Laptop, Loader2, Monitor, Network, Server, X } from "lucide-react";
 import {
   channelLabel,
+  emptyState,
   fieldKind,
   formatHref,
   getConvState,
   normalizeDeviceKey,
   parseFieldText,
+  sourceLabel,
   useClient,
   useConnections,
   useDeviceConn,
   useDeviceKey,
+  useWorkspaceRevision,
+  type DeviceConn,
   type DeviceKey,
   type DevicePhase,
   type DevicePlatform,
   type FieldSpec,
+  type ResourceSource,
 } from "./core";
 
 export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
@@ -124,6 +144,49 @@ export function DeviceBadge({
   );
 }
 
+/** 条目所属的工作区或设备；只有一台设备时不显示 */
+export function SourceBadge({ conn, className }: { conn?: DeviceConn | null; className?: string }) {
+  useWorkspaceRevision();
+  const enabled = useConnections().filter((c) => c.enabled);
+  if (!conn || enabled.length <= 1) return null;
+  return <DeviceBadge name={sourceLabel(conn, enabled)} platform={conn.platform} offline={conn.status.phase !== "online"} className={className} />;
+}
+
+/** 某台设备读取失败时单独提示，不影响其余设备的内容 */
+export function SourceErrors({ sources, onRetry }: { sources: readonly ResourceSource<unknown>[]; onRetry: (conn: DeviceConn) => void }) {
+  return <>{sources.filter((s) => s.error).map(({ conn, error }) => (
+    <div key={conn.key} role="alert" className="flex items-center gap-2 px-3 py-2 text-2xs text-danger">
+      <span className="min-w-0 flex-1">
+        <SourceBadge conn={conn} className="max-w-full" />
+        <span className="block break-words">{error}</span>
+      </span>
+      <button type="button" className="btn-outline shrink-0" onClick={() => onRetry(conn)}>重试</button>
+    </div>
+  ))}</>;
+}
+
+/** 汇总列表没有条目时的占位；读取失败由 SourceErrors 说明 */
+export function SourceEmpty({ sources, icon, title, children }: { sources: readonly ResourceSource<unknown>[]; icon: ReactNode; title: string; children?: ReactNode }) {
+  switch (emptyState(sources)) {
+    case "loading": return <div className="flex justify-center p-6 text-muted"><Spinner /></div>;
+    case "offline": return <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />;
+    case "error": return null;
+    default: return <Empty icon={icon} title={title}>{children}</Empty>;
+  }
+}
+
+/** 不能新建时说明原因；还在连接时先等结果 */
+export function NoWriteTarget({ conns, label, outdated, waiting, onBack }: {
+  conns: readonly DeviceConn[]; label: string; outdated?: (conn: DeviceConn) => boolean; waiting?: boolean; onBack?: () => void;
+}) {
+  const online = conns.filter((c) => c.status.phase === "online");
+  if (waiting || (!online.length && conns.some((c) => c.status.phase === "connecting"))) return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+  return <Empty icon={<Network className="h-6 w-6" />}
+    title={!online.length ? "设备未连接" : outdated && online.every(outdated) ? `更新此设备后可新建${label}` : `只读访问，不能新建${label}`}>
+    {onBack && <button type="button" className="btn-outline mt-1" onClick={onBack}>返回</button>}
+  </Empty>;
+}
+
 const SCOPE_PHASE_LABEL: Partial<Record<DevicePhase, string>> = {
   offline: "离线",
   unauthorized: "授权失效",
@@ -151,32 +214,47 @@ export function DeviceScopeSelect({
   const enabled = connections.filter((c) => c.enabled);
   if (enabled.length <= 1 && current === "local") return null;
   const activeConn = enabled.find((c) => c.key === current);
+  const options: SelectOption[] = enabled.map((c) => {
+    const readOnly = c.status.phase === "online" && !c.scopes.includes("operate");
+    const suffix = SCOPE_PHASE_LABEL[c.status.phase] ?? (readOnly ? "只读" : "");
+    const disabled = c.key !== current && (c.status.phase === "unauthorized" || c.status.phase === "mismatch" || (operateOnly && !c.canOperate));
+    const label = `${c.name}${c.isLocal ? "（本机）" : ""}${suffix ? ` · ${suffix}` : ""}`;
+    return {
+      value: c.key,
+      label,
+      disabled,
+      content: (
+        <span className="flex min-w-0 items-center gap-1.5">
+          <DeviceIcon platform={c.platform} className="h-3.5 w-3.5 text-muted" />
+          <span className="truncate">{label}</span>
+        </span>
+      ),
+    };
+  });
+  if (!activeConn) options.push({ value: current, label: "未知设备" });
+  const activeLabel = resolveSelectOption(options, current)?.label ?? "未知设备";
   return (
-    <label className={cx("inline-flex max-w-[200px] items-center gap-1.5 rounded-md border border-line bg-panel px-2 py-1 text-2xs text-muted hover:bg-hover", className)} title="当前管理设备">
-      <DeviceIcon platform={activeConn?.platform} className="h-3.5 w-3.5 text-muted" />
-      <select
-        aria-label="选择设备"
-        className="min-w-0 flex-1 cursor-pointer bg-transparent text-fg outline-none"
-        value={current}
-        onChange={(e) => {
-          const next = e.target.value as DeviceKey;
-          if (onChange) onChange(next);
-          else go(page, undefined, next);
-        }}
-      >
-        {enabled.map((c) => {
-          const readOnly = c.status.phase === "online" && !c.scopes.includes("operate");
-          const suffix = SCOPE_PHASE_LABEL[c.status.phase] ?? (readOnly ? "只读" : "");
-          const disabled = c.key !== current && (c.status.phase === "unauthorized" || c.status.phase === "mismatch" || (operateOnly && !c.canOperate));
-          return (
-            <option key={c.key} value={c.key} disabled={disabled}>
-              {c.name}{c.isLocal ? "（本机）" : ""}{suffix ? ` · ${suffix}` : ""}
-            </option>
-          );
-        })}
-        {!activeConn && <option value={current}>未知设备</option>}
-      </select>
-    </label>
+    <Select
+      variant="compact"
+      placement="bottom-end"
+      matchWidth={false}
+      menuClassName="min-w-48"
+      title="当前管理设备"
+      aria-label="选择设备"
+      wrapperClassName={cx("max-w-[200px]", className)}
+      className="h-7 w-full rounded-md border-line px-2 text-2xs"
+      value={current}
+      options={options}
+      onChange={(next) => {
+        if (onChange) onChange(next as DeviceKey);
+        else go(page, undefined, next as DeviceKey);
+      }}
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <DeviceIcon platform={activeConn?.platform} className="h-3.5 w-3.5 text-muted" />
+        <span className="truncate">{activeLabel}</span>
+      </span>
+    </Select>
   );
 }
 
@@ -382,35 +460,729 @@ export function TagInput({
   );
 }
 
-/** 多选下拉：按钮显示已选项，键盘与读屏可操作；关闭时一次性提交。extra 是不在选项里的旧值，可取消勾选 */
+// ---------------------------------------------------------------- 自定义下拉选框
+
+export interface SelectOption {
+  value: string;
+  label: string;
+  /** 可选自定义菜单项内容（如徽章、头像、颜色圆点）；未提供时渲染 label */
+  content?: ReactNode;
+  /** 分组标题（连续同组自动归组展示） */
+  group?: string;
+  disabled?: boolean;
+  /** 弱化展示（如「未填写」「不指定」「不使用」） */
+  muted?: boolean;
+}
+
+export interface SelectGroupBucket {
+  label?: string;
+  items: { option: SelectOption; index: number }[];
+}
+
+export function resolveSelectOption(options: readonly SelectOption[], value: string): SelectOption | undefined {
+  return options.find((o) => o.value === value);
+}
+
+/** 仅当值存在于有效选项中时向原生表单代理透传，防止必填下拉对已移除旧值误通过 checkValidity */
+export function resolveSelectFormValue(options: readonly SelectOption[], value: string): string {
+  return resolveSelectOption(options, value) !== undefined ? value : "";
+}
+
+/** 将多选弹窗期间用户实际增删的差分应用到最新值，避免外部刷新（如 SSE）被未修改的旧快照覆盖 */
+export function applyMultiSelectEdits(base: readonly string[], edits: ReadonlyMap<string, boolean>): string[] {
+  if (!edits.size) return [...base];
+  const next = base.filter((v) => edits.get(v) !== false);
+  for (const [opt, checked] of edits) {
+    if (checked && !next.includes(opt)) next.push(opt);
+  }
+  return next;
+}
+
+/** 按原有顺序归组，连续同组归入同一区块，保持全局索引不变 */
+export function groupSelectOptions(options: readonly SelectOption[]): SelectGroupBucket[] {
+  const groups: SelectGroupBucket[] = [];
+  options.forEach((option, index) => {
+    const last = groups[groups.length - 1];
+    if (last && last.label === option.group) last.items.push({ option, index });
+    else groups.push({ label: option.group, items: [{ option, index }] });
+  });
+  return groups;
+}
+
+/** 键盘移动高亮索引：跳过 disabled 项，无可用项时返回 -1 */
+export function stepSelectIndex(
+  options: readonly Pick<SelectOption, "disabled">[],
+  current: number,
+  action: "next" | "prev" | "first" | "last",
+): number {
+  const enabled = (i: number) => i >= 0 && i < options.length && !options[i].disabled;
+  if (action === "first") {
+    for (let i = 0; i < options.length; i++) if (enabled(i)) return i;
+    return -1;
+  }
+  if (action === "last") {
+    for (let i = options.length - 1; i >= 0; i--) if (enabled(i)) return i;
+    return -1;
+  }
+  if (action === "next") {
+    const start = current < 0 ? 0 : current + 1;
+    for (let i = start; i < options.length; i++) if (enabled(i)) return i;
+    return enabled(current) ? current : stepSelectIndex(options, -1, "first");
+  }
+  const start = current < 0 ? options.length - 1 : current - 1;
+  for (let i = start; i >= 0; i--) if (enabled(i)) return i;
+  return enabled(current) ? current : stepSelectIndex(options, -1, "last");
+}
+
+/** 字符前缀搜索：单字符重复时循环匹配，多字符从当前项起匹配，跳过 disabled 项 */
+export function findTypeaheadIndex(
+  options: readonly Pick<SelectOption, "label" | "disabled">[],
+  query: string,
+  current: number,
+): number {
+  const q = query.trim().toLowerCase();
+  if (!q || !options.length) return -1;
+  const allSame = q.length > 1 && [...q].every((ch) => ch === q[0]);
+  const needle = allSame ? q[0] : q;
+  const start = allSame || q.length === 1 ? (current + 1 + options.length) % options.length : Math.max(0, current);
+  for (let step = 0; step < options.length; step++) {
+    const i = (start + step) % options.length;
+    const opt = options[i];
+    if (!opt.disabled && opt.label.trim().toLowerCase().startsWith(needle)) return i;
+  }
+  return -1;
+}
+
+/** Portal 浮层定位：用 @floating-ui/dom 自动贴合触发器、翻转防遮挡、滚出视口自动关闭与限高滚动 */
+function useFloatingPanel(
+  open: boolean,
+  triggerRef: RefObject<HTMLElement | null>,
+  menuRef: RefObject<HTMLDivElement | null>,
+  {
+    placement = "bottom-start",
+    matchWidth = true,
+    offsetPx = 4,
+    onPositioned,
+    onHide,
+  }: {
+    placement?: Placement;
+    matchWidth?: boolean;
+    offsetPx?: number;
+    onPositioned?: () => void;
+    onHide?: () => void;
+  } = {},
+) {
+  const onPositionedRef = useRef(onPositioned);
+  const onHideRef = useRef(onHide);
+  onPositionedRef.current = onPositioned;
+  onHideRef.current = onHide;
+
+  useLayoutEffect(() => {
+    const trigger = triggerRef.current;
+    const menu = menuRef.current;
+    if (!open || !trigger || !menu) return;
+    let cancelled = false;
+    let didNotifyPositioned = false;
+    menu.style.visibility = "hidden";
+    const update = () => {
+      void computePosition(trigger, menu, {
+        strategy: "fixed",
+        placement,
+        middleware: [
+          offset(offsetPx),
+          flip({ padding: 8 }),
+          shift({ padding: 8 }),
+          size({
+            padding: 8,
+            apply({ rects, availableHeight, elements }) {
+              Object.assign(elements.floating.style, {
+                minWidth: matchWidth ? `${Math.round(rects.reference.width)}px` : "",
+                maxHeight: `${Math.min(288, Math.max(96, Math.floor(availableHeight)))}px`,
+              });
+            },
+          }),
+          hide(),
+        ],
+      }).then(({ x, y, middlewareData }) => {
+        if (cancelled) return;
+        if (middlewareData.hide?.referenceHidden) {
+          menu.style.visibility = "hidden";
+          onHideRef.current?.();
+          return;
+        }
+        menu.style.left = `${Math.round(x)}px`;
+        menu.style.top = `${Math.round(y)}px`;
+        menu.style.visibility = "visible";
+        if (!didNotifyPositioned) {
+          didNotifyPositioned = true;
+          onPositionedRef.current?.();
+        }
+      });
+    };
+    const stop = autoUpdate(trigger, menu, update);
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [open, triggerRef, menuRef, placement, matchWidth, offsetPx]);
+}
+
+/** 监听自身 disabled 与祖先 <fieldset disabled> 的动态切换，触发器不可用时立即关闭浮层 */
+function useCloseWhenTriggerDisabled(
+  open: boolean,
+  disabled: boolean | undefined,
+  triggerRef: RefObject<HTMLElement | null>,
+  onDisabled: () => void,
+) {
+  const onDisabledRef = useRef(onDisabled);
+  onDisabledRef.current = onDisabled;
+  useEffect(() => {
+    if (!open) return;
+    const trigger = triggerRef.current;
+    const check = () => {
+      if (disabled || trigger?.matches(":disabled")) onDisabledRef.current();
+    };
+    check();
+    if (!trigger || typeof MutationObserver === "undefined") return;
+    const fieldsets: HTMLFieldSetElement[] = [];
+    for (let el = trigger.parentElement; el; el = el.parentElement) {
+      if (el instanceof HTMLFieldSetElement) fieldsets.push(el);
+    }
+    if (!fieldsets.length) return;
+    const observer = new MutationObserver(check);
+    for (const fs of fieldsets) observer.observe(fs, { attributes: true, attributeFilter: ["disabled"] });
+    return () => observer.disconnect();
+  }, [open, disabled, triggerRef]);
+}
+
+export interface SelectProps {
+  value: string;
+  onChange: (value: string) => void;
+  options: readonly SelectOption[];
+  placeholder?: string;
+  emptyText?: string;
+  children?: ReactNode;
+  variant?: "input" | "inline" | "compact" | "custom";
+  chevron?: boolean | "hover";
+  placement?: Placement;
+  menuClassName?: string;
+  matchWidth?: boolean;
+  className?: string;
+  wrapperClassName?: string;
+  name?: string;
+  required?: boolean;
+  disabled?: boolean;
+  invalid?: boolean;
+  autoFocus?: boolean;
+  title?: string;
+  "aria-label"?: string;
+}
+
+/** 统一自定义单选下拉：Portal + Floating UI 防裁切、glass-pop 风格、完整键盘与表单兼容 */
+export function Select({
+  value,
+  onChange,
+  options,
+  placeholder,
+  emptyText = "暂无选项",
+  children,
+  variant = "input",
+  chevron = variant !== "custom",
+  placement = "bottom-start",
+  menuClassName,
+  matchWidth = variant !== "custom",
+  className,
+  wrapperClassName,
+  name,
+  required,
+  disabled,
+  invalid,
+  autoFocus,
+  title,
+  "aria-label": ariaLabel,
+}: SelectProps) {
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const scrollToActiveRef = useRef(false);
+  const typeaheadRef = useRef<{ query: string; timer: ReturnType<typeof setTimeout> | null }>({ query: "", timer: null });
+  const baseId = useId();
+  const listboxId = `${baseId}-list`;
+
+  const selectedOption = useMemo(() => resolveSelectOption(options, value), [options, value]);
+  const groups = useMemo(() => groupSelectOptions(options), [options]);
+  const isTriggerDisabled = () => !!disabled || !!triggerRef.current?.matches(":disabled");
+
+  const scrollActiveIntoView = (idx: number) => {
+    if (idx < 0) return;
+    menuRef.current?.querySelector<HTMLElement>(`[data-opt-idx="${idx}"]`)?.scrollIntoView({ block: "nearest" });
+  };
+
+  useFloatingPanel(open, triggerRef, menuRef, {
+    placement,
+    matchWidth,
+    onPositioned: () => {
+      if (scrollToActiveRef.current) {
+        scrollToActiveRef.current = false;
+        scrollActiveIntoView(activeIndex);
+      }
+    },
+    onHide: () => setOpen(false),
+  });
+
+  useEffect(() => () => {
+    if (typeaheadRef.current.timer) clearTimeout(typeaheadRef.current.timer);
+  }, []);
+
+  useCloseWhenTriggerDisabled(open, disabled, triggerRef, () => setOpen(false));
+
+  useEffect(() => {
+    if (!open) return;
+    if (activeIndex >= options.length || (activeIndex >= 0 && options[activeIndex]?.disabled)) {
+      const sel = options.findIndex((o) => o.value === value && !o.disabled);
+      setActiveIndex(sel >= 0 ? sel : stepSelectIndex(options, -1, "first"));
+    }
+  }, [open, options, activeIndex, value]);
+
+  useEffect(() => {
+    if (!open || activeIndex < 0 || !scrollToActiveRef.current) return;
+    if (menuRef.current?.style.visibility === "hidden") return;
+    scrollToActiveRef.current = false;
+    scrollActiveIntoView(activeIndex);
+  }, [open, activeIndex]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      const labelEl = triggerRef.current?.closest("label");
+      if (labelEl?.contains(target) && !(target instanceof Element && target.closest("button, a, input, textarea"))) return;
+      setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus({ preventScroll: true });
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+    };
+  }, [open]);
+
+  const openMenu = (fallback: "first" | "last" = "first") => {
+    if (isTriggerDisabled()) return;
+    triggerRef.current?.focus({ preventScroll: true });
+    const sel = options.findIndex((o) => o.value === value && !o.disabled);
+    scrollToActiveRef.current = true;
+    setActiveIndex(sel >= 0 ? sel : stepSelectIndex(options, -1, fallback));
+    setOpen(true);
+  };
+
+  const commit = (idx: number) => {
+    if (isTriggerDisabled()) {
+      setOpen(false);
+      return;
+    }
+    const opt = options[idx];
+    if (!opt || opt.disabled) return;
+    setOpen(false);
+    if (opt.value !== value) onChange(opt.value);
+    triggerRef.current?.focus({ preventScroll: true });
+  };
+
+  const pushTypeahead = (ch: string, currentIdx: number) => {
+    if (typeaheadRef.current.timer) clearTimeout(typeaheadRef.current.timer);
+    const nextQuery = typeaheadRef.current.query + ch;
+    typeaheadRef.current.query = nextQuery;
+    typeaheadRef.current.timer = setTimeout(() => {
+      typeaheadRef.current.query = "";
+      typeaheadRef.current.timer = null;
+    }, 600);
+    const hit = findTypeaheadIndex(options, nextQuery, currentIdx);
+    if (hit >= 0) {
+      scrollToActiveRef.current = true;
+      setActiveIndex(hit);
+    }
+    return hit;
+  };
+
+  const onTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (isTriggerDisabled() || event.nativeEvent.isComposing) return;
+    if (!open) {
+      if (event.key === "Enter" || event.key === " " || event.key === "ArrowDown") {
+        event.preventDefault();
+        openMenu("first");
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        openMenu("last");
+      } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        const sel = options.findIndex((o) => o.value === value && !o.disabled);
+        const hit = pushTypeahead(event.key, sel);
+        scrollToActiveRef.current = true;
+        setActiveIndex(hit >= 0 ? hit : sel >= 0 ? sel : stepSelectIndex(options, -1, "first"));
+        setOpen(true);
+      }
+      return;
+    }
+
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      scrollToActiveRef.current = true;
+      setActiveIndex((i) => stepSelectIndex(options, i, "next"));
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      scrollToActiveRef.current = true;
+      setActiveIndex((i) => stepSelectIndex(options, i, "prev"));
+    } else if (event.key === "Home" || event.key === "PageUp") {
+      event.preventDefault();
+      scrollToActiveRef.current = true;
+      setActiveIndex(stepSelectIndex(options, -1, "first"));
+    } else if (event.key === "End" || event.key === "PageDown") {
+      event.preventDefault();
+      scrollToActiveRef.current = true;
+      setActiveIndex(stepSelectIndex(options, -1, "last"));
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      if (activeIndex >= 0) commit(activeIndex);
+      else setOpen(false);
+    } else if (event.key === " ") {
+      event.preventDefault();
+      if (typeaheadRef.current.query) pushTypeahead(" ", activeIndex);
+      else if (activeIndex >= 0) commit(activeIndex);
+      else setOpen(false);
+    } else if (event.key === "Tab") {
+      setOpen(false);
+    } else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.preventDefault();
+      pushTypeahead(event.key, activeIndex);
+    }
+  };
+
+  const wrapperBase = variant === "input"
+    ? "relative w-full min-w-0"
+    : variant === "inline"
+      ? "relative min-w-0"
+      : variant === "compact"
+        ? "relative inline-flex max-w-full min-w-0"
+        : "relative inline-flex shrink-0";
+
+  const triggerBase = variant === "input"
+    ? "select-input"
+    : variant === "compact"
+      ? "select-compact"
+      : variant === "inline"
+        ? "select-inline"
+        : "";
+
+  const activeOptionId = open && activeIndex >= 0 ? `${baseId}-opt-${activeIndex}` : undefined;
+  const staleUnlisted = !selectedOption && value !== "";
+  const formValue = resolveSelectFormValue(options, value);
+  const displayLabel = selectedOption?.label ?? (staleUnlisted ? `${value}（已失效）` : placeholder ?? "");
+  const isMutedDisplay = !selectedOption || !!selectedOption.muted;
+
+  return (
+    <div className={cx(wrapperBase, wrapperClassName)}>
+      <button
+        ref={triggerRef}
+        type="button"
+        role="combobox"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls={open ? listboxId : undefined}
+        aria-activedescendant={activeOptionId}
+        aria-label={ariaLabel}
+        aria-invalid={invalid || staleUnlisted || undefined}
+        aria-required={required || undefined}
+        data-autofocus={autoFocus || undefined}
+        disabled={disabled}
+        title={title}
+        className={cx(triggerBase, className)}
+        onClick={() => (open ? setOpen(false) : openMenu("first"))}
+        onKeyDown={onTriggerKeyDown}
+      >
+        {children !== undefined ? (
+          variant === "custom" ? children : <span className="flex min-w-0 flex-1 items-center">{children}</span>
+        ) : (
+          <span className={cx("min-w-0 flex-1 truncate", staleUnlisted ? "text-warn" : isMutedDisplay && "text-faint")}>{displayLabel}</span>
+        )}
+        {chevron !== false && (
+          <ChevronDown
+            className={cx(
+              "h-3.5 w-3.5 shrink-0 text-faint transition-[transform,opacity,color] duration-150",
+              open && "rotate-180 text-muted",
+              chevron === "hover" && !open && "opacity-0 group-hover/cell:opacity-100 group-focus-visible/cell:opacity-100",
+            )}
+            aria-hidden
+          />
+        )}
+      </button>
+      {required ? (
+        <input
+          tabIndex={-1}
+          aria-hidden="true"
+          name={name}
+          required
+          disabled={disabled}
+          value={formValue}
+          onChange={() => {}}
+          onFocus={() => triggerRef.current?.focus()}
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-px w-full opacity-0"
+        />
+      ) : name ? (
+        <input type="hidden" name={name} value={formValue} disabled={disabled} />
+      ) : null}
+      {open && typeof document !== "undefined" && createPortal(
+        <div
+          ref={menuRef}
+          id={listboxId}
+          role="listbox"
+          aria-label={ariaLabel}
+          className={cx("select-menu", menuClassName)}
+          style={{ top: 0, left: 0, visibility: "hidden" }}
+        >
+          {options.length === 0 ? (
+            <div className="px-2.5 py-2 text-center text-2xs text-faint">{emptyText}</div>
+          ) : (
+            groups.map((group, gi) => {
+              const groupId = group.label ? `${baseId}-grp-${gi}` : undefined;
+              const body = group.items.map(({ option, index }) => {
+                const selected = option.value === value;
+                const active = index === activeIndex;
+                return (
+                  <button
+                    key={`${option.value}-${index}`}
+                    id={`${baseId}-opt-${index}`}
+                    type="button"
+                    role="option"
+                    tabIndex={-1}
+                    data-opt-idx={index}
+                    data-active={active || undefined}
+                    aria-selected={selected}
+                    aria-disabled={option.disabled || undefined}
+                    disabled={option.disabled}
+                    className="select-option"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onPointerMove={() => {
+                      if (!option.disabled && activeIndex !== index) setActiveIndex(index);
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      commit(index);
+                    }}
+                  >
+                    <span className={cx("min-w-0 flex-1 break-words", option.muted && !selected && "text-faint", option.muted && selected && "text-muted")}>
+                      {option.content ?? option.label}
+                    </span>
+                    {selected && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
+                  </button>
+                );
+              });
+              if (!group.label) return <div key={`ungrouped-${gi}`}>{body}</div>;
+              return (
+                <div key={`grp-${group.label}-${gi}`} role="group" aria-labelledby={groupId} className={cx(gi > 0 && "mt-1 border-t border-line/70 pt-1")}>
+                  <div id={groupId} className="select-group-label" role="presentation">{group.label}</div>
+                  {body}
+                </div>
+              );
+            })
+          )}
+        </div>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
+/** 多选下拉：按钮显示已选项，键盘与读屏可操作；关闭时一次性按差分提交到最新值，不覆盖外部并发更新 */
 export function MultiSelect({ value, options, onChange, label, disabled, className, children }: {
   value: string[]; options: string[]; onChange: (v: string[]) => void; label: string; disabled?: boolean; className?: string; children?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(value);
-  const toggle = (o: string) => setDraft((d) => (d.includes(o) ? d.filter((x) => x !== o) : [...d, o]));
-  const close = () => {
-    setOpen(false);
-    if (JSON.stringify(draft) !== JSON.stringify(value)) onChange(draft);
+  const [edits, setEdits] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const openRef = useRef(open);
+  const editsRef = useRef(edits);
+  const valueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  openRef.current = open;
+  editsRef.current = edits;
+  valueRef.current = value;
+  onChangeRef.current = onChange;
+
+  const isTriggerDisabled = () => !!disabled || !!triggerRef.current?.matches(":disabled");
+  const effective = useMemo(() => applyMultiSelectEdits(value, edits), [value, edits]);
+
+  const toggle = (o: string) => {
+    if (isTriggerDisabled()) {
+      const empty = new Map<string, boolean>();
+      editsRef.current = empty;
+      setEdits(empty);
+      openRef.current = false;
+      setOpen(false);
+      return;
+    }
+    const baseHas = valueRef.current.includes(o);
+    const curHas = applyMultiSelectEdits(valueRef.current, editsRef.current).includes(o);
+    const nextHas = !curHas;
+    const nextEdits = new Map(editsRef.current);
+    if (nextHas === baseHas) nextEdits.delete(o);
+    else nextEdits.set(o, nextHas);
+    editsRef.current = nextEdits;
+    setEdits(nextEdits);
   };
-  const all = [...options, ...value.filter((v) => !options.includes(v))];
+  const close = () => {
+    if (!openRef.current) return;
+    openRef.current = false;
+    const pending = editsRef.current;
+    const empty = new Map<string, boolean>();
+    editsRef.current = empty;
+    setEdits(empty);
+    setOpen(false);
+    if (!isTriggerDisabled() && pending.size > 0) {
+      const next = applyMultiSelectEdits(valueRef.current, pending);
+      if (JSON.stringify(next) !== JSON.stringify(valueRef.current)) onChangeRef.current(next);
+    }
+  };
+  const closeRef = useRef(close);
+  closeRef.current = close;
+
+  const focusMenu = () => {
+    const panel = menuRef.current;
+    if (!panel) return;
+    const items = [...panel.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]:not(:disabled)')];
+    if (pointerIntent) panel.focus({ preventScroll: true });
+    else (items[0] ?? panel).focus({ preventScroll: true });
+  };
+
+  useFloatingPanel(open, triggerRef, menuRef, {
+    placement: "bottom-start",
+    matchWidth: true,
+    onPositioned: focusMenu,
+    onHide: () => closeRef.current(),
+  });
+
+  useCloseWhenTriggerDisabled(open, disabled, triggerRef, () => {
+    const empty = new Map<string, boolean>();
+    editsRef.current = empty;
+    setEdits(empty);
+    openRef.current = false;
+    setOpen(false);
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      const labelEl = triggerRef.current?.closest("label");
+      if (labelEl?.contains(target) && !(target instanceof Element && target.closest("button, a, input, textarea"))) return;
+      closeRef.current();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeRef.current();
+        triggerRef.current?.focus({ preventScroll: true });
+        return;
+      }
+      const p = menuRef.current;
+      const active = document.activeElement;
+      const inMenu = !!p && p.contains(active);
+      const onTrigger = active === triggerRef.current;
+      if (event.key === "Tab" && (inMenu || onTrigger)) {
+        if (inMenu) triggerRef.current?.focus({ preventScroll: true });
+        closeRef.current();
+        return;
+      }
+      if (!p || (!inMenu && !onTrigger)) return;
+      const items = [...p.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]:not(:disabled)')];
+      if (!items.length) return;
+      const cur = inMenu ? items.indexOf(active as HTMLElement) : -1;
+      const last = items.length - 1;
+      const next = {
+        ArrowDown: cur === last ? 0 : cur + 1,
+        ArrowUp: cur <= 0 ? last : cur - 1,
+        Home: 0,
+        End: last,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      items[next]?.focus();
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      closeRef.current();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+    };
+  }, [open]);
+
+  const all = [
+    ...options,
+    ...value.filter((v) => !options.includes(v)),
+    ...[...edits.keys()].filter((k) => !options.includes(k) && !value.includes(k)),
+  ];
   return <div className="relative min-w-0">
-    <button type="button" disabled={disabled} aria-haspopup="menu" aria-expanded={open}
+    <button ref={triggerRef} type="button" disabled={disabled} aria-haspopup="menu" aria-expanded={open}
       aria-label={`${label}：${value.join("、") || "未填写"}`}
-      className={className ?? "input flex items-center gap-2 text-left disabled:opacity-60"}
-      onClick={() => { if (open) close(); else { setDraft(value); setOpen(true); } }}>
+      className={className ?? "select-input"}
+      onClick={() => {
+        if (isTriggerDisabled()) return;
+        if (open) close();
+        else {
+          const empty = new Map<string, boolean>();
+          editsRef.current = empty;
+          setEdits(empty);
+          openRef.current = true;
+          setOpen(true);
+        }
+      }}>
       <span className="min-w-0 flex-1">{children ?? <span className={cx("block truncate", !value.length && "text-faint")}>{value.join("、") || "未填写"}</span>}</span>
-      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+      <ChevronDown className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-transform duration-150", open && "rotate-180 text-muted")} aria-hidden />
     </button>
-    <Popover open={open} onClose={close} className="left-0 top-full mt-1 max-h-64 w-full min-w-44 overflow-y-auto">
-      {all.map((o) => {
-        const on = draft.includes(o);
-        return <button key={o} type="button" role="menuitemcheckbox" data-keep-open aria-checked={on} tabIndex={-1} className="popover-action" onClick={() => toggle(o)}>
-          <span className={cx("tick shrink-0", on && "tick-on")} aria-hidden>{on && <Check className="h-3 w-3" strokeWidth={3} />}</span>
-          <span className="min-w-0 flex-1 break-words">{o}</span>
-        </button>;
-      })}
-    </Popover>
+    {open && typeof document !== "undefined" && createPortal(
+      <div ref={menuRef} role="menu" tabIndex={-1} className="select-menu min-w-44" style={{ top: 0, left: 0, visibility: "hidden" }}>
+        {all.map((o) => {
+          const on = effective.includes(o);
+          return <button key={o} type="button" role="menuitemcheckbox" data-keep-open aria-checked={on} tabIndex={-1}
+            className="select-option hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
+            onClick={(e) => { e.stopPropagation(); toggle(o); }}>
+            <span className={cx("tick shrink-0", on && "tick-on")} aria-hidden>{on && <Check className="h-3 w-3" strokeWidth={3} />}</span>
+            <span className="min-w-0 flex-1 break-words">{o}</span>
+          </button>;
+        })}
+      </div>,
+      document.body,
+    )}
   </div>;
 }
 
@@ -425,12 +1197,25 @@ export function FieldInput({ spec, value, onChange, autoFocus, disabled, invalid
   if (kind === "multi") return <MultiSelect label={spec.label} value={list} options={spec.options ?? []} onChange={onChange} disabled={disabled} />;
   if (kind === "tags") return <TagInput label={spec.label} value={list} onChange={onChange} disabled={disabled} />;
   if (kind === "enum" || kind === "bool") {
-    const options: [string, string][] = kind === "bool" ? [["true", "是"], ["false", "否"]] : (spec.options ?? []).map((o) => [o, o]);
-    return <select {...common} className="input" value={value === null || value === undefined ? "" : String(value)}
-      onChange={(e) => onChange(e.target.value === "" ? null : kind === "bool" ? e.target.value === "true" : e.target.value)}>
-      <option value="">未填写</option>
-      {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-    </select>;
+    const current = value === null || value === undefined ? "" : String(value);
+    const options: SelectOption[] = [
+      { value: "", label: "未填写", muted: true },
+      ...(kind === "bool"
+        ? [{ value: "true", label: "是" }, { value: "false", label: "否" }]
+        : (spec.options ?? []).map((o) => ({ value: o, label: o }))),
+    ];
+    if (current && !options.some((o) => o.value === current)) options.push({ value: current, label: current });
+    return (
+      <Select
+        aria-label={spec.label}
+        invalid={invalid}
+        disabled={disabled}
+        autoFocus={autoFocus}
+        value={current}
+        options={options}
+        onChange={(next) => onChange(next === "" ? null : kind === "bool" ? next === "true" : next)}
+      />
+    );
   }
   if (kind === "date") return <input {...common} type="date" className="input" value={typeof value === "string" ? value : ""} onChange={(e) => onChange(e.target.value || null)} />;
   if (kind === "int" || kind === "number") return <NumberText {...common} kind={kind} value={value} onChange={onChange} />;
@@ -476,14 +1261,15 @@ export function Modal({
     const panel = dialog.current;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const focusable = () => [...panel.querySelectorAll<HTMLElement>(
-      'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex="0"]',
+      'a[href], button:not([disabled]), input:not([disabled]):not([type=hidden]):not([tabindex="-1"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex="0"]',
     )].filter((el) => el.getClientRects().length > 0);
     const initial = panel.querySelector<HTMLElement>("[data-autofocus]");
     if (!panel.contains(previous)) (initial ?? focusable()[0] ?? panel).focus();
     const handleKey = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
       if (dialogs[dialogs.length - 1] !== panel) return;
-      if (event.key === "Escape" && !event.defaultPrevented && !document.activeElement?.closest('[role="menu"]')) {
+      if (event.key === "Escape" && !event.defaultPrevented && !document.activeElement?.closest('[role="menu"], [role="listbox"]')) {
         event.preventDefault();
         close.current();
       }

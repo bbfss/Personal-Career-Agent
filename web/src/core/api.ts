@@ -12,6 +12,7 @@ import type {
   EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
   SkillSummary, ToolDef, ToolResult, WikiCategoriesPayload, WikiCategoriesPut, WikiDoc, WikiDocCreate, WikiDocUpdate, WikiEntry, WikiHit,
   WorkspaceInfo, WorkspacePatch,
+  UpdateApplyRequest, UpdateJob, UpdateSnapshot,
   BossAlert, ConflictChoice, ProposalAcceptAll, ProposalCategory, Proposal, ProposalEvidenceRecord, ProposalScope, ProposalStatus, ProposalTarget, ProposalRun, ProposalRunDetail, ProposalSettings, ProposalSettingsPatch,
   ImportBatch, ImportBatchDetail, ImportBatchDeleteResult,
 } from "./types";
@@ -177,7 +178,7 @@ export function createApiClient(options: ClientOptions) {
     if (targetId) parsed.searchParams.set("target_device", targetId);
     return base() + parsed.pathname + parsed.search + parsed.hash;
   }
-  async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async function req<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const generation = options.generation?.();
     if (options.unavailable?.()) throw new ApiError(0, "设备未连接");
     if (mock) {
@@ -193,7 +194,7 @@ export function createApiClient(options: ClientOptions) {
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
     if (targetId) headers["X-Target-Device-Id"] = targetId;
-    const init: RequestInit = { method, redirect: "error", headers };
+    const init: RequestInit = { method, redirect: "error", headers, ...(signal && { signal }) };
     if (typeof FormData !== "undefined" && body instanceof FormData) init.body = body;
     else if (body !== undefined) {
       init.body = JSON.stringify(body);
@@ -442,6 +443,10 @@ export function createApiClient(options: ClientOptions) {
     bossAlerts: (p: { status?: "open" | "all"; include_acked?: boolean; limit?: number } = {}) =>
       req<BossAlert[]>("GET", `/api/boss/alerts${qs({ ...p, include_acked: p.include_acked === undefined ? undefined : String(p.include_acked) })}`),
     ackBossAlert: (proposalId: number) => req<BossAlert>("POST", `/api/boss/alerts/${proposalId}/ack`),
+    updateSnapshot: (signal?: AbortSignal) => req<UpdateSnapshot>("GET", "/api/update", undefined, signal),
+    checkUpdate: (signal?: AbortSignal) => req<UpdateSnapshot>("POST", "/api/update/check", undefined, signal),
+    /** 不带超时：中途取消可能打断已送达的提交，由调用方标记为待确认 */
+    applyUpdate: (body: UpdateApplyRequest) => req<{ job: UpdateJob }>("POST", "/api/update/apply", body),
   };
 
   // 工具定义缓存：调用工具前按 schema 决定是否在 arguments 里带 contact_id

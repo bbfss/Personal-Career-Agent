@@ -19,6 +19,7 @@ import {
   Popover,
   Modal,
   relTime,
+  Select,
   Spinner,
   toast,
   useDebounced,
@@ -131,13 +132,29 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
           <div className="flex h-14 shrink-0 items-center gap-0.5 pl-4 pr-1.5 md:h-[52px] md:border-b md:border-line md:pr-2.5">
             <h1 className="min-w-0 flex-1 truncate text-[22px] font-bold tracking-tight md:text-[14px] md:font-semibold md:tracking-normal">{!md || tab === "all" ? "会话" : TABS.find((t) => t.key === tab)?.label}</h1>
             {md ? <>
-              {agentOptions.length > 0 && <label className={cx("filter-select", agentKey && "text-primary")} title="按 AI 员工筛选">
-                <ListFilter className="h-4 w-4" aria-hidden />
-                <select aria-label="按 AI 员工筛选" value={agentKey} onChange={(e) => setAgentKey(e.target.value)}>
-                  <option value="">全部员工</option>
-                  {agentOptions.map((agent) => <option key={agent.refKey} value={agent.refKey}>{agent.name}{multi ? ` · ${agent.deviceName}` : ""}</option>)}
-                </select>
-              </label>}
+              {agentOptions.length > 0 && (
+                <Select
+                  variant="custom"
+                  chevron={false}
+                  matchWidth={false}
+                  placement="bottom-end"
+                  menuClassName="w-56"
+                  title="按 AI 员工筛选"
+                  aria-label="按 AI 员工筛选"
+                  className={cx("icon-btn", agentKey && "bg-primary-soft text-primary")}
+                  value={agentKey}
+                  onChange={setAgentKey}
+                  options={[
+                    { value: "", label: "全部员工" },
+                    ...agentOptions.map((agent) => ({
+                      value: agent.refKey,
+                      label: `${agent.name}${multi ? ` · ${agent.deviceName}` : ""}`,
+                    })),
+                  ]}
+                >
+                  <ListFilter className="h-4 w-4" aria-hidden />
+                </Select>
+              )}
               <button className={cx("icon-btn", oldest && "bg-primary-soft text-primary")} aria-label={oldest ? "按最新消息排序" : "按最早消息排序"} title={oldest ? "最新优先" : "最早优先"}
                 aria-pressed={oldest} onClick={() => setOldest(!oldest)}><ArrowDownUp className="h-4 w-4" /></button>
               {routeId && <button className="icon-btn" aria-label="收起会话列表" title="收起会话列表" onClick={() => {
@@ -435,7 +452,6 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   const schema = useSchema(device);
   const conn = targetState.conn ?? getConn(device);
   const operable = targetState.canWrite;
-  const showPicker = targetState.showPicker;
   const modern = supports(conn, "client_schema_v1") === true;
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
@@ -479,18 +495,7 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   };
   return (
     <form onSubmit={submit} className="space-y-3">
-      {showPicker && <DeviceField value={device} onChange={setPickedDevice} usable={targetState.usable} selectedConn={conn} />}
-      {targetState.showTarget && !showPicker && conn && (
-        <div className="flex items-center justify-between rounded-lg bg-sunken px-3 py-2 text-[13px]">
-          <span className="text-muted">写入目标</span>
-          <span className="min-w-0 truncate font-medium text-fg">{workspaceTitle(conn)} · {conn.name}</span>
-        </div>
-      )}
-      {!operable && (
-        <p className="rounded-lg bg-warn-soft px-3 py-2 text-[13px] text-warn" role="alert">
-          {showPicker ? "所选写入目标不可写入（只读或离线），请先切换目标后再提交" : "当前工作区不可写入（只读或离线）"}
-        </p>
-      )}
+      <WriteTargetField target={targetState} onChange={setPickedDevice} />
       {operable && (ready ? shown.map((f, i) => (
         <FormRow key={`${device}:${f.name}`} label={f.label} required={f.required}>
           <FieldInput spec={f} value={valueOf(f)} onChange={(v) => setValues((s) => ({ ...s, [f.name]: v }))} autoFocus={i === 0} />
@@ -512,28 +517,61 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   );
 }
 
+/** 工作区未命名时只显示设备名 */
+const targetLabel = (conn: DeviceConn) => [...new Set([workspaceTitle(conn), conn.name])].join(" · ");
+
+/** 新建表单的写入目标：能改选时显示选择器，只有一台可写时直接标明，不可写时提示 */
+export function WriteTargetField({ target, onChange, disabled }: {
+  target: ReturnType<typeof resolveWriteTarget>; onChange: (device: DeviceKey) => void; disabled?: boolean;
+}) {
+  const { device, conn, usable, showPicker, showTarget, canWrite } = target;
+  return <>
+    {showPicker && <DeviceField value={device} onChange={onChange} usable={usable} selectedConn={conn} disabled={disabled} />}
+    {showTarget && !showPicker && conn && (
+      <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2 text-[13px]">
+        <span className="shrink-0 text-muted">写入目标</span>
+        <span className="min-w-0 truncate font-medium text-fg">{targetLabel(conn)}</span>
+      </div>
+    )}
+    {!canWrite && (
+      <p className="rounded-lg bg-warn-soft px-3 py-2 text-[13px] text-warn" role="alert">
+        {showPicker ? "所选写入目标不可写入（只读或离线），请先切换目标后再提交" : "当前工作区不可写入（只读或离线）"}
+      </p>
+    )}
+  </>;
+}
+
 function DeviceField({
   value,
   onChange,
   usable,
   selectedConn,
+  disabled,
 }: {
   value: DeviceKey;
   onChange: (v: DeviceKey) => void;
   usable: DeviceConn[];
   selectedConn?: DeviceConn | null;
+  disabled?: boolean;
 }) {
   const missingFromUsable = !usable.some((c) => c.key === value);
   return (
     <Field label="写入目标">
-      <select className="input" value={value} onChange={(e) => onChange(e.target.value)}>
-        {missingFromUsable && (
-          <option value={value} disabled>
-            {selectedConn ? `${workspaceTitle(selectedConn)} · ${selectedConn.name}（不可写入）` : `${value}（不可写入）`}
-          </option>
-        )}
-        {usable.map((c) => <option key={c.key} value={c.key}>{workspaceTitle(c)} · {c.name}{c.isLocal ? "（本机）" : ""}</option>)}
-      </select>
+      <Select
+        value={value}
+        disabled={disabled}
+        onChange={onChange}
+        options={[
+          ...(missingFromUsable
+            ? [{
+                value,
+                label: selectedConn ? `${targetLabel(selectedConn)}（不可写入）` : `${value}（不可写入）`,
+                disabled: true,
+              }]
+            : []),
+          ...usable.map((c) => ({ value: c.key, label: `${targetLabel(c)}${c.isLocal ? "（本机）" : ""}` })),
+        ]}
+      />
     </Field>
   );
 }
@@ -599,17 +637,21 @@ function SimulateModal({
     <Modal open={open} onClose={onClose} title="模拟客户消息">
       <form onSubmit={submit} className="space-y-3">
         <Field label="发送人">
-          <select className="input" value={target} onChange={(e) => setTarget(e.target.value)}>
-            <option value="">新客户</option>
-            {convs.map((c) => {
-              const cc = getConn(c.device);
-              return (
-                <option key={c.refKey} value={c.refKey} disabled={!cc?.canOperate}>
-                  {c.name}{multi ? ` · ${cc ? `${workspaceTitle(cc)} · ${cc.name}` : c.deviceName}` : ""}
-                </option>
-              );
-            })}
-          </select>
+          <Select
+            value={target}
+            onChange={setTarget}
+            options={[
+              { value: "", label: "新客户" },
+              ...convs.map((c) => {
+                const cc = getConn(c.device);
+                return {
+                  value: c.refKey,
+                  label: `${c.name}${multi ? ` · ${cc ? `${workspaceTitle(cc)} · ${cc.name}` : c.deviceName}` : ""}`,
+                  disabled: !cc?.canOperate,
+                };
+              }),
+            ]}
+          />
         </Field>
         {showDevicePicker && <DeviceField value={device} onChange={setPickedDevice} usable={usable} selectedConn={targetConn} />}
         {!showDevicePicker && (targetState.showTarget || multi) && targetConn && (

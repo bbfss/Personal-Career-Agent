@@ -6,7 +6,7 @@ import {
   ApiError, useClient, useDeviceConn, useDeviceKey,
   type ConflictChoice, type ProposalCategory, type Proposal, type ProposalEvidenceRecord, type ProposalStatus, type ProposalRun, type ProposalRunDetail, type ProposalRunItem, type ProposalRunStatus, type ProposalTarget,
 } from "../core";
-import { cx, errText, href, relTime, Spinner, toast } from "../ui";
+import { cx, errText, href, relTime, Select, Spinner, toast } from "../ui";
 
 // ---------------------------------------------------------------- 文案映射
 
@@ -142,9 +142,17 @@ function RunSummary({ runs, run, onPick, open, onToggle }: { runs: ProposalRun[]
   const full = `标注 ${c.total} · 归因 ${c.attributed} · 无法归因 ${c.unattributable} · 已覆盖 ${c.covered} · 线索 ${c.clues} · 已忽略 ${c.expired} · 提议 ${c.proposals} · 数据告警 ${c.boss_alerts}`;
   return <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
     {runs.length > 1
-      ? <select className="input h-8 w-auto py-0" aria-label="整理记录" value={run.id} onChange={(e) => onPick(Number(e.target.value))}>
-        {runs.map((r) => <option key={r.id} value={r.id}>#{r.id} · {r.base_version} · {relTime(r.started_at)}{r.trigger === "auto" ? " · 自动" : ""} · {RUN_STATUS[r.status]?.label ?? r.status}</option>)}
-      </select>
+      ? <Select
+          variant="compact"
+          aria-label="整理记录"
+          menuClassName="min-w-64"
+          value={String(run.id)}
+          onChange={(v) => onPick(Number(v))}
+          options={runs.map((r) => ({
+            value: String(r.id),
+            label: `#${r.id} · ${r.base_version} · ${relTime(r.started_at)}${r.trigger === "auto" ? " · 自动" : ""} · ${RUN_STATUS[r.status]?.label ?? r.status}`,
+          }))}
+        />
       : <span className="text-muted"><span className="font-mono">#{run.id}</span> · {run.base_version} · {relTime(run.started_at)}</span>}
     <span className={cx("pill", st.pill)}>{st.label}</span>
     {run.trigger === "auto" && <span className="pill pill-gray">自动</span>}

@@ -1,8 +1,9 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { errText, type ApiClient } from "./api";
 import type { EventBus } from "./events";
-import { getConnections, subscribeDevices, useDeviceConn, makeRef, refKey, type DeviceKey, type DevicePlatform, type Ref } from "./devices";
+import { getConnections, subscribeDevices, useDeviceConn, makeRef, refKey, type DeviceConn, type DeviceKey, type DevicePlatform, type Ref } from "./devices";
 import { previewText } from "./format";
+import { GLOBAL_PAGES, isAggregateList, type Route } from "./routes";
 import { companyName } from "./workspace";
 import type { AgentSummary, ConversationItem, ConvStatus, Health, ServerEvent } from "./types";
 
@@ -38,6 +39,8 @@ export interface MergedConvState {
   q: string;
   tab: Tab;
   scope: Scope;
+  /** 当前范围是否由用户或显式设备路由固定（false 为自动范围） */
+  scopeManual: boolean;
   /** 打开设备级页面时使用的设备：单台范围即该设备，「全部」时为最近访问的设备 */
   device: DeviceKey;
   /** 当前范围内的加载错误 */
@@ -250,18 +253,33 @@ export function defaultScope(candidates: readonly ScopeCandidate[], current: Dev
   return (active.find((c) => c.key === current) ?? active.find((c) => c.online) ?? active[0]).key;
 }
 
+/** 地址没有指定设备时的落点：在线优先；wait 期间仍有设备在连接就返回 undefined 先等结果，避免落到离线设备 */
+export function landingDevice(conns: readonly DeviceConn[], preferred: DeviceKey, wait: boolean): DeviceConn | undefined {
+  const pick = (list: readonly DeviceConn[]) => list.find((c) => c.key === preferred) ?? list[0];
+  return pick(conns.filter((c) => c.status.phase === "online"))
+    ?? (wait && conns.some((c) => c.status.phase === "connecting") ? undefined : pick(conns));
+}
+/** 顶部断线提示针对的设备；汇总多台设备的列表和全局页不针对任何一台，返回 null */
+export function bannerDevice(route: Route, scoped: readonly DeviceConn[]): DeviceKey | null {
+  if (GLOBAL_PAGES.has(route.page)) return null;
+  if (!isAggregateList(route)) return route.device;
+  return route.page !== "inbox" && scoped.length === 1 ? scoped[0].key : null;
+}
+
 function mergedSnapshot() {
   const byDevice: MergedConvState["byDevice"] = Object.create(null);
   const conversations: ScopedConversation[] = [];
   const agents: ScopedAgent[] = [];
   const enabled = getConnections().filter((c) => c.enabled);
-  const scope = scopeChoice && (scopeChoice === "all" || enabled.some((c) => c.key === scopeChoice))
-    ? scopeChoice
+  const scopeManual = scopeChoice !== null && (scopeChoice === "all" || enabled.some((c) => c.key === scopeChoice));
+  const scope = scopeManual
+    ? scopeChoice!
     : defaultScope(enabled.map((c) => ({
       key: c.key, online: c.status.phase === "online", name: companyName(c),
       loaded: c.convs.convs !== null || c.workspace.state.workspace.data !== null,
     })), currentDevice);
-  const device = scope !== "all" ? scope : enabled.some((c) => c.key === currentDevice) ? currentDevice : enabled[0]?.key ?? "local";
+  const device = scope !== "all" ? scope : enabled.some((c) => c.key === currentDevice) ? currentDevice
+    : (enabled.find((c) => c.status.phase === "online") ?? enabled[0])?.key ?? "local";
   const inScope = (key: DeviceKey) => scope === "all" || scope === key;
   let loaded = false, scopeLoaded = false, error: string | null = null;
   for (const c of enabled) {
@@ -281,7 +299,7 @@ function mergedSnapshot() {
   }
   conversations.sort((a, b) => b.updated_at - a.updated_at);
   const state: MergedConvState = {
-    q, tab, scope, device, error, byDevice, matchedIds: byDevice.local?.matchedIds ?? null,
+    q, tab, scope, scopeManual, device, error, byDevice, matchedIds: byDevice.local?.matchedIds ?? null,
     convs: loaded ? conversations : null,
     scoped: scopeLoaded ? conversations.filter((c) => inScope(c.device)) : null,
   };

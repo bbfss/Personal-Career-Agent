@@ -4,8 +4,8 @@ import {
   useClient, useDeviceConn, useDeviceKey, type AgentSummary, type ProposalSettings, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
   type EmbeddingTest, type ModelKind, type ModelService, type ModelSettings, type ModelTest,
 } from "../core";
-import { cx, DeviceScopeSelect, Empty, errText, go, href, Modal, Popover, ReadOnlyBadge, Spinner, Switch, toast } from "../ui";
-import { KindOptions, ModelFeedback } from "./Agents";
+import { cx, DeviceScopeSelect, Empty, errText, go, href, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast } from "../ui";
+import { kindSelectOptions, ModelFeedback } from "./Agents";
 import { Field } from "./Inbox";
 
 type Tab = "chat" | "embeddings" | "proposals";
@@ -391,10 +391,16 @@ function ProposalModel() {
           <p className="text-[13px] text-muted">生成提议时使用，复用已启用的对话模型服务。</p>
           <div className="grid gap-4 sm:grid-cols-[1fr_1fr_120px]">
             <Field label="模型服务">
-              <select className="input" name="provider" value={draft.provider} onChange={(e) => { set("provider", e.target.value); set("model", ""); }}>
-                <option value="">系统默认{defaultService ? `（${defaultService.label}）` : saved && !saved.provider && saved.effective.provider ? `（${saved.effective.provider}）` : ""}</option>
-                <KindOptions items={models} current={draft.provider || null} />
-              </select>
+              <Select
+                name="provider"
+                value={draft.provider}
+                onChange={(v) => { set("provider", v); set("model", ""); }}
+                options={kindSelectOptions(
+                  models,
+                  draft.provider || null,
+                  `系统默认${defaultService ? `（${defaultService.label}）` : saved && !saved.provider && saved.effective.provider ? `（${saved.effective.provider}）` : ""}`,
+                )}
+              />
             </Field>
             <Field label="模型名">
               <input className="input font-mono" name="model" list="proposal-models" autoComplete="off" spellCheck={false} value={draft.model}

@@ -1582,12 +1582,14 @@ function PendingDraftStream({ draft, view, ownerName }: { draft: ActiveDraft; vi
 
 type PendingAction = ActiveDraft["pending_actions"][number];
 
-// 每个待放行项右侧统一的「同意 | 拒绝」；拒绝按钮同时是浮层锚点
+// 每个待放行项右侧统一的「同意 | 拒绝」；拒绝按钮同时是浮层锚点（已填原因时显示圆点提示）
 function DecisionSeg({
   label,
   state,
   disabled,
   expanded,
+  hasReason,
+  reasonTitle,
   rejectRef,
   onApprove,
   onReject,
@@ -1596,6 +1598,8 @@ function DecisionSeg({
   state: ReplyStatus;
   disabled: boolean;
   expanded: boolean;
+  hasReason?: boolean;
+  reasonTitle?: string;
   rejectRef: RefObject<HTMLButtonElement>;
   onApprove: () => void;
   onReject: () => void;
@@ -1613,28 +1617,14 @@ function DecisionSeg({
         aria-pressed={!approved}
         aria-haspopup="dialog"
         aria-expanded={expanded}
+        title={reasonTitle || (state === "rejected" ? "点击填写或修改拒绝原因" : undefined)}
         onClick={onReject}
         className={cx("seg-item", state === "rejected" && "seg-on text-danger hover:text-danger", state === "edited" && "seg-on")}
       >
         拒绝
+        {state === "rejected" && hasReason && <span aria-hidden className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-primary" />}
       </button>
     </div>
-  );
-}
-
-function ReasonChip({ value, expanded, onClick }: { value: string; expanded: boolean; onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      aria-haspopup="dialog"
-      aria-expanded={expanded}
-      title={value || undefined}
-      onClick={onClick}
-      className={cx("text-action", value && "text-fg")}
-    >
-      {value ? "已填原因" : "写原因"}
-      {value && <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-primary" />}
-    </button>
   );
 }
 
@@ -1675,12 +1665,13 @@ function ActionDecisionRow({
         <span className={cx("min-w-0 flex-1 truncate text-2xs", rejected ? "text-faint/70 line-through" : "text-faint")}>{brief}</span>
       )}
       <div className="ml-auto flex shrink-0 items-center gap-1">
-        {rejected && <ReasonChip value={reason.trim()} expanded={open} onClick={onOpen} />}
         <DecisionSeg
           label={label}
           state={rejected ? "rejected" : "approved"}
           disabled={disabled}
           expanded={open}
+          hasReason={!!reason.trim()}
+          reasonTitle={reason.trim() || undefined}
           rejectRef={rejectRef}
           onApprove={() => {
             onDecide("approved");
@@ -1698,7 +1689,10 @@ function ActionDecisionRow({
       </div>
       <FloatingCard anchorRef={rejectRef} open={open} onClose={onClose} label={`拒绝：${label}`} placement="top-end">
         <div className="space-y-2.5">
-          <p className="truncate text-[13px] font-medium text-fg">拒绝 · {label}</p>
+          <div>
+            <p className="truncate text-[13px] font-medium text-fg">拒绝 · {label}</p>
+            <p className="mt-0.5 text-2xs text-muted">填写拒绝原因用于 AI 学习，点「按理由重试」时也会据此重新生成</p>
+          </div>
           <textarea
             autoFocus
             rows={2}
@@ -1713,7 +1707,7 @@ function ActionDecisionRow({
                 finish();
               }
             }}
-            placeholder="填写拒绝理由（选填，重试时会告诉 AI）"
+            placeholder="说明拒绝该操作的原因（选填）"
             aria-label={`拒绝「${label}」的理由`}
             className="note-input"
           />
@@ -1974,12 +1968,12 @@ function CollabApprovalCard({
     closePop("reply");
   };
   const rejectReply = () => {
-    if (openPop === "reply") {
+    if (openPop === "reply" && replyStatus === "rejected" && replyTab === "reason") {
       closePop("reply");
       return;
     }
-    if (replyStatus === "approved") setReplyStatus("rejected");
-    openReplyPop(replyStatus === "edited" ? "edit" : "reason");
+    setReplyStatus("rejected");
+    openReplyPop("reason");
   };
   const undoReplyReject = () => {
     setReplyStatus("approved");
@@ -2065,14 +2059,13 @@ function CollabApprovalCard({
                       已改写
                     </button>
                   )}
-                  {replyRejected && (
-                    <ReasonChip value={replyReason.trim()} expanded={openPop === "reply"} onClick={() => openReplyPop("reason")} />
-                  )}
                   <DecisionSeg
                     label="拟发回复"
                     state={replyStatus}
                     disabled={!!busy}
                     expanded={openPop === "reply"}
+                    hasReason={!!replyReason.trim()}
+                    reasonTitle={replyReason.trim() || undefined}
                     rejectRef={replyRejectRef}
                     onApprove={approveReply}
                     onReject={rejectReply}
@@ -2106,6 +2099,7 @@ function CollabApprovalCard({
                     </div>
                     {replyTab === "reason" ? (
                       <>
+                        <p className="text-2xs text-muted">填写拒绝原因用于 AI 学习，点「按理由重试」时也会据此重新生成</p>
                         <textarea
                           autoFocus
                           rows={3}
@@ -2120,8 +2114,8 @@ function CollabApprovalCard({
                               confirmReplyReason();
                             }
                           }}
-                          placeholder="告诉 AI 这条回复哪里不对，或希望怎么调整…"
-                          aria-label="打回理由"
+                          placeholder="说明这条回复哪里不对，或希望怎么调整…"
+                          aria-label="拒绝原因"
                           className="note-input"
                         />
                         <div className="flex items-center gap-1">
@@ -2276,7 +2270,7 @@ function CollabApprovalCard({
               </>
             ) : hasItems ? (
               <>
-                {!retryReady && <span className="min-w-0 truncate px-1 text-2xs text-faint">填拒绝理由后可重试</span>}
+                {!retryReady && <span className="min-w-0 truncate px-1 text-2xs text-faint">点「拒绝」填原因后可重试</span>}
                 <button
                   type="button"
                   className="btn-primary"

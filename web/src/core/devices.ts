@@ -187,6 +187,8 @@ export interface DeviceConn {
   readonly status: DeviceStatus;
   readonly connState: ConnState;
   readonly enabled: boolean;
+  /** 经本机后端的 /api/peers 代理连接（断线重试期间按首选线路判断）：本机重启时会一起断开 */
+  readonly isProxyRoute: boolean;
   readonly client: ApiClient;
   readonly events: EventBus;
   readonly convs: DeviceConvStore;
@@ -332,6 +334,10 @@ class Connection implements DeviceConn {
   get enabled() { if (this.isLocal && isControlOnly()) return false; return this.saved?.enabled ?? true; }
   get base() { return this.route?.url ?? this.saved?.url ?? localBase(); }
   private proxyRoute(route?:DeviceRoute) {return route?.kind==="connect"&&(route.url.startsWith("pca://")||route.url===localBase()+"/api/peers/"+encodeURIComponent(this.key));}
+  get isProxyRoute() {
+    const route = this.route ?? (this.saved && routesOf(this.saved)[0]);
+    return !!route && !route.url.startsWith("pca://") && !!this.proxyRoute(route);
+  }
   get token() { if(this.proxyRoute(this.route))return null; return this.saved ? this.saved.token : read<Record<string, string>>(SELF_KEY, {})[this.base] ?? null; }
   get name() { return this.info?.name || this.saved?.name || "本机"; }
   get platform() { return this.info?.platform ?? this.saved?.platform ?? null; }

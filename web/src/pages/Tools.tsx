@@ -2,7 +2,7 @@ import { useCallback, useId, useMemo, useRef, useState, type FormEvent } from "r
 import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
 import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
 import { useChannels, usePlugins } from "../management";
-import { cx, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Spinner, Switch, TagInput, toast } from "../ui";
+import { cx, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 
 export type ToolSection = "channels" | "mcp" | "plugins";
@@ -549,10 +549,15 @@ function McpConfiguration({ plugin, reload }: { plugin: Plugin; reload: () => Pr
             <input className="input" name="mcp-name" required autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />
           </Field>
           <Field label="传输方式">
-            <select className="input" name="transport" value={transport} onChange={(e) => setTransport(e.target.value as McpSettings["transport"])}>
-              <option value="stdio">本地进程（stdio）</option>
-              <option value="http">Streamable HTTP</option>
-            </select>
+            <Select
+              name="transport"
+              value={transport}
+              onChange={(v) => setTransport(v as McpSettings["transport"])}
+              options={[
+                { value: "stdio", label: "本地进程（stdio）" },
+                { value: "http", label: "Streamable HTTP" },
+              ]}
+            />
           </Field>
         </div>
         {transport === "http" ? (
@@ -660,10 +665,18 @@ function PluginConfiguration({ plugin, reload }: { plugin: Plugin; reload: () =>
         const label = field.secret ? `${field.label} · ${plugin.config[field.name] === "***" ? "已配置" : "未配置"}` : field.label;
         const value = current == null ? "" : String(current);
         return <Field key={field.name} label={label} required={required}>
-          {field.options?.length && !field.secret ? <select className="input" required={required} name={field.name} value={value} onChange={(e) => set(e.target.value)}>
-            <option value="">请选择</option>
-            {field.options.map((option) => <option key={option}>{option}</option>)}
-          </select> : <input className="input" required={required} name={field.name} value={value}
+          {field.options?.length && !field.secret ? (
+            <Select
+              required={required}
+              name={field.name}
+              value={value}
+              onChange={set}
+              options={[
+                { value: "", label: "请选择", muted: true },
+                ...field.options.map((option) => ({ value: option, label: option })),
+              ]}
+            />
+          ) : <input className="input" required={required} name={field.name} value={value}
             type={field.secret ? "password" : ["integer", "number"].includes(field.type) ? "number" : ["url", "email"].includes(field.type) ? field.type : "text"}
             step={field.type === "integer" ? 1 : "any"} autoComplete={field.secret ? "new-password" : "off"} spellCheck={!field.secret}
             onChange={(e) => set(e.target.type === "number" && e.target.value !== "" ? e.target.valueAsNumber : e.target.value)} />}
@@ -712,9 +725,17 @@ function AddMcp({ onClose, reload }: { onClose: () => void; reload: () => Promis
   return <Modal open onClose={() => !busy && onClose()} title="添加 MCP 服务" width={520}>
     <form onSubmit={submit} className="space-y-4">
       <Field label="名称" required><input name="name" data-autofocus autoComplete="off" required className="input" /></Field>
-      <Field label="传输方式"><select name="transport" className="input" value={transport} onChange={(e) => setTransport(e.target.value as McpSettings["transport"])}>
-        <option value="stdio">本地进程（stdio）</option><option value="http">Streamable HTTP</option>
-      </select></Field>
+      <Field label="传输方式">
+        <Select
+          name="transport"
+          value={transport}
+          onChange={(v) => setTransport(v as McpSettings["transport"])}
+          options={[
+            { value: "stdio", label: "本地进程（stdio）" },
+            { value: "http", label: "Streamable HTTP" },
+          ]}
+        />
+      </Field>
       {transport === "http" ? <Field label="服务器 URL" required><input type="url" name="url" required spellCheck={false} autoComplete="off" className="input font-mono" placeholder="https://example.com/mcp" /></Field>
         : <>
           <Field label="启动命令" required><input name="command" required autoComplete="off" spellCheck={false} className="input font-mono" /></Field>
@@ -797,14 +818,15 @@ function ToolRunner({ tool }: { tool: PluginTool }) {
       </details>
       <form onSubmit={run} className="space-y-3">
         <ParamRow name="contact_id" hint="上下文客户">
-          <select className="input" value={contactId} onChange={(e) => setContactId(e.target.value)} aria-label="上下文客户">
-            <option value="">不指定</option>
-            {contacts.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}（{c.id}）
-              </option>
-            ))}
-          </select>
+          <Select
+            aria-label="上下文客户"
+            value={contactId}
+            onChange={setContactId}
+            options={[
+              { value: "", label: "不指定", muted: true },
+              ...contacts.map((c) => ({ value: c.id, label: `${c.name}（${c.id}）` })),
+            ]}
+          />
         </ParamRow>
         <div className="h-px bg-line" />
         {props.length === 0 && <p className="text-2xs text-faint">无参数</p>}
@@ -877,19 +899,15 @@ function ParamInput({
   const t = typeOf(schema);
   if (schema.enum)
     return (
-      <select
-        className="input"
+      <Select
         aria-label={name}
         value={value === undefined || value === null ? "" : String(value)}
-        onChange={(e) => onValue(e.target.value === "" ? undefined : schema.enum!.find((x) => String(x) === e.target.value))}
-      >
-        <option value="">—</option>
-        {schema.enum.filter((x) => x !== null).map((o) => (
-          <option key={String(o)} value={String(o)}>
-            {String(o)}
-          </option>
-        ))}
-      </select>
+        onChange={(v) => onValue(v === "" ? undefined : schema.enum!.find((x) => String(x) === v))}
+        options={[
+          { value: "", label: "—", muted: true },
+          ...schema.enum.filter((x) => x !== null).map((o) => ({ value: String(o), label: String(o) })),
+        ]}
+      />
     );
   if (t === "boolean") return <Switch checked={!!value} onChange={onValue} label={name} />;
   if (t === "integer" || t === "number")
@@ -1307,18 +1325,20 @@ function ChannelSchemaFields({
             return (
               <FieldShell key={field.name} label={main} note={note} status={status} required={required}>
                 {field.options?.length && !field.secret ? (
-                  <select
-                    className="input"
+                  <Select
                     required={required}
                     name={field.name}
                     value={value}
-                    onChange={(e) => onChange(field.name, e.target.value)}
-                  >
-                    <option value="">{known ? `默认 · ${optionLabel(field.name, field.options[0]).replace(/（.*）$/, "")}` : "请选择"}</option>
-                    {field.options.map((option) => (
-                      <option key={option} value={option}>{optionLabel(field.name, option)}</option>
-                    ))}
-                  </select>
+                    onChange={(v) => onChange(field.name, v)}
+                    options={[
+                      {
+                        value: "",
+                        label: known ? `默认 · ${optionLabel(field.name, field.options[0]).replace(/（.*）$/, "")}` : "请选择",
+                        muted: true,
+                      },
+                      ...field.options.map((option) => ({ value: option, label: optionLabel(field.name, option) })),
+                    ]}
+                  />
                 ) : (
                   <input
                     className={cx("input", !field.secret && /(_id|code|key|token)$/i.test(field.name) && "font-mono")}

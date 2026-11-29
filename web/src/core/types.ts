@@ -792,3 +792,56 @@ export interface ChannelIdentity {
   created_at: number;
   updated_at: number;
 }
+
+// ---------------------------------------------------------------- 更新（update_v1）
+
+export type UpdatePhase =
+  | "preparing" | "draining" | "switching" | "succeeded"
+  | "failed" | "rolled_back" | "rollback_failed" | "interrupted";
+
+export type UpdateBlockerCode =
+  | "NOT_GIT" | "WRONG_BRANCH" | "LOCAL_CHANGES" | "DIVERGED"
+  | "GIT_BUSY" | "IGNORED_CONFLICT" | "UNVERIFIED_SIGNATURE" | "UNMANAGED" | "LOW_DISK";
+
+export type UpdateCheckErrorCode = "REMOTE_AUTH" | "REMOTE_UNREACHABLE" | "CHECK_FAILED";
+
+export interface UpdateBlocker { code: UpdateBlockerCode; message: string; }
+export interface UpdateCommitChange { commit: string; subject: string; }
+export interface UpdateCurrent { version: string; commit: string | null; dirty: boolean; epoch: string; }
+export interface UpdateLatest { version: string | null; commit: string; behind: number; changes: UpdateCommitChange[]; }
+export interface DesktopReleaseInfo { version: string; tag: string; url: string; }
+export interface UpdateApplyInfo {
+  mode: "systemd" | "manual";
+  ready: boolean;
+  blockers: UpdateBlocker[];
+  command: string | null;
+  service_name: string | null;
+  web_notice: string | null;
+}
+export interface UpdateJob {
+  id: string;
+  request_id: string;
+  from_commit: string;
+  from_version: string;
+  target_commit: string;
+  target_version: string | null;
+  phase: UpdatePhase;
+  error: string | null;
+  error_code: string | null;
+  web_notice: string | null;
+  started_at: number;
+  updated_at: number;
+  finished_at: number | null;
+}
+export interface UpdateSnapshot {
+  current: UpdateCurrent;
+  disk_commit: string | null;
+  latest: UpdateLatest | null;
+  desktop_release: DesktopReleaseInfo | null;
+  checked_at: number | null;
+  checking: boolean;
+  check_error: { code: UpdateCheckErrorCode; message: string } | null;
+  apply: UpdateApplyInfo;
+  job: UpdateJob | null;
+}
+export interface UpdateApplyRequest { request_id: string; expected_current: string; target: string; }

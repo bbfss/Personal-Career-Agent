@@ -46,4 +46,13 @@ describe("generic wording", () => {
     for (const name of ["get_rider_profile", "update_rider_profile", "check_job_available", "schedule_interview", "get_customer_profile", "update_customer_profile", "read_wiki"])
       expect(tools).toContain(`${name}: {`);
   });
+  it("keeps draft rejection streamlined without a separate write-reason button", () => {
+    const chat = files.find(([p]) => p.endsWith("pages/Chat.tsx"))![1];
+    expect(chat).not.toContain("ReasonChip");
+    expect(chat).not.toContain('"写原因"');
+    expect(chat).toContain("用于 AI 学习");
+    expect(chat).toMatch(
+      /const rejectReply = \(\) => \{\s*if \(openPop === "reply" && replyStatus === "rejected" && replyTab === "reason"\)[\s\S]*?setReplyStatus\("rejected"\);\s*openReplyPop\("reason"\);/,
+    );
+  });
 });
