@@ -1,0 +1,239 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { configureAccountRuntime, getAccountState, installAccountMock, logout, refreshDirectory } from "../account";
+import { resetDevicesForTest } from "../devices";
+import Gate, { deriveGate, detectMode, GateScreen, type GateInput, type GateState, type Mode } from "../../Gate";
+import gateSource from "../../Gate.tsx?raw";
+import mainSource from "../../main.tsx?raw";
+
+vi.mock("react", async (original) => ({
+  ...(await original<typeof import("react")>()),
+  useSyncExternalStore: (_sub: unknown, get: () => unknown) => get(),
+}));
+
+afterEach(() => {
+  installAccountMock(null);
+  configureAccountRuntime({});
+  resetDevicesForTest();
+});
+
+const base = (over: Partial<GateInput> = {}, host: Partial<GateInput["host"]> = {}): GateInput => ({
+  mode: "hosted",
+  session: "unknown",
+  signedIn: false,
+  signedInHint: false,
+  enrollPhase: "signed-out",
+  deviceCount: 0,
+  userCode: null,
+  authError: null,
+  pairError: null,
+  ...over,
+  host: { phase: "connecting", everOnline: false, hasToken: false, timedOut: false, ...host },
+});
+const s = (i: GateInput) => deriveGate(i).s;
+
+describe("detectMode", () => {
+  const env = { hostedBuild: false, controlOnlyParam: false, origin: "http://192.168.1.20:8787", protocol: "http:", hostname: "192.168.1.20", desktop: false };
+  it("hosted build, control origin and ?control_only=1 are hosted", () => {
+    expect(detectMode({ ...env, hostedBuild: true })).toBe("hosted");
+    expect(detectMode({ ...env, controlOnlyParam: true })).toBe("hosted");
+    expect(detectMode({ ...env, origin: "https://careeragent.bbfss.net", protocol: "https:", hostname: "careeragent.bbfss.net" })).toBe("hosted");
+  });
+  it("loopback, desktop shell and custom protocols are local; other http origins are lan", () => {
+    expect(detectMode({ ...env, origin: "http://127.0.0.1:8787", hostname: "127.0.0.1" })).toBe("local");
+    expect(detectMode({ ...env, origin: "http://localhost:5173", hostname: "localhost" })).toBe("local");
+    expect(detectMode({ ...env, desktop: true })).toBe("local");
+    expect(detectMode({ ...env, origin: "null", protocol: "file:", hostname: "" })).toBe("local");
+    expect(detectMode({ ...env, origin: "app://pca", protocol: "app:", hostname: "pca" })).toBe("local");
+    expect(detectMode(env)).toBe("lan");
+  });
+});
+
+describe("deriveGate: hosted", () => {
+  it("anonymous visitor sees login at once; a returning visitor waits on the splash", () => {
+    expect(s(base())).toBe("signed-out");
+    expect(s(base({ signedInHint: true }))).toBe("checking");
+    expect(deriveGate(base({ signedInHint: true, authError: "INVALID_STATE" }))).toEqual({ s: "signed-out", authError: "INVALID_STATE" });
+  });
+  it("only 401 means signed out; network / 5xx without a session is unreachable", () => {
+    expect(s(base({ session: "unauthorized", signedInHint: true }))).toBe("signed-out");
+    expect(deriveGate(base({ session: "error" }))).toEqual({ s: "unreachable", target: "cp" });
+  });
+  it("a cached session survives network errors", () => {
+    expect(s(base({ session: "error", signedIn: true, enrollPhase: "member", deviceCount: 2 }))).toBe("ready");
+  });
+  it("walks joining → waiting → empty → ready", () => {
+    const signed = { session: "ok" as const, signedIn: true };
+    expect(s(base({ ...signed, enrollPhase: "loading" }))).toBe("joining");
+    expect(s(base({ ...signed, enrollPhase: "bootstrapping" }))).toBe("joining");
+    expect(s(base({ ...signed, enrollPhase: "waiting" }))).toBe("waiting");
+    expect(s(base({ ...signed, enrollPhase: "member", deviceCount: 0 }))).toBe("empty");
+    expect(s(base({ ...signed, enrollPhase: "member", deviceCount: 1 }))).toBe("ready");
+  });
+  it("a user_code intent takes priority once signed in, even before joining the fleet", () => {
+    for (const enrollPhase of ["loading", "waiting", "bootstrapping", "member"] as const) {
+      expect(deriveGate(base({ session: "ok", signedIn: true, enrollPhase, userCode: "ABCD1234" }))).toEqual({ s: "approve-device", userCode: "ABCD1234" });
+    }
+    expect(s(base({ userCode: "ABCD1234" }))).toBe("signed-out");
+  });
+});
+
+describe("deriveGate: local", () => {
+  const local = (host: Partial<GateInput["host"]>) => base({ mode: "local" }, host);
+  it("checking until first online, unreachable after the timeout", () => {
+    expect(s(local({}))).toBe("checking");
+    expect(s(local({ phase: "offline" }))).toBe("checking");
+    expect(deriveGate(local({ phase: "offline", timedOut: true }))).toEqual({ s: "unreachable", target: "device", name: undefined });
+    expect(s(local({ phase: "online" }))).toBe("ready");
+  });
+  it("stays ready after a later disconnect; account is optional", () => {
+    expect(s(local({ phase: "offline", everOnline: true, timedOut: true }))).toBe("ready");
+    expect(s(base({ mode: "local", session: "unauthorized" }, { phase: "online" }))).toBe("ready");
+  });
+});
+
+describe("deriveGate: lan", () => {
+  const lan = (host: Partial<GateInput["host"]>, over: Partial<GateInput> = {}) => base({ mode: "lan", ...over }, host);
+  it("without a token: probe, then pair with the device name", () => {
+    expect(s(lan({ probe: "pending" }))).toBe("checking");
+    expect(deriveGate(lan({ probe: "ok", name: "Mac Studio", access: "token-required" }))).toEqual({ s: "pair", reason: "new", name: "Mac Studio", error: undefined });
+    expect(deriveGate(lan({ probe: "ok" }))).toEqual({ s: "pair", reason: "new", name: undefined, error: undefined });
+    expect(deriveGate(lan({ probe: "error", name: "Mac Studio" }))).toEqual({ s: "unreachable", target: "device", name: "Mac Studio" });
+    expect(deriveGate(lan({ probe: "ok" }, { pairError: "配对码无效或已过期" }))).toMatchObject({ s: "pair", error: "配对码无效或已过期" });
+  });
+  it("never shows the workspace just because env/info answered", () => {
+    expect(s(lan({ probe: "ok", phase: "online", access: "token-required" }))).toBe("pair");
+  });
+  it("with a token: revoked → pair(revoked), online → ready", () => {
+    expect(deriveGate(lan({ hasToken: true, phase: "unauthorized", name: "Mac Studio" }))).toMatchObject({ s: "pair", reason: "revoked", name: "Mac Studio" });
+    expect(deriveGate(lan({ hasToken: true, phase: "unauthorized", everOnline: true }))).toMatchObject({ s: "pair", reason: "revoked" });
+    expect(s(lan({ hasToken: true, phase: "online" }))).toBe("ready");
+    expect(s(lan({ hasToken: true, phase: "offline", timedOut: true }))).toBe("unreachable");
+  });
+  it("an open server needs no pairing", () => {
+    expect(s(lan({ access: "open", probe: "ok", phase: "online" }))).toBe("ready");
+  });
+});
+
+describe("account session: 401 vs network / 5xx", () => {
+  const me = { account: { id: "acct", display_name: "Demo", contact_email: "demo@example.com", created_at: 1 }, identities: [] };
+  const fail = (status: number) => Object.assign(Error(status === 401 ? "UNAUTHORIZED" : "Service Unavailable"), { status });
+  const backend = (mode: { value: "ok" | 401 | 503 | 0 }) => async (_method: string, path: string) => {
+    if (mode.value !== "ok") throw fail(mode.value);
+    if (path === "/api/cp/me") return me;
+    if (path === "/api/cp/devices") return { devices: [] };
+    if (path === "/api/cp/fleet/requests") return { requests: [] };
+    if (path.startsWith("/api/cp/fleet/log")) return { entries: [], head_seq: -1, head_hash: "" };
+    if (path === "/api/auth/logout") return { ok: true };
+    throw fail(404);
+  };
+  it("401 signs out", async () => {
+    const mode = { value: 401 as const };
+    installAccountMock(backend(mode));
+    await expect(refreshDirectory()).rejects.toMatchObject({ status: 401 });
+    expect(getAccountState().session).toBe("unauthorized");
+    expect(getAccountState().account).toBeNull();
+  });
+  it("a first-time 5xx or network error is an error, not a sign-out", async () => {
+    for (const status of [503, 0] as const) {
+      installAccountMock(backend({ value: status }));
+      await expect(refreshDirectory()).rejects.toBeTruthy();
+      expect(getAccountState().session).toBe("error");
+      expect(getAccountState().account).toBeNull();
+      expect(s(base({ session: getAccountState().session }))).toBe("unreachable");
+    }
+  });
+  it("5xx after a successful login keeps the account", async () => {
+    const mode: { value: "ok" | 401 | 503 | 0 } = { value: "ok" };
+    installAccountMock(backend(mode));
+    await refreshDirectory();
+    expect(getAccountState().session).toBe("ok");
+    mode.value = 503;
+    await expect(refreshDirectory()).rejects.toMatchObject({ status: 503 });
+    expect(getAccountState().session).toBe("error");
+    expect(getAccountState().account?.id).toBe("acct");
+    mode.value = 401;
+    await expect(refreshDirectory()).rejects.toMatchObject({ status: 401 });
+    expect(getAccountState().account).toBeNull();
+  });
+  it("logout treats 401 as already signed out", async () => {
+    const mode: { value: "ok" | 401 | 503 | 0 } = { value: "ok" };
+    installAccountMock(backend(mode));
+    await refreshDirectory();
+    mode.value = 401;
+    await logout();
+    expect(getAccountState().session).toBe("unauthorized");
+    expect(getAccountState().account).toBeNull();
+  });
+});
+
+describe("gate screens never render the workspace shell", () => {
+  const cases: [Mode, Exclude<GateState, { s: "ready" }>][] = [
+    ["hosted", { s: "checking" }],
+    ["hosted", { s: "joining" }],
+    ["hosted", { s: "signed-out" }],
+    ["hosted", { s: "signed-out", authError: "INVALID_STATE" }],
+    ["hosted", { s: "unreachable", target: "cp" }],
+    ["hosted", { s: "waiting" }],
+    ["hosted", { s: "approve-device", userCode: "ABCD1234" }],
+    ["hosted", { s: "empty" }],
+    ["lan", { s: "pair", reason: "new", name: "Mac Studio" }],
+    ["lan", { s: "pair", reason: "revoked" }],
+    ["lan", { s: "unreachable", target: "device" }],
+    ["local", { s: "unreachable", target: "device" }],
+  ];
+  for (const [mode, gate] of cases) {
+    it(`${mode} · ${gate.s}${"reason" in gate ? ` · ${gate.reason}` : ""}`, () => {
+      const html = renderToStaticMarkup(createElement(GateScreen, { gate, mode, email: "demo@example.com" }));
+      expect(html).not.toContain('aria-label="主导航"');
+      expect(html).not.toContain("快速跳转");
+      expect(html).toContain(gate.s === "checking" || gate.s === "joining" ? 'role="status"' : "<h1");
+      for (const word of ["老板台", "骑手档案", "骑手招聘", "开发进度", "离线局域网配对"]) expect(html).not.toContain(word);
+    });
+  }
+  it("pair screen names the device and the revoked state", () => {
+    expect(renderToStaticMarkup(createElement(GateScreen, { gate: { s: "pair", reason: "new", name: "Mac Studio" }, mode: "lan" }))).toContain("连接到 Mac Studio");
+    const revoked = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "pair", reason: "revoked" }, mode: "lan" }));
+    expect(revoked).toContain("配对此浏览器");
+    expect(revoked).toContain("此浏览器的配对已失效");
+  });
+  it("approve-device has no scope picker", () => {
+    const html = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "approve-device", userCode: "ABCD1234" }, mode: "hosted" }));
+    expect(html).toContain("批准服务器登录");
+    expect(html).not.toContain("只读");
+    expect(html).not.toContain("可操作");
+  });
+});
+
+describe("Gate first render", () => {
+  it("hosted anonymous visitor gets the login page, not the workspace", () => {
+    configureAccountRuntime({ controlOnly: true });
+    const html = renderToStaticMarkup(createElement(Gate, { mode: "hosted" }));
+    expect(html).toContain(">登录</h1>");
+    expect(html).not.toContain('aria-label="主导航"');
+  });
+  it("local and unpaired lan start on the splash", () => {
+    for (const mode of ["local", "lan"] as const) {
+      const html = renderToStaticMarkup(createElement(Gate, { mode }));
+      expect(html).toContain('id="boot"');
+      expect(html).not.toContain('aria-label="主导航"');
+    }
+  });
+});
+
+describe("bundle boundaries", () => {
+  const staticImports = (src: string) => [...src.matchAll(/^import\s[^;]*?from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
+  it("the entry statically imports only the gate, never the workspace or the progress page", () => {
+    expect(staticImports(mainSource)).toContain("./Gate");
+    for (const src of [mainSource, gateSource]) {
+      expect(staticImports(src)).not.toContain("./App");
+      expect(staticImports(src).some((p) => /Progress|pages\//.test(p))).toBe(false);
+    }
+  });
+  it("the gate binds no global shortcuts and registers no service worker", () => {
+    expect(gateSource).not.toMatch(/addEventListener\(\s*["']keydown/);
+    expect(gateSource).not.toContain("serviceWorker");
+    expect(mainSource).not.toContain("serviceWorker");
+  });
+});

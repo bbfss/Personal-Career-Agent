@@ -71,6 +71,18 @@ export interface ProviderInfo {
 export interface ProvidersResponse {
   providers: ProviderInfo[];
   control_plane_url: string;
+  /** 服务端配置了 DESKTOP_DOWNLOAD_URL 时才有 */
+  desktop_download_url?: string;
+}
+
+/** GET /api/auth/device/lookup：待批准的无界面服务器登录 */
+export interface DeviceCodeLookup {
+  user_code: string;
+  device_name: string;
+  platform: string;
+  created_at: number;
+  expires_at: number;
+  status: "pending";
 }
 
 export interface CloudAccount {

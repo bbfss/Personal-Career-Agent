@@ -1795,7 +1795,7 @@ async function installAccountDemo(waiting: boolean) {
     const p = path.split("?")[0];
     if (p === "/api/cp/providers") {
       const providers = (["wechat", "qq", "google", "email"] as const).map((id) => ({ id, enabled: true, mode: id === "email" ? "otp" as const : "oauth" as const }));
-      return { providers, control_plane_url: "https://careeragent.bbfss.net" };
+      return { providers, control_plane_url: "https://careeragent.bbfss.net", desktop_download_url: "https://example.com/career-agent/download" };
     }
     if (p === "/api/auth/email/send") {
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(b.email ?? ""))) throw accountErr("INVALID_EMAIL", 400);
@@ -1882,6 +1882,12 @@ async function installAccountDemo(waiting: boolean) {
       return { ok: true };
     }
     if (p === "/api/cp/enroll-tokens") return { enroll_token: b64(crypto.getRandomValues(new Uint8Array(32))), expires_at: now() + 900 };
+    if (p === "/api/auth/device/lookup") {
+      // 演示：以 0000 开头的设备码视为无效或已过期
+      const code = String(new URLSearchParams(path.split("?")[1] ?? "").get("user_code") ?? "");
+      if (!/^[0-9A-Z]{8}$/.test(code) || code.startsWith("0000")) throw accountErr("INVALID_CODE", 404);
+      return { user_code: code, device_name: "VPS · 新加坡", platform: "linux", created_at: now() - 40, expires_at: now() + 560, status: "pending" };
+    }
     if (p === "/api/auth/device/approve") {
       if (!/^[0-9A-Z]{8}$/.test(String(b.user_code ?? ""))) throw accountErr("INVALID_CODE", 400);
       if (b.decision === "approve") {

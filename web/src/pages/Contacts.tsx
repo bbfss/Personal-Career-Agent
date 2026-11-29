@@ -1,5 +1,5 @@
 // 骑手档案页：全部骑手表格 + 右侧档案；设置页
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { ChevronRight, Plus, Search, Users } from "lucide-react";
 import {
   DeviceContext, envApiBase, localBase, makeRef, probeHealth, refKey, saveApiBase, storedApiBase,
@@ -10,7 +10,9 @@ import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setP
 import { Avatar, ChannelTag, cx, DeviceBadge, Empty, errText, go, href, Modal, relTime, Spinner, Switch, useMedia } from "../ui";
 import { NewContactModal } from "./Inbox";
 import Profile, { convStatus, Pill, resolveAgent, stageTone, type Tone } from "./Profile";
-import { ProgressMark } from "./Progress";
+
+// 云端托管构建在编译期剔除开发进度入口
+const ProgressSettingsSection = import.meta.env.VITE_PCA_HOSTED === "1" ? null : lazy(() => import("./Progress").then((m) => ({ default: m.ProgressSettingsSection })));
 
 // 仅用于排序阶段标签；数据里出现的其他阶段排在后面
 const STAGE_ORDER = ["新线索", "沟通中", "已推荐岗位", "待面试", "已入职", "不合适", "流失"];
@@ -319,14 +321,7 @@ export function Settings() {
         <header className="page-heading mb-0"><h1>通用</h1></header>
         <ServerAddress />
         <AppearanceSettings />
-        <section className="md:hidden">
-          <h2>开发进度</h2>
-          <a href={href("progress")} className="row-link -mt-1 text-[13px]">
-            <ProgressMark />
-            <span className="flex-1">更新记录与开发预告</span>
-            <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
-          </a>
-        </section>
+        {ProgressSettingsSection && <Suspense fallback={null}><ProgressSettingsSection /></Suspense>}
         <section>
           <h2>健康状态</h2>
           <dl className="divide-y divide-line">
