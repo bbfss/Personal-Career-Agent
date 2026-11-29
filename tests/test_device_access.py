@@ -87,7 +87,8 @@ def test_api_coverage_and_direct_peer(app):
     with TestClient(app, client=LOCAL) as local:
         remote = TestClient(app, client=REMOTE)
         info = remote.get("/api/env/info").json()
-        assert set(info) == {"device_id", "name", "public_key", "version", "capabilities", "epoch", "platform"}
+        assert set(info) == {"device_id", "name", "public_key", "version", "capabilities", "epoch", "platform",
+                             "access", "lan_pairing", "workspace_name"}
         assert info["name"] == "测试设备" and info["epoch"] == app.state.pca.store.epoch
         assert local.get("/api/health").status_code == 200
         assert TestClient(app, client=("::1", 1234)).get("/api/health").status_code == 200
@@ -112,6 +113,52 @@ def test_env_platform(clients, monkeypatch, system, expected):
     _, remote = clients
     monkeypatch.setattr(access.platform, "system", lambda: system)
     assert remote.get("/api/env/info").json()["platform"] == expected
+
+
+def test_env_access_and_workspace(clients, monkeypatch):
+    local, remote = clients
+    monkeypatch.delenv("PCA_WORKSPACE_NAME", raising=False)
+    local_res = local.get("/api/env/info")
+    assert local_res.headers["cache-control"] == "no-store"
+    info = local_res.json()
+    assert info["access"] == "open"
+    assert info["lan_pairing"] is True
+    assert info["workspace_name"] == "骑手招聘"
+    monkeypatch.setenv("PCA_WORKSPACE_NAME", "上海")
+    remote_res = remote.get("/api/env/info")
+    assert remote_res.headers["cache-control"] == "no-store"
+    info = remote_res.json()
+    assert info["workspace_name"] == "上海"
+    assert info["access"] == "token-required"
+    for header in ({"Authorization": ""}, {"Origin": "https://other.example"}, {"Forwarded": "for=localhost"}):
+        assert local.get("/api/env/info", headers=header).json()["access"] == "token-required"
+
+
+def test_auth_failure_cache_headers(clients):
+    local, remote = clients
+    for response, status in (
+        (remote.get("/api/auth/session"), 401),
+        (remote.get("/api/health"), 401),
+        (local.post("/api/auth/pair", headers={"Origin": "https://other.example"}), 403),
+        (remote.post("/api/inbound", headers=bearer(pair(remote, pairing(local, "read")).json())), 403),
+    ):
+        assert response.status_code == status
+        assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_spa_missing_static_files(clients, monkeypatch, tmp_path):
+    dist = tmp_path / "ui"
+    dist.mkdir()
+    (dist / "index.html").write_text("entry")
+    (dist / "script.js").write_text("script")
+    monkeypatch.setenv("PCA_WEB_DIST", str(dist))
+    local, _ = clients
+    assert local.get("/script.js").text == "script"
+    assert local.get("/account/settings").text == "entry"
+    for path in ("assets/missing", "chunk.js", "app.mjs", "theme.css", "icon.png", "photo.jpg",
+                 "photo.jpeg", "image.webp", "icons/i.svg", "favicon.ico", "font.woff", "font.woff2",
+                 "data.json", "assets.js.map"):
+        assert local.get("/" + path).status_code == 404
 
 
 def test_auth_session_endpoint(clients):

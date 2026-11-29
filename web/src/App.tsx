@@ -1,15 +1,25 @@
 import { Component, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { BookOpen, Bot, Briefcase, CheckCircle2, Crown, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+// 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders, normalizeDeviceKey, parseHash, refreshDirectory,
-  retryDevice, setTab, startAttention, startDevices, useAccount, useConn, useConnections, useConvStore, useDeviceAgents, useAllAgents,
+  countConvs, DeviceContext, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders, normalizeDeviceKey, parseHash,
+  retryDevice, setTab, startAttention, useConn, useConnections, useConvStore, useDeviceAgents, useAllAgents,
   type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Tab,
 } from "./core";
-import { Avatar, cx, DeviceBadge, Empty, go, href, Modal, Popover, Spinner, Toaster, useMedia } from "./ui";
+import { Avatar, cx, DeviceBadge, Empty, go, href, Modal, Popover, Spinner, useMedia } from "./ui";
 import Inbox, { NewContactModal } from "./pages/Inbox";
-import Progress, { ProgressMark, useProgressUnseen } from "./pages/Progress";
 import ApprovalBanner from "./components/ApprovalBanner";
-import EnrollWait, { useEnrollDriver, useEnrollState } from "./components/EnrollWait";
+import { useEnrollState } from "./components/EnrollWait";
+import { prepareMedia } from "./core/tunnel/transport";
+import { PRODUCT_NAME } from "./Gate";
+
+// 云端托管构建（VITE_PCA_HOSTED=1）在编译期剔除开发进度页、入口与截图；桌面端懒加载
+const HOSTED = import.meta.env.VITE_PCA_HOSTED === "1";
+const progressPage = () => import("./pages/Progress");
+const Progress = HOSTED ? null : lazy(progressPage);
+const ProgressNavLink = HOSTED ? null : lazy(() => progressPage().then((m) => ({ default: m.ProgressNavLink })));
+const ProgressMenuItem = HOSTED ? null : lazy(() => progressPage().then((m) => ({ default: m.ProgressMenuItem })));
+const ProgressMoreDot = HOSTED ? null : lazy(() => progressPage().then((m) => ({ default: m.ProgressMoreDot })));
 
 const Agents = lazy(() => import("./pages/Agents"));
 const Models = lazy(() => import("./pages/Models"));
@@ -27,7 +37,10 @@ const Account = lazy(() => import("./pages/Account"));
 
 // ---------------------------------------------------------------- 路由（hash）
 
-const readRoute = () => parseHash(location.hash, normalizeDeviceKey);
+const readRoute = (): Route => {
+  const route = parseHash(location.hash, normalizeDeviceKey);
+  return HOSTED && route.page === "progress" ? { device: "local", page: "inbox" } : route;
+};
 const sameRoute = (a: Route, b: Route) => a.device === b.device && a.page === b.page && a.id === b.id;
 function useRoute() {
   const [r, setR] = useState(readRoute);
@@ -206,9 +219,16 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     : <div className={cls} role="status" title={label}>{body}{sr}</div>;
 }
 
+/** 工作区名称：取自设备 env/info，取不到时用中性产品名 */
+function useWorkspaceName(device: DeviceKey) {
+  const conn = useConn(device);
+  return conn?.info?.workspace_name || getHostConn().info?.workspace_name || PRODUCT_NAME;
+}
+
 const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNew }: {
   route: Route; collapsed: boolean; toggle: () => void; onSearch: () => void; onNew: () => void;
 }) {
+  const workspace = useWorkspaceName(route.device);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [groups, setGroups] = useState({ inbox: true, agents: true });
   const convs = useConvStore((s) => s.convs);
@@ -238,10 +258,10 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
   return (
     <nav aria-label="主导航" className={cx("hidden h-full shrink-0 flex-col py-2.5 text-sidebar-fg md:flex", collapsed ? "w-14 px-2" : "w-56 px-2")}>
       <div className={cx("relative flex h-8 shrink-0 items-center gap-2", collapsed ? "justify-center" : "pl-2 pr-0.5")}>
-        <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>骑</span>
+        <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>{[...workspace][0]}</span>
         {!collapsed && <>
           <button className="min-w-0 flex-1 truncate rounded text-left text-[13px] font-semibold text-sidebar-fg" aria-expanded={workspaceOpen} aria-haspopup="menu"
-            onClick={() => setWorkspaceOpen(!workspaceOpen)}>骑手招聘</button>
+            onClick={() => setWorkspaceOpen(!workspaceOpen)}>{workspace}</button>
           <button className="sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" strokeWidth={1.75} /></button>
           <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-1 top-full mt-1 w-44">
             <a className="popover-action" role="menuitem" tabIndex={-1} href={href("settings")} onClick={() => setWorkspaceOpen(false)}><SettingsIcon className="h-4 w-4" />工作区设置</a>
@@ -307,7 +327,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
       <div className="shrink-0 space-y-1.5 pt-1.5">
         <div className={cx("flex gap-0.5", collapsed && "flex-col")}>
           <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={settings} />
-          <ProgressLink collapsed={collapsed} active={route.page === "progress"} />
+          {ProgressNavLink && <Suspense fallback={null}><ProgressNavLink collapsed={collapsed} active={route.page === "progress"} /></Suspense>}
           {collapsed && <button className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏"><PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} /></button>}
         </div>
         <ConnectionStatus collapsed={collapsed} />
@@ -316,19 +336,6 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
   );
 });
 
-
-// 开发进度入口：低调放在「设置」旁，图标是最近 9 项更新的小方格，有未看过的更新时带圆点
-function ProgressLink({ collapsed, active }: { collapsed: boolean; active: boolean }) {
-  const unseen = useProgressUnseen();
-  const label = unseen ? "开发进度，有新更新" : "开发进度";
-  return (
-    <a href={href("progress")} aria-current={active ? "page" : undefined} aria-label={label} title={label}
-      className={cx("nav-link nav-collapsed", !collapsed && "w-[30px] shrink-0", active && "nav-active")}>
-      <ProgressMark />
-      {unseen && <span aria-hidden className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary" />}
-    </a>
-  );
-}
 
 // 手机底部一级导航：老板台、会话、档案、知识库，其余入口收进「更多」
 const MORE_LINKS = [
@@ -340,7 +347,6 @@ const MORE_LINKS = [
 
 function MobileNav({ route }: { route: Route }) {
   const human = useConvStore((s) => countConvs(s.convs).human);
-  const unseen = useProgressUnseen();
   const [more, setMore] = useState(false);
   useEffect(() => setMore(false), [route.page, route.id]);
   if (route.page === "inbox" && route.id) return null;
@@ -371,7 +377,7 @@ function MobileNav({ route }: { route: Route }) {
         <button type="button" className={cx(tabCls(moreActive || more), "w-full")} aria-haspopup="menu" aria-expanded={more} onClick={() => setMore((v) => !v)}>
           <Ellipsis className="h-[22px] w-[22px] shrink-0" strokeWidth={moreActive ? 2.1 : 1.6} aria-hidden />
           <span className="max-w-full truncate">更多</span>
-          {unseen && <span aria-hidden className="absolute left-[calc(50%+8px)] top-2 h-1.5 w-1.5 rounded-full bg-primary" />}
+          {ProgressMoreDot && <Suspense fallback={null}><ProgressMoreDot /></Suspense>}
         </button>
         <Popover open={more} onClose={() => setMore(false)} className="bottom-full right-0 mb-2 w-48">
           {MORE_LINKS.map(({ page, label, icon: Icon }) => {
@@ -379,8 +385,7 @@ function MobileNav({ route }: { route: Route }) {
             return <a key={page} className={cx("popover-action", active && "font-medium")} role="menuitem" tabIndex={-1} href={href(page)} aria-current={active ? "page" : undefined}
               onClick={() => setMore(false)}><Icon className="h-4 w-4 text-muted" aria-hidden />{label}</a>;
           })}
-          <a className={cx("popover-action", route.page === "progress" && "font-medium")} role="menuitem" tabIndex={-1} href={href("progress")} aria-current={route.page === "progress" ? "page" : undefined}
-            onClick={() => setMore(false)}><ProgressMark />开发进度{unseen && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-primary" role="img" aria-label="有新更新" />}</a>
+          {ProgressMenuItem && <Suspense fallback={null}><ProgressMenuItem active={route.page === "progress"} onClick={() => setMore(false)} /></Suspense>}
         </Popover>
       </div>
     </nav>
@@ -455,7 +460,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "账号", run: () => go("account") },
     { label: "环境", run: () => go("environments") },
     { label: "共享与访问", run: () => go("sharing") },
-    { label: "开发进度", run: () => go("progress") },
+    ...(HOSTED ? [] : [{ label: "开发进度", run: () => go("progress") }]),
   ];
   const kw = q.trim().toLowerCase();
   const results: { key: string; label: string; sub?: string; avatar?: DeviceKey; badge?: ReactNode; run: () => void }[] = [
@@ -561,33 +566,22 @@ export default function App() {
   const controlOnly = isControlOnly();
   const enroll = useEnrollState();
   const remotes = useEnabledConns().filter((c) => !c.isLocal);
-  const [accountReady, setAccountReady] = useState(false);
-  useEnrollDriver();
+  const workspace = useWorkspaceName(route.device);
+  useEffect(() => {
+    document.title = workspace;
+  }, [workspace]);
   useEffect(() => {
     void loadProviders().catch(() => {});
-    void refreshDirectory().catch(() => {}).finally(() => setAccountReady(true));
+    // 远端设备的图片 / 音视频经隧道由 Service Worker 代理；只在登录并进入工作台后注册
+    if (controlOnly) void prepareMedia().catch(() => {});
   }, []);
-  // 桌面端没有账号房间推送：登录后定时刷新目录与待批准请求
-  const accountId = useAccount().account?.id;
-  useEffect(() => {
-    if (!accountId) return;
-    const t = setInterval(() => void refreshDirectory().catch(() => {}), 15000);
-    return () => clearInterval(t);
-  }, [accountId]);
   // 网页控制端打开设备页但没有指定设备：转到第一台可用的远端设备
   const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page) && route.page !== "sharing";
   const firstRemote = remotes.find((c) => c.status.phase === "online") ?? remotes[0];
   useEffect(() => {
     if (controlOnly && hostScoped && enroll.phase === "member" && firstRemote) location.replace(formatHref(route.page, route.id, firstRemote.key));
   }, [controlOnly, hostScoped, enroll.phase, firstRemote, route.page, route.id]);
-  useEffect(() => {
-    const stopDevices = startDevices();
-    const stopAttention = startAttention((target: Ref) => go("inbox", target.id, normalizeDeviceKey(target.device)));
-    return () => {
-      stopAttention();
-      stopDevices();
-    };
-  }, []);
+  useEffect(() => startAttention((target: Ref) => go("inbox", target.id, normalizeDeviceKey(target.device))), []);
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -605,16 +599,12 @@ export default function App() {
   const device = route.device;
   const scopeKey = routeConn?.identityKey ?? device;
   const spinner = <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
-  // 网页控制端：未登录先登录，未入组先等批准，入组后才进入设备页面
-  const controlGate = !controlOnly || route.page === "account" || route.page === "environments" || route.page === "progress" ? null
-    : !accountReady || enroll.phase === "loading" ? spinner
-    : enroll.phase === "signed-out" ? <Suspense fallback={spinner}><Account /></Suspense>
-    : enroll.phase === "waiting" || enroll.phase === "bootstrapping" ? <EnrollWait page />
-    : hostScoped ? (firstRemote ? spinner : (
-      <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的设备">
-        <a className="btn-outline mt-1" href={href("environments", "add")}>添加环境</a>
-      </Empty>
-    )) : null;
+  // 网页控制端没有本机后端：设备页等待跳转到远端设备
+  const controlGate = !controlOnly || !hostScoped ? null : firstRemote ? spinner : (
+    <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的设备">
+      <a className="btn-outline mt-1" href={href("environments", "add")}>添加环境</a>
+    </Empty>
+  );
 
   return (
     <div className="app-shell">
@@ -650,7 +640,7 @@ export default function App() {
                   {route.page === "wiki" && <Wiki key={scopeKey} routeId={route.id} />}
                   {route.page === "skills" && <Skills key={scopeKey} routeId={route.id} />}
                   {route.page === "personas" && <Personas key={scopeKey} routeId={route.id} />}
-                  {route.page === "progress" && <Progress />}
+                  {route.page === "progress" && Progress && <Progress />}
                   {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} agents={scopedAgents} error={scopedAgentError} refresh={scopedAgentRefresh} />}
                   {isSettingsPage(route.page) && (
                     <SettingsLayout page={route.page} device={device}>
@@ -675,7 +665,6 @@ export default function App() {
         <NewContactModal open={newContact} onClose={() => setNewContact(false)} />
       </DeviceContext.Provider>
       <QuickJump open={jump} onClose={() => setJump(false)} />
-      <Toaster />
     </div>
   );
 }

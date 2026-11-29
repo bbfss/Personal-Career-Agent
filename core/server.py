@@ -469,13 +469,14 @@ def create_app() -> FastAPI:
                                         or bool(re.fullmatch(allowed_origins, origin)))
         if (request.method in {"POST", "PATCH", "PUT", "DELETE"} and not request.state.trusted_origin
                 and not request.headers.get("authorization")):
-            return JSONResponse({"detail": "请求来源未获允许"}, status_code=403)
+            return JSONResponse({"detail": "请求来源未获允许"}, status_code=403, headers={"Cache-Control": "no-store"})
         try:
             await run_in_threadpool(authorize, request)
         except HTTPException as exc:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                headers={**(exc.headers or {}), "Cache-Control": "no-store"})
         response = await call_next(request)
-        if request.url.path.startswith("/api/auth/"):
+        if request.url.path.startswith("/api/auth/") or response.status_code in {401, 403}:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -2248,6 +2249,11 @@ def create_app() -> FastAPI:
         p = (dist / full_path).resolve()
         if full_path and (dist in p.parents) and p.is_file():
             return FileResponse(p)
+        if full_path.startswith("assets/") or p.suffix.lower() in {
+            ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico",
+            ".woff", ".woff2", ".json", ".map",
+        }:
+            raise HTTPException(404, "静态文件不存在")
         return FileResponse(dist / "index.html")
 
     return app

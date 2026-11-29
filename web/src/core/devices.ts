@@ -26,6 +26,10 @@ export interface EnvInfo {
   capabilities: string[];
   epoch: string;
   platform?: DevicePlatform;
+  /** 按当前请求判定：受信直连回环且未带凭据为 open，其余需配对令牌 */
+  access?: "open" | "token-required";
+  lan_pairing?: boolean;
+  workspace_name?: string;
 }
 
 export interface SavedDevice {

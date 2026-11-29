@@ -81,7 +81,7 @@ function fixture() {
       '/api/auth/oauth/' + provider + '/callback?code=test&state=' + url.searchParams.get('state')
     return { url, callback: (browserCookie = cookies) => call(path, undefined, browserCookie) }
   }
-  return { db, mailer, clock, remote, env, call, challenge, verify, oauth }
+  return { app, db, mailer, clock, remote, env, call, challenge, verify, oauth }
 }
 describe('email and sessions', () => {
   it('stores the specified HMAC, preserves dots and tags and consumes a raced OTP once', async () => {
@@ -463,4 +463,227 @@ it('requires Ed25519 poll proof and enforces pending, slow_down, denial, expiry 
   const expired = await start()
   f.clock.now += 600
   expect((await (await expired.poll()).json<{ error: string }>()).error).toBe('expired_token')
+})
+
+describe('hosted assets', () => {
+  function hosted() {
+    const f = fixture()
+    const entry = '/assets/index-test.js', chunk = '/assets/private-test.js'
+    const manifest = { version: 1, public: [entry] }
+    const fetchAsset = vi.fn(async (input: RequestInfo | URL) => {
+      const r = new Request(input)
+      const path = new URL(r.url).pathname
+      if (path === '/public-manifest.json') return Response.json(manifest)
+      const status = path.includes('missing') ? 404 : r.headers.has('Range') ? 206 :
+        r.headers.has('If-None-Match') ? 304 : 200
+      return new Response(status === 304 || r.method === 'HEAD' ? null : path, {
+        status, headers: { 'Cache-Control': 'public', ETag: '"asset"' },
+      })
+    })
+    f.env.ASSETS = { fetch: fetchAsset } as unknown as Fetcher
+    const get = (path: string, headers: Record<string, string> = {}, method = 'GET') =>
+      f.app.request(issuer + path, { headers, method }, f.env)
+    return { ...f, entry, chunk, fetchAsset, get }
+  }
+
+  it('serves only the entry, fixed scripts, favicon and manifest dependencies publicly', async () => {
+    const f = hosted()
+    for (const path of ['/', '/index.html']) {
+      const r = await f.get(path)
+      expect(await r.text()).toBe('/index.html')
+      expect(Object.fromEntries(r.headers)).toMatchObject({
+        'cache-control': 'no-store', 'content-security-policy': "frame-ancestors 'none'",
+        'referrer-policy': 'same-origin', 'x-content-type-options': 'nosniff',
+        'x-robots-tag': 'noindex, nofollow',
+      })
+    }
+    for (const path of ['/theme-boot.js', '/pca-media-sw.js', '/favicon.ico']) {
+      const r = await f.get(path)
+      expect(await r.text()).toBe(path)
+      expect(r.headers.get('Cache-Control')).toBe('no-cache')
+      expect(r.headers.get('X-Content-Type-Options')).toBe('nosniff')
+    }
+    const entry = await f.get(f.entry)
+    expect(await entry.text()).toBe(f.entry)
+    expect(entry.headers.get('Cache-Control')).toBe('public, max-age=31536000, immutable')
+    expect(entry.headers.get('X-Content-Type-Options')).toBe('nosniff')
+    f.fetchAsset.mockClear()
+    for (const path of ['/__pca_media', '/__pca_media/a', '/public-manifest.json', '/account']) {
+      const r = await f.get(path)
+      expect(r.status).toBe(404)
+      expect(r.headers.get('Cache-Control')).toBe('private, no-store')
+    }
+    const r = await f.get('/', { Cookie: 'session=x', Origin: 'https://other.example' }, 'POST')
+    expect(r.status).toBe(405)
+    expect(r.headers.get('Cache-Control')).toBe('private, no-store')
+    expect(f.fetchAsset).not.toHaveBeenCalled()
+  })
+
+  it('fails closed on missing and malformed manifests and retries the next read', async () => {
+    const f = hosted()
+    for (const manifest of [
+      new Response(null, { status: 404 }), new Response('invalid json'),
+      Response.json({ version: 2, public: [f.entry] }), Response.json({ version: 1, public: f.entry }),
+      Response.json({ version: 1, public: [f.entry, 'relative.js'] }),
+    ]) {
+      f.fetchAsset.mockResolvedValueOnce(manifest)
+      expect((await f.get(f.entry)).status).toBe(401)
+    }
+    expect(f.fetchAsset.mock.calls.every(([input]) => String(input) === issuer + '/public-manifest.json')).toBe(true)
+    expect((await f.get(f.entry)).status).toBe(200)
+  })
+
+  it('authenticates every private request before reading the asset, preserving conditional responses', async () => {
+    const f = hosted()
+    const cookie = (await f.verify(await f.challenge())).headers.get('Set-Cookie')!.split(';')[0]
+    const { access_token, refresh_token } = await (await f.verify({
+      ...(await f.challenge('desktop@example.com')), client_kind: 'desktop',
+    })).json<{ access_token: string; refresh_token: string }>()
+    await f.get(f.entry)
+    f.fetchAsset.mockClear()
+    const expectDenied = async (headers: Record<string, string>, method = 'GET') => {
+      const r = await f.get(f.chunk, headers, method)
+      expect(r.status).toBe(401)
+      expect(r.headers.get('Vary')).toBe('Cookie')
+      expect(r.headers.get('Cache-Control')).toBe('private, no-store')
+      expect(f.fetchAsset).not.toHaveBeenCalled()
+    }
+    await expectDenied({})
+    await expectDenied({}, 'HEAD')
+    await expectDenied({ Range: 'bytes=0-3' })
+    await expectDenied({ 'If-None-Match': '"asset"' })
+    await expectDenied({ Cookie: cookie, Authorization: '' })
+    await expectDenied({ Cookie: cookie, Authorization: 'Bearer ' + access_token })
+    await expectDenied({ Cookie: '__Host-pca_session=' + refresh_token })
+    for (const [method, headers, path, status] of [
+      ['GET', {}, f.chunk, 200], ['HEAD', {}, f.chunk, 200],
+      ['GET', { Range: 'bytes=0-3' }, f.chunk, 206],
+      ['GET', { 'If-None-Match': '"asset"' }, f.chunk, 304],
+      ['GET', {}, '/assets/missing.js', 404],
+    ] as const) {
+      const r = await f.get(path, { Cookie: cookie, ...headers }, method)
+      expect(r.status).toBe(status)
+      expect(await r.text()).toBe(method === 'HEAD' || status === 304 ? '' : path)
+      expect(Object.fromEntries(r.headers)).toMatchObject({
+        'cache-control': 'private, no-store', vary: 'Cookie', 'x-content-type-options': 'nosniff',
+        etag: '"asset"',
+      })
+      expect((f.fetchAsset.mock.lastCall![0] as Request).method).toBe(method)
+    }
+    f.fetchAsset.mockClear()
+    f.clock.now += 2592000
+    await expectDenied({ Cookie: cookie })
+    f.clock.now -= 2592000
+    await f.call('/api/auth/logout', {}, cookie)
+    await expectDenied({ Cookie: cookie })
+  })
+})
+
+it('applies private cache policy to API success, redirects, middleware failures and exceptions', async () => {
+  const f = fixture()
+  const cookie = (await f.verify(await f.challenge())).headers.get('Set-Cookie')!.split(';')[0]
+  const check = (r: Response, status: number) => {
+    expect(r.status).toBe(status)
+    expect(r.headers.get('Cache-Control')).toBe('private, no-store')
+  }
+  check(await f.call('/api/cp/me', undefined, cookie), 200)
+  const signedOut = await f.call('/api/cp/me')
+  check(signedOut, 401)
+  expect(await signedOut.json()).toEqual({ error: 'UNAUTHORIZED', detail: 'UNAUTHORIZED' })
+  check(await f.call('/api/missing'), 404)
+  check(await f.app.request(issuer + '/api/auth/logout', {
+    method: 'POST', headers: { Cookie: cookie, Origin: 'https://other.example' },
+  }, f.env), 403)
+  const redirect = await f.call('/api/auth/oauth/google/start')
+  check(redirect, 302)
+  expect(redirect.headers.get('Location')).toBeTruthy()
+  expect(redirect.headers.get('Set-Cookie')).toBeTruthy()
+  vi.spyOn(f.db, 'rows').mockRejectedValueOnce(new Error('D1 unavailable'))
+  check(await f.call('/api/cp/me', undefined, cookie), 500)
+})
+
+it('clears present browser sessions on logout without emitting Set-Cookie for anonymous or bearer requests', async () => {
+  const f = fixture()
+  const login = async (email: string) => (await f.verify(await f.challenge(email))).headers.get('Set-Cookie')!.split(';')[0]
+  const logout = async (cookie: string) => {
+    const r = await f.call('/api/auth/logout', {}, cookie)
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ ok: true })
+    expect(r.headers.get('Set-Cookie')).toMatch(/__Host-pca_session=;.*Max-Age=0/i)
+  }
+  const cookie = await login(address)
+  for (const Authorization of ['', 'Basic invalid', 'Bearer invalid']) {
+    const r = await f.app.request(issuer + '/api/auth/logout', { method: 'POST', headers: { Cookie: cookie, Authorization } }, f.env)
+    expect(r.status).toBe(401)
+    expect(r.headers.get('Set-Cookie')).toBeNull()
+  }
+  // Cross-site top-level POST without SameSite=Lax cookie must not emit Set-Cookie to log out the victim.
+  for (const headers of [{}, { Origin: 'https://evil.example' }] as Record<string, string>[]) {
+    const r = await f.app.request(issuer + '/api/auth/logout', { method: 'POST', headers }, f.env)
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ ok: true })
+    expect(r.headers.get('Set-Cookie')).toBeNull()
+  }
+  const crossWithCookie = await f.app.request(
+    issuer + '/api/auth/logout',
+    { method: 'POST', headers: { Cookie: cookie, Origin: 'https://evil.example' } },
+    f.env,
+  )
+  expect(crossWithCookie.status).toBe(403)
+  expect(crossWithCookie.headers.get('Set-Cookie')).toBeNull()
+  expect((await f.call('/api/cp/me', undefined, cookie)).status).toBe(200)
+  // Valid bearer logout revokes bearer session without touching web cookies.
+  const desktop = await (await f.verify({ ...(await f.challenge('desktop@example.com')), client_kind: 'desktop' })).json<{ access_token: string }>()
+  const bearerLogout = await f.call('/api/auth/logout', {}, '', 'POST', desktop.access_token)
+  expect(bearerLogout.status).toBe(200)
+  expect(bearerLogout.headers.get('Set-Cookie')).toBeNull()
+  expect((await f.call('/api/cp/me', undefined, '', 'GET', desktop.access_token)).status).toBe(401)
+  // Valid, already-revoked, and expired browser cookies are cleared on same-origin logout.
+  await logout(cookie)
+  expect((await f.call('/api/cp/me', undefined, cookie)).status).toBe(401)
+  await logout(cookie)
+  const expired = await login('next@example.com')
+  f.clock.now += 2592000
+  await logout(expired)
+})
+
+it('publishes the configured desktop download URL only when present', async () => {
+  const f = fixture()
+  expect(await (await f.call('/api/cp/providers')).json()).not.toHaveProperty('desktop_download_url')
+  f.env.DESKTOP_DOWNLOAD_URL = 'https://example.com/download'
+  expect(await (await f.call('/api/cp/providers')).json()).toHaveProperty('desktop_download_url', f.env.DESKTOP_DOWNLOAD_URL)
+})
+
+it('returns only live pending grant details and limits lookups by account and IP', async () => {
+  const f = fixture()
+  const login = await f.verify(await f.challenge())
+  const { account } = await login.json<{ account: { id: string } }>()
+  const cookie = login.headers.get('Set-Cookie')!.split(';')[0]
+  const grant = await f.call('/api/auth/device/start', {
+    public_key: pub, device_id: 'vps', device_name: 'First VPS', platform: 'linux',
+  })
+  const { user_code, device_code } = await grant.json<{ user_code: string; device_code: string }>()
+  const query = new URLSearchParams({ user_code: ' ' + user_code.slice(0, 4).toLowerCase() + '- ' + user_code.slice(4) })
+  const path = '/api/auth/device/lookup?' + query
+  const lookup = () => f.app.request(issuer + path, { headers: { Cookie: cookie, 'CF-Connecting-IP': '192.0.2.1' } }, f.env)
+  expect((await f.call(path)).status).toBe(401)
+  const r = await lookup()
+  expect(r.status).toBe(200)
+  expect(await r.json()).toEqual({
+    user_code, status: 'pending', platform: 'linux', device_name: 'First VPS',
+    created_at: f.clock.now, expires_at: f.clock.now + 600,
+  })
+  expect(f.env.EMAIL_IP_LIMIT.limit).toHaveBeenLastCalledWith({ key: 'device-lookup:' + account.id + ':192.0.2.1' })
+  vi.mocked(f.env.EMAIL_IP_LIMIT.limit).mockResolvedValueOnce({ success: false })
+  expect((await lookup()).status).toBe(429)
+  f.clock.now += 600
+  const expired = await lookup()
+  expect(expired.status).toBe(404)
+  expect(await expired.json()).toEqual({ error: 'INVALID_CODE', detail: 'INVALID_CODE' })
+  f.clock.now -= 600
+  expect((await f.call('/api/auth/device/approve', { user_code, decision: 'approve' }, cookie)).status).toBe(200)
+  expect((await lookup()).status).toBe(404)
+  const sig = base64(new Uint8Array(await crypto.subtle.sign('Ed25519', key.privateKey, utf8('pca-device-poll-v1:' + device_code))))
+  const { access_token } = await (await f.call('/api/auth/device/token', { device_code, sig })).json<{ access_token: string }>()
+  expect((await f.call(path, undefined, '', 'GET', access_token)).status).toBe(403)
 })
