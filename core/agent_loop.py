@@ -625,6 +625,11 @@ _pending: dict[tuple, tuple[bool, str | None]] = {}
 _guard = threading.Lock()
 
 
+def active_turn_count(store) -> int:
+    with _guard:
+        return sum(owner is store for owner, _ in _active)
+
+
 def turn_active(store, contact_id: str) -> bool:
     with _guard:
         return (store, contact_id) in _active

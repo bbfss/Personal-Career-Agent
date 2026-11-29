@@ -1,0 +1,466 @@
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from core import agent_loop, p3_types, update_runner as runner, updater
+from core.server import InboundDebouncer, create_app
+from core.store import Store
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", *args], cwd=repo, text=True, stderr=subprocess.PIPE).strip()
+
+
+def commit(repo, message):
+    git(repo, "add", "-A")
+    git(repo, "commit", "-m", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    for name in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{name}_NAME", "Updater Test")
+        monkeypatch.setenv(f"GIT_{name}_EMAIL", "updater@example.test")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    origin = tmp_path / "origin.git"
+    author = tmp_path / "author"
+    repo = tmp_path / "service"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "clone", str(origin), str(author))
+    (author / "VERSION").write_text("0.3.0\n")
+    (author / ".gitignore").write_text("ignored\nweb/dist/\n.venv/\n")
+    (author / "requirements.txt").write_text("")
+    old = commit(author, "first release")
+    git(author, "push", "origin", "main")
+    git(tmp_path, "clone", str(origin), str(repo))
+    (author / "VERSION").write_text("0.3.1\n")
+    target = commit(author, "new release")
+    git(author, "push", "origin", "main")
+    store = Store(tmp_path / "real.db")
+    gate = InboundDebouncer(lambda *_: None)
+    u = updater.Updater(repo, tmp_path / "device", store, gate, agent_loop.active_turn_count)
+    monkeypatch.setattr(updater, "service_info", lambda: ("test.service", 8787))
+    u.ready()
+    yield SimpleNamespace(origin=origin, author=author, repo=repo, old=old, target=target, u=u)
+    gate.close()
+
+
+def body(rt, **kw):
+    return updater.ApplyBody(**(dict(expected_current=rt.old, target=rt.target, request_id="first") | kw))
+
+
+def conflict(u, request, code):
+    with pytest.raises(updater.Conflict) as err:
+        u.apply(request)
+    assert err.value.payload["code"] == code
+    return err.value.payload["data"]
+
+
+def test_version_and_release():
+    for package in ("desktop", "web"):
+        base = updater.ROOT / package
+        assert json.loads((base / "package.json").read_text())["version"] == updater.VERSION
+        lock = json.loads((base / "package-lock.json").read_text())
+        assert lock["version"] == lock["packages"][""]["version"] == updater.VERSION
+    tags = "\n".join("aa refs/tags/" + t for t in ("v4.1.2", "v4.11.0", "v99.1.1-rc1", "v99.2.0^{}"))
+    for url in ("https://secret:token@github.com/owner/app.git", "git@github.com:owner/app.git"):
+        assert updater.release(url, tags) == dict(version="4.11.0", tag="v4.11.0",
+                                                 url="https://github.com/owner/app/releases/tag/v4.11.0")
+
+
+def test_api_permissions_snapshot_and_cache(tmp_path, monkeypatch):
+    for name, path in (("WORKSPACE", "ws"), ("DB", "db"), ("DEVICE_DIR", "device"), ("WEB_DIST", "dist")):
+        monkeypatch.setenv("PCA_" + name, str(tmp_path / path))
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    for name in ("assets/build.json", "index.html"):
+        (dist / name).write_text("{}")
+    app = create_app()
+    with TestClient(app, client=("127.0.0.1", 12)) as local, TestClient(app, client=("192.0.2.5", 12)) as remote:
+        state = app.state.pca
+        state.updater.cache["checked_at"] = time.time()
+        info = remote.get("/api/env/info").json()
+        assert set(info) == set("device_id name public_key version capabilities epoch platform access lan_pairing workspace_name".split())
+        assert info["version"] == updater.VERSION and "update_v1" in info["capabilities"]
+        for path in ("/index.html", "/nested", "/assets/build.json", "/api/update"):
+            assert local.get(path).headers["Cache-Control"] == "no-store"
+        preflight = local.options("/api/update", headers={"Origin": "https://foreign.test",
+                                                         "Access-Control-Request-Method": "POST"})
+        assert preflight.status_code == 200 and preflight.headers["Cache-Control"] == "no-store"
+        for level in ("read", "operate"):
+            code = local.post("/api/auth/pairings", json={"scopes": [level]}).json()["code"]
+            session = remote.post("/api/auth/pair", json={"code": code, "client_label": "test", "scopes": [level]}).json()
+            headers = {"Authorization": "Bearer " + session["token"]}
+            assert remote.get("/api/update", headers=headers).status_code == 200
+            assert remote.post("/api/update/check", headers=headers).status_code == (200 if level == "operate" else 403)
+            pub = state.access.public_key
+            sid = state.access.session_for_key(pub, "peer", level)
+            ctx = p3_types.RemoteTunnelContext("account", p3_types.endpoint_fp_hex(p3_types.b64d(pub)),
+                                               pub, sid, level, info["device_id"], 1)
+            monkeypatch.setattr(state.fleet, "metadata", lambda: {"account_id": "account"})
+            monkeypatch.setattr(state.fleet, "member_scope_for_device", lambda *_: level)
+
+            async def tunnel(scope, receive, send):
+                scope.setdefault("extensions", {})["pca.remote"] = ctx
+                await app(scope, receive, send)
+
+            peer = TestClient(tunnel, client=("192.0.2.6", 12))
+            assert peer.get("/api/update").status_code == 200
+            assert peer.post("/api/update/check").status_code == (200 if level == "operate" else 403)
+            assert peer.get("/api/update", headers={"X-Target-Device-Id": "other"}).status_code == 421
+            peer.close()
+        for response, status in (
+            (remote.get("/api/update"), 401),
+            (local.post("/api/update/check", headers={"Origin": "https://foreign.test"}), 403),
+            (local.get("/api/update", headers={"X-Target-Device-Id": "other"}), 421),
+            (local.post("/api/update/apply", json={"request_id": "a", "expected_current": "a"*40,
+                                                  "target": "b"*40, "command": "touch bad"}), 422),
+        ):
+            assert response.status_code == status
+            assert set(response.json()) == {"detail", "code", "data"}
+            assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_checks_merge_and_back_off(checkout, monkeypatch):
+    u = checkout.u
+    real = u.discover
+    entered, finish = threading.Event(), threading.Event()
+    calls = []
+    def fetch():
+        calls.append(1)
+        entered.set()
+        assert finish.wait(5)
+        return real()
+    monkeypatch.setattr(u, "discover", fetch)
+    assert u.check()["checking"]
+    assert entered.wait(5)
+    with ThreadPoolExecutor(4) as pool:
+        futures = [pool.submit(u.check, True) for _ in range(4)]
+        finish.set()
+        snapshots = [f.result() for f in futures]
+    assert len(calls) == 1
+    snap = snapshots[0]
+    latest = snap["latest"]
+    assert latest == dict(commit=checkout.target, version="0.3.1", behind=1,
+                          changes=[dict(commit=checkout.target, subject="new release")])
+    assert snap["current"]["commit"] == checkout.old
+    monkeypatch.setattr(u, "discover", lambda: (_ for _ in ()).throw(updater.RemoteError("REMOTE_AUTH")))
+    u.cache["checked_at"] -= 1801
+    failure = u.check(True)
+    assert failure["latest"] == latest and failure["check_error"]["code"] == "REMOTE_AUTH"
+    assert not u.check()["checking"]
+    assert runner.read(u.cachefile)["retry_at"] > time.time()
+
+
+def test_blockers_and_git_merge_protection(checkout, tmp_path, monkeypatch):
+    r = checkout
+    def blocked():
+        return runner.blockers(r.repo, target)
+    (r.author / "ignored").write_text("new")
+    git(r.author, "add", "-f", "ignored")
+    target = commit(r.author, "add ignored path")
+    git(r.author, "push", "origin", "main")
+    r.u.check(True)
+    (r.repo / "untracked").write_text("local")
+    assert not blocked()
+    (r.repo / "ignored").write_text("mine")
+    assert blocked() == ["IGNORED_CONFLICT"]
+    with pytest.raises(RuntimeError):
+        runner.git(r.repo, "merge", "--ff-only", "--no-overwrite-ignore", target)
+    assert (r.repo / "ignored").read_text() == "mine"
+    (r.repo / "ignored").unlink()
+    (r.repo / "VERSION").write_text("edit")
+    assert "LOCAL_CHANGES" in blocked()
+    commit(r.repo, "local history")
+    git(r.repo, "switch", "-c", "other")
+    (r.repo / ".git/index.lock").touch()
+    assert {"DIVERGED", "GIT_BUSY", "WRONG_BRANCH"} <= set(blocked())
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=1))
+    assert "LOW_DISK" in blocked()
+    assert runner.blockers(tmp_path, target) == ["NOT_GIT"]
+
+
+def test_conflicts_idempotency_and_downloaded_target(checkout, monkeypatch):
+    r = checkout
+    u = r.u
+    assert set(conflict(u, body(r, expected_current="f"*40), "CURRENT_CHANGED")) == {"current", "snapshot"}
+    assert set(conflict(u, body(r, target=r.old), "ALREADY_CURRENT")) == {"snapshot"}
+    before = u.check(True)["latest"]["commit"]
+    (r.author / "VERSION").write_text("0.3.2")
+    r.target = commit(r.author, "release after first check")
+    git(r.author, "push", "origin", "main")
+    moved = conflict(u, body(r, target=before), "TARGET_MOVED")
+    assert set(moved) == {"latest", "snapshot"} and moved["latest"]["commit"] == r.target
+    monkeypatch.setattr(updater, "service_info", lambda: None)
+    data = conflict(u, body(r), "UPDATE_BLOCKED")
+    assert data["blockers"][0]["code"] == "UNMANAGED"
+    assert "--no-overwrite-ignore" in data["snapshot"]["apply"]["command"]
+    git(r.repo, "merge", "--ff-only", r.target)
+    monkeypatch.setattr(updater, "service_info", lambda: ("test.service", 8787))
+    hold = threading.Event()
+    def worker(job, disk_commit, lockfile):
+        with lockfile:
+            assert disk_commit == job["target_commit"]
+            hold.wait(5)
+    monkeypatch.setattr(u, "work", worker)
+    try:
+        job = u.apply(body(r))
+        assert u.apply(body(r)) == job
+        assert conflict(u, body(r, request_id="second"), "UPDATE_RUNNING") == {"job": job}
+    finally:
+        hold.set()
+        u.worker.join()
+    assert u.snapshot()["job"]["phase"] == "interrupted"
+
+
+def test_drain_and_replay(checkout):
+    u = checkout.u
+    store = u.store
+    path = u.folder / "drain_state.json"
+    fired = []
+    gate = InboundDebouncer(lambda cid, ver: fired.append(cid), debounce=.05)
+    gate.schedule("timer", 1)
+    assert gate.pending_count()
+    store.save_draft("d", "rider", "text", {}, None, {})
+    assert gate.claim_draft(store, "d", "rider")
+    assert store.sending_draft_count() == 1
+    with pytest.raises(TimeoutError):
+        gate.drain(store, agent_loop.active_turn_count, path, timeout=0)
+    gate.schedule("held", 1)
+    assert "held" not in fired
+    with pytest.raises(Exception, match="排空草稿"):
+        gate.claim_draft(store, "another", "rider")
+    gate.resume()
+    store.finalize_draft_sent("d", "rider")
+    assert store.sending_draft_count() == 0
+    held = threading.Event()
+    gate.start_reply(lambda: held.wait(5))
+    with pytest.raises(TimeoutError):
+        gate.drain(store, agent_loop.active_turn_count, path, timeout=0)
+    store.ensure_conversation("late")
+    store.add_message("late", "customer", "waiting")
+    gate.schedule("late", store.turn_version("late"))
+    held.set()
+    gate.drain(store, agent_loop.active_turn_count, path, timeout=2)
+    assert set(fired) == {"held", "timer"}
+    assert runner.read(path)["pending"] == ["late"]
+    for cid in ("late", "human"):
+        store.ensure_conversation(cid)
+        store.add_message(cid, "customer", "more")
+    store.set_status("human", "human")
+    recovered = []
+    u.gate = InboundDebouncer(lambda cid, v: recovered.append(cid), debounce=0)
+    u.ready()
+    u.ready()
+    assert recovered == ["late"]
+    gate.close()
+
+
+@pytest.mark.parametrize("outcome", ["succeeded", "rolled_back", "unstable", "rollback_failed"])
+def test_independent_switch_process(checkout, tmp_path, outcome):
+    r = checkout
+    r.u.check(True)
+    folder = r.u.folder
+    key = "abc"
+    dist = r.repo / "web/dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("old")
+    staged = folder / ("web-dist-" + key)
+    staged.mkdir()
+    (staged / "index.html").write_text("new")
+    db = Path(r.u.store.path)
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE runner_test(value)")
+    # Simulate manager commands while using real Git, a loopback HTTP listener
+    # and a new isolated Python process executing the copied runner.
+    if outcome == "rolled_back":
+        (r.repo / ".venv").mkdir()
+        (r.repo / ".venv/original").write_text(str(r.repo / ".venv"))
+        (folder / ("wheels-" + key)).mkdir()
+    ctl = tmp_path / "systemctl"
+    ctl.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, sqlite3, subprocess, sys
+path = pathlib.Path(os.environ['TEST_MANIFEST'])
+m = json.loads(path.read_text())
+if sys.argv[1] == 'start':
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=m['repo'], text=True).strip()
+    outcome = os.environ['OUTCOME']
+    if commit == m['target_commit']:
+        with sqlite3.connect(m['db']) as conn:
+            conn.execute("INSERT INTO runner_test VALUES ('new')")
+    if outcome == 'rollback_failed' or (outcome == 'rolled_back' and commit == m['target_commit']):
+        sys.exit(1)
+    (path.parent / 'running.json').write_text(json.dumps(dict(pid=42, epoch='fresh', commit=commit)))
+elif sys.argv[1] == 'show':
+    counter = path.parent / 'first-poll'
+    if os.environ['OUTCOME'] == 'unstable' and json.loads((path.parent / 'running.json').read_text())['commit'] == m['target_commit']:
+        print('0' if counter.exists() else '42')
+        counter.touch()
+    else:
+        print('42')
+""")
+    ctl.chmod(0o755)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.path == "/api/env/info"
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"epoch":"fresh"}')
+        def log_message(self, *args):
+            pass
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = threading.Thread(target=http.serve_forever, daemon=True)
+    server.start()
+    manifest = folder / "manifest.json"
+    runner.save(manifest, dict(id=key, repo=str(r.repo), service="mock.service", port=http.server_port,
+                from_commit=r.old, disk_commit=r.old, target_commit=r.target, from_epoch="old",
+                db=str(db), stability_seconds=.1, health_timeout=3))
+    runner.save(r.u.jobfile, dict(id=key, phase="switching"))
+    script = folder / "runner.py"
+    shutil.copyfile(runner.__file__, script)
+    try:
+        subprocess.run([sys.executable, "-I", str(script), "switch", str(manifest)], check=True, timeout=30,
+                       env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+                            "TEST_MANIFEST": str(manifest), "OUTCOME": outcome})
+    finally:
+        http.shutdown()
+        server.join()
+        http.server_close()
+    assert runner.read(r.u.jobfile)["phase"] == ("rolled_back" if outcome == "unstable" else outcome)
+    if outcome == "rolled_back":
+        assert (r.repo / ".venv/original").read_text() == str(r.repo / ".venv")
+    assert git(r.repo, "rev-parse", "HEAD") == (r.target if outcome == "succeeded" else r.old)
+    assert (dist / "index.html").read_text() == ("new" if outcome == "succeeded" else "old")
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT value FROM runner_test").fetchall() == [("new",)]
+
+
+def test_prepare_uses_scratch_app_and_database_copy(checkout, monkeypatch):
+    r = checkout
+    (r.author / "web").mkdir()
+    (r.author / "web/package.json").write_text("{}")
+    package = r.author / "core"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "server.py").write_text("""
+import os, sqlite3
+def create_app():
+    assert "PCA_REAL_TEST_SECRET" not in os.environ
+    with sqlite3.connect(os.environ["PCA_DB"]) as db:
+        assert not db.execute("SELECT name FROM sqlite_master").fetchall()
+""")
+    (package / "store.py").write_text("""
+import sqlite3
+def Store(path):
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM conversations").fetchone() == (1,)
+        db.execute("DROP TABLE conversations")
+""")
+    target = commit(r.author, "preflight target")
+    git(r.author, "push", "origin", "main")
+    r.u.check(True)
+    r.u.store.ensure_conversation("keep")
+    monkeypatch.setenv("PCA_REAL_TEST_SECRET", "sentinel")
+    m = dict(repo=str(r.repo), id="prep", from_commit=r.old, target_commit=target,
+             python=sys.executable, db=r.u.store.path)
+    folder = r.u.folder
+    runner.prepare(m, folder)
+    assert r.u.store.conversation("keep")
+    assert not (folder / "wheels-prep").exists()
+    assert not (folder / "web-dist-prep").exists()
+    assert not (folder / "worktree-prep").exists()
+    (r.repo / "web/dist").mkdir(parents=True)
+    (r.repo / "web/dist/index.html").write_text("old UI")
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    runner.prepare(m, folder)
+    assert runner.read(folder / "notice-prep.json") == "此设备网页未更新"
+    assert (r.repo / "web/dist/index.html").read_text() == "old UI"
+    false = next(path for path in ("/usr/bin/false", "/bin/false") if Path(path).exists())
+    monkeypatch.setattr(shutil, "which", lambda _: false)
+    with pytest.raises(RuntimeError):
+        runner.prepare(m, folder)
+    assert str(folder / "worktree-prep") not in git(r.repo, "worktree", "list", "--porcelain")
+    assert git(r.repo, "rev-parse", "HEAD") == r.old
+
+
+def test_handoff_failure_reopens_gate(checkout, monkeypatch):
+    r = checkout
+    r.u.check(True)
+    before = runner.run
+    def run(args, *pos, **kw):
+        if args[0] != "systemd-run":
+            return before(args, *pos, **kw)
+        if "--wait" in args:
+            assert "MemoryMax=1G" in args and "Nice=10" in args
+            return ""
+        assert "--unit=pca-updater-test.service" in args
+        assert "ExecStopPost=/bin/systemctl start test.service" in args
+        assert runner.read(r.u.folder / "drain_state.json")["drained_at"] > 0
+        r.u.gate.schedule("requeue", 1)
+        raise RuntimeError("handoff failed")
+    monkeypatch.setattr(runner, "run", run)
+    assert r.u.apply(body(r))["phase"] == "preparing"
+    r.u.worker.join(5)
+    assert r.u.job()["phase"] == "failed"
+    assert r.u.gate.pending("requeue")
+    assert not (r.u.folder / "drain_state.json").exists()
+    assert git(r.repo, "rev-parse", "HEAD") == r.old
+
+
+def test_systemd_admission(monkeypatch):
+    pid = os.getpid()
+    props = f"MainPID={pid}\nRestart=always\nExecStart={{ argv[]=/usr/bin/python -m uvicorn core.server:app --port 3210 ; }}"
+    monkeypatch.setattr(Path, "read_text", lambda _: "0::/system.slice/device.service\n")
+    monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/systemd-run")
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(runner, "run", lambda _: props)
+    assert updater.service_info() == ("device.service", 3210)
+    for bad in (props.replace("always", "on-failure"), props.replace(str(pid), "0", 1)):
+        monkeypatch.setattr(runner, "run", lambda _, value=bad: value)
+        assert updater.service_info() is None
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    def no_permission(args):
+        if args[0] == "pkcheck":
+            raise RuntimeError("denied")
+        return props
+    monkeypatch.setattr(runner, "run", no_permission)
+    assert updater.service_info() is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux deployment preflight")
+def test_preflight_stages_offline_wheels(checkout):
+    r = checkout
+    wheel = "probe_pkg-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(r.author / wheel, "w") as z:
+        z.writestr("probe_pkg.py", "verified = True\n")
+        dist = "probe_pkg-1.0.dist-info/"
+        z.writestr(dist + "METADATA", "Metadata-Version: 2.1\nName: probe-pkg\nVersion: 1.0\n")
+        z.writestr(dist + "WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+        z.writestr(dist + "RECORD", "")
+    (r.author / "requirements.txt").write_text("./" + wheel + "\n")
+    core = r.author / "core"
+    core.mkdir()
+    (core / "server.py").write_text("import probe_pkg\ndef create_app(): assert probe_pkg.verified\n")
+    target = commit(r.author, "local wheel")
+    git(r.author, "push", "origin", "main")
+    r.u.check(True)
+    runner.prepare(dict(repo=str(r.repo), id="offline", from_commit=r.old, target_commit=target,
+                        python=sys.executable, db=":memory:"), r.u.folder)
+    assert (r.u.folder / "wheels-offline" / wheel).is_file()
+    assert not (r.repo / ".venv").exists()

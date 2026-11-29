@@ -20,7 +20,7 @@ import secrets
 import threading
 import time
 from collections import Counter
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,12 +30,15 @@ from urllib.parse import quote
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 
+from . import updater
 from . import management
 from . import agent_loop, annotations, dreaming, llm
 from .connector import Connector, ManagedFleet, router as connector_router
@@ -75,6 +78,24 @@ def _env_float(name: str, default: float) -> float:
     return max(0.0, val)
 
 
+class DeviceCORS(CORSMiddleware):
+    async def __call__(self, scope, receive, send):
+        # CORS handles preflights before the API's response middleware runs.
+        if scope.get("method") == "OPTIONS" and scope.get("path", "").startswith("/api/update"):
+            headers = Headers(scope=scope)
+            if "origin" in headers and "access-control-request-method" in headers:
+                response = self.preflight_response(request_headers=headers)
+                if response.status_code >= 400:
+                    response = JSONResponse(dict(detail="跨域请求无效", code="FORBIDDEN", data={}),
+                                            status_code=response.status_code,
+                                            headers={k: v for k, v in response.headers.items()
+                                                     if k.startswith("access-control-") or k == "vary"})
+                response.headers["Cache-Control"] = "no-store"
+                await response(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+
 class InboundDebouncer:
     """按 contact_id 合并连续入站骑手消息：窗口内重置计时器，达 max_wait 上限准时触发。"""
 
@@ -90,7 +111,10 @@ class InboundDebouncer:
         self.debounce = max(0.0, float(debounce))
         self.max_wait = max(0.0, float(max_wait))
         self._clock = clock
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._deferred: dict[str, int | None] = {}
+        self._draining = False
+        self._running = 0
         self._entries: dict[str, dict[str, Any]] = {}
         self._seq = 0
         self._closed = False
@@ -103,6 +127,9 @@ class InboundDebouncer:
     def schedule(self, contact_id: str, version: int | None = None) -> None:
         with self._lock:
             if self._closed:
+                return
+            if self._draining:
+                self._deferred[contact_id] = version
                 return
             if self.debounce <= 0:
                 old = self._entries.pop(contact_id, None)
@@ -143,8 +170,17 @@ class InboundDebouncer:
                         "version": version,
                     }
                     timer.start()
+            if fire_now:
+                self._running += 1
         if fire_now:
+            self._dispatch(contact_id, version)
+
+    def _dispatch(self, contact_id, version):
+        try:
             self._on_fire(contact_id, version)
+        finally:
+            with self._lock:
+                self._running -= 1
 
     def _on_timeout(self, contact_id: str, token: int, version: int | None) -> None:
         with self._lock:
@@ -154,10 +190,72 @@ class InboundDebouncer:
             if entry is None or entry["token"] != token:
                 return
             self._entries.pop(contact_id, None)
-        self._on_fire(contact_id, version)
+            self._running += 1
+        self._dispatch(contact_id, version)
+
+    def pending_count(self):
+        with self._lock:
+            return len(self._entries) + self._running
+
+    @contextmanager
+    def activity(self, *, incoming=False):
+        with self._lock:
+            if self._draining and not incoming:
+                raise HTTPException(409, "正在排空回复以更新服务")
+            self._running += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._running -= 1
+
+    def start_reply(self, callback, *, force=False):
+        with self._lock:
+            if self._draining and force:
+                raise HTTPException(409, "正在排空回复以更新服务")
+            self._running += 1
+        def run():
+            try:
+                callback()
+            finally:
+                with self._lock:
+                    self._running -= 1
+        threading.Thread(target=run, daemon=True).start()
+
+    def claim_draft(self, store, draft_id, cid):
+        with self._lock:
+            if self._draining:
+                raise HTTPException(409, "正在排空草稿以更新服务")
+            return store.claim_draft_for_send(draft_id, cid)
+
+    def drain(self, store, turns, path, timeout=120):
+        with self._lock:
+            self._draining = True
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                if not (self.pending_count() or turns(store) or store.sending_draft_count()):
+                    pending = []
+                    for cid, version in self._deferred.items():
+                        started = agent_loop.last_started_version(store, cid)
+                        if started is None or version is None or started < version:
+                            pending.append(cid)
+                    updater.runner.save(path, dict(drained_at=time.time(), pending=pending))
+                    return
+            if time.monotonic() >= deadline:
+                raise TimeoutError("消息排空超时")
+            time.sleep(.1)
+
+    def resume(self):
+        with self._lock:
+            self._draining = False
+            pending, self._deferred = self._deferred, {}
+        for cid, version in pending.items():
+            self.schedule(cid, version)
 
     def cancel(self, contact_id: str) -> bool:
         with self._lock:
+            self._deferred.pop(contact_id, None)
             entry = self._entries.pop(contact_id, None)
             if entry is None:
                 return False
@@ -450,6 +548,7 @@ def create_app() -> FastAPI:
             debounce=S.config["inbound_debounce"],
             max_wait=S.config["inbound_max_wait"],
         )
+        S.updater = updater.Updater(ROOT, device_dir, S.store, S.debouncer, agent_loop.active_turn_count)
         S.fleet = ManagedFleet(device_dir / "fleet.sqlite3")
         S.connector = Connector(app, S)
         try:
@@ -459,6 +558,7 @@ def create_app() -> FastAPI:
             print(f"[server] 工作区 {S.ws.root}；工具 {len(S.plugins.available())} 个；"
                   f"渠道账号 {len(S.channels.list())} 个；"
                   f"AI 员工 {len(S.staff.list())} 个；模型服务 {'可用' if S.models.any_usable() else '未配置'}")
+            await run_in_threadpool(S.updater.ready)
             yield
         finally:
             await S.connector.close()
@@ -468,12 +568,16 @@ def create_app() -> FastAPI:
                 await run_in_threadpool(S.channels.close)
             await run_in_threadpool(S.plugins.close)
 
-    app = FastAPI(title="ServiceAgent", lifespan=lifespan)
+    app = FastAPI(title="ServiceAgent", version=updater.VERSION, lifespan=lifespan)
     app.include_router(management.router)
 
-    @app.exception_handler(HTTPException)
+    @app.exception_handler(StarletteHTTPException)
     async def http_error(request, exc):
         from fastapi.exception_handlers import http_exception_handler
+        if request.url.path.startswith("/api/update"):
+            code = {404: "NOT_FOUND", 405: "METHOD_NOT_ALLOWED"}.get(exc.status_code, "REQUEST_FAILED")
+            return JSONResponse(dict(detail=str(exc.detail), code=code, data={}),
+                                status_code=exc.status_code, headers=exc.headers)
         if re.fullmatch(r"/api/(?:board|contacts(?:/[^/]+)?|wiki(?:/.*)?|workspace|client-schema(?:/.*)?)", request.url.path):
             codes = {403: "FORBIDDEN_PATH", 404: "NOT_FOUND", 422: "VALIDATION_ERROR"}
             return JSONResponse(dict(detail=str(exc.detail), code=codes.get(exc.status_code, "REQUEST_FAILED"), data={}),
@@ -487,9 +591,27 @@ def create_app() -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
         from fastapi.exception_handlers import request_validation_exception_handler
+        if request.url.path.startswith("/api/update"):
+            return JSONResponse(dict(detail="请求参数无效", code="VALIDATION_ERROR", data={}), status_code=422)
         if request.url.path.startswith(("/api/wiki", "/api/workspace", "/api/client-schema", "/api/contacts")):
             return JSONResponse(dict(detail=str(exc), code="VALIDATION_ERROR", data={}), status_code=422)
         return await request_validation_exception_handler(request, exc)
+
+    @app.exception_handler(updater.Conflict)
+    async def update_conflict(request, exc):
+        return JSONResponse(exc.payload, status_code=409)
+
+    @app.get("/api/update")
+    def update_status():
+        return S.updater.check()
+
+    @app.post("/api/update/check")
+    def check_update():
+        return S.updater.check(manual=True)
+
+    @app.post("/api/update/apply", status_code=202)
+    def apply_update(body: updater.ApplyBody):
+        return {"job": S.updater.apply(body)}
 
     app.include_router(access_router)
     app.include_router(connector_router)
@@ -500,8 +622,10 @@ def create_app() -> FastAPI:
 
     def access_error(request, detail, status):
         result = {"detail": detail}
-        if request.url.path.startswith(("/api/workspace", "/api/client-schema", "/api/wiki", "/api/contacts", "/api/board")):
+        if request.url.path.startswith(("/api/update", "/api/workspace", "/api/client-schema", "/api/wiki", "/api/contacts", "/api/board")):
             result.update(code="UNAUTHORIZED" if status == 401 else "FORBIDDEN", data={})
+            if status == 421 and request.url.path.startswith("/api/update"):
+                result["code"] = "WRONG_DEVICE"
         return result
 
     @app.middleware("http")
@@ -518,16 +642,22 @@ def create_app() -> FastAPI:
         except HTTPException as exc:
             return JSONResponse(access_error(request, exc.detail, exc.status_code), status_code=exc.status_code,
                                 headers={**(exc.headers or {}), "Cache-Control": "no-store"})
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            if not request.url.path.startswith("/api/update"):
+                raise
+            logging.getLogger(__name__).error("Update request failed (%s)", type(exc).__name__)
+            response = JSONResponse(dict(detail="更新服务暂不可用", code="REQUEST_FAILED", data={}), status_code=500)
         if (
-            request.url.path.startswith(("/api/auth/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
+            request.url.path.startswith(("/api/update", "/api/auth/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
             or response.status_code in {401, 403}
         ):
             response.headers["Cache-Control"] = "no-store"
         return response
 
     # 任意来源都可跨域，但外来来源拿不到 loopback 免鉴权（见 access.authorize），只能凭 Bearer。
-    app.add_middleware(CORSMiddleware, allow_origin_regex=r".*",
+    app.add_middleware(DeviceCORS, allow_origin_regex=r".*",
                        allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
     # ---- 工具函数 ----
@@ -607,6 +737,12 @@ def create_app() -> FastAPI:
         S.store.publish({"type": "contact", "contact_id": cid})
         return cid
 
+    @contextmanager
+    def message_activity(*, incoming=False):
+        with S.debouncer.activity(incoming=incoming):
+            yield
+
+    @message_activity(incoming=True)
     def ingest_channel_event(event: InboundEvent) -> dict[str, Any]:
         """统一处理任意外部渠道账号的入站事件：幂等去重 + 同骑手跨渠道共享会话 + 切换活跃回复账号 + 入站防抖。"""
         text = str(event.text or "").strip()
@@ -753,12 +889,7 @@ def create_app() -> FastAPI:
         return e
 
     def start_turn(cid: str, force: bool = False, *, mode: str | None = None) -> None:
-        threading.Thread(
-            target=agent_loop.run_turn,
-            args=(ctx("agent", cid), cid, force),
-            kwargs={"mode": mode},
-            daemon=True,
-        ).start()
+        S.debouncer.start_reply(lambda: agent_loop.run_turn(ctx("agent", cid), cid, force, mode=mode), force=force)
 
     def cancel_debounce(cid: str) -> None:
         if S.debouncer is not None:
@@ -911,7 +1042,7 @@ def create_app() -> FastAPI:
                     actions = [a for a in (peek.get("pending_actions") or []) if isinstance(a, dict) and a.get("name")]
                     if actions:
                         raise HTTPException(409, "该草稿包含待审批写操作，请通过审批发送接口提交")
-                    claimed_draft = S.store.claim_draft_for_send(body.draft_id, cid)
+                    claimed_draft = S.debouncer.claim_draft(S.store, body.draft_id, cid)
                     if claimed_draft is None:
                         raise HTTPException(409, "草稿已被其他操作处理，请刷新")
 
@@ -1057,6 +1188,7 @@ def create_app() -> FastAPI:
 
     # ---- 入口：骑手消息 ----
     @app.post("/api/inbound")
+    @message_activity(incoming=True)
     def inbound(body: InboundBody):
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
@@ -1097,6 +1229,7 @@ def create_app() -> FastAPI:
         return {"draft": annotations.format_public_draft(S.store, d) if d else None}
 
     @app.post("/api/contacts/{cid}/agent/draft")
+    @message_activity()
     def agent_draft(cid: str):
         get_doc(cid)
         cancel_debounce(cid)
@@ -1167,7 +1300,7 @@ def create_app() -> FastAPI:
         if not final_text and not approved_actions:
             raise HTTPException(422, "回复内容和待执行操作不能同时为空")
 
-        draft = S.store.claim_draft_for_send(draft_id, cid)
+        draft = S.debouncer.claim_draft(S.store, draft_id, cid)
         if draft is None:
             raise HTTPException(409, "草稿已被其他操作处理，请刷新")
 
@@ -1359,6 +1492,7 @@ def create_app() -> FastAPI:
         return {"messages": sent_messages, "action_results": action_results, "annotation": ann}
 
     @app.post("/api/contacts/{cid}/drafts/{draft_id}/retry")
+    @message_activity()
     def retry_draft(cid: str, draft_id: str, body: DraftRetryBody):
         get_doc(cid)
         cancel_debounce(cid)
@@ -2287,13 +2421,14 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "前端尚未构建：运行 scripts/dev.sh")
         p = (dist / full_path).resolve()
         if full_path and (dist in p.parents) and p.is_file():
-            return FileResponse(p)
+            headers = {"Cache-Control": "no-store"} if p in (dist / "index.html", dist / "assets/build.json") else None
+            return FileResponse(p, headers=headers)
         if full_path.startswith("assets/") or p.suffix.lower() in {
             ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico",
             ".woff", ".woff2", ".json", ".map",
         }:
             raise HTTPException(404, "静态文件不存在")
-        return FileResponse(dist / "index.html")
+        return FileResponse(dist / "index.html", headers={"Cache-Control": "no-store"})
 
     return app
 

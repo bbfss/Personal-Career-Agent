@@ -1251,6 +1251,17 @@ class Store:
             ).fetchall()
         return {str(r[0]) for r in rows}
 
+    def sending_draft_count(self) -> int:
+        with self._lock:
+            return self._db.execute("SELECT COUNT(*) FROM ai_drafts WHERE status='sending'").fetchone()[0]
+
+    def customer_contacts_since(self, since: float) -> list[str]:
+        with self._lock:
+            return [row[0] for row in self._db.execute(
+                "SELECT DISTINCT m.contact_id FROM messages m JOIN conversations c USING(contact_id) "
+                "WHERE m.role='customer' AND m.created_at>=? AND c.status IN ('bot','draft')", (since,)
+            )]
+
     def claim_draft_for_send(self, draft_id: str, contact_id: str) -> dict | None:
         now = time.time()
         with self._lock:
