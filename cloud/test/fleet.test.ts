@@ -1139,6 +1139,47 @@ it('serves unified /api/cp/endpoints with live room online state, protects custo
   expect(cleared.status).toBe(200)
   expect(await cleared.json()).toMatchObject({ name: 'iPhone · Safari', custom_name: null, name_rev: 2 })
 
+  // Concurrent first rename on an unprofiled endpoint -> one 200 and one 409 (never 500)
+  const raceA = { account_id: account, base_rev: 0, custom_name: '主机A', fp: approverFp, ts: f.now }
+  const raceB = { account_id: account, base_rev: 0, custom_name: '主机B', fp: approverFp, ts: f.now }
+  const [sigA, sigB] = await Promise.all([
+    signMsg(approverPriv, DOMAIN_ENDPOINT_RENAME + jcsDumps(raceA)),
+    signMsg(approverPriv, DOMAIN_ENDPOINT_RENAME + jcsDumps(raceB)),
+  ])
+  const raceStatuses = (
+    await Promise.all([
+      f.call(
+        `endpoints/${approverFp}/name`,
+        { custom_name: '主机A', base_rev: 0, signer: vectors.identities.approver.ed25519_pub_b64, ts: f.now, sig: sigA },
+        'PATCH',
+      ),
+      f.call(
+        `endpoints/${approverFp}/name`,
+        { custom_name: '主机B', base_rev: 0, signer: vectors.identities.approver.ed25519_pub_b64, ts: f.now, sig: sigB },
+        'PATCH',
+      ),
+    ])
+  )
+    .map((r) => r.status)
+    .sort()
+  expect(raceStatuses).toEqual([200, 409])
+
+  // Renaming an offline endpoint must NOT advance last_seen_at; expired session shows signed_out
+  await f.db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,device_id,endpoint_fp,reauth_at,expires_at,created_at,last_used_at) VALUES('sid-exp',?,'h-exp','device','old',?,?,0,?,?,?)",
+    account,
+    v.genesis_entry.subject.device_id,
+    approverFp,
+    f.now - 10,
+    f.now - 100,
+    f.now - 50,
+  )
+  const afterOfflineRename = await (await f.call('endpoints')).json<{
+    endpoints: { key_fp: string; status: string; last_seen_at: number }[]
+  }>()
+  const serverRow = afterOfflineRename.endpoints.find((e) => e.key_fp === approverFp)
+  expect(serverRow).toMatchObject({ status: 'signed_out', last_seen_at: f.now - 50 })
+
   tab1.close()
   tab2.close()
 })

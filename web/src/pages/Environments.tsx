@@ -125,6 +125,8 @@ export function InlineEndpointName({
   const [busy, setBusy] = useState(false);
   const composingRef = useRef(false);
   const submittedRef = useRef(false);
+  const baseRevRef = useRef(0);
+  const initialDraftRef = useRef("");
   const inputRef = useRef<HTMLInputElement>(null);
 
   if (!endpoint || !canEdit) {
@@ -132,7 +134,10 @@ export function InlineEndpointName({
   }
 
   const startEdit = () => {
-    setDraft(endpoint.custom_name ?? displayName);
+    const initial = endpoint.custom_name ?? displayName;
+    setDraft(initial);
+    initialDraftRef.current = initial;
+    baseRevRef.current = endpoint.name_rev;
     submittedRef.current = false;
     setEditing(true);
     requestAnimationFrame(() => {
@@ -145,14 +150,13 @@ export function InlineEndpointName({
     if (submittedRef.current || busy) return;
     submittedRef.current = true;
     const next = draft.trim();
-    const currentComparable = endpoint.custom_name ?? endpoint.name;
-    if (next === currentComparable && (next !== "" || !endpoint.custom_name)) {
+    if (next === initialDraftRef.current && baseRevRef.current === endpoint.name_rev && (next !== "" || !endpoint.custom_name)) {
       setEditing(false);
       return;
     }
     setBusy(true);
     try {
-      const res = await renameEndpoint(endpoint.key_fp, next, endpoint.name_rev);
+      const res = await renameEndpoint(endpoint.key_fp, next, baseRevRef.current);
       setEditing(false);
       toast(next ? `已重命名为 ${res.name}` : `已恢复默认名称 ${res.name}`, "ok");
     } catch (e) {

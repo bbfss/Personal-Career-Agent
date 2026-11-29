@@ -184,6 +184,7 @@ let currentTabId: string | undefined;
 const enrollmentTab = () => currentTabId ??= crypto.randomUUID();
 let room: AccountRoom | undefined, trusted: Awaited<ReturnType<typeof verifyFleet>> | undefined;
 let reportedSelfFor: string | undefined;
+const liveTabsByKey = new Map<string, Set<string>>();
 const commitments = new Map<string, { request: EnrollRequest; nonce: string }>();
 const pinChallenges = new Map<string, { request: EnrollRequest; pin: string; nonce: string; scopes: CloudScope[] }>();
 const resolving = new Set<string>();
@@ -194,6 +195,7 @@ function clearSession() {
   if (state.account) resetScope();
   currentTabId = undefined;
   reportedSelfFor = undefined;
+  liveTabsByKey.clear();
   pinChallenges.clear();
   revision++;
   commitments.clear();
@@ -267,40 +269,46 @@ async function installTunnel(account: string) {
       if (state.account?.id !== account) return;
       const msg = (event as CustomEvent).detail;
       if (event.type === "presence.snapshot") {
+        liveTabsByKey.clear();
         const eps = (msg.endpoints ?? []) as { fp: string; key_fp?: string }[];
-        const onlineFps = new Set<string>();
-        const counts = new Map<string, number>();
         for (const e of eps) {
-          onlineFps.add(e.fp);
           const kfp = e.key_fp ?? e.fp;
-          onlineFps.add(kfp);
-          counts.set(kfp, (counts.get(kfp) ?? 0) + 1);
+          let tabs = liveTabsByKey.get(kfp);
+          if (!tabs) {
+            tabs = new Set();
+            liveTabsByKey.set(kfp, tabs);
+          }
+          tabs.add(e.fp);
         }
-        const devices = state.devices.map((d) => ({ ...d, online: onlineFps.has(d.endpoint_fp) }));
-        const endpoints = state.endpoints.map((ep) => {
-          const online = onlineFps.has(ep.key_fp);
-          return {
-            ...ep,
-            online,
-            connections: counts.get(ep.key_fp) ?? (online ? 1 : 0),
-            status: online ? ("online" as const) : ep.status === "signed_out" ? ("signed_out" as const) : ("offline" as const),
-          };
-        });
-        patch({ devices, endpoints });
-        return;
+      } else {
+        const keyFp: string = msg.key_fp ?? msg.fp;
+        if (msg.online) {
+          let tabs = liveTabsByKey.get(keyFp);
+          if (!tabs) {
+            tabs = new Set();
+            liveTabsByKey.set(keyFp, tabs);
+          }
+          tabs.add(msg.fp);
+        } else {
+          const tabs = liveTabsByKey.get(keyFp);
+          if (tabs) {
+            tabs.delete(msg.fp);
+            if (tabs.size === 0) liveTabsByKey.delete(keyFp);
+          }
+        }
       }
-      const keyFp: string = msg.key_fp ?? msg.fp;
-      const devices = state.devices.map((d) =>
-        d.endpoint_fp === msg.fp || d.endpoint_fp === keyFp ? { ...d, online: !!msg.online } : d,
-      );
+      const devices = state.devices.map((d) => ({
+        ...d,
+        online: (liveTabsByKey.get(d.endpoint_fp)?.size ?? 0) > 0,
+      }));
       const endpoints = state.endpoints.map((ep) => {
-        if (ep.key_fp !== keyFp) return ep;
-        const nextConns = msg.online ? Math.max(1, ep.connections) : 0;
+        const count = liveTabsByKey.get(ep.key_fp)?.size ?? 0;
+        const online = count > 0;
         return {
           ...ep,
-          online: !!msg.online,
-          connections: nextConns,
-          status: msg.online ? ("online" as const) : ("offline" as const),
+          online,
+          connections: count,
+          status: online ? ("online" as const) : ep.status === "signed_out" ? ("signed_out" as const) : ("offline" as const),
         };
       });
       patch({ devices, endpoints });
@@ -391,9 +399,9 @@ export async function refreshDirectory() {
       ]);
       if (epoch !== revision) return state;
       if (state.account && state.account.id !== status.account.id) resetScope();
-      const trustChanged =
-        state.account?.id !== status.account.id || state.fleetHead.hash !== status.fleet_head.hash;
-      const endpoints = endpointsRes?.endpoints ?? state.endpoints;
+      const sameAccount = state.account?.id === status.account.id;
+      const trustChanged = !sameAccount || state.fleetHead.hash !== status.fleet_head.hash;
+      const endpoints = endpointsRes?.endpoints ?? (sameAccount ? state.endpoints : []);
       patch({
         account: status.account,
         requireApproval: status.require_approval ?? true,

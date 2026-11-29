@@ -181,9 +181,10 @@ export function directory(app: App) {
         endpoint_fp: string | null
         device_id: string | null
         revoked_at: number | null
+        expires_at: number
         last_used_at: number
       }>(
-        'SELECT endpoint_fp,device_id,revoked_at,last_used_at FROM sessions WHERE account_id=?',
+        'SELECT endpoint_fp,device_id,revoked_at,expires_at,last_used_at FROM sessions WHERE account_id=?',
         account_id,
       ),
       deps.roomHub?.onlineSnapshot ? deps.roomHub.onlineSnapshot(account_id) : Promise.resolve(null),
@@ -199,15 +200,16 @@ export function directory(app: App) {
     for (const member of members.values()) {
       const keyFp = await fingerprint(member.public_key)
       const prof = profiles.get(keyFp)
-      const dev = (member.device_id ? devicesById.get(member.device_id) : undefined) ?? devicesByFp.get(keyFp)
+      const devById = member.device_id ? devicesById.get(member.device_id) : undefined
+      const dev = (devById && devById.endpoint_fp === keyFp ? devById : undefined) ?? devicesByFp.get(keyFp)
       const caps: string[] = dev ? JSON.parse(dev.capabilities_json) : []
       const hints = dev ? JSON.parse(dev.route_hints_json) : []
       const matchedSessions = sessionRows.filter(
-        (s) => s.endpoint_fp === keyFp || (member.device_id && s.device_id === member.device_id),
+        (s) => s.endpoint_fp === keyFp || (member.device_id && s.device_id === member.device_id && (!s.endpoint_fp || s.endpoint_fp === keyFp)),
       )
-      const hasActiveSession = matchedSessions.some((s) => s.revoked_at === null)
+      const hasActiveSession = matchedSessions.some((s) => s.revoked_at === null && s.expires_at > now)
       const lastSessionUsed = matchedSessions.reduce((acc, s) => Math.max(acc, s.last_used_at), 0)
-      const online = onlineKeyFps.has(keyFp) || (!!dev && onlineKeyFps.has(dev.endpoint_fp))
+      const online = onlineKeyFps.has(keyFp)
       const connections = countsByKeyFp[keyFp] ?? (online ? 1 : 0)
       const status: CloudEndpoint['status'] = online
         ? 'online'
@@ -235,7 +237,7 @@ export function directory(app: App) {
         online,
         connections,
         status,
-        last_seen_at: Math.max(dev?.last_seen_at ?? 0, lastSessionUsed, prof?.updated_at ?? 0),
+        last_seen_at: Math.max(dev?.last_seen_at ?? 0, lastSessionUsed),
         capabilities: caps,
         route_hints: hints,
       })
@@ -329,7 +331,28 @@ export function directory(app: App) {
 
     const db = c.get('db')
     const storedCustom = normalized || null
-    const [existing] = await db.rows<{
+    // Atomically seed a rev-0 row if absent when baseRev === 0 so concurrent /report or first renames never throw PK error.
+    if (baseRev === 0) {
+      await db.run(
+        `INSERT INTO endpoint_profiles(account_id,key_fp,reported_name,custom_name,platform,name_rev,updated_at)
+         VALUES(?,?,?,NULL,?,0,?)
+         ON CONFLICT(account_id,key_fp) DO NOTHING`,
+        account_id,
+        fp,
+        cleanDisplay(targetMember.label),
+        targetMember.platform || 'unknown',
+        now,
+      )
+    }
+    const updated = await db.run(
+      `UPDATE endpoint_profiles SET custom_name=?, name_rev=name_rev+1, updated_at=? WHERE account_id=? AND key_fp=? AND name_rev=?`,
+      storedCustom,
+      now,
+      account_id,
+      fp,
+      baseRev,
+    )
+    const [latest] = await db.rows<{
       reported_name: string | null
       custom_name: string | null
       name_rev: number
@@ -338,55 +361,20 @@ export function directory(app: App) {
       account_id,
       fp,
     )
-    let nextRev: number
-    if (!existing) {
-      if (baseRev !== 0) {
-        return c.json({ detail: 'NAME_CONFLICT', name_rev: 0, custom_name: null, reported_name: null }, 409)
-      }
-      nextRev = 1
-      await db.run(
-        `INSERT INTO endpoint_profiles(account_id,key_fp,reported_name,custom_name,platform,name_rev,updated_at) VALUES(?,?,?,?,?,?,?)`,
-        account_id,
-        fp,
-        cleanDisplay(targetMember.label),
-        storedCustom,
-        targetMember.platform || 'unknown',
-        nextRev,
-        now,
+    if (!updated) {
+      return c.json(
+        {
+          detail: 'NAME_CONFLICT',
+          name_rev: latest?.name_rev ?? 0,
+          custom_name: latest?.custom_name ?? null,
+          reported_name: latest?.reported_name ?? null,
+        },
+        409,
       )
-    } else {
-      const updated = await db.run(
-        `UPDATE endpoint_profiles SET custom_name=?, name_rev=name_rev+1, updated_at=? WHERE account_id=? AND key_fp=? AND name_rev=?`,
-        storedCustom,
-        now,
-        account_id,
-        fp,
-        baseRev,
-      )
-      if (!updated) {
-        const [latest] = await db.rows<{
-          reported_name: string | null
-          custom_name: string | null
-          name_rev: number
-        }>(
-          'SELECT reported_name,custom_name,name_rev FROM endpoint_profiles WHERE account_id=? AND key_fp=?',
-          account_id,
-          fp,
-        )
-        return c.json(
-          {
-            detail: 'NAME_CONFLICT',
-            name_rev: latest?.name_rev ?? existing.name_rev,
-            custom_name: latest?.custom_name ?? existing.custom_name,
-            reported_name: latest?.reported_name ?? existing.reported_name,
-          },
-          409,
-        )
-      }
-      nextRev = baseRev + 1
     }
+    const nextRev = baseRev + 1
     const resolvedName =
-      storedCustom ?? cleanDisplay(existing?.reported_name) ?? cleanDisplay(targetMember.label) ?? '未命名设备'
+      storedCustom ?? cleanDisplay(latest?.reported_name) ?? cleanDisplay(targetMember.label) ?? '未命名设备'
     await notify(c, account_id, {
       type: 'fleet.endpoint_updated',
       t: 'fleet.endpoint_updated',
