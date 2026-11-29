@@ -1667,7 +1667,7 @@ function ActionDecisionRow({
         <div className="space-y-2.5">
           <div>
             <p className="truncate text-[13px] font-medium text-fg">拒绝 · {label}</p>
-            <p className="mt-0.5 text-2xs text-muted">填写拒绝原因将用于 AI 学习优化，并指导本次重新生成</p>
+            <p className="mt-0.5 text-2xs text-muted">填写拒绝原因用于 AI 学习，点「按理由重试」时也会据此重新生成</p>
           </div>
           <textarea
             autoFocus
@@ -1948,8 +1948,8 @@ function CollabApprovalCard({
       closePop("reply");
       return;
     }
-    if (replyStatus === "approved") setReplyStatus("rejected");
-    openReplyPop(replyStatus === "edited" ? "edit" : "reason");
+    setReplyStatus("rejected");
+    openReplyPop("reason");
   };
   const undoReplyReject = () => {
     setReplyStatus("approved");
@@ -2075,7 +2075,7 @@ function CollabApprovalCard({
                     </div>
                     {replyTab === "reason" ? (
                       <>
-                        <p className="text-2xs text-muted">填写拒绝原因将用于 AI 学习优化，并指导本次重新生成</p>
+                        <p className="text-2xs text-muted">填写拒绝原因用于 AI 学习，点「按理由重试」时也会据此重新生成</p>
                         <textarea
                           autoFocus
                           rows={3}

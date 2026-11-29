@@ -51,5 +51,6 @@ describe("generic wording", () => {
     expect(chat).not.toContain("ReasonChip");
     expect(chat).not.toContain('"写原因"');
     expect(chat).toContain("用于 AI 学习");
+    expect(chat).toMatch(/const rejectReply = \(\) => \{[\s\S]*?setReplyStatus\("rejected"\);\s*openReplyPop\("reason"\);/);
   });
 });
