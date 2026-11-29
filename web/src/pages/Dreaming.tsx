@@ -31,7 +31,7 @@ const PROPOSAL_STATUS: Record<DreamProposalStatus, { label: string; pill: string
 };
 const ITEM_STATUS: Record<string, string> = { unattributable: "无法归因", covered: "已覆盖", clue: "线索", expired: "已忽略", pending: "待整理", leased: "整理中" };
 const REASON: Record<string, string> = {
-  style_nuance: "语感微调", insufficient_evidence: "证据不足", one_off_fact: "一次性事实", client_state: "骑手个人情况", contradictory: "前后矛盾", other: "其他",
+  style_nuance: "语感微调", insufficient_evidence: "证据不足", one_off_fact: "一次性事实", client_state: "客户个人情况", contradictory: "前后矛盾", other: "其他",
 };
 const EVIDENCE_FROM = { rejected: "原回复", chosen: "改写", comment: "批注" } as const;
 const SOURCE_BADGE: Record<string, { label: string; pill: string }> = {
@@ -137,7 +137,7 @@ export function DreamingSections({ personaId, version, onTextChanged }: { person
 function RunSummary({ runs, run, onPick, open, onToggle }: { runs: DreamRun[]; run: DreamRun; onPick: (id: number) => void; open: boolean; onToggle: () => void }) {
   const st = RUN_STATUS[run.status] ?? { label: run.status, pill: "pill-gray" };
   const c = run.counts;
-  const full = `标注 ${c.total} · 归因 ${c.attributed} · 无法归因 ${c.unattributable} · 已覆盖 ${c.covered} · 线索 ${c.clues} · 已忽略 ${c.expired} · 提案 ${c.proposals} · 老板告警 ${c.boss_alerts}`;
+  const full = `标注 ${c.total} · 归因 ${c.attributed} · 无法归因 ${c.unattributable} · 已覆盖 ${c.covered} · 线索 ${c.clues} · 已忽略 ${c.expired} · 提案 ${c.proposals} · 数据告警 ${c.boss_alerts}`;
   return <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
     {runs.length > 1
       ? <select className="input h-8 w-auto py-0" aria-label="整理记录" value={run.id} onChange={(e) => onPick(Number(e.target.value))}>
@@ -370,7 +370,7 @@ function ExampleView({ p }: { p: DreamProposal }) {
   return <>
     {(situation || question) && <div className="flex flex-wrap items-center gap-2 text-[13px]">
       {situation && <span className="pill pill-gray">情境 · {situation}</span>}
-      {question && <span className="min-w-0 truncate text-muted" title={showText(question)}>骑手：{showText(question)}</span>}
+      {question && <span className="min-w-0 truncate text-muted" title={showText(question)}>客户：{showText(question)}</span>}
     </div>}
     <Diff before={p.before_text} after={p.after_text} labels={["原回复", "优质改写"]} />
   </>;

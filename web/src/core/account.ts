@@ -18,6 +18,7 @@ import {
 } from "./cp-types";
 import { localBase } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory } from "./devices";
+import { resetScope } from "./store";
 import { platform, isControlOnly, setControlOnly } from "./platform";
 import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
 import { computePin6Tag, pin6SigParts, verifyPin6Response, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
@@ -164,6 +165,7 @@ export function recordPinRejected(requestId: string, attemptsLeft: number) {
   patch({ pinRejected: { requestId, attemptsLeft, seq: (state.pinRejected?.seq ?? 0) + 1 } });
 }
 function clearSession() {
+  if (state.account) resetScope();
   currentTabId = undefined;
   pinChallenges.clear();
   revision++;
@@ -327,6 +329,7 @@ export async function refreshDirectory() {
         api<{ requests: EnrollRequest[] }>("GET", "/api/fleet/requests"),
       ]);
       if (epoch !== revision) return state;
+      if (state.account && state.account.id !== status.account.id) resetScope();
       const trustChanged =
         state.account?.id !== status.account.id || state.fleetHead.hash !== status.fleet_head.hash;
       patch({

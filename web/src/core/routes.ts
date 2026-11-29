@@ -1,7 +1,8 @@
 import type { DeviceKey } from "./devices";
 
-export const PAGES = ["boss", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "environments", "sharing", "agents", "models", "embeddings", "dreaming", "personas", "progress", "account"] as const;
+export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "workspace", "fields", "settings", "environments", "sharing", "agents", "models", "embeddings", "dreaming", "personas", "progress", "account"] as const;
 export type Page = (typeof PAGES)[number];
+/** 与设备无关的页面，地址不带 /d/:device。workspace、fields 属于设备，不能放进来 */
 export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);
 export interface Route { device: DeviceKey; page: Page; id?: string }
 const channels = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
@@ -9,13 +10,28 @@ const defaultDevice = (raw: string): DeviceKey => raw || "local";
 function decode(s: string) {
   try { return decodeURIComponent(s); } catch { return s; }
 }
+const split = (hash: string) => hash.replace(/^#?\/?/, "").split("/");
+
+/** 旧地址 #/boss… 的新写法（不含设备前缀）；不是旧地址时返回 null */
+function aliasOf(parts: string[]): string[] | null {
+  if (parts[0] !== "boss") return null;
+  return parts[1] === "board" ? ["contacts"] : ["home", ...parts.slice(1).filter(Boolean)];
+}
+/** 把旧地址改写成规范地址，原样保留设备前缀与编号编码；已是规范地址时返回 null。调用方用 replaceState 写回 */
+export function canonicalHash(hash: string): string | null {
+  const parts = split(hash);
+  const prefix = parts[0] === "d" ? parts.splice(0, 2) : [];
+  const next = aliasOf(parts);
+  return next && "#/" + [...prefix, ...next].join("/");
+}
 export function parseHash(hash: string, normalizeDevice = defaultDevice): Route {
-  const parts = hash.replace(/^#?\/?/, "").split("/");
+  let parts = split(hash);
   let device: DeviceKey = "local";
   if (parts[0] === "d") {
     parts.shift();
     device = normalizeDevice(decode(parts.shift() || ""));
   }
+  parts = aliasOf(parts) ?? parts;
   const name = parts.shift() || "";
   const id = parts.map(decode).join("/") || undefined;
   let page: Page = PAGES.includes(name as Page) ? name as Page : "inbox";

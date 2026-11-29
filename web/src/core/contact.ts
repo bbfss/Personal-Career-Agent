@@ -1,4 +1,4 @@
-// 单个骑手档案的状态：加载、随 SSE 刷新、切换会话状态（乐观更新，失败回滚）
+// 单个客户档案的状态：加载、随 SSE 刷新、切换会话状态（乐观更新，失败回滚）
 import { useCallback, useEffect, useMemo, useState, type SetStateAction } from "react";
 import { errText } from "./api";
 import { useDeviceConn, type DeviceKey } from "./devices";
@@ -28,6 +28,7 @@ export function useContact(id: string, device?: DeviceKey) {
     try {
       const data = await conn.client.contact(id);
       if (current !== scope.revision || generation !== conn.generation) return;
+      conn.workspace.learn(data.schema);
       setContact(data);
       setErr(null);
     } catch (e) {
@@ -50,6 +51,8 @@ export function useContact(id: string, device?: DeviceKey) {
     const offReconnect = conn.events.onReconnect(soon);
     const off = conn.events.onEvent((e) => {
       if (e.type === "message") return;
+      // 字段定义和档案里的值都可能变化
+      if (e.type === "client_schema") return soon();
       if (e.type === "agent") {
         if (e.deleted) soon();
         return;
@@ -98,7 +101,7 @@ export function useContact(id: string, device?: DeviceKey) {
   }, [conn, id, reload, scope, setContact]);
 
   const prevStatus = contact?.conversation.status;
-  /** 切换为 bot / human / resolved；后端同时关闭该骑手所有未处理的转人工请求。失败时回滚并抛出 */
+  /** 切换为 bot / human / resolved；后端同时关闭该客户所有未处理的转人工请求。失败时回滚并抛出 */
   const setStatus = useCallback(
     async (s: ConvStatus) => {
       if (!conn) throw new Error("设备未连接");

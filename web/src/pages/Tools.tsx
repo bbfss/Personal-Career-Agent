@@ -8,12 +8,12 @@ import { Field } from "./Inbox";
 export type ToolSection = "channels" | "mcp" | "plugins";
 
 const PLUGIN_CATEGORIES = [
-  ["all", "全部"], ["enabled", "已启用"], ["knowledge", "知识"], ["rider", "骑手"],
+  ["all", "全部"], ["enabled", "已启用"], ["knowledge", "知识"], ["rider", "岗位与面试"],
   ["communication", "沟通"], ["workflow", "流程"], ["map", "地图"], ["calendar", "日历"], ["email", "邮箱"],
 ] as const;
 
 const CHANNEL_FALLBACKS: Plugin[] = [
-  ["web-channel", "网页会话", "channel", "接收和发送网页控制台的骑手会话消息。", "enabled"],
+  ["web-channel", "网页会话", "channel", "接收和发送网页控制台的会话消息。", "enabled"],
   ["qq-channel", "QQ", "channel", "QQ 消息渠道。开发中。", "disabled"],
   ["wechat-channel", "微信", "channel", "微信消息渠道。开发中。", "disabled"],
 ].map(([id, name, category, description, status]) => ({
@@ -164,7 +164,7 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
             </label>
             {section === "plugins" && (
               <div className="flex flex-wrap gap-1" role="group" aria-label="插件类别">
-                {PLUGIN_CATEGORIES.map(([key, label]) => (
+                {PLUGIN_CATEGORIES.filter(([key]) => key !== "rider" || scoped?.some((p) => p.category === "rider")).map(([key, label]) => (
                   <button
                     type="button"
                     className={cx("filter-button", filter === key && "filter-active")}
@@ -796,8 +796,8 @@ function ToolRunner({ tool }: { tool: PluginTool }) {
         <pre className="mt-2 max-h-56 overflow-auto rounded bg-panel p-3 text-2xs" translate="no">{JSON.stringify(params, null, 2)}</pre>
       </details>
       <form onSubmit={run} className="space-y-3">
-        <ParamRow name="contact_id" hint="上下文骑手">
-          <select className="input" value={contactId} onChange={(e) => setContactId(e.target.value)} aria-label="上下文骑手">
+        <ParamRow name="contact_id" hint="上下文客户">
+          <select className="input" value={contactId} onChange={(e) => setContactId(e.target.value)} aria-label="上下文客户">
             <option value="">不指定</option>
             {contacts.map((c) => (
               <option key={c.id} value={c.id}>
@@ -1482,7 +1482,7 @@ function AddChannelModal({
                 required
                 autoComplete="off"
                 className="input"
-                placeholder={driver ? `如：${driver.name}-杭州招聘` : ""}
+                placeholder={driver ? `如：${driver.name}-售后咨询` : ""}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
@@ -1742,7 +1742,7 @@ function ChannelAccountDetail({
       </div>
 
       <Modal open={remove} title={`删除「${account.name}」？`} onClose={() => !busy && setRemove(false)}>
-        <p className="text-muted">删除后将断开连接并清理该账号本地登录态，骑手历史会话保留。</p>
+        <p className="text-muted">删除后将断开连接并清理该账号本地登录态，历史会话保留。</p>
         <div className="mt-4 flex justify-end gap-2">
           <button type="button" className="btn-ghost" disabled={busy} onClick={() => setRemove(false)}>取消</button>
           <button

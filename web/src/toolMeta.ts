@@ -1,4 +1,5 @@
 // 工具调用的展示信息：中文语义名、图标与精简参数摘要（聊天流、审批台与复盘批注共用）
+import { fieldLabel, type FieldSpec } from "./core";
 import {
   BookOpen,
   Briefcase,
@@ -17,11 +18,15 @@ import {
 } from "lucide-react";
 
 const TOOLS: Record<string, { label: string; icon: LucideIcon }> = {
-  check_job_available: { label: "查询岗位", icon: Briefcase },
-  update_rider_profile: { label: "更新骑手档案", icon: UserCog },
-  get_rider_profile: { label: "读取骑手档案", icon: User },
-  schedule_interview: { label: "安排面试", icon: CalendarClock },
+  get_customer_profile: { label: "读取客户档案", icon: User },
+  update_customer_profile: { label: "更新客户档案", icon: UserCog },
   search_wiki: { label: "检索知识库", icon: BookOpen },
+  read_wiki: { label: "阅读知识文档", icon: FileText },
+  // 旧工具名：历史消息和岗位模块仍会用到
+  get_rider_profile: { label: "读取客户档案", icon: User },
+  update_rider_profile: { label: "更新客户档案", icon: UserCog },
+  check_job_available: { label: "查询岗位", icon: Briefcase },
+  schedule_interview: { label: "安排面试", icon: CalendarClock },
   search_chat_history: { label: "查阅历史对话", icon: History },
   send_message: { label: "发送消息", icon: MessageSquare },
   send_file: { label: "发送文件", icon: FileText },
@@ -43,25 +48,6 @@ export function toolMeta(name: string): { label: string; icon: LucideIcon } {
 
 export const toolLabel = (name: string) => toolMeta(name).label;
 
-const FIELD_LABEL: Record<string, string> = {
-  name: "称呼",
-  phone: "手机号",
-  stage: "阶段",
-  city: "城市",
-  district: "区县",
-  address: "住址",
-  age: "年龄",
-  has_ebike: "有电动车",
-  health_cert: "有健康证",
-  experience: "经验",
-  intended_job: "意向岗位",
-  shift: "班次",
-  interview_at: "面试时间",
-  interview_location: "面试地点",
-  next_followup: "下次跟进",
-  tags: "标签",
-};
-
 function valueText(v: unknown): string {
   if (v === null || v === undefined) return "";
   if (typeof v === "string") return v.trim();
@@ -71,16 +57,18 @@ function valueText(v: unknown): string {
   return JSON.stringify(v);
 }
 
-/** 一行参数摘要：档案更新写成「字段 → 值」，其他工具只列参数值 */
-export function toolArgsBrief(name: string, args: Record<string, unknown> | null | undefined): string {
+const PROFILE_UPDATES = new Set(["update_customer_profile", "update_rider_profile"]);
+
+/** 一行参数摘要：档案更新写成「字段 → 值」，其他工具只列参数值。fields 为该设备的有效字段 */
+export function toolArgsBrief(name: string, args: Record<string, unknown> | null | undefined, fields?: readonly FieldSpec[]): string {
   const entries = Object.entries(args ?? {}).filter(([k, v]) => k !== "contact_id" && valueText(v) !== "");
   let parts: string[];
-  if (name === "update_rider_profile") {
+  if (PROFILE_UPDATES.has(name)) {
     const updates = args?.updates;
-    const fields = updates && typeof updates === "object" && !Array.isArray(updates)
+    const changes = updates && typeof updates === "object" && !Array.isArray(updates)
       ? Object.entries(updates as Record<string, unknown>)
       : entries;
-    parts = fields.map(([k, v]) => `${FIELD_LABEL[k] ?? k} → ${valueText(v)}`);
+    parts = changes.map(([k, v]) => `${fieldLabel(fields, k)} → ${valueText(v)}`);
   } else {
     parts = entries.map(([, v]) => valueText(v));
   }
