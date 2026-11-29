@@ -39,6 +39,8 @@ export interface MergedConvState {
   q: string;
   tab: Tab;
   scope: Scope;
+  /** 当前范围是否由用户或显式设备路由固定（false 为自动范围） */
+  scopeManual: boolean;
   /** 打开设备级页面时使用的设备：单台范围即该设备，「全部」时为最近访问的设备 */
   device: DeviceKey;
   /** 当前范围内的加载错误 */
@@ -269,8 +271,9 @@ function mergedSnapshot() {
   const conversations: ScopedConversation[] = [];
   const agents: ScopedAgent[] = [];
   const enabled = getConnections().filter((c) => c.enabled);
-  const scope = scopeChoice && (scopeChoice === "all" || enabled.some((c) => c.key === scopeChoice))
-    ? scopeChoice
+  const scopeManual = scopeChoice !== null && (scopeChoice === "all" || enabled.some((c) => c.key === scopeChoice));
+  const scope = scopeManual
+    ? scopeChoice!
     : defaultScope(enabled.map((c) => ({
       key: c.key, online: c.status.phase === "online", name: companyName(c),
       loaded: c.convs.convs !== null || c.workspace.state.workspace.data !== null,
@@ -296,7 +299,7 @@ function mergedSnapshot() {
   }
   conversations.sort((a, b) => b.updated_at - a.updated_at);
   const state: MergedConvState = {
-    q, tab, scope, device, error, byDevice, matchedIds: byDevice.local?.matchedIds ?? null,
+    q, tab, scope, scopeManual, device, error, byDevice, matchedIds: byDevice.local?.matchedIds ?? null,
     convs: loaded ? conversations : null,
     scoped: scopeLoaded ? conversations.filter((c) => inScope(c.device)) : null,
   };

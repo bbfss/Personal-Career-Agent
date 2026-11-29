@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, Drama, Network, Plus, Search, X } from "lucide-react";
 import {
-  createTargetState, DeviceContext, keepSelected, mergeSources, useClient, useConnections, useConvStore, useDeviceConn, useDeviceKey, useDeviceResources,
-  useScopedConns, useWriteTarget,
-  type DeviceConn, type Persona, type PersonaSummary, type ResourceSpec, type WriteTarget,
+  createTargetState, DeviceContext, makeRef, mergeSources, refKey, resolveListSelection, routeWriteScope, useClient, useConnections, useDeviceConn, useDeviceKey,
+  useDeviceResources, useResourceScope, useScopedConns, useWriteTarget,
+  type DeviceConn, type HeldSelection, type Persona, type PersonaSummary, type ResourceSpec, type WriteTarget,
 } from "../core";
 import {
-  Avatar, cx, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, SourceBadge, SourceEmpty, SourceErrors, Spinner, toast, useMedia,
+  Avatar, cx, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, SourceBadge, SourceEmpty, SourceErrors, Spinner, toast, useLeaveGuard,
+  useMedia,
 } from "../ui";
 import { PersonaPicker } from "./Agents";
 import { DpoExportControl } from "./Annotate";
@@ -40,11 +41,12 @@ function useScope() {
 
 export default function Personas({ routeId }: { routeId?: string }) {
   const routeDevice = useDeviceKey();
-  const scope = useConvStore((s) => s.scope);
+  const scope = useResourceScope();
   const create = createTargetState(useConnections(), scope, routeDevice);
   const conns = useScopedConns();
   const { sources, reload } = useDeviceResources(conns, PERSONAS);
   const [q, setQ] = useState("");
+  const [editing, setEditing] = useState(false);
   const md = useMedia("(min-width: 768px)");
   const { id, version } = parseId(routeId);
   const list = useMemo(() => mergeSources(sources, (rows) => rows, (p) => p.id), [sources]);
@@ -52,12 +54,13 @@ export default function Personas({ routeId }: { routeId?: string }) {
     const kw = q.trim().toLowerCase();
     return list.filter((p) => !kw || [p.name, p.description, ...p.users.map((u) => u.name)].join(" ").toLowerCase().includes(kw));
   }, [list, q]);
-  // 地址指定的条目按地址里的设备打开；没有指定时电脑端默认打开一项
-  const fallback = useRef<string>();
-  const first = id || !md ? undefined : keepSelected(fallback.current, list, filtered[0]);
-  if (first) fallback.current = first.refKey;
-  const activeDevice = id ? routeDevice : first?.device ?? routeDevice;
-  const activeId = id ?? first?.id;
+  // 地址指定的条目按地址里的设备打开；没有指定时电脑端默认打开一项，编辑期间锁定原设备和条目
+  const held = useRef<HeldSelection>();
+  const selected = id || !md ? undefined : resolveListSelection(held.current, editing, list, filtered[0] ?? list[0], (p) => p.id);
+  if (selected) held.current = selected;
+  else if (id && id !== "new") held.current = { device: routeDevice, id, refKey: refKey(makeRef(routeDevice, id)) };
+  const activeDevice = id ? routeDevice : selected?.device ?? routeDevice;
+  const activeId = id ?? selected?.id;
   const activeIdentity = useDeviceConn(activeDevice)?.identityKey ?? activeDevice;
   const showList = md || !id;
   const readOnly = conns.some((c) => c.status.phase === "online") && !create.canCreate;
@@ -84,6 +87,7 @@ export default function Personas({ routeId }: { routeId?: string }) {
             const active = p.id === activeId && p.device === activeDevice;
             return <li key={p.refKey}>
               <a href={href("personas", p.id, p.device)} aria-current={active ? "page" : undefined}
+                onClick={(e) => { if (active && editing) e.preventDefault(); }}
                 className={cx("flex min-h-14 flex-col justify-center rounded-lg px-3 py-2 transition-colors hover:bg-hover", active && "bg-select hover:bg-select")}>
                 <span className={cx("truncate font-medium", active && "text-primary")}>{p.name}</span>
                 <span className="mt-0.5 flex items-center gap-2 text-2xs text-muted">
@@ -97,9 +101,9 @@ export default function Personas({ routeId }: { routeId?: string }) {
       </div>
     </aside>}
     {(md || id) && <main className="min-w-0 flex-1">
-      {id === "new" ? <NewPersona conns={conns} reloadList={reload} onBack={!md ? () => go("personas", undefined, routeDevice) : undefined} />
+      {id === "new" ? <NewPersona key={routeDevice} conns={conns} reloadList={reload} onBack={!md ? () => go("personas", undefined, routeDevice) : undefined} />
         : activeId ? <DeviceContext.Provider value={activeDevice}>
-          <PersonaEditor key={`${activeIdentity}:${activeId}`} id={activeId} version={id ? version : undefined} reloadList={reload} />
+          <PersonaEditor key={`${activeIdentity}:${activeId}`} id={activeId} version={id ? version : undefined} reloadList={reload} onEditingChange={setEditing} />
         </DeviceContext.Provider>
         : <Empty icon={<Drama className="h-8 w-8" />} title="选择一个人格">{create.canCreate && <a className="btn-outline" href={newHref}>新建人格</a>}</Empty>}
     </main>}
@@ -110,8 +114,13 @@ type ReloadList = (conn: DeviceConn) => Promise<void>;
 
 /** 新建：写入目标在表单打开期间固定，改选时保留已填内容 */
 function NewPersona({ conns, reloadList, onBack }: { conns: readonly DeviceConn[]; reloadList: ReloadList; onBack?: () => void }) {
-  const target = useWriteTarget(useDeviceKey());
-  if (!target) return <NoWriteTarget conns={conns} label="人格" onBack={onBack} />;
+  const routeDevice = useDeviceKey();
+  const routeConn = useDeviceConn(routeDevice);
+  const scope = routeWriteScope(useResourceScope(), routeDevice);
+  const target = useWriteTarget(routeDevice, undefined, scope);
+  const waiting = !!routeConn?.enabled && routeConn.status.phase === "connecting" && !routeConn.info;
+  const targetConns = scope === "all" ? conns : routeConn ? [routeConn] : [];
+  if (!target) return <NoWriteTarget conns={targetConns} label="人格" waiting={waiting} onBack={onBack} />;
   return <DeviceContext.Provider value={target.device}><PersonaCreator target={target} reloadList={reloadList} /></DeviceContext.Provider>;
 }
 
@@ -122,6 +131,8 @@ function PersonaCreator({ target, reloadList }: { target: WriteTarget; reloadLis
   const [from, setFrom] = useState<{ id: string; version: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const dirty = !!(name.trim() || description.trim() || from);
+  const release = useLeaveGuard(dirty, () => { setName(""); setDescription(""); setFrom(null); });
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy || !conn || !target.canWrite) return;
@@ -129,6 +140,7 @@ function PersonaCreator({ target, reloadList }: { target: WriteTarget; reloadLis
     setError("");
     try {
       const p = await client.createPersona({ name: name.trim(), description: description.trim(), ...(from ? { from } : {}) });
+      release();
       await reloadList(conn);
       conn.events.emit({ type: "persona", persona_id: p.id });
       go("personas", p.id, device);
@@ -170,7 +182,7 @@ function PersonaCreator({ target, reloadList }: { target: WriteTarget; reloadLis
   </div>;
 }
 
-function PersonaEditor({ id, version, reloadList }: { id: string; version?: string; reloadList: ReloadList }) {
+function PersonaEditor({ id, version, reloadList, onEditingChange }: { id: string; version?: string; reloadList: ReloadList; onEditingChange?: (editing: boolean) => void }) {
   const { device, conn, client, guard, readOnly } = useScope();
   const [data, setData] = useState<Persona>();
   const [draft, setDraft] = useState({ name: "", description: "", persona: "", playbook: "" });
@@ -190,12 +202,9 @@ function PersonaEditor({ id, version, reloadList }: { id: string; version?: stri
     }).catch((e) => { if (valid()) setLoadError(errText(e)); });
   };
   const dirty = !!data && (draft.name !== data.name || draft.description !== data.description || draft.persona !== data.persona || draft.playbook !== data.playbook);
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  const release = useLeaveGuard(dirty, () => data && setDraft({ name: data.name, description: data.description, persona: data.persona, playbook: data.playbook }));
+  useEffect(() => { onEditingChange?.(dirty || busy); }, [dirty, busy, onEditingChange]);
+  useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
 
   // 整理提案接受 / 撤回会改写人设与接待规则：未手改时静默同步，有草稿时提示手动载入
   const [outdated, setOutdated] = useState(false);
@@ -242,6 +251,7 @@ function PersonaEditor({ id, version, reloadList }: { id: string; version?: stri
   const switchVersion = (v: string) => {
     if (v === ver) return;
     if (dirty && !window.confirm("当前版本有未保存的修改，切换后会丢失。继续？")) return;
+    release();
     go("personas", `${id}@${v}`, device);
   };
   const save = async (e: FormEvent) => {
@@ -271,6 +281,7 @@ function PersonaEditor({ id, version, reloadList }: { id: string; version?: stri
     setBusy(true);
     try {
       const p = await client.newPersonaVersion(id, ver);
+      release();
       await reloadList(conn);
       go("personas", `${id}@${p.version}`, device);
       toast(`已从 ${ver} 复制出 ${p.version}`, "ok");
@@ -285,6 +296,7 @@ function PersonaEditor({ id, version, reloadList }: { id: string; version?: stri
     setBusy(true);
     try {
       await client.deletePersona(id);
+      release();
       await reloadList(conn);
       conn.events.emit({ type: "persona", persona_id: id, deleted: true });
       go("personas", undefined, device);

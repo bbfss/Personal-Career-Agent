@@ -6,6 +6,8 @@ export type Page = (typeof PAGES)[number];
 export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);
 /** 汇总当前范围内各设备数据的页面 */
 export const AGGREGATE_PAGES = new Set<Page>(["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills", "personas"]);
+/** 资料汇总页：自动范围不因离线设备缓存而挡住在线设备的资料 */
+export const RESOURCE_PAGES = new Set<Page>(["wiki", "jobs", "skills", "personas"]);
 export interface Route { device: DeviceKey; page: Page; id?: string }
 /** 汇总页的列表（没有打开具体条目）：内容取决于范围，地址里的设备只是最近访问的设备 */
 export const isAggregateList = (route: Pick<Route, "page" | "id">) => AGGREGATE_PAGES.has(route.page) && !route.id;

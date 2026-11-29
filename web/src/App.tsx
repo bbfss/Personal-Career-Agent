@@ -3,7 +3,7 @@ import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, 
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
   bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
-  isControlOnly, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, retryDevice, scopeTitle, setScope, setTab, startAttention,
+  isControlOnly, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, RESOURCE_PAGES, retryDevice, scopeTitle, setScope, setTab, startAttention,
   useConn, useConnections, useConvStore, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useWorkspace, useWorkspaceRevision, workspaceTitle,
   type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
 } from "./core";
@@ -259,7 +259,7 @@ function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
   const scope = useConvStore((s) => s.scope);
   const pick = (next: Scope) => {
     onPick();
-    if (next === "all" || GLOBAL_PAGES.has(route.page) || route.device === next) return setScope(next);
+    if (next === "all" || GLOBAL_PAGES.has(route.page) || (route.device === next && !isAggregateList(route))) return setScope(next);
     guardLeave(() => {
       setScope(next);
       go(route.page, undefined, next);
@@ -597,10 +597,13 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
 }
 
 // 顶部断线提示：只针对当前页面所属的设备；汇总多台设备的列表不因某台断线整页告警
-function DeviceBanner({ route }: { route: Route }) {
+export function DeviceBanner({ route }: { route: Route }) {
   const enabled = useEnabledConns();
-  const scoped = useScopedConns();
-  const single = enabled.length <= 1 && !!useConn(route.device)?.isLocal;
+  const resourceScoped = useScopedConns();
+  const scope = useConvStore((s) => s.scope);
+  const routeConn = useConn(route.device);
+  const single = enabled.length <= 1 && !!routeConn?.isLocal;
+  const scoped = RESOURCE_PAGES.has(route.page) ? resourceScoped : enabled.filter((c) => scope === "all" || c.key === scope);
   const device = single ? "local" : bannerDevice(route, scoped);
   const conn = useConn(device ?? route.device);
   const view = useWorkspace(device ?? route.device);

@@ -161,11 +161,11 @@ export function SourceEmpty({ sources, icon, title, children }: { sources: reado
 }
 
 /** 不能新建时说明原因；还在连接时先等结果 */
-export function NoWriteTarget({ conns, label, outdated, onBack }: {
-  conns: readonly DeviceConn[]; label: string; outdated?: (conn: DeviceConn) => boolean; onBack?: () => void;
+export function NoWriteTarget({ conns, label, outdated, waiting, onBack }: {
+  conns: readonly DeviceConn[]; label: string; outdated?: (conn: DeviceConn) => boolean; waiting?: boolean; onBack?: () => void;
 }) {
   const online = conns.filter((c) => c.status.phase === "online");
-  if (!online.length && conns.some((c) => c.status.phase === "connecting")) return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+  if (waiting || (!online.length && conns.some((c) => c.status.phase === "connecting"))) return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
   return <Empty icon={<Network className="h-6 w-6" />}
     title={!online.length ? "设备未连接" : outdated && online.every(outdated) ? `更新此设备后可新建${label}` : `只读访问，不能新建${label}`}>
     {onBack && <button type="button" className="btn-outline mt-1" onClick={onBack}>返回</button>}

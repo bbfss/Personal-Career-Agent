@@ -1,11 +1,27 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  bannerDevice, carryCategory, createResourceStore, emptyState, followDevice, getConn, getConnections, getConvState, groupByCategory, isAggregateList,
-  keepSelected, landingDevice, mergeSources, moduleGate, parseHash, pinWriteTarget, resolvePinnedTarget, resourceSources, retryDevice, setDeviceEnabled,
-  setScope, sourceLabel, supports,
+  bannerDevice, carryCategory, createResourceStore, effectiveResourceScope, emptyState, followDevice, getConn, getConnections, getConvState, groupByCategory,
+  isAggregateList, keepSelected, landingDevice, mergeSources, moduleGate, parseHash, pinWriteTarget, resolveListSelection, resolvePinnedTarget,
+  resourceScopeConns, resourceSources, retryDevice, routeWriteScope, setDeviceEnabled, setScope, sourceLabel, supports,
   type DeviceConn, type Page, type ResourceSpec, type SkillSummary, type WikiEntry,
 } from "../index";
+import { DeviceBanner } from "../../App";
+import appSource from "../../App.tsx?raw";
 import { ALL_CAPS, createHarness, reply, workspaceOf, type FakeDevice } from "./harness";
+
+let syncStoreCalls = 0;
+vi.mock("react", async (original) => {
+  const actual = await original<typeof import("react")>();
+  return {
+    ...actual,
+    useSyncExternalStore: (sub: () => () => void, get: () => unknown) => {
+      syncStoreCalls++;
+      return actual.useSyncExternalStore(sub, get, get);
+    },
+  };
+});
 
 let h: ReturnType<typeof createHarness>;
 beforeEach(() => { h = createHarness(); h.start(); });
@@ -253,6 +269,28 @@ describe("write target", () => {
     await settle();
     expect(pinWriteTarget(getConnections(), "all", "b")?.device).toBe("b");
   });
+  it("pins a new-item deep link to the route device instead of the previous single scope", async () => {
+    let answer!: (r: Response) => void;
+    device("local", "甲");
+    device("b", "乙", { routes: { "GET /api/env/info": () => new Promise<Response>((done) => { answer = done; }) } });
+    await h.boot();
+    expect(getConvState().scope).toBe("local");
+    // 范围仍是本机 A 时直接打开 #/d/b/skills/new：等待 B 就绪，绝不先锁到 A
+    const deepScope = routeWriteScope(getConvState().scope, "b");
+    expect(deepScope).toBe("b");
+    expect(pinWriteTarget(getConnections(), deepScope, "b")).toBeNull();
+    answer(reply({ device_id: "b", name: "B", public_key: "", version: "1", epoch: "e", capabilities: ALL_CAPS }));
+    await settle();
+    const pinned = pinWriteTarget(getConnections(), deepScope, "b");
+    expect(pinned).toMatchObject({ scope: "b", device: "b" });
+    expect(resolvePinnedTarget(getConnections(), pinned!)).toMatchObject({ device: "b", canWrite: true, showTarget: false });
+    // B 离线时同样拒绝，不回退到 A
+    h.devices.get("b")!.down = true;
+    await retryDevice("b");
+    expect(pinWriteTarget(getConnections(), deepScope, "b")).toBeNull();
+    // 「全部」范围保持跨设备并默认选中路由设备
+    expect(routeWriteScope("all", "b")).toBe("all");
+  });
 });
 
 describe("module gate", () => {
@@ -320,6 +358,78 @@ describe("landing and banner", () => {
     expect(bannerDevice(route("#/d/laptop/models"), all)).toBe("laptop");
     expect(bannerDevice(route("#/environments"), all)).toBeNull();
   });
+  it("prefers online devices on resource lists even when an offline device still has cached data, while honoring manual scope", async () => {
+    device("local", "丙", { down: true });
+    device("b", "乙");
+    device("a", "甲");
+    await h.boot();
+    await settle(100);
+    // B 加载过会话与工作区后离线，只剩 A 在线
+    expect(conn("b").workspace.state.workspace.data).not.toBeNull();
+    h.devices.get("b")!.down = true;
+    await retryDevice("b");
+    await settle(100);
+    // 自动范围下访问 B 的知识库列表：全局默认范围保留给会话防混公司，资料页自动改用在线 A，且不弹 B 的红条
+    const list = route("#/d/b/wiki");
+    followDevice(list.device, !isAggregateList(list));
+    const auto = getConvState();
+    expect(auto).toMatchObject({ scope: "b", scopeManual: false });
+    expect(effectiveResourceScope(getConnections(), auto.scope, auto.scopeManual)).toBe("a");
+    const autoConns = resourceScopeConns(getConnections(), auto.scope, auto.scopeManual);
+    expect(autoConns.map((c) => c.key)).toEqual(["a"]);
+    expect(bannerDevice(list, autoConns)).toBe("a");
+    expect(renderToStaticMarkup(createElement(DeviceBanner, { route: list }))).toBe("");
+    const { sources } = await mount(WIKI, autoConns);
+    expect(mergeSources(sources(), (l) => l, (d) => d.path).map((d) => d.refKey)).toEqual(["a:faq.md"]);
+
+    // 用户手动切到离线 B 时保留手动范围并提示离线
+    setScope("b");
+    const manual = getConvState();
+    expect(manual).toMatchObject({ scope: "b", scopeManual: true });
+    expect(effectiveResourceScope(getConnections(), manual.scope, manual.scopeManual)).toBe("b");
+    const manualConns = resourceScopeConns(getConnections(), manual.scope, manual.scopeManual);
+    expect(manualConns.map((c) => c.key)).toEqual(["b"]);
+    expect(bannerDevice(list, manualConns)).toBe("b");
+    expect(renderToStaticMarkup(createElement(DeviceBanner, { route: list }))).toContain("离线");
+  });
+  it("merges same-named online workspaces on auto fallback without mixing different companies", async () => {
+    device("local", "乙");
+    device("a", "甲");
+    device("d", "甲");
+    await h.boot();
+    h.devices.get("local")!.down = true;
+    await retryDevice("local");
+    expect(effectiveResourceScope(getConnections(), "local", false)).toBe("all");
+    conn("d").workspace.applyWorkspace(workspaceOf("丙"));
+    expect(effectiveResourceScope(getConnections(), "local", false)).toBe("a");
+  });
+  it("calls all hooks unconditionally in DeviceBanner when enabling a second device", async () => {
+    device("local", "甲");
+    device("b", "乙");
+    await h.boot();
+    setDeviceEnabled("b", false);
+    expect(getConnections().filter((c) => c.enabled)).toHaveLength(1);
+    syncStoreCalls = 0;
+    expect(() => renderToStaticMarkup(createElement(DeviceBanner, { route: route("#/wiki") }))).not.toThrow();
+    const callsWithOne = syncStoreCalls;
+    setDeviceEnabled("b", true);
+    await settle(100);
+    expect(getConnections().filter((c) => c.enabled)).toHaveLength(2);
+    syncStoreCalls = 0;
+    expect(() => renderToStaticMarkup(createElement(DeviceBanner, { route: route("#/wiki") }))).not.toThrow();
+    const callsWithTwo = syncStoreCalls;
+    expect(callsWithOne).toBeGreaterThan(0);
+    expect(callsWithTwo).toBe(callsWithOne);
+    const match = appSource.match(/export function DeviceBanner\([\s\S]*?\n\}/);
+    expect(match).not.toBeNull();
+    const beforeReturn = match![0].split(/\n  if \(/)[0];
+    const afterReturn = match![0].slice(beforeReturn.length);
+    // 所有 Hook 调用都在首次条件分支前且不位于短路/三元表达式右侧
+    for (const line of beforeReturn.split("\n")) {
+      if (/\buse[A-Z]\w*\(/.test(line)) expect(line).not.toMatch(/(&&|\|\||\?).*\buse[A-Z]\w*\(/);
+    }
+    expect(afterReturn).not.toMatch(/\buse[A-Z]\w*\(/);
+  });
 });
 
 describe("lists", () => {
@@ -346,6 +456,17 @@ describe("lists", () => {
     expect(keepSelected("b:1", [a], a)).toBe(a);
     expect(keepSelected("b:1", [], undefined)).toBeUndefined();
   });
+  it("locks the edited item and device when a reconnecting device changes the list, then releases after save or leave", () => {
+    const a1 = { device: "a", id: "s1", refKey: "a:s1" };
+    const b1 = { device: "b", id: "s9", refKey: "b:s9" };
+    const initial = resolveListSelection(undefined, false, [a1], a1, (r) => r.id);
+    expect(initial).toEqual(a1);
+    // 编辑期间 B 重连导致列表切到 B 或暂时为空：保持锁定 A:s1，不卸载编辑器
+    expect(resolveListSelection(initial, true, [b1], b1, (r) => r.id)).toEqual(a1);
+    expect(resolveListSelection(initial, true, [] as (typeof a1)[], undefined, (r) => r.id)).toEqual(a1);
+    // 保存或确认退出解除锁定后，正常切到新列表默认项
+    expect(resolveListSelection(initial, false, [b1], b1, (r) => r.id)).toEqual(b1);
+  });
 });
 
 describe("resource pages", () => {
@@ -356,6 +477,12 @@ describe("resource pages", () => {
       expect(text, path).not.toContain("DeviceScopeSelect");
       for (const part of ["useDeviceResources(", "useScopedConns(", "<DeviceContext.Provider value=", "<SourceBadge ", ".refKey}"]) expect(text, path).toContain(part);
     }
-    for (const [path, text] of Object.entries(pages)) if (!path.includes("Jobs")) expect(text, path).toContain("useWriteTarget(");
+    for (const [path, text] of Object.entries(pages)) {
+      if (!path.includes("Jobs")) {
+        for (const part of ["useWriteTarget(", "routeWriteScope(", "resolveListSelection(", "useLeaveGuard(", "useResourceScope(", "key={routeDevice}"]) {
+          expect(text, path).toContain(part);
+        }
+      }
+    }
   });
 });

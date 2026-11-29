@@ -3,10 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { ArrowDown, ArrowUp, BookOpen, ChevronLeft, ChevronRight, Copy, Network, Pencil, Plus, Search, Tags, Trash2, Undo2, X } from "lucide-react";
 import {
   adaptLegacyDoc, adaptLegacyWiki, ApiError, carryCategory, createTargetState, DeviceContext, errCode, errText, fmtSize, groupByCategory, isUnconfirmed,
-  keepSelected, legacyWikiCategories, makeRef, mergeCategories, mergeSources, platform, refKey, requestIds, supports, useConnections, useConvStore, useDeviceKey,
-  useDeviceResources, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
-  type DeviceConn, type DeviceKey, type ResourceSource, type ResourceSpec, type Sourced, type WikiCategoriesPayload, type WikiCategory, type WikiDoc,
-  type WikiEntry, type WikiHit, type WriteTarget,
+  legacyWikiCategories, makeRef, mergeCategories, mergeSources, platform, refKey, requestIds, resolveListSelection, routeWriteScope, supports, useConnections,
+  useDeviceConn, useDeviceKey, useDeviceResources, useResourceScope, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
+  type DeviceConn, type DeviceKey, type HeldSelection, type ResourceSource, type ResourceSpec, type Sourced, type WikiCategoriesPayload, type WikiCategory,
+  type WikiDoc, type WikiEntry, type WikiHit, type WriteTarget,
 } from "../core";
 import {
   cx, Empty, go, guardLeave, href, Markdown, Modal, NoWriteTarget, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useDebounced,
@@ -55,7 +55,7 @@ const isOutdated = (conn: DeviceConn) => supports(conn, "wiki_write_v1") === fal
 export default function Wiki({ routeId }: { routeId?: string }) {
   const routeDevice = useDeviceKey();
   const connections = useConnections();
-  const scope = useConvStore((s) => s.scope);
+  const scope = useResourceScope();
   const create = createTargetState(connections, scope, routeDevice, canWriteWiki);
   const conns = useScopedConns();
   const { sources, reload, update } = useDeviceResources(conns, LIBRARY);
@@ -67,6 +67,7 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     [search.sources],
   );
   const [managing, setManaging] = useState(false);
+  const [editing, setEditing] = useState(false);
   const md = useMedia("(min-width: 768px)");
 
   // 启用岗位模块的设备，岗位文档在岗位页查看
@@ -81,16 +82,17 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     [entries, sources],
   );
 
-  // 地址指定的文档按地址里的设备打开；没有指定时，电脑恢复上次阅读的文档，手机先看目录
-  const fallback = useRef<string>();
-  const restored = routeId || !md ? undefined : keepSelected(
-    fallback.current, entries,
+  // 地址指定的文档按地址里的设备打开；没有指定时，电脑恢复上次阅读的文档，编辑期间锁定原设备和文档
+  const held = useRef<HeldSelection>();
+  const restored = routeId || !md ? undefined : resolveListSelection(
+    held.current, editing, entries,
     [...lastRead].reverse().flatMap(([identity, path]) => entries.find((e) => e.conn.identityKey === identity && e.path === path) ?? [])[0],
+    (e) => e.path,
   );
-  if (restored) fallback.current = restored.refKey;
-  else if (routeId && routeId !== NEW_DOC) fallback.current = refKey(makeRef(routeDevice, routeId));
+  if (restored) held.current = restored;
+  else if (routeId && routeId !== NEW_DOC) held.current = { device: routeDevice, id: routeId, refKey: refKey(makeRef(routeDevice, routeId)) };
   const device = routeId ? routeDevice : restored?.device ?? routeDevice;
-  const current = routeId ?? restored?.path;
+  const current = routeId ?? restored?.id;
   const conn = connections.find((c) => c.key === device);
   const identity = conn?.identityKey ?? device;
   useEffect(() => {
@@ -132,6 +134,7 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                   {hits.map((h) => (
                     <li key={h.refKey}>
                       <a href={href("wiki", h.path, h.device)} aria-current={isCurrent(h) ? "page" : undefined}
+                        onClick={(e) => { if (isCurrent(h) && editing) e.preventDefault(); }}
                         className={cx("block w-full rounded-lg px-3 py-2.5 text-left transition-colors", isCurrent(h) ? "bg-select" : "hover:bg-hover")}>
                         <span className="line-clamp-2 text-[13px] font-medium leading-5">{h.title}</span>
                         <span className="mt-1 line-clamp-2 text-[12px] leading-4 text-muted">{h.snippet}</span>
@@ -146,19 +149,19 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                 ? <SourceEmpty sources={sources} icon={<BookOpen className="h-6 w-6" />} title="还没有文档">
                   {create.canCreate && <a className="btn-outline mt-1" href={newHref}>新建文档</a>}
                 </SourceEmpty>
-                : groups.map((g) => <CategoryGroup key={g.name} name={g.name || UNSORTED} docs={g.docs} isCurrent={isCurrent} flat={groups.length === 1 && !g.name} />)}
+                : groups.map((g) => <CategoryGroup key={g.name} name={g.name || UNSORTED} docs={g.docs} isCurrent={isCurrent} locked={editing} flat={groups.length === 1 && !g.name} />)}
             </>}
           </div>
         </aside>
       )}
       {(md || routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
-          {current === NEW_DOC ? <NewDoc conns={conns} categoriesOf={(target) => libraryOf(target)?.categories.items ?? NO_CATEGORIES}
+          {current === NEW_DOC ? <NewDoc key={routeDevice} conns={conns} categoriesOf={(target) => libraryOf(target)?.categories.items ?? NO_CATEGORIES}
             onCancel={() => go("wiki", undefined, routeDevice)} onSaved={(target, doc) => { void reload(target); go("wiki", doc.path, target.key); }} />
             : !conn || !current ? <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />
             : <DeviceContext.Provider value={device}>
               <DocPane key={`${identity}:${current}`} conn={conn} path={current} categories={libraryOf(device)?.categories.items ?? NO_CATEGORIES}
-                canWrite={canWriteWiki(conn)} onBack={back} onChanged={() => void reload(conn)} />
+                canWrite={canWriteWiki(conn)} onEditingChange={setEditing} onBack={back} onChanged={() => void reload(conn)} />
             </DeviceContext.Provider>}
         </div>
       )}
@@ -169,8 +172,8 @@ export default function Wiki({ routeId }: { routeId?: string }) {
   );
 }
 
-function CategoryGroup({ name, docs, isCurrent, flat }: {
-  name: string; docs: Sourced<WikiEntry>[]; isCurrent: (doc: Sourced<WikiEntry>) => boolean; flat: boolean;
+function CategoryGroup({ name, docs, isCurrent, locked, flat }: {
+  name: string; docs: Sourced<WikiEntry>[]; isCurrent: (doc: Sourced<WikiEntry>) => boolean; locked?: boolean; flat: boolean;
 }) {
   const [open, setOpen] = useState(true);
   const active = docs.some(isCurrent);
@@ -184,6 +187,7 @@ function CategoryGroup({ name, docs, isCurrent, flat }: {
     </button>}
     {(open || flat) && docs.map((d) => (
       <a key={d.refKey} href={href("wiki", d.path, d.device)} aria-current={isCurrent(d) ? "page" : undefined}
+        onClick={(e) => { if (isCurrent(d) && locked) e.preventDefault(); }}
         className={cx("block w-full rounded-lg py-2.5 pr-3 text-left text-[13px] leading-5 text-fg transition-colors [@media(pointer:coarse)]:min-h-11",
           flat ? "pl-3" : "pl-[26px]", isCurrent(d) ? "bg-select font-medium" : "hover:bg-hover")}>
         <span className="line-clamp-2">{d.title}</span>
@@ -197,8 +201,8 @@ function CategoryGroup({ name, docs, isCurrent, flat }: {
 
 const META_HIDDEN = new Set(["id", "title", "category", "updated", "agent_access"]);
 
-function DocPane({ conn, path, categories, canWrite, onBack, onChanged }: {
-  conn: DeviceConn; path: string; categories: WikiCategory[]; canWrite: boolean; onBack?: () => void; onChanged: () => void;
+function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, onChanged }: {
+  conn: DeviceConn; path: string; categories: WikiCategory[]; canWrite: boolean; onEditingChange?: (editing: boolean) => void; onBack?: () => void; onChanged: () => void;
 }) {
   const [doc, setDoc] = useState<WikiDoc | null>(null);
   const [gone, setGone] = useState(false);
@@ -206,6 +210,8 @@ function DocPane({ conn, path, categories, canWrite, onBack, onChanged }: {
   const [editing, setEditing] = useState(() => drafts.has(draftKey(conn, path)));
   const [removing, setRemoving] = useState(false);
   const [tick, setTick] = useState(0);
+  useEffect(() => { onEditingChange?.(editing); }, [editing, onEditingChange]);
+  useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
   const reload = useCallback(() => setTick((n) => n + 1), []);
   const generation = conn.generation, online = conn.status.phase === "online";
   useEffect(() => {
@@ -332,9 +338,14 @@ const fromDoc = (base: WikiDoc | null): Draft => ({
 function NewDoc({ conns, categoriesOf, onCancel, onSaved }: {
   conns: readonly DeviceConn[]; categoriesOf: (device: DeviceKey) => WikiCategory[]; onCancel: () => void; onSaved: (conn: DeviceConn, doc: WikiDoc) => void;
 }) {
-  const target = useWriteTarget(useDeviceKey(), canWriteWiki);
+  const routeDevice = useDeviceKey();
+  const routeConn = useDeviceConn(routeDevice);
+  const scope = routeWriteScope(useResourceScope(), routeDevice);
+  const target = useWriteTarget(routeDevice, canWriteWiki, scope);
   const conn = target?.conn;
-  if (!target || !conn) return <NoWriteTarget conns={conns} label="文档" outdated={isOutdated} onBack={onCancel} />;
+  const waiting = !!routeConn?.enabled && routeConn.status.phase === "connecting" && !routeConn.info;
+  const targetConns = scope === "all" ? conns : routeConn ? [routeConn] : [];
+  if (!target || !conn) return <NoWriteTarget conns={targetConns} label="文档" outdated={isOutdated} waiting={waiting} onBack={onCancel} />;
   return <DeviceContext.Provider value={conn.key}>
     <DocEditor conn={conn} base={null} target={target} locked={!target.canWrite} categories={categoriesOf(conn.key)}
       onCancel={onCancel} onSaved={(doc) => onSaved(conn, doc)} />
@@ -490,14 +501,18 @@ function CategoryDialog({ preferred, sources, onRetry, onClose, onSaved }: {
   preferred: DeviceKey; sources: readonly ResourceSource<Library>[]; onRetry: (conn: DeviceConn) => void; onClose: () => void;
   onSaved: (conn: DeviceConn, payload: WikiCategoriesPayload) => void;
 }) {
-  const target = useWriteTarget(preferred, canWriteWiki);
+  const scope = useResourceScope();
+  const target = useWriteTarget(preferred, canWriteWiki, scope);
   const conn = target?.conn;
   const source = sources.find((s) => s.conn === conn);
+  const cached = useRef<{ identity: string; data: Library } | null>(null);
+  if (conn && source?.data) cached.current = { identity: conn.identityKey, data: source.data };
+  const library = source?.data ?? (conn && cached.current?.identity === conn.identityKey ? cached.current.data : null);
   const picker = (disabled: boolean) => target && <>
     <WriteTargetField target={target} onChange={target.pick} disabled={disabled} />
     {!target.showTarget && <SourceBadge conn={conn} className="max-w-full" />}
   </>;
-  if (target && conn && source?.data) return <CategoryManager key={conn.identityKey} conn={conn} library={source.data} locked={!target.canWrite}
+  if (target && conn && library) return <CategoryManager key={conn.identityKey} conn={conn} library={library} locked={!target.canWrite}
     picker={picker} onClose={onClose} onSaved={(payload) => onSaved(conn, payload)} />;
   return <Modal open onClose={onClose} title="管理分类" width={480}>
     <div className="space-y-3">

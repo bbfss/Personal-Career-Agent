@@ -292,6 +292,8 @@ export function resolveWriteTarget(
 
 /** 打开表单时记下的范围、设备和设备身份；自动范围变化或设备换了身份都不会改写目标 */
 export interface PinnedTarget { scope: Scope; device: DeviceKey; identity: string }
+/** 新建深链接的目标范围：「全部」保持跨设备，单范围先按路由设备初始化，不等 effect 里的 followDevice */
+export const routeWriteScope = (scope: Scope, routeDevice: DeviceKey): Scope => (scope === "all" ? "all" : routeDevice);
 /** 有可写设备时固定目标；preferred 首次连接还没有结果时先等它，返回 null */
 export function pinWriteTarget(connections: readonly DeviceConn[], scope: Scope, preferred: DeviceKey, writable?: Writable): PinnedTarget | null {
   const wanted = connections.find((c) => c.key === preferred);
@@ -306,9 +308,10 @@ export function resolvePinnedTarget(connections: readonly DeviceConn[], pinned: 
     : { ...state, canWrite: false, showPicker: state.showTarget && state.usable.length > 0 };
 }
 /** 新建表单的写入目标；组件挂载期间固定。没有任何可写设备时为 null */
-export function useWriteTarget(preferred: DeviceKey, writable?: Writable) {
+export function useWriteTarget(preferred: DeviceKey, writable?: Writable, scopeOverride?: Scope) {
   useWorkspaceRevision();
-  const { scope } = useMergedConvs();
+  const { scope: storeScope } = useMergedConvs();
+  const scope = scopeOverride ?? storeScope;
   const connections = useConnections();
   const [pinned, setPinned] = useState<PinnedTarget | null>(null);
   const current = pinned ?? pinWriteTarget(connections, scope, preferred, writable);
@@ -333,12 +336,6 @@ export function moduleGate(conns: readonly DeviceConn[], name: string): "ready" 
   if (views.some((v, i) => v.status === "loading" && (conns[i].status.phase === "online" || !known))) return "loading";
   if (views.some((v) => v.status === "error")) return "error";
   return known ? "disabled" : "offline";
-}
-/** 当前范围内是否有设备启用某模块 */
-export function useScopeModule(name: string): boolean {
-  useWorkspaceRevision();
-  const { scope } = useMergedConvs();
-  return useConnections().some((c) => c.enabled && (scope === "all" || c.key === scope) && workspaceView(c).modules.includes(name));
 }
 /** 「全部」范围内名称一致时用该名称 */
 export function scopeTitle(conns: DeviceConn[]): string {

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ExternalLink, Network, Plus, Search, Sparkles, X } from "lucide-react";
 import {
-  createTargetState, DeviceContext, keepSelected, mergeSources, useClient, useConnections, useConvStore, useDeviceConn, useDeviceKey, useDeviceResources,
-  useScopedConns, useWriteTarget,
-  type DeviceConn, type Plugin, type ResourceSpec, type Skill, type SkillSummary, type Sourced, type WriteTarget,
+  createTargetState, DeviceContext, makeRef, mergeSources, refKey, resolveListSelection, routeWriteScope, useClient, useConnections, useDeviceConn, useDeviceKey,
+  useDeviceResources, useResourceScope, useScopedConns, useWriteTarget,
+  type DeviceConn, type HeldSelection, type Plugin, type ResourceSpec, type Skill, type SkillSummary, type Sourced, type WriteTarget,
 } from "../core";
 import {
-  cx, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useMedia,
+  cx, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, SourceBadge, SourceEmpty, SourceErrors, Spinner, Switch, toast, useLeaveGuard,
+  useMedia,
 } from "../ui";
 import { Field, WriteTargetField } from "./Inbox";
 
@@ -46,11 +47,12 @@ function useScope() {
 
 export default function Skills({ routeId }: { routeId?: string }) {
   const routeDevice = useDeviceKey();
-  const scope = useConvStore((s) => s.scope);
+  const scope = useResourceScope();
   const create = createTargetState(useConnections(), scope, routeDevice);
   const conns = useScopedConns();
   const { sources, reload } = useDeviceResources(conns, SKILLS);
   const [q, setQ] = useState("");
+  const [editing, setEditing] = useState(false);
   const md = useMedia("(min-width: 768px)");
 
   const skills = useMemo(() => mergeSources(sources, (list) => list, (s) => s.id), [sources]);
@@ -59,12 +61,13 @@ export default function Skills({ routeId }: { routeId?: string }) {
     return skills.filter((s) => !kw || [s.name, s.id, s.description, ...s.tools].join(" ").toLowerCase().includes(kw));
   }, [skills, q]);
 
-  // 地址指定的条目按地址里的设备打开；没有指定时电脑端默认打开一项
-  const fallback = useRef<string>();
-  const first = routeId || !md ? undefined : keepSelected(fallback.current, skills, filtered[0] ?? skills[0]);
-  if (first) fallback.current = first.refKey;
-  const activeDevice = routeId ? routeDevice : first?.device ?? routeDevice;
-  const activeId = routeId ?? first?.id;
+  // 地址指定的条目按地址里的设备打开；没有指定时电脑端默认打开一项，编辑期间锁定原设备和条目
+  const held = useRef<HeldSelection>();
+  const selected = routeId || !md ? undefined : resolveListSelection(held.current, editing, skills, filtered[0] ?? skills[0], (s) => s.id);
+  if (selected) held.current = selected;
+  else if (routeId && routeId !== "new") held.current = { device: routeDevice, id: routeId, refKey: refKey(makeRef(routeDevice, routeId)) };
+  const activeDevice = routeId ? routeDevice : selected?.device ?? routeDevice;
+  const activeId = routeId ?? selected?.id;
   const showList = md || !routeId;
   const online = conns.filter((c) => c.status.phase === "online");
   const readOnly = online.length > 0 && !create.canCreate;
@@ -116,7 +119,7 @@ export default function Skills({ routeId }: { routeId?: string }) {
             ) : (
               <ul className="space-y-0.5">
                 {filtered.map((s) => (
-                  <SkillRow key={s.refKey} skill={s} active={activeId === s.id && activeDevice === s.device} />
+                  <SkillRow key={s.refKey} skill={s} active={activeId === s.id && activeDevice === s.device} locked={editing} />
                 ))}
               </ul>
             )}
@@ -126,10 +129,10 @@ export default function Skills({ routeId }: { routeId?: string }) {
       {(md || !!routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
           {activeId === "new" ? (
-            <NewSkill conns={conns} reloadList={reload} onBack={!md ? () => go("skills", undefined, routeDevice) : undefined} />
+            <NewSkill key={routeDevice} conns={conns} reloadList={reload} onBack={!md ? () => go("skills", undefined, routeDevice) : undefined} />
           ) : activeId ? (
             <DeviceContext.Provider value={activeDevice}>
-              <SkillPane id={activeId} reloadList={reload} onBack={!md ? () => go("skills", undefined, activeDevice) : undefined} />
+              <SkillPane id={activeId} reloadList={reload} onEditingChange={setEditing} onBack={!md ? () => go("skills", undefined, activeDevice) : undefined} />
             </DeviceContext.Provider>
           ) : (
             <Empty icon={<Sparkles className="h-8 w-8" />} title={create.canCreate ? "选择或新建一项技能" : "选择一项技能"}>
@@ -147,12 +150,13 @@ export default function Skills({ routeId }: { routeId?: string }) {
   );
 }
 
-function SkillRow({ skill, active }: { skill: Sourced<SkillSummary>; active: boolean }) {
+function SkillRow({ skill, active, locked }: { skill: Sourced<SkillSummary>; active: boolean; locked?: boolean }) {
   return (
     <li>
       <a
         href={href("skills", skill.id, skill.device)}
         aria-current={active ? "page" : undefined}
+        onClick={(e) => { if (active && locked) e.preventDefault(); }}
         className={cx(
           "block rounded-lg px-3 py-2.5 transition-colors",
           active ? "bg-select text-fg" : "hover:bg-hover",
@@ -179,12 +183,17 @@ function SkillRow({ skill, active }: { skill: Sourced<SkillSummary>; active: boo
   );
 }
 
-interface PaneProps { reloadList: (conn: DeviceConn) => Promise<void>; onBack?: () => void }
+interface PaneProps { reloadList: (conn: DeviceConn) => Promise<void>; onEditingChange?: (editing: boolean) => void; onBack?: () => void }
 
 /** 新建：写入目标在表单打开期间固定，改选时保留已填内容 */
 function NewSkill({ conns, ...rest }: PaneProps & { conns: readonly DeviceConn[] }) {
-  const target = useWriteTarget(useDeviceKey());
-  if (!target) return <NoWriteTarget conns={conns} label="技能" onBack={rest.onBack} />;
+  const routeDevice = useDeviceKey();
+  const routeConn = useDeviceConn(routeDevice);
+  const scope = routeWriteScope(useResourceScope(), routeDevice);
+  const target = useWriteTarget(routeDevice, undefined, scope);
+  const waiting = !!routeConn?.enabled && routeConn.status.phase === "connecting" && !routeConn.info;
+  const targetConns = scope === "all" ? conns : routeConn ? [routeConn] : [];
+  if (!target) return <NoWriteTarget conns={targetConns} label="技能" waiting={waiting} onBack={rest.onBack} />;
   return <DeviceContext.Provider value={target.device}><SkillPane id="new" target={target} {...rest} /></DeviceContext.Provider>;
 }
 
@@ -196,7 +205,7 @@ function SkillPane({ id, target, ...rest }: PaneProps & { id: string; target?: W
   return <SkillEditor key={target ? "new" : `${conn?.identityKey ?? device}:${id}`} id={id} target={target} plugins={plugins} {...rest} />;
 }
 
-function SkillEditor({ id, target, plugins, reloadList, onBack }: PaneProps & { id: string; target?: WriteTarget; plugins?: Plugin[] }) {
+function SkillEditor({ id, target, plugins, reloadList, onEditingChange, onBack }: PaneProps & { id: string; target?: WriteTarget; plugins?: Plugin[] }) {
   const { device, conn, client, guard, readOnly: viewOnly } = useScope();
   const isNew = !!target;
   // 新建时只锁提交：目标中途离线仍保留已填内容，可改选后再创建
@@ -229,12 +238,9 @@ function SkillEditor({ id, target, plugins, reloadList, onBack }: PaneProps & { 
   };
 
   useEffect(load, [id, isNew, online, generation]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  const release = useLeaveGuard(dirty, () => setDraft(saved));
+  useEffect(() => { onEditingChange?.(dirty || busy); }, [dirty, busy, onEditingChange]);
+  useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
 
   const toolOwners = useMemo(() => {
     const map = new Map<string, Plugin>();
@@ -292,6 +298,7 @@ function SkillEditor({ id, target, plugins, reloadList, onBack }: PaneProps & { 
         ? await client.createSkill({ ...payload, ...(draft.id.trim() ? { id: draft.id.trim() } : {}) })
         : await client.putSkill(id, payload);
       request.current++; // 作废保存前发出的读取
+      release();
       setSaved(res);
       setDraft(res);
       await reloadList(conn);
@@ -310,6 +317,7 @@ function SkillEditor({ id, target, plugins, reloadList, onBack }: PaneProps & { 
     setBusy(true);
     try {
       await client.deleteSkill(id);
+      release();
       await reloadList(conn);
       conn.events.emit({ type: "skill", skill_id: id, deleted: true });
       go("skills", undefined, device);

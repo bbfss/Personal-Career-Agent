@@ -3,9 +3,9 @@ import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { errText } from "./api";
 import { makeRef, refKey, useConnections, type DeviceConn, type DeviceKey } from "./devices";
 import { platform } from "./platform";
-import { useConvStore } from "./store";
+import { useMergedConvs, type Scope } from "./store";
 import type { ServerEvent } from "./types";
-import { useWorkspaceRevision, workspaceTitle } from "./workspace";
+import { companyName, useWorkspaceRevision, workspaceTitle, workspaceView } from "./workspace";
 
 // ---------------------------------------------------------------- 读取
 
@@ -135,12 +135,44 @@ export function useDeviceResources<T>(conns: readonly DeviceConn[], spec: Resour
   return { sources, reload: store.reload, update: store.update };
 }
 
-/** 当前范围内已启用的设备；连接状态或工作区信息变化时更新 */
+/** 资料页有效范围：自动范围落到离线单设备（如曾缓存过会话或工作区）时优先采用在线设备，保留用户手动选择的范围 */
+export function effectiveResourceScope(connections: readonly DeviceConn[], scope: Scope, scopeManual: boolean): Scope {
+  if (scopeManual || scope === "all") return scope;
+  const enabled = connections.filter((c) => c.enabled);
+  const current = enabled.find((c) => c.key === scope);
+  if (current?.status.phase === "online") return scope;
+  const online = enabled.filter((c) => c.status.phase === "online");
+  if (!online.length) return scope;
+  if (online.length > 1) {
+    const first = companyName(online[0]);
+    if (first && online.every((c) => companyName(c) === first)) return "all";
+  }
+  return online[0].key;
+}
+
+export function resourceScopeConns(connections: readonly DeviceConn[], scope: Scope, scopeManual: boolean): DeviceConn[] {
+  const effective = effectiveResourceScope(connections, scope, scopeManual);
+  return connections.filter((c) => c.enabled && (effective === "all" || c.key === effective));
+}
+
+export function useResourceScope(): Scope {
+  const revision = useWorkspaceRevision();
+  const { scope, scopeManual } = useMergedConvs();
+  const connections = useConnections();
+  return useMemo(() => effectiveResourceScope(connections, scope, scopeManual), [connections, scope, scopeManual, revision]); // eslint-disable-line react-hooks/exhaustive-deps
+}
+
+/** 当前资料范围内已启用的设备；连接状态或工作区信息变化时更新 */
 export function useScopedConns(): DeviceConn[] {
   const revision = useWorkspaceRevision();
-  const scope = useConvStore((s) => s.scope);
+  const { scope, scopeManual } = useMergedConvs();
   const connections = useConnections();
-  return useMemo(() => connections.filter((c) => c.enabled && (scope === "all" || c.key === scope)), [connections, scope, revision]); // eslint-disable-line react-hooks/exhaustive-deps
+  return useMemo(() => resourceScopeConns(connections, scope, scopeManual), [connections, scope, scopeManual, revision]); // eslint-disable-line react-hooks/exhaustive-deps
+}
+
+/** 当前资料范围内是否有设备启用某模块 */
+export function useScopeModule(name: string): boolean {
+  return useScopedConns().some((c) => workspaceView(c).modules.includes(name));
 }
 
 // ---------------------------------------------------------------- 合并与来源
@@ -170,6 +202,20 @@ export function emptyState(sources: readonly ResourceSource<unknown>[]): "loadin
 /** 地址没有指定条目时的默认选中项：选定后保持不变，其他设备的数据晚到也不会换掉正在编辑的内容 */
 export const keepSelected = <R extends { refKey: string }>(selected: string | undefined, all: readonly R[], first: R | undefined): R | undefined =>
   all.find((r) => r.refKey === selected) ?? first;
+
+/** 汇总列表默认选中的条目；编辑中锁定原设备和条目，不因设备重连或范围变化卸载编辑器 */
+export interface HeldSelection { device: DeviceKey; id: string; refKey: string }
+export function resolveListSelection<R extends { device: DeviceKey; refKey: string }>(
+  held: HeldSelection | undefined,
+  locked: boolean,
+  all: readonly R[],
+  first: R | undefined,
+  idOf: (row: R) => string,
+): HeldSelection | undefined {
+  if (locked && held) return held;
+  const hit = keepSelected(held?.refKey, all, first);
+  return hit ? { device: hit.device, id: idOf(hit), refKey: hit.refKey } : undefined;
+}
 
 /** 同名分类跨设备归为一组（各设备的分类编号互不相通），未分类排在最后 */
 export function groupByCategory<R extends { category: string; device: DeviceKey }>(
