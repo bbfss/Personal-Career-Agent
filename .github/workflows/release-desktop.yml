@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号（例如 0.2.0，留空则读取 desktop/package.json）"
+        description: "版本号（例如 0.3.0，留空则读取根 VERSION；必须与 VERSION 及 package.json 一致）"
         required: false
         default: ""
         type: string
@@ -69,13 +69,33 @@ jobs:
             RAW_VERSION="${INPUT_VERSION#v}"
             PLATFORMS="${INPUT_PLATFORMS:-all}"
           fi
+          REPO_VERSION="$(tr -d ' \t\r\n' < VERSION)"
           if [[ -z "$RAW_VERSION" ]]; then
-            RAW_VERSION="$(node -p "require('./desktop/package.json').version")"
+            RAW_VERSION="$REPO_VERSION"
           fi
           if [[ ! "$RAW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Invalid version: $RAW_VERSION (expected semver like 0.2.0)" >&2
+            echo "Invalid version: $RAW_VERSION (expected semver like 0.3.0)" >&2
             exit 1
           fi
+          node -e '
+            const fs = require("fs");
+            const expected = process.argv[1];
+            const checks = [
+              ["VERSION", fs.readFileSync("VERSION", "utf8").trim()],
+              ["web/package.json", JSON.parse(fs.readFileSync("web/package.json", "utf8")).version],
+              ["web/package-lock.json", JSON.parse(fs.readFileSync("web/package-lock.json", "utf8")).version],
+              ["web/package-lock.json packages[\"\"]", JSON.parse(fs.readFileSync("web/package-lock.json", "utf8")).packages?.[""]?.version],
+              ["desktop/package.json", JSON.parse(fs.readFileSync("desktop/package.json", "utf8")).version],
+              ["desktop/package-lock.json", JSON.parse(fs.readFileSync("desktop/package-lock.json", "utf8")).version],
+              ["desktop/package-lock.json packages[\"\"]", JSON.parse(fs.readFileSync("desktop/package-lock.json", "utf8")).packages?.[""]?.version],
+            ];
+            const bad = checks.filter(([, actual]) => actual !== expected);
+            if (bad.length) {
+              console.error(`Version mismatch (expected ${expected}):`);
+              for (const [k, v] of bad) console.error(`  ${k}: ${v}`);
+              process.exit(1);
+            }
+          ' "$RAW_VERSION"
           echo "version=$RAW_VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$RAW_VERSION" >> "$GITHUB_OUTPUT"
 
@@ -118,18 +138,6 @@ jobs:
 
       - name: Install desktop dependencies
         run: npm --prefix desktop ci
-
-      - name: Sync desktop package version
-        env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          node -e '
-            const fs = require("fs");
-            const p = "desktop/package.json";
-            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
-            pkg.version = process.env.RELEASE_VERSION;
-            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
-          '
 
       - name: Build web & Electron main process
         run: npm --prefix desktop run build

@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -59,6 +62,53 @@ function publicManifest(): Plugin {
   };
 }
 
+/** 不加可选锁：构建时不与正在进行的 Git 操作争用 index.lock */
+function git(...args: string[]): string | null {
+  try {
+    return execFileSync("git", ["--no-optional-locks", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return null; // 源码包里没有 .git
+  }
+}
+function appVersion(): string {
+  const version = existsSync("../VERSION") ? readFileSync("../VERSION", "utf8").trim() : "";
+  return version || (JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version;
+}
+
+/**
+ * 构建身份：版本 + 提交 + 打包内容摘要，写入 assets/build.json 供旧页面发现新版本。
+ * 摘要取自打包前的模块内容，并在 Rollup 计算文件名哈希之前写进代码：构建标识变化时入口文件名一定跟着变，
+ * 不会被 immutable 缓存的旧入口卡住。build.json 不进 public-manifest.json，Worker 仍要求会话并返回 private, no-store。
+ */
+const BUILD_ID_SLOT = "__PCA_BUILD_ID_SLOT__";
+function buildIdentity(version: string, envCommit = ""): Plugin {
+  const commit = /^[0-9a-f]{40}$/i.test(envCommit) ? envCommit : git("rev-parse", "HEAD");
+  const dirty = envCommit ? false : !!git("status", "--porcelain");
+  let buildId = "";
+  return {
+    name: "pca-build-identity",
+    apply: "build",
+    buildEnd(error) {
+      if (error) return;
+      const root = git("rev-parse", "--show-toplevel") ?? "";
+      const hash = createHash("sha256").update(JSON.stringify([version, commit, dirty]));
+      for (const id of [...this.getModuleIds()].sort()) {
+        const file = id.split("?")[0];
+        hash.update("\0" + id.replace(root, "") + "\0").update(this.getModuleInfo(id)?.code ?? "");
+        // 样式、图片等资源经插件转换后不留在模块代码里，直接取源文件
+        if (!/\.[cm]?[jt]sx?$/.test(file) && existsSync(file)) hash.update(readFileSync(file));
+      }
+      buildId = [version, hash.digest("hex").slice(0, 16)].join("-");
+    },
+    renderChunk(code) {
+      return code.includes(BUILD_ID_SLOT) ? { code: code.replaceAll(BUILD_ID_SLOT, buildId), map: null } : null;
+    },
+    generateBundle() {
+      this.emitFile({ type: "asset", fileName: "assets/build.json", source: JSON.stringify({ buildId, version, commit, dirty }) + "\n" });
+    },
+  };
+}
+
 /**
  * 托管构建剔除开发进度页：代码里的懒加载分支虽在编译期被摇树，但 Progress.tsx 的截图 glob 在加载阶段就会产出资源，
  * 因此在解析阶段把它换成空模块；万一仍有模块引用 docs/screenshots，直接让构建失败。
@@ -82,11 +132,17 @@ function hostedStrip(): Plugin {
   };
 }
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ mode, command }) => {
   // VITE_PCA_HOSTED=1：云端托管构建，输出到 dist-hosted；默认构建供本地桌面端使用
   const hosted = loadEnv(mode, ".", "VITE_").VITE_PCA_HOSTED === "1";
+  const envCommit = (loadEnv(mode, ".", "PCA_").PCA_BUILD_COMMIT || "").trim();
+  const version = appVersion();
   return {
-    plugins: [...(hosted ? [hostedStrip()] : []), react(), publicManifest()],
+    plugins: [...(hosted ? [hostedStrip()] : []), react(), buildIdentity(version, envCommit), publicManifest()],
+    define: {
+      __PCA_BUILD_ID__: JSON.stringify(command === "build" ? BUILD_ID_SLOT : ""),
+      __PCA_APP_VERSION__: JSON.stringify(version),
+    },
     base: "./", // 相对路径：同源托管、file:// 与 Tauri 自定义协议都能加载
     server: {
       // 开发进度页直接引用仓库根目录的产品截图

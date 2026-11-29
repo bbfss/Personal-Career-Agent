@@ -9,8 +9,10 @@ data/console.db*
 data/secrets.json*
 data/channel_sessions/
 .venv/
+.venv.*/
 web/node_modules/
 web/dist/
+web/dist.*/
 
 # 本机代码索引
 .codegraph/
