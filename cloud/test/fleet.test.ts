@@ -389,18 +389,39 @@ it('checks candidate signatures and atomically denies the third rejected proof',
   ).toBe(200)
   const key = await vectorSigningKey(vectors.identities.initiator.ed25519_seed_hex)
   const tag = crypto.getRandomValues(new Uint8Array(32))
-  const sig = base64(
-    new Uint8Array(
-      await crypto.subtle.sign('Ed25519', key, Uint8Array.from([...utf8('pca-enroll-pin6-sig-v1:'), ...tag])),
-    ),
-  )
-  const response = { pin_tag: base64(tag), sig }
-  expect((await f.call(path + '/respond', { ...response, pin_tag: 'xx' })).status).toBe(400)
-  expect((await f.call(path + '/respond', { ...response, sig: base64(new Uint8Array(64)) })).status).toBe(403)
+  const signPin = async (attempt: number) =>
+    base64(
+      new Uint8Array(
+        await crypto.subtle.sign(
+          'Ed25519',
+          key,
+          Uint8Array.from([
+            ...utf8('pca-enroll-pin6-sig-v1:'),
+            ...utf8(id),
+            58,
+            ...decode(nonce),
+            58,
+            ...utf8(String(attempt)),
+            58,
+            ...tag,
+          ]),
+        ),
+      ),
+    )
+  const sig1 = await signPin(1)
+  expect((await f.call(path + '/respond', { pin_tag: 'xx', attempt: 1, sig: sig1 })).status).toBe(400)
+  expect((await f.call(path + '/respond', { pin_tag: base64(tag), attempt: 1, sig: base64(new Uint8Array(64)) })).status).toBe(403)
   for (let attempt = 1; attempt <= 3; attempt++) {
+    const sig = await signPin(attempt)
+    const response = { pin_tag: base64(tag), attempt, sig }
+    if (attempt === 2) {
+      // Replaying attempt 1's payload or reusing attempt 1's signature on attempt 2 MUST fail
+      expect((await f.call(path + '/respond', { pin_tag: base64(tag), attempt: 1, sig: sig1 })).status).toBe(409)
+      expect((await f.call(path + '/respond', { pin_tag: base64(tag), attempt: 2, sig: sig1 })).status).toBe(403)
+    }
     expect(await (await f.call(path + '/respond', response)).json()).toEqual({ ok: true, attempt })
     expect(await (await f.call('fleet/requests')).json()).toMatchObject({
-      requests: [{ response_proof: { ...response, attempt }, verify_attempts: attempt, supports_pin6: true, challenge_mode: 'pin6' }],
+      requests: [{ response_proof: { pin_tag: base64(tag), sig, attempt }, verify_attempts: attempt, supports_pin6: true, challenge_mode: 'pin6' }],
     })
     // Concurrent / second submission before rejection must be rejected (409 while pending, 429 on 3rd)
     expect((await f.call(path + '/respond', response)).status).toBe(attempt === 3 ? 429 : 409)
@@ -740,11 +761,20 @@ it('requires operate-member Ed25519 signature on challenge, reject-pin, and deny
       await crypto.subtle.sign(
         'Ed25519',
         outsider.privateKey,
-        Uint8Array.from([...utf8('pca-enroll-pin6-sig-v1:'), ...tag]),
+        Uint8Array.from([
+          ...utf8('pca-enroll-pin6-sig-v1:'),
+          ...utf8(id),
+          58,
+          ...decode(nonce),
+          58,
+          ...utf8('1'),
+          58,
+          ...tag,
+        ]),
       ),
     ),
   )
-  expect((await f.call(path + '/respond', { pin_tag: base64(tag), sig: respSig })).status).toBe(200)
+  expect((await f.call(path + '/respond', { pin_tag: base64(tag), attempt: 1, sig: respSig })).status).toBe(200)
   // Spoofed reject-pin with approver's public key but outsider/ro signature -> 403
   expect(
     (
@@ -825,4 +855,170 @@ it('sends auto-enroll alerts only to currently linked verified emails across lin
   expect((await f.call(`fleet/requests/${id}/resolve`, { status: 'approved', fleet_entry: addEntry })).status).toBe(200)
   await vi.waitFor(() => expect(mailer.alerts).toHaveLength(1))
   expect(mailer.alerts[0].email).toBe('new@example.org')
+})
+
+it('does not revoke on 409 remove conflict, ignores forged remove device_id, blocks post-remove claim, and blocks pre-upgrade unbound auto-rejoin', async () => {
+  const f = await fixture()
+  await f.call('fleet/log', v.genesis_entry)
+  const approverKey = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
+  const initKey = await vectorSigningKey(vectors.identities.initiator.ed25519_seed_hex)
+  const signKey = async (k: CryptoKey, msg: string) =>
+    base64(new Uint8Array(await crypto.subtle.sign('Ed25519', k, utf8(msg))))
+  const signEntry = async (body: object) => ({
+    ...body,
+    sig: await signKey(approverKey, 'pca-fleet-v1:' + jcsDumps(body)),
+  })
+
+  // Create a dedicated app with unauthenticated fresh VPS join + second innocent device session
+  const key2 = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const jwk2 = await crypto.subtle.exportKey('jwk', key2.privateKey)
+  const env2 = { JWT_PRIVATE_JWK: JSON.stringify(jwk2) } as Bindings
+  const app2 = createControlPlaneApp({ db: f.db, now: () => f.now })
+  const ownerTok = await sign(jwk2, account, 'sid', f.now)
+  await f.db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,device_id,endpoint_fp,reauth_at,expires_at,created_at,last_used_at) VALUES('sid-innocent',?,'h-inn','desktop','Innocent','innocent-dev','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',?,?,?,?)",
+    account,
+    f.now,
+    f.now + 3600,
+    f.now,
+    f.now,
+  )
+  const innocentTok = await sign(jwk2, account, 'sid-innocent', f.now)
+  const req2 = (p: string, b?: unknown, tok?: string) =>
+    app2.request(
+      issuer + p,
+      {
+        method: b === undefined ? 'GET' : 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(tok ? { Authorization: 'Bearer ' + tok } : {}),
+        },
+        body: b === undefined ? undefined : JSON.stringify(b),
+      },
+      env2,
+    )
+
+  // 1. Fresh VPS is approved via enroll_token, but NOT claimed yet
+  const { enroll_token } = await (
+    await req2('/api/cp/enroll-tokens', { approver_public_key: v.genesis_entry.signer }, ownerTok)
+  ).json<{ enroll_token: string }>()
+  const fresh = await (
+    await req2('/api/cp/fleet/requests', {
+      ...f.request,
+      enroll_token,
+      join_mac: base64(crypto.getRandomValues(new Uint8Array(32))),
+    })
+  ).json<{ request_id: string; poll_token: string }>()
+  const nonce = base64(new Uint8Array(16))
+  expect(
+    (
+      await req2(
+        `/api/cp/fleet/requests/${fresh.request_id}/challenge`,
+        {
+          challenge_nonce: nonce,
+          approver_public_key: v.genesis_entry.signer,
+          mode: 'qr',
+          approver_sig: await signKey(approverKey, `pca-challenge-v1:${fresh.request_id}:qr:${nonce}`),
+        },
+        ownerTok,
+      )
+    ).status,
+  ).toBe(200)
+  const addHead = await (
+    await req2(`/api/cp/fleet/requests/${fresh.request_id}/resolve`, { status: 'approved', fleet_entry: v.add_entry }, ownerTok)
+  ).json<{ head_hash: string }>()
+
+  // 2. Advance head to seq=2 (set-policy) so a stale remove at seq=2 gets 409 HEAD_CONFLICT
+  const pol = await signEntry({
+    v: 1,
+    account_id: account,
+    seq: 2,
+    prev_hash: addHead.head_hash,
+    op: 'set-policy',
+    policy: { require_approval: false },
+    ts: f.now,
+    signer: v.genesis_entry.signer,
+  })
+  const polHead = await (await req2('/api/cp/fleet/log', pol, ownerTok)).json<{ head_hash: string }>()
+
+  // Also seed a pre-upgrade browser session (endpoint_fp IS NULL, reauth_at = f.now)
+  await f.db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,device_id,endpoint_fp,reauth_at,expires_at,created_at,last_used_at) VALUES('sid-preupgrade',?,'h-pre','web','OldBrowser',NULL,NULL,?,?,?,?)",
+    account,
+    f.now,
+    f.now + 3600,
+    f.now,
+    f.now,
+  )
+  const preUpgradeTok = await sign(jwk2, account, 'sid-preupgrade', f.now)
+
+  // Give target VPS a session too, then send a STALE remove at seq=2 -> MUST 409 and NOT revoke VPS or innocent!
+  await f.db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,device_id,endpoint_fp,reauth_at,expires_at,created_at,last_used_at) VALUES('sid-vps-pre',?,'h-vp','device','VPS',?,?,0,?,?,?)",
+    account,
+    v.add_entry.subject.device_id,
+    vectors.identities.initiator.fp_hex,
+    f.now + 3600,
+    f.now,
+    f.now,
+  )
+  const vpsPreTok = await sign(jwk2, account, 'sid-vps-pre', f.now)
+  const staleRemove = await signEntry({
+    v: 1,
+    account_id: account,
+    seq: 2,
+    prev_hash: addHead.head_hash,
+    op: 'remove',
+    subject: { ...v.add_entry.subject, device_id: 'innocent-dev' },
+    ts: f.now,
+    signer: v.genesis_entry.signer,
+  })
+  expect((await req2('/api/cp/fleet/log', staleRemove, ownerTok)).status).toBe(409)
+  expect((await req2('/api/cp/fleet/log', undefined, vpsPreTok)).status).toBe(200)
+  expect((await req2('/api/cp/fleet/log', undefined, innocentTok)).status).toBe(200)
+
+  // 3. Valid remove at seq=3 with a forged subject.device_id ('innocent-dev') MUST revoke real VPS, NOT innocent!
+  const realRemove = await signEntry({
+    v: 1,
+    account_id: account,
+    seq: 3,
+    prev_hash: polHead.head_hash,
+    op: 'remove',
+    subject: { ...v.add_entry.subject, device_id: 'innocent-dev' },
+    ts: f.now,
+    signer: v.genesis_entry.signer,
+  })
+  const remHead = await (await req2('/api/cp/fleet/log', realRemove, ownerTok)).json<{ head_hash: string }>()
+  expect((await req2('/api/cp/fleet/log', undefined, vpsPreTok)).status).toBe(401)
+  expect((await req2('/api/cp/fleet/log', undefined, innocentTok)).status).toBe(200)
+
+  // 4. Unclaimed VPS tries to /claim AFTER being removed -> MUST fail 403 access_denied!
+  const claimSig = await signKey(initKey, 'pca-join-claim-v1:' + fresh.request_id)
+  const postRemoveClaim = await req2(`/api/cp/fleet/requests/${fresh.request_id}/claim`, {
+    poll_token: fresh.poll_token,
+    sig: claimSig,
+  })
+  expect(postRemoveClaim.status).toBe(403)
+
+  // 5. Pre-upgrade browser session (endpoint_fp IS NULL, reauth_at <= remove created_at) gets auto_eligible: false!
+  const freshKey = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const freshPub = base64(new Uint8Array(await crypto.subtle.exportKey('raw', freshKey.publicKey)))
+  const preReq = await (
+    await req2(
+      '/api/cp/fleet/requests',
+      {
+        public_key: freshPub,
+        kind: 'client',
+        name: 'PreUpgradeTab',
+        platform: 'web',
+        head_seq: 3,
+        head_hash: remHead.head_hash,
+      },
+      preUpgradeTok,
+    )
+  ).json<{ id: string }>()
+  const listAfter = await (await req2('/api/cp/fleet/requests', undefined, ownerTok)).json<{
+    requests: { id: string; auto_eligible: boolean }[]
+  }>()
+  expect(listAfter.requests.find((r) => r.id === preReq.id)?.auto_eligible).toBe(false)
 })

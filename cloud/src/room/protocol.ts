@@ -10,6 +10,7 @@ export interface Endpoint {
 
 export interface RoomIdentity extends Endpoint {
   account_id: string;
+  key_fp?: string;
 }
 
 export interface FleetNotice {
@@ -57,6 +58,7 @@ export function decodeEnvelope(bytes: Uint8Array) {
 
 export function validateIdentity(id: RoomIdentity) {
   if (!id || typeof id.account_id !== "string" || !id.account_id || !isFingerprint(id.fp)
+      || (id.key_fp !== undefined && !isFingerprint(id.key_fp))
       || !["client", "device"].includes(id.kind)
       || !(id.device_id === null || typeof id.device_id === "string")
       || !Array.isArray(id.route_hints) || !id.route_hints.every(h =>

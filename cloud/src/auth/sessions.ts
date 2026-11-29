@@ -44,6 +44,30 @@ export async function session(c: Ctx, recent = false): Promise<Session> {
   if (recent && row.reauth_at + 300 <= now) fail('REAUTH_REQUIRED', 403)
   return row
 }
+function syncContactEmailQuery(
+  accountId: string,
+  now: number,
+  overwrite: boolean,
+  onlyIfChanged = false,
+): import('../db').Query {
+  return [
+    `UPDATE accounts
+     SET contact_email=(
+       SELECT i.email FROM identities i
+       WHERE i.account_id=accounts.id
+         AND i.email IS NOT NULL
+         AND i.email_verified_at IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM accounts other WHERE other.contact_email=i.email AND other.id!=accounts.id)
+       ORDER BY (i.provider='email') DESC, i.created_at ASC
+       LIMIT 1
+     ), updated_at=?
+     WHERE id=?` +
+      (overwrite ? '' : ' AND contact_email IS NULL') +
+      (onlyIfChanged ? ' AND changes()=1' : ''),
+    now,
+    accountId,
+  ]
+}
 export async function identityAccount(
   c: Ctx,
   i: Identity,
@@ -64,12 +88,25 @@ export async function identityAccount(
       )
     )[0]?.account_id
   const id = await lookup()
+  const email = i.email?.trim().toLowerCase() ?? null
   if (id) {
     if (link && link !== id) fail('IDENTITY_IN_USE', 409)
+    if (i.provider === 'google') {
+      await db.batch([
+        [
+          'UPDATE identities SET email=?,email_verified_at=? WHERE provider=? AND namespace=? AND subject=?',
+          email,
+          email ? now : null,
+          i.provider,
+          i.namespace,
+          i.subject,
+        ],
+        syncContactEmailQuery(id, now, true),
+      ])
+    }
     return id
   }
-  const account = link ?? crypto.randomUUID(),
-    email = i.email?.trim().toLowerCase() ?? null
+  const account = link ?? crypto.randomUUID()
   try {
     await db.batch([
       ...(!link
@@ -96,6 +133,7 @@ export async function identityAccount(
         email ? now : null,
         now,
       ],
+      ...(link && email ? [syncContactEmailQuery(account, now, false)] : []),
     ])
   } catch (e) {
     const existing = await lookup()
@@ -105,35 +143,7 @@ export async function identityAccount(
       fail('EMAIL_EXISTS_USE_EXISTING_LOGIN', 409)
     throw e
   }
-  if (link && email) await syncContactEmail(db, account, now, false)
   return account
-}
-async function syncContactEmail(
-  db: import('../db').Db,
-  accountId: string,
-  now: number,
-  overwrite: boolean,
-) {
-  const [next] = await db.rows<{ email: string }>(
-    "SELECT email FROM identities WHERE account_id=? AND email IS NOT NULL AND email_verified_at IS NOT NULL ORDER BY (provider='email') DESC, created_at ASC LIMIT 1",
-    accountId,
-  )
-  const target = next?.email ?? null
-  try {
-    await db.run(
-      overwrite
-        ? 'UPDATE accounts SET contact_email=?,updated_at=? WHERE id=?'
-        : 'UPDATE accounts SET contact_email=?,updated_at=? WHERE id=? AND contact_email IS NULL',
-      target,
-      now,
-      accountId,
-    )
-  } catch {
-    // Another account already claims that contact_email; keep contact_email nullable rather than failing unlink/link.
-    if (overwrite) {
-      await db.run('UPDATE accounts SET contact_email=NULL,updated_at=? WHERE id=?', now, accountId)
-    }
-  }
 }
 export const accountFor = async (c: Ctx, id: string) =>
   (
@@ -197,22 +207,24 @@ export function sessions(app: App) {
   app.delete('/api/auth/identities/:id', async (c) => {
     const { account_id } = await session(c, true),
       db = c.get('db'),
-      id = c.req.param('id')
-    if (
-      !(await db.run(
+      id = c.req.param('id'),
+      now = c.get('now')
+    const [deleted] = await db.batch([
+      [
         'DELETE FROM identities WHERE id=? AND account_id=? AND (SELECT count(*) FROM identities WHERE account_id=?)>1',
         id,
         account_id,
         account_id,
-      ))
-    ) {
+      ],
+      syncContactEmailQuery(account_id, now, true, true),
+    ])
+    if (!deleted) {
       if (
         (await db.rows('SELECT id FROM identities WHERE id=? AND account_id=?', id, account_id)).length
       )
         fail('LAST_IDENTITY', 409)
       fail('NOT_FOUND', 404)
     }
-    await syncContactEmail(db, account_id, c.get('now'), true)
     return c.json({ ok: true })
   })
   app.post('/api/auth/refresh', async (c) => {

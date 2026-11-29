@@ -224,6 +224,21 @@ class RemoteTunnelContext:
 
 
 
+def pin6_sig_message(request_id: str, challenge_nonce: bytes, attempt: int, pin_tag: bytes) -> bytes:
+    if len(challenge_nonce) != 16 or len(pin_tag) != 32 or type(attempt) is not int or not (1 <= attempt <= 3):
+        raise ValueError("Invalid PIN signature inputs")
+    return (
+        DOMAIN_ENROLL_PIN6_SIG
+        + request_id.encode("utf-8")
+        + b":"
+        + challenge_nonce
+        + b":"
+        + str(attempt).encode("ascii")
+        + b":"
+        + pin_tag
+    )
+
+
 def compute_pin6_tag(request_id: str, n_pub: bytes, a_pub: bytes, head_seq: int,
                      head_hash: str, challenge_nonce: bytes, pin: str) -> bytes:
     digest = bytes.fromhex(head_hash) if head_hash else bytes(32)

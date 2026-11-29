@@ -274,6 +274,44 @@ it('integrates T1+T2 with signed room tickets, gated fresh-VPS join_mac claim, a
   expect(t1.endpoint_fp).toMatch(/^[0-9a-f]{32}$/)
   expect(t2.endpoint_fp).toMatch(/^[0-9a-f]{32}$/)
   expect(t1.endpoint_fp).not.toBe(t2.endpoint_fp)
+
+  // Connect tab-1 to AccountRoom and keep tab-2 ticket unconsumed, then remove initiator:
+  // BOTH live tab-1 socket MUST be evicted AND unconsumed tab-2 ticket MUST be invalidated!
+  expect(
+    (
+      await app.request(
+        issuer + '/api/cp/room?ticket=' + (t1 as unknown as { ticket: string }).ticket,
+        { headers: { Upgrade: 'websocket' } },
+        env,
+      )
+    ).status,
+  ).toBe(200)
+  expect(sockets).toHaveLength(2)
+  expect(sockets[1].closed).toBe(false)
+  const { jcsDumps } = await import('../../web/src/core/cp-types')
+  const remUnsigned = {
+    v: 1,
+    account_id: account,
+    seq: 2,
+    prev_hash: v.add_hash,
+    op: 'remove',
+    subject: v.add_entry.subject,
+    ts: now,
+    signer: v.genesis_entry.signer,
+  }
+  const remSig = await signRaw(approverPriv, 'pca-fleet-v1:' + jcsDumps(remUnsigned))
+  expect((await macCall('fleet/log', { ...remUnsigned, sig: remSig })).status).toBe(200)
+  expect(sockets[1].closed).toBe(true)
+  expect(sockets[0].closed).toBe(false)
+  expect(
+    (
+      await app.request(
+        issuer + '/api/cp/room?ticket=' + (t2 as unknown as { ticket: string }).ticket,
+        { headers: { Upgrade: 'websocket' } },
+        env,
+      )
+    ).status,
+  ).toBe(401)
 })
 
 it('binds desktop OAuth linking to Bearer session without relying on browser account cookies', async () => {
@@ -493,4 +531,9 @@ it('rejects duplicate active Fleet members, expired approved claims, and applies
     .all()
     .map((r: Record<string, unknown>) => r.name)
   expect(txCols).toEqual(expect.arrayContaining(['link_session_id', 'link_token_hash']))
+  const rtCols = freshDb
+    .prepare('PRAGMA table_info(room_tickets)')
+    .all()
+    .map((r: Record<string, unknown>) => r.name)
+  expect(rtCols).toContain('key_fp')
 })

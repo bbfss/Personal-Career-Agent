@@ -135,10 +135,11 @@ export function directory(app: App) {
     await c
       .get('db')
       .run(
-        'INSERT INTO room_tickets(ticket_hash,account_id,endpoint_fp,kind,device_id,expires_at,created_at) VALUES(?,?,?,?,?,?,?)',
+        'INSERT INTO room_tickets(ticket_hash,account_id,endpoint_fp,key_fp,kind,device_id,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)',
         await hash(ticket),
         account_id,
         fp,
+        keyFp,
         epKind,
         deviceId,
         now + 30,

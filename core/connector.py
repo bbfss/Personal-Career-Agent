@@ -416,7 +416,7 @@ class Connector:
             try:
                 if ch and response:
                     if verify_pin6_response(rid, *challenge_args(self, ch), ch["pin"],
-                                            response["pin_tag"], response["sig"]):
+                                            response["pin_tag"], response["sig"], response["attempt"]):
                         await resolve_add(self, ch, ch["scopes"], ch["targets"])
                         del challenges[rid]
                     else:
@@ -1061,10 +1061,13 @@ async def respond_pin(request: Request, rid: str, body: dict):
     if (row["public_key"] != c.access.public_key or not row.get("challenge_nonce") or not any(
             m["public_key"] == approver and "operate" in m["scopes"] for m in c.fleet.members())):
         raise HTTPException(403, "No trusted enrollment challenge")
+    nonce_raw = p.b64d(row["challenge_nonce"])
+    attempt = int(row.get("verify_attempts", 0)) + 1
     tag = p.compute_pin6_tag(rid, p.b64d(row["public_key"]), p.b64d(approver), row["head_seq"],
-                             row["head_hash"], p.b64d(row["challenge_nonce"]), pin)
+                             row["head_hash"], nonce_raw, pin)
+    sig_msg = p.pin6_sig_message(rid, nonce_raw, attempt, tag)
     return await c.api("POST", f"{REQUESTS}/{quote(rid, safe='')}/respond",
-                       {"pin_tag": p.b64e(tag), "sig": p.b64e(c.access.sign_protocol(p.DOMAIN_ENROLL_PIN6_SIG + tag))})
+                       {"pin_tag": p.b64e(tag), "attempt": attempt, "sig": p.b64e(c.access.sign_protocol(sig_msg))})
 
 
 async def challenge(c, rid):
@@ -1374,21 +1377,25 @@ async def cli(c, args):
                         if not re.fullmatch(r"[0-9]{6}", pin):
                             print("Please enter 6 digits.", flush=True)
                             continue
+                        nonce_raw = p.b64d(row["challenge_nonce"])
+                        next_attempt = int(row.get("verify_attempts", 0)) + 1
                         tag = p.compute_pin6_tag(
                             rid,
                             p.b64d(c.access.public_key),
                             p.b64d(row["approver_public_key"]),
                             row["head_seq"],
                             row["head_hash"],
-                            p.b64d(row["challenge_nonce"]),
+                            nonce_raw,
                             pin,
                         )
+                        sig_msg = p.pin6_sig_message(rid, nonce_raw, next_attempt, tag)
                         res = await c.api(
                             "POST",
                             f"{REQUESTS}/{quote(rid, safe='')}/respond",
                             {
                                 "pin_tag": p.b64e(tag),
-                                "sig": p.b64e(c.access.sign_protocol(p.DOMAIN_ENROLL_PIN6_SIG + tag)),
+                                "attempt": next_attempt,
+                                "sig": p.b64e(c.access.sign_protocol(sig_msg)),
                             },
                         )
                         attempt = res["attempt"]

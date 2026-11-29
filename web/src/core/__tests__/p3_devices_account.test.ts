@@ -203,7 +203,7 @@ it("uses the desktop connector's verified status, local PKCE start and fleet app
 
 it("signs policy changes and resolves a browser challenge after verifying the requesting device", async () => {
   const { generateKey, loadIdentity, hex, sha, json, sign, b64, verify } = await import("../tunnel/crypto");
-  const { signEntry, computePin6Tag, DOMAIN_ENROLL_PIN6_SIG } = await import("../tunnel/fleet");
+  const { signEntry, computePin6Tag, pin6SigParts } = await import("../tunnel/fleet");
   const { DOMAIN_CHALLENGE, DOMAIN_DENY, DOMAIN_REJECT_PIN } = await import("../cp-types");
   const { denyEnrollRequest, issueEnrollPinChallenge, resumeEnrollPinChallenge, setRequireApproval } = await import("../account");
   const account = "policy-pin-flow",
@@ -322,7 +322,7 @@ it("signs policy changes and resolves a browser challenge after verifying the re
     );
     r.response_proof = {
       pin_tag: b64(tag),
-      sig: await sign(candidate.privateKey, DOMAIN_ENROLL_PIN6_SIG, tag),
+      sig: await sign(candidate.privateKey, ...pin6SigParts(r.id, r.challenge_nonce!, i + 1, tag)),
       attempt: i + 1,
     };
     await refreshDirectory();
@@ -366,9 +366,12 @@ it("submits only a signed PIN tag for the browser's own request and a verified a
     head_hash: head.hash,
   };
   const respond = vi.fn(async (body: unknown) => {
-    const proof = body as { pin_tag: string; sig: string };
-    expect(Object.keys(proof).sort()).toEqual(["pin_tag", "sig"]);
+    const proof = body as { pin_tag: string; sig: string; attempt: number };
+    expect(Object.keys(proof).sort()).toEqual(["attempt", "pin_tag", "sig"]);
+    expect(proof.attempt).toBe(1);
     expect(await verifyPin6Response("r", candidate.pub, owner.pub, head, nonce, "012345", proof)).toBe(true);
+    // Replaying the same signature on attempt 2 MUST fail verification
+    expect(await verifyPin6Response("r", candidate.pub, owner.pub, head, nonce, "012345", { ...proof, attempt: 2 })).toBe(false);
     return { ok: true, attempt: 1 };
   });
   installAccountMock((_method, path, data) => {

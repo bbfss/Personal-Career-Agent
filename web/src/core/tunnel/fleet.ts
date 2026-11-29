@@ -118,6 +118,11 @@ export function verifyEnrollment(
 }
 
 export const DOMAIN_ENROLL_PIN6_SIG = "pca-enroll-pin6-sig-v1:";
+export function pin6SigParts(id: string, nonce: string, attempt: number, tag: Uint8Array) {
+  if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > 3 || tag.length !== 32)
+    throw Error("Invalid PIN signature inputs");
+  return [DOMAIN_ENROLL_PIN6_SIG, id, ":", raw(nonce, 16), ":", String(attempt), ":", tag] as const;
+}
 export async function computePin6Tag(
   id: string,
   n: string,
@@ -154,11 +159,11 @@ export async function verifyPin6Response(
   head: FleetHead,
   nonce: string,
   pin: string,
-  proof: { pin_tag: string; sig: string },
+  proof: { pin_tag: string; sig: string; attempt: number },
 ) {
   try {
     const tag = raw(proof.pin_tag, 32);
-    await verify(n, proof.sig, DOMAIN_ENROLL_PIN6_SIG, tag);
+    await verify(n, proof.sig, ...pin6SigParts(id, nonce, proof.attempt, tag));
     const expected = await computePin6Tag(id, n, a, head, nonce, pin);
     if (tag.length !== expected.length) return false;
     let diff = 0;

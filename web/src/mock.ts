@@ -31,7 +31,7 @@ import {
 } from "./core";
 import type { CloudAccount, CloudDevice, CloudIdentity, CloudScope, EnrollRequest, FleetEntryBody, FleetSubject, ProviderId, RouteHint } from "./core/cp-types";
 import { b64, fingerprint, generateKey, hex, json, loadIdentity, sha, sign, unhex, type Identity } from "./core/tunnel/crypto";
-import { computePin6Tag, DOMAIN_ENROLL_PIN6_SIG, verifyPin6Response, signEntry } from "./core/tunnel/fleet";
+import { computePin6Tag, pin6SigParts, verifyPin6Response, signEntry } from "./core/tunnel/fleet";
 import vectors from "../../protocol/phase3/vectors.json";
 
 const emit = (e: ServerEvent) => getHostConn().events.emit(e);
@@ -1780,7 +1780,11 @@ async function installAccountDemo(waiting: boolean) {
     if (!r?.approver_public_key || !r.challenge_nonce || !device) return;
     const tag = await computePin6Tag(id, device.pub, r.approver_public_key, head, r.challenge_nonce, pin);
     r.verify_attempts = (r.verify_attempts ?? 0) + 1;
-    r.response_proof = {pin_tag: b64(tag), sig: await sign(device.privateKey, DOMAIN_ENROLL_PIN6_SIG, tag), attempt: r.verify_attempts};
+    r.response_proof = {
+      pin_tag: b64(tag),
+      sig: await sign(device.privateKey, ...pin6SigParts(id, r.challenge_nonce, r.verify_attempts, tag)),
+      attempt: r.verify_attempts,
+    };
     await refreshDirectory();
     await refreshDirectory();
   });
@@ -1856,7 +1860,7 @@ async function installAccountDemo(waiting: boolean) {
       if (m[2] === "respond" && waiting) {
         r.verify_attempts = (r.verify_attempts ?? 0) + 1;
         if (await verifyPin6Response(r.id, r.public_key, r.approver_public_key!, head, r.challenge_nonce!, "482916",
-            {pin_tag: b.pin_tag, sig: b.sig})) {
+            {pin_tag: b.pin_tag, sig: b.sig, attempt: b.attempt ?? r.verify_attempts})) {
           await append(v.fleet.add_entry as FleetEntryBody);
           r.status = "approved";
         } else if (r.verify_attempts === 3) {

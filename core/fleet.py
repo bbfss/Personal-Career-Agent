@@ -40,10 +40,11 @@ def verify_enroll_code(input_code, n_pub, a_pub, head_seq, head_hash, challenge_
 
 
 def verify_pin6_response(request_id, n_pub, a_pub, head_seq, head_hash, challenge_nonce,
-                         expected_pin, pin_tag_b64, sig_b64) -> bool:
+                         expected_pin, pin_tag_b64, sig_b64, attempt) -> bool:
     try:
         tag = p.b64d(pin_tag_b64)
-        Ed25519PublicKey.from_public_bytes(n_pub).verify(p.b64d(sig_b64), p.DOMAIN_ENROLL_PIN6_SIG + tag)
+        msg = p.pin6_sig_message(request_id, challenge_nonce, attempt, tag)
+        Ed25519PublicKey.from_public_bytes(n_pub).verify(p.b64d(sig_b64), msg)
         return hmac.compare_digest(tag, compute_pin6_tag(request_id, n_pub, a_pub, head_seq,
                                                          head_hash, challenge_nonce, expected_pin))
     except (InvalidSignature, ValueError, TypeError, AttributeError, OverflowError):

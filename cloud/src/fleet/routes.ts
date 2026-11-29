@@ -1,6 +1,6 @@
 import { jcsDumps, type EnrollLocation, type FleetEntryBody } from '../../../web/src/core/cp-types'
 import { hash, base64, decode, proof, proofBytes, random, utf8 } from '../jwt'
-import { binary, fail, kind, notify, required, type App, type Ctx } from '../auth/context'
+import { binary, evict, fail, kind, notify, required, type App, type Ctx } from '../auth/context'
 import { fingerprint, tabFingerprint } from '../directory/devices'
 import { issue, session } from '../auth/sessions'
 import type { Query } from '../db'
@@ -28,13 +28,15 @@ interface ActiveMember {
 async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
   const prior = await c
     .get('db')
-    .rows<{ body_jcs: string }>(
+    .rows<{ body_jcs: string; created_at: number }>(
       beforeSeq === undefined
-        ? 'SELECT body_jcs FROM fleet_entries WHERE account_id=? ORDER BY seq ASC'
-        : 'SELECT body_jcs FROM fleet_entries WHERE account_id=? AND seq<? ORDER BY seq ASC',
+        ? 'SELECT body_jcs,created_at FROM fleet_entries WHERE account_id=? ORDER BY seq ASC'
+        : 'SELECT body_jcs,created_at FROM fleet_entries WHERE account_id=? AND seq<? ORDER BY seq ASC',
       ...(beforeSeq === undefined ? [accountId] : [accountId, beforeSeq]),
     )
   const members = new Map<string, ActiveMember>()
+  const removedAt = new Map<string, number>()
+  let lastRemoveAt = -1
   let requireApproval = true
   for (const row of prior) {
     const prev = JSON.parse(row.body_jcs) as FleetEntryBody
@@ -47,9 +49,11 @@ async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
       })
     } else if (prev.op === 'remove' && prev.subject) {
       members.delete(prev.subject.public_key)
+      removedAt.set(prev.subject.public_key, row.created_at)
+      if (row.created_at > lastRemoveAt) lastRemoveAt = row.created_at
     }
   }
-  return { members, requireApproval }
+  return { members, requireApproval, removedAt, lastRemoveAt }
 }
 
 async function verifyApproverProof(
@@ -187,25 +191,44 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
       requestId,
     ])
   }
+  let removedFp: string | null = null
+  let verifiedRemovedDeviceId: string | null = null
   if (e.op === 'remove' && e.subject) {
-    if (e.subject.device_id) {
-      queries.push([
-        'UPDATE sessions SET revoked_at=? WHERE account_id=? AND device_id=? AND revoked_at IS NULL',
-        now,
-        id,
-        e.subject.device_id,
-      ])
-    }
-    const removedFp = await fingerprint(e.subject.public_key)
+    verifiedRemovedDeviceId = members.get(e.subject.public_key)?.device_id ?? null
+    removedFp = await fingerprint(e.subject.public_key)
     queries.push([
-      'UPDATE sessions SET revoked_at=? WHERE account_id=? AND endpoint_fp=? AND revoked_at IS NULL',
+      `UPDATE sessions SET revoked_at=?
+       WHERE account_id=? AND revoked_at IS NULL
+         AND (endpoint_fp=? OR (? IS NOT NULL AND device_id=?))
+         AND EXISTS(SELECT 1 FROM fleet_entries WHERE account_id=? AND seq=? AND hash=?)`,
       now,
       id,
       removedFp,
+      verifiedRemovedDeviceId,
+      verifiedRemovedDeviceId,
+      id,
+      e.seq,
+      entryHash,
+    ])
+    queries.push([
+      `UPDATE room_tickets SET consumed_at=?
+       WHERE account_id=? AND consumed_at IS NULL
+         AND (endpoint_fp=? OR key_fp=? OR (? IS NOT NULL AND device_id=?))
+         AND EXISTS(SELECT 1 FROM fleet_entries WHERE account_id=? AND seq=? AND hash=?)`,
+      now,
+      id,
+      removedFp,
+      removedFp,
+      verifiedRemovedDeviceId,
+      verifiedRemovedDeviceId,
+      id,
+      e.seq,
+      entryHash,
     ])
   }
   const [written] = await c.get('db').batch(queries)
   if (!written) return conflict(c, id)
+  if (removedFp) await evict(c, id, removedFp, verifiedRemovedDeviceId)
   const result = { head_seq: e.seq, head_hash: entryHash }
   if (requestId && !requireApproval) {
     const delivery = sendAutoAlert(c, id, requestId, now).catch((err) => {
@@ -416,7 +439,11 @@ export function fleet(app: App) {
         (!s.endpoint_fp || s.endpoint_fp === keyFp) &&
         (!s.device_id || s.device_id === (b.device_id ?? null))
       ) {
-        autoEligible = 1
+        const { removedAt, lastRemoveAt } = await activeFleetState(c, account_id)
+        const keyRemovedAt = removedAt.get(b.public_key) ?? -1
+        if (s.reauth_at > keyRemovedAt && (s.endpoint_fp !== null || s.reauth_at > lastRemoveAt)) {
+          autoEligible = 1
+        }
       }
     }
     const supportsPin6 = b.supports_pin6 === true ? 1 : 0
@@ -495,6 +522,8 @@ export function fleet(app: App) {
     if (row.status === 'denied') fail('access_denied', 403)
     if (row.status === 'pending') fail('authorization_pending')
     if (row.status !== 'approved') fail('expired_token')
+    const { members } = await activeFleetState(c, row.account_id)
+    if (!members.has(row.public_key)) fail('access_denied', 403)
     const claimed = await db.run(
       "UPDATE enroll_requests SET claimed_at=? WHERE id=? AND status='approved' AND claimed_at IS NULL AND expires_at>?",
       now,
@@ -546,15 +575,17 @@ export function fleet(app: App) {
       db = c.get('db')
     const pin_tag = binary(b.pin_tag, 32),
       sig = binary(b.sig, 64)
+    if (!Number.isSafeInteger(b.attempt) || b.attempt < 1 || b.attempt > 3) fail('INVALID_ATTEMPT')
     const where =
       "account_id=? AND id=? AND status='pending' AND expires_at>? AND challenge_nonce IS NOT NULL AND challenge_mode='pin6'"
     const [row] = await db.rows<{
       public_key: string
       approver_public_key: string
+      challenge_nonce: string
       verify_attempts: number
       response_proof_json: string | null
     }>(
-      'SELECT public_key,approver_public_key,verify_attempts,response_proof_json FROM enroll_requests WHERE ' +
+      'SELECT public_key,approver_public_key,challenge_nonce,verify_attempts,response_proof_json FROM enroll_requests WHERE ' +
         where,
       account_id,
       id,
@@ -563,15 +594,25 @@ export function fleet(app: App) {
     if (!row) fail('REQUEST_UNAVAILABLE', 409)
     if (row.verify_attempts >= 3) fail('TOO_MANY_ATTEMPTS', 429)
     if (row.response_proof_json !== null) fail('RESPONSE_PENDING', 409)
+    const attempt = row.verify_attempts + 1
+    if (b.attempt !== attempt) fail('ATTEMPT_MISMATCH', 409)
     if (
       !(await proofBytes(
         row.public_key,
         sig,
-        Uint8Array.from([...utf8('pca-enroll-pin6-sig-v1:'), ...decode(pin_tag)]),
+        Uint8Array.from([
+          ...utf8('pca-enroll-pin6-sig-v1:'),
+          ...utf8(id),
+          58,
+          ...decode(row.challenge_nonce),
+          58,
+          ...utf8(String(attempt)),
+          58,
+          ...decode(pin_tag),
+        ]),
       ))
     )
       fail('INVALID_SIGNATURE', 403)
-    const attempt = row.verify_attempts + 1
     if (
       !(await db.run(
         'UPDATE enroll_requests SET verify_attempts=verify_attempts+1,response_proof_json=?,updated_at=? WHERE ' +

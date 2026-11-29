@@ -19,7 +19,7 @@ import { localBase } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory } from "./devices";
 import { platform, isControlOnly, setControlOnly } from "./platform";
 import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
-import { computePin6Tag, verifyPin6Response, DOMAIN_ENROLL_PIN6_SIG, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
+import { computePin6Tag, pin6SigParts, verifyPin6Response, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
 import { AccountRoom, type RoomTicket } from "./tunnel/room";
 import { connectTunnel, prepareMedia } from "./tunnel/transport";
 
@@ -607,10 +607,12 @@ export async function submitEnrollPin(id: string, pin: string) {
     !trusted?.members.get(r.approver_public_key)?.scopes.includes("operate")
   )
     throw Error("No trusted enrollment challenge");
+  const attempt = (r.verify_attempts ?? 0) + 1;
   const tag = await computePin6Tag(id, n.pub, r.approver_public_key, state.fleetHead, r.challenge_nonce, pin);
   return api<{ attempt: number }>("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/respond", {
     pin_tag: b64(tag),
-    sig: await sign(n.privateKey, DOMAIN_ENROLL_PIN6_SIG, tag),
+    attempt,
+    sig: await sign(n.privateKey, ...pin6SigParts(id, r.challenge_nonce, attempt, tag)),
   });
 }
 async function processEnrollments(rows: EnrollRequest[]) {

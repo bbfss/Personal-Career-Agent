@@ -8,6 +8,7 @@ export interface RoomHub {
   /** Caller supplies the authenticated, consumed ticket identity. */
   upgrade(request: Request, identity: RoomIdentity): Promise<Response>;
   notify(account: string, notice: FleetNotice, to_fp?: string): Promise<void>;
+  evict?(account: string, fp: string, deviceId?: string | null): Promise<void>;
 }
 
 export class DurableObjectRoomHub implements RoomHub {
@@ -31,6 +32,14 @@ export class DurableObjectRoomHub implements RoomHub {
       method: "POST", body: JSON.stringify({ account, notice, to_fp }),
     }));
     if (!res.ok) throw new Error("Room notification failed: " + res.status);
+  }
+
+  async evict(account: string, fp: string, deviceId?: string | null) {
+    const room = this.rooms.get(this.rooms.idFromName(account));
+    const res = await room.fetch(new Request("https://room.internal/evict", {
+      method: "POST", body: JSON.stringify({ account, fp, device_id: deviceId ?? null }),
+    }));
+    if (!res.ok) throw new Error("Room eviction failed: " + res.status);
   }
 }
 
@@ -102,6 +111,19 @@ export class RoomRouter<S extends RoomSocket> {
     const frame = JSON.stringify(notice);
     for (const [socket, { identity }] of this.members) {
       if (identity.account_id === account && (!to_fp || identity.fp === to_fp)) this.deliver(socket, frame);
+    }
+  }
+
+  evict(account: string, fp: string, deviceId?: string | null) {
+    for (const [socket, { identity }] of [...this.members.entries()]) {
+      if (
+        identity.account_id === account &&
+        (identity.fp === fp ||
+          identity.key_fp === fp ||
+          (!!deviceId && identity.device_id === deviceId))
+      ) {
+        this.disconnect(socket, 4003, "Member removed");
+      }
     }
   }
 
@@ -183,5 +205,12 @@ export class MemoryRoomHub implements RoomHub {
   async notify(account: string, notice: FleetNotice, to_fp?: string) {
     validateNotice(notice, to_fp);
     this.rooms.get(account)?.notify(account, notice, to_fp);
+  }
+
+  async evict(account: string, fp: string, deviceId?: string | null) {
+    const room = this.rooms.get(account);
+    if (!room) return;
+    room.evict(account, fp, deviceId);
+    if (!room.members.size && this.rooms.get(account) === room) this.rooms.delete(account);
   }
 }

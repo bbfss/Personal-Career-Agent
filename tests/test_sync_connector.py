@@ -462,8 +462,9 @@ def test_pin_challenge_response_and_policy_routes(tmp_path, monkeypatch):
                             challenge_mode=body["mode"],
                         )
                     elif op == "respond":
-                        assert set(body) == {"sig", "pin_tag"}
+                        assert set(body) == {"sig", "pin_tag", "attempt"}
                         attempt = row.get("verify_attempts", 0) + 1
+                        assert body["attempt"] == attempt
                         row.update(verify_attempts=attempt, response_proof=dict(body, attempt=attempt))
                         return {"ok": True, "attempt": attempt}
                     elif op == "reject-pin":
@@ -642,6 +643,7 @@ def test_cli_login_completes_pin6_challenge(tmp_path, monkeypatch):
                         expected_pin,
                         body["pin_tag"],
                         body["sig"],
+                        body["attempt"],
                     )
                     if ok:
                         add = owner.entry("add", candidate.subject, ["read", "operate"])
@@ -663,5 +665,85 @@ def test_cli_login_completes_pin6_challenge(tmp_path, monkeypatch):
             st = await cli(candidate, SimpleNamespace(action="login", control_plane="https://example.org"))
             assert st["logged_in"] is True
             assert candidate.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_cli_login_qr_fallback_approved_by_approver(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import re
+    import time
+
+    from core.connector import approve, challenge
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("owner", "cli")]
+            owner, candidate = [app.state.pca.connector for app in apps]
+            owner.cloud["account_id"] = "account"
+            genesis = owner.entry("genesis", owner.subject, ["read", "operate"])
+            owner.fleet.verify_and_append([genesis])
+            set_pol = owner.entry("set-policy", require_approval=True)
+            owner.fleet.verify_and_append([set_pol])
+            entries = [genesis, set_pol]
+            req_row = {}
+
+            def handle(req):
+                body = json.loads(req.content or "{}")
+                path = req.url.path
+                if path.endswith("/start"):
+                    return httpx.Response(200, json=dict(
+                        device_code="dc", user_code="UC", verification_uri_complete="https://e/d",
+                        expires_in=60, interval=0,
+                    ))
+                if path.endswith("/token"):
+                    return httpx.Response(200, json=dict(
+                        access_token="at", refresh_token="rt", account={"id": "account"},
+                    ))
+                if path.endswith("/log") and req.method == "GET":
+                    since = int(req.url.params["since"])
+                    return httpx.Response(200, json=dict(
+                        entries=entries[since + 1:],
+                        head_seq=len(entries) - 1,
+                        head_hash=hashlib.sha256(p.jcs_bytes(entries[-1])).hexdigest(),
+                    ))
+                if path.endswith("/requests") and req.method == "POST":
+                    req_row.update(body, id="req-cli-qr", expires_at=int(time.time()) + 300)
+                    return httpx.Response(200, json={"request_id": "req-cli-qr", "expires_at": req_row["expires_at"]})
+                if path.endswith("/requests") and req.method == "GET":
+                    return httpx.Response(200, json={"requests": [req_row] if req_row else []})
+                if path.endswith("/challenge") and req.method == "POST":
+                    req_row.update(
+                        challenge_nonce=body["challenge_nonce"],
+                        approver_public_key=body["approver_public_key"],
+                        challenge_mode=body.get("mode", "qr"),
+                    )
+                    return httpx.Response(200, json={"ok": True})
+                if path.endswith("/resolve") and req.method == "POST":
+                    entries.append(body["fleet_entry"])
+                    req_row.clear()
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(200, json={})
+
+            for c in (owner, candidate):
+                await c.http.aclose()
+                c.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+                monkeypatch.setattr(c, "start", lambda: None)
+            real_sleep = asyncio.sleep
+            monkeypatch.setattr("core.connector.asyncio.sleep", lambda _s: real_sleep(0.01))
+
+            login_task = asyncio.create_task(
+                cli(candidate, SimpleNamespace(action="login", control_plane="https://example.org"))
+            )
+            while not req_row:
+                await real_sleep(0.01)
+            await challenge(owner, "req-cli-qr")
+            st = await login_task
+            assert st["logged_in"] is True
+            out = capsys.readouterr().out
+            m = re.search(r"\b([0-9A-Z]{4}-[0-9A-Z]{4})\b", out)
+            assert m, f"Expected 8-char confirmation code in CLI output, got: {out!r}"
+            await approve(owner, "req-cli-qr", {"code": m.group(1), "scopes": ["read", "operate"]})
+            assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
 
     asyncio.run(asyncio.wait_for(run(), 10))

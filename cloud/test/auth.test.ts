@@ -264,6 +264,70 @@ describe('federated providers', () => {
     }>()
     expect(me3.account.contact_email).toBeNull()
   })
+  it('updates verified email when Google OIDC re-login changes address and handles concurrent unlinks atomically', async () => {
+    const f = fixture()
+    async function googleWithEmail(email: string, sub = 'google-rename-sub') {
+      const flow = await f.oauth('google'),
+        n = now()
+      const claims = {
+        iss: 'https://accounts.google.com',
+        aud: 'google-app',
+        sub,
+        iat: n,
+        exp: n + 600,
+        nonce: flow.url.searchParams.get('nonce'),
+        email,
+        email_verified: true,
+      }
+      const enc = (x: unknown) => b64url(utf8(JSON.stringify(x)))
+      const body = enc({ alg: 'RS256', kid: 'test' }) + '.' + enc(claims)
+      const sig = new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', rsa.privateKey, utf8(body)))
+      f.remote.mockImplementation(async (input) => {
+        if (String(input).includes('certs'))
+          return Response.json({
+            keys: [{ ...(await crypto.subtle.exportKey('jwk', rsa.publicKey)), kid: 'test' }],
+          })
+        return Response.json({
+          access_token: 'upstream',
+          token_type: 'Bearer',
+          id_token: body + '.' + b64url(sig),
+        })
+      })
+      return flow.callback()
+    }
+    const r1 = await googleWithEmail('old-google@example.org')
+    expect(r1.status).toBe(200)
+    const r2 = await googleWithEmail('new-google@example.org')
+    expect(r2.status).toBe(200)
+    const gCookie = r2.headers.get('set-cookie')!.match(/__Host-pca_session=[^;]+/)![0]
+    const me = await (await f.call('/api/cp/me', undefined, gCookie)).json<{
+      account: { contact_email: string | null }
+      identities: { id: string; provider: string; email: string | null }[]
+    }>()
+    expect(me.account.contact_email).toBe('new-google@example.org')
+    expect(me.identities[0].email).toBe('new-google@example.org')
+
+    // Link WeChat + another email, then concurrently unlink both email identities
+    const wx = await f.oauth('wechat', 'intent=link', gCookie)
+    f.remote.mockResolvedValueOnce(Response.json({ openid: 'wx-conc' }))
+    expect((await wx.callback()).status).toBe(200)
+    const cExtra = await f.challenge('extra@example.org', 'link', gCookie)
+    expect((await f.verify(cExtra, gCookie)).status).toBe(200)
+    const allIds = (
+      await (await f.call('/api/cp/me', undefined, gCookie)).json<{
+        identities: { id: string; email: string | null }[]
+      }>()
+    ).identities.filter((i) => i.email !== null)
+    expect(allIds).toHaveLength(2)
+    const results = await Promise.all(
+      allIds.map((i) => f.call('/api/auth/identities/' + i.id, undefined, gCookie, 'DELETE')),
+    )
+    expect(results.every((r) => r.status === 200)).toBe(true)
+    const meFinal = await (await f.call('/api/cp/me', undefined, gCookie)).json<{
+      account: { contact_email: string | null }
+    }>()
+    expect(meFinal.account.contact_email).toBeNull()
+  })
   it('binds state to the browser, consumes it once and expires at ten minutes', async () => {
     const f = fixture(),
       first = await f.oauth('wechat')
