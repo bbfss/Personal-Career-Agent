@@ -11,6 +11,10 @@ interface RoomEnv {
   DB?: { prepare(sql: string): { bind(...params: (string | number)[]): { run(): Promise<unknown> } } };
 }
 
+const USAGE_RETRY_KEY = "relay_usage_retry_v1";
+const FLUSH_INTERVAL_MS = 5000;
+const MAX_RETRY_DELAY_MS = 60000;
+
 export class AccountRoom {
   private state: RoomState;
   private room: RoomRouter<HibernatingSocket>;
@@ -18,6 +22,8 @@ export class AccountRoom {
   private pending = new Map<string, number>();
   private pendingBytes = 0;
   private timer?: ReturnType<typeof setTimeout>;
+  private retryDelayMs = FLUSH_INTERVAL_MS;
+  private flushChain: Promise<void> = Promise.resolve();
   private db?: RoomEnv["DB"];
 
   constructor(state: RoomState, env: RoomEnv) {
@@ -35,31 +41,98 @@ export class AccountRoom {
     state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
-  private buffer(key: string, bytes: number) {
+  private buffer(key: string, bytes: number, delayMs = FLUSH_INTERVAL_MS) {
     this.pending.set(key, (this.pending.get(key) ?? 0) + bytes);
     this.pendingBytes += bytes;
-    if (this.room.members.size > 0) this.timer ??= setTimeout(() => this.flush(), 5000);
+    this.timer ??= setTimeout(() => this.flush(), delayMs);
   }
 
-  private flush() {
+  private flush(includeStored = false) {
     clearTimeout(this.timer);
     this.timer = undefined;
-    if (!this.pending.size) return;
+    if (!this.db || (!this.pending.size && !includeStored)) return;
     const batch = this.pending;
     this.pending = new Map();
     this.pendingBytes = 0;
-    const writes = Promise.all([...batch].map(async ([key, bytes]) => {
-      const [account, day] = key.split("\0");
-      try {
-        await this.db!.prepare(
-          "INSERT INTO usage_daily(account_id, day, relay_bytes) VALUES (?, ?, ?) " +
-          "ON CONFLICT(account_id, day) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes"
-        ).bind(account, day, bytes).run();
-      } catch {
-        this.buffer(key, bytes);
+    const run = this.flushChain.then(async () => {
+      const storage = this.state.storage;
+      const toWrite = new Map(batch);
+      const previouslyStored: Record<string, number> = {};
+      let hadStored = false;
+      if (storage) {
+        try {
+          const stored = await storage.get<Record<string, number>>(USAGE_RETRY_KEY);
+          if (stored && typeof stored === "object") {
+            hadStored = true;
+            for (const [key, bytes] of Object.entries(stored)) {
+              if (typeof bytes === "number" && bytes > 0) {
+                previouslyStored[key] = bytes;
+                toWrite.set(key, (toWrite.get(key) ?? 0) + bytes);
+              }
+            }
+          }
+        } catch {
+          // Proceed with in-memory batch even if storage read fails transiently.
+        }
       }
-    }));
-    this.state.waitUntil?.(writes);
+      if (!toWrite.size) return;
+      const failed: Record<string, number> = {};
+      let anyFailed = false;
+      for (const [key, bytes] of toWrite) {
+        const [account, day] = key.split("\0");
+        try {
+          await this.db!.prepare(
+            "INSERT INTO usage_daily(account_id, day, relay_bytes) VALUES (?, ?, ?) " +
+            "ON CONFLICT(account_id, day) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes"
+          ).bind(account, day, bytes).run();
+        } catch {
+          failed[key] = bytes;
+          anyFailed = true;
+        }
+      }
+      if (!anyFailed) {
+        this.retryDelayMs = FLUSH_INTERVAL_MS;
+        if (storage && hadStored) {
+          try { await storage.delete(USAGE_RETRY_KEY); } catch { /* best-effort cleanup */ }
+        }
+        return;
+      }
+      const delay = this.retryDelayMs;
+      this.retryDelayMs = Math.min(MAX_RETRY_DELAY_MS, this.retryDelayMs * 2);
+      if (storage) {
+        try {
+          await storage.put(USAGE_RETRY_KEY, failed);
+          if (storage.setAlarm) {
+            try {
+              await storage.setAlarm(Date.now() + delay);
+              return;
+            } catch {
+              // Alarm scheduling failed; fall back to an in-memory timer against stored state.
+            }
+          }
+          this.timer ??= setTimeout(() => this.flush(true), delay);
+          return;
+        } catch {
+          // Storage write failed: buffer only bytes not already persisted in storage.
+          for (const [key, bytes] of Object.entries(failed)) {
+            const delta = bytes - (previouslyStored[key] ?? 0);
+            if (delta > 0) this.buffer(key, delta, delay);
+          }
+          this.timer ??= setTimeout(() => this.flush(true), delay);
+          return;
+        }
+      }
+      for (const [key, bytes] of Object.entries(failed)) {
+        this.buffer(key, bytes, delay);
+      }
+    });
+    this.flushChain = run.catch(() => {});
+    this.state.waitUntil?.(this.flushChain);
+  }
+
+  async alarm() {
+    this.flush(true);
+    await this.flushChain;
   }
 
   accept(socket: HibernatingSocket, identity: RoomIdentity) {

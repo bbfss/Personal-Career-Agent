@@ -272,6 +272,36 @@ async function fetchFleet(account: string) {
   }
   return { verified: await verify(await read(-1), false), key };
 }
+function applyRoomPresenceToEndpoints(endpoints: CloudEndpoint[], devices: CloudDevice[]): CloudEndpoint[] {
+  const hostOnlineByDeviceId = new Map<string, boolean>();
+  for (const d of devices) {
+    hostOnlineByDeviceId.set(d.device_id, d.online);
+  }
+  const updated = endpoints.map((ep) => {
+    if (ep.kind === "lan_guest" || ep.role === "lan_guest") return ep;
+    const count = liveTabsByKey.get(ep.key_fp)?.size ?? 0;
+    const online = count > 0;
+    if (ep.device_id) hostOnlineByDeviceId.set(ep.device_id, online);
+    return {
+      ...ep,
+      online,
+      connections: count,
+      status: online ? ("online" as const) : ep.status === "signed_out" ? ("signed_out" as const) : ("offline" as const),
+    };
+  });
+  return updated.map((ep) => {
+    if (ep.kind !== "lan_guest" && ep.role !== "lan_guest") return ep;
+    if (!ep.host_device_id || !hostOnlineByDeviceId.has(ep.host_device_id)) return ep;
+    const guestOnline = hostOnlineByDeviceId.get(ep.host_device_id)!;
+    return {
+      ...ep,
+      online: guestOnline,
+      connections: guestOnline ? 1 : 0,
+      status: guestOnline ? ("online" as const) : ("offline" as const),
+    };
+  });
+}
+
 async function installTunnel(account: string, epoch: number) {
   const id = await loadIdentity(account),
     tabId = enrollmentTab(),
@@ -341,16 +371,7 @@ async function installTunnel(account: string, epoch: number) {
         ...d,
         online: (liveTabsByKey.get(d.endpoint_fp)?.size ?? 0) > 0,
       }));
-      const endpoints = state.endpoints.map((ep) => {
-        const count = liveTabsByKey.get(ep.key_fp)?.size ?? 0;
-        const online = count > 0;
-        return {
-          ...ep,
-          online,
-          connections: count,
-          status: online ? ("online" as const) : ep.status === "signed_out" ? ("signed_out" as const) : ("offline" as const),
-        };
-      });
+      const endpoints = applyRoomPresenceToEndpoints(state.endpoints, devices);
       patch({ devices, endpoints, presenceReady: event.type === "presence.snapshot" || state.presenceReady });
       if (wakeupFps) notifyPresenceOnline(wakeupFps);
     };
@@ -564,23 +585,16 @@ async function refreshOnce(epoch: number) {
     const trustChanged = state.fleetHead.hash !== fleet.verified.head.hash;
     trusted = fleet.verified;
     platform().storage.set(fleet.key, JSON.stringify(trusted.head));
-    const endpoints = (endpointsRes?.endpoints ?? []).map((ep) => {
-      if (!room?.hasPresence) return ep;
-      const count = liveTabsByKey.get(ep.key_fp)?.size ?? 0;
-      const online = count > 0;
-      return {
-        ...ep,
-        online,
-        connections: count,
-        status: online ? ("online" as const) : ep.status === "signed_out" ? ("signed_out" as const) : ("offline" as const),
-      };
-    });
+    const nextDevices = room?.hasPresence
+      ? devices.devices.map(d => ({ ...d, online: (liveTabsByKey.get(d.endpoint_fp)?.size ?? 0) > 0 || room!.isPeerOnline(d.endpoint_fp) }))
+      : devices.devices;
+    const endpoints = room?.hasPresence
+      ? applyRoomPresenceToEndpoints(endpointsRes?.endpoints ?? [], nextDevices)
+      : (endpointsRes?.endpoints ?? []);
     patch({
       ...me,
       requireApproval: trusted.policy.require_approval,
-      devices: room?.hasPresence
-        ? devices.devices.map(d => ({ ...d, online: (liveTabsByKey.get(d.endpoint_fp)?.size ?? 0) > 0 || room!.isPeerOnline(d.endpoint_fp) }))
-        : devices.devices,
+      devices: nextDevices,
       endpoints,
       requests: requests.requests,
       members: [...trusted.members.values()].map((m) => ({

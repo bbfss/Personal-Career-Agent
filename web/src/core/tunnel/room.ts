@@ -49,6 +49,12 @@ export class AccountRoom extends EventTarget {
     const timeout = setTimeout(() => controller.abort(Error("Room connection timed out")), this.connectTimeoutMs);
     const aborted = new Promise<never>((_, reject) =>
       controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }));
+    let ws: WebSocket | undefined;
+    let wsHeartbeat: ReturnType<typeof setInterval> | undefined;
+    const stopWsHeartbeat = () => {
+      clearInterval(wsHeartbeat);
+      wsHeartbeat = undefined;
+    };
     try {
       const ticketPromise = this.ticket();
       void ticketPromise.catch(() => {});
@@ -57,21 +63,40 @@ export class AccountRoom extends EventTarget {
       const url = new URL(ticket.room_url, this.base);
       url.protocol = url.protocol === "http:" || url.protocol === "ws:" ? "ws:" : "wss:";
       url.searchParams.set("ticket", ticket.ticket);
-      const ws = new WebSocket(url);
-      this.socket = ws;
-      ws.binaryType = "arraybuffer";
+      const prev = this.socket;
+      if (prev) {
+        this.resetPresence();
+      }
+      ws = new WebSocket(url);
+      const current = ws;
+      this.socket = current;
+      current.binaryType = "arraybuffer";
       const opened = new Promise<void>((resolve, reject) => {
-        ws.onopen = () => {
+        current.onopen = () => {
+          if (this.socket !== current) {
+            stopWsHeartbeat();
+            current.close();
+            reject(Error("Room closed"));
+            return;
+          }
           this.delay = 500;
-          this.heartbeat = setInterval(() => {
-            if (ws.readyState !== 1) return;
-            try { ws.send("ping"); } catch { ws.close(); }
+          wsHeartbeat = setInterval(() => {
+            if (this.socket !== current || current.readyState !== 1) {
+              stopWsHeartbeat();
+              return;
+            }
+            try { current.send("ping"); } catch { current.close(); }
           }, 25000);
+          this.heartbeat = wsHeartbeat;
           resolve();
         };
-        ws.onerror = () => reject(Error("Room connection failed"));
-        ws.onclose = (ev) => {
+        current.onerror = () => {
+          if (this.socket === current) reject(Error("Room connection failed"));
+        };
+        current.onclose = (ev) => {
+          stopWsHeartbeat();
           reject(Error("Room closed"));
+          if (this.socket !== current) return;
           this.resetPresence();
           this.socket = undefined;
           if (ev?.code === 4003) {
@@ -83,7 +108,8 @@ export class AccountRoom extends EventTarget {
           this.dispatchEvent(new Event("disconnect"));
           this.retry();
         };
-        ws.onmessage = ({ data }) => {
+        current.onmessage = ({ data }) => {
+          if (this.socket !== current) return;
           try {
             if (typeof data === "string") {
               if (data === "pong") return;
@@ -114,19 +140,21 @@ export class AccountRoom extends EventTarget {
               );
             }
           } catch {
-            ws.close(1002);
+            current.close(1002);
           }
         };
       });
       await Promise.race([opened, aborted]);
     } catch (error) {
-      const ws = this.socket;
+      stopWsHeartbeat();
       if (ws) {
         ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
-        this.socket = undefined;
+        if (this.socket === ws) {
+          this.socket = undefined;
+          this.resetPresence();
+        }
         ws.close();
       }
-      this.resetPresence();
       throw error;
     } finally {
       clearTimeout(timeout);

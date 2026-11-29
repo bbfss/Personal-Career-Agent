@@ -1,5 +1,5 @@
 import { InitialConversationList } from "../../pages/Inbox";
-import { slowEnrollmentMessage } from "../../components/EnrollWait";
+import { resolveEnrollRecovery, slowEnrollmentMessage } from "../../components/EnrollWait";
 import type { DeviceConn } from "../devices";
 import type { CloudDevice } from "../cp-types";
 import { createElement } from "react";
@@ -347,6 +347,45 @@ it("distinguishes slow enrollment from a confirmed lack of online devices", () =
   expect(slowEnrollmentMessage(false, "ok", true, [{ ...online, kind: "client" }])).toBe("没有在线的已登录设备");
   expect(slowEnrollmentMessage(false, "error", true, [])).toBe("账号状态同步失败");
   expect(slowEnrollmentMessage(true, "error", true, [])).toBe("入组请求已过期");
+});
+
+it("lets denied or PIN-locked requests resubmit immediately even when requireApproval is off", () => {
+  const baseRecovery = {
+    hasOwn: false,
+    samePreviousRequest: true,
+    needsManual: false,
+    slow: false,
+    expired: false,
+    locked: false,
+    hasSubmitError: false,
+    session: "ok",
+    presenceKnown: true,
+    devices: [{ kind: "device", online: true } as CloudDevice],
+  };
+  // Admin denied an auto_eligible=false request while requireApproval=false -> own vanished.
+  expect(resolveEnrollRecovery(baseRecovery)).toEqual({
+    message: "请求已结束",
+    action: "resubmit",
+    buttonLabel: "重新发起",
+  });
+  // Even after the 10s slow timer fires, missing own still triggers resubmit instead of refreshDirectory.
+  expect(resolveEnrollRecovery({ ...baseRecovery, slow: true })).toEqual({
+    message: "请求已结束",
+    action: "resubmit",
+    buttonLabel: "重新发起",
+  });
+  // Exhausted PIN attempts remain prioritized over slow message and resubmit cleanly.
+  expect(resolveEnrollRecovery({ ...baseRecovery, locked: true, slow: true })).toEqual({
+    message: "验证码错误（还可重试 0 次）",
+    action: "resubmit",
+    buttonLabel: "重新发起",
+  });
+  // Only an active in-flight own request uses sync refresh when slow.
+  expect(resolveEnrollRecovery({ ...baseRecovery, hasOwn: true, slow: true })).toEqual({
+    message: "等待已登录设备确认",
+    action: "refresh",
+    buttonLabel: "重试",
+  });
 });
 
 it("reports a timed out account request without clearing the verified session", async () => {

@@ -255,3 +255,63 @@ it.each(["known", "presence.snapshot", "presence.update"])("abandons offline pee
   if (mode !== "known") expect(remove.mock.calls.map(([name]) => name).sort())
     .toEqual(["binary", "disconnect", "presence.snapshot", "presence.update"]);
 });
+
+it.each([1000, 4003] as const)("ignores a stale socket close (%s) after a replacement socket is already open", async closeCode => {
+  const { AccountRoom } = await import("../tunnel/room");
+  vi.useFakeTimers();
+  class Socket {
+    static opened: Socket[] = [];
+    readyState = 0;
+    binaryType = "";
+    onopen?: () => void;
+    onclose?: (ev?: { code: number; reason: string }) => void;
+    onmessage?: (msg: { data: unknown }) => void;
+    send = vi.fn();
+    close() { this.readyState = 3; }
+    constructor(readonly url: URL) {
+      Socket.opened.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  const ticket = vi.fn(async () => ({ ticket: "tok-" + Socket.opened.length, room_url: "/api/cp/room" }));
+  const room = new AccountRoom("aa".repeat(16), ticket, "https://control.example");
+  const onDisconnect = vi.fn();
+  const onEvicted = vi.fn();
+  room.addEventListener("disconnect", onDisconnect);
+  room.addEventListener("evicted", onEvicted);
+  try {
+    await room.connect();
+    const first = Socket.opened[0];
+    // Old socket enters CLOSING before its onclose fires; another retry reconnects and opens socket #2.
+    first.readyState = 2;
+    await room.connect();
+    const second = Socket.opened[1];
+    expect(second.readyState).toBe(1);
+    second.onmessage?.({ data: JSON.stringify({ type: "presence.snapshot", endpoints: [{ fp: "bb".repeat(16) }] }) });
+    expect(room.hasPresence).toBe(true);
+
+    // Now the stale socket finishes closing (normal 1000 or 4003): must NOT clobber socket #2.
+    first.readyState = 3;
+    first.onclose?.({ code: closeCode, reason: "stale" });
+
+    expect(onDisconnect).not.toHaveBeenCalled();
+    expect(onEvicted).not.toHaveBeenCalled();
+    expect(room.hasPresence).toBe(true);
+    expect(room.isPeerOnline("bb".repeat(16))).toBe(true);
+    room.send(2, "bb".repeat(16), Uint8Array.of(9));
+    expect(second.send).toHaveBeenCalledTimes(1);
+
+    // Advance heartbeat interval: only socket #2 receives ping, stale socket #1 heartbeat was stopped.
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(first.send).not.toHaveBeenCalledWith("ping");
+    expect(second.send).toHaveBeenCalledWith("ping");
+  } finally {
+    room.close();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});

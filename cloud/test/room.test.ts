@@ -328,3 +328,96 @@ test("flushes a partial D1 batch on the timer or socket error", async () => {
     mock.timers.reset();
   }
 });
+
+test("persists failed D1 relay bytes after the last socket closes and flushes them via DO alarm after restart", async () => {
+  Object.assign(globalThis, { WebSocketRequestResponsePair: Pair });
+  const kv = new Map<string, unknown>();
+  const alarms: number[] = [];
+  const storage = {
+    get: async <T>(key: string) => structuredClone(kv.get(key)) as T | undefined,
+    put: async (key: string, value: unknown) => { kv.set(key, structuredClone(value)); },
+    delete: async (key: string) => kv.delete(key),
+    setAlarm: async (when: number | Date) => { alarms.push(typeof when === "number" ? when : when.getTime()); },
+  };
+  const pending: Promise<unknown>[] = [];
+  const state = Object.assign(new MockState(), {
+    storage,
+    waitUntil: (p: Promise<unknown>) => pending.push(p),
+  });
+  let shouldFail = true;
+  const credited: number[] = [];
+  const env = {
+    DB: {
+      prepare: () => ({
+        bind: (_account: string | number, _day: string | number, bytes: string | number) => ({
+          run: async () => {
+            if (shouldFail) throw Error("D1 unavailable");
+            credited.push(Number(bytes));
+          },
+        }),
+      }),
+    },
+  };
+  const room = new AccountRoom(state, env);
+  const src = new Socket(), dst = new Socket();
+  room.accept(src, identity(a));
+  room.accept(dst, identity(b));
+  const frame = encodeEnvelope(2, b, a, new Uint8Array(1));
+  await room.webSocketMessage(src, new Uint8Array(frame).buffer);
+  room.webSocketClose(dst, 1000);
+  room.webSocketClose(src, 1000);
+  await Promise.all(pending);
+  assert.deepEqual(credited, []);
+  assert.equal(alarms.length, 1);
+  assert.equal(kv.size, 1);
+
+  // Recreate a fresh DO instance with empty in-memory buffers to simulate hibernation/eviction.
+  shouldFail = false;
+  const restarted = new AccountRoom(state, env);
+  await restarted.alarm();
+  assert.deepEqual(credited, [frame.length]);
+  assert.equal(kv.size, 0);
+
+  // Calling alarm again must not double-credit.
+  await restarted.alarm();
+  assert.deepEqual(credited, [frame.length]);
+});
+
+test("retries failed D1 flush on timer even after the last socket closes when DO storage is absent", async () => {
+  const { mock } = await import("node:test");
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    Object.assign(globalThis, { WebSocketRequestResponsePair: Pair });
+    const pending: Promise<unknown>[] = [];
+    const state = Object.assign(new MockState(), { waitUntil: (p: Promise<unknown>) => pending.push(p) });
+    let shouldFail = true;
+    const credited: number[] = [];
+    const room = new AccountRoom(state, {
+      DB: {
+        prepare: () => ({
+          bind: (_account, _day, bytes) => ({
+            run: async () => {
+              if (shouldFail) throw Error("D1 unavailable");
+              credited.push(Number(bytes));
+            },
+          }),
+        }),
+      },
+    });
+    const src = new Socket(), dst = new Socket();
+    room.accept(src, identity(a));
+    room.accept(dst, identity(b));
+    const frame = encodeEnvelope(2, b, a, new Uint8Array(1));
+    await room.webSocketMessage(src, new Uint8Array(frame).buffer);
+    room.webSocketClose(dst, 1000);
+    room.webSocketClose(src, 1000);
+    await Promise.all(pending);
+    assert.deepEqual(credited, []);
+    shouldFail = false;
+    mock.timers.tick(5000);
+    await Promise.all(pending);
+    assert.deepEqual(credited, [frame.length]);
+  } finally {
+    mock.timers.reset();
+  }
+});

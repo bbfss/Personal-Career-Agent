@@ -801,3 +801,98 @@ it("runs a queued followUp refresh after a transient failure, but stops on 401",
   expect(getAccountState()).toMatchObject({ session: "unauthorized", account: null });
   expect(attempt).toBe(3);
 });
+
+it("keeps lan_guest endpoints online via host presence across room events and directory polls", async () => {
+  configureAccountRuntime({ controlOnly: true, controlPlaneUrl: "https://cp.example" });
+  let socket!: Socket;
+  class Socket {
+    readyState = 0;
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    onclose?: () => void;
+    constructor() {
+      socket = this;
+      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+    }
+    close() { this.readyState = 3; this.onclose?.(); }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  const hostEndpoint = {
+    key_fp: "host-fp",
+    public_key: "host-pub",
+    device_id: "host-dev",
+    kind: "device" as const,
+    role: "server" as const,
+    name: "Host Mac",
+    reported_name: "Host Mac",
+    custom_name: null,
+    name_rev: 0,
+    platform: "mac",
+    scopes: ["read", "operate"] as const,
+    targets: "*" as const,
+    online: true,
+    connections: 1,
+    status: "online" as const,
+    last_seen_at: 1,
+  };
+  const lanGuest = {
+    key_fp: "lan:host-dev:sid-1",
+    public_key: "",
+    device_id: null,
+    kind: "lan_guest" as const,
+    role: "lan_guest" as const,
+    temporary: true,
+    host_device_id: "host-dev",
+    host_name: "Host Mac",
+    session_id: "sid-1",
+    name: "临时浏览器",
+    reported_name: "临时浏览器",
+    custom_name: null,
+    name_rev: 0,
+    platform: "lan",
+    scopes: ["read"] as const,
+    targets: "*" as const,
+    online: true,
+    connections: 1,
+    status: "online" as const,
+    last_seen_at: 1,
+  };
+  const orphanGuest = {
+    ...lanGuest,
+    key_fp: "lan:other-host:sid-2",
+    host_device_id: "other-host",
+    session_id: "sid-2",
+  };
+  vi.stubGlobal("fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/me")) return Response.json({ account: { id: "guest-acct" }, identities: [] });
+    if (path.endsWith("/devices")) return Response.json({ devices: [{ ...cloudDevice("host-dev"), endpoint_fp: "host-fp" }] });
+    if (path.endsWith("/endpoints")) return Response.json({ endpoints: [hostEndpoint, lanGuest, orphanGuest] });
+    if (path.endsWith("/requests")) return Response.json({ requests: [] });
+    if (path.endsWith("/room-ticket")) return Response.json({ ticket: "once", room_url: "/room" });
+    return Response.json({ entries: [], head_seq: -1, head_hash: "" });
+  });
+  await refreshDirectory();
+  await vi.waitFor(() => expect(socket?.readyState).toBe(1));
+  // Room snapshot only lists the host device fp, never lan:host-dev:sid-1.
+  socket.onmessage?.({ data: JSON.stringify({ type: "presence.snapshot", endpoints: [{ fp: "host-fp", key_fp: "host-fp" }] }) });
+  expect(getAccountState().endpoints.find(e => e.key_fp === "lan:host-dev:sid-1")).toMatchObject({
+    online: true, connections: 1, status: "online",
+  });
+  expect(getAccountState().endpoints.find(e => e.key_fp === "lan:other-host:sid-2")).toMatchObject({
+    online: true, connections: 1, status: "online",
+  });
+  // Directory refresh while presenceReady=true must NOT clobber lan_guest to offline.
+  await refreshDirectory();
+  expect(getAccountState().endpoints.find(e => e.key_fp === "lan:host-dev:sid-1")).toMatchObject({
+    online: true, connections: 1, status: "online",
+  });
+  expect(getAccountState().endpoints.find(e => e.key_fp === "lan:other-host:sid-2")).toMatchObject({
+    online: true, connections: 1, status: "online",
+  });
+  // Host disconnects -> its lan_guest accurately flips to offline while orphan preserves server status.
+  socket.onmessage?.({ data: JSON.stringify({ type: "presence.update", fp: "host-fp", key_fp: "host-fp", online: false }) });
+  expect(getAccountState().endpoints.find(e => e.key_fp === "lan:host-dev:sid-1")).toMatchObject({
+    online: false, connections: 0, status: "offline",
+  });
+});
