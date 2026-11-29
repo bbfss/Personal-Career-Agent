@@ -31,7 +31,6 @@ import {
   RotateCcw,
   SendHorizontal,
   Smile,
-  Sparkles,
   Upload,
   UserRound,
   X,
@@ -166,11 +165,11 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
 
   const status = contact?.conversation.status ?? "bot";
   const collabMode = status === "draft";
-  const setStatus = async (s: ConvStatus) => {
+  const setStatus = async (s: ConvStatus, opts?: { triggerReply?: boolean }) => {
     if (statusBusy || locked) return;
     setStatusBusy(true);
     try {
-      await applyStatus(s);
+      await applyStatus(s, opts);
     }
     catch (e) { toast(errText(e), "error"); }
     finally { setStatusBusy(false); }
@@ -277,7 +276,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
       ))}
       {!locked && !openHandoffs.length && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setStatusOpen(false); void queueForHuman(); }}>待人工</button>}
       {!locked && mobile && <button className="popover-action" role="menuitem" tabIndex={-1}
-        onClick={() => { setStatusOpen(false); void setStatus(status === "resolved" ? "bot" : "resolved"); }}>
+        onClick={() => { setStatusOpen(false); void setStatus(status === "resolved" ? "bot" : "resolved", status === "resolved" ? { triggerReply: false } : undefined); }}>
         {status === "resolved" ? "重新打开" : "标记已解决"}
       </button>}
       {!locked && mobile && agents.length > 0 && <button className="popover-action" role="menuitem" tabIndex={-1} aria-haspopup="menu"
@@ -397,7 +396,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
               disabled={!contact || statusBusy || blocked}
               aria-label={status === "resolved" ? "重新打开" : "标记已解决"} title={status === "resolved" ? "重新打开" : "标记已解决"}
               aria-pressed={status === "resolved"}
-              onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved")}>
+              onClick={() => void setStatus(status === "resolved" ? "bot" : "resolved", status === "resolved" ? { triggerReply: false } : undefined)}>
               <Check aria-hidden className={cx("h-3.5 w-3.5", status === "resolved" && "text-ok")} />
               {status === "resolved" ? "已解决" : "解决"}
             </button>}
@@ -467,10 +466,6 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
           aiPending={!!contact?.ai_pending && !openHandoffs.length && (status === "bot" || status === "draft")}
           hidden={showDraftDock}
           onReturnToDraft={hasDraft && manualReply ? returnToDraft : undefined}
-          onDraftCreated={setActiveDraft}
-          contactName={name}
-          ownerName={owner?.name}
-          draftOnly={status === "human" || openHandoffs.length > 0 || hasDraft}
         />
         </fieldset>}
       </section>
@@ -2337,26 +2332,18 @@ const Composer = forwardRef<
     aiPending: boolean;
     hidden?: boolean;
     onReturnToDraft?: () => void;
-    onDraftCreated: (d: ActiveDraft | null) => void;
-    contactName: string;
-    ownerName?: string;
-    /** 人工接管、待人工或有待审批方案时，AI 只能生成审批方案，不提供直发 */
-    draftOnly: boolean;
   }
->(function Composer({ id, status, aiPending, hidden, onReturnToDraft, onDraftCreated, contactName, ownerName, draftOnly }, ref) {
+>(function Composer({ id, status, aiPending, hidden, onReturnToDraft }, ref) {
   const device = useDeviceKey();
   const conn = useDeviceConn();
   const client = useClient();
   // 未发送的手写内容按「设备 + 会话」保存，切换会话再回来时恢复
   const [text, setText] = useState(() => getDraft(device, id));
   useEffect(() => { setDraft(device, id, text); }, [device, id, text]);
-  // 发送 / AI 操作失败：在输入框上方显示错误条，保留原文，可重试
+  // 发送失败：在输入框上方显示错误条，保留原文，可重试
   const [failure, setFailure] = useState<{ text: string; retry?: "send" | (() => void) } | null>(null);
-  const [confirmReply, setConfirmReply] = useState(false);
-  const draftIdRef = useRef<string | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
-  const [busy, setBusy] = useState<null | "send" | "draft" | "reply" | "file">(null);
-  const [aiOpen, setAiOpen] = useState(false);
+  const [busy, setBusy] = useState<null | "send" | "file">(null);
   const [attachOpen, setAttachOpen] = useState(false);
   const [files, setFiles] = useState<FileEntry[] | null>(null);
   const ta = useRef<HTMLTextAreaElement>(null);
@@ -2364,10 +2351,7 @@ const Composer = forwardRef<
   const mobile = useMedia("(max-width: 639px)");
   useImperativeHandle(ref, () => ({
     focusReply(draft) {
-      if (draft !== undefined) {
-        draftIdRef.current = null;
-        setText(draft);
-      }
+      if (draft !== undefined) setText(draft);
       ta.current?.focus();
     },
   }), []);
@@ -2389,13 +2373,11 @@ const Composer = forwardRef<
     const t = text.trim();
     if (!t || busy) return;
     setBusy("send");
-    const activeDraftId = draftIdRef.current;
     const live = pin(conn);
     try {
-      const sent = await client.send(id, t, activeDraftId);
+      const sent = await client.send(id, t);
       if (!live()) return;
       pushMsg(sent);
-      draftIdRef.current = null;
       setText("");
       clearDraft(device, id);
       setFailure(null);
@@ -2404,42 +2386,6 @@ const Composer = forwardRef<
     } finally {
       setBusy(null);
       ta.current?.focus();
-    }
-  };
-  const draft = async () => {
-    setBusy("draft");
-    setFailure(null);
-    const live = pin(conn);
-    try {
-      const res = await client.agentDraft(id);
-      if (!live()) return;
-      if (res.draft_obj) {
-        onDraftCreated(res.draft_obj);
-      } else if (res.draft) {
-        draftIdRef.current = res.draft_id ?? null;
-        setText(res.draft);
-        ta.current?.focus();
-      } else {
-        setFailure({ text: "未生成新的待审批方案", retry: () => void draft() });
-      }
-    } catch (e) {
-      if (live()) setFailure({ text: `生成失败：${errText(e)}`, retry: () => void draft() });
-    } finally {
-      setBusy(null);
-    }
-  };
-  const reply = async () => {
-    setConfirmReply(false);
-    if (draftOnly) return;
-    setBusy("reply");
-    setFailure(null);
-    const live = pin(conn);
-    try {
-      await client.agentReply(id);
-    } catch (e) {
-      if (live()) setFailure({ text: `AI 回复失败：${errText(e)}` });
-    } finally {
-      setBusy(null);
     }
   };
   const upload = async (f: File) => {
@@ -2536,23 +2482,6 @@ const Composer = forwardRef<
       }}
     />
   );
-  // AI 菜单：生成审批方案始终可用；直发只在 AI 接待 / 人机交互且无待审批时出现，并需二次确认
-  const aiMenu = (
-    <Popover open={aiOpen} onClose={() => setAiOpen(false)} className={cx("bottom-full mb-1 w-48", mobile ? "right-0" : "left-0")}>
-      <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setAiOpen(false); void draft(); }}>生成审批方案</button>
-      {!draftOnly && <button className="popover-action" role="menuitem" tabIndex={-1} aria-haspopup="dialog" disabled={aiPending}
-        onClick={() => { setAiOpen(false); setConfirmReply(true); }}>让 AI 直接发给客户</button>}
-    </Popover>
-  );
-  const replyConfirm = (
-    <Modal open={confirmReply && !draftOnly} onClose={() => setConfirmReply(false)} title={`让 AI 直接发给 ${contactName}？`}
-      description={`${ownerName ? `「${ownerName}」` : "AI"}会立即生成回复并直接发送给 ${contactName}，不经过审批。`}>
-      <div className="mt-4 flex justify-end gap-2">
-        <button className="btn-ghost" onClick={() => setConfirmReply(false)}>取消</button>
-        <button className="btn-primary" data-autofocus onClick={() => void reply()}>直接发送</button>
-      </div>
-    </Modal>
-  );
   const failureBar = failure && (
     <div role="alert" className={cx("flex items-center gap-2 rounded-xl bg-danger-soft py-1 pl-3 pr-1 text-[13px] text-danger", mobile ? "mb-2" : "mb-2")}>
       <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
@@ -2564,17 +2493,12 @@ const Composer = forwardRef<
       </button>
     </div>
   );
-  const aiIcon = busy === "draft" || busy === "reply" ? <Spinner className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5 text-primary" aria-hidden />;
   const textarea = (
     <textarea
       ref={ta}
       rows={1}
       value={text}
-      onChange={(e) => {
-        const v = e.target.value;
-        if (!v.trim()) draftIdRef.current = null;
-        setText(v);
-      }}
+      onChange={(e) => setText(e.target.value)}
       onKeyDown={(e) => {
         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
           e.preventDefault();
@@ -2603,13 +2527,13 @@ const Composer = forwardRef<
   );
 
   if (mobile) {
-    // 手机（iOS 式）：⊕ 附件（含表情） + 圆角输入框（有内容时内嵌发送） + ✨ AI；顶部细线分隔，不用渐隐
+    // 手机（iOS 式）：⊕ 附件（含表情） + 圆角输入框（有内容时内嵌发送）；顶部细线分隔，不用渐隐
     return (
       <div className={cx("chat-composer mt-0 border-t border-line/70 bg-panel bg-none px-1.5 pt-1.5", hidden && "hidden")}>
         {failureBar && <div className="px-1.5">{failureBar}</div>}
         {returnBar}
         {aiPending && pendingStatus}
-        <div className="flex items-end gap-0.5">
+        <div className="flex items-end gap-0.5 pr-1.5">
           <div className="relative shrink-0">
             <button className="icon-btn h-11 w-11 rounded-full text-muted" onClick={openAttach} aria-label="附件和表情" title="附件和表情" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy}>
               {busy === "file" ? <Spinner /> : <PlusCircle className="h-[26px] w-[26px]" strokeWidth={1.5} />}
@@ -2626,15 +2550,7 @@ const Composer = forwardRef<
               </button>
             )}
           </div>
-          <div className="relative shrink-0">
-            <button className="icon-btn h-11 w-11 rounded-full text-primary disabled:opacity-50"
-              onClick={() => setAiOpen((v) => !v)} disabled={!!busy} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 帮写">
-              {busy === "draft" || busy === "reply" ? <Spinner /> : <Sparkles className="h-6 w-6" strokeWidth={1.6} aria-hidden />}
-            </button>
-            {aiMenu}
-          </div>
         </div>
-        {replyConfirm}
       </div>
     );
   }
@@ -2660,13 +2576,6 @@ const Composer = forwardRef<
                 {emojiButtons}
               </Popover>
             </div>
-            <div className="relative">
-              <button className="inline-flex h-[26px] items-center gap-1.5 rounded-[7px] px-2 text-xs text-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50 aria-expanded:bg-hover"
-                onClick={() => setAiOpen((v) => !v)} disabled={!!busy} aria-expanded={aiOpen} aria-haspopup="menu" aria-label="AI 帮写">
-                {aiIcon}AI 帮写
-              </button>
-              {aiMenu}
-            </div>
             {pendingStatus}
             <span className="mr-2.5 hidden whitespace-nowrap text-[11px] text-faint md:inline" aria-hidden>↵ 发送 · ⇧↵ 换行</span>
             <button
@@ -2681,7 +2590,6 @@ const Composer = forwardRef<
           </div>
         </div>
       </div>
-      {replyConfirm}
     </div>
   );
 });

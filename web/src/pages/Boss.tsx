@@ -7,7 +7,7 @@ import {
   Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles,
 } from "lucide-react";
 import {
-  errText, handoffContact, makeRef, platform, refKey, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
   type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type DevicePlatform, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
@@ -262,8 +262,9 @@ function useTodoActions(c: Conv, kind: Kind) {
     catch (e) { toast(fail ? `${fail}：${errText(e)}` : errText(e), "error"); return false; }
     finally { setBusy(false); }
   };
-  const status = (k: DeviceConn, s: "bot" | "human" | "resolved") =>
-    k.client.setStatus(c.contact_id, s).then(() => k.events.emit({ type: "conversation", contact_id: c.contact_id, status: s }));
+  const status = async (k: DeviceConn, s: "bot" | "human" | "resolved") => {
+    await setContactStatus(k, c.contact_id, s);
+  };
   const primary = () => {
     if (kind !== "take" || !can) return open();
     void run((k) => status(k, "human"), "接管失败").then((ok) => { if (ok) open(); });

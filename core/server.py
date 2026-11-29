@@ -214,10 +214,28 @@ class InboundDebouncer:
             with self._lock:
                 self._running -= 1
 
-    def start_reply(self, callback, *, force=False, cancel_cid: str | None = None):
+    def start_reply(
+        self,
+        callback,
+        *,
+        force=False,
+        cancel_cid: str | None = None,
+        defer_cid: str | None = None,
+        defer_version: int | None = None,
+    ) -> bool:
         with self._lock:
-            if self._draining and force:
-                raise HTTPException(409, "正在排空回复以更新服务")
+            if self._closed:
+                return False
+            if self._draining:
+                if force:
+                    raise HTTPException(409, "正在排空回复以更新服务")
+                if defer_cid is not None:
+                    prev = self._deferred.get(defer_cid)
+                    if prev is not None and defer_version is not None:
+                        self._deferred[defer_cid] = max(prev, defer_version)
+                    elif defer_version is not None or defer_cid not in self._deferred:
+                        self._deferred[defer_cid] = defer_version
+                    return False
             if cancel_cid is not None:
                 self._cancel_locked(cancel_cid)
             self._running += 1
@@ -228,6 +246,7 @@ class InboundDebouncer:
                 with self._lock:
                     self._running -= 1
         threading.Thread(target=run, daemon=True).start()
+        return True
 
     def claim_draft(self, store, draft_id, cid):
         with self._lock:
@@ -416,6 +435,7 @@ class ReadBody(BaseModel):
 class StatusBody(BaseModel):
     status: str
     awaiting_handoff: bool = False
+    trigger_reply: bool = True
 
 
 class InboundBody(BaseModel):
@@ -940,14 +960,27 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"Embedding 服务不存在：{eid}")
         return e
 
-    def start_turn(cid: str, force: bool = False, *, mode: str | None = None,
-                   cancel_cid: str | None = None) -> None:
+    def start_turn(
+        cid: str,
+        force: bool = False,
+        *,
+        mode: str | None = None,
+        cancel_cid: str | None = None,
+        defer_cid: str | None = None,
+        defer_version: int | None = None,
+    ) -> bool:
         def run():
             snap_msg_id = S.store.latest_customer_message_id(cid)
             res = agent_loop.run_turn(ctx("agent", cid), cid, force, mode=mode)
             if S.updater is not None and isinstance(res, dict) and res.get("skipped") != "busy":
                 S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
-        S.debouncer.start_reply(run, force=force, cancel_cid=cancel_cid)
+        return S.debouncer.start_reply(
+            run,
+            force=force,
+            cancel_cid=cancel_cid,
+            defer_cid=defer_cid,
+            defer_version=defer_version,
+        )
 
     def cancel_debounce(cid: str, *, max_version: int | None = None) -> None:
         if S.debouncer is not None:
@@ -1274,18 +1307,42 @@ def create_app() -> FastAPI:
         get_doc(cid)
         prev_conv = S.store.ensure_conversation(cid)
         prev_status = prev_conv.get("status")
+        had_open_handoffs = bool(S.store.handoffs("open", cid))
+        already_bot_active = (
+            body.status == "bot"
+            and not body.awaiting_handoff
+            and prev_status == "bot"
+            and not had_open_handoffs
+            and agent_loop.turn_active(S.store, cid)
+        )
+        if already_bot_active:
+            for cleared_id in S.store.supersede_open_drafts(cid):
+                S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
+            return contact_payload(cid)
         if body.awaiting_handoff:
             if body.status != "human":
                 raise HTTPException(422, "待人工需要人工接待状态")
             S.store.create_handoff(cid, "客服将会话放回待人工")
         else:
             S.store.set_status(cid, body.status, close_handoffs=True)
-        if body.status == "resolved" or (prev_status == "draft" and body.status != "draft"):
+        if body.status in ("resolved", "bot") or (prev_status == "draft" and body.status != "draft"):
             for cleared_id in S.store.supersede_open_drafts(cid):
                 S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
         cancel_debounce(cid)
         if body.status not in ("bot", "draft") and S.updater is not None:
             S.updater.acknowledge_catchup(cid)
+        if (
+            body.status == "bot"
+            and body.trigger_reply
+            and agent_loop.can_auto_reply(ctx("agent", cid), cid)
+        ):
+            start_turn(
+                cid,
+                mode="bot",
+                cancel_cid=cid,
+                defer_cid=cid,
+                defer_version=S.store.turn_version(cid),
+            )
         return contact_payload(cid)
 
     # ---- 入口：骑手消息 ----

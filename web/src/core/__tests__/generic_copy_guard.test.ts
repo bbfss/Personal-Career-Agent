@@ -55,4 +55,9 @@ describe("generic wording", () => {
       /const rejectReply = \(\) => \{\s*if \(openPop === "reply" && replyStatus === "rejected" && replyTab === "reason"\)[\s\S]*?setReplyStatus\("rejected"\);\s*openReplyPop\("reason"\);/,
     );
   });
+  it("removes the composer AI 帮写 menu and direct-send confirm dialog", () => {
+    const chat = files.find(([p]) => p.endsWith("pages/Chat.tsx"))![1];
+    expect(chat).not.toContain("AI 帮写");
+    expect(chat).not.toContain("让 AI 直接发给客户");
+  });
 });

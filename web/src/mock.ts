@@ -479,15 +479,26 @@ function createMockDraft(
 }
 
 function aiReply(cid: string, delay = 900) {
+  const initial = contacts.get(cid);
+  if (!initial || (initial.status !== "bot" && initial.status !== "draft")) return;
+  emit({ type: "agent_turn", contact_id: cid, active: true });
   setTimeout(() => {
     const c = contacts.get(cid);
-    if (!c) return;
-    if (c.status === "draft") {
-      createMockDraft(cid, TEXT.draftReply);
+    if (!c) {
+      emit({ type: "agent_turn", contact_id: cid, active: false });
       return;
     }
-    if (c.status !== "bot") return;
+    if (c.status === "draft") {
+      createMockDraft(cid, TEXT.draftReply);
+      emit({ type: "agent_turn", contact_id: cid, active: false });
+      return;
+    }
+    if (c.status !== "bot") {
+      emit({ type: "agent_turn", contact_id: cid, active: false });
+      return;
+    }
     push({ contact_id: cid, role: "agent", kind: "text", text: TEXT.reply, meta: {} });
+    emit({ type: "agent_turn", contact_id: cid, active: false });
   }, delay);
 }
 
@@ -1770,7 +1781,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
 
   if (p === "/api/update" || p === "/api/update/check") return updateSnapshot(p.endsWith("/check"));
   if (p === "/api/update/apply") return { job: applyUpdate(body as unknown as UpdateApplyRequest) };
-  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
+  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
   if (p === "/api/auth/session") return { session_id: null, scopes: ["read", "operate"] };
   if (p === "/api/health") return { llm: models.length > 0, amap: false, workspace: "examples/workspace" };
   if (p === "/api/conversations") {
@@ -1908,6 +1919,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     c.handoffs = [];
     emit({ type: "conversation", contact_id: id, status: c.status });
     if (hadOpen) emit({ type: "handoff", contact_id: id, resolved: true });
+    if (c.status === "bot" && body.trigger_reply !== false) aiReply(id, 300);
     return contactOut(id);
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/agent\/reply$/))) {

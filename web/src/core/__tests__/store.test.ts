@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   countConvs, createTargetState, defaultScope, filterValues, followDevice, getConn, getConnections, getConvState, getHostConn, intersectFields, matchesFilters,
-  resetScope, resolveWriteTarget, retryDevice, rowFieldCompatible, scopeFields, scopeTitle, setDeviceEnabled, setScope, stageField, stageOrder, toggleFilter, totalUnread, UNFILLED,
-  type FieldSpec, type ScopeCandidate,
+  resetScope, resolveWriteTarget, retryDevice, rowFieldCompatible, scopeFields, scopeTitle, setContactStatus, setDeviceEnabled, setScope, stageField, stageOrder, toggleFilter, totalUnread, UNFILLED,
+  type Contact, type FieldSpec, type ScopeCandidate,
 } from "../index";
 import { ALL_CAPS, createHarness, field, reply, schemaOf, workspaceOf } from "./harness";
 
@@ -237,4 +237,73 @@ it("cancels superseded conversation loads and exits the initial loading state at
     await next;
     expect(store.error).toBeNull();
   }
+});
+
+describe("setContactStatus auto-reply compatibility", () => {
+  const contact = (status: "bot" | "human" | "resolved", aiPending = false): Contact => ({
+    id: "c1",
+    meta: { id: "c1", name: "客户" },
+    body: "",
+    schema: [],
+    conversation: { contact_id: "c1", channel: "web", status, unread: 0, updated_at: 1 },
+    handoffs: [],
+    ai_pending: aiPending,
+  });
+
+  it("relies on modern backends without double-triggering agentReply and forwards trigger_reply:false", async () => {
+    const host = device("local", "甲");
+    host.routes["POST /api/contacts/c1/status"] = () => reply(contact("bot"));
+    host.routes["POST /api/contacts/c1/agent/reply"] = () => reply({ started: true });
+    await h.boot();
+    h.calls.length = 0;
+
+    await setContactStatus(getHostConn(), "c1", "bot");
+    await setContactStatus(getHostConn(), "c1", "bot", { triggerReply: false });
+
+    expect(h.calls.map((c) => [c.method, c.path, c.body])).toEqual([
+      ["POST", "/api/contacts/c1/status", { status: "bot", awaiting_handoff: false }],
+      ["POST", "/api/contacts/c1/status", { status: "bot", awaiting_handoff: false, trigger_reply: false }],
+    ]);
+  });
+
+  it("falls back to agentReply on older backends without status_auto_reply_v1 even if SSE arrives first", async () => {
+    const legacy = h.add("local", {
+      caps: ALL_CAPS.filter((c) => c !== "status_auto_reply_v1"),
+      routes: {
+        "POST /api/contacts/c1/status": () => reply(contact("bot", false)),
+        "POST /api/contacts/c1/agent/reply": () => reply({ started: true }),
+      },
+    });
+    await h.boot();
+    h.calls.length = 0;
+
+    // 模拟 SSE 先于 HTTP 响应到达导致 shouldApply 为 false，但仍是同一条状态切换（shouldTriggerFallback 为 true）
+    const applied = vi.fn();
+    await setContactStatus(getHostConn(), "c1", "bot", {
+      shouldApply: () => false,
+      shouldTriggerFallback: () => true,
+      onApplied: applied,
+    });
+    expect(applied).not.toHaveBeenCalled();
+    expect(h.calls.map((c) => [c.method, c.path])).toEqual([
+      ["POST", "/api/contacts/c1/status"],
+      ["POST", "/api/contacts/c1/agent/reply"],
+    ]);
+
+    // triggerReply=false、已处于 ai_pending 或切换到 human 时不补调 agentReply
+    h.calls.length = 0;
+    await setContactStatus(getHostConn(), "c1", "bot", { triggerReply: false });
+    legacy.routes["POST /api/contacts/c1/status"] = () => reply(contact("bot", true));
+    await setContactStatus(getHostConn(), "c1", "bot");
+    legacy.routes["POST /api/contacts/c1/status"] = () => reply(contact("human", false));
+    await setContactStatus(getHostConn(), "c1", "human");
+    expect(h.calls.filter((c) => c.path.endsWith("/agent/reply"))).toEqual([]);
+
+    // fallback agentReply 报错时不触发状态回滚回调 onStatusError
+    legacy.routes["POST /api/contacts/c1/status"] = () => reply(contact("bot", false));
+    legacy.routes["POST /api/contacts/c1/agent/reply"] = () => reply({ detail: "排空中" }, 409);
+    const onStatusError = vi.fn();
+    await expect(setContactStatus(getHostConn(), "c1", "bot", { onStatusError })).rejects.toThrow();
+    expect(onStatusError).not.toHaveBeenCalled();
+  });
 });

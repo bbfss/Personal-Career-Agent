@@ -371,8 +371,12 @@ export function createApiClient(options: ClientOptions) {
     },
     sendExistingFile: (id: string, path: string) => req<Message>("POST", `/api/contacts/${enc(id)}/files`, { path }),
     files: () => req<FileEntry[]>("GET", "/api/files"),
-    setStatus: (id: string, status: ConvStatus, awaitingHandoff = false) =>
-      req<Contact>("POST", `/api/contacts/${enc(id)}/status`, { status, awaiting_handoff: awaitingHandoff }),
+    setStatus: (id: string, status: ConvStatus, awaitingHandoff = false, triggerReply = true) =>
+      req<Contact>("POST", `/api/contacts/${enc(id)}/status`, {
+        status,
+        awaiting_handoff: awaitingHandoff,
+        ...(triggerReply ? {} : { trigger_reply: false }),
+      }),
     inbound: (b: { contact_id?: string; name?: string; text: string }) =>
       req<{ contact_id: string; message: Message }>("POST", "/api/inbound", b),
     agentReply: (id: string) => req<unknown>("POST", `/api/contacts/${enc(id)}/agent/reply`),

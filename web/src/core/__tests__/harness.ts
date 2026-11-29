@@ -2,7 +2,7 @@
 import { vi } from "vitest";
 import { platform, resetDevicesForTest, setPlatform, startDevices, type ClientSchemaPayload, type FieldSpec, type Platform, type SavedDevice, type StreamHandlers, type WorkspaceInfo } from "../index";
 
-export const ALL_CAPS = ["pairing", "scoped_sessions", "workspace_v1", "client_schema_v1", "wiki_write_v1"];
+export const ALL_CAPS = ["pairing", "scoped_sessions", "workspace_v1", "client_schema_v1", "wiki_write_v1", "status_auto_reply_v1"];
 export const field = (name: string, extra: Partial<FieldSpec> = {}): FieldSpec => ({ name, label: name, type: "string", editable: true, ...extra });
 export const schemaOf = (revision: string, fields: FieldSpec[]): ClientSchemaPayload => ({ revision, fields, effective_fields: fields.filter((f) => !f.hidden) });
 export const workspaceOf = (name: string, extra: Partial<WorkspaceInfo> = {}): WorkspaceInfo =>

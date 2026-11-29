@@ -48,7 +48,7 @@ Web（浏览器）、Electron 桌面端和以后的 React Native 移动端共用
 
 ## 工作区、字段与范围
 
-- 能力以 `/api/env/info` 的 `capabilities` 为准：`workspace_v1`、`client_schema_v1`、`wiki_write_v1`。`supports()` 返回 `null` 表示还没连上，不能当作不支持。
+- 能力以 `/api/env/info` 的 `capabilities` 为准：`workspace_v1`、`client_schema_v1`、`wiki_write_v1`、`status_auto_reply_v1`。`supports()` 返回 `null` 表示还没连上，不能当作不支持。
 - 声明了能力但请求失败时，状态为 `error`，不回退到旧版。回退数据带 `legacy: true`，不能编辑。旧服务端的字段定义来自档案和总表，通过 `conn.workspace.learn()` 记录。
 - 缓存属于连接对象，随设备身份重置；读取结果按 `generation` 和请求序号校验。写入成功后用 `applyWorkspace()` / `applySchema()` 采用返回值，同时作废更早的读取。公司名、字段定义、客户和文档正文不写入任何持久化存储。
 - `workspace`、`client_schema` 事件在版本不同时重读，`plugin` 事件重读工作区，重连和 `resync` 全部重读。`client_schema` 还会刷新会话列表和已打开的档案，因为选项迁移会改写客户的值。

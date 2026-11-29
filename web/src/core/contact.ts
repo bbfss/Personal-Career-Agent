@@ -1,13 +1,53 @@
 // 单个客户档案的状态：加载、随 SSE 刷新、切换会话状态（乐观更新，失败回滚）
 import { useCallback, useEffect, useMemo, useState, type SetStateAction } from "react";
 import { errText } from "./api";
-import { useDeviceConn, type DeviceKey } from "./devices";
+import { useDeviceConn, type DeviceConn, type DeviceKey } from "./devices";
 import { handoffContact } from "./store";
 import type { Contact, ConvStatus } from "./types";
+import { supports } from "./workspace";
+
+/** 切换会话状态并广播事件；兼容未声明 status_auto_reply_v1 的旧服务端（切到 bot 时补调 agentReply） */
+export async function setContactStatus(
+  conn: DeviceConn,
+  id: string,
+  s: ConvStatus,
+  opts: {
+    triggerReply?: boolean;
+    shouldApply?: () => boolean;
+    shouldTriggerFallback?: () => boolean;
+    onApplied?: (res: Contact) => void;
+    onStatusError?: () => void;
+  } = {},
+): Promise<Contact> {
+  const triggerReply = opts.triggerReply ?? true;
+  const generation = conn.generation;
+  let res: Contact;
+  try {
+    res = await conn.client.setStatus(id, s, false, triggerReply);
+    if (generation !== conn.generation) return res;
+    if (opts.shouldApply ? opts.shouldApply() : true) {
+      opts.onApplied?.(res);
+      conn.events.emit({ type: "conversation", contact_id: id, status: s });
+    }
+  } catch (e) {
+    if (generation === conn.generation) opts.onStatusError?.();
+    throw e;
+  }
+  if (
+    s === "bot" &&
+    triggerReply &&
+    (opts.shouldTriggerFallback ? opts.shouldTriggerFallback() : true) &&
+    supports(conn, "status_auto_reply_v1") === false &&
+    !res?.ai_pending
+  ) {
+    await conn.client.agentReply(id);
+  }
+  return res;
+}
 
 export function useContact(id: string, device?: DeviceKey) {
   const conn = useDeviceConn(device);
-  const scope = useMemo(() => ({ revision: 0 }), [conn, id]);
+  const scope = useMemo(() => ({ revision: 0, statusSeq: 0 }), [conn, id]);
   type State = { scope: typeof scope; contact: Contact | null; err: string | null };
   const [state, setState] = useState<State>({ scope, contact: null, err: null });
   if (state.scope !== scope) setState({ scope, contact: null, err: null });
@@ -101,22 +141,24 @@ export function useContact(id: string, device?: DeviceKey) {
   }, [conn, id, reload, scope, setContact]);
 
   const prevStatus = contact?.conversation.status;
-  /** 切换为 bot / human / resolved；后端同时关闭该客户所有未处理的转人工请求。失败时回滚并抛出 */
+  /** 切换为 bot / draft / human / resolved；后端同时关闭该客户所有未处理的转人工请求，切到 bot 时立即由 AI 开始回复。失败时回滚并抛出 */
   const setStatus = useCallback(
-    async (s: ConvStatus) => {
+    async (s: ConvStatus, opts?: { triggerReply?: boolean }) => {
       if (!conn) throw new Error("设备未连接");
       const prev = prevStatus;
-      const current = ++scope.revision, generation = conn.generation;
+      const current = ++scope.revision, statusSeq = ++scope.statusSeq;
       setContact((c) => (c ? { ...c, conversation: { ...c.conversation, status: s } } : c));
-      try {
-        const res = await conn.client.setStatus(id, s);
-        if (generation !== conn.generation || current !== scope.revision) return;
-        if (res && typeof res === "object" && "schema" in res) setContact(res);
-        conn.events.emit({ type: "conversation", contact_id: id, status: s });
-      } catch (e) {
-        if (prev && generation === conn.generation && current === scope.revision) setContact((c) => (c ? { ...c, conversation: { ...c.conversation, status: prev } } : c));
-        throw e;
-      }
+      await setContactStatus(conn, id, s, {
+        triggerReply: opts?.triggerReply,
+        shouldApply: () => current === scope.revision,
+        shouldTriggerFallback: () => statusSeq === scope.statusSeq,
+        onApplied: (res) => {
+          if (res && typeof res === "object" && "schema" in res) setContact(res);
+        },
+        onStatusError: () => {
+          if (prev && current === scope.revision) setContact((c) => (c ? { ...c, conversation: { ...c.conversation, status: prev } } : c));
+        },
+      });
     },
     [conn, id, prevStatus, scope, setContact],
   );

@@ -615,3 +615,96 @@ def test_inbound_barge_in_interrupts_remaining_bubbles_and_merges_next_turn(tmp_
     finally:
         resume_sleep.set()
         c.__exit__(None, None, None)
+
+
+def test_status_bot_triggers_immediate_ai_reply_and_respects_guards(tmp_path, monkeypatch):
+    c = _make_debounce_client(tmp_path, monkeypatch, debounce="0.5", max_wait="2.0")
+    try:
+        info = c.get("/api/env/info").json()
+        assert "status_auto_reply_v1" in info["capabilities"]
+
+        calls: list[str] = []
+        done = threading.Event()
+        gate: threading.Event | None = None
+        entered = threading.Event()
+
+        def fake_chat(messages, tools=None, **kw):
+            calls.append(messages[-1]["content"])
+            entered.set()
+            if gate is not None:
+                assert gate.wait(3.0)
+            done.set()
+            return _send_reply(f"第{len(calls)}次回复", call_id=f"sm-{len(calls)}")
+
+        monkeypatch.setattr(llm, "chat", fake_chat)
+
+        def wait_idle(cid: str) -> None:
+            deadline = time.monotonic() + 2.0
+            while agent_loop.turn_active(c.state.store, cid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+        # 1) 人工接管 + 待人工 + 遗留草稿 -> 选择 AI 接待，立即关闭转人工、清草稿并启动 AI 回复
+        cid = c.post("/api/contacts", json={"name": "切回AI骑手"}).json()["id"]
+        c.post(f"/api/contacts/{cid}/status", json={"status": "human", "awaiting_handoff": True}).raise_for_status()
+        c.state.store.add_message(cid, "customer", "请问押金多少")
+        c.state.store.save_draft("old-draft", cid, "旧草稿", {}, None, {})
+
+        res = c.post(f"/api/contacts/{cid}/status", json={"status": "bot"}).json()
+        assert res["conversation"]["status"] == "bot"
+        assert res["handoffs"] == []
+        assert res["active_draft"] is None
+        assert done.wait(2.0)
+        wait_idle(cid)
+        assert len(calls) == 1
+        assert [m["text"] for m in c.state.store.messages(cid) if m["role"] == "agent"] == ["第1次回复"]
+
+        # 2) 已在 AI 接待且空闲时再次选择 AI 接待 -> 立即开始回复
+        done.clear()
+        c.post(f"/api/contacts/{cid}/status", json={"status": "bot"}).raise_for_status()
+        assert done.wait(2.0)
+        wait_idle(cid)
+        assert len(calls) == 2
+
+        # 3) trigger_reply=False（如重新打开已解决会话）只改状态，不立即触发 AI 回复
+        done.clear()
+        c.post(f"/api/contacts/{cid}/status", json={"status": "resolved"}).raise_for_status()
+        reopened = c.post(f"/api/contacts/{cid}/status", json={"status": "bot", "trigger_reply": False}).json()
+        assert reopened["conversation"]["status"] == "bot"
+        time.sleep(0.1)
+        assert len(calls) == 2
+
+        # 4) 已在 AI 接待且 AI 正在回复中再次选择 AI 接待 -> 不中断运行中轮次、不重复触发、也不清挂起的插话防抖
+        done.clear()
+        entered.clear()
+        gate = threading.Event()
+        c.post(f"/api/contacts/{cid}/status", json={"status": "bot"}).raise_for_status()
+        assert entered.wait(2.0)
+        c.post("/api/inbound", json={"contact_id": cid, "text": "补充一条消息"}).raise_for_status()
+        assert c.state.debouncer.pending(cid) is True
+        dup = c.post(f"/api/contacts/{cid}/status", json={"status": "bot"}).json()
+        assert dup["ai_pending"] is True
+        assert c.state.debouncer.pending(cid) is True
+        gate.set()
+        gate = None
+        assert done.wait(2.0)
+        # 插话防抖仍会按期触发第 4 轮
+        done.clear()
+        assert done.wait(2.0)
+        wait_idle(cid)
+        assert len(calls) == 4
+        assert "补充一条消息" in calls[-1]
+
+        # 5) 排空更新期间切到 AI 接待 -> 不返回 409，也不在排空期启线程，改为写入 _deferred
+        c.post(f"/api/contacts/{cid}/status", json={"status": "human"}).raise_for_status()
+        c.state.debouncer._draining = True
+        try:
+            r = c.post(f"/api/contacts/{cid}/status", json={"status": "bot"})
+            assert r.status_code == 200
+            assert r.json()["conversation"]["status"] == "bot"
+            assert cid in c.state.debouncer._deferred
+            assert len(calls) == 4
+        finally:
+            c.state.debouncer._draining = False
+            c.state.debouncer._deferred.clear()
+    finally:
+        c.__exit__(None, None, None)
