@@ -4,7 +4,13 @@ export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "ch
 export type Page = (typeof PAGES)[number];
 /** 与设备无关的页面，地址不带 /d/:device。workspace、fields 属于设备，不能放进来 */
 export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);
+/** 汇总当前范围内各设备数据的页面 */
+export const AGGREGATE_PAGES = new Set<Page>(["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills", "personas"]);
+/** 资料汇总页：自动范围不因离线设备缓存而挡住在线设备的资料 */
+export const RESOURCE_PAGES = new Set<Page>(["wiki", "jobs", "skills", "personas"]);
 export interface Route { device: DeviceKey; page: Page; id?: string }
+/** 汇总页的列表（没有打开具体条目）：内容取决于范围，地址里的设备只是最近访问的设备 */
+export const isAggregateList = (route: Pick<Route, "page" | "id">) => AGGREGATE_PAGES.has(route.page) && !route.id;
 const channels = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
 const defaultDevice = (raw: string): DeviceKey => raw || "local";
 function decode(s: string) {

@@ -2,9 +2,9 @@ import { Component, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, 
 import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  canonicalHash, companyName, countConvs, createTargetState, DeviceContext, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders,
-  normalizeDeviceKey, parseHash, retryDevice, scopeTitle, setScope, setTab, startAttention, useConn, useConnections, useConvStore,
-  useDeviceAgents, useScopedAgents, useScopeModule, useWorkspace, useWorkspaceRevision, workspaceTitle,
+  bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
+  isControlOnly, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, RESOURCE_PAGES, retryDevice, scopeTitle, setScope, setTab, startAttention,
+  useConn, useConnections, useConvStore, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useWorkspace, useWorkspaceRevision, workspaceTitle,
   type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
 } from "./core";
 import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Popover, Spinner, useMedia } from "./ui";
@@ -96,9 +96,6 @@ function useRoute() {
   }, [hostId]);
   return r;
 }
-
-// 汇总当前范围内各设备数据的页面
-const AGGREGATE_PAGES = new Set<Page>(["home", "inbox", "contacts", "agents"]);
 
 // ---------------------------------------------------------------- 错误边界
 
@@ -262,7 +259,7 @@ function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
   const scope = useConvStore((s) => s.scope);
   const pick = (next: Scope) => {
     onPick();
-    if (next === "all" || GLOBAL_PAGES.has(route.page) || route.device === next) return setScope(next);
+    if (next === "all" || GLOBAL_PAGES.has(route.page) || (route.device === next && !isAggregateList(route))) return setScope(next);
     guardLeave(() => {
       setScope(next);
       go(route.page, undefined, next);
@@ -599,14 +596,18 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
   );
 }
 
-// 顶部断线提示：只针对当前路由所在的设备；合并会话列表不因某台设备断线整页告警
-function DeviceBanner({ route }: { route: Route }) {
+// 顶部断线提示：只针对当前页面所属的设备；汇总多台设备的列表不因某台断线整页告警
+export function DeviceBanner({ route }: { route: Route }) {
   const enabled = useEnabledConns();
-  const conn = useConn(route.device);
-  const view = useWorkspace(route.device);
-  if (!conn?.enabled) return null;
-  const single = enabled.length <= 1 && conn.isLocal;
-  if (!single && (GLOBAL_PAGES.has(route.page) || (route.page === "inbox" && !route.id))) return null;
+  const resourceScoped = useScopedConns();
+  const scope = useConvStore((s) => s.scope);
+  const routeConn = useConn(route.device);
+  const single = enabled.length <= 1 && !!routeConn?.isLocal;
+  const scoped = RESOURCE_PAGES.has(route.page) ? resourceScoped : enabled.filter((c) => scope === "all" || c.key === scope);
+  const device = single ? "local" : bannerDevice(route, scoped);
+  const conn = useConn(device ?? route.device);
+  const view = useWorkspace(device ?? route.device);
+  if (device === null || !conn?.enabled) return null;
   const phase = conn.status.phase;
   let text = "", warn = false;
   if (phase === "offline") text = single ? "无法连接后端，正在重试" : `${conn.name} 离线，正在重试`;
@@ -640,13 +641,17 @@ function DeviceBanner({ route }: { route: Route }) {
   );
 }
 
-/** 岗位页只在启用岗位模块的工作区可用；状态未确定前不下结论 */
-function JobsGate({ device, routeId }: { device: DeviceKey; routeId?: string }) {
-  const view = useWorkspace(device);
-  if (view.modules.includes("jobs")) return <Jobs routeId={routeId} />;
-  if (view.status === "loading") return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
-  const title = view.info && view.status !== "error" ? "此工作区未启用岗位" : view.status === "error" ? "工作区信息加载失败" : "设备未连接";
-  return <Empty icon={<Briefcase className="h-6 w-6" />} title={title} />;
+/** 范围内任意一台设备启用岗位模块即可使用；状态未确定前不下结论 */
+function JobsGate({ routeId }: { routeId?: string }) {
+  const conns = useScopedConns();
+  const gate = moduleGate(conns, "jobs");
+  if (gate === "ready") return <Jobs routeId={routeId} />;
+  if (gate === "loading") return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+  return <Empty icon={<Briefcase className="h-6 w-6" />}
+    title={gate === "disabled" ? "此工作区未启用岗位" : gate === "error" ? "工作区信息加载失败" : "设备未连接"}>
+    {gate === "error" && <button type="button" className="btn-outline mt-1"
+      onClick={() => conns.forEach((c) => { if (c.workspace.state.workspace.error) void c.workspace.loadWorkspace(); })}>重试</button>}
+  </Empty>;
 }
 
 // ---------------------------------------------------------------- 外壳
@@ -673,11 +678,18 @@ export default function App() {
     // 远端设备的图片 / 音视频经隧道由 Service Worker 代理；只在登录并进入工作台后注册
     if (controlOnly) void prepareMedia().catch(() => {});
   }, []);
-  // 网页控制端打开设备页但没有指定设备：转到第一台可用的远端设备
+  // 网页控制端打开设备页但没有指定设备：转到在线的远端设备；首次连接最多等 8 秒
   const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page) && route.page !== "sharing";
-  const firstRemote = remotes.find((c) => c.key === scopeDevice) ?? remotes.find((c) => c.status.phase === "online") ?? remotes[0];
-  // 打开其他设备的深链接时范围跟着切换；不带编号的汇总页（工作台、会话、客户、员工）没有明确指向本机
-  const explicit = route.device !== "local" || !!route.id || !AGGREGATE_PAGES.has(route.page);
+  const landing = controlOnly && hostScoped && remotes.length > 0;
+  const [waited, setWaited] = useState(false);
+  useEffect(() => {
+    if (!landing) return;
+    const timer = setTimeout(() => setWaited(true), 8000);
+    return () => clearTimeout(timer);
+  }, [landing]);
+  const firstRemote = landingDevice(remotes, scopeDevice, !waited);
+  // 打开具体条目或设备级页面时范围跟着切换；汇总页列表的地址带着上次访问的设备，不能因此把范围锁到离线设备
+  const explicit = !isAggregateList(route);
   const routeEnabled = !!routeConn?.enabled;
   useEffect(() => {
     if (routeEnabled && !GLOBAL_PAGES.has(route.page)) followDevice(route.device, explicit);
@@ -707,7 +719,7 @@ export default function App() {
   const rangeKey = useConn(range)?.identityKey ?? range;
   const spinner = <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
   // 网页控制端没有本机后端：设备页等待跳转到远端设备
-  const controlGate = !controlOnly || !hostScoped ? null : firstRemote ? spinner : (
+  const controlGate = !controlOnly || !hostScoped ? null : remotes.length ? spinner : (
     <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的设备">
       <a className="btn-outline mt-1" href={href("environments", "add")}>添加环境</a>
     </Empty>
@@ -743,10 +755,11 @@ export default function App() {
                   {route.page === "home" && <Boss key={rangeKey} routeId={route.id} agents={scopedAgents} />}
                   {route.page === "inbox" && <Inbox routeId={route.id} agents={hostAgents} desktopFilters={!collapsed} />}
                   {route.page === "contacts" && <Contacts key={rangeKey} routeId={route.id} agents={scopedAgents} />}
-                  {route.page === "jobs" && <JobsGate key={scopeKey} device={device} routeId={route.id} />}
-                  {route.page === "wiki" && <Wiki key={scopeKey} routeId={route.id} />}
-                  {route.page === "skills" && <Skills key={scopeKey} routeId={route.id} />}
-                  {route.page === "personas" && <Personas key={scopeKey} routeId={route.id} />}
+                  {route.page === "jobs" && <JobsGate key={rangeKey} routeId={route.id} />}
+                  {/* 可编辑的资料页不按范围重建：自动范围随设备上下线变化时，正在编辑的内容不能丢；各条目按设备身份各自重建 */}
+                  {route.page === "wiki" && <Wiki routeId={route.id} />}
+                  {route.page === "skills" && <Skills routeId={route.id} />}
+                  {route.page === "personas" && <Personas routeId={route.id} />}
                   {route.page === "progress" && Progress && <Progress />}
                   {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} agents={scopedAgents} error={scopedAgentError} refresh={scopedAgentRefresh} />}
                   {isSettingsPage(route.page) && (

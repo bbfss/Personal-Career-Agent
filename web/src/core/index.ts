@@ -5,6 +5,7 @@ export * from "./api";
 export * from "./events";
 export * from "./store";
 export * from "./workspace";
+export * from "./resources";
 export * from "./contact";
 export * from "./format";
 export * from "./attention";

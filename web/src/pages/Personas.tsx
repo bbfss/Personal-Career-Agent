@@ -1,11 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, Drama, Plus, Search, X } from "lucide-react";
-import { useClient, useDeviceConn, useDeviceKey, type Persona, type PersonaSummary } from "../core";
-import { Avatar, cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, ReadOnlyBadge, Spinner, toast, useMedia } from "../ui";
+import { ArrowLeft, Drama, Network, Plus, Search, X } from "lucide-react";
+import {
+  createTargetState, DeviceContext, makeRef, mergeSources, refKey, resolveListSelection, routeWriteScope, useClient, useConvStore, useDeviceConn, useDeviceKey,
+  useDeviceResources, useResourceScope, useScopedConns, useWriteTarget,
+  type DeviceConn, type HeldSelection, type Persona, type PersonaSummary, type ResourceSpec, type WriteTarget,
+} from "../core";
+import {
+  Avatar, cx, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, SourceBadge, SourceEmpty, SourceErrors, Spinner, toast, useLeaveGuard,
+  useMedia,
+} from "../ui";
 import { PersonaPicker } from "./Agents";
 import { DpoExportControl } from "./Annotate";
 import { DreamingSections } from "./Dreaming";
-import { Field } from "./Inbox";
+import { Field, WriteTargetField } from "./Inbox";
+
+// 列表里有使用该人格的员工，员工变化时一并刷新
+const PERSONAS: ResourceSpec<PersonaSummary[]> = { load: (conn) => conn.client.personas(), stale: (e) => e.type === "persona" || e.type === "agent" };
 
 // 路由：#/personas/<id> 或 #/personas/<id>@<版本>，#/personas/new 新建
 const parseId = (routeId?: string) => {
@@ -30,32 +40,38 @@ function useScope() {
 }
 
 export default function Personas({ routeId }: { routeId?: string }) {
-  const { device, client, guard, readOnly } = useScope();
-  const [list, setList] = useState<PersonaSummary[]>();
-  const [error, setError] = useState("");
+  const routeDevice = useDeviceKey();
+  const scope = useResourceScope();
+  const conns = useScopedConns();
+  const create = createTargetState(conns, scope, routeDevice);
+  const { sources, reload } = useDeviceResources(conns, PERSONAS);
   const [q, setQ] = useState("");
+  const [editing, setEditing] = useState(false);
   const md = useMedia("(min-width: 768px)");
-  const load = useCallback(() => {
-    const live = guard();
-    setError("");
-    return client.personas().then((l) => { if (live()) setList(l); }).catch((e) => { if (live()) setError(errText(e)); });
-  }, [client, guard]);
-  useEffect(() => { setList(undefined); void load(); }, [load]);
   const { id, version } = parseId(routeId);
+  const list = useMemo(() => mergeSources(sources, (rows) => rows, (p) => p.id), [sources]);
   const filtered = useMemo(() => {
     const kw = q.trim().toLowerCase();
-    return list?.filter((p) => !kw || [p.name, p.description, ...p.users.map((u) => u.name)].join(" ").toLowerCase().includes(kw));
+    return list.filter((p) => !kw || [p.name, p.description, ...p.users.map((u) => u.name)].join(" ").toLowerCase().includes(kw));
   }, [list, q]);
-  const activeId = id ?? (md ? filtered?.[0]?.id : undefined);
+  // 地址指定的条目按地址里的设备打开；没有指定时电脑端默认打开一项，编辑期间锁定原设备和条目
+  const held = useRef<HeldSelection>();
+  const selected = id || !md ? undefined : resolveListSelection(held.current, editing, list, filtered[0] ?? list[0], (p) => p.id);
+  if (selected) held.current = selected;
+  else if (id && id !== "new") held.current = { device: routeDevice, id, refKey: refKey(makeRef(routeDevice, id)) };
+  const activeDevice = id ? routeDevice : selected?.device ?? routeDevice;
+  const activeId = id ?? selected?.id;
+  const activeIdentity = useDeviceConn(activeDevice)?.identityKey ?? activeDevice;
   const showList = md || !id;
+  const readOnly = conns.some((c) => c.status.phase === "online") && !create.canCreate;
+  const newHref = href("personas", "new", create.defaultDevice);
 
   return <div className="flex h-full min-h-0 bg-panel">
     {showList && <aside aria-label="人格列表" className="flex min-h-0 w-full shrink-0 flex-col border-r border-line md:w-72 xl:w-80">
       <div className="px-4 pb-3 pt-4">
         <div className="mb-3 flex items-center gap-2">
           <h1 className="mr-auto text-[16px] font-semibold">人格</h1>
-          <DeviceScopeSelect page="personas" />
-          {readOnly ? <ReadOnlyBadge /> : <a href={href("personas", "new", device)} className="btn-primary"><Plus className="h-4 w-4" />新建</a>}
+          {readOnly ? <ReadOnlyBadge /> : create.canCreate && <a href={newHref} className="btn-primary"><Plus className="h-4 w-4" />新建</a>}
         </div>
         <label className="relative block">
           <Search className="search-icon" />
@@ -64,45 +80,69 @@ export default function Personas({ routeId }: { routeId?: string }) {
         </label>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-        {error && !list ? <div className="p-4 text-center text-2xs text-danger" role="alert">{error}<button className="btn-outline mt-2 w-full" onClick={() => void load()}>重试</button></div>
-          : !filtered ? <div className="flex justify-center p-6"><Spinner /></div>
-          : !filtered.length ? <p className="p-6 text-center text-2xs text-muted">{q ? "没有匹配的人格" : "还没有人格"}</p>
-          : <ul className="flex flex-col gap-0.5">{filtered.map((p) => <li key={p.id}>
-            <a href={href("personas", p.id, device)} aria-current={p.id === activeId ? "page" : undefined}
-              className={cx("flex min-h-14 flex-col justify-center rounded-lg px-3 py-2 transition-colors hover:bg-hover", p.id === activeId && "bg-select hover:bg-select")}>
-              <span className={cx("truncate font-medium", p.id === activeId && "text-primary")}>{p.name}</span>
-              <span className="mt-0.5 flex items-center gap-2 text-2xs text-muted">
-                <span className="font-mono">{p.versions.length > 1 ? `${p.versions[0]}–${p.versions[p.versions.length - 1]}` : p.versions[0]}</span>
-                <span>{p.users.length ? `${p.users.length} 位员工在用` : "未被使用"}</span>
-              </span>
-            </a>
-          </li>)}</ul>}
+        <SourceErrors sources={sources} onRetry={(conn) => void reload(conn)} />
+        {!list.length ? <SourceEmpty sources={sources} icon={<Drama className="h-6 w-6" />} title="还没有人格" />
+          : !filtered.length ? <p className="p-6 text-center text-2xs text-muted">没有匹配的人格</p>
+          : <ul className="flex flex-col gap-0.5">{filtered.map((p) => {
+            const active = p.id === activeId && p.device === activeDevice;
+            return <li key={p.refKey}>
+              <a href={href("personas", p.id, p.device)} aria-current={active ? "page" : undefined}
+                onClick={(e) => { if (active && editing) e.preventDefault(); }}
+                className={cx("flex min-h-14 flex-col justify-center rounded-lg px-3 py-2 transition-colors hover:bg-hover", active && "bg-select hover:bg-select")}>
+                <span className={cx("truncate font-medium", active && "text-primary")}>{p.name}</span>
+                <span className="mt-0.5 flex items-center gap-2 text-2xs text-muted">
+                  <span className="font-mono">{p.versions.length > 1 ? `${p.versions[0]}–${p.versions[p.versions.length - 1]}` : p.versions[0]}</span>
+                  <span>{p.users.length ? `${p.users.length} 位员工在用` : "未被使用"}</span>
+                </span>
+                <SourceBadge conn={p.conn} className="mt-0.5 max-w-full" />
+              </a>
+            </li>;
+          })}</ul>}
       </div>
     </aside>}
     {(md || id) && <main className="min-w-0 flex-1">
-      {id === "new" ? <PersonaCreator key={device} onCreated={load} />
-        : activeId ? <PersonaEditor key={`${device}:${activeId}`} id={activeId} version={id === activeId ? version : undefined} onChange={load} />
-        : list && <Empty icon={<Drama />} title="还没有人格">{!readOnly && <a className="btn-outline" href={href("personas", "new", device)}>新建人格</a>}</Empty>}
+      {id === "new" ? <NewPersona key={routeDevice} conns={conns} reloadList={reload} onBack={!md ? () => go("personas", undefined, routeDevice) : undefined} />
+        : activeId ? <DeviceContext.Provider value={activeDevice}>
+          <PersonaEditor key={`${activeIdentity}:${activeId}`} id={activeId} version={id ? version : undefined} reloadList={reload} onEditingChange={setEditing} />
+        </DeviceContext.Provider>
+        : <Empty icon={<Drama className="h-8 w-8" />} title="选择一个人格">{create.canCreate && <a className="btn-outline" href={newHref}>新建人格</a>}</Empty>}
     </main>}
   </div>;
 }
 
-function PersonaCreator({ onCreated }: { onCreated: () => Promise<unknown> }) {
-  const { device, conn, client, readOnly } = useScope();
+type ReloadList = (conn: DeviceConn) => Promise<void>;
+
+/** 新建：写入目标在表单打开期间固定，改选时保留已填内容 */
+function NewPersona({ conns, reloadList, onBack }: { conns: readonly DeviceConn[]; reloadList: ReloadList; onBack?: () => void }) {
+  const routeDevice = useDeviceKey();
+  const routeConn = useDeviceConn(routeDevice);
+  const scope = routeWriteScope(useConvStore((s) => s.scope), routeDevice);
+  const target = useWriteTarget(routeDevice, undefined, scope);
+  const waiting = !!routeConn?.enabled && routeConn.status.phase === "connecting" && !routeConn.info;
+  const targetConns = scope === "all" ? conns : routeConn ? [routeConn] : [];
+  if (!target) return <NoWriteTarget conns={targetConns} label="人格" waiting={waiting} onBack={onBack} />;
+  return <DeviceContext.Provider value={target.device}><PersonaCreator target={target} reloadList={reloadList} /></DeviceContext.Provider>;
+}
+
+function PersonaCreator({ target, reloadList }: { target: WriteTarget; reloadList: ReloadList }) {
+  const { device, conn, client } = useScope();
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [from, setFrom] = useState<{ id: string; version: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const dirty = !!(name.trim() || description.trim() || from);
+  const release = useLeaveGuard(dirty, () => { setName(""); setDescription(""); setFrom(null); });
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || !conn || !target.canWrite) return;
     setBusy(true);
     setError("");
     try {
       const p = await client.createPersona({ name: name.trim(), description: description.trim(), ...(from ? { from } : {}) });
-      await onCreated();
-      conn?.events.emit({ type: "persona", persona_id: p.id });
+      release();
+      await reloadList(conn);
+      conn.events.emit({ type: "persona", persona_id: p.id });
       go("personas", p.id, device);
       toast("人格已创建", "ok");
     } catch (err) {
@@ -114,19 +154,24 @@ function PersonaCreator({ onCreated }: { onCreated: () => Promise<unknown> }) {
   return <div className="flex h-full min-h-0 flex-col">
     <header className="editor-bar">
       <a href={href("personas", undefined, device)} className="icon-btn md:hidden" aria-label="返回人格列表"><ArrowLeft className="h-4 w-4" /></a>
-      <h1 className="min-w-0 flex-1 truncate">新建人格</h1>
-      <button form="persona-new" className="btn-primary" disabled={readOnly || busy}>{busy && <Spinner />}创建</button>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <h1 className="truncate">新建人格</h1>
+        {!target.showTarget && <SourceBadge conn={conn} />}
+      </div>
+      <button form="persona-new" className="btn-primary" disabled={busy || !target.canWrite}>{busy && <Spinner />}创建</button>
     </header>
     {error && <p role="alert" className="bg-danger-soft px-5 py-2 text-danger">{error}</p>}
     <div className="min-h-0 flex-1 overflow-y-auto">
       <form id="persona-new" className="page-content settings-form" onSubmit={submit}>
         <section>
+          {/* 底稿属于原来的设备，改选目标后清空 */}
+          <WriteTargetField target={target} disabled={busy} onChange={(next) => { setFrom(null); target.pick(next); }} />
           <Field label="名称" required><input className="input" required autoComplete="off" value={name} placeholder="例如：沉稳老手" onChange={(e) => setName(e.target.value)} /></Field>
           <Field label="描述"><input className="input" autoComplete="off" value={description} placeholder="一句话说明适合什么场景" onChange={(e) => setDescription(e.target.value)} /></Field>
           <div>
             <span className="mb-1.5 block text-[13px] font-medium text-muted">底稿</span>
             <div className="flex items-center gap-2">
-              <div className="min-w-0 flex-1 sm:flex-none"><PersonaPicker value={from} onPick={setFrom} placeholder="空白人格" /></div>
+              <div className="min-w-0 flex-1 sm:flex-none"><PersonaPicker key={device} value={from} onPick={setFrom} placeholder="空白人格" /></div>
               {from && <button type="button" className="btn-ghost" onClick={() => setFrom(null)}>清除</button>}
             </div>
             <p className="mt-1.5 text-2xs text-muted">{from ? "复制该版本的人设、接待规则和示范作为 v0。" : "从空白的 v0 开始。"}</p>
@@ -137,7 +182,7 @@ function PersonaCreator({ onCreated }: { onCreated: () => Promise<unknown> }) {
   </div>;
 }
 
-function PersonaEditor({ id, version, onChange }: { id: string; version?: string; onChange: () => Promise<unknown> }) {
+function PersonaEditor({ id, version, reloadList, onEditingChange }: { id: string; version?: string; reloadList: ReloadList; onEditingChange?: (editing: boolean) => void }) {
   const { device, conn, client, guard, readOnly } = useScope();
   const [data, setData] = useState<Persona>();
   const [draft, setDraft] = useState({ name: "", description: "", persona: "", playbook: "" });
@@ -145,23 +190,21 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [remove, setRemove] = useState(false);
+  const request = useRef(0);
   const load = (ver?: string) => {
-    const live = guard();
+    const live = guard(), mine = ++request.current;
+    const valid = () => live() && mine === request.current;
     setLoadError("");
     client.persona(id, ver).then((p) => {
-      if (!live()) return;
+      if (!valid()) return;
       setData(p);
       setDraft({ name: p.name, description: p.description, persona: p.persona, playbook: p.playbook });
-    }).catch((e) => { if (live()) setLoadError(errText(e)); });
+    }).catch((e) => { if (valid()) setLoadError(errText(e)); });
   };
-  useEffect(() => load(version), [id, version]);
   const dirty = !!data && (draft.name !== data.name || draft.description !== data.description || draft.persona !== data.persona || draft.playbook !== data.playbook);
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  const release = useLeaveGuard(dirty, () => data && setDraft({ name: data.name, description: data.description, persona: data.persona, playbook: data.playbook }));
+  useEffect(() => { onEditingChange?.(dirty || busy); }, [dirty, busy, onEditingChange]);
+  useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
 
   // 整理提案接受 / 撤回会改写人设与接待规则：未手改时静默同步，有草稿时提示手动载入
   const [outdated, setOutdated] = useState(false);
@@ -182,11 +225,24 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
       setOutdated(false);
     }).catch(() => { /* 下次事件再同步 */ });
   }, [client, guard, id]);
+  // 连上后读取，切换版本时重新读取；重新连接只同步，不覆盖未保存的修改
+  const online = conn?.status.phase === "online", generation = conn?.generation;
+  const opened = useRef<{ version?: string }>();
+  useEffect(() => {
+    if (!online) return;
+    if (live.current.data && !loadError && opened.current?.version === version) return syncText();
+    opened.current = { version };
+    load(version);
+  }, [id, version, online, generation]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => conn?.events.onEvent((e) => { if (e.type === "persona" && e.persona_id === id && !e.deleted) syncText(); }), [conn, id, syncText]);
   useEffect(() => { if (!dirty && outdated) { setOutdated(false); syncText(); } }, [dirty, outdated, syncText]);
 
-  if (loadError) return <div className="page-content"><p role="alert" className="mb-3 text-danger">{loadError}</p><button className="btn-outline" onClick={() => load(version)}>重试</button></div>;
-  if (!data) return <div className="page-content"><Spinner /></div>;
+  if (loadError || !data) return <div className="page-content">
+    <a href={href("personas", undefined, device)} className="btn-ghost -ml-2 mb-3 md:hidden"><ArrowLeft className="h-4 w-4" />人格</a>
+    {!online && conn?.status.phase !== "connecting" ? <Empty icon={<Network className="h-6 w-6" />} title="设备未连接"><SourceBadge conn={conn} /></Empty>
+      : loadError ? <><p role="alert" className="mb-3 text-danger">{loadError}</p><button className="btn-outline" onClick={() => load(version)}>重试</button></>
+      : <Spinner />}
+  </div>;
 
   const ver = data.version;
   const latest = data.versions[data.versions.length - 1];
@@ -195,11 +251,12 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
   const switchVersion = (v: string) => {
     if (v === ver) return;
     if (dirty && !window.confirm("当前版本有未保存的修改，切换后会丢失。继续？")) return;
+    release();
     go("personas", `${id}@${v}`, device);
   };
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    if (busy || !dirty) return;
+    if (busy || !dirty || !conn) return;
     setBusy(true);
     setError("");
     try {
@@ -209,8 +266,8 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
       else next = await client.persona(id, ver);
       setData(next);
       setDraft({ name: next.name, description: next.description, persona: next.persona, playbook: next.playbook });
-      await onChange();
-      conn?.events.emit({ type: "persona", persona_id: id });
+      await reloadList(conn);
+      conn.events.emit({ type: "persona", persona_id: id });
       toast(here.length ? `已保存，${here.length} 位员工即时生效` : "人格已保存", "ok");
     } catch (err) {
       setError(errText(err));
@@ -219,11 +276,13 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
     }
   };
   const newVersion = async () => {
+    if (!conn) return;
     if (dirty && !window.confirm("当前版本有未保存的修改，新版本会以已保存的内容为底稿。继续？")) return;
     setBusy(true);
     try {
       const p = await client.newPersonaVersion(id, ver);
-      await onChange();
+      release();
+      await reloadList(conn);
       go("personas", `${id}@${p.version}`, device);
       toast(`已从 ${ver} 复制出 ${p.version}`, "ok");
     } catch (err) {
@@ -233,11 +292,13 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
     }
   };
   const deletePersona = async () => {
+    if (!conn) return;
     setBusy(true);
     try {
       await client.deletePersona(id);
-      await onChange();
-      conn?.events.emit({ type: "persona", persona_id: id, deleted: true });
+      release();
+      await reloadList(conn);
+      conn.events.emit({ type: "persona", persona_id: id, deleted: true });
       go("personas", undefined, device);
       toast("人格已删除", "ok");
     } catch (err) {
@@ -251,7 +312,10 @@ function PersonaEditor({ id, version, onChange }: { id: string; version?: string
   return <div className="flex h-full min-h-0 flex-col">
     <header className="editor-bar">
       <a href={href("personas", undefined, device)} className="icon-btn md:hidden" aria-label="返回人格列表"><ArrowLeft className="h-4 w-4" /></a>
-      <h1 className="min-w-0 flex-1 truncate">{data.name}</h1>
+      <div className="flex min-w-0 flex-1 flex-col">
+        <h1 className="truncate">{data.name}</h1>
+        <SourceBadge conn={conn} />
+      </div>
       <button form="persona-form" className="btn-primary" disabled={readOnly || busy || !dirty}>{busy && <Spinner />}保存</button>
     </header>
     {error && <p role="alert" className="bg-danger-soft px-5 py-2 text-danger">{error}</p>}
