@@ -1,8 +1,15 @@
-// 骑手档案与会话操作
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+// 客户档案与会话操作
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Calendar, CalendarDays, Check, ChevronDown, ChevronRight, Copy, Ellipsis, ExternalLink, Info, Pencil, Send, Sparkles, Trash2, X } from "lucide-react";
-import { ApiError, platform, useClient, useDeviceConn, useDeviceKey, type AgentSummary, type Contact, type ConvStatus, type DeviceConn, type FieldSpec } from "../core";
-import { Avatar, channelLabel, cx, errText, go, href, Markdown, Modal, Popover, Spinner, TagInput, toast } from "../ui";
+import {
+  adaptLegacySchema, errText, formatValue, isEmptyValue, isUnconfirmed, parseFieldText, placementOf, platform, supports, useClient, useDeviceConn,
+  useDeviceKey, useWorkspace, validateField, valueProblem,
+  type AgentSummary, type Contact, type ConvStatus, type DeviceConn, type FieldSpec, type OptionTone,
+} from "../core";
+import { Avatar, channelLabel, cx, go, href, Markdown, Modal, MultiSelect, Popover, Spinner, TagInput, toast } from "../ui";
+
+// 仅启用岗位模块的工作区才加载
+const RecommendedJobs = lazy(() => import("./Jobs").then((m) => ({ default: m.RecommendedJobs })));
 
 const STATUS = { bot: "AI 接待", draft: "人机交互", human: "人工接管", resolved: "已解决" } as const;
 const STATUS_TONE: Record<ConvStatus, Tone> = { bot: "blue", draft: "blue", human: "warn", resolved: "ok" };
@@ -11,11 +18,8 @@ export function convStatus(status: ConvStatus, openHandoff: boolean): { label: s
   return openHandoff ? { label: "待人工", tone: "danger" } : { label: STATUS[status], tone: STATUS_TONE[status] };
 }
 const APPOINTMENT_FIELDS = new Set(["interview_at", "interview_location"]);
-const PRIMARY_FIELDS = new Set(["stage", "city", "district", "address", "next_followup"]);
-// 关键信息栏标签列只有 76px，长标签用短名显示（读屏仍用完整标签）
-const SHORT_LABEL: Record<string, string> = { address: "常驻位置", interview_at: "时间", interview_location: "地点" };
 
-export type Tone = "blue" | "warn" | "danger" | "ok" | "gray";
+export type Tone = OptionTone;
 const TONE: Record<Tone, string> = {
   blue: "bg-primary-soft text-primary",
   warn: "bg-warn-soft text-warn",
@@ -23,7 +27,9 @@ const TONE: Record<Tone, string> = {
   ok: "bg-ok-soft text-ok",
   gray: "bg-select text-muted",
 };
-export const stageTone = (stage: string): Tone => stage === "已入职" ? "ok" : stage === "不合适" || stage === "流失" ? "gray" : "blue";
+/** 单选值的颜色：取自字段设置；没设置颜色的字段显示为普通文字，阶段始终用徽章 */
+export const optionTone = (spec: FieldSpec, value: string): Tone | undefined =>
+  spec.option_tones?.[value] ?? (spec.name === "stage" || Object.keys(spec.option_tones ?? {}).length ? "gray" : undefined);
 
 // 值单元格：28px 行高，悬停浅底，左侧负边距让文字与标签列对齐
 const CELL = "group/cell -ml-2 flex min-h-7 w-[calc(100%+0.5rem)] min-w-0 items-center rounded-md px-2 text-[13px] transition-colors [@media(pointer:coarse)]:min-h-11";
@@ -91,19 +97,30 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   const [copied, setCopied] = useState(false);
   const { assign: defaultAssign, assigning } = useAssignAgent(contact?.id, agents, onChange);
   const fields = useRef<HTMLDetailsElement>(null);
+  const keyList = useRef<HTMLDListElement>(null);
   const interview = useRef<HTMLDetailsElement>(null);
   const info = useRef<HTMLDetailsElement>(null);
   const contactId = contact?.id;
   useEffect(() => setJobCount(null), [contactId]);
+  const { modules } = useWorkspace(device);
+  const hasJobs = modules.includes("jobs"), hasInterview = modules.includes("interview");
+  const legacy = supports(conn, "client_schema_v1") === false;
+  const schema = useMemo(
+    () => (contact ? (legacy ? adaptLegacySchema(contact.schema) : contact.schema).filter((f) => !f.hidden) : []),
+    [contact?.schema, legacy], // eslint-disable-line react-hooks/exhaustive-deps
+  );
   if (!contact) return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
 
   const { meta, conversation } = contact;
   const name = String(meta.name ?? contact.id);
   const phone = String(meta.phone ?? "");
-  const interviewAt = String(meta.interview_at ?? "");
-  const interviewLocation = String(meta.interview_location ?? "");
-  const tags = contact.schema.find((spec) => spec.name === "tags");
-  const fieldGroups = contact.schema.filter((spec) => !PRIMARY_FIELDS.has(spec.name) && !APPOINTMENT_FIELDS.has(spec.name) && spec.name !== "tags");
+  const interviewAt = hasInterview ? String(meta.interview_at ?? "") : "";
+  const interviewLocation = hasInterview ? String(meta.interview_location ?? "") : "";
+  const appointment = hasInterview ? schema.filter((spec) => APPOINTMENT_FIELDS.has(spec.name)) : [];
+  const general = schema.filter((spec) => !appointment.includes(spec));
+  const keyFields = general.filter((spec) => placementOf(spec) === "key");
+  const moreFields = general.filter((spec) => placementOf(spec) !== "key");
+  const phoneVisible = schema.some((spec) => spec.name === "phone");
   const owner = resolveAgent(agents, conversation.agent_id);
   const assignAgent = onAssign ?? defaultAssign;
   const busy = actionBusy || assigning;
@@ -113,9 +130,19 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
     target.scrollIntoView({ block: "nearest" });
     if (focus) target.querySelector<HTMLElement>("input, select, textarea")?.focus({ preventScroll: true });
   };
+  const editFields = () => {
+    const target = keyList.current?.querySelector<HTMLElement>("input, select, textarea, button");
+    if (!target) return show(fields.current, true);
+    target.scrollIntoView({ block: "nearest" });
+    target.focus({ preventScroll: true });
+  };
   const save = async (field: string, value: unknown) => {
     const generation = conn?.generation;
-    const next = await client.patchContact(contact.id, { [field]: value });
+    const next = await client.patchContact(contact.id, { [field]: value }).catch((e) => {
+      // 结果待确认：重新读取档案供核对，不自动重发
+      if (isUnconfirmed(e)) conn?.events.emit({ type: "contact", contact_id: contact.id });
+      throw e;
+    });
     if (conn && conn.generation !== generation) return;
     onChange(next);
     conn?.events.emit({ type: "contact", contact_id: contact.id });
@@ -205,13 +232,13 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-[15px] font-semibold leading-5" title={name}>{name}</h2>
             <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[12px] leading-4 text-faint">
-              {phone
+              {phoneVisible && <>{phone
                 ? <button className="group flex min-w-0 items-center gap-1 font-mono text-muted hover:text-fg" onClick={copy}
                     aria-label={copied ? "已复制手机号" : `复制手机号 ${phone}`}>
                     <span className="truncate">{phone}</span>{copied ? <Check className="h-3 w-3 shrink-0 text-ok" /> : <Copy className="h-3 w-3 shrink-0 opacity-50 group-hover:opacity-100" />}
                   </button>
                 : <span className="shrink-0">无手机号</span>}
-              <span aria-hidden>·</span>
+              <span aria-hidden>·</span></>}
               <span className="truncate">{channelLabel(conversation.channel)}</span>
             </div>
           </div>
@@ -232,7 +259,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
           {message && <button className={QUICK} onClick={() => onMessage ? onMessage() : go("inbox", contact.id, device)}>
             <Send className="h-3.5 w-3.5 shrink-0 [@container(max-width:250px)]:hidden" aria-hidden /><span className="truncate">{readOnly ? "查看会话" : "发消息"}</span>
           </button>}
-          {!readOnly && <button className={QUICK} onClick={() => show(fields.current, true)}>
+          {!readOnly && <button className={QUICK} onClick={editFields}>
             <Pencil className="h-3.5 w-3.5 shrink-0 [@container(max-width:250px)]:hidden" aria-hidden /><span className="truncate">编辑</span>
           </button>}
           {onMessage && <a className={QUICK} href={href("contacts", contact.id, device)}>
@@ -244,12 +271,9 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
           <p className="min-w-0 flex-1 break-words"><strong className="font-semibold">面试</strong> · {[interviewAt, interviewLocation].filter(Boolean).join(" · ")}</p>
           {!readOnly && <button className="shrink-0 rounded text-primary hover:underline" onClick={() => show(interview.current, true)}>修改</button>}
         </div>}
-        <Section title="关键信息" label="档案字段">
-          <dl className="space-y-0.5">
-            {contact.schema.filter((spec) => PRIMARY_FIELDS.has(spec.name)).map(render)}
-            {tags && render(tags)}
-          </dl>
-        </Section>
+        {keyFields.length > 0 && <Section title="关键信息" label="关键信息">
+          <dl ref={keyList} className="space-y-0.5">{keyFields.map(render)}</dl>
+        </Section>}
         <Section title="会话" label="会话操作">
           <dl className="space-y-0.5">
             <Property label="负责员工">
@@ -271,18 +295,20 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
           </dl>
         </Section>
         <div className="border-t border-line py-1 pb-4">
-          <details className="group" ref={interview}>
+          {appointment.length > 0 && <details className="group" ref={interview}>
             <GroupTitle hint={interviewAt || interviewLocation ? interviewAt || interviewLocation : "未安排"}>面试安排</GroupTitle>
-            <dl className="space-y-0.5 px-4 pb-3">{contact.schema.filter((spec) => APPOINTMENT_FIELDS.has(spec.name)).map(render)}</dl>
-          </details>
-          <details className="group" onToggle={(event) => { if (event.currentTarget.open) setQueriedJobs(true); }}>
+            <dl className="space-y-0.5 px-4 pb-3">{appointment.map(render)}</dl>
+          </details>}
+          {hasJobs && <details className="group" onToggle={(event) => { if (event.currentTarget.open) setQueriedJobs(true); }}>
             <GroupTitle hint={jobCount == null ? undefined : String(jobCount)}>推荐岗位</GroupTitle>
-            {queriedJobs && <RecommendedJobs contact={contact} readOnly={readOnly} onCount={setJobCount} />}
-          </details>
-          <details className="group" ref={fields}>
-            <GroupTitle>更多档案字段</GroupTitle>
-            <dl className="space-y-0.5 px-4 pb-3">{fieldGroups.map(render)}</dl>
-          </details>
+            {queriedJobs && <Suspense fallback={<div className="px-4 pb-3"><Spinner /></div>}>
+              <RecommendedJobs contact={contact} readOnly={readOnly} onCount={setJobCount} />
+            </Suspense>}
+          </details>}
+          {moreFields.length > 0 && <details className="group" ref={fields}>
+            <GroupTitle>更多信息</GroupTitle>
+            <dl className="space-y-0.5 px-4 pb-3">{moreFields.map(render)}</dl>
+          </details>}
           <details className="group" ref={info}>
             <GroupTitle hint={channelLabel(conversation.channel)}>会话信息</GroupTitle>
             <dl className="space-y-0.5 px-4 pb-3">
@@ -300,7 +326,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
       </>}
     </div>
     <Modal open={remove && !readOnly} onClose={() => !removing && setRemove(false)} title={`删除 ${name} 的档案？`}
-      description="该骑手的档案和所有会话记录将被永久删除。">
+      description="该客户的档案和所有会话记录将被永久删除。">
       {deleteError && <p className="mt-2 text-danger" role="alert">{deleteError}</p>}
       <div className="mt-4 flex justify-end gap-2">
         <button className="btn-ghost" disabled={removing} onClick={() => setRemove(false)}>取消</button>
@@ -384,9 +410,17 @@ const FieldRow = memo(function FieldRow({
   const [err, setErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [ok, setOk] = useState(false);
+  // 旧值不合当前类型或选项：原样显示，编辑时才按新规则校验
+  const mismatch = valueProblem(spec, value);
+  const editable = spec.editable && !readOnly;
 
   const commit = useCallback(
     async (v: unknown) => {
+      const problem = validateField(spec, v);
+      if (problem) {
+        setErr(problem);
+        return false;
+      }
       setSaving(true);
       setErr(null);
       try {
@@ -395,26 +429,31 @@ const FieldRow = memo(function FieldRow({
         setTimeout(() => setOk(false), 1000);
         return true;
       } catch (e) {
-        setErr(e instanceof ApiError ? e.detail : errText(e));
+        setErr(errText(e));
         return false;
       } finally {
         setSaving(false);
       }
     },
-    [onSave, spec.name],
+    [onSave, spec],
   );
 
   return (
     <div className="grid grid-cols-[76px_minmax(0,1fr)] items-start gap-x-2">
-      <dt className="flex min-h-7 items-center text-[12px] leading-4 text-faint [@media(pointer:coarse)]:min-h-11" title={spec.label}>
-        {SHORT_LABEL[spec.name] ?? spec.label}
+      <dt className="flex min-h-7 min-w-0 items-center py-1 text-[12px] leading-4 text-faint [overflow-wrap:anywhere] [@media(pointer:coarse)]:min-h-11">
+        {spec.label}
       </dt>
       <dd className="min-w-0">
         <div className="flex items-center gap-1.5">
           <div className="min-w-0 flex-1">
-            <Editor spec={readOnly ? { ...spec, editable: false } : spec} value={value} commit={commit} invalid={!!err} />
+            {editable
+              ? <Editor spec={spec} value={value} commit={commit} invalid={!!err} />
+              : <ReadValue spec={spec} value={value} />}
           </div>
           {saving ? <Spinner className="h-3 w-3 shrink-0 text-faint" /> : ok ? <Check className="h-3 w-3 shrink-0 text-ok" /> : null}
+          {mismatch && <span className="quiet-badge shrink-0" title={mismatch}>格式不符</span>}
+          {mismatch && editable && !spec.required && <button type="button" className="icon-btn h-6 w-6 shrink-0" aria-label={`清除${spec.label}`} title="清除"
+            onClick={() => void commit(null)}><X className="h-3 w-3" aria-hidden /></button>}
         </div>
         {err && (
           <p className="mt-0.5 text-2xs text-danger" role="alert">
@@ -427,16 +466,8 @@ const FieldRow = memo(function FieldRow({
 });
 
 const EMPTY = "未填写";
-const isEmpty = (v: unknown) => v === null || v === undefined || v === "" || (Array.isArray(v) && v.length === 0);
-
-function display(spec: FieldSpec, v: unknown): string {
-  if (isEmpty(v)) return EMPTY;
-  if (spec.type === "bool") return v ? "是" : "否";
-  if (spec.type === "list") return Array.isArray(v) ? v.join("、") : String(v);
-  if (spec.type === "date") return formatDate(String(v));
-  if (spec.name === "channel") return channelLabel(String(v));
-  return String(v);
-}
+const display = (spec: FieldSpec, v: unknown): string =>
+  spec.type === "date" && typeof v === "string" ? formatDate(v) || EMPTY : formatValue(spec, v) || EMPTY;
 
 function formatDate(value: string) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -444,6 +475,20 @@ function formatDate(value: string) {
   const [, y, mo, d] = m;
   const md = `${Number(mo)}月${Number(d)}日`;
   return Number(y) === new Date().getFullYear() ? md : `${y}年${md}`;
+}
+
+/** 单选、布尔的展示：有颜色的单选用徽章 */
+function ChoiceText({ spec, value }: { spec: FieldSpec; value: unknown }) {
+  const empty = isEmptyValue(value);
+  const tone = spec.type === "enum" && !empty ? optionTone(spec, String(value)) : undefined;
+  return tone ? <Pill tone={tone}>{display(spec, value)}</Pill>
+    : <span className={cx("truncate", empty && "text-faint")}>{display(spec, value)}</span>;
+}
+
+function ReadValue({ spec, value }: { spec: FieldSpec; value: unknown }) {
+  if (spec.type === "list" && Array.isArray(value) && value.length)
+    return <div className={cx(CELL, "flex-wrap gap-1 py-1")}>{value.map((t, i) => <Chip key={i}>{formatValue(spec, t)}</Chip>)}</div>;
+  return <div className={CELL} title={display(spec, value)}><ChoiceText spec={spec} value={value} /></div>;
 }
 
 function Editor({
@@ -457,33 +502,33 @@ function Editor({
   commit: (v: unknown) => Promise<boolean>;
   invalid: boolean;
 }) {
-  const empty = isEmpty(value);
-  if (!spec.editable) {
-    if (spec.name === "stage" && !empty) return <div className={CELL}><Pill tone={stageTone(String(value))}>{String(value)}</Pill></div>;
-    if (spec.type === "list" && !empty && Array.isArray(value))
-      return <div className={cx(CELL, "flex-wrap gap-1 py-1")}>{value.map((t) => <Chip key={String(t)}>{String(t)}</Chip>)}</div>;
-    return <div className={cx(CELL, empty && "text-faint")} title={display(spec, value)}><span className="truncate">{display(spec, value)}</span></div>;
+  if (spec.type === "bool" || spec.type === "enum") {
+    const options: [string, string][] = spec.type === "bool"
+      ? [["true", "是"], ["false", "否"]]
+      : (spec.options ?? []).map((o) => [o, spec.name === "channel" ? channelLabel(o) : o]);
+    const current = isEmptyValue(value) ? "" : typeof value === "boolean" || typeof value === "string" ? String(value) : display(spec, value);
+    // 不在选项里的旧值也列出来，否则下拉框会误选到别的选项
+    if (current && !options.some(([v]) => v === current)) options.unshift([current, `${current}（格式不符）`]);
+    return (
+      <SelectCell label={spec.label} invalid={invalid} value={current}
+        onChange={(v) => void commit(v === "" ? null : spec.type === "bool" ? v === "true" : v)}
+        options={[["", EMPTY], ...options]}>
+        <ChoiceText spec={spec} value={value} />
+      </SelectCell>
+    );
   }
 
-  if (spec.type === "bool")
+  if (spec.type === "list" && spec.options?.length) {
+    const list = Array.isArray(value) ? value.map(String) : isEmptyValue(value) ? [] : [String(value)];
     return (
-      <SelectCell label={spec.label} invalid={invalid} value={value == null ? "" : String(value)}
-        onChange={(v) => commit(v === "" ? null : v === "true")}
-        options={[["", EMPTY], ["true", "是"], ["false", "否"]]}>
-        <span className={cx("truncate", empty && "text-faint")}>{display(spec, value)}</span>
-      </SelectCell>
+      <MultiSelect label={spec.label} value={list} options={spec.options} onChange={(v) => void commit(v)}
+        className={cx(CELL, CELL_HOVER, "gap-1 text-left", invalid && "ring-1 ring-danger")}>
+        {list.length
+          ? <span className="flex flex-wrap gap-1 py-[3px]">{list.map((t) => <Chip key={t}>{t}</Chip>)}</span>
+          : <span className="text-faint">{EMPTY}</span>}
+      </MultiSelect>
     );
-
-  if (spec.type === "enum")
-    return (
-      <SelectCell label={spec.label} invalid={invalid} value={value == null ? "" : String(value)}
-        onChange={(v) => commit(v || null)}
-        options={[["", EMPTY], ...(spec.options ?? []).map((o) => [o, spec.name === "channel" ? channelLabel(o) : o] as [string, string])]}>
-        {spec.name === "stage" && !empty
-          ? <Pill tone={stageTone(String(value))}>{String(value)}</Pill>
-          : <span className={cx("truncate", empty && "text-faint")}>{display(spec, value)}</span>}
-      </SelectCell>
-    );
+  }
 
   if (spec.type === "list")
     return (
@@ -499,8 +544,8 @@ function Editor({
         <TagInput
           label={spec.label}
           placeholder="+ 添加"
-          value={Array.isArray(value) ? value.map(String) : []}
-          onChange={(v) => commit(v)}
+          value={Array.isArray(value) ? value.map(String) : isEmptyValue(value) ? [] : [display(spec, value)]}
+          onChange={(v) => void commit(v)}
           inline
         />
       </div>
@@ -591,7 +636,7 @@ function TextEditor({
   commit: (v: unknown) => Promise<boolean>;
   invalid: boolean;
 }) {
-  const server = value == null ? "" : String(value);
+  const server = formatValue(spec, value);
   const [v, setV] = useState(server);
   const focused = useRef(false);
   const cancelled = useRef(false);
@@ -604,10 +649,7 @@ function TextEditor({
       cancelled.current = false;
       return;
     }
-    let out: unknown = v.trim();
-    if (spec.type === "int") out = out === "" ? null : Number.isFinite(Number(out)) ? Number(out) : out;
-    if (out === "") out = null;
-    await commit(out);
+    await commit(parseFieldText(spec, v));
   };
 
   return (
@@ -615,7 +657,7 @@ function TextEditor({
       aria-label={spec.label}
       aria-invalid={invalid || undefined}
       type="text"
-      inputMode={spec.type === "int" ? "numeric" : undefined}
+      inputMode={spec.type === "int" ? "numeric" : spec.type === "number" ? "decimal" : undefined}
       className={cx(
         "input -ml-2 h-7 w-[calc(100%+0.5rem)] border-transparent bg-transparent px-2 placeholder:text-faint hover:bg-hover focus:bg-panel",
         invalid && "border-danger focus:border-danger",
@@ -640,145 +682,5 @@ function TextEditor({
         }
       }}
     />
-  );
-}
-
-
-// ---------------------------------------------------------------- 推荐岗位
-
-type JobHit = {
-  id?: string;
-  title?: string;
-  company?: string;
-  district?: string;
-  address?: string;
-  salary?: string;
-  remaining?: number | null;
-  quota?: string | null;
-  distance_km?: number | null;
-};
-
-function pickJobs(r: unknown): { jobs: JobHit[]; note?: string } {
-  if (Array.isArray(r)) return { jobs: r as JobHit[] };
-  if (r && typeof r === "object") {
-    const o = r as Record<string, unknown>;
-    const list = (o.jobs ?? o.results ?? o.items ?? []) as JobHit[];
-    const note = [o.note, ...(Array.isArray(o.notes) ? o.notes : [])].filter(Boolean).join("；");
-    return { jobs: Array.isArray(list) ? list : [], note: note || undefined };
-  }
-  return { jobs: [] };
-}
-
-function summary(j: JobHit) {
-  const lines = [`【岗位推荐】${j.title ?? ""}${j.company ? `｜${j.company}` : ""}`];
-  if (j.salary) lines.push(`薪资：${j.salary}`);
-  if (j.address) lines.push(`地点：${j.address}${j.distance_km != null ? `（离您约 ${j.distance_km} 公里）` : ""}`);
-  lines.push(j.remaining != null ? `剩余名额：${j.remaining} 个` : "名额：待和站点确认");
-  lines.push("感兴趣的话回复我，帮您约面试～");
-  return lines.join("\n");
-}
-
-function RecommendedJobs({ contact, readOnly, onCount }: { contact: Contact; readOnly?: boolean; onCount?: (count: number) => void }) {
-  const conn = useDeviceConn();
-  const client = useClient();
-  const address = String(contact.meta.address ?? "").trim();
-  const city = String(contact.meta.city ?? "").trim();
-  const [state, setState] = useState<{ loading: boolean; jobs: JobHit[]; note?: string; err?: string }>({
-    loading: true,
-    jobs: [],
-  });
-  const [sending, setSending] = useState<string | null>(null);
-  const [sent, setSent] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    let alive = true;
-    const generation = conn?.generation;
-    const current = () => alive && (!conn || conn.generation === generation);
-    setState((s) => ({ ...s, loading: true, err: undefined }));
-    const args: Record<string, unknown> = { limit: 3 };
-    if (address) args.near = address;
-    if (city) args.city = city;
-    client.callTool("check_job_available", args, contact.id)
-      .then((r) => {
-        if (!current()) return;
-        if (!r.ok) setState({ loading: false, jobs: [], err: r.error || "查询失败" });
-        else {
-          const picked = pickJobs(r.result);
-          setState({ loading: false, ...picked });
-          onCount?.(Math.min(picked.jobs.length, 3));
-        }
-      })
-      .catch((e) => current() && setState({ loading: false, jobs: [], err: errText(e) }));
-    return () => {
-      alive = false;
-    };
-  }, [address, city, contact.id, client, conn, conn?.generation]); // eslint-disable-line react-hooks/exhaustive-deps -- onCount 只回报结果，不触发重查
-
-  const send = async (j: JobHit, key: string) => {
-    setSending(key);
-    try {
-      const r = await client.callTool("send_message", { text: summary(j) }, contact.id);
-      if (!r.ok) throw new Error(r.error || "发送失败");
-      setSent((s) => new Set(s).add(key));
-      toast("已发送给骑手", "ok");
-    } catch (e) {
-      toast(errText(e), "error");
-    } finally {
-      setSending(null);
-    }
-  };
-
-  return (
-    <section className="px-4 pb-3" aria-label="推荐岗位">
-      {state.loading ? (
-        <div className="space-y-2">
-          {[0, 1].map((i) => (
-            <div key={i} className="h-16 animate-pulse rounded-lg bg-hover" />
-          ))}
-        </div>
-      ) : state.err ? (
-        <p className="text-2xs text-danger">{state.err}</p>
-      ) : state.jobs.length === 0 ? (
-        <p className="text-2xs text-faint">没有在招岗位</p>
-      ) : (
-        <ul className="space-y-2">
-          {state.jobs.slice(0, 3).map((j, i) => {
-            const key = j.id ?? String(i);
-            return (
-              <li key={key} className="rounded-lg border border-line p-2.5">
-                <div className="flex items-start gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium">{j.title}</div>
-                    <div className="truncate text-2xs text-muted">
-                      {[j.company, j.salary].filter(Boolean).join(" · ")}
-                    </div>
-                  </div>
-                  {j.distance_km != null && <span className="shrink-0 text-2xs font-medium text-muted">{j.distance_km} km</span>}
-                </div>
-                <div className="mt-2 flex items-center gap-2">
-                  <span
-                    className={cx(
-                      "rounded px-1.5 text-2xs font-medium leading-5",
-                      j.remaining == null ? "bg-warn-soft text-warn" : "bg-ok-soft text-ok",
-                    )}
-                  >
-                    {j.remaining == null ? "名额待确认" : `剩 ${j.remaining} 个名额`}
-                  </span>
-                  {!readOnly && <button
-                    className="btn-ghost ml-auto h-7 px-2 text-2xs text-primary hover:text-primary"
-                    onClick={() => send(j, key)}
-                    disabled={sending !== null}
-                  >
-                    {sending === key ? <Spinner className="h-3 w-3" /> : sent.has(key) ? <Check className="h-3 w-3" /> : <Send className="h-3 w-3" />}
-                    {sent.has(key) ? "已发送" : "发送给骑手"}
-                  </button>}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {state.note && <p className="mt-2 text-2xs text-faint">{state.note}</p>}
-    </section>
   );
 }

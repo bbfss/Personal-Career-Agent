@@ -1,11 +1,14 @@
 // 共享的小组件与工具函数
-import { lazy, memo, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Laptop, Loader2, Monitor, Server, X } from "lucide-react";
+import { Check, ChevronDown, Laptop, Loader2, Monitor, Server, X } from "lucide-react";
 import {
   channelLabel,
+  fieldKind,
   formatHref,
+  getConvState,
   normalizeDeviceKey,
+  parseFieldText,
   useClient,
   useConnections,
   useDeviceConn,
@@ -13,13 +16,14 @@ import {
   type DeviceKey,
   type DevicePhase,
   type DevicePlatform,
+  type FieldSpec,
 } from "./core";
 
 export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
 
-// hash 路由跳转：#/page/id 或 #/d/<device>/page/id
+// hash 路由跳转：#/page/id 或 #/d/<device>/page/id；不指定设备时用当前范围所在的设备
 export const href = (page: string, id?: string, device?: DeviceKey | null) =>
-  formatHref(page, id, device, normalizeDeviceKey);
+  formatHref(page, id, device ?? getConvState().device, normalizeDeviceKey);
 
 export function go(page: string, id?: string, device?: DeviceKey | null) {
   const hash = href(page, id, device);
@@ -27,6 +31,61 @@ export function go(page: string, id?: string, device?: DeviceKey | null) {
 }
 
 export { channelLabel, clock, dayLabel, errText, fmtSize, relTime } from "./core";
+
+// ---------------------------------------------------------------- 未保存离开提示
+// 编辑页登记未保存的草稿；应用内跳转（含浏览器前进后退）和切换范围先确认，关闭或刷新页面走浏览器提示。
+
+const leaveGuards = new Set<{ discard(): void }>();
+let pendingLeave: (() => void) | null = null;
+const leaveSubs = new Set<() => void>();
+function setPendingLeave(action: (() => void) | null) {
+  pendingLeave = action;
+  leaveSubs.forEach((f) => f());
+}
+export const hasUnsaved = () => leaveGuards.size > 0;
+/** 没有未保存内容时立即执行，否则等用户确认放弃 */
+export function guardLeave(action: () => void) {
+  if (hasUnsaved()) setPendingLeave(action);
+  else action();
+}
+/** dirty 期间登记；用户确认放弃时调用 discard，调用方须清掉草稿。返回的函数用于保存成功后、跳转前立即解除 */
+export function useLeaveGuard(dirty: boolean, discard: () => void): () => void {
+  const latest = useRef(discard);
+  const active = useRef<{ discard(): void }>();
+  latest.current = discard;
+  useEffect(() => {
+    if (!dirty) return;
+    const guard = { discard: () => latest.current() };
+    active.current = guard;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    leaveGuards.add(guard);
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      leaveGuards.delete(guard);
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [dirty]);
+  return () => { if (active.current) leaveGuards.delete(active.current); };
+}
+export function LeaveDialog() {
+  const action = useSyncExternalStore(
+    (f) => { leaveSubs.add(f); return () => void leaveSubs.delete(f); },
+    () => pendingLeave,
+  );
+  const leave = () => {
+    const guards = [...leaveGuards];
+    leaveGuards.clear();
+    setPendingLeave(null);
+    guards.forEach((g) => g.discard());
+    action?.();
+  };
+  return <Modal open={!!action} onClose={() => setPendingLeave(null)} title="放弃未保存的修改？">
+    <div className="flex justify-end gap-2">
+      <button type="button" className="btn-ghost" data-autofocus onClick={() => setPendingLeave(null)}>继续编辑</button>
+      <button type="button" className="btn-danger" onClick={leave}>放弃修改</button>
+    </div>
+  </Modal>;
+}
 
 // ---------------------------------------------------------------- 设备标识与作用域选择器
 
@@ -166,7 +225,7 @@ export const Avatar = memo(function Avatar({ name, size = 36, image, device, sha
   void conn?.media.param();
   const isImage = !!image && /^(https?:\/\/|\/(?!\/))/i.test(image);
   const src = isImage ? client.absUrl(image!) : "";
-  // 名字以数字结尾（如「骑手 r001」）显示末两位，区分同前缀的骑手；否则取首字
+  // 名字以数字结尾（如「客户 r001」）显示末两位，区分同前缀的客户；否则取首字
   const digits = /(\d+)$/.exec((name || "").trim())?.[1];
   const initial = digits ? digits.slice(-2) : Array.from((name || "?").trim())[0]?.toUpperCase() || "?";
   const mark = image && !isImage ? Array.from(image).slice(0, 2).join("") : initial;
@@ -185,21 +244,6 @@ export const Avatar = memo(function Avatar({ name, size = 36, image, device, sha
     </span>
   );
 });
-
-export function StageBadge({ stage, className }: { stage?: string; className?: string }) {
-  if (!stage) return null;
-  return (
-    <span
-      className={cx(
-        "inline-flex h-5 shrink-0 items-center rounded px-1.5 text-2xs font-medium",
-        stage === "已入职" ? "bg-ok-soft text-ok" : "bg-hover text-muted",
-        className,
-      )}
-    >
-      {stage}
-    </span>
-  );
-}
 
 export function ChannelTag({ channel }: { channel?: string }) {
   if (!channel) return null;
@@ -336,6 +380,71 @@ export function TagInput({
       )}
     </div>
   );
+}
+
+/** 多选下拉：按钮显示已选项，键盘与读屏可操作；关闭时一次性提交。extra 是不在选项里的旧值，可取消勾选 */
+export function MultiSelect({ value, options, onChange, label, disabled, className, children }: {
+  value: string[]; options: string[]; onChange: (v: string[]) => void; label: string; disabled?: boolean; className?: string; children?: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState(value);
+  const toggle = (o: string) => setDraft((d) => (d.includes(o) ? d.filter((x) => x !== o) : [...d, o]));
+  const close = () => {
+    setOpen(false);
+    if (JSON.stringify(draft) !== JSON.stringify(value)) onChange(draft);
+  };
+  const all = [...options, ...value.filter((v) => !options.includes(v))];
+  return <div className="relative min-w-0">
+    <button type="button" disabled={disabled} aria-haspopup="menu" aria-expanded={open}
+      aria-label={`${label}：${value.join("、") || "未填写"}`}
+      className={className ?? "input flex items-center gap-2 text-left disabled:opacity-60"}
+      onClick={() => { if (open) close(); else { setDraft(value); setOpen(true); } }}>
+      <span className="min-w-0 flex-1">{children ?? <span className={cx("block truncate", !value.length && "text-faint")}>{value.join("、") || "未填写"}</span>}</span>
+      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+    </button>
+    <Popover open={open} onClose={close} className="left-0 top-full mt-1 max-h-64 w-full min-w-44 overflow-y-auto">
+      {all.map((o) => {
+        const on = draft.includes(o);
+        return <button key={o} type="button" role="menuitemcheckbox" data-keep-open aria-checked={on} tabIndex={-1} className="popover-action" onClick={() => toggle(o)}>
+          <span className={cx("tick shrink-0", on && "tick-on")} aria-hidden>{on && <Check className="h-3 w-3" strokeWidth={3} />}</span>
+          <span className="min-w-0 flex-1 break-words">{o}</span>
+        </button>;
+      })}
+    </Popover>
+  </div>;
+}
+
+/** 按字段类型渲染的表单控件（新建客户、字段默认值）。外层负责可见标签 */
+export function FieldInput({ spec, value, onChange, autoFocus, disabled, invalid }: {
+  spec: Pick<FieldSpec, "name" | "label" | "type" | "options">;
+  value: unknown; onChange: (v: unknown) => void; autoFocus?: boolean; disabled?: boolean; invalid?: boolean;
+}) {
+  const kind = fieldKind(spec);
+  const list = Array.isArray(value) ? value.map(String) : [];
+  const common = { "aria-label": spec.label, "aria-invalid": invalid || undefined, disabled, "data-autofocus": autoFocus || undefined };
+  if (kind === "multi") return <MultiSelect label={spec.label} value={list} options={spec.options ?? []} onChange={onChange} disabled={disabled} />;
+  if (kind === "tags") return <TagInput label={spec.label} value={list} onChange={onChange} disabled={disabled} />;
+  if (kind === "enum" || kind === "bool") {
+    const options: [string, string][] = kind === "bool" ? [["true", "是"], ["false", "否"]] : (spec.options ?? []).map((o) => [o, o]);
+    return <select {...common} className="input" value={value === null || value === undefined ? "" : String(value)}
+      onChange={(e) => onChange(e.target.value === "" ? null : kind === "bool" ? e.target.value === "true" : e.target.value)}>
+      <option value="">未填写</option>
+      {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+    </select>;
+  }
+  if (kind === "date") return <input {...common} type="date" className="input" value={typeof value === "string" ? value : ""} onChange={(e) => onChange(e.target.value || null)} />;
+  if (kind === "int" || kind === "number") return <NumberText {...common} kind={kind} value={value} onChange={onChange} />;
+  return <input {...common} type="text" className="input" inputMode={spec.name === "phone" ? "tel" : undefined}
+    value={value === null || value === undefined ? "" : String(value)} onChange={(e) => onChange(e.target.value)} />;
+}
+/** 数字框保留正在输入的原文（如「1.」），同时回报解析后的值 */
+function NumberText({ kind, value, onChange, ...rest }: { kind: "int" | "number"; value: unknown; onChange: (v: unknown) => void; disabled?: boolean }) {
+  const [text, setText] = useState(() => (value === null || value === undefined ? "" : String(value)));
+  useEffect(() => {
+    setText((t) => (Object.is(parseFieldText({ type: kind }, t), value ?? null) ? t : value === null || value === undefined ? "" : String(value)));
+  }, [kind, value]);
+  return <input {...rest} type="text" inputMode={kind === "int" ? "numeric" : "decimal"} className="input" value={text}
+    onChange={(e) => { setText(e.target.value); onChange(parseFieldText({ type: kind }, e.target.value)); }} />;
 }
 
 // ---------------------------------------------------------------- 浮层
@@ -483,7 +592,8 @@ export function Popover({
   return (
     <div ref={ref} role="menu" tabIndex={-1}
       onClickCapture={(event) => {
-        if ((event.target as Element).closest('[role^="menuitem"]')) trigger.current?.focus({ preventScroll: true });
+        // data-keep-open：点击后菜单不关闭，焦点留在原处
+        if ((event.target as Element).closest('[role^="menuitem"]:not([data-keep-open])')) trigger.current?.focus({ preventScroll: true });
       }}
       className={cx("anim-in glass-pop absolute z-40 rounded-xl p-1 outline-none focus-visible:outline-none", className)}>
       {children}

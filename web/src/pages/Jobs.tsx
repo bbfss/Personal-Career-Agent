@@ -1,8 +1,8 @@
 // 岗位页：卡片网格，按城市和状态筛选，点开看详情
 import { useEffect, useMemo, useState } from "react";
-import { Briefcase, ChevronRight, Search, X } from "lucide-react";
-import { useClient, useDeviceKey, type DeviceKey, type Job } from "../core";
-import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, Spinner, useMedia } from "../ui";
+import { Briefcase, Check, ChevronRight, Search, Send, X } from "lucide-react";
+import { useClient, useDeviceConn, useDeviceKey, type Contact, type DeviceKey, type Job } from "../core";
+import { cx, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, Spinner, toast, useMedia } from "../ui";
 import { Pill, type Tone } from "./Profile";
 
 const STATUS: Record<string, { label: string; tone: Tone }> = {
@@ -60,7 +60,6 @@ export default function Jobs({ routeId }: { routeId?: string }) {
         <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 sm:min-h-[52px] sm:px-5">
           <h1 className="mr-1 text-[15px] font-semibold">岗位</h1>
           <DeviceScopeSelect page="jobs" />
-          <a href={href("wiki", undefined, device)} className="btn-ghost md:hidden">通用文档</a>
           <div role="group" aria-label="岗位状态" className="flex flex-wrap gap-0.5">
             {[["open", "在招"], ["paused", "暂停"], ["closed", "已关闭"], ["", "全部"]].map(([k, label]) => (
               <button
@@ -224,4 +223,143 @@ function JobDetail({ job, device, onClose }: { job: Job; device: DeviceKey; onCl
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{content}</div>
       </aside>
     : <Modal open onClose={onClose} title={job.title} width={460}>{content}</Modal>;
+}
+
+// ---------------------------------------------------------------- 客户详情里的推荐岗位
+
+type JobHit = {
+  id?: string;
+  title?: string;
+  company?: string;
+  district?: string;
+  address?: string;
+  salary?: string;
+  remaining?: number | null;
+  quota?: string | null;
+  distance_km?: number | null;
+};
+
+function pickJobs(r: unknown): { jobs: JobHit[]; note?: string } {
+  if (Array.isArray(r)) return { jobs: r as JobHit[] };
+  if (r && typeof r === "object") {
+    const o = r as Record<string, unknown>;
+    const list = (o.jobs ?? o.results ?? o.items ?? []) as JobHit[];
+    const note = [o.note, ...(Array.isArray(o.notes) ? o.notes : [])].filter(Boolean).join("；");
+    return { jobs: Array.isArray(list) ? list : [], note: note || undefined };
+  }
+  return { jobs: [] };
+}
+
+function summary(j: JobHit) {
+  const lines = [`【岗位推荐】${j.title ?? ""}${j.company ? `｜${j.company}` : ""}`];
+  if (j.salary) lines.push(`薪资：${j.salary}`);
+  if (j.address) lines.push(`地点：${j.address}${j.distance_km != null ? `（离您约 ${j.distance_km} 公里）` : ""}`);
+  lines.push(j.remaining != null ? `剩余名额：${j.remaining} 个` : "名额：待和站点确认");
+  lines.push("感兴趣的话回复我，帮您约面试～");
+  return lines.join("\n");
+}
+
+export function RecommendedJobs({ contact, readOnly, onCount }: { contact: Contact; readOnly?: boolean; onCount?: (count: number) => void }) {
+  const conn = useDeviceConn();
+  const client = useClient();
+  const address = String(contact.meta.address ?? "").trim();
+  const city = String(contact.meta.city ?? "").trim();
+  const [state, setState] = useState<{ loading: boolean; jobs: JobHit[]; note?: string; err?: string }>({
+    loading: true,
+    jobs: [],
+  });
+  const [sending, setSending] = useState<string | null>(null);
+  const [sent, setSent] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    let alive = true;
+    const generation = conn?.generation;
+    const current = () => alive && (!conn || conn.generation === generation);
+    setState((s) => ({ ...s, loading: true, err: undefined }));
+    const args: Record<string, unknown> = { limit: 3 };
+    if (address) args.near = address;
+    if (city) args.city = city;
+    client.callTool("check_job_available", args, contact.id)
+      .then((r) => {
+        if (!current()) return;
+        if (!r.ok) setState({ loading: false, jobs: [], err: r.error || "查询失败" });
+        else {
+          const picked = pickJobs(r.result);
+          setState({ loading: false, ...picked });
+          onCount?.(Math.min(picked.jobs.length, 3));
+        }
+      })
+      .catch((e) => current() && setState({ loading: false, jobs: [], err: errText(e) }));
+    return () => {
+      alive = false;
+    };
+  }, [address, city, contact.id, client, conn, conn?.generation]); // eslint-disable-line react-hooks/exhaustive-deps -- onCount 只回报结果，不触发重查
+
+  const send = async (j: JobHit, key: string) => {
+    setSending(key);
+    try {
+      const r = await client.callTool("send_message", { text: summary(j) }, contact.id);
+      if (!r.ok) throw new Error(r.error || "发送失败");
+      setSent((s) => new Set(s).add(key));
+      toast("已发送给客户", "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setSending(null);
+    }
+  };
+
+  return (
+    <section className="px-4 pb-3" aria-label="推荐岗位">
+      {state.loading ? (
+        <div className="space-y-2">
+          {[0, 1].map((i) => (
+            <div key={i} className="h-16 animate-pulse rounded-lg bg-hover" />
+          ))}
+        </div>
+      ) : state.err ? (
+        <p className="text-2xs text-danger">{state.err}</p>
+      ) : state.jobs.length === 0 ? (
+        <p className="text-2xs text-faint">没有在招岗位</p>
+      ) : (
+        <ul className="space-y-2">
+          {state.jobs.slice(0, 3).map((j, i) => {
+            const key = j.id ?? String(i);
+            return (
+              <li key={key} className="rounded-lg border border-line p-2.5">
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] font-medium">{j.title}</div>
+                    <div className="truncate text-2xs text-muted">
+                      {[j.company, j.salary].filter(Boolean).join(" · ")}
+                    </div>
+                  </div>
+                  {j.distance_km != null && <span className="shrink-0 text-2xs font-medium text-muted">{j.distance_km} km</span>}
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <span
+                    className={cx(
+                      "rounded px-1.5 text-2xs font-medium leading-5",
+                      j.remaining == null ? "bg-warn-soft text-warn" : "bg-ok-soft text-ok",
+                    )}
+                  >
+                    {j.remaining == null ? "名额待确认" : `剩 ${j.remaining} 个名额`}
+                  </span>
+                  {!readOnly && <button
+                    className="btn-ghost ml-auto h-7 px-2 text-2xs text-primary hover:text-primary"
+                    onClick={() => send(j, key)}
+                    disabled={sending !== null}
+                  >
+                    {sending === key ? <Spinner className="h-3 w-3" /> : sent.has(key) ? <Check className="h-3 w-3" /> : <Send className="h-3 w-3" />}
+                    {sent.has(key) ? "已发送" : "发送给客户"}
+                  </button>}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {state.note && <p className="mt-2 text-2xs text-faint">{state.note}</p>}
+    </section>
+  );
 }

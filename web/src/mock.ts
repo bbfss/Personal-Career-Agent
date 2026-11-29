@@ -1,8 +1,13 @@
-// 演示数据：dev 模式下 ?mock=1 启用，后端不可用时也能渲染全部界面
+// 演示数据：仅 dev 模式可用。?mock=general（默认）通用客服，?mock=rider 岗位与面试，?mock=empty 冷启动
 import {
   ApiError,
   getHostConn,
   installMock,
+  isEmptyValue,
+  utf8Bytes,
+  validateField,
+  valueProblem,
+  WIKI_MAX_BYTES,
   type ActiveDraft,
   type Annotation,
   type AnnotationEdit,
@@ -17,7 +22,13 @@ import {
   type ServerEvent,
   type Skill,
   type ConvStatus,
+  type FieldOrderItem,
   type FieldSpec,
+  type FieldUsage,
+  type WikiCategory,
+  type WikiDoc,
+  type WikiEntry,
+  type WorkspaceInfo,
   type Job,
   type Message,
   type ToolDef,
@@ -39,7 +50,7 @@ const emit = (e: ServerEvent) => getHostConn().events.emit(e);
 const now = () => Math.floor(Date.now() / 1000);
 const T = now();
 
-const schema: FieldSpec[] = [
+let schema: FieldSpec[] = ([
   { name: "id", label: "编号", type: "string", editable: false },
   { name: "name", label: "称呼", type: "string", editable: true },
   { name: "phone", label: "手机号", type: "string", editable: true },
@@ -58,7 +69,15 @@ const schema: FieldSpec[] = [
   { name: "interview_location", label: "面试或到站地点", type: "string", editable: true },
   { name: "next_followup", label: "下次跟进", type: "date", editable: true },
   { name: "tags", label: "标签", type: "list", editable: true },
-];
+] as FieldSpec[]).map((f): FieldSpec => ({
+  ...f,
+  system: ["id", "name", "phone", "channel", "stage", "tags"].includes(f.name),
+  required: f.name === "name",
+  placement: ["stage", "city", "district", "address", "next_followup", "tags"].includes(f.name) ? "key" : "more",
+  in_table: !["id", "name", "channel"].includes(f.name),
+  ai_access: f.editable ? "write" : "read",
+  ...(f.name === "stage" ? { default: "新线索", option_tones: { 新线索: "blue", 沟通中: "blue", 已推荐岗位: "blue", 待面试: "warn", 已入职: "ok", 不合适: "gray", 流失: "gray" } } : {}),
+}));
 
 type Rec = { meta: Record<string, any>; body: string; status: ConvStatus; unread: number; updated_at: number; handoffs: Contact["handoffs"] };
 const contacts = new Map<string, Rec>();
@@ -103,7 +122,7 @@ function convRow(id: string, c: Rec) {
 
 function addContact(meta: Record<string, any>, status: ConvStatus, unread = 0) {
   contacts.set(meta.id, {
-    meta: { tags: [], has_ebike: false, health_cert: false, ...meta },
+    meta: { tags: [], ...meta },
     body: `## 沟通摘要\n\n${meta.name}，${meta.city ?? ""}${meta.district ?? ""}。${meta.experience ? `经验：${meta.experience}。` : ""}\n\n## 变更记录\n\n- ${new Date((T - 86400) * 1000).toLocaleDateString()} agent：stage 新线索 → ${meta.stage}\n- ${new Date((T - 7200) * 1000).toLocaleDateString()} agent：address 补充为 ${meta.address ?? "-"}`,
     status,
     unread,
@@ -203,7 +222,7 @@ const jobs: Job[] = [
   { id: "sh-xh-01", title: "徐汇 午高峰兼职", company: "饿了么 · 漕河泾站", city: "上海", district: "徐汇区", address: "徐汇区宜山路 700 号", location: "", salary: "按单 7–10 元", headcount: 12, filled: 12, remaining: 0, status: "closed", requirements: [], tags: ["兼职"], updated: "2026-10-30", body: "已结束招聘。" },
 ];
 
-const wiki = [
+const wiki: MockDoc[] = [
   { path: "general/faq.md", title: "常见问题", category: "general", body: "# 常见问题\n\n## 押金\n\n合作站点**均不收押金**，租车押金另计。\n\n## 工资发放\n\n每月 15 日发放上月工资。\n\n## 保险\n\n站点统一购买意外险。" },
   { path: "general/health-cert.md", title: "健康证办理", category: "general", body: "# 健康证办理\n\n1. 携带身份证到区疾控中心\n2. 体检约 50 元\n3. 3–5 个工作日出证" },
   { path: "general/script.md", title: "沟通话术", category: "general", body: "# 沟通话术\n\n> 先问住址，再推荐最近岗位。\n\n- 不承诺预支工资\n- 涉及合同、纠纷立即转人工" },
@@ -389,7 +408,7 @@ function contactOut(id: string): Contact {
     id,
     meta: c.meta,
     body: c.body,
-    schema,
+    schema: effectiveSchema(),
     conversation: { contact_id: id, agent_id: assigned(id), channel: c.meta.channel, status: c.status, unread: c.unread, updated_at: c.updated_at },
     handoffs: c.handoffs,
     active_draft: activeMockDraft(id),
@@ -412,7 +431,7 @@ function push(m: Omit<Message, "id" | "created_at">) {
 
 function createMockDraft(
   cid: string,
-  text = "您好！已查到附近在招岗位，不收押金，自带车可直接跑。<sep>明天上午方便到站聊聊吗？",
+  text = TEXT.draft,
   opts: Partial<Pick<ActiveDraft, "parent_draft_id" | "root_draft_id" | "attempt" | "lineage_reasons" | "pending_actions" | "tool_trace">> = {},
 ): ActiveDraft {
   for (const d of mockDrafts.values()) {
@@ -430,7 +449,7 @@ function createMockDraft(
     text: bubbles.join("<sep>"),
     bubbles,
     tool_trace: opts.tool_trace ?? [
-      { name: "check_job_available", arguments: { city: contacts.get(cid)?.meta.city ?? "杭州" }, ok: true, result: "找到 2 个在招岗位" },
+      TEXT.tool,
     ],
     pending_actions: opts.pending_actions ?? [],
     turn_id: `turn-${draftId}`,
@@ -457,11 +476,11 @@ function aiReply(cid: string, delay = 900) {
     const c = contacts.get(cid);
     if (!c) return;
     if (c.status === "draft") {
-      createMockDraft(cid, "收到～刚帮您查了下附近站点还有名额。<sep>您平时方便什么时候来面试？");
+      createMockDraft(cid, TEXT.draftReply);
       return;
     }
     if (c.status !== "bot") return;
-    push({ contact_id: cid, role: "agent", kind: "text", text: "收到～我查一下离您最近的在招岗位，稍等。", meta: {} });
+    push({ contact_id: cid, role: "agent", kind: "text", text: TEXT.reply, meta: {} });
   }, delay);
 }
 
@@ -768,6 +787,363 @@ async function handleDream(method: string, p: string, q: URLSearchParams, body: 
   return undefined;
 }
 
+// ---------------------------------------------------------------- 工作区、客户字段、知识库
+
+let mockRev = 1;
+const nextRev = () => `mock-${++mockRev}`;
+const workspaceState = { revision: "mock-ws-1", name: "骑手招聘演示", description: "为合作站点招聘配送骑手。", preset: "rider" as "rider" | "general" };
+const workspaceOut = (): WorkspaceInfo => ({
+  ...workspaceState,
+  modules: workspaceState.preset === "rider" && plugins.some((x) => x.id === "riders" && x.status === "enabled") ? ["jobs", "interview"] : [],
+});
+let schemaRevision = "mock-schema-1";
+const effectiveSchema = (): FieldSpec[] => schema.filter((f) => !f.hidden).map((f) => f.name === "channel"
+  ? { ...f, options: [...new Set([...(f.options ?? []), ...mockChannelDrivers.map((d) => d.channel_type)])] } : { ...f });
+const schemaOut = () => structuredClone({ revision: schemaRevision, fields: schema, effective_fields: effectiveSchema() });
+function schemaChanged() {
+  schemaRevision = nextRev();
+  emit({ type: "client_schema", revision: schemaRevision });
+  return schemaOut();
+}
+const conflict = (revision: string) => new ApiError(409, "内容已被修改，请刷新后重试", "REVISION_CONFLICT", { revision });
+const invalid = (detail: string) => new ApiError(422, detail, "VALIDATION_ERROR", {});
+const checkRev = (given: unknown, current: string) => { if (given !== current) throw conflict(current); };
+
+const idempotent = new Map<string, { key: string; result: unknown }>();
+function once<T>(requestId: unknown, body: unknown, run: () => T): T {
+  if (typeof requestId !== "string" || !requestId) return run();
+  const key = JSON.stringify(body), hit = idempotent.get(requestId);
+  if (hit && hit.key !== key) throw new ApiError(409, "重复的请求编号", "IDEMPOTENCY_CONFLICT", {});
+  if (hit) return structuredClone(hit.result) as T;
+  const result = run();
+  idempotent.set(requestId, { key, result: structuredClone(result) });
+  return result;
+}
+
+function usageOf(spec: FieldSpec): FieldUsage {
+  const values = [...contacts.values()].map((c) => c.meta[spec.name]).filter((v) => !isEmptyValue(v));
+  const options = Object.fromEntries((spec.options ?? []).map((o) => [o, values.filter((v) => (Array.isArray(v) ? v.includes(o) : v === o)).length]));
+  return { revision: schemaRevision, filled: values.length, options, invalid: values.filter((v) => valueProblem(spec, v)).length };
+}
+function checkField(spec: FieldSpec) {
+  if (!spec.label?.trim() || spec.label.length > 40) throw invalid("字段名称需为 1–40 个字");
+  if (schema.some((f) => f.name !== spec.name && f.label === spec.label)) throw invalid("已有同名字段");
+  const options = spec.options ?? [];
+  if (spec.type === "enum" && !options.length) throw invalid("单选字段至少需要一个选项");
+  if (new Set(options).size !== options.length || options.some((o) => !o.trim())) throw invalid("选项不能为空或重复");
+  const bad = valueProblem(spec, spec.default);
+  if (bad) throw invalid(`默认值：${bad}`);
+}
+/** 去掉空的可选属性，与服务端保存的形式一致 */
+function tidy(spec: FieldSpec): FieldSpec {
+  const next = { ...spec };
+  if (!next.options?.length) delete next.options;
+  if (!Object.keys(next.option_tones ?? {}).length) delete next.option_tones;
+  if (isEmptyValue(next.default)) delete next.default;
+  return next;
+}
+
+function handleSchema(method: string, p: string, q: URLSearchParams, body: any): unknown {
+  if (p === "/api/workspace") {
+    if (method === "GET") return workspaceOut();
+    checkRev(body.revision, workspaceState.revision);
+    if ((body.name ?? "").length > 80) throw invalid("名称不能超过 80 字");
+    if ((body.description ?? "").length > 200) throw invalid("业务说明不能超过 200 字");
+    if (body.name !== undefined) workspaceState.name = body.name;
+    if (body.description !== undefined) workspaceState.description = body.description;
+    workspaceState.revision = nextRev();
+    emit({ type: "workspace", revision: workspaceState.revision });
+    return workspaceOut();
+  }
+  if (p === "/api/client-schema" && method === "GET") return schemaOut();
+  if (p === "/api/client-schema/fields" && method === "POST") {
+    const { request_id, ...rest } = body;
+    return once(request_id, rest, () => {
+      checkRev(body.revision, schemaRevision);
+      const created: FieldSpec = tidy({ ai_access: "none", placement: "more", in_table: false, ...body.field, name: body.field.name || `f_${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}` });
+      if (!/^[a-z][a-z0-9_]{0,63}$/.test(created.name) || schema.some((f) => f.name === created.name)) throw invalid("字段编号无效或重复");
+      checkField(created);
+      schema.push(created);
+      return { ...schemaChanged(), created: structuredClone(created) };
+    });
+  }
+  if (p === "/api/client-schema/order" && method === "PUT") {
+    checkRev(body.revision, schemaRevision);
+    const items = body.items as FieldOrderItem[];
+    const expected = schema.filter((f) => f.name !== "id" && !f.hidden).map((f) => f.name);
+    if (new Set(items.map((i) => i.name)).size !== items.length || [...expected].sort().join() !== items.map((i) => i.name).sort().join())
+      throw invalid("排序须包含全部已启用字段");
+    const byName = new Map(schema.map((f) => [f.name, f]));
+    schema = [
+      ...schema.filter((f) => f.name === "id"),
+      ...items.map((i) => ({ ...byName.get(i.name)!, placement: i.placement })),
+      ...schema.filter((f) => f.name !== "id" && f.hidden),
+    ];
+    return schemaChanged();
+  }
+  const m = p.match(/^\/api\/client-schema\/fields\/([^/]+)(\/usage)?$/);
+  if (!m) return undefined;
+  const name = decodeURIComponent(m[1]);
+  const index = schema.findIndex((f) => f.name === name);
+  const spec = schema[index];
+  if (!spec) throw new ApiError(404, "字段不存在");
+  const usage = usageOf(spec);
+  if (m[2]) return usage;
+  if (method === "DELETE") {
+    checkRev(q.get("rev"), schemaRevision);
+    if (spec.system) throw invalid("系统字段不能删除");
+    if (!spec.hidden) throw new ApiError(409, "请先停用字段再删除", "FIELD_NOT_HIDDEN", {});
+    if (usage.filled > 0 && q.get("confirm_name") !== spec.label) throw new ApiError(422, "确认名称不一致", "CONFIRM_NAME_MISMATCH", {});
+    for (const c of contacts.values()) delete c.meta[name];
+    schema.splice(index, 1);
+    return schemaChanged();
+  }
+  if (method !== "PATCH") return undefined;
+  checkRev(body.revision, schemaRevision);
+  const next = tidy({ ...spec, ...body.changes, name });
+  if (next.hidden && ["id", "name", "channel"].includes(name)) throw invalid("此字段不能停用");
+  if (next.type !== spec.type && usage.filled > 0 && !(spec.type === "int" && next.type === "number"))
+    throw new ApiError(409, "已有数据，不能更改类型", "TYPE_LOCKED", { filled: usage.filled });
+  checkField(next);
+  const replacements: Record<string, string | null> = body.replacements ?? {};
+  const inUse = next.options?.length || next.type === "enum"
+    ? (spec.options ?? []).filter((o) => !next.options?.includes(o) && usage.options[o] > 0) : [];
+  const missing = inUse.filter((o) => !(o in replacements));
+  if (missing.length) throw new ApiError(409, "选项正在使用", "OPTIONS_IN_USE", {
+    usage: Object.fromEntries(missing.map((o) => [o, usage.options[o]])), revision: schemaRevision,
+  });
+  for (const [from, to] of Object.entries(replacements)) {
+    if (to === null && next.required) throw invalid("必填字段不能清空，请选择替换选项");
+    if (to !== null && !next.options?.includes(to)) throw invalid(`替换选项不存在：${to}`);
+    if (next.options?.includes(from)) throw invalid(`选项仍在使用：${from}`);
+  }
+  for (const c of contacts.values()) {
+    const v = c.meta[name];
+    if (Array.isArray(v)) c.meta[name] = [...new Set(v.flatMap((x) => (x in replacements ? replacements[x] ?? [] : x)))];
+    else if (typeof v === "string" && v in replacements) c.meta[name] = replacements[v];
+  }
+  schema[index] = next;
+  return schemaChanged();
+}
+
+// 分类由 wiki/_categories.yaml 维护；空串为未分类
+let categoryRevision = "mock-cat-1";
+let categories: WikiCategory[] = [{ id: "general", name: "通用文档" }, { id: "jobs", name: "岗位" }];
+type MockDoc = { path: string; title: string; category: string; body: string; updated?: string; agent_access?: boolean; revision?: string };
+const docEntry = (d: MockDoc): WikiEntry => ({
+  path: d.path, title: d.title, category: d.category, updated: d.updated ?? "", agent_access: d.agent_access !== false,
+  revision: d.revision ??= nextRev(), readonly: d.path.startsWith("jobs/"),
+});
+const docOut = (d: MockDoc): WikiDoc => ({ ...docEntry(d), meta: { title: d.title, category: d.category, updated: d.updated ?? "" }, body: d.body });
+const today = () => new Date().toISOString().slice(0, 10);
+
+function handleWiki(method: string, p: string, q: URLSearchParams, body: any): unknown {
+  const checkDoc = (d: { title?: string; body?: string; category?: string }) => {
+    if (d.title !== undefined && !d.title.trim()) throw invalid("请填写标题");
+    if (utf8Bytes(d.body ?? "") > WIKI_MAX_BYTES) throw invalid("正文不能超过 200 KB");
+    if (d.category && !categories.some((c) => c.id === d.category)) throw invalid("分类不存在");
+  };
+  const writable = (path: string) => {
+    if (path.startsWith("jobs/")) throw new ApiError(403, "岗位文档为只读", "FORBIDDEN_PATH", {});
+    const d = wiki.find((w) => w.path === path);
+    if (!d) throw new ApiError(404, "文档不存在");
+    return d;
+  };
+  if (p === "/api/wiki" && method === "GET") return wiki.map(docEntry);
+  if (p === "/api/wiki/categories") {
+    if (method === "GET") return structuredClone({ revision: categoryRevision, items: categories });
+    checkRev(body.revision, categoryRevision);
+    const items: WikiCategory[] = body.items.map((c: { id?: string; name: string }) => ({ id: c.id || `c-${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`, name: c.name }));
+    if (items.some((c) => !c.name.trim()) || new Set(items.map((c) => c.name)).size !== items.length) throw invalid("分类名称不能为空或重复");
+    const moves: Record<string, string> = body.moves ?? {};
+    const counts: Record<string, number> = {};
+    for (const c of categories) {
+      if (items.some((x) => x.id === c.id)) continue;
+      const n = wiki.filter((w) => w.category === c.id).length;
+      if (n && !(c.id in moves)) counts[c.id] = n;
+    }
+    if (Object.keys(counts).length) throw new ApiError(409, "分类下仍有文档", "CATEGORY_IN_USE", { counts, revision: categoryRevision });
+    for (const w of wiki) if (w.category in moves) { w.category = moves[w.category]; w.revision = nextRev(); }
+    categories = items;
+    categoryRevision = nextRev();
+    emit({ type: "wiki", categories: true });
+    return structuredClone({ revision: categoryRevision, items: categories });
+  }
+  if (p === "/api/wiki/doc") {
+    if (method === "GET") {
+      const d = wiki.find((w) => w.path === q.get("path"));
+      if (!d) throw new ApiError(404, "文档不存在");
+      return docOut(d);
+    }
+    if (method === "POST") {
+      const { request_id, ...rest } = body;
+      return once(request_id, rest, () => {
+        checkDoc({ ...rest, title: rest.title ?? "" });
+        const d: MockDoc = {
+          path: `docs/${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}.md`, title: rest.title.trim(), category: rest.category ?? "",
+          body: rest.body ?? "", agent_access: rest.agent_access ?? true, updated: today(), revision: nextRev(),
+        };
+        wiki.push(d);
+        emit({ type: "wiki", path: d.path });
+        return docOut(d);
+      });
+    }
+    if (method === "PUT") {
+      const d = writable(body.path);
+      checkRev(body.revision, d.revision ??= nextRev());
+      checkDoc(body);
+      const { title = d.title, category = d.category, body: text = d.body, agent_access = d.agent_access } = body;
+      Object.assign(d, { title, category, body: text, agent_access, updated: today(), revision: nextRev() });
+      emit({ type: "wiki", path: d.path });
+      return docOut(d);
+    }
+    const d = writable(q.get("path") ?? "");
+    checkRev(q.get("rev"), d.revision ??= nextRev());
+    wiki.splice(wiki.indexOf(d), 1);
+    emit({ type: "wiki", path: d.path, deleted: true });
+    return { ok: true, path: d.path };
+  }
+  return undefined;
+}
+
+function createMockContact(body: any): string {
+  const id = `c${String(++contactSeq).padStart(3, "0")}`;
+  const extra: Record<string, unknown> = body.fields ?? {};
+  for (const key of Object.keys(extra)) if (body[key] !== undefined && body[key] !== extra[key]) throw invalid(`${key} 重复填写且不一致`);
+  const fields = effectiveSchema();
+  const meta: Record<string, unknown> = { ...Object.fromEntries(fields.filter((f) => !isEmptyValue(f.default)).map((f) => [f.name, f.default])) };
+  for (const key of ["name", "phone", "channel", "city"]) if (body[key]) meta[key] = body[key];
+  Object.assign(meta, extra);
+  const stage = fields.find((f) => f.name === "stage");
+  if (stage && !meta.stage) meta.stage = stage.options?.[0];
+  for (const f of fields) {
+    if (f.name === "id") continue;
+    const problem = validateField(f, meta[f.name]);
+    if (problem && (f.name in extra || isEmptyValue(meta[f.name]))) throw invalid(problem);
+  }
+  addContact({ ...meta, id, channel: meta.channel ?? "web" }, "bot");
+  contacts.get(id)!.updated_at = now();
+  emit({ type: "contact", contact_id: id });
+  return id;
+}
+let contactSeq = 100;
+
+// ---------------------------------------------------------------- 通用演示与冷启动演示
+// 上面的模块数据是岗位演示；通用演示与冷启动先清空，再填入各自的内容
+
+type Variant = "general" | "rider" | "empty";
+const requested = new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("mock");
+const VARIANT: Variant = requested === "rider" || requested === "empty" ? requested : "general";
+const TEXT = VARIANT === "rider" ? {
+  draft: "您好！已查到附近在招岗位，不收押金，自带车可直接跑。<sep>明天上午方便到站聊聊吗？",
+  draftReply: "收到～刚帮您查了下附近站点还有名额。<sep>您平时方便什么时候来面试？",
+  manualDraft: "您好！这边预支工资需要站长审批，我已经帮您转给站长，稍后会有专人联系您，请保持电话畅通。",
+  reply: "收到～我查一下离您最近的在招岗位，稍等。",
+  newName: "刘洋", newText: "你好，滨江这边还招人吗？",
+  tool: { name: "check_job_available", arguments: { city: "杭州" } as Record<string, unknown>, ok: true, result: "找到 2 个在招岗位" },
+} : {
+  draft: "您好！这款支持 7 天无理由退换，来回运费由我们承担。<sep>方便提供一下订单号吗？",
+  draftReply: "收到～已经帮您查到配送信息。<sep>明天上午可以送达，方便签收吗？",
+  manualDraft: "您好！您的情况我已经转给售后主管，今天内会有专人联系您。",
+  reply: "收到～我查一下，稍等。",
+  newName: "许女士", newText: "你好，沙发可以上门量尺寸吗？",
+  tool: { name: "search_wiki", arguments: { query: "退换货" } as Record<string, unknown>, ok: true, result: [{ path: "docs/returns.md", title: "退换货规则" }] },
+};
+
+function clearDemo() {
+  for (const map of [contacts, mockDrafts, personas, assignments, dreamItems] as Map<unknown, unknown>[]) map.clear();
+  for (const list of [messages, jobs, wiki, skills, files, agents, models, embeddings, dreamRuns, dreamProposals] as unknown[][]) list.length = 0;
+  const generalTools: ToolDef[] = [
+    { type: "function", writes: false, function: { name: "get_customer_profile", description: "读取客户档案。", parameters: params({ contact_id: { type: "string" } }) } },
+    { type: "function", writes: true, function: { name: "update_customer_profile", description: "更新客户档案字段。", parameters: params({ updates: { type: "object" }, contact_id: { type: "string" } }, ["updates"]) } },
+    { type: "function", writes: false, function: { name: "search_wiki", description: "检索知识库。", parameters: params({ query: { type: "string" }, top_k: { type: "integer", default: 5 } }, ["query"]) } },
+    { type: "function", writes: false, function: { name: "read_wiki", description: "阅读知识文档全文。", parameters: params({ path: { type: "string" } }, ["path"]) } },
+    { type: "function", writes: true, function: { name: "send_message", description: "给当前客户发送一条消息。", parameters: params({ text: { type: "string" }, contact_id: { type: "string" } }, ["text"]) } },
+    { type: "function", writes: false, function: { name: "search_chat_history", description: "检索历史聊天记录。", parameters: params({ query: { type: "string" } }, ["query"]) } },
+    { type: "function", writes: true, function: { name: "handoff_human", description: "转人工。", parameters: params({ reason: { type: "string" }, urgency: { type: "string", enum: ["low", "normal", "high"], default: "normal" } }, ["reason"]) } },
+  ];
+  tools.splice(0, tools.length, ...generalTools);
+  const keep = new Set(["google-calendar", "outlook", "gmail", "web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
+  plugins.splice(0, plugins.length,
+    plugin({ id: "customers", name: "客户管理", category: "communication", description: "读取和更新客户档案。", tools: pluginTools("get_customer_profile", "update_customer_profile") }),
+    plugin({ id: "knowledge", name: "知识库", category: "knowledge", description: "检索和阅读公司文档。", tools: pluginTools("search_wiki", "read_wiki") }),
+    plugin({ id: "messaging", name: "会话助手", category: "communication", description: "发送消息与检索历史沟通记录。", tools: pluginTools("send_message", "search_chat_history") }),
+    plugin({ id: "handoff", name: "转人工", category: "workflow", description: "提交会话和交接原因给人工客服。", tools: pluginTools("handoff_human") }),
+    ...plugins.filter((x) => keep.has(x.id)).map((x) => ({ ...x, description: x.description.replace("与安排面试", "").replace("的骑手会话", "的会话") })));
+  Object.assign(workspaceState, { name: "", description: "", preset: "general" });
+  categories = [];
+  schema = [
+    { name: "id", label: "编号", type: "string", editable: false, system: true, placement: "more", ai_access: "read" },
+    { name: "name", label: "姓名", type: "string", editable: true, system: true, required: true, placement: "key", ai_access: "write" },
+    { name: "phone", label: "手机号", type: "string", editable: true, system: true, placement: "key", in_table: true, ai_access: "write" },
+    { name: "stage", label: "阶段", type: "enum", options: ["新咨询", "跟进中", "已成交", "已关闭"], option_tones: { 新咨询: "blue", 跟进中: "warn", 已成交: "ok", 已关闭: "gray" },
+      default: "新咨询", editable: true, system: true, placement: "key", in_table: true, ai_access: "write" },
+    { name: "tags", label: "标签", type: "list", editable: true, system: true, placement: "key", in_table: true, ai_access: "write" },
+    { name: "channel", label: "来源渠道", type: "enum", options: ["web", "wechat", "feishu", "qq"], editable: false, system: true, placement: "more", ai_access: "read" },
+  ];
+  const agent: Agent = {
+    id: "service", name: "客服小助手", persona_id: "service", persona_version: "v0", persona_name: "客服小助手", avatar: "客", enabled: true, default: true,
+    description: "解答常见问题，必要时转人工。", channels: ["web"], model: { provider: null, model: null, lora: null, temperature: 0.4, embedding: null },
+    tools: tools.map((t) => t.function.name), skills: null, conversations: 0, persona: "你是公司的客服。", playbook: "",
+  };
+  agents.push(agent);
+  personas.set(agent.id, { name: agent.name, description: "", versions: { v0: { persona: agent.persona, playbook: agent.playbook } } });
+}
+
+function seedGeneral() {
+  Object.assign(workspaceState, { name: "木棉家居", description: "家具零售与售后服务。" });
+  schema.splice(5, 0,
+    { name: "products", label: "感兴趣的产品", type: "list", options: ["沙发", "床垫", "餐桌", "衣柜"], editable: true, placement: "key", in_table: true, ai_access: "write" },
+    { name: "next_followup", label: "下次跟进", type: "date", editable: true, placement: "key", in_table: true, ai_access: "write" });
+  schema.push(
+    { name: "budget", label: "预算（万元）", type: "number", editable: true, placement: "more", in_table: true, ai_access: "read" },
+    { name: "member", label: "会员", type: "bool", editable: true, placement: "more", in_table: true, ai_access: "read" },
+    { name: "orders", label: "历史订单数", type: "int", editable: true, placement: "more", ai_access: "read" },
+    { name: "address", label: "收货地址", type: "string", editable: true, placement: "more", ai_access: "none" },
+    { name: "fax", label: "传真", type: "string", editable: true, placement: "more", ai_access: "none", hidden: true });
+  addContact({ id: "c001", name: "林晓", phone: "13800010001", channel: "wechat", stage: "跟进中", tags: ["老客户"], products: ["沙发", "餐桌"], budget: 1.8, member: true, orders: 3, next_followup: today(), address: "湖滨路 18 号", fax: "0571-0000" }, "bot", 1);
+  addContact({ id: "c002", name: "周先生", phone: "13800010002", channel: "web", stage: "已成交", products: ["床垫"], budget: 0.65, member: false, orders: 1 }, "human");
+  addContact({ id: "c003", name: "陈岚", phone: "13800010003", channel: "feishu", stage: "新咨询", tags: ["加急"], products: ["衣柜"], budget: "面议" }, "human", 2);
+  addContact({ id: "c004", name: "吴悠", phone: "13800010004", channel: "qq", stage: "跟进中", products: ["沙发"], member: true, orders: 2 }, "draft", 1);
+  addContact({ id: "c005", name: "Emma", phone: "", channel: "web", stage: "已关闭", tags: ["英文"] }, "resolved");
+  addContact({ id: "c006", name: "黄先生", phone: "13800010006", channel: "wechat", stage: "待回访", products: ["餐桌"], orders: 5 }, "bot");
+  msg("c001", "customer", "你好，上次买的餐桌还有同款椅子吗？", 1200);
+  msg("c001", "system", "", 1192, "event", { event: "tool", name: "get_customer_profile", arguments: {}, ok: true, result: { name: "林晓", member: true }, turn_id: "t-1" });
+  msg("c001", "system", "", 1188, "event", { event: "tool", name: "search_wiki", arguments: { query: "餐椅 库存" }, ok: true, result: [{ path: "docs/products.md", title: "产品目录" }], turn_id: "t-1" });
+  msg("c001", "system", "", 1185, "event", { event: "tool", name: "update_customer_profile", arguments: { updates: { products: ["沙发", "餐桌"], stage: "跟进中" } }, ok: true, result: "已更新", turn_id: "t-1" });
+  msg("c001", "agent", "有的，同款餐椅现货，会员价 399 元一把。需要几把呢？", 1180, "text", { turn_id: "t-1" });
+  msg("c001", "customer", "四把，什么时候能送到？", 90);
+  msg("c002", "customer", "床垫已经收到，谢谢", 86400);
+  msg("c002", "human", "不客气，有问题随时联系我们。", 86300);
+  msg("c003", "customer", "衣柜门板有划痕，要怎么处理？", 1800);
+  msg("c003", "system", "", 1790, "event", { event: "handoff", reason: "商品破损，客户要求补偿" });
+  msg("c003", "customer", "有人吗", 300);
+  msg("c004", "customer", "沙发可以退货吗？", 500);
+  msg("c005", "customer", "Do you ship overseas?", 86400 * 6);
+  msg("c005", "agent", "Sorry, we only deliver domestically for now.", 86400 * 6 - 20);
+  msg("c006", "customer", "餐桌保养要注意什么？", 86400 * 2);
+  msg("c006", "agent", "避免阳光直射，用微湿的软布擦拭即可。", 86400 * 2 - 30);
+  for (const [id, c] of contacts) c.updated_at = Math.max(0, ...messages.filter((x) => x.contact_id === id).map((x) => x.created_at));
+  contacts.get("c003")!.handoffs.push({ id: hid++, reason: "商品破损，客户要求补偿", urgency: "high", created_at: T - 1790 });
+  createMockDraft("c004", "可以的，签收后 7 天内支持无理由退货。<sep>方便提供一下订单号吗？", {
+    pending_actions: [{ id: "act-1", name: "update_customer_profile", arguments: { updates: { stage: "跟进中", tags: ["退货"] } }, writes: true }],
+  });
+  categories = [{ id: "service", name: "售后服务" }, { id: "product", name: "产品" }];
+  wiki.push(
+    { path: "docs/returns.md", title: "退换货规则", category: "service", body: "# 退换货规则\n\n签收后 **7 天内**可无理由退换，来回运费由我们承担。\n\n## 不支持退换\n\n- 定制尺寸商品\n- 人为损坏" },
+    { path: "docs/delivery.md", title: "配送与安装", category: "service", body: "# 配送与安装\n\n1. 现货 3 天内送达\n2. 大件商品免费安装" },
+    { path: "docs/products.md", title: "产品目录", category: "product", body: "# 产品目录\n\n| 产品 | 价格 |\n| --- | --- |\n| 餐桌 | 2399 元 |\n| 餐椅 | 399 元 |" },
+    { path: "docs/compensation.md", title: "赔付审批", category: "", body: "赔付金额超过 200 元需主管审批。", agent_access: false });
+  for (const d of wiki as MockDoc[]) Object.assign(d, { updated: today(), revision: nextRev() });
+  files.push({ path: "docs/产品目录.pdf", name: "产品目录.pdf", size: 238_112 });
+  models.push({ id: "cloud", label: "云端模型", kind: "remote", base_url: "https://api.example.com/v1", model: "qwen-plus", supports_lora: false, loras: [], key_configured: true, key_source: "env" });
+  Object.assign(agents[0].model, { provider: "cloud", model: "qwen-plus" });
+  embeddings.push({ ...embeddingBase, id: "bge-local", label: "本地 bge-small-zh", kind: "local", backend: "fastembed", base_url: "", model: "BAAI/bge-small-zh-v1.5", dimensions: 512, active: true });
+  skills.push({ id: "returns", name: "处理退换货", description: "客户要求退货或换货时使用", enabled: true, tools: ["search_wiki", "update_customer_profile"], body: "# 处理退换货\n\n1. 确认订单号与签收时间\n2. 查询退换货规则后答复" });
+}
+if (VARIANT !== "rider") clearDemo();
+if (VARIANT === "general") seedGeneral();
+
 async function handle(method: string, url: string, body: any): Promise<unknown> {
   await wait(120);
   const u = new URL(url, location.origin);
@@ -776,6 +1152,8 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   let m: RegExpMatchArray | null;
   const dream = await handleDream(method, p, q, body);
   if (dream !== undefined) return dream;
+  const managed = handleSchema(method, p, q, body) ?? handleWiki(method, p, q, body);
+  if (managed !== undefined) return managed;
 
   if (p === "/api/skills") {
     if (method === "GET") return skills.map(({ body: _b, ...s }) => structuredClone(s));
@@ -1143,9 +1521,9 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     return contactOut(id);
   }
 
-  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: "mock", capabilities: [], epoch: "mock", platform: "mac" };
+  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: "mock", capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1"], epoch: "mock", platform: "mac", workspace_name: workspaceState.name || null };
   if (p === "/api/auth/session") return { session_id: null, scopes: ["read", "operate"] };
-  if (p === "/api/health") return { llm: true, amap: false, workspace: "examples/workspace" };
+  if (p === "/api/health") return { llm: models.length > 0, amap: false, workspace: "examples/workspace" };
   if (p === "/api/conversations") {
     const st = q.get("status");
     const kw = (q.get("q") || "").trim();
@@ -1157,7 +1535,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   }
   if (p === "/api/board") {
     return {
-      schema,
+      schema: effectiveSchema(),
       rows: [...contacts.entries()].map(([id, c]) => {
         const h = c.handoffs[c.handoffs.length - 1];
         return { ...convRow(id, c), meta: c.meta, handoff: h ? { reason: h.reason, urgency: h.urgency, created_at: h.created_at } : null };
@@ -1165,11 +1543,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     };
   }
   if (p === "/api/contacts" && method === "POST") {
-    const id = `c${String(contacts.size + 1).padStart(3, "0")}`;
-    addContact({ id, name: body.name, phone: body.phone ?? "", channel: body.channel ?? "web", city: body.city ?? "", stage: "新线索" }, "bot");
-    contacts.get(id)!.updated_at = now();
-    emit({ type: "contact", contact_id: id });
-    return contactOut(id);
+    return contactOut(createMockContact(body));
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)$/))) {
     const id = decodeURIComponent(m[1]);
@@ -1183,11 +1557,12 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       const c = contacts.get(id)!;
       for (const [k, v] of Object.entries(body.updates as Record<string, unknown>)) {
         const spec = schema.find((s) => s.name === k);
-        if (!spec || !spec.editable) throw new ApiError(422, `字段 ${k} 不可修改`);
-        if (spec.type === "int" && v !== null && v !== "" && !Number.isInteger(Number(v))) throw new ApiError(422, `${spec.label} 需要整数`);
+        if (!spec || !spec.editable || spec.hidden) throw invalid(`字段 ${k} 不可修改`);
+        const problem = validateField(spec, v);
+        if (problem) throw invalid(problem);
         if (k === "phone" && v && !/^1\d{10}$/.test(String(v))) throw new ApiError(422, "手机号格式不正确");
         c.body += `\n- ${new Date().toLocaleDateString()} human：${k} ${JSON.stringify(c.meta[k] ?? "")} → ${JSON.stringify(v)}`;
-        c.meta[k] = spec.type === "int" && v !== "" && v !== null ? Number(v) : v;
+        c.meta = { ...c.meta, [k]: v };
       }
       setTimeout(() => emit({ type: "contact", contact_id: id }));
     }
@@ -1585,14 +1960,14 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/agent\/draft$/))) {
     await wait(350);
     const cid = decodeURIComponent(m[1]);
-    const pub = createMockDraft(cid, "您好！这边预支工资需要站长审批，我已经帮您转给站长，稍后会有专人联系您，请保持电话畅通。");
+    const pub = createMockDraft(cid, TEXT.manualDraft);
     return { draft: pub.text, draft_id: pub.id, draft_obj: pub, tool_trace: pub.tool_trace, pending_actions: pub.pending_actions };
   }
   if (p === "/api/inbound") {
     let id = body.contact_id;
     if (!id) {
-      id = `c${String(contacts.size + 1).padStart(3, "0")}`;
-      addContact({ id, name: body.name || "新骑手", channel: "web", stage: "新线索", city: "杭州" }, "bot");
+      id = `c${String(++contactSeq).padStart(3, "0")}`;
+      addContact({ id, name: body.name || "新客户", channel: "web", stage: schema.find((f) => f.name === "stage" && !f.hidden)?.options?.[0] }, "bot");
       emit({ type: "contact", contact_id: id });
     }
     const message = push({ contact_id: id, role: "customer", kind: "text", text: body.text, meta: {} });
@@ -1603,12 +1978,6 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if (p === "/api/jobs") {
     const st = q.get("status");
     return jobs.filter((j) => !st || j.status === st);
-  }
-  if (p === "/api/wiki") return wiki.map(({ path, title, category }) => ({ path, title, category }));
-  if (p === "/api/wiki/doc") {
-    const d = wiki.find((w) => w.path === q.get("path"));
-    if (!d) throw new ApiError(404, "文档不存在");
-    return { path: d.path, meta: { title: d.title, category: d.category }, body: d.body };
   }
   if (p === "/api/wiki/search") {
     const kw = q.get("q") || "";
@@ -1935,9 +2304,9 @@ async function installAccountDemo(waiting: boolean) {
 
 export async function enableMock() {
   installMock((method, path, body) => handle(method, path, body));
-  // 演示：40 秒后一位新骑手发来消息
-  setTimeout(() => {
-    handle("POST", "/api/inbound", { name: "刘洋", text: "你好，滨江这边还招人吗？" }).catch(() => {});
+  // 演示：40 秒后一位新客户发来消息；冷启动演示保持空白
+  if (VARIANT !== "empty") setTimeout(() => {
+    handle("POST", "/api/inbound", { name: TEXT.newName, text: TEXT.newText }).catch(() => {});
   }, 40000);
   await installAccountDemo(new URLSearchParams(location.search).get("enroll") === "wait");
 }
