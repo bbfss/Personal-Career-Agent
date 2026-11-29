@@ -80,10 +80,77 @@ class FleetStore:
                 CREATE TABLE IF NOT EXISTS fleet_entries(
                     seq INTEGER PRIMARY KEY, hash TEXT NOT NULL, body_jcs TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS fleet_members(
-                    pub TEXT PRIMARY KEY, device_id TEXT UNIQUE, scopes TEXT NOT NULL, targets TEXT NOT NULL);
+                    pub TEXT PRIMARY KEY, device_id TEXT UNIQUE, scopes TEXT NOT NULL, targets TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'device', label TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS fleet_meta(
                     account_id TEXT PRIMARY KEY, require_approval INTEGER NOT NULL);
             """)
+            self._migrate_member_columns(db)
+
+    @staticmethod
+    def _migrate_member_columns(db):
+        cols = {r[1] for r in db.execute("PRAGMA table_info(fleet_members)").fetchall()}
+        migrated = False
+        for col, ddl in (
+            ("kind", "TEXT NOT NULL DEFAULT 'device'"),
+            ("label", "TEXT NOT NULL DEFAULT ''"),
+            ("platform", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in cols:
+                db.execute(f"ALTER TABLE fleet_members ADD COLUMN {col} {ddl}")
+                migrated = True
+        needs_backfill = migrated or bool(
+            db.execute("SELECT 1 FROM fleet_members WHERE label='' OR platform='' LIMIT 1").fetchone()
+        )
+        if not needs_backfill:
+            return
+        meta_by_pub = {}
+        for (raw_jcs,) in db.execute("SELECT body_jcs FROM fleet_entries ORDER BY seq ASC").fetchall():
+            try:
+                entry = json.loads(raw_jcs)
+            except ValueError:
+                continue
+            op = entry.get("op")
+            subject = entry.get("subject") or {}
+            pub = subject.get("public_key")
+            if not pub:
+                continue
+            if op in ("genesis", "add"):
+                meta_by_pub[pub] = (
+                    str(subject.get("kind") or ("device" if subject.get("device_id") else "client")),
+                    str(subject.get("label") or ""),
+                    str(subject.get("platform") or ""),
+                )
+            elif op == "remove":
+                meta_by_pub.pop(pub, None)
+        for pub, (kind, label, plat) in meta_by_pub.items():
+            db.execute(
+                "UPDATE fleet_members SET kind=?, label=?, platform=? WHERE pub=?",
+                (kind, label, plat, pub),
+            )
+        db.commit()
+
+    def member_info(self, pub_b64) -> dict | None:
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            r = db.execute("SELECT * FROM fleet_members WHERE pub=?", (pub_b64,)).fetchone()
+            if not r:
+                return None
+            return dict(
+                public_key=r["pub"],
+                device_id=r["device_id"],
+                scopes=json.loads(r["scopes"]),
+                targets=json.loads(r["targets"]),
+                kind=r["kind"],
+                label=r["label"],
+                platform=r["platform"],
+            )
+
+    def member_labels(self) -> dict[str, str]:
+        with closing(sqlite3.connect(self.path)) as db:
+            rows = db.execute("SELECT pub, label FROM fleet_members WHERE label != ''").fetchall()
+            return {r[0]: r[1] for r in rows}
 
     def head(self):
         with closing(sqlite3.connect(self.path)) as db:
@@ -180,8 +247,10 @@ class FleetStore:
             device = subject.get("device_id") if kind == "device" else None
             if kind not in ("device", "client") or (kind == "device" and not isinstance(device, str)):
                 raise ValueError("Invalid fleet subject")
-            db.execute("INSERT INTO fleet_members VALUES(?,?,?,?)",
-                       (pub, device, json.dumps(scopes), json.dumps(targets)))
+            label = str(subject.get("label") or "")
+            plat = str(subject.get("platform") or "")
+            db.execute("INSERT INTO fleet_members(pub, device_id, scopes, targets, kind, label, platform) VALUES(?,?,?,?,?,?,?)",
+                       (pub, device, json.dumps(scopes), json.dumps(targets), kind, label, plat))
         elif op == "remove":
             db.execute("DELETE FROM fleet_members WHERE pub=?", (body["subject"]["public_key"],))
         elif op != "set-policy":

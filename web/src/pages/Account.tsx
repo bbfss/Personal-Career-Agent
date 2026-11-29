@@ -104,13 +104,21 @@ function Members() {
       {st.members.map((m) => {
         const d = (m.device_id && byDevice.get(m.device_id)) || byKey.get(m.public_key);
         const self = m.public_key === st.self;
-        const name = d?.name ?? (self ? (isMock() || isControlOnly() ? browserLabel() : host?.name ?? "本机") : memberLabel(m.public_key) ?? `客户端 ${m.public_key.slice(0, 6)}`);
+        const cleanLabel = (raw?: string | null) => {
+          const s = raw?.trim();
+          return s && !/^[0-9a-f]{32}$/i.test(s) ? s : null;
+        };
+        const name =
+          cleanLabel(d?.name) ??
+          cleanLabel(m.label) ??
+          (self ? (isMock() || isControlOnly() ? browserLabel() : host?.name ?? "本机") : cleanLabel(memberLabel(m.public_key)) ?? "未命名设备");
+        const plat = (d?.platform ?? m.platform ?? "").toLowerCase();
         const parts = [
-          self ? "本机" : d ? (d.online ? "在线" : "离线") : "客户端",
+          self ? "本机" : d ? (d.online ? "在线" : "离线") : "遥控端",
           m.scopes.includes("operate") ? "可操作" : "只读",
           m.targets === "*" ? "" : `限 ${m.targets.length} 台设备`,
         ].filter(Boolean);
-        const icon = d?.platform === "linux" ? <Server /> : !d && /iphone|android|ios/i.test(name) ? <Smartphone /> : <Monitor />;
+        const icon = plat === "linux" ? <Server /> : !d && /iphone|ipad|android|ios/i.test(name + plat) ? <Smartphone /> : <Monitor />;
         return (
           <EnvironmentRow key={m.public_key} icon={icon} label={name} subtitle={parts.join(" · ")}>
             {!self && st.canApprove && <button className="text-action text-danger" onClick={() => void remove(m.public_key, name)}>移除</button>}

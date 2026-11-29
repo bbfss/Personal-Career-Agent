@@ -747,3 +747,56 @@ def test_cli_login_qr_fallback_approved_by_approver(tmp_path, monkeypatch, capsy
             assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
 
     asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_incoming_tunnel_uses_fleet_label_and_revoke_preserves_metadata(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("mac", "vps")]
+            mac, vps = [app.state.pca.connector for app in apps]
+            mac.access.name = "黄十七的Mac mini"
+            vps.access.name = "greencloud.vps.bbfss.net"
+            mac.cloud["account_id"] = vps.cloud["account_id"] = "acct"
+
+            genesis = mac.entry("genesis", mac.subject, ["read", "operate"])
+            mac.fleet.verify_and_append([genesis])
+            add_vps = mac.entry("add", vps.subject, ["read", "operate"])
+            mac.fleet.verify_and_append([add_vps])
+
+            # Seed a legacy hex-fingerprint session label and verify refresh heals it
+            hex_fp = fingerprint(vps.access.public_key)
+            mac.access.session_for_key(vps.access.public_key, hex_fp, "operate")
+            assert mac.access.sessions()[0]["client_label"] == hex_fp
+
+            # incoming() resolves real peer_label (never hex fingerprint)
+            fake_hs = SimpleNamespace(peer_public_key=vps.access.public_key, peer_scope="operate")
+            fake_channel = SimpleNamespace(encrypt=lambda b: b, close=lambda: None)
+            link = mac.incoming(fake_hs, fake_channel, AsyncMock())
+            await link.close()
+            assert mac.access.sessions()[0]["client_label"] == "greencloud.vps.bbfss.net"
+
+            # revoke writes real label and platform into Fleet Log remove entry
+            captured = []
+
+            async def fake_api(method, path, body=None):
+                if method == "POST" and path.endswith("/log"):
+                    captured.append(body)
+                    return {"head_seq": body["seq"], "head_hash": "0" * 64}
+                return {}
+
+            monkeypatch.setattr(mac, "api", fake_api)
+            monkeypatch.setattr(mac, "sync", AsyncMock())
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=apps[0], client=("127.0.0.1", 50000)),
+                base_url="http://127.0.0.1:8787",
+            ) as client:
+                res = await client.post(f"/api/fleet/members/{hex_fp}/revoke")
+            assert res.status_code == 200
+            assert captured and captured[0]["op"] == "remove"
+            assert captured[0]["subject"]["label"] == "greencloud.vps.bbfss.net"
+            assert captured[0]["subject"]["platform"] != "unknown"
+
+    asyncio.run(run())
+

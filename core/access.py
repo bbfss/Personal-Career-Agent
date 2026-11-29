@@ -13,6 +13,8 @@ import re
 import secrets
 import socket
 import sqlite3
+import subprocess
+import unicodedata
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -56,13 +58,102 @@ def unauthorized() -> HTTPException:
     return HTTPException(401, "需要有效凭据", headers={"WWW-Authenticate": "Bearer"})
 
 
+_HEX_FP_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_DOCKER_HEX_RE = re.compile(r"^[0-9a-f]{12}$")
+_GENERIC_HOSTS = {"localhost", "localhost.localdomain", "bogon", "unknown", "ip6-localhost"}
+_BIDI_AND_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def is_raw_fingerprint(value: str | None) -> bool:
+    return bool(value and _HEX_FP_RE.fullmatch(value.strip()))
+
+
+def sanitize_device_name(raw: str | None, *, max_len: int = 40) -> str:
+    if not raw:
+        return ""
+    cleaned = unicodedata.normalize("NFC", str(raw))
+    cleaned = _BIDI_AND_CTRL.sub("", cleaned).strip()
+    return cleaned[:max_len].strip()
+
+
+def detect_platform() -> str:
+    system = platform.system()
+    return {"Darwin": "mac", "Windows": "windows", "Linux": "linux"}.get(system, system.lower() or "unknown")
+
+
+def _usable_host_name(candidate: str) -> str:
+    name = sanitize_device_name(candidate)
+    if not name:
+        return ""
+    low = name.lower()
+    if low in _GENERIC_HOSTS or _DOCKER_HEX_RE.fullmatch(low):
+        return ""
+    return name
+
+
+def _linux_pretty_hostname(machine_info: Path = Path("/etc/machine-info")) -> str:
+    try:
+        for line in machine_info.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("PRETTY_HOSTNAME="):
+                val = line.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                return val
+    except OSError:
+        pass
+    return ""
+
+
+def _mac_computer_name() -> str:
+    try:
+        res = subprocess.run(
+            ["scutil", "--get", "ComputerName"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def detect_device_name() -> str:
+    env_name = sanitize_device_name(os.environ.get("PCA_DEVICE_NAME"))
+    if env_name:
+        return env_name
+    system = platform.system()
+    candidates: list[str] = []
+    if system == "Darwin":
+        candidates.append(_mac_computer_name())
+    elif system == "Windows":
+        candidates.append(os.environ.get("COMPUTERNAME", ""))
+    elif system == "Linux":
+        candidates.append(_linux_pretty_hostname())
+    try:
+        host = socket.gethostname()
+        if host.lower().endswith(".local"):
+            host = host[:-6]
+        candidates.append(host)
+    except OSError:
+        pass
+    for raw in candidates:
+        usable = _usable_host_name(raw)
+        if usable:
+            return usable
+    return {"Darwin": "Mac", "Windows": "Windows 设备", "Linux": "Linux 服务端"}.get(system, "未命名设备")
+
+
 class DeviceAccess:
     def __init__(self, directory: Path):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "access.sqlite3"
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
         os.chmod(self.path, 0o600)
-        self.name = os.environ.get("PCA_DEVICE_NAME") or socket.gethostname()
+        self.name = detect_device_name()
         with self.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), "
                        "device_id TEXT NOT NULL, private_key BLOB NOT NULL)")
@@ -91,16 +182,39 @@ class DeviceAccess:
     def session_for_key(self, public_key: str, label: str, level: str) -> str:
         if level not in {"operate", "read"}:
             raise ValueError("Invalid level")
+        clean_label = sanitize_device_name(label)
         with self.transaction() as db:
             row = db.execute("SELECT sid FROM tunnel_sessions WHERE pub=?", (public_key,)).fetchone()
             now = time()
             if row:
-                db.execute("UPDATE sessions SET used=?, level=? WHERE id=?", (now, level, row[0]))
+                if clean_label and not is_raw_fingerprint(clean_label):
+                    db.execute("UPDATE sessions SET label=?, used=?, level=? WHERE id=?",
+                               (clean_label, now, level, row[0]))
+                else:
+                    db.execute("UPDATE sessions SET used=?, level=? WHERE id=?", (now, level, row[0]))
                 return row[0]
             sid = str(uuid.uuid4())
-            db.execute("INSERT INTO sessions VALUES (?,NULL,?,?,?,?)", (sid, label, level, now, now))
+            stored_label = clean_label or "未命名设备"
+            db.execute("INSERT INTO sessions VALUES (?,NULL,?,?,?,?)", (sid, stored_label, level, now, now))
             db.execute("INSERT INTO tunnel_sessions VALUES (?,?)", (public_key, sid))
             return sid
+
+    def refresh_tunnel_session_labels(self, labels_by_pub: dict[str, str]) -> int:
+        if not labels_by_pub:
+            return 0
+        updated = 0
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT ts.pub, s.id, s.label FROM tunnel_sessions ts JOIN sessions s ON s.id = ts.sid"
+            ).fetchall()
+            for r in rows:
+                target = sanitize_device_name(labels_by_pub.get(r["pub"]))
+                if not target or is_raw_fingerprint(target):
+                    continue
+                if r["label"] != target:
+                    db.execute("UPDATE sessions SET label=? WHERE id=?", (target, r["id"]))
+                    updated += 1
+        return updated
 
     def revoke_for_key(self, public_key: str) -> list[str]:
         with self.transaction() as db:
@@ -329,10 +443,9 @@ def info(request: Request, response: Response):
             visible = True
         except HTTPException:
             pass
-    system = platform.system()
     response.headers["Cache-Control"] = "no-store"
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
-            "platform": {"Darwin": "mac", "Windows": "windows", "Linux": "linux"}.get(system, system.lower() or "unknown"),
+            "platform": detect_platform(),
             "version": request.app.version, "capabilities": ["pairing", "scoped_sessions", "sse_ticket", "sse_resume", "workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1"],
             "epoch": state.store.epoch, "access": "open" if open_loopback(request) else "token-required",
             "lan_pairing": True, "workspace_name": (config(state.ws.root)["name"] or None) if visible else None}

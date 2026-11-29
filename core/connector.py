@@ -32,7 +32,15 @@ from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
 from starlette.websockets import WebSocketDisconnect
 
 from . import p3_types as p
-from .access import DeviceAccess, direct_loopback, lan_addresses, tunnel_forbidden
+from .access import (
+    DeviceAccess,
+    detect_platform,
+    direct_loopback,
+    is_raw_fingerprint,
+    lan_addresses,
+    sanitize_device_name,
+    tunnel_forbidden,
+)
 from .fleet import (
     FleetStore,
     build_enroll_qr,
@@ -151,6 +159,9 @@ class ManagedFleet(FleetStore):
                     device_id=r["device_id"],
                     scopes=json.loads(r["scopes"]),
                     targets=json.loads(r["targets"]),
+                    kind=r["kind"],
+                    label=r["label"],
+                    platform=r["platform"],
                 )
                 for r in db.execute("SELECT * FROM fleet_members")
             ]
@@ -209,6 +220,7 @@ class Connector:
         self.tasks = set()
         self.sync_lock = asyncio.Lock()
         self.refresh_lock = asyncio.Lock()
+        self.access.refresh_tunnel_session_labels(self.fleet.member_labels())
 
     def background(self, coro):
         task = asyncio.create_task(coro)
@@ -276,8 +288,25 @@ class Connector:
             kind="device",
             device_id=self.access.device_id,
             label=self.access.name,
-            platform=platform.system().lower(),
+            platform=detect_platform(),
         )
+
+    def peer_label(self, pub: str) -> str:
+        info = self.fleet.member_info(pub)
+        if info:
+            label = sanitize_device_name(info.get("label"))
+            if label and not is_raw_fingerprint(label):
+                return label
+            plat = (info.get("platform") or "").lower()
+            if plat in ("mac", "darwin"):
+                return "Mac 设备"
+            if plat == "windows":
+                return "Windows 设备"
+            if plat == "linux":
+                return "Linux 服务端"
+            if info.get("kind") == "client":
+                return "网页/手机遥控端"
+        return "未命名设备"
 
     def entry(self, op, subject=None, scopes=(), targets="*", *, require_approval=None):
         seq, digest = self.fleet.head()
@@ -333,6 +362,7 @@ class Connector:
                     raise ValueError("Enrollment anchor mismatch")
             if batch:
                 self.fleet.verify_and_append(batch)
+                self.access.refresh_tunnel_session_labels(self.fleet.member_labels())
                 self.event("fleet.changed")
             if self.fleet.head() != (data["head_seq"], data["head_hash"]):
                 raise ValueError("Fleet head mismatch")
@@ -588,7 +618,7 @@ class Connector:
 
     def incoming(self, hs, channel, transmit, shutdown=None):
         pub = hs.peer_public_key
-        sid = self.access.session_for_key(pub, fingerprint(pub), hs.peer_scope)
+        sid = self.access.session_for_key(pub, self.peer_label(pub), hs.peer_scope)
         ctx = p.RemoteTunnelContext(
             self.cloud["account_id"],
             fingerprint(pub),
@@ -1225,12 +1255,15 @@ async def remove(request: Request, fp: str):
     c = connector(request)
     for member in c.fleet.members():
         if fingerprint(member["public_key"]) == fp:
+            label = sanitize_device_name(member.get("label"))
+            if not label or is_raw_fingerprint(label):
+                label = c.peer_label(member["public_key"])
             subject = dict(
                 public_key=member["public_key"],
                 device_id=member["device_id"],
-                kind="device" if member["device_id"] else "client",
-                label=fp,
-                platform="unknown",
+                kind=member.get("kind") or ("device" if member["device_id"] else "client"),
+                label=label,
+                platform=member.get("platform") or "unknown",
             )
             result = await c.api("POST", LOG, c.entry("remove", subject, []))
             await c.sync()

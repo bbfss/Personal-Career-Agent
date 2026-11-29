@@ -329,7 +329,11 @@ it("signs policy changes and resolves a browser challenge after verifying the re
     expect(rejected).toBe(1);
   }
   await refreshDirectory();
-  expect(getAccountState().members.find((m) => m.public_key === candidate.pub)?.scopes).toEqual(["read"]);
+  const added = getAccountState().members.find((m) => m.public_key === candidate.pub);
+  expect(added?.scopes).toEqual(["read"]);
+  expect(added?.label).toBe("candidate");
+  expect(added?.kind).toBe("client");
+  expect(added?.platform).toBe("web");
 });
 
 it("submits only a signed PIN tag for the browser's own request and a verified approver", async () => {

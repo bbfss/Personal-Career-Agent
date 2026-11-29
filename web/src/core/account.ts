@@ -27,6 +27,15 @@ import { connectTunnel } from "./tunnel/transport";
 
 /** 会话判定：unknown 尚未校验；ok 已登录；unauthorized 明确 401（未登录）；error 网络或 5xx（不清除既有登录态） */
 export type SessionStatus = "unknown" | "ok" | "unauthorized" | "error";
+export interface AccountMember {
+  public_key: string;
+  device_id?: string | null;
+  scopes: CloudScope[];
+  targets: "*" | string[];
+  kind?: "device" | "client";
+  label?: string;
+  platform?: string;
+}
 export interface AccountState {
   session: SessionStatus;
   desktopDownloadUrl: string | null;
@@ -37,7 +46,7 @@ export interface AccountState {
   providers: ProviderInfo[];
   devices: CloudDevice[];
   requests: EnrollRequest[];
-  members: { public_key: string; device_id?: string | null; scopes: CloudScope[]; targets: "*" | string[] }[];
+  members: AccountMember[];
   fleetHead: FleetHead;
   error: string | null;
 }
@@ -377,6 +386,9 @@ export async function refreshDirectory() {
         device_id: m.subject.device_id,
         scopes: m.scopes,
         targets: m.targets,
+        kind: m.subject.kind,
+        label: m.subject.label,
+        platform: m.subject.platform,
       })),
       fleetHead: trusted.head,
       session: "ok",
