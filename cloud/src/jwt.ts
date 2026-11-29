@@ -10,9 +10,12 @@ export const digest = async (data: Uint8Array) =>
 export const hex = (v: Uint8Array) => Array.from(v, (b) => b.toString(16).padStart(2, '0')).join('')
 export const hash = async (s: string) => hex(await digest(utf8(s)))
 export async function proof(pub: string, sig: string, msg: string) {
+  return proofBytes(pub, sig, utf8(msg))
+}
+export async function proofBytes(pub: string, sig: string, msg: Uint8Array) {
   try {
     const key = await crypto.subtle.importKey('raw', decode(pub), 'Ed25519', false, ['verify'])
-    return await crypto.subtle.verify('Ed25519', key, decode(sig), utf8(msg))
+    return await crypto.subtle.verify('Ed25519', key, decode(sig), msg)
   } catch {
     return false
   }

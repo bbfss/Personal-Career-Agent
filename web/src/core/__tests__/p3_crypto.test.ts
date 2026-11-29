@@ -151,3 +151,18 @@ describe("frozen Phase 3 vectors", () => {
     expect(x.privateKey.extractable).toBe(false);
   });
 });
+
+it("derives the same PIN tag as Python for a UTF-8 request and a leading-zero PIN", async () => {
+  const { computePin6Tag } = await import("../tunnel/fleet");
+  const { b64, hex } = await import("../tunnel/crypto");
+  const bytes = Uint8Array.from({ length: 32 }, (_, i) => i);
+  const tag = await computePin6Tag(
+    "请求-7",
+    b64(bytes),
+    b64(bytes.slice().reverse()),
+    { seq: 258, hash: "ab".repeat(32) },
+    b64(bytes.slice(0, 16)),
+    "004209",
+  );
+  expect(hex(tag)).toBe("37c58ef447a6c7bef61c2970c51a77580b3adb007681e4d7b3fd25aa61a63265");
+});

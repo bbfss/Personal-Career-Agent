@@ -189,7 +189,6 @@ function AccountCard() {
 /** 待批准的入组请求：每行一个批准按钮，打开扫码优先的审批弹窗 */
 export function PendingRows({ requests }: { requests: EnrollRequest[] }) {
   const [open, setOpen] = useState<EnrollRequest | null>(null);
-  const current = open && requests.find((r) => r.id === open.id) ? open : null;
   return (
     <>
       {requests.map((r) => (
@@ -197,7 +196,7 @@ export function PendingRows({ requests }: { requests: EnrollRequest[] }) {
           <button className="btn-outline" onClick={() => setOpen(r)}>批准</button>
         </EnvironmentRow>
       ))}
-      <ApprovalModal request={current} onClose={() => setOpen(null)} />
+      <ApprovalModal request={open} onClose={() => setOpen(null)} />
     </>
   );
 }
@@ -333,7 +332,7 @@ function AddEnvironmentModal({ open, onClose, onLan }: { open: boolean; onClose:
         <div role="tabpanel" className="min-h-[188px]">
           {tab === "computer" && (
             <div className="flex flex-col gap-4">
-              <Steps items={["在另一台 Mac 或 Windows 电脑上打开骑手招聘", who, "回到这里，扫码或核对确认码后批准"]} />
+              <Steps items={["在另一台 Mac 或 Windows 电脑上打开骑手招聘", who, "按账号设置完成新设备验证"]} />
               {!st.account && <a className="btn-primary self-start" href={href("account")} onClick={onClose}>登录账号</a>}
             </div>
           )}

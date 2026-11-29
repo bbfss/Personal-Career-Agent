@@ -21,6 +21,7 @@ export interface Bindings {
   EMAIL_IP_LIMIT: { limit(input: { key: string }): Promise<{ success: boolean }> }
 }
 export interface Deps {
+  geo?: (request: Request) => Record<string, unknown> | undefined
   db?: Db
   now?: () => number
   mailer?: Mailer
@@ -69,4 +70,8 @@ export async function notify(
       ? deps.roomNotifier(id, event, c.env, toFp)
       : deps.roomNotifier(id, event, c.env)
   if (deps.roomHub) return deps.roomHub.notify(id, event as FleetNotice, toFp)
+}
+export async function evict(c: Ctx, accountId: string, fp: string, deviceId?: string | null) {
+  const deps = c.get('deps')
+  if (deps.roomHub?.evict) return deps.roomHub.evict(accountId, fp, deviceId)
 }

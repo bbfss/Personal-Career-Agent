@@ -45,6 +45,13 @@ export class AccountRoom {
       this.room.notify(account, notice, to_fp);
       return new Response(null, { status: 204 });
     }
+    if (path === "/evict" && request.method === "POST") {
+      const { account, fp, device_id } = await request.json() as {
+        account: string; fp: string; device_id?: string | null;
+      };
+      this.room.evict(account, fp, device_id);
+      return new Response(null, { status: 204 });
+    }
     if (path !== "/join" || request.method !== "GET") return new Response(null, { status: 404 });
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response(null, { status: 426 });
     const pair = new WebSocketPair();

@@ -1,26 +1,31 @@
 import { useSyncExternalStore } from "react";
-import type {
-  CloudAccount,
-  CloudIdentity,
-  CloudDevice,
-  ProviderInfo,
-  ProviderId,
-  EnrollRequest,
-  FleetEntryBody,
-  FleetHead,
-  FleetLogRecord,
-  CloudScope,
-  ProvidersResponse,
+import {
+  DOMAIN_CHALLENGE,
+  DOMAIN_DENY,
+  DOMAIN_REJECT_PIN,
+  type CloudAccount,
+  type CloudIdentity,
+  type CloudDevice,
+  type ProviderInfo,
+  type ProviderId,
+  type EnrollRequest,
+  type FleetEntryBody,
+  type FleetHead,
+  type FleetLogRecord,
+  type CloudScope,
+  type ProvidersResponse,
 } from "./cp-types";
 import { localBase } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory } from "./devices";
 import { platform, isControlOnly, setControlOnly } from "./platform";
 import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
-import { enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
+import { computePin6Tag, pin6SigParts, verifyPin6Response, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
 import { AccountRoom, type RoomTicket } from "./tunnel/room";
 import { connectTunnel, prepareMedia } from "./tunnel/transport";
 
 export interface AccountState {
+  requireApproval: boolean;
+  pinRejected?: { requestId: string; attemptsLeft: number; seq: number } | null;
   account: CloudAccount | null;
   identities: CloudIdentity[];
   providers: ProviderInfo[];
@@ -31,6 +36,8 @@ export interface AccountState {
   error: string | null;
 }
 const empty: AccountState = {
+  requireApproval: true,
+  pinRejected: null,
   account: null,
   identities: [],
   providers: [],
@@ -134,9 +141,18 @@ export async function startOAuthLogin(
 }
 export const approveDeviceCode = (user_code: string, decision: "approve" | "deny" = "approve") =>
   api("POST", "/api/auth/device/approve", { user_code, decision });
+let currentTabId: string | undefined;
+const enrollmentTab = () => currentTabId ??= crypto.randomUUID();
 let room: AccountRoom | undefined, trusted: Awaited<ReturnType<typeof verifyFleet>> | undefined;
 const commitments = new Map<string, { request: EnrollRequest; nonce: string }>();
+const pinChallenges = new Map<string, { request: EnrollRequest; pin: string; nonce: string; scopes: CloudScope[] }>();
+const resolving = new Set<string>();
+export function recordPinRejected(requestId: string, attemptsLeft: number) {
+  patch({ pinRejected: { requestId, attemptsLeft, seq: (state.pinRejected?.seq ?? 0) + 1 } });
+}
 function clearSession() {
+  currentTabId = undefined;
+  pinChallenges.clear();
   revision++;
   commitments.clear();
   room?.close();
@@ -173,7 +189,7 @@ async function fetchFleet(account: string) {
 }
 async function installTunnel(account: string) {
   const id = await loadIdentity(account),
-    tabId = crypto.randomUUID(),
+    tabId = enrollmentTab(),
     roomFp = hex((await sha("pca-tab:", raw(id.pub, 32), tabId)).slice(0, 16));
   if (state.account?.id !== account) return;
   if (!room) {
@@ -216,11 +232,21 @@ async function installTunnel(account: string) {
     };
     for (const type of [
       "fleet.updated",
+      "fleet.enroll_response",
       "fleet.enroll_request",
       "fleet.enroll_challenge",
       "fleet.enroll_resolved",
     ])
       room.addEventListener(type, refresh);
+    room.addEventListener("fleet.enroll_resolved", (event) => {
+      const {request_id, reason} = (event as CustomEvent).detail;
+      if (reason === "TOO_MANY_ATTEMPTS") recordPinRejected(request_id, 0);
+    });
+    room.addEventListener("fleet.enroll_pin_rejected", (event) => {
+      const {request_id, attempts_left} = (event as CustomEvent).detail;
+      recordPinRejected(request_id, attempts_left);
+      refresh();
+    });
     void room.connect().catch((e) => patch({ error: String(e) }));
     void prepareMedia().catch(() => {});
   }
@@ -265,6 +291,7 @@ export async function refreshDirectory() {
     if (desktop()) {
       const status = await api<{
         logged_in: boolean;
+        require_approval?: boolean;
         account: CloudAccount;
         identities: CloudIdentity[];
         fleet_head: FleetHead;
@@ -284,6 +311,7 @@ export async function refreshDirectory() {
         state.account?.id !== status.account.id || state.fleetHead.hash !== status.fleet_head.hash;
       patch({
         account: status.account,
+        requireApproval: status.require_approval ?? true,
         identities: status.identities,
         devices: devices.devices,
         requests: requests.requests,
@@ -307,6 +335,7 @@ export async function refreshDirectory() {
     platform().storage.set(fleet.key, JSON.stringify(trusted.head));
     patch({
       ...me,
+      requireApproval: trusted.policy.require_approval,
       devices: devices.devices,
       requests: requests.requests,
       members: [...trusted.members.values()].map((m) => ({
@@ -318,6 +347,7 @@ export async function refreshDirectory() {
       fleetHead: trusted.head,
       error: null,
     });
+    await processEnrollments(requests.requests).catch((error) => patch({ error: String(error) }));
     if (isControlOnly() && !mock) await installTunnel(me.account.id);
     if (state.account?.id === me.account.id) mergeDirectory(devices.devices, trustChanged);
     return state;
@@ -330,13 +360,11 @@ export async function refreshDirectory() {
   }
 }
 export async function submitEnrollRequest(name: string, platformName = "web") {
-  const account = currentAccount(),
-    id = await loadIdentity(account),
-    head = state.fleetHead;
   if (desktop()) {
-    await api("POST", "/api/fleet/join-phase2", { public_key: id.pub, name, platform: platformName });
+    await api("POST", "/api/fleet/join-phase2", {name, platform: platformName});
     return refreshDirectory();
   }
+  const account = currentAccount(), id = await loadIdentity(account), head = state.fleetHead;
   if (head.seq < 0) {
     const entry = await signEntry(
       {
@@ -348,7 +376,7 @@ export async function submitEnrollRequest(name: string, platformName = "web") {
         subject: { public_key: id.pub, kind: "client", label: name, platform: platformName },
         scopes: ["read", "operate"],
         targets: "*",
-        policy: { require_approval: true },
+        policy: { require_approval: false },
         ts: Math.floor(Date.now() / 1000),
         signer: id.pub,
       },
@@ -359,10 +387,12 @@ export async function submitEnrollRequest(name: string, platformName = "web") {
     await api("POST", "/api/cp/fleet/requests", {
       public_key: id.pub,
       kind: "client",
+      tab_id: enrollmentTab(),
       name,
       platform: platformName,
       head_seq: head.seq,
       head_hash: head.hash,
+      supports_pin6: true,
     });
   return refreshDirectory();
 }
@@ -386,11 +416,14 @@ export async function issueEnrollChallenge(requestId: string) {
   )
     throw Error("Enrollment head or approver mismatch");
   const nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
-  commitments.set(requestId, { request: { ...request }, nonce });
+  const approver_sig = await sign(approver.privateKey, `${DOMAIN_CHALLENGE}${requestId}:qr:${nonce}`);
+  commitments.set(requestId, { request: { ...request, account_id: account }, nonce });
   try {
     await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(requestId) + "/challenge", {
       challenge_nonce: nonce,
       approver_public_key: approver.pub,
+      approver_sig,
+      mode: "qr",
     });
   } catch (e) {
     if (commitments.get(requestId)?.nonce === nonce) commitments.delete(requestId);
@@ -425,9 +458,16 @@ export async function approveEnrollRequest(
     account = currentAccount(),
     a = await loadIdentity(account);
   verifyEnrollment(await enrollment(id, r.public_key, a.pub, head, commit.nonce), proof);
-  const scopes = proof.scopes ?? ["read"],
-    allowed = trusted?.members.get(a.pub),
-    targets = proof.targets ?? allowed?.targets;
+  await resolveGrant(r, proof.scopes ?? ["read"], proof.targets);
+  commitments.delete(id);
+  return refreshDirectory();
+}
+async function resolveGrant(r: EnrollRequest, scopes: CloudScope[], requestedTargets?: "*" | string[]) {
+  const account = currentAccount(), a = await loadIdentity(account), head = state.fleetHead;
+  if (account !== r.account_id || head.seq !== r.head_seq || head.hash !== r.head_hash ||
+      r.expires_at <= Date.now() / 1000) throw Error("Enrollment expired or stale");
+  const allowed = trusted?.members.get(a.pub),
+    targets = requestedTargets ?? allowed?.targets;
   if (
     !allowed?.scopes.includes("operate") ||
     !targets ||
@@ -456,20 +496,198 @@ export async function approveEnrollRequest(
     },
     a.privateKey,
   );
-  await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/resolve", {
+  await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(r.id) + "/resolve", {
     status: "approved",
     fleet_entry: entry,
   });
-  commitments.delete(id);
+}
+export async function setRequireApproval(enabled: boolean) {
+  if (desktop()) {
+    await api("POST", "/api/fleet/policy", { require_approval: enabled });
+  } else {
+    const account = currentAccount(),
+      a = await loadIdentity(account),
+      head = state.fleetHead;
+    const grant = trusted?.members.get(a.pub);
+    if (!grant?.scopes.includes("operate") || grant.targets !== "*") throw Error("Unauthorized grant");
+    const entry = await signEntry(
+      {
+        v: 1,
+        account_id: account,
+        seq: head.seq + 1,
+        prev_hash: head.hash,
+        op: "set-policy",
+        policy: { require_approval: enabled },
+        signer: a.pub,
+        ts: Math.floor(Date.now() / 1000),
+      },
+      a.privateKey,
+    );
+    await api("POST", "/api/cp/fleet/log", entry);
+  }
   return refreshDirectory();
+}
+export async function resumeEnrollPinChallenge(
+  id: string,
+): Promise<{ pin: string; scopes: CloudScope[]; expires_at: number } | null> {
+  if (desktop()) {
+    try {
+      return await api<{ pin: string; scopes: CloudScope[]; expires_at: number }>(
+        "POST",
+        "/api/fleet/requests/" + encodeURIComponent(id) + "/pin-challenge",
+        { resume: true },
+      );
+    } catch (e) {
+      if ((e as { status?: number }).status === 404) return null;
+      throw e;
+    }
+  }
+  const ch = pinChallenges.get(id);
+  const request = state.requests.find((r) => r.id === id);
+  if (!ch || !request || request.challenge_nonce !== ch.nonce) return null;
+  return { pin: ch.pin, scopes: ch.scopes, expires_at: request.expires_at };
+}
+export async function issueEnrollPinChallenge(id: string, scopes: CloudScope[]) {
+  if (desktop())
+    return api<{ pin: string; scopes?: CloudScope[]; expires_at: number }>(
+      "POST",
+      "/api/fleet/requests/" + encodeURIComponent(id) + "/pin-challenge",
+      { scopes },
+    );
+  const a = await loadIdentity(currentAccount()),
+    grant = trusted?.members.get(a.pub);
+  const request = state.requests.find((r) => r.id === id);
+  if (
+    !grant?.scopes.includes("operate") ||
+    grant.targets !== "*" ||
+    !scopes.includes("read") ||
+    scopes.some((s) => !grant.scopes.includes(s))
+  )
+    throw Error("Unauthorized grant");
+  if (!request || request.head_hash !== state.fleetHead.hash || request.head_seq !== state.fleetHead.seq)
+    throw Error("Enrollment head or approver mismatch");
+  const previous = pinChallenges.get(id);
+  if (previous) {
+    if (String(previous.scopes) !== String(scopes)) throw Error("权限已锁定，请使用原先选择的权限");
+    return { pin: previous.pin, scopes: previous.scopes, expires_at: request.expires_at };
+  }
+  const nonce = b64(crypto.getRandomValues(new Uint8Array(16)));
+  let value: number;
+  do {
+    value = crypto.getRandomValues(new Uint32Array(1))[0];
+  } while (value >= 4294000000);
+  const pin = String(value % 1000000).padStart(6, "0");
+  const approver_sig = await sign(a.privateKey, `${DOMAIN_CHALLENGE}${id}:pin6:${nonce}`);
+  await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/challenge", {
+    challenge_nonce: nonce,
+    approver_public_key: a.pub,
+    approver_sig,
+    mode: "pin6",
+  });
+  pinChallenges.set(id, { request: { ...request }, pin, nonce, scopes });
+  return { pin, scopes, expires_at: request.expires_at };
+}
+export async function submitEnrollPin(id: string, pin: string) {
+  if (!/^[0-9]{6}$/.test(pin)) throw Error("请输入 6 位数字");
+  if (desktop())
+    return api<{ attempt: number }>(
+      "POST",
+      "/api/fleet/requests/" + encodeURIComponent(id) + "/respond-pin",
+      { pin },
+    );
+  const n = await loadIdentity(currentAccount()),
+    r = state.requests.find((r) => r.id === id);
+  if (
+    !r ||
+    n.pub !== r.public_key ||
+    !r.approver_public_key ||
+    !r.challenge_nonce ||
+    r.head_hash !== state.fleetHead.hash ||
+    r.head_seq !== state.fleetHead.seq ||
+    !trusted?.members.get(r.approver_public_key)?.scopes.includes("operate")
+  )
+    throw Error("No trusted enrollment challenge");
+  const attempt = (r.verify_attempts ?? 0) + 1;
+  const tag = await computePin6Tag(id, n.pub, r.approver_public_key, state.fleetHead, r.challenge_nonce, pin);
+  return api<{ attempt: number }>("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/respond", {
+    pin_tag: b64(tag),
+    attempt,
+    sig: await sign(n.privateKey, ...pin6SigParts(id, r.challenge_nonce, attempt, tag)),
+  });
+}
+async function processEnrollments(rows: EnrollRequest[]) {
+  for (const id of pinChallenges.keys()) if (!rows.some((r) => r.id === id)) pinChallenges.delete(id);
+  if (!rows.length || (state.requireApproval && !pinChallenges.size)) return;
+  const a = await loadIdentity(currentAccount()),
+    grant = trusted?.members.get(a.pub);
+  if (!grant?.scopes.includes("operate") || grant.targets !== "*") return;
+  for (const r of rows) {
+    if (
+      resolving.has(r.id) ||
+      trusted?.members.has(r.public_key) ||
+      r.head_hash !== state.fleetHead.hash ||
+      r.head_seq !== state.fleetHead.seq
+    )
+      continue;
+    const ch = pinChallenges.get(r.id);
+    resolving.add(r.id);
+    try {
+      if (ch && r.response_proof && r.challenge_nonce === ch.nonce && r.approver_public_key === a.pub) {
+        if (
+          await verifyPin6Response(
+            r.id,
+            ch.request.public_key,
+            a.pub,
+            state.fleetHead,
+            ch.nonce,
+            ch.pin,
+            r.response_proof,
+          )
+        ) {
+          await resolveGrant(ch.request, ch.scopes, "*");
+          pinChallenges.delete(r.id);
+        } else {
+          const approver_sig = await sign(
+            a.privateKey,
+            `${DOMAIN_REJECT_PIN}${r.id}:${r.response_proof.attempt}`,
+          );
+          await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(r.id) + "/reject-pin", {
+            approver_public_key: a.pub,
+            approver_sig,
+            attempt: r.response_proof.attempt,
+          });
+        }
+      } else if (
+        !state.requireApproval &&
+        r.auto_eligible === true &&
+        grant.scopes.includes("read") &&
+        !r.approver_public_key &&
+        !r.join_mac
+      ) {
+        await resolveGrant(r, ["read", "operate"], "*");
+      }
+    } catch (e) {
+      if ((e as { status?: number }).status !== 409) throw e;
+    } finally {
+      resolving.delete(r.id);
+    }
+  }
 }
 export async function denyEnrollRequest(id: string) {
   if (desktop()) {
     await api("POST", "/api/fleet/requests/" + encodeURIComponent(id) + "/deny", {});
     return refreshDirectory();
   }
-  await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/resolve", { status: "denied" });
+  const a = await loadIdentity(currentAccount());
+  if (!trusted?.members.get(a.pub)?.scopes.includes("operate")) throw Error("Unauthorized grant");
+  const approver_sig = await sign(a.privateKey, `${DOMAIN_DENY}${id}`);
+  await api("POST", "/api/cp/fleet/requests/" + encodeURIComponent(id) + "/resolve", {
+    status: "denied",
+    approver_public_key: a.pub,
+    approver_sig,
+  });
   commitments.delete(id);
+  pinChallenges.delete(id);
   return refreshDirectory();
 }
 export async function createVpsEnrollToken(scopes: CloudScope[] = ["read"], targets: "*" | string[] = "*") {

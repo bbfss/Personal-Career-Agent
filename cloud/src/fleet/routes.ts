@@ -1,9 +1,10 @@
-import { jcsDumps, type FleetEntryBody } from '../../../web/src/core/cp-types'
-import { hash, base64, decode, proof, random, utf8 } from '../jwt'
-import { binary, fail, kind, notify, required, type App, type Ctx } from '../auth/context'
-import { fingerprint } from '../directory/devices'
+import { jcsDumps, type EnrollLocation, type FleetEntryBody } from '../../../web/src/core/cp-types'
+import { hash, base64, decode, proof, proofBytes, random, utf8 } from '../jwt'
+import { binary, evict, fail, kind, notify, required, type App, type Ctx } from '../auth/context'
+import { fingerprint, tabFingerprint } from '../directory/devices'
 import { issue, session } from '../auth/sessions'
 import type { Query } from '../db'
+import { ResendMailer } from '../mailer'
 const log = '/api/cp/fleet/log',
   requests = '/api/cp/fleet/requests'
 const head = async (c: Ctx, id: string) =>
@@ -24,24 +25,22 @@ interface ActiveMember {
   device_id?: string | null
 }
 
-async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetEntryBody) {
-  const { sig, ...unsigned } = e
-  const okSig = await proof(e.signer, sig, 'pca-fleet-v1:' + jcsDumps(unsigned))
-  if (!okSig) fail('INVALID_SIGNATURE', 403)
-  if ((e.op === 'genesis' || e.op === 'add') && e.subject?.kind === 'device' && !e.subject.device_id) {
-    fail('INVALID_GRANT')
-  }
-  if (e.op === 'genesis') return
+async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
   const prior = await c
     .get('db')
-    .rows<{ body_jcs: string }>(
-      'SELECT body_jcs FROM fleet_entries WHERE account_id=? AND seq<? ORDER BY seq ASC',
-      accountId,
-      e.seq,
+    .rows<{ body_jcs: string; created_at: number }>(
+      beforeSeq === undefined
+        ? 'SELECT body_jcs,created_at FROM fleet_entries WHERE account_id=? ORDER BY seq ASC'
+        : 'SELECT body_jcs,created_at FROM fleet_entries WHERE account_id=? AND seq<? ORDER BY seq ASC',
+      ...(beforeSeq === undefined ? [accountId] : [accountId, beforeSeq]),
     )
   const members = new Map<string, ActiveMember>()
+  const removedAt = new Map<string, number>()
+  let lastRemoveAt = -1
+  let requireApproval = true
   for (const row of prior) {
     const prev = JSON.parse(row.body_jcs) as FleetEntryBody
+    if (prev.op === 'genesis' || prev.op === 'set-policy') requireApproval = prev.policy?.require_approval ?? true
     if ((prev.op === 'genesis' || prev.op === 'add') && prev.subject) {
       members.set(prev.subject.public_key, {
         scopes: prev.scopes ?? ['read'],
@@ -50,8 +49,38 @@ async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetE
       })
     } else if (prev.op === 'remove' && prev.subject) {
       members.delete(prev.subject.public_key)
+      removedAt.set(prev.subject.public_key, row.created_at)
+      if (row.created_at > lastRemoveAt) lastRemoveAt = row.created_at
     }
   }
+  return { members, requireApproval, removedAt, lastRemoveAt }
+}
+
+async function verifyApproverProof(
+  c: Ctx,
+  accountId: string,
+  approverPub: string,
+  sig: unknown,
+  domainMsg: string,
+) {
+  const pub = binary(approverPub, 32),
+    signature = binary(sig, 64)
+  const { members } = await activeFleetState(c, accountId)
+  const signer = members.get(pub)
+  if (!signer || !signer.scopes.includes('operate')) fail('UNAUTHORIZED_SIGNER', 403)
+  if (!(await proof(pub, signature, domainMsg))) fail('INVALID_SIGNATURE', 403)
+  return pub
+}
+
+async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetEntryBody) {
+  const { sig, ...unsigned } = e
+  const okSig = await proof(e.signer, sig, 'pca-fleet-v1:' + jcsDumps(unsigned))
+  if (!okSig) fail('INVALID_SIGNATURE', 403)
+  if ((e.op === 'genesis' || e.op === 'add') && e.subject?.kind === 'device' && !e.subject.device_id) {
+    fail('INVALID_GRANT')
+  }
+  if (e.op === 'genesis') return { members: new Map<string, ActiveMember>(), requireApproval: e.policy?.require_approval ?? true }
+  const { members, requireApproval } = await activeFleetState(c, accountId, e.seq)
   const signer = members.get(e.signer)
   if (!signer || !signer.scopes.includes('operate')) fail('UNAUTHORIZED_SIGNER', 403)
   if (e.op === 'add' && e.subject) {
@@ -75,6 +104,7 @@ async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetE
   } else if (e.op === 'set-policy' && signer.targets !== '*') {
     fail('UNAUTHORIZED_SIGNER', 403)
   }
+  return { members, requireApproval }
 }
 async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string) {
   if (
@@ -116,7 +146,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
     fail('INVALID_GENESIS')
   if ((e.policy || e.op === 'set-policy') && typeof e.policy?.require_approval !== 'boolean')
     fail('INVALID_POLICY')
-  await verifyEntryCryptographically(c, id, e)
+  const { members, requireApproval } = await verifyEntryCryptographically(c, id, e)
   const body = jcsDumps(e),
     entryHash = await hash(body),
     now = c.get('now')
@@ -139,7 +169,7 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
   if (requestId) {
     if (e.op !== 'add') fail('INVALID_GRANT')
     insert[0] += ` AND EXISTS(SELECT 1 FROM enroll_requests WHERE id=? AND account_id=? AND status='pending' AND expires_at>?
-      AND public_key=? AND kind=? AND device_id IS ? AND head_seq=? AND head_hash=? AND approver_public_key=? AND challenge_nonce IS NOT NULL)`
+      AND public_key=? AND kind=? AND device_id IS ? AND head_seq=? AND head_hash=?`
     insert.push(
       requestId,
       id,
@@ -149,17 +179,63 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
       e.subject!.device_id ?? null,
       e.seq - 1,
       e.prev_hash,
-      e.signer,
     )
+    const canAutoApprove = !requireApproval && members.get(e.signer)?.targets === '*'
+    insert[0] += canAutoApprove
+      ? ' AND ((auto_eligible=1 AND challenge_nonce IS NULL AND approver_public_key IS NULL AND join_mac IS NULL) OR (challenge_nonce IS NOT NULL AND approver_public_key=?)))'
+      : ' AND challenge_nonce IS NOT NULL AND approver_public_key=?)'
+    insert.push(e.signer)
     queries.push([
       "UPDATE enroll_requests SET status='approved',updated_at=? WHERE id=? AND changes()=1",
       now,
       requestId,
     ])
   }
+  let removedFp: string | null = null
+  let verifiedRemovedDeviceId: string | null = null
+  if (e.op === 'remove' && e.subject) {
+    verifiedRemovedDeviceId = members.get(e.subject.public_key)?.device_id ?? null
+    removedFp = await fingerprint(e.subject.public_key)
+    queries.push([
+      `UPDATE sessions SET revoked_at=?
+       WHERE account_id=? AND revoked_at IS NULL
+         AND (endpoint_fp=? OR (? IS NOT NULL AND device_id=?))
+         AND EXISTS(SELECT 1 FROM fleet_entries WHERE account_id=? AND seq=? AND hash=?)`,
+      now,
+      id,
+      removedFp,
+      verifiedRemovedDeviceId,
+      verifiedRemovedDeviceId,
+      id,
+      e.seq,
+      entryHash,
+    ])
+    queries.push([
+      `UPDATE room_tickets SET consumed_at=?
+       WHERE account_id=? AND consumed_at IS NULL
+         AND (endpoint_fp=? OR key_fp=? OR (? IS NOT NULL AND device_id=?))
+         AND EXISTS(SELECT 1 FROM fleet_entries WHERE account_id=? AND seq=? AND hash=?)`,
+      now,
+      id,
+      removedFp,
+      removedFp,
+      verifiedRemovedDeviceId,
+      verifiedRemovedDeviceId,
+      id,
+      e.seq,
+      entryHash,
+    ])
+  }
   const [written] = await c.get('db').batch(queries)
   if (!written) return conflict(c, id)
+  if (removedFp) await evict(c, id, removedFp, verifiedRemovedDeviceId)
   const result = { head_seq: e.seq, head_hash: entryHash }
+  if (requestId && !requireApproval) {
+    const delivery = sendAutoAlert(c, id, requestId, now).catch((err) => {
+      console.error('Auto-enroll alert email failed', err)
+    })
+    try { c.executionCtx.waitUntil(delivery) } catch { /* No execution context in local adapters. */ }
+  }
   await notify(c, id, { type: 'fleet.updated', t: 'fleet.updated', ...result })
   if (requestId)
     await notify(c, id, {
@@ -169,6 +245,58 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
       status: 'approved',
     })
   return c.json(result)
+}
+function locationOf(c: Ctx): EnrollLocation | null {
+  const req = c.req.raw as Request & { cf?: Record<string, unknown> }
+  const geo = c.get('deps').geo?.(req) ?? req.cf ?? {}
+  const location: EnrollLocation = {}
+  for (const key of ['city', 'region', 'country'] as const) {
+    const value = geo[key]
+    if (typeof value === 'string' && value.trim()) location[key] = value.trim()
+  }
+  for (const [key, value, limit] of [
+    ['lat', geo.latitude ?? geo.lat, 90],
+    ['lon', geo.longitude ?? geo.lon, 180],
+  ] as const) {
+    if ((typeof value !== 'number' && typeof value !== 'string') || !String(value).trim()) continue
+    const n = Number(value)
+    if (Number.isFinite(n) && Math.abs(n) <= limit) location[key] = Number(n.toFixed(2))
+  }
+  return Object.keys(location).length ? location : null
+}
+async function sendAutoAlert(c: Ctx, account: string, id: string, now: number) {
+  const mailer =
+    c.get('deps').mailer ??
+    (c.env.RESEND_API_KEY && c.env.EMAIL_FROM
+      ? new ResendMailer(c.env.RESEND_API_KEY, c.env.EMAIL_FROM)
+      : undefined)
+  if (!mailer?.sendAlert) return
+  const [row] = await c
+    .get('db')
+    .rows<{
+      alert_email: string | null
+      name: string
+      platform: string
+      location_json: string | null
+    }>(
+      `SELECT (
+        SELECT email FROM identities
+        WHERE account_id=r.account_id AND email IS NOT NULL AND email_verified_at IS NOT NULL
+        ORDER BY (provider='email') DESC, created_at ASC LIMIT 1
+      ) AS alert_email, r.name, r.platform, r.location_json
+      FROM enroll_requests r
+      WHERE r.account_id=? AND r.id=? AND r.challenge_nonce IS NULL`,
+      account,
+      id,
+    )
+  if (!row?.alert_email) return
+  const loc = JSON.parse(row.location_json ?? 'null') as EnrollLocation | null
+  const place = [loc?.country, loc?.region, loc?.city].filter(Boolean).join(' / ') || '位置未知'
+  await mailer.sendAlert(
+    row.alert_email,
+    'Career Agent 新设备已自动登录',
+    `设备：${row.name}（${row.platform}）\n大概位置：${place}\nUTC 时间：${new Date(now * 1000).toISOString()}\n如非本人操作请前往设置 › 账号移除该设备`,
+  )
 }
 export function fleet(app: App) {
   app.get(log, async (c) => {
@@ -210,8 +338,11 @@ export function fleet(app: App) {
   app.post(requests, async (c) => {
     const b = await c.req.json(),
       now = c.get('now'),
-      id = crypto.randomUUID(),
-      fp = await fingerprint(b.public_key)
+      id = crypto.randomUUID()
+    if (b.tab_id !== undefined && (b.kind !== 'client' || typeof b.tab_id !== 'string' || !b.tab_id || b.tab_id.length > 64))
+      fail('INVALID_TAB_ID')
+    const keyFp = await fingerprint(b.public_key)
+    const fp = b.tab_id ? await tabFingerprint(b.public_key, b.tab_id) : keyFp
     if (
       !Number.isSafeInteger(b.head_seq) ||
       b.head_seq < -1 ||
@@ -225,6 +356,7 @@ export function fleet(app: App) {
     const queries: Query[] = []
     let approver: string | null = null
     let joinMac: string | null = null
+    let autoEligible = 0
     if (freshVpsJoin) {
       const tokenHash = await hash(binary(b.enroll_token, 32))
       joinMac = binary(b.join_mac, 32)
@@ -249,7 +381,14 @@ export function fleet(app: App) {
         now,
       ])
     } else {
-      account_id = (await session(c)).account_id
+      const s = await session(c)
+      account_id = s.account_id
+      if (
+        s.client_kind === 'device' &&
+        ((s.endpoint_fp && s.endpoint_fp !== keyFp) || (s.device_id && s.device_id !== (b.device_id ?? null)))
+      ) {
+        fail('UNAUTHORIZED_SESSION', 403)
+      }
       if (b.enroll_token !== undefined) {
         const tokenHash = await hash(binary(b.enroll_token, 32))
         if (b.join_mac !== undefined && b.join_proof === undefined) {
@@ -293,13 +432,27 @@ export function fleet(app: App) {
           account_id,
           now,
         ])
+      } else if (
+        s.client_kind !== 'device' &&
+        s.reauth_at > 0 &&
+        s.reauth_at + 600 > now &&
+        (!s.endpoint_fp || s.endpoint_fp === keyFp) &&
+        (!s.device_id || s.device_id === (b.device_id ?? null))
+      ) {
+        const { removedAt, lastRemoveAt } = await activeFleetState(c, account_id)
+        const keyRemovedAt = removedAt.get(b.public_key) ?? -1
+        if (s.reauth_at > keyRemovedAt && (s.endpoint_fp !== null || s.reauth_at > lastRemoveAt)) {
+          autoEligible = 1
+        }
       }
     }
+    const supportsPin6 = b.supports_pin6 === true ? 1 : 0
+    const location = locationOf(c)
     const pollToken = freshVpsJoin ? random() : null
     const pollTokenHash = pollToken ? await hash(pollToken) : null
     queries.push([
-      `INSERT INTO enroll_requests(id,account_id,public_key,endpoint_fp,kind,device_id,name,platform,head_seq,head_hash,status,expires_at,created_at,updated_at,approver_public_key,join_mac,poll_token_hash)
-      SELECT ?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?` + (approver ? ' WHERE changes()=1' : ''),
+      `INSERT INTO enroll_requests(id,account_id,public_key,endpoint_fp,kind,device_id,name,platform,head_seq,head_hash,status,expires_at,created_at,updated_at,approver_public_key,join_mac,poll_token_hash,location_json,auto_eligible,supports_pin6)
+      SELECT ?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?` + (approver ? ' WHERE changes()=1' : ''),
       id,
       account_id,
       b.public_key,
@@ -316,12 +469,18 @@ export function fleet(app: App) {
       approver,
       joinMac,
       pollTokenHash,
+      location ? JSON.stringify(location) : null,
+      autoEligible,
+      supportsPin6,
     ])
     if (!(await c.get('db').batch(queries)).at(-1)) fail('INVALID_ENROLL_TOKEN')
     await notify(c, account_id, {
       type: 'fleet.enroll_request',
       t: 'fleet.enroll_request',
       request_id: id,
+      location,
+      auto_eligible: Boolean(autoEligible),
+      supports_pin6: Boolean(supportsPin6),
       public_key: b.public_key,
       head_seq: b.head_seq,
       head_hash: b.head_hash,
@@ -363,6 +522,8 @@ export function fleet(app: App) {
     if (row.status === 'denied') fail('access_denied', 403)
     if (row.status === 'pending') fail('authorization_pending')
     if (row.status !== 'approved') fail('expired_token')
+    const { members } = await activeFleetState(c, row.account_id)
+    if (!members.has(row.public_key)) fail('access_denied', 403)
     const claimed = await db.run(
       "UPDATE enroll_requests SET claimed_at=? WHERE id=? AND status='approved' AND claimed_at IS NULL AND expires_at>?",
       now,
@@ -370,33 +531,177 @@ export function fleet(app: App) {
       now,
     )
     if (!claimed) fail('expired_token')
-    return c.json(await issue(c, row.account_id, 'device', row.name, row.device_id))
+    return c.json(
+      await issue(
+        c,
+        row.account_id,
+        'device',
+        row.name,
+        row.device_id,
+        await fingerprint(row.public_key),
+      ),
+    )
   })
   app.get(requests, async (c) => {
     const { account_id } = await session(c)
+    const rows = await c
+      .get('db')
+      .rows<{
+        location_json: string | null
+        response_proof_json: string | null
+        poll_token_hash: string | null
+        auto_eligible: number
+        supports_pin6: number
+        challenge_mode: string | null
+      }>("SELECT * FROM enroll_requests WHERE account_id=? AND status='pending' AND expires_at>? ORDER BY created_at", account_id, c.get('now'))
     return c.json({
-      requests: await c
-        .get('db')
-        .rows(
-          "SELECT * FROM enroll_requests WHERE account_id=? AND status='pending' AND expires_at>? ORDER BY created_at",
-          account_id,
-          c.get('now'),
-        ),
+      requests: rows.map(
+        ({ location_json, response_proof_json, poll_token_hash, auto_eligible, supports_pin6, challenge_mode, ...row }) => ({
+          ...row,
+          auto_eligible: Boolean(auto_eligible),
+          supports_pin6: Boolean(supports_pin6),
+          challenge_mode: challenge_mode ?? null,
+          location: JSON.parse(location_json ?? 'null'),
+          response_proof: JSON.parse(response_proof_json ?? 'null'),
+        }),
+      ),
     })
+  })
+  app.post(requests + '/:id/respond', async (c) => {
+    const { account_id } = await session(c)
+    const b = await c.req.json(),
+      id = required(c.req.param('id')),
+      now = c.get('now'),
+      db = c.get('db')
+    const pin_tag = binary(b.pin_tag, 32),
+      sig = binary(b.sig, 64)
+    if (!Number.isSafeInteger(b.attempt) || b.attempt < 1 || b.attempt > 3) fail('INVALID_ATTEMPT')
+    const where =
+      "account_id=? AND id=? AND status='pending' AND expires_at>? AND challenge_nonce IS NOT NULL AND challenge_mode='pin6'"
+    const [row] = await db.rows<{
+      public_key: string
+      approver_public_key: string
+      challenge_nonce: string
+      verify_attempts: number
+      response_proof_json: string | null
+    }>(
+      'SELECT public_key,approver_public_key,challenge_nonce,verify_attempts,response_proof_json FROM enroll_requests WHERE ' +
+        where,
+      account_id,
+      id,
+      now,
+    )
+    if (!row) fail('REQUEST_UNAVAILABLE', 409)
+    if (row.verify_attempts >= 3) fail('TOO_MANY_ATTEMPTS', 429)
+    if (row.response_proof_json !== null) fail('RESPONSE_PENDING', 409)
+    const attempt = row.verify_attempts + 1
+    if (b.attempt !== attempt) fail('ATTEMPT_MISMATCH', 409)
+    if (
+      !(await proofBytes(
+        row.public_key,
+        sig,
+        Uint8Array.from([
+          ...utf8('pca-enroll-pin6-sig-v1:'),
+          ...utf8(id),
+          58,
+          ...decode(row.challenge_nonce),
+          58,
+          ...utf8(String(attempt)),
+          58,
+          ...decode(pin_tag),
+        ]),
+      ))
+    )
+      fail('INVALID_SIGNATURE', 403)
+    if (
+      !(await db.run(
+        'UPDATE enroll_requests SET verify_attempts=verify_attempts+1,response_proof_json=?,updated_at=? WHERE ' +
+          where +
+          ' AND verify_attempts=? AND verify_attempts<3 AND response_proof_json IS NULL',
+        JSON.stringify({ pin_tag, sig, attempt }),
+        now,
+        account_id,
+        id,
+        now,
+        row.verify_attempts,
+      ))
+    )
+      fail('REQUEST_UNAVAILABLE', 409)
+    await notify(c, account_id, {
+      type: 'fleet.enroll_response',
+      t: 'fleet.enroll_response',
+      request_id: id,
+      approver_public_key: row.approver_public_key,
+      pin_tag,
+      sig,
+      attempt,
+    })
+    return c.json({ ok: true, attempt })
+  })
+  app.post(requests + '/:id/reject-pin', async (c) => {
+    const { account_id } = await session(c)
+    const b = await c.req.json(),
+      id = required(c.req.param('id')),
+      now = c.get('now')
+    if (!Number.isSafeInteger(b.attempt) || b.attempt < 1 || b.attempt > 3) fail('INVALID_ATTEMPT')
+    const approverPub = await verifyApproverProof(
+      c,
+      account_id,
+      b.approver_public_key,
+      b.approver_sig,
+      'pca-reject-pin-v1:' + id + ':' + b.attempt,
+    )
+    const [row] = await c.get('db').rows<{ endpoint_fp: string; verify_attempts: number }>(
+      `UPDATE enroll_requests SET status=CASE WHEN verify_attempts>=3 THEN 'denied' ELSE status END,response_proof_json=NULL,updated_at=?
+       WHERE account_id=? AND id=? AND approver_public_key=? AND status='pending' AND expires_at>?
+       AND verify_attempts=? AND response_proof_json IS NOT NULL RETURNING endpoint_fp,verify_attempts`,
+      now,
+      account_id,
+      id,
+      approverPub,
+      now,
+      b.attempt,
+    )
+    if (!row) fail('REQUEST_UNAVAILABLE', 409)
+    const attempts_left = 3 - row.verify_attempts,
+      denied = attempts_left === 0
+    const type = denied ? 'fleet.enroll_resolved' : 'fleet.enroll_pin_rejected'
+    await notify(
+      c,
+      account_id,
+      {
+        type,
+        t: type,
+        request_id: id,
+        attempts_left,
+        ...(denied ? { status: 'denied', reason: 'TOO_MANY_ATTEMPTS' } : {}),
+      },
+      denied ? undefined : row.endpoint_fp,
+    )
+    return c.json({ ok: true, denied, attempts_left })
   })
   app.post(requests + '/:id/challenge', async (c) => {
     const { account_id } = await session(c),
       b = await c.req.json(),
       id = required(c.req.param('id')),
       now = c.get('now')
+    const mode = b.mode === undefined ? 'qr' : b.mode
+    if (mode !== 'pin6' && mode !== 'qr') fail('INVALID_MODE')
     const nonce = binary(b.challenge_nonce, 16),
-      pub = binary(b.approver_public_key, 32)
+      pub = await verifyApproverProof(
+        c,
+        account_id,
+        b.approver_public_key,
+        b.approver_sig,
+        'pca-challenge-v1:' + id + ':' + mode + ':' + nonce,
+      )
     const [updated] = await c
       .get('db')
       .rows<{ endpoint_fp: string }>(
-        "UPDATE enroll_requests SET challenge_nonce=?,approver_public_key=?,updated_at=? WHERE account_id=? AND id=? AND status='pending' AND expires_at>? AND challenge_nonce IS NULL AND (approver_public_key IS NULL OR approver_public_key=?) RETURNING endpoint_fp",
+        "UPDATE enroll_requests SET challenge_nonce=?,approver_public_key=?,challenge_mode=?,updated_at=? WHERE account_id=? AND id=? AND status='pending' AND expires_at>? AND challenge_nonce IS NULL AND (approver_public_key IS NULL OR approver_public_key=?) RETURNING endpoint_fp",
         nonce,
         pub,
+        mode,
         now,
         account_id,
         id,
@@ -413,6 +718,7 @@ export function fleet(app: App) {
         request_id: id,
         challenge_nonce: nonce,
         approver_public_key: pub,
+        challenge_mode: mode,
       },
       updated.endpoint_fp,
     )
@@ -425,6 +731,13 @@ export function fleet(app: App) {
       now = c.get('now')
     if (b.status === 'approved') return append(c, account_id, b.fleet_entry, id)
     if (b.status !== 'denied') fail('INVALID_STATUS')
+    await verifyApproverProof(
+      c,
+      account_id,
+      b.approver_public_key,
+      b.approver_sig,
+      'pca-deny-v1:' + id,
+    )
     if (
       !(await c
         .get('db')

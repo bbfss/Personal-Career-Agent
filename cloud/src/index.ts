@@ -60,10 +60,11 @@ export function createControlPlaneApp(deps: Deps = {}) {
     const [row] = await db.rows<{
       account_id: string
       endpoint_fp: string
+      key_fp: string | null
       kind: 'device' | 'client'
       device_id: string | null
     }>(
-      'UPDATE room_tickets SET consumed_at=? WHERE ticket_hash=? AND consumed_at IS NULL AND expires_at>? RETURNING account_id,endpoint_fp,kind,device_id',
+      'UPDATE room_tickets SET consumed_at=? WHERE ticket_hash=? AND consumed_at IS NULL AND expires_at>? RETURNING account_id,endpoint_fp,key_fp,kind,device_id',
       now,
       await hash(ticket),
       now,
@@ -85,6 +86,7 @@ export function createControlPlaneApp(deps: Deps = {}) {
     return resolved.roomHub.upgrade(c.req.raw, {
       account_id: row.account_id,
       fp: row.endpoint_fp,
+      key_fp: row.key_fp ?? row.endpoint_fp,
       kind: row.kind,
       device_id: row.device_id,
       route_hints,
