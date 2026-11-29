@@ -1,9 +1,9 @@
 {
-  "name": "rider-console-desktop",
-  "productName": "骑手招聘客服",
-  "version": "0.1.0",
+  "name": "serviceagent-desktop",
+  "productName": "ServiceAgent",
+  "version": "0.2.0",
   "private": true,
-  "description": "骑手招聘客服控制台桌面端（Electron）",
+  "description": "ServiceAgent 通用客服控制台桌面端（Electron）",
   "author": { "name": "PCA", "email": "noreply@pca.local" },
   "homepage": "https://github.com/",
   "main": "dist/main.js",
@@ -33,8 +33,8 @@
   },
   "build": {
     "appId": "com.pca.rider-console",
-    "productName": "骑手招聘客服",
-    "artifactName": "rider-console-${version}-${os}-${arch}.${ext}",
+    "productName": "ServiceAgent",
+    "artifactName": "ServiceAgent-${version}-${os}-${arch}.${ext}",
     "directories": { "output": "release", "buildResources": "build" },
     "files": ["dist/**/*", "package.json"],
     "extraResources": [
@@ -48,15 +48,15 @@
       "icon": "build/icon.png",
       "target": ["dmg"]
     },
-    "dmg": { "title": "骑手招聘客服 ${version}" },
+    "dmg": { "title": "ServiceAgent ${version}" },
     "win": { "icon": "build/icon.png", "target": ["nsis"] },
-    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "shortcutName": "骑手招聘客服" },
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "shortcutName": "ServiceAgent" },
     "linux": {
       "icon": "build/icon.png",
       "target": ["AppImage", "deb"],
       "category": "Office",
       "maintainer": "PCA <noreply@pca.local>",
-      "synopsis": "骑手招聘客服控制台"
+      "synopsis": "ServiceAgent 通用客服控制台"
     }
   }
 }

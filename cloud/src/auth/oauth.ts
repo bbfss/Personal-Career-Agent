@@ -68,6 +68,7 @@ export function oauthRoutes(app: App) {
         mode: id === 'email' ? 'otp' : 'oauth',
       })),
       control_plane_url: issuer,
+      desktop_download_url: c.env.DESKTOP_DOWNLOAD_URL?.trim() || undefined,
     }),
   )
   app.get('/api/auth/oauth/:provider/start', async (c) => {

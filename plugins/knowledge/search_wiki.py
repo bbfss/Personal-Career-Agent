@@ -82,14 +82,17 @@ def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | No
     qtokens = list(dict.fromkeys(tokenize(query or "")))
     if not qtokens:
         raise ToolError("检索词为空，请给出关键词")
-    if category not in (None, "jobs", "general"):
+    rider = ctx.workspace.preset == "rider"
+    if rider and category not in (None, "jobs", "general"):
         raise ToolError("category 只能是 jobs / general 或不传")
     wiki = ctx.workspace.wiki_dir
     jobs_dir = ctx.workspace.jobs_dir
     docs = []
-    for doc in ctx.workspace.wiki_docs():
+    for doc in ctx.workspace.wiki_docs(actor=ctx.actor):
         is_job = jobs_dir in doc.path.parents
-        if (category == "jobs" and not is_job) or (category == "general" and is_job):
+        if not rider and category is not None and category != doc.meta.get("category", ""):
+            continue
+        if rider and ((category == "jobs" and not is_job) or (category == "general" and is_job)):
             continue
         tf: Counter[str] = Counter()
         heads = " ".join(re.findall(r"^#{1,6}\s+(.+)$", doc.body, re.M))
@@ -121,10 +124,35 @@ def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | No
         item = {
             "path": doc.path.relative_to(wiki).as_posix(),
             "title": _title(doc),
-            "snippet": _snippet(doc.body, qtokens),
+            "snippet": _snippet(doc.body, qtokens) if rider else section(doc.body, qtokens),
             "score": round(score, 3),
         }
         if is_job:
             item["meta"] = jsonable(doc.meta)
         out.append(item)
     return out
+
+
+def section(body, tokens):
+    sections = [s for s in re.split(r"(?m)(?=^#{1,6}\s)", body) if s.strip()]
+    if not sections:
+        return ""
+    best = max(range(len(sections)), key=lambda i: sum(sections[i].lower().count(t) for t in tokens))
+    depth = len(sections[best]) - len(sections[best].lstrip("#"))
+    end = best + 1
+    while end < len(sections) and sections[end].startswith("#" * (depth + 1)):
+        end += 1
+    return "".join(sections[best:end]).strip()[:2000]
+
+
+@tool(name="read_wiki", description="读取知识库文档正文，用于核实检索结果的完整上下文。",
+      parameters={"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]})
+def read_wiki(ctx, path):
+    from core.workspace import parse_wiki
+    dest = ctx.workspace.wiki_path(path)
+    if not dest.is_file():
+        raise ToolError("文档不存在")
+    doc = parse_wiki(dest, actor=ctx.actor)
+    if doc is None:
+        raise ToolError("文档不存在")
+    return {"path": path, "title": _title(doc), "body": doc.body[:8000]}

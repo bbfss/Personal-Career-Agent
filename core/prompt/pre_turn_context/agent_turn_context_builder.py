@@ -366,6 +366,7 @@ def render_turn_context(
     scope: ConversationScope = "external",
     *,
     current_time: str = "",
+    preset: str = "rider",
     contact_profile_update: str = "",
     boss_memory_update: str = "",
     golden_examples: str = "",
@@ -375,6 +376,7 @@ def render_turn_context(
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文（全空时返回 ""）。"""
     is_internal = scope == "internal"
     now = current_time.strip()
+    header = CONTACT_PROFILE_UPDATE_HEADER.replace("骑手", "客户") if preset == "general" else CONTACT_PROFILE_UPDATE_HEADER
     profile_update = contact_profile_update.strip()
     memory_update = boss_memory_update.strip()
     examples = golden_examples.strip()
@@ -384,7 +386,7 @@ def render_turn_context(
     parts = [
         f"<turn-context>\n当前时间：{escape_prompt_text(now)}\n</turn-context>" if now else "",
         (
-            f"{CONTACT_PROFILE_UPDATE_HEADER}\n{escape_prompt_text(profile_update)}\n{CONTACT_PROFILE_UPDATE_FOOTER}"
+            f"{header}\n{escape_prompt_text(profile_update)}\n{CONTACT_PROFILE_UPDATE_FOOTER}"
             if (not is_internal and profile_update)
             else ""
         ),

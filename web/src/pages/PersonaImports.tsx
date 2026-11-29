@@ -1,4 +1,4 @@
-// 人格页「历史导入」：上传员工与骑手的历史聊天记录，后台自动整理成提议；导入的对话只读，不进收件箱。
+// 人格页「历史导入」：上传员工与客户的历史聊天记录，后台自动整理成提议；导入的对话只读，不进收件箱。
 // 注意：本组件渲染在 <form id="persona-form"> 内，所有按钮必须 type="button"，且不能嵌套 <form>。
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { Check, FileText, Plus, Upload, X } from "lucide-react";
@@ -228,7 +228,7 @@ function BatchViewer({ personaId, batch, tick, onDeleted }: { personaId: string;
       : !data ? <div className="p-3"><Spinner /></div>
       : !conv ? <p className="p-3 text-[13px] text-muted">这个批次没有对话</p>
       : <>
-        {convs.length > 1 && <div role="tablist" aria-label="骑手" className="flex gap-1 overflow-x-auto px-3 pt-2">
+        {convs.length > 1 && <div role="tablist" aria-label="客户" className="flex gap-1 overflow-x-auto px-3 pt-2">
           {convs.map((c) => {
             const on = c.contact_id === conv.contact_id;
             return <button key={c.contact_id} type="button" role="tab" aria-selected={on} onClick={() => setTab(c.contact_id)}

@@ -331,7 +331,7 @@ function SkillEditor({
                   autoComplete="off"
                   readOnly={readOnly}
                   value={draft.name}
-                  placeholder="如：预约站点面试"
+                  placeholder="如：处理退换货"
                   onChange={(e) => update("name", e.target.value)}
                 />
               </Field>
@@ -357,7 +357,7 @@ function SkillEditor({
                 autoComplete="off"
                 readOnly={readOnly}
                 value={draft.description}
-                placeholder="何时加载此技能，如：骑手确认意向并预约到站面试时使用"
+                placeholder="何时加载此技能，如：客户要求退货或换货时使用"
                 onChange={(e) => update("description", e.target.value)}
               />
             </Field>

@@ -14,16 +14,22 @@ import {
   type FleetLogRecord,
   type CloudScope,
   type ProvidersResponse,
+  type DeviceCodeLookup,
 } from "./cp-types";
 import { localBase } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory } from "./devices";
+import { resetScope } from "./store";
 import { platform, isControlOnly, setControlOnly } from "./platform";
 import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
 import { computePin6Tag, pin6SigParts, verifyPin6Response, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
 import { AccountRoom, type RoomTicket } from "./tunnel/room";
-import { connectTunnel, prepareMedia } from "./tunnel/transport";
+import { connectTunnel } from "./tunnel/transport";
 
+/** 会话判定：unknown 尚未校验；ok 已登录；unauthorized 明确 401（未登录）；error 网络或 5xx（不清除既有登录态） */
+export type SessionStatus = "unknown" | "ok" | "unauthorized" | "error";
 export interface AccountState {
+  session: SessionStatus;
+  desktopDownloadUrl: string | null;
   requireApproval: boolean;
   pinRejected?: { requestId: string; attemptsLeft: number; seq: number } | null;
   account: CloudAccount | null;
@@ -36,6 +42,8 @@ export interface AccountState {
   error: string | null;
 }
 const empty: AccountState = {
+  session: "unknown",
+  desktopDownloadUrl: null,
   requireApproval: true,
   pinRejected: null,
   account: null,
@@ -87,7 +95,7 @@ export function configureAccountRuntime(config: AccountRuntime) {
   setControlOnly(config.controlOnly);
 }
 const desktop = () => !mock && !isControlOnly();
-const cp = () => runtime.controlPlaneUrl ?? platform().origin ?? "https://careeragent.bbfss.net";
+const cp = () => runtime.controlPlaneUrl ?? platform().origin ?? "https://serviceagent.bbfss.net";
 function endpoint(path: string) {
   if (path.startsWith("/api/account/") || path.startsWith("/api/fleet/"))
     return (runtime.desktopBase ?? localBase()) + path;
@@ -111,14 +119,24 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T> 
 }
 export async function loadProviders() {
   const result = await api<ProvidersResponse>("GET", "/api/cp/providers");
-  patch({ providers: result.providers });
+  patch({ providers: result.providers, desktopDownloadUrl: result.desktop_download_url || null });
   return result;
 }
-export const sendEmailOtp = (email: string, intent: "login" | "link" = "login") =>
-  api<{ challenge_id: string; expires_in: number; cooldown: number }>("POST", "/api/auth/email/send", {
-    email,
-    intent,
-  });
+export async function sendEmailOtp(email: string, intent: "login" | "link" = "login") {
+  const res = await api<{ challenge_id?: string; expires_in?: number; cooldown?: number; direct_login?: boolean }>(
+    "POST",
+    "/api/auth/email/send",
+    {
+      email,
+      intent,
+      client_kind: isControlOnly() ? "web" : "desktop",
+    },
+  );
+  if (res.direct_login) {
+    await refreshDirectory();
+  }
+  return res;
+}
 export async function verifyEmailOtp(email: string, challenge_id: string, code: string) {
   await api("POST", "/api/auth/email/verify", {
     email,
@@ -141,6 +159,12 @@ export async function startOAuthLogin(
 }
 export const approveDeviceCode = (user_code: string, decision: "approve" | "deny" = "approve") =>
   api("POST", "/api/auth/device/approve", { user_code, decision });
+/** 无界面服务器的设备码：规范化为 8 位大写字母数字 */
+export const normalizeUserCode = (raw: string) => raw.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 8);
+/** 批准前展示被批准的服务器；未知或过期为 404 INVALID_CODE */
+export const lookupDeviceCode = (user_code: string) =>
+  api<DeviceCodeLookup>("GET", "/api/auth/device/lookup?user_code=" + encodeURIComponent(normalizeUserCode(user_code)));
+const isUnauthorized = (e: unknown) => (e as { status?: number } | null)?.status === 401;
 let currentTabId: string | undefined;
 const enrollmentTab = () => currentTabId ??= crypto.randomUUID();
 let room: AccountRoom | undefined, trusted: Awaited<ReturnType<typeof verifyFleet>> | undefined;
@@ -151,6 +175,7 @@ export function recordPinRejected(requestId: string, attemptsLeft: number) {
   patch({ pinRejected: { requestId, attemptsLeft, seq: (state.pinRejected?.seq ?? 0) + 1 } });
 }
 function clearSession() {
+  if (state.account) resetScope();
   currentTabId = undefined;
   pinChallenges.clear();
   revision++;
@@ -160,11 +185,17 @@ function clearSession() {
   trusted = undefined;
   setTunnelFactory();
   mergeDirectory([]);
-  patch({ ...empty, providers: state.providers });
+  patch({ ...empty, providers: state.providers, desktopDownloadUrl: state.desktopDownloadUrl });
 }
+/** 会话已失效时服务端返回 401，同样视为已退出 */
 export async function logout() {
-  await api("POST", "/api/auth/logout", {});
+  try {
+    await api("POST", "/api/auth/logout", {});
+  } catch (e) {
+    if (!isUnauthorized(e)) throw e;
+  }
   clearSession();
+  patch({ session: "unauthorized" });
 }
 function currentAccount() {
   if (!state.account) throw Error("Login required");
@@ -248,7 +279,7 @@ async function installTunnel(account: string) {
       refresh();
     });
     void room.connect().catch((e) => patch({ error: String(e) }));
-    void prepareMedia().catch(() => {});
+    // 媒体 Service Worker 由工作台挂载时注册（prepareMedia），认证门内不注册
   }
   const connection = room;
   setTunnelFactory(async (d) => {
@@ -300,6 +331,7 @@ export async function refreshDirectory() {
       if (epoch !== revision) return state;
       if (!status.logged_in) {
         clearSession();
+        patch({ session: "unauthorized" });
         return state;
       }
       const [devices, requests] = await Promise.all([
@@ -307,6 +339,7 @@ export async function refreshDirectory() {
         api<{ requests: EnrollRequest[] }>("GET", "/api/fleet/requests"),
       ]);
       if (epoch !== revision) return state;
+      if (state.account && state.account.id !== status.account.id) resetScope();
       const trustChanged =
         state.account?.id !== status.account.id || state.fleetHead.hash !== status.fleet_head.hash;
       patch({
@@ -317,6 +350,7 @@ export async function refreshDirectory() {
         requests: requests.requests,
         members: status.members ?? [],
         fleetHead: status.fleet_head,
+        session: "ok",
         error: null,
       });
       mergeDirectory(devices.devices, trustChanged);
@@ -345,6 +379,7 @@ export async function refreshDirectory() {
         targets: m.targets,
       })),
       fleetHead: trusted.head,
+      session: "ok",
       error: null,
     });
     await processEnrollments(requests.requests).catch((error) => patch({ error: String(error) }));
@@ -353,8 +388,11 @@ export async function refreshDirectory() {
     return state;
   } catch (e) {
     if (epoch === revision) {
-      clearSession();
-      patch({ error: String(e) });
+      // 只有 401 代表未登录；网络抖动或 5xx 保留已有登录态，由调用方稍后重试
+      if (isUnauthorized(e)) {
+        clearSession();
+        patch({ session: "unauthorized", error: String(e) });
+      } else patch({ session: "error", error: String(e) });
     }
     throw e;
   }

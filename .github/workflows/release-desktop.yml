@@ -1,0 +1,201 @@
+name: Release Desktop (ServiceAgent)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（例如 0.2.0，留空则读取 desktop/package.json）"
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "打包平台"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - mac+win
+          - mac
+          - win
+          - linux
+      prerelease:
+        description: "标记为预发布（Pre-release）"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "保存为草稿（Draft，手动确认后再公开）"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve version & targets
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version and target matrix
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            RAW_VERSION="${GITHUB_REF_NAME#v}"
+            PLATFORMS="all"
+          else
+            RAW_VERSION="${INPUT_VERSION#v}"
+            PLATFORMS="${INPUT_PLATFORMS:-all}"
+          fi
+          if [[ -z "$RAW_VERSION" ]]; then
+            RAW_VERSION="$(node -p "require('./desktop/package.json').version")"
+          fi
+          if [[ ! "$RAW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version: $RAW_VERSION (expected semver like 0.2.0)" >&2
+            exit 1
+          fi
+          echo "version=$RAW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$RAW_VERSION" >> "$GITHUB_OUTPUT"
+
+          MATRIX_JSON="$(node -e '
+            const mode = process.argv[1];
+            const all = [
+              { id: "mac", os: "macos-latest", args: "--mac dmg --arm64 --x64" },
+              { id: "win", os: "windows-latest", args: "--win nsis --x64" },
+              { id: "linux", os: "ubuntu-latest", args: "--linux AppImage deb --x64" },
+            ];
+            const wanted = mode === "all" ? ["mac", "win", "linux"]
+              : mode === "mac+win" ? ["mac", "win"]
+              : [mode];
+            console.log(JSON.stringify({ include: all.filter((x) => wanted.includes(x.id)) }));
+          ' "$PLATFORMS")"
+          echo "matrix=$MATRIX_JSON" >> "$GITHUB_OUTPUT"
+          echo "Release v$RAW_VERSION targets: $PLATFORMS"
+
+  build:
+    name: Build (${{ matrix.id }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Sync desktop package version
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "desktop/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = process.env.RELEASE_VERSION;
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          '
+
+      - name: Build web & Electron main process
+        run: npm --prefix desktop run build
+
+      - name: Package installer (${{ matrix.id }})
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          set -euo pipefail
+          npx electron-builder ${{ matrix.args }} --publish never
+          ls -lh release/
+
+      - name: Upload installers (${{ matrix.id }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.id }}
+          path: |
+            desktop/release/*.dmg
+            desktop/release/*.exe
+            desktop/release/*.deb
+            desktop/release/*.AppImage
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: installers-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ inputs.prerelease == true && 'true' || 'false' }}
+          IS_DRAFT: ${{ inputs.draft == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists; uploading/replacing assets..."
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            FLAGS=(--title "ServiceAgent v$VERSION" --generate-notes --target "${{ github.sha }}")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              FLAGS+=(--prerelease)
+            fi
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              FLAGS+=(--draft)
+            fi
+            gh release create "$TAG" release-assets/* "${FLAGS[@]}"
+          fi

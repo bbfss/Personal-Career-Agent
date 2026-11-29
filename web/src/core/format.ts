@@ -53,7 +53,7 @@ export type ThreadItem =
 
 const GROUP_GAP = 5 * 60;
 const DIVIDER_GAP = 30 * 60;
-/** 气泡位置：l 骑手、r 我方（AI / 人工）、c 居中的系统事件 */
+/** 气泡位置：l 客户、r 我方（AI / 人工）、c 居中的系统事件 */
 export const side = (m: Message) => (m.role === "customer" ? "l" : m.role === "system" || m.kind === "event" ? "c" : "r");
 
 /** 插入日期分隔线，并标记连续同一发送方气泡的首尾（决定圆角、头像与时间戳） */

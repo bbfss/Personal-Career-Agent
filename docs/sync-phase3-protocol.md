@@ -21,7 +21,7 @@
 
 ---
 
-## 2. 控制面 HTTP API 契约（`careeragent.bbfss.net`）
+## 2. 控制面 HTTP API 契约（`serviceagent.bbfss.net`）
 
 ### 2.1 认证与身份接口（T1 负责）
 所有提供方上游回调均指向 Worker 固定 HTTPS 地址；上游 `access_token` 取得主体后立即丢弃，绝不落库。

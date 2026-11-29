@@ -3,7 +3,8 @@ import { HttpTransport, type DeviceTransport } from "./tunnel/transport";
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { createApiClient, installMock, isMock, localBase, type ApiClient } from "./api";
 import { createEventBus, type ConnState, type EventBus } from "./events";
-import { createDeviceAgentStore, createDeviceConvStore, resetMergedState, type DeviceAgentStore, type DeviceConvStore } from "./store";
+import { createDeviceAgentStore, createDeviceConvStore, resetMergedState, resetScope, type DeviceAgentStore, type DeviceConvStore } from "./store";
+import { createDeviceWorkspaceStore, type DeviceWorkspaceStore } from "./workspace";
 import { formatHref, GLOBAL_PAGES, parseHash } from "./routes";
 import { isControlOnly, platform } from "./platform";
 import type { ServerEvent } from "./types";
@@ -26,6 +27,11 @@ export interface EnvInfo {
   capabilities: string[];
   epoch: string;
   platform?: DevicePlatform;
+  /** 按当前请求判定：受信直连回环且未带凭据为 open，其余需配对令牌 */
+  access?: "open" | "token-required";
+  lan_pairing?: boolean;
+  /** 未命名、或未认证的非回环请求为 null */
+  workspace_name?: string | null;
 }
 
 export interface SavedDevice {
@@ -185,6 +191,7 @@ export interface DeviceConn {
   readonly events: EventBus;
   readonly convs: DeviceConvStore;
   readonly agents: DeviceAgentStore;
+  readonly workspace: DeviceWorkspaceStore;
   readonly media: { param(): string | null; refresh(): Promise<void> };
 }
 
@@ -291,6 +298,7 @@ class Connection implements DeviceConn {
   readonly client: ApiClient;
   readonly convs: DeviceConvStore;
   readonly agents: DeviceAgentStore;
+  readonly workspace: DeviceWorkspaceStore;
   private transport?: DeviceTransport;
   private verified = false;
   private retired = false;
@@ -312,11 +320,12 @@ class Connection implements DeviceConn {
       device: key, base: () => this.base, token: () => this.token, media: () => this.media.param(),
       expectedDeviceId: () => this.isLocal ? this.expectedId : this.key,
       available: () => !this.retired && (this.verified || (this.isLocal && !this.token && !this.expectedId && this.identityVersion === 0 && this.status.phase === "connecting")),
-      generation: () => this.generation, onUnauthorized: () => this.fail("unauthorized"), onMismatch: () => this.fail("mismatch"),
+      generation: () => this.generation, supports: cap => !!this.info?.capabilities?.includes(cap), onUnauthorized: () => this.fail("unauthorized"), onMismatch: () => this.fail("mismatch"),
     });
     const gen = () => this.generation;
     this.convs = createDeviceConvStore(this.client, this.events, gen);
     this.agents = createDeviceAgentStore(this.client, this.events, () => void this.convs.load(), gen);
+    this.workspace = createDeviceWorkspaceStore(this.client, this.events, gen, () => this.info);
   }
   get identityKey() { return `${this.key}:${this.identityVersion}`; }
   get isLocal() { return this.key === LOCAL_DEVICE_ID; }
@@ -348,6 +357,7 @@ class Connection implements DeviceConn {
     this.events.setConnState("down");
     this.convs.destroy();
     this.agents.destroy();
+    this.workspace.destroy();
   }
   private fail(phase: "unauthorized" | "offline" | "mismatch") {
     this.invalidate();
@@ -543,6 +553,7 @@ class Connection implements DeviceConn {
       if (this.connState !== "open") {
         void this.convs.load();
         void this.agents.refresh();
+        void this.workspace.load();
       }
     } catch {
       if (gen === this.generation) this.fail("offline");
@@ -581,6 +592,8 @@ class Connection implements DeviceConn {
     this.identityVersion++;
     this.convs.reset();
     this.agents.reset();
+    this.workspace.reset();
+    resetScope();
     changed();
   }
 }

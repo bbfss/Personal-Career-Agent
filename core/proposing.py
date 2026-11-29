@@ -47,7 +47,8 @@ from data.persona import (
 from . import agent_loop, llm
 from .persona_registry import Personas
 from .store import Store
-from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc
+from .workspace_files import sha
+from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wiki
 
 log = logging.getLogger(__name__)
 
@@ -248,30 +249,18 @@ def _atomic_write_text(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _safe_wiki_path(ws: Workspace, rel_path: str) -> tuple[str, Path]:
-    raw = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
-    if not raw or raw.endswith(".py") or not raw.endswith(".md") or ".." in Path(raw).parts:
-        raise ProposalValidationError(f"非法 Wiki 路径：{rel_path!r}")
-    root = ws.wiki_dir.resolve()
-    raw = raw.removeprefix("wiki/")
-    candidates = [raw]
-    for cand in candidates:
-        p = (ws.wiki_dir / cand)
-        if p.is_symlink():
-            continue
-        resolved = p.resolve()
-        if root not in resolved.parents:
-            continue
-        if resolved.is_file():
-            return resolved.relative_to(root).as_posix(), resolved
-    # 文件不存在时返回规范化后的第一个合法路径（由调用方检查 is_file）
-    p = (ws.wiki_dir / raw).resolve()
-    if root not in p.parents:
-        raise ProposalValidationError(f"Wiki 路径越界：{rel_path!r}")
-    return p.relative_to(root).as_posix(), p
+def _safe_wiki_path(ws: Workspace, rel_path: str, *, allow_jobs: bool = False, allow_private: bool = False) -> tuple[str, Path]:
+    rel = str(rel_path or "").strip().replace("\\", "/").lstrip("/").removeprefix("wiki/")
+    try:
+        path = ws.wiki_path(rel, write=True, allow_jobs=allow_jobs)
+    except ValueError as exc:
+        raise ProposalValidationError(str(exc)) from None
+    if not allow_private and path.is_file() and parse_wiki(path, actor="agent", metadata_only=True) is None:
+        raise ProposalValidationError("文档不存在")
+    return rel, path
 
 
-def _check_sensitive(*values: Any, domain: dict[str, Any] | None = None) -> bool:
+def _check_sensitive(*values: Any, domain: dict[str, Any] | None = None, general: bool = False) -> bool:
     chunks: list[str] = []
 
     def _collect(v: Any) -> None:
@@ -288,9 +277,10 @@ def _check_sensitive(*values: Any, domain: dict[str, Any] | None = None) -> bool
         _collect(v)
     joined = "\n".join(chunks)
     keywords = (*DOMAIN_SENSITIVE_KEYWORDS, *(domain or {}).get("sensitive_keywords", []))
-    return bool(_COMMITMENT_RE.search(joined) or (
-        _MONEY_AMOUNT_RE.search(joined) and any(word in joined for word in keywords)
-    ))
+    has_keyword = any(word in joined for word in keywords) or (
+        general and bool(re.search("价格|收费|报价|退款|折扣|赔付|费用", joined))
+    )
+    return bool(_COMMITMENT_RE.search(joined) or (_MONEY_AMOUNT_RE.search(joined) and has_keyword))
 
 
 def _has_redaction_placeholder(*texts: str) -> bool:
@@ -413,6 +403,7 @@ def _build_attribution_messages(
     skills: list[dict[str, Any]],
     wiki_paths: list[str],
     domain: dict[str, Any] | None = None,
+    general: bool = False,
 ) -> list[dict[str, str]]:
     inventory = {
         "existing_speaking_habits": persona_speaking_bullets[:20],
@@ -446,7 +437,7 @@ def _build_attribution_messages(
         indent=2,
     )
     return [
-        {"role": "system", "content": _domain_prompt(ATTRIBUTION_SYSTEM_PROMPT, domain)},
+        {"role": "system", "content": (_domain_prompt(ATTRIBUTION_SYSTEM_PROMPT, domain).replace("推荐岗位前先查名额", "说明服务前先核实政策") if general else _domain_prompt(ATTRIBUTION_SYSTEM_PROMPT, domain))},
         {"role": "user", "content": user_content},
     ]
 
@@ -1058,7 +1049,7 @@ def _apply_gates(raw_item: dict[str, Any] | None, ann: dict[str, Any], ws: Works
         payload["data_source_issue"] = False
 
     # ---- G6：涉钱敏感项标记（不拒收，但显著标红且一键全部接受默认跳过） ----
-    sensitive = _check_sensitive(payload, observed_error, domain=ws.domain())
+    sensitive = _check_sensitive(payload, observed_error, domain=ws.domain(), general=ws.preset == "general")
 
     return {
         "annotation_id": ann_id,
@@ -1305,7 +1296,11 @@ def execute_proposal_run(
         customer_label = domain["customer_label"]
         skills_list = ws.skills(enabled_only=False, full=False)
         wiki_root = ws.wiki_dir.resolve()
-        wiki_paths = [d.path.resolve().relative_to(wiki_root).as_posix() for d in ws.wiki_docs()]
+        subject = "客户" if ws.preset == "general" else "骑手"
+        from .workspace import private_wiki_docs, text_references_private_wiki
+        inventory = ws.wiki_docs(metadata_only=True)
+        wiki_paths = [d.path.relative_to(wiki_root).as_posix() for d in inventory if d.meta.get("agent_access") is not False]
+        private_docs = private_wiki_docs(ws)
 
         # ---- Stage 1：按 ≤8 条分批归因 + G1–G8 确定性门禁 ----
         def _invoke_llm(messages: list[dict[str, str]]) -> Any:
@@ -1321,8 +1316,42 @@ def execute_proposal_run(
 
         attributions: dict[int, dict[str, Any]] = {}  # 每条标注的主归因（附 more），用于回写与明细
         attribution_lists: dict[int, list[dict[str, Any]]] = {}  # 每条标注的全部归因结果
-        human_replies = [a for a in leased if _is_human_reply(a)]
-        to_attribute = [a for a in leased if not _is_human_reply(a)]
+        eligible: list[dict[str, Any]] = []
+        private_demoted: list[int] = []
+        for ann in leased:
+            # 历史标注（含无路径的正文引用或不可核验轨迹）若引用了已设为仅内部的文档，禁止送入归因模型。
+            sample_obj = ann.get("sample") if isinstance(ann.get("sample"), dict) else {}
+            blob = json.dumps(
+                {"sample": sample_obj, "comment": ann.get("comment"), "edits": ann.get("edits")},
+                ensure_ascii=False,
+                default=str,
+            )
+            trajs = [
+                *(sample_obj.get("trajectory") or ()),
+                *(sample_obj.get("shared_tool_prefix") or ()),
+                *(sample_obj.get("rejected_trajectory") or ()),
+                *(sample_obj.get("chosen_trajectory") or ()),
+            ]
+            if text_references_private_wiki(
+                ws,
+                blob,
+                private_docs,
+                wiki_sources=sample_obj.get("wiki_sources"),
+                tool_trace=sample_obj.get("tool_trace"),
+                trajectory=trajs or None,
+            ):
+                aid = int(ann["id"])
+                demoted = _demote(
+                    aid, reason_code="other", gate_failed="private_wiki",
+                    confidence=0, observed_error="", evidence=[],
+                )
+                attribution_lists[aid] = [demoted]
+                attributions[aid] = {**demoted, "more": []}
+                private_demoted.append(aid)
+            else:
+                eligible.append(ann)
+        human_replies = [a for a in eligible if _is_human_reply(a)]
+        to_attribute = [a for a in eligible if not _is_human_reply(a)]
         for ann in human_replies:  # 人工亲自写的回复没有可归因的 AI 错误，直接走示范候选
             aid = int(ann["id"])
             attribution_lists[aid] = [{"verdict": "human_reply", "target": "example", "payload": {}, "observed_error": ""}]
@@ -1336,6 +1365,7 @@ def execute_proposal_run(
                 skills=skills_list,
                 wiki_paths=wiki_paths,
                 domain=domain,
+                general=ws.preset == "general",
             )
             parsed = _parse_llm_json(_invoke_llm(msgs))
             raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
@@ -1348,7 +1378,8 @@ def execute_proposal_run(
                         continue
             for ann in batch:
                 aid = int(ann["id"])
-                gated = [_apply_gates(it, ann, ws) for it in (by_ann_id.get(aid) or [None])]
+                with ws.transaction():
+                    gated = [_apply_gates(it, ann, ws) for it in (by_ann_id.get(aid) or [None])]
                 kept: list[dict[str, Any]] = []
                 seen_keys: set[str] = set()
                 for g in gated:  # 一条标注可归因出多条互相独立的提议；同 target+payload 去重
@@ -1530,6 +1561,8 @@ def execute_proposal_run(
             return True
 
         # 先记录未通过归因的标注；通过的按 (标注, 单条归因) 展开
+        for aid in private_demoted:
+            _mark(aid, "unattributable")
         attributed_anns: list[dict[str, Any]] = []
         attributed_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for ann in to_attribute:
@@ -1998,12 +2031,13 @@ def execute_proposal_run(
                 }
             else:
                 wiki_rel = str(p["wiki_path"])
-                _, wpath = _safe_wiki_path(ws, wiki_rel)
-                wiki_raw = wpath.read_text(encoding="utf-8")
+                with ws.transaction():
+                    _, wpath = _safe_wiki_path(ws, wiki_rel)
+                    wiki_raw = wpath.read_text(encoding="utf-8")
                 target_ref = wiki_rel
                 title = f"Wiki 事实修订：{wiki_rel}"
                 rationale = rationale or f"Wiki 文档 {wiki_rel} 中存在过时事实"
-                base_sha = _text_sha(wiki_raw)
+                base_sha = sha(wiki_raw)
                 before_text = str(p["stale_quote"])
                 after_text = str(p.get("correction") or p.get("after_text") or "").strip()
                 prop_payload = {
@@ -2118,7 +2152,7 @@ def execute_proposal_run(
                 "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": chosen}],
             }
             user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
-            ex_sensitive = bool(attr.get("sensitive")) or _check_sensitive(chosen, domain=domain)
+            ex_sensitive = bool(attr.get("sensitive")) or _check_sensitive(chosen, domain=domain, general=ws.preset == "general")
             prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
                 "run_id": run_id,
                 "persona_id": persona_id,
@@ -2539,8 +2573,8 @@ def _apply_wiki_proposal(
     if scope_note:
         after = f"{after.rstrip()}\n适用范围：{scope_note}"
     if action == "replace":
-        before_sha = _text_sha(raw)
-        if legacy and prop.get("base_sha") and before_sha != prop["base_sha"]:
+        before_sha = sha(raw)
+        if legacy and prop.get("base_sha") and prop["base_sha"] not in (before_sha, before_sha[:16]):
             stale(f"Wiki 文档 {norm_rel} 已被修改")
         if not before or raw.count(before) != 1:
             stale(f"Wiki 文档 {norm_rel} 中无法唯一匹配待替换片段")
@@ -2552,7 +2586,7 @@ def _apply_wiki_proposal(
         updated = raw + block
         patch.update(anchor_id=anchor_id, block=block)
     _atomic_write_text(path, updated)
-    patch["after_sha"] = _text_sha(updated)
+    patch["after_sha"] = sha(updated)
     return f"wiki/{norm_rel}", patch
 
 
@@ -2584,13 +2618,53 @@ def accept_proposal(
     _resolution: str | None = None,
 ) -> dict[str, Any]:
     """接受一条 open 提议：直接写入当前目标版本/文件立刻生效，保留记录并落盘结构化 applied_patch。"""
-    with _apply_lock:
+    with _apply_lock, ws.transaction():
         prop = store.get_proposal(proposal_id)
         if prop is None:
             raise ProposalNotFoundError(f"提议不存在：{proposal_id}")
         if prop["status"] != "open":
             raise ProposalConflictError(f"提议当前状态为 {prop['status']}，仅待审阅（open）提议可接受")
 
+        from .workspace import private_wiki_docs, text_references_private_wiki
+        private_docs = private_wiki_docs(ws)
+        if private_docs:
+            prop_blob = json.dumps(
+                {
+                    "target_ref": prop.get("target_ref"),
+                    "title": prop.get("title"),
+                    "rationale": prop.get("rationale"),
+                    "before_text": prop.get("before_text"),
+                    "after_text": prop.get("after_text"),
+                    "payload": prop.get("payload"),
+                },
+                ensure_ascii=False,
+                default=str,
+            )
+            if text_references_private_wiki(ws, prop_blob, private_docs):
+                raise ProposalConflictError("提案内容引用了仅内部可见文档，无法接受生效")
+            for aid in prop.get("source_annotation_ids") or []:
+                source = store.annotation(aid, include_deleted=True) or {}
+                sample_obj = source.get("sample") if isinstance(source.get("sample"), dict) else {}
+                src_blob = json.dumps(
+                    {"sample": sample_obj, "comment": source.get("comment"), "edits": source.get("edits")},
+                    ensure_ascii=False,
+                    default=str,
+                )
+                src_trajs = [
+                    *(sample_obj.get("trajectory") or ()),
+                    *(sample_obj.get("shared_tool_prefix") or ()),
+                    *(sample_obj.get("rejected_trajectory") or ()),
+                    *(sample_obj.get("chosen_trajectory") or ()),
+                ]
+                if text_references_private_wiki(
+                    ws,
+                    src_blob,
+                    private_docs,
+                    wiki_sources=sample_obj.get("wiki_sources"),
+                    tool_trace=sample_obj.get("tool_trace"),
+                    trajectory=src_trajs or None,
+                ):
+                    raise ProposalConflictError("提案来源文档已设为仅内部使用")
         pid = prop["persona_id"]
         ver = prop["persona_version"]
         target = prop["target"]
@@ -2801,6 +2875,8 @@ def accept_proposal(
 
         elif target == "wiki_fact":
             applied_ref, applied_patch = _apply_wiki_proposal(store, ws, prop, edits, resolution=_resolution)
+            if applied_ref != "manual" and applied_patch.get("wiki_path"):
+                sse_events.append({"type": "wiki", "path": applied_patch["wiki_path"]})
             extra_updates["boss_ack_at"] = prop.get("boss_ack_at") or now
             sse_events.append({"type": "boss_alert", "proposal_id": proposal_id, "persona_id": pid})
 
@@ -2836,7 +2912,7 @@ def revert_proposal(
     note: str = "",
 ) -> dict[str, Any]:
     """Git 式单条精准撤回已接受提议：不破坏后续其它提议改动；冲突时抛 ProposalConflictError（409）。"""
-    with _apply_lock:
+    with _apply_lock, ws.transaction():
         prop = store.get_proposal(proposal_id)
         if prop is None:
             raise ProposalNotFoundError(f"提议不存在：{proposal_id}")
@@ -3007,14 +3083,15 @@ def revert_proposal(
             else:
                 wiki_rel = str(patch.get("wiki_path") or prop.get("target_ref") or "").strip()
                 try:
-                    _, wpath = _safe_wiki_path(ws, wiki_rel)
+                    _, wpath = _safe_wiki_path(ws, wiki_rel, allow_jobs=True, allow_private=True)
                 except ProposalValidationError as e:
                     raise ProposalConflictError(str(e)) from None
                 if not wpath.is_file():
                     raise ProposalConflictError(f"Wiki 文档 {wiki_rel} 已不存在，无法撤回")
                 cur_raw = wpath.read_text(encoding="utf-8")
-                cur_sha = _text_sha(cur_raw)
-                if patch.get("mode") == "create_doc" and cur_sha == patch["after_sha"]:
+                cur_sha = sha(cur_raw)
+                same_sha = bool(patch.get("after_sha") and patch["after_sha"] in (cur_sha, cur_sha[:16]))
+                if patch.get("mode") == "create_doc" and same_sha:
                     wpath.unlink()
                 elif patch.get("mode") in ("append", "create_doc"):
                     block = patch["block"]
@@ -3025,13 +3102,14 @@ def revert_proposal(
                     before_text = str(patch.get("before_text") or "")
                     after_text = str(patch.get("after_text") or "")
                     offset = patch.get("offset")
-                    if offset is not None and cur_sha == patch.get("after_sha"):
+                    if offset is not None and same_sha:
                         restored = cur_raw[:offset] + before_text + cur_raw[offset + len(after_text):]
-                    elif after_text and cur_raw.count(after_text) == 1:
+                    elif (same_sha and after_text in cur_raw) or (after_text and cur_raw.count(after_text) == 1):
                         restored = cur_raw.replace(after_text, before_text, 1)
                     else:
                         raise ProposalConflictError(f"Wiki 文档 {wiki_rel} 中无法唯一匹配撤回片段")
                     _atomic_write_text(wpath, restored)
+                sse_events.append({"type": "wiki", "path": wpath.relative_to(ws.wiki_dir).as_posix()})
             sse_events.append({"type": "boss_alert", "proposal_id": proposal_id, "persona_id": pid})
 
         else:

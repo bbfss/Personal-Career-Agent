@@ -40,7 +40,7 @@ it("explicit missing remote rejects both public and private calls", async () => 
   expect(fetch).not.toHaveBeenCalled();
 });
 it("control-only worker never receives a host device probe and HTTPS omits insecure LAN", async () => {
-  setPlatform({ ...original, origin: "https://careeragent.bbfss.net" });
+  setPlatform({ ...original, origin: "https://serviceagent.bbfss.net" });
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
   startDevices();

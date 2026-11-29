@@ -216,7 +216,7 @@ def _extract(parsed, turns, fresh, annotations_by_message):
 
 def _inventory(ws):
     wiki = []
-    for doc in ws.wiki_docs():
+    for doc in ws.wiki_docs(actor="agent"):
         wiki.append({"path": doc.path.relative_to(ws.wiki_dir).as_posix(),
                      "title": str(doc.meta.get("title") or doc.path.stem),
                      "headings": re.findall(r"^#{1,6}\s+(.+)$", doc.body, re.M)[:10]})
@@ -336,7 +336,7 @@ def _wiki_snippets(ws, topic, claim):
     for seg in re.findall(r"[\u4e00-\u9fff]{2,}", query):
         tokens.update(seg[i : i + 2] for i in range(len(seg) - 1))
     matches = []
-    for doc in ws.wiki_docs():
+    for doc in ws.wiki_docs(actor="agent"):
         path = doc.path.relative_to(ws.wiki_dir).as_posix()
         heading = str(doc.meta.get("title") or doc.path.stem)
         lines = doc.body.splitlines()
@@ -424,8 +424,8 @@ def _wiki_candidate(ws, rows, invoke, domain, conflict):
     return {
         "title": title, "before_text": old, "after_text": after, "target_ref": wiki_path,
         "flags": ["conflict"] if action == "conflict" else [],
-        "sensitive": p._check_sensitive(claim, after, scope_note, domain=domain),
-        "boss_notified": action == "conflict" or p._check_sensitive(claim, after, scope_note, domain=domain),
+        "sensitive": p._check_sensitive(claim, after, scope_note, domain=domain, general=ws.preset == "general"),
+        "boss_notified": action == "conflict" or p._check_sensitive(claim, after, scope_note, domain=domain, general=ws.preset == "general"),
         "payload": {"action": action, "claim": claim, "scope_note": scope_note, "wiki_path": wiki_path,
                     "stale_quote": stale_quote, "needs_confirm": result.get("needs_confirm") is True},
     }
@@ -468,7 +468,7 @@ def _sop_candidate(ws, rows, related_moves, invoke, domain, tools):
     return {"title": name or sid, "after_text": body, "before_text": before,
             "base_sha": base_sha, "target_ref": sid,
             "signature": normalize_rule_signature(signature_text, target="skill_sop"),
-            "sensitive": p._check_sensitive(body, domain=domain),
+            "sensitive": p._check_sensitive(body, domain=domain, general=ws.preset == "general"),
             "payload": {"action": action, "skill_id": sid, "body": body, "name": name,
                         "description": description, "tools": tool_names, "mode": mode}}
 

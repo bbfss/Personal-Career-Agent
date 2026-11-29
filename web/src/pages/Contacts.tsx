@@ -1,183 +1,426 @@
-// 骑手档案页：全部骑手表格 + 右侧档案；设置页
-import { useMemo, useState } from "react";
-import { ChevronRight, Plus, Search, Users } from "lucide-react";
+// 客户档案页：动态字段总表、筛选与右侧详情；通用设置页
+import { lazy, Suspense, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Check, ChevronRight, ListFilter, Plus, Search, TableProperties, Users, X } from "lucide-react";
 import {
-  DeviceContext, envApiBase, localBase, makeRef, probeHealth, refKey, saveApiBase, storedApiBase,
-  useAllAgents, useConnections, useContact, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs,
-  type AgentSummary, type DeviceKey, type ScopedAgent,
+  createTargetState, DeviceContext, envApiBase, errText, filterValues, formatValue, isEmptyValue, localBase, matchesFilters, probeHealth,
+  rowFieldCompatible, saveApiBase, stageField, stageOrder, storedApiBase, toggleFilter, UNFILLED,
+  useConnections, useContact, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs, useScopedAgents, useScopeFields,
+  useWorkspaceRevision,
+  type AgentSummary, type Contact, type DeviceConn, type DeviceKey, type FieldFilters, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
 import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
-import { Avatar, ChannelTag, cx, DeviceBadge, Empty, errText, go, href, Modal, relTime, Spinner, Switch, useMedia } from "../ui";
+import { Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, go, href, Modal, relTime, Spinner, Switch, useMedia } from "../ui";
 import { NewContactModal } from "./Inbox";
-import Profile, { convStatus, Pill, resolveAgent, stageTone, type Tone } from "./Profile";
-import { ProgressMark } from "./Progress";
+import Profile, { convStatus, optionTone, Pill, resolveAgent, type Tone } from "./Profile";
 
-// 仅用于排序阶段标签；数据里出现的其他阶段排在后面
-const STAGE_ORDER = ["新线索", "沟通中", "已推荐岗位", "待面试", "已入职", "不合适", "流失"];
-const stageRank = (s: string) => (STAGE_ORDER.indexOf(s) + 1) || 99;
-const TONE_TEXT: Record<Tone, string> = { danger: "text-danger", warn: "text-warn", blue: "text-muted", ok: "text-muted", gray: "text-muted" };
-// 表格列随列表宽度出现（右侧档案停靠时列表变窄）；类名须写全，Tailwind 才能扫描到
-const COL_AGENT = "hidden [@container(min-width:720px)]:table-cell";
-const COL_CHANNEL = "hidden [@container(min-width:880px)]:table-cell";
+// 云端托管构建在编译期剔除开发进度入口
+const ProgressSettingsSection = import.meta.env.VITE_PCA_HOSTED === "1" ? null : lazy(() => import("./Progress").then((m) => ({ default: m.ProgressSettingsSection })));
+
+// ---------------------------------------------------------------- 总表数据
+
+type Meta = Record<string, unknown>;
+interface BoardSlot { metas: Map<string, Meta> | null; error: string | null }
+const BOARD_INTERVAL = 5000;
+
+/**
+ * 各设备的档案字段（/api/board）。只在客户页打开期间加载；姓名、状态等实时信息来自会话列表，
+ * 因此新消息不会触发重拉。档案或字段变化时合并请求，同一设备最短间隔 5 秒。
+ */
+function useBoards(conns: DeviceConn[]) {
+  const [slots, setSlots] = useState<Record<string, BoardSlot>>({});
+  const loaders = useRef(new Map<string, () => void>());
+  const sig = conns.map((c) => `${c.identityKey}:${c.generation}:${c.status.phase}`).join("|");
+  useEffect(() => {
+    let stopped = false;
+    const cleanups: (() => void)[] = [];
+    loaders.current.clear();
+    for (const c of conns) {
+      if (c.status.phase !== "online") continue;
+      const key = c.identityKey, generation = c.generation;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let loading = false, again = false, last = 0;
+      const load = async () => {
+        clearTimeout(timer);
+        timer = undefined;
+        if (stopped) return;
+        if (loading) { again = true; return; }
+        loading = true;
+        last = Date.now();
+        const valid = () => !stopped && generation === c.generation;
+        try {
+          const board = await c.client.board();
+          if (valid()) {
+            c.workspace.learn(board.schema);
+            const metas = new Map(board.rows.map((r) => [r.contact_id, r.meta]));
+            setSlots((s) => ({ ...s, [key]: { metas, error: null } }));
+          }
+        } catch (e) {
+          if (valid()) setSlots((s) => ({ ...s, [key]: { metas: s[key]?.metas ?? null, error: errText(e) } }));
+        } finally {
+          loading = false;
+          if (again) { again = false; soon(); }
+        }
+      };
+      const soon = () => { if (!timer && !stopped) timer = setTimeout(load, Math.max(400, last + BOARD_INTERVAL - Date.now())); };
+      loaders.current.set(key, () => void load());
+      void load();
+      cleanups.push(
+        c.events.onEvent((e) => { if (e.type === "contact" || e.type === "client_schema") soon(); }),
+        c.events.onReconnect(soon),
+        () => clearTimeout(timer),
+      );
+    }
+    return () => { stopped = true; cleanups.forEach((off) => off()); };
+  }, [sig]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** 详情里读到的最新档案直接写回表格，不等下一次总表加载 */
+  const update = (key: string, contact: Contact) => setSlots((s) => {
+    const slot = s[key];
+    return !slot?.metas || slot.metas.get(contact.id) === contact.meta ? s
+      : { ...s, [key]: { ...slot, metas: new Map(slot.metas).set(contact.id, contact.meta) } };
+  });
+  return { slots, update, retry: (key: string) => loaders.current.get(key)?.() };
+}
+
+// ---------------------------------------------------------------- 行与筛选
+
+interface Row { c: ScopedConversation; meta: Meta; owner?: ScopedAgent; status: { label: string; tone: Tone } }
+const situation = (c: ScopedConversation): Row["status"] =>
+  !c.open_handoff && c.has_draft && c.status !== "resolved" ? { label: "待审批", tone: "blue" } : convStatus(c.status, c.open_handoff);
+const STATUS_ORDER = ["待人工", "待审批", "人工接管", "人机交互", "AI 接待", "已解决"];
+const NO_META: Meta = {};
+
+/** 会话列表里的阶段、渠道、标签比总表更新 */
+const valueOf = ({ c, meta }: Row, name: string): unknown =>
+  name === "stage" ? c.stage || meta.stage : name === "channel" ? c.channel : name === "tags" ? meta.tags ?? c.tags : meta[name];
+
+// 表格自带的筛选项，键名以 @ 开头，不会与字段编号重复
+const STATUS_KEY = "@status", AGENT_KEY = "@agent", CHANNEL_KEY = "@channel";
+function rowValues(row: Row, key: string, fieldByName: Map<string, FieldSpec>, conns: readonly DeviceConn[]): string[] {
+  if (key === STATUS_KEY) return [row.status.label];
+  if (key === AGENT_KEY) return [row.owner?.refKey ?? UNFILLED];
+  if (key === CHANNEL_KEY) return [row.c.channel];
+  const spec = fieldByName.get(key);
+  if (!spec || !rowFieldCompatible(conns, row.c.device, spec)) return [];
+  return filterValues(valueOf(row, key));
+}
+const canFilter = (f: FieldSpec) => f.name !== "channel" && (f.type === "enum" || f.type === "bool" || f.type === "list");
+
+interface FilterGroup { key: string; label: string; options: string[]; text: (v: string) => string }
+function filterGroups(rows: Row[], fields: FieldSpec[], agents: ScopedAgent[], multi: boolean, fieldByName: Map<string, FieldSpec>, conns: readonly DeviceConn[]): FilterGroup[] {
+  const present = (key: string) => {
+    const n = new Map<string, number>();
+    for (const r of rows) for (const v of rowValues(r, key, fieldByName, conns)) n.set(v, (n.get(v) ?? 0) + 1);
+    return [...n].sort((a, b) => b[1] - a[1]).map(([v]) => v).filter((v) => v !== UNFILLED);
+  };
+  const plain = (v: string) => v || "未填写";
+  const agentName = new Map(agents.map((a) => [a.refKey, multi ? `${a.name} · ${a.deviceName}` : a.name]));
+  return [
+    { key: STATUS_KEY, label: "状态", options: STATUS_ORDER, text: plain },
+    ...(agents.length ? [{ key: AGENT_KEY, label: "负责员工", options: agents.map((a) => a.refKey), text: (v: string) => agentName.get(v) ?? "未分配" }] : []),
+    { key: CHANNEL_KEY, label: "渠道", options: present(CHANNEL_KEY), text: channelLabel },
+    ...fields.filter(canFilter).map((f): FilterGroup => ({
+      key: f.name, label: f.label,
+      options: [...(f.type === "bool" ? ["true", "false"] : [...new Set([...(f.options ?? []), ...present(f.name)])]), UNFILLED],
+      text: f.type === "bool" ? (v) => (v === "true" ? "是" : v === "false" ? "否" : plain(v)) : plain,
+    })),
+  ];
+}
+
+function FilterPanel({ groups, filters, onToggle }: { groups: FilterGroup[]; filters: FieldFilters; onToggle: (key: string, value: string) => void }) {
+  return <div className="space-y-5">
+    {groups.map((g) => <fieldset key={g.key}>
+      <legend className="mb-2 text-[13px] font-medium text-muted">{g.label}</legend>
+      <div className="flex flex-wrap gap-2">
+        {g.options.map((v) => {
+          const on = !!filters[g.key]?.includes(v);
+          return <label key={v} className={cx("assign-chip max-w-full pl-2.5 [@media(pointer:coarse)]:min-h-11", on && "assign-chip-on")}>
+            <input type="checkbox" className="sr-only" checked={on} onChange={() => onToggle(g.key, v)} />
+            <span className="min-w-0 truncate">{g.text(v)}</span>
+            {on && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
+          </label>;
+        })}
+      </div>
+    </fieldset>)}
+  </div>;
+}
+
+// ---------------------------------------------------------------- 表格
+
+const COL_WIDTH: Record<FieldSpec["type"], number> = { string: 144, int: 88, number: 96, bool: 88, enum: 120, list: 180, date: 116 };
+const colWidth = (f: FieldSpec) => Math.max(COL_WIDTH[f.type] ?? 144, Math.min(220, f.label.length * 14 + 28));
+
+function Cell({ spec, value }: { spec: FieldSpec; value: unknown }): ReactNode {
+  if (isEmptyValue(value)) return null;
+  if (spec.type === "bool" && typeof value === "boolean")
+    return <span className={cx("tick align-middle", value && "tick-on")} role="img" aria-label={value ? "是" : "否"}>{value && <Check className="h-3 w-3" strokeWidth={3} aria-hidden />}</span>;
+  if (spec.type === "enum") {
+    const tone = optionTone(spec, String(value));
+    return tone ? <Pill tone={tone}>{formatValue(spec, value)}</Pill> : formatValue(spec, value);
+  }
+  if (spec.type === "list" && Array.isArray(value))
+    return <span className="flex gap-1">{value.map((v, i) => <span key={i} className="pill pill-gray shrink-0">{formatValue(spec, v)}</span>)}</span>;
+  return formatValue(spec, value);
+}
+
+const ROW_H = 38, CARD_H = 64, OVERSCAN = 12;
+/** 只渲染可见行，几千位客户时筛选和滚动仍然流畅 */
+function useVisibleRows(count: number, rowHeight: number) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [range, setRange] = useState({ start: 0, end: 60 });
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      const start = Math.max(0, Math.floor(el.scrollTop / rowHeight) - OVERSCAN);
+      const end = Math.ceil((el.scrollTop + el.clientHeight) / rowHeight) + OVERSCAN;
+      setRange((r) => (r.start === start && r.end === end ? r : { start, end }));
+    };
+    measure();
+    el.addEventListener("scroll", measure, { passive: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(el);
+    return () => { el.removeEventListener("scroll", measure); observer?.disconnect(); };
+  }, [count, rowHeight]);
+  const start = Math.min(range.start, Math.max(0, count - 1)), end = Math.min(count, range.end);
+  return { ref, start, end, before: start * rowHeight, after: Math.max(0, count - end) * rowHeight };
+}
 
 export default function Contacts({ routeId }: { routeId?: string; agents?: AgentSummary[] }) {
-  const convs = useMergedConvs().convs;
-  const allAgents = useAllAgents();
+  useWorkspaceRevision();
+  const { scoped: convs, scope, device: scopeDevice, error } = useMergedConvs();
+  const agents = useScopedAgents();
+  const fields = useScopeFields();
   const routeDevice = useDeviceKey();
   const connections = useConnections();
-  const enabled = connections.filter((c) => c.enabled);
-  const canCreate = enabled.some((c) => c.canOperate);
-  const multi = enabled.length > 1 || routeDevice !== "local";
+  const conns = useMemo(() => connections.filter((c) => c.enabled && (scope === "all" || c.key === scope)), [connections, scope]);
+  const boards = useBoards(conns);
+  const canCreate = createTargetState(connections, scope, routeDevice).canCreate;
+  const canEditFields = !!connections.find((c) => c.key === scopeDevice)?.canOperate;
+  const fieldByName = useMemo(() => new Map(fields.map((f) => [f.name, f])), [fields]);
+  const multi = conns.length > 1;
   const [q, setQ] = useState("");
-  const [stage, setStage] = useState("");
-  const [device, setDevice] = useState<DeviceKey | "all">("all");
+  const keyword = useDeferredValue(q.trim().toLowerCase());
+  const [chosen, setFilters] = useState<FieldFilters>({});
+  const [filterOpen, setFilterOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const docked = useMedia("(min-width: 768px)");
+  const wide = useMedia("(min-width: 1280px)");
 
-  const agentsByDevice = useMemo(() => {
-    const m = new Map<DeviceKey, ScopedAgent[]>();
-    for (const a of allAgents) m.set(a.device, [...(m.get(a.device) ?? []), a]);
-    return m;
-  }, [allAgents]);
-  const showAgent = allAgents.length > 0;
-  // 设备与关键词先过滤，阶段标签的数量基于这一层
-  const scoped = useMemo(() => {
-    const kw = q.trim();
-    return (convs ?? []).filter((c) => (device === "all" || c.device === device) && (!kw || `${c.name} ${c.contact_id}`.includes(kw)));
-  }, [convs, q, device]);
-  const stages = useMemo(() => {
+  const stage = stageField(fields);
+  // 换范围或停用字段后，已不存在的条件不再生效
+  const filters = useMemo(() => {
+    const names = new Set(fields.filter(canFilter).map((f) => f.name));
+    return Object.fromEntries(Object.entries(chosen).filter(([key]) => key.startsWith("@") || (key === "stage" ? !!stage : names.has(key))));
+  }, [chosen, fields, stage]);
+  const columns = useMemo(() => fields.filter((f) => f.in_table && !["id", "name", "channel"].includes(f.name)), [fields]);
+
+  const rows = useMemo(() => {
+    const byDevice = new Map(conns.map((c) => [c.key, {
+      metas: boards.slots[c.identityKey]?.metas,
+      agents: agents.filter((a) => a.device === c.key),
+    }]));
+    return (convs ?? []).map((c): Row => {
+      const d = byDevice.get(c.device);
+      return { c, meta: d?.metas?.get(c.contact_id) ?? NO_META, status: situation(c), owner: resolveAgent(d?.agents, c.agent_id) as ScopedAgent | undefined };
+    });
+  }, [convs, conns, boards.slots, agents]);
+  // 搜索文本按档案对象缓存；停用字段的值不参与搜索
+  const searchText = useMemo(() => {
+    const cache = new WeakMap<Meta, string>();
+    const specs = new Map(connections.map((c) => [c.key, c.workspace.state.schema.data?.effective_fields ?? []]));
+    return ({ c, meta }: Row) => {
+      let text = meta === NO_META ? "" : cache.get(meta);
+      if (text === undefined) {
+        text = (specs.get(c.device) ?? []).map((f) => formatValue(f, meta[f.name])).join("\n").toLowerCase();
+        cache.set(meta, text);
+      }
+      return `${c.name}\n${c.contact_id}\n${c.stage}\n`.toLowerCase() + text;
+    };
+  }, [connections, fields]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 阶段标签的数量按其余条件统计
+  const { base, shown } = useMemo(() => {
+    const { stage: stages, ...rest } = filters;
+    const base = rows.filter((r) => matchesFilters(rest, (key) => rowValues(r, key, fieldByName, conns)) && (!keyword || searchText(r).includes(keyword)));
+    return { base, shown: stages ? base.filter((r) => matchesFilters({ stage: stages }, (key) => rowValues(r, key, fieldByName, conns))) : base };
+  }, [rows, filters, keyword, searchText, fieldByName, conns]);
+  const stageTabs = useMemo(() => {
+    if (!stage) return [];
     const n = new Map<string, number>();
-    for (const c of scoped) if (c.stage) n.set(c.stage, (n.get(c.stage) ?? 0) + 1);
-    if (stage && !n.has(stage)) n.set(stage, 0);
-    return [...n].sort((a, b) => stageRank(a[0]) - stageRank(b[0]));
-  }, [scoped, stage]);
-  const shown = useMemo(() => (stage ? scoped.filter((c) => c.stage === stage) : scoped), [scoped, stage]);
-  const detailKey = routeId ? refKey(makeRef(routeDevice, routeId)) : "";
+    for (const r of base) for (const v of rowValues(r, "stage", fieldByName, conns)) n.set(v, (n.get(v) ?? 0) + 1);
+    return stageOrder(stage, n.keys()).map((s) => [s, n.get(s) ?? 0] as const);
+  }, [base, stage, fieldByName, conns]);
+  const picked = filters.stage ?? [];
+  const pickStage = (s: string) => setFilters(({ stage: _, ...rest }) => (s ? { ...rest, stage: [s] } : rest));
 
-  const rows = shown.map((c) => ({
-    c,
-    selected: routeId === c.contact_id && routeDevice === c.device,
-    link: href("contacts", c.contact_id, c.device),
-    status: convStatus(c.status, c.open_handoff),
-    owner: resolveAgent(agentsByDevice.get(c.device), c.agent_id),
-  }));
+  const hasConditions = Object.keys(filters).length > 0;
+  const groups = useMemo(
+    () => (filterOpen || hasConditions ? filterGroups(rows, fields, agents, multi, fieldByName, conns) : []),
+    [filterOpen, hasConditions, rows, fields, agents, multi, fieldByName, conns],
+  );
+  // 阶段标签已表达单个阶段，不再重复成条件
+  const conditions = groups.filter((g) => filters[g.key] && !(g.key === "stage" && picked.length === 1 && picked[0] !== UNFILLED));
+  const failed = conns.filter((c) => boards.slots[c.identityKey]?.error);
+  const reachable = conns.some((c) => c.status.phase === "online" || c.status.phase === "connecting");
+  const list = useVisibleRows(shown.length, docked ? ROW_H : CARD_H);
+  const visible = shown.slice(list.start, list.end);
+  const isSelected = (c: ScopedConversation) => routeId === c.contact_id && routeDevice === c.device;
+  const clearAll = () => { setFilters({}); setQ(""); };
+  const routeConn = useDeviceConn(routeDevice);
+  const detail = routeId && <ContactDetail key={`${routeConn?.identityKey ?? routeDevice}:${routeId}`} id={routeId} device={routeDevice}
+    onLoad={(contact) => { if (routeConn) boards.update(routeConn.identityKey, contact); }} onClose={docked ? () => go("contacts") : undefined} />;
 
   return (
     <div className="flex h-full min-h-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
-        <header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-2 border-b border-line px-4 py-2.5 sm:min-h-[52px] sm:flex-nowrap sm:px-5 sm:py-0">
-          <h1 className="text-[15px] font-semibold">骑手档案</h1>
-          <span className="text-[13px] tabular-nums text-faint">{convs?.length ?? 0} 人</span>
+        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 md:min-h-[52px] md:flex-nowrap md:px-5 md:py-0">
+          <h1 className="shrink-0 text-[15px] font-semibold">客户档案</h1>
+          <span className="shrink-0 text-[13px] tabular-nums text-faint">{shown.length === rows.length ? rows.length : `${shown.length} / ${rows.length}`}</span>
           <span className="flex-1" />
-          {multi && <select className="input h-8 w-auto" value={device} onChange={(e) => setDevice(e.target.value)} aria-label="设备">
-            <option value="all">全部设备</option>
-            {enabled.map((c) => <option key={c.key} value={c.key}>{c.name}</option>)}
-          </select>}
-          <label className="relative order-last block w-full sm:order-none sm:w-64">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
-            <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索姓名、编号" aria-label="搜索骑手" name="rider-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} />
+          <label className="relative order-last block w-full md:order-none md:w-56">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" aria-hidden />
+            <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索" aria-label="搜索客户" name="contact-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} />
           </label>
-          {canCreate && <button className="btn-outline h-8 shrink-0" onClick={() => setCreating(true)}>
+          <button type="button" className={cx("btn-ghost h-8 shrink-0", hasConditions && "text-primary")} aria-haspopup="dialog" onClick={() => setFilterOpen(true)}>
+            <ListFilter className="h-4 w-4" aria-hidden />筛选
+          </button>
+          {canEditFields && <a className="btn-ghost h-8 shrink-0" href={href("fields")}><TableProperties className="h-4 w-4" aria-hidden />字段</a>}
+          {canCreate && <button type="button" className="btn-outline h-8 shrink-0" onClick={() => setCreating(true)}>
             <Plus className="h-4 w-4" aria-hidden />新建
           </button>}
         </header>
-        {stages.length > 0 && <div role="group" aria-label="招聘阶段"
-          className="flex shrink-0 gap-0.5 overflow-x-auto border-b border-line px-3 py-2 sm:px-4">
-          {[["", "全部", scoped.length] as const, ...stages.map(([s, n]) => [s, s, n] as const)].map(([key, label, n]) => (
-            <button key={key || "all"} type="button" aria-pressed={stage === key} onClick={() => setStage(key)}
+        {stageTabs.length > 0 && <div role="group" aria-label={stage!.label}
+          className="flex shrink-0 gap-0.5 overflow-x-auto border-b border-line px-3 py-2 [scrollbar-width:none] md:px-4 [&::-webkit-scrollbar]:hidden">
+          {[["", base.length] as const, ...stageTabs].map(([key, n]) => (
+            <button key={key || "all"} type="button" aria-pressed={key ? picked.length === 1 && picked[0] === key : !picked.length} onClick={() => pickStage(key)}
               className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg aria-pressed:bg-select aria-pressed:font-medium aria-pressed:text-fg [@media(pointer:coarse)]:min-h-11">
-              {label}
+              {key || "全部"}
               {n > 0 && <span className="text-[12px] font-normal tabular-nums text-faint">{n}</span>}
             </button>
           ))}
         </div>}
-        <div className="min-h-0 flex-1 overflow-y-auto [container-type:inline-size]">
+        {conditions.length > 0 && <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-4 py-2 md:px-5">
+          {conditions.map((g) => {
+            const text = filters[g.key].map(g.text).join("、");
+            return <button key={g.key} type="button" aria-label={`清除条件 ${g.label}：${text}`} onClick={() => setFilters(({ [g.key]: _, ...rest }) => rest)}
+              className="user-chip max-w-full rounded-md pl-2.5 pr-1.5 [@media(pointer:coarse)]:min-h-11">
+              <span className="min-w-0 truncate"><span className="text-faint">{g.label}</span> {text}</span><X className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+            </button>;
+          })}
+        </div>}
+        {failed.map((c) => <p key={c.key} role="alert" className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-1.5 text-2xs text-danger md:px-5">
+          <span className="min-w-0 truncate">{multi && `${c.name}：`}档案字段加载失败：{boards.slots[c.identityKey].error}</span>
+          <button type="button" className="btn-ghost h-6 px-2 text-2xs" onClick={() => boards.retry(c.identityKey)}>重试</button>
+        </p>)}
+        <div ref={list.ref} className="min-h-0 flex-1 overflow-auto">
           {convs === null ? (
-            <div className="flex h-40 items-center justify-center text-muted">
-              <Spinner />
-            </div>
-          ) : shown.length === 0 ? (
-            <Empty icon={<Users className="h-6 w-6" />} title="没有骑手" />
-          ) : (<>
-            <table className="hidden w-full text-[13px] [@container(min-width:560px)]:table">
-              <thead className="sticky top-0 z-10 bg-panel text-left text-[12px] text-faint">
-                <tr className="h-9 border-b border-line">
-                  <th className="pl-5 pr-2 font-normal">姓名</th>
-                  <th className="px-2 font-normal">阶段</th>
-                  <th className="px-2 font-normal">接待</th>
-                  {showAgent && <th className={cx("px-2 font-normal", COL_AGENT)}>负责员工</th>}
-                  <th className={cx("px-2 font-normal", COL_CHANNEL)}>渠道</th>
-                  <th className="pl-2 pr-5 text-right font-normal">最近</th>
-                </tr>
-              </thead>
+            reachable ? <div className="flex h-40 items-center justify-center text-muted"><Spinner /></div>
+              : <Empty icon={<Users className="h-6 w-6" />} title="设备未连接" />
+          ) : !rows.length ? (
+            error ? <Empty icon={<Users className="h-6 w-6" />} title="客户加载失败">
+              <div className="text-2xs text-faint">{error}</div>
+              <button type="button" className="btn-outline mt-1" onClick={() => conns.forEach((c) => void c.convs.load())}>重试</button>
+            </Empty> : <Empty icon={<Users className="h-6 w-6" />} title="还没有客户">
+              {canCreate && <button type="button" className="btn-outline mt-1" onClick={() => setCreating(true)}>新建客户</button>}
+            </Empty>
+          ) : !shown.length ? (
+            <Empty icon={<Users className="h-6 w-6" />} title="没有符合条件的客户">
+              <button type="button" className="btn-outline mt-1" onClick={clearAll}>清除条件</button>
+            </Empty>
+          ) : docked ? (
+            <table className="db-table" aria-rowcount={shown.length + 1}
+              style={{ minWidth: "100%", width: 200 + 100 + (agents.length ? 136 : 0) + (wide ? 88 : 0) + 104 + columns.reduce((n, f) => n + colWidth(f), 0) }}>
+              <colgroup>
+                <col style={{ width: 200 }} /><col style={{ width: 100 }} />
+                {columns.map((f) => <col key={f.name} style={{ width: colWidth(f) }} />)}
+                {agents.length > 0 && <col style={{ width: 136 }} />}
+                {wide && <col style={{ width: 88 }} />}
+                <col style={{ width: 104 }} />
+              </colgroup>
+              <thead><tr aria-rowindex={1}>
+                <th scope="col" className="sticky left-0 z-20 !pl-5">姓名</th>
+                <th scope="col">状态</th>
+                {columns.map((f) => <th scope="col" key={f.name} className="truncate" title={f.label}>{f.label}</th>)}
+                {agents.length > 0 && <th scope="col">负责员工</th>}
+                {wide && <th scope="col">渠道</th>}
+                <th scope="col">更新时间</th>
+              </tr></thead>
               <tbody>
-                {rows.map(({ c, selected, link, status, owner }) => <tr
-                  key={c.refKey}
-                  className={cx("relative h-[52px] border-b border-line transition-colors", selected ? "bg-select" : "hover:bg-hover")}
-                >
-                  <td className="max-w-0 pl-5 pr-2">
-                    <a href={link} aria-current={selected ? "page" : undefined}
-                      className="inline-flex max-w-full items-center gap-2.5 rounded font-medium outline-none after:absolute after:inset-0 focus-visible:after:rounded-sm focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-primary/60">
-                      <Avatar name={c.name} size={30} />
-                      <span className="min-w-0">
-                        <span className="block truncate">{c.name}</span>
-                        {multi && <DeviceBadge name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} className="font-normal" />}
+                {list.before > 0 && <tr aria-hidden style={{ height: list.before }} />}
+                {visible.map((row, i) => {
+                  const { c, status, owner } = row;
+                  const link = href("contacts", c.contact_id, c.device);
+                  return <tr key={c.refKey} aria-rowindex={list.start + i + 2} onClick={() => { location.hash = link; }}
+                    className={cx(isSelected(c) && "db-tr-on", c.status === "resolved" && "db-tr-done")}>
+                    <td className="sticky left-0 z-10 !pl-5">
+                      <span className="flex items-center gap-2">
+                        <Avatar name={c.name} size={22} />
+                        <a href={link} aria-current={isSelected(c) ? "page" : undefined} onClick={(e) => e.stopPropagation()} className="min-w-0 truncate rounded font-medium">{c.name}</a>
+                        {multi && <DeviceBadge compact name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} />}
                       </span>
-                    </a>
-                  </td>
-                  <td className="px-2">{c.stage && <Pill tone={stageTone(c.stage)}>{c.stage}</Pill>}</td>
-                  <td className="px-2"><Pill tone={status.tone}>{status.label}</Pill></td>
-                  {showAgent && <td className={cx("max-w-0 px-2", COL_AGENT)}>
-                    {owner ? <span className="flex min-w-0 items-center gap-1.5">
-                      <Avatar name={owner.name} image={owner.avatar} size={20} device={c.device} />
-                      <span className="truncate">{owner.name}</span>
-                    </span> : <span className="text-faint">未分配</span>}
-                  </td>}
-                  <td className={cx("px-2", COL_CHANNEL)}><ChannelTag channel={c.channel} /></td>
-                  <td className="whitespace-nowrap pl-2 pr-5 text-right text-[12px] tabular-nums text-faint">{relTime(c.updated_at)}</td>
-                </tr>)}
+                    </td>
+                    <td><Pill tone={status.tone}>{status.label}</Pill></td>
+                    {columns.map((f) => {
+                      const compat = rowFieldCompatible(conns, c.device, f);
+                      const value = compat ? valueOf(row, f.name) : null;
+                      return <td key={f.name} title={!compat || f.type === "bool" ? undefined : formatValue(f, value)}>{compat ? <Cell spec={f} value={value} /> : null}</td>;
+                    })}
+                    {agents.length > 0 && <td>{owner ? <span className="flex min-w-0 items-center gap-1.5">
+                      <Avatar name={owner.name} image={owner.avatar} size={18} device={c.device} /><span className="truncate">{owner.name}</span>
+                    </span> : <span className="text-faint">未分配</span>}</td>}
+                    {wide && <td><ChannelTag channel={c.channel} /></td>}
+                    <td className="tabular-nums text-faint">{relTime(c.updated_at)}</td>
+                  </tr>;
+                })}
+                {list.after > 0 && <tr aria-hidden style={{ height: list.after }} />}
               </tbody>
             </table>
-            <ul className="[@container(min-width:560px)]:hidden">
-              {rows.map(({ c, selected, link, status }) => <li key={c.refKey}>
-                <a href={link} aria-current={selected ? "page" : undefined}
-                  className={cx("flex min-h-16 items-center gap-3 px-4 transition-colors", selected ? "bg-select" : "active:bg-hover")}>
+          ) : (
+            <ul style={{ paddingTop: list.before, paddingBottom: list.after }}>
+              {visible.map(({ c, status }) => <li key={c.refKey}>
+                <a href={href("contacts", c.contact_id, c.device)} aria-current={isSelected(c) ? "page" : undefined}
+                  className="flex h-16 items-center gap-3 px-4 transition-colors active:bg-hover">
                   <Avatar name={c.name} size={40} />
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5 border-b border-line py-3">
+                  <span className="flex h-full min-w-0 flex-1 flex-col justify-center gap-0.5 border-b border-line">
                     <span className="flex items-baseline gap-2">
                       <span className="min-w-0 flex-1 truncate text-[15px] font-medium">{c.name}</span>
                       <span className="shrink-0 text-[12px] tabular-nums text-faint">{relTime(c.updated_at)}</span>
                     </span>
                     <span className="flex min-w-0 items-center gap-1.5 text-[13px] text-muted">
-                      {c.stage && <span className="shrink-0">{c.stage}</span>}
-                      {c.stage && <span aria-hidden className="text-faint">·</span>}
-                      <span className={cx("shrink-0", TONE_TEXT[status.tone])}>{status.label}</span>
+                      {stage && c.stage && <><span className="min-w-0 truncate">{c.stage}</span><span aria-hidden className="text-faint">·</span></>}
+                      <span className={cx("shrink-0", status.tone === "danger" ? "text-danger" : status.tone === "warn" && "text-warn")}>{status.label}</span>
                       {multi && <DeviceBadge name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} className="ml-auto min-w-0" />}
                     </span>
                   </span>
                 </a>
               </li>)}
             </ul>
-          </>)}
+          )}
         </div>
       </div>
-      {routeId && <DeviceContext.Provider value={routeDevice}>
+      {detail && <DeviceContext.Provider value={routeDevice}>
         {docked
-          ? <aside aria-label="骑手档案详情" className="flex min-h-0 w-[min(360px,50%)] shrink-0 flex-col border-l border-line bg-panel">
-              <ContactDetail key={detailKey} id={routeId} device={routeDevice} onClose={() => go("contacts")} />
-            </aside>
-          : <Modal open fullScreen title="骑手档案" onClose={() => go("contacts")}>
-              <ContactDetail key={detailKey} id={routeId} device={routeDevice} />
-            </Modal>}
+          ? <aside aria-label="客户详情" className="flex min-h-0 w-[min(360px,50%)] shrink-0 flex-col border-l border-line bg-panel">{detail}</aside>
+          : <Modal open fullScreen title="客户档案" onClose={() => go("contacts")}>{detail}</Modal>}
       </DeviceContext.Provider>}
+      <Modal open={filterOpen} onClose={() => setFilterOpen(false)} title="筛选" width={520} fullScreen={!docked}>
+        <div className={cx("flex flex-col gap-5", !docked && "min-h-0 flex-1 overflow-y-auto p-4")}>
+          <FilterPanel groups={groups} filters={filters} onToggle={(key, value) => setFilters((f) => toggleFilter(f, key, value))} />
+        </div>
+        <div className={cx("flex items-center justify-end gap-2 pt-4", !docked && "shrink-0 border-t border-line p-4 pb-[max(1rem,env(safe-area-inset-bottom))]")}>
+          <button type="button" className="btn-ghost mr-auto" disabled={!hasConditions} onClick={() => setFilters({})}>清除全部</button>
+          <button type="button" className="btn-primary" onClick={() => setFilterOpen(false)}>显示 {shown.length} 位</button>
+        </div>
+      </Modal>
       {canCreate && <NewContactModal open={creating} onClose={() => setCreating(false)} />}
     </div>
   );
 }
 
-function ContactDetail({ id, device, onClose }: { id: string; device: DeviceKey; onClose?: () => void }) {
+function ContactDetail({ id, device, onLoad, onClose }: { id: string; device: DeviceKey; onLoad: (contact: Contact) => void; onClose?: () => void }) {
   const { contact, setContact, err, reload } = useContact(id, device);
   const { agents } = useDeviceAgents(device);
+  useEffect(() => { if (contact) onLoad(contact); }, [contact]); // eslint-disable-line react-hooks/exhaustive-deps
   if (err) return <div className="p-4 text-2xs text-danger">{err} <button className="btn-outline" onClick={reload}>重试</button></div>;
   return <Profile contact={contact} onChange={setContact} agents={agents} onClose={onClose} />;
 }
@@ -192,7 +435,7 @@ function ServerAddress() {
     setState({ busy: true });
     try {
       const h = await probeHealth(v || envApiBase());
-      setState({ ok: `已连接 · LLM ${h.llm ? "已配置" : "未配置"} · 高德 ${h.amap ? "已配置" : "未配置"}` });
+      setState({ ok: `已连接 · LLM ${h.llm ? "已配置" : "未配置"}` });
     } catch (e) {
       setState({ err: errText(e) });
     }
@@ -311,7 +554,7 @@ export function Settings() {
     ["后端", reachable, reachable ? "已连接" : reachable === false ? "无法连接" : "检测中"],
     ["实时推送", conn === "open", conn === "open" ? "已连接" : conn === "down" ? "已断开，重连中" : "连接中"],
     ["LLM", health?.llm ?? null, health ? (health.llm ? "已配置" : "未配置") : "—"],
-    ["高德地图", health?.amap ?? null, health ? (health.amap ? "已配置" : "未配置") : "—"],
+    ...(health?.amap ? [["高德地图", true, "已配置"] as [string, boolean, string]] : []),
   ];
   return (
     <div className="h-full overflow-y-auto bg-panel">
@@ -319,14 +562,7 @@ export function Settings() {
         <header className="page-heading mb-0"><h1>通用</h1></header>
         <ServerAddress />
         <AppearanceSettings />
-        <section className="md:hidden">
-          <h2>开发进度</h2>
-          <a href={href("progress")} className="row-link -mt-1 text-[13px]">
-            <ProgressMark />
-            <span className="flex-1">更新记录与开发预告</span>
-            <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
-          </a>
-        </section>
+        {ProgressSettingsSection && <Suspense fallback={null}><ProgressSettingsSection /></Suspense>}
         <section>
           <h2>健康状态</h2>
           <dl className="divide-y divide-line">

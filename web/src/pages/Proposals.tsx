@@ -31,7 +31,7 @@ const PROPOSAL_STATUS: Record<ProposalStatus, { label: string; pill: string }> =
 };
 const ITEM_STATUS: Record<string, string> = { unattributable: "无法归因", covered: "已覆盖", clue: "线索", expired: "已忽略", pending: "待整理", leased: "整理中" };
 const REASON: Record<string, string> = {
-  style_nuance: "语感微调", insufficient_evidence: "证据不足", one_off_fact: "一次性事实", client_state: "骑手个人情况", contradictory: "前后矛盾", other: "其他",
+  style_nuance: "语感微调", insufficient_evidence: "证据不足", one_off_fact: "一次性事实", client_state: "客户个人情况", contradictory: "前后矛盾", other: "其他",
 };
 const EVIDENCE_FROM = { rejected: "原回复", chosen: "改写", comment: "批注" } as const;
 const SOURCE_BADGE: Record<string, { label: string; pill: string }> = {
@@ -139,7 +139,7 @@ export function ProposalSections({ personaId, version, onTextChanged }: { person
 function RunSummary({ runs, run, onPick, open, onToggle }: { runs: ProposalRun[]; run: ProposalRun; onPick: (id: number) => void; open: boolean; onToggle: () => void }) {
   const st = RUN_STATUS[run.status] ?? { label: run.status, pill: "pill-gray" };
   const c = run.counts;
-  const full = `标注 ${c.total} · 归因 ${c.attributed} · 无法归因 ${c.unattributable} · 已覆盖 ${c.covered} · 线索 ${c.clues} · 已忽略 ${c.expired} · 提议 ${c.proposals} · 老板告警 ${c.boss_alerts}`;
+  const full = `标注 ${c.total} · 归因 ${c.attributed} · 无法归因 ${c.unattributable} · 已覆盖 ${c.covered} · 线索 ${c.clues} · 已忽略 ${c.expired} · 提议 ${c.proposals} · 数据告警 ${c.boss_alerts}`;
   return <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
     {runs.length > 1
       ? <select className="input h-8 w-auto py-0" aria-label="整理记录" value={run.id} onChange={(e) => onPick(Number(e.target.value))}>
@@ -368,7 +368,7 @@ function ProposalCard({ p, ...rowProps }: { p: Proposal } & RowProps) {
     <div className="flex flex-wrap items-center gap-1.5">
       {targetPill(p.target, dataIssue)}
       {p.sensitive && <span className="pill pill-red" title="涉及金额，需逐条确认">敏感</span>}
-      {!!p.payload?.previously_rejected && <span className="pill pill-warn" title="之前被拒绝或撤回过，又有新骑手出现同样的情况">曾被拒绝</span>}
+      {!!p.payload?.previously_rejected && <span className="pill pill-warn" title="之前被拒绝或撤回过，又有新客户出现同样的情况">曾被拒绝</span>}
       <span className={cx("pill", st.pill)}>{st.label}</span>
       {p.target_ref && <span className="min-w-0 truncate font-mono text-2xs text-faint" title={p.target_ref}>{p.target_ref}</span>}
       <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(p.created_at)}</span>
@@ -423,7 +423,7 @@ function ExampleView({ p }: { p: Proposal }) {
   const example = p.payload.example as { source?: string; messages?: { role: string; content: string }[] } | undefined;
   const question = [...(example?.messages ?? [])].reverse().find((m) => m.role === "user")?.content;
   return <>
-    {question && <p className="text-[13px] text-muted">骑手：{showText(question)}</p>}
+    {question && <p className="text-[13px] text-muted">客户：{showText(question)}</p>}
     {(situation || action) && <div className="flex flex-wrap items-center gap-1.5 text-[13px]">
       {situation && <span className="pill pill-gray">意图 · {situation}</span>}
       {action && <span className="pill pill-gray">回应 · {action}</span>}

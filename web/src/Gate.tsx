@@ -1,0 +1,760 @@
+// 认证门：在挂载工作台之前决议登录 / 入组 / 配对状态。未通过时只渲染独立页壳，
+// 不挂侧栏、底部导航、快速跳转与 Service Worker；工作台（App）在 ready 后才懒加载。
+import { Mail } from "lucide-react";
+import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  approveDeviceCode, consumePairingHash, DeviceError, envInfo, getAccountState, isControlOnly, isMock, loadProviders, localBase, logout,
+  lookupDeviceCode, normalizeUserCode, parsePairing, refreshDirectory, retryDevice, sendEmailOtp, startDevices, startOAuthLogin, useAccount,
+  useConn, verifyEmailOtp, type DevicePhase, type EnvInfo, type SessionStatus,
+} from "./core";
+import type { DeviceCodeLookup, ProviderId } from "./core/cp-types";
+import { cx, Spinner, toast, Toaster } from "./ui";
+import EnrollWait, { accountError, browserLabel, retryEnroll, useEnrollDriver, useEnrollState, type EnrollPhase } from "./components/EnrollWait";
+
+export const PRODUCT_NAME = "ServiceAgent";
+export const CONTROL_ORIGIN = "https://serviceagent.bbfss.net";
+
+const loadApp = () => import("./App");
+const App = lazy(loadApp);
+const VpsBind = lazy(() => import("./pages/Environments").then((m) => ({ default: m.VpsBind })));
+const PendingRows = lazy(() => import("./pages/Environments").then((m) => ({ default: m.PendingRows })));
+
+// ---------------------------------------------------------------- 存储键
+
+const HINT_KEY = "pca.signed_in_hint"; // localStorage，仅布尔
+const RETURN_KEY = "pca.return_to"; // sessionStorage：发起 OAuth 前的 hash
+const USER_CODE_KEY = "pca.device_user_code"; // sessionStorage：?user_code= 意图
+const AUTH_ERROR_KEY = "pca.auth_error"; // sessionStorage：OAuth 回跳错误码
+
+function store(kind: "local" | "session") {
+  try {
+    return kind === "local" ? localStorage : sessionStorage;
+  } catch {
+    return null; // 隐私模式
+  }
+}
+const readKey = (kind: "local" | "session", key: string) => {
+  try { return store(kind)?.getItem(key) ?? null; } catch { return null; }
+};
+const writeKey = (kind: "local" | "session", key: string, value: string | null) => {
+  try {
+    if (value === null) store(kind)?.removeItem(key);
+    else store(kind)?.setItem(key, value);
+  } catch {
+    /* 隐私模式 */
+  }
+};
+
+// ---------------------------------------------------------------- 运行模式
+
+export type Mode = "hosted" | "local" | "lan";
+export interface ModeEnv {
+  hostedBuild: boolean;
+  controlOnlyParam: boolean;
+  origin: string;
+  protocol: string;
+  hostname: string;
+  desktop: boolean;
+}
+const isLoopbackName = (host: string) => {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h.endsWith(".localhost") || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h);
+};
+/** 启动时同步判定，之后不变 */
+export function detectMode(env: ModeEnv): Mode {
+  if (env.hostedBuild || env.controlOnlyParam || env.origin === CONTROL_ORIGIN) return "hosted";
+  if (env.desktop || env.origin === "null" || !/^https?:$/.test(env.protocol) || isLoopbackName(env.hostname)) return "local";
+  return "lan";
+}
+
+// ---------------------------------------------------------------- 状态决议
+
+export type GateState =
+  | { s: "checking" }
+  | { s: "unreachable"; target: "cp" | "device"; name?: string }
+  | { s: "signed-out"; authError?: string }
+  | { s: "joining" }
+  | { s: "waiting" }
+  | { s: "approve-device"; userCode: string }
+  | { s: "empty" }
+  | { s: "pair"; reason: "new" | "revoked"; name?: string; error?: string }
+  | { s: "ready" };
+
+export interface GateInput {
+  mode: Mode;
+  session: SessionStatus;
+  signedIn: boolean;
+  /** 上次在本浏览器登录过：校验期间显示启动页而不是登录页 */
+  signedInHint: boolean;
+  enrollPhase: EnrollPhase;
+  deviceCount: number;
+  userCode?: string | null;
+  authError?: string | null;
+  host: {
+    phase: DevicePhase;
+    everOnline: boolean;
+    hasToken: boolean;
+    timedOut: boolean;
+    name?: string | null;
+    access?: EnvInfo["access"];
+    /** 局域网未带令牌时对 env/info 的探测 */
+    probe?: "pending" | "ok" | "error";
+  };
+  pairError?: string | null;
+}
+
+function deviceGate(i: GateInput): GateState {
+  const { phase, everOnline, timedOut } = i.host;
+  const name = i.host.name || undefined;
+  if (everOnline || phase === "online" || phase === "mismatch" || (i.mode === "local" && phase === "unauthorized")) return { s: "ready" };
+  if (timedOut) return { s: "unreachable", target: "device", name };
+  return { s: "checking" };
+}
+
+/** 纯函数：模式 + 账号 / 入组 / 本机连接 → 当前门状态 */
+export function deriveGate(i: GateInput): GateState {
+  if (i.mode === "hosted") {
+    if (i.signedIn) {
+      // 已登录即可批准无界面服务器登录，不要求本浏览器已入组
+      if (i.userCode) return { s: "approve-device", userCode: i.userCode };
+      if (i.enrollPhase === "loading" || i.enrollPhase === "bootstrapping") return { s: "joining" };
+      if (i.enrollPhase === "waiting") return { s: "waiting" };
+      if (i.deviceCount === 0) return { s: "empty" };
+      return { s: "ready" };
+    }
+    const authError = i.authError || undefined;
+    if (i.session === "unauthorized") return { s: "signed-out", authError };
+    if (i.session === "error") return { s: "unreachable", target: "cp" };
+    return i.signedInHint && !authError ? { s: "checking" } : { s: "signed-out", authError };
+  }
+  if (i.mode === "local") return deviceGate(i);
+  const name = i.host.name || undefined;
+  if (!i.host.hasToken) {
+    if (i.host.access === "open") return deviceGate(i);
+    if (i.host.probe === "error") return { s: "unreachable", target: "device", name };
+    if (i.host.probe === "pending") return { s: "checking" };
+    return { s: "pair", reason: "new", name, error: i.pairError || undefined };
+  }
+  if (i.host.phase === "unauthorized") return { s: "pair", reason: "revoked", name, error: i.pairError || undefined };
+  return deviceGate(i);
+}
+
+const TITLES: Record<GateState["s"], string> = {
+  checking: PRODUCT_NAME, joining: PRODUCT_NAME, ready: PRODUCT_NAME, unreachable: PRODUCT_NAME,
+  "signed-out": `登录 · ${PRODUCT_NAME}`, waiting: `等待批准 · ${PRODUCT_NAME}`, "approve-device": `批准服务器 · ${PRODUCT_NAME}`,
+  empty: `连接设备 · ${PRODUCT_NAME}`, pair: `配对 · ${PRODUCT_NAME}`,
+};
+
+// ---------------------------------------------------------------- 页壳
+
+/** 与 index.html 的启动提示同结构同样式，React 接管时不跳变 */
+export function BootSplash({ text = "加载中…" }: { text?: string }) {
+  return (
+    <div id="boot" role="status" style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 10, font: "13px/1 system-ui,sans-serif", opacity: 0.6 }}>
+      <span style={{ width: 14, height: 14, borderRadius: "50%", border: "2px solid currentColor", borderTopColor: "transparent", animation: "boot-spin .7s linear infinite" }} />
+      <span>{text}</span>
+    </div>
+  );
+}
+
+function Standalone({ title, children, footer, aside }: { title: string; children: ReactNode; footer?: ReactNode; aside?: ReactNode }) {
+  return (
+    <div className="flex h-full overflow-y-auto bg-app px-0 py-0 min-[480px]:px-4 min-[480px]:py-10">
+      <main className="m-auto flex min-h-full w-full flex-col bg-panel px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))] min-[480px]:min-h-0 min-[480px]:max-w-[400px] min-[480px]:rounded-xl min-[480px]:border min-[480px]:border-line/60 min-[480px]:p-6 min-[480px]:shadow-[0_1px_2px_rgb(0_0_0/0.04)]">
+        <header className="flex items-center gap-2">
+          <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-fg text-[12px] font-semibold text-panel" aria-hidden>C</span>
+          <span className="text-[13px] font-semibold text-fg">{PRODUCT_NAME}</span>
+          {aside && <span className="ml-auto min-w-0 truncate text-2xs text-muted">{aside}</span>}
+        </header>
+        <h1 className="mt-6 text-lg font-semibold text-fg">{title}</h1>
+        <div className="mt-5 flex flex-col gap-4">{children}</div>
+        {footer && <div className="mt-5 flex items-center justify-between gap-3 border-t border-line/50 pt-3">{footer}</div>}
+      </main>
+    </div>
+  );
+}
+
+/** 退出：清除提示位与意图；云端网页整页重载，清空模块级状态、隧道与草稿 */
+export async function signOut() {
+  await logout();
+  writeKey("local", HINT_KEY, null);
+  writeKey("session", RETURN_KEY, null);
+  writeKey("session", USER_CODE_KEY, null);
+  if (isControlOnly()) location.replace(location.pathname + location.search);
+}
+
+function SignOutButton() {
+  return <button type="button" className="text-action" onClick={() => void signOut().catch((e) => toast(accountError(e), "error"))}>退出登录</button>;
+}
+
+// ---------------------------------------------------------------- 登录（账号页也复用）
+
+type OAuthId = Exclude<ProviderId, "email">;
+const OAUTH_ORDER: OAuthId[] = ["wechat", "qq", "google"];
+
+function WeChatMark() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden className="h-[18px] w-[18px]">
+      <path fill="#07C160" d="M9 3C4.6 3 1 6 1 9.7c0 2.1 1.1 4 2.9 5.2l-.7 2.6 3-1.5c.9.3 1.9.4 2.8.4h.4a5.6 5.6 0 0 1-.2-1.5c0-3.6 3.4-6.4 7.6-6.4h.5C16.6 5.4 13.2 3 9 3z" />
+      <path fill="#07C160" d="M23 14.8c0-3.1-3-5.6-6.6-5.6s-6.6 2.5-6.6 5.6 3 5.6 6.6 5.6c.8 0 1.5-.1 2.2-.3l2.4 1.3-.6-2.1c1.6-1 2.6-2.6 2.6-4.5z" />
+      <circle cx="6.2" cy="8.2" r="1" fill="#fff" /><circle cx="11.6" cy="8.2" r="1" fill="#fff" />
+      <circle cx="14.2" cy="13.6" r=".85" fill="#fff" /><circle cx="18.6" cy="13.6" r=".85" fill="#fff" />
+    </svg>
+  );
+}
+function QQMark() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden className="h-[18px] w-[18px]">
+      <path fill="#12B7F5" d="M12 2C8.7 2 6.4 4.6 6.4 8.1c0 .5 0 1 .1 1.4-.9 1.2-2.3 3.4-2.3 5.4 0 1.2.4 1.6.8 1.6.4 0 .9-.6 1.3-1.3.3 1 .9 1.9 1.7 2.6-1 .4-1.8 1-1.8 1.7 0 1 1.9 1.5 4 1.5 1.2 0 2.3-.2 3-.5h1.6c.7.3 1.8.5 3 .5 2.1 0 4-.5 4-1.5 0-.7-.8-1.3-1.8-1.7.8-.7 1.4-1.6 1.7-2.6.4.7.9 1.3 1.3 1.3.4 0 .8-.4.8-1.6 0-2-1.4-4.2-2.3-5.4.1-.4.1-.9.1-1.4C17.6 4.6 15.3 2 12 2z" />
+    </svg>
+  );
+}
+function GoogleMark() {
+  return (
+    <svg viewBox="0 0 48 48" aria-hidden className="h-[18px] w-[18px]">
+      <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+      <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+      <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+      <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+    </svg>
+  );
+}
+export const PROVIDER: Record<ProviderId, { name: string; icon: () => ReactNode }> = {
+  wechat: { name: "微信", icon: WeChatMark },
+  qq: { name: "QQ", icon: QQMark },
+  google: { name: "Google", icon: GoogleMark },
+  email: { name: "邮箱", icon: () => <Mail className="h-[18px] w-[18px] text-muted" aria-hidden /> },
+};
+
+/** OAuth 回调带回的错误（auth_error=…），由 main.tsx 暂存，只显示一次 */
+export function takeAuthError() {
+  const v = readKey("session", AUTH_ERROR_KEY);
+  writeKey("session", AUTH_ERROR_KEY, null);
+  return v ? accountError(Error(v)) : "";
+}
+
+export function useProviders() {
+  const { providers } = useAccount();
+  const [state, setState] = useState<"loading" | "ready" | "error">(providers.length ? "ready" : "loading");
+  const load = () => {
+    setState((s) => (s === "ready" ? s : "loading"));
+    loadProviders().then(() => setState("ready"), () => setState("error"));
+  };
+  useEffect(load, []);
+  const enabled = providers.filter((p) => p.enabled).map((p) => p.id);
+  return { state, reload: load, oauth: OAUTH_ORDER.filter((id) => enabled.includes(id)), email: enabled.includes("email") };
+}
+
+const OTP_LEN = 8;
+export function EmailOtp({ intent, onDone }: { intent: "login" | "link"; onDone?: () => void }) {
+  const [email, setEmail] = useState("");
+  const [challenge, setChallenge] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!cooldown) return;
+    const t = setTimeout(() => setCooldown((c) => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [cooldown]);
+  const send = async () => {
+    const addr = email.trim();
+    const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr);
+    const validAlias = intent === "login" && /^[a-z0-9._-]{2,64}$/i.test(addr);
+    if (!validEmail && !validAlias) return setError("请输入有效的邮箱地址");
+    setBusy(true);
+    setError("");
+    try {
+      const r = await sendEmailOtp(addr, intent);
+      if (r.direct_login) {
+        onDone?.();
+        return;
+      }
+      setChallenge(r.challenge_id ?? null);
+      setCode("");
+      setCooldown(r.cooldown ?? 60);
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const verify = async (value = code) => {
+    if (!challenge) return;
+    if (!new RegExp(`^\\d{${OTP_LEN}}$`).test(value)) return setError(`请输入 ${OTP_LEN} 位数字验证码`);
+    setBusy(true);
+    setError("");
+    try {
+      await verifyEmailOtp(email.trim(), challenge, value);
+      onDone?.();
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!challenge) {
+    return (
+      <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); void send(); }}>
+        <label className="sr-only" htmlFor={`otp-email-${intent}`}>邮箱</label>
+        <input id={`otp-email-${intent}`} className="input h-10" type="text" inputMode="email" autoComplete="username email" placeholder="邮箱"
+          value={email} onChange={(e) => setEmail(e.target.value)} />
+        {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+        <button type="submit" className="btn-primary h-10" disabled={busy || !email.trim()}>{busy ? <Spinner /> : "发送验证码"}</button>
+      </form>
+    );
+  }
+  return (
+    <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); void verify(); }}>
+      <p className="text-2xs text-muted">
+        验证码已发送至 <span className="font-medium text-fg">{email.trim()}</span>
+        <button type="button" className="ml-1 text-primary hover:underline" onClick={() => { setChallenge(null); setError(""); }}>更换</button>
+      </p>
+      <label className="sr-only" htmlFor={`otp-code-${intent}`}>{OTP_LEN} 位验证码</label>
+      <input id={`otp-code-${intent}`} className="input h-10 text-center font-mono text-lg tracking-[0.3em]" autoFocus inputMode="numeric" autoComplete="one-time-code"
+        maxLength={OTP_LEN} placeholder={"0".repeat(OTP_LEN)} value={code}
+        onChange={(e) => {
+          const v = e.target.value.replace(/\D/g, "").slice(0, OTP_LEN);
+          setCode(v);
+          if (v.length === OTP_LEN && !busy) void verify(v);
+        }} />
+      {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+      <button type="submit" className="btn-primary h-10" disabled={busy || code.length !== OTP_LEN}>{busy ? <Spinner /> : intent === "link" ? "绑定" : "登录"}</button>
+      <button type="button" className="text-action self-center" disabled={busy || cooldown > 0} onClick={() => void send()}>
+        {cooldown > 0 ? `重新发送（${cooldown}s）` : "重新发送"}
+      </button>
+    </form>
+  );
+}
+
+export function OAuthButtons({ ids, intent }: { ids: OAuthId[]; intent: "login" | "link" }) {
+  const [busy, setBusy] = useState<OAuthId | null>(null);
+  const go = async (id: OAuthId) => {
+    setBusy(id);
+    // 云端网页跨域往返后回到 #/account：记下原地址，登录后还原
+    if (isControlOnly()) writeKey("session", RETURN_KEY, location.hash);
+    try {
+      await startOAuthLogin(id, intent);
+    } catch (e) {
+      toast(accountError(e), "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div className={cx("grid gap-1.5", ids.length >= 3 ? "grid-cols-3" : ids.length === 2 ? "grid-cols-2" : "grid-cols-1")}>
+      {ids.map((id) => {
+        const Icon = PROVIDER[id].icon;
+        return (
+          <button key={id} type="button" className="btn-outline h-10 min-w-0 justify-center gap-1.5 px-1.5" disabled={!!busy} onClick={() => void go(id)}>
+            {busy === id ? <Spinner /> : <Icon />}<span className="truncate">{PROVIDER[id].name}{intent === "login" ? " 登录" : ""}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** 登录方式列表 + 邮箱验证码；外层卡片由调用方提供 */
+export function LoginForm({ authError }: { authError?: string }) {
+  const p = useProviders();
+  const [error] = useState(() => takeAuthError() || (authError ? accountError(Error(authError)) : ""));
+  const none = p.state === "ready" && !p.oauth.length && !p.email;
+  return (
+    <>
+      {p.state === "loading" && !p.oauth.length && !p.email && <div className="flex justify-center py-6 text-muted"><Spinner /></div>}
+      {(p.state === "error" || none) && (
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2.5">
+          <p className="text-2xs text-muted">{none ? "登录暂未开放" : "无法连接登录服务"}</p>
+          <button type="button" className="text-action" onClick={p.reload}>重试</button>
+        </div>
+      )}
+      {p.oauth.length > 0 && <OAuthButtons ids={p.oauth} intent="login" />}
+      {p.oauth.length > 0 && p.email && (
+        <div className="flex items-center gap-3 text-2xs text-faint"><span className="h-px flex-1 bg-line" />或<span className="h-px flex-1 bg-line" /></div>
+      )}
+      {p.email && <EmailOtp intent="login" />}
+      {import.meta.env.DEV && isMock() && p.email && <p className="text-center text-2xs text-faint">演示验证码 12345678</p>}
+      {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+    </>
+  );
+}
+
+// ---------------------------------------------------------------- 各状态页
+
+const fmtCode = (c: string) => (c.length === 8 ? `${c.slice(0, 4)}-${c.slice(4)}` : c);
+const PLATFORM_TEXT: Record<string, string> = { mac: "Mac", windows: "Windows", linux: "Linux", ios: "iPhone", android: "Android", web: "网页" };
+const fmtTime = (t: number) => new Date(t < 1e12 ? t * 1000 : t).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const httpStatus = (e: unknown) => (e as { status?: number } | null)?.status;
+export const isExpiredDeviceCodeError = (e: unknown) =>
+  httpStatus(e) === 404 || /INVALID_CODE|expired_token/i.test(String((e as Error | null)?.message ?? e ?? ""));
+
+function ApproveDevice({ userCode, onDone }: { userCode: string; onDone: () => void }) {
+  const [info, setInfo] = useState<DeviceCodeLookup | null>(null);
+  const [state, setState] = useState<"loading" | "ready" | "invalid" | "error">("loading");
+  const [busy, setBusy] = useState<"" | "approve" | "deny">("");
+  const [error, setError] = useState("");
+  const [nonce, setNonce] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setState("loading");
+    lookupDeviceCode(userCode).then(
+      (r) => { if (live) { setInfo(r); setState("ready"); } },
+      (e) => { if (live) setState(isExpiredDeviceCodeError(e) ? "invalid" : "error"); },
+    );
+    return () => { live = false; };
+  }, [userCode, nonce]);
+  const decide = async (decision: "approve" | "deny") => {
+    setBusy(decision);
+    setError("");
+    try {
+      await approveDeviceCode(userCode, decision);
+      toast(decision === "approve" ? `已批准 ${info?.device_name ?? "服务器"}` : "已拒绝", "ok");
+      void refreshDirectory().catch(() => {});
+      onDone();
+    } catch (e) {
+      if (isExpiredDeviceCodeError(e)) setState("invalid");
+      else setError(accountError(e));
+    } finally {
+      setBusy("");
+    }
+  };
+  const rows: [string, ReactNode][] = info
+    ? [["名称", info.device_name], ["平台", PLATFORM_TEXT[info.platform] ?? info.platform], ["请求时间", fmtTime(info.created_at)], ["设备码", <span className="font-mono tracking-wider">{fmtCode(info.user_code)}</span>]]
+    : [];
+  return (
+    <>
+      {state === "loading" && <div className="flex justify-center py-6 text-muted" role="status" aria-label="加载中"><Spinner /></div>}
+      {state === "invalid" && (
+        <>
+          <p role="alert" className="text-sm text-danger">设备码无效或已过期</p>
+          <button type="button" className="btn-outline h-10" onClick={onDone}>关闭</button>
+        </>
+      )}
+      {state === "error" && (
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-sunken px-3 py-2.5">
+          <p className="text-2xs text-muted">无法连接账号服务</p>
+          <button type="button" className="text-action" onClick={() => setNonce((n) => n + 1)}>重试</button>
+        </div>
+      )}
+      {state === "ready" && (
+        <>
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-lg bg-sunken px-3 py-2.5 text-sm">
+            {rows.map(([k, v]) => (
+              <div key={k} className="contents">
+                <dt className="text-muted">{k}</dt>
+                <dd className="min-w-0 truncate text-fg">{v}</dd>
+              </div>
+            ))}
+          </dl>
+          {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+          <div className="grid grid-cols-2 gap-2">
+            <button type="button" className="btn-outline h-10 justify-center" disabled={!!busy} onClick={() => void decide("deny")}>{busy === "deny" ? <Spinner /> : "拒绝"}</button>
+            <button type="button" className="btn-primary h-10 justify-center" disabled={!!busy} onClick={() => void decide("approve")}>{busy === "approve" ? <Spinner /> : "批准"}</button>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+function Onboarding() {
+  const st = useEnrollState();
+  const { desktopDownloadUrl } = useAccount();
+  useEffect(() => {
+    if (!desktopDownloadUrl) void loadProviders().catch(() => {});
+  }, []);
+  const spinner = <div className="flex justify-center py-3 text-muted"><Spinner /></div>;
+  return (
+    <>
+      {st.incoming.length > 0 && (
+        <div className="overflow-hidden rounded-xl border border-line/60 [&>*+*]:border-t [&>*+*]:border-line/50">
+          <Suspense fallback={spinner}><PendingRows requests={st.incoming} /></Suspense>
+        </div>
+      )}
+      <section aria-labelledby="onboard-computer" className="flex items-center justify-between gap-4 rounded-xl border border-line/60 px-3 py-3 sm:px-4">
+        <div className="min-w-0">
+          <h2 id="onboard-computer" className="text-sm font-medium text-fg">电脑</h2>
+          <p className="mt-0.5 text-2xs text-muted">安装桌面端并登录同一账号</p>
+        </div>
+        {desktopDownloadUrl && <a className="btn-outline shrink-0" href={desktopDownloadUrl} target="_blank" rel="noopener noreferrer">下载</a>}
+      </section>
+      <section aria-label="服务器" className="overflow-hidden rounded-xl border border-line/60 [&>*+*]:border-t [&>*+*]:border-line/50">
+        <Suspense fallback={spinner}><VpsBind /></Suspense>
+      </section>
+    </>
+  );
+}
+
+const pairCode = (raw: string) => {
+  const text = raw.trim();
+  if (/pair=/i.test(text)) return parsePairing(text)?.code ?? "";
+  return text.replace(/\s+/g, "").toUpperCase();
+};
+
+function LanPair({ revoked, name, initialError }: { revoked: boolean; name?: string; initialError?: string }) {
+  const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(initialError ?? "");
+  const submit = async () => {
+    const code = pairCode(value);
+    if (!code) return setError("请输入配对码");
+    setBusy(true);
+    setError("");
+    try {
+      await consumePairingHash("#pair=" + encodeURIComponent(code), location.origin, browserLabel());
+      // 整页重载：以新凭据重新建立连接
+      location.reload();
+    } catch (e) {
+      setError(e instanceof DeviceError && e.status === 0 ? e.message : "配对码无效或已过期");
+      setBusy(false);
+    }
+  };
+  return (
+    <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+      {revoked && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-2xs text-danger">此浏览器的配对已失效</p>}
+      <p className="text-sm text-muted">在 {name || "该设备"} 上打开 设置 › 环境，生成配对码。</p>
+      <label className="sr-only" htmlFor="lan-pair-code">配对码或链接</label>
+      <input id="lan-pair-code" className="input h-10 font-mono" placeholder="配对码或链接" autoComplete="off" autoCapitalize="characters" spellCheck={false}
+        value={value} onChange={(e) => setValue(e.target.value)} />
+      {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+      <button type="submit" className="btn-primary h-10" disabled={busy || !value.trim()}>{busy ? <Spinner /> : "配对"}</button>
+    </form>
+  );
+}
+
+/** 捕获工作台/引导分块 404（如发布更新期间）或渲染异常，避免白屏；重载保留当前地址与会话 */
+export class GateErrorBoundary extends Component<{ children: ReactNode; onReload?: () => void }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    const reload = this.props.onReload ?? (() => location.reload());
+    return (
+      <Standalone title="加载失败">
+        <p role="alert" className="text-sm text-muted">页面资源可能已更新，请重新加载。</p>
+        <button type="button" className="btn-primary h-10" onClick={reload}>重新加载</button>
+      </Standalone>
+    );
+  }
+}
+
+/** 未通过认证时的界面（不含工作台）；测试也直接渲染它 */
+export function GateScreen({ gate, mode, email, userCode, enrollError, onRetry, onApproved }: {
+  gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; userCode?: string | null;
+  enrollError?: string | null; onRetry?: () => void; onApproved?: () => void;
+}) {
+  const signedIn = mode === "hosted" && gate.s !== "signed-out" && gate.s !== "unreachable";
+  const aside = signedIn ? email ?? undefined : undefined;
+  const footer = signedIn ? <SignOutButton /> : undefined;
+  switch (gate.s) {
+    case "checking":
+      return <BootSplash />;
+    case "joining":
+      if (enrollError) {
+        return (
+          <Standalone title="加入信任组失败" aside={aside} footer={footer}>
+            <p role="alert" className="text-sm text-danger">{enrollError}</p>
+            <button type="button" className="btn-primary h-10" onClick={onRetry}>重试</button>
+          </Standalone>
+        );
+      }
+      return <BootSplash text="正在加入…" />;
+    case "unreachable": {
+      const title = gate.target === "cp" ? "无法连接账号服务" : mode === "lan" ? `无法连接 ${gate.name || "该设备"}` : "本机服务未响应";
+      return (
+        <Standalone title={title}>
+          <button type="button" className="btn-primary h-10" onClick={onRetry}>重试</button>
+        </Standalone>
+      );
+    }
+    case "signed-out":
+      return (
+        <Standalone title="登录">
+          {userCode && <p className="text-2xs text-muted">登录后批准服务器 <span className="font-mono text-fg">{fmtCode(userCode)}</span></p>}
+          <LoginForm authError={gate.authError} />
+        </Standalone>
+      );
+    case "waiting":
+      return <EnrollWait submitError={enrollError} frame={({ title, children }) => <Standalone title={title} aside={aside} footer={footer}>{children}</Standalone>} />;
+    case "approve-device":
+      return (
+        <Standalone title="批准服务器登录" aside={aside} footer={footer}>
+          <ApproveDevice userCode={gate.userCode} onDone={() => onApproved?.()} />
+        </Standalone>
+      );
+    case "empty":
+      return <Standalone title="连接第一台设备" aside={aside} footer={footer}><Onboarding /></Standalone>;
+    case "pair":
+      return (
+        <Standalone title={gate.name ? `连接到 ${gate.name}` : "配对此浏览器"}>
+          <LanPair revoked={gate.reason === "revoked"} name={gate.name} initialError={gate.error} />
+        </Standalone>
+      );
+  }
+}
+
+// ---------------------------------------------------------------- 门
+
+export interface GateIntents {
+  userCode?: string | null;
+  authError?: string | null;
+  pairError?: string | null;
+}
+
+const FORCED: Record<string, GateState> = {
+  checking: { s: "checking" }, joining: { s: "joining" }, "signed-out": { s: "signed-out" }, waiting: { s: "waiting" },
+  approve: { s: "approve-device", userCode: "ABCD1234" }, empty: { s: "empty" }, pair: { s: "pair", reason: "new", name: "Mac Studio" },
+  revoked: { s: "pair", reason: "revoked", name: "Mac Studio" }, unreachable: { s: "unreachable", target: "cp" },
+};
+
+export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: GateIntents }) {
+  const st = useEnrollState();
+  const host = useConn("local")!;
+  const hasToken = !!host.token;
+  const [userCode, setUserCode] = useState<string | null>(() => {
+    const raw = intents.userCode ?? readKey("session", USER_CODE_KEY);
+    return raw ? normalizeUserCode(raw) || null : null;
+  });
+  const [hint] = useState(() => mode === "hosted" && !intents.authError && (readKey("local", HINT_KEY) === "1" || readKey("session", RETURN_KEY) !== null));
+  const [everOnline, setEverOnline] = useState(false);
+  const [timedOut, setTimedOut] = useState(false);
+  const [timerNonce, setTimerNonce] = useState(0);
+  const [probe, setProbe] = useState<{ status: "pending" | "ok" | "error"; info?: EnvInfo }>({ status: "pending" });
+  const lanUntrusted = mode === "lan" && !hasToken;
+
+  // 局域网未配对：只读 env/info（设备名与访问方式），不启动业务连接
+  useEffect(() => {
+    if (!lanUntrusted) return;
+    let live = true;
+    setProbe({ status: "pending" });
+    envInfo(localBase()).then((info) => live && setProbe({ status: "ok", info }), () => live && setProbe({ status: "error" }));
+    return () => { live = false; };
+  }, [lanUntrusted, timerNonce]);
+
+  const phase = host.status.phase;
+  useEffect(() => {
+    if (phase === "online") setEverOnline(true);
+  }, [phase]);
+  useEffect(() => {
+    if (mode === "hosted") return;
+    setTimedOut(false);
+    const t = setTimeout(() => setTimedOut(true), 10000);
+    return () => clearTimeout(t);
+  }, [mode, timerNonce]);
+
+  const deviceCount = st.devices.filter((d) => d.kind === "device").length;
+  const input: GateInput = {
+    mode, session: st.session, signedIn: !!st.account, signedInHint: hint, enrollPhase: st.phase, deviceCount, userCode, authError: intents.authError,
+    host: {
+      phase, everOnline, hasToken, timedOut, name: host.info?.name ?? probe.info?.name,
+      access: host.info?.access ?? probe.info?.access, probe: lanUntrusted ? probe.status : undefined,
+    },
+    pairError: intents.pairError,
+  };
+  const forced = import.meta.env.DEV && isMock() ? FORCED[new URLSearchParams(location.search).get("gate") ?? ""] : undefined;
+  const gate = forced ?? deriveGate(input);
+  const ready = gate.s === "ready";
+
+  // 账号：首拉与定时刷新（云端网页与本机端都需要；局域网在进入工作台后再拉）
+  const accountEnabled = mode !== "lan" || ready;
+  const accountId = st.account?.id;
+  useEffect(() => {
+    if (accountEnabled) void refreshDirectory().catch(() => {});
+  }, [accountEnabled]);
+  useEffect(() => {
+    if (!accountEnabled || !accountId) return;
+    const t = setInterval(() => void refreshDirectory().catch(() => {}), 15000);
+    return () => clearInterval(t);
+  }, [accountEnabled, accountId]);
+  const enrollError = useEnrollDriver(st);
+
+  // 设备连接：本机端立即；局域网有令牌（或服务端开放）时；云端网页入组后
+  const runDevices = mode === "local" || (mode === "lan" && (hasToken || probe.info?.access === "open")) || (mode === "hosted" && st.phase === "member");
+  useEffect(() => (runDevices ? startDevices() : undefined), [runDevices]);
+
+  // 仅在服务端会话确认、本机或已配对时预取工作台；避免云端 Cookie 失效时预拉私有 chunk 触发 401 污染浏览器 ES 模块缓存
+  const session = st.session;
+  useEffect(() => {
+    if (mode === "local" || (mode === "lan" && hasToken) || (mode === "hosted" && session === "ok")) {
+      void loadApp().catch(() => {});
+    }
+  }, [mode, hasToken, session]);
+
+  // 登录提示位（仅布尔，非机密）；其他标签页退出时回到登录页
+  useEffect(() => {
+    if (mode !== "hosted") return;
+    if (session === "ok" && accountId) writeKey("local", HINT_KEY, "1");
+    if (session === "unauthorized") writeKey("local", HINT_KEY, null);
+  }, [mode, session, accountId]);
+  useEffect(() => {
+    if (mode !== "hosted") return;
+    const on = (e: StorageEvent) => {
+      if (e.key === HINT_KEY && e.newValue === null && getAccountState().account) location.replace(location.pathname + location.search);
+    };
+    window.addEventListener("storage", on);
+    return () => window.removeEventListener("storage", on);
+  }, [mode]);
+
+  // 账号服务短暂不可达：保留登录态并提示一次
+  const prevSession = useRef(session);
+  useEffect(() => {
+    if (prevSession.current === "ok" && session === "error" && accountId) toast("账号服务连接中断，正在重试", "error");
+    prevSession.current = session;
+  }, [session, accountId]);
+
+  // OAuth 成功回跳 #/account：还原发起前的地址并触发 hashchange 同步工作台路由
+  useEffect(() => {
+    if (mode !== "hosted" || session !== "ok") return;
+    const back = readKey("session", RETURN_KEY);
+    if (back === null) return;
+    writeKey("session", RETURN_KEY, null);
+    if (/^#\/account\/?$/.test(location.hash) && back !== location.hash) {
+      history.replaceState(null, "", location.pathname + location.search + back);
+      window.dispatchEvent(new Event("hashchange"));
+    }
+  }, [mode, session]);
+
+  // 首台设备上线：自动进入工作台
+  const prevGate = useRef(gate.s);
+  useEffect(() => {
+    if (prevGate.current === "empty" && gate.s === "ready") {
+      const first = st.devices.find((d) => d.kind === "device");
+      if (first) toast(`${first.name} 已连接`, "ok");
+    }
+    prevGate.current = gate.s;
+  }, [gate.s]);
+
+  useEffect(() => {
+    if (!ready) document.title = gate.s === "joining" && enrollError ? `加入信任组失败 · ${PRODUCT_NAME}` : TITLES[gate.s];
+  }, [ready, gate.s, enrollError]);
+
+  const retry = () => {
+    if (gate.s === "joining") return retryEnroll();
+    if (gate.s === "unreachable" && gate.target === "cp") return void refreshDirectory().catch(() => {});
+    setTimerNonce((n) => n + 1);
+    if (!lanUntrusted) void retryDevice("local");
+  };
+  const approved = () => {
+    writeKey("session", USER_CODE_KEY, null);
+    setUserCode(null);
+  };
+
+  return (
+    <>
+      <GateErrorBoundary>
+        {ready ? (
+          <Suspense fallback={<BootSplash />}>
+            <App key={mode === "hosted" ? accountId ?? "anon" : "local"} />
+          </Suspense>
+        ) : (
+          <GateScreen gate={gate} mode={mode} email={st.account?.contact_email ?? st.account?.display_name} userCode={userCode} enrollError={enrollError} onRetry={retry} onApproved={approved} />
+        )}
+      </GateErrorBoundary>
+      <Toaster />
+    </>
+  );
+}

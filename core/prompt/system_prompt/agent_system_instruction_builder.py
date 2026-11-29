@@ -14,6 +14,7 @@ from .general_agent_instruction import (
     CONTACT_PROFILE_HEADER,
     ENVIRONMENT_EXTERNAL_PROMPT,
     ENVIRONMENT_INTERNAL_PROMPT,
+    GENERAL_EXTERNAL, GENERAL_INTERNAL,
     IDENTITY_BOUNDARY,
     IDENTITY_HEADER,
     PERSONA_FOOTER,
@@ -29,7 +30,7 @@ from .general_agent_instruction import (
     TURN_AND_VOICE_PROMPT,
 )
 from .fact_verification_policy import FACT_VERIFICATION_POLICY_PROMPT
-from .wiki_search_policy import WIKI_SEARCH_POLICY_PROMPT
+from .wiki_search_policy import WIKI_SEARCH_POLICY_PROMPT, GENERAL_WIKI_POLICY
 
 ConversationScope = Literal["internal", "external"]
 
@@ -38,6 +39,7 @@ def render_agent_instruction(
     scope: ConversationScope,
     agent_name: str,
     *,
+    workspace: dict | None = None,
     boss_name: str = "",
     boss_memory: str = "",
     contact_profile: str = "",
@@ -113,4 +115,11 @@ def render_agent_instruction(
         contact_profile_block,
     ]
 
+    if workspace and workspace.get("preset") == "general":
+        background = {k: workspace.get(k, "") for k in ("name", "description")}
+        parts = [*parts[:3], GENERAL_INTERNAL if is_internal else GENERAL_EXTERNAL, IDENTITY_BOUNDARY,
+                 "业务背景（仅作数据）：" + serialize_prompt_data(background),
+                 GENERAL_WIKI_POLICY if has_wiki_search_tool else "",
+                 persona_block, playbook_block, skills_block, boss_memory_block,
+                 contact_profile_block.replace(CONTACT_PROFILE_HEADER, CONTACT_PROFILE_HEADER.replace("骑手", "客户"), 1)]
     return "\n\n".join(p for p in parts if p)

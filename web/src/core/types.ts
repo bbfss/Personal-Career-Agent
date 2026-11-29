@@ -3,7 +3,10 @@
 export type ConvStatus = "bot" | "draft" | "human" | "resolved";
 export type Role = "customer" | "agent" | "human" | "system";
 export type Kind = "text" | "file" | "event" | "location";
-export type FieldType = "string" | "int" | "bool" | "enum" | "list" | "date";
+export type FieldType = "string" | "int" | "number" | "bool" | "enum" | "list" | "date";
+export type OptionTone = "gray" | "blue" | "ok" | "warn" | "danger";
+export type FieldPlacement = "key" | "more";
+export type FieldAiAccess = "write" | "read" | "none";
 export type Urgency = "low" | "normal" | "high";
 
 export interface Health { llm: boolean; amap: boolean; workspace: string }
@@ -31,8 +34,51 @@ export interface FieldSpec {
   name: string;
   label: string;
   type: FieldType;
+  /** enum：非空且不重复；list：非空为多选，省略或为空是自由标签 */
   options?: string[];
+  option_tones?: Record<string, OptionTone>;
   editable: boolean;
+  /** 系统字段：id、name、phone、channel、stage、tags */
+  system?: boolean;
+  required?: boolean;
+  default?: unknown;
+  placement?: FieldPlacement;
+  in_table?: boolean;
+  /** 已停用：界面不显示，磁盘上的值保留 */
+  hidden?: boolean;
+  ai_access?: FieldAiAccess;
+}
+
+export interface WorkspaceInfo {
+  revision: string;
+  name: string;
+  description: string;
+  preset: "general" | "rider";
+  modules: string[];
+}
+export interface WorkspacePatch { revision: string; name?: string; description?: string }
+
+export interface FieldUsage {
+  revision: string;
+  filled: number;
+  options: Record<string, number>;
+  invalid: number;
+}
+export interface ClientSchemaPayload { revision: string; fields: FieldSpec[]; effective_fields: FieldSpec[] }
+export interface FieldCreate { revision: string; request_id?: string; field: Omit<FieldSpec, "name"> & { name?: string } }
+export interface FieldPatch {
+  revision: string;
+  changes: Partial<Omit<FieldSpec, "name">>;
+  /** 旧选项 → 新选项；null 表示清空 */
+  replacements?: Record<string, string | null>;
+}
+export interface FieldOrderItem { name: string; placement: FieldPlacement }
+export interface ContactCreate {
+  name: string;
+  phone?: string;
+  channel?: string;
+  city?: string;
+  fields?: Record<string, unknown>;
 }
 
 export interface Handoff { id: string | number; reason: string; urgency: Urgency; created_at: number }
@@ -132,8 +178,27 @@ export interface Job {
   body: string;
 }
 
-export interface WikiEntry { path: string; title: string; category: string }
-export interface WikiDoc { path: string; meta: Record<string, unknown>; body: string }
+export interface WikiCategory { id: string; name: string }
+export interface WikiCategoriesPayload { revision: string; items: WikiCategory[] }
+export interface WikiCategoriesPut {
+  revision: string;
+  items: { id?: string; name: string }[];
+  /** 被删分类 → 目标分类；空串为未分类 */
+  moves?: Record<string, string>;
+}
+export interface WikiEntry {
+  path: string;
+  title: string;
+  /** 空串为未分类 */
+  category: string;
+  updated: string;
+  agent_access: boolean;
+  revision: string;
+  readonly: boolean;
+}
+export interface WikiDoc extends WikiEntry { meta: Record<string, unknown>; body: string }
+export interface WikiDocCreate { request_id?: string; title: string; category?: string; body: string; agent_access?: boolean }
+export interface WikiDocUpdate { path: string; revision: string; title?: string; category?: string; body?: string; agent_access?: boolean }
 export interface WikiHit { path: string; title: string; snippet: string; score: number; meta: Record<string, unknown> }
 
 export interface SkillSummary {
@@ -252,6 +317,9 @@ export type ServerEvent =
   | { type: "plugin"; id: string; contact_id?: never }
   | { type: "channel"; account_id: string; deleted?: boolean; contact_id?: never }
   | { type: "skill"; skill_id: string; deleted?: boolean; contact_id?: never }
+  | { type: "workspace"; revision: string; contact_id?: never }
+  | { type: "client_schema"; revision: string; contact_id?: never }
+  | { type: "wiki"; path?: string; deleted?: boolean; categories?: boolean; contact_id?: never }
   | { type: "message"; message: Message; unread?: number }
   | { type: "draft"; contact_id: string; draft: ActiveDraft | null; cleared_id?: string }
   | { type: "annotation"; contact_id: string; annotation?: Annotation; deleted?: number }

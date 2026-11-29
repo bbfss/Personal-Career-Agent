@@ -20,7 +20,7 @@ from time import time
 from typing import Literal
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from starlette._utils import get_route_path
 
@@ -225,6 +225,11 @@ def direct_loopback(request: Request) -> bool:
         return False
 
 
+def open_loopback(request: Request) -> bool:
+    return (direct_loopback(request) and getattr(request.state, "trusted_origin", True)
+            and "authorization" not in request.headers)
+
+
 def is_media_path(path: str) -> bool:
     return (
         (path.startswith("/api/files/") and len(path) > len("/api/files/"))
@@ -296,8 +301,7 @@ def authorize(request: Request):
         sid, level = access.authenticate(request.query_params["ticket"], ticket=True)
     elif method == "GET" and "media" in request.query_params and is_media_path(path):
         sid, level = access.authenticate_media(request.query_params["media"])
-    elif (direct_loopback(request) and getattr(request.state, "trusted_origin", True)
-          and not ticket_route and "authorization" not in request.headers):
+    elif not ticket_route and open_loopback(request):
         sid, level = None, "operate"
     else:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -314,13 +318,24 @@ def authorize(request: Request):
 
 
 @router.get("/api/env/info")
-def info(request: Request):
+def info(request: Request, response: Response):
     state = request.app.state.pca
+    from .workspace_config import config
+    visible = open_loopback(request) or bool(getattr(request.state, "session_id", None))
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if not visible and scheme.lower() == "bearer" and token:
+        try:
+            state.access.authenticate(token)
+            visible = True
+        except HTTPException:
+            pass
     system = platform.system()
+    response.headers["Cache-Control"] = "no-store"
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
             "platform": {"Darwin": "mac", "Windows": "windows", "Linux": "linux"}.get(system, system.lower() or "unknown"),
-            "version": request.app.version, "capabilities": ["pairing", "scoped_sessions", "sse_ticket", "sse_resume"],
-            "epoch": state.store.epoch}
+            "version": request.app.version, "capabilities": ["pairing", "scoped_sessions", "sse_ticket", "sse_resume", "workspace_v1", "client_schema_v1", "wiki_write_v1"],
+            "epoch": state.store.epoch, "access": "open" if open_loopback(request) else "token-required",
+            "lan_pairing": True, "workspace_name": (config(state.ws.root)["name"] or None) if visible else None}
 
 
 class Network(BaseModel):
