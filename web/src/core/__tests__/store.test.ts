@@ -1,0 +1,179 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  countConvs, defaultScope, filterValues, followDevice, getConn, getConnections, getConvState, getHostConn, intersectFields, matchesFilters,
+  resetScope, retryDevice, scopeFields, scopeTitle, setDeviceEnabled, setScope, stageField, stageOrder, toggleFilter, totalUnread, UNFILLED,
+  type FieldSpec, type ScopeCandidate,
+} from "../index";
+import { ALL_CAPS, createHarness, field, reply, schemaOf, workspaceOf } from "./harness";
+
+let h: ReturnType<typeof createHarness>;
+beforeEach(() => { h = createHarness(); h.start(); });
+afterEach(() => h.stop());
+const device = (key: string, name: string, fields: FieldSpec[] = []) => h.add(key, {
+  caps: ALL_CAPS,
+  routes: { "GET /api/workspace": () => reply(workspaceOf(name)), "GET /api/client-schema": () => reply(schemaOf("s", fields)) },
+});
+
+describe("default scope", () => {
+  const c = (key: string, name: string, extra: Partial<ScopeCandidate> = {}): ScopeCandidate => ({ key, name, online: true, loaded: true, ...extra });
+  it("shows everything only when every online workspace has the same name", () => {
+    expect(defaultScope([c("local", "甲"), c("b", "甲")], "local")).toBe("all");
+    expect(defaultScope([c("local", "甲"), c("b", "乙")], "local")).toBe("local");
+    expect(defaultScope([c("local", "甲"), c("b", "")], "b")).toBe("b");
+    expect(defaultScope([c("local", ""), c("b", "")], "local")).toBe("local");
+  });
+  it("prefers the current device, then the first online one", () => {
+    expect(defaultScope([c("local", "甲"), c("b", "乙"), c("d", "丙")], "d")).toBe("d");
+    expect(defaultScope([c("local", "", { online: false, loaded: false }), c("b", "乙"), c("d", "丙")], "local")).toBe("b");
+    expect(defaultScope([c("local", "", { online: false, loaded: false })], "local")).toBe("local");
+    expect(defaultScope([], "local")).toBe("all");
+  });
+  it("does not mix companies when one briefly goes offline", () => {
+    expect(defaultScope([c("local", "甲", { online: false }), c("b", "乙")], "local")).toBe("local");
+    expect(defaultScope([c("local", "", { online: false, loaded: false }), c("b", "乙"), c("d", "乙")], "local")).toBe("all");
+  });
+});
+
+describe("global scope", () => {
+  it("merges same-named workspaces and filters different ones", async () => {
+    device("local", "甲");
+    device("b", "甲");
+    await h.boot();
+    expect(getConvState().scope).toBe("all");
+    expect(getConvState().scoped).toHaveLength(2);
+    expect(scopeTitle(getConnections())).toBe("甲");
+
+    getConn("b")!.workspace.applyWorkspace(workspaceOf("乙"));
+    const state = getConvState();
+    expect(state).toMatchObject({ scope: "local", device: "local" });
+    expect(state.scoped?.map((x) => x.device)).toEqual(["local"]);
+    expect(scopeTitle(getConnections())).toBe("甲");
+    // 角标和系统提醒仍覆盖全部设备
+    expect(totalUnread(state.convs)).toBe(2);
+    expect(countConvs(state.scoped).all).toBe(1);
+
+    setScope("all");
+    expect(getConvState().scoped).toHaveLength(2);
+    expect(scopeTitle(getConnections())).toBe("全部工作区");
+  });
+  it("treats unnamed and legacy workspaces as separate companies", async () => {
+    device("local", "");
+    h.add("b");
+    await h.boot();
+    expect(getConvState().scope).toBe("local");
+    expect(scopeTitle(getConnections())).toBe("HOST-UUID");
+  });
+  it("follows links to another device but keeps a chosen all scope", async () => {
+    device("local", "甲");
+    device("b", "乙");
+    await h.boot();
+    followDevice("b", true);
+    expect(getConvState()).toMatchObject({ scope: "b", device: "b" });
+    followDevice("local", false);
+    expect(getConvState().scope).toBe("local");
+    setScope("all");
+    followDevice("b", true);
+    expect(getConvState()).toMatchObject({ scope: "all", device: "b" });
+  });
+  it("falls back when the chosen device is removed, and resets on request", async () => {
+    device("local", "甲");
+    device("b", "乙");
+    await h.boot();
+    setScope("b");
+    setDeviceEnabled("b", false);
+    expect(getConvState()).toMatchObject({ scope: "local", device: "local" });
+    setDeviceEnabled("b", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getConvState().scope).toBe("b");
+    resetScope();
+    expect(getConvState().scope).toBe("local");
+  });
+  it("resets scope and drops old rows when the host identity changes", async () => {
+    const host = device("local", "甲");
+    device("b", "乙");
+    await h.boot();
+    setScope("all");
+    host.id = "host-other";
+    host.routes["GET /api/conversations"] = () => reply([]);
+    await retryDevice("local");
+    await retryDevice("local");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getHostConn().info?.device_id).toBe("host-other");
+    expect(getConvState().scope).toBe("local");
+    expect(getConvState().scoped).toEqual([]);
+  });
+});
+
+describe("schema migrations", () => {
+  it("reloads only the affected device's rows so renamed stages show up", async () => {
+    const host = device("local", "甲");
+    device("b", "乙");
+    await h.boot();
+    const row = (stage: string) => [{ contact_id: "c1", name: "客户", unread: 0, updated_at: 1, status: "bot", stage }];
+    host.routes["GET /api/conversations"] = () => reply(row("洽谈中"));
+    const before = [h.count("/api/conversations", "local"), h.count("/api/conversations", "b")];
+    getHostConn().events.emit({ type: "client_schema", revision: "s-2" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(getConvState().scoped?.[0].stage).toBe("洽谈中");
+    expect([h.count("/api/conversations", "local"), h.count("/api/conversations", "b")]).toEqual([before[0] + 1, before[1]]);
+  });
+});
+
+describe("fields shared by a scope", () => {
+  const stage = (options: string[]) => field("stage", { type: "enum", options, in_table: true });
+  it("keeps only fields that match by name and type on every device", () => {
+    const a = [field("name"), field("budget", { type: "number", in_table: true }), field("city", { in_table: true }), field("old", { hidden: true })];
+    const b = [field("name"), field("budget", { type: "int", in_table: true }), field("city"), field("old"), field("extra")];
+    expect(intersectFields([a, b]).map((f) => [f.name, !!f.in_table])).toEqual([["name", false], ["city", false]]);
+    expect(intersectFields([a]).map((f) => f.name)).toEqual(["name", "budget", "city"]);
+    expect(intersectFields([])).toEqual([]);
+  });
+  it("hides stages when options differ, and combines options of other choices", () => {
+    expect(stageField(intersectFields([[stage(["新", "成交"])], [stage(["新", "成交"])]]))?.options).toEqual(["新", "成交"]);
+    expect(stageField(intersectFields([[stage(["新", "成交"])], [stage(["成交", "新"])]]))).toBeUndefined();
+    expect(stageField([field("stage", { type: "enum", options: ["新"], hidden: true })])).toBeUndefined();
+    const level = (options: string[], tone: "ok" | "warn") => field("level", { type: "enum", options, option_tones: { [options[0]]: tone } });
+    expect(intersectFields([[level(["甲", "乙"], "ok")], [level(["甲", "丙"], "warn")]])[0])
+      .toMatchObject({ options: ["甲", "乙", "丙"], option_tones: { 甲: "ok" } });
+  });
+  it("only counts devices whose fields have loaded", async () => {
+    device("local", "甲", [stage(["新"]), field("a")]);
+    const b = device("b", "甲", [stage(["旧"]), field("a")]);
+    b.routes["GET /api/client-schema"] = () => reply({ detail: "读取失败" }, 500);
+    await h.boot();
+    expect(scopeFields(getConnections()).map((f) => f.name)).toEqual(["stage", "a"]);
+    b.routes["GET /api/client-schema"] = () => reply(schemaOf("s", [stage(["旧"]), field("a")]));
+    await getConn("b")!.workspace.loadSchema();
+    expect(scopeFields(getConnections()).map((f) => f.name)).toEqual(["a"]);
+  });
+  it("lists configured stages first and keeps leftover values", () => {
+    expect(stageOrder(stage(["新", "成交"]), ["旧阶段", "成交", "", "旧阶段"])).toEqual(["新", "成交", "旧阶段"]);
+  });
+});
+
+describe("customer filters", () => {
+  const people: Record<string, unknown>[] = [
+    { stage: "新", tags: ["急", "大客户"], vip: true }, { stage: "成交", tags: [], vip: false }, { tags: ["急"], vip: null },
+  ];
+  const match = (filters: Record<string, string[]>) => people.flatMap((p, i) => matchesFilters(filters, (k) => filterValues(p[k])) ? [i] : []);
+  it("uses OR within a field, AND across fields, and supports unfilled", () => {
+    expect(match({})).toEqual([0, 1, 2]);
+    expect(match({ stage: ["新", "成交"] })).toEqual([0, 1]);
+    expect(match({ stage: ["新", UNFILLED] })).toEqual([0, 2]);
+    expect(match({ tags: ["急"], vip: ["true"] })).toEqual([0]);
+    expect(match({ tags: [UNFILLED] })).toEqual([1]);
+    expect(match({ vip: ["false", UNFILLED] })).toEqual([1, 2]);
+  });
+  it("removes a condition once its last value is cleared", () => {
+    const one = toggleFilter({}, "stage", "新");
+    expect(toggleFilter(one, "stage", UNFILLED)).toEqual({ stage: ["新", UNFILLED] });
+    expect(toggleFilter(one, "stage", "新")).toEqual({});
+  });
+  it("filters two thousand customers quickly", () => {
+    const rows = Array.from({ length: 2000 }, (_, i) => ({ stage: i % 2 ? "新" : "成交", tags: [`t${i % 7}`], vip: i % 3 === 0 }) as Record<string, unknown>);
+    const started = performance.now();
+    const hits = rows.filter((r) => matchesFilters({ stage: ["新"], tags: ["t1", "t2"], vip: ["true"] }, (k) => filterValues(r[k])));
+    expect(hits.length).toBeGreaterThan(0);
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+});
