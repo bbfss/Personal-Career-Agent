@@ -33,8 +33,9 @@ from .prompt import (
     retrieve_golden_examples,
 )
 from .reply_delivery import BUBBLE_SEP, deliver_text, split_bubbles
-from .agent_registry import DEFAULT_PERSONA, Staff
-from .tools import READ_SKILL_TOOL, ToolContext, call_tool, load_tools
+from .workspace_config import config as workspace_config
+from .agent_registry import GENERAL_PERSONA, DEFAULT_PERSONA, Staff
+from .tools import READ_SKILL_TOOL, ToolContext, call_tool
 
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 6
@@ -43,7 +44,7 @@ log = logging.getLogger(__name__)
 FEEDBACK_TAG_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
 INTERNAL_REPLY = re.compile(
     r"<\s*/?\s*think\b|<\s*/?\s*human-review-feedback\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
-    r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|get_rider_profile|update_rider_profile|contact_profile|search_wiki|"
+    r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|get_rider_profile|update_rider_profile|get_customer_profile|update_customer_profile|read_wiki|contact_profile|search_wiki|"
     r"send_message|send_map_location|check_job_available|read_skill)\b", re.I | re.M)
 EMPTY_REPLY_REMINDER = "你还没有输出给骑手的回复文字。请直接给出简短口语的回复内容，不要只调用工具不说话。"
 
@@ -83,9 +84,9 @@ def skills_for(ctx: ToolContext, staff: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def tools_for(ctx: ToolContext, staff: dict[str, Any], read_only: bool = False) -> list[dict[str, Any]]:
-    allow = set(staff.get("tools") or [])
-    tools = (ctx.plugins.available() if ctx.plugins is not None
-             else {k: v for k, v in load_tools().items() if k != READ_SKILL_TOOL.name})
+    registry = ctx.registry()
+    allow = {registry.resolve(name) for name in staff.get("tools") or []}
+    tools = registry.available()
     out = [t.schema() for t in tools.values()
            if (not allow or t.name in allow) and not (read_only and t.writes)]
     if skills_for(ctx, staff):
@@ -109,7 +110,18 @@ def _with_meta(ctx: ToolContext, meta: dict[str, Any]) -> ToolContext:
 # ---- 提示词与历史 ----
 
 def profile_snapshot(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
-    return build_profile_snapshot(contact_id, ctx.workspace.client(contact_id), ctx.workspace.client_schema())
+    schema = ctx.workspace.client_schema()
+    preset = ctx.workspace.preset
+    snap = build_profile_snapshot(contact_id, ctx.workspace.client(contact_id), schema, preset)
+    snap.update(preset=preset, schema_revision=hashlib.sha256(json.dumps(schema, default=str).encode()).hexdigest())
+    return snap
+
+
+def _profile_baseline(ctx, contact_id, live):
+    old = ctx.store.ensure_prompt_baseline(contact_id, "contact_profile", live)
+    if old.get("schema_revision") != live["schema_revision"]:
+        return ctx.store.set_prompt_baseline(contact_id, "contact_profile", live)
+    return old
 
 
 def profile_summary(ctx: ToolContext, contact_id: str) -> str:
@@ -119,7 +131,7 @@ def profile_summary(ctx: ToolContext, contact_id: str) -> str:
 def _resolve_profile_prompt_parts(ctx: ToolContext, contact_id: str) -> tuple[str, str]:
     """冻结会话首次骑手档案作静态基线，仅把相对基线的新增/变更字段送入单轮动态尾。"""
     live = profile_snapshot(ctx, contact_id)
-    baseline = ctx.store.ensure_prompt_baseline(contact_id, "contact_profile", live)
+    baseline = _profile_baseline(ctx, contact_id, live)
     return render_profile_snapshot(baseline), diff_profile_snapshot(baseline, live)
 
 
@@ -157,9 +169,10 @@ def system_prompt(
     return render_agent_instruction(
         "external",
         staff.get("name") or staff["id"],
+        workspace=workspace_config(ctx.workspace.root),
         contact_profile=contact_profile,
         has_wiki_search_tool="search_wiki" in tool_names,
-        configured_instructions=staff.get("persona") or DEFAULT_PERSONA,
+        configured_instructions=staff.get("persona") or (GENERAL_PERSONA if ctx.workspace.preset == "general" else DEFAULT_PERSONA),
         playbook=staff.get("playbook") or "",
         skills_catalog=skills_prompt(ctx, staff),
     )
@@ -188,6 +201,7 @@ def turn_context(
     )
     return render_turn_context(
         "external",
+        preset=ctx.workspace.preset,
         current_time=current_time or time.strftime("%Y-%m-%d %H:%M"),
         contact_profile_update=contact_profile_update,
         golden_examples=examples,
@@ -283,7 +297,7 @@ def _maybe_compact_for_turn(
         resp = llm.chat(msgs, tools=None, target=compact_target)
         return (resp.get("content") or "") if isinstance(resp, dict) else ""
 
-    return maybe_compact_conversation(ctx.store, contact_id, summarize_fn=_summarize)
+    return maybe_compact_conversation(ctx.store, contact_id, summarize_fn=_summarize, preset=ctx.workspace.preset)
 
 
 # ---- 事件 ----
@@ -302,8 +316,8 @@ _SENDERS = {"send_message", "send_file", "send_map_location"}
 def _tool_is_write(ctx: ToolContext, name: str) -> bool:
     if name == READ_SKILL_TOOL.name:
         return False
-    tools = ctx.plugins.available() if ctx.plugins is not None else load_tools()
-    t = tools.get(name)
+    registry = ctx.registry()
+    t = registry.available().get(registry.resolve(name))
     if t is not None:
         return bool(t.writes)
     return name in _SENDERS
@@ -329,7 +343,7 @@ def _exec_tool_calls(
         if not ctx.turn_current():
             break
         fn = c.get("function") or {}
-        name = fn.get("name", "")
+        name = ctx.registry().resolve(fn.get("name", ""))
         call_id = str(c.get("id") or "").strip() or name
         private = ctx.plugins is not None and ctx.plugins.external_tool(name)
         raw = fn.get("arguments") or "{}"
@@ -358,7 +372,8 @@ def _exec_tool_calls(
             elif stage_writes and _tool_is_write(ctx, name):
                 target_cid = str(args.get("contact_id") or "").strip()
                 if target_cid and target_cid != contact_id:
-                    result = {"ok": False, "error": "当前只能操作本会话骑手，不能跨会话修改或发送"}
+                    subject = "客户" if ctx.workspace.preset == "general" else "骑手"
+                    result = {"ok": False, "error": f"当前只能操作本会话{subject}，不能跨会话修改或发送"}
                 else:
                     staged = True
                     if name == "send_message":
@@ -531,7 +546,7 @@ def _loop(
                 if retried_empty:
                     return _finish("")
                 retried_empty = True
-                msgs = [*msgs, {"role": "system", "content": EMPTY_REPLY_REMINDER}]
+                msgs = [*msgs, {"role": "system", "content": EMPTY_REPLY_REMINDER.replace("骑手", "客户") if ctx.workspace.preset == "general" else EMPTY_REPLY_REMINDER}]
                 continue
             err = _reject_reason(text, max_bubbles=max_bubbles)
             if not err:
@@ -560,7 +575,7 @@ def _loop(
         sanitized_calls: list[dict[str, Any]] = []
         for idx, c in enumerate(calls):
             fn = c["function"]
-            cname = fn["name"].strip()
+            cname = ctx.registry().resolve(fn["name"].strip())
             call_id = str(c.get("id") or "").strip() or f"call_{tool_rounds}_{idx}_{uuid.uuid4().hex[:6]}"
             raw_arg = fn.get("arguments")
             raw_arg_str = raw_arg if isinstance(raw_arg, str) else json.dumps(raw_arg if raw_arg is not None else {}, ensure_ascii=False)
@@ -659,7 +674,7 @@ def _prepare_turn(
         if compacted:
             baseline_snapshot = ctx.store.set_prompt_baseline(contact_id, "contact_profile", live_snapshot)
         else:
-            baseline_snapshot = ctx.store.ensure_prompt_baseline(contact_id, "contact_profile", live_snapshot)
+            baseline_snapshot = _profile_baseline(ctx, contact_id, live_snapshot)
         baseline_profile = render_profile_snapshot(baseline_snapshot)
         profile_update = diff_profile_snapshot(baseline_snapshot, live_snapshot)
     else:
@@ -910,6 +925,8 @@ def draft_retry_with_meta(
         "重要约束：你上一版待审批的拟发送回复与暂存写操作均未发给骑手、也未实际执行，骑手完全不知道上一版的存在。",
         "严禁向骑手道歉或提及“抱歉刚才说错了 / 上一版 / 重新说明”等字样；直接按下面的人工审批反馈，生成面向骑手的新一版完整方案（如需补查工具或修正写操作，直接重新调用）。",
     ]
+    if ctx.workspace.preset == "general":
+        lines = [line.replace("骑手", "客户") for line in lines]
     prev_text = str(parent_draft.get("text") or "").strip()
     if prev_text:
         lines.append(f"上一版被拒绝的拟发送回复：{prev_text}")

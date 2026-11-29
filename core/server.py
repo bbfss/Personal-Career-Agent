@@ -17,7 +17,6 @@ import math
 import os
 import re
 import secrets
-import shutil
 import threading
 import time
 from collections import Counter
@@ -31,11 +30,13 @@ from urllib.parse import quote
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, model_validator
 
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 
+from . import management
 from . import agent_loop, annotations, dreaming, llm
 from .connector import Connector, ManagedFleet, router as connector_router
 from .access import DeviceAccess, OAUTH_CALLBACK, authorize, router as access_router
@@ -52,7 +53,7 @@ from .agent_registry import Staff
 from .reply_delivery import deliver_text
 from .store import RevisionConflictError, Store
 from .tools import PluginConflict, PluginRegistry, ToolContext, ToolError, call_tool
-from .workspace import Doc, Workspace, coerce, parse_doc
+from .workspace import Doc, Workspace, coerce
 
 ROOT = Path(__file__).resolve().parent.parent
 STATUSES = ("bot", "draft", "human", "resolved")
@@ -194,6 +195,7 @@ class ContactPatch(BaseModel):
 
 
 class ContactCreate(BaseModel):
+    fields: dict[str, Any] = {}
     name: str
     phone: str | None = None
     channel: str = "web"
@@ -353,11 +355,10 @@ def sse_format(event: dict) -> str:
 # ---- 初始化 ----
 def init_workspace() -> Workspace:
     ws = Workspace(os.environ.get("PCA_WORKSPACE") or "workspace")
-    if not ws.root.exists():
-        shutil.copytree(ROOT / "examples" / "workspace", ws.root)
-        print(f"[server] 工作区 {ws.root} 不存在，已用 examples/workspace 的演示数据初始化")
-    for d in (ws.clients_dir, ws.files_dir, ws.wiki_dir, ws.skills_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    from .workspace_config import initialize
+    initialize(ws.root, ROOT / "examples/workspace")
+    from .workspace_files import recover
+    recover(ws.root)
     return ws
 
 
@@ -395,7 +396,7 @@ def create_app() -> FastAPI:
         if any(device_dir.is_relative_to(p) for p in [S.ws.files_dir.resolve(), *web_roots(S.ws)]):
             raise ValueError("PCA_DEVICE_DIR 不能放在可下载文件或前端静态目录里")
         S.access = DeviceAccess(device_dir)
-        db = os.environ.get("PCA_DB") or "data/console.db"
+        db = os.environ.get("PCA_DB") or (S.ws.root / ".data/console.db" if os.getenv("PCA_WORKSPACE") else "data/console.db")
         S.store = Store(db)
         S.config = {
             "bubble_delay": _env_float("PCA_BUBBLE_DELAY", 0.8),
@@ -454,12 +455,40 @@ def create_app() -> FastAPI:
             await run_in_threadpool(S.plugins.close)
 
     app = FastAPI(title="骑手招聘客服控制台", lifespan=lifespan)
+    app.include_router(management.router)
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request, exc):
+        from fastapi.exception_handlers import http_exception_handler
+        if re.fullmatch(r"/api/(?:board|contacts(?:/[^/]+)?|wiki(?:/.*)?|workspace|client-schema(?:/.*)?)", request.url.path):
+            codes = {403: "FORBIDDEN_PATH", 404: "NOT_FOUND", 422: "VALIDATION_ERROR"}
+            return JSONResponse(dict(detail=str(exc.detail), code=codes.get(exc.status_code, "REQUEST_FAILED"), data={}),
+                                status_code=exc.status_code, headers=exc.headers)
+        return await http_exception_handler(request, exc)
+
+    @app.exception_handler(management.Problem)
+    async def management_error(request, exc):
+        return JSONResponse(exc.payload, status_code=exc.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        from fastapi.exception_handlers import request_validation_exception_handler
+        if request.url.path.startswith(("/api/wiki", "/api/workspace", "/api/client-schema", "/api/contacts")):
+            return JSONResponse(dict(detail=str(exc), code="VALIDATION_ERROR", data={}), status_code=422)
+        return await request_validation_exception_handler(request, exc)
+
     app.include_router(access_router)
     app.include_router(connector_router)
     app.state.pca = S
     allowed_origins = os.environ.get(
         # 本地开发 + Tauri 2 桌面/移动壳（tauri://localhost、http(s)://tauri.localhost）；部署时可用 PCA_CORS_ORIGINS 覆盖
         "PCA_CORS_ORIGINS", r"(https?://(localhost|127\.0\.0\.1|tauri\.localhost)(:\d+)?|tauri://localhost)")
+
+    def access_error(request, detail, status):
+        result = {"detail": detail}
+        if request.url.path.startswith(("/api/workspace", "/api/client-schema", "/api/wiki", "/api/contacts", "/api/board")):
+            result.update(code="UNAUTHORIZED" if status == 401 else "FORBIDDEN", data={})
+        return result
 
     @app.middleware("http")
     async def check_access(request: Request, call_next):
@@ -469,11 +498,11 @@ def create_app() -> FastAPI:
                                         or bool(re.fullmatch(allowed_origins, origin)))
         if (request.method in {"POST", "PATCH", "PUT", "DELETE"} and not request.state.trusted_origin
                 and not request.headers.get("authorization")):
-            return JSONResponse({"detail": "请求来源未获允许"}, status_code=403, headers={"Cache-Control": "no-store"})
+            return JSONResponse(access_error(request, "请求来源未获允许", 403), status_code=403, headers={"Cache-Control": "no-store"})
         try:
             await run_in_threadpool(authorize, request)
         except HTTPException as exc:
-            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+            return JSONResponse(access_error(request, exc.detail, exc.status_code), status_code=exc.status_code,
                                 headers={**(exc.headers or {}), "Cache-Control": "no-store"})
         response = await call_next(request)
         if request.url.path.startswith("/api/auth/") or response.status_code in {401, 403}:
@@ -504,50 +533,57 @@ def create_app() -> FastAPI:
         return doc
 
     def effective_client_schema() -> list[dict]:
-        fields = [dict(f) for f in S.ws.client_schema()]
-        if S.channels is not None:
-            extra = [d["channel_type"] for d in S.channels.drivers() if d.get("channel_type")]
-            for f in fields:
-                if f.get("name") == "channel" and isinstance(f.get("options"), list):
-                    opts = list(f["options"])
-                    for ch in extra:
-                        if ch not in opts:
-                            opts.append(ch)
-                    f["options"] = opts
-                    break
-        return fields
+        return management.schema_info(S)["effective_fields"]
 
     def contact_payload(cid: str, *, can_create: bool = True) -> dict:
-        doc = get_doc(cid)
-        conv = (S.store.ensure_conversation(cid, channel=str(doc.meta.get("channel") or "web"))
-                if can_create else S.store.conversation(cid))
-        started_at, last_ai = S.store.thread_info(cid)
-        draft = S.store.active_draft(cid)
-        acct_map = {a["id"]: a["name"] for a in S.channels.list()} if S.channels is not None else {}
-        identities = [
-            {**item, "account_name": acct_map.get(item["account_id"], item["account_id"])}
-            for item in S.store.identities_for_contact(cid)
-        ]
-        return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": effective_client_schema(),
-                "conversation": conv,
-                "identities": identities,
-                "handoffs": S.store.handoffs("open", cid),
-                "active_draft": annotations.format_public_draft(S.store, draft) if draft else None,
-                "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
+        with S.ws.transaction():
+            doc = get_doc(cid)
+            conv = (S.store.ensure_conversation(cid, channel=str(doc.meta.get("channel") or "web"))
+                    if can_create else S.store.conversation(cid))
+            started_at, last_ai = S.store.thread_info(cid)
+            draft = S.store.active_draft(cid)
+            acct_map = {a["id"]: a["name"] for a in S.channels.list()} if S.channels is not None else {}
+            identities = [
+                {**item, "account_name": acct_map.get(item["account_id"], item["account_id"])}
+                for item in S.store.identities_for_contact(cid)
+            ]
+            return {"id": cid, "meta": doc.meta, "body": doc.body, "schema": effective_client_schema(),
+                    "conversation": conv,
+                    "identities": identities,
+                    "handoffs": S.store.handoffs("open", cid),
+                    "active_draft": annotations.format_public_draft(S.store, draft) if draft else None,
+                    "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
-                       cid: str | None = None, *, account_id: str = "") -> str:
-        cid = cid or f"r{time.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
+                       cid: str | None = None, *, account_id: str = "", fields=None, enforce_required=True) -> str:
+        prefix = "r" if S.ws.preset == "rider" else "c"
+        cid = cid or f"{prefix}{time.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
         schema = {f["name"]: f for f in effective_client_schema()}
-        meta: dict[str, Any] = {"id": cid}
-        for key, value in (("name", name), ("phone", phone), ("channel", channel), ("stage", "新线索"),
-                           ("city", city)):
-            if value in (None, ""):
-                continue
-            try:
-                meta[key] = coerce(schema[key], value) if key in schema else value
-            except ValueError as e:
-                raise HTTPException(422, str(e))
+        meta = {key: spec["default"] for key, spec in schema.items() if "default" in spec}
+        stage = schema.get("stage", {})
+        if stage.get("options"):
+            meta["stage"] = stage.get("default") or stage["options"][0]
+        else:
+            meta.pop("stage", None)
+        supplied = dict(fields or {})
+        for key, value in (("name", name), ("phone", phone), ("channel", channel), ("city", city)):
+            if value is not None:
+                if key in schema:
+                    supplied.setdefault(key, value)
+                elif enforce_required and (key == "city" or key == "phone"):
+                    raise management.Problem(f"字段不可用：{key}")
+        try:
+            for key, value in supplied.items():
+                if key == "id" or key not in schema:
+                    raise ValueError(f"不可设置字段：{key}")
+                meta[key] = coerce(schema[key], value)
+            if enforce_required:
+                for key, spec in schema.items():
+                    if spec.get("required") and key != "id" and meta.get(key) in (None, "", []):
+                        raise ValueError(f"{key} 为必填字段")
+        except ValueError as exc:
+            raise management.Problem(str(exc)) from None
+        meta["id"] = cid
         if not S.ws.create_client(cid, meta, f"# {name}\n\n"):
             raise HTTPException(409, f"骑手已存在：{cid}")
         S.store.ensure_conversation(cid, channel=channel, channel_account_id=account_id)
@@ -567,62 +603,66 @@ def create_app() -> FastAPI:
         if not S.store.claim_inbound_event(event.account_id, event.external_event_id):
             return {"ok": True, "duplicate": True}
 
-        with contact_creation_lock:
-            cid = S.store.resolve_identity(
-                event.account_id,
-                event.external_user_id,
-                channel_type=channel_type,
-                union_id=event.union_id,
-                phone=event.phone,
-            )
-            if cid is not None and S.ws.client(cid) is None:
-                cid = None
-            if cid is None and event.phone:
-                norm_phone = Store.normalize_phone(event.phone)
-                if norm_phone:
-                    for doc in S.ws.clients():
-                        if Store.normalize_phone(doc.meta.get("phone")) == norm_phone:
-                            cid = doc.id
-                            break
-            if cid is None:
-                display_name = (event.sender_name or "").strip() or event.external_user_id
-                clean_phone = Store.normalize_phone(event.phone) or (event.phone or "").strip() or None
-                cid = create_contact(
-                    display_name,
-                    phone=clean_phone,
-                    channel=channel_type,
-                    account_id=event.account_id,
+        try:
+            with contact_creation_lock, S.ws.transaction():
+                cid = S.store.resolve_identity(
+                    event.account_id,
+                    event.external_user_id,
+                    channel_type=channel_type,
+                    union_id=event.union_id,
+                    phone=event.phone,
                 )
-            S.store.upsert_channel_identity(
-                event.account_id,
-                event.external_user_id,
-                driver=driver_id,
-                channel_type=channel_type,
-                contact_id=cid,
-                external_chat_id=event.external_chat_id or event.external_user_id,
-                union_id=event.union_id,
-                phone=event.phone,
-                sender_name=event.sender_name,
-                meta=event.meta,
-            )
+                if cid is not None and S.ws.client(cid) is None:
+                    cid = None
+                if cid is None and event.phone:
+                    norm_phone = Store.normalize_phone(event.phone)
+                    if norm_phone:
+                        for doc in S.ws.clients():
+                            if Store.normalize_phone(doc.meta.get("phone")) == norm_phone:
+                                cid = doc.id
+                                break
+                if cid is None:
+                    display_name = (event.sender_name or "").strip() or event.external_user_id
+                    clean_phone = Store.normalize_phone(event.phone) or (event.phone or "").strip() or None
+                    cid = create_contact(
+                        display_name,
+                        phone=clean_phone,
+                        channel=channel_type,
+                        account_id=event.account_id, enforce_required=False,
+                    )
+                S.store.upsert_channel_identity(
+                    event.account_id,
+                    event.external_user_id,
+                    driver=driver_id,
+                    channel_type=channel_type,
+                    contact_id=cid,
+                    external_chat_id=event.external_chat_id or event.external_user_id,
+                    union_id=event.union_id,
+                    phone=event.phone,
+                    sender_name=event.sender_name,
+                    meta=event.meta,
+                )
 
-        # 共享会话：保留原联系人历史，将当前活跃出站路由切到本次发消息的账号；若该渠道已显式绑定某 AI 员工，同步路由给该员工
-        S.store.update_conversation_route(cid, channel=channel_type, account_id=event.account_id)
-        claimed = S.staff.claimed_by(channel_type, event.account_id)
-        if claimed is not None:
-            cur_conv = S.store.conversation(cid)
-            if cur_conv and cur_conv.get("agent_id") != claimed["id"]:
-                S.store.assign(cid, claimed["id"])
-        msg_meta: dict[str, Any] = {
-            "channel": channel_type,
-            "account_id": event.account_id,
-            "account_name": acct["name"],
-            "external_user_id": event.external_user_id,
-            "external_chat_id": event.external_chat_id or event.external_user_id,
-            **({"external_event_id": event.external_event_id} if event.external_event_id else {}),
-            **(event.meta or {}),
-        }
-        msg = S.store.add_message(cid, "customer", text, kind=event.kind or "text", meta=msg_meta)
+            # 共享会话：保留原联系人历史，将当前活跃出站路由切到本次发消息的账号；若该渠道已显式绑定某 AI 员工，同步路由给该员工
+            S.store.update_conversation_route(cid, channel=channel_type, account_id=event.account_id)
+            claimed = S.staff.claimed_by(channel_type, event.account_id)
+            if claimed is not None:
+                cur_conv = S.store.conversation(cid)
+                if cur_conv and cur_conv.get("agent_id") != claimed["id"]:
+                    S.store.assign(cid, claimed["id"])
+            msg_meta: dict[str, Any] = {
+                "channel": channel_type,
+                "account_id": event.account_id,
+                "account_name": acct["name"],
+                "external_user_id": event.external_user_id,
+                "external_chat_id": event.external_chat_id or event.external_user_id,
+                **({"external_event_id": event.external_event_id} if event.external_event_id else {}),
+                **(event.meta or {}),
+            }
+            msg = S.store.add_message(cid, "customer", text, kind=event.kind or "text", meta=msg_meta)
+        except Exception:
+            S.store.release_inbound_event(event.account_id, event.external_event_id)
+            raise
         S.store.update_inbound_event(event.account_id, event.external_event_id, cid, msg.get("id"))
         ver = S.store.turn_version(cid)
         conv = S.store.conversation(cid)
@@ -659,7 +699,7 @@ def create_app() -> FastAPI:
             raise HTTPException(422, "tools 需要是工具名列表")
         if tools:
             known = set(S.plugins.available()).union(previous_tools or ())
-            bad = [t for t in tools if t.strip() and t.strip() not in known]
+            bad = [t for t in tools if t.strip() and S.plugins.resolve(t.strip()) not in known]
             if bad:
                 raise HTTPException(422, f"没有这些工具：{', '.join(bad)}；可用：{', '.join(sorted(known))}")
         if "skills" in fields and fields["skills"] is not None:
@@ -770,18 +810,19 @@ def create_app() -> FastAPI:
     @app.get("/api/board")
     def board():
         """老板台总表：每位骑手一行，带会话状态、档案字段与最新未处理的转人工。"""
-        docs = {d.id: d.meta for d in S.ws.clients()}
-        handoffs: dict[str, dict] = {}
-        for h in S.store.handoffs("open"):  # 按 id 倒序，保留每人最新一条
-            handoffs.setdefault(h["contact_id"], h)
-        draft_ids = S.store.active_draft_contact_ids()
-        rows = []
-        for c in S.store.conversations(None):
-            meta = docs.get(c["contact_id"], {})
-            h = handoffs.get(c["contact_id"])
-            rows.append({**conv_item(c, meta, h is not None, c["contact_id"] in draft_ids), "meta": meta,
-                         "handoff": {k: h[k] for k in ("reason", "urgency", "created_at")} if h else None})
-        return {"schema": S.ws.client_schema(), "rows": rows}
+        with S.ws.transaction():
+            docs = {d.id: d.meta for d in S.ws.clients()}
+            handoffs: dict[str, dict] = {}
+            for h in S.store.handoffs("open"):  # 按 id 倒序，保留每人最新一条
+                handoffs.setdefault(h["contact_id"], h)
+            draft_ids = S.store.active_draft_contact_ids()
+            rows = []
+            for c in S.store.conversations(None):
+                meta = docs.get(c["contact_id"], {})
+                h = handoffs.get(c["contact_id"])
+                rows.append({**conv_item(c, meta, h is not None, c["contact_id"] in draft_ids), "meta": meta,
+                             "handoff": {k: h[k] for k in ("reason", "urgency", "created_at")} if h else None})
+            return {"schema": effective_client_schema(), "rows": rows}
 
     # ---- 骑手档案 ----
     @app.get("/api/contacts/{cid}")
@@ -803,15 +844,21 @@ def create_app() -> FastAPI:
         try:
             S.ws.update_client(cid, body.updates, actor="human")
         except (ValueError, KeyError) as e:
-            raise HTTPException(422, str(e).strip("'\""))
+            raise management.Problem(str(e)) from None
         S.store.publish({"type": "contact", "contact_id": cid})
         return contact_payload(cid)
 
     @app.post("/api/contacts")
     def post_contact(body: ContactCreate):
         if not body.name.strip():
-            raise HTTPException(422, "称呼不能为空")
-        return contact_payload(create_contact(body.name.strip(), body.phone, body.channel, body.city))
+            raise management.Problem("称呼不能为空")
+        for key in (body.model_fields_set - {"fields"}) & body.fields.keys():
+            if getattr(body, key) != body.fields[key]:
+                raise management.Problem(f"字段冲突：{key}")
+        with S.ws.transaction():
+            cid = create_contact(body.name.strip(), body.phone, body.fields.get("channel", body.channel), body.city,
+                                 fields=body.fields)
+            return contact_payload(cid)
 
     # ---- 消息 ----
     @app.get("/api/contacts/{cid}/messages")
@@ -997,20 +1044,20 @@ def create_app() -> FastAPI:
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
         cid = body.contact_id
-        with contact_creation_lock:
+        with contact_creation_lock, S.ws.transaction():
             if cid:
                 try:
                     exists = S.ws.client(cid) is not None
                 except ValueError as e:
                     raise HTTPException(422, str(e))
                 if not exists:
-                    create_contact(body.name or cid, channel=body.channel, cid=cid)
+                    create_contact(body.name or cid, channel=body.channel, cid=cid, enforce_required=False)
             else:
                 if not (body.name or "").strip():
                     raise HTTPException(422, "需要 contact_id 或 name")
                 name = body.name.strip()
                 cid = next((d.id for d in S.ws.clients() if str(d.meta.get("name")) == name), None) \
-                    or create_contact(name, channel=body.channel)
+                    or create_contact(name, channel=body.channel, enforce_required=False)
         S.store.ensure_conversation(cid, channel=body.channel)
         msg = S.store.add_message(cid, "customer", body.text)
         ver = S.store.turn_version(cid)
@@ -1188,7 +1235,7 @@ def create_app() -> FastAPI:
             )
 
         def _run_staged_action(act: dict[str, Any]) -> bool:
-            aname = str(act["name"])
+            aname = S.plugins.resolve(str(act["name"]))
             aargs = act.get("arguments") if isinstance(act.get("arguments"), dict) else {}
             private = bool(act.get("private")) or (S.plugins is not None and S.plugins.external_tool(aname))
             try:
@@ -1920,31 +1967,6 @@ def create_app() -> FastAPI:
                 remaining = None
             out.append({"id": d.id, **d.meta, "remaining": remaining, "body": d.body})
         return out
-
-    def wiki_title(d: Doc) -> str:
-        if d.meta.get("title"):
-            return str(d.meta["title"])
-        m = re.search(r"^#\s+(.+)$", d.body, re.M)
-        return m.group(1).strip() if m else d.path.stem
-
-    @app.get("/api/wiki")
-    def wiki():
-        root = S.ws.wiki_dir.resolve()
-        out = []
-        for d in S.ws.wiki_docs():
-            rel = d.path.resolve().relative_to(root)
-            out.append({"path": rel.as_posix(), "title": wiki_title(d),
-                        "category": str(d.meta.get("category") or (rel.parts[0] if len(rel.parts) > 1 else ""))})
-        return out
-
-    @app.get("/api/wiki/doc")
-    def wiki_doc(path: str):
-        root = S.ws.wiki_dir.resolve()
-        p = (root / path).resolve()
-        if root not in p.parents or p.suffix != ".md" or not p.is_file():
-            raise HTTPException(404, f"文档不存在：{path}")
-        d = parse_doc(p)
-        return {"path": p.relative_to(root).as_posix(), "meta": d.meta, "body": d.body}
 
     @app.get("/api/wiki/search")
     def wiki_search(q: str, top_k: int = Query(5, ge=1, le=20)):

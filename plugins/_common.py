@@ -10,10 +10,11 @@ from core.tools import ToolContext, ToolError
 
 def resolve_cid(ctx: ToolContext, contact_id: str | None) -> str:
     cid = contact_id or ctx.contact_id
+    subject = "客户" if ctx.workspace.preset == "general" else "骑手"
     if not cid:
-        raise ToolError("缺少 contact_id：当前没有对话对象，请指定骑手编号")
+        raise ToolError(f"缺少 contact_id：当前没有对话对象，请指定{subject}编号")
     if (ctx.actor == "agent" or ctx.config.get("enforce_contact_scope")) and ctx.contact_id and cid != ctx.contact_id:
-        raise ToolError("只能操作当前骑手的会话")
+        raise ToolError(f"只能操作当前{subject}的会话")
     return cid
 
 

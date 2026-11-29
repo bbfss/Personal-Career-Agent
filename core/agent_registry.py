@@ -20,6 +20,7 @@ from typing import Any
 
 import yaml
 
+from .workspace_config import config
 from .persona_registry import Personas, next_version, valid_version
 
 __all__ = ["DEFAULT_PERSONA", "Staff", "next_version", "valid_agent_id", "valid_version"]
@@ -32,6 +33,8 @@ DEFAULT_PERSONA = """你是骑手招聘站点的招聘客服，正在微信上�
 - 骑手在本轮明确提供或更正城市、区县、住址、电动车、健康证、班次时，回复前先用 update_rider_profile 的 updates 一次写齐。未知字段留空。
 - 对方情绪激动、投诉、要谈特殊待遇，或问题超出你能回答的范围时，转人工。
 - 你最后输出的文字会自动发给当前骑手，一般不需要再调 send_message；不要在回复里描述自己做了什么（如“已经发过去了”“已记录”）。"""
+
+GENERAL_PERSONA = "你是企业客服。用简短自然的语言提供帮助，依据公司知识库与客户档案答复。"
 
 FIELDS = ("id", "name", "avatar", "enabled", "description", "default", "persona_id", "persona_version",
           "model", "tools", "skills", "channels")
@@ -170,10 +173,13 @@ class Staff:
                 return
             legacy = {n: (self.root / n).read_text(encoding="utf-8") if (self.root / n).exists() else ""
                       for n in ("persona.md", "playbook.md")}
+            general = config(self.root)["preset"] == "general"
+            name = "AI 客服" if general else "AI 招聘客服"
+            default_persona = GENERAL_PERSONA if general else DEFAULT_PERSONA
             persona = self.personas.get("default") or self.personas.create(
-                {"id": "default", "name": "AI 招聘客服", "persona": legacy["persona.md"] or DEFAULT_PERSONA,
+                {"id": "default", "name": name, "persona": legacy["persona.md"] or default_persona,
                  "playbook": legacy["playbook.md"]})
-            self._write(_normalize("default", {"name": "AI 招聘客服", "avatar": "🤖", "default": True,
+            self._write(_normalize("default", {"name": name, "avatar": "🤖", "default": True,
                                                "persona_id": persona["id"], "persona_version": persona["versions"][-1],
                                                "description": "默认接待所有渠道的新会话"}))
 
@@ -279,7 +285,7 @@ class Staff:
                 a["persona_id"], a["persona_version"] = self._check_persona(pid, ver)
             elif not src:
                 persona = self.personas.create({"id": self.personas._unique_id(aid), "name": a["name"],
-                                                "persona": fields.get("persona") or DEFAULT_PERSONA,
+                                                "persona": fields.get("persona") or (GENERAL_PERSONA if config(self.root)["preset"] == "general" else DEFAULT_PERSONA),
                                                 "playbook": fields.get("playbook") or ""})
                 a["persona_id"], a["persona_version"] = persona["id"], persona["version"]
             if src and (fields.get("persona") is not None or fields.get("playbook") is not None):

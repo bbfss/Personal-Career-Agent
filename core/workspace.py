@@ -12,9 +12,11 @@
 from __future__ import annotations
 
 import os
+import math
 import re
 import shutil
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -22,6 +24,9 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
 import yaml
+
+from .workspace_config import config
+from .workspace_files import recover
 
 _FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
 _SKILL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -55,6 +60,33 @@ def parse_doc(path: Path) -> Doc:
     return Doc(path, meta if isinstance(meta, dict) else {}, m.group(2))
 
 
+def parse_wiki(path: Path, *, actor="human", metadata_only=False) -> Doc | None:
+    """Check visibility in frontmatter before consuming the document body."""
+    with path.open(encoding="utf-8") as stream:
+        first = stream.readline()
+        meta = {}
+        if first.rstrip() == "---":
+            lines = []
+            for line in stream:
+                if line.rstrip() == "---":
+                    parsed = yaml.safe_load("".join(lines))
+                    meta = parsed if isinstance(parsed, dict) else {}
+                    break
+                lines.append(line)
+            else:
+                stream.seek(0)
+        else:
+            stream.seek(0)
+        if actor != "human" and meta.get("agent_access") is False:
+            return None
+        return Doc(path, meta, "" if metadata_only else stream.read())
+
+
+def dump_wiki(doc: Doc) -> str:
+    head = yaml.safe_dump(doc.meta, allow_unicode=True, sort_keys=False).rstrip()
+    return f"---\n{head}\n---\n{doc.body}"
+
+
 def dump_doc(doc: Doc) -> str:
     head = yaml.safe_dump(doc.meta, allow_unicode=True, sort_keys=False).strip()
     return f"---\n{head}\n---\n{doc.body.lstrip()}"
@@ -74,7 +106,31 @@ def write_doc(doc: Doc) -> None:
 class Workspace:
     def __init__(self, root: str | Path | None = None):
         self.root = Path(root or os.environ.get("PCA_WORKSPACE", "workspace")).resolve()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+
+    @contextmanager
+    def transaction(self):
+        with self._lock:
+            recover(self.root)
+            yield
+
+    @property
+    def preset(self):
+        return config(self.root)["preset"]
+
+    def wiki_path(self, rel: str, *, write=False) -> Path:
+        parts = rel.split("/")
+        if (not rel.endswith(".md") or chr(92) in rel or ":" in rel or any(ord(c) < 32 or ord(c) == 127 for c in rel)
+                or any(not p or p.startswith(".") for p in parts) or (write and parts[0] == "jobs")):
+            raise ValueError("非法或只读的知识库路径")
+        path = self.wiki_dir
+        for part in parts:
+            if path.is_symlink():
+                raise ValueError("非法的知识库链接")
+            path = path / part
+        if path.is_symlink():
+            raise ValueError("非法的知识库链接")
+        return path
 
     # ---- 路径 ----
     @property
@@ -98,13 +154,23 @@ class Workspace:
         return self.root / "skills"
 
     # ---- wiki ----
-    def wiki_docs(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.wiki_dir.rglob("*.md"))
-                if self.wiki_dir.resolve() in p.resolve().parents]
+    def wiki_docs(self, *, actor="human", metadata_only=False, jobs_only=False) -> list[Doc]:
+        with self.transaction():
+            docs = []
+            paths = self.jobs_dir.glob("*.md") if jobs_only else self.wiki_dir.rglob("*.md")
+            for path in sorted(paths):
+                try:
+                    self.wiki_path(path.relative_to(self.wiki_dir).as_posix())
+                except ValueError:
+                    continue
+                if path.is_file():
+                    doc = parse_wiki(path, actor=actor, metadata_only=metadata_only)
+                    if doc is not None:
+                        docs.append(doc)
+            return docs
 
-    def jobs(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.jobs_dir.glob("*.md"))
-                if self.jobs_dir.resolve() in p.resolve().parents]
+    def jobs(self, *, actor="human") -> list[Doc]:
+        return self.wiki_docs(actor=actor, jobs_only=True)
 
     # ---- skills ----
     def skill_path(self, skill_id: str) -> Path:
@@ -225,9 +291,10 @@ class Workspace:
 
     # ---- 客户 ----
     def client_schema(self) -> list[dict[str, Any]]:
-        p = self.clients_dir / "_schema.yaml"
-        data = yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else {}
-        return list((data or {}).get("fields", []))
+        with self.transaction():
+            p = self.clients_dir / "_schema.yaml"
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) if p.exists() else {}
+            return list((data or {}).get("fields", []))
 
     def client_path(self, client_id: str) -> Path:
         if not re.fullmatch(r"[\w\-.]+", client_id) or client_id.startswith("."):
@@ -238,7 +305,8 @@ class Workspace:
         return path
 
     def clients(self) -> list[Doc]:
-        return [parse_doc(p) for p in sorted(self.clients_dir.glob("*.md")) if not p.is_symlink()]
+        with self.transaction():
+            return [parse_doc(p) for p in sorted(self.clients_dir.glob("*.md")) if not p.is_symlink()]
 
     def create_client(self, client_id: str, meta: dict, body: str) -> bool:
         path = self.client_path(client_id)
@@ -264,13 +332,14 @@ class Workspace:
             return True
 
     def client(self, client_id: str) -> Doc | None:
-        p = self.client_path(client_id)
-        return parse_doc(p) if p.exists() else None
+        with self.transaction():
+            p = self.client_path(client_id)
+            return parse_doc(p) if p.exists() else None
 
-    def update_client(self, client_id: str, updates: dict[str, Any], actor: str = "agent") -> Doc:
+    def update_client(self, client_id: str, updates: dict[str, Any], actor: str = "agent", *, ai_tool=False) -> Doc:
         """按 schema 校验后写回头部字段，并在正文末尾追加变更记录。只能改 editable 字段。"""
-        schema = {f["name"]: f for f in self.client_schema()}
-        with self._lock:
+        with self.transaction():
+            schema = {f["name"]: f for f in self.client_schema()}
             doc = self.client(client_id)
             if doc is None:
                 raise KeyError(f"客户不存在：{client_id}")
@@ -278,8 +347,8 @@ class Workspace:
             for key, value in updates.items():
                 spec = schema.get(key)
                 if spec is None:
-                    raise ValueError(f"未知字段：{key}；可用字段：{', '.join(schema)}")
-                if not spec.get("editable", False):
+                    raise ValueError(f"未知字段：{key}")
+                if spec.get("hidden") or not spec.get("editable", False) or ((ai_tool or actor != "human") and not ai_writable(spec)):
                     raise ValueError(f"字段不可修改：{key}")
                 value = coerce(spec, value)
                 old = doc.meta.get(key)
@@ -306,6 +375,8 @@ class Workspace:
 
 def coerce(spec: dict[str, Any], value: Any) -> Any:
     kind = spec.get("type", "string")
+    if spec.get("required") and value in (None, "", []):
+        raise ValueError(f"{spec['name']} 为必填字段")
     if value is None:
         return None
     if kind == "enum":
@@ -315,16 +386,37 @@ def coerce(spec: dict[str, Any], value: Any) -> Any:
         return value
     if kind == "int":
         try:
+            if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+                raise ValueError
             return int(value)
         except (TypeError, ValueError):
             raise ValueError(f"{spec.get('label', spec['name'])}需要填整数") from None
+    if kind == "number":
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)) or not math.isfinite(float(value)):
+            raise ValueError("需要填写有限数字")
+        return float(value)
     if kind == "bool":
+        if str(value).lower() not in ("true", "false", "0", "1", "yes", "no", "是", "否"):
+            raise ValueError("需要填写布尔值")
         return value if isinstance(value, bool) else str(value).lower() in {"1", "true", "yes", "是"}
     if kind == "date":
         text = value.isoformat() if isinstance(value, (date, datetime)) else str(value).strip()
         if text and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
             raise ValueError(f"{spec['name']} 日期格式应为 YYYY-MM-DD")
-        return text or None
+        return date.fromisoformat(text).isoformat() if text else None
     if kind == "list":
-        return value if isinstance(value, list) else [s.strip() for s in str(value).split(",") if s.strip()]
+        if not isinstance(value, (list, str)):
+            raise ValueError("需要填写列表")
+        items = value if isinstance(value, list) else [s.strip() for s in str(value).split(",") if s.strip()]
+        if any(not isinstance(i, str) or spec.get("options") and i not in spec["options"] for i in items):
+            raise ValueError("列表选项无效")
+        return items
     return str(value)
+
+
+def ai_readable(field):
+    return not field.get("hidden") and field.get("ai_access", "read") in ("read", "write")
+
+
+def ai_writable(field):
+    return ai_readable(field) and field.get("editable", False) and field.get("ai_access", "write") == "write"

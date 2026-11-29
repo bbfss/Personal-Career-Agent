@@ -1,0 +1,10 @@
+id: customers
+name: 客户档案
+icon: 👤
+category: customer
+description: 查询和更新当前客户档案。
+version: '1.0'
+kind: builtin
+auth: none
+config_schema: []
+default_enabled: false
