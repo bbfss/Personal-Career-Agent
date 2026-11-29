@@ -1944,7 +1944,7 @@ function CollabApprovalCard({
     closePop("reply");
   };
   const rejectReply = () => {
-    if (openPop === "reply") {
+    if (openPop === "reply" && replyStatus === "rejected" && replyTab === "reason") {
       closePop("reply");
       return;
     }
