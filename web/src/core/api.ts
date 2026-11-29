@@ -22,6 +22,10 @@ import type {
 
 const BASE_KEY = "api-base";
 const norm = (u: string) => u.trim().replace(/\/+$/, "");
+let managedApiBase = "";
+export function setManagedApiBase(url: string) {
+  managedApiBase = norm(url);
+}
 export function storedApiBase(): string {
   try {
     return norm(platform().storage.get(BASE_KEY) || "");
@@ -31,8 +35,19 @@ export function storedApiBase(): string {
 }
 export const envApiBase = () => norm(platform().defaultApiBase ?? "");
 
-/** 本客户端自己的设备地址（不随切换设备变化） */
-export const localBase = () => storedApiBase() || envApiBase();
+/** 本客户端自己的设备地址（托管桌面端固定指向内置宿主，不受历史手动配置影响） */
+export const localBase = () => (platform().managedHost ? (managedApiBase || envApiBase()) : (storedApiBase() || envApiBase()));
+export function isLocalHostTarget(targetBase: string): boolean {
+  const b = norm(targetBase);
+  const lb = localBase();
+  if (!lb) return !b || b.startsWith("/api/peers/");
+  return b === lb || b.startsWith(lb + "/api/peers/");
+}
+export function localTokenHeaders(targetBase: string): Record<string, string> {
+  const tok = platform().localToken;
+  if (!tok || !isLocalHostTarget(targetBase)) return {};
+  return { "X-PCA-Local": tok };
+}
 export function saveApiBase(u: string) {
   try {
     if (norm(u)) platform().storage.set(BASE_KEY, norm(u));
@@ -53,7 +68,7 @@ export async function probeHealth(url: string, timeoutMs = 6000): Promise<Health
   const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
   const t = setTimeout(() => ctl?.abort(), timeoutMs);
   try {
-    const res = await fetch(`${norm(url)}/api/health`, { signal: ctl?.signal });
+    const res = await fetch(`${norm(url)}/api/health`, { signal: ctl?.signal, headers: localTokenHeaders(url) });
     if (!res.ok) throw new ApiError(res.status, `${res.status} ${res.statusText}`);
     const data = await res.json();
     if (!data || typeof data !== "object" || !("llm" in data)) throw new ApiError(0, "返回内容不是本系统的健康检查");
@@ -191,7 +206,7 @@ export function createApiClient(options: ClientOptions) {
     if (!publicInfo && options.available && !options.available()) throw new ApiError(0, "设备未连接");
     const token = publicInfo ? null : options.token?.();
     const targetId = publicInfo ? null : options.expectedDeviceId?.();
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...localTokenHeaders(base()) };
     if (token) headers.Authorization = `Bearer ${token}`;
     if (targetId) headers["X-Target-Device-Id"] = targetId;
     const init: RequestInit = { method, redirect: "error", headers, ...(signal && { signal }) };

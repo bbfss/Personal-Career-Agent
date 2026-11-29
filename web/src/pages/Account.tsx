@@ -8,7 +8,7 @@ import { href, Spinner, Switch, toast } from "../ui";
 import { memberLabel } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, useEnrollState } from "../components/EnrollWait";
 import { EmailOtp, LoginForm, OAuthButtons, PROVIDER, signOut, useProviders } from "../Gate";
-import { AccountAvatar, EnvironmentRow, Page, PendingRows, SettingsRow, SettingsSection, VpsBind } from "./Environments";
+import { AccountAvatar, AccountEndpointsList, EnvironmentRow, Page, PendingRows, SettingsRow, SettingsSection, VpsBind } from "./Environments";
 
 /** 本机端可选登录；云端网页由认证门处理，不会走到这里 */
 function LoginCard() {
@@ -96,28 +96,39 @@ function Members() {
       toast(accountError(e), "error");
     }
   };
+  const canManageAll = st.canApprove && st.member?.targets === "*";
   return (
-    <SettingsSection title="信任组设备">
+    <SettingsSection title="账号设备">
       <SettingsRow title="新设备二次验证" description={st.requireApproval ? "开启：新设备需已有设备批准并核对 6 位码" : "关闭：新设备验证后自动加入"}
         control={<>{changing && <Spinner />}<Switch label="新设备二次验证" checked={st.requireApproval}
-          disabled={changing || !st.canApprove || st.member?.targets !== "*"} onChange={() => void toggle()} /></>} />
-      {st.members.map((m) => {
+          disabled={changing || !canManageAll} onChange={() => void toggle()} /></>} />
+      {st.endpoints.length > 0 ? (
+        <AccountEndpointsList endpoints={st.endpoints} selfKey={st.self} canManageAll={canManageAll} />
+      ) : st.members.map((m) => {
         const d = (m.device_id && byDevice.get(m.device_id)) || byKey.get(m.public_key);
         const self = m.public_key === st.self;
-        const name = d?.name ?? (self ? (isMock() || isControlOnly() ? browserLabel() : host?.name ?? "本机") : memberLabel(m.public_key) ?? `客户端 ${m.public_key.slice(0, 6)}`);
+        const cleanLabel = (raw?: string | null) => {
+          const s = raw?.trim();
+          return s && !/^[0-9a-f]{32}$/i.test(s) ? s : null;
+        };
+        const name =
+          cleanLabel(d?.name) ??
+          cleanLabel(m.label) ??
+          (self ? (isMock() || isControlOnly() ? browserLabel() : host?.name ?? "本机") : cleanLabel(memberLabel(m.public_key)) ?? "未命名设备");
+        const plat = (d?.platform ?? m.platform ?? "").toLowerCase();
         const parts = [
-          self ? "本机" : d ? (d.online ? "在线" : "离线") : "客户端",
+          self ? "本机" : d ? (d.online ? "在线" : "离线") : "遥控端",
           m.scopes.includes("operate") ? "可操作" : "只读",
           m.targets === "*" ? "" : `限 ${m.targets.length} 台设备`,
         ].filter(Boolean);
-        const icon = d?.platform === "linux" ? <Server /> : !d && /iphone|android|ios/i.test(name) ? <Smartphone /> : <Monitor />;
+        const icon = plat === "linux" ? <Server /> : !d && /iphone|ipad|android|ios/i.test(name + plat) ? <Smartphone /> : <Monitor />;
         return (
-          <EnvironmentRow key={m.public_key} icon={icon} label={name} subtitle={parts.join(" · ")}>
-            {!self && st.canApprove && <button className="text-action text-danger" onClick={() => void remove(m.public_key, name)}>移除</button>}
+          <EnvironmentRow key={m.public_key} icon={icon} dot={d ? (d.online ? "online" : "offline") : self ? "online" : "offline"} label={name} subtitle={parts.join(" · ")}>
+            {!self && st.canApprove && <button className="text-action text-danger" onClick={() => void remove(m.public_key, name)}>踢出</button>}
           </EnvironmentRow>
         );
       })}
-      {st.members.length === 0 && <SettingsRow title={st.phase === "waiting" ? "等待批准后显示" : <Spinner />} />}
+      {st.endpoints.length === 0 && st.members.length === 0 && <SettingsRow title={st.phase === "waiting" ? "等待批准后显示" : <Spinner />} />}
       <PendingRows requests={st.incoming} />
     </SettingsSection>
   );

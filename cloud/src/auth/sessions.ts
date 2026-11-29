@@ -9,6 +9,7 @@ interface Session {
   client_kind: string
   device_id: string | null
   endpoint_fp: string | null
+  key_bound_at?: number | null
 }
 export interface Identity {
   provider: string

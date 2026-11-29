@@ -1,4 +1,10 @@
-import { jcsDumps, type EnrollLocation, type FleetEntryBody } from '../../../web/src/core/cp-types'
+import {
+  DOMAIN_REMOVAL_PROOF,
+  DOMAIN_SESSION_REVOKE,
+  jcsDumps,
+  type EnrollLocation,
+  type FleetEntryBody,
+} from '../../../web/src/core/cp-types'
 import { hash, base64, decode, proof, proofBytes, random, utf8 } from '../jwt'
 import { binary, evict, fail, kind, notify, required, type App, type Ctx } from '../auth/context'
 import { fingerprint, tabFingerprint } from '../directory/devices'
@@ -19,13 +25,17 @@ const head = async (c: Ctx, id: string) =>
 const conflict = async (c: Ctx, id: string) =>
   c.json({ detail: 'HEAD_CONFLICT', ...(await head(c, id)) }, 409)
 
-interface ActiveMember {
+export interface ActiveMember {
+  public_key: string
   scopes: ('read' | 'operate')[]
   targets: '*' | string[]
   device_id?: string | null
+  kind: 'device' | 'client'
+  label: string
+  platform: string
 }
 
-async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
+export async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
   const prior = await c
     .get('db')
     .rows<{ body_jcs: string; created_at: number }>(
@@ -43,9 +53,13 @@ async function activeFleetState(c: Ctx, accountId: string, beforeSeq?: number) {
     if (prev.op === 'genesis' || prev.op === 'set-policy') requireApproval = prev.policy?.require_approval ?? true
     if ((prev.op === 'genesis' || prev.op === 'add') && prev.subject) {
       members.set(prev.subject.public_key, {
+        public_key: prev.subject.public_key,
         scopes: prev.scopes ?? ['read'],
         targets: prev.targets ?? '*',
         device_id: prev.subject.device_id ?? null,
+        kind: prev.subject.kind,
+        label: prev.subject.label ?? '',
+        platform: prev.subject.platform ?? 'unknown',
       })
     } else if (prev.op === 'remove' && prev.subject) {
       members.delete(prev.subject.public_key)
@@ -100,7 +114,16 @@ async function verifyEntryCryptographically(c: Ctx, accountId: string, e: FleetE
       }
     }
   } else if (e.op === 'remove' && e.subject) {
-    if (!members.has(e.subject.public_key)) fail('UNKNOWN_MEMBER', 404)
+    if (signer.targets !== '*') fail('UNAUTHORIZED_SIGNER', 403)
+    const target = members.get(e.subject.public_key)
+    if (!target) fail('UNKNOWN_MEMBER', 404)
+    const targetIsFull = target.scopes.includes('operate') && target.targets === '*'
+    if (targetIsFull) {
+      const fullCount = [...members.values()].filter(
+        (m) => m.scopes.includes('operate') && m.targets === '*',
+      ).length
+      if (fullCount <= 1) fail('LAST_FULL_MEMBER', 409)
+    }
   } else if (e.op === 'set-policy' && signer.targets !== '*') {
     fail('UNAUTHORIZED_SIGNER', 403)
   }
@@ -225,10 +248,41 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
       e.seq,
       entryHash,
     ])
+    queries.push([
+      `UPDATE devices SET hidden_at=?
+       WHERE account_id=? AND hidden_at IS NULL
+         AND (endpoint_fp=? OR (? IS NOT NULL AND device_id=?))
+         AND EXISTS(SELECT 1 FROM fleet_entries WHERE account_id=? AND seq=? AND hash=?)`,
+      now,
+      id,
+      removedFp,
+      verifiedRemovedDeviceId,
+      verifiedRemovedDeviceId,
+      id,
+      e.seq,
+      entryHash,
+    ])
+    queries.push([
+      `UPDATE enroll_requests SET status='denied', updated_at=?
+       WHERE account_id=? AND public_key=? AND status='pending'
+         AND EXISTS(SELECT 1 FROM fleet_entries WHERE account_id=? AND seq=? AND hash=?)`,
+      now,
+      id,
+      e.subject.public_key,
+      id,
+      e.seq,
+      entryHash,
+    ])
   }
   const [written] = await c.get('db').batch(queries)
   if (!written) return conflict(c, id)
-  if (removedFp) await evict(c, id, removedFp, verifiedRemovedDeviceId)
+  if (removedFp) {
+    try {
+      await evict(c, id, removedFp, verifiedRemovedDeviceId)
+    } catch (err) {
+      console.error('Room eviction failed after member removal', err)
+    }
+  }
   const result = { head_seq: e.seq, head_hash: entryHash }
   if (requestId && !requireApproval) {
     const delivery = sendAutoAlert(c, id, requestId, now).catch((err) => {
@@ -236,14 +290,23 @@ async function append(c: Ctx, id: string, e: FleetEntryBody, requestId?: string)
     })
     try { c.executionCtx.waitUntil(delivery) } catch { /* No execution context in local adapters. */ }
   }
-  await notify(c, id, { type: 'fleet.updated', t: 'fleet.updated', ...result })
-  if (requestId)
-    await notify(c, id, {
-      type: 'fleet.enroll_resolved',
-      t: 'fleet.enroll_resolved',
-      request_id: requestId,
-      status: 'approved',
-    })
+  try {
+    await notify(c, id, { type: 'fleet.updated', t: 'fleet.updated', ...result })
+  } catch (err) {
+    console.error('Room fleet.updated notify failed', err)
+  }
+  if (requestId) {
+    try {
+      await notify(c, id, {
+        type: 'fleet.enroll_resolved',
+        t: 'fleet.enroll_resolved',
+        request_id: requestId,
+        status: 'approved',
+      })
+    } catch (err) {
+      console.error('Room fleet.enroll_resolved notify failed', err)
+    }
+  }
   return c.json(result)
 }
 function locationOf(c: Ctx): EnrollLocation | null {
@@ -435,14 +498,29 @@ export function fleet(app: App) {
       } else if (
         s.client_kind !== 'device' &&
         s.reauth_at > 0 &&
-        s.reauth_at + 600 > now &&
         (!s.endpoint_fp || s.endpoint_fp === keyFp) &&
         (!s.device_id || s.device_id === (b.device_id ?? null))
       ) {
-        const { removedAt, lastRemoveAt } = await activeFleetState(c, account_id)
-        const keyRemovedAt = removedAt.get(b.public_key) ?? -1
-        if (s.reauth_at > keyRemovedAt && (s.endpoint_fp !== null || s.reauth_at > lastRemoveAt)) {
-          autoEligible = 1
+        const withinFreshWindow = s.reauth_at + 600 > now
+        const boundWithinFreshWindow =
+          s.endpoint_fp === keyFp &&
+          typeof s.key_bound_at === 'number' &&
+          s.key_bound_at >= s.reauth_at &&
+          s.key_bound_at - s.reauth_at <= 600
+        if (withinFreshWindow || boundWithinFreshWindow) {
+          const { removedAt, lastRemoveAt } = await activeFleetState(c, account_id)
+          const keyRemovedAt = removedAt.get(b.public_key) ?? -1
+          if (s.reauth_at > keyRemovedAt && (s.endpoint_fp !== null || s.reauth_at > lastRemoveAt)) {
+            autoEligible = 1
+            if (withinFreshWindow && s.endpoint_fp === null) {
+              queries.push([
+                'UPDATE sessions SET endpoint_fp=?, key_bound_at=? WHERE id=? AND endpoint_fp IS NULL',
+                keyFp,
+                now,
+                s.id,
+              ])
+            }
+          }
         }
       }
     }
@@ -782,5 +860,89 @@ export function fleet(app: App) {
       approver_public_key: creator,
       preauth_grant_hint: b.preauth_grant_hint,
     })
+  })
+  app.post('/api/cp/fleet/removal-proof', async (c) => {
+    const b = await c.req.json()
+    const now = c.get('now')
+    const accountId = required(b.account_id)
+    const pub = binary(b.public_key, 32)
+    const sinceSeq = typeof b.since_seq === 'number' && Number.isSafeInteger(b.since_seq) ? b.since_seq : -1
+    if (sinceSeq < -1) fail('INVALID_SEQ')
+    if (!Number.isSafeInteger(b.ts) || Math.abs(now - b.ts) > 300) fail('INVALID_PROOF', 403)
+    const keyFp = await fingerprint(pub)
+    if (c.env.EMAIL_IP_LIMIT) {
+      const lim = await c.env.EMAIL_IP_LIMIT.limit({ key: `removal-proof:${accountId}:${keyFp}` })
+      if (!lim.success) fail('RATE_LIMIT', 429)
+    }
+    const msg =
+      DOMAIN_REMOVAL_PROOF +
+      jcsDumps({ account_id: accountId, public_key: pub, since_seq: sinceSeq, ts: b.ts })
+    if (!(await proof(pub, b.sig, msg))) fail('INVALID_SIGNATURE', 403)
+    const { members, removedAt } = await activeFleetState(c, accountId)
+    if (members.has(pub) || !removedAt.has(pub)) {
+      return c.json({ removed: false })
+    }
+    const rows = await c
+      .get('db')
+      .rows<{
+        head_seq: number
+        head_hash: string
+        seq: number | null
+        prev_hash: string
+        hash: string
+        body_jcs: string
+      }>(
+        `SELECT h.seq head_seq,h.hash head_hash,e.seq,e.prev_hash,e.hash,e.body_jcs
+         FROM (SELECT seq,hash FROM fleet_entries WHERE account_id=? ORDER BY seq DESC LIMIT 1) h
+         LEFT JOIN fleet_entries e ON e.account_id=? AND e.seq>? ORDER BY e.seq`,
+        accountId,
+        accountId,
+        sinceSeq,
+      )
+    return c.json({
+      removed: true,
+      head_seq: rows[0]?.head_seq ?? -1,
+      head_hash: rows[0]?.head_hash ?? '',
+      entries: rows
+        .filter((r) => r.seq !== null)
+        .map((r) => ({
+          seq: r.seq,
+          prev_hash: r.prev_hash,
+          hash: r.hash,
+          entry: JSON.parse(r.body_jcs),
+        })),
+    })
+  })
+  app.delete('/api/cp/sessions/:id', async (c) => {
+    const { account_id } = await session(c)
+    const sessionId = required(c.req.param('id'))
+    const b = await c.req.json()
+    const now = c.get('now')
+    const signerPub = binary(b.signer, 32)
+    if (!Number.isSafeInteger(b.ts) || Math.abs(now - b.ts) > 300) fail('INVALID_PROOF', 403)
+    const { members } = await activeFleetState(c, account_id)
+    const signer = members.get(signerPub)
+    if (!signer || !signer.scopes.includes('operate') || signer.targets !== '*') {
+      fail('UNAUTHORIZED_SIGNER', 403)
+    }
+    const msg =
+      DOMAIN_SESSION_REVOKE + jcsDumps({ account_id, session_id: sessionId, ts: b.ts })
+    if (!(await proof(signerPub, b.sig, msg))) fail('INVALID_SIGNATURE', 403)
+    const db = c.get('db')
+    const [target] = await db.rows<{ endpoint_fp: string | null; device_id: string | null }>(
+      'UPDATE sessions SET revoked_at=? WHERE id=? AND account_id=? AND revoked_at IS NULL RETURNING endpoint_fp,device_id',
+      now,
+      sessionId,
+      account_id,
+    )
+    if (!target) fail('NOT_FOUND', 404)
+    if (target.endpoint_fp) {
+      try {
+        await evict(c, account_id, target.endpoint_fp, target.device_id)
+      } catch (err) {
+        console.error('Room eviction failed after session revoke', err)
+      }
+    }
+    return c.json({ ok: true })
   })
 }

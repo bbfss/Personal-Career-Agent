@@ -135,3 +135,46 @@ def test_pin6_tag_matches_webcrypto_vector():
     tag = compute_pin6_tag("请求-7", bytes(range(32)), bytes(reversed(range(32))),
                            258, "ab" * 32, bytes(range(16)), "004209")
     assert tag.hex() == "37c58ef447a6c7bef61c2970c51a77580b3adb007681e4d7b3fd25aa61a63265"
+
+
+def test_fleet_members_persist_and_backfill_legacy_labels(tmp_path, vectors):
+    import hashlib
+    import json
+    import sqlite3
+
+    db_path = tmp_path / "legacy_fleet.sqlite3"
+    f = vectors["fleet"]
+    genesis = f["genesis_entry"]
+    add = f["add_entry"]
+    g_jcs = p.jcs_dumps(genesis)
+    a_jcs = p.jcs_dumps(add)
+
+    # Create a legacy 4-column fleet_members table without kind/label/platform
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE fleet_entries(seq INTEGER PRIMARY KEY, hash TEXT NOT NULL, body_jcs TEXT NOT NULL);
+            CREATE TABLE fleet_members(pub TEXT PRIMARY KEY, device_id TEXT UNIQUE, scopes TEXT NOT NULL, targets TEXT NOT NULL);
+            CREATE TABLE fleet_meta(account_id TEXT PRIMARY KEY, require_approval INTEGER NOT NULL);
+        """)
+        db.execute("INSERT INTO fleet_meta VALUES(?,1)", (genesis["account_id"],))
+        db.execute("INSERT INTO fleet_entries VALUES(0, ?, ?)", (hashlib.sha256(g_jcs.encode()).hexdigest(), g_jcs))
+        db.execute("INSERT INTO fleet_entries VALUES(1, ?, ?)", (hashlib.sha256(a_jcs.encode()).hexdigest(), a_jcs))
+        for entry in (genesis, add):
+            sub = entry["subject"]
+            dev = sub.get("device_id") if sub["kind"] == "device" else None
+            db.execute(
+                "INSERT INTO fleet_members VALUES(?,?,?,?)",
+                (sub["public_key"], dev, json.dumps(entry["scopes"]), json.dumps(entry["targets"])),
+            )
+        db.commit()
+
+    store = fleet.FleetStore(db_path)
+    g_info = store.member_info(genesis["subject"]["public_key"])
+    a_info = store.member_info(add["subject"]["public_key"])
+    assert g_info["label"] == genesis["subject"]["label"]
+    assert g_info["platform"] == genesis["subject"]["platform"]
+    assert g_info["kind"] == genesis["subject"]["kind"]
+    assert a_info["label"] == add["subject"]["label"]
+    assert a_info["platform"] == add["subject"]["platform"]
+    assert store.member_labels()[genesis["subject"]["public_key"]] == genesis["subject"]["label"]
+

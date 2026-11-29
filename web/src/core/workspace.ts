@@ -65,7 +65,7 @@ function bump() {
   notifyStores();
 }
 
-export function createDeviceWorkspaceStore(client: ApiClient, events: EventBus, getGeneration: () => number, getInfo: () => EnvInfo | null) {
+export function createDeviceWorkspaceStore(client: ApiClient, events: EventBus, getGeneration: () => number, getInfo: () => EnvInfo | null, isEnabled: () => boolean = () => true) {
   let destroyed = false;
   let state = EMPTY;
 
@@ -82,8 +82,8 @@ export function createDeviceWorkspaceStore(client: ApiClient, events: EventBus, 
     async function load() {
       clearTimeout(timer);
       const info = getInfo();
-      // 没连上就不知道服务端版本，不猜测
-      if (destroyed || !info) return;
+      // 没连上或处于纯遥控模式就跳过加载
+      if (destroyed || !info || !isEnabled()) return;
       const generation = getGeneration(), mine = ++seq;
       if (!(info.capabilities ?? []).includes(cap)) {
         put({ data: state[key].legacy ? state[key].data : fallback, error: null, legacy: true } as Partial<Value>);

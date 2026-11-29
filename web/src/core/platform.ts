@@ -20,6 +20,19 @@ export interface StreamHandlers {
 /** 服务器上当前网页构建的身份（assets/build.json） */
 export interface BuildInfo { buildId: string; version: string; commit: string | null; dirty: boolean }
 
+export type DesktopRole = "agent" | "remote";
+export type CloseBehavior = "ask" | "minimize" | "quit";
+export interface DesktopHostState {
+  managed: boolean;
+  role: DesktopRole | null;
+  activeRole: DesktopRole;
+  closeBehavior: CloseBehavior;
+  hostStatus: "starting" | "ready" | "switching" | "error" | "external";
+  apiBase: string;
+  port: number;
+  error?: string | null;
+}
+
 export interface Platform {
   storage: KVStorage;
   /** 打开 SSE 连接；返回 null 表示当前环境不支持 */
@@ -48,6 +61,32 @@ export interface Platform {
   isDesktop?: boolean;
   /** 桌面端为安装包版本，网页端为网页版本 */
   appVersion?: string;
+  /** 桌面端内置 Python 宿主的随机回环令牌（经 X-PCA-Local 头鉴权） */
+  localToken?: string;
+  /** 桌面端是否由主进程托管内置 Python 宿主 */
+  managedHost?: boolean;
+  /** 读取桌面端宿主模式、端口与关闭窗口偏好 */
+  getDesktopState?(): Promise<DesktopHostState>;
+  /** 切换桌面端角色（agent 客服服务端 / remote 仅远程遥控） */
+  setRole?(role: DesktopRole): Promise<DesktopHostState>;
+  /** 设置客服服务端模式下的关闭窗口行为 */
+  setCloseBehavior?(behavior: CloseBehavior): Promise<DesktopHostState>;
+  /** 回复主进程的关闭窗口确认请求 */
+  respondClosePrompt?(action: "minimize" | "quit" | "cancel", remember: boolean): void;
+  /** 通知主进程前端已弹出关闭确认框，取消原生兜底弹窗计时 */
+  ackClosePrompt?(): void;
+  /** 通知主进程前端已收到退出前未保存检查请求 */
+  ackQuitGuard?(hasUnsaved: boolean): void;
+  /** 回复主进程的退出前未保存检查结果 */
+  replyQuitGuard?(proceed: boolean): void;
+  /** 选择旧版工作区目录并备份沿用 */
+  adoptLegacyData?(): Promise<{ ok: boolean; path?: string; error?: string }>;
+  /** 订阅桌面端宿主状态推送 */
+  onDesktopState?(cb: (state: DesktopHostState) => void): () => void;
+  /** 订阅主进程触发的关闭窗口确认事件 */
+  onClosePrompt?(cb: () => void): () => void;
+  /** 订阅主进程触发的退出前未保存草稿检查事件 */
+  onQuitGuard?(cb: () => void): () => void;
   /** 正在运行的网页构建标识；没有构建身份的环境（开发服务器）留空 */
   buildId?: string;
   /** 读取服务器上的网页构建身份；读不到时返回 null */

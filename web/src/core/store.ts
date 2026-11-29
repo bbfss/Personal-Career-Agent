@@ -67,7 +67,7 @@ export function subscribeConvs(fn: () => void) {
 export const handoffContact = (e: Extract<ServerEvent, { type: "handoff" }>): string | undefined =>
   e.contact_id ?? e.handoff?.contact_id;
 
-export function createDeviceConvStore(api: ApiClient, events: EventBus, getGeneration: () => number) {
+export function createDeviceConvStore(api: ApiClient, events: EventBus, getGeneration: () => number, isEnabled: () => boolean = () => true) {
   let destroyed = false;
   let state: ConvData & { q: string } = { convs: null, error: null, matchedIds: null, q };
   const set = (patch: Partial<typeof state> | ((s: typeof state) => Partial<typeof state>)) => {
@@ -77,7 +77,7 @@ export function createDeviceConvStore(api: ApiClient, events: EventBus, getGener
   let seq = 0;
   let eventRevision = 0;
   async function load() {
-    if (destroyed) return;
+    if (destroyed || !isEnabled()) return;
     const generation = getGeneration();
     const my = ++seq;
     const revision = eventRevision;
@@ -209,12 +209,12 @@ export const totalUnread = (convs: ConversationItem[] | null) => (convs ?? []).r
 
 export type HealthState = { health: Health | null; reachable: boolean | null };
 
-export function createDeviceAgentStore(client: ApiClient, events: EventBus, onAgentDeleted: () => void, getGeneration: () => number) {
+export function createDeviceAgentStore(client: ApiClient, events: EventBus, onAgentDeleted: () => void, getGeneration: () => number, isEnabled: () => boolean = () => true) {
   let agents: AgentSummary[] | undefined, error = "", seq = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let destroyed = false;
   async function refresh() {
-    if (destroyed) return;
+    if (destroyed || !isEnabled()) return;
     const generation = getGeneration(), current = ++seq;
     const valid = () => !destroyed && generation === getGeneration() && current === seq;
     try {

@@ -707,8 +707,17 @@ class ChannelManager:
         self._adapters: dict[str, ChannelAdapter] = {}
         self._states: dict[str, LoginState] = {}
         self._started = False
+        self._accepting_inbound = True
         self.reload_drivers()
         self._load_accounts()
+
+    def _dispatch_inbound(self, event: InboundEvent) -> dict[str, Any]:
+        # 不在分发层静默丢弃：已在途或 webhook 到达的消息必须落库并交由 InboundDebouncer.drain() 持久化，
+        # 下次启动时由 Updater.ready() 自动补发，避免外部游标前进后永久漏消息。
+        if self._on_inbound is not None:
+            res = self._on_inbound(event)
+            return res if isinstance(res, dict) else {}
+        return {}
 
     def reload_drivers(self) -> dict[str, ChannelDriverSpec]:
         with self._lock:
@@ -866,7 +875,7 @@ class ChannelManager:
             store=self.store,
             workspace=self.workspace,
             runtime_config=self.runtime_config,
-            on_inbound=self._on_inbound,
+            on_inbound=self._dispatch_inbound,
             on_status=self._on_adapter_status,
         )
         self._adapters[account_id] = adapter
@@ -888,17 +897,49 @@ class ChannelManager:
 
     # ---- 生命周期 ----
 
-    def start(self) -> None:
+    def start(self, *, external: bool = True) -> None:
         with self._lock:
             self._started = True
+            self._accepting_inbound = True
             for aid in list(self._accounts):
+                if not external and not self._accounts[aid].get("builtin"):
+                    self._states[aid] = LoginState(status="disabled", error="设备已移出账号，已停止对外渠道")
+                    continue
                 self._start_account_unlocked(aid)
+
+    def stop_receiving(self) -> None:
+        """停止接收新的外部入站消息，但保留出站发送能力以便正在进行的回复安全发完。"""
+        with self._lock:
+            self._accepting_inbound = False
+            adapters = list(self._adapters.values())
+        for adapter in adapters:
+            fn = getattr(adapter, "stop_receiving", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    log.warning("停止渠道入站接收失败", exc_info=True)
 
     def close(self) -> None:
         with self._lock:
             self._started = False
             for aid in list(self._adapters):
                 self._stop_account_unlocked(aid)
+
+    def stop_external_channels(self) -> int:
+        """停止全部非内置外部渠道适配器（用于账号移除证明核验后的自动停服）。"""
+        stopped = 0
+        with self._lock:
+            for aid in list(self._adapters):
+                acct = self._accounts.get(aid)
+                if acct and acct.get("builtin"):
+                    continue
+                self._stop_account_unlocked(aid)
+                if acct is not None:
+                    self._states[aid] = LoginState(status="disabled", error="设备已移出账号，已停止对外渠道")
+                    self._notify(aid)
+                stopped += 1
+        return stopped
 
     # ---- 查询 ----
 

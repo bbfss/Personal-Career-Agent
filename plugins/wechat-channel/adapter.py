@@ -732,7 +732,8 @@ class WeChatChannelAdapter(ChannelAdapter):
         )
         self._worker_thread.start()
 
-    def stop(self) -> None:
+    def stop_receiving(self) -> None:
+        """仅停止入站 WS/轮询拉取，保留 _http 客户端以便在途回复安全发出。"""
         self._stop_event.set()
         self._ws_connected = False
         loop = self._ws_loop
@@ -756,6 +757,9 @@ class WeChatChannelAdapter(ChannelAdapter):
         self._worker_thread = None
         self._ws_conn = None
         self._ws_loop = None
+
+    def stop(self) -> None:
+        self.stop_receiving()
         try:
             self._http.close()
         except Exception:

@@ -551,7 +551,8 @@ class FeishuChannelAdapter(ChannelAdapter):
         )
         self._ws_thread.start()
 
-    def stop(self) -> None:
+    def stop_receiving(self) -> None:
+        """仅停止 lark-cli 事件消费与 WS 长连接，保留 tenant_token 与 _http 以便在途回复发出。"""
         self._stop_event.set()
         with self._cli_lock:
             proc = self._cli_proc
@@ -591,6 +592,9 @@ class FeishuChannelAdapter(ChannelAdapter):
         self._ws_thread = None
         self._ws_conn = None
         self._ws_loop = None
+
+    def stop(self) -> None:
+        self.stop_receiving()
         with self._token_lock:
             self._tenant_token = ""
             self._token_expires_at = 0.0

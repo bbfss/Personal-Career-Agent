@@ -747,3 +747,333 @@ def test_cli_login_qr_fallback_approved_by_approver(tmp_path, monkeypatch, capsy
             assert owner.fleet.member_scope_for_device(candidate.access.public_key, owner.access.device_id) == "operate"
 
     asyncio.run(asyncio.wait_for(run(), 10))
+
+
+def test_incoming_tunnel_uses_fleet_label_and_revoke_preserves_metadata(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("mac", "vps")]
+            mac, vps = [app.state.pca.connector for app in apps]
+            mac.access.name = "黄十七的Mac mini"
+            vps.access.name = "greencloud.vps.bbfss.net"
+            mac.cloud["account_id"] = vps.cloud["account_id"] = "acct"
+
+            genesis = mac.entry("genesis", mac.subject, ["read", "operate"])
+            mac.fleet.verify_and_append([genesis])
+            add_vps = mac.entry("add", vps.subject, ["read", "operate"])
+            mac.fleet.verify_and_append([add_vps])
+
+            # Seed a legacy hex-fingerprint session label and verify refresh heals it
+            hex_fp = fingerprint(vps.access.public_key)
+            mac.access.session_for_key(vps.access.public_key, hex_fp, "operate")
+            assert mac.access.sessions()[0]["client_label"] == hex_fp
+
+            # incoming() resolves real peer_label (never hex fingerprint)
+            fake_hs = SimpleNamespace(peer_public_key=vps.access.public_key, peer_scope="operate")
+            fake_channel = SimpleNamespace(encrypt=lambda b: b, close=lambda: None)
+            link = mac.incoming(fake_hs, fake_channel, AsyncMock())
+            await link.close()
+            assert mac.access.sessions()[0]["client_label"] == "greencloud.vps.bbfss.net"
+
+            # revoke writes real label and platform into Fleet Log remove entry
+            captured = []
+
+            async def fake_api(method, path, body=None):
+                if method == "POST" and path.endswith("/log"):
+                    captured.append(body)
+                    return {"head_seq": body["seq"], "head_hash": "0" * 64}
+                return {}
+
+            monkeypatch.setattr(mac, "api", fake_api)
+            monkeypatch.setattr(mac, "sync", AsyncMock())
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=apps[0], client=("127.0.0.1", 50000)),
+                base_url="http://127.0.0.1:8787",
+            ) as client:
+                res = await client.post(f"/api/fleet/members/{hex_fp}/revoke")
+            assert res.status_code == 200
+            assert captured and captured[0]["op"] == "remove"
+            assert captured[0]["subject"]["label"] == "greencloud.vps.bbfss.net"
+            assert captured[0]["subject"]["platform"] != "unknown"
+
+    asyncio.run(run())
+
+
+def test_fleet_endpoints_and_signed_inline_rename(tmp_path, monkeypatch):
+    async def run():
+        async with AsyncExitStack() as stack:
+            apps = [await stack.enter_async_context(app_at(tmp_path / n, monkeypatch)) for n in ("mac", "vps")]
+            mac, vps = [app.state.pca.connector for app in apps]
+            mac.access.name = "黄十七的Mac mini"
+            vps.access.name = "greencloud.vps.bbfss.net"
+            mac.cloud["account_id"] = vps.cloud["account_id"] = "acct"
+
+            genesis = mac.entry("genesis", mac.subject, ["read", "operate"])
+            mac.fleet.verify_and_append([genesis])
+            add_vps = mac.entry("add", vps.subject, ["read", "operate"])
+            mac.fleet.verify_and_append([add_vps])
+
+            vps_fp = fingerprint(vps.access.public_key)
+            # Legacy hex session label exists before endpoints fetch
+            mac.access.session_for_key(vps.access.public_key, vps_fp, "operate")
+            assert mac.access.sessions()[0]["client_label"] == vps_fp
+
+            endpoints_payload = [
+                {
+                    "key_fp": vps_fp,
+                    "public_key": vps.access.public_key,
+                    "device_id": vps.access.device_id,
+                    "role": "server",
+                    "name": "香港客服机",
+                    "reported_name": "greencloud.vps.bbfss.net",
+                    "custom_name": "香港客服机",
+                    "name_rev": 1,
+                    "platform": "linux",
+                    "scopes": ["read", "operate"],
+                    "targets": "*",
+                    "online": True,
+                    "connections": 1,
+                    "status": "online",
+                    "last_seen_at": 123,
+                }
+            ]
+            verified_sig = False
+
+            async def fake_api(method, path, body=None):
+                nonlocal verified_sig
+                if method == "GET" and path == "/api/cp/endpoints":
+                    return {"endpoints": endpoints_payload}
+                if method == "PATCH" and path == f"/api/cp/endpoints/{vps_fp}/name":
+                    msg = p.DOMAIN_ENDPOINT_RENAME + p.jcs_bytes(
+                        {
+                            "account_id": "acct",
+                            "base_rev": body["base_rev"],
+                            "custom_name": body["custom_name"],
+                            "fp": vps_fp,
+                            "ts": body["ts"],
+                        }
+                    )
+                    Ed25519PublicKey.from_public_bytes(p.b64d(body["signer"])).verify(p.b64d(body["sig"]), msg)
+                    verified_sig = True
+                    endpoints_payload[0]["name"] = body["custom_name"]
+                    endpoints_payload[0]["custom_name"] = body["custom_name"]
+                    endpoints_payload[0]["name_rev"] = 2
+                    return {
+                        "ok": True,
+                        "key_fp": vps_fp,
+                        "custom_name": body["custom_name"],
+                        "name_rev": 2,
+                        "name": body["custom_name"],
+                    }
+                raise AssertionError(f"unexpected {method} {path}")
+
+            monkeypatch.setattr(mac, "api", fake_api)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=apps[0], client=("127.0.0.1", 50000)),
+                base_url="http://127.0.0.1:8787",
+            ) as client:
+                r1 = await client.get("/api/fleet/endpoints")
+                assert r1.status_code == 200
+                assert r1.json()["endpoints"][0]["name"] == "香港客服机"
+                # Session label healed from hex fingerprint to custom name
+                assert mac.access.sessions()[0]["client_label"] == "香港客服机"
+
+                r2 = await client.patch(
+                    f"/api/fleet/endpoints/{vps_fp}/name",
+                    json={"custom_name": "备用客服机", "base_rev": 1},
+                )
+                assert r2.status_code == 200
+                assert verified_sig is True
+                assert r2.json()["name"] == "备用客服机"
+                assert mac.peer_label(vps.access.public_key) == "备用客服机"
+
+            # Receiving fleet.endpoint_updated room notice refreshes local endpoint name cache & session labels
+            await mac.message(json.dumps({"type": "fleet.endpoint_updated", "key_fp": vps_fp, "name": "最终主机名", "name_rev": 3}))
+            assert mac.peer_label(vps.access.public_key) == "最终主机名"
+            assert mac.access.sessions()[0]["client_label"] == "最终主机名"
+
+    asyncio.run(run())
+
+
+def test_verified_removal_proof_stops_channels_and_lan_guest_proxy_with_global_kick(tmp_path, monkeypatch):
+    import hashlib
+    from unittest.mock import MagicMock
+    from fastapi import HTTPException
+
+    async def run():
+        async with pair(tmp_path, monkeypatch) as (host, vps, loopback_http, prefix):
+            # 1. Upgraded temporary LAN guest (read-only) paired onto host sees account devices and proxies read requests to VPS
+            pairing = (await loopback_http.post("/api/auth/pairings", json={"scopes": ["read"], "expires_in_seconds": 3600})).json()
+            exchanged = (
+                await loopback_http.post(
+                    "/api/auth/pair",
+                    json={"code": pairing["code"], "client_label": "财务室离线平板"},
+                )
+            ).json()
+            guest_sid = exchanged["session_id"]
+            guest_headers = {"Authorization": f"Bearer {exchanged['token']}"}
+
+            # Simulate non-loopback LAN client
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=host.app, client=("192.168.31.88", 52000)),
+                base_url="http://192.168.31.10:8787",
+            ) as lan_http:
+                # Seed host cached directory & endpoints so even offline LAN guest gets full account view
+                host.cached_directory = [
+                    {
+                        "device_id": vps.access.device_id,
+                        "public_key": vps.access.public_key,
+                        "endpoint_fp": fingerprint(vps.access.public_key),
+                        "kind": "device",
+                        "name": "香港VPS",
+                        "platform": "linux",
+                        "capabilities": [],
+                        "route_hints": [],
+                        "online": True,
+                        "last_seen_at": 100,
+                    }
+                ]
+                host.cached_endpoints = [
+                    {
+                        "key_fp": fingerprint(vps.access.public_key),
+                        "public_key": vps.access.public_key,
+                        "device_id": vps.access.device_id,
+                        "kind": "device",
+                        "role": "server",
+                        "name": "香港VPS",
+                        "reported_name": "香港VPS",
+                        "custom_name": None,
+                        "name_rev": 0,
+                        "platform": "linux",
+                        "scopes": ["read", "operate"],
+                        "targets": "*",
+                        "online": True,
+                        "connections": 1,
+                        "status": "online",
+                        "last_seen_at": 100,
+                    }
+                ]
+                # Even if cloud API fails temporarily, LAN guest gets host's cached account-wide view
+                async def fail_api(*_a, **_kw):
+                    raise HTTPException(503, "offline")
+
+                monkeypatch.setattr(host, "api", fail_api)
+                dir_res = await lan_http.get("/api/fleet/directory", headers=guest_headers)
+                assert dir_res.status_code == 200
+                assert dir_res.json()["devices"][0]["name"] == "香港VPS"
+
+                ep_res = await lan_http.get("/api/fleet/endpoints", headers=guest_headers)
+                assert ep_res.status_code == 200
+                assert ep_res.json()["endpoints"][0]["name"] == "香港VPS"
+
+                # LAN guest can read VPS conversations, session scope, and mint host-local ticket & media for peer
+                conv_res = await lan_http.get(
+                    prefix + "/api/conversations",
+                    headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                )
+                assert conv_res.status_code == 200
+                sess_res = await lan_http.get(
+                    prefix + "/api/auth/session",
+                    headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                )
+                assert sess_res.status_code == 200 and sess_res.json()["scopes"] == ["read"]
+                ticket_res = await lan_http.post(
+                    prefix + "/api/auth/ticket",
+                    headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                )
+                assert ticket_res.status_code == 200 and ticket_res.json().get("ticket")
+                media_res = await lan_http.post(
+                    prefix + "/api/auth/media",
+                    headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                )
+                assert media_res.status_code == 200 and media_res.json().get("media")
+
+                # Read-only LAN guest is blocked from mutating VPS (403) and blocked from management routes (403)
+                assert (
+                    await lan_http.post(
+                        prefix + "/api/contacts",
+                        json={"name": "nope"},
+                        headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                    )
+                ).status_code == 403
+                assert (
+                    await lan_http.get(
+                        prefix + "/api/account/status",
+                        headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                    )
+                ).status_code == 403
+
+                # Remote kick via AccountRoom fleet.lan_guest_revoked immediately revokes LAN guest
+                await host.message(
+                    json.dumps(
+                        {
+                            "type": "fleet.lan_guest_revoked",
+                            "host_device_id": host.access.device_id,
+                            "session_id": guest_sid,
+                        }
+                    )
+                )
+                assert (
+                    await lan_http.get(
+                        prefix + "/api/conversations",
+                        headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                    )
+                ).status_code == 401
+
+            # 2. Verified removal proof stops external channels; plain errors / false proof NEVER stop channels
+            stop_spy = MagicMock(return_value=1)
+            monkeypatch.setattr(vps.state.channels, "stop_external_channels", stop_spy)
+            vps.cloud["access_token"] = "tok-vps"
+            vps.cloud["refresh_token"] = "ref-vps"
+
+            # Case A: Cloud returns 500 -> MUST NOT stop channels or clear tokens
+            vps.http = httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _req: httpx.Response(500, json={"error": "boom"}))
+            )
+            assert await vps.check_removal_and_self_stop() is False
+            stop_spy.assert_not_called()
+            assert vps.cloud.get("access_token") == "tok-vps"
+
+            # Case B: Cloud returns { removed: false } -> MUST NOT stop channels
+            vps.http = httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"removed": False}))
+            )
+            assert await vps.check_removal_and_self_stop() is False
+            stop_spy.assert_not_called()
+
+            # Case C: Cloud returns genuine signed remove entry -> verifies Ed25519 + hash chain, stops external channels!
+            remove_entry = host.entry("remove", vps.subject, [])
+            rem_hash = hashlib.sha256(p.jcs_bytes(remove_entry)).hexdigest()
+
+            def proof_handler(req: httpx.Request):
+                body = json.loads(req.content)
+                msg = p.DOMAIN_REMOVAL_PROOF + p.jcs_bytes(
+                    {
+                        "account_id": body["account_id"],
+                        "public_key": body["public_key"],
+                        "since_seq": body["since_seq"],
+                        "ts": body["ts"],
+                    }
+                )
+                Ed25519PublicKey.from_public_bytes(p.b64d(body["public_key"])).verify(p.b64d(body["sig"]), msg)
+                return httpx.Response(
+                    200,
+                    json={
+                        "removed": True,
+                        "head_seq": remove_entry["seq"],
+                        "head_hash": rem_hash,
+                        "entries": [{"seq": remove_entry["seq"], "entry": remove_entry}],
+                    },
+                )
+
+            vps.http = httpx.AsyncClient(transport=httpx.MockTransport(proof_handler))
+            assert await vps.check_removal_and_self_stop() is True
+            stop_spy.assert_called_once()
+            assert vps.cloud.get("revoked") is True
+            assert "access_token" not in vps.cloud
+            assert all(m["public_key"] != vps.access.public_key for m in vps.fleet.members())
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+

@@ -2,14 +2,14 @@
 import { lazy, Suspense, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronRight, ListFilter, Plus, Search, TableProperties, Users, X } from "lucide-react";
 import {
-  createTargetState, DeviceContext, envApiBase, errText, filterValues, formatValue, isEmptyValue, localBase, matchesFilters, probeHealth,
-  rowFieldCompatible, saveApiBase, stageField, stageOrder, storedApiBase, toggleFilter, UNFILLED,
-  useConnections, useContact, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs, useScopedAgents, useScopeFields,
-  useWorkspaceRevision,
-  type AgentSummary, type Contact, type DeviceConn, type DeviceKey, type FieldFilters, type FieldSpec, type ScopedAgent, type ScopedConversation,
+  createTargetState, DeviceContext, envApiBase, errText, filterValues, formatValue, isEmptyValue, localBase, matchesFilters, platform, probeHealth,
+  rowFieldCompatible, saveApiBase, setDesktopCloseBehavior, stageField, stageOrder, storedApiBase, toggleFilter, UNFILLED,
+  useConnections, useContact, useDesktopHostState, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs, useScopedAgents,
+  useScopeFields, useWorkspaceRevision,
+  type AgentSummary, type CloseBehavior, type Contact, type DeviceConn, type DeviceKey, type FieldFilters, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
 import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
-import { Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, go, href, Modal, relTime, Spinner, Switch, useMedia } from "../ui";
+import { Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, go, href, Modal, relTime, Spinner, Switch, toast, useMedia } from "../ui";
 import { NewContactModal } from "./Inbox";
 import Profile, { convStatus, optionTone, Pill, resolveAgent, type Tone } from "./Profile";
 
@@ -545,22 +545,81 @@ function AppearanceSettings() {
   );
 }
 
+const CLOSE_BEHAVIORS: { k: CloseBehavior; label: string }[] = [
+  { k: "ask", label: "每次询问" },
+  { k: "minimize", label: "最小化到托盘" },
+  { k: "quit", label: "完全退出" },
+];
+
+function CloseBehaviorSettings() {
+  const { state } = useDesktopHostState();
+  const [busy, setBusy] = useState(false);
+  if (!platform().isDesktop || !platform().setCloseBehavior) return null;
+  const current: CloseBehavior = state?.closeBehavior ?? "ask";
+  const pick = async (next: CloseBehavior) => {
+    if (busy || next === current) return;
+    setBusy(true);
+    try {
+      await setDesktopCloseBehavior(next);
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section>
+      <h2>关闭窗口</h2>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <span id="close-behavior-label" className="text-[13px]">点击关闭按钮时</span>
+          <p className="mt-0.5 text-2xs text-muted">仅本机作为客服服务端运行时生效</p>
+        </div>
+        <div role="radiogroup" aria-labelledby="close-behavior-label" className="seg">
+          {CLOSE_BEHAVIORS.map(({ k, label }) => (
+            <button
+              key={k}
+              type="button"
+              role="radio"
+              aria-checked={current === k}
+              disabled={busy}
+              className={cx("seg-item h-7 px-3 text-[13px]", current === k && "seg-on")}
+              onClick={() => void pick(k)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function Settings() {
   const { health, reachable } = useDeviceHealth("local");
-  const conn = useDeviceConn("local")?.connState ?? "connecting";
+  const localConn = useDeviceConn("local");
+  const conn = localConn?.connState ?? "connecting";
+  const remoteOnly = !!localConn?.isRemoteOnly;
   const enabled = useConnections().filter((c) => c.enabled);
   const online = enabled.filter((c) => c.status.phase === "online").length;
-  const rows: [string, boolean | null, string][] = [
-    ["后端", reachable, reachable ? "已连接" : reachable === false ? "无法连接" : "检测中"],
-    ["实时推送", conn === "open", conn === "open" ? "已连接" : conn === "down" ? "已断开，重连中" : "连接中"],
-    ["LLM", health?.llm ?? null, health ? (health.llm ? "已配置" : "未配置") : "—"],
-    ...(health?.amap ? [["高德地图", true, "已配置"] as [string, boolean, string]] : []),
-  ];
+  const rows: [string, boolean | null, string][] = remoteOnly
+    ? [
+        ["本机角色", true, "遥控端"],
+        ["本机通道", reachable, reachable ? "已连接" : reachable === false ? "无法连接" : "检测中"],
+        ["实时推送", conn === "open", conn === "open" ? "已连接" : conn === "down" ? "已断开，重连中" : "连接中"],
+      ]
+    : [
+        ["后端", reachable, reachable ? "已连接" : reachable === false ? "无法连接" : "检测中"],
+        ["实时推送", conn === "open", conn === "open" ? "已连接" : conn === "down" ? "已断开，重连中" : "连接中"],
+        ["LLM", health?.llm ?? null, health ? (health.llm ? "已配置" : "未配置") : "—"],
+        ...(health?.amap ? [["高德地图", true, "已配置"] as [string, boolean, string]] : []),
+      ];
   return (
     <div className="h-full overflow-y-auto bg-panel">
       <div className="page-content settings-form">
         <header className="page-heading mb-0"><h1>通用</h1></header>
-        <ServerAddress />
+        {!platform().managedHost && <ServerAddress />}
+        <CloseBehaviorSettings />
         <AppearanceSettings />
         {ProgressSettingsSection && <Suspense fallback={null}><ProgressSettingsSection /></Suspense>}
         <section>

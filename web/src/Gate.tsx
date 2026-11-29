@@ -1,11 +1,11 @@
 // 认证门：在挂载工作台之前决议登录 / 入组 / 配对状态。未通过时只渲染独立页壳，
 // 不挂侧栏、底部导航、快速跳转与 Service Worker；工作台（App）在 ready 后才懒加载。
-import { Mail } from "lucide-react";
+import { Check, Mail, Monitor, Server } from "lucide-react";
 import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   approveDeviceCode, consumePairingHash, DeviceError, envInfo, getAccountState, isControlOnly, isMock, loadProviders, localBase, logout,
-  lookupDeviceCode, normalizeUserCode, parsePairing, refreshDirectory, retryDevice, sendEmailOtp, startDevices, startOAuthLogin, useAccount,
-  useConn, verifyEmailOtp, type DevicePhase, type EnvInfo, type SessionStatus,
+  lookupDeviceCode, normalizeUserCode, parsePairing, platform, refreshDirectory, retryDevice, sendEmailOtp, setDesktopRole, startDevices, startOAuthLogin,
+  useAccount, useConn, useDesktopHostState, verifyEmailOtp, type DesktopRole, type DevicePhase, type EnvInfo, type SessionStatus,
 } from "./core";
 import type { DeviceCodeLookup, ProviderId } from "./core/cp-types";
 import { cx, Spinner, toast, Toaster } from "./ui";
@@ -25,6 +25,7 @@ const HINT_KEY = "pca.signed_in_hint"; // localStorage，仅布尔
 const RETURN_KEY = "pca.return_to"; // sessionStorage：发起 OAuth 前的 hash
 const USER_CODE_KEY = "pca.device_user_code"; // sessionStorage：?user_code= 意图
 const AUTH_ERROR_KEY = "pca.auth_error"; // sessionStorage：OAuth 回跳错误码
+const DESKTOP_ROLE_KEY = "pca.desktop_chosen_role"; // sessionStorage：桌面端首次登录前已选角色
 
 function store(kind: "local" | "session") {
   try {
@@ -73,6 +74,7 @@ export type GateState =
   | { s: "checking" }
   | { s: "unreachable"; target: "cp" | "device"; name?: string }
   | { s: "signed-out"; authError?: string }
+  | { s: "desktop-setup" }
   | { s: "joining" }
   | { s: "waiting" }
   | { s: "approve-device"; userCode: string }
@@ -90,6 +92,10 @@ export interface GateInput {
   deviceCount: number;
   userCode?: string | null;
   authError?: string | null;
+  /** 托管桌面端宿主状态尚未读完：先停留启动页 */
+  desktopLoading?: boolean;
+  /** 托管桌面端首次启动、尚未选择本机角色 */
+  desktopNeedsSetup?: boolean;
   host: {
     phase: DevicePhase;
     everOnline: boolean;
@@ -127,7 +133,13 @@ export function deriveGate(i: GateInput): GateState {
     if (i.session === "error") return { s: "unreachable", target: "cp" };
     return i.signedInHint && !authError ? { s: "checking" } : { s: "signed-out", authError };
   }
-  if (i.mode === "local") return deviceGate(i);
+  if (i.mode === "local") {
+    const dev = deviceGate(i);
+    if (dev.s !== "ready") return dev;
+    if (i.desktopLoading) return { s: "checking" };
+    if (i.desktopNeedsSetup) return { s: "desktop-setup" };
+    return dev;
+  }
   const name = i.host.name || undefined;
   if (!i.host.hasToken) {
     if (i.host.access === "open") return deviceGate(i);
@@ -141,7 +153,8 @@ export function deriveGate(i: GateInput): GateState {
 
 const TITLES: Record<GateState["s"], string> = {
   checking: PRODUCT_NAME, joining: PRODUCT_NAME, ready: PRODUCT_NAME, unreachable: PRODUCT_NAME,
-  "signed-out": `登录 · ${PRODUCT_NAME}`, waiting: `等待批准 · ${PRODUCT_NAME}`, "approve-device": `批准服务器 · ${PRODUCT_NAME}`,
+  "signed-out": `登录 · ${PRODUCT_NAME}`, "desktop-setup": `选择本机角色 · ${PRODUCT_NAME}`,
+  waiting: `等待批准 · ${PRODUCT_NAME}`, "approve-device": `批准服务器 · ${PRODUCT_NAME}`,
   empty: `连接设备 · ${PRODUCT_NAME}`, pair: `配对 · ${PRODUCT_NAME}`,
 };
 
@@ -542,9 +555,148 @@ export class GateErrorBoundary extends Component<{ children: ReactNode; onReload
   }
 }
 
+const ROLE_OPTIONS: { id: DesktopRole; title: string; summary: string; hint: string; icon: typeof Server }[] = [
+  {
+    id: "agent",
+    title: "运行客服服务端",
+    summary: "在本机运行客服 Agent，连接并回复外部渠道消息",
+    hint: "开启后会在本机运行客服 Agent，数据保存在当前电脑。",
+    icon: Server,
+  },
+  {
+    id: "remote",
+    title: "仅远程遥控",
+    summary: "远程遥控同账号其他设备上的客服服务端",
+    hint: "本机不运行客服 Agent，可随时在「设置 › 环境」开启。",
+    icon: Monitor,
+  },
+];
+
+function DesktopSetup({ email, signedIn }: { email?: string | null; signedIn: boolean }) {
+  const [role, setRole] = useState<DesktopRole | null>(() => {
+    const saved = readKey("session", DESKTOP_ROLE_KEY);
+    return saved === "agent" || saved === "remote" ? saved : null;
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const wasSignedIn = useRef(signedIn);
+  const autoApplied = useRef(false);
+
+  const pick = (next: DesktopRole) => {
+    setRole(next);
+    setError("");
+    writeKey("session", DESKTOP_ROLE_KEY, next);
+  };
+
+  const applyRole = async (target: DesktopRole) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await setDesktopRole(target);
+      writeKey("session", DESKTOP_ROLE_KEY, null);
+      void refreshDirectory().catch(() => {});
+    } catch (e) {
+      autoApplied.current = false;
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // 用户先选好角色再完成登录时，自动应用所选角色并进入工作台；若进入页面时已登录，则等待点击「进入工作台」
+  useEffect(() => {
+    if (!wasSignedIn.current && signedIn && role && !busy && !autoApplied.current) {
+      autoApplied.current = true;
+      void applyRole(role);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signedIn, role]);
+
+  const adopt = async () => {
+    const fn = platform().adoptLegacyData;
+    if (!fn || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await fn();
+      if (res.ok) {
+        writeKey("session", DESKTOP_ROLE_KEY, null);
+        toast("已关联旧工作区目录", "ok");
+        void refreshDirectory().catch(() => {});
+      }
+    } catch (e) {
+      setError(accountError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selected = ROLE_OPTIONS.find((o) => o.id === role);
+  const footer = (
+    <>
+      {signedIn ? <SignOutButton /> : (
+        role === "agent"
+          ? <button type="button" className="text-action" disabled={busy} onClick={() => void applyRole("agent")}>暂不登录，仅本机运行</button>
+          : <span className="text-2xs text-muted">选择角色后登录账号</span>
+      )}
+      {role === "agent" && platform().adoptLegacyData && (
+        <button type="button" className="text-action" disabled={busy} onClick={() => void adopt()}>沿用旧数据目录</button>
+      )}
+    </>
+  );
+
+  return (
+    <Standalone title={signedIn ? "选择本机角色" : "登录并选择本机角色"} aside={signedIn ? email ?? undefined : undefined} footer={footer}>
+      <div role="radiogroup" aria-label="本机角色" className="flex flex-col gap-2">
+        {ROLE_OPTIONS.map((opt) => {
+          const Icon = opt.icon;
+          const on = role === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              role="radio"
+              aria-checked={on}
+              disabled={busy}
+              onClick={() => pick(opt.id)}
+              className={cx(
+                "flex items-start gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors",
+                on ? "border-primary bg-primary/5" : "border-line/70 hover:bg-hover",
+              )}
+            >
+              <span className={cx("mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg", on ? "bg-primary text-panel" : "bg-sunken text-muted")}>
+                <Icon className="h-4 w-4" aria-hidden />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-1.5 text-sm font-medium text-fg">
+                  {opt.title}
+                  {on && <Check className="h-3.5 w-3.5 text-primary" aria-hidden />}
+                </span>
+                <span className="mt-0.5 block text-2xs text-muted">{opt.summary}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {selected && <p className="rounded-lg bg-sunken px-3 py-2 text-2xs text-muted">{selected.hint}</p>}
+      {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
+      {signedIn ? (
+        <button type="button" className="btn-primary h-10" disabled={!role || busy} onClick={() => role && void applyRole(role)}>
+          {busy ? <Spinner /> : "进入工作台"}
+        </button>
+      ) : (
+        <div className="flex flex-col gap-3 border-t border-line/50 pt-3">
+          <LoginForm />
+        </div>
+      )}
+    </Standalone>
+  );
+}
+
 /** 未通过认证时的界面（不含工作台）；测试也直接渲染它 */
-export function GateScreen({ gate, mode, email, userCode, enrollError, onRetry, onApproved }: {
-  gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; userCode?: string | null;
+export function GateScreen({ gate, mode, email, signedIn: accountSignedIn, userCode, enrollError, onRetry, onApproved }: {
+  gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; signedIn?: boolean; userCode?: string | null;
   enrollError?: string | null; onRetry?: () => void; onApproved?: () => void;
 }) {
   const signedIn = mode === "hosted" && gate.s !== "signed-out" && gate.s !== "unreachable";
@@ -553,6 +705,8 @@ export function GateScreen({ gate, mode, email, userCode, enrollError, onRetry, 
   switch (gate.s) {
     case "checking":
       return <BootSplash />;
+    case "desktop-setup":
+      return <DesktopSetup email={email} signedIn={accountSignedIn ?? !!email} />;
     case "joining":
       if (enrollError) {
         return (
@@ -614,6 +768,7 @@ const FORCED: Record<string, GateState> = {
 export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: GateIntents }) {
   const st = useEnrollState();
   const host = useConn("local")!;
+  const desktopHost = useDesktopHostState();
   const hasToken = !!host.token;
   const [userCode, setUserCode] = useState<string | null>(() => {
     const raw = intents.userCode ?? readKey("session", USER_CODE_KEY);
@@ -646,9 +801,13 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
     return () => clearTimeout(t);
   }, [mode, timerNonce]);
 
-  const deviceCount = st.devices.filter((d) => d.kind === "device").length;
+  const deviceCount = st.devices.filter((d) => d.kind === "device" && !d.capabilities?.includes("remote_only")).length;
+  const desktopManaged = mode === "local" && !!platform().isDesktop && !!platform().managedHost;
+  const desktopLoading = desktopManaged && !desktopHost.loaded;
+  const desktopNeedsSetup = desktopManaged && desktopHost.loaded && !!desktopHost.state?.managed && desktopHost.state.role === null;
   const input: GateInput = {
     mode, session: st.session, signedIn: !!st.account, signedInHint: hint, enrollPhase: st.phase, deviceCount, userCode, authError: intents.authError,
+    desktopLoading, desktopNeedsSetup,
     host: {
       phase, everOnline, hasToken, timedOut, name: host.info?.name ?? probe.info?.name,
       access: host.info?.access ?? probe.info?.access, probe: lanUntrusted ? probe.status : undefined,
@@ -751,7 +910,7 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
             <App key={mode === "hosted" ? accountId ?? "anon" : "local"} />
           </Suspense>
         ) : (
-          <GateScreen gate={gate} mode={mode} email={st.account?.contact_email ?? st.account?.display_name} userCode={userCode} enrollError={enrollError} onRetry={retry} onApproved={approved} />
+          <GateScreen gate={gate} mode={mode} email={st.account?.contact_email ?? st.account?.display_name} signedIn={!!st.account} userCode={userCode} enrollError={enrollError} onRetry={retry} onApproved={approved} />
         )}
       </GateErrorBoundary>
       <Toaster />

@@ -59,6 +59,11 @@ const ERRORS: Record<string, string> = {
   "Unauthorized grant": "不能授予超出本机的权限",
   "Unauthorized removal": "本机没有移除设备的权限",
   "Fleet fork": "信任链校验失败，已停止连接",
+  NAME_CONFLICT: "设备名称已被其他端修改，已自动刷新，请重试",
+  INVALID_NAME: "名称格式无效（限 1–40 个字符）",
+  UNKNOWN_MEMBER: "该设备已不在账号中",
+  LAST_FULL_MEMBER: "这是账号里最后一台管理员设备，无法移出",
+  UNAUTHORIZED_SIGNER: "当前设备没有执行此操作的权限",
 };
 export function accountError(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e ?? "");
@@ -75,10 +80,31 @@ export function accountError(e: unknown): string {
 const viaHost = () => !isMock() && !isControlOnly();
 
 export function browserLabel() {
-  const ua = typeof navigator === "undefined" ? "" : navigator.userAgent;
-  const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android"
-    : /Mac OS X/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "设备";
-  const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "浏览器";
+  if (typeof navigator === "undefined") return "浏览器";
+  const ua = navigator.userAgent || "";
+  const isIpad = /iPad/.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+  const os = /iPhone/.test(ua)
+    ? "iPhone"
+    : isIpad
+      ? "iPad"
+      : /Android/.test(ua)
+        ? "Android"
+        : /Mac OS X/.test(ua)
+          ? "Mac"
+          : /Windows/.test(ua)
+            ? "Windows"
+            : /Linux/.test(ua)
+              ? "Linux"
+              : "设备";
+  const browser = /Edg\//.test(ua)
+    ? "Edge"
+    : /Firefox\//.test(ua)
+      ? "Firefox"
+      : /Chrome\//.test(ua)
+        ? "Chrome"
+        : /Safari\//.test(ua)
+          ? "Safari"
+          : "浏览器";
   return `${os} · ${browser}`;
 }
 
@@ -195,7 +221,7 @@ export function useEnrollDriver(st: ReturnType<typeof useEnrollState>): string |
     if (!viaHost()) return;
     return getHostConn().events.onEvent((e) => {
       if (e.type === "enroll.pin_rejected") recordPinRejected(e.request_id, e.attempts_left);
-      if (e.type === "account.changed" || e.type === "fleet.changed") void refreshDirectory().catch(() => {});
+      if (e.type === "account.changed" || e.type === "account.revoked" || e.type === "fleet.changed") void refreshDirectory().catch(() => {});
     });
   }, []);
   useEffect(() => {
@@ -312,6 +338,13 @@ export default function EnrollWait({ frame, submitError }: { frame?: EnrollFrame
       setBusy(false);
     }
   };
+  if (st.revoked && !st.account && !frame) {
+    return (
+      <div role="alert" className="rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-sm text-danger">
+        此设备已被移出账号，请重新登录后再使用。
+      </div>
+    );
+  }
   if (st.phase !== "waiting") return frame ? frame({ title: "等待批准", children: null }) : null;
   const retry = () => {
     if (!own) return retryEnroll();

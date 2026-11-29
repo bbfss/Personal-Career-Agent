@@ -4,11 +4,18 @@ import {
 import type { Endpoint, FleetNotice, RoomIdentity } from "./room/protocol.ts";
 import type { Attachment, CountRelay, RoomNamespace, RoomSocket } from "./room/types.ts";
 
+export interface OnlineSnapshot {
+  online_fps: string[];
+  online_key_fps: string[];
+  counts_by_key_fp: Record<string, number>;
+}
+
 export interface RoomHub {
   /** Caller supplies the authenticated, consumed ticket identity. */
   upgrade(request: Request, identity: RoomIdentity): Promise<Response>;
   notify(account: string, notice: FleetNotice, to_fp?: string): Promise<void>;
   evict?(account: string, fp: string, deviceId?: string | null): Promise<void>;
+  onlineSnapshot?(account: string): Promise<OnlineSnapshot>;
 }
 
 export class DurableObjectRoomHub implements RoomHub {
@@ -41,14 +48,26 @@ export class DurableObjectRoomHub implements RoomHub {
     }));
     if (!res.ok) throw new Error("Room eviction failed: " + res.status);
   }
+
+  async onlineSnapshot(account: string): Promise<OnlineSnapshot> {
+    const room = this.rooms.get(this.rooms.idFromName(account));
+    const res = await room.fetch(new Request("https://room.internal/online", { method: "GET" }));
+    if (!res.ok) return { online_fps: [], online_key_fps: [], counts_by_key_fp: {} };
+    return (await res.json()) as OnlineSnapshot;
+  }
 }
 
 export class RoomFull extends Error {}
+export const MAX_DEVICE_SOCKETS = 32;
+export const MAX_CLIENT_SOCKETS = 64;
+export const MAX_CLIENT_TABS_PER_KEY = 8;
 const BURST = 256;
 const TOKENS_PER_SECOND = 128;
 
 function endpoint(id: RoomIdentity): Endpoint {
-  return { fp: id.fp, kind: id.kind, device_id: id.device_id, route_hints: id.route_hints };
+  const out: Endpoint = { fp: id.fp, kind: id.kind, device_id: id.device_id, route_hints: id.route_hints };
+  if (id.key_fp !== undefined) out.key_fp = id.key_fp;
+  return out;
 }
 
 /** One routing table per account. Only the socket attachment survives DO hibernation. */
@@ -61,12 +80,40 @@ export class RoomRouter<S extends RoomSocket> {
     this.save = save;
   }
 
+  onlineSnapshot(): OnlineSnapshot {
+    const fps = new Set<string>();
+    const keyFps = new Set<string>();
+    const counts: Record<string, number> = {};
+    for (const { identity } of this.members.values()) {
+      fps.add(identity.fp);
+      const kfp = identity.key_fp ?? identity.fp;
+      keyFps.add(kfp);
+      counts[kfp] = (counts[kfp] ?? 0) + 1;
+    }
+    return {
+      online_fps: [...fps],
+      online_key_fps: [...keyFps],
+      counts_by_key_fp: counts,
+    };
+  }
+
   join(socket: S, id: RoomIdentity, accept = () => {}) {
     validateIdentity(id);
-    if (this.members.size >= 20) throw new RoomFull("Room is full");
+    let deviceCount = 0;
+    let clientCount = 0;
+    let sameClientKeyCount = 0;
+    const incomingKeyFp = id.key_fp ?? id.fp;
     for (const member of this.members.values()) {
       if (member.identity.account_id !== id.account_id) throw new Error("Account mismatch");
+      if (member.identity.kind === "device") deviceCount++;
+      else {
+        clientCount++;
+        if ((member.identity.key_fp ?? member.identity.fp) === incomingKeyFp) sameClientKeyCount++;
+      }
     }
+    if (id.kind === "device" && deviceCount >= MAX_DEVICE_SOCKETS) throw new RoomFull("Device room quota reached");
+    if (id.kind === "client" && (clientCount >= MAX_CLIENT_SOCKETS || sameClientKeyCount >= MAX_CLIENT_TABS_PER_KEY))
+      throw new RoomFull("Client room quota reached");
     if (this.members.has(socket)) throw new Error("Socket already joined");
     const attachment = { identity: structuredClone(id), tokens: BURST, updated: Date.now() };
     accept();
@@ -212,5 +259,10 @@ export class MemoryRoomHub implements RoomHub {
     if (!room) return;
     room.evict(account, fp, deviceId);
     if (!room.members.size && this.rooms.get(account) === room) this.rooms.delete(account);
+  }
+
+  async onlineSnapshot(account: string): Promise<OnlineSnapshot> {
+    const room = this.rooms.get(account);
+    return room ? room.onlineSnapshot() : { online_fps: [], online_key_fps: [], counts_by_key_fp: {} };
   }
 }

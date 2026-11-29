@@ -153,14 +153,37 @@ for (const backend of ["memory", "durable"] as const) {
     }
   });
 
-  test(backend + " caps each account at 20 sockets and releases capacity on close", () => {
-    const { join } = setup();
+  test(backend + " caps devices at 32 and isolates client tabs per key", async () => {
+    const { join, hub } = setup();
     const first = join(a);
-    for (let i = 1; i < 20; i++) join(b);
+    for (let i = 1; i < 32; i++) join(b);
     assert.throws(() => join(forged), RoomFull);
+    // Client sockets have an independent quota (up to 64 total, 8 tabs per key_fp)
+    const clientTabs: ReturnType<typeof hub.connect>[] = [];
+    for (let i = 0; i < 8; i++) {
+      const sock = new Socket();
+      const tabFp = String(i + 1).padStart(32, "1");
+      clientTabs.push(hub.connect({
+        account_id: "alpha",
+        fp: tabFp,
+        key_fp: forged,
+        kind: "client",
+        device_id: null,
+        route_hints: [],
+      }, sock));
+    }
+    assert.throws(() => hub.connect({
+      account_id: "alpha",
+      fp: "9".repeat(32),
+      key_fp: forged,
+      kind: "client",
+      device_id: null,
+      route_hints: [],
+    }, new Socket()), RoomFull);
     join(forged, "beta");
     first.close();
     join(forged);
+    clientTabs.forEach((c) => c.close());
   });
 
   test(backend + " routes authenticated signals and control-plane fleet notifications", async () => {

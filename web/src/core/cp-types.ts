@@ -12,6 +12,12 @@ export const DOMAIN_DENY = "pca-deny-v1:";
 export const DOMAIN_VPS_JOIN = "pca-vps-join-v1";
 export const DOMAIN_REGISTER = "pca-register-v1:";
 export const DOMAIN_DEVICE_POLL = "pca-device-poll-v1:";
+export const DOMAIN_ENDPOINT_REPORT = "pca-endpoint-report-v1:";
+export const DOMAIN_ENDPOINT_RENAME = "pca-endpoint-rename-v1:";
+export const DOMAIN_REMOVAL_PROOF = "pca-removal-proof-v1:";
+export const DOMAIN_SESSION_REVOKE = "pca-session-revoke-v1:";
+export const DOMAIN_LAN_GUEST_SYNC = "pca-lan-guest-sync-v1:";
+export const DOMAIN_LAN_GUEST_REVOKE = "pca-lan-guest-revoke-v1:";
 export const DOMAIN_HS_C1 = "pca-hs-v1:c1:";
 export const DOMAIN_HS_S1 = "pca-hs-v1:s1:";
 export const DOMAIN_HS_C2 = "pca-hs-v1:c2:";
@@ -117,6 +123,32 @@ export interface CloudDevice {
   online: boolean;
   last_seen_at: number;
   key_changed_at?: number | null;
+}
+
+export interface CloudEndpoint {
+  key_fp: string;
+  public_key: string;
+  device_id: string | null;
+  kind: EndpointKind | "lan_guest";
+  role: "server" | "remote" | "lan_guest";
+  name: string;
+  reported_name: string | null;
+  custom_name: string | null;
+  name_rev: number;
+  platform: string;
+  scopes: CloudScope[];
+  targets: "*" | string[];
+  online: boolean;
+  connections: number;
+  status: "online" | "offline" | "signed_out";
+  last_seen_at: number;
+  capabilities?: string[];
+  route_hints?: RouteHint[];
+  temporary?: boolean;
+  host_device_id?: string | null;
+  host_name?: string | null;
+  session_id?: string | null;
+  expires_at?: number | null;
 }
 
 export interface FleetSubject {

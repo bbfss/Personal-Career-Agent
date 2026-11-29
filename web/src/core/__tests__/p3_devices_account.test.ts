@@ -329,7 +329,11 @@ it("signs policy changes and resolves a browser challenge after verifying the re
     expect(rejected).toBe(1);
   }
   await refreshDirectory();
-  expect(getAccountState().members.find((m) => m.public_key === candidate.pub)?.scopes).toEqual(["read"]);
+  const added = getAccountState().members.find((m) => m.public_key === candidate.pub);
+  expect(added?.scopes).toEqual(["read"]);
+  expect(added?.label).toBe("candidate");
+  expect(added?.kind).toBe("client");
+  expect(added?.platform).toBe("web");
 });
 
 it("submits only a signed PIN tag for the browser's own request and a verified approver", async () => {
@@ -377,6 +381,7 @@ it("submits only a signed PIN tag for the browser's own request and a verified a
   installAccountMock((_method, path, data) => {
     if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
     if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/endpoints")) return { endpoints: [] };
     if (path.endsWith("/requests")) return { requests: [row] };
     if (path.includes("/log")) return { entries: [genesis], head_hash: head.hash, head_seq: 0 };
     return respond(data);
@@ -386,4 +391,182 @@ it("submits only a signed PIN tag for the browser's own request and a verified a
   row.approver_public_key = candidate.pub;
   await expect(submitEnrollPin("r", "012345")).rejects.toThrow("trusted enrollment");
   expect(respond).toHaveBeenCalledOnce();
+});
+
+it("updates directory device name in place without reconnecting and signs endpoint renames", async () => {
+  setPlatform({ ...original, origin: "https://serviceagent.bbfss.net" });
+  const { loadIdentity, hex, sha, json, verify, fingerprint } = await import("../tunnel/crypto");
+  const { signEntry } = await import("../tunnel/fleet");
+  const { renameEndpoint } = await import("../account");
+  const { DOMAIN_ENDPOINT_RENAME, jcsDumps } = await import("../cp-types");
+  const { getConn, mergeDirectory } = await import("../devices");
+  const account = "rename-acct",
+    owner = await loadIdentity(account),
+    ownerFp = await fingerprint(owner.pub);
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: account,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", label: "Mac · Chrome", platform: "web", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const head = { seq: 0, hash: hex(await sha(json(genesis))) };
+  const baseDev = {
+    device_id: "dev-vps",
+    kind: "device" as const,
+    name: "greencloud.vps.bbfss.net",
+    platform: "linux",
+    public_key: owner.pub,
+    endpoint_fp: ownerFp,
+    capabilities: [] as string[],
+    route_hints: [],
+    online: true,
+    last_seen_at: 100,
+  };
+  mergeDirectory([baseDev]);
+  const connBefore = getConn("dev-vps");
+  expect(connBefore?.name).toBe("greencloud.vps.bbfss.net");
+  const genBefore = connBefore?.generation;
+  // Pure name change must NOT destroy or bump generation on existing Connection
+  mergeDirectory([{ ...baseDev, name: "香港客服机" }]);
+  const connAfter = getConn("dev-vps");
+  expect(connAfter).toBe(connBefore);
+  expect(connAfter?.generation).toBe(genBefore);
+  expect(connAfter?.name).toBe("香港客服机");
+
+  let verifiedSig = false;
+  let endpoints = [
+    {
+      key_fp: ownerFp,
+      public_key: owner.pub,
+      device_id: "dev-vps",
+      role: "server" as const,
+      name: "香港客服机",
+      reported_name: "greencloud.vps.bbfss.net",
+      custom_name: "香港客服机",
+      name_rev: 1,
+      platform: "linux",
+      scopes: ["read", "operate"] as const,
+      targets: "*" as const,
+      online: true,
+      connections: 1,
+      status: "online" as const,
+      last_seen_at: 100,
+    },
+  ];
+  installAccountMock(async (method, path, data) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [{ ...baseDev, name: endpoints[0].name }] };
+    if (path.endsWith("/requests")) return { requests: [] };
+    if (path.includes("/log")) return { entries: [genesis], head_hash: head.hash, head_seq: 0 };
+    if (path.endsWith("/endpoints")) return { endpoints };
+    if (method === "PATCH" && path.endsWith(`/endpoints/${ownerFp}/name`)) {
+      const body = data as { custom_name: string; base_rev: number; signer: string; ts: number; sig: string };
+      const msg =
+        DOMAIN_ENDPOINT_RENAME +
+        jcsDumps({ account_id: account, base_rev: body.base_rev, custom_name: body.custom_name, fp: ownerFp, ts: body.ts });
+      await verify(owner.pub, body.sig, msg);
+      verifiedSig = true;
+      endpoints = [{ ...endpoints[0], name: body.custom_name, custom_name: body.custom_name, name_rev: 2 }];
+      return { ok: true, key_fp: ownerFp, custom_name: body.custom_name, name_rev: 2, name: body.custom_name };
+    }
+    throw new Error(`unexpected ${method} ${path}`);
+  });
+  await refreshDirectory();
+  const res = await renameEndpoint(ownerFp, "深圳主客服机", 1);
+  expect(verifiedSig).toBe(true);
+  expect(res.name).toBe("深圳主客服机");
+  expect(res.name_rev).toBe(2);
+  expect(getAccountState().endpoints[0]?.name).toBe("深圳主客服机");
+  expect(getConn("dev-vps")?.name).toBe("深圳主客服机");
+});
+
+it("stops AccountRoom reconnect on 4003 eviction and signs LAN guest revocation", async () => {
+  setPlatform({ ...original, origin: "https://serviceagent.bbfss.net" });
+  const { AccountRoom } = await import("../tunnel/room");
+  const { loadIdentity, hex, sha, json, verify } = await import("../tunnel/crypto");
+  const { signEntry } = await import("../tunnel/fleet");
+  const { revokeLanGuest } = await import("../account");
+  const { DOMAIN_LAN_GUEST_REVOKE, jcsDumps } = await import("../cp-types");
+
+  // 1. AccountRoom MUST stop reconnecting on close code 4003 and dispatch "evicted"
+  let created = 0;
+  let lastWs: { onopen?: () => void; onclose?: (e: { code: number; reason: string }) => void; close: () => void } | null = null;
+  class FakeWebSocket {
+    readyState = 1;
+    binaryType = "arraybuffer";
+    onopen?: () => void;
+    onerror?: () => void;
+    onclose?: (e: { code: number; reason: string }) => void;
+    onmessage?: (e: { data: unknown }) => void;
+    constructor() {
+      created++;
+      lastWs = this;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send() {}
+    close() {}
+  }
+  vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+  const ticketFn = vi.fn(async () => ({ ticket: "t", room_url: "wss://example.org/room" }));
+  const r = new AccountRoom("a".repeat(32), ticketFn, "https://example.org");
+  let evictedCode = 0;
+  r.addEventListener("evicted", (e) => {
+    evictedCode = (e as CustomEvent).detail.code;
+  });
+  await r.connect();
+  expect(created).toBe(1);
+  lastWs!.onclose?.({ code: 4003, reason: "revoked" });
+  expect(evictedCode).toBe(4003);
+  await expect(r.connect()).rejects.toThrow("Room closed");
+  expect(ticketFn).toHaveBeenCalledOnce();
+
+  // 2. revokeLanGuest signs DOMAIN_LAN_GUEST_REVOKE with full-member key
+  const account = "lan-kick-acct";
+  const owner = await loadIdentity(account);
+  const genesis = await signEntry(
+    {
+      v: 1,
+      account_id: account,
+      seq: 0,
+      prev_hash: "",
+      op: "genesis",
+      subject: { kind: "client", label: "Mac · Chrome", platform: "web", public_key: owner.pub },
+      scopes: ["read", "operate"],
+      targets: "*",
+      ts: 1,
+      signer: owner.pub,
+    },
+    owner.privateKey,
+  );
+  const head = { seq: 0, hash: hex(await sha(json(genesis))) };
+  let verifiedRevoke = false;
+  installAccountMock(async (method, path, data) => {
+    if (path.endsWith("/me")) return { account: { id: account }, identities: [] };
+    if (path.endsWith("/devices")) return { devices: [] };
+    if (path.endsWith("/requests")) return { requests: [] };
+    if (path.includes("/log")) return { entries: [genesis], head_hash: head.hash, head_seq: 0 };
+    if (path.endsWith("/endpoints")) return { endpoints: [] };
+    if (method === "POST" && path.endsWith("/lan-guests/dev-a/sid-9/revoke")) {
+      const b = data as { signer: string; ts: number; sig: string };
+      const msg =
+        DOMAIN_LAN_GUEST_REVOKE +
+        jcsDumps({ account_id: account, host_device_id: "dev-a", session_id: "sid-9", ts: b.ts });
+      await verify(owner.pub, b.sig, msg);
+      verifiedRevoke = true;
+      return { ok: true };
+    }
+    throw new Error(`unexpected ${method} ${path}`);
+  });
+  await refreshDirectory();
+  await revokeLanGuest("dev-a", "sid-9");
+  expect(verifiedRevoke).toBe(true);
 });

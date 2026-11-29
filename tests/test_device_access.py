@@ -375,3 +375,53 @@ def test_media_ticket(clients, monkeypatch):
     assert local.delete("/api/auth/sessions/" + session["session_id"]).status_code == 204
     for path in allowed:
         assert remote.get(path, params={"media": media}).status_code == 401, path
+
+
+def test_detect_device_name_platforms_and_filters(tmp_path, monkeypatch):
+    monkeypatch.delenv("PCA_DEVICE_NAME", raising=False)
+    monkeypatch.setattr(access.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(access, "_mac_computer_name", lambda: "黄十七的Mac mini\u202e")
+    monkeypatch.setattr(access.socket, "gethostname", lambda: "Mac-mini.local")
+    assert access.detect_device_name() == "黄十七的Mac mini"
+
+    monkeypatch.setattr(access, "_mac_computer_name", lambda: "")
+    assert access.detect_device_name() == "Mac-mini"
+
+    monkeypatch.setattr(access.platform, "system", lambda: "Windows")
+    monkeypatch.setenv("COMPUTERNAME", "黄十七联想拯救者")
+    assert access.detect_device_name() == "黄十七联想拯救者"
+
+    monkeypatch.setattr(access.platform, "system", lambda: "Linux")
+    machine_info = tmp_path / "machine-info"
+    machine_info.write_text('PRETTY_HOSTNAME="生产客服 VPS"\n', encoding="utf-8")
+    orig_linux_pretty = access._linux_pretty_hostname
+    monkeypatch.setattr(access, "_linux_pretty_hostname", lambda: orig_linux_pretty(machine_info))
+    assert access.detect_device_name() == "生产客服 VPS"
+
+    monkeypatch.setattr(access, "_linux_pretty_hostname", lambda: "")
+    monkeypatch.setattr(access.socket, "gethostname", lambda: "a1b2c3d4e5f6")
+    assert access.detect_device_name() == "Linux 服务端"
+
+    monkeypatch.setenv("PCA_DEVICE_NAME", "自定义部署名")
+    assert access.detect_device_name() == "自定义部署名"
+
+
+def test_session_for_key_updates_and_heals_hex_fingerprint_labels(tmp_path):
+    dev = access.DeviceAccess(tmp_path / ".device")
+    pub = "HnZ53tjmoNYwE/y3Jc5if18llpZgO8Dsd2QnYPPP2BE="
+    hex_fp = "6855a86e1a1b52fdd8077b6730551621"
+    sid = dev.session_for_key(pub, hex_fp, "operate")
+    assert dev.sessions()[0]["client_label"] == hex_fp
+
+    # Healed via explicit fleet label refresh
+    assert dev.refresh_tunnel_session_labels({pub: "greencloud.vps.bbfss.net"}) == 1
+    assert dev.sessions()[0]["client_label"] == "greencloud.vps.bbfss.net"
+
+    # Re-calling session_for_key with raw hex must NOT overwrite real name
+    assert dev.session_for_key(pub, hex_fp, "operate") == sid
+    assert dev.sessions()[0]["client_label"] == "greencloud.vps.bbfss.net"
+
+    # Re-calling with a newer real label updates it cleanly
+    assert dev.session_for_key(pub, "生产 VPS", "operate") == sid
+    assert dev.sessions()[0]["client_label"] == "生产 VPS"
+

@@ -2,10 +2,15 @@ import { useSyncExternalStore } from "react";
 import {
   DOMAIN_CHALLENGE,
   DOMAIN_DENY,
+  DOMAIN_ENDPOINT_RENAME,
+  DOMAIN_ENDPOINT_REPORT,
+  DOMAIN_LAN_GUEST_REVOKE,
   DOMAIN_REJECT_PIN,
+  jcsDumps,
   type CloudAccount,
   type CloudIdentity,
   type CloudDevice,
+  type CloudEndpoint,
   type ProviderInfo,
   type ProviderId,
   type EnrollRequest,
@@ -16,8 +21,8 @@ import {
   type ProvidersResponse,
   type DeviceCodeLookup,
 } from "./cp-types";
-import { localBase } from "./api";
-import { getHostConn, mergeDirectory, setTunnelFactory } from "./devices";
+import { localBase, localTokenHeaders } from "./api";
+import { getHostConn, mergeDirectory, setTunnelFactory, syncEndpointNames } from "./devices";
 import { resetScope } from "./store";
 import { platform, isControlOnly, setControlOnly } from "./platform";
 import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
@@ -27,8 +32,18 @@ import { connectTunnel } from "./tunnel/transport";
 
 /** 会话判定：unknown 尚未校验；ok 已登录；unauthorized 明确 401（未登录）；error 网络或 5xx（不清除既有登录态） */
 export type SessionStatus = "unknown" | "ok" | "unauthorized" | "error";
+export interface AccountMember {
+  public_key: string;
+  device_id?: string | null;
+  scopes: CloudScope[];
+  targets: "*" | string[];
+  kind?: "device" | "client";
+  label?: string;
+  platform?: string;
+}
 export interface AccountState {
   session: SessionStatus;
+  revoked: boolean;
   desktopDownloadUrl: string | null;
   requireApproval: boolean;
   pinRejected?: { requestId: string; attemptsLeft: number; seq: number } | null;
@@ -36,13 +51,15 @@ export interface AccountState {
   identities: CloudIdentity[];
   providers: ProviderInfo[];
   devices: CloudDevice[];
+  endpoints: CloudEndpoint[];
   requests: EnrollRequest[];
-  members: { public_key: string; device_id?: string | null; scopes: CloudScope[]; targets: "*" | string[] }[];
+  members: AccountMember[];
   fleetHead: FleetHead;
   error: string | null;
 }
 const empty: AccountState = {
   session: "unknown",
+  revoked: false,
   desktopDownloadUrl: null,
   requireApproval: true,
   pinRejected: null,
@@ -50,6 +67,7 @@ const empty: AccountState = {
   identities: [],
   providers: [],
   devices: [],
+  endpoints: [],
   requests: [],
   members: [],
   fleetHead: { seq: -1, hash: "" },
@@ -105,11 +123,17 @@ function endpoint(path: string) {
 }
 async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   if (mock) return (await mock(method, path, body)) as T;
+  const hostTok = desktop() && !runtime.desktopBase ? getHostConn().token : null;
+  const reqHeaders: Record<string, string> = desktop()
+    ? { ...localTokenHeaders(runtime.desktopBase ?? localBase()) }
+    : {};
+  if (body !== undefined) reqHeaders["content-type"] = "application/json";
+  if (hostTok) reqHeaders.authorization = "Bearer " + hostTok;
   const res = await fetch(endpoint(path), {
     method,
     credentials: "include",
     redirect: "error",
-    headers: body === undefined ? {} : { "content-type": "application/json" },
+    headers: reqHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => null);
@@ -168,6 +192,8 @@ const isUnauthorized = (e: unknown) => (e as { status?: number } | null)?.status
 let currentTabId: string | undefined;
 const enrollmentTab = () => currentTabId ??= crypto.randomUUID();
 let room: AccountRoom | undefined, trusted: Awaited<ReturnType<typeof verifyFleet>> | undefined;
+let reportedSelfFor: string | undefined;
+const liveTabsByKey = new Map<string, Set<string>>();
 const commitments = new Map<string, { request: EnrollRequest; nonce: string }>();
 const pinChallenges = new Map<string, { request: EnrollRequest; pin: string; nonce: string; scopes: CloudScope[] }>();
 const resolving = new Set<string>();
@@ -177,6 +203,8 @@ export function recordPinRejected(requestId: string, attemptsLeft: number) {
 function clearSession() {
   if (state.account) resetScope();
   currentTabId = undefined;
+  reportedSelfFor = undefined;
+  liveTabsByKey.clear();
   pinChallenges.clear();
   revision++;
   commitments.clear();
@@ -223,6 +251,12 @@ async function installTunnel(account: string) {
     tabId = enrollmentTab(),
     roomFp = hex((await sha("pca-tab:", raw(id.pub, 32), tabId)).slice(0, 16));
   if (state.account?.id !== account) return;
+  if (trusted?.members.has(id.pub) && reportedSelfFor !== `${account}:${id.pub}`) {
+    reportedSelfFor = `${account}:${id.pub}`;
+    void reportSelfEndpoint(detectWebLabel(), "web").catch(() => {
+      if (reportedSelfFor === `${account}:${id.pub}`) reportedSelfFor = undefined;
+    });
+  }
   if (!room) {
     room = new AccountRoom(
       roomFp,
@@ -243,18 +277,50 @@ async function installTunnel(account: string) {
     const updatePresence = (event: Event) => {
       if (state.account?.id !== account) return;
       const msg = (event as CustomEvent).detail;
-      const online =
-        event.type === "presence.snapshot"
-          ? new Set<string>(msg.endpoints.map((e: { fp: string }) => e.fp))
-          : null;
-      const devices = state.devices.map((d) =>
-        online
-          ? { ...d, online: online.has(d.endpoint_fp) }
-          : d.endpoint_fp === msg.fp
-            ? { ...d, online: msg.online }
-            : d,
-      );
-      patch({ devices });
+      if (event.type === "presence.snapshot") {
+        liveTabsByKey.clear();
+        const eps = (msg.endpoints ?? []) as { fp: string; key_fp?: string }[];
+        for (const e of eps) {
+          const kfp = e.key_fp ?? e.fp;
+          let tabs = liveTabsByKey.get(kfp);
+          if (!tabs) {
+            tabs = new Set();
+            liveTabsByKey.set(kfp, tabs);
+          }
+          tabs.add(e.fp);
+        }
+      } else {
+        const keyFp: string = msg.key_fp ?? msg.fp;
+        if (msg.online) {
+          let tabs = liveTabsByKey.get(keyFp);
+          if (!tabs) {
+            tabs = new Set();
+            liveTabsByKey.set(keyFp, tabs);
+          }
+          tabs.add(msg.fp);
+        } else {
+          const tabs = liveTabsByKey.get(keyFp);
+          if (tabs) {
+            tabs.delete(msg.fp);
+            if (tabs.size === 0) liveTabsByKey.delete(keyFp);
+          }
+        }
+      }
+      const devices = state.devices.map((d) => ({
+        ...d,
+        online: (liveTabsByKey.get(d.endpoint_fp)?.size ?? 0) > 0,
+      }));
+      const endpoints = state.endpoints.map((ep) => {
+        const count = liveTabsByKey.get(ep.key_fp)?.size ?? 0;
+        const online = count > 0;
+        return {
+          ...ep,
+          online,
+          connections: count,
+          status: online ? ("online" as const) : ep.status === "signed_out" ? ("signed_out" as const) : ("offline" as const),
+        };
+      });
+      patch({ devices, endpoints });
     };
     room.addEventListener("presence.snapshot", updatePresence);
     room.addEventListener("presence.update", updatePresence);
@@ -263,12 +329,19 @@ async function installTunnel(account: string) {
     };
     for (const type of [
       "fleet.updated",
+      "fleet.endpoint_updated",
+      "fleet.lan_guest_revoked",
       "fleet.enroll_response",
       "fleet.enroll_request",
       "fleet.enroll_challenge",
       "fleet.enroll_resolved",
     ])
       room.addEventListener(type, refresh);
+    room.addEventListener("evicted", () => {
+      if (state.account?.id !== account) return;
+      clearSession();
+      patch({ session: "unauthorized", revoked: true, error: "此设备已被移出账号" });
+    });
     room.addEventListener("fleet.enroll_resolved", (event) => {
       const {request_id, reason} = (event as CustomEvent).detail;
       if (reason === "TOO_MANY_ATTEMPTS") recordPinRejected(request_id, 0);
@@ -320,8 +393,30 @@ export async function refreshDirectory() {
   const epoch = ++revision;
   try {
     if (desktop()) {
+      const hostTok = !runtime.desktopBase ? getHostConn().token : null;
+      if (hostTok) {
+        // 升级版临时局域网访客：通过宿主节点代理同步全账号设备目录与实时在线状态（即使本机断外网也能看到所有设备）
+        const [devicesRes, endpointsRes] = await Promise.all([
+          api<{ devices: CloudDevice[] }>("GET", "/api/fleet/directory").catch(() => null),
+          api<{ endpoints: CloudEndpoint[] }>("GET", "/api/fleet/endpoints").catch(() => null),
+        ]);
+        if (epoch !== revision) return state;
+        const devs = devicesRes?.devices ?? [];
+        const eps = endpointsRes?.endpoints ?? [];
+        patch({
+          devices: devs,
+          endpoints: eps,
+          session: "unauthorized",
+          revoked: false,
+          error: null,
+        });
+        mergeDirectory(devs, false);
+        if (eps.length) syncEndpointNames(eps);
+        return state;
+      }
       const status = await api<{
         logged_in: boolean;
+        revoked?: boolean;
         require_approval?: boolean;
         account: CloudAccount;
         identities: CloudIdentity[];
@@ -331,22 +426,30 @@ export async function refreshDirectory() {
       if (epoch !== revision) return state;
       if (!status.logged_in) {
         clearSession();
-        patch({ session: "unauthorized" });
+        patch({
+          session: "unauthorized",
+          revoked: Boolean(status.revoked),
+          error: status.revoked ? "此设备已被移出账号" : null,
+        });
         return state;
       }
-      const [devices, requests] = await Promise.all([
+      const [devices, requests, endpointsRes] = await Promise.all([
         api<{ devices: CloudDevice[] }>("GET", "/api/fleet/directory"),
         api<{ requests: EnrollRequest[] }>("GET", "/api/fleet/requests"),
+        api<{ endpoints: CloudEndpoint[] }>("GET", "/api/fleet/endpoints").catch(() => null),
       ]);
       if (epoch !== revision) return state;
       if (state.account && state.account.id !== status.account.id) resetScope();
-      const trustChanged =
-        state.account?.id !== status.account.id || state.fleetHead.hash !== status.fleet_head.hash;
+      const sameAccount = state.account?.id === status.account.id;
+      const trustChanged = !sameAccount || state.fleetHead.hash !== status.fleet_head.hash;
+      const endpoints = endpointsRes?.endpoints ?? (sameAccount ? state.endpoints : []);
       patch({
         account: status.account,
+        revoked: false,
         requireApproval: status.require_approval ?? true,
         identities: status.identities,
         devices: devices.devices,
+        endpoints,
         requests: requests.requests,
         members: status.members ?? [],
         fleetHead: status.fleet_head,
@@ -354,29 +457,36 @@ export async function refreshDirectory() {
         error: null,
       });
       mergeDirectory(devices.devices, trustChanged);
+      if (endpointsRes?.endpoints) syncEndpointNames(endpointsRes.endpoints);
       return state;
     }
     const me = await api<{ account: CloudAccount; identities: CloudIdentity[] }>("GET", "/api/cp/me");
-    const [devices, requests, fleet] = await Promise.all([
+    const [devices, requests, fleet, endpointsRes] = await Promise.all([
       api<{ devices: CloudDevice[] }>("GET", "/api/cp/devices"),
       api<{ requests: EnrollRequest[] }>("GET", "/api/cp/fleet/requests"),
       fetchFleet(me.account.id),
+      api<{ endpoints: CloudEndpoint[] }>("GET", "/api/cp/endpoints").catch(() => null),
     ]);
     if (revision !== epoch) return state;
     if (state.account && state.account.id !== me.account.id) clearSession();
     const trustChanged = state.fleetHead.hash !== fleet.verified.head.hash;
     trusted = fleet.verified;
     platform().storage.set(fleet.key, JSON.stringify(trusted.head));
+    const endpoints = endpointsRes?.endpoints ?? [];
     patch({
       ...me,
       requireApproval: trusted.policy.require_approval,
       devices: devices.devices,
+      endpoints,
       requests: requests.requests,
       members: [...trusted.members.values()].map((m) => ({
         public_key: m.subject.public_key,
         device_id: m.subject.device_id,
         scopes: m.scopes,
         targets: m.targets,
+        kind: m.subject.kind,
+        label: m.subject.label,
+        platform: m.subject.platform,
       })),
       fleetHead: trusted.head,
       session: "ok",
@@ -384,7 +494,10 @@ export async function refreshDirectory() {
     });
     await processEnrollments(requests.requests).catch((error) => patch({ error: String(error) }));
     if (isControlOnly() && !mock) await installTunnel(me.account.id);
-    if (state.account?.id === me.account.id) mergeDirectory(devices.devices, trustChanged);
+    if (state.account?.id === me.account.id) {
+      mergeDirectory(devices.devices, trustChanged);
+      if (endpointsRes?.endpoints) syncEndpointNames(endpointsRes.endpoints);
+    }
     return state;
   } catch (e) {
     if (epoch === revision) {
@@ -768,6 +881,127 @@ export async function revokeMember(pub: string) {
   await api("POST", "/api/cp/fleet/log", entry);
   return refreshDirectory();
 }
+export async function revokeLanGuest(
+  hostDeviceId: string,
+  sessionId: string,
+): Promise<{ delivery: "pushed" | "queued" }> {
+  if (desktop()) {
+    const res = await api<{ ok?: boolean; delivery?: "pushed" | "queued" }>(
+      "POST",
+      "/api/fleet/lan-guests/" + encodeURIComponent(hostDeviceId) + "/" + encodeURIComponent(sessionId) + "/revoke",
+      {},
+    );
+    await refreshDirectory();
+    return { delivery: res?.delivery ?? "pushed" };
+  }
+  const account = currentAccount();
+  const a = await loadIdentity(account);
+  if (!trusted?.members.get(a.pub)?.scopes.includes("operate") || trusted.members.get(a.pub)?.targets !== "*") {
+    throw Error("Unauthorized removal");
+  }
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = await sign(
+    a.privateKey,
+    DOMAIN_LAN_GUEST_REVOKE + jcsDumps({ account_id: account, host_device_id: hostDeviceId, session_id: sessionId, ts }),
+  );
+  const res = await api<{ ok?: boolean; delivery?: "pushed" | "queued" }>(
+    "POST",
+    "/api/cp/lan-guests/" + encodeURIComponent(hostDeviceId) + "/" + encodeURIComponent(sessionId) + "/revoke",
+    { signer: a.pub, ts, sig },
+  );
+  await refreshDirectory();
+  return { delivery: res?.delivery ?? "queued" };
+}
+const BIDI_AND_CTRL = /[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+export function sanitizeEndpointName(raw: string): string {
+  return raw.normalize("NFC").replace(BIDI_AND_CTRL, "").trim().slice(0, 40).trim();
+}
+function detectWebLabel(): string {
+  if (typeof navigator === "undefined") return "浏览器";
+  const ua = navigator.userAgent || "";
+  const isIpad = /iPad/.test(ua) || (/Macintosh/.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+  const os = /iPhone/.test(ua)
+    ? "iPhone"
+    : isIpad
+      ? "iPad"
+      : /Android/.test(ua)
+        ? "Android"
+        : /Mac OS X/.test(ua)
+          ? "Mac"
+          : /Windows/.test(ua)
+            ? "Windows"
+            : /Linux/.test(ua)
+              ? "Linux"
+              : "设备";
+  const browser = /Edg\//.test(ua)
+    ? "Edge"
+    : /Firefox\//.test(ua)
+      ? "Firefox"
+      : /Chrome\//.test(ua)
+        ? "Chrome"
+        : /Safari\//.test(ua)
+          ? "Safari"
+          : "浏览器";
+  return `${os} · ${browser}`;
+}
+
+export async function reportSelfEndpoint(reportedName: string, platformName = "web") {
+  if (desktop() || mock) return;
+  const account = currentAccount();
+  const id = await loadIdentity(account);
+  const fp = await fingerprint(id.pub);
+  const clean = sanitizeEndpointName(reportedName);
+  if (!clean) return;
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = await sign(
+    id.privateKey,
+    DOMAIN_ENDPOINT_REPORT + jcsDumps({ account_id: account, fp, platform: platformName, reported_name: clean, ts }),
+  );
+  await api("PUT", "/api/cp/endpoints/" + encodeURIComponent(fp) + "/report", {
+    public_key: id.pub,
+    reported_name: clean,
+    platform: platformName,
+    ts,
+    sig,
+  });
+}
+
+export async function renameEndpoint(fp: string, customName: string, baseRev: number) {
+  const trimmed = customName.trim();
+  const normalized = trimmed ? sanitizeEndpointName(trimmed) : "";
+  if (trimmed && !normalized) throw Error("INVALID_NAME");
+  let res: { ok: boolean; key_fp: string; custom_name: string | null; name_rev: number; name: string };
+  if (desktop()) {
+    res = await api("PATCH", "/api/fleet/endpoints/" + encodeURIComponent(fp) + "/name", {
+      custom_name: normalized,
+      base_rev: baseRev,
+    });
+  } else {
+    const account = currentAccount();
+    const id = await loadIdentity(account);
+    const ts = Math.floor(Date.now() / 1000);
+    const sig = await sign(
+      id.privateKey,
+      DOMAIN_ENDPOINT_RENAME + jcsDumps({ account_id: account, base_rev: baseRev, custom_name: normalized, fp, ts }),
+    );
+    res = await api("PATCH", "/api/cp/endpoints/" + encodeURIComponent(fp) + "/name", {
+      custom_name: normalized,
+      base_rev: baseRev,
+      signer: id.pub,
+      ts,
+      sig,
+    });
+  }
+  const endpoints = state.endpoints.map((ep) =>
+    ep.key_fp === fp ? { ...ep, name: res.name, custom_name: res.custom_name, name_rev: res.name_rev } : ep,
+  );
+  const devices = state.devices.map((d) => (d.endpoint_fp === fp ? { ...d, name: res.name } : d));
+  patch({ endpoints, devices });
+  syncEndpointNames(endpoints);
+  void refreshDirectory().catch(() => {});
+  return res;
+}
+
 export async function unlinkIdentity(id: string) {
   await api("DELETE", "/api/auth/identities/" + encodeURIComponent(id));
   return refreshDirectory();

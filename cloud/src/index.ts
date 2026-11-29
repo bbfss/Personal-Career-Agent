@@ -22,10 +22,19 @@ export function createControlPlaneApp(deps: Deps = {}) {
     c.header('Cache-Control', 'private, no-store')
   })
   app.use('*', async (c, next) => {
-    const resolvedDeps: Deps =
-      !deps.roomHub && c.env?.ACCOUNT_ROOM
-        ? { ...deps, roomHub: new DurableObjectRoomHub(c.env.ACCOUNT_ROOM) }
-        : deps
+    const baseHub = !deps.roomHub && c.env?.ACCOUNT_ROOM ? new DurableObjectRoomHub(c.env.ACCOUNT_ROOM) : deps.roomHub
+    const resolvedDeps: Deps = {
+      ...deps,
+      ...(baseHub ? { roomHub: baseHub } : {}),
+      ...(!deps.onlineEndpoints && baseHub?.onlineSnapshot
+        ? {
+            onlineEndpoints: async (accountId: string) => {
+              const snap = await baseHub.onlineSnapshot!(accountId)
+              return new Set([...snap.online_fps, ...snap.online_key_fps])
+            },
+          }
+        : {}),
+    }
     c.set('db', resolvedDeps.db ?? d1Db(c.env.DB))
     c.set('deps', resolvedDeps)
     c.set('now', resolvedDeps.now?.() ?? Math.floor(Date.now() / 1000))

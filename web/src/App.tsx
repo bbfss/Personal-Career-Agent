@@ -2,13 +2,13 @@ import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRe
 import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
-  isControlOnly, isDeviceUpdating, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, RESOURCE_PAGES, retryDevice, scopeTitle,
-  setScope, setTab, startAttention, startUpdates,
-  useConn, useConnections, useConvStore, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision, workspaceTitle,
+  bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
+  isControlOnly, isDeviceUpdating, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, platform, RESOURCE_PAGES, retryDevice, scopeTitle,
+  setDesktopRole, setScope, setTab, startAttention, startUpdates,
+  useConn, useConnections, useConvStore, useDesktopHostState, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision, workspaceTitle,
   type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
 } from "./core";
-import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Popover, Spinner, useMedia } from "./ui";
+import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Popover, Spinner, toast, useMedia } from "./ui";
 import Inbox, { NewContactModal } from "./pages/Inbox";
 import ApprovalBanner from "./components/ApprovalBanner";
 import { useEnrollState } from "./components/EnrollWait";
@@ -203,18 +203,21 @@ const MODEL_PAGES = new Set<Page>(["embeddings", "proposals"]);
 const isSettingsPage = (page: Page) => SETTINGS_LINKS.some((item) => item.page === page) || MODEL_PAGES.has(page);
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
-/** 左栏底部设备卡片：单设备显示本机状态，多设备汇总并直达环境页 */
+/** 左栏底部设备卡片：单设备显示本机状态，多设备或遥控模式汇总并直达环境页 */
 function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
   useUpdatesRevision();
   const enabled = useEnabledConns();
   const restarting = enabled.filter(isRestarting);
   const host = getHostConn();
+  const controlOnly = isControlOnly();
+  const remoteOnly = host.isRemoteOnly;
+  const noLocalAgent = controlOnly || remoteOnly;
   let text: string, dot: string;
-  if (isControlOnly()) {
-    // 网页控制端没有本机后端：只汇总账号下的远端设备
+  if (noLocalAgent) {
+    // 网页控制端或桌面遥控模式没有本机客服服务端：汇总远端设备
     const online = enabled.filter((c) => c.status.phase === "online").length;
-    text = restarting.length ? "正在更新" : enabled.length ? `${online}/${enabled.length} 台在线` : "未连接设备";
-    dot = restarting.length ? "bg-primary" : online ? "bg-ok" : "bg-faint";
+    text = restarting.length ? "正在更新" : enabled.length ? `${online}/${enabled.length} 台在线` : "未连接服务端";
+    dot = restarting.length ? "bg-primary" : online ? "bg-ok" : enabled.length ? "bg-danger" : "bg-faint";
   } else if (restarting.length && !enabled.some((c) => isBad(c) && !restarting.includes(c))) {
     text = "正在更新";
     dot = "bg-primary";
@@ -222,7 +225,7 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     const phase = host.status.phase;
     const err = phase === "unauthorized" || phase === "mismatch";
     text = phase === "online" ? `在线 · ${Math.max(1, enabled.length)} 台设备` : phase === "connecting" ? "连接中" : err ? "异常" : "离线";
-    dot = phase === "online" ? "bg-ok" : err ? "bg-danger" : "bg-faint";
+    dot = phase === "online" ? "bg-ok" : phase === "connecting" ? "bg-warn" : "bg-danger";
   } else {
     const bad = enabled.filter((c) => isBad(c) && !restarting.includes(c));
     if (bad.length) {
@@ -230,15 +233,14 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
       dot = "bg-danger";
     } else if (enabled.some((c) => c.status.phase === "connecting")) {
       text = `连接中 · ${enabled.length} 台设备`;
-      dot = "bg-faint";
+      dot = "bg-warn";
     } else {
       text = `在线 · ${enabled.length} 台设备`;
       dot = "bg-ok";
     }
   }
-  const controlOnly = isControlOnly();
-  const link = enabled.length > 1 || controlOnly;
-  const name = controlOnly ? "网页控制端" : "本机客服";
+  const link = enabled.length > 1 || noLocalAgent || !!platform().isDesktop;
+  const name = controlOnly ? "网页控制端" : remoteOnly ? "遥控端" : "本机客服服务端";
   const label = `${name} · ${text}`;
   const body = collapsed
     ? <span className={cx("h-[7px] w-[7px] rounded-full", dot, dot === "bg-ok" && "ring-[3px] ring-ok/20")} aria-hidden />
@@ -684,20 +686,75 @@ function JobsGate({ routeId }: { routeId?: string }) {
   </Empty>;
 }
 
+/** 桌面端客服服务端模式关闭窗口时的应用内确认弹窗 */
+function CloseConfirmModal() {
+  const [open, setOpen] = useState(false);
+  const [remember, setRemember] = useState(false);
+  useEffect(() => {
+    const sub = platform().onClosePrompt;
+    if (!sub) return;
+    return sub(() => {
+      platform().ackClosePrompt?.();
+      setRemember(false);
+      setOpen(true);
+    });
+  }, []);
+  useEffect(() => {
+    const sub = platform().onQuitGuard;
+    if (!sub) return;
+    return sub(() => {
+      const dirty = hasUnsaved();
+      platform().ackQuitGuard?.(dirty);
+      if (!dirty) {
+        platform().replyQuitGuard?.(true);
+        return;
+      }
+      guardLeave(
+        () => platform().replyQuitGuard?.(true),
+        () => platform().replyQuitGuard?.(false),
+      );
+    });
+  }, []);
+  const reply = (action: "minimize" | "quit" | "cancel") => {
+    setOpen(false);
+    platform().respondClosePrompt?.(action, action === "cancel" ? false : remember);
+  };
+  return (
+    <Modal open={open} onClose={() => reply("cancel")} title="ServiceAgent 会在后台保持运行" width={400}>
+      <div className="space-y-4">
+        <p className="text-sm text-muted">最小化到托盘后将继续自动回复消息；完全退出会停止本机客服服务端。</p>
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-muted select-none">
+          <input type="checkbox" className="h-3.5 w-3.5 accent-primary" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+          下次不再提示
+        </label>
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <button type="button" className="btn-outline" onClick={() => reply("cancel")}>取消</button>
+          <button type="button" className="btn-outline text-danger" onClick={() => reply("quit")}>完全退出</button>
+          <button type="button" className="btn-primary" onClick={() => reply("minimize")}>最小化到托盘</button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 // ---------------------------------------------------------------- 外壳
 
 export default function App() {
   const route = useRoute();
+  useDesktopHostState();
   const [jump, setJump] = useState(false);
   const [newContact, setNewContact] = useState(false);
   const [updates, setUpdates] = useState(false);
+  const [enablingLocal, setEnablingLocal] = useState(false);
   const openUpdates = useCallback(() => setUpdates(true), []);
   const [collapsed, toggle] = useCollapsed();
   const hostAgents = useDeviceAgents("local").agents;
   const { agents: scopedAgents, error: scopedAgentError, refresh: scopedAgentRefresh } = useDeviceAgents(route.device);
   const routeConn = useConn(route.device);
-  const hostPending = getHostConn().status.phase === "connecting";
+  const host = getHostConn();
+  const hostPending = host.status.phase === "connecting";
   const controlOnly = isControlOnly();
+  const noLocalAgent = controlOnly || host.isRemoteOnly;
   const enroll = useEnrollState();
   const remotes = useEnabledConns().filter((c) => !c.isLocal);
   const workspace = useScopeTitle();
@@ -710,9 +767,9 @@ export default function App() {
     // 远端设备的图片 / 音视频经隧道由 Service Worker 代理；只在登录并进入工作台后注册
     if (controlOnly) void prepareMedia().catch(() => {});
   }, []);
-  // 网页控制端打开设备页但没有指定设备：转到在线的远端设备；首次连接最多等 8 秒
+  // 网页控制端或桌面遥控模式打开设备页但没有指定设备：转到在线的远端设备；首次连接最多等 8 秒
   const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page) && route.page !== "sharing";
-  const landing = controlOnly && hostScoped && remotes.length > 0;
+  const landing = noLocalAgent && hostScoped && remotes.length > 0;
   const [waited, setWaited] = useState(false);
   useEffect(() => {
     if (!landing) return;
@@ -727,8 +784,10 @@ export default function App() {
     if (routeEnabled && !GLOBAL_PAGES.has(route.page)) followDevice(route.device, explicit);
   }, [routeEnabled, route.device, route.page, route.id, explicit]);
   useEffect(() => {
-    if (controlOnly && hostScoped && enroll.phase === "member" && firstRemote) location.replace(formatHref(route.page, route.id, firstRemote.key));
-  }, [controlOnly, hostScoped, enroll.phase, firstRemote, route.page, route.id]);
+    if (noLocalAgent && hostScoped && (!controlOnly || enroll.phase === "member") && firstRemote) {
+      location.replace(formatHref(route.page, route.id, firstRemote.key));
+    }
+  }, [noLocalAgent, controlOnly, hostScoped, enroll.phase, firstRemote, route.page, route.id]);
   useEffect(() => startUpdates(), []);
   useEffect(() => startAttention((target: Ref) => go("inbox", target.id, normalizeDeviceKey(target.device))), []);
   useEffect(() => {
@@ -751,10 +810,28 @@ export default function App() {
   const range = useConvStore((s) => s.scope);
   const rangeKey = useConn(range)?.identityKey ?? range;
   const spinner = <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
-  // 网页控制端没有本机后端：设备页等待跳转到远端设备
-  const controlGate = !controlOnly || !hostScoped ? null : remotes.length ? spinner : (
-    <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的设备">
-      <a className="btn-outline mt-1" href={href("environments", "add")}>添加环境</a>
+  const enableLocalAgent = async () => {
+    setEnablingLocal(true);
+    try {
+      await setDesktopRole("agent");
+      toast("已开启本机客服服务端", "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setEnablingLocal(false);
+    }
+  };
+  // 网页控制端或桌面遥控模式没有本机客服服务端：设备页等待跳转到远端设备
+  const controlGate = !noLocalAgent || !hostScoped ? null : remotes.length ? spinner : (
+    <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的客服服务端">
+      <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+        {platform().isDesktop && platform().setRole && host.isRemoteOnly && (
+          <button type="button" className="btn-primary" disabled={enablingLocal} onClick={() => void enableLocalAgent()}>
+            {enablingLocal ? <Spinner /> : "在本机开启客服服务端"}
+          </button>
+        )}
+        <a className="btn-outline" href={href("environments", "add")}>添加环境</a>
+      </div>
     </Empty>
   );
 
@@ -822,6 +899,7 @@ export default function App() {
       <QuickJump open={jump} onClose={() => setJump(false)} />
       <UpdatesDialog open={updates} onClose={() => setUpdates(false)} />
       <LeaveDialog />
+      <CloseConfirmModal />
     </div>
   );
 }

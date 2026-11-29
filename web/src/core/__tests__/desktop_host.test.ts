@@ -1,0 +1,248 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  getConnections,
+  getDesktopHostSnapshot,
+  getHostConn,
+  isLocalHostTarget,
+  localBase,
+  localTokenHeaders,
+  mergeDirectory,
+  resetDevicesForTest,
+  saveApiBase,
+  setDesktopCloseBehavior,
+  setDesktopRole,
+  setManagedApiBase,
+  setPlatform,
+  startDevices,
+  type DesktopHostState,
+  type DesktopRole,
+  type Platform,
+} from "../index";
+import type { CloudDevice } from "../cp-types";
+import { deriveGate, GateScreen, type GateInput } from "../../Gate";
+
+function makePlatform(over: Partial<Platform> = {}): Platform {
+  const mem = new Map<string, string>();
+  return {
+    storage: {
+      get: (k) => mem.get(k) ?? null,
+      set: (k, v) => void mem.set(k, v),
+      remove: (k) => void mem.delete(k),
+    },
+    openEventStream: () => ({ close: () => {} }),
+    clipboard: { writeText: async () => {} },
+    isForeground: () => true,
+    onForeground: () => () => {},
+    ...over,
+  };
+}
+
+const origFetch = globalThis.fetch;
+
+afterEach(() => {
+  globalThis.fetch = origFetch;
+  resetDevicesForTest();
+  setPlatform(makePlatform());
+});
+
+describe("desktop local token & managed apiBase", () => {
+  it("attaches X-PCA-Local only to local host and local /api/peers proxy targets", () => {
+    setPlatform(
+      makePlatform({
+        isDesktop: true,
+        managedHost: true,
+        defaultApiBase: "http://127.0.0.1:8787",
+        localToken: "tok-secret-123",
+      }),
+    );
+    expect(isLocalHostTarget("http://127.0.0.1:8787")).toBe(true);
+    expect(isLocalHostTarget("http://127.0.0.1:8787/api/peers/dev-2")).toBe(true);
+    expect(isLocalHostTarget("http://192.168.1.50:8787")).toBe(false);
+    expect(isLocalHostTarget("https://serviceagent.bbfss.net")).toBe(false);
+    expect(isLocalHostTarget("pca://dev-2")).toBe(false);
+
+    expect(localTokenHeaders("http://127.0.0.1:8787")).toEqual({ "X-PCA-Local": "tok-secret-123" });
+    expect(localTokenHeaders("http://127.0.0.1:8787/api/peers/dev-2")).toEqual({ "X-PCA-Local": "tok-secret-123" });
+    expect(localTokenHeaders("http://192.168.1.50:8787")).toEqual({});
+    expect(localTokenHeaders("pca://dev-2")).toEqual({});
+  });
+
+  it("managedHost ignores stale manual api-base stored in localStorage", () => {
+    setPlatform(
+      makePlatform({
+        isDesktop: true,
+        managedHost: true,
+        defaultApiBase: "http://127.0.0.1:8787",
+      }),
+    );
+    saveApiBase("http://192.168.1.99:9999");
+    expect(localBase()).toBe("http://127.0.0.1:8787");
+    setManagedApiBase("http://127.0.0.1:9123");
+    expect(localBase()).toBe("http://127.0.0.1:9123");
+  });
+
+  it("non-managed hosts continue honoring manual storedApiBase", () => {
+    setPlatform(
+      makePlatform({
+        isDesktop: false,
+        managedHost: false,
+        defaultApiBase: "http://127.0.0.1:8787",
+      }),
+    );
+    saveApiBase("http://192.168.1.99:9999");
+    expect(localBase()).toBe("http://192.168.1.99:9999");
+  });
+});
+
+describe("desktop remote-only host mode & role switching", () => {
+  it("keeps local host online for proxy/account while excluding it from enabled Agent servers and skipping agent fetches", async () => {
+    let mode: DesktopRole = "remote";
+    const seenUrls: string[] = [];
+    const seenHeaders: Record<string, string>[] = [];
+    const sseUrls: string[] = [];
+
+    const state: DesktopHostState = {
+      managed: true,
+      role: "remote",
+      activeRole: "remote",
+      closeBehavior: "ask",
+      hostStatus: "ready",
+      apiBase: "http://127.0.0.1:8787",
+      port: 8787,
+    };
+
+    setPlatform(
+      makePlatform({
+        isDesktop: true,
+        managedHost: true,
+        defaultApiBase: "http://127.0.0.1:8787",
+        localToken: "desktop-tok",
+        getDesktopState: async () => ({ ...state }),
+        setRole: async (next) => {
+          mode = next;
+          state.role = next;
+          state.activeRole = next;
+          return { ...state };
+        },
+        setCloseBehavior: async (behavior) => {
+          state.closeBehavior = behavior;
+          return { ...state };
+        },
+        openEventStream: (url, h) => {
+          sseUrls.push(url);
+          queueMicrotask(() => h.onOpen());
+          return { close: () => {} };
+        },
+      }),
+    );
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      seenUrls.push(url);
+      seenHeaders.push((init?.headers as Record<string, string>) ?? {});
+      if (url.endsWith("/api/env/info")) {
+        return new Response(
+          JSON.stringify({
+            device_id: "dev-mac",
+            name: "测试 Mac",
+            public_key: "pub-mac",
+            version: "0.3.0",
+            capabilities: mode === "remote" ? ["remote_only"] : ["client_schema_v1"],
+            epoch: "e1",
+            platform: "mac",
+            access: "open",
+            lan_pairing: false,
+            workspace_name: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch;
+
+    const stop = startDevices();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const host = getHostConn();
+    expect(host.status.phase).toBe("online");
+    expect(host.isRemoteOnly).toBe(true);
+    expect(host.enabled).toBe(false);
+    expect(seenHeaders[0]["X-PCA-Local"]).toBe("desktop-tok");
+    expect(sseUrls[0]).toContain("local_token=desktop-tok");
+    expect(seenUrls.some((u) => u.includes("/api/conversations") || u.includes("/api/agents") || u.includes("/api/workspace"))).toBe(false);
+
+    // Switch role to agent -> same device_id becomes enabled Agent server
+    await setDesktopRole("agent");
+    await new Promise((r) => setTimeout(r, 30));
+    expect(host.isRemoteOnly).toBe(false);
+    expect(host.enabled).toBe(true);
+    expect(getDesktopHostSnapshot().state?.activeRole).toBe("agent");
+
+    await setDesktopCloseBehavior("minimize");
+    expect(getDesktopHostSnapshot().state?.closeBehavior).toBe("minimize");
+    stop();
+  });
+});
+
+describe("desktop first-launch setup gate", () => {
+  const localInput = (over: Partial<GateInput> = {}): GateInput => ({
+    mode: "local",
+    session: "unauthorized",
+    signedIn: false,
+    signedInHint: false,
+    enrollPhase: "signed-out",
+    deviceCount: 0,
+    host: { phase: "online", everOnline: true, hasToken: false, timedOut: false },
+    ...over,
+  });
+
+  it("derives checking while desktop state loads and desktop-setup when role is null", () => {
+    expect(deriveGate(localInput({ desktopLoading: true })).s).toBe("checking");
+    expect(deriveGate(localInput({ desktopNeedsSetup: true })).s).toBe("desktop-setup");
+    expect(deriveGate(localInput({ desktopNeedsSetup: false })).s).toBe("ready");
+  });
+
+  it("renders both explicit role choices on GateScreen desktop-setup", () => {
+    const html = renderToStaticMarkup(
+      createElement(GateScreen, {
+        gate: { s: "desktop-setup" },
+        mode: "local",
+        signedIn: false,
+      }),
+    );
+    expect(html).toContain("运行客服服务端");
+    expect(html).toContain("仅远程遥控");
+    expect(html).toContain("客服 Agent");
+  });
+});
+
+describe("remote-only peers excluded from service targets", () => {
+  it("filters remote_only peers out of service targets and reconciles on role transitions", () => {
+    setPlatform(makePlatform({ controlOnly: true }));
+    const mk = (id: string, capabilities: string[]): CloudDevice => ({
+      device_id: id,
+      public_key: `pub-${id}`,
+      endpoint_fp: `fp-${id}`,
+      kind: "device",
+      name: `设备 ${id}`,
+      platform: "mac",
+      capabilities,
+      route_hints: [],
+      online: true,
+      last_seen_at: 1000,
+    });
+
+    mergeDirectory([mk("peer-remote", ["remote_only"]), mk("peer-agent", ["client_schema_v1"])]);
+    expect(getConnections().filter((c) => c.enabled).map((c) => c.key)).toEqual(["peer-agent"]);
+
+    // Peer switches from remote_only to agent -> appears as service target
+    mergeDirectory([mk("peer-remote", ["client_schema_v1"]), mk("peer-agent", ["client_schema_v1"])]);
+    expect(getConnections().filter((c) => c.enabled).map((c) => c.key).sort()).toEqual(["peer-agent", "peer-remote"]);
+
+    // Peer switches back to remote_only -> removed from service targets
+    mergeDirectory([mk("peer-remote", ["remote_only"]), mk("peer-agent", ["client_schema_v1"])]);
+    expect(getConnections().filter((c) => c.enabled).map((c) => c.key)).toEqual(["peer-agent"]);
+  });
+});

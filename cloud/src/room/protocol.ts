@@ -3,6 +3,7 @@ export const MAX_FRAME_BYTES = 1 << 20;
 
 export interface Endpoint {
   fp: string;
+  key_fp?: string;
   kind: "client" | "device";
   device_id: string | null;
   route_hints: { kind: "lan" | "tailscale" | "direct"; url: string }[];
@@ -14,7 +15,7 @@ export interface RoomIdentity extends Endpoint {
 }
 
 export interface FleetNotice {
-  type: "fleet.updated" | "fleet.enroll_request" | "fleet.enroll_challenge" | "fleet.enroll_resolved" | "fleet.enroll_response" | "fleet.enroll_pin_rejected";
+  type: "fleet.updated" | "fleet.endpoint_updated" | "fleet.lan_guest_revoked" | "fleet.enroll_request" | "fleet.enroll_challenge" | "fleet.enroll_resolved" | "fleet.enroll_response" | "fleet.enroll_pin_rejected";
   [field: string]: unknown;
 }
 
@@ -68,7 +69,7 @@ export function validateIdentity(id: RoomIdentity) {
 }
 
 export function validateNotice(message: FleetNotice, to_fp?: string) {
-  if (!message || !["fleet.updated", "fleet.enroll_request", "fleet.enroll_challenge", "fleet.enroll_resolved", "fleet.enroll_response", "fleet.enroll_pin_rejected"].includes(message.type))
+  if (!message || !["fleet.updated", "fleet.endpoint_updated", "fleet.lan_guest_revoked", "fleet.enroll_request", "fleet.enroll_challenge", "fleet.enroll_resolved", "fleet.enroll_response", "fleet.enroll_pin_rejected"].includes(message.type))
     throw new Error("Invalid fleet notice");
   if ((to_fp !== undefined || message.type === "fleet.enroll_challenge") && !isFingerprint(to_fp))
     throw new Error("Invalid fleet destination");
