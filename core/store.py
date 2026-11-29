@@ -1262,6 +1262,14 @@ class Store:
                 "WHERE m.role='customer' AND m.created_at>=? AND c.status IN ('bot','draft')", (since,)
             )]
 
+    def latest_customer_message_id(self, contact_id: str) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE contact_id=? AND role='customer'",
+                (contact_id,),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
     def claim_draft_for_send(self, draft_id: str, contact_id: str) -> dict | None:
         now = time.time()
         with self._lock:

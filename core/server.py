@@ -129,7 +129,11 @@ class InboundDebouncer:
             if self._closed:
                 return
             if self._draining:
-                self._deferred[contact_id] = version
+                prev = self._deferred.get(contact_id)
+                if prev is not None and version is not None:
+                    self._deferred[contact_id] = max(prev, version)
+                elif version is not None or contact_id not in self._deferred:
+                    self._deferred[contact_id] = version
                 return
             if self.debounce <= 0:
                 old = self._entries.pop(contact_id, None)
@@ -238,13 +242,13 @@ class InboundDebouncer:
             with self._lock:
                 if not (self.pending_count() or turns(store) or store.sending_draft_count()):
                     pending = []
-                    versions = {}
+                    message_ids = {}
                     for cid, version in self._deferred.items():
                         started = agent_loop.last_started_version(store, cid)
                         if started is None or version is None or started < version:
                             pending.append(cid)
-                            versions[cid] = store.turn_version(cid) if version is None else version
-                    updater.runner.save(path, dict(drained_at=time.time(), pending=pending, versions=versions))
+                            message_ids[cid] = store.latest_customer_message_id(cid)
+                    updater.runner.save(path, dict(drained_at=time.time(), pending=pending, message_ids=message_ids))
                     return
             if time.monotonic() >= deadline:
                 raise TimeoutError("消息排空超时")
@@ -257,17 +261,27 @@ class InboundDebouncer:
         for cid, version in pending.items():
             self.schedule(cid, version)
 
-    def _cancel_locked(self, contact_id: str) -> bool:
-        self._deferred.pop(contact_id, None)
-        entry = self._entries.pop(contact_id, None)
+    def _cancel_locked(self, contact_id: str, *, max_version: int | None = None) -> bool:
+        if max_version is None:
+            self._deferred.pop(contact_id, None)
+        elif contact_id in self._deferred:
+            deferred_ver = self._deferred[contact_id]
+            if deferred_ver is not None and deferred_ver <= max_version:
+                self._deferred.pop(contact_id, None)
+        entry = self._entries.get(contact_id)
         if entry is None:
             return False
+        if max_version is not None:
+            entry_ver = entry.get("version")
+            if entry_ver is None or entry_ver > max_version:
+                return False
+        self._entries.pop(contact_id, None)
         entry["timer"].cancel()
         return True
 
-    def cancel(self, contact_id: str) -> bool:
+    def cancel(self, contact_id: str, *, max_version: int | None = None) -> bool:
         with self._lock:
-            return self._cancel_locked(contact_id)
+            return self._cancel_locked(contact_id, max_version=max_version)
 
     def pending(self, contact_id: str) -> bool:
         with self._lock:
@@ -556,7 +570,7 @@ def create_app() -> FastAPI:
             debounce=S.config["inbound_debounce"],
             max_wait=S.config["inbound_max_wait"],
         )
-        S.updater = updater.Updater(ROOT, device_dir, S.store, S.debouncer, agent_loop.active_turn_count)
+        S.updater = updater.Updater(ROOT, device_dir, S.store, S.debouncer, agent_loop.active_turn_count, workspace=S.ws.root)
         S.fleet = ManagedFleet(device_dir / "fleet.sqlite3")
         S.connector = Connector(app, S)
         try:
@@ -897,44 +911,44 @@ def create_app() -> FastAPI:
         return e
 
     def start_turn(cid: str, force: bool = False, *, mode: str | None = None,
-                   cancel_cid: str | None = None, catchup_version: int | None = None) -> None:
+                   cancel_cid: str | None = None) -> None:
         def run():
-            ver = S.store.turn_version(cid) if catchup_version is None else catchup_version
+            snap_msg_id = S.store.latest_customer_message_id(cid)
             res = agent_loop.run_turn(ctx("agent", cid), cid, force, mode=mode)
             if S.updater is not None and isinstance(res, dict) and res.get("skipped") != "busy":
-                acked = max(ver, S.store.turn_version(cid)) if res.get("ok") else ver
-                S.updater.acknowledge_catchup(cid, acked)
+                S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
         S.debouncer.start_reply(run, force=force, cancel_cid=cancel_cid)
 
-    def cancel_debounce(cid: str) -> None:
+    def cancel_debounce(cid: str, *, max_version: int | None = None) -> None:
         if S.debouncer is not None:
-            S.debouncer.cancel(cid)
+            S.debouncer.cancel(cid, max_version=max_version)
 
     def fire_debounced_turn(cid: str, version: int | None = None) -> None:
         if S.debouncer is not None and S.debouncer.closed:
             return
+        snap_msg_id = S.store.latest_customer_message_id(cid)
         if version is not None:
             started_ver = agent_loop.last_started_version(S.store, cid)
             if started_ver is not None and started_ver >= version:
                 if S.updater is not None:
-                    S.updater.acknowledge_catchup(cid, version)
+                    S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
                 return
         try:
             if S.ws.client(cid) is None:
                 if S.updater is not None:
-                    S.updater.acknowledge_catchup(cid, version)
+                    S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
                 return
         except ValueError:
             return
         conv = S.store.conversation(cid)
         if not conv or conv["status"] not in ("bot", "draft"):
             if S.updater is not None:
-                S.updater.acknowledge_catchup(cid, version)
+                S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
             return
         if agent_loop.can_auto_reply(ctx("agent", cid), cid):
-            start_turn(cid, catchup_version=version)
+            start_turn(cid)
         elif S.updater is not None:
-            S.updater.acknowledge_catchup(cid, version)
+            S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
 
     # ---- 基础 ----
     @app.get("/api/health")
@@ -1054,6 +1068,8 @@ def create_app() -> FastAPI:
         get_doc(cid)
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
+        snap_ver = S.store.turn_version(cid)
+        snap_msg_id = S.store.latest_customer_message_id(cid)
         c = ctx("human", cid)
         claimed_draft: dict[str, Any] | None = None
         if body.draft_id:
@@ -1071,7 +1087,7 @@ def create_app() -> FastAPI:
                     if claimed_draft is None:
                         raise HTTPException(409, "草稿已被其他操作处理，请刷新")
 
-        cancel_debounce(cid)
+        cancel_debounce(cid, max_version=snap_ver)
         try:
             sent = c.channel_for(cid, account_id=body.account_id).send_text(cid, body.text)
         except (ChannelDeliveryError, RuntimeError) as e:
@@ -1116,7 +1132,7 @@ def create_app() -> FastAPI:
                 "cleared_id": body.draft_id,
             })
         if S.updater is not None:
-            S.updater.acknowledge_catchup(cid)
+            S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
         return sent
 
     @app.get("/api/contacts/{cid}/export")
@@ -1144,6 +1160,8 @@ def create_app() -> FastAPI:
     async def post_file(cid: str, request: Request):
         with (S.debouncer.activity() if S.debouncer is not None else nullcontext()):
             get_doc(cid)
+            snap_ver = S.store.turn_version(cid)
+            snap_msg_id = S.store.latest_customer_message_id(cid)
             c = ctx("human", cid)
             if request.headers.get("content-type", "").startswith("multipart/"):
                 form = await request.form()
@@ -1173,9 +1191,9 @@ def create_app() -> FastAPI:
                 rel, caption = str(data.get("path") or ""), str(data.get("caption") or "")
             try:
                 sent = await run_in_threadpool(c.channel_for(cid).send_file, cid, rel, caption)
-                cancel_debounce(cid)
+                cancel_debounce(cid, max_version=snap_ver)
                 if S.updater is not None:
-                    S.updater.acknowledge_catchup(cid)
+                    S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
                 return sent
             except ValueError as e:
                 raise HTTPException(404, str(e))
@@ -1266,10 +1284,12 @@ def create_app() -> FastAPI:
     @message_activity()
     def agent_draft(cid: str):
         get_doc(cid)
+        snap_ver = S.store.turn_version(cid)
+        snap_msg_id = S.store.latest_customer_message_id(cid)
         c = ctx("agent", cid)
         if not agent_loop.target_of(c, agent_loop.staff_of(c, cid)).usable:
             raise HTTPException(503, "LLM 未配置：该员工的模型服务不可用")
-        cancel_debounce(cid)
+        cancel_debounce(cid, max_version=snap_ver)
         try:
             draft_res = agent_loop.draft_reply_with_meta(c, cid)
         except llm.LLMError as e:
@@ -1298,7 +1318,7 @@ def create_app() -> FastAPI:
         if pub is not None:
             S.store.publish({"type": "draft", "contact_id": cid, "draft": pub})
         if S.updater is not None:
-            S.updater.acknowledge_catchup(cid)
+            S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
         return {
             "draft": text,
             "draft_id": saved["id"] if saved else None,
@@ -1311,6 +1331,8 @@ def create_app() -> FastAPI:
     @message_activity()
     def send_draft(cid: str, draft_id: str, body: DraftSendBody):
         get_doc(cid)
+        snap_ver = S.store.turn_version(cid)
+        snap_msg_id = S.store.latest_customer_message_id(cid)
         peek = S.store.get_draft(draft_id)
         if peek is None or peek["contact_id"] != cid:
             raise HTTPException(404, "草稿不存在或已处理")
@@ -1339,7 +1361,7 @@ def create_app() -> FastAPI:
         draft = S.debouncer.claim_draft(S.store, draft_id, cid)
         if draft is None:
             raise HTTPException(409, "草稿已被其他操作处理，请刷新")
-        cancel_debounce(cid)
+        cancel_debounce(cid, max_version=snap_ver)
 
         raw_rejected = join_bubbles(split_bubbles(draft.get("text") or ""))
         is_text_edited = bool(final_text) and annotations._compact_ws(final_text) != annotations._compact_ws(raw_rejected)
@@ -1527,7 +1549,7 @@ def create_app() -> FastAPI:
 
         S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
         if S.updater is not None:
-            S.updater.acknowledge_catchup(cid)
+            S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
         return {"messages": sent_messages, "action_results": action_results, "annotation": ann}
 
     @app.post("/api/contacts/{cid}/drafts/{draft_id}/retry")
@@ -2222,14 +2244,16 @@ def create_app() -> FastAPI:
     @app.post("/api/tools/{name}")
     @message_activity()
     def run_tool(name: str, body: ToolCallBody):
+        target_cid = (body.arguments or {}).get("contact_id") or body.contact_id
+        snap_ver = S.store.turn_version(str(target_cid)) if target_cid else None
+        snap_msg_id = S.store.latest_customer_message_id(str(target_cid)) if target_cid else None
         try:
             res = call_tool(ctx("human", body.contact_id), name, body.arguments)
             if res.get("ok") and name in ("handoff_human", "send_message"):
-                target_cid = (body.arguments or {}).get("contact_id") or body.contact_id
                 if target_cid:
-                    cancel_debounce(str(target_cid))
+                    cancel_debounce(str(target_cid), max_version=snap_ver)
                     if S.updater is not None:
-                        S.updater.acknowledge_catchup(str(target_cid))
+                        S.updater.acknowledge_catchup(str(target_cid), msg_id=snap_msg_id)
             return res
         except Exception as e:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}

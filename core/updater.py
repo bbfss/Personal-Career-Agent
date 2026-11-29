@@ -57,6 +57,51 @@ def _host_site_dirs() -> list[str]:
     return dirs
 
 
+def _inaccessible_paths(stage_root: Path, bind_sources: list[str], repo: Path, device_dir: Path,
+                        db_path: str, workspace_root: Path | None, *, protect_home: bool) -> list[str]:
+    keep = [stage_root.resolve(), *(Path(p).resolve() for p in bind_sources)]
+
+    def overlaps_keep(candidate: Path) -> bool:
+        return any(candidate == k or candidate in k.parents for k in keep)
+
+    home_roots = (Path("/root"), Path("/home"), Path("/run/user"))
+
+    def under_home(candidate: Path) -> bool:
+        return any(candidate == h or h in candidate.parents for h in home_roots)
+
+    candidates: list[Path] = [repo / ".git", repo / "workspace", repo / "data", device_dir]
+    ws = workspace_root or (Path(os.environ["PCA_WORKSPACE"]) if os.environ.get("PCA_WORKSPACE") else None)
+    if ws is not None:
+        candidates.append(ws)
+    secrets_env = os.environ.get("PCA_SECRETS")
+    if secrets_env:
+        sp = Path(secrets_env).resolve()
+        candidates.append(sp.parent if not overlaps_keep(sp.parent) else sp)
+    if db_path and db_path != ":memory:":
+        db_p = Path(db_path).resolve()
+        if not overlaps_keep(db_p.parent):
+            candidates.append(db_p.parent)
+        else:
+            candidates.extend([db_p, Path(str(db_p) + "-wal"), Path(str(db_p) + "-shm")])
+
+    args: list[str] = []
+    seen: set[Path] = set()
+    for raw in candidates:
+        try:
+            resolved = raw.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not os.path.lexists(resolved):
+            continue
+        if protect_home and under_home(resolved):
+            continue
+        if overlaps_keep(resolved):
+            continue
+        seen.add(resolved)
+        args.extend(["-p", f"InaccessiblePaths=-{resolved}"])
+    return args
+
+
 class ApplyBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     request_id: str = Field(min_length=1, max_length=256)
@@ -90,7 +135,9 @@ def service_info():
             return None
         if os.geteuid():
             for unit, verb in ((name, "restart"), (name, "start"), (name, "stop"),
-                               ("pca-preflight-" + name, "start"), ("pca-updater-" + name, "start")):
+                               ("pca-preflight-" + name, "start"),
+                               ("pca-preflight-db-" + name, "start"),
+                               ("pca-updater-" + name, "start")):
                 runner.run(["pkcheck", "--action-id", "org.freedesktop.systemd1.manage-units",
                             "--process", str(os.getpid()), "--detail", "unit", unit, "--detail", "verb", verb])
         port = re.search(r"(?:^|\s)--port(?:\s+|=)(\d+)", props["ExecStart"])
@@ -137,8 +184,9 @@ def remote(repo, *args):
 
 
 class Updater:
-    def __init__(self, repo, device, store, gate, turns):
+    def __init__(self, repo, device, store, gate, turns, workspace=None):
         self.repo = repo
+        self.workspace = Path(workspace).resolve() if workspace else None
         self.folder = device / "update"
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.store, self.gate, self.turns = store, gate, turns
@@ -173,27 +221,28 @@ class Updater:
             state = runner.read(drain)
             if state:
                 raw_pending = state.get("pending", [])
-                raw_versions = state.get("versions") if isinstance(state.get("versions"), dict) else {}
+                raw_msg_ids = state.get("message_ids") if isinstance(state.get("message_ids"), dict) else {}
                 done = dict(state.get("done") or {}) if isinstance(state.get("done"), dict) else {}
                 drained_at = state["drained_at"]
                 ids = sorted(set(raw_pending) | set(self.store.customer_contacts_since(drained_at)))
                 remaining = []
-                versions = {}
+                message_ids = {}
                 for cid in ids:
                     conv = self.store.conversation(cid)
                     if not conv or conv["status"] not in ("bot", "draft"):
                         continue
-                    version = self.store.turn_version(cid)
-                    if done.get(cid, -1) >= version:
+                    msg_id = max(int(raw_msg_ids.get(cid, 0)), self.store.latest_customer_message_id(cid))
+                    if msg_id > 0 and int(done.get(cid, 0)) >= msg_id:
                         continue
+                    version = self.store.turn_version(cid)
                     started = last_started_version(self.store, cid)
                     if started is not None and started >= version:
                         continue
                     remaining.append(cid)
-                    versions[cid] = max(int(raw_versions.get(cid, 0)), version)
+                    message_ids[cid] = msg_id
                     to_schedule.append((cid, version))
                 if remaining:
-                    runner.save(drain, dict(drained_at=drained_at, pending=remaining, versions=versions, done=done))
+                    runner.save(drain, dict(drained_at=drained_at, pending=remaining, message_ids=message_ids, done=done))
                 else:
                     drain.unlink(missing_ok=True)
         for cid, version in to_schedule:
@@ -206,8 +255,8 @@ class Updater:
                 and self.current["commit"] not in (job.get("from_commit"), job.get("target_commit"))):
             self.jobfile.unlink(missing_ok=True)
 
-    def acknowledge_catchup(self, cid, version=None):
-        """Remove a contact from persistent drain_state.json only after its outcome is persisted."""
+    def acknowledge_catchup(self, cid, msg_id=None):
+        """Remove a contact from persistent drain_state.json only after its outcome persists for that SQLite message ID."""
         drain = self.folder / "drain_state.json"
         with self.lock:
             state = runner.read(drain)
@@ -216,19 +265,19 @@ class Updater:
             pending = list(state.get("pending") or [])
             if cid not in pending:
                 return
-            versions = dict(state.get("versions") or {})
+            message_ids = dict(state.get("message_ids") or {})
             done = dict(state.get("done") or {})
-            target_ver = versions.get(cid)
+            target_id = int(message_ids.get(cid, 0))
             conv = self.store.conversation(cid)
             inactive = not conv or conv["status"] not in ("bot", "draft")
-            handled_ver = self.store.turn_version(cid) if version is None else version
-            if not inactive and target_ver is not None and handled_ver < target_ver:
+            handled_id = self.store.latest_customer_message_id(cid) if msg_id is None else int(msg_id)
+            if not inactive and target_id > 0 and handled_id < target_id:
                 return
             pending = [item for item in pending if item != cid]
-            versions.pop(cid, None)
-            done[cid] = max(int(done.get(cid, -1)), int(handled_ver))
+            message_ids.pop(cid, None)
+            done[cid] = max(int(done.get(cid, 0)), handled_id, target_id if inactive else 0)
             if pending:
-                runner.save(drain, dict(drained_at=state["drained_at"], pending=pending, versions=versions, done=done))
+                runner.save(drain, dict(drained_at=state["drained_at"], pending=pending, message_ids=message_ids, done=done))
             else:
                 drain.unlink(missing_ok=True)
 
@@ -418,17 +467,23 @@ class Updater:
         gated = False
         handed = False
         stage_root = None
+        migrate_root = None
         try:
             service = service_info()
             if not service:
                 raise RuntimeError("服务管理配置已改变")
-            if not runner.verify_signature(self.repo, job["target_commit"], folder):
+            signers, gnupg = runner.trust_config(folder)
+            signers_str = str(signers) if signers and signers.is_file() else None
+            gnupg_str = str(gnupg) if gnupg and gnupg.is_dir() else None
+            if not runner.verify_signature(self.repo, job["target_commit"], folder,
+                                           allowed_signers=signers_str, gpg_homedir=gnupg_str):
                 raise RuntimeError(MESSAGES["UNVERIFIED_SIGNATURE"])
             name, port = service
             db = self.store.path
+            db_resolved = str(Path(db).resolve()) if db != ":memory:" else db
             manifest_data = dict(**job, repo=str(self.repo), from_epoch=self.store.epoch,
                                  disk_commit=disk_commit, service=name, port=port, python=sys.executable,
-                                 db=str(Path(db).resolve()) if db != ":memory:" else db)
+                                 db=db_resolved, allowed_signers=signers_str, gpg_homedir=gnupg_str)
             runner.save(manifest, manifest_data)
             shutil.copyfile(Path(runner.__file__), script)
             uid = os.getuid()
@@ -436,53 +491,70 @@ class Updater:
             base = ["systemd-run", "--collect", "--no-ask-password", f"--uid={uid}", f"--gid={gid}"]
             command = [sys._base_executable, "-I", str(script)]
             host_sites = _host_site_dirs()
+            sandbox_uid, sandbox_gid = _sandbox_account() if uid == 0 else (None, None)
             if uid == 0:
-                sandbox_uid, sandbox_gid = _sandbox_account()
                 preflight_base = Path(os.environ.get("PCA_PREFLIGHT_DIR") or "/var/cache/pca-preflight")
                 preflight_base.mkdir(mode=0o755, parents=True, exist_ok=True)
                 os.chmod(preflight_base, 0o755)
-                stage_root, stage_script, prep_manifest, work_dir, site_binds = runner.stage_prepare(
-                    manifest_data, folder,
-                    stage_root=preflight_base / ("run-" + key),
-                    owner_uid=sandbox_uid, owner_gid=sandbox_gid,
-                    host_site_dirs=host_sites, sandbox_python=sys._base_executable,
-                )
-                preflight_cmd = [
-                    "systemd-run", "--collect", "--no-ask-password",
-                    "--unit=pca-preflight-" + name, "--wait",
-                    "-p", f"User={sandbox_uid}", "-p", f"Group={sandbox_gid}",
-                    "-p", "ProtectSystem=strict", "-p", "ProtectHome=yes",
-                    "-p", "PrivateDevices=yes", "-p", "PrivateTmp=yes",
-                    "-p", "NoNewPrivileges=yes", "-p", "CapabilityBoundingSet=",
-                    "-p", f"ReadWritePaths={work_dir}",
-                    *[arg for src_s, dst_s in site_binds for arg in ("-p", f"BindReadOnlyPaths={src_s}:{dst_s}")],
-                    "-p", "MemoryMax=1G", "-p", "Nice=10", "-p", "RuntimeMaxSec=1200",
-                    sys._base_executable, "-I", str(stage_script), "prepare", str(prep_manifest),
-                ]
             else:
-                stage_root, stage_script, prep_manifest, work_dir, site_binds = runner.stage_prepare(
-                    manifest_data, folder,
-                    stage_root=folder / ("stage-" + key),
-                    host_site_dirs=host_sites, sandbox_python=sys._base_executable,
+                preflight_base = folder
+
+            def build_sandbox_cmd(unit_name, root_dir, work_dir, binds, stage_script, stage_manifest, action_name,
+                                  *, private_network=False):
+                protect_home = uid == 0
+                inaccessible = _inaccessible_paths(
+                    root_dir, [s for s, _ in binds], self.repo, folder.parent,
+                    db_resolved, self.workspace, protect_home=protect_home,
                 )
-                inaccessible = []
-                git_dir = self.repo / ".git"
-                if git_dir.exists():
-                    inaccessible = ["-p", f"InaccessiblePaths={git_dir}"]
-                preflight_cmd = [
-                    *base, "--unit=pca-preflight-" + name, "--wait",
+                if uid == 0:
+                    head = ["systemd-run", "--collect", "--no-ask-password", "--unit=" + unit_name, "--wait",
+                            "-p", f"User={sandbox_uid}", "-p", f"Group={sandbox_gid}", "-p", "ProtectHome=yes"]
+                else:
+                    head = [*base, "--unit=" + unit_name, "--wait"]
+                net = ["-p", "PrivateNetwork=yes"] if private_network else []
+                return [
+                    *head,
                     "-p", "ProtectSystem=strict", "-p", "PrivateDevices=yes", "-p", "PrivateTmp=yes",
+                    *net,
                     "-p", "NoNewPrivileges=yes", "-p", "CapabilityBoundingSet=",
                     "-p", f"ReadWritePaths={work_dir}",
                     *inaccessible,
-                    *[arg for src_s, dst_s in site_binds for arg in ("-p", f"BindReadOnlyPaths={src_s}:{dst_s}")],
+                    *[arg for src_s, dst_s in binds for arg in ("-p", f"BindReadOnlyPaths={src_s}:{dst_s}")],
                     "-p", "MemoryMax=1G", "-p", "Nice=10", "-p", "RuntimeMaxSec=1200",
-                    sys._base_executable, "-I", str(stage_script), "prepare", str(prep_manifest),
+                    sys._base_executable, "-I", str(stage_script), action_name, str(stage_manifest),
                 ]
-            runner.run(preflight_cmd, timeout=1230)
+
+            # Step 1: Build + create_app smoke check (NO customer DB copy exposed to networked build step).
+            stage_root, stage_script, prep_manifest, work_dir, site_binds = runner.stage_prepare(
+                manifest_data, folder,
+                stage_root=preflight_base / (("run-" if uid == 0 else "stage-") + key),
+                owner_uid=sandbox_uid, owner_gid=sandbox_gid,
+                host_site_dirs=host_sites, sandbox_python=sys._base_executable,
+            )
+            runner.run(build_sandbox_cmd("pca-preflight-" + name, stage_root, work_dir, site_binds,
+                                         stage_script, prep_manifest, "prepare", private_network=False),
+                       timeout=1230)
             runner.collect_prepare(stage_root, folder, key)
             shutil.rmtree(stage_root, ignore_errors=True)
             stage_root = None
+
+            # Step 2: Offline (PrivateNetwork=yes) DB migration smoke check on isolated SQLite backup.
+            if db_resolved != ":memory:":
+                wheels_dir = folder / ("wheels-" + key)
+                migrate_root, m_script, m_manifest, m_work, m_binds = runner.stage_migrate(
+                    manifest_data, folder,
+                    stage_root=preflight_base / (("db-" if uid == 0 else "stage-db-") + key),
+                    owner_uid=sandbox_uid, owner_gid=sandbox_gid,
+                    host_site_dirs=host_sites,
+                    wheels_dir=wheels_dir if wheels_dir.is_dir() else None,
+                    sandbox_python=sys._base_executable,
+                )
+                runner.run(build_sandbox_cmd("pca-preflight-db-" + name, migrate_root, m_work, m_binds,
+                                             m_script, m_manifest, "migrate", private_network=True),
+                           timeout=630)
+                shutil.rmtree(migrate_root, ignore_errors=True)
+                migrate_root = None
+
             job.update(phase="draining", updated_at=time.time(), web_notice=runner.read(folder / ("notice-" + key + ".json")))
             runner.save(self.jobfile, job)
             gated = True
@@ -505,6 +577,8 @@ class Updater:
         finally:
             if stage_root is not None:
                 shutil.rmtree(stage_root, ignore_errors=True)
+            if migrate_root is not None:
+                shutil.rmtree(migrate_root, ignore_errors=True)
             lockfile.close()
             if not handed:
                 for prefix in ("wheels-", "web-dist-"):

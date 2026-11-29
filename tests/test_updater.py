@@ -330,28 +330,31 @@ def test_drain_and_replay(checkout):
         store.add_message(cid, "customer", "more")
     store.set_status("human", "human")
     recovered = []
-    u.gate = InboundDebouncer(lambda cid, v: recovered.append((cid, v)), debounce=0)
-    # Add a second post-drain contact to verify partial catch-up + rollback does not double-replay done contacts.
+    # Add a second post-drain contact to verify cross-process durable SQLite message IDs
+    # (new Store starts turn_version at 0!) prevent double-replay after partial completion + rollback.
     store.ensure_conversation("late2")
     store.add_message("late2", "customer", "second")
-    u.ready()
-    assert [cid for cid, _ in recovered] == ["late", "late2"]
-    # drain_state.json must persist until catch-up outcomes are acknowledged (survives rollback before timer fires).
+    fresh_store = Store(store.path)  # fresh Store has turn_version == 0 for both contacts!
+    assert fresh_store.turn_version("late") == 0 and store.turn_version("late") > 0
+    fresh_gate = InboundDebouncer(lambda cid, v: recovered.append(cid), debounce=0)
+    u_fresh = updater.Updater(checkout.repo, u.folder.parent, fresh_store, fresh_gate, agent_loop.active_turn_count)
+    u_fresh.ready()
+    assert recovered == ["late", "late2"]
     assert path.exists()
-    # Acknowledge only "late", then simulate rollback -> fresh Updater must replay ONLY "late2"!
-    late_ver = dict(recovered)["late"]
-    late2_ver = dict(recovered)["late2"]
-    u.acknowledge_catchup("late", late_ver)
+    # Acknowledge only "late" on fresh_store (using SQLite message_id), then simulate rollback into Store #3!
+    u_fresh.acknowledge_catchup("late", msg_id=fresh_store.latest_customer_message_id("late"))
     assert runner.read(path)["pending"] == ["late2"]
     recovered.clear()
-    u2 = updater.Updater(checkout.repo, u.folder.parent, store, u.gate, agent_loop.active_turn_count)
-    u2.ready()
-    assert [cid for cid, _ in recovered] == ["late2"]
-    u2.acknowledge_catchup("late2", late2_ver)
+    rollback_store = Store(store.path)
+    u_rb = updater.Updater(checkout.repo, u.folder.parent, rollback_store, fresh_gate, agent_loop.active_turn_count)
+    u_rb.ready()
+    assert recovered == ["late2"]
+    u_rb.acknowledge_catchup("late2", msg_id=rollback_store.latest_customer_message_id("late2"))
     assert not path.exists()
     recovered.clear()
-    u2.ready()
+    u_rb.ready()
     assert recovered == []
+    fresh_gate.close()
     gate.close()
 
 
@@ -394,10 +397,11 @@ def test_drain_preserves_deferred_and_gates_human_outbound(tmp_path, monkeypatch
         assert S.debouncer.pending(cid)
         S.debouncer.cancel(cid)
         assert drain_path.exists()  # still durable for next boot after rollback!
-        S.updater.acknowledge_catchup(cid, ver)
+        S.updater.acknowledge_catchup(cid, msg_id=S.store.latest_customer_message_id(cid))
         assert not drain_path.exists()
 
-        # Window 3: in-flight human outbound post_message blocks drain() until send_text finishes.
+        # Window 3: in-flight human outbound post_message & post_file block drain(), AND a new customer
+        # inbound arriving during the in-flight send MUST NOT be wiped by cancel_debounce() when send finishes!
         entered = threading.Event()
         release = threading.Event()
         orig_send = S.channels.bound_channels("human")["web"].send_text
@@ -426,6 +430,42 @@ def test_drain_preserves_deferred_and_gates_human_outbound(tmp_path, monkeypatch
         t_send.join(5)
         t_drain.join(5)
         assert drain_done.is_set()
+        S.debouncer.resume()
+
+        # Regression for Round-2 Finding 1: file send starts before drain; drain begins; new inbound arrives
+        # on the SAME contact during file send; when file send finishes, _deferred[cid] MUST survive!
+        (S.ws.files_dir / "doc.txt").parent.mkdir(parents=True, exist_ok=True)
+        (S.ws.files_dir / "doc.txt").write_text("hello")
+        f_entered = threading.Event()
+        f_release = threading.Event()
+        orig_send_file = WebChannel.send_file
+
+        def slow_send_file(self_ch, contact_id, rel, caption=""):
+            f_entered.set()
+            assert f_release.wait(5)
+            return orig_send_file(self_ch, contact_id, rel, caption)
+
+        monkeypatch.setattr(WebChannel, "send_file", slow_send_file)
+        f_drain_done = threading.Event()
+        t_file = threading.Thread(target=lambda: client.post(f"/api/contacts/{cid}/files", json={"path": "doc.txt"}))
+        t_file.start()
+        assert f_entered.wait(5)
+        t_fdrain = threading.Thread(target=lambda: (S.debouncer.drain(S.store, agent_loop.active_turn_count, drain_path, timeout=5), f_drain_done.set()))
+        t_fdrain.start()
+        time.sleep(0.15)
+        assert S.debouncer._draining and not f_drain_done.is_set()
+        # New customer message arrives while file send is still in flight and drain has started!
+        S.store.add_message(cid, "customer", "发文件期间的新消息")
+        new_ver = S.store.turn_version(cid)
+        new_mid = S.store.latest_customer_message_id(cid)
+        S.debouncer.schedule(cid, version=new_ver)
+        f_release.set()
+        t_file.join(5)
+        t_fdrain.join(5)
+        assert f_drain_done.is_set()
+        persisted = runner.read(drain_path)
+        assert persisted["pending"] == [cid]
+        assert persisted["message_ids"][cid] == new_mid
         S.debouncer.resume()
 
 
@@ -563,13 +603,13 @@ def test_handoff_failure_reopens_gate(checkout, monkeypatch):
     r.u.check(True)
     before = runner.run
     seen_preflight = []
+    seen_migrate = []
     seen_updater = []
 
     def run(args, *pos, **kw):
         if args[0] != "systemd-run":
             return before(args, *pos, **kw)
         if "--wait" in args:
-            seen_preflight.append(list(args))
             assert "MemoryMax=1G" in args and "Nice=10" in args
             assert "ProtectSystem=strict" in args
             assert "PrivateDevices=yes" in args and "PrivateTmp=yes" in args
@@ -578,11 +618,22 @@ def test_handoff_failure_reopens_gate(checkout, monkeypatch):
             if os.getuid() == 0:
                 assert "ProtectHome=yes" in args
                 assert any(a.startswith("User=") and a != "User=0" for a in args)
+            if "--unit=pca-preflight-test.service" in args:
+                seen_preflight.append(list(args))
+                pm = runner.read(Path(args[-1]))
+                assert "db_copy" not in pm  # networked build step must NEVER receive customer DB copy!
+            elif "--unit=pca-preflight-db-test.service" in args:
+                seen_migrate.append(list(args))
+                assert "PrivateNetwork=yes" in args  # DB migration check must have ZERO network!
+            else:
+                raise AssertionError(f"Unexpected preflight unit: {args}")
             return ""
         seen_updater.append(list(args))
         assert "--unit=pca-updater-test.service" in args
         assert "TimeoutStopSec=180" in args
         assert any(a.startswith("ExecStopPost=") and " recover " in a for a in args)
+        m = runner.read(Path(args[-1]))
+        assert m["allowed_signers"] == str(r.u.folder / "allowed_signers")
         assert runner.read(r.u.folder / "drain_state.json")["drained_at"] > 0
         r.u.gate.schedule("requeue", 1)
         raise RuntimeError("handoff failed")
@@ -590,11 +641,170 @@ def test_handoff_failure_reopens_gate(checkout, monkeypatch):
     monkeypatch.setattr(runner, "run", run)
     assert r.u.apply(body(r))["phase"] == "preparing"
     r.u.worker.join(5)
-    assert seen_preflight and seen_updater
+    assert seen_preflight and seen_migrate and seen_updater
     assert r.u.job()["phase"] == "failed"
     assert r.u.gate.pending("requeue")
     assert not (r.u.folder / "drain_state.json").exists()
     assert git(r.repo, "rev-parse", "HEAD") == r.old
+
+
+def test_inaccessible_paths_blocks_non_home_customer_dirs(tmp_path):
+    # Even outside /root and /home, workspace/data/device/.git must be explicitly hidden.
+    base = Path("/tmp/pca-nonhome-test-" + str(os.getpid()))
+    try:
+        repo = base / "repo"
+        (repo / ".git").mkdir(parents=True)
+        ws = base / "customer_ws"
+        ws.mkdir()
+        device = base / "device"
+        device.mkdir()
+        db_dir = base / "db_dir"
+        db_dir.mkdir()
+        db = db_dir / "console.db"
+        db.touch()
+        stage = base / "stage"
+        stage.mkdir()
+        args = updater._inaccessible_paths(
+            stage, [], repo, device, str(db), ws, protect_home=True,
+        )
+        blocked = {a.split("=", 1)[1] for a in args if a.startswith("InaccessiblePaths=")}
+        assert f"-{ws.resolve()}" in blocked
+        assert f"-{(repo / '.git').resolve()}" in blocked
+        assert f"-{device.resolve()}" in blocked
+        assert f"-{db_dir.resolve()}" in blocked
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_env_configured_signers_survive_clean_switch_env(checkout, tmp_path, monkeypatch):
+    r = checkout
+    r.u.check(True)
+    # Move allowed_signers out of default folder and configure ONLY via env var!
+    env_signers = tmp_path / "external_allowed_signers"
+    shutil.move(str(r.u.folder / "allowed_signers"), str(env_signers))
+    monkeypatch.setenv("PCA_UPDATE_ALLOWED_SIGNERS", str(env_signers))
+    assert runner.verify_signature(r.repo, r.target, r.u.folder)
+
+    folder = r.u.folder
+    key = "envsig"
+    ctl = tmp_path / "systemctl"
+    ctl.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+path = pathlib.Path(os.environ['TEST_MANIFEST'])
+m = json.loads(path.read_text())
+if sys.argv[1] == 'start':
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=m['repo'], text=True).strip()
+    (path.parent / 'running.json').write_text(json.dumps(dict(pid=88, epoch='env-fresh', commit=commit)))
+elif sys.argv[1] == 'show':
+    print('88')
+""")
+    ctl.chmod(0o755)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"epoch":"env-fresh"}')
+        def log_message(self, *args):
+            pass
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = threading.Thread(target=http.serve_forever, daemon=True)
+    server.start()
+    manifest = folder / "manifest.json"
+    signers, gnupg = runner.trust_config(folder)
+    runner.save(manifest, dict(
+        id=key, repo=str(r.repo), service="mock.service", port=http.server_port,
+        from_commit=r.old, disk_commit=r.old, target_commit=r.target, from_epoch="old",
+        db=str(r.u.store.path), stability_seconds=.1, health_timeout=3,
+        allowed_signers=str(signers), gpg_homedir=None,
+    ))
+    runner.save(r.u.jobfile, dict(id=key, phase="switching"))
+    script = folder / "runner.py"
+    shutil.copyfile(runner.__file__, script)
+    # Strip PCA_UPDATE_* from child env just like a systemd transient unit!
+    clean_child_env = {k: v for k, v in os.environ.items() if not k.startswith("PCA_UPDATE_")}
+    clean_child_env["PATH"] = str(tmp_path) + os.pathsep + clean_child_env["PATH"]
+    clean_child_env["TEST_MANIFEST"] = str(manifest)
+    try:
+        subprocess.run([sys.executable, "-I", str(script), "switch", str(manifest)],
+                       check=True, timeout=30, env=clean_child_env)
+    finally:
+        http.shutdown()
+        server.join()
+        http.server_close()
+    assert runner.read(r.u.jobfile)["phase"] == "succeeded"
+    assert git(r.repo, "rev-parse", "HEAD") == r.target
+
+
+def test_pre_stop_crash_recovery_restarts_service_and_requires_new_epoch(checkout, tmp_path):
+    r = checkout
+    r.u.check(True)
+    folder = r.u.folder
+    key = "prestop"
+    log_file = tmp_path / "ctl.log"
+    ctl = tmp_path / "systemctl"
+    ctl.write_text("""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+path = pathlib.Path(os.environ['TEST_MANIFEST'])
+m = json.loads(path.read_text())
+with open(os.environ['CTL_LOG'], 'a') as f:
+    f.write(sys.argv[1] + '\\n')
+if sys.argv[1] == 'start':
+    epoch = os.environ['SERVED_EPOCH']
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=m['repo'], text=True).strip()
+    (path.parent / 'running.json').write_text(json.dumps(dict(pid=99, epoch=epoch, commit=commit)))
+elif sys.argv[1] == 'reset-failed':
+    sys.exit(1)
+elif sys.argv[1] == 'show':
+    print('99')
+""")
+    ctl.chmod(0o755)
+    served_epoch = ["old"]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"epoch": served_epoch[0]}).encode())
+        def log_message(self, *args):
+            pass
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = threading.Thread(target=http.serve_forever, daemon=True)
+    server.start()
+    manifest = folder / "manifest.json"
+    runner.save(manifest, dict(
+        id=key, repo=str(r.repo), service="mock.service", port=http.server_port,
+        from_commit=r.old, disk_commit=r.old, target_commit=r.target, from_epoch="old",
+        db=str(r.u.store.path), stability_seconds=.1, health_timeout=1.0,
+    ))
+    script = folder / "runner.py"
+    shutil.copyfile(runner.__file__, script)
+    base_env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+                "TEST_MANIFEST": str(manifest), "CTL_LOG": str(log_file)}
+    try:
+        # Case 1: Old process was NOT restarted (same epoch 'old') -> recover MUST fail closed as rollback_failed!
+        runner.save(r.u.jobfile, dict(id=key, phase="switching"))
+        subprocess.run([sys.executable, "-I", str(script), "recover", str(manifest)],
+                       check=True, timeout=30, env={**base_env, "SERVED_EPOCH": "old"})
+        assert runner.read(r.u.jobfile)["phase"] == "rollback_failed"
+        actions = log_file.read_text().splitlines()
+        assert "stop" in actions and "start" in actions
+
+        # Case 2: Old process restarted cleanly with fresh epoch -> recover marks failed and old service is non-draining!
+        log_file.write_text("")
+        served_epoch[0] = "restarted-fresh"
+        runner.save(r.u.jobfile, dict(id=key, phase="switching"))
+        subprocess.run([sys.executable, "-I", str(script), "recover", str(manifest)],
+                       check=True, timeout=30, env={**base_env, "SERVED_EPOCH": "restarted-fresh"})
+        assert runner.read(r.u.jobfile)["phase"] == "failed"
+        actions = log_file.read_text().splitlines()
+        assert actions.index("stop") < actions.index("start")
+    finally:
+        http.shutdown()
+        server.join()
+        http.server_close()
 
 
 def test_switch_crash_recovery_rolls_back_git_and_backups(checkout, tmp_path):
@@ -689,14 +899,26 @@ elif sys.argv[1] == 'show':
 
 
 def test_collect_prepare_rejects_symlinks(tmp_path):
-    stage = tmp_path / "stage"
+    # Case 1: symlink file inside web-dist
+    stage = tmp_path / "stage1"
     out = stage / "work/out/web-dist"
     out.mkdir(parents=True)
     secret = tmp_path / "secret.txt"
     secret.write_text("topsecret")
     (out / "index.html").symlink_to(secret)
     with pytest.raises(RuntimeError, match="non-regular|symlink"):
-        runner.collect_prepare(stage, tmp_path / "folder", "k1")
+        runner.collect_prepare(stage, tmp_path / "folder1", "k1")
+
+    # Case 2: work/out ITSELF replaced with a symlink pointing outside the sandbox!
+    stage2 = tmp_path / "stage2"
+    (stage2 / "work").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    (outside / "web-dist").mkdir(parents=True)
+    (outside / "web-dist/index.html").write_text("exfiltrated")
+    (stage2 / "work/out").symlink_to(outside)
+    with pytest.raises(RuntimeError, match="symlink|non-directory"):
+        runner.collect_prepare(stage2, tmp_path / "folder2", "k2")
+    assert not (tmp_path / "folder2/web-dist-k2").exists()
 
 
 def test_systemd_admission(monkeypatch):

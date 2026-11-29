@@ -55,15 +55,20 @@ def git(repo, *args):
                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
 
 
-def verify_signature(repo, target, folder=None):
+def trust_config(folder=None, *, allowed_signers=None, gpg_homedir=None):
+    base = Path(folder) if folder else None
+    signers_raw = allowed_signers or os.environ.get("PCA_UPDATE_ALLOWED_SIGNERS")
+    signers = Path(signers_raw) if signers_raw else (base / "allowed_signers" if base else None)
+    gnupg_raw = gpg_homedir or os.environ.get("PCA_UPDATE_GPG_HOMEDIR")
+    gnupg = Path(gnupg_raw) if gnupg_raw else (base / "gnupg" if base else None)
+    return signers, gnupg
+
+
+def verify_signature(repo, target, folder=None, *, allowed_signers=None, gpg_homedir=None):
     """Fail-closed commit signature verification against trusted local signers/keyring."""
     if not target or not re.fullmatch(r"[0-9a-f]{40}", str(target)):
         return False
-    base = Path(folder) if folder else None
-    signers_env = os.environ.get("PCA_UPDATE_ALLOWED_SIGNERS")
-    signers = Path(signers_env) if signers_env else (base / "allowed_signers" if base else None)
-    gnupg_env = os.environ.get("PCA_UPDATE_GPG_HOMEDIR")
-    gnupg = Path(gnupg_env) if gnupg_env else (base / "gnupg" if base else None)
+    signers, gnupg = trust_config(folder, allowed_signers=allowed_signers, gpg_homedir=gpg_homedir)
     clean_env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
@@ -111,7 +116,7 @@ def verify_signature(repo, target, folder=None):
     return False
 
 
-def blockers(repo, target, folder=None, current=None):
+def blockers(repo, target, folder=None, current=None, *, allowed_signers=None, gpg_homedir=None):
     try:
         head = git(repo, "rev-parse", "--verify", "HEAD")
     except (OSError, RuntimeError):
@@ -147,7 +152,7 @@ def blockers(repo, target, folder=None, current=None):
                     found.append("IGNORED_CONFLICT")
                     break
     need_verify = bool(target and target != (current if current is not None else head))
-    if need_verify and not verify_signature(repo, target, folder):
+    if need_verify and not verify_signature(repo, target, folder, allowed_signers=allowed_signers, gpg_homedir=gpg_homedir):
         found.append("UNVERIFIED_SIGNATURE")
     if shutil.disk_usage(repo).free < 512 * 1024**2:
         found.append("LOW_DISK")
@@ -193,30 +198,73 @@ def _chown_tree(root, uid, gid):
             os.chown(os.path.join(base, name), uid, gid, follow_symlinks=False)
 
 
-def _copy_regular_tree(src, dst):
-    if src.is_symlink() or not src.is_dir():
-        raise RuntimeError("Invalid staged output directory")
-    dst.mkdir(parents=True, exist_ok=True)
-    for base, dirs, files in os.walk(src, followlinks=False):
-        base_path = Path(base)
-        rel = base_path.relative_to(src)
-        target_dir = dst / rel
-        target_dir.mkdir(parents=True, exist_ok=True)
+def _chmod_world_readable(root):
+    os.chmod(root, 0o755)
+    for base, dirs, files in os.walk(root, followlinks=False):
         for name in dirs:
-            entry = base_path / name
-            if entry.is_symlink():
-                raise RuntimeError("Refusing symlink in staged output")
+            p = os.path.join(base, name)
+            if not os.path.islink(p):
+                os.chmod(p, 0o755)
         for name in files:
-            entry = base_path / name
-            st = os.lstat(entry)
-            if not stat.S_ISREG(st.st_mode):
-                raise RuntimeError("Refusing non-regular file in staged output")
-            shutil.copyfile(entry, target_dir / name)
+            p = os.path.join(base, name)
+            if not os.path.islink(p):
+                mode = stat.S_IMODE(os.lstat(p).st_mode)
+                os.chmod(p, 0o755 if (mode & 0o111) else 0o644)
+
+
+def _open_dir_nofollow(path_or_name, dir_fd=None):
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path_or_name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise RuntimeError(f"Refusing symlink or non-directory in staged output ({exc.errno})") from None
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        os.close(fd)
+        raise RuntimeError("Refusing non-directory in staged output")
+    return fd
+
+
+def _open_reg_nofollow(name, dir_fd):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise RuntimeError(f"Refusing symlink or unreadable file in staged output ({exc.errno})") from None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise RuntimeError("Refusing non-regular file in staged output")
+    return fd
+
+
+def _copy_tree_nofollow(src_fd, dst):
+    dst.mkdir(parents=True, exist_ok=True)
+    for name in sorted(os.listdir(src_fd)):
+        st = os.lstat(name, dir_fd=src_fd)
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError("Refusing symlink in staged output")
+        if stat.S_ISDIR(st.st_mode):
+            child_fd = _open_dir_nofollow(name, dir_fd=src_fd)
+            try:
+                _copy_tree_nofollow(child_fd, dst / name)
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(st.st_mode):
+            file_fd = _open_reg_nofollow(name, dir_fd=src_fd)
+            with os.fdopen(file_fd, "rb") as src_f, (dst / name).open("wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+        else:
+            raise RuntimeError("Refusing non-regular file in staged output")
 
 
 def stage_prepare(m, folder, *, stage_root=None, owner_uid=None, owner_gid=None,
                   host_site_dirs=None, sandbox_python=None):
-    """Trusted staging step: exports candidate archive & DB copy without executing candidate code."""
+    """Trusted build staging: exports candidate archive (NO customer DB copy!) for build + import smoke test."""
     repo = Path(m["repo"])
     key = m["id"]
     root = Path(stage_root) if stage_root else (Path(folder) / ("stage-" + key))
@@ -237,16 +285,6 @@ def stage_prepare(m, folder, *, stage_root=None, owner_uid=None, owner_gid=None,
         (repo / "web/dist/index.html").is_file()
         and any(f == "VERSION" or f.startswith(("web/", "docs/screenshots/")) for f in changed)
     )
-    db_copy = None
-    if m["db"] != ":memory:":
-        copy_path = work / "migration.db"
-        try:
-            src_conn = sqlite3.connect(Path(m["db"]).as_uri() + "?mode=ro", uri=True)
-        except sqlite3.OperationalError:
-            src_conn = sqlite3.connect(m["db"])
-        with src_conn, sqlite3.connect(copy_path) as dst_conn:
-            src_conn.backup(dst_conn)
-        db_copy = str(copy_path)
     site_binds = []
     site_dirs = []
     for idx, host_dir in enumerate(host_site_dirs or ()):
@@ -267,7 +305,6 @@ def stage_prepare(m, folder, *, stage_root=None, owner_uid=None, owner_gid=None,
         src=str(src),
         home=str(home),
         out=str(out),
-        db_copy=db_copy,
         requirements_changed=requirements_changed,
         build_web=build_web,
         python=str(sandbox_python or m["python"]),
@@ -281,8 +318,74 @@ def stage_prepare(m, folder, *, stage_root=None, owner_uid=None, owner_gid=None,
     return root, stage_script, prep_manifest, work, site_binds
 
 
+def stage_migrate(m, folder, *, stage_root=None, owner_uid=None, owner_gid=None,
+                  host_site_dirs=None, wheels_dir=None, sandbox_python=None):
+    """Trusted offline migration staging: read-only candidate archive + isolated DB copy for PrivateNetwork=yes check."""
+    repo = Path(m["repo"])
+    key = m["id"]
+    root = Path(stage_root) if stage_root else (Path(folder) / ("stage-db-" + key))
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(mode=0o755, parents=True, exist_ok=True)
+    os.chmod(root, 0o755)
+    src = root / "src"
+    _export_archive(repo, m["target_commit"], src)
+    _chmod_world_readable(src)
+    work = root / "work"
+    home = work / "home"
+    for d in (work, home):
+        d.mkdir(parents=True, exist_ok=True)
+    copy_path = work / "migration.db"
+    try:
+        src_conn = sqlite3.connect(Path(m["db"]).as_uri() + "?mode=ro", uri=True)
+    except sqlite3.OperationalError:
+        src_conn = sqlite3.connect(m["db"])
+    with src_conn, sqlite3.connect(copy_path) as dst_conn:
+        src_conn.backup(dst_conn)
+    binds = []
+    site_dirs = []
+    wheels_mount = None
+    if wheels_dir and Path(wheels_dir).is_dir():
+        mp = root / "wheels"
+        mp.mkdir(mode=0o755, exist_ok=True)
+        for whl in sorted(Path(wheels_dir).glob("*.whl")):
+            if whl.is_file() and not whl.is_symlink():
+                dst_whl = mp / whl.name
+                shutil.copyfile(whl, dst_whl)
+                os.chmod(dst_whl, 0o644)
+        os.chmod(mp, 0o755)
+        wheels_mount = str(mp)
+    else:
+        for idx, host_dir in enumerate(host_site_dirs or ()):
+            host_path = Path(host_dir)
+            if host_path.is_dir():
+                mountpoint = root / f"site-{idx}"
+                mountpoint.mkdir(mode=0o755, exist_ok=True)
+                os.chmod(mountpoint, 0o755)
+                binds.append((str(host_path), str(mountpoint)))
+                site_dirs.append(str(mountpoint))
+    migrate_manifest = root / "migrate-manifest.json"
+    stage_script = root / "runner.py"
+    shutil.copyfile(Path(__file__), stage_script)
+    os.chmod(stage_script, 0o644)
+    save(migrate_manifest, dict(
+        id=key,
+        src=str(src),
+        home=str(home),
+        db_copy=str(copy_path),
+        python=str(sandbox_python or m["python"]),
+        site_dirs=site_dirs,
+        wheels_dir=wheels_mount,
+    ))
+    os.chmod(migrate_manifest, 0o644)
+    if owner_uid is not None and owner_gid is not None:
+        _chown_tree(work, owner_uid, owner_gid)
+        os.chmod(work, 0o700)
+    return root, stage_script, migrate_manifest, work, binds
+
+
 def run_prepare(pm):
-    """Sandboxed candidate verification step: never touches production checkout, DB, or secrets."""
+    """Sandboxed build + app import smoke step: never receives customer DB copy or production paths."""
     src = Path(pm["src"])
     home = Path(pm["home"])
     out = Path(pm["out"])
@@ -332,46 +435,105 @@ def run_prepare(pm):
          import_paths],
         src, env,
     )
-    if pm.get("db_copy"):
-        run(
-            [python, "-I", "-c",
-             "import json, sys; sys.path[:0] = json.loads(sys.argv[1]); from core.store import Store; Store(sys.argv[2])",
-             import_paths, pm["db_copy"]],
-            src, env,
-        )
+
+
+def run_migrate(pm):
+    """Offline (PrivateNetwork=yes) candidate DB migration smoke step."""
+    src = Path(pm["src"])
+    home = Path(pm["home"])
+    tmp_dir = home / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    python = pm["python"]
+    site_dirs = list(pm.get("site_dirs") or [])
+    env = dict(
+        PATH=os.defpath + os.pathsep + str(Path(python).parent),
+        HOME=str(home),
+        TMPDIR=str(tmp_dir),
+        PCA_WORKSPACE=str(home / "workspace"),
+        PCA_DEVICE_DIR=str(home / "device"),
+        GIT_TERMINAL_PROMPT="0",
+        PIP_DISABLE_PIP_VERSION_CHECK="1",
+    )
+    if pm.get("wheels_dir"):
+        venv_dir = home / "venv"
+        run([python, "-m", "venv", str(venv_dir)], env=env)
+        python = str(venv_dir / "bin/python")
+        site_dirs = []
+        install(python, src, Path(pm["wheels_dir"]), env)
+    import_paths = json.dumps([str(src), *site_dirs])
+    run(
+        [python, "-I", "-c",
+         "import json, sys; sys.path[:0] = json.loads(sys.argv[1]); from core.store import Store; Store(sys.argv[2])",
+         import_paths, pm["db_copy"]],
+        src, env,
+    )
 
 
 def collect_prepare(stage_root, folder, key):
-    """Trusted collector: validates and copies preflight outputs out of sandbox work/out."""
-    out = Path(stage_root) / "work/out"
+    """Trusted collector: strictly walks stage_root/work/out with O_NOFOLLOW to prevent symlink escape."""
     folder = Path(folder)
-    wheels_src = out / "wheels"
     wheels_dst = folder / ("wheels-" + key)
-    shutil.rmtree(wheels_dst, ignore_errors=True)
-    if wheels_src.exists():
-        if wheels_src.is_symlink() or not wheels_src.is_dir():
-            raise RuntimeError("Invalid staged wheels directory")
-        wheels_dst.mkdir(parents=True, exist_ok=True)
-        for entry in sorted(wheels_src.iterdir()):
-            st = os.lstat(entry)
-            if not stat.S_ISREG(st.st_mode) or entry.suffix != ".whl":
-                raise RuntimeError("Invalid staged wheel artifact")
-            shutil.copyfile(entry, wheels_dst / entry.name)
-    web_src = out / "web-dist"
     web_dst = folder / ("web-dist-" + key)
+    shutil.rmtree(wheels_dst, ignore_errors=True)
     shutil.rmtree(web_dst, ignore_errors=True)
-    if web_src.exists():
-        _copy_regular_tree(web_src, web_dst)
-        if not (web_dst / "index.html").is_file():
-            raise RuntimeError("Missing built index.html")
-    notice_src = out / "notice.json"
-    if notice_src.exists():
-        st = os.lstat(notice_src)
-        if not stat.S_ISREG(st.st_mode):
-            raise RuntimeError("Invalid staged notice file")
-        notice = read(notice_src)
-        if isinstance(notice, str):
-            save(folder / ("notice-" + key + ".json"), notice)
+    root_fd = _open_dir_nofollow(str(stage_root))
+    try:
+        try:
+            work_fd = _open_dir_nofollow("work", dir_fd=root_fd)
+        except FileNotFoundError:
+            return
+        try:
+            try:
+                out_fd = _open_dir_nofollow("out", dir_fd=work_fd)
+            except FileNotFoundError:
+                return
+            try:
+                try:
+                    wheels_fd = _open_dir_nofollow("wheels", dir_fd=out_fd)
+                except FileNotFoundError:
+                    wheels_fd = None
+                if wheels_fd is not None:
+                    try:
+                        wheels_dst.mkdir(parents=True, exist_ok=True)
+                        for name in sorted(os.listdir(wheels_fd)):
+                            if not name.endswith(".whl"):
+                                raise RuntimeError("Invalid staged wheel artifact")
+                            file_fd = _open_reg_nofollow(name, dir_fd=wheels_fd)
+                            with os.fdopen(file_fd, "rb") as src_f, (wheels_dst / name).open("wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f)
+                    finally:
+                        os.close(wheels_fd)
+
+                try:
+                    web_fd = _open_dir_nofollow("web-dist", dir_fd=out_fd)
+                except FileNotFoundError:
+                    web_fd = None
+                if web_fd is not None:
+                    try:
+                        _copy_tree_nofollow(web_fd, web_dst)
+                    finally:
+                        os.close(web_fd)
+                    if not (web_dst / "index.html").is_file():
+                        raise RuntimeError("Missing built index.html")
+
+                try:
+                    notice_fd = _open_reg_nofollow("notice.json", dir_fd=out_fd)
+                except FileNotFoundError:
+                    notice_fd = None
+                if notice_fd is not None:
+                    with os.fdopen(notice_fd, "rb") as nf:
+                        raw = nf.read(65537)
+                    if len(raw) > 65536:
+                        raise RuntimeError("Invalid staged notice file")
+                    notice = json.loads(raw.decode("utf-8"))
+                    if isinstance(notice, str):
+                        save(folder / ("notice-" + key + ".json"), notice)
+            finally:
+                os.close(out_fd)
+        finally:
+            os.close(work_fd)
+    finally:
+        os.close(root_fd)
 
 
 def prepare(m, folder):
@@ -384,6 +546,15 @@ def prepare(m, folder):
         collect_prepare(stage_root, folder, m["id"])
     finally:
         shutil.rmtree(stage_root, ignore_errors=True)
+    if m.get("db") and m["db"] != ":memory:":
+        wheels_dir = Path(folder) / ("wheels-" + m["id"])
+        m_root, _, m_manifest, _, _ = stage_migrate(
+            m, folder, wheels_dir=wheels_dir if wheels_dir.is_dir() else None
+        )
+        try:
+            run_migrate(read(m_manifest))
+        finally:
+            shutil.rmtree(m_root, ignore_errors=True)
 
 
 def install(python, tree, wheels, env=None):
@@ -439,8 +610,8 @@ def _rollback(m, folder, rec, cause):
         run(["systemctl", action, service])
 
     try:
+        ctl("stop")
         if mutating:
-            ctl("stop")
             git(repo, "reset", "--keep", m["from_commit"])
             for backup_raw, orig_raw in reversed(backups):
                 backup = Path(backup_raw) if backup_raw else None
@@ -455,7 +626,7 @@ def _rollback(m, folder, rec, cause):
                         shutil.rmtree(original)
         subprocess.run(["systemctl", "reset-failed", service], capture_output=True, timeout=60, check=False)
         ctl("start")
-        health(m, folder, m["from_commit"], require_new_epoch=mutating)
+        health(m, folder, m["from_commit"], require_new_epoch=True)
         return ("rolled_back" if mutating else "failed"), cause
     except Exception as rollback_err:
         return "rollback_failed", redact(f"{cause}; {rollback_err}")
@@ -476,6 +647,8 @@ def switch(m, folder):
         raise RuntimeError("Update job no longer owns the handoff")
     service = m["service"]
     rec_path = _recovery_path(folder, job["id"])
+    signers = m.get("allowed_signers")
+    gnupg = m.get("gpg_homedir")
 
     def ctl(action):
         run(["systemctl", action, service])
@@ -484,10 +657,13 @@ def switch(m, folder):
     phase = "failed"
     error = None
     try:
+        target = m["target_commit"]
+        if not verify_signature(repo, target, folder, allowed_signers=signers, gpg_homedir=gnupg):
+            raise RuntimeError("Checkout changed: UNVERIFIED_SIGNATURE")
         ctl("stop")
         head = git(repo, "rev-parse", "HEAD")
-        target = m["target_commit"]
-        blocked = blockers(repo, target, folder, current=m["from_commit"])
+        blocked = blockers(repo, target, folder, current=m["from_commit"],
+                           allowed_signers=signers, gpg_homedir=gnupg)
         if head not in (m["disk_commit"], target) or blocked:
             raise RuntimeError("Checkout changed: " + ", ".join(blocked))
         rec["mutating"] = True
@@ -560,5 +736,7 @@ if __name__ == "__main__":
             fn(read(path), path.parent)
     elif action == "prepare":
         prepare(read(path), path.parent)
+    elif action == "migrate":
+        run_migrate(read(path))
     else:
         raise SystemExit("Unknown update action")
