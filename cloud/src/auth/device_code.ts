@@ -43,6 +43,19 @@ export function deviceCodes(app: App) {
       interval: 5,
     })
   })
+  app.get('/api/auth/device/lookup', async (c) => {
+    const s = await session(c)
+    if (s.client_kind === 'device') fail('FORBIDDEN', 403)
+    const key = 'device-lookup:' + s.account_id + ':' + (c.req.header('CF-Connecting-IP') ?? 'unknown')
+    if (!(await c.env.EMAIL_IP_LIMIT.limit({ key })).success) fail('RATE_LIMIT', 429)
+    const code = (c.req.query('user_code') ?? '').trim().toUpperCase().replace(/[^0-9A-Z]/g, '')
+    const [grant] = await c.get('db').rows(
+      "SELECT user_code,device_name,platform,created_at,expires_at,status FROM device_auth_codes WHERE user_code=? AND status='pending' AND expires_at>?",
+      code, c.get('now'),
+    )
+    if (!grant) fail('INVALID_CODE', 404)
+    return c.json(grant)
+  })
   app.post('/api/auth/device/approve', async (c) => {
     const s = await session(c),
       b = await c.req.json(),
