@@ -2,8 +2,8 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDownUp, Check, Inbox as InboxIcon, ListFilter, MessageSquarePlus, PanelLeftClose, Plus, Search, SlidersHorizontal, SquarePen } from "lucide-react";
 import {
-  countConvs, DeviceContext, getConn, getQuery, isUnconfirmed, loadConvs, makeRef, refKey, setQuery, setTab, supports,
-  useConnections, useConvStore, useDeviceAgents, useDeviceKey, useMergedConvs, useSchema, useScopedAgents, validateField,
+  countConvs, createTargetState, DeviceContext, getConn, getQuery, isUnconfirmed, loadConvs, makeRef, refKey, setQuery, setTab, supports,
+  useConnections, useConvStore, useDeviceAgents, useDeviceKey, useMergedConvs, useSchema, useScopedAgents, validateField, workspaceTitle,
   type AgentSummary, type Contact, type DeviceConn, type DeviceKey, type DevicePhase, type FieldSpec, type Ref, type ScopedConversation, type Tab,
 } from "../core";
 import {
@@ -41,16 +41,12 @@ const PROFILE_DOCK_KEY = "inbox-profile-dock";
 const PHASE_LABEL: Partial<Record<DevicePhase, string>> = { offline: "离线", unauthorized: "授权失效", mismatch: "身份不匹配", connecting: "连接中" };
 const isBad = (c: DeviceConn) => c.status.phase === "offline" || c.status.phase === "unauthorized" || c.status.phase === "mismatch";
 
-/** 新建客户 / 新客户消息的默认设备：按优先顺序取可操作的设备，否则第一台可操作设备 */
-function defaultTarget(usable: DeviceConn[], ...prefer: (DeviceKey | undefined)[]): DeviceKey {
-  for (const key of prefer) if (key && usable.some((c) => c.key === key)) return key;
-  return usable[0]?.key ?? "local";
-}
-
 export default function Inbox({ routeId, desktopFilters }: { routeId?: string; agents?: AgentSummary[]; desktopFilters: boolean }) {
   const { scoped: convs, byDevice, tab, scope, error: loadErr } = useMergedConvs();
   const routeDevice = useDeviceKey();
-  const enabled = useConnections().filter((c) => c.enabled && (scope === "all" || c.key === scope));
+  const connections = useConnections();
+  const enabled = connections.filter((c) => c.enabled && (scope === "all" || c.key === scope));
+  const canCreate = createTargetState(connections, scope, routeDevice).canCreate;
   const multi = enabled.length > 1;
   const agentOptions = useScopedAgents();
   const paneAgents = useDeviceAgents(routeDevice).agents;
@@ -177,7 +173,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
                 </Popover>
               </div>
             )}
-            <div className="relative">
+            {canCreate && <div className="relative">
               <button className={md ? "icon-btn" : "inline-flex h-11 w-11 items-center justify-center rounded-lg text-fg transition-colors active:bg-hover"}
                 onClick={() => setActions((open) => !open)} aria-haspopup="menu" aria-label="会话操作" aria-expanded={actions} title="会话操作">
                 <SquarePen className={md ? "h-4 w-4" : "h-[22px] w-[22px]"} strokeWidth={md ? 2 : 1.75} />
@@ -186,7 +182,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
                 <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setNewOpen(true); }}><Plus className="h-4 w-4" />新建客户</button>
                 <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setSimOpen(true); }}><MessageSquarePlus className="h-4 w-4" />模拟客户消息</button>
               </Popover>
-            </div>
+            </div>}
           </div>
           <div className="shrink-0 md:border-b md:border-line md:pb-2">
             <label className="relative flex h-11 items-center px-4 md:h-auto md:px-2.5 md:pt-2.5">
@@ -430,11 +426,16 @@ export function NewContactModal({ open, onClose }: { open: boolean; onClose: () 
 /** 固定字段：姓名、手机号（未停用时），加上可编辑的必填字段；渠道固定为网页 */
 function NewContactForm({ onClose }: { onClose: () => void }) {
   const routeDevice = useDeviceKey();
-  const scopeDevice = useConvStore((s) => s.device);
-  const usable = useConnections().filter((c) => c.canOperate);
-  const [device, setDevice] = useState<DeviceKey>(() => defaultTarget(usable, scopeDevice, routeDevice));
+  const scope = useConvStore((s) => s.scope);
+  const connections = useConnections();
+  const targetState = createTargetState(connections, scope, routeDevice);
+  const [pickedDevice, setPickedDevice] = useState<DeviceKey>(() => targetState.defaultDevice);
+  const device = targetState.locked
+    ? targetState.defaultDevice
+    : (targetState.usable.some((c) => c.key === pickedDevice) ? pickedDevice : targetState.defaultDevice);
   const schema = useSchema(device);
   const conn = getConn(device);
+  const operable = !!conn?.canOperate;
   const modern = supports(conn, "client_schema_v1") === true;
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
@@ -447,12 +448,12 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   const extra = modern ? schema.fields.filter((f) => f.required && f.editable && !["id", "name", "phone", "channel"].includes(f.name)) : [];
   const shown = [nameField, ...(phoneField ? [phoneField] : []), ...extra];
   const valueOf = (f: FieldSpec) => (f.name in values ? values[f.name] : f.default ?? null);
-  // 字段定义没读到时不能判断哪些必填
-  const ready = !modern || !!schema.payload;
+  // 字段定义没读到或当前工作区不可写入时禁用提交
+  const ready = operable && (!modern || !!schema.payload);
 
   const submit = async (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!conn) return setErr("该设备已不可用");
+    if (!conn || !conn.canOperate) return setErr("当前工作区不可写入（只读或离线）");
     const clean = (f: FieldSpec) => { const v = valueOf(f); return typeof v === "string" ? v.trim() : v; };
     const problem = shown.map((f) => validateField(f, clean(f))).find(Boolean);
     if (problem) return setErr(problem);
@@ -478,14 +479,21 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
   };
   return (
     <form onSubmit={submit} className="space-y-3">
-      {usable.length >= 2 && <DeviceField value={device} onChange={setDevice} usable={usable} />}
-      {ready ? shown.map((f, i) => (
+      {targetState.showTarget && targetState.usable.length >= 2 && <DeviceField value={device} onChange={setPickedDevice} usable={targetState.usable} />}
+      {targetState.showTarget && targetState.usable.length === 1 && (
+        <div className="flex items-center justify-between rounded-lg bg-sunken px-3 py-2 text-[13px]">
+          <span className="text-muted">写入目标</span>
+          <span className="min-w-0 truncate font-medium text-fg">{workspaceTitle(targetState.usable[0])} · {targetState.usable[0].name}</span>
+        </div>
+      )}
+      {!operable && <p className="rounded-lg bg-warn-soft px-3 py-2 text-[13px] text-warn" role="alert">当前工作区不可写入（只读或离线）</p>}
+      {operable && (ready ? shown.map((f, i) => (
         <FormRow key={`${device}:${f.name}`} label={f.label} required={f.required}>
           <FieldInput spec={f} value={valueOf(f)} onChange={(v) => setValues((s) => ({ ...s, [f.name]: v }))} autoFocus={i === 0} />
         </FormRow>
       )) : schema.status === "error"
         ? <p className="text-[13px] text-danger" role="alert">客户字段加载失败：{schema.error} <button type="button" className="btn-outline" onClick={() => void conn?.workspace.loadSchema()}>重试</button></p>
-        : <Spinner />}
+        : <Spinner />)}
       {err && <p className="text-2xs text-danger" role="alert">{err}</p>}
       <div className="flex justify-end gap-2 pt-1">
         <button type="button" className="btn-ghost" onClick={onClose}>
@@ -502,9 +510,9 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
 
 function DeviceField({ value, onChange, usable }: { value: DeviceKey; onChange: (v: DeviceKey) => void; usable: DeviceConn[] }) {
   return (
-    <Field label="所在设备">
+    <Field label="写入目标">
       <select className="input" value={value} onChange={(e) => onChange(e.target.value)}>
-        {usable.map((c) => <option key={c.key} value={c.key}>{c.name}{c.isLocal ? "（本机）" : ""}</option>)}
+        {usable.map((c) => <option key={c.key} value={c.key}>{workspaceTitle(c)} · {c.name}{c.isLocal ? "（本机）" : ""}</option>)}
       </select>
     </Field>
   );
@@ -521,20 +529,24 @@ function SimulateModal({
   convs: ScopedConversation[];
   current?: Ref;
 }) {
-  const scopeDevice = useConvStore((s) => s.device);
+  const scope = useConvStore((s) => s.scope);
   const connections = useConnections();
-  const usable = connections.filter((c) => c.canOperate);
+  const targetState = createTargetState(connections, scope, current?.device);
+  const usable = targetState.usable;
   const multi = new Set(convs.map((c) => c.device)).size > 1;
   const currentKey = current ? refKey(current) : "";
   const [target, setTarget] = useState<string>("");
-  const [device, setDevice] = useState<DeviceKey>("local");
+  const [pickedDevice, setPickedDevice] = useState<DeviceKey>(targetState.defaultDevice);
+  const device = targetState.locked
+    ? targetState.defaultDevice
+    : (usable.some((c) => c.key === pickedDevice) ? pickedDevice : targetState.defaultDevice);
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (open) {
       setTarget(currentKey && convs.some((c) => c.refKey === currentKey) ? currentKey : "");
-      setDevice(defaultTarget(usable, current?.device, scopeDevice));
+      setPickedDevice(targetState.defaultDevice);
       setText("");
       setName("");
     }
@@ -542,12 +554,14 @@ function SimulateModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, currentKey]);
   const picked = target ? convs.find((c) => c.refKey === target) : undefined;
+  const targetConn = getConn(picked?.device ?? device);
+  const canSend = !!targetConn?.canOperate;
   const submit = async (ev: React.FormEvent) => {
     ev.preventDefault();
     if (busy || !text.trim()) return;
     const targetDevice = picked?.device ?? device;
     const conn = getConn(targetDevice);
-    if (!conn) return toast("该设备已不可用", "error");
+    if (!conn || !conn.canOperate) return toast("当前工作区不可写入（只读或离线）", "error");
     setBusy(true);
     try {
       const { contact_id } = await conn.client.inbound(picked ? { contact_id: picked.contact_id, text: text.trim() } : { name: name.trim(), text: text.trim() });
@@ -574,7 +588,13 @@ function SimulateModal({
             ))}
           </select>
         </Field>
-        {!picked && usable.length >= 2 && <DeviceField value={device} onChange={setDevice} usable={usable} />}
+        {!picked && targetState.showTarget && usable.length >= 2 && <DeviceField value={device} onChange={setPickedDevice} usable={usable} />}
+        {!picked && targetState.showTarget && usable.length === 1 && (
+          <div className="flex items-center justify-between rounded-lg bg-sunken px-3 py-2 text-[13px]">
+            <span className="text-muted">写入目标</span>
+            <span className="min-w-0 truncate font-medium text-fg">{workspaceTitle(usable[0])} · {usable[0].name}</span>
+          </div>
+        )}
         {!picked && (
           <Field label="称呼" required>
             <input required className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="新客户" />
@@ -598,7 +618,7 @@ function SimulateModal({
           <button type="button" className="btn-ghost" onClick={onClose}>
             关闭
           </button>
-          <button className="btn-primary" disabled={busy || !text.trim() || (!picked && !name.trim())}>
+          <button className="btn-primary" disabled={busy || !canSend || !text.trim() || (!picked && !name.trim())}>
             {busy && <Spinner className="h-3.5 w-3.5" />}
             发送
           </button>

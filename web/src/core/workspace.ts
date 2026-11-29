@@ -235,8 +235,42 @@ export function useScopeFields(): FieldSpec[] {
     [rev, scope, connections], // eslint-disable-line react-hooks/exhaustive-deps
   );
 }
-export const scopeFields = (conns: DeviceConn[]): FieldSpec[] =>
-  intersectFields(conns.flatMap((c) => c.workspace.state.schema.data ? [c.workspace.state.schema.data.effective_fields] : []));
+export const scopeFields = (conns: DeviceConn[]): FieldSpec[] => {
+  if (!conns.length) return [];
+  if (conns.length > 1 && conns.some((c) => !c.workspace.state.schema.data)) return [];
+  return intersectFields(conns.flatMap((c) => (c.workspace.state.schema.data ? [c.workspace.state.schema.data.effective_fields] : [])));
+};
+/** 核验单行所属设备已加载 schema，且目标字段未停用且类型一致 */
+export function rowFieldCompatible(conns: readonly DeviceConn[], deviceKey: DeviceKey, spec: Pick<FieldSpec, "name" | "type">): boolean {
+  const fields = conns.find((c) => c.key === deviceKey)?.workspace.state.schema.data?.effective_fields;
+  if (!fields) return false;
+  const own = fields.find((f) => f.name === spec.name && !f.hidden);
+  return !!own && own.type === spec.type;
+}
+/** 新建客户/模拟消息的写入目标：单公司范围锁定当前设备（不可写时禁止回退到其他公司），「全部」范围在多设备下始终显示实际目标 */
+export function createTargetState(connections: readonly DeviceConn[], scope: DeviceKey | "all", routeDevice?: DeviceKey) {
+  const enabled = connections.filter((c) => c.enabled);
+  if (scope !== "all") {
+    const scoped = enabled.find((c) => c.key === scope) ?? connections.find((c) => c.key === scope) ?? null;
+    const usable = scoped?.canOperate ? [scoped] : [];
+    return {
+      locked: true as const,
+      usable,
+      canCreate: usable.length > 0,
+      defaultDevice: scope,
+      showTarget: false,
+    };
+  }
+  const usable = enabled.filter((c) => c.canOperate);
+  const defaultDevice = (routeDevice && usable.find((c) => c.key === routeDevice)?.key) ?? usable[0]?.key ?? "local";
+  return {
+    locked: false as const,
+    usable,
+    canCreate: usable.length > 0,
+    defaultDevice,
+    showTarget: enabled.length >= 2,
+  };
+}
 /** 当前范围内是否有设备启用某模块 */
 export function useScopeModule(name: string): boolean {
   useWorkspaceRevision();

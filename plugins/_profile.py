@@ -27,9 +27,8 @@ def read_profile(ctx: ToolContext, contact_id: str | None = None, *, include_his
         for f in schema
         if ai_readable(f)
     ]
-    body = doc.body
-    if not include_history or ctx.workspace.preset == "general" or len(fields) < len(schema):
-        body = body.partition("## 变更记录")[0]
+    # AI 档案工具始终剔除未按字段权限过滤的变更记录，避免停用或删除私有字段后经正文回流历史值。
+    body = doc.body.partition("## 变更记录")[0]
     return {"id": doc.id, "fields": fields, "body": body.strip()}
 
 

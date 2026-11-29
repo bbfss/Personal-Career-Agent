@@ -519,3 +519,222 @@ def test_management_hardening_guards_and_defaults(root):
         # 分类 id="" 自动生成
         cats = ok(c.put("/api/wiki/categories", json=dict(revision=cat_rev, items=[dict(id="", name="常见问题")])))
         assert len(cats["items"]) == 1 and cats["items"][0]["id"].startswith("cat_")
+        # 管理与客户接口返回 Cache-Control: no-store
+        for ep in ("/api/workspace", "/api/client-schema", "/api/board", "/api/wiki"):
+            assert c.get(ep).headers.get("cache-control") == "no-store"
+
+
+def test_legacy_workspace_upgrade_preserves_existing_db_and_secrets(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    old_ws = tmp_path / "custom_rider_ws"
+    (old_ws / "clients").mkdir(parents=True)
+    (old_ws / "clients" / "_schema.yaml").write_text(
+        (Path(__file__).resolve().parents[1] / "examples/workspace/clients/_schema.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    from core.store import Store
+
+    legacy_db = tmp_path / "data" / "console.db"
+    legacy_db.parent.mkdir(parents=True, exist_ok=True)
+    legacy_store = Store(legacy_db)
+    legacy_store.ensure_conversation("r001", channel="web")
+    legacy_store.add_message("r001", "customer", "老工作区历史消息")
+    (tmp_path / "data" / "secrets.json").write_text(json.dumps({"models": {"m1": "sk-legacy"}}), encoding="utf-8")
+
+    monkeypatch.setenv("PCA_WORKSPACE", str(old_ws))
+    for key in ("PCA_DB", "PCA_SECRETS", "PCA_WORKSPACE_NAME", "PCA_DEMO_PRESET"):
+        monkeypatch.delenv(key, raising=False)
+    with server() as c:
+        assert c.state.ws.preset == "rider"
+        msgs = c.state.store.messages("r001")
+        assert len(msgs) == 1 and msgs[0]["text"] == "老工作区历史消息"
+        assert Path(c.state.config["secrets_path"]).resolve() == (tmp_path / "data" / "secrets.json").resolve()
+        assert not (old_ws / ".data" / "console.db").exists()
+
+
+def test_deleted_private_field_does_not_reexpose_history_in_rider_tool(root, monkeypatch):
+    monkeypatch.setenv("PCA_DEMO_PRESET", "rider")
+    init_workspace()
+    with server() as c:
+        created = field(c, dict(name="floor_price", label="底价", type="string", ai_access="none"))
+        assert created["created"]["ai_access"] == "none"
+        cid = "demo-r001"
+        ok(c.patch(f"/api/contacts/{cid}", json={"updates": {"floor_price": "SECRET_FLOOR_8888"}}))
+        hidden = ok(change(c, "floor_price", {"hidden": True}))
+        ok(c.delete("/api/client-schema/fields/floor_price", params={"rev": hidden["revision"], "confirm_name": "底价"}))
+        ctx = ToolContext(c.state.ws, c.state.store, contact_id=cid, actor="agent", plugins=c.state.plugins)
+        profile = c.state.plugins.call(ctx, "get_rider_profile", {})["result"]
+        assert "SECRET_FLOOR_8888" not in json.dumps(profile, ensure_ascii=False)
+        assert "变更记录" not in profile["body"]
+        assert "SECRET_FLOOR_8888" not in c.state.ws.client(cid).body
+
+
+def test_revoked_wiki_hidden_from_draft_retry_and_body_only_dreaming(root, monkeypatch):
+    with server() as c:
+        doc = ok(
+            c.post(
+                "/api/wiki/doc",
+                json=dict(title="特批政策", body="秘密条款：内部专享返现 9999 元绝对保密。", agent_access=True),
+            )
+        )
+        cid = ok(c.post("/api/contacts", json={"name": "客户"}))["id"]
+        c.state.store.add_message(cid, "customer", "有没有返现政策？")
+        from core import annotations, llm
+
+        parent = annotations.create_draft(
+            c.state.store,
+            c.state.ws,
+            cid,
+            "根据内部专享返现 9999 元绝对保密，可以给您申请。",
+            tool_trace=[{"name": "read_wiki", "arguments": {"path": doc["path"]}, "ok": True, "result": {"path": doc["path"], "body": doc["body"]}}],
+            raw_context=[{"role": "user", "content": "有没有返现政策？"}],
+        )
+        assert parent is not None and doc["path"] in (parent["sample"].get("wiki_sources") or [])
+        # 将文档撤回为仅内部可见
+        ok(c.put("/api/wiki/doc", json=dict(path=doc["path"], revision=doc["revision"], agent_access=False)))
+
+        captured: list[list[dict]] = []
+
+        def fake_chat(messages, **kwargs):
+            captured.append(messages)
+            return {"role": "assistant", "content": "请以公开政策为准。", "tool_calls": []}
+
+        monkeypatch.setattr(llm, "chat", fake_chat)
+        ctx = ToolContext(c.state.ws, c.state.store, contact_id=cid, plugins=c.state.plugins)
+        agent_loop.draft_retry_with_meta(ctx, cid, parent, reason="重新核实政策")
+        assert captured, "draft_retry_with_meta should invoke llm.chat"
+        prompt_blob = json.dumps(captured[0], ensure_ascii=False)
+        assert "9999" not in prompt_blob and "内部专享返现" not in prompt_blob and "仅内部可见" in prompt_blob
+
+        # 旧版草稿（无 wiki_sources / tool_trace，仅正文引用短语）同样隐藏上一版内容
+        captured.clear()
+        legacy_parent = {
+            "id": "legacy-draft",
+            "text": "可以给您按秘密条款办理返现。",
+            "tool_trace": [],
+            "sample": {"context": [{"role": "user", "content": "有没有返现政策？"}]},
+        }
+        agent_loop.draft_retry_with_meta(ctx, cid, legacy_parent, reason="重新核实")
+        assert captured
+        legacy_blob = json.dumps(captured[0], ensure_ascii=False)
+        assert "秘密条款" not in legacy_blob and "仅内部可见" in legacy_blob
+
+
+def test_cross_alias_retry_blocks_inconsistent_tool_dpo_export(root):
+    from core import annotations
+
+    with server() as c:
+        cid = ok(c.post("/api/contacts", json={"name": "客户"}))["id"]
+        c.state.store.add_message(cid, "customer", "查下我的资料")
+        rider_tools = [{"type": "function", "function": {"name": "get_rider_profile", "parameters": {"type": "object"}}}]
+        cust_tools = [{"type": "function", "function": {"name": "get_customer_profile", "parameters": {"type": "object"}}}]
+        d1 = annotations.create_draft(
+            c.state.store,
+            c.state.ws,
+            cid,
+            "已查到骑手资料。",
+            tool_trace=[{"name": "get_rider_profile", "arguments": {}, "ok": True, "result": {"id": cid}}],
+            trajectory=[
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_rider_profile", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "name": "get_rider_profile", "content": '{"ok": true}'},
+            ],
+            raw_context=[{"role": "user", "content": "查下我的资料"}],
+            tools=rider_tools,
+        )
+        d2 = annotations.create_draft(
+            c.state.store,
+            c.state.ws,
+            cid,
+            "已查到客户资料。",
+            parent_draft_id=d1["id"],
+            root_draft_id=d1["id"],
+            attempt=2,
+            tool_trace=[{"name": "get_customer_profile", "arguments": {}, "ok": True, "result": {"id": cid}}],
+            trajectory=[
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "get_customer_profile", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "name": "get_customer_profile", "content": '{"ok": true}'},
+            ],
+            raw_context=[{"role": "user", "content": "查下我的资料"}],
+            tools=cust_tools,
+        )
+        msg = c.state.store.add_message(cid, "human", "已查到客户资料。")
+        ann = annotations.record_draft_edit(
+            c.state.store, c.state.ws, cid, d2["id"], [msg], draft=d2, lineage=[d1, d2],
+        )
+        assert ann is not None
+        assert ann["sample"]["tool_dpo_eligible"] is False
+        assert ann["sample"].get("tool_contract_mismatch") is True
+        assert list(annotations.iter_dpo_records(c.state.store, fmt="trl", include_tools=True)) == []
+        # 直接导出构造的不一致历史样本也必须被拦截
+        bad_ann = {
+            **ann,
+            "sample": {
+                **ann["sample"],
+                "divergence": "tool_path",
+                "tools": cust_tools,
+                "chosen_trajectory": d2["sample"]["trajectory"],
+                "rejected_trajectory": d1["sample"]["trajectory"],
+            },
+        }
+        with pytest.raises(annotations.AnnotationValidationError):
+            annotations.format_dpo_record(bad_ann, fmt="trl", include_tools=True)
+
+
+def test_connector_migrates_legacy_control_plane_url(root):
+    import asyncio
+    import httpx
+
+    device_dir = root / ".device"
+    device_dir.mkdir(parents=True, exist_ok=True)
+    cloud_file = device_dir / "cloud.json"
+    cloud_file.write_text(
+        json.dumps(
+            {
+                "control_plane_url": "https://careeragent.bbfss.net",
+                "account_id": "acc_1",
+                "access_token": "old-iss-jwt",
+                "refresh_token": "opaque-refresh-1",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with server() as c:
+        conn = c.state.connector
+        assert conn.cp == "https://serviceagent.bbfss.net"
+        saved = json.loads(cloud_file.read_text(encoding="utf-8"))
+        assert saved["control_plane_url"] == "https://serviceagent.bbfss.net"
+
+        # 模拟旧 issuer JWT 触发 401 后，自动向新域名刷新并持久化新凭据
+        calls: list[tuple[str, str, str]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            auth = req.headers.get("authorization", "")
+            calls.append((req.method, str(req.url), auth))
+            if req.url.path == "/api/cp/me":
+                if auth == "Bearer old-iss-jwt":
+                    return httpx.Response(401, json={"error": "invalid token"})
+                if auth == "Bearer new-iss-jwt":
+                    return httpx.Response(200, json={"identities": ["email:a@example.com"]})
+            if req.url.path == "/api/auth/refresh":
+                body = json.loads(req.content.decode("utf-8"))
+                assert body["refresh_token"] == "opaque-refresh-1"
+                return httpx.Response(200, json={"access_token": "new-iss-jwt", "refresh_token": "opaque-refresh-2"})
+            return httpx.Response(404)
+
+        old_http = conn.http
+        conn.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            me = asyncio.run(conn.api("GET", "/api/cp/me"))
+        finally:
+            asyncio.run(conn.http.aclose())
+            conn.http = old_http
+
+        assert me == {"identities": ["email:a@example.com"]}
+        assert [url for _, url, _ in calls] == [
+            "https://serviceagent.bbfss.net/api/cp/me",
+            "https://serviceagent.bbfss.net/api/auth/refresh",
+            "https://serviceagent.bbfss.net/api/cp/me",
+        ]
+        refreshed = json.loads(cloud_file.read_text(encoding="utf-8"))
+        assert refreshed["access_token"] == "new-iss-jwt"
+        assert refreshed["refresh_token"] == "opaque-refresh-2"

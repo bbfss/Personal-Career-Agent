@@ -414,14 +414,18 @@ def _exec_tool_calls(
             result = {"ok": False, "error": "工具执行失败，请重试或联系人工"}
         preview = (("已暂存待确认" if staged else "执行成功") if result.get("ok") else "执行失败") if private else _preview(result)
         if tool_trace is not None:
-            tool_trace.append({
+            trace_item: dict[str, Any] = {
                 "tool_call_id": call_id,
                 "name": name,
                 "arguments": {} if (private or feedback_leak) else args,
                 "ok": bool(result.get("ok")),
                 "result": preview,
                 "staged": staged,
-            })
+            }
+            if name in ("search_wiki", "read_wiki") and result.get("ok"):
+                from .workspace import extract_wiki_sources
+                trace_item["wiki_sources"] = extract_wiki_sources([{"name": name, "arguments": args, "result": result}])
+            tool_trace.append(trace_item)
         if log:
             tool_meta: dict[str, Any] = {
                 "event": "tool",
@@ -927,11 +931,35 @@ def draft_retry_with_meta(
     ]
     if ctx.workspace.preset == "general":
         lines = [line.replace("骑手", "客户") for line in lines]
+    from .workspace import private_wiki_docs, text_references_private_wiki
+    private_docs = private_wiki_docs(ctx.workspace)
+    parent_sample = parent_draft.get("sample") if isinstance(parent_draft.get("sample"), dict) else {}
+    parent_trace = parent_draft.get("tool_trace") or parent_sample.get("tool_trace")
+    parent_blob = json.dumps(
+        {
+            "text": parent_draft.get("text"),
+            "sample": parent_sample,
+            "tool_trace": parent_trace,
+            "rejected_actions": rejected_actions,
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+    tainted_by_private_wiki = text_references_private_wiki(
+        ctx.workspace,
+        parent_blob,
+        private_docs,
+        wiki_sources=parent_sample.get("wiki_sources"),
+        tool_trace=parent_trace,
+        trajectory=parent_draft.get("trajectory") or parent_sample.get("trajectory"),
+    )
     prev_text = str(parent_draft.get("text") or "").strip()
-    if prev_text:
+    if tainted_by_private_wiki:
+        lines.append("上一版草稿引用的资料已调整为仅内部可见，已隐藏上一版内容，请严格按当前可用知识重新检索并生成回复。")
+    elif prev_text:
         lines.append(f"上一版被拒绝的拟发送回复：{prev_text}")
     rej_list = [a for a in (rejected_actions or []) if isinstance(a, dict) and a.get("name")]
-    if rej_list:
+    if rej_list and not tainted_by_private_wiki:
         parts = []
         for a in rej_list:
             aname = str(a["name"])

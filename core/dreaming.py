@@ -242,13 +242,13 @@ def _atomic_write_text(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _safe_wiki_path(ws: Workspace, rel_path: str) -> tuple[str, Path]:
+def _safe_wiki_path(ws: Workspace, rel_path: str, *, allow_jobs: bool = False, allow_private: bool = False) -> tuple[str, Path]:
     rel = rel_path.removeprefix("wiki/")
     try:
-        path = ws.wiki_path(rel, write=True)
+        path = ws.wiki_path(rel, write=True, allow_jobs=allow_jobs)
     except ValueError as exc:
         raise DreamValidationError(str(exc)) from None
-    if path.is_file() and parse_wiki(path, actor="agent", metadata_only=True) is None:
+    if not allow_private and path.is_file() and parse_wiki(path, actor="agent", metadata_only=True) is None:
         raise DreamValidationError("文档不存在")
     return rel, path
 
@@ -1104,9 +1104,10 @@ def execute_dream_run(
         skills_list = ws.skills(enabled_only=False, full=False)
         wiki_root = ws.wiki_dir.resolve()
         subject = "客户" if ws.preset == "general" else "骑手"
+        from .workspace import private_wiki_docs, text_references_private_wiki
         inventory = ws.wiki_docs(metadata_only=True)
         wiki_paths = [d.path.relative_to(wiki_root).as_posix() for d in inventory if d.meta.get("agent_access") is not False]
-        private_paths = [d.path.relative_to(wiki_root).as_posix() for d in inventory if d.meta.get("agent_access") is False]
+        private_docs = private_wiki_docs(ws)
 
         # ---- Stage 1：按 ≤8 条分批归因 + G1–G8 确定性门禁 ----
         def _invoke_llm(messages: list[dict[str, str]]) -> Any:
@@ -1122,9 +1123,27 @@ def execute_dream_run(
         attributions: dict[int, dict[str, Any]] = {}
         eligible = []
         for ann in leased:
-            # Historical tool results can cite a document whose visibility has since changed.
-            sample = json.dumps(ann.get("sample") or {}, ensure_ascii=False)
-            if any(path in sample for path in private_paths):
+            # 历史标注（含无路径的正文引用或不可核验轨迹）若引用了已设为仅内部的文档，禁止送入归因模型。
+            sample_obj = ann.get("sample") if isinstance(ann.get("sample"), dict) else {}
+            blob = json.dumps(
+                {"sample": sample_obj, "comment": ann.get("comment"), "edits": ann.get("edits")},
+                ensure_ascii=False,
+                default=str,
+            )
+            trajs = [
+                *(sample_obj.get("trajectory") or ()),
+                *(sample_obj.get("shared_tool_prefix") or ()),
+                *(sample_obj.get("rejected_trajectory") or ()),
+                *(sample_obj.get("chosen_trajectory") or ()),
+            ]
+            if text_references_private_wiki(
+                ws,
+                blob,
+                private_docs,
+                wiki_sources=sample_obj.get("wiki_sources"),
+                tool_trace=sample_obj.get("tool_trace"),
+                trajectory=trajs or None,
+            ):
                 aid = int(ann["id"])
                 attributions[aid] = _demote(aid, reason_code="other", gate_failed="private_wiki",
                                             confidence=0, observed_error="", evidence=[])
@@ -2466,7 +2485,7 @@ def revert_proposal(
             else:
                 wiki_rel = str(patch.get("wiki_path") or prop.get("target_ref") or "").strip()
                 try:
-                    _, wpath = _safe_wiki_path(ws, wiki_rel)
+                    _, wpath = _safe_wiki_path(ws, wiki_rel, allow_jobs=True, allow_private=True)
                 except DreamValidationError as e:
                     raise DreamConflictError(str(e)) from None
                 if not wpath.is_file():

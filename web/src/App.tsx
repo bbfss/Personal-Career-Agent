@@ -2,7 +2,7 @@ import { Component, lazy, memo, Suspense, useEffect, useMemo, useRef, useState, 
 import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, ShieldCheck, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  canonicalHash, companyName, countConvs, DeviceContext, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders,
+  canonicalHash, companyName, countConvs, createTargetState, DeviceContext, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isControlOnly, isMock, loadProviders,
   normalizeDeviceKey, parseHash, retryDevice, scopeTitle, setScope, setTab, startAttention, useConn, useConnections, useConvStore,
   useDeviceAgents, useScopedAgents, useScopeModule, useWorkspace, useWorkspaceRevision, workspaceTitle,
   type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
@@ -299,7 +299,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
   const agents = useScopedAgents();
   const multi = useEnabledConns().length > 1 && scope === "all";
   const jobs = useScopeModule("jobs");
-  const canCreate = useEnabledConns().some((c) => c.canOperate);
+  const canCreate = createTargetState(useConnections(), scope, route.device).canCreate;
   const counts = useMemo(() => countConvs(convs), [convs]);
   const inbox = route.page === "inbox";
   const inboxId = inbox ? route.id : undefined;

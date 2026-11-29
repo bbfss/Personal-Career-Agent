@@ -2,8 +2,8 @@
 import { lazy, Suspense, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronRight, ListFilter, Plus, Search, TableProperties, Users, X } from "lucide-react";
 import {
-  DeviceContext, envApiBase, errText, filterValues, formatValue, isEmptyValue, localBase, matchesFilters, probeHealth, saveApiBase, stageField,
-  stageOrder, storedApiBase, toggleFilter, UNFILLED,
+  createTargetState, DeviceContext, envApiBase, errText, filterValues, formatValue, isEmptyValue, localBase, matchesFilters, probeHealth,
+  rowFieldCompatible, saveApiBase, stageField, stageOrder, storedApiBase, toggleFilter, UNFILLED,
   useConnections, useContact, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs, useScopedAgents, useScopeFields,
   useWorkspaceRevision,
   type AgentSummary, type Contact, type DeviceConn, type DeviceKey, type FieldFilters, type FieldSpec, type ScopedAgent, type ScopedConversation,
@@ -95,19 +95,21 @@ const valueOf = ({ c, meta }: Row, name: string): unknown =>
 
 // 表格自带的筛选项，键名以 @ 开头，不会与字段编号重复
 const STATUS_KEY = "@status", AGENT_KEY = "@agent", CHANNEL_KEY = "@channel";
-function rowValues(row: Row, key: string): string[] {
+function rowValues(row: Row, key: string, fieldByName: Map<string, FieldSpec>, conns: readonly DeviceConn[]): string[] {
   if (key === STATUS_KEY) return [row.status.label];
   if (key === AGENT_KEY) return [row.owner?.refKey ?? UNFILLED];
   if (key === CHANNEL_KEY) return [row.c.channel];
+  const spec = fieldByName.get(key);
+  if (!spec || !rowFieldCompatible(conns, row.c.device, spec)) return [];
   return filterValues(valueOf(row, key));
 }
 const canFilter = (f: FieldSpec) => f.name !== "channel" && (f.type === "enum" || f.type === "bool" || f.type === "list");
 
 interface FilterGroup { key: string; label: string; options: string[]; text: (v: string) => string }
-function filterGroups(rows: Row[], fields: FieldSpec[], agents: ScopedAgent[], multi: boolean): FilterGroup[] {
+function filterGroups(rows: Row[], fields: FieldSpec[], agents: ScopedAgent[], multi: boolean, fieldByName: Map<string, FieldSpec>, conns: readonly DeviceConn[]): FilterGroup[] {
   const present = (key: string) => {
     const n = new Map<string, number>();
-    for (const r of rows) for (const v of rowValues(r, key)) n.set(v, (n.get(v) ?? 0) + 1);
+    for (const r of rows) for (const v of rowValues(r, key, fieldByName, conns)) n.set(v, (n.get(v) ?? 0) + 1);
     return [...n].sort((a, b) => b[1] - a[1]).map(([v]) => v).filter((v) => v !== UNFILLED);
   };
   const plain = (v: string) => v || "未填写";
@@ -192,8 +194,9 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
   const connections = useConnections();
   const conns = useMemo(() => connections.filter((c) => c.enabled && (scope === "all" || c.key === scope)), [connections, scope]);
   const boards = useBoards(conns);
-  const canCreate = connections.some((c) => c.canOperate);
+  const canCreate = createTargetState(connections, scope, routeDevice).canCreate;
   const canEditFields = !!connections.find((c) => c.key === scopeDevice)?.canOperate;
+  const fieldByName = useMemo(() => new Map(fields.map((f) => [f.name, f])), [fields]);
   const multi = conns.length > 1;
   const [q, setQ] = useState("");
   const keyword = useDeferredValue(q.trim().toLowerCase());
@@ -238,22 +241,22 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
   // 阶段标签的数量按其余条件统计
   const { base, shown } = useMemo(() => {
     const { stage: stages, ...rest } = filters;
-    const base = rows.filter((r) => matchesFilters(rest, (key) => rowValues(r, key)) && (!keyword || searchText(r).includes(keyword)));
-    return { base, shown: stages ? base.filter((r) => matchesFilters({ stage: stages }, (key) => rowValues(r, key))) : base };
-  }, [rows, filters, keyword, searchText]);
+    const base = rows.filter((r) => matchesFilters(rest, (key) => rowValues(r, key, fieldByName, conns)) && (!keyword || searchText(r).includes(keyword)));
+    return { base, shown: stages ? base.filter((r) => matchesFilters({ stage: stages }, (key) => rowValues(r, key, fieldByName, conns))) : base };
+  }, [rows, filters, keyword, searchText, fieldByName, conns]);
   const stageTabs = useMemo(() => {
     if (!stage) return [];
     const n = new Map<string, number>();
-    for (const r of base) for (const v of rowValues(r, "stage")) n.set(v, (n.get(v) ?? 0) + 1);
+    for (const r of base) for (const v of rowValues(r, "stage", fieldByName, conns)) n.set(v, (n.get(v) ?? 0) + 1);
     return stageOrder(stage, n.keys()).map((s) => [s, n.get(s) ?? 0] as const);
-  }, [base, stage]);
+  }, [base, stage, fieldByName, conns]);
   const picked = filters.stage ?? [];
   const pickStage = (s: string) => setFilters(({ stage: _, ...rest }) => (s ? { ...rest, stage: [s] } : rest));
 
   const hasConditions = Object.keys(filters).length > 0;
   const groups = useMemo(
-    () => (filterOpen || hasConditions ? filterGroups(rows, fields, agents, multi) : []),
-    [filterOpen, hasConditions, rows, fields, agents, multi],
+    () => (filterOpen || hasConditions ? filterGroups(rows, fields, agents, multi, fieldByName, conns) : []),
+    [filterOpen, hasConditions, rows, fields, agents, multi, fieldByName, conns],
   );
   // 阶段标签已表达单个阶段，不再重复成条件
   const conditions = groups.filter((g) => filters[g.key] && !(g.key === "stage" && picked.length === 1 && picked[0] !== UNFILLED));
@@ -358,8 +361,9 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
                     </td>
                     <td><Pill tone={status.tone}>{status.label}</Pill></td>
                     {columns.map((f) => {
-                      const value = valueOf(row, f.name);
-                      return <td key={f.name} title={f.type === "bool" ? undefined : formatValue(f, value)}><Cell spec={f} value={value} /></td>;
+                      const compat = rowFieldCompatible(conns, c.device, f);
+                      const value = compat ? valueOf(row, f.name) : null;
+                      return <td key={f.name} title={!compat || f.type === "bool" ? undefined : formatValue(f, value)}>{compat ? <Cell spec={f} value={value} /> : null}</td>;
                     })}
                     {agents.length > 0 && <td>{owner ? <span className="flex min-w-0 items-center gap-1.5">
                       <Avatar name={owner.name} image={owner.avatar} size={18} device={c.device} /><span className="truncate">{owner.name}</span>

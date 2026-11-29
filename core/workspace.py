@@ -118,10 +118,10 @@ class Workspace:
     def preset(self):
         return config(self.root)["preset"]
 
-    def wiki_path(self, rel: str, *, write=False) -> Path:
+    def wiki_path(self, rel: str, *, write=False, allow_jobs=False) -> Path:
         parts = rel.split("/")
         if (not rel.endswith(".md") or chr(92) in rel or ":" in rel or any(ord(c) < 32 or ord(c) == 127 for c in rel)
-                or any(not p or p.startswith(".") for p in parts) or (write and parts[0] == "jobs")):
+                or any(not p or p.startswith(".") for p in parts) or (write and not allow_jobs and parts[0] == "jobs")):
             raise ValueError("非法或只读的知识库路径")
         path = self.wiki_dir
         for part in parts:
@@ -426,3 +426,187 @@ def ai_readable(field):
 
 def ai_writable(field):
     return ai_readable(field) and field.get("editable", False) and field.get("ai_access", "write") == "write"
+
+
+def extract_wiki_sources(tool_trace: Any = None, trajectory: Any = None) -> list[str]:
+    """从工具轨迹提取曾引用的 wiki 文档相对路径。"""
+    import json as _json
+
+    found: list[str] = []
+
+    def _add(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        p = raw.strip().removeprefix("wiki/")
+        if p and p not in found:
+            found.append(p)
+
+    def _parse_maybe_json(val: Any) -> Any:
+        if not isinstance(val, str):
+            return val
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            return _json.loads(s)
+        except Exception:
+            return val
+
+    def _inspect_result(name: str, args: Any, res: Any) -> None:
+        if name not in ("read_wiki", "search_wiki"):
+            return
+        if name == "read_wiki" and isinstance(args, dict):
+            _add(args.get("path"))
+        parsed = _parse_maybe_json(res)
+        if isinstance(parsed, str):
+            for m in re.finditer(r'"path"\s*:\s*"([^"]+)"', parsed):
+                _add(m.group(1))
+            return
+        inner = parsed.get("result") if isinstance(parsed, dict) and "result" in parsed else parsed
+        if name == "read_wiki":
+            if isinstance(inner, dict):
+                _add(inner.get("path"))
+            elif isinstance(parsed, dict):
+                _add(parsed.get("path"))
+        elif name == "search_wiki":
+            items = inner if isinstance(inner, list) else None
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        _add(item.get("path"))
+
+    if isinstance(tool_trace, list):
+        for ev in tool_trace:
+            if isinstance(ev, dict):
+                if isinstance(ev.get("wiki_sources"), list):
+                    for s in ev["wiki_sources"]:
+                        _add(s)
+                _inspect_result(str(ev.get("name") or ""), ev.get("arguments"), ev.get("result"))
+    if isinstance(trajectory, list):
+        for msg in trajectory:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+                for tc in msg["tool_calls"]:
+                    fn = (tc or {}).get("function") or {}
+                    if fn.get("name") == "read_wiki":
+                        try:
+                            args = _json.loads(fn.get("arguments") or "{}")
+                        except Exception:
+                            args = {}
+                        _inspect_result("read_wiki", args, None)
+            elif msg.get("role") == "tool" and msg.get("name") in ("search_wiki", "read_wiki"):
+                _inspect_result(str(msg.get("name")), None, msg.get("content"))
+    return found
+
+
+def private_wiki_docs(ws: Workspace) -> list[Doc]:
+    """返回当前工作区所有标记为仅内部（agent_access: false）的文档。"""
+    return [d for d in ws.wiki_docs(actor="human") if d.meta.get("agent_access") is False]
+
+
+def _private_doc_phrases(doc: Doc) -> list[str]:
+    phrases: list[str] = []
+
+    def _keep(s: str) -> None:
+        text = s.strip()
+        if len(text) >= 4 and text not in phrases:
+            phrases.append(text)
+
+    title = str(doc.meta.get("title") or "").strip()
+    if title:
+        _keep(title)
+    body = (doc.body or "").strip()
+    if body:
+        if len(body) < 12:
+            if body not in phrases:
+                phrases.append(body)
+        for line in body.splitlines():
+            clean = re.sub(r"^(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+)", "", line).strip()
+            _keep(clean)
+            for seg in re.split(r"[。！？!?；;：:,，]", clean):
+                _keep(seg)
+    return phrases
+
+
+def _has_unverifiable_wiki_trace(tool_trace: Any, trajectory: Any = None) -> bool:
+    import json as _json
+
+    if isinstance(tool_trace, list):
+        for ev in tool_trace:
+            if not isinstance(ev, dict):
+                continue
+            name = str(ev.get("name") or "")
+            if name not in ("search_wiki", "read_wiki"):
+                continue
+            if ev.get("ok") is False:
+                continue
+            if isinstance(ev.get("wiki_sources"), list):
+                continue
+            if name == "read_wiki":
+                args = ev.get("arguments")
+                res = ev.get("result")
+                has_path = (isinstance(args, dict) and bool(args.get("path"))) or (isinstance(res, dict) and bool(res.get("path")))
+                if not has_path:
+                    return True
+            elif name == "search_wiki":
+                res = ev.get("result")
+                if res is None:
+                    return True
+                if isinstance(res, str):
+                    if res.endswith("…") or "已截断" in res:
+                        return True
+                    try:
+                        parsed = _json.loads(res)
+                    except Exception:
+                        return True
+                    res = parsed.get("result") if isinstance(parsed, dict) and "result" in parsed else parsed
+                if isinstance(res, list) and any(not isinstance(item, dict) or not item.get("path") for item in res):
+                    return True
+                if not isinstance(res, list):
+                    return True
+    if isinstance(trajectory, list):
+        for msg in trajectory:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "tool" and msg.get("name") in ("search_wiki", "read_wiki"):
+                content = msg.get("content")
+                if isinstance(content, str) and (content.endswith("…") or "已截断" in content):
+                    return True
+    return False
+
+
+def text_references_private_wiki(
+    ws: Workspace,
+    payload_text: str,
+    private_docs: list[Doc] | None = None,
+    *,
+    wiki_sources: Any = None,
+    tool_trace: Any = None,
+    trajectory: Any = None,
+) -> bool:
+    """判断草稿/标注材料是否引用了已设为仅内部的文档（按来源路径、正文片段或无法核验的历史检索轨迹）。"""
+    docs = private_wiki_docs(ws) if private_docs is None else private_docs
+    if not docs:
+        return False
+    wiki_root = ws.wiki_dir.resolve()
+    private_paths = {d.path.resolve().relative_to(wiki_root).as_posix() for d in docs}
+    sources = {str(s).strip().removeprefix("wiki/") for s in (wiki_sources or ()) if str(s).strip()}
+    if sources & private_paths:
+        return True
+    for src in extract_wiki_sources(tool_trace, trajectory):
+        if src in private_paths:
+            return True
+    if wiki_sources is None and _has_unverifiable_wiki_trace(tool_trace, trajectory):
+        return True
+    blob = str(payload_text or "")
+    if not blob:
+        return False
+    for p in private_paths:
+        if p in blob:
+            return True
+    for d in docs:
+        for phrase in _private_doc_phrases(d):
+            if phrase in blob:
+                return True
+    return False

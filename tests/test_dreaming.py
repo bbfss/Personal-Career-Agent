@@ -1265,11 +1265,59 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
 def test_dream_ignores_old_tool_results_for_private_document(client):
     s = client.state
     path = s.ws.wiki_dir / "internal.md"
-    path.write_text("---\nagent_access: false\n---\n内部专用值")
+    path.write_text("---\nagent_access: false\n---\n内部专用值：全额返现八千元")
     _seed_annotation(
         s.store, s.ws, contact_id="private-source", comment="请修正口径",
         tool_trace=[dict(name="search_wiki", result=[dict(path="internal.md", snippet="内部专用值")])],
     )
+    # 仅有正文引用、无路径的旧标注同样不得进入归因模型
+    _seed_annotation(
+        s.store, s.ws, contact_id="private-body-only", comment="内部专用值：全额返现八千元",
+        tool_trace=[],
+    )
     run = dreaming.run_dream(s.store, s.ws, "xiaoqi", llm_fn=lambda _: pytest.fail("内部文档进入归因模型"))
     assert run["counts"]["proposals"] == 0
-    assert run["counts"]["unattributable"] == 1
+    assert run["counts"]["unattributable"] == 2
+
+
+def test_revert_legacy_accepted_job_wiki_proposal(client):
+    from core.workspace_files import sha
+
+    s = client.state
+    job_path = s.ws.jobs_dir / "hz-xh-001.md"
+    original = job_path.read_text(encoding="utf-8")
+    before_text = "底薪 + 计件"
+    after_text = "底薪 + 阶梯计件"
+    assert before_text in original
+    modified = original.replace(before_text, after_text, 1)
+    job_path.write_text(modified, encoding="utf-8")
+
+    run = s.store.create_dream_run("xiaoqi", "v0")
+    prop = s.store.create_dream_proposal(
+        {
+            "run_id": run["id"],
+            "persona_id": "xiaoqi",
+            "persona_version": "v0",
+            "category": "feedback",
+            "target": "wiki_fact",
+            "target_ref": "wiki/jobs/hz-xh-001.md",
+            "title": "旧版岗位修订",
+            "rationale": "测试撤回旧岗位提案",
+            "signature": "legacy-job-wiki-revert-sig",
+            "applied_patch": {
+                "wiki_path": "jobs/hz-xh-001.md",
+                "before_text": before_text,
+                "after_text": after_text,
+                "after_sha": sha(modified),
+            },
+            "status": "accepted",
+            "applied_ref": "jobs/hz-xh-001.md",
+            "created_at": 1,
+        }
+    )
+    reverted = dreaming.revert_proposal(s.store, s.ws, prop["id"], note="回滚旧修订")
+    assert reverted["status"] == "reverted"
+    assert job_path.read_text(encoding="utf-8") == original
+    # 新的写入提案仍禁止修改岗位文档
+    with pytest.raises(dreaming.DreamValidationError):
+        dreaming._safe_wiki_path(s.ws, "jobs/hz-xh-001.md")

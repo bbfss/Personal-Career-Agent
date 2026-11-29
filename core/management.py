@@ -425,9 +425,24 @@ def delete_field(name: str, rev: str, request: Request, confirm_name: str = ""):
         if usage(s, f)["filled"] and confirm_name != f["label"]:
             raise Problem("确认标签不匹配", "CONFIRM_NAME_MISMATCH")
         writes = []
+        label_tokens = tuple(f"：{tok}：" for tok in dict.fromkeys((f["label"], name)) if tok)
         for doc in s.ws.clients():
+            changed = False
             if name in doc.meta:
                 del doc.meta[name]
+                changed = True
+            if "## 变更记录" in doc.body:
+                head, sep, tail = doc.body.partition("## 变更记录")
+                kept_lines = [
+                    line for line in tail.splitlines()
+                    if not any(tok in line for tok in label_tokens)
+                ]
+                new_tail = "\n".join(kept_lines)
+                new_body = (head + sep + new_tail + ("\n" if tail.endswith("\n") else "")) if any(l.strip() for l in kept_lines) else head.rstrip() + "\n"
+                if new_body != doc.body:
+                    doc.body = new_body
+                    changed = True
+            if changed:
                 writes.append((doc.path, dump_doc(doc)))
         return save_schema(s, [field for field in fields if field is not f], writes)
 

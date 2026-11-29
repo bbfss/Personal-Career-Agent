@@ -374,6 +374,21 @@ def web_dist(ws: Workspace) -> Path | None:
     return None
 
 
+def _default_db_path(ws: Workspace) -> str | Path:
+    """解析默认 SQLite 路径：新工作区按目录隔离，存量仅设 PCA_WORKSPACE 的旧部署保留既有 data/console.db。"""
+    if os.environ.get("PCA_DB"):
+        return os.environ["PCA_DB"]
+    if not os.getenv("PCA_WORKSPACE"):
+        return "data/console.db"
+    isolated = ws.root / ".data/console.db"
+    if isolated.exists():
+        return isolated
+    legacy_db = Path("data/console.db")
+    if ws.preset == "rider" and os.getenv("PCA_DEMO_PRESET") != "rider" and legacy_db.exists():
+        return "data/console.db"
+    return isolated
+
+
 def create_app() -> FastAPI:
     S = SimpleNamespace(
         ws=None,
@@ -396,7 +411,7 @@ def create_app() -> FastAPI:
         if any(device_dir.is_relative_to(p) for p in [S.ws.files_dir.resolve(), *web_roots(S.ws)]):
             raise ValueError("PCA_DEVICE_DIR 不能放在可下载文件或前端静态目录里")
         S.access = DeviceAccess(device_dir)
-        db = os.environ.get("PCA_DB") or (S.ws.root / ".data/console.db" if os.getenv("PCA_WORKSPACE") else "data/console.db")
+        db = _default_db_path(S.ws)
         S.store = Store(db)
         S.config = {
             "bubble_delay": _env_float("PCA_BUBBLE_DELAY", 0.8),
@@ -505,7 +520,10 @@ def create_app() -> FastAPI:
             return JSONResponse(access_error(request, exc.detail, exc.status_code), status_code=exc.status_code,
                                 headers={**(exc.headers or {}), "Cache-Control": "no-store"})
         response = await call_next(request)
-        if request.url.path.startswith("/api/auth/") or response.status_code in {401, 403}:
+        if (
+            request.url.path.startswith(("/api/auth/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
+            or response.status_code in {401, 403}
+        ):
             response.headers["Cache-Control"] = "no-store"
         return response
 

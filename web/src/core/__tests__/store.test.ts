@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  countConvs, defaultScope, filterValues, followDevice, getConn, getConnections, getConvState, getHostConn, intersectFields, matchesFilters,
-  resetScope, retryDevice, scopeFields, scopeTitle, setDeviceEnabled, setScope, stageField, stageOrder, toggleFilter, totalUnread, UNFILLED,
+  countConvs, createTargetState, defaultScope, filterValues, followDevice, getConn, getConnections, getConvState, getHostConn, intersectFields, matchesFilters,
+  resetScope, retryDevice, rowFieldCompatible, scopeFields, scopeTitle, setDeviceEnabled, setScope, stageField, stageOrder, toggleFilter, totalUnread, UNFILLED,
   type FieldSpec, type ScopeCandidate,
 } from "../index";
 import { ALL_CAPS, createHarness, field, reply, schemaOf, workspaceOf } from "./harness";
@@ -136,15 +136,42 @@ describe("fields shared by a scope", () => {
     expect(intersectFields([[level(["甲", "乙"], "ok")], [level(["甲", "丙"], "warn")]])[0])
       .toMatchObject({ options: ["甲", "乙", "丙"], option_tones: { 甲: "ok" } });
   });
-  it("only counts devices whose fields have loaded", async () => {
-    device("local", "甲", [stage(["新"]), field("a")]);
-    const b = device("b", "甲", [stage(["旧"]), field("a")]);
+  it("waits until all devices in all-scope load schema and verifies per-row field compatibility", async () => {
+    device("local", "甲", [stage(["新"]), field("a"), field("budget", { type: "enum", options: ["高"] })]);
+    const b = device("b", "甲", [stage(["旧"]), field("a"), field("budget", { type: "number" })]);
     b.routes["GET /api/client-schema"] = () => reply({ detail: "读取失败" }, 500);
     await h.boot();
-    expect(scopeFields(getConnections()).map((f) => f.name)).toEqual(["stage", "a"]);
-    b.routes["GET /api/client-schema"] = () => reply(schemaOf("s", [stage(["旧"]), field("a")]));
+    // 设备 b 尚未拿到 schema 时，不在「全部」范围套用设备 local 的列定义
+    expect(scopeFields(getConnections())).toEqual([]);
+    expect(rowFieldCompatible(getConnections(), "local", field("a"))).toBe(true);
+    expect(rowFieldCompatible(getConnections(), "b", field("a"))).toBe(false);
+    b.routes["GET /api/client-schema"] = () => reply(schemaOf("s", [stage(["旧"]), field("a"), field("budget", { type: "number" })]));
     await getConn("b")!.workspace.loadSchema();
     expect(scopeFields(getConnections()).map((f) => f.name)).toEqual(["a"]);
+    expect(rowFieldCompatible(getConnections(), "b", field("budget", { type: "enum" }))).toBe(false);
+    expect(rowFieldCompatible(getConnections(), "b", field("budget", { type: "number" }))).toBe(true);
+  });
+  it("locks customer creation to the active single company and never falls back to another company", async () => {
+    device("local", "A公司", [field("a")]);
+    const b = device("b", "B公司", [field("a")]);
+    b.routes["GET /api/client-schema"] = () => reply(schemaOf("sb", [field("a")]));
+    await h.boot();
+    const aConn = getConn("local")!;
+    const bConn = getConn("b")!;
+    // 模拟 A 为只读、B 为可写
+    Object.defineProperty(aConn, "canOperate", { value: false, configurable: true });
+    Object.defineProperty(bConn, "canOperate", { value: true, configurable: true });
+    const scopedA = createTargetState(getConnections(), "local", "b");
+    expect(scopedA.locked).toBe(true);
+    expect(scopedA.canCreate).toBe(false);
+    expect(scopedA.defaultDevice).toBe("local");
+    expect(scopedA.usable).toEqual([]);
+    // 「全部」范围且仅 B 可写时，必须显式展示写入目标
+    const scopedAll = createTargetState(getConnections(), "all", "local");
+    expect(scopedAll.locked).toBe(false);
+    expect(scopedAll.canCreate).toBe(true);
+    expect(scopedAll.showTarget).toBe(true);
+    expect(scopedAll.defaultDevice).toBe("b");
   });
   it("lists configured stages first and keeps leftover values", () => {
     expect(stageOrder(stage(["新", "成交"]), ["旧阶段", "成交", "", "旧阶段"])).toEqual(["新", "成交", "旧阶段"]);
