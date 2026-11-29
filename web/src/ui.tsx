@@ -15,7 +15,7 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { autoUpdate, computePosition, flip, offset, shift, size, type Placement } from "@floating-ui/dom";
+import { autoUpdate, computePosition, flip, hide, offset, shift, size, type Placement } from "@floating-ui/dom";
 import { Check, ChevronDown, Laptop, Loader2, Monitor, Network, Server, X } from "lucide-react";
 import {
   channelLabel,
@@ -483,6 +483,11 @@ export function resolveSelectOption(options: readonly SelectOption[], value: str
   return options.find((o) => o.value === value);
 }
 
+/** 仅当值存在于有效选项中时向原生表单代理透传，防止必填下拉对已移除旧值误通过 checkValidity */
+export function resolveSelectFormValue(options: readonly SelectOption[], value: string): string {
+  return resolveSelectOption(options, value) !== undefined ? value : "";
+}
+
 /** 按原有顺序归组，连续同组归入同一区块，保持全局索引不变 */
 export function groupSelectOptions(options: readonly SelectOption[]): SelectGroupBucket[] {
   const groups: SelectGroupBucket[] = [];
@@ -538,18 +543,36 @@ export function findTypeaheadIndex(
   return -1;
 }
 
-/** Portal 浮层定位：用 @floating-ui/dom 自动贴合触发器、翻转防遮挡与限高滚动 */
+/** Portal 浮层定位：用 @floating-ui/dom 自动贴合触发器、翻转防遮挡、滚出视口自动关闭与限高滚动 */
 function useFloatingPanel(
   open: boolean,
   triggerRef: RefObject<HTMLElement | null>,
   menuRef: RefObject<HTMLDivElement | null>,
-  { placement = "bottom-start", matchWidth = true, offsetPx = 4 }: { placement?: Placement; matchWidth?: boolean; offsetPx?: number } = {},
+  {
+    placement = "bottom-start",
+    matchWidth = true,
+    offsetPx = 4,
+    onPositioned,
+    onHide,
+  }: {
+    placement?: Placement;
+    matchWidth?: boolean;
+    offsetPx?: number;
+    onPositioned?: () => void;
+    onHide?: () => void;
+  } = {},
 ) {
+  const onPositionedRef = useRef(onPositioned);
+  const onHideRef = useRef(onHide);
+  onPositionedRef.current = onPositioned;
+  onHideRef.current = onHide;
+
   useLayoutEffect(() => {
     const trigger = triggerRef.current;
     const menu = menuRef.current;
     if (!open || !trigger || !menu) return;
     let cancelled = false;
+    let didNotifyPositioned = false;
     menu.style.visibility = "hidden";
     const update = () => {
       void computePosition(trigger, menu, {
@@ -568,12 +591,22 @@ function useFloatingPanel(
               });
             },
           }),
+          hide(),
         ],
-      }).then(({ x, y }) => {
+      }).then(({ x, y, middlewareData }) => {
         if (cancelled) return;
+        if (middlewareData.hide?.referenceHidden) {
+          menu.style.visibility = "hidden";
+          onHideRef.current?.();
+          return;
+        }
         menu.style.left = `${Math.round(x)}px`;
         menu.style.top = `${Math.round(y)}px`;
         menu.style.visibility = "visible";
+        if (!didNotifyPositioned) {
+          didNotifyPositioned = true;
+          onPositionedRef.current?.();
+        }
       });
     };
     const stop = autoUpdate(trigger, menu, update);
@@ -582,6 +615,34 @@ function useFloatingPanel(
       stop();
     };
   }, [open, triggerRef, menuRef, placement, matchWidth, offsetPx]);
+}
+
+/** 监听自身 disabled 与祖先 <fieldset disabled> 的动态切换，触发器不可用时立即关闭浮层 */
+function useCloseWhenTriggerDisabled(
+  open: boolean,
+  disabled: boolean | undefined,
+  triggerRef: RefObject<HTMLElement | null>,
+  onDisabled: () => void,
+) {
+  const onDisabledRef = useRef(onDisabled);
+  onDisabledRef.current = onDisabled;
+  useEffect(() => {
+    if (!open) return;
+    const trigger = triggerRef.current;
+    const check = () => {
+      if (disabled || trigger?.matches(":disabled")) onDisabledRef.current();
+    };
+    check();
+    if (!trigger || typeof MutationObserver === "undefined") return;
+    const fieldsets: HTMLFieldSetElement[] = [];
+    for (let el = trigger.parentElement; el; el = el.parentElement) {
+      if (el instanceof HTMLFieldSetElement) fieldsets.push(el);
+    }
+    if (!fieldsets.length) return;
+    const observer = new MutationObserver(check);
+    for (const fs of fieldsets) observer.observe(fs, { attributes: true, attributeFilter: ["disabled"] });
+    return () => observer.disconnect();
+  }, [open, disabled, triggerRef]);
 }
 
 export interface SelectProps {
@@ -641,16 +702,30 @@ export function Select({
 
   const selectedOption = useMemo(() => resolveSelectOption(options, value), [options, value]);
   const groups = useMemo(() => groupSelectOptions(options), [options]);
+  const isTriggerDisabled = () => !!disabled || !!triggerRef.current?.matches(":disabled");
 
-  useFloatingPanel(open, triggerRef, menuRef, { placement, matchWidth });
+  const scrollActiveIntoView = (idx: number) => {
+    if (idx < 0) return;
+    menuRef.current?.querySelector<HTMLElement>(`[data-opt-idx="${idx}"]`)?.scrollIntoView({ block: "nearest" });
+  };
+
+  useFloatingPanel(open, triggerRef, menuRef, {
+    placement,
+    matchWidth,
+    onPositioned: () => {
+      if (scrollToActiveRef.current) {
+        scrollToActiveRef.current = false;
+        scrollActiveIntoView(activeIndex);
+      }
+    },
+    onHide: () => setOpen(false),
+  });
 
   useEffect(() => () => {
     if (typeaheadRef.current.timer) clearTimeout(typeaheadRef.current.timer);
   }, []);
 
-  useEffect(() => {
-    if (open && (disabled || triggerRef.current?.matches(":disabled"))) setOpen(false);
-  }, [open, disabled]);
+  useCloseWhenTriggerDisabled(open, disabled, triggerRef, () => setOpen(false));
 
   useEffect(() => {
     if (!open) return;
@@ -662,8 +737,9 @@ export function Select({
 
   useEffect(() => {
     if (!open || activeIndex < 0 || !scrollToActiveRef.current) return;
+    if (menuRef.current?.style.visibility === "hidden") return;
     scrollToActiveRef.current = false;
-    menuRef.current?.querySelector<HTMLElement>(`[data-opt-idx="${activeIndex}"]`)?.scrollIntoView({ block: "nearest" });
+    scrollActiveIntoView(activeIndex);
   }, [open, activeIndex]);
 
   useEffect(() => {
@@ -677,22 +753,30 @@ export function Select({
       setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.isComposing || event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
       triggerRef.current?.focus({ preventScroll: true });
     };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
     };
   }, [open]);
 
   const openMenu = (fallback: "first" | "last" = "first") => {
-    if (disabled || triggerRef.current?.matches(":disabled")) return;
+    if (isTriggerDisabled()) return;
     triggerRef.current?.focus({ preventScroll: true });
     const sel = options.findIndex((o) => o.value === value && !o.disabled);
     scrollToActiveRef.current = true;
@@ -701,6 +785,10 @@ export function Select({
   };
 
   const commit = (idx: number) => {
+    if (isTriggerDisabled()) {
+      setOpen(false);
+      return;
+    }
     const opt = options[idx];
     if (!opt || opt.disabled) return;
     setOpen(false);
@@ -725,7 +813,7 @@ export function Select({
   };
 
   const onTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (disabled || event.nativeEvent.isComposing) return;
+    if (isTriggerDisabled() || event.nativeEvent.isComposing) return;
     if (!open) {
       if (event.key === "Enter" || event.key === " " || event.key === "ArrowDown") {
         event.preventDefault();
@@ -794,7 +882,9 @@ export function Select({
         : "";
 
   const activeOptionId = open && activeIndex >= 0 ? `${baseId}-opt-${activeIndex}` : undefined;
-  const displayLabel = selectedOption?.label ?? placeholder ?? "";
+  const staleUnlisted = !selectedOption && value !== "";
+  const formValue = resolveSelectFormValue(options, value);
+  const displayLabel = selectedOption?.label ?? (staleUnlisted ? `${value}（已失效）` : placeholder ?? "");
   const isMutedDisplay = !selectedOption || !!selectedOption.muted;
 
   return (
@@ -808,7 +898,7 @@ export function Select({
         aria-controls={open ? listboxId : undefined}
         aria-activedescendant={activeOptionId}
         aria-label={ariaLabel}
-        aria-invalid={invalid || undefined}
+        aria-invalid={invalid || staleUnlisted || undefined}
         aria-required={required || undefined}
         data-autofocus={autoFocus || undefined}
         disabled={disabled}
@@ -820,7 +910,7 @@ export function Select({
         {children !== undefined ? (
           variant === "custom" ? children : <span className="flex min-w-0 flex-1 items-center">{children}</span>
         ) : (
-          <span className={cx("min-w-0 flex-1 truncate", isMutedDisplay && "text-faint")}>{displayLabel}</span>
+          <span className={cx("min-w-0 flex-1 truncate", staleUnlisted ? "text-warn" : isMutedDisplay && "text-faint")}>{displayLabel}</span>
         )}
         {chevron !== false && (
           <ChevronDown
@@ -840,13 +930,13 @@ export function Select({
           name={name}
           required
           disabled={disabled}
-          value={value}
+          value={formValue}
           onChange={() => {}}
           onFocus={() => triggerRef.current?.focus()}
           className="pointer-events-none absolute inset-x-0 bottom-0 h-px w-full opacity-0"
         />
       ) : name ? (
-        <input type="hidden" name={name} value={value} disabled={disabled} />
+        <input type="hidden" name={name} value={formValue} disabled={disabled} />
       ) : null}
       {open && typeof document !== "undefined" && createPortal(
         <div
@@ -916,37 +1006,59 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
 }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(value);
+  const openRef = useRef(open);
   const draftRef = useRef(draft);
   const valueRef = useRef(value);
   const onChangeRef = useRef(onChange);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  openRef.current = open;
   draftRef.current = draft;
   valueRef.current = value;
   onChangeRef.current = onChange;
 
-  const toggle = (o: string) => setDraft((d) => (d.includes(o) ? d.filter((x) => x !== o) : [...d, o]));
+  const isTriggerDisabled = () => !!disabled || !!triggerRef.current?.matches(":disabled");
+  const toggle = (o: string) => {
+    if (isTriggerDisabled()) {
+      openRef.current = false;
+      setOpen(false);
+      return;
+    }
+    setDraft((d) => (d.includes(o) ? d.filter((x) => x !== o) : [...d, o]));
+  };
   const close = () => {
+    if (!openRef.current) return;
+    openRef.current = false;
     setOpen(false);
-    if (JSON.stringify(draftRef.current) !== JSON.stringify(valueRef.current)) onChangeRef.current(draftRef.current);
+    if (!isTriggerDisabled() && JSON.stringify(draftRef.current) !== JSON.stringify(valueRef.current)) {
+      onChangeRef.current(draftRef.current);
+    }
   };
   const closeRef = useRef(close);
   closeRef.current = close;
 
-  useFloatingPanel(open, triggerRef, menuRef, { placement: "bottom-start", matchWidth: true });
+  const focusMenu = () => {
+    const panel = menuRef.current;
+    if (!panel) return;
+    const items = [...panel.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]:not(:disabled)')];
+    if (pointerIntent) panel.focus({ preventScroll: true });
+    else (items[0] ?? panel).focus({ preventScroll: true });
+  };
 
-  useEffect(() => {
-    if (open && (disabled || triggerRef.current?.matches(":disabled"))) setOpen(false);
-  }, [open, disabled]);
+  useFloatingPanel(open, triggerRef, menuRef, {
+    placement: "bottom-start",
+    matchWidth: true,
+    onPositioned: focusMenu,
+    onHide: () => closeRef.current(),
+  });
+
+  useCloseWhenTriggerDisabled(open, disabled, triggerRef, () => {
+    openRef.current = false;
+    setOpen(false);
+  });
 
   useEffect(() => {
     if (!open) return;
-    const panel = menuRef.current;
-    if (panel) {
-      const items = () => [...panel.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]:not(:disabled)')];
-      if (pointerIntent) panel.focus({ preventScroll: true });
-      else items()[0]?.focus({ preventScroll: true });
-    }
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
@@ -956,6 +1068,7 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
       closeRef.current();
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
@@ -964,15 +1077,18 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
         return;
       }
       const p = menuRef.current;
-      if (!p || !p.contains(document.activeElement)) return;
-      if (event.key === "Tab") {
-        triggerRef.current?.focus({ preventScroll: true });
+      const active = document.activeElement;
+      const inMenu = !!p && p.contains(active);
+      const onTrigger = active === triggerRef.current;
+      if (event.key === "Tab" && (inMenu || onTrigger)) {
+        if (inMenu) triggerRef.current?.focus({ preventScroll: true });
         closeRef.current();
         return;
       }
+      if (!p || (!inMenu && !onTrigger)) return;
       const items = [...p.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]:not(:disabled)')];
       if (!items.length) return;
-      const cur = items.indexOf(document.activeElement as HTMLElement);
+      const cur = inMenu ? items.indexOf(active as HTMLElement) : -1;
       const last = items.length - 1;
       const next = {
         ArrowDown: cur === last ? 0 : cur + 1,
@@ -984,11 +1100,19 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
       event.preventDefault();
       items[next]?.focus();
     };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      closeRef.current();
+    };
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn, true);
     };
   }, [open]);
 
@@ -997,7 +1121,11 @@ export function MultiSelect({ value, options, onChange, label, disabled, classNa
     <button ref={triggerRef} type="button" disabled={disabled} aria-haspopup="menu" aria-expanded={open}
       aria-label={`${label}：${value.join("、") || "未填写"}`}
       className={className ?? "select-input"}
-      onClick={() => { if (open) close(); else { setDraft(value); setOpen(true); } }}>
+      onClick={() => {
+        if (isTriggerDisabled()) return;
+        if (open) close();
+        else { setDraft(value); openRef.current = true; setOpen(true); }
+      }}>
       <span className="min-w-0 flex-1">{children ?? <span className={cx("block truncate", !value.length && "text-faint")}>{value.join("、") || "未填写"}</span>}</span>
       <ChevronDown className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-transform duration-150", open && "rotate-180 text-muted")} aria-hidden />
     </button>

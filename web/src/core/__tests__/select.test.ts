@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findTypeaheadIndex, groupSelectOptions, resolveSelectOption, stepSelectIndex, type SelectOption } from "../../ui";
+import { findTypeaheadIndex, groupSelectOptions, resolveSelectFormValue, resolveSelectOption, stepSelectIndex, type SelectOption } from "../../ui";
 
 const sources = import.meta.glob("../../**/*.{ts,tsx}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
 const srcFiles = Object.entries(sources)
@@ -17,6 +17,16 @@ describe("Select helpers", () => {
     expect(resolveSelectOption(sample, "")?.label).toBe("未填写");
     expect(resolveSelectOption(sample, "true")?.label).toBe("是");
     expect(resolveSelectOption(sample, "missing")).toBeUndefined();
+  });
+
+  it("drops unlisted stale values from native form proxy value", () => {
+    const reqOptions: SelectOption[] = [
+      { value: "", label: "请选择", muted: true },
+      { value: "v1", label: "选项一" },
+    ];
+    expect(resolveSelectFormValue(reqOptions, "v1")).toBe("v1");
+    expect(resolveSelectFormValue(reqOptions, "")).toBe("");
+    expect(resolveSelectFormValue(reqOptions, "removed_option")).toBe("");
   });
 
   it("groups consecutive options while preserving global indices", () => {
@@ -86,7 +96,7 @@ describe("custom Select adoption guard", () => {
     expect(hits).toEqual([]);
   });
 
-  it("renders Select with Portal + Floating UI + combobox/listbox ARIA roles", () => {
+  it("renders Select with Portal + Floating UI + combobox/listbox ARIA roles and guards", () => {
     const ui = srcFiles.find(([p]) => p === "ui.tsx")?.[1] ?? "";
     expect(ui).toContain("export function Select(");
     expect(ui).toContain('role="combobox"');
@@ -94,8 +104,15 @@ describe("custom Select adoption guard", () => {
     expect(ui).toContain('role="option"');
     expect(ui).toContain("createPortal");
     expect(ui).toContain("computePosition");
+    expect(ui).toContain("hide()");
+    expect(ui).toContain("useCloseWhenTriggerDisabled");
+    expect(ui).toContain("MutationObserver");
+    expect(ui).toContain("onPositioned: focusMenu");
+    expect(ui).toContain("event.isComposing");
     const profile = srcFiles.find(([p]) => p === "pages/Profile.tsx")?.[1] ?? "";
     expect(profile).toContain("<Select");
     expect(profile).not.toContain("<select");
+    expect(profile).toContain("FIELD_EDITOR_SELECTOR");
+    expect(profile).not.toContain('querySelector<HTMLElement>("input, textarea, button:not([disabled])")');
   });
 });

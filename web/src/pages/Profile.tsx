@@ -18,6 +18,9 @@ export function convStatus(status: ConvStatus, openHandoff: boolean): { label: s
   return openHandoff ? { label: "待人工", tone: "danger" } : { label: STATUS[status], tone: STATUS_TONE[status] };
 }
 const APPOINTMENT_FIELDS = new Set(["interview_at", "interview_location"]);
+// 字段主编辑入口：只匹配输入框、下拉、日期触发器，绝不误选标签移除按钮或字段清除按钮
+const FIELD_EDITOR_SELECTOR =
+  '[data-field-editor]:not([disabled]), input:not([disabled]):not([type=hidden]):not([tabindex="-1"]), textarea:not([disabled]), [role="combobox"]:not([disabled]), [aria-haspopup="menu"]:not([disabled])';
 
 export type Tone = OptionTone;
 const TONE: Record<Tone, string> = {
@@ -128,10 +131,10 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
     if (!target) return;
     target.open = true;
     target.scrollIntoView({ block: "nearest" });
-    if (focus) target.querySelector<HTMLElement>("input, textarea, button:not([disabled])")?.focus({ preventScroll: true });
+    if (focus) target.querySelector<HTMLElement>(FIELD_EDITOR_SELECTOR)?.focus({ preventScroll: true });
   };
   const editFields = () => {
-    const target = keyList.current?.querySelector<HTMLElement>("input, textarea, button:not([disabled])");
+    const target = keyList.current?.querySelector<HTMLElement>(FIELD_EDITOR_SELECTOR);
     if (!target) return show(fields.current, true);
     target.scrollIntoView({ block: "nearest" });
     target.focus({ preventScroll: true });
@@ -605,7 +608,7 @@ function DateEditor({
 
   if (!editing)
     return (
-      <button type="button" className={cx(CELL, CELL_HOVER, "gap-1.5 text-left", !server && "text-faint", invalid && "ring-1 ring-danger")}
+      <button type="button" data-field-editor className={cx(CELL, CELL_HOVER, "gap-1.5 text-left", !server && "text-faint", invalid && "ring-1 ring-danger")}
         aria-label={`${spec.label}：${server ? formatDate(server) : "未设置"}`} onClick={() => setEditing(true)}>
         <Calendar className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
         <span className="truncate">{server ? formatDate(server) : "设置日期"}</span>
