@@ -135,24 +135,27 @@ export function useDeviceResources<T>(conns: readonly DeviceConn[], spec: Resour
   return { sources, reload: store.reload, update: store.update };
 }
 
-/** 资料页有效范围：自动范围落到离线单设备（如曾缓存过会话或工作区）时优先采用在线设备，保留用户手动选择的范围 */
-export function effectiveResourceScope(connections: readonly DeviceConn[], scope: Scope, scopeManual: boolean): Scope {
-  if (scopeManual || scope === "all") return scope;
+/** 资料页有效设备列表：自动范围落到离线单设备（如曾缓存过会话或工作区）时，只回退到参与判定的在线设备，不把离线的异公司设备混入；手动或原本的「全部」保持不变 */
+export function resourceScopeConns(connections: readonly DeviceConn[], scope: Scope, scopeManual: boolean): DeviceConn[] {
   const enabled = connections.filter((c) => c.enabled);
+  if (scopeManual || scope === "all") return enabled.filter((c) => scope === "all" || c.key === scope);
   const current = enabled.find((c) => c.key === scope);
-  if (current?.status.phase === "online") return scope;
+  if (current?.status.phase === "online") return [current];
   const online = enabled.filter((c) => c.status.phase === "online");
-  if (!online.length) return scope;
+  if (!online.length) return current ? [current] : [];
   if (online.length > 1) {
     const first = companyName(online[0]);
-    if (first && online.every((c) => companyName(c) === first)) return "all";
+    if (first && online.every((c) => companyName(c) === first)) return online;
   }
-  return online[0].key;
+  return [online[0]];
 }
 
-export function resourceScopeConns(connections: readonly DeviceConn[], scope: Scope, scopeManual: boolean): DeviceConn[] {
-  const effective = effectiveResourceScope(connections, scope, scopeManual);
-  return connections.filter((c) => c.enabled && (effective === "all" || c.key === effective));
+/** 资料页有效范围：与 resourceScopeConns 一致，用于计算列表新建入口状态 */
+export function effectiveResourceScope(connections: readonly DeviceConn[], scope: Scope, scopeManual: boolean): Scope {
+  if (scopeManual || scope === "all") return scope;
+  const conns = resourceScopeConns(connections, scope, scopeManual);
+  if (conns.length > 1) return "all";
+  return conns[0]?.key ?? scope;
 }
 
 export function useResourceScope(): Scope {

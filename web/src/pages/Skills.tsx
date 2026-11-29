@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, ExternalLink, Network, Plus, Search, Sparkles, X } from "lucide-react";
 import {
-  createTargetState, DeviceContext, makeRef, mergeSources, refKey, resolveListSelection, routeWriteScope, useClient, useConnections, useDeviceConn, useDeviceKey,
+  createTargetState, DeviceContext, makeRef, mergeSources, refKey, resolveListSelection, routeWriteScope, useClient, useConvStore, useDeviceConn, useDeviceKey,
   useDeviceResources, useResourceScope, useScopedConns, useWriteTarget,
   type DeviceConn, type HeldSelection, type Plugin, type ResourceSpec, type Skill, type SkillSummary, type Sourced, type WriteTarget,
 } from "../core";
@@ -48,8 +48,8 @@ function useScope() {
 export default function Skills({ routeId }: { routeId?: string }) {
   const routeDevice = useDeviceKey();
   const scope = useResourceScope();
-  const create = createTargetState(useConnections(), scope, routeDevice);
   const conns = useScopedConns();
+  const create = createTargetState(conns, scope, routeDevice);
   const { sources, reload } = useDeviceResources(conns, SKILLS);
   const [q, setQ] = useState("");
   const [editing, setEditing] = useState(false);
@@ -189,7 +189,7 @@ interface PaneProps { reloadList: (conn: DeviceConn) => Promise<void>; onEditing
 function NewSkill({ conns, ...rest }: PaneProps & { conns: readonly DeviceConn[] }) {
   const routeDevice = useDeviceKey();
   const routeConn = useDeviceConn(routeDevice);
-  const scope = routeWriteScope(useResourceScope(), routeDevice);
+  const scope = routeWriteScope(useConvStore((s) => s.scope), routeDevice);
   const target = useWriteTarget(routeDevice, undefined, scope);
   const waiting = !!routeConn?.enabled && routeConn.status.phase === "connecting" && !routeConn.info;
   const targetConns = scope === "all" ? conns : routeConn ? [routeConn] : [];

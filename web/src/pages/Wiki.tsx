@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, BookOpen, ChevronLeft, ChevronRight, Copy, Network,
 import {
   adaptLegacyDoc, adaptLegacyWiki, ApiError, carryCategory, createTargetState, DeviceContext, errCode, errText, fmtSize, groupByCategory, isUnconfirmed,
   legacyWikiCategories, makeRef, mergeCategories, mergeSources, platform, refKey, requestIds, resolveListSelection, routeWriteScope, supports, useConnections,
-  useDeviceConn, useDeviceKey, useDeviceResources, useResourceScope, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
+  useConvStore, useDeviceConn, useDeviceKey, useDeviceResources, useResourceScope, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
   type DeviceConn, type DeviceKey, type HeldSelection, type ResourceSource, type ResourceSpec, type Sourced, type WikiCategoriesPayload, type WikiCategory,
   type WikiDoc, type WikiEntry, type WikiHit, type WriteTarget,
 } from "../core";
@@ -56,8 +56,8 @@ export default function Wiki({ routeId }: { routeId?: string }) {
   const routeDevice = useDeviceKey();
   const connections = useConnections();
   const scope = useResourceScope();
-  const create = createTargetState(connections, scope, routeDevice, canWriteWiki);
   const conns = useScopedConns();
+  const create = createTargetState(conns, scope, routeDevice, canWriteWiki);
   const { sources, reload, update } = useDeviceResources(conns, LIBRARY);
   const [q, setQ] = useState("");
   const dq = useDebounced(q.trim(), 300);
@@ -340,7 +340,7 @@ function NewDoc({ conns, categoriesOf, onCancel, onSaved }: {
 }) {
   const routeDevice = useDeviceKey();
   const routeConn = useDeviceConn(routeDevice);
-  const scope = routeWriteScope(useResourceScope(), routeDevice);
+  const scope = routeWriteScope(useConvStore((s) => s.scope), routeDevice);
   const target = useWriteTarget(routeDevice, canWriteWiki, scope);
   const conn = target?.conn;
   const waiting = !!routeConn?.enabled && routeConn.status.phase === "connecting" && !routeConn.info;

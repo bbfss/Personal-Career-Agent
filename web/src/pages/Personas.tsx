@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, Drama, Network, Plus, Search, X } from "lucide-react";
 import {
-  createTargetState, DeviceContext, makeRef, mergeSources, refKey, resolveListSelection, routeWriteScope, useClient, useConnections, useDeviceConn, useDeviceKey,
+  createTargetState, DeviceContext, makeRef, mergeSources, refKey, resolveListSelection, routeWriteScope, useClient, useConvStore, useDeviceConn, useDeviceKey,
   useDeviceResources, useResourceScope, useScopedConns, useWriteTarget,
   type DeviceConn, type HeldSelection, type Persona, type PersonaSummary, type ResourceSpec, type WriteTarget,
 } from "../core";
@@ -42,8 +42,8 @@ function useScope() {
 export default function Personas({ routeId }: { routeId?: string }) {
   const routeDevice = useDeviceKey();
   const scope = useResourceScope();
-  const create = createTargetState(useConnections(), scope, routeDevice);
   const conns = useScopedConns();
+  const create = createTargetState(conns, scope, routeDevice);
   const { sources, reload } = useDeviceResources(conns, PERSONAS);
   const [q, setQ] = useState("");
   const [editing, setEditing] = useState(false);
@@ -116,7 +116,7 @@ type ReloadList = (conn: DeviceConn) => Promise<void>;
 function NewPersona({ conns, reloadList, onBack }: { conns: readonly DeviceConn[]; reloadList: ReloadList; onBack?: () => void }) {
   const routeDevice = useDeviceKey();
   const routeConn = useDeviceConn(routeDevice);
-  const scope = routeWriteScope(useResourceScope(), routeDevice);
+  const scope = routeWriteScope(useConvStore((s) => s.scope), routeDevice);
   const target = useWriteTarget(routeDevice, undefined, scope);
   const waiting = !!routeConn?.enabled && routeConn.status.phase === "connecting" && !routeConn.info;
   const targetConns = scope === "all" ? conns : routeConn ? [routeConn] : [];
