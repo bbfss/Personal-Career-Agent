@@ -66,6 +66,8 @@ export class AccountRoom extends EventTarget {
       const prev = this.socket;
       if (prev) {
         this.resetPresence();
+        this.socket = undefined;
+        this.dispatchEvent(new Event("disconnect"));
       }
       ws = new WebSocket(url);
       const current = ws;

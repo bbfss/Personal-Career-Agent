@@ -59,6 +59,7 @@ export class AccountRoom {
       const toWrite = new Map(batch);
       const previouslyStored: Record<string, number> = {};
       let hadStored = false;
+      let storageReadFailed = false;
       if (storage) {
         try {
           const stored = await storage.get<Record<string, number>>(USAGE_RETRY_KEY);
@@ -72,10 +73,28 @@ export class AccountRoom {
             }
           }
         } catch {
-          // Proceed with in-memory batch even if storage read fails transiently.
+          storageReadFailed = true;
         }
       }
-      if (!toWrite.size) return;
+      const scheduleStoredRetry = async (delay: number) => {
+        if (storage?.setAlarm) {
+          try {
+            await storage.setAlarm(Date.now() + delay);
+            return;
+          } catch {
+            // Fall back to in-memory timer if alarm scheduling fails transiently.
+          }
+        }
+        this.timer ??= setTimeout(() => this.flush(true), delay);
+      };
+      if (!toWrite.size) {
+        if (storageReadFailed) {
+          const delay = this.retryDelayMs;
+          this.retryDelayMs = Math.min(MAX_RETRY_DELAY_MS, this.retryDelayMs * 2);
+          await scheduleStoredRetry(delay);
+        }
+        return;
+      }
       const failed: Record<string, number> = {};
       let anyFailed = false;
       for (const [key, bytes] of toWrite) {
@@ -91,6 +110,12 @@ export class AccountRoom {
         }
       }
       if (!anyFailed) {
+        if (storageReadFailed) {
+          const delay = this.retryDelayMs;
+          this.retryDelayMs = Math.min(MAX_RETRY_DELAY_MS, this.retryDelayMs * 2);
+          await scheduleStoredRetry(delay);
+          return;
+        }
         this.retryDelayMs = FLUSH_INTERVAL_MS;
         if (storage && hadStored) {
           try { await storage.delete(USAGE_RETRY_KEY); } catch { /* best-effort cleanup */ }
@@ -99,18 +124,10 @@ export class AccountRoom {
       }
       const delay = this.retryDelayMs;
       this.retryDelayMs = Math.min(MAX_RETRY_DELAY_MS, this.retryDelayMs * 2);
-      if (storage) {
+      if (storage && !storageReadFailed) {
         try {
           await storage.put(USAGE_RETRY_KEY, failed);
-          if (storage.setAlarm) {
-            try {
-              await storage.setAlarm(Date.now() + delay);
-              return;
-            } catch {
-              // Alarm scheduling failed; fall back to an in-memory timer against stored state.
-            }
-          }
-          this.timer ??= setTimeout(() => this.flush(true), delay);
+          await scheduleStoredRetry(delay);
           return;
         } catch {
           // Storage write failed: buffer only bytes not already persisted in storage.
@@ -118,12 +135,15 @@ export class AccountRoom {
             const delta = bytes - (previouslyStored[key] ?? 0);
             if (delta > 0) this.buffer(key, delta, delay);
           }
-          this.timer ??= setTimeout(() => this.flush(true), delay);
+          await scheduleStoredRetry(delay);
           return;
         }
       }
       for (const [key, bytes] of Object.entries(failed)) {
         this.buffer(key, bytes, delay);
+      }
+      if (storageReadFailed) {
+        await scheduleStoredRetry(delay);
       }
     });
     this.flushChain = run.catch(() => {});

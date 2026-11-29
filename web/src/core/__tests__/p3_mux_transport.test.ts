@@ -289,12 +289,16 @@ it.each([1000, 4003] as const)("ignores a stale socket close (%s) after a replac
     // Old socket enters CLOSING before its onclose fires; another retry reconnects and opens socket #2.
     first.readyState = 2;
     await room.connect();
+    // Replacing the closing socket must immediately notify old tunnels to close and re-handshake.
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+    onDisconnect.mockClear();
+
     const second = Socket.opened[1];
     expect(second.readyState).toBe(1);
     second.onmessage?.({ data: JSON.stringify({ type: "presence.snapshot", endpoints: [{ fp: "bb".repeat(16) }] }) });
     expect(room.hasPresence).toBe(true);
 
-    // Now the stale socket finishes closing (normal 1000 or 4003): must NOT clobber socket #2.
+    // Now the stale socket finishes closing (normal 1000 or 4003): must NOT clobber socket #2 or new tunnels.
     first.readyState = 3;
     first.onclose?.({ code: closeCode, reason: "stale" });
 

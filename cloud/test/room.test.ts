@@ -421,3 +421,78 @@ test("retries failed D1 flush on timer even after the last socket closes when DO
     mock.timers.reset();
   }
 });
+
+test("reschedules alarm and never overwrites persisted bytes when DO storage.get fails", async () => {
+  Object.assign(globalThis, { WebSocketRequestResponsePair: Pair });
+  const kv = new Map<string, unknown>();
+  const alarms: number[] = [];
+  let failGet = false;
+  let putCalls = 0;
+  const storage = {
+    get: async <T>(key: string) => {
+      if (failGet) throw Error("DO storage transient read error");
+      return structuredClone(kv.get(key)) as T | undefined;
+    },
+    put: async (key: string, value: unknown) => {
+      putCalls++;
+      kv.set(key, structuredClone(value));
+    },
+    delete: async (key: string) => kv.delete(key),
+    setAlarm: async (when: number | Date) => { alarms.push(typeof when === "number" ? when : when.getTime()); },
+  };
+  const pending: Promise<unknown>[] = [];
+  const state = Object.assign(new MockState(), {
+    storage,
+    waitUntil: (p: Promise<unknown>) => pending.push(p),
+  });
+  let failDb = true;
+  const credited: number[] = [];
+  const env = {
+    DB: {
+      prepare: () => ({
+        bind: (_account: string | number, _day: string | number, bytes: string | number) => ({
+          run: async () => {
+            if (failDb) throw Error("D1 unavailable");
+            credited.push(Number(bytes));
+          },
+        }),
+      }),
+    },
+  };
+  const frame = encodeEnvelope(2, b, a, new Uint8Array(1));
+  const room = new AccountRoom(state, env);
+  const src = new Socket(), dst = new Socket();
+  room.accept(src, identity(a));
+  room.accept(dst, identity(b));
+  await room.webSocketMessage(src, new Uint8Array(frame).buffer);
+  room.webSocketClose(dst, 1000);
+  room.webSocketClose(src, 1000);
+  await Promise.all(pending);
+  assert.equal(alarms.length, 1);
+  assert.equal(putCalls, 1);
+
+  // Case 1: empty-room alarm fires and storage.get() fails -> must reschedule another alarm.
+  failGet = true;
+  const restarted = new AccountRoom(state, env);
+  await restarted.alarm();
+  assert.equal(alarms.length, 2);
+  assert.equal(putCalls, 1);
+
+  // Case 2: a new frame fails D1 while storage.get() still fails -> must NOT overwrite old stored record.
+  const src2 = new Socket(), dst2 = new Socket();
+  restarted.accept(src2, identity(a));
+  restarted.accept(dst2, identity(b));
+  await restarted.webSocketMessage(src2, new Uint8Array(frame).buffer);
+  restarted.webSocketClose(dst2, 1000);
+  restarted.webSocketClose(src2, 1000);
+  await Promise.all(pending);
+  assert.equal(putCalls, 1);
+  assert.equal(alarms.length, 3);
+
+  // Recovery: storage.get() and D1 succeed -> BOTH old persisted frame and new buffered frame are credited.
+  failGet = false;
+  failDb = false;
+  await restarted.alarm();
+  assert.deepEqual(credited, [2 * frame.length]);
+  assert.equal(kv.size, 0);
+});
