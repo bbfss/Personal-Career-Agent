@@ -11,9 +11,11 @@ import {
   BellOff,
   Bot,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CircleAlert,
   Download,
   FileText,
   Hand,
@@ -179,6 +181,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   const openHandoffs = contact?.handoffs ?? [];
   const isCollab = collabMode && !openHandoffs.length;
   const statusLabel = openHandoffs.length ? "待人工" : STATUS_LABEL[status];
+  const [learnOpen, setLearnOpen] = useState(false);
   const openProfile = () => {
     if (!profileOpen) setProfileOpen(true);
     if (docked) requestAnimationFrame(() => profileDock.current?.focus());
@@ -398,6 +401,22 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
               <Check aria-hidden className={cx("h-3.5 w-3.5", status === "resolved" && "text-ok")} />
               {status === "resolved" ? "已解决" : "解决"}
             </button>}
+          </div>}
+          {(status === "draft" || status === "human" || openHandoffs.length > 0) && <div className="relative shrink-0">
+            <button type="button" className={cx("icon-btn text-primary", mobile ? "h-11 w-11" : "h-7 w-7")} aria-expanded={learnOpen} aria-haspopup="dialog"
+              aria-label="这些内容会被 Agent 学习" title="这些内容会被 Agent 学习" onClick={() => setLearnOpen((v) => !v)}>
+              <CircleAlert aria-hidden className="h-4 w-4" />
+            </button>
+            <Popover open={learnOpen} onClose={() => setLearnOpen(false)} className="right-0 top-full w-72 p-3">
+              <p className="text-[13px] font-medium text-fg">这些内容会被 Agent 学习</p>
+              <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-[12.5px] text-muted">
+                <li>你自己打字发出的回复</li>
+                <li>你改过再发的 AI 草稿</li>
+                <li>你写的批注</li>
+              </ul>
+              <p className="mt-2 flex items-center gap-1 text-[12.5px] text-muted"><CheckCircle2 aria-hidden className="h-3.5 w-3.5 shrink-0 text-ok" />表示这条已加入学习；AI 写的原样发出不学</p>
+              <p className="mt-2 text-2xs text-faint">整理出的提议要在「人格」页批准后才生效</p>
+            </Popover>
           </div>}
           <button ref={profileToggle} className={cx("icon-btn shrink-0", mobile ? "h-11 w-11 text-fg" : "h-7 w-7")} onClick={() => setProfileOpen(!profileOpen)}
             aria-label={profileOpen ? "收起客户档案" : "展开客户档案"} aria-expanded={profileOpen} title="客户档案"
@@ -1001,7 +1020,8 @@ const MessageRow = memo(function MessageRow({
   const radius = mobile
     ? cx("rounded-[18px]", !first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"))
     : cx("rounded-[14px]", first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"));
-  const showAnnotMark = isAiText && !!annotation && (isDraftAnnot ? !!onOpenDraftAnnot : !!onAnnotate);
+  const isHumanLearn = annotation?.source === "human_reply";
+  const showAnnotMark = !!annotation && (isHumanLearn || (isAiText && (isDraftAnnot ? !!onOpenDraftAnnot : !!onAnnotate)));
   return (
     <div className={cx("group flex gap-2.5", left ? "justify-start" : "justify-end", first ? (mobile ? "mt-3" : "mt-4") : (mobile ? "mt-1" : "mt-[3px]"))}>
       {left && !mobile && <div className="w-7 shrink-0">{first && <Avatar name={name} size={28} />}</div>}
@@ -1056,16 +1076,20 @@ const MessageRow = memo(function MessageRow({
         )}
         {showAnnotMark && annotation && (
           <div className="mt-0.5 flex items-center px-1 text-[11px] leading-4 text-faint">
-            {isDraftAnnot ? (
+            {isHumanLearn ? (
+              <span className="inline-flex items-center gap-0.5 px-0.5 text-ok" title="已加入学习">
+                <CheckCircle2 aria-hidden className="h-3 w-3" />已加入学习
+              </span>
+            ) : isDraftAnnot ? (
               <button
                 type="button"
                 data-annot-trigger={m.id}
                 onClick={() => onOpenDraftAnnot?.(m.id, annotation.id)}
-                aria-label="查看或编辑人机交互审批记录"
-                title="查看或编辑人机交互审批记录"
-                className="inline-flex items-center rounded px-0.5 text-muted transition-colors hover:text-fg"
+                aria-label="已加入学习，查看或编辑审批记录"
+                title="已加入学习 · 点开查看或编辑审批记录"
+                className="inline-flex items-center gap-0.5 rounded px-0.5 text-ok transition-colors hover:text-fg"
               >
-                人机交互
+                <CheckCircle2 aria-hidden className="h-3 w-3" />已加入学习
               </button>
             ) : (
               <button

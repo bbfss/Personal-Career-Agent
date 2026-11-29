@@ -164,7 +164,27 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
         },
         {
             "role": "assistant",
-            "content": "好的王师傅，明天上午十点在望江站面试\n记得带上身份证原件哈，全程不收押金",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call-send",
+                    "function": {
+                        "name": "send_message",
+                        "arguments": json.dumps(
+                            {
+                                "messages": [
+                                    {
+                                        "text": "好的王师傅，明天上午十点在望江站面试\n记得带上身份证原件哈，全程不收押金",
+                                        "pause": "none",
+                                    }
+                                ],
+                                "continuing": False,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    },
+                }
+            ],
         },
     ])
 
@@ -174,7 +194,7 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
 
     monkeypatch.setattr(llm, "chat", fake_chat)
     res = agent_loop.run_turn(_ctx(client, "demo-r001"), "demo-r001", force=True)
-    assert res["ok"] is True and res["tool_calls"] == 2
+    assert res["ok"] is True and res["tool_calls"] == 3
 
     # 1) 系统提示注入可用技能摘要（不含完整 SOP 正文），且不含未分配技能
     sys_prompt = seen_turns[0]["messages"][0]["content"]

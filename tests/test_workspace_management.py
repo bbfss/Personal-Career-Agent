@@ -9,7 +9,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
-from core import agent_loop, dreaming, workspace_files
+from core import agent_loop, proposing, workspace_files
 from core.channels_adapter import InboundEvent
 from core.prompt.context_compaction import build_compaction_messages
 from core.prompt.system_prompt import render_agent_instruction
@@ -316,8 +316,8 @@ def test_wiki_lifecycle_and_actor_visibility(root):
         assert updated["meta"]["owner"] == "运营" and updated["body"] == text
         assert not search() and not c.state.plugins.call(ctx, "read_wiki", dict(path=path))["ok"]
         assert ok(c.get("/api/wiki/search", params={"q": "退款"}))["result"][0]["path"] == path
-        with pytest.raises(dreaming.DreamValidationError):
-            dreaming._safe_wiki_path(ws, path)
+        with pytest.raises(proposing.ProposalValidationError):
+            proposing._safe_wiki_path(ws, path)
         remove = dict(revision=ok(c.get(cats))["revision"], items=[])
         data = problem(c.put(cats, json=remove), 409, "CATEGORY_IN_USE")
         assert data["counts"] == {cat: 1}
@@ -417,8 +417,8 @@ def test_migrating_multiselect_replacements_and_stage_fallback(root):
 
 def test_general_dream_money_and_internal_prompt():
     for word in ("价格", "收费", "报价", "退款", "折扣", "赔付", "费用"):
-        assert dreaming._check_sensitive(f"{word} 300 元", general=True)
-    prompt = dreaming._build_attribution_messages(
+        assert proposing._check_sensitive(f"{word} 300 元", general=True)
+    prompt = proposing._build_attribution_messages(
         [], persona_speaking_bullets=[], playbook_rules=[], skills=[], wiki_paths=[], general=True
     )[0]["content"]
     assert "骑手" not in prompt and "客户" in prompt
@@ -622,7 +622,25 @@ def test_revoked_wiki_hidden_from_draft_retry_and_body_only_dreaming(root, monke
 
         def fake_chat(messages, **kwargs):
             captured.append(messages)
-            return {"role": "assistant", "content": "请以公开政策为准。", "tool_calls": []}
+            if any(m.get("role") == "tool" for m in messages):
+                return {"role": "assistant", "content": "", "tool_calls": []}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_send_1",
+                        "type": "function",
+                        "function": {
+                            "name": "send_message",
+                            "arguments": json.dumps(
+                                {"messages": [{"text": "请以公开政策为准。", "pause": "none"}], "continuing": False},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            }
 
         monkeypatch.setattr(llm, "chat", fake_chat)
         ctx = ToolContext(c.state.ws, c.state.store, contact_id=cid, plugins=c.state.plugins)

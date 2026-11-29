@@ -4,7 +4,8 @@
 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
 secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（基准气泡间隔秒，默认 0.8，实际按字数与随机抖动发送；设 0 关闭）、
 PCA_INBOUND_DEBOUNCE（入站防抖合并窗口秒，默认 3.0；设 0 关闭）、PCA_INBOUND_MAX_WAIT（入站合并最长等待秒，默认 10.0）、
-PCA_WEB_DIST（前端构建目录，默认 web/dist）。
+PCA_WEB_DIST（前端构建目录，默认 web/dist）、PCA_AUTO_PROPOSE（默认启用）、
+PCA_AUTO_PROPOSE_DEBOUNCE（自动提议防抖秒数，默认 3.0）。
 AI 员工见 core/agent_registry.py，模型服务见 core/llm.py。
 """
 
@@ -30,17 +31,17 @@ from urllib.parse import quote
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ValidationError, model_validator
 
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 
 from . import updater
 from . import management
-from . import agent_loop, annotations, dreaming, llm
+from . import agent_loop, annotations, history_import, llm, proposing
 from .connector import Connector, ManagedFleet, router as connector_router
 from .access import DeviceAccess, OAUTH_CALLBACK, authorize, router as access_router
 from .channels_adapter import (
@@ -367,23 +368,41 @@ class AnnotationPatchBody(BaseModel):
     revision: int | None = None
 
 
-class DreamSettingsBody(BaseModel):
+class HistoryFileBody(BaseModel):
+    filename: str
+    content: str
+
+
+class HistoryImportBody(BaseModel):
+    label: str = ""
+    staff_name: str = ""
+    files: list[HistoryFileBody]
+
+
+class ProposalSettingsBody(BaseModel):
     provider: str | None = None
     model: str | None = None
     temperature: float | None = None
 
 
-class DreamRunBody(BaseModel):
+class ProposalRunBody(BaseModel):
     version: str | None = None
     sync: bool = False
 
 
-class DreamDecisionBody(BaseModel):
+class ProposalDecisionBody(BaseModel):
     note: str = ""
+    edits: dict[str, Any] | None = None
 
 
-class DreamAcceptAllBody(BaseModel):
-    persona_id: str
+class ProposalConflictBody(ProposalDecisionBody):
+    choice: Literal["wiki", "chat", "scoped"]
+
+
+class ProposalAcceptAllBody(BaseModel):
+    persona_id: str | None = None
+    scope: Literal["persona", "company"] = "persona"
+    target: str | None = None
     category: Literal["feedback", "example"]
     run_id: int | None = None
     include_sensitive: bool = False
@@ -518,6 +537,7 @@ def create_app() -> FastAPI:
         plugins=None,
         channels=None,
         debouncer=None,
+        auto_proposer=None,
         updater=None,
     )
     assignment_lock = threading.Lock()
@@ -570,6 +590,9 @@ def create_app() -> FastAPI:
             debounce=S.config["inbound_debounce"],
             max_wait=S.config["inbound_max_wait"],
         )
+        S.auto_proposer = proposing.AutoProposer(
+            S.store, S.ws, config=S.config, available_tools=lambda: list(S.plugins.available()),
+        )
         S.updater = updater.Updater(ROOT, device_dir, S.store, S.debouncer, agent_loop.active_turn_count, workspace=S.ws.root)
         S.fleet = ManagedFleet(device_dir / "fleet.sqlite3")
         S.connector = Connector(app, S)
@@ -584,6 +607,7 @@ def create_app() -> FastAPI:
             yield
         finally:
             await S.connector.close()
+            S.auto_proposer.close()
             if S.debouncer is not None:
                 S.debouncer.close()
             if S.channels is not None:
@@ -691,6 +715,12 @@ def create_app() -> FastAPI:
         )
         return ToolContext(workspace=S.ws, store=S.store, channels=channels,
                            contact_id=contact_id, actor=actor, config=S.config, plugins=S.plugins)
+
+    def schedule_auto_propose(persona_id: str | None) -> None:
+        S.auto_proposer.notify(persona_id)
+
+    def is_imported(cid: str) -> bool:
+        return (S.store.conversation(cid) or {}).get("source") == "import"
 
     def get_doc(cid: str) -> Doc:
         try:
@@ -1051,6 +1081,8 @@ def create_app() -> FastAPI:
     @app.get("/api/contacts/{cid}/messages")
     def get_messages(cid: str, request: Request, limit: int = Query(200, ge=1, le=1000), before_id: int | None = None,
                      after_id: int | None = None):
+        if is_imported(cid):
+            raise HTTPException(404, f"骑手不存在：{cid}")
         if before_id is not None and after_id is not None:
             raise HTTPException(422, "只能指定一个消息游标")
         msgs = S.store.messages(cid, limit=limit, before_id=before_id, after_id=after_id)
@@ -1060,6 +1092,8 @@ def create_app() -> FastAPI:
 
     @app.post("/api/contacts/{cid}/read", status_code=204)
     def mark_read(cid: str, body: ReadBody):
+        if is_imported(cid):
+            raise HTTPException(404, f"骑手不存在：{cid}")
         S.store.mark_read(cid, body.through_id)
 
     @app.post("/api/contacts/{cid}/messages")
@@ -1122,6 +1156,7 @@ def create_app() -> FastAPI:
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+                    schedule_auto_propose(ann.get("persona_id"))
             except Exception:
                 logging.getLogger(__name__).warning("记录草稿改写标注失败（contact_id=%s）", cid, exc_info=True)
             rem = S.store.active_draft(cid)
@@ -1131,6 +1166,20 @@ def create_app() -> FastAPI:
                 "draft": annotations.format_public_draft(S.store, rem) if rem else None,
                 "cleared_id": body.draft_id,
             })
+        else:  # 人工亲自打字发出的回复：记为学习材料
+            try:
+                owner = S.staff.resolve(S.store.conversation(cid).get("agent_id"))
+                ann = annotations.record_human_reply(
+                    S.store, S.ws, cid, sent,
+                    staff_meta={"agent_id": owner.get("id"), "persona_id": owner.get("persona_id"),
+                                "persona_version": owner.get("persona_version")},
+                    config=S.config,
+                )
+                if ann is not None:
+                    S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+                    schedule_auto_propose(ann.get("persona_id"))
+            except Exception:
+                logging.getLogger(__name__).warning("记录人工回复学习样本失败（contact_id=%s）", cid, exc_info=True)
         if S.updater is not None:
             S.updater.acknowledge_catchup(cid, msg_id=snap_msg_id)
         return sent
@@ -1246,6 +1295,8 @@ def create_app() -> FastAPI:
         if not body.text.strip():
             raise HTTPException(422, "消息不能为空")
         cid = body.contact_id
+        if cid and is_imported(cid):
+            raise HTTPException(409, "导入的历史对话为只读，不能写入新消息")
         with contact_creation_lock, S.ws.transaction():
             if cid:
                 try:
@@ -1544,6 +1595,7 @@ def create_app() -> FastAPI:
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+                    schedule_auto_propose(ann.get("persona_id"))
             except Exception:
                 logging.getLogger(__name__).warning("记录人机交互审批标注失败（contact_id=%s）", cid, exc_info=True)
 
@@ -1650,6 +1702,7 @@ def create_app() -> FastAPI:
                 )
                 if ann is not None:
                     S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+                    schedule_auto_propose(ann.get("persona_id"))
             except Exception:
                 logging.getLogger(__name__).warning("记录草稿丢弃批注失败（contact_id=%s）", cid, exc_info=True)
         S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
@@ -1683,6 +1736,8 @@ def create_app() -> FastAPI:
         except annotations.AnnotationValidationError as e:
             raise HTTPException(422, str(e)) from None
         S.store.publish({"type": "annotation", "contact_id": cid, "annotation": ann})
+        if ann is not None and ann.get("proposal_status") == "pending":
+            schedule_auto_propose(ann.get("persona_id"))
         return ann
 
     @app.patch("/api/annotations/{aid}")
@@ -1705,6 +1760,8 @@ def create_app() -> FastAPI:
         except annotations.AnnotationValidationError as e:
             raise HTTPException(422, str(e)) from None
         S.store.publish({"type": "annotation", "contact_id": ann["contact_id"], "annotation": ann})
+        if ann is not None and ann.get("proposal_status") == "pending":
+            schedule_auto_propose(ann.get("persona_id"))
         return ann
 
     @app.delete("/api/annotations/{aid}", status_code=204)
@@ -1918,26 +1975,93 @@ def create_app() -> FastAPI:
         S.store.publish({"type": "persona", "persona_id": pid, "deleted": True})
         return {"ok": True}
 
-    # ---- Dreaming 归因引擎与 Boss Bot 错误汇报 ----
-    def dream_settings_store() -> dreaming.DreamSettings:
-        return dreaming.DreamSettings(S.ws.root, S.config.get("secrets_path"))
-
-    @app.get("/api/dream/settings")
-    def get_dream_settings():
-        return dream_settings_store().public(S.models)
-
-    @app.put("/api/dream/settings")
-    def put_dream_settings(body: DreamSettingsBody):
+    # ---- 提议归因引擎与 Boss Bot 错误汇报 ----
+    @app.post("/api/personas/{pid}/imports", status_code=201)
+    async def upload_history(pid: str, request: Request):
+        persona = get_persona_or_404(pid)
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         try:
-            return dream_settings_store().update(body.model_dump(exclude_unset=True), S.models)
-        except dreaming.DreamValidationError as e:
+            if content_type == "multipart/form-data":
+                async with request.form() as form:
+                    files = []
+                    for field, item in form.multi_items():
+                        if field in ("files", "file"):
+                            if not isinstance(item, UploadFile) or not item.filename:
+                                raise history_import.HistoryImportValidationError("请在 files 或 file 字段上传文件")
+                            files.append((item.filename, await item.read()))
+                    label = form.get("label", "")
+                    staff_name = form.get("staff_name", "")
+                    if not isinstance(label, str) or not isinstance(staff_name, str):
+                        raise history_import.HistoryImportValidationError("批次名称和员工姓名必须是文本")
+            elif content_type == "application/json":
+                body = HistoryImportBody.model_validate(await request.json())
+                label, staff_name = body.label, body.staff_name
+                files = [(item.filename, item.content.encode("utf-8")) for item in body.files]
+            else:
+                raise history_import.HistoryImportValidationError("请使用表单上传文件或提交 JSON")
+            batch = await run_in_threadpool(
+                history_import.import_history, S.store, S.ws, pid, persona["version"], files,
+                label=label, staff_name=staff_name, config=S.config,
+            )
+        except history_import.HistoryImportValidationError as e:
+            raise HTTPException(422, str(e)) from None
+        except (ValidationError, ValueError, StarletteHTTPException):
+            raise HTTPException(422, "上传内容无效，请检查文件名、文件内容和表单字段") from None
+        if batch["reply_count"] > 0:
+            schedule_auto_propose(pid)
+        return batch
+
+    @app.get("/api/personas/{pid}/imports")
+    def list_history_imports(pid: str):
+        get_persona_or_404(pid)
+        batches = S.store.list_import_batches(pid)
+        running = S.auto_proposer.is_running(pid)
+        for batch in batches:
+            batch["running"] = running
+        return batches
+
+    @app.get("/api/personas/{pid}/imports/{batch_id}")
+    def get_history_import(pid: str, batch_id: str):
+        get_persona_or_404(pid)
+        batch = S.store.get_import_batch(batch_id, pid)
+        if batch is None:
+            raise HTTPException(404, "导入批次不存在")
+        batch["running"] = S.auto_proposer.is_running(pid)
+        batch["conversations"] = [
+            history_import.batch_conversation_detail(S.store, conv)
+            for conv in S.store.import_batch_conversations(batch_id)
+        ]
+        return batch
+
+    @app.delete("/api/personas/{pid}/imports/{batch_id}")
+    def delete_history_import(pid: str, batch_id: str):
+        get_persona_or_404(pid)
+        summary = S.store.delete_import_batch(batch_id, persona_id=pid)
+        if summary is None:
+            raise HTTPException(404, "导入批次不存在")
+        S.store.publish({"type": "import_batch", "persona_id": pid, "batch_id": batch_id, "deleted": True})
+        return {"ok": True, **summary}
+
+    def proposal_settings_store() -> proposing.ProposalSettings:
+        return proposing.ProposalSettings(S.ws.root, S.config.get("secrets_path"))
+
+    @app.get("/api/proposals/settings")
+    def get_proposal_settings():
+        return proposal_settings_store().public(S.models)
+
+    @app.put("/api/proposals/settings")
+    def put_proposal_settings(body: ProposalSettingsBody):
+        try:
+            return proposal_settings_store().update(body.model_dump(exclude_unset=True), S.models)
+        except proposing.ProposalValidationError as e:
             raise HTTPException(422, str(e)) from None
 
-    @app.post("/api/personas/{pid}/dream")
-    def trigger_persona_dream(pid: str, body: DreamRunBody | None = None):
-        req = body or DreamRunBody()
+    @app.post("/api/personas/{pid}/propose")
+    def trigger_persona_proposal(pid: str, body: ProposalRunBody | None = None):
+        req = body or ProposalRunBody()
+        S.auto_proposer.cancel_pending(pid)
         try:
-            run, target = dreaming.start_dream_run(
+            run, target = proposing.start_proposal_run(
                 S.store,
                 S.ws,
                 pid,
@@ -1945,101 +2069,136 @@ def create_app() -> FastAPI:
                 trigger="manual",
                 config=S.config,
             )
-        except dreaming.DreamNotFoundError as e:
+        except proposing.ProposalNotFoundError as e:
             raise HTTPException(404, str(e)) from None
-        except dreaming.DreamValidationError as e:
+        except proposing.ProposalValidationError as e:
             raise HTTPException(422, str(e)) from None
-        except dreaming.DreamBusyError as e:
+        except proposing.ProposalBusyError as e:
             raise HTTPException(409, str(e)) from None
-        except dreaming.DreamModelUnavailableError as e:
+        except proposing.ProposalModelUnavailableError as e:
             raise HTTPException(503, str(e)) from None
 
-        if req.sync:
-            return dreaming.execute_dream_run(S.store, S.ws, run["id"], target=target)
+        auto_proposer = S.auto_proposer
+        store, ws = S.store, S.ws
 
-        threading.Thread(
-            target=dreaming.execute_dream_run,
-            args=(S.store, S.ws, run["id"]),
-            kwargs={"target": target},
-            daemon=True,
-        ).start()
+        def execute():
+            try:
+                return proposing.execute_proposal_run(
+                    store, ws, run["id"], target=target, available_tools=list(S.plugins.available()),
+                )
+            finally:
+                auto_proposer.on_external_run_finished(pid)
+
+        if req.sync:
+            return execute()
+
+        threading.Thread(target=execute, daemon=True).start()
         return JSONResponse(run, status_code=202)
 
-    @app.get("/api/dream/runs")
-    def list_dream_runs(persona_id: str | None = None, limit: int = Query(50, ge=1, le=200)):
-        return S.store.list_dream_runs(persona_id=persona_id, limit=limit)
+    @app.get("/api/proposals/runs")
+    def list_proposal_runs(persona_id: str | None = None, limit: int = Query(50, ge=1, le=200)):
+        return S.store.list_proposal_runs(persona_id=persona_id, limit=limit)
 
-    @app.get("/api/dream/runs/{run_id}")
-    def get_dream_run(run_id: int):
+    @app.get("/api/proposals/runs/{run_id}")
+    def get_proposal_run(run_id: int):
         try:
-            return dreaming.get_run_detail(S.store, run_id)
-        except dreaming.DreamNotFoundError as e:
+            return proposing.get_run_detail(S.store, run_id)
+        except proposing.ProposalNotFoundError as e:
             raise HTTPException(404, str(e)) from None
 
-    @app.get("/api/dream/proposals")
-    def list_dream_proposals(
+    @app.get("/api/proposals")
+    def list_proposals(
         persona_id: str | None = None,
         category: str | None = None,
         status: str | None = None,
         run_id: int | None = None,
+        scope: Literal["persona", "company"] | None = None,
+        target: str | None = None,
         limit: int = Query(200, ge=1, le=500),
     ):
-        if category and category not in dreaming.VALID_CATEGORIES:
-            raise HTTPException(422, f"category 只能取：{' / '.join(dreaming.VALID_CATEGORIES)}")
-        if status and status not in dreaming.VALID_PROPOSAL_STATUSES:
-            raise HTTPException(422, f"status 只能取：{' / '.join(dreaming.VALID_PROPOSAL_STATUSES)}")
-        return S.store.list_dream_proposals(
+        if category and category not in proposing.VALID_CATEGORIES:
+            raise HTTPException(422, f"category 只能取：{' / '.join(proposing.VALID_CATEGORIES)}")
+        if status and status not in proposing.VALID_PROPOSAL_STATUSES:
+            raise HTTPException(422, f"status 只能取：{' / '.join(proposing.VALID_PROPOSAL_STATUSES)}")
+        return S.store.list_proposals(
             persona_id=persona_id,
             category=category,
             status=status,
             run_id=run_id,
+            scope=scope,
+            target=target,
             limit=limit,
         )
 
-    @app.post("/api/dream/proposals/accept-all")
-    def accept_all_dream_proposals(body: DreamAcceptAllBody):
+    @app.post("/api/proposals/accept-all")
+    def accept_all_proposals(body: ProposalAcceptAllBody):
         try:
-            return dreaming.accept_all_proposals(
+            return proposing.accept_all_proposals(
                 S.store,
                 S.ws,
                 persona_id=body.persona_id,
+                scope=body.scope,
+                target=body.target,
+                _legacy="scope" not in body.model_fields_set,
                 category=body.category,
                 run_id=body.run_id,
                 include_sensitive=body.include_sensitive,
                 note=body.note,
             )
-        except dreaming.DreamNotFoundError as e:
+        except proposing.ProposalNotFoundError as e:
             raise HTTPException(404, str(e)) from None
-        except dreaming.DreamValidationError as e:
+        except proposing.ProposalValidationError as e:
             raise HTTPException(422, str(e)) from None
 
-    @app.post("/api/dream/proposals/{proposal_id}/accept")
-    def accept_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+    @app.post("/api/proposals/{proposal_id}/accept")
+    def accept_proposal(proposal_id: int, body: ProposalDecisionBody | None = None):
         try:
-            return dreaming.accept_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
-        except dreaming.DreamNotFoundError as e:
+            return proposing.accept_proposal(
+                S.store, S.ws, proposal_id, note=body.note if body else "",
+                edits=body.edits if body else None,
+            )
+        except proposing.ProposalNotFoundError as e:
             raise HTTPException(404, str(e)) from None
-        except dreaming.DreamConflictError as e:
+        except proposing.ProposalConflictError as e:
             raise HTTPException(409, str(e)) from None
-        except dreaming.DreamValidationError as e:
+        except proposing.ProposalValidationError as e:
             raise HTTPException(422, str(e)) from None
 
-    @app.post("/api/dream/proposals/{proposal_id}/reject")
-    def reject_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+    @app.get("/api/proposals/{proposal_id}/evidence")
+    def proposal_evidence(proposal_id: int):
+        if S.store.get_proposal(proposal_id) is None:
+            raise HTTPException(404, f"提议不存在：{proposal_id}")
+        return S.store.get_proposal_evidence(proposal_id)
+
+    @app.post("/api/proposals/{proposal_id}/resolve-conflict")
+    def resolve_proposal_conflict(proposal_id: int, body: ProposalConflictBody):
         try:
-            return dreaming.reject_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
-        except dreaming.DreamNotFoundError as e:
+            return proposing.resolve_conflict_proposal(
+                S.store, S.ws, proposal_id, choice=body.choice, edits=body.edits, note=body.note,
+            )
+        except proposing.ProposalNotFoundError as e:
             raise HTTPException(404, str(e)) from None
-        except dreaming.DreamConflictError as e:
+        except proposing.ProposalConflictError as e:
+            raise HTTPException(409, str(e)) from None
+        except proposing.ProposalValidationError as e:
+            raise HTTPException(422, str(e)) from None
+
+    @app.post("/api/proposals/{proposal_id}/reject")
+    def reject_proposal(proposal_id: int, body: ProposalDecisionBody | None = None):
+        try:
+            return proposing.reject_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+        except proposing.ProposalNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except proposing.ProposalConflictError as e:
             raise HTTPException(409, str(e)) from None
 
-    @app.post("/api/dream/proposals/{proposal_id}/revert")
-    def revert_dream_proposal(proposal_id: int, body: DreamDecisionBody | None = None):
+    @app.post("/api/proposals/{proposal_id}/revert")
+    def revert_proposal(proposal_id: int, body: ProposalDecisionBody | None = None):
         try:
-            return dreaming.revert_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
-        except dreaming.DreamNotFoundError as e:
+            return proposing.revert_proposal(S.store, S.ws, proposal_id, note=(body.note if body else ""))
+        except proposing.ProposalNotFoundError as e:
             raise HTTPException(404, str(e)) from None
-        except dreaming.DreamConflictError as e:
+        except proposing.ProposalConflictError as e:
             raise HTTPException(409, str(e)) from None
 
     @app.get("/api/boss/alerts")
@@ -2049,15 +2208,15 @@ def create_app() -> FastAPI:
         limit: int = Query(100, ge=1, le=500),
     ):
         try:
-            return dreaming.list_boss_alerts(S.store, S.ws, status=status, include_acked=include_acked, limit=limit)
-        except dreaming.DreamValidationError as e:
+            return proposing.list_boss_alerts(S.store, S.ws, status=status, include_acked=include_acked, limit=limit)
+        except proposing.ProposalValidationError as e:
             raise HTTPException(422, str(e)) from None
 
     @app.post("/api/boss/alerts/{proposal_id}/ack")
     def ack_boss_alert(proposal_id: int):
         try:
-            return dreaming.ack_boss_alert(S.store, S.ws, proposal_id)
-        except dreaming.DreamNotFoundError as e:
+            return proposing.ack_boss_alert(S.store, S.ws, proposal_id)
+        except proposing.ProposalNotFoundError as e:
             raise HTTPException(404, str(e)) from None
 
     # ---- 模型服务 ----
@@ -2245,6 +2404,8 @@ def create_app() -> FastAPI:
     @message_activity()
     def run_tool(name: str, body: ToolCallBody):
         target_cid = (body.arguments or {}).get("contact_id") or body.contact_id
+        if isinstance(target_cid, str) and is_imported(target_cid):
+            raise HTTPException(404, f"骑手不存在：{target_cid}")
         snap_ver = S.store.turn_version(str(target_cid)) if target_cid else None
         snap_msg_id = S.store.latest_customer_message_id(str(target_cid)) if target_cid else None
         try:

@@ -402,9 +402,9 @@ def test_reply_rhythm_policy_and_directive():
         agent_id="xiaoqi", contact_id="r001", turn_key="msg-1", query=real_query, settings=always_on
     ) is True
 
-    # 确定性采样：相同 turn_key 多次调用完全一致；默认 0.1 激活率在 200 轮中接近 10%
+    # 确定性采样：相同 turn_key 多次调用完全一致；默认 0.55 激活率在 200 轮中接近 55%
     default_cfg = ReplyRhythmSettings()
-    assert default_cfg.activation_rate == 0.1
+    assert default_cfg.activation_rate == 0.55
     first_draw = should_activate_reply_rhythm(
         agent_id="xiaoqi", contact_id="r001", turn_key="msg-42", query=real_query, settings=default_cfg
     )
@@ -419,11 +419,12 @@ def test_reply_rhythm_policy_and_directive():
         )
         for i in range(200)
     )
-    assert 8 <= hits <= 38  # 理论期望 20，既非全开也非全关
+    assert 80 <= hits <= 140  # 理论期望 110，兼顾自然节奏与波动范围
 
-    # 指令渲染覆盖 <sep>、max_bubbles 与 4 条核心原则
+    # 指令渲染覆盖结构化 send_message、max_bubbles 与 4 条核心原则（不含 <sep>）
     directive = render_reply_rhythm_directive(max_bubbles=5)
-    assert "<sep>" in directive and "5" in directive
+    assert "send_message" in directive and "messages" in directive and "5" in directive
+    assert "<sep>" not in directive
     assert "豁免" in directive and "反差" in directive and "完整" in directive
     built = build_reply_rhythm(
         agent_id="xiaoqi", contact_id="r001", turn_key="msg-1", query=real_query, settings=always_on
@@ -432,6 +433,31 @@ def test_reply_rhythm_policy_and_directive():
     assert build_reply_rhythm(
         agent_id="xiaoqi", contact_id="r001", turn_key="msg-1", query="你好", settings=always_on
     ) == ""
+
+
+def test_bundled_v0_examples_and_persona_playbook_alignment():
+    from core.prompt.system_prompt.general_agent_instruction import PLAYBOOK_HEADER, TALK_EXTERNAL_PROMPT
+    from core.reply_delivery import split_bubbles
+
+    assert "纯打招呼" in PLAYBOOK_HEADER
+    assert "禁止机械复读" in TALK_EXTERNAL_PROMPT
+
+    xiaoqi_dir = ROOT / "examples" / "workspace" / "agents" / "xiaoqi" / "versions" / "v0"
+    laozhan_dir = ROOT / "examples" / "workspace" / "agents" / "laozhan" / "versions" / "v0"
+    playbook_text = (xiaoqi_dir / "playbook.md").read_text(encoding="utf-8")
+    assert "纯打招呼" in playbook_text
+
+    # 内置示范库必须是合法 JSONL、全部含 <sep> 多气泡节奏，且不含硬编码具体薪资/押金数字
+    for ex_file, min_rows in ((xiaoqi_dir / "examples.jsonl", 10), (laozhan_dir / "examples.jsonl", 4)):
+        rows = [json.loads(line) for line in ex_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(rows) >= min_rows
+        for row in rows:
+            msgs = row["messages"]
+            assert msgs[0]["role"] == "user" and msgs[-1]["role"] == "assistant"
+            reply = msgs[-1]["content"]
+            assert "<sep>" in reply
+            assert 2 <= len(split_bubbles(reply)) <= 4
+            assert not any(tok in reply for tok in ("8000", "9000", "10000", "300元", "500元", "文三路"))
 
 
 def test_retrieve_golden_examples_pure_vector_indexing_cache_and_invalidation(tmp_path, monkeypatch):
@@ -634,7 +660,23 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
 
         def fake_chat(messages, tools=None, target=None, **kw):
             seen.append([dict(m) for m in messages])
-            return {"role": "assistant", "content": f"收到第{len(seen)}轮"}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"kv-{len(seen)}",
+                        "type": "function",
+                        "function": {
+                            "name": "send_message",
+                            "arguments": json.dumps(
+                                {"messages": [{"text": f"收到第{len(seen)}轮", "pause": "none"}]},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            }
 
         monkeypatch.setattr(llm, "chat", fake_chat)
 
@@ -736,7 +778,7 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
             has_tag = "<reply-rhythm>" in seen[-1][-1]["content"]
             assert has_tag is expected
             if expected:
-                assert "<sep>" in seen[-1][-1]["content"]
+                assert "send_message" in seen[-1][-1]["content"] and "<sep>" not in seen[-1][-1]["content"]
                 rhythm_seen = True
                 break
         assert rhythm_seen is True
@@ -971,7 +1013,23 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
                 summary = compaction_mode["summaries"].pop(0)
                 return {"role": "assistant", "content": summary}
             reply_calls.append([dict(m) for m in messages])
-            return {"role": "assistant", "content": f"主回复第{len(reply_calls)}轮"}
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"cmp-{len(reply_calls)}",
+                        "type": "function",
+                        "function": {
+                            "name": "send_message",
+                            "arguments": json.dumps(
+                                {"messages": [{"text": f"主回复第{len(reply_calls)}轮", "pause": "none"}]},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    }
+                ],
+            }
 
         monkeypatch.setattr(llm, "chat", fake_chat)
         real_strftime = agent_loop.time.strftime
@@ -1201,3 +1259,21 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
         assert "<turn-context>" not in tail_msgs[1]["content"]
         assert tail_msgs[-1]["role"] == "user" and "<turn-context>" in tail_msgs[-1]["content"]
 
+
+
+def test_golden_example_renders_json_with_intent_action_and_six_context_messages():
+    from core.prompt.pre_turn_context.agent_turn_context_builder import _extract_example
+
+    msgs = []
+    for i in range(1, 5):
+        msgs += [{"role": "user", "content": f"问{i}"}, {"role": "assistant", "content": f"答{i}"}]
+    msgs[-1] = {"role": "assistant", "content": "招的<sep>你住哪一片呀"}
+    row = {"situation": "询问站点是否在招", "action": "先肯定再问住址", "messages": msgs}
+    question, rendered = _extract_example(row)
+    rec = json.loads(rendered)
+    assert question == "问4" and rec["query"] == "问4"
+    assert rec["intent"] == "询问站点是否在招" and rec["action"] == "先肯定再问住址"
+    assert len(rec["messages"]) == 7  # 8 条里取最后 7 条：6 条上文 + 回复
+    assert rec["messages"][0] == {"role": "staff", "bubbles": ["答1"]}
+    assert rec["messages"][-1] == {"role": "staff", "bubbles": ["招的", "你住哪一片呀"]}
+    assert "\n" not in rendered and "<sep>" not in rendered

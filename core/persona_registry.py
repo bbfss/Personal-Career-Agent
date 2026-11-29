@@ -127,7 +127,7 @@ class Personas:
         p = self.version_dir(pid, ver) / "examples.jsonl"
         return p if p.is_file() else None
 
-    def latest_dream_state(self, pid: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def latest_proposal_state(self, pid: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """读取该人格最新版本的待观察线索 clues.json 与已晋升规则 playbook_rules.json，供下一版跨版本累计晋升。"""
         cur = self.get(pid)
         if not cur:

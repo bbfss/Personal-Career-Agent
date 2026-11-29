@@ -37,9 +37,12 @@ import {
   type Message,
   type ToolDef,
   type ToolFeedbackItem,
-  type DreamProposal,
-  type DreamRun,
-  type DreamRunItem,
+  type Proposal,
+  type ProposalRun,
+  type ProposalRunItem,
+  type ImportBatch,
+  type ImportConversation,
+  type ImportedMessage,
   configureAccountRuntime,
   installAccountMock, recordPinRejected,
   refreshDirectory,
@@ -498,48 +501,48 @@ function nearby(city?: string) {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// ---------------------------------------------------------------- Dreaming 标注整理
+// ---------------------------------------------------------------- 提议
 
-const dreamSettings = { provider: null as string | null, model: null as string | null, temperature: 0.2 };
-const dreamSettingsOut = () => {
-  const target = models.find((m) => m.id === dreamSettings.provider) ?? models.find((m) => m.enabled !== false);
-  return { ...dreamSettings, effective: { provider: target?.id ?? null, model: dreamSettings.model || target?.model || null, usable: !!target } };
+const proposalSettings = { provider: null as string | null, model: null as string | null, temperature: 0.2 };
+const proposalSettingsOut = () => {
+  const target = models.find((m) => m.id === proposalSettings.provider) ?? models.find((m) => m.enabled !== false);
+  return { ...proposalSettings, effective: { provider: target?.id ?? null, model: proposalSettings.model || target?.model || null, usable: !!target } };
 };
 const zeroCounts = () => ({ total: 0, attributed: 0, unattributable: 0, covered: 0, clues: 0, expired: 0, proposals: 0, feedback_proposals: 0, example_proposals: 0, boss_alerts: 0 });
-const dreamRuns: DreamRun[] = [];
-const dreamItems = new Map<number, DreamRunItem[]>();
-const dreamProposals: DreamProposal[] = [];
-let dreamRunId = 1;
-let dreamPropId = 1;
-let dreamGeneration = 0;
+const proposalRuns: ProposalRun[] = [];
+const proposalItems = new Map<number, ProposalRunItem[]>();
+const proposalProposals: Proposal[] = [];
+let proposalRunId = 1;
+let proposalPropId = 1;
+let proposalGeneration = 0;
 
-type PropSeed = Pick<DreamProposal, "category" | "target" | "title" | "rationale"> & Partial<DreamProposal>;
-function addProposal(runId: number, personaId: string, seed: PropSeed): DreamProposal {
-  const prop: DreamProposal = {
-    id: dreamPropId++, run_id: runId, persona_id: personaId, persona_version: "v0", target_ref: null, base_sha: null,
-    before_text: null, after_text: null, payload: {}, applied_patch: null, signature: `sig-${dreamPropId}`, sensitive: false,
+type PropSeed = Pick<Proposal, "category" | "target" | "title" | "rationale"> & Partial<Proposal>;
+function addProposal(runId: number, personaId: string, seed: PropSeed): Proposal {
+  const prop: Proposal = {
+    id: proposalPropId++, run_id: runId, persona_id: personaId, persona_version: "v0", scope: "persona", target_ref: null, base_sha: null,
+    before_text: null, after_text: null, payload: {}, applied_patch: null, signature: `sig-${proposalPropId}`, sensitive: false,
     source_annotation_ids: [], status: "open", decided_at: null, decision_note: null, applied_ref: null, reverted_at: null,
     revert_note: null, boss_notified: false, boss_ack_at: null, created_at: now(), ...seed,
   };
-  dreamProposals.push(prop);
+  proposalProposals.push(prop);
   return prop;
 }
-const attr = (fields: Partial<NonNullable<DreamRunItem["attribution"]>>): NonNullable<DreamRunItem["attribution"]> => ({
+const attr = (fields: Partial<NonNullable<ProposalRunItem["attribution"]>>): NonNullable<ProposalRunItem["attribution"]> => ({
   verdict: "attributed", target: null, reason_code: null, confidence: 0.8, observed_error: "", evidence: [], gate_failed: null, gate_note: null,
   sensitive: false, data_source_issue: false, explicit: false, payload: {}, ...fields,
 });
 
-function seedDreaming() {
+function seed提议() {
   const pid = "recruiter";
   const v0 = personas.get(pid)!.versions.v0;
   const styleLine = "- 每次回复不超过 3 句，先答骑手的问题，再追问一项信息。";
   v0.persona = `${v0.persona}\n\n${styleLine}`;
-  const run: DreamRun = {
-    id: dreamRunId++, persona_id: pid, base_version: "v0", status: "done", trigger: "manual", annotation_ids: [101, 102, 103, 104, 105, 106],
+  const run: ProposalRun = {
+    id: proposalRunId++, persona_id: pid, base_version: "v0", status: "done", trigger: "manual", annotation_ids: [101, 102, 103, 104, 105, 106],
     counts: { total: 6, attributed: 4, unattributable: 1, covered: 1, clues: 0, expired: 0, proposals: 6, feedback_proposals: 4, example_proposals: 2, boss_alerts: 2 },
     provider: "cloud", model: "qwen-plus", error: null, started_at: T - 3600 * 5, finished_at: T - 3600 * 5 + 42,
   };
-  dreamRuns.push(run);
+  proposalRuns.push(run);
   const style = addProposal(run.id, pid, {
     category: "feedback", target: "persona_style", target_ref: "v0/persona.md", title: "回复控制在 3 句以内",
     rationale: "多条标注都把一大段介绍改成了先回答、再追问一项的短回复。", after_text: styleLine, source_annotation_ids: [101, 102],
@@ -581,60 +584,111 @@ function seedDreaming() {
     payload: { situation: "学生兼职晚班", example: { messages: [{ role: "user", content: "我是学生，晚上能跑吗" }] } }, source_annotation_ids: [101],
     status: "accepted", decided_at: T - 3600 * 4, applied_ref: "v0/examples.jsonl#ex-3f9a1c", created_at: run.finished_at!,
   });
-  dreamItems.set(run.id, [
-    { annotation_id: 101, contact_id: "h-7a1c", contact_hash: "h-7a1c", source: "selection", rejected: "可以的，我们有很多兼职岗位，您可以看看哪个适合您。西湖区、拱墅区都有，时间也比较灵活，具体可以到站点了解。", chosen: "可以，西湖区有 18:00–22:00 的兼职晚班，按单结算。<sep>您平时住哪一带？", comment: "太长，先答再问", edit_ratio: 0.62, dream_status: "proposed",
+  proposalItems.set(run.id, [
+    { annotation_id: 101, contact_id: "h-7a1c", contact_hash: "h-7a1c", source: "selection", rejected: "可以的，我们有很多兼职岗位，您可以看看哪个适合您。西湖区、拱墅区都有，时间也比较灵活，具体可以到站点了解。", chosen: "可以，西湖区有 18:00–22:00 的兼职晚班，按单结算。<sep>您平时住哪一带？", comment: "太长，先答再问", edit_ratio: 0.62, proposal_status: "proposed",
       attribution: attr({ target: "persona_style", confidence: 0.86, observed_error: "一次回复堆叠多条信息，没有先直接回答。", evidence: [{ from: "rejected", quote: "具体可以到站点了解" }, { from: "comment", quote: "太长，先答再问" }], payload: { habit: "先答再问，控制在 3 句以内" } }), proposal_ids: [style.id, ex2.id] },
-    { annotation_id: 102, contact_id: "h-0b42", contact_hash: "h-0b42", source: "draft_edit", rejected: "您好！我们站点提供电动车租赁服务，每月 300 元，押金另计，欢迎您来咨询～", chosen: "自己的车可以直接用，不用租。<sep>记得带上行驶证。", comment: "", edit_ratio: 0.71, dream_status: "proposed",
+    { annotation_id: 102, contact_id: "h-0b42", contact_hash: "h-0b42", source: "draft_edit", rejected: "您好！我们站点提供电动车租赁服务，每月 300 元，押金另计，欢迎您来咨询～", chosen: "自己的车可以直接用，不用租。<sep>记得带上行驶证。", comment: "", edit_ratio: 0.71, proposal_status: "proposed",
       attribution: attr({ target: "persona_style", confidence: 0.74, observed_error: "没有回应骑手已有车的前提。", evidence: [{ from: "chosen", quote: "自己的车可以直接用" }] }), proposal_ids: [style.id, ex1.id] },
-    { annotation_id: 103, contact_id: "h-9c13", contact_hash: "h-9c13", source: "message", rejected: "滨江长河站正在招人，您可以直接过去面试。", chosen: "我先帮您查一下滨江的名额。", comment: "没查名额就推荐", edit_ratio: 0.8, dream_status: "proposed",
+    { annotation_id: 103, contact_id: "h-9c13", contact_hash: "h-9c13", source: "message", rejected: "滨江长河站正在招人，您可以直接过去面试。", chosen: "我先帮您查一下滨江的名额。", comment: "没查名额就推荐", edit_ratio: 0.8, proposal_status: "proposed",
       attribution: attr({ target: "playbook_rule", confidence: 0.91, observed_error: "推荐站点前未核实剩余名额。", evidence: [{ from: "comment", quote: "没查名额就推荐" }], explicit: true, payload: { situation: "骑手询问某站点是否在招", action: "先查名额再推荐" } }), proposal_ids: [rule.id] },
-    { annotation_id: 104, contact_id: "h-2e77", contact_hash: "h-2e77", source: "selection", rejected: "好的，周六下午 2 点见。", chosen: "好的，周六下午 2 点见，记得带身份证和健康证。", comment: "", edit_ratio: 0.35, dream_status: "proposed",
+    { annotation_id: 104, contact_id: "h-2e77", contact_hash: "h-2e77", source: "selection", rejected: "好的，周六下午 2 点见。", chosen: "好的，周六下午 2 点见，记得带身份证和健康证。", comment: "", edit_ratio: 0.35, proposal_status: "proposed",
       attribution: attr({ target: "skill_sop", confidence: 0.68, observed_error: "确认面试后缺少证件提醒。", evidence: [{ from: "chosen", quote: "记得带身份证和健康证" }], payload: { skill_id: "interview-booking" } }), proposal_ids: [skill.id] },
-    { annotation_id: 105, contact_id: "h-5d08", contact_hash: "h-5d08", source: "message", rejected: "滨江站点还剩 2 个名额，可以报名。", chosen: null, comment: "这个站已经暂停招聘了，工具数据不对", edit_ratio: 0, dream_status: "proposed",
+    { annotation_id: 105, contact_id: "h-5d08", contact_hash: "h-5d08", source: "message", rejected: "滨江站点还剩 2 个名额，可以报名。", chosen: null, comment: "这个站已经暂停招聘了，工具数据不对", edit_ratio: 0, proposal_status: "proposed",
       attribution: attr({ target: "wiki_fact", confidence: 0.83, observed_error: "工具返回的名额与站点实际不符。", evidence: [{ from: "comment", quote: "工具数据不对" }], data_source_issue: true, gate_note: "G8：疑似数据源异常，转人工排查", payload: { tool_name: "check_job_available" } }), proposal_ids: [dataIssue.id] },
-    { annotation_id: 106, contact_id: "h-6f21", contact_hash: "h-6f21", source: "selection", rejected: "租车押金 300 元，退车全额退还。", chosen: "租车押金 500 元，退车全额退还。", comment: "押金涨了", edit_ratio: 0.12, dream_status: "proposed",
+    { annotation_id: 106, contact_id: "h-6f21", contact_hash: "h-6f21", source: "selection", rejected: "租车押金 300 元，退车全额退还。", chosen: "租车押金 500 元，退车全额退还。", comment: "押金涨了", edit_ratio: 0.12, proposal_status: "proposed",
       attribution: attr({ target: "wiki_fact", confidence: 0.77, observed_error: "引用的押金金额已过期。", evidence: [{ from: "rejected", quote: "300 元" }, { from: "chosen", quote: "500 元" }], sensitive: true, payload: { wiki_path: "general/faq.md" } }), proposal_ids: [fact.id] },
-    { annotation_id: 107, contact_id: "h-1a90", contact_hash: "h-1a90", source: "selection", rejected: "您好呀～", chosen: "您好～", comment: "", edit_ratio: 0.05, dream_status: "unattributable",
+    { annotation_id: 107, contact_id: "h-1a90", contact_hash: "h-1a90", source: "selection", rejected: "您好呀～", chosen: "您好～", comment: "", edit_ratio: 0.05, proposal_status: "unattributable",
       attribution: attr({ verdict: "unattributable", reason_code: "style_nuance", confidence: null, observed_error: "" }), proposal_ids: [] },
-    { annotation_id: 108, contact_id: "h-3b55", contact_hash: "h-3b55", source: "message", rejected: "这个岗位不收押金。", chosen: "这个岗位不收押金，装备站点免费配发。", comment: "", edit_ratio: 0.3, dream_status: "covered",
+    { annotation_id: 108, contact_id: "h-3b55", contact_hash: "h-3b55", source: "message", rejected: "这个岗位不收押金。", chosen: "这个岗位不收押金，装备站点免费配发。", comment: "", edit_ratio: 0.3, proposal_status: "covered",
       attribution: attr({ target: "playbook_rule", confidence: 0.7, observed_error: "未说明装备配发。", gate_note: "已有同情境规则", evidence: [{ from: "chosen", quote: "装备站点免费配发" }] }), proposal_ids: [] },
   ]);
 }
-seedDreaming();
+seed提议();
 
-const dreamBusy = (pid: string) => dreamRuns.some((r) => r.persona_id === pid && ["queued", "attributing", "merging"].includes(r.status));
-const emitDream = (r: DreamRun, proposal_id?: number) => emit({ type: "dream", persona_id: r.persona_id, run_id: r.id, status: r.status, ...(proposal_id ? { proposal_id } : {}) });
+// 公司级提议：跨人格聚类出的知识库口径与技能 SOP，在知识库 / 技能页的待审队列中审阅
+function seedCompanyProposals() {
+  const run = proposalRuns[0];
+  const at = run.finished_at! + 60;
+  const ev = (contact_id: string, persona_id: string, quote: string, ago: number) => ({ contact_id, persona_id, quote, observed_at: T - ago, message_id: null });
+  const company = (seed: Omit<PropSeed, "category">) => addProposal(run.id, run.persona_id, { scope: "company", category: "feedback", created_at: at, ...seed });
+  company({
+    target: "wiki_fact", target_ref: "wiki/general/faq.md", title: "租车押金口径冲突",
+    rationale: "知识库写「均不收押金」，近两周三位骑手被告知站点租车需交 500 元押金。",
+    before_text: "合作站点**均不收押金**，租车押金另计。", after_text: "合作站点不收入职押金；站点租车需交 500 元车辆押金，退车全额退还。",
+    payload: { action: "conflict", wiki_path: "general/faq.md", stale_quote: "合作站点**均不收押金**，租车押金另计。" },
+    flags: ["conflict"], boss_notified: true, source_persona_ids: ["recruiter", "trial"],
+    evidence: [ev("c002", "recruiter", "租车的话押金 500，退车的时候全退给你", 86400 * 2), ev("c004", "trial", "站点电动车押金是 500 元", 86400 * 5), ev("c001", "recruiter", "押金 500 退车退", 86400 * 9)],
+  });
+  company({
+    target: "wiki_fact", title: "站长口头承诺小李首月保底 6000", rationale: "仅对单个骑手的口头承诺，不应写成通用口径。",
+    after_text: "首月保底 6000 元（站长口头承诺，仅限该骑手）", payload: { action: "commitment", claim: "首月保底 6000 元" },
+    flags: ["commitment", "single_source"], sensitive: true, boss_notified: true, source_persona_ids: ["recruiter"],
+    evidence: [ev("c003", "recruiter", "站长说了，你第一个月保底给你 6000", 86400)],
+  });
+  company({
+    target: "wiki_fact", target_ref: "wiki/general/health-cert.md", title: "健康证体检费用更新为 60 元",
+    rationale: "多位骑手反馈区疾控体检费已上调。", before_text: "2. 体检约 50 元", after_text: "2. 体检约 60 元",
+    payload: { action: "replace", wiki_path: "general/health-cert.md" }, source_persona_ids: ["recruiter", "trial"],
+    evidence: [ev("c005", "trial", "体检交了 60 块", 86400 * 3), ev("c006", "recruiter", "现在体检要 60 元了", 86400 * 4)],
+  });
+  company({
+    target: "wiki_fact", title: "新增：意外险理赔流程", rationale: "骑手多次询问出险后怎么报，知识库没有说明。",
+    after_text: "出险后 24 小时内联系站长报案，保留医院票据与事故照片，理赔款 15 个工作日内到账。",
+    payload: { action: "create_doc", wiki_path: "general/insurance-claim.md" }, flags: ["historical"], source_persona_ids: ["recruiter"],
+    evidence: [ev("c001", "recruiter", "出了事先给站长打电话报案，票据都留着", 86400 * 70), ev("c007", "recruiter", "理赔大概半个多月到账", 86400 * 75)],
+  });
+  company({
+    target: "skill_sop", target_ref: "skills/interview-booking/SKILL.md", title: "预约面试后发送到站路线",
+    rationale: "人工在登记面试后都会补发站点定位和到站路线。",
+    before_text: "3. **发送站点定位**：确定具体岗位后，调用 `send_map_location` 发送站点地图卡片。",
+    after_text: "3. **发送站点定位**：登记面试后调用 `send_map_location` 发送站点地图卡片，并说明最近的公交或地铁站。",
+    payload: { action: "update", skill_id: "interview-booking", tools: ["schedule_interview", "send_map_location"] }, source_persona_ids: ["recruiter"],
+    evidence: [ev("c002", "recruiter", "定位发你了，坐 4 号线到近江站出来走 5 分钟", 86400 * 2)],
+  });
+  company({
+    target: "skill_sop", target_ref: "skills/night-shift-faq/SKILL.md", title: "新建技能：晚班兼职答疑",
+    rationale: "学生骑手集中询问晚班时段与结算方式，目前没有对应流程。",
+    after_text: "# 晚班兼职答疑\n\n1. **确认可用时段**：问清骑手每周可跑的晚上时段。\n2. **查询晚班岗位**：调用 `check_job_available`（`shift=\"晚班\"`）。\n3. **说明结算**：按单结算，次周一统一发放。",
+    payload: { action: "create", skill_id: "night-shift-faq", name: "晚班兼职答疑", description: "骑手询问晚班、兼职时段或学生兼职时使用", tools: ["check_job_available", "search_wiki"] },
+    source_persona_ids: ["recruiter", "trial"],
+    evidence: [ev("c004", "trial", "我是学生，晚上 7 点以后能跑吗", 86400), ev("c006", "recruiter", "晚班钱怎么结", 86400 * 2)],
+  });
+}
+seedCompanyProposals();
 
-function startMockDream(pid: string, version: string) {
+const proposalBusy = (pid: string) => proposalRuns.some((r) => r.persona_id === pid && ["queued", "attributing", "merging"].includes(r.status));
+const emitProposal = (r: ProposalRun, proposal_id?: number) => emit({ type: "proposal", persona_id: r.persona_id, run_id: r.id, status: r.status, ...(proposal_id ? { proposal_id } : {}) });
+
+function startMockProposals(pid: string, version: string) {
   if (!personas.has(pid)) throw new ApiError(404, `人格不存在：${pid}`);
   if (!personas.get(pid)!.versions[version]) throw new ApiError(422, `人格版本不存在：${version}`);
-  if (dreamBusy(pid)) throw new ApiError(409, "该人格正在整理标注，请等待本次完成");
-  const pending = mockAnnotations.filter((a) => (a.persona_id ?? pid) === pid && a.dream_status === "pending" && !a.deleted_at);
-  const generation = dreamGeneration++;
-  const run: DreamRun = {
-    id: dreamRunId++, persona_id: pid, base_version: version, status: "queued", trigger: "manual",
-    annotation_ids: pending.map((a) => a.id), counts: zeroCounts(), provider: dreamSettingsOut().effective.provider,
-    model: dreamSettingsOut().effective.model, error: null, started_at: now(), finished_at: null,
+  if (proposalBusy(pid)) throw new ApiError(409, "该人格正在生成提议，请等待本次完成");
+  const pending = mockAnnotations.filter((a) => (a.persona_id ?? pid) === pid && a.proposal_status === "pending" && !a.deleted_at);
+  const generation = proposalGeneration++;
+  const run: ProposalRun = {
+    id: proposalRunId++, persona_id: pid, base_version: version, status: "queued", trigger: "manual",
+    annotation_ids: pending.map((a) => a.id), counts: zeroCounts(), provider: proposalSettingsOut().effective.provider,
+    model: proposalSettingsOut().effective.model, error: null, started_at: now(), finished_at: null,
   };
-  dreamRuns.push(run);
-  const step = (status: DreamRun["status"], ms: number, after?: () => void) => setTimeout(() => {
+  proposalRuns.push(run);
+  const step = (status: ProposalRun["status"], ms: number, after?: () => void) => setTimeout(() => {
     run.status = status;
     after?.();
-    emitDream(run);
+    emitProposal(run);
   }, ms);
   step("attributing", 700);
   step("merging", 1600);
   step(generation === 0 || pending.length ? "done" : "no_change", 2600, () => {
     run.finished_at = now();
     if (generation > 0 && !pending.length) return;
-    const items: DreamRunItem[] = pending.map((a) => {
-      a.dream_status = "unattributable";
-      a.dream_run_id = run.id;
+    const items: ProposalRunItem[] = pending.map((a) => {
+      a.proposal_status = "unattributable";
+      a.proposal_run_id = run.id;
       return { annotation_id: a.id, contact_id: `h-${a.contact_id}`, contact_hash: `h-${a.contact_id}`, source: a.source, rejected: a.sample.rejected,
-        chosen: a.sample.chosen, comment: a.comment, edit_ratio: a.sample.edit_ratio, dream_status: "unattributable",
+        chosen: a.sample.chosen, comment: a.comment, edit_ratio: a.sample.edit_ratio, proposal_status: "unattributable",
         attribution: attr({ verdict: "unattributable", reason_code: "insufficient_evidence", confidence: null }), proposal_ids: [] };
     });
-    const created: DreamProposal[] = [];
+    const created: Proposal[] = [];
     if (generation === 0) {
       const id = 200 + run.id;
       created.push(addProposal(run.id, pid, {
@@ -649,21 +703,97 @@ function startMockDream(pid: string, version: string) {
         payload: { situation: "询问发薪日", example: { messages: [{ role: "user", content: "工资什么时候发？" }] } }, source_annotation_ids: [id],
       }));
       items.push({ annotation_id: id, contact_id: "h-c003", contact_hash: "h-c003", source: "draft_edit", rejected: "工资按照公司规定时间发放，具体请咨询站点。",
-        chosen: "每月 15 日发上月工资，直接打到银行卡。<sep>之前被拖欠过很正常会担心。", comment: "", edit_ratio: 0.74, dream_status: "proposed",
+        chosen: "每月 15 日发上月工资，直接打到银行卡。<sep>之前被拖欠过很正常会担心。", comment: "", edit_ratio: 0.74, proposal_status: "proposed",
         attribution: attr({ target: "playbook_rule", confidence: 0.82, observed_error: "回答空泛，没有给出发薪日。", evidence: [{ from: "rejected", quote: "具体请咨询站点" }, { from: "chosen", quote: "每月 15 日发上月工资" }], payload: { situation: "骑手询问预支工资", action: "安抚并转人工" } }),
         proposal_ids: created.map((p) => p.id) });
     }
-    dreamItems.set(run.id, items);
+    proposalItems.set(run.id, items);
     run.annotation_ids = items.map((i) => i.annotation_id);
     run.counts = { ...zeroCounts(), total: items.length, attributed: items.filter((i) => i.attribution?.verdict === "attributed").length,
-      unattributable: items.filter((i) => i.dream_status === "unattributable").length, proposals: created.length,
+      unattributable: items.filter((i) => i.proposal_status === "unattributable").length, proposals: created.length,
       feedback_proposals: created.filter((p) => p.category === "feedback").length, example_proposals: created.filter((p) => p.category === "example").length };
   });
   return run;
 }
 
-const FIELD_OF: Partial<Record<DreamProposal["target"], "persona" | "playbook">> = { persona_style: "persona", playbook_rule: "playbook" };
-function applyMockProposal(prop: DreamProposal) {
+const FIELD_OF: Partial<Record<Proposal["target"], "persona" | "playbook">> = { persona_style: "persona", playbook_rule: "playbook" };
+type Edits = { title?: string; after_text?: string; scope_note?: string };
+type Resolution = "chat" | "scoped";
+const staleMock = (prop: Proposal, reason: string): never => {
+  prop.status = "stale";
+  emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: "stale", proposal_id: prop.id });
+  throw new ApiError(409, reason);
+};
+/** 公司级口径写入演示知识库，规则与后端 _apply_wiki_proposal 一致：冲突 / 承诺 / 数据源异常 / 未确认的敏感项转人工 */
+function applyMockWiki(prop: Proposal, resolution?: Resolution): [string, Record<string, unknown>] {
+  const pl = prop.payload;
+  let action = typeof pl.action === "string" ? pl.action : "";
+  let before = prop.before_text || String(pl.stale_quote ?? "");
+  const scopeNote = String(pl.scope_note ?? "").trim();
+  if (resolution === "chat") { before = String(pl.stale_quote ?? before); action = before ? "replace" : "append"; }
+  else if (resolution === "scoped") {
+    if (!scopeNote) throw new ApiError(422, "限定范围的事实需要 scope_note");
+    action = "append";
+  }
+  if (pl.data_source_issue || action === "conflict" || action === "commitment" || (prop.sensitive && !scopeNote && !resolution)) return ["manual", { manual: true }];
+  action ||= "replace";
+  const path = String(pl.wiki_path || `general/learned/fact-p${prop.id}.md`);
+  const after = `${(prop.after_text ?? "").trimEnd()}${scopeNote ? `\n适用范围：${scopeNote}` : ""}`;
+  if (!after.trim()) throw new ApiError(422, "Wiki 提议需要有效操作和正文");
+  const doc = wiki.find((w) => w.path === path);
+  if (action === "create_doc") {
+    if (doc) staleMock(prop, `Wiki 文档 ${path} 已存在`);
+    wiki.push({ path, title: prop.title.replace(/^新增：/, ""), category: path.split("/")[0] || "general", body: `# ${prop.title.replace(/^新增：/, "")}\n\n${after}` });
+    return [`wiki/${path}`, { wiki_path: path, created: true }];
+  }
+  if (!doc) return staleMock(prop, `Wiki 文档 ${path} 不存在`);
+  const prev = doc.body;
+  if (action === "replace") {
+    if (!before || !doc.body.includes(before)) staleMock(prop, `Wiki 文档 ${path} 中无法匹配待替换片段`);
+    doc.body = doc.body.replace(before, after);
+  } else doc.body = `${doc.body.trimEnd()}\n\n${after}`;
+  return [`wiki/${path}`, { wiki_path: path, prev_body: prev }];
+}
+function applyMockSkill(prop: Proposal): [string, Record<string, unknown>] {
+  const pl = prop.payload;
+  const sid = String(pl.skill_id || prop.target_ref?.split("/")[1] || "");
+  const skill = skills.find((s) => s.id === sid);
+  if (pl.action === "create") {
+    if (skill) staleMock(prop, `技能 ${sid} 已存在，该新建提议已过期`);
+    skills.push({ id: sid, name: String(pl.name || sid), description: String(pl.description ?? ""), enabled: true,
+      tools: Array.isArray(pl.tools) ? pl.tools.map(String) : [], body: String(pl.body ?? prop.after_text ?? "") });
+  } else {
+    if (!skill) return staleMock(prop, `技能 ${sid} 不存在，该提议已过期`);
+    const prev = skill.body;
+    skill.body = prop.before_text && skill.body.includes(prop.before_text) ? skill.body.replace(prop.before_text, prop.after_text ?? "") : prop.after_text ?? skill.body;
+    emit({ type: "skill", skill_id: sid });
+    return [`skills/${sid}/SKILL.md`, { skill_id: sid, prev_body: prev }];
+  }
+  emit({ type: "skill", skill_id: sid });
+  return [`skills/${sid}/SKILL.md`, { skill_id: sid, created: true }];
+}
+function revertMockCompany(prop: Proposal) {
+  const patch = prop.applied_patch ?? {};
+  if (patch.manual) return;
+  if (prop.target === "wiki_fact") {
+    const i = wiki.findIndex((w) => w.path === patch.wiki_path);
+    if (i < 0) return;
+    if (patch.created) wiki.splice(i, 1);
+    else if (typeof patch.prev_body === "string") wiki[i].body = patch.prev_body;
+  } else if (prop.target === "skill_sop") {
+    const i = skills.findIndex((s) => s.id === patch.skill_id);
+    if (i < 0) return;
+    if (patch.created) skills.splice(i, 1);
+    else if (typeof patch.prev_body === "string") skills[i].body = patch.prev_body;
+    emit({ type: "skill", skill_id: String(patch.skill_id), ...(patch.created ? { deleted: true } : {}) });
+  }
+}
+function applyMockProposal(prop: Proposal, resolution?: Resolution) {
+  if (prop.scope === "company") {
+    const [ref, patch] = prop.target === "skill_sop" ? applyMockSkill(prop) : applyMockWiki(prop, resolution);
+    prop.applied_patch = patch;
+    return ref;
+  }
   const field = FIELD_OF[prop.target];
   if (!field) return prop.target === "example" ? `${prop.persona_version}/examples.jsonl#ex-${prop.id}` : prop.target === "wiki_fact" && prop.payload.data_source_issue ? "manual" : prop.target_ref ?? "manual";
   const text = personas.get(prop.persona_id)?.versions[prop.persona_version];
@@ -672,15 +802,16 @@ function applyMockProposal(prop: DreamProposal) {
   if (prop.before_text) {
     if (!text[field].includes(prop.before_text)) {
       prop.status = "stale";
-      emit({ type: "dream", persona_id: prop.persona_id, run_id: prop.run_id, status: "stale", proposal_id: prop.id });
-      throw new ApiError(409, "目标文件已被修改，提案已过期");
+      emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: "stale", proposal_id: prop.id });
+      throw new ApiError(409, "目标文件已被修改，提议已过期");
     }
     text[field] = text[field].replace(prop.before_text, after);
   } else text[field] = `${text[field].trimEnd()}\n\n${after}`;
   emit({ type: "persona", persona_id: prop.persona_id });
   return `${prop.persona_version}/${field}.md`;
 }
-function revertMockProposal(prop: DreamProposal) {
+function revertMockProposal(prop: Proposal) {
+  if (prop.scope === "company") return revertMockCompany(prop);
   const field = FIELD_OF[prop.target];
   if (!field) return;
   const text = personas.get(prop.persona_id)?.versions[prop.persona_version];
@@ -690,96 +821,206 @@ function revertMockProposal(prop: DreamProposal) {
   emit({ type: "persona", persona_id: prop.persona_id });
 }
 function findProposal(id: number) {
-  const prop = dreamProposals.find((p) => p.id === id);
-  if (!prop) throw new ApiError(404, `提案不存在：${id}`);
+  const prop = proposalProposals.find((p) => p.id === id);
+  if (!prop) throw new ApiError(404, `提议不存在：${id}`);
   return prop;
 }
-function acceptMockProposal(prop: DreamProposal, note = "") {
-  if (prop.status !== "open") throw new ApiError(409, `提案状态为 ${prop.status}，不能接受`);
-  prop.applied_ref = applyMockProposal(prop);
+function acceptMockProposal(prop: Proposal, note = "", edits?: Edits, resolution?: Resolution) {
+  if (prop.status !== "open") throw new ApiError(409, `提议状态为 ${prop.status}，不能接受`);
+  if (edits) {
+    for (const [k, v] of Object.entries(edits)) if (typeof v !== "string") throw new ApiError(422, `编辑字段 ${k} 必须是字符串`);
+    if (edits.title?.trim()) prop.title = edits.title.trim();
+    if (edits.after_text !== undefined) prop.after_text = edits.after_text;
+    if (edits.scope_note !== undefined) prop.payload = { ...prop.payload, scope_note: edits.scope_note };
+  }
+  prop.applied_ref = applyMockProposal(prop, resolution);
   prop.status = "accepted";
   prop.decided_at = now();
   prop.decision_note = note || null;
-  const run = dreamRuns.find((r) => r.id === prop.run_id);
-  if (run) emit({ type: "dream", persona_id: prop.persona_id, run_id: run.id, status: "accepted", proposal_id: prop.id });
+  const run = proposalRuns.find((r) => r.id === prop.run_id);
+  if (run) emit({ type: "proposal", persona_id: prop.persona_id, run_id: run.id, status: "accepted", proposal_id: prop.id });
   return structuredClone(prop);
 }
-const bossAlertOut = (p: DreamProposal) => ({
+const bossAlertOut = (p: Proposal) => ({
   id: p.id, proposal_id: p.id, run_id: p.run_id, persona_id: p.persona_id, persona_name: personas.get(p.persona_id)?.name ?? p.persona_id,
-  persona_version: p.persona_version, target: p.target, target_ref: p.target_ref, title: p.title, rationale: p.rationale,
+  persona_version: p.persona_version, scope: p.scope, target: p.target, target_ref: p.target_ref, title: p.title, rationale: p.rationale,
   data_source_issue: !!p.payload.data_source_issue, tool_name: (p.payload.tool_name as string | undefined) ?? null, sensitive: p.sensitive,
+  flags: p.flags ?? [], payload: p.payload,
   before_text: p.before_text, after_text: p.after_text, status: p.status, boss_ack_at: p.boss_ack_at, source_annotation_ids: p.source_annotation_ids, created_at: p.created_at,
 });
 
-async function handleDream(method: string, p: string, q: URLSearchParams, body: any): Promise<unknown> {
+// ---------------------------------------------------------------- 历史导入
+type MockImport = ImportBatch & { conversations: ImportConversation[] };
+const importBatches: MockImport[] = [];
+let importMsgId = 1;
+const importScript: [ImportedMessage["role"], string][] = [
+  ["human", "上午10:30-11点可以吗？"], ["customer", "那个车是免费的对吧不收钱"], ["human", "还是说下午？"], ["human", "对"],
+  ["customer", "要准备什么材料吗"], ["human", "身份证就好了"],
+];
+function mockImportConversation(contactId: string, name: string, start: number, learned: boolean): ImportConversation {
+  const messages: ImportedMessage[] = importScript.map(([role, text], i) => ({
+    id: importMsgId++, contact_id: contactId, role, kind: "text", text, meta: {}, created_at: start + i * 40 + (i >= 4 ? 3600 : 0),
+    learned: learned && role === "human" && i > 0, annotation_id: null, turn_last: false,
+  }));
+  if (learned) messages.forEach((m, i) => { if (m.learned && messages[i + 1]?.role !== "human") m.turn_last = true; });
+  return { contact_id: contactId, display_name: name, message_count: messages.length, reply_count: 2, messages };
+}
+function mockImportBatch(pid: string, label: string, staff: string, files: string[], learned: boolean, created = now()): MockImport {
+  const id = `imp-${crypto.randomUUID().slice(0, 8)}`;
+  const conversations = files.map((f, i) => mockImportConversation(`${id}-c${i}`, f.replace(/\.(csv|jsonl|ndjson)$/i, ""), created - 86400 * 180 + i * 7200, learned));
+  const reply = conversations.reduce((n, c) => n + c.reply_count, 0);
+  return {
+    id, persona_id: pid, label, staff_name: staff, file_names: files, conversation_count: conversations.length,
+    message_count: conversations.reduce((n, c) => n + c.message_count, 0), reply_count: reply,
+    pending_count: learned ? 0 : reply, proposed_count: learned ? reply - 1 : 0, processed_count: learned ? 1 : 0, running: false, created_at: created, conversations,
+  };
+}
+{
+  const pid = [...personas.keys()][0];
+  if (pid) importBatches.push(mockImportBatch(pid, "微信导出 r001–r005", "小周", ["r001.csv", "r002.csv", "r003.csv", "r004.csv", "r005.csv"], true, T - 3600));
+}
+const importOut = ({ conversations: _c, ...b }: MockImport): ImportBatch => structuredClone(b);
+
+function handleImports(method: string, p: string, body: any): unknown {
+  const m = p.match(/^\/api\/personas\/([^/]+)\/imports(?:\/([^/]+))?$/);
+  if (!m) return undefined;
+  const pid = decodeURIComponent(m[1]);
+  if (!personas.has(pid)) throw new ApiError(404, `人格不存在：${pid}`);
+  const bid = m[2] ? decodeURIComponent(m[2]) : undefined;
+  if (!bid) {
+    if (method === "GET") return importBatches.filter((b) => b.persona_id === pid).sort((a, b) => b.created_at - a.created_at).map(importOut);
+    if (method !== "POST") throw new ApiError(405, "不支持的方法");
+    const files = body instanceof FormData ? (body.getAll("files") as File[]) : [];
+    if (!files.length) throw new ApiError(422, "请选择至少一个聊天记录文件");
+    const bad = files.find((f) => !/\.(csv|jsonl|ndjson)$/i.test(f.name));
+    if (bad) throw new ApiError(422, `不支持的文件格式：${bad.name}（仅支持 CSV、JSONL）`);
+    const names = files.map((f) => f.name);
+    const label = String(body.get("label") ?? "").trim() || (names.length > 1 ? `${names[0]} 等 ${names.length} 个文件` : names[0]);
+    const batch = mockImportBatch(pid, label, String(body.get("staff_name") ?? "").trim(), names, false);
+    batch.running = true;
+    importBatches.push(batch);
+    const ping = () => emit({ type: "import_batch", persona_id: pid, batch_id: batch.id });
+    setTimeout(() => {
+      if (!importBatches.includes(batch)) return;
+      batch.pending_count = 0;
+      batch.proposed_count = Math.max(0, batch.reply_count - 1);
+      batch.processed_count = batch.reply_count - batch.proposed_count;
+      batch.running = false;
+      batch.conversations.forEach((c) => c.messages.forEach((x, i, all) => {
+        x.learned = x.role === "human" && i > 0;
+        x.turn_last = x.learned && all[i + 1]?.role !== "human";
+      }));
+      ping();
+    }, 2500);
+    return importOut(batch);
+  }
+  const idx = importBatches.findIndex((b) => b.id === bid && b.persona_id === pid);
+  if (idx < 0) throw new ApiError(404, `导入批次不存在：${bid}`);
+  const batch = importBatches[idx];
+  if (method === "GET") return structuredClone(batch);
+  if (method === "DELETE") {
+    importBatches.splice(idx, 1);
+    emit({ type: "import_batch", persona_id: pid, batch_id: bid, deleted: true });
+    return { ok: true, id: bid, deleted_conversations: batch.conversation_count, deleted_pending_annotations: batch.pending_count, kept_annotations: batch.proposed_count + batch.processed_count };
+  }
+  throw new ApiError(405, "不支持的方法");
+}
+
+async function handleProposals(method: string, p: string, q: URLSearchParams, body: any): Promise<unknown> {
   let m: RegExpMatchArray | null;
-  if (p === "/api/dream/settings") {
+  if (p === "/api/proposals/settings") {
     if (method === "PUT") {
       if ("provider" in body) {
         const provider = body.provider ? String(body.provider) : null;
         if (provider && !models.some((x) => x.id === provider)) throw new ApiError(422, `模型服务不存在：${provider}`);
-        dreamSettings.provider = provider;
+        proposalSettings.provider = provider;
       }
-      if ("model" in body) dreamSettings.model = body.model ? String(body.model).trim() || null : null;
+      if ("model" in body) proposalSettings.model = body.model ? String(body.model).trim() || null : null;
       if ("temperature" in body) {
         const t = body.temperature === null ? 0.2 : Number(body.temperature);
         if (!Number.isFinite(t) || t < 0 || t > 2) throw new ApiError(422, "采样温度需在 0–2 之间");
-        dreamSettings.temperature = t;
+        proposalSettings.temperature = t;
       }
     }
-    return dreamSettingsOut();
+    return proposalSettingsOut();
   }
-  if ((m = p.match(/^\/api\/personas\/([^/]+)\/dream$/)) && method === "POST") {
+  if ((m = p.match(/^\/api\/personas\/([^/]+)\/propose$/)) && method === "POST") {
     const pid = decodeURIComponent(m[1]);
     const persona = personas.get(pid);
-    const run = startMockDream(pid, body?.version || (persona ? personaVersions(persona).slice(-1)[0] : "v0"));
+    const run = startMockProposals(pid, body?.version || (persona ? personaVersions(persona).slice(-1)[0] : "v0"));
     return structuredClone(run);
   }
-  if (p === "/api/dream/runs") {
+  if (p === "/api/proposals/runs") {
     const pid = q.get("persona_id");
-    return structuredClone(dreamRuns.filter((r) => !pid || r.persona_id === pid).sort((a, b) => b.id - a.id).slice(0, Number(q.get("limit") || 50)));
+    return structuredClone(proposalRuns.filter((r) => !pid || r.persona_id === pid).sort((a, b) => b.id - a.id).slice(0, Number(q.get("limit") || 50)));
   }
-  if ((m = p.match(/^\/api\/dream\/runs\/(\d+)$/))) {
-    const run = dreamRuns.find((r) => r.id === Number(m![1]));
-    if (!run) throw new ApiError(404, "Dreaming 运行记录不存在");
-    return structuredClone({ ...run, items: dreamItems.get(run.id) ?? [] });
+  if ((m = p.match(/^\/api\/proposals\/runs\/(\d+)$/))) {
+    const run = proposalRuns.find((r) => r.id === Number(m![1]));
+    if (!run) throw new ApiError(404, "提议运行记录不存在");
+    return structuredClone({ ...run, items: proposalItems.get(run.id) ?? [] });
   }
-  if (p === "/api/dream/proposals" && method === "GET") {
+  if (p === "/api/proposals" && method === "GET") {
     const f = (k: string) => q.get(k);
-    return structuredClone(dreamProposals.filter((x) => (!f("persona_id") || x.persona_id === f("persona_id")) && (!f("category") || x.category === f("category"))
+    return structuredClone(proposalProposals.filter((x) => (!f("persona_id") || x.persona_id === f("persona_id")) && (!f("scope") || (x.scope ?? "persona") === f("scope"))
+      && (!f("target") || x.target === f("target")) && (!f("category") || x.category === f("category"))
       && (!f("status") || x.status === f("status")) && (!f("run_id") || x.run_id === Number(f("run_id")))).sort((a, b) => b.id - a.id).slice(0, Number(f("limit") || 200)));
   }
-  if (p === "/api/dream/proposals/accept-all" && method === "POST") {
-    if (!personas.has(body.persona_id)) throw new ApiError(404, `人格不存在：${body.persona_id}`);
-    const out: { accepted: DreamProposal[]; skipped: unknown[]; failed: unknown[] } = { accepted: [], skipped: [], failed: [] };
-    for (const prop of dreamProposals.filter((x) => x.persona_id === body.persona_id && x.category === body.category && x.status === "open" && (!body.run_id || x.run_id === body.run_id))) {
+  if ((m = p.match(/^\/api\/proposals\/(\d+)\/evidence$/)) && method === "GET") {
+    const prop = findProposal(Number(m[1]));
+    return (prop.evidence ?? []).map((e, i) => ({
+      proposal_id: prop.id, observation_id: prop.id * 100 + i, contact_id: e.contact_id, persona_id: e.persona_id, kind: "observation", payload: {},
+      quotes: [{ turn: "customer", message_id: e.message_id, quote: e.quote, observed_at: e.observed_at }], observed_at: e.observed_at, cluster_id: null,
+    }));
+  }
+  if ((m = p.match(/^\/api\/proposals\/(\d+)\/resolve-conflict$/)) && method === "POST") {
+    const prop = findProposal(Number(m[1]));
+    if (prop.status !== "open" || prop.target !== "wiki_fact" || !(prop.flags?.includes("conflict") || prop.payload.action === "conflict")) throw new ApiError(409, "仅可处理待审阅的 Wiki 冲突");
+    const choice = body?.choice;
+    const note = String(body?.note ?? "");
+    if (choice === "wiki") {
+      Object.assign(prop, { status: "rejected", decided_at: now(), decision_note: note || null });
+      emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: prop.status, proposal_id: prop.id });
+      return structuredClone(prop);
+    }
+    if (choice !== "chat" && choice !== "scoped") throw new ApiError(422, "choice 只能取 wiki / chat / scoped");
+    return acceptMockProposal(prop, note, body?.edits, choice);
+  }
+  if (p === "/api/proposals/accept-all" && method === "POST") {
+    const scope = body.scope ?? "persona";
+    if (scope === "persona" && !personas.has(body.persona_id)) throw new ApiError(404, `人格不存在：${body.persona_id}`);
+    const out: { accepted: Proposal[]; skipped: unknown[]; failed: unknown[] } = { accepted: [], skipped: [], failed: [] };
+    for (const prop of proposalProposals.filter((x) => (x.scope ?? "persona") === scope && (scope === "company" || x.persona_id === body.persona_id)
+      && x.category === body.category && x.status === "open" && (!body.run_id || x.run_id === body.run_id))) {
       const brief = { proposal_id: prop.id, title: prop.title, target: prop.target };
-      if (prop.target === "wiki_fact" && prop.payload.data_source_issue) { out.skipped.push({ ...brief, reason: "manual_required" }); continue; }
+      const pl = prop.payload;
+      const manual = prop.flags?.some((f) => f === "single_source" || f === "conflict" || f === "commitment") || pl.data_source_issue
+        || (prop.target === "wiki_fact" && !pl.action && !(pl.wiki_path && prop.before_text && prop.after_text));
+      if (manual) { out.skipped.push({ ...brief, reason: "manual_required" }); continue; }
       if (prop.sensitive && !body.include_sensitive) { out.skipped.push({ ...brief, reason: "sensitive" }); continue; }
       try { out.accepted.push(acceptMockProposal(prop, body.note)); }
       catch (e) { out.failed.push({ ...brief, error: e instanceof Error ? e.message : String(e) }); }
     }
     return out;
   }
-  if ((m = p.match(/^\/api\/dream\/proposals\/(\d+)\/(accept|reject|revert)$/)) && method === "POST") {
+  if ((m = p.match(/^\/api\/proposals\/(\d+)\/(accept|reject|revert)$/)) && method === "POST") {
     const prop = findProposal(Number(m[1]));
     const note = String(body?.note ?? "");
-    if (m[2] === "accept") return acceptMockProposal(prop, note);
+    if (m[2] === "accept") return acceptMockProposal(prop, note, body?.edits);
     if (m[2] === "reject") {
-      if (prop.status !== "open") throw new ApiError(409, "只能忽略待审阅的提案");
+      if (prop.status !== "open") throw new ApiError(409, "只能忽略待审阅的提议");
       Object.assign(prop, { status: "rejected", decided_at: now(), decision_note: note || null });
     } else {
-      if (prop.status !== "accepted") throw new ApiError(409, "只能撤回已接受的提案");
+      if (prop.status !== "accepted") throw new ApiError(409, "只能撤回已接受的提议");
       revertMockProposal(prop);
       Object.assign(prop, { status: "reverted", reverted_at: now(), revert_note: note || null });
     }
-    emit({ type: "dream", persona_id: prop.persona_id, run_id: prop.run_id, status: prop.status, proposal_id: prop.id });
+    emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: prop.status, proposal_id: prop.id });
     return structuredClone(prop);
   }
   if (p === "/api/boss/alerts" && method === "GET") {
     const includeAcked = q.get("include_acked") === "true";
     const all = q.get("status") === "all";
-    return dreamProposals.filter((x) => x.boss_notified && (all || x.status === "open") && (includeAcked || !x.boss_ack_at)).sort((a, b) => b.id - a.id).map(bossAlertOut);
+    return proposalProposals.filter((x) => x.boss_notified && (all || x.status === "open") && (includeAcked || !x.boss_ack_at)).sort((a, b) => b.id - a.id).map(bossAlertOut);
   }
   if ((m = p.match(/^\/api\/boss\/alerts\/(\d+)\/ack$/)) && method === "POST") {
     const prop = findProposal(Number(m[1]));
@@ -1055,8 +1296,8 @@ const TEXT = VARIANT === "rider" ? {
 };
 
 function clearDemo() {
-  for (const map of [contacts, mockDrafts, personas, assignments, dreamItems] as Map<unknown, unknown>[]) map.clear();
-  for (const list of [messages, jobs, wiki, skills, files, agents, models, embeddings, dreamRuns, dreamProposals] as unknown[][]) list.length = 0;
+  for (const map of [contacts, mockDrafts, personas, assignments, proposalItems] as Map<unknown, unknown>[]) map.clear();
+  for (const list of [messages, jobs, wiki, skills, files, agents, models, embeddings, proposalRuns, proposalProposals] as unknown[][]) list.length = 0;
   const generalTools: ToolDef[] = [
     { type: "function", writes: false, function: { name: "get_customer_profile", description: "读取客户档案。", parameters: params({ contact_id: { type: "string" } }) } },
     { type: "function", writes: true, function: { name: "update_customer_profile", description: "更新客户档案字段。", parameters: params({ updates: { type: "object" }, contact_id: { type: "string" } }, ["updates"]) } },
@@ -1154,8 +1395,10 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   const p = u.pathname;
   const q = u.searchParams;
   let m: RegExpMatchArray | null;
-  const dream = await handleDream(method, p, q, body);
-  if (dream !== undefined) return dream;
+  const importRes = handleImports(method, p, body);
+  if (importRes !== undefined) return importRes;
+  const proposalRes = await handleProposals(method, p, q, body);
+  if (proposalRes !== undefined) return proposalRes;
   const managed = handleSchema(method, p, q, body) ?? handleWiki(method, p, q, body);
   if (managed !== undefined) return managed;
 
@@ -1609,8 +1852,8 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
               base_model: "Qwen3-8B",
               lora: null,
               prompt_sha: "mock00000000",
-              dream_status: "pending",
-              dream_run_id: null,
+              proposal_status: "pending",
+              proposal_run_id: null,
               attribution: null,
               revision: 1,
               created_at: ts,
@@ -1734,8 +1977,8 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       base_model: "Qwen3-8B",
       lora: null,
       prompt_sha: "mock00000000",
-      dream_status: "pending",
-      dream_run_id: null,
+      proposal_status: "pending",
+      proposal_run_id: null,
       attribution: null,
       revision: 1,
       created_at: ts,
@@ -1769,7 +2012,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       item.dpo_eligible = item.has_rewrite;
     }
     item.revision++;
-    item.dream_status = "pending";
+    item.proposal_status = "pending";
     item.updated_at = now();
     emit({ type: "annotation", contact_id: item.contact_id, annotation: structuredClone(item) });
     return structuredClone(item);
@@ -1915,8 +2158,8 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
         base_model: "Qwen3-8B",
         lora: null,
         prompt_sha: "mock00000000",
-        dream_status: "pending",
-        dream_run_id: null,
+        proposal_status: "pending",
+        proposal_run_id: null,
         attribution: null,
         revision: 1,
         created_at: ts,

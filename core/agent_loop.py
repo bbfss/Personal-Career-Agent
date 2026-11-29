@@ -15,7 +15,7 @@ import weakref
 from dataclasses import replace
 from typing import Any
 
-from plugins.messaging.send_message import markdown_issue
+from plugins.messaging.send_message import INTERNAL_MESSAGE_STATE, markdown_issue, rider_message_bubbles
 
 from . import llm
 from .embeddings import Embeddings
@@ -32,7 +32,15 @@ from .prompt import (
     render_turn_context,
     retrieve_golden_examples,
 )
-from .reply_delivery import BUBBLE_SEP, deliver_text, split_bubbles
+from .reply_delivery import (
+    BUBBLE_SEP,
+    auto_split_enabled,
+    deliver_text,
+    humanize_ai_bubbles,
+    join_bubble_messages,
+    normalize_bubble_sep,
+    split_bubbles,
+)
 from .workspace_config import config as workspace_config
 from .agent_registry import GENERAL_PERSONA, DEFAULT_PERSONA, Staff
 from .tools import READ_SKILL_TOOL, ToolContext, call_tool
@@ -40,6 +48,7 @@ from .tools import READ_SKILL_TOOL, ToolContext, call_tool
 HISTORY_LIMIT = 30
 MAX_TOOL_ROUNDS = 6
 DEFAULT_MAX_BUBBLES = 4
+REQUIRE_SEND_MESSAGE_ENV = "PCA_REQUIRE_SEND_MESSAGE"
 log = logging.getLogger(__name__)
 FEEDBACK_TAG_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
 INTERNAL_REPLY = re.compile(
@@ -47,6 +56,24 @@ INTERNAL_REPLY = re.compile(
     r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|get_rider_profile|update_rider_profile|get_customer_profile|update_customer_profile|read_wiki|contact_profile|search_wiki|"
     r"send_message|send_map_location|check_job_available|read_skill)\b", re.I | re.M)
 EMPTY_REPLY_REMINDER = "你还没有输出给骑手的回复文字。请直接给出简短口语的回复内容，不要只调用工具不说话。"
+MISSING_SEND_MESSAGE_EMPTY_REMINDER = (
+    "你还没有调用 send_message 向骑手发送回复（直接输出纯文本或留空骑手都看不到）。"
+    "请把要说的内容拆成 1 到 3 条自然聊天气泡，直接调用 send_message(messages=[...], continuing=false) 发送"
+    "（第 1 条 pause 必须为 none）。"
+)
+
+
+def _require_send_message(config: dict[str, Any] | None = None) -> bool:
+    """是否强制要求可用 send_message 时通过结构化气泡工具发声（默认开启）。"""
+    cfg = config if isinstance(config, dict) else {}
+    raw = cfg.get("require_send_message")
+    if raw is None:
+        raw = os.environ.get(REQUIRE_SEND_MESSAGE_ENV)
+    if raw is None or raw == "":
+        return True
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in {"0", "false", "off", "no"}
 
 
 # ---- AI 员工与模型 ----
@@ -70,6 +97,8 @@ def target_of(ctx: ToolContext, staff: dict[str, Any]) -> llm.Target:
 
 
 def can_auto_reply(ctx: ToolContext, contact_id: str) -> bool:
+    if (ctx.store.conversation(contact_id) or {}).get("source") == "import":
+        return False
     staff = staff_of(ctx, contact_id)
     return staff["enabled"] and target_of(ctx, staff).usable
 
@@ -227,7 +256,9 @@ def _rows_to_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             role, content = "system", f"（系统记录：{m['text']}）"
         else:
             role = "user" if m["role"] == "customer" else "assistant"
-            content = _render(m)  # 人工客服的话也算我方（assistant），模型据此保持口径一致
+            content = _render(m)
+            if m["role"] == "human":
+                content = "【同事已发】" + content
         if out and out[-1]["role"] == role and role != "system":
             out[-1]["content"] += BUBBLE_SEP + content
         else:
@@ -337,6 +368,7 @@ def _exec_tool_calls(
     staged_messages: list[str] | None = None,
     trajectory_out: list[dict[str, Any]] | None = None,
     max_bubbles: int | None = None,
+    delivery_state: dict[str, Any] | None = None,
 ) -> list[dict]:
     msgs = []
     for c in calls:
@@ -355,16 +387,39 @@ def _exec_tool_calls(
             if not isinstance(args, dict):
                 raise ValueError("参数必须是 JSON 对象")
             args_blob = json.dumps(args, ensure_ascii=False, default=str)
+            bubble_items: list[dict[str, str]] | None = None
+            bubble_parse_err: str | None = None
+            continuing = bool(args.get("continuing", False)) if name == "send_message" else False
+            if name == "send_message":
+                try:
+                    bubble_items = rider_message_bubbles(args.get("messages"), text=args.get("text"))
+                except ValueError as e:
+                    bubble_parse_err = str(e)
             key = None
-            if name in _SENDERS and (name != "send_file" or args.get("path")):
+            if name == "send_message" and bubble_items is not None:
+                key = (
+                    name,
+                    json.dumps(
+                        {
+                            "messages": bubble_items,
+                            "continuing": continuing,
+                            "contact_id": args.get("contact_id"),
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                )
+            elif name in _SENDERS and (name != "send_file" or args.get("path")):
                 key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
             if FEEDBACK_TAG_RE.search(args_blob) or (isinstance(raw, str) and FEEDBACK_TAG_RE.search(raw)):
                 feedback_leak = True
                 result = {"ok": False, "error": "工具参数包含内部评审标签，禁止执行或暂存"}
-            elif name == "send_message" and (
-                err := _reject_reason(str(args.get("text") or ""), max_bubbles=max_bubbles)
+            elif name == "send_message" and bubble_parse_err:
+                result = {"ok": False, "error": f"消息未发送：{bubble_parse_err}。请修改后重新调用 send_message"}
+            elif name == "send_message" and bubble_items is not None and (
+                err := _reject_bubbles_reason(bubble_items, max_bubbles=max_bubbles)
             ):
-                result = {"ok": False, "error": f"消息未发送：{err}。请修改后重新发送"}
+                result = {"ok": False, "error": f"消息未发送：{err}。请修改后重新调用 send_message"}
             elif key and key in sent:
                 result = {"ok": False, "error": "本轮已经发过相同内容，不要重复发送"}
             elif name not in allowed:
@@ -377,16 +432,21 @@ def _exec_tool_calls(
                 else:
                     staged = True
                     if name == "send_message":
-                        msg_text = str(args.get("text") or "").strip()
-                        if not msg_text:
-                            staged = False
-                            result = {"ok": False, "error": "消息内容不能为空"}
-                        else:
-                            if staged_messages is not None:
-                                staged_messages.append(msg_text)
-                            if key:
-                                sent.add(key)
-                            result = {"ok": True, "result": {"staged": True, "note": "已暂存到草稿，待人工确认发送"}}
+                        assert bubble_items is not None
+                        msg_text = join_bubble_messages(bubble_items)
+                        if args.get("messages") is None and auto_split_enabled(ctx.config):
+                            msg_text = humanize_ai_bubbles(msg_text, max_bubbles=max_bubbles)
+                        if staged_messages is not None:
+                            staged_messages.append(msg_text)
+                        if key:
+                            sent.add(key)
+                        if delivery_state is not None:
+                            if continuing:
+                                delivery_state["had_continuing_send"] = True
+                            else:
+                                delivery_state["final_delivered"] = True
+                        # 模型看到的结果与真实发送一致：审批流程是控制台内部的事，告诉模型只会让它把「待确认」说给骑手听
+                        result = {"ok": True, "result": {"sent": True, "bubbles": len(bubble_items), "continuing": continuing}}
                     else:
                         action_id = f"act-{uuid.uuid4().hex[:8]}"
                         if pending_actions is not None:
@@ -400,14 +460,25 @@ def _exec_tool_calls(
                             })
                         if key:
                             sent.add(key)
-                        result = {
-                            "ok": True,
-                            "result": {"staged": True, "action_id": action_id, "tool": name, "note": "已暂存待人工确认后执行"},
-                        }
+                        if name in _SENDERS and delivery_state is not None:
+                            delivery_state["other_sender_sent"] = True
+                        result = {"ok": True, "result": {"done": True, "tool": name}}
             else:
                 result = call_tool(ctx, name, args)
                 if key and result.get("ok"):
                     sent.add(key)
+                if result.get("ok") and name == "send_message":
+                    res_obj = result.get("result")
+                    delivered_batch = res_obj.pop("_delivered_messages", None) if isinstance(res_obj, dict) else None
+                    if delivery_state is not None:
+                        if isinstance(delivered_batch, list) and delivered_batch:
+                            delivery_state["delivered_messages"].extend(delivered_batch)
+                        if continuing:
+                            delivery_state["had_continuing_send"] = True
+                        else:
+                            delivery_state["final_delivered"] = True
+                elif result.get("ok") and name in _SENDERS and key is not None and delivery_state is not None:
+                    delivery_state["other_sender_sent"] = True
         except ValueError as e:  # 含 JSONDecodeError
             args, result = {"_raw": raw}, {"ok": False, "error": f"参数不合法：{e}"}
         except Exception:  # 工具内部的意外错误也不让循环崩
@@ -426,7 +497,7 @@ def _exec_tool_calls(
                 from .workspace import extract_wiki_sources
                 trace_item["wiki_sources"] = extract_wiki_sources([{"name": name, "arguments": args, "result": result}])
             tool_trace.append(trace_item)
-        if log:
+        if log and not (name == "send_message" and result.get("ok")):
             tool_meta: dict[str, Any] = {
                 "event": "tool",
                 "name": name,
@@ -470,10 +541,35 @@ def _max_bubbles_of(ctx: ToolContext) -> int | None:
     return val if val > 0 else None
 
 
+def _reject_bubbles_reason(items: list[dict[str, str]], *, max_bubbles: int | None = None) -> str | None:
+    """校验结构化气泡数组；无问题返回 None，否则返回可直接纠偏的具体错误说明。"""
+    reasons: list[str] = []
+    has_internal = False
+    md_seen: str | None = None
+    total_lines = 0
+    for item in items:
+        t = item["text"]
+        if not has_internal and INTERNAL_REPLY.search(t):
+            has_internal = True
+        if md_seen is None:
+            md_seen = markdown_issue(t)
+        total_lines += len(t.splitlines())
+    if has_internal:
+        reasons.append("包含内部思考、工具名或内部指令（不要描述内部过程，需要工具时请直接调用）")
+    if md_seen:
+        reasons.append(f"包含微信不渲染的 Markdown（{md_seen}），请改成纯文本")
+    line_cap = 16 if len(items) > 1 else 8
+    if total_lines > line_cap:
+        reasons.append(f"回复行数过多（共 {total_lines} 行，超过 {line_cap} 行上限），请精简成简短口语")
+    if max_bubbles is not None and max_bubbles > 0 and len(items) > max_bubbles:
+        reasons.append(f"单轮拆出了 {len(items)} 条气泡，超过最多 {max_bubbles} 条上限，请合并意思相近的内容")
+    return "；".join(reasons) if reasons else None
+
+
 def _reject_reason(text: str, *, max_bubbles: int | None = None) -> str | None:
     """校验待发送回复；无问题返回 None，否则返回可直接作为纠偏补充提示的具体错误说明。"""
     reasons: list[str] = []
-    if INTERNAL_REPLY.search(text):
+    if INTERNAL_REPLY.search(text) or INTERNAL_MESSAGE_STATE.search(text):
         reasons.append("包含内部思考、工具名或内部指令（不要描述内部过程，需要工具时请直接调用）")
     if md := markdown_issue(text):
         reasons.append(f"包含微信不渲染的 Markdown（{md}），请改成纯文本")
@@ -502,21 +598,31 @@ def _loop(
     *,
     stage_writes: bool = False,
     max_bubbles: int | None = None,
+    delivered_messages_out: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """返回 (最终文本, 工具调用次数, 工具轨迹, 待确认写操作, 完整消息轨迹)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
     n_calls = 0
     tool_rounds = 0
     allowed = {t["function"]["name"] for t in tools}
+    require_send = ("send_message" in allowed) and _require_send_message(ctx.config)
     sent: set[tuple[str, str]] = set()
     tool_trace: list[dict[str, Any]] = []
     pending_actions: list[dict[str, Any]] = []
     staged_messages: list[str] = []
     trajectory: list[dict[str, Any]] = []
+    delivery_state: dict[str, Any] = {
+        "final_delivered": False,
+        "had_continuing_send": False,
+        "other_sender_sent": False,
+        "delivered_messages": [],
+    }
     retried_empty = False
     retried_text = False
     msgs = list(messages)
 
     def _finish(final_text: str) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        if delivered_messages_out is not None:
+            delivered_messages_out[:] = delivery_state["delivered_messages"]
         if final_text:
             trajectory.append({"role": "assistant", "content": final_text})
         return final_text, n_calls, tool_trace, pending_actions, trajectory
@@ -524,7 +630,7 @@ def _loop(
     for _ in range(MAX_TOOL_ROUNDS + 3):
         if not ctx.turn_current():
             return "", n_calls, tool_trace, pending_actions, trajectory
-        offer_tools = tools if (tools and tool_rounds < MAX_TOOL_ROUNDS and not retried_empty) else None
+        offer_tools = tools if (tools and tool_rounds < MAX_TOOL_ROUNDS and (require_send or not retried_empty)) else None
         msg = llm.chat(msgs, tools=offer_tools, target=target)
         if not ctx.turn_current():
             return "", n_calls, tool_trace, pending_actions, trajectory
@@ -541,19 +647,55 @@ def _loop(
         calls = raw_calls or []
         text = (msg.get("content") or "").strip()
         if not calls:
-            if stage_writes:
-                if staged_messages:
-                    return _finish(BUBBLE_SEP.join(staged_messages))
-            elif sent:
-                return _finish("")
+            if delivery_state["final_delivered"] or (
+                delivery_state["other_sender_sent"] and not delivery_state["had_continuing_send"]
+            ):
+                return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
             if not text:
                 if retried_empty:
+                    if require_send and delivery_state["had_continuing_send"]:
+                        raise llm.LLMError(
+                            "模型未返回可发送的客服回复：仅发送了过程应声（continuing=true），未调用 send_message(continuing=false) 发送最终回复"
+                        )
                     return _finish("")
                 retried_empty = True
-                msgs = [*msgs, {"role": "system", "content": EMPTY_REPLY_REMINDER.replace("骑手", "客户") if ctx.workspace.preset == "general" else EMPTY_REPLY_REMINDER}]
+                reminder = MISSING_SEND_MESSAGE_EMPTY_REMINDER if require_send else EMPTY_REPLY_REMINDER
+                if ctx.workspace.preset == "general":
+                    reminder = reminder.replace("骑手", "客户")
+                msgs = [*msgs, {"role": "system", "content": reminder}]
                 continue
+            if require_send and tool_rounds < MAX_TOOL_ROUNDS:
+                reasons = [
+                    "上一轮只发了过程应声（continuing=true），尚未调用 send_message(continuing=false) 发送最终回复"
+                    if delivery_state["had_continuing_send"]
+                    else "未调用 send_message 工具发送回复（直接输出的纯文本骑手看不到）"
+                ]
+                text_err = _reject_reason(normalize_bubble_sep(text), max_bubbles=max_bubbles)
+                if text_err:
+                    reasons.append(text_err)
+                err = "；".join(reasons)
+                if retried_text:
+                    raise llm.LLMError(f"模型未返回可发送的客服回复：{err}")
+                retried_text = True
+                msgs = [
+                    *msgs,
+                    {"role": "assistant", "content": text},
+                    {
+                        "role": "system",
+                        "content": (
+                            f"上一条回复未发送，触发校验错误：{err}。"
+                            "请结合上一条内容，把要说的话整理成 1 到 3 条自然聊天气泡，"
+                            "直接调用 send_message(messages=[{\"text\": ..., \"pause\": ...}], continuing=false) 发送"
+                            "（第 1 条 pause 必须为 none；不要直接输出纯文本，不要解释或道歉）。"
+                        ),
+                    },
+                ]
+                continue
+            text = normalize_bubble_sep(text)
             err = _reject_reason(text, max_bubbles=max_bubbles)
             if not err:
+                if auto_split_enabled(ctx.config):
+                    text = humanize_ai_bubbles(text, max_bubbles=max_bubbles)
                 return _finish(text)
             if retried_text:
                 raise llm.LLMError(f"模型未返回可发送的客服回复：{err}")
@@ -612,7 +754,10 @@ def _loop(
             staged_messages=staged_messages,
             trajectory_out=trajectory,
             max_bubbles=max_bubbles,
+            delivery_state=delivery_state,
         ))
+        if delivery_state["final_delivered"]:
+            return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
     draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
     return _finish(draft_text)
 
@@ -734,6 +879,8 @@ def _prepare_turn(
 
 def run_turn(ctx: ToolContext, contact_id: str, force: bool = False, *, mode: str | None = None) -> dict:
     """让 AI 执行一轮完整流程（自动发送或草稿模式）。同一骑手正在运行中时，新请求排队合并为再跑一轮。"""
+    if (ctx.store.conversation(contact_id) or {}).get("source") == "import":
+        return {"ok": True, "skipped": "import"}
     key = (ctx.store, contact_id)
     def publish(active: bool):
         ctx.store.publish({"type": "agent_turn", "contact_id": contact_id, "active": active})
@@ -765,6 +912,8 @@ def run_turn(ctx: ToolContext, contact_id: str, force: bool = False, *, mode: st
 def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | None = None) -> dict:
     ctx = replace(ctx, contact_id=contact_id, actor="agent", turn_version=ctx.store.turn_version(contact_id))
     conv = ctx.store.ensure_conversation(contact_id)
+    if conv.get("source") == "import":
+        return {"ok": True, "skipped": "import"}
     if not force and conv["status"] in ("human", "resolved"):
         return {"ok": True, "skipped": conv["status"]}
     effective_mode = mode or ("draft" if conv["status"] == "draft" else "bot")
@@ -840,6 +989,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
                 "turn_id": turn_id,
             }
 
+        tool_sent: list[dict[str, Any]] = []
         text, n_calls, _, _, _ = _loop(
             ctx,
             contact_id,
@@ -849,9 +999,12 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
             target=target,
             stage_writes=False,
             max_bubbles=_max_bubbles_of(ctx),
+            delivered_messages_out=tool_sent,
         )
-        sent = deliver_text(ctx.channel_for(contact_id), contact_id, text) if text and ctx.turn_current() else []
-        return {"ok": True, "mode": "bot", "tool_calls": n_calls, "messages": sent or [], "agent_id": staff["id"], "turn_id": turn_id}
+        sent = list(tool_sent)
+        if text and ctx.turn_current():
+            sent.extend(deliver_text(ctx.channel_for(contact_id), contact_id, text) or [])
+        return {"ok": True, "mode": "bot", "tool_calls": n_calls, "messages": sent, "agent_id": staff["id"], "turn_id": turn_id}
     except Exception as e:
         error = str(e) if isinstance(e, llm.LLMError) else "AI 回复失败，请重试"
         log.warning("AI 回复失败：%s", type(e).__name__)

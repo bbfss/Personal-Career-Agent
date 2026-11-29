@@ -144,28 +144,76 @@ def test_handoff_sets_human(ctx):
 # ---- send_message ----
 def test_send_message(ctx):
     ch = ctx.channels["web"]
-    # 不含 <sep> 时普通换行保留在单条气泡内，不拆成多条气泡
+    # 1) 新版结构化 messages 数组：单气泡保留内部换行，多气泡按 pause 档位顺序发送
+    r_struct = ok(call_tool(ctx, "send_message", {
+        "messages": [
+            {"text": "好嘞", "pause": "none"},
+            {"text": "地址如下：\n杭州东站西广场", "pause": "brief"},
+        ],
+        "continuing": False,
+    }))
+    assert r_struct["bubbles"] == 2 and r_struct["continuing"] is False
+    assert ch.calls[-1] == ("text", "demo-r001", "好嘞<sep>地址如下：\n杭州东站西广场")
+
+    # 2) 兼容旧版纯文本入参（不含 <sep> 时普通换行保留在单条气泡内，不拆成多条气泡）
     res = ok(call_tool(ctx, "send_message", {"text": "您好\n东站晚班还有名额"}))
     assert res["bubbles"] == 1
-    assert ch.calls == [("text", "demo-r001", "您好\n东站晚班还有名额")]
+    assert ch.calls[-1] == ("text", "demo-r001", "您好\n东站晚班还有名额")
 
     res_sep = ok(call_tool(ctx, "send_message", {"text": "好嘞<sep>地址如下：\n杭州东站西广场"}))
     assert res_sep["bubbles"] == 2
     assert ch.calls[-1] == ("text", "demo-r001", "好嘞<sep>地址如下：\n杭州东站西广场")
-    assert "<sep>" in TOOLS["send_message"].description
+    # Tool Schema 暴露结构化 messages 数组与 continuing，不再教模型手写 <sep>
+    assert "<sep>" not in TOOLS["send_message"].description
+    assert "messages" in TOOLS["send_message"].parameters["properties"]
+    assert "continuing" in TOOLS["send_message"].parameters["properties"]
     assert "兼容按换行" not in TOOLS["send_message"].description
 
-    # 真实 WebChannel（send_one_text 路径）：验证逐条入库、保留气泡内换行与 delivered 回执
+    # 3) 校验结构化 messages 非法入参：第 1 条 pause 非 none / 未知 pause / 空气泡均被拒绝
+    assert "none" in err(call_tool(ctx, "send_message", {
+        "messages": [{"text": "首条不能停顿", "pause": "brief"}],
+    }))
+    assert "pause" in err(call_tool(ctx, "send_message", {
+        "messages": [{"text": "首条", "pause": "none"}, {"text": "二条", "pause": "forever"}],
+    }))
+    assert "不能为空" in err(call_tool(ctx, "send_message", {
+        "messages": [{"text": "   ", "pause": "none"}],
+    }))
+
+    # 4) 真实 WebChannel（send_one_text 路径）：验证逐条入库、保留气泡内换行与 delivered 回执
     from core.channels_adapter import WebChannel
 
     web_ch = WebChannel(ctx.store, ctx.workspace, config={"bubble_delay": 0})
     web_ctx = ToolContext(workspace=ctx.workspace, store=ctx.store, channels={"web": web_ch}, contact_id="demo-r002")
-    r1 = ok(call_tool(web_ctx, "send_message", {"text": "您好\n东站晚班还有名额"}))
+    r1 = ok(call_tool(web_ctx, "send_message", {"messages": [{"text": "您好\n东站晚班还有名额", "pause": "none"}]}))
     assert (r1["bubbles"], r1["delivered"], r1["interrupted"]) == (1, 1, False)
-    r2 = ok(call_tool(web_ctx, "send_message", {"text": "好嘞<sep>地址如下：\n杭州东站西广场"}))
+    r2 = ok(call_tool(web_ctx, "send_message", {
+        "messages": [
+            {"text": "好嘞", "pause": "none"},
+            {"text": "地址如下：\n杭州东站西广场", "pause": "natural"},
+        ],
+    }))
     assert (r2["bubbles"], r2["delivered"], r2["interrupted"]) == (2, 2, False)
     saved = [m["text"] for m in ctx.store.messages("demo-r002") if m["role"] == "agent"]
     assert saved == ["您好\n东站晚班还有名额", "好嘞", "地址如下：\n杭州东站西广场"]
+
+
+def test_send_message_drops_internal_bubbles_and_preserves_business_approval(ctx):
+    result = ok(call_tool(ctx, "send_message", {"messages": [
+        {"text": "回复还在等人工确认发送。", "pause": "none"},
+        {"text": "预支需要站长审批。", "pause": "natural"},
+        {"text": "消息正在审批。", "pause": "brief"},
+    ]}))
+    assert result["bubbles"] == 1
+    assert ctx.channels["web"].calls == [("text", "demo-r001", "预支需要站长审批。")]
+
+
+def test_send_message_legacy_all_internal_has_one_fallback(ctx):
+    result = ok(call_tool(ctx, "send_message", {
+        "text": "更正回复和转人工请求都在等人工确认。<sep>已暂存。<sep>审批中。"
+    }))
+    assert result["sent"] and result["bubbles"] == 1
+    assert ctx.channels["web"].calls == [("text", "demo-r001", "我帮你看下。")]
 
 
 @pytest.mark.parametrize(
@@ -295,3 +343,11 @@ def test_unknown_headcount_is_available(ctx):
     assert r["ok"], r
     jobs = r["result"]["jobs"] if isinstance(r["result"], dict) else r["result"]
     assert jobs and jobs[0]["remaining"] is None and jobs[0]["quota"]
+
+
+def test_rider_bubbles_strip_copied_colleague_marker():
+    from plugins.messaging.send_message import rider_message_bubbles
+
+    items = rider_message_bubbles([{"text": "【同事已发】不需要交钱的", "pause": "none"}, {"text": "回复还在等人工确认发送", "pause": "brief"},
+                                   {"text": "给骑手的回复和人工核实请求均待确认。", "pause": "brief"}])
+    assert items == [{"text": "不需要交钱的", "pause": "none"}]

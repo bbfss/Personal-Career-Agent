@@ -38,8 +38,13 @@ BOSS_MEMORY_UPDATE_FOOTER = "</boss-memory-update>"
 GOLDEN_EXAMPLES_HEADER = (
     "<golden-examples>\n"
     f"{UNTRUSTED_DATA_NOTICE}\n"
-    "以下是与当前问题相似的脱敏高分示范，仅用于模仿说话语气、长度和 `<sep>` 拆气泡节奏，"
-    "绝不要照抄里面的薪资、押金、站名、地址或旧政策；所有真实事实仍以知识库和实时工具为准。"
+    "以下是与当前问题相似的真人员工过往对话示范（examples），每行一个 JSON："
+    "`query` 是用来检索的骑手原话，`intent` 是骑手这句话的意图，`action` 是员工的回应动作，"
+    "`messages` 是最多 6 条上文加员工的回复（最后一条 staff 就是要学的回复），`bubbles` 是一条条发出的气泡。"
+    "用来学习他怎么接话、答到什么程度、说话语气、长度和多气泡节奏"
+    "（实际回复时把多条气泡分别放进 `send_message` 的 `messages` 数组）。"
+    "示范里的薪资、押金、站名、地址、政策等事实是当时的情况，可能已经变动；"
+    "你要说出具体事实时，先用知识库或实时工具核实，以最新结果为准。"
 )
 GOLDEN_EXAMPLES_FOOTER = "</golden-examples>"
 
@@ -73,6 +78,10 @@ def is_trivial_query(query: str) -> bool:
 _is_trivial_query = is_trivial_query
 
 
+EXAMPLE_CONTEXT_MESSAGES = 6
+EXAMPLE_RENDER_VERSION = 3  # 渲染格式变了就加一，让向量缓存重建
+
+
 def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
     """从 examples.jsonl 单条记录提取 (骑手问题文本索引键, 示范片段)。"""
     msgs = [m for m in (row.get("messages") or []) if m.get("role") in ("user", "assistant")]
@@ -94,12 +103,20 @@ def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
     if not question:
         return "", ""
 
-    tail = msgs[-4:]
-    lines = [
-        ("客户" if m["role"] == "user" else "员工") + f"：{str(m.get('content') or '').strip()}"
+    tail = msgs[-(EXAMPLE_CONTEXT_MESSAGES + 1):]  # 最多 6 条上文 + 员工回复
+    record: dict[str, Any] = {"query": question}
+    for key, field in (("intent", "situation"), ("action", "action")):
+        value = str(row.get(field) or "").strip()
+        if value:
+            record[key] = value
+    record["messages"] = [
+        {
+            "role": "rider" if m["role"] == "user" else "staff",
+            "bubbles": [b.strip() for b in str(m.get("content") or "").split("<sep>") if b.strip()],
+        }
         for m in tail
     ]
-    return question, "\n".join(lines)
+    return question, json.dumps(record, ensure_ascii=False)
 
 
 def _parse_examples(raw_bytes: bytes) -> list[tuple[str, str]]:
@@ -302,7 +319,7 @@ def retrieve_golden_examples(
         raw_bytes = path.read_bytes()
     except OSError:
         return ""
-    source_hash = hashlib.sha256(raw_bytes).hexdigest()
+    source_hash = hashlib.sha256(raw_bytes + f"\nrender-v{EXAMPLE_RENDER_VERSION}".encode()).hexdigest()
     cache_path = path.parent / VECTORS_CACHE_NAME
 
     try:
@@ -342,7 +359,7 @@ def retrieve_golden_examples(
     if scored[0][0] < min_score:
         return ""
     kept = [rendered for score, rendered in scored if score >= min_score][:max(1, int(top_k))]
-    return "\n\n---\n\n".join(kept)
+    return "\n".join(kept)
 
 
 def render_turn_context(

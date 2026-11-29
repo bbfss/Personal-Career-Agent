@@ -31,6 +31,11 @@ from .workspace_files import recover
 _FRONT = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
 _SKILL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
+DOMAIN_SENSITIVE_KEYWORDS = (
+    "价格", "单价", "费用", "报价", "押金", "退款", "赔付", "薪资", "薪酬", "工资", "补贴", "佣金", "报销", "折扣",
+    "返现", "违约金", "免费", "免押", "包吃", "包住", "借支", "奖励", "结算", "优惠", "减免",
+)
+
 # 岗位头部字段（check_job_available 依赖这些名字）
 JOB_FIELDS = {
     "id": "岗位编号", "title": "岗位名称", "company": "合作方/站点", "city": "城市", "district": "区县",
@@ -152,6 +157,22 @@ class Workspace:
     @property
     def skills_dir(self) -> Path:
         return self.root / "skills"
+
+    def domain(self) -> dict[str, Any]:
+        path = self.root / "domain.yaml"
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        config = raw if isinstance(raw, dict) else {}
+        defaults = {"industry": "", "customer_label": "客户", "staff_label": "员工"}
+        domain: dict[str, Any] = {
+            key: str(config.get(key) or default).strip() or default
+            for key, default in defaults.items()
+        }
+        keywords = config.get("sensitive_keywords")
+        domain["sensitive_keywords"] = (
+            [word.strip() for word in keywords if isinstance(word, str) and word.strip()]
+            if isinstance(keywords, list) else list(DOMAIN_SENSITIVE_KEYWORDS)
+        )
+        return domain
 
     # ---- wiki ----
     def wiki_docs(self, *, actor="human", metadata_only=False, jobs_only=False) -> list[Doc]:

@@ -1,6 +1,6 @@
 import type { DeviceKey } from "./devices";
 
-export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "workspace", "fields", "settings", "environments", "sharing", "agents", "models", "embeddings", "dreaming", "personas", "progress", "account"] as const;
+export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "workspace", "fields", "settings", "environments", "sharing", "agents", "models", "embeddings", "proposals", "personas", "progress", "account"] as const;
 export type Page = (typeof PAGES)[number];
 /** 与设备无关的页面，地址不带 /d/:device。workspace、fields 属于设备，不能放进来 */
 export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);
@@ -38,7 +38,8 @@ export function parseHash(hash: string, normalizeDevice = defaultDevice): Route 
     device = normalizeDevice(decode(parts.shift() || ""));
   }
   parts = aliasOf(parts) ?? parts;
-  const name = parts.shift() || "";
+  const rawName = parts.shift() || "";
+  const name = rawName === "dreaming" ? "proposals" : rawName;
   const id = parts.map(decode).join("/") || undefined;
   let page: Page = PAGES.includes(name as Page) ? name as Page : "inbox";
   if (name === "tools") page = id && channels.has(id) ? "channels" : /^mcp[-_]/.test(id || "") ? "mcp" : "plugins";

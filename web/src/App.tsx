@@ -199,7 +199,7 @@ const SETTINGS_LINKS = [
   { page: "account", label: "账号", icon: UserRound },
 ] as const;
 // 「模型服务」下的子页：对话模型（models）之外的标签页
-const MODEL_PAGES = new Set<Page>(["embeddings", "dreaming"]);
+const MODEL_PAGES = new Set<Page>(["embeddings", "proposals"]);
 const isSettingsPage = (page: Page) => SETTINGS_LINKS.some((item) => item.page === page) || MODEL_PAGES.has(page);
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
@@ -554,7 +554,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "MCP", run: () => go("mcp") },
     { label: "插件", run: () => go("plugins") },
     { label: "模型服务", run: () => go("models") },
-    { label: "反思模型", run: () => go("dreaming") },
+    { label: "提议模型", run: () => go("proposals") },
     { label: "设置", run: () => go("settings") },
     { label: "工作区", run: () => go("workspace") },
     { label: "客户字段", run: () => go("fields") },
@@ -808,7 +808,7 @@ export default function App() {
                       {route.page === "sharing" && <Sharing key={scopeKey} />}
                       {route.page === "models" && <Models key={scopeKey} tab="chat" routeId={route.id} />}
                       {route.page === "embeddings" && <Models key={scopeKey} tab="embeddings" routeId={route.id} />}
-                      {route.page === "dreaming" && <Models key={scopeKey} tab="dreaming" routeId={route.id} />}
+                      {route.page === "proposals" && <Models key={scopeKey} tab="proposals" routeId={route.id} />}
                     </SettingsLayout>
                   )}
                 </Suspense>

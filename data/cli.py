@@ -23,7 +23,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from core import dreaming, llm as core_llm
+from core import proposing, llm as core_llm
 from core.agent_registry import Staff, next_version, valid_agent_id
 from core.annotations import (
     DPO_FORMATS,
@@ -135,18 +135,18 @@ def _main_export_dpo(argv: list[str]) -> int:
     return 0
 
 
-def _main_dream(argv: list[str]) -> int:
+def _main_proposal(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
-        prog="python -m data.cli dream",
-        description="对指定人格运行 Dreaming 全提案归因分析（只读分析，绝不自动改文件）。",
+        prog="python -m data.cli propose",
+        description="对指定人格运行 提议全提议归因分析（只读分析，绝不自动改文件）。",
     )
     ap.add_argument("--persona", "--persona-id", dest="persona_id", required=True, help="目标人格 ID")
     ap.add_argument("--version", help="目标人格版本（默认最新）")
     ap.add_argument("--db", default=os.environ.get("PCA_DB", "data/console.db"), help="SQLite 会话库路径")
     ap.add_argument("--workspace", default=os.environ.get("PCA_WORKSPACE", "workspace"), help="工作区目录")
-    ap.add_argument("--provider", help="覆盖反思模型服务 ID（models.yaml）")
-    ap.add_argument("--model", help="覆盖反思模型名")
-    ap.add_argument("--temperature", type=float, default=None, help="覆盖反思模型温度（0–2）")
+    ap.add_argument("--provider", help="覆盖提议模型服务 ID（models.yaml）")
+    ap.add_argument("--model", help="覆盖提议模型名")
+    ap.add_argument("--temperature", type=float, default=None, help="覆盖提议模型温度（0–2）")
     ap.add_argument("--trigger", choices=("manual", "nightly"), default="manual", help="触发来源（默认 manual）")
     args = ap.parse_args(argv)
 
@@ -154,17 +154,17 @@ def _main_dream(argv: list[str]) -> int:
     store = Store(args.db)
     secrets_file = core_llm.secrets_path(args.db)
     try:
-        settings = dreaming.DreamSettings(ws.root, secrets_file)
+        settings = proposing.ProposalSettings(ws.root, secrets_file)
         models = core_llm.Models(ws.root, secrets_file)
         if args.provider and models.get(args.provider) is None:
-            raise dreaming.DreamValidationError(f"模型服务不存在：{args.provider}")
+            raise proposing.ProposalValidationError(f"模型服务不存在：{args.provider}")
         _, target = settings.resolve(
             models,
             provider_override=args.provider,
             model_override=args.model,
             temperature_override=args.temperature,
         )
-        run = dreaming.run_dream(
+        run = proposing.run_proposals(
             store,
             ws,
             args.persona_id,
@@ -173,13 +173,13 @@ def _main_dream(argv: list[str]) -> int:
             target=target,
             config={"secrets_path": str(secrets_file)},
         )
-        detail = dreaming.get_run_detail(store, run["id"])
-        proposals = store.list_dream_proposals(run_id=run["id"], order="asc")
+        detail = proposing.get_run_detail(store, run["id"])
+        proposals = store.list_proposals(run_id=run["id"], order="asc")
     except (
-        dreaming.DreamNotFoundError,
-        dreaming.DreamValidationError,
-        dreaming.DreamBusyError,
-        dreaming.DreamModelUnavailableError,
+        proposing.ProposalNotFoundError,
+        proposing.ProposalValidationError,
+        proposing.ProposalBusyError,
+        proposing.ProposalModelUnavailableError,
     ) as e:
         print(str(e), file=sys.stderr)
         return 2
@@ -211,8 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "export-dpo":
         return _main_export_dpo(raw_argv[1:])
-    if raw_argv and raw_argv[0] == "dream":
-        return _main_dream(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "proposal":
+        return _main_proposal(raw_argv[1:])
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", required=True, help="聊天导出文件或目录")
@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     _write_jsonl(out / "samples.jsonl", samples)
 
-    prev_clues, prev_rules = Staff(ws_root).latest_dream_state(agent_id) if (versioned and agent_id) else ([], [])
+    prev_clues, prev_rules = Staff(ws_root).latest_proposal_state(agent_id) if (versioned and agent_id) else ([], [])
     result = persona.build(samples, llm, prev_clues=prev_clues, prev_rules=prev_rules)
     report.update(
         examples=len(result["examples"]),

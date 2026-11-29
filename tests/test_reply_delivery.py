@@ -7,7 +7,15 @@ from pathlib import Path
 
 from core import reply_delivery
 from core.channels_adapter import CHANNELS, WebChannel, build_channels, register_channel
-from core.reply_delivery import compute_bubble_delay, deliver_text, deliver_with_receipt, split_bubbles
+from core.reply_delivery import (
+    auto_split_enabled,
+    compute_bubble_delay,
+    deliver_text,
+    deliver_with_receipt,
+    humanize_ai_bubbles,
+    normalize_bubble_sep,
+    split_bubbles,
+)
 from core.agent_registry import Staff
 from core.store import Store
 from core.tools import ToolContext, call_tool
@@ -198,7 +206,9 @@ def test_staff_examples_path_and_bm25_removed(tmp_path):
     ws = _workspace(tmp_path)
     staff = Staff(ws.root)
     assert not hasattr(staff, "retrieve_examples")
-    assert staff.examples_path("xiaoqi") is None  # v0 无 examples.jsonl
+    # 示例工作区自带 v0 脱敏黄金示范库；版本切换后仍严格按激活版本隔离
+    v0_path = staff.examples_path("xiaoqi")
+    assert v0_path is not None and v0_path.is_file() and v0_path.name == "examples.jsonl"
     assert staff.examples_path("nonexistent") is None
 
     staff.publish_version(
@@ -207,31 +217,247 @@ def test_staff_examples_path_and_bm25_removed(tmp_path):
         persona_md="人设",
         examples=[{"id": "1", "messages": [{"role": "user", "content": "有车吗"}, {"role": "assistant", "content": "有"}]}],
     )
-    assert staff.examples_path("xiaoqi") is None  # active_version 仍是 v0
+    assert staff.examples_path("xiaoqi") == v0_path  # active_version 仍是 v0
     v1_path = staff.examples_path("xiaoqi", version="v1")
-    assert v1_path is not None and v1_path.is_file() and v1_path.name == "examples.jsonl"
+    assert v1_path is not None and v1_path.is_file() and v1_path != v0_path
 
     staff.update("xiaoqi", {"active_version": "v1"})
     assert staff.examples_path("xiaoqi") == v1_path
 
 
+def test_humanize_ai_bubbles_and_api_llm_fallback(monkeypatch):
+    # 1) 显式 <sep>（含大小写/空格变体）原样尊重模型边界，绝不二次误拆
+    assert normalize_bubble_sep("第一条<SEP>第二条< sep />第三条") == "第一条<sep>第二条<sep>第三条"
+    explicit = "第一条<SEP>地址：\n文三路88号\n带身份证就行"
+    assert split_bubbles(humanize_ai_bubbles(explicit)) == ["第一条", "地址：\n文三路88号\n带身份证就行"]
+
+    # 2) 无 <sep> 但含空行分段（\n\n）：拆成多气泡，同时保留段内单换行
+    two_paras = "这边西湖站和滨江站都在招：\n西湖站：文三路88号\n滨江站：网商路699号\n\n你平时离哪边近点呀？"
+    assert split_bubbles(humanize_ai_bubbles(two_paras)) == [
+        "这边西湖站和滨江站都在招：\n西湖站：文三路88号\n滨江站：网商路699号",
+        "你平时离哪边近点呀？",
+    ]
+    # 冒号标题头后的空行（如“站点地址：\n\n文三路88号”）不误拆
+    colon_header = "站点地址：  \r\n\r\n\r\n文三路88号\n带身份证原件就行"
+    assert humanize_ai_bubbles(colon_header) == "站点地址：  \n\n\n文三路88号\n带身份证原件就行"
+
+    # 3) 仅有单换行（无空行）：视为结构化单气泡，绝不误拆
+    single_nl = "西湖站信息：\n地址：文三路88号\n明天上午十点过来就行"
+    assert humanize_ai_bubbles(single_nl) == single_nl
+
+    # 4) 纯单段长句（无 <sep>、无换行）：按完整句界自然拆分，保留原文事实不改写
+    wall = "你好呀，我是小骑。你在哪个城市哪个区呢？我帮你看附近有哪些站点在招人"
+    wall_bubbles = split_bubbles(humanize_ai_bubbles(wall))
+    assert len(wall_bubbles) == 2
+    assert "".join(wall_bubbles) == wall
+
+    long_three = "哈哈没事的，好多骑手都是从零开始跑的。刚进站一般都会有老骑手带着熟悉流程和路线，跑两天就顺手了。你先说说你在哪个区，我帮你看附近站点？"
+    long_bubbles = split_bubbles(humanize_ai_bubbles(long_three, max_bubbles=4))
+    assert 2 <= len(long_bubbles) <= 3
+    assert long_bubbles[-1].endswith("？")
+    assert "".join(long_bubbles) == long_three
+
+    # 5) 短句、URL、小数点、引号内标点不误拆
+    assert humanize_ai_bubbles("在的哈，你说") == "在的哈，你说"
+    assert humanize_ai_bubbles("健康证需要入职前办好，去疾控中心体检就行") == "健康证需要入职前办好，去疾控中心体检就行"
+    with_url = "高德定位发你了 https://uri.amap.com/marker?position=120.1,30.2&name=西湖站 到了打我电话"
+    assert split_bubbles(humanize_ai_bubbles(with_url)) == [with_url]
+    with_decimal = "目前参考单价大概 6.5 到 8.5 元一单，具体按站点时段算。你平时想跑白天还是晚班呀？"
+    dec_bubbles = split_bubbles(humanize_ai_bubbles(with_decimal))
+    assert len(dec_bubbles) == 2 and "6.5 到 8.5" in dec_bubbles[0]
+
+    # 6) 开关控制：PCA_AUTO_SPLIT_BUBBLES 与 config["auto_split_bubbles"]
+    monkeypatch.delenv("PCA_AUTO_SPLIT_BUBBLES", raising=False)
+    assert auto_split_enabled() is True
+    assert auto_split_enabled({"auto_split_bubbles": False}) is False
+    monkeypatch.setenv("PCA_AUTO_SPLIT_BUBBLES", "0")
+    assert auto_split_enabled() is False
+    assert auto_split_enabled({"auto_split_bubbles": True}) is True
+
+
+def test_agent_loop_auto_splits_api_llm_reply_without_sep(tmp_path, monkeypatch):
+    from core import agent_loop, llm
+
+    # 1) 模拟模型忘了调 send_message 直接输出纯文本 -> 走打回重跑机制带上 reason（且保留 tools），重试后通过 send_message 成功发出
+    ws = _workspace(tmp_path)
+    store = Store(":memory:")
+    ch = WebChannel(store, ws, config={"bubble_delay": 0})
+    cid = "demo-r001"
+    store.add_message(cid, "customer", "请问你们有哪些地区岗位啊")
+
+    seen_calls: list[dict] = []
+    scripted = iter([
+        {
+            "role": "assistant",
+            "content": "哈喽，在的呀。这边好几个区域都有站点在招，你平时住哪个城市哪一片？我直接帮你查离你近的",
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sm-retry-1",
+                    "type": "function",
+                    "function": {
+                        "name": "send_message",
+                        "arguments": (
+                            '{"messages":['
+                            '{"text":"哈喽，在的呀","pause":"none"},'
+                            '{"text":"这边好几个区域都有站点在招，你平时住哪个城市哪一片？我直接帮你查离你近的","pause":"brief"}'
+                            '],"continuing":false}'
+                        ),
+                    },
+                }
+            ],
+        },
+    ])
+
+    def fake_chat_retry(messages, tools=None, **kw):
+        seen_calls.append({"messages": list(messages), "tools": tools})
+        return next(scripted)
+
+    monkeypatch.setattr(llm, "chat", fake_chat_retry)
+    ctx = ToolContext(ws, store, {"web": ch}, contact_id=cid, config={"bubble_delay": 0})
+    res = agent_loop.run_turn(ctx, cid, force=True)
+    assert res["ok"] is True
+    assert len(seen_calls) == 2
+    assert seen_calls[1]["tools"] is not None
+    assert "未调用 send_message 工具" in seen_calls[1]["messages"][-1]["content"]
+    assert [m["text"] for m in res["messages"]] == [
+        "哈喽，在的呀",
+        "这边好几个区域都有站点在招，你平时住哪个城市哪一片？我直接帮你查离你近的",
+    ]
+
+    # 2) 打回 1 轮后仍拒不调用 send_message -> 严格报错，不静默发送裸纯文本
+    cid_fail = "demo-r002"
+    store.add_message(cid_fail, "customer", "请问有哪些站点")
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: {"role": "assistant", "content": "还是直接吐裸文本"})
+    res_fail = agent_loop.run_turn(ToolContext(ws, store, {"web": ch}, contact_id=cid_fail, config={"bubble_delay": 0}), cid_fail, force=True)
+    assert res_fail["ok"] is False and "未调用 send_message" in res_fail["error"]
+    assert [m for m in store.messages(cid_fail) if m["role"] == "agent"] == []
+
+    # 3) 过程应声 continuing=true -> 调工具 -> 终态回复 continuing=false（零额外往返）；仅发 continuing=true 后停手会打回
+    cid_cont = "demo-r003"
+    store.add_message(cid_cont, "customer", "帮我查下上城站名额")
+    cont_calls: list[list[dict]] = []
+    cont_script = iter([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sm-ack",
+                    "type": "function",
+                    "function": {
+                        "name": "send_message",
+                        "arguments": '{"messages":[{"text":"稍等哈，我帮你查下实时名额","pause":"none"}],"continuing":true}',
+                    },
+                }
+            ],
+        },
+        # 忘记调用 continuing=false 直接吐纯文本 -> 被打回并提示上一轮只发了 continuing=true
+        {"role": "assistant", "content": "查到了，上城站还有名额"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "sm-final",
+                    "type": "function",
+                    "function": {
+                        "name": "send_message",
+                        "arguments": (
+                            '{"messages":['
+                            '{"text":"查到了哈，上城站目前还有名额","pause":"none"},'
+                            '{"text":"你平时想跑全职还是兼职呀？","pause":"natural"}'
+                            '],"continuing":false}'
+                        ),
+                    },
+                }
+            ],
+        },
+    ])
+    monkeypatch.setattr(llm, "chat", lambda messages, tools=None, **kw: cont_calls.append(list(messages)) or next(cont_script))
+    res_cont = agent_loop.run_turn(ToolContext(ws, store, {"web": ch}, contact_id=cid_cont, config={"bubble_delay": 0}), cid_cont, force=True)
+    assert res_cont["ok"] is True
+    assert len(cont_calls) == 3
+    assert "continuing=true" in cont_calls[2][-1]["content"]
+    assert [m["text"] for m in res_cont["messages"]] == [
+        "稍等哈，我帮你查下实时名额",
+        "查到了哈，上城站目前还有名额",
+        "你平时想跑全职还是兼职呀？",
+    ]
+
+    # 4) 验证结构化 pause 档位（none=0s / brief≈1.0s / natural≈1.5s）精确生效
+    from core import reply_delivery
+
+    slept: list[float] = []
+    monkeypatch.setattr(reply_delivery.time, "sleep", slept.append)
+    monkeypatch.setattr(reply_delivery.random, "uniform", lambda a, b: 1.0)
+    ch_paced = WebChannel(store, ws, config={"bubble_delay": 0.8, "bubble_delay_jitter": 0.0})
+    cid_pace = "demo-r004"
+    receipt = reply_delivery.deliver_bubbles_with_receipt(
+        ch_paced,
+        cid_pace,
+        [
+            {"text": "第一条立刻发", "pause": "none"},
+            {"text": "第二条零停顿", "pause": "none"},
+            {"text": "第三条短停顿", "pause": "brief"},
+            {"text": "第四条自然停顿", "pause": "natural"},
+        ],
+    )
+    assert len(receipt["sent"]) == 4 and receipt["interrupted"] is False
+    assert len(slept) == 2 and slept[1] > slept[0] > 0
+
+    # 5) 关闭 require_send_message 时保留纯文本自动拆气泡兜底能力（供无工具旧模型/离线模式使用）
+    cid_legacy = "demo-r005"
+    store.add_message(cid_legacy, "customer", "请问有哪些站点")
+    monkeypatch.setattr(
+        llm,
+        "chat",
+        lambda *a, **kw: {
+            "role": "assistant",
+            "content": "哈喽，在的呀。这边好几个区域都有站点在招，你平时住哪个城市哪一片？我直接帮你查离你近的",
+        },
+    )
+    ctx_legacy = ToolContext(ws, store, {"web": ch}, contact_id=cid_legacy, config={"bubble_delay": 0, "require_send_message": False})
+    res_legacy = agent_loop.run_turn(ctx_legacy, cid_legacy, force=True)
+    assert res_legacy["ok"] is True and len(res_legacy["messages"]) >= 2
+
+
 def test_persona_and_prompt_sep_alignment():
     from core.agent_registry import DEFAULT_PERSONA
-    from core.prompt.system_prompt.general_agent_instruction import ENVIRONMENT_EXTERNAL_PROMPT
+    from core.prompt.pre_turn_context.reply_rhythm import render_reply_rhythm_directive
+    from core.prompt.system_prompt.general_agent_instruction import (
+        ENVIRONMENT_EXTERNAL_PROMPT,
+        TALK_EXTERNAL_PROMPT,
+    )
     from core.tools import load_tools
 
     xiaoqi_persona = (ROOT / "examples" / "workspace" / "agents" / "xiaoqi" / "versions" / "v0" / "persona.md").read_text(encoding="utf-8")
     laozhan_persona = (ROOT / "examples" / "workspace" / "agents" / "laozhan" / "versions" / "v0" / "persona.md").read_text(encoding="utf-8")
+    wiki_style = (ROOT / "examples" / "workspace" / "wiki" / "沟通话术与红线.md").read_text(encoding="utf-8")
     send_tool = load_tools()["send_message"]
+    rhythm = render_reply_rhythm_directive()
 
+    # 模型可见的全部提示词、人设、话术与工具定义中均彻底移除 <sep> 规则，统一约定 send_message 结构化气泡数组
     for text in (
         DEFAULT_PERSONA,
         xiaoqi_persona,
         laozhan_persona,
+        wiki_style,
+        TALK_EXTERNAL_PROMPT,
         ENVIRONMENT_EXTERNAL_PROMPT,
+        rhythm,
         send_tool.description,
-        send_tool.parameters["properties"]["text"]["description"],
     ):
-        assert "<sep>" in text
-        for legacy_phrase in ("分几行", "每行会作为", "一行一件事", "兼容按换行"):
+        assert "<sep>" not in text
+        for legacy_phrase in ("分几行", "每行会作为", "一行一件事", "兼容按换行", "一般不需要再调 send_message"):
             assert legacy_phrase not in text
+
+    for text in (DEFAULT_PERSONA, xiaoqi_persona, laozhan_persona, ENVIRONMENT_EXTERNAL_PROMPT, rhythm):
+        assert "send_message" in text and "messages" in text
+    assert send_tool.name == "send_message" and "messages" in send_tool.description
+    assert send_tool.parameters["required"] == ["messages"]
+    item_props = send_tool.parameters["properties"]["messages"]["items"]["properties"]
+    assert item_props["pause"]["enum"] == ["none", "brief", "natural"]

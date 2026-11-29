@@ -241,7 +241,7 @@ def env_target() -> Target:
 
 def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
          temperature: float | None = None, target: Target | None = None,
-         max_tokens: int | None = None) -> dict[str, Any]:
+         max_tokens: int | None = None, timeout: float | None = None) -> dict[str, Any]:
     """返回 choices[0].message：{"role":"assistant","content":str|None,"tool_calls":[...]?}。"""
     target = target or env_target()
     if not target.usable:
@@ -264,9 +264,10 @@ def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = No
     if target.api_key:
         headers["Authorization"] = f"Bearer {target.api_key}"
     url = target.base_url.rstrip("/") + "/chat/completions"
+    req_timeout = float(timeout) if timeout is not None else float(os.environ.get("LLM_TIMEOUT", 90))
     try:
         req = urllib.request.Request(url, json.dumps(body, ensure_ascii=False).encode(), headers, method="POST")
-        with urllib.request.urlopen(req, timeout=float(os.environ.get("LLM_TIMEOUT", 90))) as resp:
+        with urllib.request.urlopen(req, timeout=req_timeout) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
         e.close()

@@ -13,6 +13,7 @@ import {
   useLeaveGuard, useMedia,
 } from "../ui";
 import { Field, WriteTargetField } from "./Inbox";
+import { CompanyQueue, QueueEntry, useCompanyProposals } from "./Proposals";
 
 const NEW_DOC = "new";
 const UNSORTED = "未分类";
@@ -70,6 +71,8 @@ export default function Wiki({ routeId }: { routeId?: string }) {
   const [editing, setEditing] = useState(false);
   const md = useMedia("(min-width: 768px)");
 
+  const queue = useCompanyProposals("wiki_fact");
+  const pending = routeId === "pending";
   // 启用岗位模块的设备，岗位文档在岗位页查看
   const entries = useMemo(() => mergeSources(
     sources,
@@ -90,16 +93,16 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     (e) => e.path,
   );
   if (restored) held.current = restored;
-  else if (routeId && routeId !== NEW_DOC) held.current = { device: routeDevice, id: routeId, refKey: refKey(makeRef(routeDevice, routeId)) };
+  else if (routeId && routeId !== NEW_DOC && !pending) held.current = { device: routeDevice, id: routeId, refKey: refKey(makeRef(routeDevice, routeId)) };
   const device = routeId ? routeDevice : restored?.device ?? routeDevice;
-  const current = routeId ?? restored?.id;
+  const current = pending ? undefined : routeId ?? restored?.id;
   const conn = connections.find((c) => c.key === device);
   const identity = conn?.identityKey ?? device;
   useEffect(() => {
-    if (!routeId || routeId === NEW_DOC) return;
+    if (!routeId || routeId === NEW_DOC || pending) return;
     lastRead.delete(identity);
     lastRead.set(identity, routeId);
-  }, [identity, routeId]);
+  }, [identity, routeId, pending]);
   const isCurrent = (doc: { device: DeviceKey; path: string }) => doc.device === device && doc.path === current;
   const newHref = href("wiki", NEW_DOC, create.defaultDevice);
   const back = !md ? () => go("wiki", undefined, device) : undefined;
@@ -125,6 +128,7 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                 </button>
               )}
             </label>
+            <QueueEntry target="wiki_fact" open={queue.open} active={pending} />
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
             {dq ? <>
@@ -156,7 +160,10 @@ export default function Wiki({ routeId }: { routeId?: string }) {
       )}
       {(md || routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
-          {current === NEW_DOC ? <NewDoc key={routeDevice} conns={conns} categoriesOf={(target) => libraryOf(target)?.categories.items ?? NO_CATEGORIES}
+          {pending ? <DeviceContext.Provider value={routeDevice}>
+            <CompanyQueue target="wiki_fact" data={queue} onApplied={() => void reload()} onBack={back} />
+          </DeviceContext.Provider>
+            : current === NEW_DOC ? <NewDoc key={routeDevice} conns={conns} categoriesOf={(target) => libraryOf(target)?.categories.items ?? NO_CATEGORIES}
             onCancel={() => go("wiki", undefined, routeDevice)} onSaved={(target, doc) => { void reload(target); go("wiki", doc.path, target.key); }} />
             : !conn || !current ? <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档" />
             : <DeviceContext.Provider value={device}>

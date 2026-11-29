@@ -13,7 +13,8 @@ import type {
   SkillSummary, ToolDef, ToolResult, WikiCategoriesPayload, WikiCategoriesPut, WikiDoc, WikiDocCreate, WikiDocUpdate, WikiEntry, WikiHit,
   WorkspaceInfo, WorkspacePatch,
   UpdateApplyRequest, UpdateJob, UpdateSnapshot,
-  BossAlert, DreamAcceptAll, DreamCategory, DreamProposal, DreamProposalStatus, DreamRun, DreamRunDetail, DreamSettings, DreamSettingsPatch,
+  BossAlert, ConflictChoice, ProposalAcceptAll, ProposalCategory, Proposal, ProposalEvidenceRecord, ProposalScope, ProposalStatus, ProposalTarget, ProposalRun, ProposalRunDetail, ProposalSettings, ProposalSettingsPatch,
+  ImportBatch, ImportBatchDetail, ImportBatchDeleteResult,
 } from "./types";
 
 // ---------------------------------------------------------------- 服务器地址
@@ -281,6 +282,17 @@ export function createApiClient(options: ClientOptions) {
       req<Persona>("PUT", `/api/personas/${enc(id)}/versions/${enc(version)}`, body),
     newPersonaVersion: (id: string, fromVersion?: string) => req<Persona>("POST", `/api/personas/${enc(id)}/versions`, fromVersion ? { from_version: fromVersion } : {}),
     deletePersona: (id: string) => req<{ ok: boolean }>("DELETE", `/api/personas/${enc(id)}`),
+    personaImports: (pid: string) => req<ImportBatch[]>("GET", `/api/personas/${enc(pid)}/imports`),
+    personaImportDetail: (pid: string, batchId: string) => req<ImportBatchDetail>("GET", `/api/personas/${enc(pid)}/imports/${enc(batchId)}`),
+    uploadPersonaImports: (pid: string, files: Upload[], opts: { staff_name?: string; label?: string } = {}) => {
+      const fd = new FormData();
+      for (const f of files) fd.append("files", f as Blob);
+      if (opts.staff_name?.trim()) fd.append("staff_name", opts.staff_name.trim());
+      if (opts.label?.trim()) fd.append("label", opts.label.trim());
+      return req<ImportBatch>("POST", `/api/personas/${enc(pid)}/imports`, fd);
+    },
+    deletePersonaImport: (pid: string, batchId: string) =>
+      req<ImportBatchDeleteResult>("DELETE", `/api/personas/${enc(pid)}/imports/${enc(batchId)}`),
     embeddings: () => req<EmbeddingService[]>("GET", "/api/embeddings"),
     createEmbedding: (body: EmbeddingCreate) => req<EmbeddingService>("POST", "/api/embeddings", body),
     patchEmbedding: (id: string, body: EmbeddingPatch) => req<EmbeddingService>("PATCH", `/api/embeddings/${enc(id)}`, body),
@@ -412,18 +424,22 @@ export function createApiClient(options: ClientOptions) {
     tools: () => req<ToolDef[]>("GET", "/api/tools"),
     runTool: (name: string, args: Record<string, unknown>, contact_id?: string) =>
       req<ToolResult>("POST", `/api/tools/${enc(name)}`, { arguments: args, contact_id }),
-    dreamSettings: () => req<DreamSettings>("GET", "/api/dream/settings"),
-    putDreamSettings: (body: DreamSettingsPatch) => req<DreamSettings>("PUT", "/api/dream/settings", body),
-    triggerDream: (pid: string, body: { version?: string; sync?: boolean } = {}) => req<DreamRun>("POST", `/api/personas/${enc(pid)}/dream`, body),
-    dreamRuns: (p: { persona_id?: string; limit?: number } = {}) => req<DreamRun[]>("GET", `/api/dream/runs${qs(p)}`),
-    dreamRun: (id: number) => req<DreamRunDetail>("GET", `/api/dream/runs/${id}`),
-    dreamProposals: (p: { persona_id?: string; category?: DreamCategory; status?: DreamProposalStatus; run_id?: number; limit?: number } = {}) =>
-      req<DreamProposal[]>("GET", `/api/dream/proposals${qs(p)}`),
-    acceptDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/accept`, note ? { note } : {}),
-    rejectDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/reject`, note ? { note } : {}),
-    revertDreamProposal: (id: number, note?: string) => req<DreamProposal>("POST", `/api/dream/proposals/${id}/revert`, note ? { note } : {}),
-    acceptAllDreamProposals: (body: { persona_id: string; category: DreamCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
-      req<DreamAcceptAll>("POST", "/api/dream/proposals/accept-all", body),
+    proposalSettings: () => req<ProposalSettings>("GET", "/api/proposals/settings"),
+    putProposalSettings: (body: ProposalSettingsPatch) => req<ProposalSettings>("PUT", "/api/proposals/settings", body),
+    triggerProposals: (pid: string, body: { version?: string; sync?: boolean } = {}) => req<ProposalRun>("POST", `/api/personas/${enc(pid)}/propose`, body),
+    proposalRuns: (p: { persona_id?: string; limit?: number } = {}) => req<ProposalRun[]>("GET", `/api/proposals/runs${qs(p)}`),
+    proposalRun: (id: number) => req<ProposalRunDetail>("GET", `/api/proposals/runs/${id}`),
+    proposalProposals: (p: { persona_id?: string; scope?: ProposalScope; target?: ProposalTarget; category?: ProposalCategory; status?: ProposalStatus; run_id?: number; limit?: number } = {}) =>
+      req<Proposal[]>("GET", `/api/proposals${qs(p)}`),
+    proposalEvidence: (id: number) => req<ProposalEvidenceRecord[]>("GET", `/api/proposals/${id}/evidence`),
+    acceptProposal: (id: number, body?: string | { note?: string; edits?: Record<string, unknown> }) =>
+      req<Proposal>("POST", `/api/proposals/${id}/accept`, typeof body === "string" ? { note: body } : body ?? {}),
+    resolveConflictProposal: (id: number, body: { choice: ConflictChoice; note?: string; edits?: Record<string, unknown> }) =>
+      req<Proposal>("POST", `/api/proposals/${id}/resolve-conflict`, body),
+    rejectProposal: (id: number, note?: string) => req<Proposal>("POST", `/api/proposals/${id}/reject`, note ? { note } : {}),
+    revertProposal: (id: number, note?: string) => req<Proposal>("POST", `/api/proposals/${id}/revert`, note ? { note } : {}),
+    acceptAllProposals: (body: { persona_id?: string; scope?: ProposalScope; target?: ProposalTarget; category: ProposalCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
+      req<ProposalAcceptAll>("POST", "/api/proposals/accept-all", body),
     bossAlerts: (p: { status?: "open" | "all"; include_acked?: boolean; limit?: number } = {}) =>
       req<BossAlert[]>("GET", `/api/boss/alerts${qs({ ...p, include_acked: p.include_acked === undefined ? undefined : String(p.include_acked) })}`),
     ackBossAlert: (proposalId: number) => req<BossAlert>("POST", `/api/boss/alerts/${proposalId}/ack`),

@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Cpu, Globe, Plus, Server, X } from "lucide-react";
 import {
-  useClient, useDeviceConn, useDeviceKey, type AgentSummary, type DreamSettings, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
+  useClient, useDeviceConn, useDeviceKey, type AgentSummary, type ProposalSettings, type EmbeddingKind, type EmbeddingService, type EmbeddingSettings,
   type EmbeddingTest, type ModelKind, type ModelService, type ModelSettings, type ModelTest,
 } from "../core";
 import { cx, DeviceScopeSelect, Empty, errText, go, href, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast } from "../ui";
 import { kindSelectOptions, ModelFeedback } from "./Agents";
 import { Field } from "./Inbox";
 
-type Tab = "chat" | "embeddings" | "dreaming";
+type Tab = "chat" | "embeddings" | "proposals";
 type Tone = "ok" | "warn" | "off";
 
 const SOURCE = { none: "未配置", env: "来自环境变量", secrets: "已配置" } as const;
@@ -24,7 +24,7 @@ const host = (url: string) => {
 export default function Models({ tab, routeId }: { tab: Tab; routeId?: string }) {
   // 按设备整体重建，切换设备时不残留上一台的数据与草稿
   const device = useDeviceKey();
-  if (tab === "dreaming") return <DreamingModel key={device} />;
+  if (tab === "proposals") return <ProposalModel key={device} />;
   return tab === "chat" ? <ChatModels key={device} routeId={routeId} /> : <EmbeddingModels key={device} routeId={routeId} />;
 }
 
@@ -53,25 +53,25 @@ function ModelsPage({ tab, children }: { tab: Tab; children: ReactNode }) {
         <h1>模型服务</h1>
         <div className="flex items-center gap-2">
           <DeviceScopeSelect page={tab === "chat" ? "models" : tab} />
-          {readOnly ? <ReadOnlyBadge /> : tab !== "dreaming" && <AddMenu tab={tab} />}
+          {readOnly ? <ReadOnlyBadge /> : tab !== "proposals" && <AddMenu tab={tab} />}
         </div>
       </header>
       <nav className="section-tabs" aria-label="模型类型">
         <a href={href("models", undefined, device)} aria-current={tab === "chat" ? "page" : undefined}>对话模型</a>
         <a href={href("embeddings", undefined, device)} aria-current={tab === "embeddings" ? "page" : undefined}>向量模型</a>
-        <a href={href("dreaming", undefined, device)} aria-current={tab === "dreaming" ? "page" : undefined}>反思模型</a>
+        <a href={href("proposals", undefined, device)} aria-current={tab === "proposals" ? "page" : undefined}>提议模型</a>
       </nav>
       {children}
     </div>
   </div>;
 }
 
-const ADD_HINT: Record<Exclude<Tab, "dreaming">, Record<ModelKind, string>> = {
+const ADD_HINT: Record<Exclude<Tab, "proposals">, Record<ModelKind, string>> = {
   chat: { local: "vLLM、Ollama 等本机或内网推理服务", remote: "DeepSeek、通义等 OpenAI 兼容 API" },
   embeddings: { local: "在本机推理，无需密钥", remote: "OpenAI 兼容的 /embeddings 接口" },
 };
 
-function AddMenu({ tab }: { tab: Exclude<Tab, "dreaming"> }) {
+function AddMenu({ tab }: { tab: Exclude<Tab, "proposals"> }) {
   const device = useDeviceKey();
   const [open, setOpen] = useState(false);
   const page = tab === "chat" ? "models" : "embeddings";
@@ -328,16 +328,16 @@ function KeyField({ source, value, onChange, clear, onClear, optional }: {
   </>;
 }
 
-// ---------------------------------------------------------------- 反思模型（Dreaming）
+// ---------------------------------------------------------------- 提议模型
 
-type DreamDraft = { provider: string; model: string; temperature: string };
-const dreamDraft = (s: DreamSettings): DreamDraft => ({ provider: s.provider ?? "", model: s.model ?? "", temperature: String(s.temperature) });
+type ProposalDraft = { provider: string; model: string; temperature: string };
+const proposalDraft = (s: ProposalSettings): ProposalDraft => ({ provider: s.provider ?? "", model: s.model ?? "", temperature: String(s.temperature) });
 
-function DreamingModel() {
+function ProposalModel() {
   const { client, guard, readOnly } = useScope();
   const [models, setModels] = useState<ModelService[]>();
-  const [saved, setSaved] = useState<DreamSettings>();
-  const [draft, setDraft] = useState<DreamDraft>({ provider: "", model: "", temperature: "0.2" });
+  const [saved, setSaved] = useState<ProposalSettings>();
+  const [draft, setDraft] = useState<ProposalDraft>({ provider: "", model: "", temperature: "0.2" });
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -346,10 +346,10 @@ function DreamingModel() {
   const load = () => {
     setLoadError("");
     const live = guard();
-    Promise.all([client.models(), client.dreamSettings()]).then(([m, s]) => { if (live()) { setModels(m); setSaved(s); setDraft(dreamDraft(s)); } }).catch((e) => { if (live()) setLoadError(errText(e)); });
+    Promise.all([client.models(), client.proposalSettings()]).then(([m, s]) => { if (live()) { setModels(m); setSaved(s); setDraft(proposalDraft(s)); } }).catch((e) => { if (live()) setLoadError(errText(e)); });
   };
   useEffect(load, []);
-  const set = (k: keyof DreamDraft, v: string) => { setDraft((d) => ({ ...d, [k]: v })); setResult(undefined); };
+  const set = (k: keyof ProposalDraft, v: string) => { setDraft((d) => ({ ...d, [k]: v })); setResult(undefined); };
   // 系统默认取第一个可用服务（与后端 Models.target(None) 口径一致）
   const defaultService =
     (saved && !saved.provider ? models?.find((m) => m.id === saved.effective.provider) : undefined) ??
@@ -365,10 +365,10 @@ function DreamingModel() {
     setBusy(true);
     setError("");
     try {
-      const res = await client.putDreamSettings({ provider: draft.provider || null, model: draft.model.trim() || null, temperature: temp });
+      const res = await client.putProposalSettings({ provider: draft.provider || null, model: draft.model.trim() || null, temperature: temp });
       setSaved(res);
-      setDraft(dreamDraft(res));
-      toast("反思模型已保存", "ok");
+      setDraft(proposalDraft(res));
+      toast("提议模型已保存", "ok");
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -384,11 +384,11 @@ function DreamingModel() {
     finally { setTesting(false); }
   };
 
-  return <ModelsPage tab="dreaming">
+  return <ModelsPage tab="proposals">
     <LoadState error={loadError} retry={load} loading={!saved || !models}>
-      <form className="settings-form" onSubmit={save} aria-label="反思模型">
+      <form className="settings-form" onSubmit={save} aria-label="提议模型">
         <section>
-          <p className="text-[13px] text-muted">整理标注时用于归因与生成提案，复用已启用的对话模型服务。</p>
+          <p className="text-[13px] text-muted">生成提议时使用，复用已启用的对话模型服务。</p>
           <div className="grid gap-4 sm:grid-cols-[1fr_1fr_120px]">
             <Field label="模型服务">
               <Select
@@ -403,9 +403,9 @@ function DreamingModel() {
               />
             </Field>
             <Field label="模型名">
-              <input className="input font-mono" name="model" list="dream-models" autoComplete="off" spellCheck={false} value={draft.model}
+              <input className="input font-mono" name="model" list="proposal-models" autoComplete="off" spellCheck={false} value={draft.model}
                 placeholder={service?.model || "服务默认模型"} onChange={(e) => set("model", e.target.value)} />
-              <datalist id="dream-models">{service?.model && <option value={service.model} />}</datalist>
+              <datalist id="proposal-models">{service?.model && <option value={service.model} />}</datalist>
             </Field>
             <Field label="采样温度">
               <input className="input tabular-nums" name="temperature" type="number" min={0} max={2} step={0.1} inputMode="decimal" value={draft.temperature}
@@ -413,7 +413,7 @@ function DreamingModel() {
             </Field>
           </div>
           {tempInvalid && <p role="alert" className="text-2xs text-danger">采样温度需在 0–2 之间</p>}
-          {saved && !saved.effective.usable && <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">没有可用的对话模型，整理标注无法运行。先在「对话模型」中启用一个服务。</p>}
+          {saved && !saved.effective.usable && <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">没有可用的对话模型，无法生成提议。先在「对话模型」中启用一个服务。</p>}
           {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
           <div className="flex flex-wrap items-center gap-3">
             <button type="submit" className="btn-primary" disabled={readOnly || busy || !dirty || tempInvalid}>{busy && <Spinner />}保存</button>

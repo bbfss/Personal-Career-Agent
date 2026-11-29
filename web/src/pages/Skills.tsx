@@ -10,6 +10,7 @@ import {
   useMedia,
 } from "../ui";
 import { Field, WriteTargetField } from "./Inbox";
+import { CompanyQueue, QueueEntry, useCompanyProposals } from "./Proposals";
 
 const SKILLS: ResourceSpec<SkillSummary[]> = { load: (conn) => conn.client.skills(), stale: (e) => e.type === "skill" };
 const PLUGINS: ResourceSpec<Plugin[]> = { load: (conn) => conn.client.plugins(), stale: (e) => e.type === "plugin" };
@@ -51,6 +52,7 @@ export default function Skills({ routeId }: { routeId?: string }) {
   const conns = useScopedConns();
   const create = createTargetState(conns, scope, routeDevice);
   const { sources, reload } = useDeviceResources(conns, SKILLS);
+  const queue = useCompanyProposals("skill_sop");
   const [q, setQ] = useState("");
   const [editing, setEditing] = useState(false);
   const md = useMedia("(min-width: 768px)");
@@ -61,13 +63,14 @@ export default function Skills({ routeId }: { routeId?: string }) {
     return skills.filter((s) => !kw || [s.name, s.id, s.description, ...s.tools].join(" ").toLowerCase().includes(kw));
   }, [skills, q]);
 
+  const pending = routeId === "pending";
   // 地址指定的条目按地址里的设备打开；没有指定时电脑端默认打开一项，编辑期间锁定原设备和条目
   const held = useRef<HeldSelection>();
   const selected = routeId || !md ? undefined : resolveListSelection(held.current, editing, skills, filtered[0] ?? skills[0], (s) => s.id);
   if (selected) held.current = selected;
-  else if (routeId && routeId !== "new") held.current = { device: routeDevice, id: routeId, refKey: refKey(makeRef(routeDevice, routeId)) };
+  else if (routeId && routeId !== "new" && !pending) held.current = { device: routeDevice, id: routeId, refKey: refKey(makeRef(routeDevice, routeId)) };
   const activeDevice = routeId ? routeDevice : selected?.device ?? routeDevice;
-  const activeId = routeId ?? selected?.id;
+  const activeId = pending ? undefined : routeId ?? selected?.id;
   const showList = md || !routeId;
   const online = conns.filter((c) => c.status.phase === "online");
   const readOnly = online.length > 0 && !create.canCreate;
@@ -109,6 +112,7 @@ export default function Skills({ routeId }: { routeId?: string }) {
                 </button>
               )}
             </label>
+            <QueueEntry target="skill_sop" open={queue.open} active={pending} />
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
             <SourceErrors sources={sources} onRetry={(conn) => void reload(conn)} />
@@ -128,7 +132,11 @@ export default function Skills({ routeId }: { routeId?: string }) {
       )}
       {(md || !!routeId) && (
         <div className="min-h-0 min-w-0 flex-1 bg-panel">
-          {activeId === "new" ? (
+          {pending ? (
+            <DeviceContext.Provider value={routeDevice}>
+              <CompanyQueue target="skill_sop" data={queue} onApplied={() => void reload()} onBack={!md ? () => go("skills", undefined, routeDevice) : undefined} />
+            </DeviceContext.Provider>
+          ) : activeId === "new" ? (
             <NewSkill key={routeDevice} conns={conns} reloadList={reload} onBack={!md ? () => go("skills", undefined, routeDevice) : undefined} />
           ) : activeId ? (
             <DeviceContext.Provider value={activeDevice}>

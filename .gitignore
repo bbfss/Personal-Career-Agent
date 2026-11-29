@@ -16,4 +16,5 @@ web/dist.*/
 
 # 本机代码索引
 .codegraph/
+examples_vectors.json
 .device/

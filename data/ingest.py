@@ -46,7 +46,9 @@ SFT_SYSTEM = (
 STAFF, CUSTOMER = "staff", "customer"
 _ROLE_ALIASES = {
     "staff": STAFF, "assistant": STAFF, "员工": STAFF, "客服": STAFF, "me": STAFF, "1": STAFF,
+    "human": STAFF, "employee": STAFF,
     "customer": CUSTOMER, "user": CUSTOMER, "客户": CUSTOMER, "0": CUSTOMER,
+    "rider": CUSTOMER, "骑手": CUSTOMER, "candidate": CUSTOMER,
 }
 _TEXT_TYPES = {"文本", "text", ""}  # 微信 CSV 的 type_name
 _SKIP = {"系统消息", "撤回消息", "拍一拍"}

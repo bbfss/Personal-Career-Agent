@@ -22,11 +22,19 @@ from .score import render
 MAX_PLAYBOOK_RULES = 20
 MAX_CLUES = 20
 CLUE_RETENTION_DAYS = 14
-DREAM_BEGIN = "<!-- dreaming:begin -->"
-DREAM_END = "<!-- dreaming:end -->"
+PROPOSAL_BEGIN = "<!-- proposals:begin -->"
+PROPOSAL_END = "<!-- proposals:end -->"
+_LEGACY_MARKERS = (("<!-- dreaming:begin -->", PROPOSAL_BEGIN), ("<!-- dreaming:end -->", PROPOSAL_END))
+
+
+def _upgrade_markers(text: str) -> str:
+    """旧版 Dreaming 托管块标记换成新标记，旧 playbook.md 照常识别。"""
+    for old, new in _LEGACY_MARKERS:
+        text = text.replace(old, new)
+    return text
 STYLE_PROPOSAL_WINDOW_DAYS = 30
 STYLE_PROPOSAL_MIN_CONTACTS = 2
-MAX_RULES_PER_DREAM_RUN = 5
+MAX_RULES_PER_PROPOSAL_RUN = 5
 
 _SIG_STRIP = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘’()（）\[\]【】<>《》\-—_]+")
 _MANAGED_RULE_RE = re.compile(r"^\s*[-*]\s*遇到「([^」]+)」[:：]\s*(.+?)\s*$")
@@ -288,13 +296,14 @@ def _spoken_len(reply: str) -> int:
 
 
 def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]:
-    """示范库：处理质量和风格都好且不含事实（has_facts=0）的样本；未打分时退化为按长度过滤。每种情境最多占 10%。
+    """示范库：处理质量和风格都好的样本；未打分时退化为按长度过滤。每种情境最多占 10%。
 
-    含事实的样本会把旧薪资、站点、政策带进运行时提示，事实一律以知识库与工具为准，故不进示范库。"""
+    含事实（has_facts=1）的样本也保留：真人直接作答的示范同样要学。示范里的事实可能已过时，
+    运行时由 golden-examples 头部提示模型说具体事实前先核实。"""
     max_len = st.get("turn_length", {}).get("p90", 200) * 1.2
     scored = any("quality" in s for s in samples)
     pool = [s for s in samples if _spoken_len(s["messages"][-1]["content"]) <= max_len and
-            (not scored or (s.get("quality", 0) >= 4 and s.get("style", 0) >= 3 and not s.get("has_facts")))]
+            (not scored or (s.get("quality", 0) >= 4 and s.get("style", 0) >= 3))]
     pool.sort(key=lambda s: -(s.get("quality", 0) + s.get("style", 0)))
     per_situation: Counter = Counter()
     cap = max(3, limit // 10)
@@ -363,7 +372,7 @@ def normalize_rule_signature(text: str, *, target: str = "playbook_rule") -> str
 
 
 def render_playbook_managed_block(rules: list[dict]) -> str:
-    """渲染 playbook.md 的 Dreaming 托管块（无有效规则时返回空字符串）。"""
+    """渲染 playbook.md 的 提议托管块（无有效规则时返回空字符串）。"""
     items: list[str] = []
     for r in (rules or [])[:MAX_PLAYBOOK_RULES]:
         sit = str(r.get("situation") or "").strip()
@@ -373,19 +382,19 @@ def render_playbook_managed_block(rules: list[dict]) -> str:
     if not items:
         return ""
     body = "\n".join(["## 接待处理规则", "", *items])
-    return f"{DREAM_BEGIN}\n{body}\n{DREAM_END}"
+    return f"{PROPOSAL_BEGIN}\n{body}\n{PROPOSAL_END}"
 
 
 def apply_playbook_managed_block(playbook_md: str, rules: list[dict]) -> str:
-    """仅重写 playbook.md 中 <!-- dreaming:begin -->…<!-- dreaming:end --> 托管块，块外手写内容一字不改。"""
-    text = str(playbook_md or "")
+    """仅重写 playbook.md 中 <!-- proposals:begin -->…<!-- proposals:end --> 托管块，块外手写内容一字不改。"""
+    text = _upgrade_markers(str(playbook_md or ""))
     block = render_playbook_managed_block(rules)
-    begin_idx = text.find(DREAM_BEGIN)
-    end_idx = text.find(DREAM_END, begin_idx + len(DREAM_BEGIN)) if begin_idx != -1 else -1
+    begin_idx = text.find(PROPOSAL_BEGIN)
+    end_idx = text.find(PROPOSAL_END, begin_idx + len(PROPOSAL_BEGIN)) if begin_idx != -1 else -1
 
     if begin_idx != -1 and end_idx != -1:
         prefix = text[:begin_idx]
-        suffix = text[end_idx + len(DREAM_END):]
+        suffix = text[end_idx + len(PROPOSAL_END):]
         if block:
             return prefix + block + suffix
         if not prefix.strip() and not suffix.strip():
@@ -411,14 +420,14 @@ def apply_playbook_managed_block(playbook_md: str, rules: list[dict]) -> str:
 
 def extract_managed_rule_situations(playbook_md: str) -> list[str]:
     """解析 playbook.md 托管块内现存规则的 situation 列表（无托管块返回空列表）。"""
-    text = str(playbook_md or "")
-    begin_idx = text.find(DREAM_BEGIN)
+    text = _upgrade_markers(str(playbook_md or ""))
+    begin_idx = text.find(PROPOSAL_BEGIN)
     if begin_idx == -1:
         return []
-    end_idx = text.find(DREAM_END, begin_idx + len(DREAM_BEGIN))
+    end_idx = text.find(PROPOSAL_END, begin_idx + len(PROPOSAL_BEGIN))
     if end_idx == -1:
         return []
-    block = text[begin_idx + len(DREAM_BEGIN) : end_idx]
+    block = text[begin_idx + len(PROPOSAL_BEGIN) : end_idx]
     out: list[str] = []
     for line in block.splitlines():
         m = _MANAGED_RULE_RE.match(line)
