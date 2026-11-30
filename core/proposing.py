@@ -2715,6 +2715,7 @@ def accept_proposal(
                 "before_md_prefix_created": not bool(before_section),
             }
             sse_events.append({"type": "persona", "persona_id": pid})
+            sse_events.append({"type": "agent", "agent_id": pid})
 
         elif target == "playbook_rule":
             persona = personas.get(pid, version=ver, full=True)
@@ -2783,6 +2784,7 @@ def accept_proposal(
                 "rule": new_rule,
             }
             sse_events.append({"type": "persona", "persona_id": pid})
+            sse_events.append({"type": "agent", "agent_id": pid})
 
         elif target == "example":
             persona = personas.get(pid, version=ver, full=True)
@@ -2807,6 +2809,7 @@ def accept_proposal(
                 "sample_sha": sample_sha,
             }
             sse_events.append({"type": "persona", "persona_id": pid})
+            sse_events.append({"type": "agent", "agent_id": pid})
 
         elif target == "skill_sop":
             sid = str(payload.get("skill_id") or prop.get("target_ref") or "").strip()
@@ -2970,6 +2973,7 @@ def revert_proposal(
                 now_ts=now,
             )
             sse_events.append({"type": "persona", "persona_id": pid})
+            sse_events.append({"type": "agent", "agent_id": pid})
 
         elif target == "example":
             persona = personas.get(pid, version=ver, full=True)
@@ -2992,6 +2996,7 @@ def revert_proposal(
                 now_ts=now,
             )
             sse_events.append({"type": "persona", "persona_id": pid})
+            sse_events.append({"type": "agent", "agent_id": pid})
 
         elif target == "persona_style":
             persona = personas.get(pid, version=ver, full=True)
@@ -3039,6 +3044,7 @@ def revert_proposal(
                 now_ts=now,
             )
             sse_events.append({"type": "persona", "persona_id": pid})
+            sse_events.append({"type": "agent", "agent_id": pid})
 
         elif target == "skill_sop":
             if prop.get("applied_ref") == "manual" or patch.get("manual"):

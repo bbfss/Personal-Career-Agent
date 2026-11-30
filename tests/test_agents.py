@@ -780,3 +780,65 @@ def test_draft_excludes_internal_bubbles(client):
     agent_loop._exec_tool_calls(ctx_of(client, cid), cid, [call], {"send_message"}, False, set(),
                                 stage_writes=True, staged_messages=staged)
     assert staged == ["你想去哪个站点？"]
+
+
+def test_blank_create_delete_no_revive_and_active_version_proposing(client, monkeypatch):
+    from core import proposing
+    from core.agent_registry import migrate_personas_into_agents
+
+    # 1.8：显式传空字符串 persona="" 必须保持空白，不能回退默认人设
+    blank = client.post("/api/agents", json={"name": "空白员工", "persona": "", "playbook": ""}).json()
+    assert blank["persona"] == "" and blank["playbook"] == ""
+    aid = blank["id"]
+
+    # B1：新建未上线草稿版 v1 后，自动/默认提议与历史导入仍以线上 active_version (v0) 为底稿
+    draft = client.post(f"/api/agents/{aid}/versions", json={"from_version": "v0", "persona": "草稿版", "activate": False}).json()
+    assert draft["version"] == "v1" and draft["active_version"] == "v0"
+
+    run, _ = proposing.start_proposal_run(
+        client.state.store, client.state.ws, aid, trigger="auto", llm_fn=lambda msgs: "{}",
+    )
+    assert run["base_version"] == "v0"
+    proposing.execute_proposal_run(client.state.store, client.state.ws, run["id"], llm_fn=lambda msgs: "{}")
+
+    csv_body = "role,text,time\ncustomer,请问怎么入职,2026-11-29 10:00:00\nstaff,带身份证来站点就行,2026-11-29 10:01:00\n"
+    imp = client.post(
+        f"/api/agents/{aid}/imports",
+        files={"files": ("demo.csv", csv_body.encode("utf-8"), "text/csv")},
+    )
+    assert imp.status_code == 201
+    rows = client.state.store._db.execute(
+        "SELECT persona_version FROM annotations WHERE persona_id=?", (aid,),
+    ).fetchall()
+    assert rows and all(r["persona_version"] == "v0" for r in rows)
+
+    # B4：接受与撤回员工提议同时广播 agent 与 persona SSE 事件
+    prop = client.state.store.create_proposal({
+        "run_id": run["id"],
+        "persona_id": aid,
+        "persona_version": "v0",
+        "category": "feedback",
+        "target": "persona_style",
+        "title": "说话简短直接",
+        "rationale": "测试事件",
+        "signature": f"style-test-{aid}",
+        "after_text": "说话简短直接",
+        "payload": {"habit": "说话简短直接"},
+    })
+    events: list[dict] = []
+    orig_publish = client.state.store.publish
+    monkeypatch.setattr(client.state.store, "publish", lambda ev: (events.append(ev), orig_publish(ev))[1])
+
+    proposing.accept_proposal(client.state.store, client.state.ws, prop["id"])
+    assert any(e.get("type") == "agent" and e.get("agent_id") == aid for e in events)
+    assert any(e.get("type") == "persona" and e.get("persona_id") == aid for e in events)
+
+    events.clear()
+    proposing.revert_proposal(client.state.store, client.state.ws, prop["id"])
+    assert any(e.get("type") == "agent" and e.get("agent_id") == aid for e in events)
+    assert any(e.get("type") == "persona" and e.get("persona_id") == aid for e in events)
+
+    # B3：删除员工后再次迁移不会复活
+    assert client.delete(f"/api/agents/{aid}").status_code == 200
+    migrate_personas_into_agents(client.state.ws.root, client.state.store)
+    assert client.get(f"/api/agents/{aid}").status_code == 404
