@@ -27,7 +27,7 @@ import yaml
 from .secrets import read_secrets, secrets_path, set_secret
 
 ENV_ID = "env"
-FIELDS = ("id", "label", "kind", "base_url", "model", "api_key_env", "supports_lora", "loras", "enabled")
+FIELDS = ("id", "label", "kind", "base_url", "model", "service_tier", "api_key_env", "supports_lora", "loras", "enabled")
 _HEADER = "# 模型服务（OpenAI 兼容）。API key 不写在这里：界面填写的存 data/secrets.json，或用 api_key_env 指定环境变量。\n"
 _lock = threading.RLock()
 
@@ -46,6 +46,7 @@ class Target:
     lora: str | None = None
     api_key: str = field(default="", repr=False)
     temperature: float | None = None
+    service_tier: str | None = None
 
     @property
     def usable(self) -> bool:
@@ -89,8 +90,13 @@ def _normalize(raw: dict[str, Any]) -> dict[str, Any]:
     kind = str(raw.get("kind") or "").strip().lower() or guess_kind(base_url)
     if kind not in KINDS:
         raise ValueError(f"kind 只能取：{' / '.join(KINDS)}")
+    raw_tier = raw.get("service_tier")
+    if raw_tier is not None and not isinstance(raw_tier, str):
+        raise ValueError("service_tier 需要是字符串")
+    service_tier = (raw_tier or "").strip() or None
     return {"id": mid, "label": str(raw.get("label") or mid), "kind": kind, "base_url": base_url,
-            "model": str(raw.get("model") or ""), "api_key_env": str(raw.get("api_key_env") or "") or None,
+            "model": str(raw.get("model") or ""), "service_tier": service_tier,
+            "api_key_env": str(raw.get("api_key_env") or "") or None,
             "supports_lora": bool(raw.get("supports_lora", False)), "loras": loras,
             "enabled": raw.get("enabled", True) is not False}
 
@@ -118,13 +124,16 @@ class Models:
             if m["id"] == ENV_ID:
                 m["base_url"] = m["base_url"] or os.environ.get("LLM_BASE_URL", "")
                 m["model"] = m["model"] or os.environ.get("LLM_MODEL", "")
+                if "service_tier" not in raw and os.environ.get("LLM_SERVICE_TIER"):
+                    m["service_tier"] = os.environ["LLM_SERVICE_TIER"].strip() or None
                 m["api_key_env"] = m["api_key_env"] or "LLM_API_KEY"
                 if not raw.get("kind"):
                     m["kind"] = guess_kind(m["base_url"])
             out.append(m)
         if all(m["id"] != ENV_ID for m in out) and os.environ.get("LLM_BASE_URL") and os.environ.get("LLM_MODEL"):
             out.insert(0, {**_normalize({"id": ENV_ID, "label": "环境变量 LLM_*", "api_key_env": "LLM_API_KEY",
-                                         "base_url": os.environ["LLM_BASE_URL"], "model": os.environ["LLM_MODEL"]}),
+                                         "base_url": os.environ["LLM_BASE_URL"], "model": os.environ["LLM_MODEL"],
+                                         "service_tier": os.environ.get("LLM_SERVICE_TIER")}),
                            "virtual": True})
         return out
 
@@ -164,7 +173,13 @@ class Models:
     # ---- 写 ----
     def _save(self, items: list[dict[str, Any]]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        body = yaml.safe_dump({"models": [_normalize(m) for m in items]}, allow_unicode=True, sort_keys=False)
+        dumped = []
+        for m in items:
+            out = _normalize(m)
+            if "service_tier" not in m and out["service_tier"] is None:
+                out.pop("service_tier", None)
+            dumped.append(out)
+        body = yaml.safe_dump({"models": dumped}, allow_unicode=True, sort_keys=False)
         tmp = self.path.with_suffix(".yaml.tmp")
         tmp.write_text(_HEADER + body, encoding="utf-8")
         tmp.replace(self.path)
@@ -224,7 +239,7 @@ class Models:
             return Target(provider, "", "", lora=lora or None, temperature=temperature)
         base_model = model or m["model"]
         return Target(m["id"], m["base_url"], lora or base_model, base_model, lora or None,
-                      self.key_for(m)[0], temperature)
+                      self.key_for(m)[0], temperature, m.get("service_tier"))
 
 
 def configured(models: Models | None = None) -> bool:
@@ -236,7 +251,8 @@ def configured(models: Models | None = None) -> bool:
 
 def env_target() -> Target:
     return Target(ENV_ID, os.environ.get("LLM_BASE_URL", ""), os.environ.get("LLM_MODEL", ""),
-                  os.environ.get("LLM_MODEL", ""), None, os.environ.get("LLM_API_KEY", ""))
+                  os.environ.get("LLM_MODEL", ""), None, os.environ.get("LLM_API_KEY", ""),
+                  service_tier=os.environ.get("LLM_SERVICE_TIER", "").strip() or None)
 
 
 def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
@@ -254,6 +270,8 @@ def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = No
     }
     if max_tokens:
         body["max_tokens"] = max_tokens
+    if target.service_tier:
+        body["service_tier"] = target.service_tier
     if target.model.rsplit("/", 1)[-1].startswith(("deepseek-v4", "deepseek-flash")):
         body["thinking"] = {"type": "disabled"}
         body["reasoning_effort"] = "none"

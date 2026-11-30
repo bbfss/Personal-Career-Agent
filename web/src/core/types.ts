@@ -586,6 +586,7 @@ export interface ModelSettings {
   kind: ModelKind;
   base_url: string;
   model: string;
+  service_tier?: string | null;
   supports_lora: boolean;
   loras: ModelLora[];
 }
