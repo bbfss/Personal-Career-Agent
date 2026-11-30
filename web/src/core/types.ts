@@ -329,7 +329,7 @@ export type ServerEvent =
   | { type: "handoff"; contact_id?: string; handoff?: Handoff & { contact_id: string }; resolved?: boolean; [k: string]: unknown }
   | { type: "contact"; contact_id: string; deleted?: boolean; [k: string]: unknown }
   | { type: "proposal"; persona_id: string; run_id: number; status: string; proposal_id?: number; contact_id?: never }
-  | { type: "boss_alert"; proposal_id: number; persona_id: string; acked?: boolean; contact_id?: never }
+  | { type: "boss_alert"; proposal_id: number; proposal_ids?: number[]; persona_id: string; acked?: boolean; contact_id?: never }
   | { type: "import_batch"; persona_id: string; batch_id: string; deleted?: boolean; contact_id?: never };
 
 // ---------------------------------------------------------------- 提议
@@ -836,3 +836,23 @@ export interface UpdateSnapshot {
   job: UpdateJob | null;
 }
 export interface UpdateApplyRequest { request_id: string; expected_current: string; target: string; }
+
+export type ProposalKind = "knowledge" | "skill" | "style";
+export interface BossCount {
+  kind: ProposalKind; persona_id: string | null; open: number; unacked: number; urgent: number;
+}
+export interface BossDigest extends Omit<BossCount, "urgent"> {
+  accepted: number; rejected: number; other: number; titles: string[]; open_ids: number[];
+  latest_at: number; handled_at: number | null;
+}
+export interface BossFeed {
+  generated_at: number; window_start: number;
+  counts: BossCount[];
+  alerts: (BossAlert & { handled_at: number | null })[];
+  digests: BossDigest[];
+  customers: { contact_id: string; outcome: "approved" | "ai" | "resolved"; handled_at: number }[];
+}
+export interface BossAckResult {
+  updated_ids: number[];
+  skipped: { id: number; reason: "not_found" | "not_open" }[];
+}

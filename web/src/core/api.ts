@@ -13,7 +13,7 @@ import type {
   SkillSummary, ToolDef, ToolResult, WikiCategoriesPayload, WikiCategoriesPut, WikiDoc, WikiDocCreate, WikiDocUpdate, WikiEntry, WikiHit,
   WorkspaceInfo, WorkspacePatch,
   UpdateApplyRequest, UpdateJob, UpdateSnapshot,
-  BossAlert, ConflictChoice, ProposalAcceptAll, ProposalCategory, Proposal, ProposalEvidenceRecord, ProposalScope, ProposalStatus, ProposalTarget, ProposalRun, ProposalRunDetail, ProposalSettings, ProposalSettingsPatch,
+  BossAckResult, BossFeed, BossAlert, ConflictChoice, ProposalAcceptAll, ProposalCategory, Proposal, ProposalEvidenceRecord, ProposalScope, ProposalStatus, ProposalTarget, ProposalRun, ProposalRunDetail, ProposalSettings, ProposalSettingsPatch,
   ImportBatch, ImportBatchDetail, ImportBatchDeleteResult,
 } from "./types";
 
@@ -467,6 +467,8 @@ export function createApiClient(options: ClientOptions) {
     revertProposal: (id: number, note?: string) => req<Proposal>("POST", `/api/proposals/${id}/revert`, note ? { note } : {}),
     acceptAllProposals: (body: { persona_id?: string; scope?: ProposalScope; target?: ProposalTarget; category: ProposalCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
       req<ProposalAcceptAll>("POST", "/api/proposals/accept-all", body),
+    bossFeed: (hours = 48) => req<BossFeed>("GET", `/api/boss/feed${qs({ hours })}`),
+    setBossAcks: (proposal_ids: number[], acked: boolean) => req<BossAckResult>("POST", "/api/boss/acks", { proposal_ids, acked }),
     bossAlerts: (p: { status?: "open" | "all"; include_acked?: boolean; limit?: number } = {}) =>
       req<BossAlert[]>("GET", `/api/boss/alerts${qs({ ...p, include_acked: p.include_acked === undefined ? undefined : String(p.include_acked) })}`),
     ackBossAlert: (proposalId: number) => req<BossAlert>("POST", `/api/boss/alerts/${proposalId}/ack`),

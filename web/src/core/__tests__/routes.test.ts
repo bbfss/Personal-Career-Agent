@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentPath, editKey, parseAgentRoute, canonicalHash, formatHref, GLOBAL_PAGES, PAGES, parseHash } from "../index";
+import { parseHomeRoute, homePath, agentPath, editKey, parseAgentRoute, canonicalHash, formatHref, GLOBAL_PAGES, PAGES, parseHash } from "../index";
 
 const normalize = (key: string) => (key === "host-uuid" ? "local" : key || "local");
 
@@ -83,5 +83,20 @@ describe("agent editor routes", () => {
       expect(canonicalHash(prefix + next)).toBeNull();
     }
     expect(parseAgentRoute(parseHash("#/personas/p%20x%40v2").id)).toEqual({ id: "p x", version: "v2", tab: "prompt" });
+  });
+});
+
+describe("home routes", () => {
+  it("retains device and encoded employee identity for proposal pages", () => {
+    for (const kind of ["knowledge","skill","style"] as const) for (const pid of [undefined,"员工 #1/%2F"]) {
+      const route = parseHash(formatHref("home",homePath(kind,pid),"d /1"));
+      expect(route.device).toBe("d /1");
+      expect(parseHomeRoute(route.id)).toEqual({view:"proposals",kind,...(kind === "style" && pid ? {personaId:pid} : {})});
+    }
+  });
+  it("preserves customer filters, assistant and unknown-home fallback", () => {
+    for (const filter of ["take","approve","human","settled","todo"]) expect(parseHomeRoute(parseHash(formatHref("home",filter)).id)).toEqual({view:"todo",filter});
+    expect(parseHomeRoute("assistant")).toEqual({view:"assistant"});
+    expect(parseHomeRoute("unknown")).toEqual({view:"todo"});
   });
 });

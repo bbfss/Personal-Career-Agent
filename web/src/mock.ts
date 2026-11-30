@@ -1,6 +1,6 @@
 // 演示数据：仅 dev 模式可用。?mock=general（默认）通用客服，?mock=rider 岗位与面试，?mock=empty 冷启动
 import {
-  ApiError,
+  ApiError, proposalFeed, proposalKind, type BossFeed, type BossAckResult,
   getHostConn,
   installMock,
   isEmptyValue,
@@ -517,6 +517,14 @@ const zeroCounts = () => ({ total: 0, attributed: 0, unattributable: 0, covered:
 const proposalRuns: ProposalRun[] = [];
 const proposalItems = new Map<number, ProposalRunItem[]>();
 const proposalProposals: Proposal[] = [];
+const customerOutcomes = new Map<string,BossFeed["customers"][number]>();
+function recordOutcome(contact_id: string, outcome: BossFeed["customers"][number]["outcome"]) {
+  customerOutcomes.set(contact_id,{contact_id,outcome,handled_at:now()});
+}
+function needsAttention(id: string) {
+  const c = contacts.get(id);
+  return !!c && (c.status === "human" || c.handoffs.length > 0 || !!activeMockDraft(id));
+}
 let proposalRunId = 1;
 let proposalPropId = 1;
 let proposalGeneration = 0;
@@ -529,6 +537,7 @@ function addProposal(runId: number, personaId: string, seed: PropSeed): Proposal
     source_annotation_ids: [], status: "open", decided_at: null, decision_note: null, applied_ref: null, reverted_at: null,
     revert_note: null, boss_notified: false, boss_ack_at: null, created_at: now(), ...seed,
   };
+  prop.scope = proposalKind(prop.target) === "style" ? "persona" : "company";
   proposalProposals.push(prop);
   return prop;
 }
@@ -726,6 +735,7 @@ type Edits = { title?: string; after_text?: string; scope_note?: string };
 type Resolution = "chat" | "scoped";
 const staleMock = (prop: Proposal, reason: string): never => {
   prop.status = "stale";
+  prop.decided_at = now();
   emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: "stale", proposal_id: prop.id });
   throw new ApiError(409, reason);
 };
@@ -807,6 +817,7 @@ function applyMockProposal(prop: Proposal, resolution?: Resolution) {
   if (prop.before_text) {
     if (!text[field].includes(prop.before_text)) {
       prop.status = "stale";
+      prop.decided_at = now();
       emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: "stale", proposal_id: prop.id });
       throw new ApiError(409, "目标文件已被修改，提议已过期");
     }
@@ -844,8 +855,7 @@ function acceptMockProposal(prop: Proposal, note = "", edits?: Edits, resolution
   prop.status = "accepted";
   prop.decided_at = now();
   prop.decision_note = note || null;
-  const run = proposalRuns.find((r) => r.id === prop.run_id);
-  if (run) emit({ type: "proposal", persona_id: prop.persona_id, run_id: run.id, status: "accepted", proposal_id: prop.id });
+  emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: "accepted", proposal_id: prop.id });
   return structuredClone(prop);
 }
 const bossAlertOut = (p: Proposal) => ({
@@ -1022,6 +1032,33 @@ async function handleProposals(method: string, p: string, q: URLSearchParams, bo
     }
     emit({ type: "proposal", persona_id: prop.persona_id, run_id: prop.run_id, status: prop.status, proposal_id: prop.id });
     return structuredClone(prop);
+  }
+  if (p === "/api/boss/feed" && method === "GET") {
+    const hours = Number(q.get("hours") ?? 48);
+    if (!Number.isInteger(hours) || hours < 1 || hours > 168) throw new ApiError(422,"时间范围无效");
+    const alerts = proposalProposals.filter(x => x.boss_notified).map(x => ({...bossAlertOut(x),
+      handled_at:x.status === "open" ? x.boss_ack_at : x.reverted_at ?? x.decided_at}));
+    const feed = proposalFeed(proposalProposals, alerts, now(),hours);
+    feed.customers = [...customerOutcomes.values()].filter(o => contacts.has(o.contact_id) && !needsAttention(o.contact_id) && o.handled_at >= feed.window_start)
+      .sort((a,b) => b.handled_at-a.handled_at).slice(0,100);
+    return structuredClone(feed);
+  }
+  if (p === "/api/boss/acks" && method === "POST") {
+    if (!Array.isArray(body.proposal_ids) || typeof body.acked !== "boolean" || !body.proposal_ids.length ||
+        body.proposal_ids.length > 5000 || !body.proposal_ids.every(Number.isInteger)) throw new ApiError(422,"请选择 1 至 5000 条提议");
+    const result: BossAckResult = {updated_ids:[],skipped:[]};
+    const byId = new Map(proposalProposals.map(x => [x.id,x]));
+    for (const id of new Set<number>(body.proposal_ids)) {
+      const item = byId.get(id);
+      if (!item || item.status !== "open") result.skipped.push({id,reason:item ? "not_open" : "not_found"});
+      else {
+        item.boss_ack_at = body.acked ? item.boss_ack_at ?? now() : null;
+        result.updated_ids.push(id);
+      }
+    }
+    const first = byId.get(result.updated_ids[0]);
+    if (first) emit({type:"boss_alert",proposal_id:first.id,persona_id:first.persona_id,proposal_ids:result.updated_ids,acked:body.acked});
+    return result;
   }
   if (p === "/api/boss/alerts" && method === "GET") {
     const includeAcked = q.get("include_acked") === "true";
@@ -1395,6 +1432,11 @@ function seedGeneral() {
 if (VARIANT !== "rider") clearDemo();
 if (VARIANT === "general") {
   seedGeneral();
+  addProposal(1,"service",{target:"wiki_fact",category:"feedback",title:"核对退货时限",rationale:"客户提供的时限与知识库不同。",sensitive:true,boss_notified:true,
+    before_text:"7 天",after_text:"14 天",payload:{action:"conflict",wiki_path:"docs/returns.md",stale_quote:"7 天"}});
+  addProposal(1,"service",{target:"skill_sop",category:"feedback",title:"退货前确认订单号",rationale:"方便查询退货进度。",
+    payload:{action:"create",skill_id:"return-progress",name:"查询退货进度"},after_text:"先确认订单号，再查询退货进度。"});
+  addProposal(1,"service",{target:"persona_style",category:"feedback",title:"先回答客户的问题",rationale:"客户希望先了解处理结果。",after_text:"先用一句话回答，再解释处理步骤。"});
   const a = agents[0];
   personas.get(a.id)!.versions.v1 = { persona: a.persona, playbook: "先了解客户的需求，再给出下一步。", model: { ...a.model, temperature: 0.5 } };
 }
@@ -1646,6 +1688,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     if (targetId === sourceId) throw new ApiError(422, "不能合并同一联系人");
     for (const msgItem of messages) if (msgItem.contact_id === sourceId) msgItem.contact_id = targetId;
     for (const ident of mockIdentities) if (ident.contact_id === sourceId) ident.contact_id = targetId;
+    customerOutcomes.delete(sourceId);
     contacts.delete(sourceId);
     emit({ type: "contact", contact_id: sourceId, deleted: true });
     emit({ type: "contact", contact_id: targetId });
@@ -1766,7 +1809,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
 
   if (p === "/api/update" || p === "/api/update/check") return updateSnapshot(p.endsWith("/check"));
   if (p === "/api/update/apply") return { job: applyUpdate(body as unknown as UpdateApplyRequest) };
-  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1", "agent_versions_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
+  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1", "boss_feed_v1", "agent_versions_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
   if (p === "/api/auth/session") return { session_id: null, scopes: ["read", "operate"] };
   if (p === "/api/health") return { llm: models.length > 0, amap: false, workspace: "examples/workspace" };
   if (p === "/api/conversations") {
@@ -1793,6 +1836,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if ((m = p.match(/^\/api\/contacts\/([^/]+)$/))) {
     const id = decodeURIComponent(m[1]);
     if (method === "DELETE") {
+      customerOutcomes.delete(id);
       contacts.delete(id);
       for (let i = messages.length - 1; i >= 0; i--) if (messages[i].contact_id === id) messages.splice(i, 1);
       emit({ type: "contact", contact_id: id, deleted: true });
@@ -1823,6 +1867,10 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
         const d = mockDrafts.get(String(body.draft_id));
         if (d && !d.consumed && d.contact_id === id) {
           d.consumed = true;
+          if (sent.length) {
+            recordOutcome(id,"approved");
+            emit({type:"draft",contact_id:id,draft:null,cleared_id:d.id});
+          }
           const rejected = splitBubbles(d.text).join("<sep>");
           const chosen = sent.map((x) => x.text).join("<sep>");
           if (sent.length > 0 && rejected && chosen && rejected.replace(/\s+/g, "") !== chosen.replace(/\s+/g, "")) {
@@ -1893,12 +1941,21 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/status$/))) {
     const id = decodeURIComponent(m[1]);
     const c = contacts.get(id)!;
+    const previous = c.status;
+    const needed = needsAttention(id);
     c.status = body.status;
     if (body.awaiting_handoff) {
       const handoff = { id: mid++, contact_id: id, reason: "客服将会话放回待人工", urgency: "normal" as const, created_at: now() };
       c.handoffs.push(handoff);
       emit({ type: "handoff", contact_id: id, handoff });
       return contactOut(id);
+    }
+    if (needed && (c.status === "resolved" || c.status === "bot" || c.status === "draft")) recordOutcome(id,c.status === "resolved" ? "resolved" : "ai");
+    if (c.status === "resolved" || c.status === "bot" || (previous === "draft" && c.status !== "draft")) {
+      for (const d of mockDrafts.values()) if (d.contact_id === id && !d.consumed) {
+        d.consumed = true;
+        emit({type:"draft",contact_id:id,draft:null,cleared_id:d.id});
+      }
     }
     const hadOpen = c.handoffs.length > 0;
     c.handoffs = [];
@@ -2166,6 +2223,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       mockAnnotations.push(ann);
       emit({ type: "annotation", contact_id: cid, annotation: structuredClone(ann) });
     }
+    recordOutcome(cid,"approved");
     emit({ type: "draft", contact_id: cid, draft: null, cleared_id: did });
     return { messages: sent, action_results: actionResults, annotation: ann ? structuredClone(ann) : null };
   }
@@ -2620,7 +2678,59 @@ function applyUpdate(body: UpdateApplyRequest): UpdateJob {
   return structuredClone(job);
 }
 
+/** 本标签页的演示服务端：刷新后保留审阅结果及其写入目标。 */
+function resumeDemoReviews() {
+  const key = "demo-reviews.v1." + VARIANT;
+  function snapshot() {
+    const proposals = proposalProposals.filter(p => p.boss_ack_at !== null || p.status !== "open");
+    const accepted = proposals.filter(p => p.status === "accepted");
+    const customers = [...customerOutcomes.values()].flatMap(outcome => {
+      const c = contacts.get(outcome.contact_id);
+      return c ? [{...outcome, status:c.status, handoffs:c.handoffs, draft:activeMockDraft(outcome.contact_id)}] : [];
+    });
+    return {proposals, customers,
+      docs:wiki.filter(doc => accepted.some(p => p.applied_patch?.wiki_path === doc.path)),
+      skills:skills.filter(skill => accepted.some(p => p.applied_patch?.skill_id === skill.id)),
+      versions:accepted.flatMap(p => {
+        const field = FIELD_OF[p.target], version = personas.get(p.persona_id)?.versions[p.persona_version];
+        return field && version ? [{id:p.persona_id, version:p.persona_version, field, text:version[field]}] : [];
+      }),
+    };
+  }
+  const raw = sessionStorage.getItem(key);
+  if (raw) {
+    const saved: ReturnType<typeof snapshot> = JSON.parse(raw);
+    for (const p of saved.proposals) {
+      const current = proposalProposals.find(x => x.id === p.id);
+      if (current) Object.assign(current,p);
+      else {proposalProposals.push(p); proposalPropId = Math.max(proposalPropId,p.id+1);}
+    }
+    for (const doc of saved.docs) {
+      const current = wiki.find(x => x.path === doc.path);
+      if (current) Object.assign(current,doc); else wiki.push(doc);
+    }
+    for (const skill of saved.skills) {
+      const current = skills.find(x => x.id === skill.id);
+      if (current) Object.assign(current,skill); else skills.push(skill);
+    }
+    for (const {id,version,field,text} of saved.versions) {
+      const target = personas.get(id)?.versions[version];
+      if (target) target[field] = text;
+    }
+    for (const {status,handoffs,draft,...outcome} of saved.customers) {
+      const c = contacts.get(outcome.contact_id);
+      if (!c) continue;
+      Object.assign(c,{status,handoffs});
+      for (const d of mockDrafts.values()) if (d.contact_id === outcome.contact_id) d.consumed = true;
+      if (draft) mockDrafts.set(draft.id,{...draft,consumed:false});
+      customerOutcomes.set(outcome.contact_id,outcome);
+    }
+  }
+  window.addEventListener("pagehide", () => sessionStorage.setItem(key, JSON.stringify(snapshot())), {once:true});
+}
+
 export async function enableMock() {
+  resumeDemoReviews();
   installMock((method, path, body) => handle(method, path, body));
   // 演示：40 秒后一位新客户发来消息；冷启动演示保持空白
   if (VARIANT !== "empty") setTimeout(() => {
