@@ -557,12 +557,13 @@ function usePendingList(target?: CompanyTarget, openOnly = false) {
   const [items, setItems] = useState<Proposal[]>();
   const [error, setError] = useState("");
   const [truncated,setTruncated] = useState(false);
-  const seq = useRef(0);
+  const seq = useRef(0), inflight = useRef(0);
   const load = useCallback(() => {
     const ticket = ++seq.current;
     const gen = conn?.generation;
     const live = () => ticket === seq.current && gen === conn?.generation;
     const scope = target ? "company" : "persona";
+    inflight.current++;
     return Promise.all([client.proposalProposals({scope,target,status:"open",limit:500}),
       target && !openOnly ? client.proposalProposals({scope,target,limit:COMPANY_LIMIT[target]}) : Promise.resolve([])])
       .then(([open,recent]) => {
@@ -571,7 +572,8 @@ function usePendingList(target?: CompanyTarget, openOnly = false) {
         for (const p of recent) if (p.status !== "open" || !merged.has(p.id)) merged.set(p.id,p);
         setItems([...merged.values()]); setTruncated(open.length >= 500); setError("");
       })
-      .catch((e) => { if (live()) setError(errText(e)); });
+      .catch((e) => { if (live()) setError(errText(e)); })
+      .finally(() => { inflight.current = Math.max(0, inflight.current - 1); });
   }, [conn, conn?.identityKey, conn?.generation, client, target, openOnly]);
   useEffect(() => { setItems(undefined); setError(""); setTruncated(false); return () => {seq.current++;}; }, [load]);
   useEffect(() => { void load(); }, [load]);
@@ -584,9 +586,11 @@ function usePendingList(target?: CompanyTarget, openOnly = false) {
     return () => { clearTimeout(timer); offEvent(); offReconnect(); };
   }, [conn, load]);
   const update = useCallback((p: Proposal) => {
+    const superseded = inflight.current > 0;
     seq.current++;
     setItems(ps => ps?.map(x => x.id === p.id ? p : x));
-  }, []);
+    if (superseded) void load();
+  }, [load]);
   return { items, truncated, error, load, update, open: openCount(items) };
 }
 export const useCompanyProposals = (target: CompanyTarget, openOnly = false) => usePendingList(target,openOnly);

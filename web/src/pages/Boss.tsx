@@ -7,7 +7,7 @@ import {
   BookOpen, Drama, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles,
 } from "lucide-react";
 import {
-  activeVersion, customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  activeVersion, customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
   type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
@@ -81,26 +81,34 @@ const itemsOf = (g: Groups, filter: Kind | null) => filter === "settled" ? g.set
 export function bossFeedSource(conn: DeviceConn, changed: () => void) {
   const identity = conn.identityKey;
   let seq = 0, stopped = false;
-  let base: BossFeed | undefined, error = "", truncated = false, countsReady = false;
+  let base: BossFeed | undefined, error = "", truncated = false, alertsTruncated = false, countsReady = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   let revision = 0, generation = conn.generation, visit = 0;
   const localAlerts = new Map<number, BossFeed["alerts"][number]>();
   const pending = new Map<string, FeedAck & { writing: boolean }>();
   const valid = (generation: number) => !stopped && conn.identityKey === identity && generation === conn.generation;
+  function scheduleExpiry(feed: BossFeed) {
+    clearTimeout(expiryTimer);
+    const wait = nextWindowExpiryMs(feed);
+    if (wait != null) expiryTimer = setTimeout(() => void reload(), wait);
+  }
   async function reload() {
     clearTimeout(timer);
+    clearTimeout(expiryTimer);
     const generation = conn.generation, ticket = ++seq;
     if (stopped) return;
     const modern = supports(conn, "boss_feed_v1");
     if (modern === null || conn.status.phase !== "online") return;
     const confirmed = [...pending].filter(([, op]) => !op.writing);
     try {
-      let feed: BossFeed, problem = "", limited = false, ready = true;
+      let feed: BossFeed, problem = "", limited = false, alertsLimited = false, ready = true;
       if (modern) feed = await conn.client.bossFeed();
       else {
-        const [alerts, proposals] = await Promise.allSettled([conn.client.bossAlerts(), conn.client.proposalProposals({status: "open", limit: 500})]);
+        const [alerts, proposals] = await Promise.allSettled([conn.client.bossAlerts({ limit: 500 }), conn.client.proposalProposals({status: "open", limit: 500})]);
         const legacy = legacyFeed(alerts.status === "fulfilled" ? alerts.value : [], proposals.status === "fulfilled" ? proposals.value : [], Date.now()/1000);
         limited = legacy.truncated;
+        alertsLimited = legacy.alertsTruncated;
         ready = proposals.status === "fulfilled";
         feed = legacy;
         problem = [alerts,proposals].flatMap(r => r.status === "rejected" ? [errText(r.reason)] : []).join(" · ");
@@ -110,8 +118,9 @@ export function bossFeedSource(conn: DeviceConn, changed: () => void) {
       }
       if (!valid(generation) || seq !== ticket) return;
       revision++;
-      base = feed; error = problem; truncated = limited; countsReady = ready;
+      base = feed; error = problem; truncated = limited; alertsTruncated = alertsLimited; countsReady = ready;
       if (!problem) for (const [key,op] of confirmed) if (pending.get(key) === op) pending.delete(key);
+      scheduleExpiry(feed);
     } catch (e) {
       if (!valid(generation) || seq !== ticket) return;
       error = errText(e);
@@ -132,21 +141,27 @@ export function bossFeedSource(conn: DeviceConn, changed: () => void) {
     ++seq;
     changed();
     let applied: number[] = [];
+    let inFlight: number[] = [];
     try {
       if (supports(conn, "boss_feed_v1")) {
         for (let i = 0; i < op.ids.length; i += 5000) {
           if (!valid(generation)) return;
-          const result = await conn.client.setBossAcks(op.ids.slice(i,i+5000),acked);
+          const chunk = op.ids.slice(i, i + 5000);
+          inFlight = chunk;
+          const result = await conn.client.setBossAcks(chunk, acked);
           applied = applied.concat(result.updated_ids);
+          inFlight = [];
         }
       } else {
+        inFlight = [op.ids[0]];
         const a = await conn.client.ackBossAlert(op.ids[0]);
         if (valid(generation) && currentVisit === visit) localAlerts.set(a.proposal_id,{...a, handled_at: a.boss_ack_at});
         applied = [a.proposal_id];
+        inFlight = [];
       }
       op.ids = applied;
     } catch (e) {
-      if (!isUnconfirmed(e)) op.ids = applied;
+      op.ids = isUnconfirmed(e) ? [...applied, ...inFlight] : applied;
       throw e;
     } finally {
       if (valid(generation)) {
@@ -172,9 +187,9 @@ export function bossFeedSource(conn: DeviceConn, changed: () => void) {
   return {conn, identity, reload, sync, ack, busy: (key: string) => pending.has(key),
     get data() { return base && [...pending.values()].reduce(mergeAck,base); },
     get revision() { return revision; },
-    get error() { return error; }, get truncated() { return truncated; }, get countsReady() { return countsReady; },
+    get error() { return error; }, get truncated() { return truncated; }, get alertsTruncated() { return alertsTruncated; }, get countsReady() { return countsReady; },
     resetLegacy() { visit++; localAlerts.clear(); if (!supports(conn,"boss_feed_v1")) void reload(); },
-    stop() { stopped = true; clearTimeout(timer); offEvent(); offReconnect(); offFront(); },
+    stop() { stopped = true; clearTimeout(timer); clearTimeout(expiryTimer); offEvent(); offReconnect(); offFront(); },
   };
 }
 type FeedSource = ReturnType<typeof bossFeedSource>;
@@ -462,7 +477,8 @@ const NAV = "flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-mu
 const NAV_ON = "bg-select font-medium text-fg hover:bg-select";
 
 function BossNav({ selected, view, filter, g, alerts }: { selected?: ProposalKind; view: string; filter: Kind | null; g: Groups; alerts: number }) {
-  const {ready,partial,enabled} = useContext(BossCtx);
+  const {sources,ready,partial,enabled} = useContext(BossCtx);
+  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
   const customersReady = g.loaded && enabled.every(c => c.convs.convs !== null && !c.convs.error);
   const todoOn = view === "todo" && !filter;
   const Count = ({ n, hot, lowerBound }: { n: number | null; hot?: boolean; lowerBound?: boolean }) =>
@@ -474,7 +490,7 @@ function BossNav({ selected, view, filter, g, alerts }: { selected?: ProposalKin
         <a href={href("home")} aria-current={todoOn ? "page" : undefined} className={cx(NAV, todoOn && NAV_ON)}>
           <ListChecks className="h-4 w-4 shrink-0" aria-hidden />待办<Count n={customersReady ? g.need.length : null} hot /></a>
         <a href={href("home", "assistant")} aria-current={view === "assistant" ? "page" : undefined} className={cx(NAV, view === "assistant" && NAV_ON)}>
-          <MessageSquare className="h-4 w-4 shrink-0" aria-hidden />助理<Count n={ready || partial ? alerts : null} lowerBound={partial} hot /></a>
+          <MessageSquare className="h-4 w-4 shrink-0" aria-hidden />助理<Count n={ready || partial ? alerts : null} lowerBound={alertsLowerBound} hot /></a>
         <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">客户接待</div>
         {KINDS.map((k) => <a key={k} href={href("home", k)} aria-current={filter === k ? "page" : undefined} className={cx(NAV, filter === k && NAV_ON)}>
           <span className="flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden><span className={cx("h-[7px] w-[7px] rounded-full", KIND[k].dot)} /></span>
@@ -716,7 +732,7 @@ function ProposalRows({phone,nav,selected}: {phone?: boolean; nav?: boolean; sel
   if (phone && ready && !total) return <FeedErrors />;
   return <>
     {phone ? <PhoneSection title="提议待审" /> : <div className="flex px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">提议待审
-      {nav && <span className="ml-auto" aria-label={String(total)}>{display(total,limited)}</span>}</div>}
+      {nav && <span className="ml-auto" aria-label={ready || partial ? (partial || limited ? "至少 " : "")+total+" 条待审" : "加载中"}>{display(total,limited)}</span>}</div>}
     {!nav && <FeedErrors />}
     {!nav && ready && !total ? <p className="p-3 text-[13px] text-faint">没有待审提议</p> :
       <div className={nav ? "flex flex-col" : phone ? GROUP : "divide-y divide-line rounded-[10px] border border-line bg-panel"}>
@@ -726,7 +742,7 @@ function ProposalRows({phone,nav,selected}: {phone?: boolean; nav?: boolean; sel
           return <a key={k} href={href("home",homePath(k))} aria-current={selected === k ? "page" : undefined}
             className={nav ? cx(NAV,selected === k && NAV_ON) : cx("flex min-h-11 items-center gap-2.5 px-3.5 text-[13px] hover:bg-hover",phone && "min-h-[52px] text-[15px]")}>
             <Icon aria-hidden className="h-4 w-4" />{kindLabel[k]}{!nav && urgent > 0 && <span className="pill pill-red">高风险 {urgent}</span>}
-            <span aria-label={ready || partial ? (partial ? "至少 " : "")+n+" 条待审" : "加载中"} className={cx("ml-auto tabular-nums",group.some(c => c.unacked) ? "font-semibold text-warn" : "text-faint")}>{display(n,limited && n >= 500)}</span>
+            <span aria-label={ready || partial ? (partial || limited ? "至少 " : "")+n+" 条待审" : "加载中"} className={cx("ml-auto tabular-nums",group.some(c => c.unacked) ? "font-semibold text-warn" : "text-faint")}>{display(n,limited)}</span>
             {!nav && <ChevronRight className="h-4 w-4 text-faint" aria-hidden />}</a>;
         })}
       </div>}

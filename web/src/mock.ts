@@ -1051,7 +1051,7 @@ async function handleProposals(method: string, p: string, q: URLSearchParams, bo
     for (const id of new Set<number>(body.proposal_ids)) {
       const item = byId.get(id);
       if (!item || item.status !== "open") result.skipped.push({id,reason:item ? "not_open" : "not_found"});
-      else {
+      else if ((item.boss_ack_at != null) !== body.acked) {
         item.boss_ack_at = body.acked ? item.boss_ack_at ?? now() : null;
         result.updated_ids.push(id);
       }

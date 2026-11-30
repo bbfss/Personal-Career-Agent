@@ -186,3 +186,46 @@ it("blocks writes for a read-only source and one-way legacy operations outside a
   await s.ack("alert", [1], true);
   expect(h.count(post)).toBe(0);
 });
+
+it("revokes unsent chunks immediately when an earlier chunk is unconfirmed and reload fails", async () => {
+  const ids = Array.from({ length: 10001 }, (_, i) => i + 1);
+  server = initial(ids);
+  const dev = add("local");
+  await h.boot();
+  const s = source(getConn("local")!);
+  await s.reload();
+  dev.routes["POST " + post] = () => reply({ code: "UNCONFIRMED_MUTATION" }, 503);
+  dev.routes["GET " + path] = () => reply({ detail: "不可用" }, 500);
+  await expect(s.ack("x", ids, true)).rejects.toThrow();
+  expect(h.count(post)).toBe(1);
+  // Only the 5000 sent-but-unconfirmed IDs stay optimistically acked; unsent 5001 IDs revert immediately.
+  expect(s.data!.digests[0].unacked).toBe(5001);
+});
+
+it("schedules a foreground reload when a completed item crosses the 48h window", async () => {
+  server = {
+    generated_at: 200000,
+    window_start: 27200,
+    counts: [],
+    alerts: [],
+    digests: [],
+    customers: [{ contact_id: "c1", outcome: "resolved", handled_at: 27260 }],
+  };
+  add("local");
+  await h.boot();
+  const s = source(getConn("local")!);
+  await s.reload();
+  expect(h.count(path)).toBe(1);
+  server = { ...server, generated_at: 200061, window_start: 27261, customers: [] };
+  await vi.advanceTimersByTimeAsync(60_500);
+  expect(h.count(path)).toBe(2);
+  expect(s.data!.customers).toEqual([]);
+});
+
+it("requests up to 500 legacy alerts on outdated devices", async () => {
+  h.add("local", { routes: { "GET /api/boss/alerts": () => reply([]), "GET /api/proposals": () => reply([]) } });
+  await h.boot();
+  const s = source(getConn("local")!);
+  await s.reload();
+  expect(h.calls.find((c) => c.path === "/api/boss/alerts")?.search).toBe("?limit=500");
+});

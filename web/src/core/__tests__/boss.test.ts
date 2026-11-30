@@ -3,6 +3,7 @@ import {
   customerOutcome,
   legacyFeed,
   mergeAck,
+  nextWindowExpiryMs,
   proposalFeed,
   proposalKind,
   proposalTasks,
@@ -114,5 +115,25 @@ describe("workbench tasks", () => {
     );
     expect(f.truncated).toBe(n === 500);
     expect(f.digests[0].open_ids).toHaveLength(n);
+  });
+  it("synthesizes unacked boss_notified proposals missed by a truncated legacy alerts response", () => {
+    const missing = proposal(101, { boss_notified: true, boss_ack_at: null, title: "第101条告警" });
+    const f = legacyFeed([], [missing, proposal(102)], now);
+    expect(f.alerts.map((a) => a.proposal_id)).toEqual([101]);
+    expect(f.digests[0].open_ids).toEqual([102]);
+    expect(taskCounts(0, proposalTasks(f, "a"))).toEqual({ todo: 0, assistant: 2 });
+  });
+  it("uses handled_at as completed digest time and computes next foreground window expiry", () => {
+    const handledAt = start + 60;
+    const f = proposalFeed(
+      [proposal(2, { created_at: 100, status: "accepted", decided_at: handledAt })],
+      [],
+      now,
+    );
+    const [digestTask] = proposalTasks(f, "a");
+    expect(digestTask.done).toBe(true);
+    expect(digestTask.time).toBe(handledAt);
+    expect(nextWindowExpiryMs(f)).toBe(60_250);
+    expect(nextWindowExpiryMs(proposalFeed([proposal(3)], [], now))).toBeNull();
   });
 });

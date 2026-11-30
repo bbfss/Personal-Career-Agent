@@ -75,14 +75,52 @@ export function proposalFeed(items: Proposal[], alerts: BossFeed["alerts"], now:
 }
 
 export function legacyFeed(alerts: BossAlert[], items: Proposal[], now: number) {
+  const combined: BossFeed["alerts"] = alerts.map((a) => ({ ...a, handled_at: a.boss_ack_at }));
+  const seen = new Set(combined.map((a) => a.proposal_id));
+  for (const p of items) {
+    if (p.status !== "open" || !p.boss_notified || p.boss_ack_at != null || seen.has(p.id)) continue;
+    seen.add(p.id);
+    combined.push({
+      id: p.id,
+      proposal_id: p.id,
+      run_id: p.run_id,
+      persona_id: p.persona_id,
+      persona_name: p.persona_id,
+      persona_version: p.persona_version,
+      scope: p.scope,
+      target: p.target,
+      target_ref: p.target_ref,
+      title: p.title,
+      rationale: p.rationale,
+      data_source_issue: !!p.payload?.data_source_issue,
+      tool_name: typeof p.payload?.tool_name === "string" ? p.payload.tool_name : null,
+      sensitive: p.sensitive,
+      flags: p.flags,
+      payload: p.payload,
+      before_text: p.before_text,
+      after_text: p.after_text,
+      status: p.status,
+      boss_ack_at: p.boss_ack_at,
+      handled_at: null,
+      source_annotation_ids: p.source_annotation_ids,
+      created_at: p.created_at,
+    });
+  }
   return {
-    ...proposalFeed(
-      items,
-      alerts.map((a) => ({ ...a, handled_at: a.boss_ack_at })),
-      now,
-    ),
+    ...proposalFeed(items, combined, now),
     truncated: items.length >= 500,
+    alertsTruncated: alerts.length >= 500,
   };
+}
+
+export function nextWindowExpiryMs(feed: BossFeed): number | null {
+  let earliest = Infinity;
+  for (const a of feed.alerts) if (a.handled_at != null && a.handled_at < earliest) earliest = a.handled_at;
+  for (const d of feed.digests) if (!d.unacked && d.handled_at != null && d.handled_at < earliest) earliest = d.handled_at;
+  for (const c of feed.customers) if (c.handled_at < earliest) earliest = c.handled_at;
+  if (!Number.isFinite(earliest)) return null;
+  const remainingSec = earliest - feed.window_start;
+  return Math.min(2_147_483_647, Math.max(1000, Math.ceil(remainingSec * 1000) + 250));
 }
 
 export interface FeedAck {
@@ -143,7 +181,7 @@ export function proposalTasks(feed: BossFeed, identity: string) {
       digest,
       done: !digest.unacked,
       key: JSON.stringify([identity, digest.kind, digest.persona_id]),
-      time: digest.latest_at,
+      time: !digest.unacked && digest.handled_at != null ? digest.handled_at : digest.latest_at,
     })),
   ];
 }
