@@ -472,18 +472,22 @@ class Updater:
             service = service_info()
             if not service:
                 raise RuntimeError("服务管理配置已改变")
-            signers, gnupg = runner.trust_config(folder)
-            signers_str = str(signers) if signers and signers.is_file() else None
-            gnupg_str = str(gnupg) if gnupg and gnupg.is_dir() else None
-            if not runner.verify_signature(self.repo, job["target_commit"], folder,
-                                           allowed_signers=signers_str, gpg_homedir=gnupg_str):
-                raise RuntimeError(MESSAGES["UNVERIFIED_SIGNATURE"])
+            require_sig = runner.signature_verification_enabled()
+            signers_str = gnupg_str = None
+            if require_sig:
+                signers, gnupg = runner.trust_config(folder)
+                signers_str = str(signers) if signers and signers.is_file() else None
+                gnupg_str = str(gnupg) if gnupg and gnupg.is_dir() else None
+                if not runner.verify_signature(self.repo, job["target_commit"], folder,
+                                               allowed_signers=signers_str, gpg_homedir=gnupg_str):
+                    raise RuntimeError(MESSAGES["UNVERIFIED_SIGNATURE"])
             name, port = service
             db = self.store.path
             db_resolved = str(Path(db).resolve()) if db != ":memory:" else db
             manifest_data = dict(**job, repo=str(self.repo), from_epoch=self.store.epoch,
                                  disk_commit=disk_commit, service=name, port=port, python=sys.executable,
-                                 db=db_resolved, allowed_signers=signers_str, gpg_homedir=gnupg_str)
+                                 db=db_resolved, verify_signature=require_sig,
+                                 allowed_signers=signers_str, gpg_homedir=gnupg_str)
             runner.save(manifest, manifest_data)
             shutil.copyfile(Path(runner.__file__), script)
             uid = os.getuid()

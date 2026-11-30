@@ -55,6 +55,12 @@ def git(repo, *args):
                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"})
 
 
+def signature_verification_enabled(require_signature=None) -> bool:
+    if require_signature is not None:
+        return bool(require_signature)
+    return os.environ.get("PCA_UPDATE_VERIFY_SIGNATURE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def trust_config(folder=None, *, allowed_signers=None, gpg_homedir=None):
     base = Path(folder) if folder else None
     signers_raw = allowed_signers or os.environ.get("PCA_UPDATE_ALLOWED_SIGNERS")
@@ -116,7 +122,7 @@ def verify_signature(repo, target, folder=None, *, allowed_signers=None, gpg_hom
     return False
 
 
-def blockers(repo, target, folder=None, current=None, *, allowed_signers=None, gpg_homedir=None):
+def blockers(repo, target, folder=None, current=None, *, require_signature=None, allowed_signers=None, gpg_homedir=None):
     try:
         head = git(repo, "rev-parse", "--verify", "HEAD")
     except (OSError, RuntimeError):
@@ -151,8 +157,10 @@ def blockers(repo, target, folder=None, current=None, *, allowed_signers=None, g
                 if os.path.lexists(candidate) and git(repo, "ls-files", "--others", "-z", "--", str(candidate)):
                     found.append("IGNORED_CONFLICT")
                     break
-    need_verify = bool(target and target != (current if current is not None else head))
-    if need_verify and not verify_signature(repo, target, folder, allowed_signers=allowed_signers, gpg_homedir=gpg_homedir):
+    changed = target and target != (current if current is not None else head)
+    if changed and signature_verification_enabled(require_signature) and not verify_signature(
+        repo, target, folder, allowed_signers=allowed_signers, gpg_homedir=gpg_homedir
+    ):
         found.append("UNVERIFIED_SIGNATURE")
     if shutil.disk_usage(repo).free < 512 * 1024**2:
         found.append("LOW_DISK")
@@ -647,6 +655,7 @@ def switch(m, folder):
         raise RuntimeError("Update job no longer owns the handoff")
     service = m["service"]
     rec_path = _recovery_path(folder, job["id"])
+    require_sig = bool(m.get("verify_signature"))
     signers = m.get("allowed_signers")
     gnupg = m.get("gpg_homedir")
 
@@ -658,11 +667,11 @@ def switch(m, folder):
     error = None
     try:
         target = m["target_commit"]
-        if not verify_signature(repo, target, folder, allowed_signers=signers, gpg_homedir=gnupg):
+        if require_sig and not verify_signature(repo, target, folder, allowed_signers=signers, gpg_homedir=gnupg):
             raise RuntimeError("Checkout changed: UNVERIFIED_SIGNATURE")
         ctl("stop")
         head = git(repo, "rev-parse", "HEAD")
-        blocked = blockers(repo, target, folder, current=m["from_commit"],
+        blocked = blockers(repo, target, folder, current=m["from_commit"], require_signature=require_sig,
                            allowed_signers=signers, gpg_homedir=gnupg)
         if head not in (m["disk_commit"], target) or blocked:
             raise RuntimeError("Checkout changed: " + ", ".join(blocked))

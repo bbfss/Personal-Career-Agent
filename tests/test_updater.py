@@ -32,6 +32,8 @@ def commit(repo, message):
 
 @pytest.fixture
 def checkout(tmp_path, monkeypatch):
+    for name in ("PCA_UPDATE_VERIFY_SIGNATURE", "PCA_UPDATE_ALLOWED_SIGNERS", "PCA_UPDATE_GPG_HOMEDIR"):
+        monkeypatch.delenv(name, raising=False)
     for name in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{name}_NAME", "Updater Test")
         monkeypatch.setenv(f"GIT_{name}_EMAIL", "updater@example.test")
@@ -201,8 +203,19 @@ def test_blockers_and_git_merge_protection(checkout, tmp_path, monkeypatch):
     assert runner.blockers(tmp_path, target, r.u.folder) == ["NOT_GIT"]
 
 
+@pytest.mark.parametrize(("value", "enabled"), [
+    ("1", True), (" TRUE ", True), ("Yes", True), ("on", True),
+    ("", False), ("0", False), ("other", False),
+])
+def test_signature_verification_setting(monkeypatch, value, enabled):
+    monkeypatch.setenv("PCA_UPDATE_VERIFY_SIGNATURE", value)
+    assert runner.signature_verification_enabled() is enabled
+    assert runner.signature_verification_enabled(not enabled) is not enabled
+
+
 def test_signature_verification_fail_closed(checkout, tmp_path, monkeypatch):
     r = checkout
+    monkeypatch.setenv("PCA_UPDATE_VERIFY_SIGNATURE", "1")
     r.u.check(True)
     assert runner.verify_signature(r.repo, r.target, r.u.folder)
     # Fail closed when trust store is absent.
@@ -598,8 +611,14 @@ def Store(path):
     assert git(r.repo, "rev-parse", "HEAD") == r.old
 
 
-def test_handoff_failure_reopens_gate(checkout, monkeypatch):
+@pytest.mark.parametrize("require_sig", [False, True])
+def test_handoff_failure_reopens_gate(checkout, monkeypatch, require_sig):
     r = checkout
+    (r.u.folder / "gnupg").mkdir(mode=0o700)
+    if require_sig:
+        monkeypatch.setenv("PCA_UPDATE_VERIFY_SIGNATURE", "1")
+    else:
+        monkeypatch.setattr(runner, "trust_config", lambda *a, **kw: pytest.fail("unexpected trust lookup"))
     r.u.check(True)
     before = runner.run
     seen_preflight = []
@@ -633,7 +652,9 @@ def test_handoff_failure_reopens_gate(checkout, monkeypatch):
         assert "TimeoutStopSec=180" in args
         assert any(a.startswith("ExecStopPost=") and " recover " in a for a in args)
         m = runner.read(Path(args[-1]))
-        assert m["allowed_signers"] == str(r.u.folder / "allowed_signers")
+        assert m["verify_signature"] is require_sig
+        assert m["allowed_signers"] == (str(r.u.folder / "allowed_signers") if require_sig else None)
+        assert m["gpg_homedir"] == (str(r.u.folder / "gnupg") if require_sig else None)
         assert runner.read(r.u.folder / "drain_state.json")["drained_at"] > 0
         r.u.gate.schedule("requeue", 1)
         raise RuntimeError("handoff failed")
@@ -676,16 +697,28 @@ def test_inaccessible_paths_blocks_non_home_customer_dirs(tmp_path):
         shutil.rmtree(base, ignore_errors=True)
 
 
-def test_env_configured_signers_survive_clean_switch_env(checkout, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("require_sig", "signed"), [(False, False), (True, True), (True, False)])
+def test_signature_policy_survives_clean_switch_env(checkout, tmp_path, monkeypatch, require_sig, signed):
     r = checkout
-    r.u.check(True)
-    # Move allowed_signers out of default folder and configure ONLY via env var!
-    env_signers = tmp_path / "external_allowed_signers"
-    shutil.move(str(r.u.folder / "allowed_signers"), str(env_signers))
-    monkeypatch.setenv("PCA_UPDATE_ALLOWED_SIGNERS", str(env_signers))
-    assert runner.verify_signature(r.repo, r.target, r.u.folder)
-
     folder = r.u.folder
+    signers = None
+    if require_sig:
+        monkeypatch.setenv("PCA_UPDATE_VERIFY_SIGNATURE", "1")
+        signers = str(tmp_path / "external_allowed_signers")
+        (folder / "allowed_signers").rename(signers)
+        monkeypatch.setenv("PCA_UPDATE_ALLOWED_SIGNERS", signers)
+    else:
+        assert (folder / "allowed_signers").is_file()
+        (folder / "gnupg").mkdir(mode=0o700)
+    target = r.target
+    if not signed:
+        git(r.author, "commit", "--allow-empty", "--no-gpg-sign", "-m", "unsigned update")
+        target = git(r.author, "rev-parse", "HEAD")
+        git(r.author, "push", "origin", "main")
+    apply = r.u.check(True)["apply"]
+    rejected = require_sig and not signed
+    assert apply["ready"] is (not rejected)
+    assert [b["code"] for b in apply["blockers"]] == (["UNVERIFIED_SIGNATURE"] if rejected else [])
     key = "envsig"
     ctl = tmp_path / "systemctl"
     ctl.write_text("""#!/usr/bin/env python3
@@ -712,12 +745,11 @@ elif sys.argv[1] == 'show':
     server = threading.Thread(target=http.serve_forever, daemon=True)
     server.start()
     manifest = folder / "manifest.json"
-    signers, gnupg = runner.trust_config(folder)
     runner.save(manifest, dict(
         id=key, repo=str(r.repo), service="mock.service", port=http.server_port,
-        from_commit=r.old, disk_commit=r.old, target_commit=r.target, from_epoch="old",
+        from_commit=r.old, disk_commit=r.old, target_commit=target, from_epoch="old",
         db=str(r.u.store.path), stability_seconds=.1, health_timeout=3,
-        allowed_signers=str(signers), gpg_homedir=None,
+        verify_signature=require_sig, allowed_signers=signers, gpg_homedir=None,
     ))
     runner.save(r.u.jobfile, dict(id=key, phase="switching"))
     script = folder / "runner.py"
@@ -733,8 +765,11 @@ elif sys.argv[1] == 'show':
         http.shutdown()
         server.join()
         http.server_close()
-    assert runner.read(r.u.jobfile)["phase"] == "succeeded"
-    assert git(r.repo, "rev-parse", "HEAD") == r.target
+    job = runner.read(r.u.jobfile)
+    assert job["phase"] == ("failed" if rejected else "succeeded")
+    if rejected:
+        assert "UNVERIFIED_SIGNATURE" in job["error"]
+    assert git(r.repo, "rev-parse", "HEAD") == (r.old if rejected else target)
 
 
 def test_pre_stop_crash_recovery_restarts_service_and_requires_new_epoch(checkout, tmp_path):
