@@ -1,4 +1,4 @@
-// 资料页（知识库、岗位、技能、人格）的多设备汇总：每台设备各自读取、互不阻塞，条目始终带着所属设备
+// 资料页（知识库、岗位、技能）的多设备汇总：每台设备各自读取、互不阻塞，条目始终带着所属设备
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { errText } from "./api";
 import { makeRef, refKey, useConnections, type DeviceConn, type DeviceKey } from "./devices";

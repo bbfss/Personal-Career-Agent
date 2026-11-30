@@ -1,29 +1,44 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, Drama, Plus } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, CopyPlus, Plus } from "lucide-react";
 import {
-  makeRef, refKey, useClient, useConnections, useDeviceAgents, useDeviceConn, useDeviceKey, useMergedConvs, useScopedAgents,
-  type Agent, type AgentModel, type AgentSummary, type ApiClient, type DeviceKey, type EmbeddingService, type ModelKind, type ModelService,
-  type ModelTest, type Persona, type PersonaSummary, type Plugin, type SkillSummary,
+  activeModel, activeVersion, agentPath, agentVersions, ApiError, changedFields, isUnconfirmed, majorChanges, modelSummary,
+  parseAgentRoute, rebaseFields, rebaseVersion, resolvePersonaAgent, routeWriteScope, sameValue, setupKeys, supports,
+  useClient, useConnections, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, useMergedConvs, useScopedAgents,
+  useWriteTarget, visibleVersions, type Agent, type AgentModel, type AgentTab, type EmbeddingService,
+  type ModelKind, type ModelService, type ModelTest, type Plugin, type SkillSummary, type VersionDraft,
 } from "../core";
 import { CHANNELS, useChannels, usePlugins, useSkills } from "../management";
-import { Avatar, cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Markdown, Modal, ReadOnlyBadge, Select, Spinner, Switch, toast, type SelectOption } from "../ui";
+import { Avatar, cx, DeviceBadge, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, Select,
+  SourceBadge, Spinner, Switch, toast, useLeaveGuard, type SelectOption } from "../ui";
 import { DpoExportControl } from "./Annotate";
-import { Field } from "./Inbox";
+import { ProposalSections } from "./Proposals";
+import { HistoryImports } from "./HistoryImports";
+import { Field, WriteTargetField } from "./Inbox";
 import { ChannelMark, ChannelStatusBadge } from "./Tools";
 
-const emptyAgent: Agent = {
-  id: "", name: "", avatar: "", description: "", enabled: true, default: false,
-  persona_id: null, persona_version: null, persona_name: null,
-  model: { provider: null, model: null, lora: null, temperature: null, embedding: null },
-  tools: [], skills: null, channels: [], persona: "", playbook: "", conversations: 0,
-};
-
-export default function Agents({ routeId }: {
-  routeId?: string; agents?: AgentSummary[]; error?: string; refresh?: () => Promise<void>;
-}) {
-  const device = useDeviceKey();
-  if (routeId) return <AgentEditor key={refKey(makeRef(device, routeId))} id={routeId} />;
+export default function Agents({ routeId, onSavedRoute }: { routeId?: string; onSavedRoute: (id: string) => void }) {
+  const route = parseAgentRoute(routeId);
+  const conn = useDeviceConn();
+  if (route.persona) return <PersonaRedirect pid={route.persona} version={route.version} />;
+  if (route.id === "new") return <NewAgent />;
+  if (route.id) return <AgentEditor key={conn?.identityKey + "/" + route.id} id={route.id} version={route.version} tab={route.tab} onSavedRoute={onSavedRoute} />;
   return <AgentList />;
+}
+
+function PersonaRedirect({ pid, version }: { pid: string; version?: string }) {
+  const device = useDeviceKey(), conn = useDeviceConn();
+  const { agents, error, refresh } = useDeviceAgents();
+  const agent = resolvePersonaAgent(agents ?? [], pid, version);
+  const online = conn?.status.phase === "online";
+  useEffect(() => {
+    if (!online || error || !agent) return;
+    const selected = version && version !== activeVersion(agent) && agentVersions(agent).includes(version) ? version : undefined;
+    location.replace(href("agents", agentPath(agent.id, { version: selected }), device));
+  }, [agent, online, error, version, device]);
+  if (!online && conn?.status.phase !== "connecting") return <Empty title="设备未连接" />;
+  if (error) return <p role="alert">{error} <button className="btn-outline" onClick={refresh}>重试</button></p>;
+  if (!agents || !online || agent) return <Spinner />;
+  return <Empty title="未找到对应的 AI 员工"><a className="btn-outline" href={href("agents", undefined, device)}>返回 AI 员工</a></Empty>;
 }
 
 function AgentList() {
@@ -33,6 +48,25 @@ function AgentList() {
   const multi = scope.length > 1;
   const failed = scope.filter((c) => c.agents.error && !c.agents.agents);
   const loading = scope.some((c) => !c.agents.agents && !c.agents.error && (c.status.phase === "online" || c.status.phase === "connecting"));
+  const disabled = agents.filter(a => !a.enabled);
+  const rows = (group: typeof agents, disabled: boolean) => <ul aria-labelledby={disabled ? "disabled-agents" : undefined} className="divide-y divide-line border-t border-line">{group.map((a) => (
+            <li key={a.refKey}>
+              <a href={href("agents", a.id, a.device)} className="data-row">
+                <Avatar name={a.name} image={a.avatar} device={a.device} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-baseline gap-x-2">
+                    <span className="font-semibold">{a.name}</span>
+                    <span className="version-chip">{activeVersion(a)}</span>
+                    {a.default && <span className="quiet-badge">默认员工</span>}
+                  </div>
+                  <p className="mt-0.5 truncate text-[13px] text-muted">{[modelSummary(a.model), a.description].filter(Boolean).join(" · ")}</p>
+                  {multi && <DeviceBadge name={a.deviceName} platform={a.devicePlatform} className="mt-0.5" />}
+                </div>
+                <span className={cx("shrink-0 text-2xs", disabled && a.conversations ? "text-warn" : "text-muted")}>{a.conversations} 个会话</span>
+                <ChevronRight className="h-4 w-4 shrink-0 text-faint" />
+              </a>
+            </li>
+          ))}</ul>;
   return (
     <div className="h-full overflow-y-auto bg-panel">
       <div className="page-content">
@@ -44,197 +78,282 @@ function AgentList() {
         </header>
         {failed.map((c) => <p key={c.key} role="alert" className="mb-3 text-danger">{multi && `${c.name}：`}{c.agents.error} <button className="btn-outline" onClick={() => void c.agents.refresh()}>重试</button></p>)}
         {!agents.length ? (loading ? <Spinner /> : !failed.length && <Empty icon={<Bot />} title="暂无 AI 员工" />)
-          : <ul className="divide-y divide-line border-t border-line">{agents.map((a) => (
-            <li key={a.refKey}>
-              <a href={href("agents", a.id, a.device)} className="data-row">
-                <Avatar name={a.name} image={a.avatar} device={a.device} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-baseline gap-x-2">
-                    <span className="font-semibold">{a.name}</span>
-                    {a.persona_name && <span className="text-2xs text-muted">{a.persona_name} <span className="font-mono">{a.persona_version}</span></span>}
-                    {a.default && <span className="quiet-badge">默认员工</span>}
-                  </div>
-                  {a.description && <p className="mt-0.5 truncate text-[13px] text-muted">{a.description}</p>}
-                  {multi && <DeviceBadge name={a.deviceName} platform={a.devicePlatform} className="mt-0.5" />}
-                </div>
-                <span className="hidden shrink-0 text-2xs text-muted sm:inline">{a.enabled ? "已启用" : "已停用"}</span>
-                <span className="shrink-0 text-2xs text-muted">{a.conversations} 个会话</span>
-                <ChevronRight className="h-4 w-4 shrink-0 text-faint" />
-              </a>
-            </li>
-          ))}</ul>}
+          : <>{rows(agents.filter(a => a.enabled), false)}
+          {disabled.length > 0 && <><h2 id="disabled-agents" className="mt-6 mb-2 text-muted">已停用 {disabled.length}</h2>{rows(disabled, true)}</>}</>}
       </div>
     </div>
   );
 }
 
-function AgentEditor({ id }: { id: string }) {
-  const isNew = id === "new";
-  const device = useDeviceKey();
-  const conn = useDeviceConn();
-  const client = useClient();
-  const { refresh } = useDeviceAgents();
-  const multi = useConnections().filter((c) => c.enabled).length > 1 || device !== "local";
-  const readOnly = !!conn && conn.status.phase === "online" && !conn.scopes.includes("operate");
-  const [saved, setSaved] = useState<Agent | null>(isNew ? emptyAgent : null);
-  const [draft, setDraft] = useState<Agent | null>(saved);
-  const [models, setModels] = useState<ModelService[]>();
-  const [embeddings, setEmbeddings] = useState<EmbeddingService[]>();
-  const [personaInfo, setPersonaInfo] = useState<Persona | null>(null);
-  const [personaError, setPersonaError] = useState("");
-  const [loadError, setLoadError] = useState("");
-  const [modelError, setModelError] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [remove, setRemove] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [result, setResult] = useState<ModelTest>();
-  const pluginData = usePlugins(device);
-  const skillData = useSkills(device);
-  const channelData = useChannels(device);
-  const dirty = draft !== saved;
-
-  const load = () => {
-    if (isNew) return;
-    setLoadError("");
-    client.agent(id).then((a) => { setSaved(a); setDraft(a); }).catch((e) => setLoadError(errText(e)));
-  };
-  const loadModels = () => {
-    setModelError("");
-    Promise.all([client.models(), client.embeddings()])
-      .then(([m, e]) => { setModels(m); setEmbeddings(e); })
-      .catch((e) => setModelError(errText(e)));
-  };
-  useEffect(load, [id]);
-  useEffect(loadModels, []);
-  useEffect(() => {
-    const p = draft?.persona_id, v = draft?.persona_version;
-    setPersonaInfo(null);
-    setPersonaError("");
-    if (!p || !v) return;
-    let live = true;
-    client.persona(p, v).then((x) => live && setPersonaInfo(x)).catch((e) => live && setPersonaError(errText(e)));
-    return () => { live = false; };
-  }, [draft?.persona_id, draft?.persona_version]);
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
-
-  if (loadError) return <div className="page-content"><p role="alert" className="mb-3 text-danger">{loadError}</p><button className="btn-outline" onClick={load}>重试</button></div>;
-  if (!draft) return <div className="page-content text-muted"><Spinner /></div>;
-
-  const update = <K extends keyof Agent,>(key: K, value: Agent[K]) => setDraft((a) => a && { ...a, [key]: value });
-  const updateModel = (patch: Partial<AgentModel>) => {
-    update("model", { ...draft.model, ...patch });
-    setResult(undefined);
-  };
-  const provider = models?.find((m) => draft.model.provider ? m.id === draft.model.provider : m.usable ?? (m.enabled !== false && !!m.model && !!m.base_url));
-  const selectedLora = draft.model.lora || "";
-  const activeEmbedding = embeddings?.find((e) => e.active);
-  const setTools = (value: string[]) => update("tools", value);
-  // 员工只引用人格的某个版本；人设内容在人格页编辑，这里载入用于预览。
-  const pid = draft.persona_id, pver = draft.persona_version;
-  const pickPersona = (pick: PersonaPick) => setDraft((prev) => prev && { ...prev, persona_id: pick.id, persona_version: pick.version });
-  const changedPersona = !isNew && saved && (saved.persona_id !== pid || saved.persona_version !== pver);
-  const save = async (event: FormEvent) => {
-    event.preventDefault();
-    if (busy || readOnly) return;
-    setError("");
-    setBusy(true);
-    const { id: _id, conversations: _count, persona: _p, playbook: _pb, persona_name: _pn, ...fields } = draft;
+function NewAgent() {
+  const routeDevice = useDeviceKey();
+  const scope = routeWriteScope(useConvStore(s => s.scope), routeDevice);
+  const conns = useConnections().filter(c => c.enabled && (scope === "all" || scope === c.key));
+  const target = useWriteTarget(routeDevice, c => c.canOperate && supports(c, "agent_versions_v1") === true, scope);
+  const { agents, error: listError, refresh } = useDeviceAgents(target?.device);
+  const [name, setName] = useState(""), [from, setFrom] = useState(""), [version, setVersion] = useState("");
+  const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const release = useLeaveGuard(!!(name || from), () => { setName(""); setFrom(""); });
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  if (!target) return <NoWriteTarget conns={conns} label="员工" outdated={c => supports(c, "agent_versions_v1") === false}
+    waiting={conns.some(c => (c.status.phase === "online" || c.status.phase === "connecting") && !c.info)} onBack={() => go("agents")} />;
+  const source = agents?.find(a => a.id === from);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!target.canWrite || !target.conn || busy || !name.trim() || (from && !source)) return;
+    const { conn, device } = target;
+    setBusy(true); setError("");
     try {
-      const a = isNew ? await client.createAgent({ ...fields, name: fields.name.trim() })
-        : await client.patchAgent(id, { ...fields, name: fields.name.trim() });
-      const next = a;
-      setDraft(next);
-      setSaved(next);
-      void refresh();
-      conn?.events.emit({ type: "agent", agent_id: a.id });
-      if (isNew) go("agents", a.id, device);
-      toast("员工已保存", "ok");
+      const a = await conn.client.createAgent({ name: name.trim(), channels: [], default: false, enabled: true,
+        ...(source ? { copy_from: source.id, copy_from_version: version } : { persona: "", playbook: "" }) });
+      if (!alive.current) return;
+      release(); void refresh(); go("agents", a.id, device);
     } catch (e) {
-      setError(errText(e));
-    } finally {
-      setBusy(false);
-    }
+      if (isUnconfirmed(e)) await refresh();
+      if (alive.current) setError(errText(e));
+    } finally { if (alive.current) setBusy(false); }
   };
+  return <div className="h-full overflow-auto bg-panel">
+    <header className="editor-bar"><a className="icon-btn" aria-label="返回 AI 员工" href={href("agents")}><ArrowLeft /></a>
+      <h1 className="flex-1">添加员工</h1><button className="btn-primary" form="agent-new" disabled={!target.canWrite || busy || !name.trim()}>创建员工</button></header>
+    <form className="page-content settings-form" id="agent-new" onSubmit={submit}><section>
+      {error && <p role="alert" className="text-danger">{error}</p>}
+      <WriteTargetField target={target} disabled={busy} onChange={device => { setFrom(""); setVersion(""); setError(""); target.pick(device); }} />
+      <Field label="名字" required><input className="input" required autoFocus disabled={busy} value={name} onChange={e => setName(e.target.value)} /></Field>
+      <Field label="底稿"><Select value={from} disabled={busy || !agents} onChange={id => {
+        setFrom(id); const a = agents?.find(a => a.id === id); setVersion(a ? activeVersion(a) : "");
+      }} options={[{ value: "", label: "空白" }, ...(agents ?? []).map(a => ({ value: a.id, label: a.name + (a.enabled ? "" : " · 已停用") }))]} /></Field>
+      {listError && <p role="alert">{listError} <button type="button" className="btn-outline" onClick={refresh}>重试</button></p>}
+      {source && <Field label="版本"><Select disabled={busy} value={version} onChange={setVersion}
+        options={[...agentVersions(source)].reverse().map(v => ({ value: v, label: v + (v === activeVersion(source) ? " · 线上" : "") }))} /></Field>}
+    </section></form>
+  </div>;
+}
+
+type DraftState = { base: Agent; draft: Agent; conflicts: string[] };
+const clean = (agent: Agent): DraftState => ({ base: agent, draft: agent, conflicts: [] });
+const versionKeys = ["model", "persona", "playbook"] as const;
+function fieldValue(agent: Agent, key: string) {
+  return key.startsWith("model.") ? agent.model[key.slice(6) as keyof AgentModel] : agent[key as keyof Agent];
+}
+function mergeDraft(state: DraftState | null, latest: Agent, version: boolean): DraftState {
+  if (!state) return clean(latest);
+  const merged = version ? rebaseVersion(state.base, state.draft, latest) : rebaseFields(state.base, state.draft, latest, setupKeys);
+  const draft = { ...latest, ...merged.draft };
+  const unresolved = state.conflicts.filter(key => !sameValue(fieldValue(draft, key), fieldValue(latest, key)));
+  return { base: latest, draft, conflicts: [...new Set([...unresolved, ...merged.conflicts])] };
+}
+function resolveDraft(state: DraftState, mine: boolean): DraftState {
+  const draft = { ...state.draft, model: { ...state.draft.model } };
+  if (!mine) for (const key of state.conflicts) {
+    if (key.startsWith("model.")) Object.assign(draft.model, { [key.slice(6)]: fieldValue(state.base, key) });
+    else Object.assign(draft, { [key]: fieldValue(state.base, key) });
+  }
+  return { ...state, draft, conflicts: [] };
+}
+const modelLabels: Record<keyof AgentModel, string> = { provider: "对话服务", model: "对话模型", lora: "LoRA", temperature: "采样温度", embedding: "向量模型" };
+function modelDifferences(a: AgentModel, b: AgentModel) {
+  return (Object.keys(modelLabels) as (keyof AgentModel)[]).filter(k => !sameValue(a[k], b[k]));
+}
+function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?: string; tab: AgentTab; onSavedRoute: (id: string) => void }) {
+  const device = useDeviceKey(), conn = useDeviceConn(), client = useClient();
+  const capable = supports(conn, "agent_versions_v1"), readOnly = !conn?.canOperate;
+  const multi = useConnections().filter(c => c.enabled).length > 1;
+  const [versionState, setVersionState] = useState<DraftState | null>(null), [settings, setSettings] = useState<DraftState | null>(null);
+  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [deleted, setDeleted] = useState(false);
+  const [mutationError, setMutationError] = useState("");
+  const [dialog, setDialog] = useState<"create" | "major" | "activate" | "delete" | null>(null);
+  const [activate, setActivate] = useState(false);
+  const [models, setModels] = useState<ModelService[]>(), [embeddings, setEmbeddings] = useState<EmbeddingService[]>();
+  const [modelError, setModelError] = useState("");
+  const [testing, setTesting] = useState(false), [result, setResult] = useState<ModelTest>();
+  const testRequest = useRef(0);
+  const pinned = useRef(version), routeVersion = useRef(version), pid = useRef<string | null>(null);
+  const requests = useRef(0), lifetime = useRef(0);
+  const refreshTimer = useRef<ReturnType<typeof setTimeout>>();
+  const navigation = useRef({ tab, onSavedRoute });
+  navigation.current = { tab, onSavedRoute };
+  const load = useCallback(async () => {
+    clearTimeout(refreshTimer.current);
+    if (capable == null) return;
+    const request = ++requests.current, gen = conn?.generation;
+    const valid = () => request === requests.current && gen === conn?.generation;
+    try {
+      const a = await client.agent(id, capable ? pinned.current : undefined);
+      if (!valid()) return;
+      pinned.current = a.version ?? activeVersion(a);
+      if (capable && !routeVersion.current && a.version && a.version !== activeVersion(a)) {
+        // 线上版被外部切换后，地址继续指向当前查看的版本。
+        routeVersion.current = a.version;
+        navigation.current.onSavedRoute(agentPath(id, { version: a.version, tab: navigation.current.tab }));
+      }
+      pid.current = a.persona_id;
+      setDeleted(false); setError("");
+      setVersionState(prev => mergeDraft(prev, a, true)); setSettings(prev => mergeDraft(prev, a, false));
+    } catch (e) {
+      if (!valid()) return;
+      if (e instanceof ApiError && e.status === 404) setDeleted(true);
+      else setError(errText(e));
+    }
+  }, [id, client, conn, capable]);
+  const scheduleRefresh = useCallback(() => {
+    clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => void load(), 100);
+  }, [load]);
+  useEffect(() => {
+    if (routeVersion.current !== version) {
+      pinned.current = version; routeVersion.current = version; setVersionState(null); setBusy(false); setDialog(null); setMutationError("");
+    }
+    void load();
+    const off = conn?.events.onEvent(e => {
+      if (e.type === "agent" && e.agent_id === id || e.type === "persona" && e.persona_id === pid.current) {
+        if (e.deleted) { clearTimeout(refreshTimer.current); ++requests.current; setDeleted(true); }
+        else scheduleRefresh();
+      }
+    });
+    const reconnect = conn?.events.onReconnect(load);
+    return () => { clearTimeout(refreshTimer.current); requests.current++; lifetime.current++; off?.(); reconnect?.(); };
+  }, [conn, id, version, load, scheduleRefresh]);
+  const loadModels = useCallback(() => {
+    const gen = conn?.generation, epoch = lifetime.current;
+    const valid = () => gen === conn?.generation && epoch === lifetime.current;
+    Promise.all([client.models(), client.embeddings()]).then(([m, e]) => {
+      if (valid()) { setModels(m); setEmbeddings(e); setModelError(""); }
+    }).catch(e => { if (valid()) setModelError(errText(e)); });
+  }, [client, conn]);
+  useEffect(() => { loadModels(); return conn?.events.onReconnect(loadModels); }, [conn, loadModels, version]);
+  const versionFields = versionState && changedFields(versionState.base, versionState.draft, versionKeys), settingsFields = settings && changedFields(settings.base, settings.draft, setupKeys);
+  const versionDirty = !!versionFields && Object.keys(versionFields).length > 0, settingsDirty = !!settingsFields && Object.keys(settingsFields).length > 0;
+  const releaseVersion = useLeaveGuard(versionDirty, () => setVersionState(prev => prev && clean(prev.base)));
+  const releaseSettings = useLeaveGuard(settingsDirty, () => setSettings(prev => prev && clean(prev.base)));
+  useEffect(() => { ++testRequest.current; setTesting(false); setResult(undefined); }, [versionState?.draft.model.provider, versionState?.draft.model.model, versionState?.draft.model.lora, versionState?.draft.model.temperature, versionState?.draft.model.embedding, version]);
+  if (capable == null || routeVersion.current !== version || !versionState || !settings) return <div className="page-content">{deleted ? <p role="alert">该员工已删除</p> : error ? <p role="alert">{error} <button className="btn-outline" onClick={load}>重试</button></p> : <Spinner />}</div>;
+
+  const data = versionState.base, draft = versionState.draft, saved = settings.base;
+  const viewing = data.version ?? activeVersion(data), active = activeVersion(data), versions = agentVersions(data);
+  const visible = capable ? visibleVersions(versions, active, viewing) : [active];
+  const hidden = [...versions].reverse().filter(x => !visible.includes(x));
+  const older = versions.indexOf(viewing) < versions.indexOf(active);
+  const invalid = draft.model.temperature != null && !(draft.model.temperature >= 0 && draft.model.temperature <= 2);
+  const locked = busy || readOnly || deleted;
+  const versionLocked = locked || !capable || invalid || !!versionState.conflicts.length;
+  const provider = models?.find(m => draft.model.provider ? m.id === draft.model.provider : m.usable ?? (m.enabled !== false && !!m.model && !!m.base_url));
+  const selectedLora = draft.model.lora || "", activeEmbedding = embeddings?.find(e => e.active);
+  const updateVersion = (patch: Partial<VersionDraft>) => setVersionState(prev => prev && { ...prev, draft: { ...prev.draft, ...patch } });
+  const updateModel = (patch: Partial<AgentModel>) => updateVersion({ model: { ...draft.model, ...patch } });
   const test = async () => {
     if (!provider) return;
-    setTesting(true);
-    setResult(undefined);
+    const n = ++testRequest.current;
+    setTesting(true); setResult(undefined);
     try {
-      setResult(await client.testModel(provider.id, { model: draft.model.model || undefined, lora: selectedLora || undefined }));
-    } catch (e) {
-      setResult({ ok: false, model: "", latency_ms: 0, error: errText(e) });
-    } finally {
-      setTesting(false);
-    }
+      const r = await client.testModel(provider.id, { model: draft.model.model, lora: draft.model.lora });
+      if (n === testRequest.current) setResult(r);
+    } catch (e) { if (n === testRequest.current) setResult({ ok: false, latency_ms: 0, model: "", error: errText(e) }); }
+    finally { if (n === testRequest.current) setTesting(false); }
   };
-  const deleteAgent = async () => {
-    setBusy(true);
+  const open = (mode: NonNullable<typeof dialog>) => { setMutationError(""); setActivate(false); setDialog(mode); };
+  const save = async (action: "setup" | "put" | "create" | "activate" | "delete") => {
+    if (locked || (action === "setup" && (settings.conflicts.length || !settings.draft.name.trim())) ||
+        (action !== "setup" && action !== "delete" && versionLocked)) return;
+    const epoch = lifetime.current, gen = conn?.generation;
+    const valid = () => epoch === lifetime.current && gen === conn?.generation;
+    setBusy(true); setMutationError("");
     try {
-      await client.deleteAgent(id);
-      conn?.events.emit({ type: "agent", agent_id: id, deleted: true });
-      go("agents");
-      toast("员工已删除", "ok");
+      if (action === "delete") {
+        await client.deleteAgent(id);
+        if (!valid()) return;
+        releaseVersion(); releaseSettings(); conn?.events.emit({ type: "agent", agent_id: id, deleted: true });
+        go("agents", undefined, device); return;
+      }
+      const next = action === "setup" ? await client.patchAgent(id, { ...settingsFields, ...(settingsFields?.name !== undefined && { name: settingsFields.name.trim() }) })
+        : action === "put" ? await client.saveAgentVersion(id, viewing, versionFields ?? {})
+        : action === "activate" ? await client.patchAgent(id, { active_version: viewing })
+        : await client.createAgentVersion(id, { from_version: viewing, ...versionFields, activate });
+      if (!valid()) return;
+      ++requests.current;
+      if (action === "setup") {
+        setSettings(clean(next)); toast("设置已保存", "ok");
+      } else {
+        setVersionState(clean(next)); releaseVersion();
+        const ver = next.version ?? activeVersion(next);
+        if (action !== "put") {
+          const nextVersion = activeVersion(next) === ver ? undefined : ver;
+          pinned.current = ver; routeVersion.current = nextVersion;
+          onSavedRoute(agentPath(id, { version: nextVersion }));
+        }
+        toast(action === "create" ? activate ? `${ver} 已创建并设为线上` : `已创建 ${ver}`
+          : action === "activate" ? `${ver} 已上线` : viewing === active && saved.enabled ? `已保存，${ver} 立即生效` : `${ver} 已保存`, "ok");
+      }
+      setDialog(null);
+      conn?.events.emit({ type: "agent", agent_id: id });
     } catch (e) {
-      toast(errText(e), "error");
-      setRemove(false);
-    } finally {
-      setBusy(false);
-    }
+      if (!valid()) return;
+      if (isUnconfirmed(e)) {
+        await load();
+        if (valid()) setMutationError(action === "setup" ? "结果待确认，请核对设置" : "结果待确认，请核对版本");
+      }
+      else setMutationError(errText(e));
+    } finally { if (epoch === lifetime.current) setBusy(false); }
   };
-
-  return (
-    <div className="flex h-full min-h-0 flex-col bg-panel">
-      <header className="editor-bar">
-        <a href={href("agents")} className="icon-btn" aria-label="返回 AI 员工"><ArrowLeft className="h-4 w-4" /></a>
-        {!isNew && <Avatar name={saved?.name ?? draft.name} image={saved?.avatar} device={device} size={28} />}
-        <h1 className="min-w-0 flex-1 truncate">{isNew ? "添加 AI 员工" : saved?.name}</h1>
-        {isNew ? <DeviceScopeSelect page="agents" operateOnly onChange={(next) => go("agents", "new", next)} />
-          : multi && conn && <DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} />}
-        {readOnly && <ReadOnlyBadge />}
-        <button form="agent-form" className="btn-primary" disabled={busy || testing || readOnly || (!isNew && !dirty)}>
-          {busy && <Spinner />} {isNew ? "创建员工" : "保存"}
-        </button>
-      </header>
-      {error && <p className="border-b border-line bg-danger-soft px-5 py-2 text-[13px] text-danger" role="alert">{error}</p>}
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <form id="agent-form" onSubmit={save} className="page-content settings-form">
-          <section>
-            <h2>基本信息</h2>
-            <div className="grid gap-4 sm:grid-cols-[1fr_160px]">
-              <Field label="名字" required><input className="input" name="name" required autoComplete="off" value={draft.name} onChange={(e) => update("name", e.target.value)} /></Field>
-              <Field label="头像"><input className="input" name="avatar" autoComplete="off" value={draft.avatar} placeholder="文字、表情或网址…" onChange={(e) => update("avatar", e.target.value)} /></Field>
-            </div>
-            <Field label="一句话描述"><input className="input" name="description" autoComplete="off" value={draft.description} onChange={(e) => update("description", e.target.value)} /></Field>
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-              <div className="flex items-center gap-2"><Switch label="启用员工" checked={draft.enabled} onChange={(v) => update("enabled", v)} /><span>启用员工</span></div>
-              {saved?.default ? <span className="quiet-badge">默认员工</span>
-                : <label className="check-row"><input type="checkbox" checked={draft.default} onChange={(e) => update("default", e.target.checked)} />设为默认</label>}
-            </div>
-          </section>
-          <section>
-            <h2>人格与模型</h2>
-            {modelError && <p role="alert" className="text-danger">{modelError} <button type="button" className="btn-outline" onClick={loadModels}>重试</button></p>}
-            <div>
-              <span className="mb-1.5 block text-[13px] font-medium text-muted">人格</span>
-              <PersonaPicker value={pid && pver ? { id: pid, version: pver } : null} onPick={pickPersona} placeholder={isNew ? "不选则新建同名人格" : "选择人格"} />
-              {changedPersona && saved && <p className="mt-1.5 text-2xs text-muted">
-                原为「{saved.persona_name} {saved.persona_version}」，保存后生效。
-                <button type="button" className="ml-1 text-primary hover:underline" onClick={() => pickPersona({ id: saved.persona_id!, version: saved.persona_version! })}>撤销</button>
-              </p>}
-            </div>
+  const submitVersion = (e: FormEvent) => {
+    e.preventDefault();
+    if (!versionDirty || versionLocked) return;
+    if (viewing === active && majorChanges(data, draft).length) open("major"); else void save("put");
+  };
+  const closeDialog = () => { if (!busy) { setDialog(null); setMutationError(""); } };
+  const changedNames = [...modelDifferences(data.model, draft.model).map(k => modelLabels[k]),
+    ...(draft.persona !== data.persona ? ["人设"] : []), ...(draft.playbook !== data.playbook ? ["接待规则"] : [])];
+  const versionHref = (ver: string) => href("agents", agentPath(id, { version: ver === active ? undefined : ver }), device);
+  const label = versionDirty ? "存为新版本" : "新建版本";
+  const conflict = tab === "prompt" ? versionState : settings;
+  const setConflict = tab === "prompt" ? setVersionState : setSettings;
+  return <div className="flex h-full min-h-0 flex-col bg-panel">
+    <header className="editor-bar">
+      <a href={href("agents", undefined, device)} className="icon-btn" aria-label="返回 AI 员工"><ArrowLeft className="h-4 w-4" /></a>
+      <Avatar name={saved.name} image={saved.avatar} device={device} size={28} />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5"><h1 className="truncate">{saved.name}</h1>{saved.default && <span className="quiet-badge">默认员工</span>}{!saved.enabled && <span className="quiet-badge">已停用</span>}</div>
+        <div className="flex min-w-0 items-center gap-1.5 truncate text-2xs text-muted">线上 <span className="version-chip">{active}</span><span className="truncate">{modelSummary(activeModel(data))}</span></div>
+      </div>
+      {multi && conn && <SourceBadge conn={conn} />}{readOnly && <ReadOnlyBadge />}
+      {tab === "prompt" && !capable && <span className="quiet-badge">需更新此设备</span>}
+      {tab === "prompt" && capable && !readOnly && <>
+        <button className="icon-btn sm:hidden" aria-label={label} disabled={versionLocked} onClick={() => open("create")}><CopyPlus className="h-4 w-4" /></button>
+        <button className="btn-outline hidden sm:inline-flex" disabled={versionLocked} onClick={() => open("create")}>{label}</button>
+        <button form="agent-version-form" className="btn-primary" disabled={versionLocked || !versionDirty}>保存</button></>}
+      {tab === "setup" && !readOnly && <button form="agent-settings-form" className="btn-primary" disabled={locked || !settingsDirty || !!settings.conflicts.length}>保存</button>}
+    </header>
+    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "人设与模型"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
+      <a key={key} href={href("agents", agentPath(id, { version, tab: key }), device)} aria-current={tab === key ? "page" : undefined}>{name}
+        {(key === "prompt" && versionDirty || key === "setup" && settingsDirty) && <><span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-warn" /><span className="sr-only">未保存</span></>}</a>)}</nav>
+    {deleted && <p role="alert" className="px-5 py-2 text-danger">该员工已删除</p>}
+    {(error || mutationError) && !dialog && <p role="alert" className="px-5 py-2 text-danger">{mutationError || error} <button className="btn-outline" onClick={load}>重试</button></p>}
+    {tab !== "learn" && conflict.conflicts.length > 0 && <div role="status" className="flex items-center gap-2 bg-warn-soft px-5 py-2">
+      {tab === "prompt" ? "人设已有新内容" : "设置已有新内容"}
+      <button className="btn-outline" onClick={() => setConflict(prev => prev && resolveDraft(prev, false))}>载入最新</button>
+      <button className="btn-outline" onClick={() => setConflict(prev => prev && resolveDraft(prev, true))}>保留我的</button></div>}
+    <div className="min-h-0 flex-1 overflow-y-auto">
+    {tab === "prompt" && <form id="agent-version-form" className="page-content settings-form" onSubmit={submitVersion}>
+      <section><nav aria-label="版本" className="version-tabs items-center">
+        {visible.map(ver => <a key={ver} href={versionHref(ver)} onClick={e => { if (ver === viewing || busy) e.preventDefault(); }}
+          className={cx("version-tab", ver === viewing && "version-tab-on")} aria-current={ver === viewing ? "page" : undefined}>{ver}
+          {ver === active && <span className="pill pill-ok">线上</span>}</a>)}
+        {capable && hidden.length > 0 && <Select variant="compact" disabled={busy} value="" placeholder={`更早 ${hidden.length} 个`}
+          options={hidden.map(ver => ({ value: ver, label: ver }))} onChange={ver => { location.hash = versionHref(ver); }} />}
+        {capable && viewing !== active && !readOnly && <div className="ml-auto">{versionDirty ? <span role="status" className="text-2xs text-warn">有未保存的修改</span>
+          : <button type="button" className="btn-outline" disabled={versionLocked} onClick={() => open("activate")}>{older ? "回滚到此版" : "设为线上"}</button>}</div>}
+      </nav></section>
+      <section><h2>模型</h2>
+        {modelError && <p role="alert">{modelError} <button type="button" className="btn-outline" onClick={loadModels}>重试</button></p>}
+        <fieldset className="flex min-w-0 flex-col gap-4" disabled={locked || !capable}>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="对话模型">
                 <Select
                   name="provider"
                   value={draft.model.provider ?? ""}
                   disabled={!models}
-                  onChange={(v) => updateModel({ provider: v || null, model: null, lora: null })}
+                  onChange={(value) => updateModel({ provider: value || null, model: null, lora: null })}
                   options={kindSelectOptions(
                     models,
                     draft.model.provider,
@@ -249,14 +368,14 @@ function AgentEditor({ id }: { id: string }) {
               {provider?.supports_lora && <Field label="LoRA"><Select
                 name="lora"
                 value={selectedLora}
-                onChange={(v) => updateModel({ lora: v || null })}
+                onChange={(value) => updateModel({ lora: value || null })}
                 options={[
                   { value: "", label: "不使用", muted: true },
                   ...(selectedLora && !provider.loras.some((x) => x.name === selectedLora) ? [{ value: selectedLora, label: selectedLora }] : []),
                   ...provider.loras.map((lora) => ({ value: lora.name, label: lora.label })),
                 ]}
               /></Field>}
-              <Field label="采样温度"><input className="input" name="temperature" type="number" min={0} max={2} step="any" value={draft.model.temperature ?? ""} placeholder="系统默认" onChange={(e) => updateModel({ temperature: e.target.value === "" ? null : e.target.valueAsNumber })} /></Field>
+              <Field label="采样温度"><input className="input" name="temperature" type="number" aria-invalid={invalid} min={0} max={2} step="any" value={draft.model.temperature ?? ""} placeholder="系统默认" onChange={(e) => updateModel({ temperature: e.target.value === "" ? null : e.target.valueAsNumber })} />{invalid && <span className="text-danger">采样温度需在 0–2 之间</span>}</Field>
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <button type="button" className="btn-outline" onClick={test} disabled={!provider || testing}>{testing && <Spinner />}测试对话模型</button>
@@ -268,7 +387,7 @@ function AgentEditor({ id }: { id: string }) {
                 name="embedding"
                 value={draft.model.embedding ?? ""}
                 disabled={!embeddings}
-                onChange={(v) => updateModel({ embedding: v || null })}
+                onChange={(value) => updateModel({ embedding: value || null })}
                 options={kindSelectOptions(
                   embeddings,
                   draft.model.embedding,
@@ -276,37 +395,85 @@ function AgentEditor({ id }: { id: string }) {
                 )}
               />
             </Field>
-          </section>
-          {pid && pver && <section>
-            <div className="flex items-center justify-between gap-3">
-              <h2>人设和规则</h2>
-              <a className="btn-ghost" href={href("personas", `${pid}@${pver}`, device)}>在人格页编辑<ChevronRight className="h-3.5 w-3.5" /></a>
+
+        </fieldset>
+      </section>
+      <section>{(["persona", "playbook"] as const).map(key => <PromptEditor key={key} label={key === "persona" ? "人设" : "接待规则"}
+        readOnly={locked || !capable} text={draft[key]} onChange={value => updateVersion({ [key]: value })} />)}</section>
+    </form>}
+    {tab === "learn" && <Learning agent={data} onTextChanged={scheduleRefresh} />}
+    {tab === "setup" && <Setup state={settings} locked={locked} onSubmit={e => { e.preventDefault(); if (settingsDirty) void save("setup"); }}
+      update={(key, value) => setSettings(prev => prev && { ...prev, draft: { ...prev.draft, [key]: value } })} remove={() => open("delete")} />}
+    </div>
+    <SaveVersionDialog open={dialog === "create" || dialog === "major"} major={dialog === "major"} viewing={viewing}
+      changes={changedNames} activate={activate} setActivate={setActivate} busy={busy} disabled={versionLocked} error={mutationError}
+      onCancel={closeDialog} onCreate={() => save("create")} onOverwrite={() => save("put")} />
+    <Modal open={dialog === "delete" || dialog === "activate"} onClose={closeDialog}
+      title={dialog === "delete" ? `删除「${saved.name}」？` : older ? `回滚到 ${viewing}？` : `将 ${viewing} 设为线上？`}>
+      {dialog === "delete" ? <p>{capable ? `该员工的会话将交给默认员工，全部 ${versions.length} 个版本一并删除，无法恢复。` : "该员工负责的会话将交给默认员工。"}</p>
+        : <div className="space-y-2"><p>{active} → {viewing}</p><p>新回复立即使用该版本</p>
+          {modelDifferences(activeModel(data), draft.model).map(k => <p key={k}>{modelLabels[k]}：{activeModel(data)[k] ?? "默认"} → {draft.model[k] ?? "默认"}</p>)}</div>}
+      {mutationError && <p role="alert" className="mt-2 text-danger">{mutationError}</p>}
+      <div className="mt-4 flex justify-end gap-2">
+        <button type="button" className="btn-ghost" disabled={busy} onClick={closeDialog}>取消</button>
+        <button className={dialog === "delete" ? "btn-danger" : "btn-primary"} disabled={dialog === "delete" ? locked || saved.default : versionLocked || versionDirty}
+          onClick={() => save(dialog === "delete" ? "delete" : "activate")}>
+          {dialog === "delete" ? "确认删除" : older ? "回滚" : "设为线上"}</button>
+      </div>
+    </Modal>
+  </div>;
+}
+
+function SaveVersionDialog({ open, major, viewing, changes, activate, setActivate, busy, disabled, error, onCancel, onCreate, onOverwrite }: {
+  open: boolean; major: boolean; viewing: string; changes: string[]; activate: boolean; setActivate: (value: boolean) => void;
+  busy: boolean; disabled: boolean; error: string; onCancel: () => void; onCreate: () => void; onOverwrite: () => void;
+}) {
+  const title = major ? "改动较大，建议存为新版本" : changes.length ? "存为新版本" : "新建版本";
+  return <Modal open={open} onClose={onCancel} title={title}>
+    <div className="space-y-3">
+      <p>{changes.length ? "改动：" + changes.join("、") : `以 ${viewing} 为底稿`}</p>
+      {major && <p>覆盖后无法恢复 {viewing} 原内容。</p>}
+      <label className="check-row"><input type="checkbox" disabled={busy} checked={activate} onChange={e => setActivate(e.target.checked)} />设为线上</label>
+    </div>
+    {error && <p role="alert" className="mt-2 text-danger">{error}</p>}
+    <div className="mt-4 flex flex-wrap justify-end gap-2">
+      <button className="btn-ghost" disabled={busy} onClick={onCancel}>取消</button>
+      {major && <button className="btn-outline text-danger" disabled={disabled || activate} onClick={onOverwrite}>覆盖 {viewing}</button>}
+      <button className="btn-primary" data-autofocus disabled={disabled} onClick={onCreate}>{activate ? "创建并设为线上" : "创建版本"}</button>
+    </div>
+  </Modal>;
+}
+
+function Learning({ agent, onTextChanged }: { agent: Agent; onTextChanged: () => void }) {
+  const learningAgent = useMemo(() => ({ id: agent.id, persona_id: agent.persona_id }), [agent.id, agent.persona_id]);
+  return <div className="page-content settings-form">
+    {agent.persona_id ? <><ProposalSections agent={agent} activeVersion={activeVersion(agent)} onTextChanged={onTextChanged} />
+      <HistoryImports agent={learningAgent} /></> : <span className="quiet-badge">需更新此设备</span>}
+    <section><h2>DPO 偏好数据</h2><DpoExportControl agentId={agent.id} /></section>
+  </div>;
+}
+
+function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState; locked: boolean;
+  update: <K extends typeof setupKeys[number]>(key: K, value: Agent[K]) => void; onSubmit: (e: FormEvent) => void; remove: () => void }) {
+  const { draft, base: saved } = state;
+  const pluginData = usePlugins(), skillData = useSkills(), channelData = useChannels();
+  return <form id="agent-settings-form" onSubmit={onSubmit}><fieldset className="page-content settings-form" disabled={locked}>
+          <section>
+            <h2>基本信息</h2>
+            <div className="grid gap-4 sm:grid-cols-[1fr_160px]">
+              <Field label="名字" required><input className="input" name="name" required autoComplete="off" value={draft.name} onChange={(e) => update("name", e.target.value)} /></Field>
+              <Field label="头像"><input className="input" name="avatar" autoComplete="off" value={draft.avatar} placeholder="文字、表情或网址…" onChange={(e) => update("avatar", e.target.value)} /></Field>
             </div>
-            {personaError ? <p role="alert" className="text-danger">{personaError}</p>
-              : !personaInfo ? <Spinner />
-              : <>
-                {personaInfo.users.filter((u) => u.version === pver && u.id !== id).length > 0 && <p className="text-2xs text-muted">
-                  与 {personaInfo.users.filter((u) => u.version === pver && u.id !== id).map((u) => u.name).join("、")} 共用此版本，修改会一起生效。
-                </p>}
-                <ReadOnlyText label="人设" text={personaInfo.persona} device={device} />
-                <ReadOnlyText label="接待规则" text={personaInfo.playbook} device={device} />
-              </>}
-          </section>}
-          <section>
-            <h2>可用技能</h2>
-            {skillData.error ? <p role="alert" className="text-danger">{skillData.error} <button type="button" className="btn-outline" onClick={skillData.reload}>重试</button></p>
-              : !skillData.skills ? <Spinner />
-              : <AvailableSkills skills={skillData.skills} value={draft.skills ?? null} onChange={(v) => update("skills", v)} />}
-          </section>
-          <section>
-            <h2>可用插件</h2>
-            {pluginData.error ? <p role="alert" className="text-danger">{pluginData.error} <button type="button" className="btn-outline" onClick={pluginData.reload}>重试</button></p>
-              : !pluginData.plugins ? <Spinner />
-              : <AvailablePlugins plugins={pluginData.plugins} value={draft.tools} onChange={setTools} />}
+            <Field label="一句话描述"><input className="input" name="description" autoComplete="off" value={draft.description} onChange={(e) => update("description", e.target.value)} /></Field>
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+              <div className="flex items-center gap-2"><Switch label="启用员工" checked={draft.enabled} onChange={(v) => update("enabled", v)} /><span>启用员工</span></div>
+              {saved?.default ? <span className="quiet-badge">默认员工</span>
+                : <label className="check-row"><input type="checkbox" checked={draft.default} onChange={(e) => update("default", e.target.checked)} />设为默认</label>}
+            </div>
           </section>
           <section>
             <h2>自动分配渠道</h2>
-            {(() => {
+            {channelData.error ? <p role="alert">{channelData.error} <button type="button" className="btn-outline" onClick={channelData.reload}>重试</button></p> : !channelData.accounts || !channelData.drivers ? <Spinner /> : (() => {
               const toggle = (key: string, on: boolean) => update("channels", on ? [...draft.channels, key] : draft.channels.filter((c) => c !== key));
               const drivers = channelData.drivers ?? [];
               const seen = new Set(CHANNELS.map((c) => c.id));
@@ -352,25 +519,21 @@ function AgentEditor({ id }: { id: string }) {
               </div>;
             })()}
           </section>
-          {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
-            <h2>DPO 偏好数据</h2>
-            <DpoExportControl agentId={id} />
-          </section>}
-          {!isNew && <section className="flex-row flex-wrap items-center justify-between gap-3">
-            <h2>删除员工</h2>
-            <button type="button" className="btn-outline text-danger" disabled={busy || readOnly || !!saved?.default} onClick={() => setRemove(true)}>{saved?.default ? "默认员工不可删除" : "删除员工"}</button>
-          </section>}
-        </form>
-      </div>
-      <Modal open={remove} onClose={() => !busy && setRemove(false)} title={`删除「${saved?.name ?? ""}」？`}>
-        <p className="text-muted">该员工负责的会话将交给默认员工。</p>
-        <div className="mt-4 flex justify-end gap-2">
-          <button className="btn-ghost" disabled={busy} onClick={() => setRemove(false)}>取消</button>
-          <button className="btn-danger" disabled={busy || readOnly} onClick={deleteAgent}>{busy && <Spinner />}确认删除</button>
-        </div>
-      </Modal>
-    </div>
-  );
+          <section>
+            <h2>可用技能</h2>
+            {skillData.error ? <p role="alert" className="text-danger">{skillData.error} <button type="button" className="btn-outline" onClick={skillData.reload}>重试</button></p>
+              : !skillData.skills ? <Spinner />
+              : <AvailableSkills skills={skillData.skills} value={draft.skills ?? null} onChange={(v) => update("skills", v)} />}
+          </section>
+          <section>
+            <h2>可用插件</h2>
+            {pluginData.error ? <p role="alert" className="text-danger">{pluginData.error} <button type="button" className="btn-outline" onClick={pluginData.reload}>重试</button></p>
+              : !pluginData.plugins ? <Spinner />
+              : <AvailablePlugins plugins={pluginData.plugins} value={draft.tools} onChange={value => update("tools", value)} />}
+          </section>
+    <section className="flex-row flex-wrap items-center justify-between"><h2>删除员工</h2>
+      <button type="button" className="btn-outline text-danger" disabled={locked || saved.default} onClick={remove}>{saved.default ? "默认员工不可删除" : "删除员工"}</button></section>
+  </fieldset></form>;
 }
 
 function AvailableSkills({ skills, value, onChange }: { skills: SkillSummary[]; value: string[] | null; onChange: (value: string[] | null) => void }) {
@@ -461,125 +624,6 @@ function AvailablePlugins({ plugins, value, onChange }: { plugins: Plugin[]; val
   );
 }
 
-type PersonaPick = { id: string; version: string };
-type PersonaText = { persona: string; playbook: string };
-const personaCache = new Map<string, Promise<PersonaText>>();
-const loadPersona = (client: ApiClient, device: DeviceKey, id: string, version: string) => {
-  const key = refKey(makeRef(device, `${id}@${version}`));
-  if (!personaCache.has(key)) {
-    personaCache.set(key, client.persona(id, version).then((p) => ({ persona: p.persona, playbook: p.playbook })).catch((e) => {
-      personaCache.delete(key);
-      throw e;
-    }));
-  }
-  return personaCache.get(key)!;
-};
-
-export function PersonaPicker({ value, onPick, placeholder = "选择人格" }: { value: PersonaPick | null; onPick: (p: PersonaPick) => void; placeholder?: string }) {
-  const client = useClient();
-  const device = useDeviceKey();
-  const [open, setOpen] = useState(false);
-  const [personas, setPersonas] = useState<PersonaSummary[]>();
-  const [error, setError] = useState("");
-  const [focus, setFocus] = useState<string | null>(value?.id ?? null);
-  const [hover, setHover] = useState<PersonaPick | null>(null);
-  const root = useRef<HTMLDivElement>(null);
-  const load = () => {
-    setError("");
-    client.personas().then((list) => {
-      setPersonas(list);
-      setFocus((f) => f ?? list[0]?.id ?? null);
-    }).catch((e) => setError(errText(e)));
-  };
-  useEffect(() => { load(); }, [client]);
-  useEffect(() => {
-    if (!open) return;
-    personaCache.clear();
-    load();
-    setFocus(value?.id ?? focus);
-    const down = (e: PointerEvent) => { if (!root.current?.contains(e.target as Node)) setOpen(false); };
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); setOpen(false); } };
-    document.addEventListener("pointerdown", down);
-    document.addEventListener("keydown", key);
-    return () => { document.removeEventListener("pointerdown", down); document.removeEventListener("keydown", key); };
-  }, [open]);
-  const current = personas?.find((p) => p.id === value?.id);
-  const chosen = personas?.find((p) => p.id === focus);
-  const pick = (p: PersonaPick) => { onPick(p); setOpen(false); setHover(null); };
-  return <div ref={root} className="relative">
-    <button type="button" className="persona-trigger" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-      {value ? <>
-        <Drama className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-        <span className="min-w-0 truncate">{current?.name ?? value.id}</span>
-        <span className="version-chip">{value.version}</span>
-      </> : <span className="text-faint">{placeholder}</span>}
-      <ChevronDown className="ml-auto h-4 w-4 shrink-0 text-faint" />
-    </button>
-    {open && <div role="dialog" aria-label="选择人格" className="persona-panel anim-in">
-      <div className="persona-cols">
-        <div className="persona-col w-[224px]" role="listbox" aria-label="人格">
-          <p className="persona-col-title">人格</p>
-          {error ? <p className="px-2 text-2xs text-danger">{error} <button type="button" className="underline" onClick={load}>重试</button></p>
-            : !personas ? <div className="p-3"><Spinner /></div>
-            : personas.map((p) => <button key={p.id} type="button" role="option" aria-selected={p.id === focus}
-              className={cx("persona-item", p.id === focus && "persona-item-on")}
-              onMouseEnter={() => setFocus(p.id)} onFocus={() => setFocus(p.id)} onClick={() => setFocus(p.id)}>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate">{p.name}</span>
-                <span className="block truncate text-2xs text-faint">{p.users.length ? `${p.users.length} 位员工在用` : "未被使用"}</span>
-              </span>
-              <span className="text-2xs tabular-nums text-faint">{p.versions.length}</span>
-              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-faint" />
-            </button>)}
-          <a href={href("personas", "new", device)} className="persona-item mt-1 border-t border-line pt-1 text-muted"><Plus className="h-3.5 w-3.5" />新建人格</a>
-        </div>
-        <div className="persona-col w-[160px] border-l border-line" role="listbox" aria-label="版本">
-          <p className="persona-col-title">版本</p>
-          {[...(chosen?.versions ?? [])].reverse().map((ver) => {
-            const on = value?.id === chosen!.id && value.version === ver;
-            const n = chosen!.users.filter((u) => u.version === ver).length;
-            return <button key={ver} type="button" role="option" aria-selected={on}
-              className={cx("persona-item", on && "persona-item-on", hover?.id === chosen!.id && hover.version === ver && !on && "bg-hover")}
-              onMouseEnter={() => setHover({ id: chosen!.id, version: ver })} onFocus={() => setHover({ id: chosen!.id, version: ver })}
-              onClick={() => pick({ id: chosen!.id, version: ver })}>
-              <span className="font-mono">{ver}</span>
-              {ver === chosen!.versions[chosen!.versions.length - 1] && <span className="text-2xs text-faint">最新</span>}
-              {n > 0 && !on && <span className="ml-auto text-2xs tabular-nums text-faint">{n} 人</span>}
-              {on && <Check className="ml-auto h-3.5 w-3.5 text-primary" />}
-            </button>;
-          })}
-        </div>
-      </div>
-      {hover && <PersonaPreview key={`${hover.id}@${hover.version}`} pick={hover} name={personas?.find((p) => p.id === hover.id)?.name ?? hover.id}
-        width={Math.min(440, window.innerWidth - (root.current?.getBoundingClientRect().left ?? 0) - 384 - 8 - 16)} />}
-    </div>}
-  </div>;
-}
-
-function PersonaPreview({ pick, name, width }: { pick: PersonaPick; name: string; width: number }) {
-  const client = useClient();
-  const device = useDeviceKey();
-  const [text, setText] = useState<PersonaText>();
-  const [error, setError] = useState("");
-  useEffect(() => { loadPersona(client, device, pick.id, pick.version).then(setText).catch((e) => setError(errText(e))); }, [client, device, pick.id, pick.version]);
-  return <aside className="persona-preview" style={{ width }} aria-label={`${name} ${pick.version} 预览`}>
-    <p className="mb-3 flex items-center gap-2 font-medium">{name}<span className="version-chip">{pick.version}</span></p>
-    {error ? <p className="text-danger">{error}</p> : !text ? <Spinner /> : <>
-      <h4 className="persona-preview-title">人设</h4>
-      {text.persona.trim() ? <Markdown className="text-[13px]" text={text.persona} device={device} /> : <p className="text-muted">暂无内容</p>}
-      <h4 className="persona-preview-title mt-4">接待规则</h4>
-      {text.playbook.trim() ? <Markdown className="text-[13px]" text={text.playbook} device={device} /> : <p className="text-muted">暂无内容</p>}
-    </>}
-  </aside>;
-}
-
-function ReadOnlyText({ label, text, device }: { label: string; text: string; device: DeviceKey }) {
-  return <div className="rounded-lg border border-line">
-    <div className="border-b border-line px-3 py-2 font-medium">{label}</div>
-    <div className="max-h-64 overflow-y-auto p-3 text-[13px]">{text.trim() ? <Markdown text={text} device={device} /> : <p className="text-muted">暂无内容</p>}</div>
-  </div>;
-}
-
 const KIND_GROUP: Record<ModelKind, string> = { local: "本地", remote: "远程" };
 
 // 只列出已启用的模型；当前已选但已停用的保留一项，避免下拉框静默改值。
@@ -608,4 +652,17 @@ export function ModelFeedback({ result }: { result?: ModelTest }) {
   return <span role="status" className={result?.ok ? "text-2xs text-ok" : "text-2xs text-danger"}>
     {result && (result.ok ? `连接成功 · ${result.latency_ms} ms · ${result.model}` : result.error || "连接失败")}
   </span>;
+}
+
+function PromptEditor({ label, text, readOnly, onChange }: { label: string; text: string; readOnly?: boolean; onChange: (text: string) => void }) {
+  const device = useDeviceKey();
+  const [preview, setPreview] = useState(false);
+  return <div className="rounded-lg border border-line">
+    <div className="flex items-center justify-between border-b border-line px-3 py-1">
+      <span className="font-medium">{label}</span>
+      <button type="button" className="btn-ghost" aria-label={`${preview ? "编辑" : "预览"}${label}`} onClick={() => setPreview((v) => !v)}>{preview ? "编辑" : "预览"}</button>
+    </div>
+    {preview ? <div className="min-h-32 p-3">{text.trim() ? <Markdown text={text} device={device} /> : <p className="text-muted">暂无内容</p>}</div>
+      : <textarea className="block min-h-40 w-full resize-y bg-transparent p-3 text-[13px] leading-relaxed" aria-label={label} readOnly={readOnly} value={text} onChange={(e) => onChange(e.target.value)} />}
+  </div>;
 }

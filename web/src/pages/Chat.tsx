@@ -414,7 +414,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
                 <li>你写的批注</li>
               </ul>
               <p className="mt-2 flex items-center gap-1 text-[12.5px] text-muted"><CheckCircle2 aria-hidden className="h-3.5 w-3.5 shrink-0 text-ok" />表示这条已加入学习；AI 写的原样发出不学</p>
-              <p className="mt-2 text-2xs text-faint">整理出的提议要在「人格」页批准后才生效</p>
+              <p className="mt-2 text-2xs text-faint">整理出的提议批准后才生效</p>
             </Popover>
           </div>}
           <button ref={profileToggle} className={cx("icon-btn shrink-0", mobile ? "h-11 w-11 text-fg" : "h-7 w-7")} onClick={() => setProfileOpen(!profileOpen)}

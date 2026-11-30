@@ -7,7 +7,7 @@ import {
   Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles,
 } from "lucide-react";
 import {
-  errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  activeVersion, agentPath, resolvePersonaAgent, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
   type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type DevicePlatform, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
@@ -289,7 +289,7 @@ function useTodoActions(c: Conv, kind: Kind) {
 /** 该会话所属设备的员工，当前负责的打勾 */
 function AgentOptions({ c, onPick }: { c: Conv; onPick: (a: ScopedAgent) => void }) {
   const { agents, staff } = useContext(BossCtx);
-  const list = agents.filter((a) => a.device === c.device);
+  const list = agents.filter((a) => a.device === c.device && (a.enabled || a.refKey === staff.keyOf(c)));
   const owner = staff.keyOf(c);
   if (!list.length) return <p className="px-2.5 py-1.5 text-[13px] text-faint">这台设备还没有 AI 员工</p>;
   return <>{list.map((a) => {
@@ -645,18 +645,19 @@ function alertKind(a: BossAlert): { label: string; pill: string } {
   if (a.target === "skill_sop") return { label: "SOP 待审", pill: "pill-blue" };
   return { label: "提议待审", pill: "pill-gray" };
 }
-/** 公司级提议去知识库 / 技能的待审队列；告警未带 scope 时按目标推断（数据源异常仍在人格页排查） */
-function alertDest(a: ScopedAlert): { label: string; open: () => void } {
+/** 公司级提议去知识库 / 技能的待审队列；告警未带 scope 时按目标推断（数据源异常在员工页排查） */
+function alertDest(a: ScopedAlert, agent?: AgentSummary): { label: string; open: () => void } {
   const company = a.scope ? a.scope === "company" : !a.data_source_issue && (a.target === "wiki_fact" || a.target === "skill_sop");
   if (company && a.target === "skill_sop") return { label: "去技能页处理", open: () => go("skills", "pending", a.device) };
   if (company && a.target === "wiki_fact") return { label: "去知识库处理", open: () => go("wiki", "pending", a.device) };
-  return { label: "去人格页处理", open: () => go("personas", `${a.persona_id}@${a.persona_version}`, a.device) };
+  return { label: "去员工页处理", open: () => go("agents", agent ? agentPath(agent.id, { tab: "learn" }) : `persona:${a.persona_id}@${a.persona_version}`, a.device) };
 }
 function AlertCard({ a, onAck, multi }: { a: ScopedAlert; onAck: (a: ScopedAlert) => void; multi: boolean }) {
   const conn = useConn(a.device);
   const [busy, setBusy] = useState(false);
   const kind = alertKind(a);
-  const dest = alertDest(a);
+  const agent = resolvePersonaAgent(conn?.agents.agents ?? [], a.persona_id, a.persona_version);
+  const dest = alertDest(a, agent);
   const ack = () => {
     if (!conn) return;
     setBusy(true);
@@ -665,7 +666,7 @@ function AlertCard({ a, onAck, multi }: { a: ScopedAlert; onAck: (a: ScopedAlert
   };
   const show = (t: string) => t.replace(/<sep>/g, " ");
   return <Bubble>
-    <p><span className="font-medium">{a.persona_name || a.persona_id}</span> 的提议
+    <p><span className="font-medium">{agent?.name || a.persona_name || a.persona_id}</span> 的提议
       {multi && <Source x={a} />}<span className="ml-2 text-2xs text-faint">{relTime(a.created_at)}</span></p>
     <div className="boss-ask" role="group" aria-label={kind.label}>
       <div className="mb-2 flex flex-wrap items-center gap-1.5">
@@ -716,9 +717,9 @@ function StatusPanel({ all }: { all: Conv[] }) {
       {tab !== "status" ? <p className="p-5 text-[13px] text-faint">{tab === "follow" ? "跟进事项" : "记忆"}在助理接入后显示</p> :
       <div className="min-h-0 flex-1 overflow-y-auto">
         <Panel title="AI 员工" link={href("agents")}>
-          {agents.map((a) => {
+          {agents.filter(a => a.enabled || per(a, () => true) > 0).map((a) => {
             const human = per(a, needsBoss);
-            const sub = a.persona_name && a.persona_name !== a.name ? a.persona_name : "";
+            const sub = activeVersion(a);
             return <a key={a.refKey} href={href("agents", a.id, a.device)} className="flex items-center gap-2.5 rounded-md px-1 py-1.5 hover:bg-hover">
               <Avatar name={a.name} image={a.avatar} device={a.device} size={26} />
               <span className="min-w-0 flex-1">

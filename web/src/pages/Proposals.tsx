@@ -1,9 +1,9 @@
-// 人格页「提议」：自动整理（可手动立即整理）、逐条归因明细，以及「反馈机制」「示范样本」两个审阅栏目。
+// 员工页「提议」：自动整理（可手动立即整理）、逐条归因明细，以及「反馈机制」「示范样本」两个审阅栏目。
 // 提议接受即刻生效；待审阅的在上，已接受与已处理的折叠在下方，展开后可逐条查看、撤回。
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, ListChecks } from "lucide-react";
 import {
-  ApiError, useClient, useDeviceConn, useDeviceKey,
+  type Agent, type ApiClient, resolvePersonaAgent, useDeviceAgents, ApiError, useClient, useDeviceConn, useDeviceKey,
   type ConflictChoice, type ProposalCategory, type Proposal, type ProposalEvidenceRecord, type ProposalStatus, type ProposalRun, type ProposalRunDetail, type ProposalRunItem, type ProposalRunStatus, type ProposalTarget,
 } from "../core";
 import { cx, errText, href, relTime, Select, Spinner, toast } from "../ui";
@@ -40,8 +40,6 @@ const SOURCE_BADGE: Record<string, { label: string; pill: string }> = {
   message: { label: "整轮标注", pill: "pill-gray" },
   human_reply: { label: "人工回复", pill: "pill-ok" },
 };
-/** 接受或撤回后会改动人设 / 接待规则正文的目标 */
-const TEXT_TARGETS = new Set<ProposalTarget>(["persona_style", "playbook_rule"]);
 
 const showText = (t: string) => t.replace(/<sep>/g, "\n");
 const isDataIssue = (target: ProposalTarget, payload: Record<string, unknown> | undefined, flag?: boolean) =>
@@ -56,6 +54,12 @@ export function useReadOnly() {
   return !!conn && conn.status.phase === "online" && !conn.scopes.includes("operate");
 }
 
+export function loadProposalReview(client: ApiClient, agent: Pick<Agent, "persona_id">) {
+  const personaId = agent.persona_id;
+  if (!personaId) throw new Error("需更新此设备");
+  return Promise.all([client.proposalRuns({ persona_id: personaId, limit: 50 }), client.proposalProposals({ persona_id: personaId, scope: "persona", limit: 200 })]);
+}
+
 function useProposals(personaId: string) {
   const conn = useDeviceConn();
   const client = useClient();
@@ -64,7 +68,7 @@ function useProposals(personaId: string) {
   const [error, setError] = useState("");
   const load = useCallback(() => {
     const gen = conn?.generation;
-    return Promise.all([client.proposalRuns({ persona_id: personaId, limit: 50 }), client.proposalProposals({ persona_id: personaId, scope: "persona", limit: 200 })])
+    return loadProposalReview(client, { persona_id: personaId })
       .then(([r, p]) => { if (gen !== conn?.generation) return; setRuns(r); setProposals(p); setError(""); })
       .catch((e) => { if (gen === conn?.generation) setError(errText(e)); });
   }, [conn, client, personaId]);
@@ -85,8 +89,32 @@ function useProposals(personaId: string) {
 
 // ---------------------------------------------------------------- 主体
 
-export function ProposalSections({ personaId, version, onTextChanged }: { personaId: string; version: string; onTextChanged: () => void }) {
+export function ProposalSections({ agent, activeVersion, onTextChanged }: { agent: Agent; activeVersion: string; onTextChanged: () => void }) {
+  const personaId = agent.persona_id!;
+  const device = useDeviceKey();
+  const conn = useDeviceConn();
+  const [model, setModel] = useState<{ label: string; usable: boolean }>();
+  const [modelError, setModelError] = useState(false);
+  const seq = useRef(0);
   const client = useClient();
+  const refreshModel = useCallback(async () => {
+    const request = ++seq.current, generation = conn?.generation;
+    const valid = () => seq.current === request && conn?.generation === generation;
+    try {
+      const [{ effective }, services] = await Promise.all([client.proposalSettings(), client.models()]);
+      if (valid()) {
+        setModelError(false);
+        setModel({ usable: effective.usable, label: [services.find(s => s.id === effective.provider)?.label ?? effective.provider, effective.model].filter(Boolean).join(" / ") });
+      }
+    } catch { if (valid()) setModelError(true); }
+  }, [conn, client]);
+  useEffect(() => {
+    void refreshModel();
+    const off = conn?.events.onReconnect(refreshModel);
+    const visible = () => { if (document.visibilityState === "visible") void refreshModel(); };
+    document.addEventListener("visibilitychange", visible);
+    return () => { seq.current++; off?.(); document.removeEventListener("visibilitychange", visible); };
+  }, [conn, refreshModel]);
   const readOnly = useReadOnly();
   const { runs, proposals, error, load, upsertRun, updateProposal } = useProposals(personaId);
   const [runId, setRunId] = useState<number>();
@@ -100,7 +128,7 @@ export function ProposalSections({ personaId, version, onTextChanged }: { person
   const start = async () => {
     setStarting(true);
     try {
-      const r = await client.triggerProposals(personaId, { version });
+      const r = await client.triggerProposals(agent, { version: activeVersion });
       upsertRun(r);
       setRunId(r.id);
     } catch (e) {
@@ -110,7 +138,7 @@ export function ProposalSections({ personaId, version, onTextChanged }: { person
       setStarting(false);
     }
   };
-  const common = { personaId, reload: load, onUpdate: updateProposal, onTextChanged };
+  const common = { activeVersion, reload: load, onUpdate: updateProposal, onTextChanged };
 
   return <>
     <section aria-labelledby="proposal-heading">
@@ -118,9 +146,13 @@ export function ProposalSections({ personaId, version, onTextChanged }: { person
         <h2 id="proposal-heading">提议</h2>
         <div className="flex items-center gap-2">
           {active && <span role="status" className="flex items-center gap-1.5 text-[13px] text-muted"><Spinner />{RUN_STATUS[active.status].label}…</span>}
-          <button type="button" className="btn-outline" disabled={readOnly || starting || !!active || !runs} onClick={start}>{starting && <Spinner />}立即整理</button>
+          <button type="button" className="btn-outline" disabled={readOnly || starting || !!active || !runs || !model?.usable || modelError} onClick={start}>{starting && <Spinner />}立即整理</button>
         </div>
       </div>
+      {modelError ? <p role="alert">模型信息加载失败 <button type="button" className="btn-outline" onClick={refreshModel}>重试</button></p>
+        : !model ? <Spinner /> : <p role={model.usable ? undefined : "alert"} className="text-[13px] text-muted">
+          {model.usable ? `提议模型 · ${model.label}` : "没有可用的提议模型"} <a className="text-primary" href={href("proposals", undefined, device)}>{model.usable ? "更改" : "去设置"}</a>
+        </p>}
       <CompanyQueueLinks />
       {error && !runs ? <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={() => void load()}>重试</button></p>
         : !runs ? <Spinner />
@@ -232,11 +264,11 @@ const ORDER: Record<ProposalStatus, number> = { open: 0, accepted: 1, stale: 2, 
 const byNewest = (a: Proposal, b: Proposal) => b.id - a.id;
 
 type ColumnProps = {
-  title: string; category: ProposalCategory; items: Proposal[]; loaded: boolean; personaId: string;
+  title: string; category: ProposalCategory; items: Proposal[]; loaded: boolean; activeVersion: string;
   reload: () => Promise<unknown>; onUpdate: (p: Proposal) => void; onTextChanged: () => void;
 };
 
-function ProposalColumn({ title, category, items, loaded, personaId, reload, onUpdate, onTextChanged }: ColumnProps) {
+function ProposalColumn({ title, category, items, loaded, activeVersion, reload, onUpdate, onTextChanged }: ColumnProps) {
   const client = useClient();
   const readOnly = useReadOnly();
   const [bulk, setBulk] = useState(false);
@@ -245,44 +277,40 @@ function ProposalColumn({ title, category, items, loaded, personaId, reload, onU
   const accepted = items.filter((p) => p.status === "accepted").sort(byNewest);
   const closed = items.filter((p) => p.status !== "open" && p.status !== "accepted")
     .sort((a, b) => ORDER[a.status] - ORDER[b.status] || byNewest(a, b));
-  const open = pending.length;
+  const mixed = pending.some(p => p.persona_version !== activeVersion);
+  const eligible = bulkReviewItems(pending, activeVersion);
+  const open = eligible.length;
   const rowProps = { reload, onUpdate, onTextChanged };
 
   const acceptAll = async () => {
     setBulk(true);
-    try {
-      const r = await client.acceptAllProposals({ persona_id: personaId, scope: "persona", category });
-      const sensitive = r.skipped.filter((s) => s.reason === "sensitive").length;
-      const manual = r.skipped.filter((s) => s.reason === "manual_required").length;
-      const parts = [
-        r.accepted.length && `已接受 ${r.accepted.length} 条`,
-        sensitive && `跳过 ${sensitive} 条涉钱项`,
-        manual && `${manual} 条需人工确认`,
-        r.failed.length && `${r.failed.length} 条失败：${r.failed[0].error}`,
-      ].filter(Boolean);
-      toast(parts.join("；") || "没有可接受的提议", r.failed.length ? "error" : r.accepted.length ? "ok" : "info");
-      r.accepted.forEach(onUpdate);
-      if (r.accepted.some((p) => TEXT_TARGETS.has(p.target))) onTextChanged();
-    } catch (e) {
-      toast(errText(e), "error");
-    } finally {
-      setBulk(false);
-      void reload();
+    // 服务端批量接口没有版本条件，且可能包含当前页未显示的待审项。
+    let accepted = 0;
+    const failures: string[] = [];
+    for (const p of eligible) {
+      try { onUpdate(await client.acceptProposal(p.id)); accepted++; }
+      catch (e) { failures.push(errText(e)); }
     }
+    const skipped = pending.length - eligible.length;
+    const parts = [`已接受 ${accepted} 条`, skipped && `跳过 ${skipped} 条`, failures.length && `${failures.length} 条失败：${failures[0]}`];
+    toast(parts.filter(Boolean).join("，"), failures.length ? "error" : "ok");
+    if (accepted) onTextChanged();
+    setBulk(false);
+    void reload();
   };
 
   return <section aria-labelledby={id}>
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h2 id={id}>{title}</h2>
       <button type="button" className="btn-outline" disabled={readOnly || !open || bulk} onClick={acceptAll}>
-        {bulk && <Spinner />}一键全部接受{open > 0 && <span className="tabular-nums text-faint">{open}</span>}
+        {bulk && <Spinner />}{mixed ? "接受线上版" : "一键全部接受"}{open > 0 && <span className="tabular-nums text-faint">{open}</span>}
       </button>
     </div>
     {!loaded ? <Spinner />
       : !items.length ? <p className="text-[13px] text-muted">暂无提议</p>
       : <>
         {pending.length ? <ul className="flex flex-col gap-3">
-          {pending.map((p) => <ProposalCard key={p.id} p={p} {...rowProps} />)}
+          {pending.map((p) => <ProposalCard key={p.id} activeVersion={activeVersion} p={p} {...rowProps} />)}
         </ul> : <p className="text-[13px] text-muted">没有待审阅的提议</p>}
         <SettledGroup label="已接受" items={accepted} {...rowProps} />
         <SettledGroup label="已撤回、忽略或过期" items={closed} {...rowProps} />
@@ -306,7 +334,7 @@ function useProposalAction(p: Proposal, { reload, onUpdate, onTextChanged }: Row
     try {
       const next = kind === "accept" ? await client.acceptProposal(p.id) : kind === "reject" ? await client.rejectProposal(p.id) : await client.revertProposal(p.id);
       onUpdate(next);
-      if (kind !== "reject" && p.target !== "example") onTextChanged();
+      if (kind !== "reject") onTextChanged();
       toast(kind === "accept" && next.applied_ref ? `已接受，写入 ${next.applied_ref}` : DONE[kind], "ok");
     } catch (e) {
       toast(errText(e), "error");
@@ -366,15 +394,16 @@ function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
   </li>;
 }
 
-function ProposalCard({ p, ...rowProps }: { p: Proposal } & RowProps) {
+function ProposalCard({ p, activeVersion, ...rowProps }: { p: Proposal; activeVersion?: string } & RowProps) {
   const { busy, act, readOnly } = useProposalAction(p, rowProps);
   const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
   const dataIssue = isDataIssue(p.target, p.payload);
   const faded = p.status === "reverted" || p.status === "rejected" || p.status === "stale";
 
-  return <li className={cx("flex flex-col gap-2.5 rounded-lg border border-line p-3.5", faded && "opacity-60")}>
+  return <li className={cx("flex flex-col gap-2.5 rounded-lg border border-line p-3.5", faded && "text-muted")}>
     <div className="flex flex-wrap items-center gap-1.5">
       {targetPill(p.target, dataIssue)}
+      {activeVersion && p.status === "open" && p.persona_version !== activeVersion && <span className="pill pill-warn">写入 {p.persona_version} · 非线上</span>}
       {p.sensitive && <span className="pill pill-red" title="涉及金额，需逐条确认">敏感</span>}
       {!!p.payload?.previously_rejected && <span className="pill pill-warn" title="之前被拒绝或撤回过，又有新客户出现同样的情况">曾被拒绝</span>}
       <span className={cx("pill", st.pill)}>{st.label}</span>
@@ -446,6 +475,7 @@ type Quote = { key: string; quote: string; contact_id: string; persona_id: strin
 
 /** 证据抽屉：company 提议首次展开时拉取完整证据，失败或为空时回退到提议自带的引用。 */
 function EvidenceToggle({ p, lazy }: { p: Proposal; lazy?: boolean }) {
+  const { agents } = useDeviceAgents();
   const client = useClient();
   const conn = useDeviceConn();
   const [open, setOpen] = useState(false);
@@ -479,7 +509,7 @@ function EvidenceToggle({ p, lazy }: { p: Proposal; lazy?: boolean }) {
           <q className="whitespace-pre-wrap break-words">{showText(q.quote)}</q>
           <span className="ml-2 inline-flex flex-wrap items-center gap-1 align-middle">
             {q.contact_id && <span className="font-mono text-2xs text-faint" title="客户">{q.contact_id}</span>}
-            {q.persona_id && <span className="pill pill-gray">{q.persona_id}</span>}
+            {q.persona_id && <span className="pill pill-gray">{resolvePersonaAgent(agents ?? [], q.persona_id)?.name ?? q.persona_id}</span>}
             {q.at && <span className="text-2xs text-faint">{relTime(q.at)}</span>}
           </span>
         </li>)}
@@ -497,6 +527,10 @@ const isCommitment = (p: Proposal) => p.payload?.action === "commitment" || hasF
 /** 与后端一键接受的跳过规则一致：需逐条人工确认 */
 const needsManual = (p: Proposal) => isConflict(p) || isCommitment(p) || hasFlag(p, "single_source") || !!p.payload?.data_source_issue
   || (p.target === "wiki_fact" && !p.payload?.action && !(p.payload?.wiki_path && p.before_text && p.after_text));
+export function bulkReviewItems(pending: Proposal[], activeVersion: string) {
+  return pending.filter(p => p.status === "open" && p.persona_version === activeVersion && !p.sensitive && !needsManual(p))
+    .sort((a, b) => a.id - b.id);
+}
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const skillAction = (p: Proposal) => (p.payload?.action === "create" ? "新建" : "更新");
 const diffLabels = (p: Proposal): [string, string] | undefined =>
@@ -533,7 +567,7 @@ export function useCompanyProposals(target: CompanyTarget, openOnly = false) {
 }
 export type CompanyProposals = ReturnType<typeof useCompanyProposals>;
 
-/** 人格页顶部：同设备上公司级待审队列的入口 */
+/** 员工页顶部：同设备上公司级待审队列的入口 */
 function CompanyQueueLinks() {
   const device = useDeviceKey();
   const wiki = useCompanyProposals("wiki_fact", true);
@@ -552,7 +586,7 @@ export function QueueEntry({ target, open, active }: { target: CompanyTarget; op
   const device = useDeviceKey();
   return <a href={href(target === "wiki_fact" ? "wiki" : "skills", "pending", device)} aria-current={active ? "page" : undefined}
     className={cx("mt-2 flex min-h-8 items-center gap-2 rounded-md px-2.5 text-[13px] transition-colors", active ? "bg-select font-medium" : "hover:bg-hover")}>
-    <ListChecks aria-hidden className="h-3.5 w-3.5 shrink-0 opacity-60" />
+    <ListChecks aria-hidden className="h-3.5 w-3.5 shrink-0 text-muted" />
     <span className="min-w-0 flex-1 truncate">{QUEUE_TITLE[target]}</span>
     {open > 0 && <span className="pill pill-blue tabular-nums">{open}<span className="sr-only"> 条待审</span></span>}
   </a>;
@@ -628,6 +662,7 @@ export function CompanyQueue({ target, data, onApplied, onBack }: { target: Comp
 type Busy = "accept" | "reject" | ConflictChoice;
 
 function CompanyCard({ p, reload, onUpdate, onTextChanged: onApplied }: { p: Proposal } & RowProps) {
+  const { agents } = useDeviceAgents();
   const client = useClient();
   const readOnly = useReadOnly();
   const [busy, setBusy] = useState<Busy | null>(null);
@@ -686,7 +721,7 @@ function CompanyCard({ p, reload, onUpdate, onTextChanged: onApplied }: { p: Pro
       {hasFlag(p, "single_source") && <span className="pill pill-gray" title="仅一位客户的对话证据">单一来源</span>}
       {hasFlag(p, "historical") && <span className="pill pill-gray" title="证据均早于 60 天">历史</span>}
       {!!p.payload?.previously_rejected && <span className="pill pill-warn" title="之前被拒绝或撤回过，又有新客户出现同样的情况">曾被拒绝</span>}
-      {(p.source_persona_ids ?? []).map((id) => <span key={id} className="pill pill-gray" title="来源人格">{id}</span>)}
+      {(p.source_persona_ids ?? []).map((id) => <span key={id} className="pill pill-gray" title="来源员工">{resolvePersonaAgent(agents ?? [], id)?.name ?? id}</span>)}
       {(skillId || p.target_ref) && <span className="min-w-0 truncate font-mono text-2xs text-faint" title={skillId || p.target_ref || undefined}>{skillId || p.target_ref}</span>}
       <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(p.created_at)}</span>
     </div>

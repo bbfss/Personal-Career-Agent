@@ -1,10 +1,9 @@
-// 人格页「历史导入」：上传员工与客户的历史聊天记录，后台自动整理成提议；导入的对话只读，不进收件箱。
-// 注意：本组件渲染在 <form id="persona-form"> 内，所有按钮必须 type="button"，且不能嵌套 <form>。
+// 员工历史导入：导入的对话仅用于整理提议。
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { Check, FileText, Plus, Upload, X } from "lucide-react";
 import {
   dayLabel, useClient, useDeviceConn,
-  type ImportBatch, type ImportBatchDetail, type ImportedMessage,
+  type Agent, type ImportBatch, type ImportBatchDetail, type ImportedMessage,
 } from "../core";
 import { cx, errText, Modal, Spinner, toast } from "../ui";
 
@@ -36,7 +35,7 @@ function StatusPill({ b }: { b: ImportBatch }) {
 
 // ---------------------------------------------------------------- 主体
 
-export function HistoryImports({ personaId }: { personaId: string }) {
+export function HistoryImports({ agent }: { agent: Pick<Agent, "id" | "persona_id"> }) {
   const { conn, client, readOnly } = useImportScope();
   const [batches, setBatches] = useState<ImportBatch[]>();
   const [error, setError] = useState("");
@@ -50,11 +49,11 @@ export function HistoryImports({ personaId }: { personaId: string }) {
 
   const load = useCallback(() => {
     const gen = conn?.generation;
-    return client.personaImports(personaId)
+    return client.imports(agent)
       .then((list) => { if (gen === conn?.generation) { setBatches(list); setError(""); } })
       .catch((e) => { if (gen === conn?.generation) setError(errText(e)); });
-  }, [conn, client, personaId]);
-  useEffect(() => { setBatches(undefined); setPicked(undefined); setError(""); }, [client, personaId]);
+  }, [conn, client, agent]);
+  useEffect(() => { setBatches(undefined); setPicked(undefined); setError(""); }, [client, agent]);
   useEffect(() => { void load(); }, [load]);
 
   const selected = picked === null ? undefined : batches?.find((b) => b.id === picked) ?? batches?.[0];
@@ -75,12 +74,12 @@ export function HistoryImports({ personaId }: { personaId: string }) {
       }, 300);
     };
     const offEvent = conn.events.onEvent((e) => {
-      if (e.type === "import_batch" && e.persona_id === personaId) schedule(!e.deleted && e.batch_id === selectedRef.current);
-      else if (e.type === "proposal" && e.persona_id === personaId) schedule(true);
+      if (e.type === "import_batch" && e.persona_id === agent.persona_id) schedule(!e.deleted && e.batch_id === selectedRef.current);
+      else if (e.type === "proposal" && e.persona_id === agent.persona_id) schedule(true);
     });
     const offReconnect = conn.events.onReconnect(() => schedule(true));
     return () => { clearTimeout(timer); offEvent(); offReconnect(); };
-  }, [conn, personaId, load]);
+  }, [conn, agent, load]);
 
   const addFiles = (list: FileList | File[] | null) => {
     if (readOnly) return;
@@ -130,7 +129,7 @@ export function HistoryImports({ personaId }: { personaId: string }) {
       : !batches ? <Spinner />
       : batches.length > 0 && <>
         <BatchTable batches={batches} selectedId={selected?.id} onPick={(id) => setPicked(id === selected?.id ? null : id)} />
-        {selected && <BatchViewer key={selected.id} personaId={personaId} batch={selected} tick={detailTick} onDeleted={removed} />}
+        {selected && <BatchViewer key={selected.id} agent={agent} batch={selected} tick={detailTick} onDeleted={removed} />}
       </>}
 
     {!readOnly && <button type="button" onClick={pick}
@@ -140,7 +139,7 @@ export function HistoryImports({ personaId }: { personaId: string }) {
       <span className="text-2xs text-faint">手机号、身份证等自动脱敏</span>
     </button>}
 
-    <UploadModal open={uploadOpen} personaId={personaId} files={files} onFiles={setFiles} onAdd={pick} onClose={closeUpload} onDone={uploaded} />
+    <UploadModal open={uploadOpen} agent={agent} files={files} onFiles={setFiles} onAdd={pick} onClose={closeUpload} onDone={uploaded} />
   </section>;
 }
 
@@ -185,7 +184,7 @@ function BatchTable({ batches, selectedId, onPick }: { batches: ImportBatch[]; s
 const DIVIDER_GAP = 5 * 60;
 const sameDay = (a: number, b: number) => new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
 
-function BatchViewer({ personaId, batch, tick, onDeleted }: { personaId: string; batch: ImportBatch; tick: number; onDeleted: (id: string) => void }) {
+function BatchViewer({ agent, batch, tick, onDeleted }: { agent: Pick<Agent, "id" | "persona_id">; batch: ImportBatch; tick: number; onDeleted: (id: string) => void }) {
   const { conn, client, readOnly } = useImportScope();
   const [data, setData] = useState<ImportBatchDetail>();
   const [error, setError] = useState("");
@@ -194,10 +193,10 @@ function BatchViewer({ personaId, batch, tick, onDeleted }: { personaId: string;
   const [busy, setBusy] = useState(false);
   const load = useCallback(() => {
     const gen = conn?.generation;
-    client.personaImportDetail(personaId, batch.id)
+    client.importDetail(agent, batch.id)
       .then((d) => { if (gen === conn?.generation) { setData(d); setError(""); } })
       .catch((e) => { if (gen === conn?.generation) setError(errText(e)); });
-  }, [conn, client, personaId, batch.id]);
+  }, [conn, client, agent, batch.id]);
   useEffect(load, [load, tick]);
 
   const convs = data?.conversations ?? [];
@@ -206,7 +205,7 @@ function BatchViewer({ personaId, batch, tick, onDeleted }: { personaId: string;
   const remove = async () => {
     setBusy(true);
     try {
-      const r = await client.deletePersonaImport(personaId, batch.id);
+      const r = await client.deleteImport(agent, batch.id);
       setConfirm(false);
       toast(r.kept_annotations ? `已删除批次，保留 ${r.kept_annotations} 条已提议样本` : "已删除批次", "ok");
       onDeleted(batch.id);
@@ -275,8 +274,8 @@ function MessageStream({ messages, label }: { messages: ImportedMessage[]; label
 
 // ---------------------------------------------------------------- 上传
 
-function UploadModal({ open, personaId, files, onFiles, onAdd, onClose, onDone }: {
-  open: boolean; personaId: string; files: File[];
+function UploadModal({ open, agent, files, onFiles, onAdd, onClose, onDone }: {
+  open: boolean; agent: Pick<Agent, "id" | "persona_id">; files: File[];
   onFiles: (f: File[]) => void; onAdd: () => void; onClose: () => void; onDone: (b: ImportBatch) => void;
 }) {
   const { client } = useImportScope();
@@ -290,7 +289,7 @@ function UploadModal({ open, personaId, files, onFiles, onAdd, onClose, onDone }
     setBusy(true);
     setError("");
     try {
-      onDone(await client.uploadPersonaImports(personaId, files, { staff_name: staff, label }));
+      onDone(await client.uploadImports(agent, files, { staff_name: staff, label }));
     } catch (e) {
       setError(errText(e));
     } finally {

@@ -1091,15 +1091,7 @@ const DPO_SOURCE_OPTIONS: { value: "" | DpoSourceFilter; label: string }[] = [
   { value: "review", label: "历史标注" },
 ];
 
-export function DpoExportControl({
-  agentId,
-  personaId,
-  personaVersion,
-}: {
-  agentId?: string;
-  personaId?: string;
-  personaVersion?: string;
-}) {
+export function DpoExportControl({ agentId }: { agentId: string }) {
   const [format, setFormat] = useState<DpoFormat>("trl");
   const [source, setSource] = useState<"" | DpoSourceFilter>("");
   const [includeTools, setIncludeTools] = useState(false);
@@ -1115,10 +1107,8 @@ export function DpoExportControl({
     ...(source ? { source } : {}),
     ...(includeTools ? { include_tools: 1 } : {}),
     ...(agentId ? { agent_id: agentId } : {}),
-    ...(personaId ? { persona_id: personaId } : {}),
-    ...(personaVersion ? { persona_version: personaVersion } : {}),
   });
-  const filename = `dpo-${agentId || personaId || "all"}-${source || "all"}${includeTools ? "-tools" : ""}-${format}.jsonl`;
+  const filename = `dpo-${agentId}-${source || "all"}${includeTools ? "-tools" : ""}-${format}.jsonl`;
 
   const onDownload = (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (isMock()) {

@@ -386,7 +386,7 @@ const agents: Agent[] = [
   { id: "followup", name: "面试跟进", persona_id: "followup", persona_version: "v0", persona_name: "面试跟进", avatar: "面", enabled: true, default: false, description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["get_rider_profile", "update_rider_profile", "send_message"], skills: ["interview-booking"], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
   { id: "trial", name: "岗前答疑", persona_id: "trial", persona_version: "v0", persona_name: "岗前答疑", avatar: "岗", enabled: false, default: false, description: "回答健康证和装备相关问题。", channels: [], model: { provider: "local", model: "Qwen3-8B", lora: null, temperature: 0.4 }, tools: ["search_wiki"], skills: null, conversations: 0, persona: "", playbook: "" },
 ];
-type MockPersona = { name: string; description: string; versions: Record<string, { persona: string; playbook: string }> };
+type MockPersona = { name: string; description: string; versions: Record<string, { persona: string; playbook: string; model?: Agent["model"] }> };
 const personas = new Map<string, MockPersona>(agents.map((a) => [a.id, { name: a.name, description: "", versions: { v0: { persona: a.persona, playbook: a.playbook } } }]));
 const personaVersions = (p: MockPersona) => Object.keys(p.versions).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
 const personaOut = (id: string, version?: string) => {
@@ -398,10 +398,13 @@ const personaOut = (id: string, version?: string) => {
   const users = agents.filter((a) => a.persona_id === id).map((a) => ({ id: a.id, name: a.name, avatar: a.avatar, version: a.persona_version }));
   return { id, name: p.name, description: p.description, versions, users, version: ver, ...p.versions[ver] };
 };
-const withPersona = (a: Agent): Agent => {
-  const p = a.persona_id ? personas.get(a.persona_id) : undefined;
-  const text = p && a.persona_version ? p.versions[a.persona_version] : undefined;
-  return { ...a, persona_name: p?.name ?? null, persona: text?.persona ?? "", playbook: text?.playbook ?? "" };
+const withPersona = (a: Agent, requested?: string): Agent => {
+  const p = personas.get(a.persona_id ?? a.id)!;
+  const active_version = a.persona_version ?? "v0";
+  const version = requested || active_version, entry = p.versions[version];
+  if (!entry) throw new ApiError(422, "版本不存在");
+  return { ...a, ...entry, active_version, version, versions: personaVersions(p),
+    model: entry.model ?? a.model, active_model: p.versions[active_version].model ?? a.model, persona_name: p.name };
 };
 const assignments = new Map([["c002", "followup"], ["c004", "followup"]]);
 const defaultAgent = () => agents.find((a) => a.default)!;
@@ -818,6 +821,7 @@ function applyMockProposal(prop: Proposal, resolution?: Resolution) {
     }
     text[field] = text[field].replace(prop.before_text, after);
   } else text[field] = `${text[field].trimEnd()}\n\n${after}`;
+  emit({ type: "agent", agent_id: prop.persona_id });
   emit({ type: "persona", persona_id: prop.persona_id });
   return `${prop.persona_version}/${field}.md`;
 }
@@ -829,6 +833,7 @@ function revertMockProposal(prop: Proposal) {
   const after = prop.after_text ?? "";
   if (!text || !text[field].includes(after)) throw new ApiError(409, `${prop.persona_version}/${field}.md 已被手工修改，无法自动撤回`);
   text[field] = prop.before_text ? text[field].replace(after, prop.before_text) : text[field].replace(`\n\n${after}`, "").replace(after, "");
+  emit({ type: "agent", agent_id: prop.persona_id });
   emit({ type: "persona", persona_id: prop.persona_id });
 }
 function findProposal(id: number) {
@@ -957,8 +962,7 @@ async function handleProposals(method: string, p: string, q: URLSearchParams, bo
   }
   if ((m = p.match(/^\/api\/personas\/([^/]+)\/propose$/)) && method === "POST") {
     const pid = decodeURIComponent(m[1]);
-    const persona = personas.get(pid);
-    const run = startMockProposals(pid, body?.version || (persona ? personaVersions(persona).slice(-1)[0] : "v0"));
+    const run = startMockProposals(pid, body?.version || agents.find(a => a.persona_id === pid)?.persona_version || "v0");
     return structuredClone(run);
   }
   if (p === "/api/proposals/runs") {
@@ -1398,7 +1402,11 @@ function seedGeneral() {
   skills.push({ id: "returns", name: "处理退换货", description: "客户要求退货或换货时使用", enabled: true, tools: ["search_wiki", "update_customer_profile"], body: "# 处理退换货\n\n1. 确认订单号与签收时间\n2. 查询退换货规则后答复" });
 }
 if (VARIANT !== "rider") clearDemo();
-if (VARIANT === "general") seedGeneral();
+if (VARIANT === "general") {
+  seedGeneral();
+  const a = agents[0];
+  personas.get(a.id)!.versions.v1 = { persona: a.persona, playbook: "先了解客户的需求，再给出下一步。", model: { ...a.model, temperature: 0.5 } };
+}
 
 async function handle(method: string, url: string, body: any): Promise<unknown> {
   await wait(120);
@@ -1406,9 +1414,10 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   const p = u.pathname;
   const q = u.searchParams;
   let m: RegExpMatchArray | null;
-  const importRes = handleImports(method, p, body);
+  const learningPath = p.replace(/^\/api\/agents\/([^/]+)\/(imports|propose)(?=\/|$)/, "/api/personas/$1/$2");
+  const importRes = handleImports(method, learningPath, body);
   if (importRes !== undefined) return importRes;
-  const proposalRes = await handleProposals(method, p, q, body);
+  const proposalRes = await handleProposals(method, learningPath, q, body);
   if (proposalRes !== undefined) return proposalRes;
   const managed = handleSchema(method, p, q, body) ?? handleWiki(method, p, q, body);
   if (managed !== undefined) return managed;
@@ -1663,14 +1672,28 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       id: `agent-${crypto.randomUUID().slice(0, 8)}`,
       default: body.default === true, conversations: 0,
     };
-    if (!fresh.persona_id || !template && !body.persona_id) {
-      personas.set(fresh.id, { name: fresh.name, description: "", versions: { v0: { persona: "", playbook: "" } } });
-      fresh.persona_id = fresh.id;
-      fresh.persona_version = "v0";
-    }
+    const src = template && withPersona(template, body.copy_from_version);
+    fresh.persona_id = fresh.id;
+    fresh.persona_version = "v0";
+    fresh.model = src ? { ...src.model } : { provider: null, model: null, lora: null, temperature: null, embedding: null };
+    personas.set(fresh.id, { name: fresh.name, description: "", versions: { v0: { model: fresh.model,
+      persona: src?.persona ?? body.persona ?? "", playbook: src?.playbook ?? body.playbook ?? "" } } });
     if (fresh.default) agents.forEach((a) => { a.default = false; });
     agents.push(fresh);
     return withPersona(fresh);
+  }
+  if ((m = p.match(/^\/api\/agents\/([^/]+)\/versions(?:\/([^/]+))?$/))) {
+    const agent = agents.find(a => a.id === decodeURIComponent(m![1]));
+    if (!agent) throw new ApiError(404, "员工不存在");
+    const p = personas.get(agent.id)!;
+    const src = withPersona(agent, m[2] || body.from_version);
+    const version = method === "POST" ? "v" + (Number(personaVersions(p).slice(-1)[0].slice(1)) + 1) : src.version!;
+    p.versions[version] = { persona: body.persona ?? src.persona, playbook: body.playbook ?? src.playbook,
+      model: "model" in body ? body.model ?? { provider: null, model: null, temperature: null, lora: null, embedding: null } : { ...src.model } };
+    if (body.activate) agent.persona_version = version;
+    emit({ type: "agent", agent_id: agent.id });
+    emit({ type: "persona", persona_id: agent.id });
+    return withPersona(withCount(agent), version);
   }
   if ((m = p.match(/^\/api\/agents\/([^/]+)$/))) {
     const index = agents.findIndex((a) => a.id === decodeURIComponent(m![1]));
@@ -1679,14 +1702,16 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     if (method === "DELETE") {
       if (agent.default) throw new ApiError(409, "默认员工不可删除");
       agents.splice(index, 1);
+      personas.delete(agent.id);
       for (const [id, owner] of assignments) if (owner === agent.id) assignments.set(id, defaultAgent().id);
       return { ok: true };
     }
     if (method === "PATCH") {
       if (body.default) agents.forEach((a) => { a.default = false; });
-      agents[index] = { ...agent, ...body };
+      if (body.active_version) withPersona(agent, body.active_version);
+      agents[index] = { ...agent, ...body, persona_version: body.active_version ?? agent.persona_version };
     }
-    return withPersona(withCount(agents[index]));
+    return withPersona(withCount(agents[index]), q.get("version") ?? undefined);
   }
   if (p === "/api/personas") {
     if (method === "GET") return [...personas.keys()].map((id) => { const { version: _v, persona: _p, playbook: _b, ...rest } = personaOut(id); return rest; });
@@ -1781,7 +1806,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
 
   if (p === "/api/update" || p === "/api/update/check") return updateSnapshot(p.endsWith("/check"));
   if (p === "/api/update/apply") return { job: applyUpdate(body as unknown as UpdateApplyRequest) };
-  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
+  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1", "agent_versions_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
   if (p === "/api/auth/session") return { session_id: null, scopes: ["read", "operate"] };
   if (p === "/api/health") return { llm: models.length > 0, amap: false, workspace: "examples/workspace" };
   if (p === "/api/conversations") {
