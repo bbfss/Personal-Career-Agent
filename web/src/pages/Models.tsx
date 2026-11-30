@@ -12,7 +12,7 @@ type Tab = "chat" | "embeddings" | "proposals";
 type Tone = "ok" | "warn" | "off";
 
 const SOURCE = { none: "未配置", env: "来自环境变量", secrets: "已配置" } as const;
-const blankModel = (kind: ModelKind): ModelSettings => ({ label: "", kind, base_url: "", model: "", supports_lora: false, loras: [] });
+const blankModel = (kind: ModelKind): ModelSettings => ({ label: "", kind, base_url: "", model: "", service_tier: null, supports_lora: false, loras: [] });
 const KIND_LABEL: Record<ModelKind, string> = { local: "本地", remote: "远程" };
 const KIND_ICON: Record<ModelKind, typeof Cpu> = { local: Cpu, remote: Globe };
 const newKind = (routeId?: string): ModelKind | null =>
@@ -208,6 +208,7 @@ function ModelRow({ model, users }: { model: ModelService; users: number }) {
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-2">
             <span className="truncate font-medium">{model.label}</span>
+            {model.service_tier && <span className="quiet-badge">{model.service_tier === "priority" ? "Fast" : model.service_tier}</span>}
             {model.supports_lora && <span className="quiet-badge">LoRA</span>}
             {model.enabled === false && <span className="quiet-badge">已停用</span>}
           </span>
@@ -248,7 +249,8 @@ function ModelEditor({ model, kind, onSave, onDelete }: { model?: ModelService; 
       return;
     }
     setBusy(true);
-    const fields = { enabled, label: draft.label.trim(), kind: draft.kind, base_url: draft.base_url.trim(), model: draft.model.trim(), supports_lora: draft.supports_lora, loras,
+    const fields = { enabled, label: draft.label.trim(), kind: draft.kind, base_url: draft.base_url.trim(), model: draft.model.trim(),
+      service_tier: draft.service_tier?.trim() || null, supports_lora: draft.supports_lora, loras,
       ...(clearKey ? { api_key: "" } : key ? { api_key: key } : {}) };
     try {
       const res = info ? await client.patchModel(info.id, fields) : await client.createModel(fields);
@@ -298,6 +300,13 @@ function ModelEditor({ model, kind, onSave, onDelete }: { model?: ModelService; 
           placeholder={local ? "http://127.0.0.1:8000/v1" : "https://api.deepseek.com/v1"} value={draft.base_url} onChange={(e) => set("base_url", e.target.value)} /></Field>
         <Field label="默认模型" required={enabled}><input className="input font-mono" name="model" required={enabled} autoComplete="off" spellCheck={false}
           placeholder={local ? "Qwen/Qwen3-8B" : "deepseek-chat"} value={draft.model} onChange={(e) => set("model", e.target.value)} /></Field>
+        <Field label="服务档位"><Select name="service_tier" value={draft.service_tier ?? ""} onChange={(v) => set("service_tier", v || null)}
+          options={[
+            { value: "", label: "默认" },
+            { value: "priority", label: "Fast（priority）" },
+            { value: "flex", label: "Flex" },
+            ...(draft.service_tier && !["priority", "flex"].includes(draft.service_tier) ? [{ value: draft.service_tier, label: draft.service_tier }] : []),
+          ]} /></Field>
         <KeyField optional={local} source={info?.key_source} value={key} onChange={setKey} clear={clearKey} onClear={setClearKey} />
       </section>
       <section>

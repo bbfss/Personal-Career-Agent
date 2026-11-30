@@ -256,6 +256,38 @@ def test_model_kind_explicit_and_validated(client):
     assert client.patch("/api/models/gw", json={"kind": "cloud"}).status_code == 422
 
 
+def test_model_service_tier_persisted_and_forwarded(client, monkeypatch):
+    created = client.post("/api/models", json={
+        "id": "codex-fast", "label": "Codex Fast", "kind": "local",
+        "base_url": "http://127.0.0.1:3425/v1", "model": "codex/gpt-6.2-sol", "service_tier": "priority",
+    }).json()
+    assert created["service_tier"] == "priority"
+    assert client.patch("/api/models/codex-fast", json={"service_tier": 123}).status_code == 422
+
+    captured: list[dict] = []
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return json.dumps({"choices": [{"message": {"role": "assistant", "content": "ok"}}]}).encode()
+
+    def fake_urlopen(req, timeout=None):
+        captured.append(json.loads(req.data))
+        return Resp()
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    target = client.state.models.target("codex-fast")
+    assert target.service_tier == "priority"
+    assert llm.chat([{"role": "user", "content": "hi"}], target=target)["content"] == "ok"
+    assert captured[-1]["service_tier"] == "priority"
+
+    client.patch("/api/models/codex-fast", json={"service_tier": None}).raise_for_status()
+    target_default = client.state.models.target("codex-fast")
+    assert target_default.service_tier is None
+    assert llm.chat([{"role": "user", "content": "hi"}], target=target_default)["content"] == "ok"
+    assert "service_tier" not in captured[-1]
+
+
 def test_models_never_leak_key(client, tmp_path, monkeypatch):
     models = client.get("/api/models").json()
     assert [m["id"] for m in models] == ["env", "vllm-local"]
