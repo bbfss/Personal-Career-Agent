@@ -61,11 +61,14 @@ function useRoute() {
       const next = readRoute();
       if (sameRoute(current.current.route, next)) return;
       if (editKey(current.current.route) === editKey(next)) { setR(next); return; }
-      if (hasUnsaved()) {
+      const previous = current.current.route;
+      const versionOnly = previous.page === "agents" && next.page === "agents" && previous.device === next.device &&
+        !!parseAgentRoute(next.id).id && parseAgentRoute(next.id).id === parseAgentRoute(previous.id).id;
+      if (hasUnsaved(versionOnly)) {
         // 有未保存的修改：先退回原地址，确认放弃后再跳转
         const target = location.hash;
         history.replaceState(null, "", current.current.hash);
-        guardLeave(() => { location.hash = target; });
+        guardLeave(() => { location.hash = target; }, undefined, versionOnly);
         return;
       }
       setR(next);

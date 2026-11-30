@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import secrets
 import shutil
-import sqlite3
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -149,11 +150,53 @@ def _save_fields(directory, fields, base_model):
     return model
 
 
+def _revision(content):
+    encoded = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()[:16]
+
+
+class RevisionConflict(Exception):
+    def __init__(self, revision, message):
+        self.detail = {"code": "REVISION_CONFLICT", "message": message, "revision": revision}
+
+
+def _check_revision(expected, current, message):
+    if expected is not None and expected != current:
+        raise RevisionConflict(current, message)
+
+
+def _default_texts(root):
+    texts = {"persona": GENERAL_PERSONA if config(root)["preset"] == "general" else DEFAULT_PERSONA,
+             "playbook": ""}
+    for key in texts:
+        path = root / (key + ".md")
+        if path.is_file():
+            texts[key] = path.read_text(encoding="utf-8") or texts[key]
+    return texts
+
+
 class Staff:
     def __init__(self, root: str | Path, store=None):
         self.root = Path(root)
         self.dir = self.root / "agents"
         migrate_personas_into_agents(self.root, store)
+        aliases = self.root / ".migrations/persona-aliases.json"
+        self._owners = json.loads(aliases.read_text())["owners"] if aliases.exists() else {}
+
+    def resolve_legacy_persona(self, pid):
+        return self._owners.get(pid, [pid])
+
+    def version_revision(self, aid, ver):
+        return _revision(self._version_fields(aid, ver))
+
+    def _version_fields(self, aid, ver):
+        return {"persona": self._text(aid, ver, "persona.md"), "playbook": self._text(aid, ver, "playbook.md"),
+                "model": self.version_model(aid, ver)}
+
+    def settings_revision(self, aid):
+        a = _normalize(aid, _yaml(self._path(aid) / "agent.yaml"))
+        return _revision({k: a[k] for k in ("name", "avatar", "description", "enabled", "default",
+                                             "tools", "skills", "channels")})
 
     def _path(self, aid):
         return self.dir / valid_agent_id(aid)
@@ -255,6 +298,7 @@ class Staff:
         a = _normalize(d.name, _yaml(path))
         ver = a["active_version"]
         return {**a, "model": self.version_model(d.name, ver), "versions": self._versions(d),
+                "legacy_persona_ids": [pid for pid, aids in self._owners.items() if d.name in aids],
                 "persona_id": d.name, "persona_name": a["name"], "persona_version": ver}
 
     def ensure_default(self):
@@ -262,11 +306,7 @@ class Staff:
             if any(self.dir.glob("*/agent.yaml")):
                 return
             general = config(self.root)["preset"] == "general"
-            texts = {"persona": GENERAL_PERSONA if general else DEFAULT_PERSONA, "playbook": ""}
-            for key in texts:
-                path = self.root / (key + ".md")
-                if path.is_file():
-                    texts[key] = path.read_text(encoding="utf-8") or texts[key]
+            texts = _default_texts(self.root)
             a = _normalize("default", {"name": "AI 客服" if general else "AI 招聘客服",
                                        "default": True, "description": "默认接待所有渠道的新会话"})
             with _new_package(self._path("default")) as stage:
@@ -291,8 +331,9 @@ class Staff:
             if a is None or not full:
                 return a
             ver = self._check_version(a, version)
-            return {**a, "version": ver, "active_model": a["model"], "model": self.version_model(aid, ver),
-                    "persona": self._text(aid, ver, "persona.md"), "playbook": self._text(aid, ver, "playbook.md")}
+            fields = self._version_fields(aid, ver)
+            return {**a, **fields, "version": ver, "active_model": a["model"],
+                    "settings_revision": self.settings_revision(aid), "version_revision": _revision(fields)}
 
     def _check_version(self, a, ver):
         ver = valid_version(ver or a["active_version"])
@@ -395,6 +436,8 @@ class Staff:
             cur = self.get(aid)
             if not cur:
                 raise KeyError(aid)
+            if "expected_settings_revision" in fields:
+                _check_revision(fields["expected_settings_revision"], self.settings_revision(aid), "员工设置已有新内容，请核对后再保存")
             if fields.get("persona_id") not in (None, "", aid):
                 raise ValueError("员工只能切换自己的版本")
             if "default" in fields and not fields["default"] and cur["default"]:
@@ -417,6 +460,8 @@ class Staff:
             if not a:
                 raise KeyError(aid)
             self._check_version(a, ver)
+            if "expected_revision" in fields:
+                _check_revision(fields["expected_revision"], self.version_revision(aid, ver), "该版本已有新内容，请核对后再保存")
             model = _save_fields(self.version_dir(aid, ver), fields, self.version_model(aid, ver))
             if ver == a["active_version"] and "model" in fields:
                 self._write({**a, "model": model})
@@ -542,7 +587,7 @@ def _legacy_plan(root):
             while flat_ver in names:
                 flat_ver += "-legacy"
         entries.append(dict(aid=aid, raw=raw, pid=pid, incoming=incoming, renames=renames,
-                            flat=flat, flat_ver=flat_ver))
+                            root_defaults=not originals and pid is None, flat=flat, flat_ver=flat_ver))
     return {"jobs": entries, "owners": owners, "sources": list(sources)}
 
 
@@ -556,7 +601,9 @@ def _merge_employee(root, job):
             (versions / ver).rename(versions / renamed)
     for ver in job["incoming"]:
         src = root / "personas" / job["pid"] / "versions" / ver
-        shutil.copytree(src, versions / ver, dirs_exist_ok=True)
+        dst = versions / ver
+        preserve_model = shutil.ignore_patterns("model.yaml") if (dst / "model.yaml").exists() else None
+        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=preserve_model)
     for f in job["flat"]:
         target = versions / job["flat_ver"] / f
         target.parent.mkdir(exist_ok=True)
@@ -565,15 +612,21 @@ def _merge_employee(root, job):
     names = sorted((v.name for v in versions.iterdir() if v.is_dir() and _NAME.fullmatch(v.name)), key=_version_sort_key)
     if not names:
         names = ["v0"]
-        default = GENERAL_PERSONA if config(root)["preset"] == "general" else DEFAULT_PERSONA
-        atomic(versions / "v0/persona.md", default)
+        if not job.get("root_defaults"):
+            default = GENERAL_PERSONA if config(root)["preset"] == "general" else DEFAULT_PERSONA
+            atomic(versions / "v0/persona.md", default)
+    if job.get("root_defaults"):
+        for key, value in _default_texts(root).items():
+            path = versions / "v0" / (key + ".md")
+            if not path.exists():
+                atomic(path, value)
     latest = max(job["incoming"] or names, key=_version_sort_key)
     active = raw.get("persona_version") or raw.get("active_version")
     active = active if active in names else latest
     model = _model(raw.get("model"))
     for ver in names:
         path = versions / ver / "model.yaml"
-        if not path.exists() or ver in job["incoming"]:
+        if not path.exists():
             _write_yaml(path, model)
         for f in ("persona.md", "playbook.md"):
             if not (path.parent / f).exists():
@@ -593,7 +646,7 @@ def _history_edits(db, owners):
             if pid not in primary:
                 continue
             aid = primary[pid]
-            if table == "annotations" and len(owners[pid]) > 1 and row["agent_id"]:
+            if table == "annotations" and len(owners[pid]) > 1 and row["agent_id"] in owners[pid]:
                 aid = row["agent_id"]
             if aid != pid:
                 edits.append((table, "persona_id", row["id"], pid, aid))
@@ -606,58 +659,77 @@ def _history_edits(db, owners):
     return edits
 
 
-def _merge_history(store, journal, plan):
+def _merge_history(store, owners):
     with store._lock:
         db = store._db
-        if "edits" not in plan:
-            plan["edits"] = _history_edits(db, plan["owners"])
-            atomic(journal, json.dumps(plan))
-        if not plan["edits"]:
+        if db.execute("SELECT 1 FROM schema_migrations WHERE name='persona_merge_v1'").fetchone():
             return
-        if store.path != ":memory:":
-            path = Path(store.path)
-            backup = path.with_name(path.name + ".pre-persona-merge.bak")
-            if not backup.exists():
-                with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-                    snapshot = Path(tmp) / "snapshot.db"
-                    dest = sqlite3.connect(snapshot)
-                    try:
-                        db.backup(dest)
-                    finally:
-                        dest.close()
-                    snapshot.replace(backup)
-        # Fixed row ids and old values allow replay even for mappings A -> B -> C.
+        store.backup_persona_history()
         with db:
-            for table, column, key, old, new in plan["edits"]:
+            db.execute("BEGIN IMMEDIATE")
+            for table, column, key, old, new in _history_edits(db, owners):
                 db.execute(f"UPDATE {table} SET {column}=? WHERE id=? AND {column}=?", (new, key, old))
+            db.execute("INSERT INTO schema_migrations VALUES ('persona_merge_v1', ?)", (time.time(),))
 
 
 def migrate_personas_into_agents(root, store=None):
-    """Merge legacy files. Without a Store, retain the DB mapping for service startup."""
     root = Path(root)
     journal = root / ".migrations/persona-merge.json"
+    aliases = journal.with_name("persona-aliases.json")
     with _lock:
-        if not journal.exists():
-            if not _legacy_plan(root)["jobs"]:
+        if not journal.exists() and not _legacy_plan(root)["jobs"]:
+            if store is None or not aliases.exists():
                 return
-        elif store is None:
-            pending = json.loads(journal.read_text(encoding="utf-8"))
-            if not ("jobs" in pending or "cleanup" in pending):
-                return
-        # CLI publication and service startup can reach the same workspace concurrently.
+            with store._lock:
+                if store._db.execute("SELECT 1 FROM schema_migrations WHERE name='persona_merge_v1'").fetchone():
+                    return
         from .host import ProcessLock
         with ProcessLock(journal.with_suffix(".lock")):
             _finish_merge(root, store, journal)
 
 
+def prepare_release_persona_merge(root, device):
+    """Recognize the runner that actually owns this release, before opening the live DB."""
+    from .update_runner import read
+
+    updates = device / "update"
+    job = read(updates / "job.json", {})
+    if job.get("phase") != "switching":
+        return None
+    recovery = read(updates / ("recovery-" + job["id"] + ".json"), {})
+    if not recovery.get("mutating"):
+        return None
+    started = recovery.get("update_started_at")
+    migrations = root / ".migrations"
+    if (migrations / "persona-merge.json").exists() or _legacy_plan(root)["jobs"]:
+        if started is None:
+            raise RuntimeError("当前升级器无法回滚人格迁移，请先升级独立 runner")
+        migrate_personas_into_agents(root)
+    snapshot = read(migrations / "pre-persona-merge/meta.json")
+    if snapshot and started is not None and snapshot["created_at"] >= started:
+        return started
+    return None
+
+
 def _finish_merge(root, store, journal):
+    aliases = journal.with_name("persona-aliases.json")
     if journal.exists():
         plan = json.loads(journal.read_text(encoding="utf-8"))
     else:
         plan = _legacy_plan(root)
         if not plan["jobs"]:
+            if store is not None and aliases.exists():
+                _merge_history(store, json.loads(aliases.read_text())["owners"])
             return
         atomic(journal, json.dumps(plan))
+    snapshot = journal.with_name("pre-persona-merge")
+    if "jobs" in plan and not snapshot.exists():
+        with _new_package(snapshot) as stage:
+            stage.mkdir()
+            for name in ("agents", "personas"):
+                if (root / name).is_dir():
+                    shutil.copytree(root / name, stage / name, symlinks=True)
+            atomic(stage / "meta.json", json.dumps({"created_at": time.time()}))
     if "jobs" in plan:
         for job in plan["jobs"]:
             _merge_employee(root, job)
@@ -680,8 +752,9 @@ def _finish_merge(root, store, journal):
         if legacy.is_dir() and not any(legacy.iterdir()):
             legacy.rmdir()
         atomic(journal, json.dumps(plan))
-    if all(aids == [pid] for pid, aids in plan["owners"].items()):
-        journal.unlink()
-    elif store is not None:
-        _merge_history(store, journal, plan)
-        journal.unlink()
+    owners = json.loads(aliases.read_text())["owners"] if aliases.exists() else {}
+    owners.update(plan["owners"])
+    atomic(aliases, json.dumps({"owners": owners}))
+    if store is not None:
+        _merge_history(store, owners)
+    journal.unlink()

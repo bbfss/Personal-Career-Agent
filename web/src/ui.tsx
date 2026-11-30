@@ -56,27 +56,28 @@ export { channelLabel, clock, dayLabel, errText, fmtSize, relTime } from "./core
 // ---------------------------------------------------------------- 未保存离开提示
 // 编辑页登记未保存的草稿；应用内跳转（含浏览器前进后退）和切换范围先确认，关闭或刷新页面走浏览器提示。
 
-const leaveGuards = new Set<{ discard(): void }>();
-let pendingLeave: { action: () => void; onCancel?: () => void } | null = null;
+type LeaveGuard = { discard(): void; versionOnly: boolean };
+const leaveGuards = new Set<LeaveGuard>();
+let pendingLeave: { action: () => void; onCancel?: () => void; versionOnly: boolean } | null = null;
 const leaveSubs = new Set<() => void>();
-function setPendingLeave(next: { action: () => void; onCancel?: () => void } | null) {
+function setPendingLeave(next: { action: () => void; onCancel?: () => void; versionOnly: boolean } | null) {
   pendingLeave = next;
   leaveSubs.forEach((f) => f());
 }
-export const hasUnsaved = () => leaveGuards.size > 0;
+export const hasUnsaved = (versionOnly = false) => [...leaveGuards].some(g => !versionOnly || g.versionOnly);
 /** 没有未保存内容时立即执行，否则等用户确认放弃 */
-export function guardLeave(action: () => void, onCancel?: () => void) {
-  if (hasUnsaved()) setPendingLeave({ action, onCancel });
+export function guardLeave(action: () => void, onCancel?: () => void, versionOnly = false) {
+  if (hasUnsaved(versionOnly)) setPendingLeave({ action, onCancel, versionOnly });
   else action();
 }
 /** dirty 期间登记；用户确认放弃时调用 discard，调用方须清掉草稿。返回的函数用于保存成功后、跳转前立即解除 */
-export function useLeaveGuard(dirty: boolean, discard: () => void): () => void {
+export function useLeaveGuard(dirty: boolean, discard: () => void, versionOnly = false): () => void {
   const latest = useRef(discard);
-  const active = useRef<{ discard(): void }>();
+  const active = useRef<LeaveGuard>();
   latest.current = discard;
   useEffect(() => {
     if (!dirty) return;
-    const guard = { discard: () => latest.current() };
+    const guard = { versionOnly, discard: () => latest.current() };
     active.current = guard;
     const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
     leaveGuards.add(guard);
@@ -85,7 +86,7 @@ export function useLeaveGuard(dirty: boolean, discard: () => void): () => void {
       leaveGuards.delete(guard);
       window.removeEventListener("beforeunload", warn);
     };
-  }, [dirty]);
+  }, [dirty, versionOnly]);
   return () => { if (active.current) leaveGuards.delete(active.current); };
 }
 export function LeaveDialog() {
@@ -100,8 +101,8 @@ export function LeaveDialog() {
   };
   const leave = () => {
     const action = pending?.action;
-    const guards = [...leaveGuards];
-    leaveGuards.clear();
+    const guards = [...leaveGuards].filter(g => !pending?.versionOnly || g.versionOnly);
+    guards.forEach(g => leaveGuards.delete(g));
     setPendingLeave(null);
     guards.forEach((g) => g.discard());
     action?.();

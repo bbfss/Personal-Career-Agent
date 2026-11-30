@@ -103,6 +103,8 @@ function detailOf(data: unknown, fallback: string): string {
 
 function apiError(status: number, body: unknown, fallback: string): ApiError {
   const { code, data } = (body && typeof body === "object" ? body : {}) as { code?: unknown; data?: unknown };
+  const detail = (body as { detail?: { code?: string; message?: string } } | null)?.detail;
+  if (detail?.code === "REVISION_CONFLICT") return new ApiError(status, detail.message ?? fallback, detail.code, detail);
   return new ApiError(
     status, detailOf(body, fallback),
     typeof code === "string" ? code : undefined,
@@ -113,6 +115,8 @@ export const errCode = (e: unknown) => (e instanceof ApiError ? e.code : undefin
 /** 写操作已发出但连接中断：结果未知，调用方须重新读取后由用户决定，不得自动重试 */
 export const isUnconfirmed = (e: unknown): boolean => e instanceof UnconfirmedMutation;
 
+export const newRequestId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
 /** 幂等编号：同一份内容沿用同一编号，内容变化后换新。randomUUID 在局域网 http 页面不可用，改用 getRandomValues */
 export function requestIds() {
   let key = "", id = "";
@@ -120,7 +124,7 @@ export function requestIds() {
     const next = JSON.stringify(payload);
     if (next !== key || !id) {
       key = next;
-      id = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      id = newRequestId();
     }
     return id;
   };

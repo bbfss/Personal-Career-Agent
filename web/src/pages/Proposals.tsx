@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, ListChecks } from "lucide-react";
 import {
-  type Agent, type ApiClient, resolvePersonaAgent, useDeviceAgents, ApiError, useClient, useDeviceConn, useDeviceKey,
+  type Agent, type ApiClient, resolveHistoryAgent, useDeviceAgents, ApiError, useClient, useDeviceConn, useDeviceKey,
   type ConflictChoice, type ProposalCategory, type Proposal, type ProposalEvidenceRecord, type ProposalStatus, type ProposalRun, type ProposalRunDetail, type ProposalRunItem, type ProposalRunStatus, type ProposalTarget,
 } from "../core";
 import { cx, errText, href, relTime, Select, Spinner, toast } from "../ui";
@@ -509,7 +509,7 @@ function EvidenceToggle({ p, lazy }: { p: Proposal; lazy?: boolean }) {
           <q className="whitespace-pre-wrap break-words">{showText(q.quote)}</q>
           <span className="ml-2 inline-flex flex-wrap items-center gap-1 align-middle">
             {q.contact_id && <span className="font-mono text-2xs text-faint" title="客户">{q.contact_id}</span>}
-            {q.persona_id && <span className="pill pill-gray">{resolvePersonaAgent(agents ?? [], q.persona_id)?.name ?? q.persona_id}</span>}
+            {q.persona_id && <span className="pill pill-gray">{resolveHistoryAgent(agents ?? [], q.persona_id)?.name ?? q.persona_id}</span>}
             {q.at && <span className="text-2xs text-faint">{relTime(q.at)}</span>}
           </span>
         </li>)}
@@ -721,7 +721,7 @@ function CompanyCard({ p, reload, onUpdate, onTextChanged: onApplied }: { p: Pro
       {hasFlag(p, "single_source") && <span className="pill pill-gray" title="仅一位客户的对话证据">单一来源</span>}
       {hasFlag(p, "historical") && <span className="pill pill-gray" title="证据均早于 60 天">历史</span>}
       {!!p.payload?.previously_rejected && <span className="pill pill-warn" title="之前被拒绝或撤回过，又有新客户出现同样的情况">曾被拒绝</span>}
-      {(p.source_persona_ids ?? []).map((id) => <span key={id} className="pill pill-gray" title="来源员工">{resolvePersonaAgent(agents ?? [], id)?.name ?? id}</span>)}
+      {(p.source_persona_ids ?? []).map((id) => <span key={id} className="pill pill-gray" title="来源员工">{resolveHistoryAgent(agents ?? [], id)?.name ?? id}</span>)}
       {(skillId || p.target_ref) && <span className="min-w-0 truncate font-mono text-2xs text-faint" title={skillId || p.target_ref || undefined}>{skillId || p.target_ref}</span>}
       <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(p.created_at)}</span>
     </div>

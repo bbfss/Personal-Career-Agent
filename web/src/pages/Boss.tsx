@@ -7,7 +7,7 @@ import {
   Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles,
 } from "lucide-react";
 import {
-  activeVersion, agentPath, resolvePersonaAgent, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  activeVersion, agentPath, resolveHistoryAgent, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
   type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type DevicePlatform, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
@@ -656,7 +656,7 @@ function AlertCard({ a, onAck, multi }: { a: ScopedAlert; onAck: (a: ScopedAlert
   const conn = useConn(a.device);
   const [busy, setBusy] = useState(false);
   const kind = alertKind(a);
-  const agent = resolvePersonaAgent(conn?.agents.agents ?? [], a.persona_id, a.persona_version);
+  const agent = resolveHistoryAgent(conn?.agents.agents ?? [], a.persona_id, a.persona_version);
   const dest = alertDest(a, agent);
   const ack = () => {
     if (!conn) return;

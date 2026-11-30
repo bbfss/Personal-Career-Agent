@@ -1,0 +1,105 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { beforeEach, afterEach, it, expect, vi } from "vitest";
+import { ApiError } from "../api";
+import { UnconfirmedMutation } from "../tunnel/mux";
+import { hasUnsaved } from "../../ui";
+import Agents from "../../pages/Agents";
+
+const client = {
+  agent: vi.fn(), createAgent: vi.fn(), createAgentVersion: vi.fn(), patchAgent: vi.fn(), saveAgentVersion: vi.fn(),
+  models: async () => [], embeddings: async () => [],
+};
+const conn = { client, canOperate: true, enabled: true, identityKey: "device", scopes: ["operate"], status: { phase: "online" },
+  media: { param: () => "" }, events: { onEvent: vi.fn(), onReconnect: vi.fn(), emit: vi.fn() } };
+const refresh = vi.fn();
+vi.mock("../index", async importOriginal => ({
+  ...await importOriginal<typeof import("../index")>(),
+  supports: () => true, useDeviceKey: () => "local", useDeviceConn: () => conn, useConnections: () => [conn],
+  useClient: () => client, useConvStore: () => "local", useWriteTarget: () => ({ device: "local", canWrite: true, conn }),
+  useDeviceAgents: () => ({ agents: [], refresh }),
+}));
+vi.mock("../../management", async importOriginal => ({
+  ...await importOriginal<typeof import("../../management")>(),
+  usePlugins: () => ({ data: [] }), useSkills: () => ({ data: [] }), useChannels: () => ({ data: [] }),
+}));
+
+const base = { id: "one", name: "One", avatar: "", description: "", enabled: true, default: false,
+  persona_id: "one", version: "v0", active_version: "v0", versions: ["v0", "v1"], version_revision: "start",
+  settings_revision: "settings", channels: [], tools: [], skills: [], model: {}, persona: "original", playbook: "base" };
+let root: Root;
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  document.body.replaceChildren();
+  root = createRoot(document.body.appendChild(document.createElement("main")));
+  client.agent.mockReset().mockResolvedValue(base);
+});
+afterEach(async () => { await act(async () => root.unmount()); vi.unstubAllGlobals(); vi.clearAllMocks(); });
+const render = async (routeId: string) => act(async () => root.render(<Agents routeId={routeId} onSavedRoute={() => {}} />));
+const button = (label: string) => [...document.querySelectorAll("button")].find(b => b.textContent === label)!;
+const click = async (label: string) => act(async () => button(label).click());
+async function edit(selector: string, value: string) {
+  const field = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!;
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, value);
+  await act(async () => { field.dispatchEvent(new Event("input", { bubbles: true })); });
+}
+
+it.each([false, true])("reloads a rejected save, rebases local fields and resolves overlap=%s", async overlap => {
+  await render("one");
+  await edit('[aria-label="人设"]', "mine");
+  const latest = { ...base, version_revision: "latest", playbook: "remote", persona: overlap ? "theirs" : base.persona };
+  client.agent.mockResolvedValue(latest);
+  client.saveAgentVersion.mockRejectedValueOnce(new ApiError(409, "changed", "REVISION_CONFLICT")).mockResolvedValue(latest);
+  await click("保存");
+  expect(client.saveAgentVersion).toHaveBeenCalledWith("one", "v0", { persona: "mine", expected_revision: "start" });
+  expect(client.agent).toHaveBeenCalledTimes(2);
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="接待规则"]')!.value).toBe("remote");
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="人设"]')!.value).toBe("mine");
+  if (overlap) {
+    expect(button("保存").disabled).toBe(true);
+    await click("保留我的");
+  }
+  await click("保存");
+  expect(client.saveAgentVersion).toHaveBeenLastCalledWith("one", "v0", { persona: "mine", expected_revision: "latest" });
+});
+
+it.each(["new", "one"])("reuses the creation key on a retry and renews it after an edit (%s)", async route => {
+  const create = route === "new" ? client.createAgent : client.createAgentVersion;
+  create.mockRejectedValue(new UnconfirmedMutation());
+  await render(route);
+  if (route === "new") await edit("#agent-new input", "Name");
+  else await click("新建版本");
+  const submit = route === "new" ? "创建员工" : "创建版本";
+  await click(submit); await click(submit);
+  if (route === "new") await edit("#agent-new input", "Other");
+  else await act(async () => document.querySelector<HTMLInputElement>('[role="dialog"] input')!.click());
+  await click(route === "new" ? submit : "创建并设为线上");
+  const ids = create.mock.calls.map(args => args[args.length - 1].client_request_id);
+  expect(ids[0]).toBeTruthy();
+  expect(ids).toHaveLength(3);
+  expect(ids[1]).toBe(ids[0]); expect(ids[2]).not.toBe(ids[0]);
+});
+
+it("retains settings drafts across versions and still guards leaving the employee", async () => {
+  await render("one/setup");
+  await edit('input[name="name"]', "draft");
+  expect(hasUnsaved(true)).toBe(false);
+  expect(hasUnsaved()).toBe(true);
+  client.agent.mockResolvedValue({ ...base, version: "v1" });
+  await render("one@v1/setup");
+  expect(document.querySelector<HTMLInputElement>('[name="name"]')!.value).toBe("draft");
+});
+
+it("keeps the local settings draft and uses the refreshed settings revision on retry", async () => {
+  await render("one/setup");
+  await edit('input[name="name"]', "local name");
+  const latest = { ...base, settings_revision: "latest", avatar: "remote avatar" };
+  client.agent.mockResolvedValue(latest);
+  client.patchAgent.mockRejectedValueOnce(new ApiError(409, "changed", "REVISION_CONFLICT")).mockResolvedValue(latest);
+  await click("保存");
+  expect(client.patchAgent).toHaveBeenCalledWith("one", { name: "local name", expected_settings_revision: "settings" });
+  expect(document.querySelector<HTMLInputElement>('[name="avatar"]')!.value).toBe("remote avatar");
+  await click("保存");
+  expect(client.patchAgent).toHaveBeenLastCalledWith("one", { name: "local name", expected_settings_revision: "latest" });
+});

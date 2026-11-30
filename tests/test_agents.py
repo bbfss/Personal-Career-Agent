@@ -15,10 +15,11 @@ from core.embeddings import Embeddings
 from core.server import create_app
 from core.agent_registry import DEFAULT_PERSONA, Staff, migrate_personas_into_agents
 from core.store import Store
+from core.workspace import Workspace
 from core.tools import ToolContext
 
 ROOT = Path(__file__).resolve().parent.parent
-AGENT_KEYS = {"id", "name", "avatar", "enabled", "description", "default", "persona_id", "persona_version", "persona_name", "model",
+AGENT_KEYS = {"legacy_persona_ids", "id", "name", "avatar", "enabled", "description", "default", "persona_id", "persona_version", "persona_name", "model",
               "tools", "skills", "channels", "conversations", "active_version", "versions"}
 MODEL_KEYS = {"id", "label", "base_url", "model", "supports_lora", "loras", "key_configured", "key_source"}
 
@@ -60,7 +61,7 @@ def test_agents_crud_and_single_default(client):
     assert set(agents[0]["model"]) == {"provider", "model", "lora", "temperature", "embedding"}
 
     one = client.get("/api/agents/laozhan").json()
-    assert set(one) == AGENT_KEYS | {"persona", "playbook", "active_model", "version"} and "老站长" in one["persona"]
+    assert set(one) == AGENT_KEYS | {"version_revision", "settings_revision", "persona", "playbook", "active_model", "version"} and "老站长" in one["persona"]
     assert one["tools"] == ["search_wiki", "search_chat_history", "handoff_human"]
     assert client.get("/api/agents/nope").status_code == 404
 
@@ -669,7 +670,9 @@ def test_agent_version_packages_and_legacy_routes(client, monkeypatch):
     result = client.post(base + "/versions", json={"from_version": "v1", "activate": True}).json()
     assert result["version"] == result["active_version"] == "v2" and result["model"] == v1["model"]
     assert client.get("/api/personas/laozhan?version=v1").json()["persona"] == "新版人设"
-    assert client.delete(f"/api/personas/{copied['id']}").json()["ok"]
+    assert client.delete(f"/api/personas/{copied['id']}").status_code == 409
+    assert client.get(f"/api/agents/{copied['id']}").status_code == 200
+    assert client.delete(f"/api/agents/{copied['id']}").json()["ok"]
     assert not (staff.dir / copied["id"]).exists()
     with pytest.raises(FileExistsError):
         staff.publish_version("laozhan", version="v1", persona_md="overwrite")
@@ -702,7 +705,7 @@ def test_persona_merge_preserves_packages_and_history(tmp_path, defer_db):
         store.create_proposal({"persona_id": pid, "persona_version": "v1", "category": "feedback",
                                "target": "playbook_rule", "title": "t", "rationale": "r", "signature": pid,
                                "run_id": run["id"], "source_persona_ids": ["shared", "old", "collision"]})
-    for pid, aid in (("same", "same"), ("shared", "b"), ("shared", None), ("old", "new")):
+    for pid, aid in (("same", "same"), ("shared", "b"), ("shared", None), ("shared", "former"), ("old", "new")):
         store.upsert_annotation({"contact_id": pid, "turn_key": str(aid), "message_ids": [], "sample": {},
                                  "sample_sha": "s", "agent_id": aid, "persona_id": pid, "source": "message"})
 
@@ -730,7 +733,7 @@ def test_persona_merge_preserves_packages_and_history(tmp_path, defer_db):
     for table in ("import_batches", "proposal_runs", "proposals", "observations"):
         ids = [r[0] for r in store._db.execute(f"SELECT persona_id FROM {table}")]
         assert sorted(ids) == ["a", "collision-2", "new", "same"]
-    assert [r[0] for r in store._db.execute("SELECT persona_id FROM annotations ORDER BY id")] == ["same", "b", "a", "new"]
+    assert [r[0] for r in store._db.execute("SELECT persona_id FROM annotations ORDER BY id")] == ["same", "b", "a", "a", "new"]
     assert all(json.loads(r[0]) == ["a", "new", "collision-2"] for r in store._db.execute("SELECT source_persona_ids FROM proposals"))
     before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*") if p.is_file()}
     migrate_personas_into_agents(root, store)
@@ -842,3 +845,93 @@ def test_blank_create_delete_no_revive_and_active_version_proposing(client, monk
     assert client.delete(f"/api/agents/{aid}").status_code == 200
     migrate_personas_into_agents(client.state.ws.root, client.state.store)
     assert client.get(f"/api/agents/{aid}").status_code == 404
+
+
+def test_orphans_keep_root_defaults_and_existing_models(tmp_path):
+    orphan = tmp_path / "personas/orphan/versions/v0"
+    orphan.mkdir(parents=True)
+    (orphan / "model.yaml").write_text("model: custom\n")
+    (tmp_path / "persona.md").write_text("root persona")
+    (tmp_path / "playbook.md").write_text("root rules")
+    staff = Staff(tmp_path)
+    default = staff.default(full=True)
+    assert (default["persona"], default["playbook"]) == ("root persona", "root rules")
+    assert staff.version_model("orphan", "v0")["model"] == "custom"
+    snap = tmp_path / ".migrations/pre-persona-merge"
+    assert (snap / "personas/orphan/versions/v0/model.yaml").read_text() == "model: custom\n"
+    assert not (snap / "agents").exists()
+    # Resume a journal after its version was copied and customized.
+    from core.agent_registry import _merge_employee
+    shutil.copytree(snap / "personas", tmp_path / "personas")
+    staff.save_version("orphan", "v0", {"model": {"model": "customized"}})
+    _merge_employee(tmp_path, dict(aid="orphan", pid="orphan", raw={}, incoming=["v0"], renames={}, flat=[]))
+    assert staff.version_model("orphan", "v0")["model"] == "customized"
+
+
+def test_persona_history_migrates_each_database(tmp_path):
+    root = tmp_path / "workspace"
+    d = root / "agents/employee"
+    d.mkdir(parents=True)
+    (d / "agent.yaml").write_text("persona_id: old\n")
+    workspace = Workspace(root)
+    for name in ("test.db", "console.db"):
+        store = Store(tmp_path / name)
+        store.create_import_batch("history", "old", "", staff_name="", file_names=[])
+        workspace.staff_registry(store)
+        assert store.list_import_batches("employee")
+        assert store._db.execute("SELECT name FROM schema_migrations").fetchone()[0] == "persona_merge_v1"
+        with sqlite3.connect(tmp_path / (name + ".pre-persona-merge.bak")) as backup:
+            assert backup.execute("SELECT persona_id FROM import_batches").fetchone()[0] == "old"
+
+
+def test_legacy_alias_routes_precede_employee_ids(tmp_path, monkeypatch):
+    for aid, pid in (("alpha", "collision"), ("collision", "shared"), ("beta", "shared")):
+        d = tmp_path / "workspace/agents" / aid
+        d.mkdir(parents=True)
+        (d / "agent.yaml").write_text(f"persona_id: {pid}\nname: Name-{aid}\n")
+    c = make_client(tmp_path, monkeypatch, workspace=False)
+    try:
+        old = "/api/personas/collision"
+        assert c.get(old).json()["id"] == "alpha"
+        assert c.get("/api/agents/alpha").json()["legacy_persona_ids"] == ["collision"]
+        assert c.patch(old, json={"name": "updated"}).json()["id"] == "alpha"
+        assert c.put(old + "/versions/v0", json={"playbook": "rule"}).json()["id"] == "alpha"
+        assert c.post(old + "/versions", json={}).json()["id"] == "alpha"
+        c.state.store.create_import_batch("batch", "alpha", "", staff_name="", file_names=[])
+        assert c.get(old + "/imports").json()[0]["persona_id"] == "alpha"
+        shared = c.get("/api/personas/shared").json()
+        assert shared["id"] == "beta" and {a["id"] for a in shared["users"]} == {"beta", "collision"}
+        for method, suffix in (("patch", ""), ("put", "/versions/v0"), ("post", "/versions"),
+                               ("post", "/imports"), ("post", "/propose")):
+            r = c.request(method, "/api/personas/shared" + suffix, json={})
+            assert r.status_code == 409 and "Name-beta" in r.text and "Name-collision" in r.text
+    finally:
+        c.__exit__(None, None, None)
+
+
+def test_agent_revision_compare_and_swap(client):
+    base = "/api/agents/laozhan"
+    before = client.get(base).json()
+    for method, path, field, token, expected in (
+        ("put", base + "/versions/v0", "persona", "version_revision", "expected_revision"),
+        ("patch", base, "name", "settings_revision", "expected_settings_revision"),
+    ):
+        winner = client.request(method, path, json={field: "first", expected: before[token]}).json()
+        assert len(winner[token]) == 16 and winner[token] != before[token]
+        loser = client.request(method, path, json={field: "second", expected: before[token]})
+        assert loser.status_code == 409
+        detail = loser.json()["detail"]
+        assert (detail["code"], detail["revision"]) == ("REVISION_CONFLICT", winner[token])
+        assert client.get(base).json()[field] == "first"
+
+
+def test_create_replay_preserves_rollback(client):
+    body = {"name": "one", "client_request_id": "request"}
+    first = client.post("/api/agents", json=body).json()
+    assert client.post("/api/agents", json=body).json()["id"] == first["id"]
+    base = "/api/agents/" + first["id"]
+    version = {"client_request_id": "request", "activate": True}
+    assert client.post(base + "/versions", json=version).json()["active_version"] == "v1"
+    client.patch(base, json={"active_version": "v0"}).raise_for_status()
+    replay = client.post(base + "/versions", json=version).json()
+    assert (replay["version"], replay["active_version"], replay["versions"]) == ("v1", "v0", ["v0", "v1"])

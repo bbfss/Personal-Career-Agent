@@ -62,3 +62,13 @@ it("accepts only the displayed eligible live-version proposals, oldest first", (
     { ...p, id: 3, sensitive: true }, { ...p, id: 4, flags: ["single_source"] }, { ...p, id: 5, status: "rejected" as const }];
   expect(bulkReviewItems(rows, "live").map(p => p.id)).toEqual([1, 6]);
 });
+
+it("exposes structured revision conflicts to editors", async () => {
+  const transport = { openEventStream: () => null, fetch: async () => reply({
+    detail: { code: "REVISION_CONFLICT", message: "版本已更改", revision: "new" },
+  }, 409) };
+  const c = createApiClient({ device: "local", base: () => "", transport: () => transport });
+  await expect(c.saveAgentVersion("a", "v0", { expected_revision: "old", persona: "mine" })).rejects.toMatchObject({
+    status: 409, code: "REVISION_CONFLICT", detail: "版本已更改", data: { revision: "new" },
+  });
+});

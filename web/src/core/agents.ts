@@ -6,6 +6,14 @@ export const activeModel = (a: Agent) => a.active_model ?? a.model;
 export const modelSummary = (m: AgentModel) => [m.model || m.provider || "系统默认", m.lora].filter(Boolean).join(" · ");
 
 export function resolvePersonaAgent<T extends AgentSummary>(agents: readonly T[], pid: string, version?: string) {
+  const aliases = agents.filter(a => a.legacy_persona_ids?.includes(pid));
+  if (aliases.length) return aliases.length === 1 ? aliases[0] : undefined;
+  return resolveHistoryAgent(agents, pid, version);
+}
+
+// History rows from a migrated DB already hold employee IDs, including IDs that
+// happen to match a different employee's old alias.
+export function resolveHistoryAgent<T extends AgentSummary>(agents: readonly T[], pid: string, version?: string) {
   const matches = agents.filter(a => a.persona_id === pid);
   const matchingVersion = matches.filter(a => activeVersion(a) === version);
   const candidates = matchingVersion.length ? matchingVersion : matches;

@@ -553,6 +553,7 @@ export interface AgentSettings {
 }
 
 export interface AgentSummary extends AgentSettings {
+  legacy_persona_ids?: string[];
   active_version?: string;
   versions?: string[];
   id: string;
@@ -561,6 +562,8 @@ export interface AgentSummary extends AgentSettings {
 }
 
 export interface Agent extends AgentSummary {
+  version_revision?: string;
+  settings_revision?: string;
   version?: string;
   active_model?: AgentModel;
   persona: string;
@@ -568,11 +571,12 @@ export interface Agent extends AgentSummary {
 }
 
 export type AgentSetup = Omit<AgentSettings, "persona_id" | "persona_version" | "model">;
-export type AgentPatch = Partial<AgentSetup> & { active_version?: string };
+export type AgentPatch = Partial<AgentSetup> & { active_version?: string; expected_settings_revision?: string };
 export type VersionDraft = Pick<Agent, "model" | "persona" | "playbook">;
-export type AgentVersionPut = Partial<Omit<VersionDraft, "model">> & { model?: AgentModel | null };
-export type AgentVersionCreate = AgentVersionPut & { from_version: string; activate?: boolean };
-export type AgentCreate = Partial<AgentSetup> & AgentVersionPut & { name: string; id?: string; copy_from?: string; copy_from_version?: string };
+export type AgentVersionSave = Partial<Omit<VersionDraft, "model">> & { model?: AgentModel | null; expected_revision?: string };
+export type AgentVersionPut = AgentVersionSave;
+export type AgentVersionCreate = AgentVersionPut & { client_request_id?: string; from_version: string; activate?: boolean };
+export type AgentCreate = Partial<AgentSetup> & AgentVersionPut & { client_request_id?: string; name: string; id?: string; copy_from?: string; copy_from_version?: string };
 
 export interface ModelLora { name: string; label: string; base?: string }
 

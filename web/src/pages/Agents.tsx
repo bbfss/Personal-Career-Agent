@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, CopyPlus, Plus } from "lucide-react";
 import {
   activeModel, activeVersion, agentPath, agentVersions, ApiError, changedFields, isUnconfirmed, majorChanges, modelSummary,
-  parseAgentRoute, rebaseFields, rebaseVersion, resolvePersonaAgent, routeWriteScope, sameValue, setupKeys, supports,
+  parseAgentRoute, rebaseFields, rebaseVersion, resolvePersonaAgent, newRequestId, routeWriteScope, sameValue, setupKeys, supports,
   useClient, useConnections, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, useMergedConvs, useScopedAgents,
   useWriteTarget, visibleVersions, type Agent, type AgentModel, type AgentTab, type EmbeddingService,
   type ModelKind, type ModelService, type ModelTest, type Plugin, type SkillSummary, type VersionDraft,
@@ -38,6 +38,11 @@ function PersonaRedirect({ pid, version }: { pid: string; version?: string }) {
   if (!online && conn?.status.phase !== "connecting") return <Empty title="设备未连接" />;
   if (error) return <p role="alert">{error} <button className="btn-outline" onClick={refresh}>重试</button></p>;
   if (!agents || !online || agent) return <Spinner />;
+  const choices = agents.filter(a => a.legacy_persona_ids?.includes(pid));
+  if (choices.length > 1) return <section className="page-content"><h1>该人格已拆分，请选择 AI 员工</h1>
+    <ul>{choices.map(a => <li key={a.id}><a className="data-row" href={href("agents", agentPath(a.id, {
+      version: version && agentVersions(a).includes(version) ? version : undefined,
+    }), device)}>{a.name}（{a.id}）</a></li>)}</ul></section>;
   return <Empty title="未找到对应的 AI 员工"><a className="btn-outline" href={href("agents", undefined, device)}>返回 AI 员工</a></Empty>;
 }
 
@@ -94,6 +99,8 @@ function NewAgent() {
   const [name, setName] = useState(""), [from, setFrom] = useState(""), [version, setVersion] = useState("");
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
   const release = useLeaveGuard(!!(name || from), () => { setName(""); setFrom(""); });
+  const clientRequestId = useRef<string | null>(null);
+  useEffect(() => { clientRequestId.current = null; }, [name, from, version, target?.device]);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   if (!target) return <NoWriteTarget conns={conns} label="员工" outdated={c => supports(c, "agent_versions_v1") === false}
@@ -105,9 +112,10 @@ function NewAgent() {
     const { conn, device } = target;
     setBusy(true); setError("");
     try {
-      const a = await conn.client.createAgent({ name: name.trim(), channels: [], default: false, enabled: true,
+      const a = await conn.client.createAgent({ client_request_id: clientRequestId.current ??= newRequestId(), name: name.trim(), channels: [], default: false, enabled: true,
         ...(source ? { copy_from: source.id, copy_from_version: version } : { persona: "", playbook: "" }) });
       if (!alive.current) return;
+      clientRequestId.current = null;
       release(); void refresh(); go("agents", a.id, device);
     } catch (e) {
       if (isUnconfirmed(e)) await refresh();
@@ -169,6 +177,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
   const [modelError, setModelError] = useState("");
   const [testing, setTesting] = useState(false), [result, setResult] = useState<ModelTest>();
   const testRequest = useRef(0);
+  const clientRequestId = useRef<string | null>(null);
   const pinned = useRef(version), routeVersion = useRef(version), pid = useRef<string | null>(null);
   const requests = useRef(0), lifetime = useRef(0);
   const refreshTimer = useRef<ReturnType<typeof setTimeout>>();
@@ -191,6 +200,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
       pid.current = a.persona_id;
       setDeleted(false); setError("");
       setVersionState(prev => mergeDraft(prev, a, true)); setSettings(prev => mergeDraft(prev, a, false));
+      return a;
     } catch (e) {
       if (!valid()) return;
       if (e instanceof ApiError && e.status === 404) setDeleted(true);
@@ -203,6 +213,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
   }, [load]);
   useEffect(() => {
     if (routeVersion.current !== version) {
+      clientRequestId.current = null;
       pinned.current = version; routeVersion.current = version; setVersionState(null); setBusy(false); setDialog(null); setMutationError("");
     }
     void load();
@@ -225,7 +236,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
   useEffect(() => { loadModels(); return conn?.events.onReconnect(loadModels); }, [conn, loadModels, version]);
   const versionFields = versionState && changedFields(versionState.base, versionState.draft, versionKeys), settingsFields = settings && changedFields(settings.base, settings.draft, setupKeys);
   const versionDirty = !!versionFields && Object.keys(versionFields).length > 0, settingsDirty = !!settingsFields && Object.keys(settingsFields).length > 0;
-  const releaseVersion = useLeaveGuard(versionDirty, () => setVersionState(prev => prev && clean(prev.base)));
+  const releaseVersion = useLeaveGuard(versionDirty, () => setVersionState(prev => prev && clean(prev.base)), true);
   const releaseSettings = useLeaveGuard(settingsDirty, () => setSettings(prev => prev && clean(prev.base)));
   useEffect(() => { ++testRequest.current; setTesting(false); setResult(undefined); }, [versionState?.draft.model.provider, versionState?.draft.model.model, versionState?.draft.model.lora, versionState?.draft.model.temperature, versionState?.draft.model.embedding, version]);
   if (capable == null || routeVersion.current !== version || !versionState || !settings) return <div className="page-content">{deleted ? <p role="alert">该员工已删除</p> : error ? <p role="alert">{error} <button className="btn-outline" onClick={load}>重试</button></p> : <Spinner />}</div>;
@@ -240,7 +251,10 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
   const versionLocked = locked || !capable || invalid || !!versionState.conflicts.length;
   const provider = models?.find(m => draft.model.provider ? m.id === draft.model.provider : m.usable ?? (m.enabled !== false && !!m.model && !!m.base_url));
   const selectedLora = draft.model.lora || "", activeEmbedding = embeddings?.find(e => e.active);
-  const updateVersion = (patch: Partial<VersionDraft>) => setVersionState(prev => prev && { ...prev, draft: { ...prev.draft, ...patch } });
+  const updateVersion = (patch: Partial<VersionDraft>) => {
+    clientRequestId.current = null;
+    setVersionState(prev => prev && { ...prev, draft: { ...prev.draft, ...patch } });
+  };
   const updateModel = (patch: Partial<AgentModel>) => updateVersion({ model: { ...draft.model, ...patch } });
   const test = async () => {
     if (!provider) return;
@@ -266,11 +280,12 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         releaseVersion(); releaseSettings(); conn?.events.emit({ type: "agent", agent_id: id, deleted: true });
         go("agents", undefined, device); return;
       }
-      const next = action === "setup" ? await client.patchAgent(id, { ...settingsFields, ...(settingsFields?.name !== undefined && { name: settingsFields.name.trim() }) })
-        : action === "put" ? await client.saveAgentVersion(id, viewing, versionFields ?? {})
+      const next = action === "setup" ? await client.patchAgent(id, { expected_settings_revision: saved.settings_revision, ...settingsFields, ...(settingsFields?.name !== undefined && { name: settingsFields.name.trim() }) })
+        : action === "put" ? await client.saveAgentVersion(id, viewing, { ...versionFields, expected_revision: data.version_revision })
         : action === "activate" ? await client.patchAgent(id, { active_version: viewing })
-        : await client.createAgentVersion(id, { from_version: viewing, ...versionFields, activate });
+        : await client.createAgentVersion(id, { client_request_id: clientRequestId.current ??= newRequestId(), from_version: viewing, ...versionFields, activate });
       if (!valid()) return;
+      clientRequestId.current = null;
       ++requests.current;
       if (action === "setup") {
         setSettings(clean(next)); toast("设置已保存", "ok");
@@ -282,14 +297,19 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
           pinned.current = ver; routeVersion.current = nextVersion;
           onSavedRoute(agentPath(id, { version: nextVersion }));
         }
-        toast(action === "create" ? activate ? `${ver} 已创建并设为线上` : `已创建 ${ver}`
+        toast(action === "create" ? ver === activeVersion(next) ? `${ver} 已创建并设为线上` : `已创建 ${ver}`
           : action === "activate" ? `${ver} 已上线` : viewing === active && saved.enabled ? `已保存，${ver} 立即生效` : `${ver} 已保存`, "ok");
       }
       setDialog(null);
       conn?.events.emit({ type: "agent", agent_id: id });
     } catch (e) {
       if (!valid()) return;
-      if (isUnconfirmed(e)) {
+      if (e instanceof ApiError && e.status === 409 && e.code === "REVISION_CONFLICT") {
+        setDialog(null);
+        const latest = await load();
+        if (valid() && latest && !mergeDraft(action === "setup" ? settings : versionState, latest, action === "put").conflicts.length)
+          toast("已合并新内容，请核对后再次保存");
+      } else if (isUnconfirmed(e)) {
         await load();
         if (valid()) setMutationError(action === "setup" ? "结果待确认，请核对设置" : "结果待确认，请核对版本");
       }
@@ -301,7 +321,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
     if (!versionDirty || versionLocked) return;
     if (viewing === active && majorChanges(data, draft).length) open("major"); else void save("put");
   };
-  const closeDialog = () => { if (!busy) { setDialog(null); setMutationError(""); } };
+  const closeDialog = () => { if (!busy) { clientRequestId.current = null; setDialog(null); setMutationError(""); } };
   const changedNames = [...modelDifferences(data.model, draft.model).map(k => modelLabels[k]),
     ...(draft.persona !== data.persona ? ["人设"] : []), ...(draft.playbook !== data.playbook ? ["接待规则"] : [])];
   const versionHref = (ver: string) => href("agents", agentPath(id, { version: ver === active ? undefined : ver }), device);
@@ -406,7 +426,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
       update={(key, value) => setSettings(prev => prev && { ...prev, draft: { ...prev.draft, [key]: value } })} remove={() => open("delete")} />}
     </div>
     <SaveVersionDialog open={dialog === "create" || dialog === "major"} major={dialog === "major"} viewing={viewing}
-      changes={changedNames} activate={activate} setActivate={setActivate} busy={busy} disabled={versionLocked} error={mutationError}
+      changes={changedNames} activate={activate} setActivate={value => { clientRequestId.current = null; setActivate(value); }} busy={busy} disabled={versionLocked} error={mutationError}
       onCancel={closeDialog} onCreate={() => save("create")} onOverwrite={() => save("put")} />
     <Modal open={dialog === "delete" || dialog === "activate"} onClose={closeDialog}
       title={dialog === "delete" ? `删除「${saved.name}」？` : older ? `回滚到 ${viewing}？` : `将 ${viewing} 设为线上？`}>
@@ -444,7 +464,7 @@ function SaveVersionDialog({ open, major, viewing, changes, activate, setActivat
   </Modal>;
 }
 
-function Learning({ agent, onTextChanged }: { agent: Agent; onTextChanged: () => void }) {
+export function Learning({ agent, onTextChanged }: { agent: Agent; onTextChanged: () => void }) {
   const learningAgent = useMemo(() => ({ id: agent.id, persona_id: agent.persona_id }), [agent.id, agent.persona_id]);
   return <div className="page-content settings-form">
     {agent.persona_id ? <><ProposalSections agent={agent} activeVersion={activeVersion(agent)} onTextChanged={onTextChanged} />

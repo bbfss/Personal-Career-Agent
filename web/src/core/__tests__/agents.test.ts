@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activeModel, activeVersion, agentVersions, majorChanges, modelSummary, rebaseVersion, resolvePersonaAgent, visibleVersions, type Agent, type VersionDraft } from "../index";
+import { activeModel, activeVersion, agentVersions, majorChanges, modelSummary, rebaseVersion, resolveHistoryAgent, resolvePersonaAgent, visibleVersions, type Agent, type VersionDraft } from "../index";
 
 const model = { provider: "local", model: "chat", lora: null, temperature: 0.5, embedding: null };
 const base: VersionDraft = { model, persona: "人设", playbook: "规则" };
@@ -54,4 +54,12 @@ describe("agent versions", () => {
     expect(modelSummary({ ...model, model: null, lora: "adapter" })).toBe("local · adapter");
     expect(modelSummary({ ...model, model: null, provider: null })).toBe("系统默认");
   });
+});
+
+it("prioritizes migrated aliases and requires a choice for a shared alias", () => {
+  const collision = { ...agent, id: "old", persona_id: "old" };
+  const owner = { ...agent, legacy_persona_ids: ["old"] };
+  expect(resolvePersonaAgent([collision, owner], "old")).toBe(owner);
+  expect(resolveHistoryAgent([collision, owner], "old")).toBe(collision);
+  expect(resolvePersonaAgent([collision, owner, { ...owner, id: "b" }], "old")).toBeUndefined();
 });
