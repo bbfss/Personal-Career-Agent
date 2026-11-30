@@ -632,6 +632,8 @@ def _rollback(m, folder, rec, cause):
                 else:
                     if original.exists():
                         shutil.rmtree(original)
+        if git(repo, "rev-parse", "HEAD") != m["from_commit"]:
+            raise RuntimeError("Checkout HEAD does not match from_commit; refusing to start unverified code")
         subprocess.run(["systemctl", "reset-failed", service], capture_output=True, timeout=60, check=False)
         ctl("start")
         health(m, folder, m["from_commit"], require_new_epoch=True)
@@ -655,7 +657,6 @@ def switch(m, folder):
         raise RuntimeError("Update job no longer owns the handoff")
     service = m["service"]
     rec_path = _recovery_path(folder, job["id"])
-    require_sig = bool(m.get("verify_signature"))
     signers = m.get("allowed_signers")
     gnupg = m.get("gpg_homedir")
 
@@ -666,6 +667,9 @@ def switch(m, folder):
     phase = "failed"
     error = None
     try:
+        require_sig = m.get("verify_signature")
+        if not isinstance(require_sig, bool):
+            raise RuntimeError("Invalid update manifest: verify_signature must be a boolean")
         target = m["target_commit"]
         if require_sig and not verify_signature(repo, target, folder, allowed_signers=signers, gpg_homedir=gnupg):
             raise RuntimeError("Checkout changed: UNVERIFIED_SIGNATURE")
