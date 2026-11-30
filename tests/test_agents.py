@@ -287,6 +287,19 @@ def test_model_service_tier_persisted_and_forwarded(client, monkeypatch):
     assert llm.chat([{"role": "user", "content": "hi"}], target=target_default)["content"] == "ok"
     assert "service_tier" not in captured[-1]
 
+    # env_target inherits LLM_SERVICE_TIER, while explicit null on env overrides it.
+    monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:3425/v1")
+    monkeypatch.setenv("LLM_MODEL", "codex/gpt-6.2-sol")
+    monkeypatch.setenv("LLM_SERVICE_TIER", "priority")
+    assert llm.chat([{"role": "user", "content": "hi"}])["content"] == "ok"
+    assert captured[-1]["service_tier"] == "priority"
+    assert client.state.models.target("env").service_tier == "priority"
+    cleared_env = client.patch("/api/models/env", json={"service_tier": None}).json()
+    assert cleared_env["service_tier"] is None
+    assert client.state.models.target("env").service_tier is None
+    assert llm.chat([{"role": "user", "content": "hi"}], target=client.state.models.target("env"))["content"] == "ok"
+    assert "service_tier" not in captured[-1]
+
 
 def test_models_never_leak_key(client, tmp_path, monkeypatch):
     models = client.get("/api/models").json()

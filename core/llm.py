@@ -124,7 +124,7 @@ class Models:
             if m["id"] == ENV_ID:
                 m["base_url"] = m["base_url"] or os.environ.get("LLM_BASE_URL", "")
                 m["model"] = m["model"] or os.environ.get("LLM_MODEL", "")
-                if not raw.get("service_tier") and os.environ.get("LLM_SERVICE_TIER"):
+                if "service_tier" not in raw and os.environ.get("LLM_SERVICE_TIER"):
                     m["service_tier"] = os.environ["LLM_SERVICE_TIER"].strip() or None
                 m["api_key_env"] = m["api_key_env"] or "LLM_API_KEY"
                 if not raw.get("kind"):
@@ -173,7 +173,13 @@ class Models:
     # ---- 写 ----
     def _save(self, items: list[dict[str, Any]]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        body = yaml.safe_dump({"models": [_normalize(m) for m in items]}, allow_unicode=True, sort_keys=False)
+        dumped = []
+        for m in items:
+            out = _normalize(m)
+            if "service_tier" not in m and out["service_tier"] is None:
+                out.pop("service_tier", None)
+            dumped.append(out)
+        body = yaml.safe_dump({"models": dumped}, allow_unicode=True, sort_keys=False)
         tmp = self.path.with_suffix(".yaml.tmp")
         tmp.write_text(_HEADER + body, encoding="utf-8")
         tmp.replace(self.path)
