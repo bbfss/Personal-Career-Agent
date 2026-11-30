@@ -90,6 +90,7 @@ def test_api_coverage_and_direct_peer(app):
         info = remote.get("/api/env/info").json()
         assert set(info) == {"device_id", "name", "public_key", "version", "capabilities", "epoch", "platform",
                              "access", "lan_pairing", "workspace_name"}
+        assert "boss_feed_v1" in info["capabilities"]
         assert info["name"] == "测试设备" and info["epoch"] == app.state.pca.store.epoch
         assert local.get("/api/health").status_code == 200
         assert TestClient(app, client=("::1", 1234)).get("/api/health").status_code == 200
@@ -207,7 +208,8 @@ def test_narrowing_sessions_and_read_only_messages(clients):
     assert session["scopes"] == ["read"]
     assert pair(remote, code).status_code == 401
     assert pair(remote, pairing(local, "operate"), ["read"]).json()["scopes"] == ["read"]
-    for path in ("/api/auth/pairings", "/api/inbound"):
+    assert remote.get("/api/boss/feed", headers=auth).status_code == 200
+    for path in ("/api/auth/pairings", "/api/inbound", "/api/boss/acks"):
         assert remote.post(path, headers=auth).status_code == 403
     assert remote.get("/api/plugins/oauth/callback", headers=auth).status_code == 403
     # Webhook 不走 Bearer：无凭据的外部平台回调能到达渠道驱动（此处账号不存在）

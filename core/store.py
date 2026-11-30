@@ -25,6 +25,15 @@ class RevisionConflictError(RuntimeError):
     """乐观锁版本号冲突。"""
 
 
+_NEEDS_FOLLOWUP = """(c.status='human'
+    OR EXISTS (SELECT 1 FROM handoffs h WHERE h.contact_id=c.contact_id AND h.status='open')
+    OR EXISTS (SELECT 1 FROM ai_drafts d WHERE d.contact_id=c.contact_id
+               AND d.status='open' AND d.consumed_at IS NULL))"""
+
+_FEED_GROUP = """CASE target WHEN 'wiki_fact' THEN 'knowledge' WHEN 'skill_sop' THEN 'skill'
+                    ELSE 'style' END AS kind,
+                 CASE WHEN target NOT IN ('wiki_fact','skill_sop') THEN persona_id END AS group_pid"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS idempotency_keys (
@@ -77,6 +86,11 @@ CREATE TABLE IF NOT EXISTS handoffs (
   created_at  REAL NOT NULL,
   resolved_at REAL
 );
+CREATE INDEX IF NOT EXISTS idx_handoffs_open_contact ON handoffs(contact_id) WHERE status='open';
+CREATE TABLE IF NOT EXISTS boss_customer_outcomes (
+  contact_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, handled_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_customer_outcomes_handled ON boss_customer_outcomes(handled_at DESC);
 CREATE TABLE IF NOT EXISTS annotations (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id      TEXT NOT NULL,
@@ -188,6 +202,9 @@ CREATE TABLE IF NOT EXISTS proposals (
 CREATE INDEX IF NOT EXISTS idx_proposals_persona ON proposals(persona_id, category, status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_proposals_run ON proposals(run_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_proposals_sig ON proposals(persona_id, signature);
+CREATE INDEX IF NOT EXISTS idx_proposals_feed_open ON proposals(status, boss_notified, target, persona_id);
+CREATE INDEX IF NOT EXISTS idx_proposals_feed_decision
+  ON proposals(boss_notified, COALESCE(reverted_at, decided_at)) WHERE status!='open';
 CREATE INDEX IF NOT EXISTS idx_proposals_boss ON proposals(boss_notified, boss_ack_at, status);
 CREATE TABLE IF NOT EXISTS channel_identities (
   account_id       TEXT NOT NULL,
@@ -680,6 +697,7 @@ class Store:
             self._db.execute("DELETE FROM handoffs WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM messages WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL", (contact_id,))
+            self._db.execute("DELETE FROM boss_customer_outcomes WHERE contact_id=?", (contact_id,))
             self._db.execute("DELETE FROM conversations WHERE contact_id=?", (contact_id,))
 
     # ---- 多渠道身份映射（同一骑手跨渠道/多账号共享会话）与入站幂等去重 ----
@@ -885,6 +903,7 @@ class Store:
                 "DELETE FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL",
                 (source_contact_id,),
             )
+            self._db.execute("DELETE FROM boss_customer_outcomes WHERE contact_id=?", (source_contact_id,))
             self._db.execute("DELETE FROM conversations WHERE contact_id=?", (source_contact_id,))
             if src_conv:
                 self._db.execute(
@@ -1006,16 +1025,32 @@ class Store:
         model = {key: meta[key] for key in ("agent_id", "provider", "model", "lora") if meta.get(key)}
         return first[0] if first else None, model or None
 
-    def set_status(self, contact_id: str, status: str, *, close_handoffs: bool = False) -> None:
+    def _record_customer_outcome(self, contact_id: str, outcome: str, now: float) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO boss_customer_outcomes(contact_id, outcome, handled_at) VALUES (?,?,?)",
+            (contact_id, outcome, now),
+        )
+
+    def set_status(self, contact_id: str, status: str, *, close_handoffs: bool = False,
+                   clear_drafts: bool = False) -> None:
         self.ensure_conversation(contact_id)
         with self._lock:
-            self._db.execute("UPDATE conversations SET status=? WHERE contact_id=?", (status, contact_id))
-            closed = self._close_handoffs(contact_id) if close_handoffs else 0
-            self._db.commit()
+            with self._db:
+                if status in ("bot", "draft", "resolved"):
+                    outcome = "resolved" if status == "resolved" else "ai"
+                    self._db.execute(f"""
+                        INSERT OR REPLACE INTO boss_customer_outcomes(contact_id, outcome, handled_at)
+                        SELECT contact_id, ?, ? FROM conversations c WHERE contact_id=? AND {_NEEDS_FOLLOWUP}
+                    """, (outcome, time.time(), contact_id))
+                self._db.execute("UPDATE conversations SET status=? WHERE contact_id=?", (status, contact_id))
+                closed = self._close_handoffs(contact_id) if close_handoffs else 0
+                cleared = self._supersede_open_drafts(contact_id) if clear_drafts else []
             self._invalidate_turn(contact_id)
             self.publish({"type": "conversation", "contact_id": contact_id, "status": status})
             if closed:
                 self.publish({"type": "handoff", "contact_id": contact_id, "resolved": True})
+            for draft_id in cleared:
+                self.publish({"type": "draft", "contact_id": contact_id, "draft": None, "cleared_id": draft_id})
 
     def assign(self, contact_id: str, agent_id: str) -> None:
         """把会话改派给某个 AI 员工。"""
@@ -1550,16 +1585,15 @@ class Store:
 
     def finalize_draft_sent(self, draft_id: str, contact_id: str) -> dict | None:
         now = time.time()
-        with self._lock:
+        with self._lock, self._db:
             cur = self._db.execute(
                 "UPDATE ai_drafts SET status='sent', consumed_at=?, updated_at=? "
                 "WHERE id=? AND contact_id=? AND status='sending'",
                 (now, now, draft_id, contact_id),
             )
             if cur.rowcount != 1:
-                self._db.commit()
                 return None
-            self._db.commit()
+            self._record_customer_outcome(contact_id, "approved", now)
             row = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
         return self._draft_row(row) if row else None
 
@@ -1593,22 +1627,21 @@ class Store:
             updated = self._db.execute("SELECT * FROM ai_drafts WHERE id=?", (draft_id,)).fetchone()
         return self._draft_row(updated) if updated else None
 
-    def supersede_open_drafts(self, contact_id: str) -> list[str]:
+    def _supersede_open_drafts(self, contact_id: str) -> list[str]:
         now = time.time()
-        with self._lock:
-            rows = self._db.execute(
-                "SELECT id FROM ai_drafts WHERE contact_id=? AND consumed_at IS NULL AND status='open'",
-                (contact_id,),
-            ).fetchall()
-            ids = [str(r["id"]) for r in rows]
-            if ids:
-                self._db.execute(
-                    "UPDATE ai_drafts SET status='superseded', consumed_at=?, updated_at=? "
-                    "WHERE contact_id=? AND consumed_at IS NULL AND status='open'",
-                    (now, now, contact_id),
-                )
-                self._db.commit()
-        return ids
+        rows = self._db.execute(
+            "UPDATE ai_drafts SET status='superseded', consumed_at=?, updated_at=? "
+            "WHERE contact_id=? AND consumed_at IS NULL AND status='open' RETURNING id",
+            (now, now, contact_id),
+        )
+        return [r["id"] for r in rows]
+
+    def supersede_open_drafts(self, contact_id: str, *, returned_to_ai: bool = False) -> list[str]:
+        with self._lock, self._db:
+            ids = self._supersede_open_drafts(contact_id)
+            if ids and returned_to_ai:
+                self._record_customer_outcome(contact_id, "ai", time.time())
+            return ids
 
     def consume_draft(self, draft_id: str, contact_id: str, *, status: str = "sent") -> dict | None:
         now = time.time()
@@ -2183,6 +2216,116 @@ class Store:
         with self._lock:
             row = self._db.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
         return self._proposal_row(row) if row else None
+
+    def boss_feed(self, hours: int) -> dict:
+        with self._lock, self._db:
+            self._db.execute("BEGIN")
+            now = time.time()
+            since = now - hours * 3600
+            counts = self._db.execute(f"""
+                WITH pending AS (
+                    SELECT {_FEED_GROUP}, boss_ack_at, sensitive, payload, flags
+                    FROM proposals WHERE status='open'
+                )
+                SELECT kind, group_pid AS persona_id, COUNT(*) AS open, SUM(boss_ack_at IS NULL) AS unacked,
+                       SUM(CASE WHEN sensitive=1 OR json_extract(payload,'$.data_source_issue')=1
+                           OR json_extract(payload,'$.action') IN ('conflict','commitment')
+                           OR EXISTS (SELECT 1 FROM json_each(flags)
+                                      WHERE value IN ('conflict','commitment','data_source_issue'))
+                           THEN 1 ELSE 0 END) AS urgent
+                FROM pending GROUP BY kind, group_pid
+            """).fetchall()
+
+            alerts = self._db.execute("""
+                SELECT id, run_id, persona_id, persona_version, scope, target, target_ref, title,
+                       rationale, sensitive, flags, payload, before_text, after_text, status,
+                       boss_ack_at, source_annotation_ids, created_at,
+                       CASE WHEN status='open' THEN boss_ack_at
+                            ELSE COALESCE(reverted_at, decided_at) END AS handled_at
+                FROM proposals WHERE id IN (
+                    SELECT id FROM proposals WHERE boss_notified=1 AND status='open' AND boss_ack_at IS NULL
+                    UNION ALL
+                    SELECT id FROM proposals WHERE boss_notified=1 AND status='open' AND boss_ack_at>=?
+                    UNION ALL
+                    SELECT id FROM proposals WHERE boss_notified=1 AND status!='open'
+                        AND COALESCE(reverted_at, decided_at)>=?
+                )
+                ORDER BY created_at DESC, id DESC
+            """, (since, since)).fetchall()
+
+            digests = self._db.execute(f"""
+                WITH candidates AS (
+                    SELECT {_FEED_GROUP}, id, title, status, created_at,
+                           CASE WHEN status='open' THEN boss_ack_at
+                                ELSE COALESCE(reverted_at, decided_at) END AS handled
+                    FROM proposals WHERE id IN (
+                        SELECT id FROM proposals WHERE boss_notified=0 AND status='open'
+                        UNION ALL
+                        SELECT id FROM proposals WHERE boss_notified=0 AND status!='open'
+                            AND COALESCE(reverted_at, decided_at)>=?
+                    )
+                ), ranked AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY kind, group_pid, status ORDER BY created_at DESC, id DESC
+                    ) AS position FROM candidates
+                    ORDER BY kind, group_pid, status, created_at DESC, id DESC
+                )
+                SELECT kind, group_pid AS persona_id, SUM(status='open') AS open,
+                       SUM(status='open' AND handled IS NULL) AS unacked,
+                       SUM(status='accepted') AS accepted, SUM(status='rejected') AS rejected,
+                       SUM(status IN ('reverted','stale')) AS other,
+                       json_group_array(title) FILTER (WHERE status='open' AND position<=3) AS titles,
+                       json_group_array(id) FILTER (WHERE status='open') AS open_ids,
+                       MAX(created_at) AS latest_at,
+                       CASE WHEN SUM(status='open' AND handled IS NULL)=0 THEN MAX(handled) END AS handled_at
+                FROM ranked GROUP BY kind, group_pid HAVING unacked>0 OR MAX(handled)>=?
+            """, (since, since)).fetchall()
+            customers = self._db.execute(f"""
+                SELECT o.contact_id, o.outcome, o.handled_at FROM boss_customer_outcomes o
+                JOIN conversations c ON c.contact_id=o.contact_id
+                WHERE o.handled_at>=? AND c.source='live' AND NOT {_NEEDS_FOLLOWUP}
+                ORDER BY o.handled_at DESC LIMIT 100
+            """, (since,)).fetchall()
+
+        alert_rows = [dict(row) for row in alerts]
+        for row in alert_rows:
+            for field in ("payload", "flags", "source_annotation_ids"):
+                row[field] = json.loads(row[field])
+        return {
+            "generated_at": now, "window_start": since,
+            "counts": [dict(row) for row in counts],
+            "alerts": alert_rows,
+            "digests": [{**row, "titles": json.loads(row["titles"]), "open_ids": json.loads(row["open_ids"])}
+                        for row in digests],
+            "customers": [dict(row) for row in customers],
+        }
+
+    def set_boss_acks(self, proposal_ids: list[int], acked: bool) -> dict:
+        ids = list(dict.fromkeys(proposal_ids))
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            rows = {r["id"]: r for r in self._db.execute("""
+                SELECT id, persona_id, status, boss_ack_at FROM proposals
+                WHERE id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(ids),))}
+            updated = []
+            skipped = []
+            for proposal_id in ids:
+                row = rows.get(proposal_id)
+                if row is None or row["status"] != "open":
+                    skipped.append({"id": proposal_id, "reason": "not_found" if row is None else "not_open"})
+                elif (row["boss_ack_at"] is not None) != acked:
+                    updated.append(proposal_id)
+            if updated:
+                self._db.execute("""
+                    UPDATE proposals SET boss_ack_at=CASE WHEN ? THEN COALESCE(boss_ack_at, ?) END
+                    WHERE status='open' AND id IN (SELECT value FROM json_each(?))
+                """, (acked, time.time(), json.dumps(updated)))
+        if updated:
+            first = updated[0]
+            self.publish({"type": "boss_alert", "proposal_id": first, "persona_id": rows[first]["persona_id"],
+                          "proposal_ids": updated, "acked": acked})
+        return {"updated_ids": updated, "skipped": skipped}
 
     def list_boss_alerts(
         self,

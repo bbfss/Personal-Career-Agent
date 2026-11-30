@@ -2552,7 +2552,7 @@ def _apply_wiki_proposal(
 
     def stale(reason: str) -> None:
         if resolution is None:
-            store.update_proposal(prop["id"], status="stale")
+            store.update_proposal(prop["id"], status="stale", decided_at=time.time())
             store.publish({"type": "proposal", "persona_id": prop["persona_id"],
                            "run_id": prop["run_id"], "proposal_id": prop["id"], "status": "stale"})
         raise ProposalConflictError(reason)
@@ -2696,7 +2696,7 @@ def accept_proposal(
             # 每条提议只增/换一条规律，基于接受时的最新 persona.md 应用，同批多条可依次接受；
             # 仅当这条规律已在文件里（人工或其他提议已写入）时判为过期，避免重复写入。
             if habit in cur_bullets:
-                store.update_proposal(proposal_id, status="stale")
+                store.update_proposal(proposal_id, status="stale", decided_at=now)
                 store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
                 raise ProposalConflictError("persona.md 已包含这条说话规律，该提议已过期（stale）")
             if replace_old and replace_old in cur_bullets:
@@ -2828,7 +2828,7 @@ def accept_proposal(
 
             if action == "create":
                 if spath.exists():
-                    store.update_proposal(proposal_id, status="stale")
+                    store.update_proposal(proposal_id, status="stale", decided_at=now)
                     store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
                     raise ProposalConflictError(f"技能 {sid} 已存在，该新建提议已过期（stale）")
                 ws.create_skill(sid, {
@@ -2850,13 +2850,13 @@ def accept_proposal(
                 }
             else:
                 if not spath.is_file():
-                    store.update_proposal(proposal_id, status="stale")
+                    store.update_proposal(proposal_id, status="stale", decided_at=now)
                     store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
                     raise ProposalConflictError(f"技能 {sid} 不存在，该提议已过期（stale）")
                 cur_raw = spath.read_text(encoding="utf-8")
                 cur_sha = _text_sha(cur_raw)
                 if prop.get("base_sha") and cur_sha != prop["base_sha"]:
-                    store.update_proposal(proposal_id, status="stale")
+                    store.update_proposal(proposal_id, status="stale", decided_at=now)
                     store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
                     raise ProposalConflictError(f"技能 {sid} 已被修改，该提议已过期（stale）")
                 mode = str(payload.get("mode") or "snippet")
