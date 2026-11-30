@@ -81,17 +81,20 @@ const itemsOf = (g: Groups, filter: Kind | null) => filter === "settled" ? g.set
 export function bossFeedSource(conn: DeviceConn, changed: () => void) {
   const identity = conn.identityKey;
   let seq = 0, stopped = false;
-  let base: BossFeed | undefined, error = "", truncated = false, alertsTruncated = false, countsReady = false;
+  let base: BossFeed | undefined, baseFetchedAt = 0, error = "", truncated = false, alertsTruncated = false, countsReady = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expiryTimer: ReturnType<typeof setTimeout> | undefined;
   let revision = 0, generation = conn.generation, visit = 0;
   const localAlerts = new Map<number, BossFeed["alerts"][number]>();
   const pending = new Map<string, FeedAck & { writing: boolean }>();
   const valid = (generation: number) => !stopped && conn.identityKey === identity && generation === conn.generation;
-  function scheduleExpiry(feed: BossFeed) {
+  function scheduleExpiry(feed: BossFeed, failed = false) {
     clearTimeout(expiryTimer);
     const wait = nextWindowExpiryMs(feed);
-    if (wait != null) expiryTimer = setTimeout(() => void reload(), wait);
+    if (wait == null) return;
+    const left = wait - (Date.now() - baseFetchedAt);
+    const delay = failed ? Math.max(30_000, left) : Math.max(1000, left);
+    expiryTimer = setTimeout(() => void reload(), Math.min(2_147_483_647, delay));
   }
   async function reload() {
     clearTimeout(timer);
@@ -112,18 +115,20 @@ export function bossFeedSource(conn: DeviceConn, changed: () => void) {
         ready = proposals.status === "fulfilled";
         feed = legacy;
         problem = [alerts,proposals].flatMap(r => r.status === "rejected" ? [errText(r.reason)] : []).join(" · ");
-        for (const a of localAlerts.values()) {
+        for (const [id, a] of localAlerts) {
+          if (a.handled_at != null && a.handled_at < feed.window_start) { localAlerts.delete(id); continue; }
           if (!feed.alerts.some(row => row.proposal_id === a.proposal_id)) feed.alerts.push(a);
         }
       }
       if (!valid(generation) || seq !== ticket) return;
       revision++;
-      base = feed; error = problem; truncated = limited; alertsTruncated = alertsLimited; countsReady = ready;
+      base = feed; baseFetchedAt = Date.now(); error = problem; truncated = limited; alertsTruncated = alertsLimited; countsReady = ready;
       if (!problem) for (const [key,op] of confirmed) if (pending.get(key) === op) pending.delete(key);
       scheduleExpiry(feed);
     } catch (e) {
       if (!valid(generation) || seq !== ticket) return;
       error = errText(e);
+      if (base) scheduleExpiry(base, true);
     }
     changed();
   }
@@ -149,7 +154,8 @@ export function bossFeedSource(conn: DeviceConn, changed: () => void) {
           const chunk = op.ids.slice(i, i + 5000);
           inFlight = chunk;
           const result = await conn.client.setBossAcks(chunk, acked);
-          applied = applied.concat(result.updated_ids);
+          const skipped = new Set(result.skipped.map(s => s.id));
+          applied = applied.concat(chunk.filter(id => !skipped.has(id)));
           inFlight = [];
         }
       } else {
@@ -603,7 +609,8 @@ function PhoneSection({ title, link }: { title: string; link?: { href: string; t
 const PHONE_HOME_MAX = 5;
 
 function PhoneHome({ g, alerts }: { g: Groups; alerts: number }) {
-  const { stage, sources } = useContext(BossCtx);
+  const { stage, sources, partial } = useContext(BossCtx);
+  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
   const stages = useStageCounts(g.all);
   const max = Math.max(1, ...stages.map(([, count]) => count));
   const n = g.need.length;
@@ -620,7 +627,7 @@ function PhoneHome({ g, alerts }: { g: Groups; alerts: number }) {
       <PhoneSection title="助理" />
       <a href={href("home", "assistant")} className={cx(GROUP, "flex min-h-[52px] items-center gap-3 px-4 text-[15px]")}>
         <Sparkles className="h-[18px] w-[18px] shrink-0 text-muted" aria-hidden />
-        <span className="flex-1">{alerts ? "未完成的提醒" : "查看助理"}</span>{alerts > 0 && <span className="font-medium tabular-nums text-warn">{alerts}</span>}
+        <span className="flex-1">{alerts ? "未完成的提醒" : "查看助理"}</span>{alerts > 0 && <span className="font-medium tabular-nums text-warn" aria-label={(alertsLowerBound ? "至少 " : "") + alerts + " 条未完成提醒"}>{alerts > 999 ? "999+" : alertsLowerBound ? alerts + "+" : alerts}</span>}
       </a>
     </>}
     {stages.length > 0 && <>
@@ -727,7 +734,7 @@ function ProposalRows({phone,nav,selected}: {phone?: boolean; nav?: boolean; sel
   const {sources,ready,partial} = useContext(BossCtx);
   const counts = sources.flatMap(s => s.data?.counts ?? []);
   const total = counts.reduce((n,c) => n+c.open,0);
-  const limited = sources.some(s => s.truncated);
+  const limited = sources.some(s => s.truncated || s.alertsTruncated);
   const display = (n: number, truncated = false) => !ready && !partial ? "—" : n > 999 ? "999+" : truncated || partial ? n + "+" : n;
   if (phone && ready && !total) return <FeedErrors />;
   return <>
@@ -754,7 +761,8 @@ type CustomerTask = {key: string; group: "customer"; done: boolean; time: number
 type AssistantTask = ProposalTask | CustomerTask;
 
 function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boolean }) {
-  const {sources,enabled} = useContext(BossCtx);
+  const {sources,enabled,partial} = useContext(BossCtx);
+  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
   const previous = useRef<string[]>([]), seenOpen = useRef(new Set<string>());
   const [expanded,setExpanded] = useState(false);
   const [announcement,announce] = useState("");
@@ -799,7 +807,7 @@ function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boole
     {back ? <PhoneHead title="助理" back={href("home")} /> : <header className="flex h-14 shrink-0 items-center border-b border-line px-6"><h1>助理</h1></header>}
     <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-4 py-6">
       <FeedErrors />
-      <Bubble><Summary g={g} />{alerts > 0 && ` 另有 ${alerts} 条未完成的提醒。`}</Bubble>
+      <Bubble><Summary g={g} />{alerts > 0 && (alertsLowerBound ? ` 另有至少 ${alerts} 条未完成的提醒。` : ` 另有 ${alerts} 条未完成的提醒。`)}</Bubble>
       <ul className="flex flex-col gap-2 pl-10 max-md:pl-0" aria-label="助理任务">
         {visible.map(t => {
           if (t.group !== "customer") return <ProposalTaskRow key={t.key} task={t} announce={announce} />;
