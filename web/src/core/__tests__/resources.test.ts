@@ -36,7 +36,6 @@ const device = (key: string, name: string, extra: Partial<FakeDevice> = {}, modu
     "GET /api/client-schema": () => reply({ revision: "s", fields: [], effective_fields: [] }),
     "GET /api/wiki": () => reply([doc("faq.md", `${key} 的常见问题`)]),
     "GET /api/skills": () => reply([skill(`${key} 的问候`)]),
-    "GET /api/personas": () => reply([{ id: "warm", name: `${key} 的人格`, description: "", versions: ["v0"], users: [] }]),
     ...extra.routes,
   },
 });
@@ -61,7 +60,7 @@ async function bootTwoOffline(vps: Partial<FakeDevice> = {}, modules: string[] =
 }
 
 describe("merged resources", () => {
-  it("keeps same-named documents, skills and personas apart and labels where they come from", async () => {
+  it("keeps same-named documents and skills apart and labels where they come from", async () => {
     device("local", "甲");
     device("b", "乙");
     await h.boot();
@@ -71,8 +70,6 @@ describe("merged resources", () => {
     ]);
     const skills = mergeSources((await mount(SKILLS)).sources(), (l) => l, (s) => s.id);
     expect(skills.map((s) => [s.refKey, s.name])).toEqual([["local:greet", "local 的问候"], ["b:greet", "b 的问候"]]);
-    const personas = mergeSources((await mount({ load: (c) => c.client.personas(), stale: () => false })).sources(), (l) => l, (p) => p.id);
-    expect(personas.map((p) => [p.refKey, p.name])).toEqual([["local:warm", "local 的人格"], ["b:warm", "b 的人格"]]);
 
     // 读写只到条目所属的设备
     h.devices.get("b")!.routes["PUT /api/skills/greet"] = () => reply({ ...skill("新名称"), body: "" });
@@ -349,7 +346,7 @@ describe("landing and banner", () => {
   });
   it("does not lock the scope to an offline device named by a list address", async () => {
     await bootTwoOffline();
-    for (const page of ["wiki", "jobs", "skills", "personas"] as Page[]) {
+    for (const page of ["wiki", "jobs", "skills"] as Page[]) {
       const list = route(`#/d/laptop/${page}`);
       expect(isAggregateList(list)).toBe(true);
       followDevice(list.device, !isAggregateList(list));
@@ -370,7 +367,7 @@ describe("landing and banner", () => {
   it("uses the offline banner only for a page that belongs to that one device", async () => {
     await bootTwoOffline();
     const all = getConnections(), vps = [conn("vps")];
-    for (const page of ["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills", "personas"]) {
+    for (const page of ["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills"]) {
       expect(bannerDevice(route(`#/d/laptop/${page}`), all)).toBeNull();
       // 范围只有在线设备时，地址里残留的离线设备不再触发告警
       expect(bannerDevice(route(`#/d/laptop/${page}`), vps)).not.toBe("laptop");
@@ -507,9 +504,9 @@ describe("lists", () => {
 });
 
 describe("resource pages", () => {
-  const pages = import.meta.glob("../../pages/{Wiki,Jobs,Skills,Personas}.tsx", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+  const pages = import.meta.glob("../../pages/{Wiki,Jobs,Skills}.tsx", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
   it("stay merged across devices and bind details to the owning device", () => {
-    expect(Object.keys(pages)).toHaveLength(4);
+    expect(Object.keys(pages)).toHaveLength(3);
     for (const [path, text] of Object.entries(pages)) {
       expect(text, path).not.toContain("DeviceScopeSelect");
       for (const part of ["useDeviceResources(", "useScopedConns(", "<DeviceContext.Provider value=", "<SourceBadge ", ".refKey}"]) expect(text, path).toContain(part);

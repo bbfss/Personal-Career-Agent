@@ -512,6 +512,8 @@ def test_dpo_export_formats_split_dedupe_filters_and_cli(client, tmp_path):
         json={"edits": [{"message_id": None, "bubbles": ["每月15号发上月工资"], "comment": None}], "comment": ""},
     ).json()
 
+    assert ann_eval["persona_id"] == ann_eval["agent_id"] == "xiaoqi"
+
     # train 骑手两条完全相同 (context, chosen) → sample_sha 相同，导出应去重为 1 条
     for cid, tid in ((train_cid1, "t-tr1"), (train_cid2, "t-tr2")):
         S.store.add_message(cid, "customer", "需要健康证吗")

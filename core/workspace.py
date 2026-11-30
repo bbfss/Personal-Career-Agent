@@ -112,6 +112,18 @@ class Workspace:
     def __init__(self, root: str | Path | None = None):
         self.root = Path(root or os.environ.get("PCA_WORKSPACE", "workspace")).resolve()
         self._lock = threading.RLock()
+        self._staff = None
+        self._staff_store = None
+
+    def staff_registry(self, store):
+        from .agent_registry import Staff
+        if store is None:
+            return Staff(self.root)
+        with self._lock:
+            if self._staff_store is not store:
+                self._staff = Staff(self.root, store)
+                self._staff_store = store
+            return self._staff
 
     @contextmanager
     def transaction(self):

@@ -14,14 +14,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core import agent_loop, proposing
-from core.persona_registry import Personas
+from core.agent_registry import Staff
 from core.server import create_app
 from core.store import Store
 from core.tools import ToolContext
 
 ROOT = Path(__file__).resolve().parents[1]
 PID = "xiaoqi"
-IMPORTS = f"/api/personas/{PID}/imports"
+IMPORTS = f"/api/agents/{PID}/imports"
 CID = "demo-r001"
 GENERIC = "role,text,time\nrider,站点还招人吗,1700000000\nemployee,招的<sep>你住哪一片呀,1700000001\n"
 
@@ -252,11 +252,11 @@ def test_import_isolation_and_scope(client, app):
     assert blocked.status_code == 409
     assert blocked.json()["detail"] == "导入的历史对话为只读，不能写入新消息"
 
-    Personas(S.ws.root).create({"id": "other", "name": "Other"})
-    assert client.get("/api/personas/other/imports").json() == []
-    assert client.get(f"/api/personas/other/imports/{batch['id']}").status_code == 404
-    assert client.delete(f"/api/personas/other/imports/{batch['id']}").status_code == 404
-    assert client.get("/api/personas/missing/imports").status_code == 404
+    Staff(S.ws.root).create({"id": "other", "name": "Other"})
+    assert client.get("/api/agents/other/imports").json() == []
+    assert client.get(f"/api/agents/other/imports/{batch['id']}").status_code == 404
+    assert client.delete(f"/api/agents/other/imports/{batch['id']}").status_code == 404
+    assert client.get("/api/agents/missing/imports").status_code == 404
 
 
 def test_import_proposals_and_delete_preserves_history(client, app):
@@ -282,7 +282,7 @@ def test_import_proposals_and_delete_preserves_history(client, app):
     assert prop["category"] == "example"
     assert prop["payload"]["example"]["messages"][-1]["content"] == "招的<sep>你住哪一片呀"
     assert client.post(f"/api/proposals/{prop['id']}/accept").status_code == 200
-    examples = Personas(S.ws.root).read_examples(PID, prop["persona_version"])
+    examples = Staff(S.ws.root).read_examples(PID, prop["persona_version"])
     assert any(row.get("action") == "确认在招后询问大致住址" for row in examples)
     finalized, = client.get(IMPORTS).json()
     assert (finalized["pending_count"], finalized["proposed_count"], finalized["processed_count"],
@@ -428,7 +428,7 @@ def test_auto_single_flight_and_dirty_follow_up(app, monkeypatch, first_trigger)
                 S.auto_proposer.enabled = True
 
                 def manual_run():
-                    manual_response.append(client.post(f"/api/personas/{PID}/propose",
+                    manual_response.append(client.post(f"/api/agents/{PID}/propose",
                                                        json={"sync": first_trigger == "manual-sync"}))
 
                 manual = threading.Thread(target=manual_run, daemon=True)
@@ -526,7 +526,7 @@ def test_manual_proposal_cancels_pending_timer(app, monkeypatch):
     monkeypatch.setattr(proposing, "start_proposal_run", start)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         batch = _upload(client)
-        response = client.post(f"/api/personas/{PID}/propose", json={"sync": True})
+        response = client.post(f"/api/agents/{PID}/propose", json={"sync": True})
         assert response.status_code == 200 and response.json()["trigger"] == "manual"
         assert _detail(client, batch)["pending_count"] == 0
         assert not auto_started.wait(0.3)

@@ -77,6 +77,7 @@ class EmbeddingTarget:
             "provider": self.provider,
             "backend": self.backend,
             "kind": self.kind,
+            "base_url": self.base_url,
             "model": self.model,
             "dimensions": self.dimensions,
         }

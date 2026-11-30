@@ -183,6 +183,7 @@ def import_history(
                     "has_rewrite": False,
                     "dpo_eligible": False,
                     "ineligible_reason": "human_reply",
+                    "agent_id": persona_id,
                     "persona_id": persona_id,
                     "persona_version": persona_version,
                     "sample": {

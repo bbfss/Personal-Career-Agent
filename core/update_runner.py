@@ -608,6 +608,41 @@ def _recovery_path(folder, key):
     return Path(folder) / ("recovery-" + key + ".json")
 
 
+def _restore_persona_merge(m, started):
+    workspace = Path(m.get("workspace") or Path(m["repo"]) / "workspace")
+    migrations = workspace / ".migrations"
+    snapshot = migrations / "pre-persona-merge"
+    meta = read(snapshot / "meta.json")
+    if started is None or not meta or meta["created_at"] < started:
+        return
+    # Service is stopped. Retain the snapshot until all replacements succeed so
+    # recovery can repeat the entire restore after an interrupted switch.
+    with tempfile.TemporaryDirectory(dir=migrations) as tmp:
+        stage = Path(tmp)
+        for name in ("personas", "agents"):
+            if (snapshot / name).is_dir():
+                shutil.copytree(snapshot / name, stage / name, symlinks=True)
+        for name in ("persona-merge.json", "persona-aliases.json"):
+            (migrations / name).unlink(missing_ok=True)
+        for name in ("personas", "agents"):
+            live = workspace / name
+            if live.exists():
+                live.rename(stage / ("old-" + name))
+            if (stage / name).exists():
+                (stage / name).rename(live)
+        if m.get("db") and m["db"] != ":memory:":
+            db = Path(m["db"])
+            backup = db.with_name(db.name + ".pre-persona-merge.bak")
+            if backup.is_file() and backup.stat().st_mtime >= started:
+                with tempfile.TemporaryDirectory(dir=db.parent) as db_tmp:
+                    restored = Path(db_tmp) / "restored.db"
+                    shutil.copy2(backup, restored)
+                    for suffix in ("-wal", "-shm", "-journal"):
+                        Path(str(db) + suffix).unlink(missing_ok=True)
+                    restored.replace(db)
+        snapshot.rename(stage / "restored-snapshot")
+
+
 def _rollback(m, folder, rec, cause):
     repo = Path(m["repo"])
     service = m["service"]
@@ -634,6 +669,8 @@ def _rollback(m, folder, rec, cause):
                         shutil.rmtree(original)
         if git(repo, "rev-parse", "HEAD") != m["from_commit"]:
             raise RuntimeError("Checkout HEAD does not match from_commit; refusing to start unverified code")
+        if mutating:
+            _restore_persona_merge(m, rec.get("update_started_at"))
         subprocess.run(["systemctl", "reset-failed", service], capture_output=True, timeout=60, check=False)
         ctl("start")
         health(m, folder, m["from_commit"], require_new_epoch=True)
@@ -679,6 +716,7 @@ def switch(m, folder):
                            allowed_signers=signers, gpg_homedir=gnupg)
         if head not in (m["disk_commit"], target) or blocked:
             raise RuntimeError("Checkout changed: " + ", ".join(blocked))
+        rec["update_started_at"] = time.time()
         rec["mutating"] = True
         save(rec_path, rec)
         if head != target:

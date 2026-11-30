@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canonicalHash, formatHref, GLOBAL_PAGES, PAGES, parseHash } from "../index";
+import { agentPath, editKey, parseAgentRoute, canonicalHash, formatHref, GLOBAL_PAGES, PAGES, parseHash } from "../index";
 
 const normalize = (key: string) => (key === "host-uuid" ? "local" : key || "local");
 
@@ -59,5 +59,29 @@ describe("canonical routes", () => {
     expect(PAGES).not.toContain("sharing");
     expect(PAGES).toContain("account");
     expect(GLOBAL_PAGES.has("account")).toBe(true);
+  });
+});
+
+describe("agent editor routes", () => {
+  it("round trips version and tab and scopes drafts by device, employee and version", () => {
+    for (const tab of ["prompt", "learn", "setup"] as const) for (const version of [undefined, "v2"]) {
+      const path = agentPath("a1", { version, tab });
+      const route = parseHash(formatHref("agents", path, "peer"));
+      expect(parseAgentRoute(route.id)).toEqual({ id: "a1", version, tab });
+      expect(editKey(route)).toBe(editKey(parseHash(formatHref("agents", agentPath("a1", { version }), "peer"))));
+    }
+    const keys = ["agents/a", "agents/b", "agents/a@v2", "d/x/agents/a"].map(p => editKey(parseHash(p)));
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(editKey(parseHash("wiki/a/b"))).toBe("local/wiki/a/b");
+  });
+  it("rewrites encoded persona aliases once", () => {
+    expect(PAGES).not.toContain("personas");
+    for (const prefix of ["#/", "#/d/x%20y/"]) for (const [old, next] of [
+      ["personas", "agents"], ["personas/new", "agents/new"], ["personas/p%20x%40v2", "agents/p%20x%40v2"],
+    ]) {
+      expect(canonicalHash(prefix + old)).toBe(prefix + next);
+      expect(canonicalHash(prefix + next)).toBeNull();
+    }
+    expect(parseAgentRoute(parseHash("#/personas/p%20x%40v2").id)).toEqual({ id: "p x", version: "v2", tab: "prompt" });
   });
 });

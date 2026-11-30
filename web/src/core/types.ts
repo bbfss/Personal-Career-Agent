@@ -543,7 +543,7 @@ export interface AgentSettings {
   enabled: boolean;
   description: string;
   default: boolean;
-  /** 引用人格库中的人格与固定版本 */
+  /** 兼容旧设备的学习资料编号与线上版本 */
   persona_id: string | null;
   persona_version: string | null;
   model: AgentModel;
@@ -553,38 +553,29 @@ export interface AgentSettings {
 }
 
 export interface AgentSummary extends AgentSettings {
+  active_version?: string;
+  versions?: string[];
   id: string;
   persona_name: string | null;
   conversations: number;
 }
 
-export interface PersonaUser { id: string; name: string; avatar: string; version: string | null }
-
-export interface PersonaSummary {
-  id: string;
-  name: string;
-  description: string;
-  versions: string[];
-  users: PersonaUser[];
-}
-
-export interface Persona extends PersonaSummary {
-  version: string;
-  persona: string;
-  playbook: string;
-}
-
-export type PersonaCreate = { name: string; description?: string; id?: string; from?: { id: string; version?: string }; persona?: string; playbook?: string };
-
 export interface Agent extends AgentSummary {
+  version_revision?: string;
+  settings_revision?: string;
+  version?: string;
+  active_model?: AgentModel;
   persona: string;
   playbook: string;
 }
 
-export type AgentPatch = Partial<Omit<AgentSettings, "model"> & Pick<Agent, "persona" | "playbook">> & {
-  model?: Partial<AgentModel>;
-};
-export type AgentCreate = AgentPatch & { name: string; id?: string; copy_from?: string };
+export type AgentSetup = Omit<AgentSettings, "persona_id" | "persona_version" | "model">;
+export type AgentPatch = Partial<AgentSetup> & { active_version?: string; expected_settings_revision?: string };
+export type VersionDraft = Pick<Agent, "model" | "persona" | "playbook">;
+export type AgentVersionSave = Partial<Omit<VersionDraft, "model">> & { model?: AgentModel | null; expected_revision?: string };
+export type AgentVersionPut = AgentVersionSave;
+export type AgentVersionCreate = AgentVersionPut & { client_request_id?: string; from_version: string; activate?: boolean };
+export type AgentCreate = Partial<AgentSetup> & AgentVersionPut & { client_request_id?: string; name: string; id?: string; copy_from?: string; copy_from_version?: string };
 
 export interface ModelLora { name: string; label: string; base?: string }
 

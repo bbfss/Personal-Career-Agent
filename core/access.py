@@ -559,7 +559,7 @@ def info(request: Request, response: Response):
     caps = (
         ["remote_only", "scoped_sessions", "sse_resume"]
         if remote_only
-        else ["pairing", "scoped_sessions", "sse_ticket", "sse_resume", "workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1", "status_auto_reply_v1"]
+        else ["pairing", "scoped_sessions", "sse_ticket", "sse_resume", "workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1", "status_auto_reply_v1", "agent_versions_v1"]
     )
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
             "platform": detect_platform(),

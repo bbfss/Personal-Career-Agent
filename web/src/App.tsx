@@ -1,8 +1,8 @@
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Drama, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
+  editKey, parseAgentRoute, bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
   isControlOnly, isDeviceUpdating, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, platform, RESOURCE_PAGES, retryDevice, scopeTitle,
   setDesktopRole, setScope, setTab, startAttention, startUpdates,
   useConn, useConnections, useConvStore, useDesktopHostState, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision, workspaceTitle,
@@ -29,7 +29,6 @@ const Models = lazy(() => import("./pages/Models"));
 const Jobs = lazy(() => import("./pages/Jobs"));
 const Wiki = lazy(() => import("./pages/Wiki"));
 const Skills = lazy(() => import("./pages/Skills"));
-const Personas = lazy(() => import("./pages/Personas"));
 const Boss = lazy(() => import("./pages/Boss"));
 const Tools = lazy(() => import("./pages/Tools"));
 const Contacts = lazy(() => import("./pages/Contacts"));
@@ -61,11 +60,15 @@ function useRoute() {
     const on = () => {
       const next = readRoute();
       if (sameRoute(current.current.route, next)) return;
-      if (hasUnsaved()) {
+      if (editKey(current.current.route) === editKey(next)) { setR(next); return; }
+      const previous = current.current.route;
+      const versionOnly = previous.page === "agents" && next.page === "agents" && previous.device === next.device &&
+        !!parseAgentRoute(next.id).id && parseAgentRoute(next.id).id === parseAgentRoute(previous.id).id;
+      if (hasUnsaved(versionOnly)) {
         // 有未保存的修改：先退回原地址，确认放弃后再跳转
         const target = location.hash;
         history.replaceState(null, "", current.current.hash);
-        guardLeave(() => { location.hash = target; });
+        guardLeave(() => { location.hash = target; }, undefined, versionOnly);
         return;
       }
       setR(next);
@@ -94,7 +97,14 @@ function useRoute() {
     }
     setR((prev) => { const next = readRoute(); return sameRoute(prev, next) ? prev : next; });
   }, [hostId]);
-  return r;
+  // 同一编辑器完成创建或上线后原地切换，保留另一标签的设置草稿。
+  const onSavedRoute = (id: string) => {
+    const route = current.current.route;
+    if (route.page !== "agents" || parseAgentRoute(route.id).id !== parseAgentRoute(id).id) return;
+    history.replaceState(null, "", formatHref("agents", id, route.device));
+    setR({ ...route, id });
+  };
+  return { route: r, onSavedRoute };
 }
 
 // ---------------------------------------------------------------- 错误边界
@@ -311,7 +321,9 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
   const convs = useConvStore((s) => s.scoped);
   const tab = useConvStore((s) => s.tab);
   const scope = useConvStore((s) => s.scope);
-  const agents = useScopedAgents();
+  const currentAgentId = route.page === "agents" ? parseAgentRoute(route.id).id : undefined;
+  const isCurrentAgent = (a: { id: string; device: DeviceKey }) => route.device === a.device && a.id === currentAgentId;
+  const agents = useScopedAgents().filter(a => a.enabled || isCurrentAgent(a));
   const multi = useEnabledConns().length > 1 && scope === "all";
   const jobs = useScopeModule("jobs");
   const canCreate = createTargetState(useConnections(), scope, route.device).canCreate;
@@ -394,7 +406,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
           {groups.agents && <div className="space-y-px">
             {agents.map((agent) => (
               <NavLink key={agent.refKey} page="agents" id={agent.id} device={agent.device} label={agent.name} avatar={agent.avatar} status={agent.enabled}
-                count={agent.conversations} active={route.page === "agents" && route.id === agent.id && route.device === agent.device}
+                count={agent.conversations} active={isCurrentAgent(agent)}
                 badge={multi ? <DeviceBadge name={agent.deviceName} platform={agent.devicePlatform} compact /> : undefined} />
             ))}
           </div>}
@@ -405,7 +417,6 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
           <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
           {jobs && <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />}
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
-          <NavLink page="personas" label="人格" icon={Drama} collapsed={collapsed} active={route.page === "personas"} />
         </div>
       </div>
       <div className="shrink-0 space-y-1.5 pt-1.5">
@@ -427,7 +438,6 @@ const MORE_LINKS = [
   { page: "agents", label: "AI 员工", icon: Bot },
   { page: "jobs", label: "岗位", icon: Briefcase },
   { page: "skills", label: "技能", icon: Sparkles },
-  { page: "personas", label: "人格", icon: Drama },
   { page: "settings", label: "设置", icon: SettingsIcon },
 ] as const;
 
@@ -547,7 +557,6 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "知识库", run: () => go("wiki") },
     ...(jobs ? [{ label: "岗位", run: () => go("jobs") }] : []),
     { label: "技能", run: () => go("skills") },
-    { label: "人格", run: () => go("personas") },
     { label: "渠道", run: () => go("channels") },
     { label: "MCP", run: () => go("mcp") },
     { label: "插件", run: () => go("plugins") },
@@ -735,7 +744,7 @@ function CloseConfirmModal() {
 // ---------------------------------------------------------------- 外壳
 
 export default function App() {
-  const route = useRoute();
+  const { route, onSavedRoute } = useRoute();
   useDesktopHostState();
   const [jump, setJump] = useState(false);
   const [newContact, setNewContact] = useState(false);
@@ -744,7 +753,7 @@ export default function App() {
   const openUpdates = useCallback(() => setUpdates(true), []);
   const [collapsed, toggle] = useCollapsed();
   const hostAgents = useDeviceAgents("local").agents;
-  const { agents: scopedAgents, error: scopedAgentError, refresh: scopedAgentRefresh } = useDeviceAgents(route.device);
+  const { agents: scopedAgents } = useDeviceAgents(route.device);
   const routeConn = useConn(route.device);
   const host = getHostConn();
   const hostPending = host.status.phase === "connecting";
@@ -864,9 +873,8 @@ export default function App() {
                   {/* 可编辑的资料页不按范围重建：自动范围随设备上下线变化时，正在编辑的内容不能丢；各条目按设备身份各自重建 */}
                   {route.page === "wiki" && <Wiki routeId={route.id} />}
                   {route.page === "skills" && <Skills routeId={route.id} />}
-                  {route.page === "personas" && <Personas routeId={route.id} />}
                   {route.page === "progress" && <Progress />}
-                  {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} agents={scopedAgents} error={scopedAgentError} refresh={scopedAgentRefresh} />}
+                  {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} onSavedRoute={onSavedRoute} />}
                   {isSettingsPage(route.page) && (
                     <SettingsLayout page={route.page}>
                       {route.page === "workspace" && <WorkspaceSettings key={scopeKey} />}

@@ -9,7 +9,7 @@ import type {
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
-  EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, Persona, PersonaCreate, PersonaSummary, Plugin, Skill, SkillCreate, SkillPatch,
+  EmbeddingCreate, EmbeddingPatch, EmbeddingService, EmbeddingTest, AgentVersionCreate, AgentVersionPut, Plugin, Skill, SkillCreate, SkillPatch,
   SkillSummary, ToolDef, ToolResult, WikiCategoriesPayload, WikiCategoriesPut, WikiDoc, WikiDocCreate, WikiDocUpdate, WikiEntry, WikiHit,
   WorkspaceInfo, WorkspacePatch,
   UpdateApplyRequest, UpdateJob, UpdateSnapshot,
@@ -103,6 +103,8 @@ function detailOf(data: unknown, fallback: string): string {
 
 function apiError(status: number, body: unknown, fallback: string): ApiError {
   const { code, data } = (body && typeof body === "object" ? body : {}) as { code?: unknown; data?: unknown };
+  const detail = (body as { detail?: { code?: string; message?: string } } | null)?.detail;
+  if (detail?.code === "REVISION_CONFLICT") return new ApiError(status, detail.message ?? fallback, detail.code, detail);
   return new ApiError(
     status, detailOf(body, fallback),
     typeof code === "string" ? code : undefined,
@@ -113,6 +115,8 @@ export const errCode = (e: unknown) => (e instanceof ApiError ? e.code : undefin
 /** 写操作已发出但连接中断：结果未知，调用方须重新读取后由用户决定，不得自动重试 */
 export const isUnconfirmed = (e: unknown): boolean => e instanceof UnconfirmedMutation;
 
+export const newRequestId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
 /** 幂等编号：同一份内容沿用同一编号，内容变化后换新。randomUUID 在局域网 http 页面不可用，改用 getRandomValues */
 export function requestIds() {
   let key = "", id = "";
@@ -120,7 +124,7 @@ export function requestIds() {
     const next = JSON.stringify(payload);
     if (next !== key || !id) {
       key = next;
-      id = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      id = newRequestId();
     }
     return id;
   };
@@ -169,13 +173,21 @@ export interface ClientOptions {
   available?(): boolean;
   generation?(): number;
   /** 目标设备声明的能力（env/info.capabilities） */
-  supports?(capability: string): boolean;
+  supports?(capability: string): boolean | null;
   onUnauthorized?(): void;
   onMismatch?(): void;
 }
 
 export function createApiClient(options: ClientOptions) {
   const { device, base } = options;
+  type LearningAgent = Pick<Agent, "id" | "persona_id">;
+  function learningBase(agent: LearningAgent) {
+    const supported = options.supports?.("agent_versions_v1");
+    if (supported == null) throw new ApiError(0, "正在读取设备能力");
+    if (supported) return `/api/agents/${enc(agent.id)}`;
+    if (!agent.persona_id) throw new ApiError(0, "需更新此设备");
+    return `/api/personas/${enc(agent.persona_id)}`;
+  }
   function absUrl(path: string) {
     if (!path.startsWith("/") || path.startsWith("//")) return path;
     if (options.unavailable?.()) return "";
@@ -289,25 +301,21 @@ export function createApiClient(options: ClientOptions) {
     deleteModel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/models/${enc(id)}`),
     testModel: (id: string, body: { model?: string | null; lora?: string | null } = {}) =>
       req<ModelTest>("POST", `/api/models/${enc(id)}/test`, body),
-    personas: () => req<PersonaSummary[]>("GET", "/api/personas"),
-    persona: (id: string, version?: string) => req<Persona>("GET", `/api/personas/${enc(id)}${qs({ version })}`),
-    createPersona: (body: PersonaCreate) => req<Persona>("POST", "/api/personas", body),
-    patchPersona: (id: string, body: { name?: string; description?: string }) => req<Persona>("PATCH", `/api/personas/${enc(id)}`, body),
-    savePersonaVersion: (id: string, version: string, body: { persona?: string; playbook?: string }) =>
-      req<Persona>("PUT", `/api/personas/${enc(id)}/versions/${enc(version)}`, body),
-    newPersonaVersion: (id: string, fromVersion?: string) => req<Persona>("POST", `/api/personas/${enc(id)}/versions`, fromVersion ? { from_version: fromVersion } : {}),
-    deletePersona: (id: string) => req<{ ok: boolean }>("DELETE", `/api/personas/${enc(id)}`),
-    personaImports: (pid: string) => req<ImportBatch[]>("GET", `/api/personas/${enc(pid)}/imports`),
-    personaImportDetail: (pid: string, batchId: string) => req<ImportBatchDetail>("GET", `/api/personas/${enc(pid)}/imports/${enc(batchId)}`),
-    uploadPersonaImports: (pid: string, files: Upload[], opts: { staff_name?: string; label?: string } = {}) => {
+    saveAgentVersion: (id: string, version: string, body: AgentVersionPut) =>
+      req<Agent>("PUT", `/api/agents/${enc(id)}/versions/${enc(version)}`, body),
+    createAgentVersion: (id: string, body: AgentVersionCreate) =>
+      req<Agent>("POST", `/api/agents/${enc(id)}/versions`, body),
+    imports: async (agent: LearningAgent) => req<ImportBatch[]>("GET", `${learningBase(agent)}/imports`),
+    importDetail: async (agent: LearningAgent, batchId: string) => req<ImportBatchDetail>("GET", `${learningBase(agent)}/imports/${enc(batchId)}`),
+    uploadImports: async (agent: LearningAgent, files: Upload[], opts: { staff_name?: string; label?: string } = {}) => {
       const fd = new FormData();
       for (const f of files) fd.append("files", f as Blob);
       if (opts.staff_name?.trim()) fd.append("staff_name", opts.staff_name.trim());
       if (opts.label?.trim()) fd.append("label", opts.label.trim());
-      return req<ImportBatch>("POST", `/api/personas/${enc(pid)}/imports`, fd);
+      return req<ImportBatch>("POST", `${learningBase(agent)}/imports`, fd);
     },
-    deletePersonaImport: (pid: string, batchId: string) =>
-      req<ImportBatchDeleteResult>("DELETE", `/api/personas/${enc(pid)}/imports/${enc(batchId)}`),
+    deleteImport: async (agent: LearningAgent, batchId: string) =>
+      req<ImportBatchDeleteResult>("DELETE", `${learningBase(agent)}/imports/${enc(batchId)}`),
     embeddings: () => req<EmbeddingService[]>("GET", "/api/embeddings"),
     createEmbedding: (body: EmbeddingCreate) => req<EmbeddingService>("POST", "/api/embeddings", body),
     patchEmbedding: (id: string, body: EmbeddingPatch) => req<EmbeddingService>("PATCH", `/api/embeddings/${enc(id)}`, body),
@@ -445,7 +453,7 @@ export function createApiClient(options: ClientOptions) {
       req<ToolResult>("POST", `/api/tools/${enc(name)}`, { arguments: args, contact_id }),
     proposalSettings: () => req<ProposalSettings>("GET", "/api/proposals/settings"),
     putProposalSettings: (body: ProposalSettingsPatch) => req<ProposalSettings>("PUT", "/api/proposals/settings", body),
-    triggerProposals: (pid: string, body: { version?: string; sync?: boolean } = {}) => req<ProposalRun>("POST", `/api/personas/${enc(pid)}/propose`, body),
+    triggerProposals: async (agent: LearningAgent, body: { version?: string; sync?: boolean } = {}) => req<ProposalRun>("POST", `${learningBase(agent)}/propose`, body),
     proposalRuns: (p: { persona_id?: string; limit?: number } = {}) => req<ProposalRun[]>("GET", `/api/proposals/runs${qs(p)}`),
     proposalRun: (id: number) => req<ProposalRunDetail>("GET", `/api/proposals/runs/${id}`),
     proposalProposals: (p: { persona_id?: string; scope?: ProposalScope; target?: ProposalTarget; category?: ProposalCategory; status?: ProposalStatus; run_id?: number; limit?: number } = {}) =>

@@ -1,13 +1,13 @@
 import type { DeviceKey } from "./devices";
 
-export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "workspace", "fields", "settings", "environments", "agents", "models", "embeddings", "proposals", "personas", "progress", "account"] as const;
+export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "workspace", "fields", "settings", "environments", "agents", "models", "embeddings", "proposals", "progress", "account"] as const;
 export type Page = (typeof PAGES)[number];
 /** 与设备无关的页面，地址不带 /d/:device。workspace、fields 属于设备，不能放进来 */
 export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);
 /** 汇总当前范围内各设备数据的页面 */
-export const AGGREGATE_PAGES = new Set<Page>(["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills", "personas"]);
+export const AGGREGATE_PAGES = new Set<Page>(["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills"]);
 /** 资料汇总页：自动范围不因离线设备缓存而挡住在线设备的资料 */
-export const RESOURCE_PAGES = new Set<Page>(["wiki", "jobs", "skills", "personas"]);
+export const RESOURCE_PAGES = new Set<Page>(["wiki", "jobs", "skills"]);
 export interface Route { device: DeviceKey; page: Page; id?: string }
 /** 汇总页的列表（没有打开具体条目）：内容取决于范围，地址里的设备只是最近访问的设备 */
 export const isAggregateList = (route: Pick<Route, "page" | "id">) => AGGREGATE_PAGES.has(route.page) && !route.id;
@@ -20,6 +20,7 @@ const split = (hash: string) => hash.replace(/^#?\/?/, "").split("/");
 
 /** 旧地址 #/boss… 的新写法（不含设备前缀）；不是旧地址时返回 null */
 function aliasOf(parts: string[]): string[] | null {
+  if (parts[0] === "personas") return ["agents", ...parts.slice(1).filter(Boolean)];
   if (parts[0] !== "boss") return null;
   return parts[1] === "board" ? ["contacts"] : ["home", ...parts.slice(1).filter(Boolean)];
 }
@@ -48,5 +49,18 @@ export function parseHash(hash: string, normalizeDevice = defaultDevice): Route 
 export function formatHref(page: Page | string, id?: string, device?: DeviceKey | null, normalizeDevice = defaultDevice): string {
   const key = normalizeDevice(device || "local");
   const prefix = key === "local" || GLOBAL_PAGES.has(page as Page) ? "" : "/d/" + encodeURIComponent(key);
-  return `#${prefix}/${page}${id ? "/" + id.split("/").map(encodeURIComponent).join("/") : ""}`;
+  return `#${prefix}/${page}${id ? "/" + id.split("/").map(part => page === "agents" ? encodeURIComponent(part).replace(/%40/g, "@") : encodeURIComponent(part)).join("/") : ""}`;
+}
+
+export type AgentTab = "prompt" | "learn" | "setup";
+export function parseAgentRoute(raw?: string): { id?: string; version?: string; tab: AgentTab } {
+  const [resource, tab] = (raw || "").split("/");
+  const [id, version] = resource.split("@");
+  return { id: id || undefined, version, tab: tab === "learn" || tab === "setup" ? tab : "prompt" };
+}
+export function agentPath(id: string, { version, tab }: { version?: string; tab?: AgentTab } = {}) {
+  return id + (version ? "@" + version : "") + (tab && tab !== "prompt" ? "/" + tab : "");
+}
+export function editKey(route: Route) {
+  return [route.device, route.page, route.page === "agents" ? route.id?.split("/")[0] : route.id].join("/");
 }

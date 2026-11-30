@@ -378,7 +378,7 @@ class Connection implements DeviceConn {
       device: key, base: () => this.base, token: () => this.token, media: () => this.media.param(),
       expectedDeviceId: () => this.isLocal ? this.expectedId : this.key,
       available: () => !this.retired && (this.verified || (this.isLocal && !this.token && !this.expectedId && this.identityVersion === 0 && this.status.phase === "connecting")),
-      generation: () => this.generation, supports: cap => !!this.info?.capabilities?.includes(cap), onUnauthorized: () => this.fail("unauthorized"), onMismatch: () => this.fail("mismatch"),
+      generation: () => this.generation, supports: cap => this.info ? !!this.info.capabilities?.includes(cap) : null, onUnauthorized: () => this.fail("unauthorized"), onMismatch: () => this.fail("mismatch"),
     });
     const gen = () => this.generation;
     const active = () => this.enabled;

@@ -1219,3 +1219,75 @@ def test_cache_invalidation_intermediate_disk_and_rollback_clear(checkout):
     recovered = updater.Updater(r.repo, r.u.folder.parent, r.u.store, r.u.gate, lambda _: 0)
     recovered.ready()
     assert not r.u.jobfile.exists()
+
+
+@pytest.mark.parametrize("current_update", [True, False])
+def test_rollback_restores_only_this_updates_persona_merge(tmp_path, monkeypatch, current_update):
+    from core.agent_registry import Staff
+    ws = tmp_path / "custom-workspace"
+    directory = ws / "agents/employee"
+    directory.mkdir(parents=True)
+    (directory / "agent.yaml").write_text("persona_id: original\n")
+    version = ws / "personas/original/versions/v0"
+    version.mkdir(parents=True)
+    (version / "model.yaml").write_text("model: original-model\n")
+    db = tmp_path / "custom.db"
+    store = Store(db)
+    store.create_import_batch("history", "original", "", staff_name="", file_names=[])
+    started = time.time()
+    Staff(ws, store)
+    store._db.close()
+    if not current_update:
+        started = time.time() + 1
+    manifest = dict(repo=str(tmp_path), workspace=str(ws), db=str(db), service="svc", from_commit="old")
+    rec = dict(mutating=True, update_started_at=started)
+    monkeypatch.setattr(runner, "git", lambda *args: "old")
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kw: None)
+    def ctl(args):
+        if args[1] == "start":
+            assert (version / "model.yaml").exists() == current_update
+            assert ("persona_id" in (directory / "agent.yaml").read_text()) == current_update
+            assert (ws / ".migrations/persona-aliases.json").exists() != current_update
+            with sqlite3.connect(db) as conn:
+                pid, = conn.execute("SELECT persona_id FROM import_batches").fetchone()
+                assert pid == ("original" if current_update else "employee")
+    monkeypatch.setattr(runner, "run", ctl)
+    monkeypatch.setattr(runner, "health", lambda *args, **kw: None)
+    assert runner._rollback(manifest, tmp_path, rec, "health failed")[0] == "rolled_back"
+    if current_update:
+        store = Store(db)
+        assert Staff(ws, store).version_model("employee", "v0")["model"] == "original-model"
+        assert store.list_import_batches("employee")
+
+
+def test_first_rollout_allows_old_runner_and_supports_new_runner_rollback(tmp_path):
+    from core.agent_registry import Staff, prepare_release_persona_merge
+    # 1) Old runner (missing update_started_at) still upgrades smoothly and creates pre-migration snapshot.
+    old_ws = tmp_path / "old-workspace"
+    old_src = old_ws / "personas/old/versions/v0"
+    old_src.mkdir(parents=True)
+    (old_src / "persona.md").write_text("original")
+    device = tmp_path / "device"
+    updates = device / "update"
+    updates.mkdir(parents=True)
+    runner.save(updates / "job.json", dict(id="update", phase="switching"))
+    rec = updates / "recovery-update.json"
+    runner.save(rec, dict(mutating=True))
+    assert prepare_release_persona_merge(old_ws, device) is None
+    assert (old_ws / "agents/old/versions/v0/persona.md").read_text() == "original"
+    assert (old_ws / ".migrations/pre-persona-merge/personas/old/versions/v0/persona.md").read_text() == "original"
+
+    # 2) New runner (with update_started_at) returns started timestamp so DB backup & rollback engage.
+    ws = tmp_path / "workspace"
+    src = ws / "personas/old/versions/v0"
+    src.mkdir(parents=True)
+    (src / "persona.md").write_text("original")
+    db = tmp_path / "console.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE legacy(value)")
+    started = time.time()
+    runner.save(rec, dict(mutating=True, update_started_at=started))
+    store = Store(db, persona_merge_started_at=prepare_release_persona_merge(ws, device))
+    Staff(ws, store)
+    with sqlite3.connect(str(db) + ".pre-persona-merge.bak") as backup:
+        assert backup.execute("SELECT name FROM sqlite_master ORDER BY name").fetchall() == [("legacy",)]

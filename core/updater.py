@@ -486,6 +486,7 @@ class Updater:
             db_resolved = str(Path(db).resolve()) if db != ":memory:" else db
             manifest_data = dict(**job, repo=str(self.repo), from_epoch=self.store.epoch,
                                  disk_commit=disk_commit, service=name, port=port, python=sys.executable,
+                                 workspace=str(self.workspace or self.repo / "workspace"),
                                  db=db_resolved, verify_signature=require_sig,
                                  allowed_signers=signers_str, gpg_homedir=gnupg_str)
             runner.save(manifest, manifest_data)

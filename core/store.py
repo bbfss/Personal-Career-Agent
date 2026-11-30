@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -25,6 +26,11 @@ class RevisionConflictError(RuntimeError):
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  scope TEXT NOT NULL, request_id TEXT NOT NULL, resource_id TEXT NOT NULL,
+  version TEXT, created_at REAL NOT NULL, PRIMARY KEY(scope, request_id)
+);
 CREATE TABLE IF NOT EXISTS conversations (
   contact_id       TEXT PRIMARY KEY,           -- = workspace/clients/<id>.md 的 id
   channel          TEXT NOT NULL DEFAULT 'web',-- web / feishu / dingtalk / qq / wechat …
@@ -213,7 +219,7 @@ CREATE TABLE IF NOT EXISTS channel_inbound_events (
 
 
 class Store:
-    def __init__(self, path: str | Path | None = None):
+    def __init__(self, path: str | Path | None = None, *, persona_merge_started_at=None):
         self.path = str(path or os.environ.get("PCA_DB", "data/console.db"))
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -234,9 +240,39 @@ class Store:
         # 新会话按渠道分配 AI 员工：channel -> agent_id（由服务器注入；不注入时 agent_id 为 NULL）
         self.assigner: Callable[[str], str | None] | None = None
         with self._lock:
+            self._persona_backup_ready = False
+            if persona_merge_started_at is not None:
+                self.backup_persona_history(persona_merge_started_at)
             self._rename_legacy_proposal_schema()
             self._db.executescript(SCHEMA)
             self._migrate()
+
+    def backup_persona_history(self, update_started_at=None):
+        if self.path == ":memory:" or self._persona_backup_ready:
+            return
+        path = Path(self.path)
+        backup = path.with_name(path.name + ".pre-persona-merge.bak")
+        if update_started_at is None or not backup.exists() or backup.stat().st_mtime < update_started_at:
+            with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                snapshot = Path(tmp) / "snapshot.db"
+                dest = sqlite3.connect(snapshot)
+                try:
+                    self._db.backup(dest)
+                finally:
+                    dest.close()
+                snapshot.chmod(path.stat().st_mode & 0o777)
+                snapshot.replace(backup)
+        self._persona_backup_ready = True
+
+    def created_resource(self, scope, request_id):
+        with self._lock:
+            return self._db.execute("SELECT resource_id, version FROM idempotency_keys WHERE scope=? AND request_id=?",
+                                    (scope, request_id)).fetchone()
+
+    def record_created_resource(self, scope, request_id, resource_id, version=None):
+        with self._lock, self._db:
+            self._db.execute("INSERT OR REPLACE INTO idempotency_keys VALUES (?, ?, ?, ?, ?)",
+                             (scope, request_id, resource_id, version, time.time()))
 
     def _rename_legacy_proposal_schema(self) -> None:
         """旧库里「Dreaming」时期的表名 / 列名改成「提议」命名（数据原样保留）；须在建表脚本之前执行。"""
@@ -1250,7 +1286,7 @@ class Store:
                     (
                         message_ids_json, data["source"], edits_json, comment, tool_feedback_json, has_rewrite,
                         dpo_eligible, ineligible_reason, sample_json, data["sample_sha"],
-                        data.get("agent_id"), data.get("persona_id"), data.get("persona_version"),
+                        data.get("agent_id"), existing["persona_id"] or data.get("persona_id"), data.get("persona_version"),
                         data.get("provider"), data.get("model"), data.get("base_model"),
                         data.get("lora"), data.get("prompt_sha"),
                         proposal_status, proposal_run_id, attribution,

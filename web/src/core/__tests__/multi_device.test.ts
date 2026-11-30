@@ -61,10 +61,10 @@ afterEach(() => {
 });
 
 describe("device routes", () => {
-  it("round trips scoped paths, Unicode, nested wiki paths and persona versions", () => {
+  it("round trips scoped paths, Unicode, nested wiki paths and employee versions and tabs", () => {
     const normalize = (key: string) => key === "host-uuid" ? "local" : key;
     for (const device of ["local", "host-uuid", "remote"]) {
-      for (const [page, id] of [["wiki", "a/b.md"], ["wiki", "中/%2F#?"], ["personas", "p@v2"]] as const) {
+      for (const [page, id] of [["wiki", "a/b.md"], ["wiki", "中/%2F#?"], ["agents", "a1@v2/learn"]] as const) {
         const href = formatHref(page, id, device, normalize);
         expect(parseHash(href, normalize)).toEqual({ page, id, device: normalize(device) });
         expect(href.includes("/d/")).toBe(device === "remote");
