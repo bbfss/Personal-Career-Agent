@@ -171,6 +171,7 @@ def _load_valid_cache(
         cached.get("source_hash") != source_hash
         or cached.get("provider") != meta["provider"]
         or cached.get("backend") != meta["backend"]
+        or cached.get("base_url") != meta["base_url"]
         or cached.get("model") != meta["model"]
         or cached.get("config_dimensions") != meta["dimensions"]
     ):
@@ -219,6 +220,7 @@ def _save_cache(
     payload = {
         "provider": meta["provider"],
         "backend": meta["backend"],
+        "base_url": meta["base_url"],
         "model": meta["model"],
         "dimensions": dims,
         "config_dimensions": meta["dimensions"],
@@ -297,6 +299,7 @@ def retrieve_golden_examples(
         meta: dict[str, Any] = {
             "provider": target.provider or "",
             "backend": target.backend or "",
+            "base_url": target.base_url or "",
             "model": target.model or "",
             "dimensions": target.dimensions,
         }
@@ -310,6 +313,7 @@ def retrieve_golden_examples(
         meta = {
             "provider": str(cm.get("provider") or "custom"),
             "backend": str(cm.get("backend") or "custom"),
+            "base_url": str(cm.get("base_url") or ""),
             "model": str(cm.get("model") or "custom"),
             "dimensions": cm.get("dimensions"),
         }

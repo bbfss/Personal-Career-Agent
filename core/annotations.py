@@ -210,6 +210,13 @@ def _redact_value(redactor: Redactor, value: Any) -> Any:
     return value
 
 
+def _annotation_meta(meta):
+    fields = {k: meta.get(k) for k in _META_KEYS}
+    if fields["agent_id"]:
+        fields["persona_id"] = fields["agent_id"]
+    return fields
+
+
 def _extract_turn_meta(bubbles: list[dict[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {k: None for k in _META_KEYS}
     for b in bubbles:
@@ -705,7 +712,7 @@ def save_annotation(
             "ineligible_reason": ineligible_reason,
             "sample": sample,
             "sample_sha": sha,
-            **turn.meta,
+            **_annotation_meta(turn.meta),
         },
         expected_revision=expected_revision,
     )
@@ -1394,7 +1401,7 @@ def record_draft_edit(
 
     sha = _sample_sha(redacted_context, stored_chosen, redacted_rejected, redacted_comment)
     draft_meta = root.get("meta") or draft.get("meta") or {}
-    meta_fields = {k: draft_meta.get(k) for k in _META_KEYS}
+    meta_fields = _annotation_meta(draft_meta)
 
     edits_payload = (
         [{"message_id": None, "bubbles": sent_texts, "comment": None}]
@@ -1482,7 +1489,7 @@ def record_draft_discard(
         sample["lineage_draft_ids"] = [str(d["id"]) for d in chain]
     sha = _sample_sha(redacted_context, None, redacted_rejected, redacted_comment)
     draft_meta = root.get("meta") or draft.get("meta") or {}
-    meta_fields = {k: draft_meta.get(k) for k in _META_KEYS}
+    meta_fields = _annotation_meta(draft_meta)
     return store.upsert_annotation(
         {
             "contact_id": contact_id,
@@ -1560,7 +1567,7 @@ def record_human_reply(
         "human_written": True,
         "redaction": dict(redactor.counts),
     }
-    meta = {k: (staff_meta or {}).get(k) for k in _META_KEYS}
+    meta = _annotation_meta(staff_meta or {})
     return store.upsert_annotation(
         {
             "contact_id": contact_id,

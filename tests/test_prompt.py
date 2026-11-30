@@ -586,6 +586,12 @@ def test_retrieve_golden_examples_pure_vector_indexing_cache_and_invalidation(tm
         cache_after_switch["dimensions"],
     ) == ("svc-b", "openai", "model-b", 4)
 
+    calls.clear()
+    reg.update("svc-b", {"base_url": "http://another-endpoint/v1"})
+    retrieve_golden_examples(examples_file, "租车押金多少", embeddings=reg, embed_fn=fake_embed_dim4)
+    assert len(calls) == 2 and len(calls[0]) == 3
+    assert json.loads(cache_file.read_text())["base_url"] == "http://another-endpoint/v1"
+
     # 同服务修改 dimensions 配置 → 同样自动重建缓存
     reg.update("svc-b", {"dimensions": 5})
     calls.clear()

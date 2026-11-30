@@ -21,7 +21,7 @@ from core.tools import ToolContext
 
 ROOT = Path(__file__).resolve().parents[1]
 PID = "xiaoqi"
-IMPORTS = f"/api/personas/{PID}/imports"
+IMPORTS = f"/api/agents/{PID}/imports"
 CID = "demo-r001"
 GENERIC = "role,text,time\nrider,站点还招人吗,1700000000\nemployee,招的<sep>你住哪一片呀,1700000001\n"
 
@@ -428,7 +428,7 @@ def test_auto_single_flight_and_dirty_follow_up(app, monkeypatch, first_trigger)
                 S.auto_proposer.enabled = True
 
                 def manual_run():
-                    manual_response.append(client.post(f"/api/personas/{PID}/propose",
+                    manual_response.append(client.post(f"/api/agents/{PID}/propose",
                                                        json={"sync": first_trigger == "manual-sync"}))
 
                 manual = threading.Thread(target=manual_run, daemon=True)

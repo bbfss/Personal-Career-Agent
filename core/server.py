@@ -53,7 +53,6 @@ from .channels_adapter import (
     build_channels,
 )
 from .embeddings import Embeddings
-from .agent_registry import Staff
 from .reply_delivery import deliver_text
 from .store import RevisionConflictError, Store
 from .tools import PluginConflict, PluginRegistry, ToolContext, ToolError, call_tool
@@ -562,6 +561,12 @@ def create_app() -> FastAPI:
     )
     assignment_lock = threading.Lock()
     contact_creation_lock = threading.Lock()
+    model_reference_lock = threading.RLock()
+
+    @contextmanager
+    def model_reference_transaction():
+        with model_reference_lock:
+            yield
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -578,7 +583,7 @@ def create_app() -> FastAPI:
             "inbound_max_wait": _env_float("PCA_INBOUND_MAX_WAIT", DEFAULT_INBOUND_MAX_WAIT),
             "secrets_path": str(llm.secrets_path(db)),
         }
-        S.staff = Staff(S.ws.root)
+        S.staff = S.ws.staff_registry(S.store)
         S.models = llm.Models(S.ws.root, S.config["secrets_path"])
         S.embeddings = Embeddings(S.ws.root, S.config["secrets_path"])
         S.staff.ensure_default()
@@ -899,9 +904,9 @@ def create_app() -> FastAPI:
     def agent_payload(a: dict, load: dict | None = None) -> dict:
         load = S.store.agent_load() if load is None else load
         out = {k: a[k] for k in ("id", "name", "avatar", "enabled", "description", "default", "persona_id",
-                                 "persona_version", "persona_name", "model", "tools", "skills", "channels")}
+                                 "persona_version", "persona_name", "active_version", "versions", "model", "tools", "skills", "channels")}
         out["conversations"] = load.get(a["id"], 0) + (load.get(None, 0) if a["default"] else 0)
-        for k in ("persona", "playbook"):
+        for k in ("persona", "playbook", "version", "active_model"):
             if k in a:
                 out[k] = a[k]
         return out
@@ -1204,8 +1209,8 @@ def create_app() -> FastAPI:
                 owner = S.staff.resolve(S.store.conversation(cid).get("agent_id"))
                 ann = annotations.record_human_reply(
                     S.store, S.ws, cid, sent,
-                    staff_meta={"agent_id": owner.get("id"), "persona_id": owner.get("persona_id"),
-                                "persona_version": owner.get("persona_version")},
+                    staff_meta={"agent_id": owner.get("id"), "persona_id": owner["id"],
+                                "persona_version": owner["active_version"]},
                     config=S.config,
                 )
                 if ann is not None:
@@ -1904,6 +1909,7 @@ def create_app() -> FastAPI:
         return agent_payload(get_agent_or_404(aid, full=True, version=version))
 
     @app.post("/api/agents")
+    @model_reference_transaction()
     def create_agent(body: dict[str, Any] = Body(...)):
         if not str(body.get("name") or "").strip():
             raise HTTPException(422, "员工名称不能为空")
@@ -1916,12 +1922,13 @@ def create_app() -> FastAPI:
             raise HTTPException(409, str(e))
         except ValueError as e:
             raise HTTPException(422, str(e))
-        S.store.publish({"type": "agent", "agent_id": a["id"]})
+        publish_version_change(a["id"])
         return agent_payload(a)
 
     @app.patch("/api/agents/{aid}")
+    @model_reference_transaction()
     def patch_agent(aid: str, body: dict[str, Any] = Body(...)):
-        cur = get_agent_or_404(aid)
+        cur = get_agent_or_404(aid, full=True, version=body.get("active_version") or body.get("persona_version"))
         if isinstance(body.get("model"), dict):
             check_agent_fields({**body, "model": {**cur["model"], **body["model"]}}, cur["tools"], cur["skills"])
         else:
@@ -1932,7 +1939,7 @@ def create_app() -> FastAPI:
             raise HTTPException(404, f"员工不存在：{aid}") from None
         except ValueError as e:
             raise HTTPException(422, str(e))
-        S.store.publish({"type": "agent", "agent_id": aid})
+        publish_version_change(aid)
         return agent_payload(a)
 
     @app.delete("/api/agents/{aid}")
@@ -1949,93 +1956,77 @@ def create_app() -> FastAPI:
             for cid in affected:
                 cancel_debounce(cid)
         S.store.publish({"type": "agent", "agent_id": aid, "deleted": True})
+        S.store.publish({"type": "persona", "persona_id": aid, "deleted": True})
         return {"ok": True, "reassigned_to": heir, "reassigned": n}
 
-    # ---- 人格库 ----
-    def persona_payload(p: dict, users: list[dict] | None = None) -> dict:
-        users = S.staff.users_of(p["id"]) if users is None else users
-        out = {k: p[k] for k in ("id", "name", "description", "versions")}
-        out["users"] = [{"id": a["id"], "name": a["name"], "avatar": a["avatar"], "version": a["persona_version"]} for a in users]
-        for k in ("version", "persona", "playbook"):
-            if k in p:
-                out[k] = p[k]
-        return out
+    def publish_version_change(aid):
+        S.store.publish({"type": "agent", "agent_id": aid})
+        S.store.publish({"type": "persona", "persona_id": aid})
 
-    def get_persona_or_404(pid: str, version: str | None = None) -> dict:
+    @app.put("/api/agents/{aid}/versions/{ver}")
+    @model_reference_transaction()
+    def save_agent_version(aid: str, ver: str, body: dict[str, Any] = Body(...)):
+        get_agent_or_404(aid)
+        check_agent_fields(body)
         try:
-            p = S.staff.personas.get(pid, version, full=True)
+            result = S.staff.save_version(aid, ver, body)
         except ValueError as e:
             raise HTTPException(422, str(e)) from None
-        if p is None:
-            raise HTTPException(404, f"人格不存在：{pid}")
-        return p
+        publish_version_change(aid)
+        return agent_payload(result)
+
+    @app.post("/api/agents/{aid}/versions")
+    @model_reference_transaction()
+    def new_agent_version(aid: str, body: dict[str, Any] | None = Body(None)):
+        get_agent_or_404(aid)
+        fields = body or {}
+        check_agent_fields(fields)
+        try:
+            result = S.staff.new_version(aid, fields.get("from_version"), fields)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
+        publish_version_change(aid)
+        return agent_payload(result)
+
+    def persona_payload(a):
+        return {**a, "users": [{"id": a["id"], "name": a["name"], "avatar": a["avatar"],
+                                "version": a["active_version"]}]}
 
     @app.get("/api/personas")
     def list_personas():
-        agents = S.staff.list()
-        return [persona_payload(p, [a for a in agents if a["persona_id"] == p["id"]]) for p in S.staff.personas.list()]
+        return [persona_payload(a) for a in list_agents()]
 
     @app.get("/api/personas/{pid}")
     def get_persona(pid: str, version: str | None = None):
-        return persona_payload(get_persona_or_404(pid, version))
+        return persona_payload(get_agent(pid, version))
 
     @app.post("/api/personas")
     def create_persona(body: dict[str, Any] = Body(...)):
-        try:
-            p = S.staff.personas.create(body)
-        except KeyError as e:
-            raise HTTPException(404, str(e).strip("'\""))
-        except FileExistsError as e:
-            raise HTTPException(409, str(e))
-        except ValueError as e:
-            raise HTTPException(422, str(e))
-        S.store.publish({"type": "persona", "persona_id": p["id"]})
-        return persona_payload(p)
+        src = body.get("from") or {}
+        return persona_payload(create_agent({"enabled": False, **body, "copy_from": src.get("id"),
+                                             "copy_from_version": src.get("version")}))
 
     @app.patch("/api/personas/{pid}")
     def patch_persona(pid: str, body: dict[str, Any] = Body(...)):
-        get_persona_or_404(pid)
-        try:
-            p = S.staff.personas.update(pid, body)
-        except ValueError as e:
-            raise HTTPException(422, str(e))
-        S.store.publish({"type": "persona", "persona_id": pid})
-        return persona_payload(p)
+        return persona_payload(patch_agent(pid, body))
 
     @app.put("/api/personas/{pid}/versions/{ver}")
     def save_persona_version(pid: str, ver: str, body: dict[str, Any] = Body(...)):
-        get_persona_or_404(pid)
-        try:
-            p = S.staff.personas.save_version(pid, ver, body)
-        except ValueError as e:
-            raise HTTPException(422, str(e))
-        S.store.publish({"type": "persona", "persona_id": pid})
-        return persona_payload(p)
+        return persona_payload(save_agent_version(pid, ver, body))
 
     @app.post("/api/personas/{pid}/versions")
     def new_persona_version(pid: str, body: dict[str, Any] | None = Body(None)):
-        get_persona_or_404(pid)
-        try:
-            p = S.staff.personas.new_version(pid, (body or {}).get("from_version"))
-        except ValueError as e:
-            raise HTTPException(422, str(e))
-        S.store.publish({"type": "persona", "persona_id": pid})
-        return persona_payload(p)
+        return persona_payload(new_agent_version(pid, body))
 
     @app.delete("/api/personas/{pid}")
     def delete_persona(pid: str):
-        get_persona_or_404(pid)
-        users = S.staff.users_of(pid)
-        if users:
-            raise HTTPException(409, f"以下员工在用这个人格：{'、'.join(a['name'] for a in users)}；先给他们换人格")
-        S.staff.personas.delete(pid)
-        S.store.publish({"type": "persona", "persona_id": pid, "deleted": True})
-        return {"ok": True}
+        return delete_agent(pid)
 
     # ---- 提议归因引擎与 Boss Bot 错误汇报 ----
-    @app.post("/api/personas/{pid}/imports", status_code=201)
-    async def upload_history(pid: str, request: Request):
-        persona = get_persona_or_404(pid)
+    @app.post("/api/agents/{aid}/imports", status_code=201)
+    @app.post("/api/personas/{aid}/imports", status_code=201)
+    async def upload_history(aid: str, request: Request):
+        persona = get_agent_or_404(aid, full=True)
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         try:
             if content_type == "multipart/form-data":
@@ -2057,7 +2048,7 @@ def create_app() -> FastAPI:
             else:
                 raise history_import.HistoryImportValidationError("请使用表单上传文件或提交 JSON")
             batch = await run_in_threadpool(
-                history_import.import_history, S.store, S.ws, pid, persona["version"], files,
+                history_import.import_history, S.store, S.ws, aid, persona["version"], files,
                 label=label, staff_name=staff_name, config=S.config,
             )
         except history_import.HistoryImportValidationError as e:
@@ -2065,38 +2056,41 @@ def create_app() -> FastAPI:
         except (ValidationError, ValueError, StarletteHTTPException):
             raise HTTPException(422, "上传内容无效，请检查文件名、文件内容和表单字段") from None
         if batch["reply_count"] > 0:
-            schedule_auto_propose(pid)
+            schedule_auto_propose(aid)
         return batch
 
-    @app.get("/api/personas/{pid}/imports")
-    def list_history_imports(pid: str):
-        get_persona_or_404(pid)
-        batches = S.store.list_import_batches(pid)
-        running = S.auto_proposer.is_running(pid)
+    @app.get("/api/agents/{aid}/imports")
+    @app.get("/api/personas/{aid}/imports")
+    def list_history_imports(aid: str):
+        get_agent_or_404(aid)
+        batches = S.store.list_import_batches(aid)
+        running = S.auto_proposer.is_running(aid)
         for batch in batches:
             batch["running"] = running
         return batches
 
-    @app.get("/api/personas/{pid}/imports/{batch_id}")
-    def get_history_import(pid: str, batch_id: str):
-        get_persona_or_404(pid)
-        batch = S.store.get_import_batch(batch_id, pid)
+    @app.get("/api/agents/{aid}/imports/{batch_id}")
+    @app.get("/api/personas/{aid}/imports/{batch_id}")
+    def get_history_import(aid: str, batch_id: str):
+        get_agent_or_404(aid)
+        batch = S.store.get_import_batch(batch_id, aid)
         if batch is None:
             raise HTTPException(404, "导入批次不存在")
-        batch["running"] = S.auto_proposer.is_running(pid)
+        batch["running"] = S.auto_proposer.is_running(aid)
         batch["conversations"] = [
             history_import.batch_conversation_detail(S.store, conv)
             for conv in S.store.import_batch_conversations(batch_id)
         ]
         return batch
 
-    @app.delete("/api/personas/{pid}/imports/{batch_id}")
-    def delete_history_import(pid: str, batch_id: str):
-        get_persona_or_404(pid)
-        summary = S.store.delete_import_batch(batch_id, persona_id=pid)
+    @app.delete("/api/agents/{aid}/imports/{batch_id}")
+    @app.delete("/api/personas/{aid}/imports/{batch_id}")
+    def delete_history_import(aid: str, batch_id: str):
+        get_agent_or_404(aid)
+        summary = S.store.delete_import_batch(batch_id, persona_id=aid)
         if summary is None:
             raise HTTPException(404, "导入批次不存在")
-        S.store.publish({"type": "import_batch", "persona_id": pid, "batch_id": batch_id, "deleted": True})
+        S.store.publish({"type": "import_batch", "persona_id": aid, "batch_id": batch_id, "deleted": True})
         return {"ok": True, **summary}
 
     def proposal_settings_store() -> proposing.ProposalSettings:
@@ -2113,15 +2107,16 @@ def create_app() -> FastAPI:
         except proposing.ProposalValidationError as e:
             raise HTTPException(422, str(e)) from None
 
-    @app.post("/api/personas/{pid}/propose")
-    def trigger_persona_proposal(pid: str, body: ProposalRunBody | None = None):
+    @app.post("/api/agents/{aid}/propose")
+    @app.post("/api/personas/{aid}/propose")
+    def trigger_persona_proposal(aid: str, body: ProposalRunBody | None = None):
         req = body or ProposalRunBody()
-        S.auto_proposer.cancel_pending(pid)
+        S.auto_proposer.cancel_pending(aid)
         try:
             run, target = proposing.start_proposal_run(
                 S.store,
                 S.ws,
-                pid,
+                aid,
                 version=req.version,
                 trigger="manual",
                 config=S.config,
@@ -2144,7 +2139,7 @@ def create_app() -> FastAPI:
                     store, ws, run["id"], target=target, available_tools=list(S.plugins.available()),
                 )
             finally:
-                auto_proposer.on_external_run_finished(pid)
+                auto_proposer.on_external_run_finished(aid)
 
         if req.sync:
             return execute()
@@ -2301,9 +2296,10 @@ def create_app() -> FastAPI:
             raise HTTPException(422, str(e))
 
     @app.delete("/api/models/{mid}")
+    @model_reference_transaction()
     def delete_model(mid: str):
         get_model_or_404(mid)
-        users = [a["name"] for a in S.staff.list() if a["model"].get("provider") == mid]
+        users = S.staff.model_users("provider", mid)
         if users:
             raise HTTPException(409, f"以下员工在用这个服务：{'、'.join(users)}；先给他们换服务")
         try:
@@ -2353,9 +2349,10 @@ def create_app() -> FastAPI:
             raise HTTPException(422, str(e))
 
     @app.delete("/api/embeddings/{eid}")
+    @model_reference_transaction()
     def delete_embedding(eid: str):
         get_embedding_or_404(eid)
-        users = [a["name"] for a in S.staff.list() if a["model"].get("embedding") == eid]
+        users = S.staff.model_users("embedding", eid)
         if users:
             raise HTTPException(409, f"以下员工在用这个向量模型：{'、'.join(users)}；先给他们换模型")
         try:

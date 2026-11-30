@@ -42,7 +42,7 @@ from .reply_delivery import (
     split_bubbles,
 )
 from .workspace_config import config as workspace_config
-from .agent_registry import GENERAL_PERSONA, DEFAULT_PERSONA, Staff
+from .agent_registry import GENERAL_PERSONA, DEFAULT_PERSONA
 from .tools import READ_SKILL_TOOL, ToolContext, call_tool
 
 HISTORY_LIMIT = 30
@@ -88,11 +88,11 @@ def embeddings_of(ctx: ToolContext) -> Embeddings:
 def staff_of(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
     """会话所属 AI 员工（含 persona/playbook）；未分配或已删除时用 default 员工。"""
     conv = ctx.store.ensure_conversation(contact_id)
-    return Staff(ctx.workspace.root).resolve(conv.get("agent_id"))
+    return ctx.workspace.staff_registry(ctx.store).resolve(conv.get("agent_id"))
 
 
 def target_of(ctx: ToolContext, staff: dict[str, Any]) -> llm.Target:
-    m = staff["model"]
+    m = staff.get("active_model", staff["model"])
     return models(ctx).target(m.get("provider"), m.get("model"), m.get("lora"), m.get("temperature"))
 
 
@@ -221,10 +221,10 @@ def turn_context(
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文，绝不入库。"""
     if contact_profile_update is None:
         _, contact_profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
-    examples_file = Staff(ctx.workspace.root).personas.examples_path(staff.get("persona_id"), staff.get("persona_version"))
+    examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
     examples = (
         retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx),
-                                 embedding_id=(staff.get("model") or {}).get("embedding"))
+                                 embedding_id=staff.get("active_model", staff["model"]).get("embedding"))
         if (examples_file and query.strip())
         else ""
     )
@@ -934,8 +934,8 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
         turn_meta = {
             "turn_id": turn_id,
             "agent_id": staff["id"],
-            "persona_id": staff.get("persona_id"),
-            "persona_version": staff.get("persona_version"),
+            "persona_id": staff["id"],
+            "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
             **target.meta(),
         }
@@ -1058,8 +1058,8 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
         "meta": {
             "turn_id": turn_id,
             "agent_id": staff["id"],
-            "persona_id": staff.get("persona_id"),
-            "persona_version": staff.get("persona_version"),
+            "persona_id": staff["id"],
+            "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
             **target.meta(),
         },
@@ -1175,8 +1175,8 @@ def draft_retry_with_meta(
         "meta": {
             "turn_id": turn_id,
             "agent_id": staff["id"],
-            "persona_id": staff.get("persona_id"),
-            "persona_version": staff.get("persona_version"),
+            "persona_id": staff["id"],
+            "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
             **target.meta(),
         },

@@ -1,6 +1,6 @@
 """员工聊天记录 → 脱敏样本 → 打分 → 版本化人设包。
 
-用法（推荐：按员工版本化输出，训练重数据落 data/out/<员工>/vN/，轻量人格包同步发布到员工所引用的人格 workspace/personas/<人格>/versions/vN/）：
+用法（推荐：按员工版本化输出，训练重数据落 data/out/<员工>/vN/，轻量人格包同步发布到 workspace/agents/<员工>/versions/vN/）：
   python -m data.cli --input data/raw/xiaoqi [--agent xiaoqi] [--agent-name 小骑]
                      [--workspace workspace] [--out-root data/out] [--no-llm]
                      [--intents data/intents.txt] [--names names.txt]
@@ -138,10 +138,10 @@ def _main_export_dpo(argv: list[str]) -> int:
 def _main_proposal(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m data.cli propose",
-        description="对指定人格运行 提议全提议归因分析（只读分析，绝不自动改文件）。",
+        description="对指定员工运行提议归因分析（只读分析，绝不自动改文件）。",
     )
-    ap.add_argument("--persona", "--persona-id", dest="persona_id", required=True, help="目标人格 ID")
-    ap.add_argument("--version", help="目标人格版本（默认最新）")
+    ap.add_argument("--agent", "--persona", "--persona-id", dest="persona_id", required=True, help="目标员工 ID")
+    ap.add_argument("--version", help="目标员工版本（默认线上版本）")
     ap.add_argument("--db", default=os.environ.get("PCA_DB", "data/console.db"), help="SQLite 会话库路径")
     ap.add_argument("--workspace", default=os.environ.get("PCA_WORKSPACE", "workspace"), help="工作区目录")
     ap.add_argument("--provider", help="覆盖提议模型服务 ID（models.yaml）")
@@ -246,9 +246,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if versioned and agent_id:
         agent_out_base = Path(args.out) if args.out else (Path(args.out_root) / agent_id)
-        cur = Staff(ws_root).get(agent_id)
-        persona_id = cur["persona_id"] if cur and cur["persona_id"] else agent_id
-        version = next_version(agent_out_base, ws_root / "personas" / persona_id / "versions")
+        staff = Staff(ws_root)
+        version = next_version(agent_out_base, staff.dir / agent_id / "versions")
         out = agent_out_base / version
         cache_dir = agent_out_base / "llm_cache"
     else:
@@ -267,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
         print("没有读到消息，请检查输入格式", file=sys.stderr)
         return 1
 
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=not versioned)
     samples = segment(messages, merge_minutes=args.merge_minutes, max_context_turns=args.max_context_turns)
     segmented = len(samples)
     samples = cap_per_conversation(samples, args.max_per_conversation)
@@ -311,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     _write_jsonl(out / "samples.jsonl", samples)
 
-    prev_clues, prev_rules = Staff(ws_root).latest_proposal_state(agent_id) if (versioned and agent_id) else ([], [])
+    prev_clues, prev_rules = staff.latest_proposal_state(agent_id) if (versioned and agent_id) else ([], [])
     result = persona.build(samples, llm, prev_clues=prev_clues, prev_rules=prev_rules)
     report.update(
         examples=len(result["examples"]),
@@ -323,7 +322,6 @@ def main(argv: list[str] | None = None) -> int:
         report["llm_usage"] = llm.usage
 
     if versioned and agent_id and version:
-        staff = Staff(ws_root)
         existed = staff.get(agent_id) is not None
         published = staff.publish_version(
             agent_id,
@@ -336,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
             stats=result["stats"],
             name=args.agent_name or agent_id,
         )
-        ws_ver_dir = ws_root / "personas" / published["persona_id"] / "versions" / version
+        ws_ver_dir = staff.version_dir(agent_id, version)
         report["workspace_version_dir"] = str(ws_ver_dir)
         report["persona_id"] = published["persona_id"]
         report["persona_version"] = published["persona_version"]
@@ -346,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         state_tip = ("新建员工默认已停用，请在控制台检查并开启" if not existed
                      else f"线上仍保持 {published['persona_version']}，可在控制台切换到 {version}")
         print(f"\n离线训练产物：{out}/（samples.jsonl · report.json；共享缓存 {cache_dir}/）")
-        print(f"在线人格版本：{ws_ver_dir}/（style_stats.json · persona.md · playbook.md · clues.json · examples.jsonl；{state_tip}）")
+        print(f"员工版本包：{ws_ver_dir}/（style_stats.json · persona.md · playbook.md · clues.json · examples.jsonl；{state_tip}）")
     else:
         (out / "persona.md").write_text(result["persona_md"], encoding="utf-8")
         (out / "playbook.md").write_text(result["playbook_md"], encoding="utf-8")

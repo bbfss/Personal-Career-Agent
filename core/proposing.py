@@ -45,7 +45,7 @@ from data.persona import (
 )
 
 from . import agent_loop, llm
-from .persona_registry import Personas
+from .agent_registry import Staff
 from .store import Store
 from .workspace_files import sha
 from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wiki
@@ -1070,13 +1070,13 @@ def _apply_gates(raw_item: dict[str, Any] | None, ann: dict[str, Any], ws: Works
 
 # ---- 墓碑与线索辅助 ----
 
-def _load_tombstones(personas: Personas, pid: str, ver: str) -> list[dict[str, Any]]:
+def _load_tombstones(personas: Staff, pid: str, ver: str) -> list[dict[str, Any]]:
     raw = personas.read_json(pid, ver, "removed_rules.json", default=[])
     return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
 
 
 def _append_tombstone(
-    personas: Personas,
+    personas: Staff,
     pid: str,
     ver: str,
     *,
@@ -1102,7 +1102,7 @@ def _append_tombstone(
 
 
 def _sync_manual_playbook_deletions(
-    personas: Personas,
+    personas: Staff,
     pid: str,
     ver: str,
     playbook_md: str,
@@ -1195,9 +1195,9 @@ def start_proposal_run(
     config: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], llm.Target | None]:
     """校验人格/模型/并发并同步创建 queued 状态 proposal_run（供异步 HTTP 202 与同步执行复用）。"""
-    personas = Personas(ws.root)
+    personas = ws.staff_registry(store)
     try:
-        persona = personas.get(persona_id, version, full=True)
+        persona = personas.get(persona_id, version=version, full=True)
     except ValueError as e:
         raise ProposalValidationError(str(e)) from None
     if persona is None:
@@ -1283,8 +1283,8 @@ def execute_proposal_run(
         store.update_proposal_run(run_id, status="attributing", annotation_ids=leased_ids)
         store.publish({"type": "proposal", "persona_id": persona_id, "run_id": run_id, "status": "attributing"})
 
-        personas = Personas(ws.root)
-        persona = personas.get(persona_id, base_version, full=True)
+        personas = ws.staff_registry(store)
+        persona = personas.get(persona_id, version=base_version, full=True)
         if persona is None:
             raise ProposalNotFoundError(f"人格不存在：{persona_id}")
         cur_persona_md = str(persona.get("persona") or "")
@@ -2669,7 +2669,7 @@ def accept_proposal(
         ver = prop["persona_version"]
         target = prop["target"]
         payload = prop.get("payload") or {}
-        personas = Personas(ws.root)
+        personas = ws.staff_registry(store)
         now = time.time()
         applied_ref: str
         applied_patch: dict[str, Any]
@@ -2677,7 +2677,7 @@ def accept_proposal(
         sse_events: list[dict[str, Any]] = []
 
         if target == "persona_style":
-            persona = personas.get(pid, ver, full=True)
+            persona = personas.get(pid, version=ver, full=True)
             if persona is None:
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
             cur_md = str(persona.get("persona") or "")
@@ -2717,7 +2717,7 @@ def accept_proposal(
             sse_events.append({"type": "persona", "persona_id": pid})
 
         elif target == "playbook_rule":
-            persona = personas.get(pid, ver, full=True)
+            persona = personas.get(pid, version=ver, full=True)
             if persona is None:
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
             cur_pb = str(persona.get("playbook") or "")
@@ -2785,7 +2785,7 @@ def accept_proposal(
             sse_events.append({"type": "persona", "persona_id": pid})
 
         elif target == "example":
-            persona = personas.get(pid, ver, full=True)
+            persona = personas.get(pid, version=ver, full=True)
             if persona is None:
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
             examples = personas.read_examples(pid, ver)
@@ -2923,12 +2923,12 @@ def revert_proposal(
         patch = prop.get("applied_patch") or {}
         ver = str(patch.get("ver") or prop["persona_version"])
         target = prop["target"]
-        personas = Personas(ws.root)
+        personas = ws.staff_registry(store)
         now = time.time()
         sse_events: list[dict[str, Any]] = []
 
         if target == "playbook_rule":
-            persona = personas.get(pid, ver, full=True)
+            persona = personas.get(pid, version=ver, full=True)
             if persona is None:
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
             cur_pb = str(persona.get("playbook") or "")
@@ -2972,7 +2972,7 @@ def revert_proposal(
             sse_events.append({"type": "persona", "persona_id": pid})
 
         elif target == "example":
-            persona = personas.get(pid, ver, full=True)
+            persona = personas.get(pid, version=ver, full=True)
             if persona is None:
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
             examples = personas.read_examples(pid, ver)
@@ -2994,7 +2994,7 @@ def revert_proposal(
             sse_events.append({"type": "persona", "persona_id": pid})
 
         elif target == "persona_style":
-            persona = personas.get(pid, ver, full=True)
+            persona = personas.get(pid, version=ver, full=True)
             if persona is None:
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
             cur_md = str(persona.get("persona") or "")
@@ -3149,7 +3149,7 @@ def reject_proposal(
             raise ProposalConflictError(f"提议当前状态为 {prop['status']}，仅待审阅（open）提议可忽略")
         now = time.time()
         if prop["target"] == "playbook_rule":
-            personas = Personas(ws.root)
+            personas = ws.staff_registry(store)
             if personas.get(prop["persona_id"]):
                 _append_tombstone(
                     personas,
@@ -3197,7 +3197,7 @@ def accept_all_proposals(
         raise ProposalValidationError(f"target 只能取：{' / '.join(VALID_TARGETS)}")
     if scope not in ("persona", "company") or (scope == "persona" and not persona_id):
         raise ProposalValidationError("人格范围需要 persona_id")
-    if scope == "persona" and Personas(ws.root).get(persona_id) is None:
+    if scope == "persona" and ws.staff_registry(store).get(persona_id) is None:
         raise ProposalNotFoundError(f"人格不存在：{persona_id}")
 
     pending = store.list_proposals(
@@ -3368,7 +3368,7 @@ def list_boss_alerts(
     if status is not None and status not in ("open", "all"):
         raise ProposalValidationError("status 只能取：open / all")
     rows = store.list_boss_alerts(include_acked=include_acked, status=status, limit=limit)
-    names = {p["id"]: p["name"] for p in Personas(ws.root).list()}
+    names = {p["id"]: p["name"] for p in ws.staff_registry(store).list()}
     return [format_boss_alert(r, names) for r in rows]
 
 
@@ -3382,7 +3382,7 @@ def ack_boss_alert(store: Store, ws: Workspace, proposal_id: int) -> dict[str, A
         "persona_id": updated["persona_id"],
         "acked": True,
     })
-    names = {p["id"]: p["name"] for p in Personas(ws.root).list()}
+    names = {p["id"]: p["name"] for p in ws.staff_registry(store).list()}
     return format_boss_alert(updated, names)
 
 
