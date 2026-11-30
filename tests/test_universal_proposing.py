@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from core import history_import, proposing as p
+from core import distill, history_import, proposing as p
 from core.agent_registry import Staff
 from core.store import Store
 from core.workspace import Workspace
@@ -231,6 +231,28 @@ def test_four_way_clustering_is_stable_and_conflicts_override_confirm(backend):
     assert prop["payload"]["action"] == "conflict" and prop["boss_notified"]
     assert prop["before_text"] and prop["after_text"] and prop["before_text"] != prop["after_text"]
     assert {row["observation_id"] for row in store.get_proposal_evidence(prop["id"])} == {r["id"] for r in rows[:3]}
+
+    store.set_boss_acks([prop["id"]], True)
+    assert store.boss_feed(48)["alerts"][0]["handled_at"] is not None
+    new_data = {**prop, "after_text": "交付需要预约", "payload": {**prop["payload"], "action": "conflict"}}
+    updated, created = distill._persist_candidate(
+        store, store.get_proposal_run(run["id"]), new_data, rows[:3], NOW, ws.domain(), set(),
+    )
+    assert not created and updated["id"] == prop["id"]
+    alert, = store.boss_feed(48)["alerts"]
+    assert alert["handled_at"] is None and alert["after_text"] == "交付需要预约"
+
+
+def test_wiki_stale_decision_time(backend):
+    store, ws = backend
+    (ws.wiki_dir / "rules.md").write_text("已有文档")
+    prop = _proposal(store, action="create_doc")
+    with pytest.raises(p.ProposalConflictError):
+        p.accept_proposal(store, ws, prop["id"])
+    saved = store.get_proposal(prop["id"])
+    assert saved["status"] == "stale"
+    digest, = store.boss_feed(48)["digests"]
+    assert digest["other"] == 1 and digest["handled_at"] == saved["decided_at"]
 
 
 def test_all_induction_targets_and_move_example_cap(backend):

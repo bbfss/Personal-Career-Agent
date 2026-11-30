@@ -4,23 +4,19 @@
 // 助理的后端尚未接入：对话区先用现有数据生成简报，输入框缩成一行提示。
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles,
+  BookOpen, Drama, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles,
 } from "lucide-react";
 import {
-  activeVersion, agentPath, resolveHistoryAgent, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  activeVersion, customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
-  type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type DevicePlatform, type FieldSpec, type ScopedAgent, type ScopedConversation,
+  type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
-import { Avatar, cx, DeviceBadge, DeviceIcon, go, href, Popover, relTime, toast, useMedia, useMinuteTick } from "../ui";
+import { ProposalInbox } from "./Proposals";
+import { SourceBadge, Avatar, cx, DeviceBadge, DeviceIcon, go, href, Popover, relTime, toast, useMedia, useMinuteTick } from "../ui";
 
 const WINDOW_SEC = 48 * 3600;
 
 type Conv = ScopedConversation;
-type Scope = { device: DeviceKey; deviceName: string; devicePlatform: DevicePlatform | null; deviceOnline: boolean; refKey: string };
-const scopeOf = (c: DeviceConn, id: string): Scope => ({
-  device: c.key, deviceName: c.name, devicePlatform: c.platform, deviceOnline: c.status.phase === "online", refKey: refKey(makeRef(c.key, id)),
-});
-
 // ---------------------------------------------------------------- 待办类型
 // 状态文字统一：开放转人工请求 =「待人工」，有草稿待审 =「待审批」，status=human =「人工接管」，resolved =「已解决」。
 
@@ -33,9 +29,7 @@ const KIND: Record<Kind, { label: string; dot: string; status: string; pill: str
   settled: { label: "已沉淀", dot: "bg-faint", status: "已解决", pill: "pill-ok", tone: "text-faint", action: "查看", short: "查看" },
 };
 const KIND_ORDER: Record<Kind, number> = { take: 0, approve: 1, human: 2, settled: 3 };
-const kindOf = (c: Conv): Kind | null =>
-  c.status === "resolved" ? "settled" : c.open_handoff ? "take" : c.has_draft ? "approve" : c.status === "human" ? "human" : null;
-const isKind = (v?: string): v is Kind => !!v && (KINDS as readonly string[]).includes(v);
+const kindOf = customerKind;
 type Item = { c: Conv; kind: Kind };
 const SETTLED_CAP = 100;
 
@@ -84,38 +78,143 @@ function useGroups() {
 type Groups = ReturnType<typeof useGroups>;
 const itemsOf = (g: Groups, filter: Kind | null) => filter === "settled" ? g.settled : filter ? g.need.filter((it) => it.kind === filter) : g.need;
 
-// 提议机制发现的知识 / 工具错误（第 4 类），未阅的进助理简报；各设备并行拉取后合并
-type ScopedAlert = BossAlert & Scope & { identityKey: string };
-function useBossAlerts(enabled: DeviceConn[]) {
-  const [byIdentity, setByIdentity] = useState<Record<string, ScopedAlert[]>>({});
-  const sig = enabled.map((c) => `${c.identityKey}:${c.generation}:${c.status.phase}`).join("|");
-  useEffect(() => {
-    let stopped = false;
-    const offs: (() => void)[] = [];
-    const timers = new Map<string, ReturnType<typeof setTimeout>>();
-    for (const c of enabled) {
-      const idKey = c.identityKey;
-      const load = () => {
-        if (c.status.phase !== "online") return;
-        const gen = c.generation;
-        c.client.bossAlerts().then((list) => {
-          if (stopped || gen !== c.generation) return;
-          setByIdentity((m) => ({ ...m, [idKey]: list.map((a) => ({ ...a, ...scopeOf(c, String(a.proposal_id)), identityKey: idKey })) }));
-        }).catch(() => { /* 告警加载失败不影响简报 */ });
-      };
-      const schedule = () => {
-        clearTimeout(timers.get(idKey));
-        timers.set(idKey, setTimeout(() => { timers.delete(idKey); load(); }, 150));
-      };
-      load();
-      offs.push(c.events.onEvent((e) => { if (e.type === "boss_alert" || e.type === "proposal") schedule(); }), c.events.onReconnect(schedule));
+export function bossFeedSource(conn: DeviceConn, changed: () => void) {
+  const identity = conn.identityKey;
+  let seq = 0, stopped = false;
+  let base: BossFeed | undefined, baseFetchedAt = 0, error = "", truncated = false, alertsTruncated = false, countsReady = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  let revision = 0, generation = conn.generation, visit = 0;
+  const localAlerts = new Map<number, BossFeed["alerts"][number]>();
+  const pending = new Map<string, FeedAck & { writing: boolean }>();
+  const valid = (generation: number) => !stopped && conn.identityKey === identity && generation === conn.generation;
+  function scheduleExpiry(feed: BossFeed, failed = false) {
+    clearTimeout(expiryTimer);
+    const wait = nextWindowExpiryMs(feed);
+    if (wait == null) return;
+    const left = wait - (Date.now() - baseFetchedAt);
+    const delay = failed ? Math.max(30_000, left) : Math.max(1000, left);
+    expiryTimer = setTimeout(() => void reload(), Math.min(2_147_483_647, delay));
+  }
+  async function reload() {
+    clearTimeout(timer);
+    clearTimeout(expiryTimer);
+    const generation = conn.generation, ticket = ++seq;
+    if (stopped) return;
+    const modern = supports(conn, "boss_feed_v1");
+    if (modern === null || conn.status.phase !== "online") return;
+    const confirmed = [...pending].filter(([, op]) => !op.writing);
+    try {
+      let feed: BossFeed, problem = "", limited = false, alertsLimited = false, ready = true;
+      if (modern) feed = await conn.client.bossFeed();
+      else {
+        const [alerts, proposals] = await Promise.allSettled([conn.client.bossAlerts({ limit: 500 }), conn.client.proposalProposals({status: "open", limit: 500})]);
+        const legacy = legacyFeed(alerts.status === "fulfilled" ? alerts.value : [], proposals.status === "fulfilled" ? proposals.value : [], Date.now()/1000);
+        limited = legacy.truncated;
+        alertsLimited = legacy.alertsTruncated;
+        ready = proposals.status === "fulfilled";
+        feed = legacy;
+        problem = [alerts,proposals].flatMap(r => r.status === "rejected" ? [errText(r.reason)] : []).join(" · ");
+        for (const [id, a] of localAlerts) {
+          if (a.handled_at != null && a.handled_at < feed.window_start) { localAlerts.delete(id); continue; }
+          if (!feed.alerts.some(row => row.proposal_id === a.proposal_id)) feed.alerts.push(a);
+        }
+      }
+      if (!valid(generation) || seq !== ticket) return;
+      revision++;
+      base = feed; baseFetchedAt = Date.now(); error = problem; truncated = limited; alertsTruncated = alertsLimited; countsReady = ready;
+      if (!problem) for (const [key,op] of confirmed) if (pending.get(key) === op) pending.delete(key);
+      scheduleExpiry(feed);
+    } catch (e) {
+      if (!valid(generation) || seq !== ticket) return;
+      error = errText(e);
+      if (base) scheduleExpiry(base, true);
     }
-    return () => { stopped = true; timers.forEach(clearTimeout); timers.clear(); offs.forEach((off) => off()); };
-  }, [sig]); // eslint-disable-line react-hooks/exhaustive-deps
-  const alerts = useMemo(() => enabled.flatMap((c) => (byIdentity[c.identityKey] ?? []).map((a) => ({ ...a, deviceOnline: c.status.phase === "online" })))
-    .sort((a, b) => b.created_at - a.created_at), [byIdentity, sig]); // eslint-disable-line react-hooks/exhaustive-deps
-  const ack = (a: ScopedAlert) => setByIdentity((m) => ({ ...m, [a.identityKey]: (m[a.identityKey] ?? []).filter((x) => x.proposal_id !== a.proposal_id) }));
-  return { alerts, ack };
+    changed();
+  }
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(reload,300);
+  }
+  async function ack(key: string, displayed: number[], acked: boolean) {
+    if (stopped || !base || pending.has(key) || !conn.canOperate || !displayed.length) return;
+    const generation = conn.generation, currentVisit = visit;
+    if (!supports(conn,"boss_feed_v1") && (!acked || displayed.length !== 1 ||
+      !base.alerts.some(a => a.proposal_id === displayed[0] && a.status === "open" && !a.boss_ack_at))) return;
+    const op = {ids: [...new Set(displayed)], acked, writing: true};
+    pending.set(key,op);
+    ++seq;
+    changed();
+    let applied: number[] = [];
+    let inFlight: number[] = [];
+    try {
+      if (supports(conn, "boss_feed_v1")) {
+        for (let i = 0; i < op.ids.length; i += 5000) {
+          if (!valid(generation)) return;
+          const chunk = op.ids.slice(i, i + 5000);
+          inFlight = chunk;
+          const result = await conn.client.setBossAcks(chunk, acked);
+          const skipped = new Set(result.skipped.map(s => s.id));
+          applied = applied.concat(chunk.filter(id => !skipped.has(id)));
+          inFlight = [];
+        }
+      } else {
+        inFlight = [op.ids[0]];
+        const a = await conn.client.ackBossAlert(op.ids[0]);
+        if (valid(generation) && currentVisit === visit) localAlerts.set(a.proposal_id,{...a, handled_at: a.boss_ack_at});
+        applied = [a.proposal_id];
+        inFlight = [];
+      }
+      op.ids = applied;
+    } catch (e) {
+      op.ids = isUnconfirmed(e) ? [...applied, ...inFlight] : applied;
+      throw e;
+    } finally {
+      if (valid(generation)) {
+        op.writing = false;
+        changed();
+        await reload();
+      }
+    }
+  }
+  const offEvent = conn.events.onEvent(e => {
+    if (["boss_alert","proposal","handoff","draft"].includes(e.type) || (e.type === "conversation" && e.status !== undefined)) schedule();
+  });
+  const offReconnect = conn.events.onReconnect(schedule);
+  const offFront = platform().onForeground(schedule);
+  function sync() {
+    if (conn.generation !== generation) {
+      generation = conn.generation;
+      // 重连前发出的写入，等新连接核对结果后再解锁。
+      for (const op of pending.values()) op.writing = false;
+    }
+    void reload();
+  }
+  return {conn, identity, reload, sync, ack, busy: (key: string) => pending.has(key),
+    get data() { return base && [...pending.values()].reduce(mergeAck,base); },
+    get revision() { return revision; },
+    get error() { return error; }, get truncated() { return truncated; }, get alertsTruncated() { return alertsTruncated; }, get countsReady() { return countsReady; },
+    resetLegacy() { visit++; localAlerts.clear(); if (!supports(conn,"boss_feed_v1")) void reload(); },
+    stop() { stopped = true; clearTimeout(timer); clearTimeout(expiryTimer); offEvent(); offReconnect(); offFront(); },
+  };
+}
+type FeedSource = ReturnType<typeof bossFeedSource>;
+export function useBossFeed(enabled: DeviceConn[]) {
+  const slots = useRef(new Map<string,FeedSource>());
+  const [,render] = useState(0);
+  const sig = enabled.map(c => [c.identityKey,c.generation,c.status.phase,supports(c,"boss_feed_v1")].join("/")).join("|");
+  const key = (c: DeviceConn) => c.identityKey;
+  useEffect(() => {
+    for (const [id,s] of slots.current) if (!enabled.some(c => key(c) === id)) { s.stop(); slots.current.delete(id); }
+    for (const c of enabled) {
+      let source = slots.current.get(key(c));
+      if (!source) { source = bossFeedSource(c, () => render(n => n+1)); slots.current.set(key(c),source); }
+      source.sync();
+    }
+    render(n => n+1);
+  }, [sig]);
+  useEffect(() => () => { slots.current.forEach(s => s.stop()); slots.current.clear(); },[]);
+  return enabled.flatMap(c => slots.current.get(key(c)) ?? []);
 }
 
 /** 转人工原因：会话列表里没有，按需读取这几位客户的档案；收到新的转人工事件后重新读取 */
@@ -161,7 +260,7 @@ function useHandoffReasons(items: Item[]) {
 
 // ---------------------------------------------------------------- 共享上下文
 
-type Ctx = { staff: Staff; agents: ScopedAgent[]; multi: boolean; stage?: FieldSpec; reasonOf: (c: Conv) => Reason | undefined };
+type Ctx = { sources: FeedSource[]; ready: boolean; partial: boolean; enabled: DeviceConn[]; staff: Staff; agents: ScopedAgent[]; multi: boolean; stage?: FieldSpec; reasonOf: (c: Conv) => Reason | undefined };
 const BossCtx = createContext<Ctx>(null as unknown as Ctx);
 
 export default function Boss({ routeId }: { routeId?: string; agents?: AgentSummary[] }) {
@@ -172,28 +271,38 @@ export default function Boss({ routeId }: { routeId?: string; agents?: AgentSumm
   const agents = useScopedAgents();
   const staff = useStaff(agents);
   const g = useGroups();
-  const { alerts, ack } = useBossAlerts(enabled);
+  const sources = useBossFeed(enabled);
+  const ready = enabled.length > 0 && enabled.length === sources.length && sources.every(s => s.countsReady);
+  const partial = !ready && sources.some(s => s.countsReady) && sources.length === enabled.length &&
+    sources.every(s => s.countsReady || !!s.error || s.conn.status.phase !== "online" && s.conn.status.phase !== "connecting");
+  const device = useDeviceKey();
+  const route = parseHomeRoute(routeId);
+  const {view} = route;
+  const filter = route.view === "todo" && route.filter !== "todo" ? route.filter ?? null : null;
+  const counts = taskCounts(g.need.length, sources.flatMap(s => s.data ? proposalTasks(s.data,s.identity) : []));
+  const alerts = counts.assistant;
+  const scopeKey = JSON.stringify(enabled.map(c => c.identityKey));
+  const detail = route.view === "proposals" && <div className="min-h-0 flex-1 overflow-auto"><ProposalInbox key={routeId + device} kind={route.kind} connections={enabled}
+    focus={route.personaId ? {device, personaId:route.personaId} : undefined} /></div>;
   const reasonOf = useHandoffReasons(g.need);
   const stage = stageField(useScopeFields());
   useLegacySchema(enabled);
-  const ctx: Ctx = { staff, agents, multi, stage, reasonOf };
-  const view = routeId === "assistant" ? "assistant" : "todo";
-  const filter = isKind(routeId) ? routeId : null;
-
+  const ctx: Ctx = { staff, agents, multi, stage, reasonOf, sources, ready, partial, enabled };
   let body: ReactNode;
   if (!wide) {
-    body = view === "assistant" ? <div className="flex h-full min-h-0 flex-col bg-panel"><BossChat g={g} alerts={alerts} onAck={ack} back /></div>
+    body = view === "assistant" ? <div className="flex h-full min-h-0 flex-col bg-panel"><BossChat key={scopeKey} g={g} alerts={alerts} back /></div>
+      : route.view === "proposals" ? <div className="flex h-full flex-col"><PhoneHead title="提议待审" back={href("home")} /><nav aria-label="提议类型" className="flex gap-5 border-b border-line px-4">{proposalKinds.map(k => <a key={k} aria-current={route.kind === k ? "page" : undefined} className={cx("flex h-11 items-center border-b-2", k === route.kind ? "border-fg" : "border-transparent text-muted")} href={href("home",homePath(k))}>{kindLabel[k]}</a>)}</nav>{detail}</div>
       : routeId === "todo" || filter ? <PhoneList g={g} filter={filter} />
-      : <PhoneHome g={g} alerts={alerts.length} />;
+      : <PhoneHome g={g} alerts={alerts} />;
   } else {
     body = (
       <div className="flex h-full min-h-0 bg-panel">
-        <BossNav view={view} filter={filter} g={g} alerts={alerts.length} />
+        <BossNav selected={route.view === "proposals" ? route.kind : undefined} view={view} filter={filter} g={g} alerts={alerts} />
         <section className="flex min-w-0 flex-1 flex-col">
-          {view === "assistant" ? <BossChat g={g} alerts={alerts} onAck={ack} />
-            : <Todo g={g} filter={filter} />}
+          {view === "assistant" ? <BossChat key={scopeKey} g={g} alerts={alerts} />
+            : detail || <Todo g={g} filter={filter} />}
         </section>
-        <StatusPanel all={g.all} />
+        {view !== "proposals" && <StatusPanel all={g.all} />}
       </div>
     );
   }
@@ -373,22 +482,26 @@ function SetupRows({ conn, className }: { conn: DeviceConn; className?: string }
 const NAV = "flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg";
 const NAV_ON = "bg-select font-medium text-fg hover:bg-select";
 
-function BossNav({ view, filter, g, alerts }: { view: string; filter: Kind | null; g: Groups; alerts: number }) {
+function BossNav({ selected, view, filter, g, alerts }: { selected?: ProposalKind; view: string; filter: Kind | null; g: Groups; alerts: number }) {
+  const {sources,ready,partial,enabled} = useContext(BossCtx);
+  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
+  const customersReady = g.loaded && enabled.every(c => c.convs.convs !== null && !c.convs.error);
   const todoOn = view === "todo" && !filter;
-  const Count = ({ n, hot }: { n: number; hot?: boolean }) =>
-    <span className={cx("ml-auto text-2xs tabular-nums", hot && n > 0 ? "font-semibold text-warn" : "text-faint")}>{n}</span>;
+  const Count = ({ n, hot, lowerBound }: { n: number | null; hot?: boolean; lowerBound?: boolean }) =>
+    <span className={cx("ml-auto text-2xs tabular-nums", hot && !!n ? "font-semibold text-warn" : "text-faint")} aria-label={n === null ? "加载中" : (lowerBound ? "至少 " : "")+n}>{n === null ? "—" : n > 999 ? "999+" : lowerBound ? n+"+" : n}</span>;
   return (
     <aside className="flex w-[220px] shrink-0 flex-col border-r border-line xl:w-[240px]">
       <div className="flex h-14 shrink-0 items-center border-b border-line px-4 text-[14px] font-semibold">工作台</div>
       <nav aria-label="工作台" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-2">
         <a href={href("home")} aria-current={todoOn ? "page" : undefined} className={cx(NAV, todoOn && NAV_ON)}>
-          <ListChecks className="h-4 w-4 shrink-0" aria-hidden />待办<Count n={g.need.length} hot /></a>
+          <ListChecks className="h-4 w-4 shrink-0" aria-hidden />待办<Count n={customersReady ? g.need.length : null} hot /></a>
         <a href={href("home", "assistant")} aria-current={view === "assistant" ? "page" : undefined} className={cx(NAV, view === "assistant" && NAV_ON)}>
-          <MessageSquare className="h-4 w-4 shrink-0" aria-hidden />助理{alerts > 0 && <Count n={alerts} hot />}</a>
-        <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">按类型</div>
+          <MessageSquare className="h-4 w-4 shrink-0" aria-hidden />助理<Count n={ready || partial ? alerts : null} lowerBound={alertsLowerBound} hot /></a>
+        <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">客户接待</div>
         {KINDS.map((k) => <a key={k} href={href("home", k)} aria-current={filter === k ? "page" : undefined} className={cx(NAV, filter === k && NAV_ON)}>
           <span className="flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden><span className={cx("h-[7px] w-[7px] rounded-full", KIND[k].dot)} /></span>
-          {KIND[k].label}<Count n={g.count[k]} /></a>)}
+          {KIND[k].label}<Count n={customersReady ? g.count[k] : null} /></a>)}
+        <ProposalRows nav selected={selected} />
       </nav>
     </aside>
   );
@@ -417,6 +530,7 @@ function Todo({ g, filter }: { g: Groups; filter: Kind | null }) {
           : <p className="rounded-[10px] border border-dashed border-line px-4 py-6 text-center text-[13px] text-faint">
             {filter ? `没有${KIND[filter].label}的客户` : "暂无"}</p>}
         {filter === "settled" && items.length > SETTLED_CAP && <p className="mt-2 px-1 text-2xs text-faint">显示最近 {SETTLED_CAP} 位，其余在客户档案</p>}
+        {!filter && <ProposalRows />}
         {!filter && <AssistantHint className="mt-4" />}
       </div>
     </div>
@@ -429,12 +543,12 @@ function Queue({ items }: { items: Item[] }) {
   </ul>;
 }
 
-function QueueRow({ c, kind }: Item) {
+function QueueRow({ c, kind, card }: Item & {card?: boolean}) {
   const { multi } = useContext(BossCtx);
   const a = useTodoActions(c, kind);
   const [menu, setMenu] = useState<"ai" | "more" | null>(null);
   const k = KIND[kind];
-  return <li className="flex items-center gap-3 px-3.5 py-2.5 transition-colors first:rounded-t-[10px] last:rounded-b-[10px] hover:bg-hover">
+  return <li className={card ? "task-card" : "flex items-center gap-3 px-3.5 py-2.5 transition-colors first:rounded-t-[10px] last:rounded-b-[10px] hover:bg-hover"}>
     <Avatar name={c.name} size={32} />
     <div className="min-w-0 flex-1">
       <div className="flex min-w-0 items-center gap-2">
@@ -495,7 +609,8 @@ function PhoneSection({ title, link }: { title: string; link?: { href: string; t
 const PHONE_HOME_MAX = 5;
 
 function PhoneHome({ g, alerts }: { g: Groups; alerts: number }) {
-  const { stage } = useContext(BossCtx);
+  const { stage, sources, partial } = useContext(BossCtx);
+  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
   const stages = useStageCounts(g.all);
   const max = Math.max(1, ...stages.map(([, count]) => count));
   const n = g.need.length;
@@ -507,11 +622,12 @@ function PhoneHome({ g, alerts }: { g: Groups; alerts: number }) {
     {!g.loaded ? <div className="px-4 py-3"><Loader2 className="h-4 w-4 animate-spin text-faint" aria-label="加载中" /></div>
       : n ? <ul className={GROUP}>{g.need.slice(0, PHONE_HOME_MAX).map((it) => <PhoneRow key={it.c.refKey} {...it} />)}</ul>
       : <p className={cx(GROUP, "px-4 py-4 text-[14px] text-faint")}>暂无</p>}
-    {alerts > 0 && <>
+    <ProposalRows phone />
+    {(alerts > 0 || g.need.length > 0 || sources.some(s => s.data && (s.data.customers.length || s.data.digests.length || s.data.alerts.length))) && <>
       <PhoneSection title="助理" />
       <a href={href("home", "assistant")} className={cx(GROUP, "flex min-h-[52px] items-center gap-3 px-4 text-[15px]")}>
         <Sparkles className="h-[18px] w-[18px] shrink-0 text-muted" aria-hidden />
-        <span className="flex-1">标注整理提醒</span><span className="font-medium tabular-nums text-warn">{alerts}</span>
+        <span className="flex-1">{alerts ? "未完成的提醒" : "查看助理"}</span>{alerts > 0 && <span className="font-medium tabular-nums text-warn" aria-label={(alertsLowerBound ? "至少 " : "") + alerts + " 条未完成提醒"}>{alerts > 999 ? "999+" : alertsLowerBound ? alerts + "+" : alerts}</span>}
       </a>
     </>}
     {stages.length > 0 && <>
@@ -557,12 +673,12 @@ function Tile({ name }: { name: string }) {
     {digits ? digits.slice(-2) : Array.from(name.trim())[0] ?? "?"}</span>;
 }
 
-function PhoneRow({ c, kind }: Item) {
+function PhoneRow({ c, kind, card }: Item & {card?: boolean}) {
   const { multi } = useContext(BossCtx);
   const a = useTodoActions(c, kind);
   const [menu, setMenu] = useState(false);
   const k = KIND[kind];
-  return <li className="group relative flex items-center gap-3 pl-3">
+  return <li className={card ? "task-card group relative" : "group relative flex items-center gap-3 pl-3"}>
     <Tile name={c.name} />
     <div className="flex min-h-[68px] min-w-0 flex-1 items-center gap-1 border-b border-line py-2.5 pr-1 group-last:border-b-0">
       <div className="min-w-0 flex-1">
@@ -602,29 +718,156 @@ function PhoneRow({ c, kind }: Item) {
 
 // ---------------------------------------------------------------- 中间：助理
 
-function BossChat({ g, alerts, onAck, back }: { g: Groups; alerts: ScopedAlert[]; onAck: (a: ScopedAlert) => void; back?: boolean }) {
-  const { multi } = useContext(BossCtx);
-  const shown = g.need.slice(0, 5);
+const kindIcon = {knowledge: BookOpen, skill: Sparkles, style: Drama};
+function FeedErrors() {
+  const {sources,enabled} = useContext(BossCtx);
+  return <>{enabled.map(c => {
+    const source = sources.find(s => s.conn === c);
+    const offline = c.status.phase !== "online" && c.status.phase !== "connecting";
+    const error = offline ? "设备未连接" : source?.error;
+    return error && <p role="alert" key={c.key} className="px-3 py-2 text-[13px] text-muted">{c.name} · {error}
+      <button className="btn-ghost" onClick={() => void (offline ? retryDevice(c.key) : source?.reload())}>重试</button></p>;
+  })}</>;
+}
+
+function ProposalRows({phone,nav,selected}: {phone?: boolean; nav?: boolean; selected?: ProposalKind}) {
+  const {sources,ready,partial} = useContext(BossCtx);
+  const counts = sources.flatMap(s => s.data?.counts ?? []);
+  const total = counts.reduce((n,c) => n+c.open,0);
+  const limited = sources.some(s => s.truncated || s.alertsTruncated);
+  const display = (n: number, truncated = false) => !ready && !partial ? "—" : n > 999 ? "999+" : truncated || partial ? n + "+" : n;
+  if (phone && ready && !total) return <FeedErrors />;
   return <>
-    {back ? <PhoneHead title="助理" back={href("home")} /> : <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-line px-6">
-      <h1 className="text-[14px] font-semibold">助理</h1>
-      <span className="text-2xs text-faint">可查看全部 {g.all.length} 个会话</span>
-    </header>}
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto flex max-w-[720px] flex-col gap-6 px-4 py-6 md:px-6">
-        <Bubble><p><Summary g={g} />{alerts.length > 0 && ` 另有 ${alerts.length} 条标注整理提醒。`}</p></Bubble>
-        {alerts.map((a) => <AlertCard key={a.refKey} a={a} onAck={onAck} multi={multi} />)}
-        {shown.length > 0 && <Bubble>
-          <p className="mb-2 flex items-center">需要你跟进的客户
-            <a href={href("home", back ? "todo" : undefined)} className="ml-auto text-[13px] text-primary hover:underline">全部 {g.need.length} 条</a></p>
-          {back ? <ul className="-mx-4 rounded-[14px] bg-hover">{shown.map((it) => <PhoneRow key={it.c.refKey} {...it} />)}</ul> : <Queue items={shown} />}
-        </Bubble>}
-      </div>
-    </div>
-    <div className="shrink-0 px-4 pb-4 md:px-6 md:pb-5">
-      <AssistantHint className="mx-auto max-w-[672px]" />
-    </div>
+    {phone ? <PhoneSection title="提议待审" /> : <div className="flex px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">提议待审
+      {nav && <span className="ml-auto" aria-label={ready || partial ? (partial || limited ? "至少 " : "")+total+" 条待审" : "加载中"}>{display(total,limited)}</span>}</div>}
+    {!nav && <FeedErrors />}
+    {!nav && ready && !total ? <p className="p-3 text-[13px] text-faint">没有待审提议</p> :
+      <div className={nav ? "flex flex-col" : phone ? GROUP : "divide-y divide-line rounded-[10px] border border-line bg-panel"}>
+        {proposalKinds.map(k => {
+          const group = counts.filter(c => c.kind === k), n = group.reduce((v,c) => v+c.open,0);
+          const urgent = group.reduce((v,c) => v+c.urgent,0), Icon = kindIcon[k];
+          return <a key={k} href={href("home",homePath(k))} aria-current={selected === k ? "page" : undefined}
+            className={nav ? cx(NAV,selected === k && NAV_ON) : cx("flex min-h-11 items-center gap-2.5 px-3.5 text-[13px] hover:bg-hover",phone && "min-h-[52px] text-[15px]")}>
+            <Icon aria-hidden className="h-4 w-4" />{kindLabel[k]}{!nav && urgent > 0 && <span className="pill pill-red">高风险 {urgent}</span>}
+            <span aria-label={ready || partial ? (partial || limited ? "至少 " : "")+n+" 条待审" : "加载中"} className={cx("ml-auto tabular-nums",group.some(c => c.unacked) ? "font-semibold text-warn" : "text-faint")}>{display(n,limited)}</span>
+            {!nav && <ChevronRight className="h-4 w-4 text-faint" aria-hidden />}</a>;
+        })}
+      </div>}
   </>;
+}
+
+type ProposalTask = ReturnType<typeof proposalTasks>[number] & {source: FeedSource};
+type CustomerTask = {key: string; group: "customer"; done: boolean; time: number; c: Conv; outcome?: BossFeed["customers"][number]["outcome"]};
+type AssistantTask = ProposalTask | CustomerTask;
+
+function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boolean }) {
+  const {sources,enabled,partial} = useContext(BossCtx);
+  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
+  const previous = useRef<string[]>([]), seenOpen = useRef(new Set<string>());
+  const [expanded,setExpanded] = useState(false);
+  const [announcement,announce] = useState("");
+  const proposal = sources.flatMap(source => source.data ? proposalTasks(source.data,source.identity).map(t => ({...t,source})) : []);
+  const alertTasks = proposal.filter(t => t.group === "alert").sort((a,b) => b.time-a.time);
+  const hiddenAlerts = new Set(alertTasks.filter(t => !t.done).slice(5));
+  const overflow = new Map<string,{label: string; count: number}>();
+  for (const t of hiddenAlerts) {
+    const kind = proposalKind(t.alert.target), url = href("home",homePath(kind,t.alert.persona_id),t.source.conn.key);
+    overflow.set(url,{label:kindLabel[kind],count:(overflow.get(url)?.count ?? 0)+1});
+  }
+  const digests = proposal.filter(t => t.group === "digest").sort((a,b) => proposalKinds.indexOf(a.digest.kind)-proposalKinds.indexOf(b.digest.kind));
+  const keyOf = (c: Conv) => JSON.stringify([enabled.find(d => d.key === c.device)?.identityKey,"customer",c.contact_id]);
+  const customers: CustomerTask[] = g.need.slice(0,5).map(({c}) => ({key:keyOf(c),group:"customer",c,done:false,time:c.updated_at}));
+  const byDevice = new Map(sources.map(s => [s.conn.key,{data:s.data,revision:s.revision}]));
+  const temporary = useRef(new Map<string,{time:number; revision?: number}>());
+  for (const c of g.all) {
+    const current = kindOf(c), key = keyOf(c);
+    if (current && current !== "settled") { temporary.current.delete(key); continue; }
+    const source = byDevice.get(c.device);
+    const data = source?.data;
+    const outcome = data?.customers.find(o => o.contact_id === c.contact_id);
+    if (outcome) {
+      temporary.current.delete(key);
+      customers.push({key,group:"customer",c,done:true,time:outcome.handled_at,outcome:customerOutcome(c,outcome.outcome)});
+    } else if (seenOpen.current.has(key) && (current === "settled" || c.status === "bot" || c.status === "draft")) {
+      const cached = temporary.current.get(key) ?? {time:Date.now()/1000,revision:source?.revision};
+      temporary.current.set(key,cached);
+      if (cached.revision === source?.revision) customers.push({key,group:"customer",c,done:true,time:cached.time,outcome:customerOutcome(c,undefined,true)});
+    }
+  }
+  const tasks = stableOrder<AssistantTask>(previous.current,[...alertTasks.filter(t => !hiddenAlerts.has(t)),...customers,...digests]);
+  useEffect(() => {
+    previous.current = tasks.map(t => t.key);
+    tasks.forEach(t => { if (!t.done) seenOpen.current.add(t.key); });
+  },[tasks]);
+  const sourceRef = useRef(sources);
+  sourceRef.current = sources;
+  useEffect(() => () => sourceRef.current.forEach(s => s.resetLegacy()),[]);
+  const {visible,more} = visibleTasks(tasks,seenOpen.current,expanded);
+  return <>
+    {back ? <PhoneHead title="助理" back={href("home")} /> : <header className="flex h-14 shrink-0 items-center border-b border-line px-6"><h1>助理</h1></header>}
+    <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-4 py-6">
+      <FeedErrors />
+      <Bubble><Summary g={g} />{alerts > 0 && (alertsLowerBound ? ` 另有至少 ${alerts} 条未完成的提醒。` : ` 另有 ${alerts} 条未完成的提醒。`)}</Bubble>
+      <ul className="flex flex-col gap-2 pl-10 max-md:pl-0" aria-label="助理任务">
+        {visible.map(t => {
+          if (t.group !== "customer") return <ProposalTaskRow key={t.key} task={t} announce={announce} />;
+          if (t.done) return <DoneTaskRow key={t.key} title={t.c.name} link={href("inbox",t.c.contact_id,t.c.device)} status={t.outcome === "approved" ? "已审批" : t.outcome === "resolved" ? "已解决" : "已交回 AI"} time={t.time} />;
+          const Row = back ? PhoneRow : QueueRow;
+          return <Row key={t.key} card c={t.c} kind={kindOf(t.c)!} />;
+        })}
+      </ul>
+      {[...overflow].map(([url,o]) => <a key={url} href={url} className="text-primary">{o.label} · 其余 {o.count} 条</a>)}
+      {g.need.length > 5 && <a href={href("home","todo")} className="text-primary">客户 · 其余 {g.need.length-5} 条</a>}
+      {more > 0 && <button aria-expanded={expanded} className="btn-ghost" onClick={() => setExpanded(!expanded)}>{expanded ? "收起" : "更多已处理 "+more}</button>}
+      <span className="sr-only" aria-live="polite">{announcement}</span>
+    </div></div>
+    <AssistantHint className="mx-auto mb-4 w-full max-w-[672px]" />
+  </>;
+}
+
+function Checked() {
+  return <span role="img" aria-label="已处理" className="task-check task-check-on"><Check size={14} /></span>;
+}
+function DoneTaskRow({title,link,status,time}: {title:string;link:string;status:string;time:number}) {
+  return <li className="task-card task-card-done"><Checked /><a href={link} className="min-w-0 flex-1 truncate text-[13px]">{title}</a>
+    <span className="pill">{status}</span><span className="text-2xs">{relTime(time)}</span></li>;
+}
+const alertStatus = {open:"已阅",accepted:"已接受",rejected:"已忽略",stale:"已过期",reverted:"已撤回"};
+function ProposalTaskRow({task:t,announce}: {task: ProposalTask; announce: (text:string) => void}) {
+  const {multi} = useContext(BossCtx);
+  const [expanded,setExpanded] = useState(false);
+  const a = t.group === "alert" ? t.alert : undefined, d = t.group === "digest" ? t.digest : undefined;
+  const kind = a ? proposalKind(a.target) : d!.kind, persona = a?.persona_id ?? d?.persona_id;
+  const conn = t.source.conn;
+  const link = href("home", homePath(kind,persona),conn.key);
+  const title = a?.title ?? (persona ? (resolveHistoryAgent(conn.agents.agents ?? [],persona)?.name ?? persona)+" · " : "")+kindLabel[kind]+"提醒";
+  const ids = a ? (a.status === "open" ? [a.proposal_id] : []) : d!.open_ids;
+  const canAck = conn.canOperate && ids.length > 0 && (supports(conn,"boss_feed_v1") || (!!a && !t.done));
+  const status = a ? (t.done ? alertStatus[a.status] : alertKind(a).label) :
+    d!.open ? (t.done ? "已阅 · " : "")+"待审 "+d!.open : "已处理 "+(d!.accepted+d!.rejected+d!.other);
+  const details = d ? [d.open && "待审 "+d.open, d.accepted && "已接受 "+d.accepted, d.rejected && "已忽略 "+d.rejected].filter(Boolean).join(" · ") : undefined;
+  async function toggle() {
+    if (t.source.busy(t.key)) return;
+    try {
+      await t.source.ack(t.key,ids,!t.done);
+      announce(title+(t.done ? "未阅" : "已阅")+(d?.open ? "，还有 "+d.open+" 条待审" : ""));
+    } catch (e) { toast(errText(e),"error"); announce(errText(e)); }
+  }
+  return <li className={cx("task-card",t.done && "task-card-done")}>
+    {canAck ? <button type="button" role="checkbox" aria-label={"已阅："+title} aria-checked={t.done} aria-disabled={t.source.busy(t.key)} className={cx("task-check",t.done && "task-check-on")} onClick={toggle}><Check size={14} /></button> : t.done && <Checked />}
+    <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2">
+      {t.done ? a ? <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)} className="min-w-0 flex-1 truncate text-left text-[13px]">{title}</button> : <a href={link} title={details} aria-description={details} className="min-w-0 flex-1 truncate text-[13px]">{title}</a> :
+        <span className="text-[14px] font-medium">{title}</span>}
+      {multi && <SourceBadge conn={conn} />}
+      <span className={cx("pill",!t.done && (a ? alertKind(a).pill : "pill-gray"))}>{status}</span>
+      <span className={cx("text-2xs",t.done ? "text-muted" : "text-faint")}>{relTime(t.time)}</span></div>
+      {(!t.done || (a && expanded)) && <>
+        {a?.rationale && <p className="text-[13px] text-muted">{a.rationale}</p>}
+        {(a?.before_text || a?.after_text) && <p className="boss-quote line-clamp-3">{[a.before_text,a.after_text].filter(Boolean).join(" → ").replace(/<sep>/g," ")}</p>}
+        {d && <><p className="text-[13px] text-muted">{d.titles.join(" · ")}</p><p className="text-2xs text-muted">{details}</p></>}
+        <a href={link} className={t.done ? "text-primary" : "btn-primary mt-2 h-7"}>查看提议</a>
+      </>}
+    </div></li>;
 }
 
 function Bubble({ children }: { children: ReactNode }) {
@@ -633,8 +876,6 @@ function Bubble({ children }: { children: ReactNode }) {
     <div className="min-w-0 flex-1 text-[14px] leading-[22px]">{children}</div>
   </div>;
 }
-
-const Source = ({ x }: { x: Scope }) => <DeviceBadge name={x.deviceName} platform={x.devicePlatform} offline={!x.deviceOnline} className="ml-2 align-middle" />;
 
 const alertFlag = (a: BossAlert, f: string) => !!a.flags?.includes(f) || a.payload?.action === f;
 function alertKind(a: BossAlert): { label: string; pill: string } {
@@ -645,50 +886,6 @@ function alertKind(a: BossAlert): { label: string; pill: string } {
   if (a.target === "skill_sop") return { label: "SOP 待审", pill: "pill-blue" };
   return { label: "提议待审", pill: "pill-gray" };
 }
-/** 公司级提议去知识库 / 技能的待审队列；告警未带 scope 时按目标推断（数据源异常在员工页排查） */
-function alertDest(a: ScopedAlert, agent?: AgentSummary): { label: string; open: () => void } {
-  const company = a.scope ? a.scope === "company" : !a.data_source_issue && (a.target === "wiki_fact" || a.target === "skill_sop");
-  if (company && a.target === "skill_sop") return { label: "去技能页处理", open: () => go("skills", "pending", a.device) };
-  if (company && a.target === "wiki_fact") return { label: "去知识库处理", open: () => go("wiki", "pending", a.device) };
-  return { label: "去员工页处理", open: () => go("agents", agentPath(agent ? agent.id : a.persona_id, { tab: "learn" }), a.device) };
-}
-function AlertCard({ a, onAck, multi }: { a: ScopedAlert; onAck: (a: ScopedAlert) => void; multi: boolean }) {
-  const conn = useConn(a.device);
-  const [busy, setBusy] = useState(false);
-  const kind = alertKind(a);
-  const agent = resolveHistoryAgent(conn?.agents.agents ?? [], a.persona_id, a.persona_version);
-  const dest = alertDest(a, agent);
-  const ack = () => {
-    if (!conn) return;
-    setBusy(true);
-    conn.client.ackBossAlert(a.proposal_id).then(() => { onAck(a); toast("已标记已阅", "ok"); })
-      .catch((e) => { toast(errText(e), "error"); setBusy(false); });
-  };
-  const show = (t: string) => t.replace(/<sep>/g, " ");
-  return <Bubble>
-    <p><span className="font-medium">{agent?.name || a.persona_name || a.persona_id}</span> 的提议
-      {multi && <Source x={a} />}<span className="ml-2 text-2xs text-faint">{relTime(a.created_at)}</span></p>
-    <div className="boss-ask" role="group" aria-label={kind.label}>
-      <div className="mb-2 flex flex-wrap items-center gap-1.5">
-        <span className={cx("pill", kind.pill)}>{kind.label}</span>
-        {a.sensitive && <span className="pill pill-red">敏感</span>}
-        {a.target_ref && !a.data_source_issue && <span className="min-w-0 truncate font-mono text-2xs text-faint" title={a.target_ref}>{a.target_ref}</span>}
-      </div>
-      <p className="font-medium">{a.title}</p>
-      {a.rationale && <p className="mt-0.5 text-[13px] text-muted">{a.rationale}</p>}
-      {(a.before_text || a.after_text) && <p className="boss-quote mt-2">
-        {a.before_text && <del className="text-faint">{show(a.before_text)}</del>}
-        {a.before_text && a.after_text && <span aria-hidden> → </span>}
-        {a.after_text && <ins className="text-fg no-underline">{show(a.after_text)}</ins>}
-      </p>}
-      <div className={cx("flex flex-wrap gap-1.5", !(a.before_text || a.after_text) && "mt-3")}>
-        <button type="button" className="btn-primary h-7 px-3 text-[13px]" onClick={dest.open}>{dest.label}</button>
-        <button type="button" className="btn-ghost h-7 px-3 text-[13px]" disabled={busy || !conn?.canOperate} onClick={ack}>标记已阅</button>
-      </div>
-    </div>
-  </Bubble>;
-}
-
 // ---------------------------------------------------------------- 右栏
 
 function StatusPanel({ all }: { all: Conv[] }) {

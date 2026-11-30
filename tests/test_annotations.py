@@ -444,6 +444,7 @@ def test_draft_edit_recording_conditions(client, monkeypatch):
             f"/api/contacts/{cid}/messages",
             json={"text": "健康证需要入职前办好，带身份证去区疾控中心体检就行", "draft_id": d1["draft_id"]},
         ).raise_for_status()
+        assert client.get("/api/boss/feed").json()["customers"][0]["outcome"] == "approved"
         anns = client.get(f"/api/contacts/{cid}/annotations").json()
         assert len(anns) == 1
         assert anns[0]["source"] == "draft_edit"
@@ -1435,6 +1436,7 @@ def test_p0_2_and_p0_7_send_draft_failure_reopens_dedupes_and_masks_private_tool
             json={"bubbles": ["已为您同步安排好了"]},
         )
         assert r_fail.status_code == 502
+        assert not S.store._db.execute("SELECT 1 FROM boss_customer_outcomes WHERE contact_id=?", (cid,)).fetchone()
         fail_body = r_fail.json()
         assert counters == {"ok_step": 1, "ext_calls": 1}
         assert all(m["text"] != "已为您同步安排好了" for m in S.store.messages(cid))
@@ -1454,6 +1456,7 @@ def test_p0_2_and_p0_7_send_draft_failure_reopens_dedupes_and_masks_private_tool
             json={"bubbles": ["已为您同步安排好了"]},
         )
         assert r_ok.status_code == 200
+        assert client.get("/api/boss/feed").json()["customers"][0]["outcome"] == "approved"
         ok_body = r_ok.json()
         assert counters == {"ok_step": 1, "ext_calls": 2}
         assert [m["text"] for m in ok_body["messages"]] == ["已为您同步安排好了"]
@@ -1801,3 +1804,73 @@ def test_p1_11_proposaling_g8_rejects_hallucinated_tool_and_lease_protects_concu
     assert len(detail2["items"]) == 1
     assert detail2["items"][0]["annotation_id"] == ann_race["id"]
     assert detail2["items"][0]["attribution"]["target"] == "playbook_rule"
+
+
+def test_boss_customer_status_and_followup(client, monkeypatch):
+    store = client.state.store
+    cid = "demo-r001"
+    path = f"/api/contacts/{cid}"
+
+    def customers():
+        return {r["contact_id"]: r for r in client.get("/api/boss/feed").json()["customers"]}
+
+    def status(value):
+        client.post(path + "/status", json={"status": value, "trigger_reply": False}).raise_for_status()
+
+    status("bot")
+    client.post(path + "/messages", json={"text": "普通回复"}).raise_for_status()
+    status("human")
+    assert store._db.execute("SELECT * FROM boss_customer_outcomes").fetchall() == []
+    status("resolved")
+    assert customers()[cid]["outcome"] == "resolved"
+    store.create_handoff(cid, "follow up")
+    assert cid not in customers()
+    status("draft")
+    assert customers()[cid]["outcome"] == "ai"
+    status("human")
+    assert cid not in customers()
+    status("bot")
+    old = customers()[cid]
+    for draft_id in ("replacement-1", "replacement-2"):
+        store.save_draft(draft_id, cid, "draft", {}, None)
+        assert cid not in customers()
+    store.discard_draft("replacement-2", cid)
+    assert customers()[cid] == old
+
+    # The bot is already replying. Returning an outstanding draft must keep its turn active.
+    store.save_draft("return", cid, "draft", {}, None)
+    monkeypatch.setattr("core.agent_loop.turn_active", lambda *_: True)
+    version = store.turn_version(cid)
+    status("bot")
+    assert customers()[cid]["handled_at"] > old["handled_at"] and store.turn_version(cid) == version
+
+    store.save_draft("resolve", cid, "draft", {}, None)
+    snapshots = []
+    unsub = store.subscribe(lambda event: snapshots.append(store.boss_feed(48)["customers"])
+                            if event.get("status") == "resolved" else None)
+    try:
+        status("resolved")
+    finally:
+        unsub()
+    assert snapshots == [[customers()[cid]]]
+    assert customers()[cid]["outcome"] == "resolved"
+
+
+def test_boss_customer_window_limit_and_cleanup(client):
+    store = client.state.store
+    now = time.time()
+    with store._db:
+        for i in range(104):
+            cid = str(i)
+            source = "import" if i == 103 else "live"
+            store._db.execute("INSERT INTO conversations(contact_id,updated_at,source) VALUES (?,?,?)", (cid, now, source))
+            store._db.execute("INSERT INTO boss_customer_outcomes VALUES (?,?,?)", (cid, "ai", now-104+i))
+        store._db.execute("UPDATE boss_customer_outcomes SET handled_at=? WHERE contact_id='102'", (now-3601,))
+    rows = client.get("/api/boss/feed?hours=1").json()["customers"]
+    assert [r["contact_id"] for r in rows] == [str(i) for i in range(101, 1, -1)]
+    target = next(r for r in rows if r["contact_id"] == "100")
+    store.merge_contact_into("101", "100")
+    merged = {r["contact_id"]: r for r in client.get("/api/boss/feed?hours=1").json()["customers"]}
+    assert "101" not in merged and merged["100"] == target
+    store.delete_contact("100")
+    assert not store._db.execute("SELECT 1 FROM boss_customer_outcomes WHERE contact_id IN ('100','101')").fetchall()

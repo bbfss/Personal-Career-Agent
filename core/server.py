@@ -35,7 +35,7 @@ from starlette.datastructures import Headers, UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ValidationError, model_validator
+from pydantic import BaseModel, Field, StrictBool, StrictInt, ValidationError, model_validator
 
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 
@@ -416,6 +416,11 @@ class ProposalDecisionBody(BaseModel):
 
 class ProposalConflictBody(ProposalDecisionBody):
     choice: Literal["wiki", "chat", "scoped"]
+
+
+class BossAcksBody(BaseModel):
+    proposal_ids: list[StrictInt] = Field(min_length=1, max_length=5000)
+    acked: StrictBool
 
 
 class ProposalAcceptAllBody(BaseModel):
@@ -1339,18 +1344,19 @@ def create_app() -> FastAPI:
             and agent_loop.turn_active(S.store, cid)
         )
         if already_bot_active:
-            for cleared_id in S.store.supersede_open_drafts(cid):
+            for cleared_id in S.store.supersede_open_drafts(cid, returned_to_ai=True):
                 S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
             return contact_payload(cid)
+        clear_drafts = body.status in ("resolved", "bot") or (prev_status == "draft" and body.status != "draft")
         if body.awaiting_handoff:
             if body.status != "human":
                 raise HTTPException(422, "待人工需要人工接待状态")
             S.store.create_handoff(cid, "客服将会话放回待人工")
+            if clear_drafts:
+                for cleared_id in S.store.supersede_open_drafts(cid):
+                    S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
         else:
-            S.store.set_status(cid, body.status, close_handoffs=True)
-        if body.status in ("resolved", "bot") or (prev_status == "draft" and body.status != "draft"):
-            for cleared_id in S.store.supersede_open_drafts(cid):
-                S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
+            S.store.set_status(cid, body.status, close_handoffs=True, clear_drafts=clear_drafts)
         cancel_debounce(cid)
         if body.status not in ("bot", "draft") and S.updater is not None:
             S.updater.acknowledge_catchup(cid)
@@ -2242,6 +2248,21 @@ def create_app() -> FastAPI:
             raise HTTPException(404, str(e)) from None
         except proposing.ProposalConflictError as e:
             raise HTTPException(409, str(e)) from None
+
+    @app.get("/api/boss/feed")
+    def get_boss_feed(hours: int = Query(48, ge=1, le=168)):
+        feed = S.store.boss_feed(hours)
+        if feed["alerts"]:
+            names = {p["id"]: p["name"] for p in S.staff.list()}
+            feed["alerts"] = [
+                {**proposing.format_boss_alert(row, names), "handled_at": row["handled_at"]}
+                for row in feed["alerts"]
+            ]
+        return feed
+
+    @app.post("/api/boss/acks")
+    def set_boss_acks(body: BossAcksBody):
+        return S.store.set_boss_acks(body.proposal_ids, body.acked)
 
     @app.get("/api/boss/alerts")
     def get_boss_alerts(

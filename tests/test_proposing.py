@@ -914,6 +914,7 @@ def test_skill_sop_base_sha_stale_accept_create_and_revert(client):
     res_stale = client.post(f"/api/proposals/{sp2['id']}/accept")
     assert res_stale.status_code == 409
     assert S.store.get_proposal(sp2["id"])["status"] == "stale"
+    assert S.store.get_proposal(sp2["id"])["decided_at"] is not None
 
     # 9c) 新建技能需 >=2 不同骑手；接受创建，撤回删除
     c1 = _seed_annotation(S.store, S.ws, contact_id="sk-new-1", persona_id=pid, rejected="自己办", chosen="按健康证办理流程走", comment="沉淀健康证SOP")
@@ -1573,3 +1574,131 @@ def test_revert_legacy_accepted_job_wiki_proposal(client):
     # 新的写入提案仍禁止修改岗位文档
     with pytest.raises(proposing.ProposalValidationError):
         proposing._safe_wiki_path(s.ws, "jobs/hz-xh-001.md")
+
+
+def _feed_proposal(store, target="wiki_fact", **values):
+    return store.create_proposal({
+        "run_id": 1, "persona_id": "one", "persona_version": "v0", "category": "feedback",
+        "title": target, "target": target, "signature": target, "rationale": "feed test", **values,
+    })["id"]
+
+
+def test_boss_feed_window_counts_and_groups(client, monkeypatch):
+    store = client.state.store
+    now = time.time()
+    since = now - 3600
+    monkeypatch.setattr(time, "time", lambda: now)
+    pending = _feed_proposal(store, created_at=since-10, boss_notified=True,
+                             sensitive=True, flags=["conflict", "commitment"])
+    reverted = _feed_proposal(store, boss_notified=True, status="reverted", decided_at=since-10, reverted_at=since)
+    _feed_proposal(store, boss_notified=True, status="stale")
+    acked = _feed_proposal(store, boss_notified=True, boss_ack_at=since, payload={"data_source_issue": True})
+    _feed_proposal(store, boss_notified=True, status="accepted", decided_at=since-1, boss_ack_at=now)
+    ids = [_feed_proposal(store, title=str(i), persona_id=str(i % 2), created_at=since+i,
+                          flags=["data_source_issue"] if i == 0 else []) for i in range(502)]
+    _feed_proposal(store, "skill_sop", boss_ack_at=since-1)
+    for target in ("example", "persona_style", "playbook_rule"):
+        _feed_proposal(store, target, boss_ack_at=since-1)
+    _feed_proposal(store, "example", persona_id="two", boss_ack_at=since)
+    for status in ("stale", "reverted", "accepted", "rejected"):
+        _feed_proposal(store, "example", status=status, decided_at=since)
+    _feed_proposal(store, "example", status="stale")
+    _feed_proposal(store, "example", status="rejected", decided_at=since-1)
+
+    feed = client.get("/api/boss/feed?hours=1").json()
+    assert (feed["generated_at"], feed["window_start"]) == (now, since)
+    counts = {(r["kind"], r["persona_id"]): (r["open"], r["unacked"], r["urgent"]) for r in feed["counts"]}
+    assert counts == {("knowledge", None): (504, 503, 3), ("skill", None): (1, 0, 0),
+                      ("style", "one"): (3, 0, 0), ("style", "two"): (1, 0, 0)}
+    legacy = {a["id"]: a for a in client.get("/api/boss/alerts?status=all").json()}
+    assert {a["id"]: a.pop("handled_at") for a in feed["alerts"]} == {pending: None, acked: since, reverted: since}
+    assert all(alert == legacy[alert["id"]] for alert in feed["alerts"])
+    groups = {(g["kind"], g["persona_id"]): g for g in feed["digests"]}
+    assert set(groups) == {("knowledge", None), ("style", "one"), ("style", "two")}
+    assert groups["knowledge", None] == {
+        "kind": "knowledge", "persona_id": None, "open": 502, "unacked": 502, "accepted": 0,
+        "rejected": 0, "other": 0, "titles": ["501", "500", "499"], "open_ids": ids[::-1],
+        "latest_at": since+501, "handled_at": None,
+    }
+    group = groups["style", "one"]
+    assert (group["accepted"], group["rejected"], group["other"], group["handled_at"]) == (1, 1, 2, since)
+    assert groups["style", "two"]["handled_at"] == since
+    for hours in (0, 169, "bad"):
+        assert client.get(f"/api/boss/feed?hours={hours}").status_code == 422
+    assert client.get("/api/boss/feed").json()["window_start"] == now - 48*3600
+
+
+def test_boss_batch_acks(client):
+    store = client.state.store
+    first = _feed_proposal(store, "example", persona_id="first")
+    second = _feed_proposal(store, boss_notified=True)
+    closed = _feed_proposal(store, status="accepted")
+    events = []
+    unsubscribe = store.subscribe(events.append)
+
+    def ack(ids, checked):
+        return client.post("/api/boss/acks", json={"proposal_ids": ids, "acked": checked})
+
+    try:
+        for ids in ([], [first]*5001, [True], ["1"], [1.1]):
+            assert ack(ids, True).status_code == 422
+        assert ack([first, closed, 999, first, second], True).json() == {
+            "updated_ids": [first, second], "skipped": [{"id": closed, "reason": "not_open"},
+                                                       {"id": 999, "reason": "not_found"}],
+        }
+        stamp = store.get_proposal(first)["boss_ack_at"]
+        assert stamp is not None and store.get_proposal(second)["boss_ack_at"] == stamp
+        assert ack([first]*5000, True).json() == {"updated_ids": [], "skipped": []}
+        assert store.get_proposal(first)["boss_ack_at"] == stamp
+        assert len(events) == 1
+        assert {k: events[0][k] for k in ("type", "proposal_id", "persona_id", "proposal_ids", "acked")} == {
+            "type": "boss_alert", "proposal_id": first, "persona_id": "first",
+            "proposal_ids": [first, second], "acked": True,
+        }
+        assert ack([second, first], False).json()["updated_ids"] == [second, first]
+        assert len(events) == 2 and not events[1]["acked"]
+        assert store.get_proposal(first)["status"] == "open" and store.get_proposal(first)["boss_ack_at"] is None
+        assert client.get("/api/boss/feed").json()["digests"][0]["unacked"] == 1
+    finally:
+        unsubscribe()
+
+
+def test_boss_batch_acks_rollback(client):
+    store = client.state.store
+    ids = [_feed_proposal(store) for _ in range(2)]
+    store._db.execute(f"""CREATE TRIGGER fail_second BEFORE UPDATE OF boss_ack_at ON proposals
+                         WHEN NEW.id={ids[1]} BEGIN SELECT RAISE(FAIL, 'failed update'); END""")
+    events = []
+    unsubscribe = store.subscribe(events.append)
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="failed update"):
+            store.set_boss_acks(ids, True)
+        assert all(store.get_proposal(i)["boss_ack_at"] is None for i in ids)
+        assert events == []
+    finally:
+        unsubscribe()
+
+
+def test_boss_feed_reads_one_snapshot(tmp_path):
+    store = Store(tmp_path / "feed.db")
+    store._db.execute("PRAGMA journal_mode=WAL")
+    proposal_id = _feed_proposal(store, boss_notified=True)
+    with closing(sqlite3.connect(store.path)) as writer:
+        reads = 0
+
+        def ack_after_counts(statement):
+            nonlocal reads
+            if statement.lstrip().startswith(("SELECT", "WITH")):
+                reads += 1
+            if reads == 2:
+                with writer:
+                    writer.execute("UPDATE proposals SET boss_ack_at=? WHERE id=?", (time.time(), proposal_id))
+
+        store._db.set_trace_callback(ack_after_counts)
+        try:
+            feed = store.boss_feed(48)
+        finally:
+            store._db.set_trace_callback(None)
+        assert feed["counts"][0]["unacked"] == 1 and feed["alerts"][0]["handled_at"] is None
+        refreshed = store.boss_feed(48)
+        assert refreshed["counts"][0]["unacked"] == 0 and refreshed["alerts"][0]["handled_at"] is not None
