@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { activeModel, activeVersion, agentVersions, majorChanges, modelSummary, rebaseVersion, resolveHistoryAgent, resolvePersonaAgent, visibleVersions, type Agent, type VersionDraft } from "../index";
+import { activeModel, activeVersion, agentVersions, majorChanges, modelSummary, rebaseVersion, resolveHistoryAgent, visibleVersions, type Agent, type VersionDraft } from "../index";
 
 const model = { provider: "local", model: "chat", lora: null, temperature: 0.5, embedding: null };
 const base: VersionDraft = { model, persona: "人设", playbook: "规则" };
@@ -17,9 +17,10 @@ describe("agent versions", () => {
     expect(visibleVersions(["a", "b", "b", "c", "d", "e", "f"], "a", "b", 4)).toEqual(["f", "e", "b", "a"]);
     expect(visibleVersions(["a", "b", "c"], "a", "a", 2)).toEqual(["c", "a"]);
   });
-  it("classifies changes to individual model fields", () => {
-    for (const k of ["model", "provider", "embedding", "lora"]) expect(majorChanges(base, { ...base, model: { ...model, [k]: "new" } })).toEqual(["model"]);
-    expect(majorChanges(base, { ...base, model: { ...model, temperature: 1 } })).toEqual([]);
+  it("classifies changes to any model component field", () => {
+    for (const [k, v] of [["model", "new"], ["provider", "new"], ["embedding", "new"], ["lora", "new"], ["temperature", 1]] as const) {
+      expect(majorChanges(base, { ...base, model: { ...model, [k]: v } })).toEqual(["model"]);
+    }
   });
   it("counts unmatched lines with multiplicity and both thresholds inclusively", () => {
     const changes = (before: string, after: string) => majorChanges({ ...base, persona: before }, { ...base, persona: after });
@@ -31,35 +32,35 @@ describe("agent versions", () => {
     expect(changes(common + "同", common + "同\n" + "变".repeat(300))).toEqual([]);
     expect(changes("字".repeat(200), ["字".repeat(200), "字".repeat(200)].join("\n"))).toEqual(["persona"]);
   });
-  it("merges unchanged fields and identical edits, preserving conflicting local values", () => {
-    const local = { ...base, persona: "本地", model: { ...model, lora: "x", model: "new" } };
-    const remote = { ...base, playbook: "规则二", model: { ...model, embedding: "embed", model: "new" } };
-    expect(rebaseVersion(base, local, remote)).toEqual({ draft: { ...local, playbook: "规则二", model: { ...local.model, embedding: "embed" } }, conflicts: [] });
-    const conflict = rebaseVersion(base, local, { ...remote, persona: "远端" });
-    expect(conflict.conflicts).toEqual(["persona"]);
-    expect(conflict.draft.persona).toBe("本地");
-    expect(rebaseVersion(base, local, { ...remote, model: { ...remote.model, lora: "y" } }).conflicts).toEqual(["model.lora"]);
+  it("treats versions as atomic units and never splices parallel component edits", () => {
+    // Clean local adopts remote cleanly
+    const remotePlaybook = { ...base, playbook: "规则二" };
+    expect(rebaseVersion(base, base, remotePlaybook)).toEqual({ draft: remotePlaybook, conflicts: [] });
+    // Remote unchanged keeps local draft cleanly
+    const localPersona = { ...base, persona: "本地" };
+    expect(rebaseVersion(base, localPersona, base)).toEqual({ draft: localPersona, conflicts: [] });
+    // Identical edits converge without conflict
+    expect(rebaseVersion(base, localPersona, localPersona)).toEqual({ draft: localPersona, conflicts: [] });
+    // Different components edited concurrently MUST NOT be combined in parallel
+    expect(rebaseVersion(base, localPersona, remotePlaybook)).toEqual({ draft: localPersona, conflicts: ["version"] });
+    // Provider + model edited concurrently MUST NOT splice provider B with model A
+    const modelBase: VersionDraft = { ...base, model: { ...model, provider: "svc-a", model: null } };
+    const localModel = { ...modelBase, model: { ...modelBase.model, model: "model-a-only" } };
+    const remoteProvider = { ...modelBase, model: { ...modelBase.model, provider: "svc-b", model: null } };
+    expect(rebaseVersion(modelBase, localModel, remoteProvider)).toEqual({ draft: localModel, conflicts: ["version"] });
   });
-  it("resolves legacy references on the target device", () => {
+  it("resolves historical employee references on the target device", () => {
     const rows = [agent, { ...agent, id: "default", default: true }, { ...agent, id: "enabled", enabled: true }, { ...agent, id: "version", active_version: "v4" }];
-    expect(resolvePersonaAgent(rows, "p", "v4")?.id).toBe("version");
-    expect(resolvePersonaAgent(rows, "p")?.id).toBe("enabled");
-    expect(resolvePersonaAgent(rows.slice(0, 2), "p")?.id).toBe("default");
-    expect(resolvePersonaAgent([agent], "p")?.id).toBe("a");
-    expect(resolvePersonaAgent(rows, "a")?.id).toBe("a");
-    expect(resolvePersonaAgent(rows, "unknown")).toBeUndefined();
+    expect(resolveHistoryAgent(rows, "p", "v4")?.id).toBe("version");
+    expect(resolveHistoryAgent(rows, "p")?.id).toBe("enabled");
+    expect(resolveHistoryAgent(rows.slice(0, 2), "p")?.id).toBe("default");
+    expect(resolveHistoryAgent([agent], "p")?.id).toBe("a");
+    expect(resolveHistoryAgent(rows, "a")?.id).toBe("a");
+    expect(resolveHistoryAgent(rows, "unknown")).toBeUndefined();
   });
   it("summarizes the selected model without a service lookup", () => {
     expect(modelSummary(model)).toBe("chat");
     expect(modelSummary({ ...model, model: null, lora: "adapter" })).toBe("local · adapter");
     expect(modelSummary({ ...model, model: null, provider: null })).toBe("系统默认");
   });
-});
-
-it("prioritizes migrated aliases and requires a choice for a shared alias", () => {
-  const collision = { ...agent, id: "old", persona_id: "old" };
-  const owner = { ...agent, legacy_persona_ids: ["old"] };
-  expect(resolvePersonaAgent([collision, owner], "old")).toBe(owner);
-  expect(resolveHistoryAgent([collision, owner], "old")).toBe(collision);
-  expect(resolvePersonaAgent([collision, owner, { ...owner, id: "b" }], "old")).toBeUndefined();
 });

@@ -1286,7 +1286,7 @@ class Store:
                     (
                         message_ids_json, data["source"], edits_json, comment, tool_feedback_json, has_rewrite,
                         dpo_eligible, ineligible_reason, sample_json, data["sample_sha"],
-                        data.get("agent_id"), data.get("persona_id"), data.get("persona_version"),
+                        data.get("agent_id"), existing["persona_id"] or data.get("persona_id"), data.get("persona_version"),
                         data.get("provider"), data.get("model"), data.get("base_model"),
                         data.get("lora"), data.get("prompt_sha"),
                         proposal_status, proposal_run_id, attribution,

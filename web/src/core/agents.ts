@@ -5,14 +5,6 @@ export const agentVersions = (a: AgentSummary) => a.versions ?? [activeVersion(a
 export const activeModel = (a: Agent) => a.active_model ?? a.model;
 export const modelSummary = (m: AgentModel) => [m.model || m.provider || "系统默认", m.lora].filter(Boolean).join(" · ");
 
-export function resolvePersonaAgent<T extends AgentSummary>(agents: readonly T[], pid: string, version?: string) {
-  const aliases = agents.filter(a => a.legacy_persona_ids?.includes(pid));
-  if (aliases.length) return aliases.length === 1 ? aliases[0] : undefined;
-  return resolveHistoryAgent(agents, pid, version);
-}
-
-// History rows from a migrated DB already hold employee IDs, including IDs that
-// happen to match a different employee's old alias.
 export function resolveHistoryAgent<T extends AgentSummary>(agents: readonly T[], pid: string, version?: string) {
   const matches = agents.filter(a => a.persona_id === pid);
   const matchingVersion = matches.filter(a => activeVersion(a) === version);
@@ -45,7 +37,7 @@ function majorText(before: string, after: string) {
 }
 export function majorChanges(base: VersionDraft, draft: VersionDraft) {
   const changes: (keyof VersionDraft)[] = [];
-  if (modelKeys.some(k => k !== "temperature" && (base.model[k] ?? null) !== (draft.model[k] ?? null))) changes.push("model");
+  if (modelKeys.some(k => (base.model[k] ?? null) !== (draft.model[k] ?? null))) changes.push("model");
   for (const k of ["persona", "playbook"] as const) if (majorText(base[k], draft[k])) changes.push(k);
   return changes;
 }
@@ -67,8 +59,18 @@ export function rebaseFields<T extends object>(base: T, draft: T, latest: T, key
   }
   return { draft: merged, conflicts };
 }
-export function rebaseVersion(base: VersionDraft, draft: VersionDraft, latest: VersionDraft) {
-  const text = rebaseFields(base, draft, latest, ["persona", "playbook"]);
-  const model = rebaseFields(base.model, draft.model, latest.model, modelKeys);
-  return { draft: { ...text.draft, model: model.draft }, conflicts: [...text.conflicts, ...model.conflicts.map(k => "model." + k)] };
+// 版本整体是不可拆分的原子单元，绝不逐字段并行拼装不同来源的模型或正文改动。
+export function rebaseVersion(
+  base: VersionDraft & { version_revision?: string },
+  draft: VersionDraft,
+  latest: VersionDraft & { version_revision?: string },
+) {
+  const same = (a: VersionDraft, b: VersionDraft) =>
+    a.persona === b.persona && a.playbook === b.playbook && sameValue(a.model, b.model);
+  if (same(draft, base)) return { draft: { persona: latest.persona, playbook: latest.playbook, model: latest.model }, conflicts: [] as string[] };
+  const remoteChanged = !same(latest, base)
+    || (base.version_revision != null && latest.version_revision != null && base.version_revision !== latest.version_revision);
+  if (!remoteChanged) return { draft: { persona: draft.persona, playbook: draft.playbook, model: draft.model }, conflicts: [] as string[] };
+  if (same(draft, latest)) return { draft: { persona: latest.persona, playbook: latest.playbook, model: latest.model }, conflicts: [] as string[] };
+  return { draft: { persona: draft.persona, playbook: draft.playbook, model: draft.model }, conflicts: ["version"] };
 }

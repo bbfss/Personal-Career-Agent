@@ -77,11 +77,11 @@ describe("agent editor routes", () => {
   it("rewrites encoded persona aliases once", () => {
     expect(PAGES).not.toContain("personas");
     for (const prefix of ["#/", "#/d/x%20y/"]) for (const [old, next] of [
-      ["personas", "agents"], ["personas/new", "agents/new"], ["personas/p%20x%40v2", "agents/persona:p%20x%40v2"],
+      ["personas", "agents"], ["personas/new", "agents/new"], ["personas/p%20x%40v2", "agents/p%20x%40v2"],
     ]) {
       expect(canonicalHash(prefix + old)).toBe(prefix + next);
       expect(canonicalHash(prefix + next)).toBeNull();
     }
-    expect(parseAgentRoute(parseHash("#/personas/p%20x%40v2").id)).toEqual({ persona: "p x", version: "v2", tab: "prompt" });
+    expect(parseAgentRoute(parseHash("#/personas/p%20x%40v2").id)).toEqual({ id: "p x", version: "v2", tab: "prompt" });
   });
 });

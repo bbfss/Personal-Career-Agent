@@ -553,7 +553,6 @@ export interface AgentSettings {
 }
 
 export interface AgentSummary extends AgentSettings {
-  legacy_persona_ids?: string[];
   active_version?: string;
   versions?: string[];
   id: string;

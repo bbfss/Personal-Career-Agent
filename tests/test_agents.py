@@ -19,7 +19,7 @@ from core.workspace import Workspace
 from core.tools import ToolContext
 
 ROOT = Path(__file__).resolve().parent.parent
-AGENT_KEYS = {"legacy_persona_ids", "id", "name", "avatar", "enabled", "description", "default", "persona_id", "persona_version", "persona_name", "model",
+AGENT_KEYS = {"id", "name", "avatar", "enabled", "description", "default", "persona_id", "persona_version", "persona_name", "model",
               "tools", "skills", "channels", "conversations", "active_version", "versions"}
 MODEL_KEYS = {"id", "label", "base_url", "model", "supports_lora", "loras", "key_configured", "key_source"}
 
@@ -418,7 +418,8 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
 
     xiaoqi_v0 = client.get("/api/agents/xiaoqi").json()
     assert xiaoqi_v0["enabled"] is True and xiaoqi_v0["persona_version"] == "v0"
-    assert client.get("/api/personas/xiaoqi").json()["versions"] == ["v0", "v1", "v2"]
+    assert xiaoqi_v0["versions"] == ["v0", "v1", "v2"]
+    assert client.get("/api/personas/xiaoqi").status_code == 404
     v0_text = xiaoqi_v0["persona"]
 
     # 预览 v1 并手动切换到 v1，修改 v1 不影响 v0
@@ -665,12 +666,13 @@ def test_agent_version_packages_and_legacy_routes(client, monkeypatch):
     assert copied["version"] == "v0" and copied["persona_id"] == copied["id"]
     assert copied["model"] == v1["model"] and copied["persona"] == v1["persona"]
     assert staff.read_examples(copied["id"], "v0") == [{"id": "new"}]
-    client.put(f"/api/personas/{copied['id']}/versions/v0", json={"persona": "独立副本"}).raise_for_status()
+    client.put(f"/api/agents/{copied['id']}/versions/v0", json={"persona": "独立副本"}).raise_for_status()
     assert client.get(base + "?version=v1").json()["persona"] == "新版人设"
     result = client.post(base + "/versions", json={"from_version": "v1", "activate": True}).json()
     assert result["version"] == result["active_version"] == "v2" and result["model"] == v1["model"]
-    assert client.get("/api/personas/laozhan?version=v1").json()["persona"] == "新版人设"
-    assert client.delete(f"/api/personas/{copied['id']}").status_code == 409
+    assert client.get("/api/agents/laozhan?version=v1").json()["persona"] == "新版人设"
+    assert client.get("/api/personas").status_code == 404
+    assert client.delete(f"/api/personas/{copied['id']}").status_code in (404, 405)
     assert client.get(f"/api/agents/{copied['id']}").status_code == 200
     assert client.delete(f"/api/agents/{copied['id']}").json()["ok"]
     assert not (staff.dir / copied["id"]).exists()
@@ -884,27 +886,60 @@ def test_persona_history_migrates_each_database(tmp_path):
             assert backup.execute("SELECT persona_id FROM import_batches").fetchone()[0] == "old"
 
 
-def test_legacy_alias_routes_precede_employee_ids(tmp_path, monkeypatch):
+def test_legacy_persona_routes_removed_and_annotation_and_proposal_guards(tmp_path, monkeypatch):
+    from core import annotations, proposing
+
     for aid, pid in (("alpha", "collision"), ("collision", "shared"), ("beta", "shared")):
         d = tmp_path / "workspace/agents" / aid
         d.mkdir(parents=True)
         (d / "agent.yaml").write_text(f"persona_id: {pid}\nname: Name-{aid}\n")
     c = make_client(tmp_path, monkeypatch, workspace=False)
     try:
-        old = "/api/personas/collision"
-        assert c.get(old).json()["id"] == "alpha"
-        assert c.get("/api/agents/alpha").json()["legacy_persona_ids"] == ["collision"]
-        assert c.patch(old, json={"name": "updated"}).json()["id"] == "alpha"
-        assert c.put(old + "/versions/v0", json={"playbook": "rule"}).json()["id"] == "alpha"
-        assert c.post(old + "/versions", json={}).json()["id"] == "alpha"
-        c.state.store.create_import_batch("batch", "alpha", "", staff_name="", file_names=[])
-        assert c.get(old + "/imports").json()[0]["persona_id"] == "alpha"
-        shared = c.get("/api/personas/shared").json()
-        assert shared["id"] == "beta" and {a["id"] for a in shared["users"]} == {"beta", "collision"}
-        for method, suffix in (("patch", ""), ("put", "/versions/v0"), ("post", "/versions"),
-                               ("post", "/imports"), ("post", "/propose")):
-            r = c.request(method, "/api/personas/shared" + suffix, json={})
-            assert r.status_code == 409 and "Name-beta" in r.text and "Name-collision" in r.text
+        assert c.get("/api/personas").status_code == 404
+        assert c.get("/api/personas/collision").status_code == 404
+        assert c.put("/api/personas/collision/versions/v0", json={"playbook": "rule"}).status_code in (404, 405)
+        assert "legacy_persona_ids" not in c.get("/api/agents/alpha").json()
+
+        # Re-editing a migrated historical annotation keeps its migrated persona_id instead of reverting to departed agent C.
+        store = c.state.store
+        store.ensure_conversation("c-hist", "web")
+        msg = store.add_message("c-hist", "agent", "原回复", "text", {
+            "turn_id": "t-hist", "agent_id": "departed", "persona_id": "shared", "persona_version": "v0",
+        })
+        store.upsert_annotation({
+            "contact_id": "c-hist", "turn_key": "t-hist", "message_ids": [msg["id"]],
+            "source": "comment", "edits": [], "comment": "初版批注", "tool_feedback": [],
+            "has_rewrite": False, "dpo_eligible": False, "ineligible_reason": "comment_only",
+            "sample": {"messages": [], "chosen": "", "rejected": "原回复"}, "sample_sha": "sha-1",
+            "agent_id": "departed", "persona_id": "beta", "persona_version": "v0",
+        })
+        updated = annotations.save_annotation(
+            store, c.state.ws, "c-hist", msg["id"], edits=[], comment="补充批注",
+        )
+        assert updated["persona_id"] == "beta"
+
+        # Proposal accept / revert passes expected_revision so concurrent manual save is never overwritten.
+        run = store.create_proposal_run("alpha", "v0")
+        prop = store.create_proposal({
+            "run_id": run["id"], "persona_id": "alpha", "persona_version": "v0",
+            "category": "feedback", "target": "persona_style", "title": "精简语气",
+            "rationale": "多次标注建议精简",
+            "signature": "sig-style-rev", "payload": {"habit": "回复简洁直接"},
+            "source_annotation_ids": [], "source_contact_ids": [], "evidence": [],
+        })
+        real_save = Staff.save_version
+        injected = {"done": False}
+
+        def save_with_concurrent_edit(self, aid, ver, fields):
+            if not injected["done"] and fields.get("expected_revision"):
+                injected["done"] = True
+                real_save(self, aid, ver, {"persona": "并发人工保存内容"})
+            return real_save(self, aid, ver, fields)
+
+        monkeypatch.setattr(Staff, "save_version", save_with_concurrent_edit)
+        with pytest.raises(proposing.ProposalConflictError):
+            proposing.accept_proposal(store, c.state.ws, prop["id"])
+        assert c.get("/api/agents/alpha").json()["persona"] == "并发人工保存内容"
     finally:
         c.__exit__(None, None, None)
 

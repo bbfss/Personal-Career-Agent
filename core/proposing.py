@@ -45,7 +45,7 @@ from data.persona import (
 )
 
 from . import agent_loop, llm
-from .agent_registry import Staff
+from .agent_registry import RevisionConflict, Staff
 from .store import Store
 from .workspace_files import sha
 from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wiki
@@ -2608,6 +2608,13 @@ def resolve_conflict_proposal(
         return accept_proposal(store, ws, proposal_id, note=note, edits=edits, _resolution=choice)
 
 
+def _save_proposal_version(personas: Staff, pid: str, ver: str, fields: dict[str, Any], expected_revision: str | None) -> None:
+    try:
+        personas.save_version(pid, ver, {**fields, "expected_revision": expected_revision})
+    except RevisionConflict:
+        raise ProposalConflictError("目标版本刚被修改，请刷新后重试") from None
+
+
 def accept_proposal(
     store: Store,
     ws: Workspace,
@@ -2699,7 +2706,7 @@ def accept_proposal(
                 added_bullets = [habit]
                 replaced_bullets = []
             new_md = update_persona_speaking_section(cur_md, added_bullets, replace_bullets=replaced_bullets)
-            personas.save_version(pid, ver, {"persona": new_md})
+            _save_proposal_version(personas, pid, ver, {"persona": new_md}, persona.get("version_revision"))
             after_sha = _text_sha(new_md)
             after_section = extract_persona_speaking_section(new_md)
             applied_ref = f"{ver}/persona.md"
@@ -2774,8 +2781,8 @@ def accept_proposal(
                 rules.append(new_rule)
 
             new_pb = apply_playbook_managed_block(cur_pb, rules)
+            _save_proposal_version(personas, pid, ver, {"playbook": new_pb}, persona.get("version_revision"))
             personas.write_json(pid, ver, "playbook_rules.json", rules)
-            personas.save_version(pid, ver, {"playbook": new_pb})
             applied_ref = f"{ver}/playbook.md#{rule_id}"
             applied_patch = {
                 "ver": ver,
@@ -2960,8 +2967,8 @@ def revert_proposal(
                 del rules[idx]
 
             new_pb = apply_playbook_managed_block(cur_pb, rules)
+            _save_proposal_version(personas, pid, ver, {"playbook": new_pb}, persona.get("version_revision"))
             personas.write_json(pid, ver, "playbook_rules.json", rules)
-            personas.save_version(pid, ver, {"playbook": new_pb})
             _append_tombstone(
                 personas,
                 pid,
@@ -3032,7 +3039,7 @@ def revert_proposal(
                     )
                 except ValueError as e:
                     raise ProposalConflictError(f"persona.md 中的目标习惯已被手工改动，无法安全撤回：{e}") from None
-            personas.save_version(pid, ver, {"persona": restored_md})
+            _save_proposal_version(personas, pid, ver, {"persona": restored_md}, persona.get("version_revision"))
             _append_tombstone(
                 personas,
                 pid,

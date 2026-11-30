@@ -5,7 +5,7 @@ import json
 import pytest
 
 from core import history_import, proposing as p
-from core.persona_registry import Personas
+from core.agent_registry import Staff
 from core.store import Store
 from core.workspace import Workspace
 
@@ -16,7 +16,7 @@ NOW = 1_800_000_000
 def backend(tmp_path):
     ws = Workspace(tmp_path / "workspace")
     ws.wiki_dir.mkdir(parents=True)
-    personas = Personas(ws.root)
+    personas = Staff(ws.root)
     for pid in ("one", "two"):
         personas.create({"id": pid, "name": pid, "persona": "## 说话规律\n- 主动询问\n"})
     return Store(tmp_path / "test.db"), ws

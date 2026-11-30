@@ -389,15 +389,6 @@ const agents: Agent[] = [
 type MockPersona = { name: string; description: string; versions: Record<string, { persona: string; playbook: string; model?: Agent["model"] }> };
 const personas = new Map<string, MockPersona>(agents.map((a) => [a.id, { name: a.name, description: "", versions: { v0: { persona: a.persona, playbook: a.playbook } } }]));
 const personaVersions = (p: MockPersona) => Object.keys(p.versions).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
-const personaOut = (id: string, version?: string) => {
-  const p = personas.get(id);
-  if (!p) throw new ApiError(404, "人格不存在");
-  const versions = personaVersions(p);
-  const ver = version || versions[versions.length - 1];
-  if (!p.versions[ver]) throw new ApiError(422, "人格版本不存在");
-  const users = agents.filter((a) => a.persona_id === id).map((a) => ({ id: a.id, name: a.name, avatar: a.avatar, version: a.persona_version }));
-  return { id, name: p.name, description: p.description, versions, users, version: ver, ...p.versions[ver] };
-};
 const withPersona = (a: Agent, requested?: string): Agent => {
   const p = personas.get(a.persona_id ?? a.id)!;
   const active_version = a.persona_version ?? "v0";
@@ -1712,37 +1703,6 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       agents[index] = { ...agent, ...body, persona_version: body.active_version ?? agent.persona_version };
     }
     return withPersona(withCount(agents[index]), q.get("version") ?? undefined);
-  }
-  if (p === "/api/personas") {
-    if (method === "GET") return [...personas.keys()].map((id) => { const { version: _v, persona: _p, playbook: _b, ...rest } = personaOut(id); return rest; });
-    const id = `p-${crypto.randomUUID().slice(0, 6)}`;
-    const src = body.from ? personaOut(body.from.id, body.from.version) : null;
-    personas.set(id, { name: body.name, description: body.description ?? "", versions: { v0: { persona: src?.persona ?? body.persona ?? "", playbook: src?.playbook ?? body.playbook ?? "" } } });
-    return personaOut(id);
-  }
-  if ((m = p.match(/^\/api\/personas\/([^/]+)(?:\/versions(?:\/([^/]+))?)?$/))) {
-    const id = decodeURIComponent(m[1]);
-    const persona = personas.get(id);
-    if (!persona) throw new ApiError(404, "人格不存在");
-    if (p.endsWith("/versions") && method === "POST") {
-      const vers = personaVersions(persona);
-      const from = body.from_version || vers[vers.length - 1];
-      const next = `v${Number(vers[vers.length - 1].slice(1)) + 1}`;
-      persona.versions[next] = { ...persona.versions[from] };
-      return personaOut(id, next);
-    }
-    if (m[2] && method === "PUT") {
-      const ver = decodeURIComponent(m[2]);
-      persona.versions[ver] = { ...persona.versions[ver], ...body };
-      return personaOut(id, ver);
-    }
-    if (method === "PATCH") Object.assign(persona, body);
-    if (method === "DELETE") {
-      if (agents.some((a) => a.persona_id === id)) throw new ApiError(409, "有员工在用这个人格");
-      personas.delete(id);
-      return { ok: true };
-    }
-    return personaOut(id, q.get("version") ?? undefined);
   }
   if (p === "/api/models") {
     if (method === "GET") return models;

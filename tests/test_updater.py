@@ -1260,22 +1260,28 @@ def test_rollback_restores_only_this_updates_persona_merge(tmp_path, monkeypatch
         assert store.list_import_batches("employee")
 
 
-def test_first_rollout_checks_copied_runner_before_mutating_legacy_data(tmp_path):
+def test_first_rollout_allows_old_runner_and_supports_new_runner_rollback(tmp_path):
     from core.agent_registry import Staff, prepare_release_persona_merge
-    ws = tmp_path / "workspace"
-    src = ws / "personas/old/versions/v0"
-    src.mkdir(parents=True)
-    (src / "persona.md").write_text("original")
+    # 1) Old runner (missing update_started_at) still upgrades smoothly and creates pre-migration snapshot.
+    old_ws = tmp_path / "old-workspace"
+    old_src = old_ws / "personas/old/versions/v0"
+    old_src.mkdir(parents=True)
+    (old_src / "persona.md").write_text("original")
     device = tmp_path / "device"
     updates = device / "update"
     updates.mkdir(parents=True)
     runner.save(updates / "job.json", dict(id="update", phase="switching"))
     rec = updates / "recovery-update.json"
     runner.save(rec, dict(mutating=True))
-    with pytest.raises(RuntimeError, match="升级器"):
-        prepare_release_persona_merge(ws, device)
-    assert not (ws / "agents").exists()
-    assert (src / "persona.md").read_text() == "original"
+    assert prepare_release_persona_merge(old_ws, device) is None
+    assert (old_ws / "agents/old/versions/v0/persona.md").read_text() == "original"
+    assert (old_ws / ".migrations/pre-persona-merge/personas/old/versions/v0/persona.md").read_text() == "original"
+
+    # 2) New runner (with update_started_at) returns started timestamp so DB backup & rollback engage.
+    ws = tmp_path / "workspace"
+    src = ws / "personas/old/versions/v0"
+    src.mkdir(parents=True)
+    (src / "persona.md").write_text("original")
     db = tmp_path / "console.db"
     with sqlite3.connect(db) as conn:
         conn.execute("CREATE TABLE legacy(value)")

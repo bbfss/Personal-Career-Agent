@@ -15,7 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from core import annotations, llm, proposing
-from core.persona_registry import Personas
+from core.agent_registry import Staff
 from core.server import create_app
 from core.store import Store
 from data import cli as data_cli
@@ -259,12 +259,12 @@ def test_proposal_state_machine_no_change_failed_busy_and_async(client, monkeypa
     pid = S.staff.get("xiaoqi")["persona_id"]
 
     # 404 人格不存在
-    assert client.post("/api/personas/no-such-persona/propose", json={"sync": True}).status_code == 404
+    assert client.post("/api/agents/no-such-persona/propose", json={"sync": True}).status_code == 404
 
     # 0 条待处理标注 → no_change 且不调 LLM
     calls = []
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: calls.append(1) or _mock_llm_response([]))
-    r = client.post(f"/api/personas/{pid}/propose", json={"sync": True})
+    r = client.post(f"/api/agents/{pid}/propose", json={"sync": True})
     assert r.status_code == 200
     assert r.json()["status"] == "no_change"
     assert r.json()["counts"]["total"] == 0
@@ -277,7 +277,7 @@ def test_proposal_state_machine_no_change_failed_busy_and_async(client, monkeypa
         raise llm.LLMError("模拟提议模型超时")
 
     monkeypatch.setattr(llm, "chat", _boom)
-    r_fail = client.post(f"/api/personas/{pid}/propose", json={"sync": True})
+    r_fail = client.post(f"/api/agents/{pid}/propose", json={"sync": True})
     assert r_fail.status_code == 200
     assert r_fail.json()["status"] == "failed"
     assert "模拟提议模型超时" in r_fail.json()["error"]
@@ -294,13 +294,13 @@ def test_proposal_state_machine_no_change_failed_busy_and_async(client, monkeypa
         return _mock_llm_response([])
 
     monkeypatch.setattr(llm, "chat", _slow_llm)
-    r_async = client.post(f"/api/personas/{pid}/propose")
+    r_async = client.post(f"/api/agents/{pid}/propose")
     assert r_async.status_code == 202
     run_id = r_async.json()["id"]
     assert started.wait(timeout=3)
 
     # 同人格并发触发应返回 409
-    r_busy = client.post(f"/api/personas/{pid}/propose", json={"sync": True})
+    r_busy = client.post(f"/api/agents/{pid}/propose", json={"sync": True})
     assert r_busy.status_code == 409
 
     release.set()
@@ -315,7 +315,7 @@ def test_proposal_state_machine_no_change_failed_busy_and_async(client, monkeypa
     # 提议模型不可用 → 503
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     monkeypatch.delenv("LLM_MODEL", raising=False)
-    r_503 = client.post(f"/api/personas/{pid}/propose", json={"sync": True})
+    r_503 = client.post(f"/api/agents/{pid}/propose", json={"sync": True})
     assert r_503.status_code == 503
 
 
@@ -324,7 +324,7 @@ def test_proposal_state_machine_no_change_failed_busy_and_async(client, monkeypa
 def test_proposal_readonly_never_modifies_live_files_or_versions(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
-    personas = Personas(S.ws.root)
+    personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
     vdir = personas.version_dir(pid, ver)
     (vdir / "playbook.md").write_text("# 手写铁律\n- 严禁虚假承诺\n", encoding="utf-8")
@@ -549,7 +549,7 @@ def test_deterministic_gates_g1_to_g8(client):
 def test_persona_style_threshold_accept_revert_and_stale(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
-    personas = Personas(S.ws.root)
+    personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
     personas.save_version(
         pid,
@@ -607,7 +607,7 @@ def test_persona_style_threshold_accept_revert_and_stale(client):
     acc_a = client.post(f"/api/proposals/{prop_a['id']}/accept", json={"note": "同意"}).json()
     assert acc_a["status"] == "accepted"
     assert acc_a["applied_patch"]["added_bullets"] == ["称呼骑手用你不用您。"]
-    md_after_a = personas.get(pid, ver, full=True)["persona"]
+    md_after_a = personas.get(pid, full=True, version=ver)["persona"]
     assert extract_persona_speaking_bullets(md_after_a) == ["说话简短直接。", "称呼骑手用你不用您。"]
     assert "## 约束\n\n- 不承诺保底。" in md_after_a
 
@@ -643,7 +643,7 @@ def test_persona_style_threshold_accept_revert_and_stale(client):
     rev_a = client.post(f"/api/proposals/{prop_a['id']}/revert", json={"note": "撤回A"})
     assert rev_a.status_code == 200
     assert rev_a.json()["status"] == "reverted"
-    md_after_rev_a = personas.get(pid, ver, full=True)["persona"]
+    md_after_rev_a = personas.get(pid, full=True, version=ver)["persona"]
     assert extract_persona_speaking_bullets(md_after_rev_a) == ["说话简短直接。", b_habit]
 
     # 人工改掉 B 的条目后再撤回 B → 409 冲突、绝不盲目覆盖
@@ -651,7 +651,7 @@ def test_persona_style_threshold_accept_revert_and_stale(client):
     personas.save_version(pid, ver, {"persona": tampered})
     rev_b = client.post(f"/api/proposals/{prop_b['id']}/revert")
     assert rev_b.status_code == 409
-    assert "手工改过的表达习惯。" in personas.get(pid, ver, full=True)["persona"]
+    assert "手工改过的表达习惯。" in personas.get(pid, full=True, version=ver)["persona"]
 
 
 # ---- 7. playbook_rule：跨骑手/explicit 门槛、托管块保留手写、连续接受 A/B 单条撤回 A、墓碑与人工删除检测 ----
@@ -659,7 +659,7 @@ def test_persona_style_threshold_accept_revert_and_stale(client):
 def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
-    personas = Personas(S.ws.root)
+    personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
     handwritten_top = "# 站点人工铁律\n- 严禁夸大薪资\n"
     personas.save_version(pid, ver, {"playbook": handwritten_top})
@@ -718,7 +718,7 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
     # 连续接受 A 和 B → 托管块包含 A、B，块外手写铁律一字不改
     assert client.post(f"/api/proposals/{prop_a['id']}/accept").status_code == 200
     assert client.post(f"/api/proposals/{prop_b['id']}/accept").status_code == 200
-    pb_ab = personas.get(pid, ver, full=True)["playbook"]
+    pb_ab = personas.get(pid, full=True, version=ver)["playbook"]
     assert pb_ab.startswith(handwritten_top)
     assert PROPOSAL_BEGIN in pb_ab and PROPOSAL_END in pb_ab
     assert extract_managed_rule_situations(pb_ab) == ["推荐岗位", "新骑手初次咨询"]
@@ -726,7 +726,7 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
     # 单条撤回 A → 不影响 B 且保留块外手写内容，同时 A 写入 removed_rules.json 墓碑
     rev_a = client.post(f"/api/proposals/{prop_a['id']}/revert", json={"note": "先不强制查"})
     assert rev_a.status_code == 200
-    pb_after_rev_a = personas.get(pid, ver, full=True)["playbook"]
+    pb_after_rev_a = personas.get(pid, full=True, version=ver)["playbook"]
     assert pb_after_rev_a.startswith(handwritten_top)
     assert extract_managed_rule_situations(pb_after_rev_a) == ["新骑手初次咨询"]
     removed = personas.read_json(pid, ver, "removed_rules.json", default=[])
@@ -781,7 +781,7 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
 def test_example_proposals_accept_and_git_revert(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
-    personas = Personas(S.ws.root)
+    personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
     vdir = personas.version_dir(pid, ver)
     before_ids = [r["id"] for r in personas.read_examples(pid, ver)]
@@ -1142,7 +1142,7 @@ def test_run_detail_api_and_cli_proposal(client, monkeypatch, capsys):
 def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
-    personas = Personas(S.ws.root)
+    personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
 
     # 12a) 文本确定性工具：托管块保留前后手写内容 + persona.md 新建/撤回 ## 说话规律
@@ -1274,7 +1274,7 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
 def test_one_annotation_yields_several_single_item_proposals(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
-    personas = Personas(S.ws.root)
+    personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
     personas.save_version(pid, ver, {"persona": "# 个人表达习惯\n\n## 说话规律\n\n- 说话简短直接。\n"})
     anns = [
@@ -1315,7 +1315,7 @@ def test_one_annotation_yields_several_single_item_proposals(client):
 def test_semantic_merge_combines_paraphrases_and_reproposes_rejected(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
-    personas = Personas(S.ws.root)
+    personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
     personas.save_version(pid, ver, {"persona": "# 个人表达习惯\n\n## 说话规律\n\n- 说话简短直接。\n"})
     rules = {
@@ -1443,7 +1443,7 @@ def test_human_replies_become_labelled_example_proposals(client):
     assert S.store.annotation(hello["id"])["proposal_status"] == "unattributable"
     ver = props[0]["persona_version"]
     assert client.post(f"/api/proposals/{props[0]['id']}/accept").status_code == 200
-    assert any(r.get("action") == "先肯定再问住址" for r in Personas(S.ws.root).read_examples(pid, ver))
+    assert any(r.get("action") == "先肯定再问住址" for r in Staff(S.ws.root).read_examples(pid, ver))
 
 
 # ---- 改名兼容：旧 Dreaming 表名 / 列名 / 配置文件 / playbook 标记自动迁移，数据不丢 ----
@@ -1502,7 +1502,7 @@ def test_proposing_ignores_old_tool_results_for_private_document(client):
         comment="按政策回复",
         tool_trace=[],
     )
-    personas = Personas(s.ws.root)
+    personas = Staff(s.ws.root)
     ver = personas.get("xiaoqi")["versions"][-1]
     before_examples = personas.read_examples("xiaoqi", ver)
     ex_run = s.store.create_proposal_run("xiaoqi", ver)

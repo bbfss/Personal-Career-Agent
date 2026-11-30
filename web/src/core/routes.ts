@@ -20,7 +20,7 @@ const split = (hash: string) => hash.replace(/^#?\/?/, "").split("/");
 
 /** 旧地址 #/boss… 的新写法（不含设备前缀）；不是旧地址时返回 null */
 function aliasOf(parts: string[]): string[] | null {
-  if (parts[0] === "personas") return parts[1] && parts[1] !== "new" ? ["agents", "persona:" + parts[1]] : ["agents", ...parts.slice(1).filter(Boolean)];
+  if (parts[0] === "personas") return ["agents", ...parts.slice(1).filter(Boolean)];
   if (parts[0] !== "boss") return null;
   return parts[1] === "board" ? ["contacts"] : ["home", ...parts.slice(1).filter(Boolean)];
 }
@@ -49,15 +49,14 @@ export function parseHash(hash: string, normalizeDevice = defaultDevice): Route 
 export function formatHref(page: Page | string, id?: string, device?: DeviceKey | null, normalizeDevice = defaultDevice): string {
   const key = normalizeDevice(device || "local");
   const prefix = key === "local" || GLOBAL_PAGES.has(page as Page) ? "" : "/d/" + encodeURIComponent(key);
-  return `#${prefix}/${page}${id ? "/" + id.split("/").map(part => page === "agents" ? encodeURIComponent(part).replace(/%40/g, "@").replace(/^persona%3A/, "persona:") : encodeURIComponent(part)).join("/") : ""}`;
+  return `#${prefix}/${page}${id ? "/" + id.split("/").map(part => page === "agents" ? encodeURIComponent(part).replace(/%40/g, "@") : encodeURIComponent(part)).join("/") : ""}`;
 }
 
 export type AgentTab = "prompt" | "learn" | "setup";
-export function parseAgentRoute(raw?: string): { id?: string; persona?: string; version?: string; tab: AgentTab } {
+export function parseAgentRoute(raw?: string): { id?: string; version?: string; tab: AgentTab } {
   const [resource, tab] = (raw || "").split("/");
   const [id, version] = resource.split("@");
-  return { ...(id.startsWith("persona:") ? { persona: id.slice("persona:".length) } : { id: id || undefined }),
-    version, tab: tab === "learn" || tab === "setup" ? tab : "prompt" };
+  return { id: id || undefined, version, tab: tab === "learn" || tab === "setup" ? tab : "prompt" };
 }
 export function agentPath(id: string, { version, tab }: { version?: string; tab?: AgentTab } = {}) {
   return id + (version ? "@" + version : "") + (tab && tab !== "prompt" ? "/" + tab : "");

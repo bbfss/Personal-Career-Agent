@@ -650,7 +650,7 @@ function alertDest(a: ScopedAlert, agent?: AgentSummary): { label: string; open:
   const company = a.scope ? a.scope === "company" : !a.data_source_issue && (a.target === "wiki_fact" || a.target === "skill_sop");
   if (company && a.target === "skill_sop") return { label: "去技能页处理", open: () => go("skills", "pending", a.device) };
   if (company && a.target === "wiki_fact") return { label: "去知识库处理", open: () => go("wiki", "pending", a.device) };
-  return { label: "去员工页处理", open: () => go("agents", agent ? agentPath(agent.id, { tab: "learn" }) : `persona:${a.persona_id}@${a.persona_version}`, a.device) };
+  return { label: "去员工页处理", open: () => go("agents", agentPath(agent ? agent.id : a.persona_id, { tab: "learn" }), a.device) };
 }
 function AlertCard({ a, onAck, multi }: { a: ScopedAlert; onAck: (a: ScopedAlert) => void; multi: boolean }) {
   const conn = useConn(a.device);

@@ -43,7 +43,6 @@
       "versions": [
         "v0"
       ],
-      "legacy_persona_ids": [],
       "persona_id": "laozhan",
       "persona_name": "老站长·售后",
       "persona_version": "v0",
@@ -88,7 +87,6 @@
       "versions": [
         "v0"
       ],
-      "legacy_persona_ids": [],
       "persona_id": "xiaoqi",
       "persona_name": "小骑·招聘顾问",
       "persona_version": "v0",

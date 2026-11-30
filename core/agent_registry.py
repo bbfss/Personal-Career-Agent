@@ -180,11 +180,6 @@ class Staff:
         self.root = Path(root)
         self.dir = self.root / "agents"
         migrate_personas_into_agents(self.root, store)
-        aliases = self.root / ".migrations/persona-aliases.json"
-        self._owners = json.loads(aliases.read_text())["owners"] if aliases.exists() else {}
-
-    def resolve_legacy_persona(self, pid):
-        return self._owners.get(pid, [pid])
 
     def version_revision(self, aid, ver):
         return _revision(self._version_fields(aid, ver))
@@ -298,7 +293,6 @@ class Staff:
         a = _normalize(d.name, _yaml(path))
         ver = a["active_version"]
         return {**a, "model": self.version_model(d.name, ver), "versions": self._versions(d),
-                "legacy_persona_ids": [pid for pid, aids in self._owners.items() if d.name in aids],
                 "persona_id": d.name, "persona_name": a["name"], "persona_version": ver}
 
     def ensure_default(self):
@@ -702,8 +696,6 @@ def prepare_release_persona_merge(root, device):
     started = recovery.get("update_started_at")
     migrations = root / ".migrations"
     if (migrations / "persona-merge.json").exists() or _legacy_plan(root)["jobs"]:
-        if started is None:
-            raise RuntimeError("当前升级器无法回滚人格迁移，请先升级独立 runner")
         migrate_personas_into_agents(root)
     snapshot = read(migrations / "pre-persona-merge/meta.json")
     if snapshot and started is not None and snapshot["created_at"] >= started:

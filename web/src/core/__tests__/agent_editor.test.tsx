@@ -45,23 +45,40 @@ async function edit(selector: string, value: string) {
   await act(async () => { field.dispatchEvent(new Event("input", { bubbles: true })); });
 }
 
-it.each([false, true])("reloads a rejected save, rebases local fields and resolves overlap=%s", async overlap => {
+it("blocks parallel field splicing on 409 conflict and lets user save intact draft as a new version", async () => {
   await render("one");
   await edit('[aria-label="人设"]', "mine");
-  const latest = { ...base, version_revision: "latest", playbook: "remote", persona: overlap ? "theirs" : base.persona };
+  const latest = { ...base, version_revision: "latest", playbook: "remote", persona: base.persona };
   client.agent.mockResolvedValue(latest);
-  client.saveAgentVersion.mockRejectedValueOnce(new ApiError(409, "changed", "REVISION_CONFLICT")).mockResolvedValue(latest);
+  client.saveAgentVersion.mockRejectedValueOnce(new ApiError(409, "changed", "REVISION_CONFLICT"));
+  client.createAgentVersion.mockResolvedValueOnce({ ...base, version: "v2", versions: ["v0", "v1", "v2"], persona: "mine", playbook: "base" });
   await click("保存");
   expect(client.saveAgentVersion).toHaveBeenCalledWith("one", "v0", { persona: "mine", expected_revision: "start" });
   expect(client.agent).toHaveBeenCalledTimes(2);
-  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="接待规则"]')!.value).toBe("remote");
+  // Remote playbook MUST NOT be spliced into the local version draft
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="接待规则"]')!.value).toBe("base");
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="人设"]')!.value).toBe("mine");
-  if (overlap) {
-    expect(button("保存").disabled).toBe(true);
-    await click("保留我的");
-  }
+  expect(button("保存").disabled).toBe(true);
+  // Clicking「存为新版本」in the conflict banner creates a clean new version with the complete intact draft
+  const bannerCreate = [...document.querySelectorAll('[role="status"] button')].find(b => b.textContent === "存为新版本")!;
+  await act(async () => (bannerCreate as HTMLButtonElement).click());
+  await click("创建版本");
+  expect(client.createAgentVersion).toHaveBeenCalledWith("one", expect.objectContaining({
+    from_version: "v0", persona: "mine", playbook: "base", model: {}, activate: false,
+  }));
+});
+
+it("allows explicit overwrite with intact local draft after choosing 保留我的 on conflict", async () => {
+  await render("one");
+  await edit('[aria-label="人设"]', "mine");
+  const latest = { ...base, version_revision: "latest", playbook: "remote", persona: "theirs" };
+  client.agent.mockResolvedValue(latest);
+  client.saveAgentVersion.mockRejectedValueOnce(new ApiError(409, "changed", "REVISION_CONFLICT")).mockResolvedValue(latest);
   await click("保存");
-  expect(client.saveAgentVersion).toHaveBeenLastCalledWith("one", "v0", { persona: "mine", expected_revision: "latest" });
+  expect(button("保存").disabled).toBe(true);
+  await click("保留我的");
+  await click("保存");
+  expect(client.saveAgentVersion).toHaveBeenLastCalledWith("one", "v0", { persona: "mine", playbook: "base", expected_revision: "latest" });
 });
 
 it.each(["new", "one"])("reuses the creation key on a retry and renews it after an edit (%s)", async route => {
