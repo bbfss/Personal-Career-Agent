@@ -93,6 +93,8 @@ def _char_similarity(a: str, b: str) -> float:
 
 def _parse_json_obj(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
+        if "content" in raw and not any(k in raw for k in ("actions", "reference_facts", "bubbles")):
+            return _parse_json_obj(raw.get("content"))
         return raw
     text = str(raw or "").strip()
     if text.startswith("```"):
@@ -122,8 +124,9 @@ def _parse_bubbles(raw: Any) -> list[str]:
         cleaned = [str(b).strip() for b in bubbles if str(b).strip()]
         if cleaned:
             return cleaned[:6]
-    if isinstance(raw, str):
-        text = raw.strip()
+    text_raw = raw.get("content") if isinstance(raw, dict) and isinstance(raw.get("content"), str) else raw
+    if isinstance(text_raw, str):
+        text = text_raw.strip()
         if text and not text.startswith("{"):
             return split_bubbles(text)[:6]
     return []

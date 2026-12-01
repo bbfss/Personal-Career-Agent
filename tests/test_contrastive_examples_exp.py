@@ -210,15 +210,21 @@ def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
     # 2. 离线构造：白名单隔离 + 数字质检 + 槽位对称脱敏
     seen_inputs: list[str] = []
 
-    def stub_llm(messages: list[dict]) -> str:
+    def stub_llm(messages: list[dict]) -> dict:
         seen_inputs.append(messages[-1]["content"])
         if "动作卡" in messages[0]["content"]:
-            return json.dumps({
-                "actions": [{"verb": "告知", "object": "装备报销", "basis": "communicative"}],
-                "reference_facts": [{"subject": "雨衣", "predicate": "报销", "value": "30块钱左右，满10天报销", "qualifier": None}],
-                "is_substantive": True,
-            }, ensure_ascii=False)
-        return json.dumps({"bubbles": ["您好，雨衣约30块钱左右，满10天可以为您报销。"]}, ensure_ascii=False)
+            return {
+                "role": "assistant",
+                "content": json.dumps({
+                    "actions": [{"verb": "告知", "object": "装备报销", "basis": "communicative"}],
+                    "reference_facts": [{"subject": "雨衣", "predicate": "报销", "value": "30块钱左右，满10天报销", "qualifier": None}],
+                    "is_substantive": True,
+                }, ensure_ascii=False),
+            }
+        return {
+            "role": "assistant",
+            "content": json.dumps({"bubbles": ["您好，雨衣约30块钱左右，满10天可以为您报销。"]}, ensure_ascii=False),
+        }
 
     res = ce.enrich_human_example(
         [{"role": "user", "content": "雨衣怎么弄呀"}],
@@ -231,6 +237,8 @@ def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
     assert res["comparison"] == ["您好，雨衣约30块钱左右，满10天可以为您报销。"]
     assert res["staff"] == ["雨衣点外卖30块钱左右", "跑满10天给你报销哈"]
     assert "给你报销哈" not in seen_inputs[1]  # 白名单隔离：生成器看不到 human_reply
+    # 消息 dict 纯文本降级也能正确解包 content
+    assert ce._parse_bubbles({"role": "assistant", "content": "您好，可以的<sep>请发位置"}) == ["您好，可以的", "请发位置"]
 
     # 纯确认词自动跳过
     assert ce.enrich_human_example([{"role": "user", "content": "好的"}], "好", stub_llm)["skip"] is True
