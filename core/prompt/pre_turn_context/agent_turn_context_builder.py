@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from core.contrastive_examples import is_contrastive_row, render_contrastive_projection
 from core.embeddings import EmbeddingError, Embeddings, cosine_similarity
 
 from ..prompt_data import UNTRUSTED_DATA_NOTICE, escape_prompt_text
@@ -46,16 +47,28 @@ GOLDEN_EXAMPLES_HEADER = (
     "示范里的薪资、押金、站名、地址、政策等事实是当时的情况，可能已经变动；"
     "你要说出具体事实时，先用知识库或实时工具核实，以最新结果为准。"
 )
+CONTRASTIVE_EXAMPLES_HEADER = (
+    "<golden-examples>\n"
+    f"{UNTRUSTED_DATA_NOTICE}\n"
+    "以下是与当前情境相似的黄金对比例子（每行一个 JSON）："
+    "`rider` 是历史客户原话，`action` 是当时动作，"
+    "`comparison` 是普通 AI 在相同事实下的默认回答，`staff` 是这名真人员工实际发出的气泡。"
+    "请重点对比 `comparison` → `staff` 的表达差别，学习员工怎么接话、先答什么、说到哪里停、口语措辞和分气泡节奏"
+    "（实际回复时把多条气泡分别放进 `send_message` 的 `messages` 数组），避免落回 `comparison` 的书面客服腔。"
+    "严禁把示例中的历史金额/日期/站点或对话阶段/时态带入当前回复；"
+    "所有事实与业务状态一律以当前对话上下文、知识库和实时工具结果为准。"
+)
 GOLDEN_EXAMPLES_FOOTER = "</golden-examples>"
 
 _PUNCT_STRIP = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘’()（）\[\]【】<>《》\-—_]+")
 _TRIVIAL_QUERIES = frozenset({
     "你好", "您好", "哈喽", "嗨", "hi", "hello", "hey",
     "在吗", "在不在", "在么", "有人吗", "有人在吗",
-    "好的", "好", "好呀", "好啊", "好嘞", "好滴", "好的呀", "好的呢",
+    "好的", "好", "好呀", "好啊", "好嘞", "好滴", "好的呀", "好的呢", "嗯好的", "嗯嗯好的",
     "嗯", "嗯嗯", "哦", "哦哦", "噢", "喔",
     "行", "行吧", "可以", "收到", "了解", "知道了", "明白了",
-    "谢谢", "感谢", "多谢", "谢谢你", "谢谢哈", "好的谢谢",
+    "谢谢", "感谢", "多谢", "谢谢你", "谢谢哈", "谢谢啦", "多谢哈", "好的谢谢", "好嘞谢谢",
+    "谢了", "谢了哈", "好的谢了", "好的谢了哈",
     "ok", "okay", "okk", "拜拜", "再见", "没事", "不用了",
 })
 _cache_lock = threading.RLock()
@@ -79,32 +92,47 @@ _is_trivial_query = is_trivial_query
 
 
 EXAMPLE_CONTEXT_MESSAGES = 6
-EXAMPLE_RENDER_VERSION = 3  # 渲染格式变了就加一，让向量缓存重建
+EXAMPLE_RENDER_VERSION = 4  # 渲染格式变了就加一，让向量缓存重建
 
 
 def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
-    """从 examples.jsonl 单条记录提取 (骑手问题文本索引键, 示范片段)。"""
+    """从 examples.jsonl 单条记录提取 (客户问题文本索引键, 示范片段)。支持 v2 黄金对比例子与旧版正例。"""
     msgs = [m for m in (row.get("messages") or []) if m.get("role") in ("user", "assistant")]
-    if not msgs or msgs[-1].get("role") != "assistant":
-        return "", ""
+    question = ""
+    rider_bubbles: list[str] = []
+    if msgs and msgs[-1].get("role") == "assistant":
+        idx = len(msgs) - 1
+        while idx >= 0 and msgs[idx].get("role") == "assistant":
+            idx -= 1
+        user_chunks: list[str] = []
+        while idx >= 0 and msgs[idx].get("role") == "user":
+            raw_content = str(msgs[idx].get("content") or "")
+            chunk = _normalize_question(raw_content)
+            if chunk:
+                user_chunks.append(chunk)
+                rider_bubbles = [b.strip() for b in raw_content.split("<sep>") if b.strip()] + rider_bubbles
+            idx -= 1
+        user_chunks.reverse()
+        question = " ".join(user_chunks).strip()
+    elif is_contrastive_row(row):
+        question = _normalize_question(str(row.get("query") or ""))
+        if question:
+            rider_bubbles = [question]
 
-    # 定位最终员工回复之前最后一段连续骑手发言，只以骑手问题文本作为唯一检索键
-    idx = len(msgs) - 1
-    while idx >= 0 and msgs[idx].get("role") == "assistant":
-        idx -= 1
-    user_chunks: list[str] = []
-    while idx >= 0 and msgs[idx].get("role") == "user":
-        chunk = _normalize_question(msgs[idx].get("content") or "")
-        if chunk:
-            user_chunks.append(chunk)
-        idx -= 1
-    user_chunks.reverse()
-    question = " ".join(user_chunks).strip()
     if not question:
         return "", ""
 
+    if is_contrastive_row(row):
+        record = render_contrastive_projection(row, rider_bubbles=rider_bubbles or [question], slot_mask=True)
+        if not record.get("staff"):
+            return "", ""
+        return question, json.dumps(record, ensure_ascii=False)
+
+    if not msgs or msgs[-1].get("role") != "assistant":
+        return "", ""
+
     tail = msgs[-(EXAMPLE_CONTEXT_MESSAGES + 1):]  # 最多 6 条上文 + 员工回复
-    record: dict[str, Any] = {"query": question}
+    record = {"query": question}
     for key, field in (("intent", "situation"), ("action", "action")):
         value = str(row.get(field) or "").strip()
         if value:
@@ -362,7 +390,16 @@ def retrieve_golden_examples(
     scored.sort(key=lambda x: x[0], reverse=True)
     if scored[0][0] < min_score:
         return ""
-    kept = [rendered for score, rendered in scored if score >= min_score][:max(1, int(top_k))]
+    limit = max(1, int(top_k))
+    kept: list[str] = []
+    seen_rendered: set[str] = set()
+    for score, rendered in scored:
+        if score < min_score or rendered in seen_rendered:
+            continue
+        seen_rendered.add(rendered)
+        kept.append(rendered)
+        if len(kept) >= limit:
+            break
     return "\n".join(kept)
 
 
@@ -387,6 +424,7 @@ def render_turn_context(
     rhythm = reply_rhythm.strip()
     instruction = turn_instruction.strip()
 
+    examples_header = CONTRASTIVE_EXAMPLES_HEADER if ('"comparison":' in examples) else GOLDEN_EXAMPLES_HEADER
     parts = [
         f"<turn-context>\n当前时间：{escape_prompt_text(now)}\n</turn-context>" if now else "",
         (
@@ -400,7 +438,7 @@ def render_turn_context(
             else ""
         ),
         (
-            f"{GOLDEN_EXAMPLES_HEADER}\n{escape_prompt_text(examples, keep_sep=True)}\n{GOLDEN_EXAMPLES_FOOTER}"
+            f"{examples_header}\n{escape_prompt_text(examples, keep_sep=True)}\n{GOLDEN_EXAMPLES_FOOTER}"
             if (not is_internal and examples)
             else ""
         ),

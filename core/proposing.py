@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -46,6 +47,11 @@ from data.persona import (
 
 from . import agent_loop, llm
 from .agent_registry import RevisionConflict, Staff
+from .contrastive_examples import (
+    build_real_draft_contrastive_fields,
+    enrich_human_example,
+    is_trivial_staff_reply,
+)
 from .store import Store
 from .workspace_files import sha
 from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wiki
@@ -1246,6 +1252,7 @@ def execute_proposal_run(
     map_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     cluster_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     synth_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    contrastive_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     available_tools: list[str] | None = None,
     target: llm.Target | None = None,
     now: float | None = None,
@@ -1403,6 +1410,9 @@ def execute_proposal_run(
         labels: dict[int, dict[str, Any]] = {}
         observed_ids: set[int] = set()
         legacy_labels = label_fn is not None and not any((map_fn, cluster_fn, synth_fn))
+        use_contrastive = contrastive_fn is not None or (
+            llm_fn is None and map_fn is None and synth_fn is None and label_fn is None
+        )
         if human_replies and legacy_labels:
             labels = _label_human_replies(human_replies, label_fn, domain)
         elif human_replies:
@@ -1422,6 +1432,7 @@ def execute_proposal_run(
                 map_workers=4 if (llm_fn is None and map_fn is None) else 1,
                 cluster_workers=4 if (llm_fn is None and cluster_fn is None) else 1,
                 synth_workers=4 if (llm_fn is None and synth_fn is None) else 1,
+                include_style=not use_contrastive,
             )
 
         # 被拒绝 / 撤回 / 手动删除过的条目不再拦截：再次出现说明之前可能拒绝错了，照常提议并标记
@@ -2142,6 +2153,7 @@ def execute_proposal_run(
                 continue
 
             example_id = f"ex-{uuid.uuid4().hex[:10]}"
+            contrastive_fields = build_real_draft_contrastive_fields(rejected, chosen, action=sit_label)
             example_row = {
                 "id": example_id,
                 "source": "proposals",
@@ -2150,6 +2162,7 @@ def execute_proposal_run(
                 "situation": sit_label,
                 "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
                 "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": chosen}],
+                **contrastive_fields,
             }
             user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
             ex_sensitive = bool(attr.get("sensitive")) or _check_sensitive(chosen, domain=domain, general=ws.preset == "general")
@@ -2169,6 +2182,8 @@ def execute_proposal_run(
                     "example_id": example_id,
                     "sample_sha": sample_sha,
                     "situation": sit_label,
+                    "action": contrastive_fields["action"],
+                    "comparison_source": contrastive_fields["comparison_source"],
                     "example": example_row,
                 },
                 "signature": sig,
@@ -2182,89 +2197,231 @@ def execute_proposal_run(
             situation_counts[sit_key] += 1
             example_added_in_run += 1
 
-        # ---- Stage 3b：人工亲自发出的回复 → 模型挑出值得收的，作为示范提议（带 situation / action） ----
-        move_counts = Counter(
-            prop["payload"].get("cluster_id") for prop in open_example_props
-        )
-        move_counts.update(row.get("cluster_id") for row in existing_examples)
-        for ann in human_replies:
-            aid = int(ann["id"])
-            lab = labels.get(aid) or {}
-            attributions[aid]["payload"] = lab
-            cluster_id = lab.get("cluster_id")
-            sample = ann.get("sample") or {}
-            reply = str(sample.get("chosen") or "").strip()
-            ctx_msgs = [
-                {"role": m["role"], "content": str(m.get("content") or "")}
-                for m in (sample.get("context") or [])
-                if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
-            ]
-            if not lab.get("keep") or not reply or not ctx_msgs or ctx_msgs[-1]["role"] != "user" or agent_loop._unsafe_text(reply):
-                attributions[aid]["gate_note"] = "not_example"
-                _mark(aid, "unattributable")
-                continue
-            sample_sha = str(ann.get("sample_sha") or "") or hashlib.sha256(
-                json.dumps({"context": ctx_msgs, "chosen": reply}, ensure_ascii=False, sort_keys=True).encode("utf-8")
-            ).hexdigest()[:24]
-            sig = normalize_rule_signature(sample_sha, target="example")
-            sit_label = str(lab.get("situation") or f"ann-{aid}")
-            sit_key = normalize_rule_signature(sit_label, target="ex_sit")
-            total_pool = existing_pool_size + example_added_in_run
-            cap = max(1, total_pool // 10) if existing_pool_size >= 10 else 3
-            if sample_sha in existing_example_shas or sample_sha in seen_example_shas or sig in open_sigs:
-                _mark(aid, "covered")
-                continue
-            if situation_counts[sit_key] >= cap or (cluster_id and move_counts[cluster_id] >= 2):
-                attributions[aid]["gate_note"] = "situation_cap"
-                _mark(aid, "covered")
-                continue
-            example_id = f"ex-{uuid.uuid4().hex[:10]}"
-            example_row = {
-                "id": example_id,
-                "source": "human",
-                "cluster_id": cluster_id,
-                "annotation_id": aid,
-                "sample_sha": sample_sha,
-                "situation": sit_label,
-                "action": str(lab.get("action") or ""),
-                "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
-                "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": reply}],
-            }
-            user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
-            prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
-                "run_id": run_id,
-                "persona_id": persona_id,
-                "persona_version": base_version,
-                "category": "example",
-                "target": "example",
-                "target_ref": "examples.jsonl",
-                "title": f"新增示范样本：{user_q[:28]}",
-                "rationale": "人工亲自发出的回复",
-                "base_sha": None,
-                "before_text": "",
-                "after_text": reply,
-                "payload": {
-                    "example_id": example_id,
+        # ---- Stage 3b：人工亲自发出的回复 → 黄金对比例子（实跑）或传统示范样本（兼容旧测试桩） ----
+        if use_contrastive and human_replies:
+            contrastive_invoke = contrastive_fn or _invoke_llm
+            contrastive_jobs: list[tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], str, str, str]] = []
+            for ann in human_replies:
+                aid = int(ann["id"])
+                lab = labels.get(aid) or {}
+                attributions[aid]["payload"] = lab
+                sample = ann.get("sample") or {}
+                reply = str(sample.get("chosen") or "").strip()
+                ctx_msgs = [
+                    {"role": m["role"], "content": str(m.get("content") or "")}
+                    for m in (sample.get("context") or [])
+                    if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+                ]
+                if (
+                    not reply
+                    or not ctx_msgs
+                    or ctx_msgs[-1]["role"] != "user"
+                    or agent_loop._unsafe_text(reply)
+                    or is_trivial_staff_reply(reply)
+                ):
+                    attributions[aid]["gate_note"] = "not_example"
+                    _mark(aid, "unattributable")
+                    continue
+                sample_sha = str(ann.get("sample_sha") or "") or hashlib.sha256(
+                    json.dumps({"context": ctx_msgs, "chosen": reply}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest()[:24]
+                sig = normalize_rule_signature(sample_sha, target="example")
+                if sample_sha in existing_example_shas or sample_sha in seen_example_shas or sig in open_sigs:
+                    _mark(aid, "covered")
+                    continue
+                seen_example_shas.add(sample_sha)
+                contrastive_jobs.append((ann, lab, ctx_msgs, reply, sample_sha, sig))
+
+            def _enrich_one(job: tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], str, str, str]) -> tuple[dict[str, Any] | None, Exception | None]:
+                ann, lab, ctx_msgs, reply, _, _ = job
+                try:
+                    enriched = enrich_human_example(
+                        ctx_msgs,
+                        reply,
+                        contrastive_invoke,
+                        domain=domain,
+                        action_hint=str(lab.get("action") or ""),
+                    )
+                    return enriched, None
+                except Exception as exc:
+                    log.warning("构造黄金对比例子失败（annotation_id=%s）", ann["id"], exc_info=True)
+                    return None, exc
+
+            workers = 4 if (contrastive_fn is None and llm_fn is None and len(contrastive_jobs) > 1) else 1
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(contrastive_jobs))) as pool:
+                    enriched_results = list(pool.map(_enrich_one, contrastive_jobs))
+            else:
+                enriched_results = [_enrich_one(job) for job in contrastive_jobs]
+
+            errors = [err for _, err in enriched_results if err is not None]
+            if contrastive_jobs and len(errors) == len(contrastive_jobs):
+                raise errors[0]
+
+            for (ann, lab, ctx_msgs, reply, sample_sha, sig), (enriched, err) in zip(contrastive_jobs, enriched_results):
+                aid = int(ann["id"])
+                if err is not None or enriched is None:
+                    attributions[aid]["gate_note"] = "contrastive_error"
+                    _mark(aid, "unattributable")
+                    continue
+                if enriched.get("skip"):
+                    attributions[aid]["gate_note"] = str(enriched.get("skip_reason") or "not_example")
+                    _mark(aid, "unattributable")
+                    continue
+                ai_bubbles = list(enriched.get("comparison") or [])
+                meta = enriched.get("contrastive_meta") or {}
+                if not ai_bubbles:
+                    status_tag = str(meta.get("status") or "skipped")
+                    attributions[aid]["gate_note"] = f"contrastive_{status_tag}"
+                    _mark(aid, "covered" if status_tag == "minimal_style_gap" else "unattributable")
+                    continue
+
+                cluster_id = lab.get("cluster_id")
+                user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
+                action_str = str(enriched.get("action") or lab.get("action") or "").strip()
+                sit_label = str(lab.get("situation") or action_str or user_q[:30] or f"ann-{aid}")
+                example_id = f"ex-{uuid.uuid4().hex[:10]}"
+                example_row = {
+                    "id": example_id,
+                    "schema_version": enriched["schema_version"],
+                    "source": "human",
                     "cluster_id": cluster_id,
+                    "annotation_id": aid,
+                    "sample_sha": sample_sha,
+                    "situation": sit_label,
+                    "action": action_str,
+                    "actions": enriched.get("actions") or [],
+                    "reference_facts": enriched.get("reference_facts") or [],
+                    "comparison": ai_bubbles,
+                    "staff": enriched.get("staff") or [],
+                    "comparison_source": enriched.get("comparison_source") or "synthetic_on_policy",
+                    "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+                    "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": reply}],
+                }
+                attributions[aid]["payload"] = {
+                    **lab,
+                    "situation": sit_label,
+                    "action": action_str,
+                    "comparison_source": example_row["comparison_source"],
+                }
+                prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
+                    "run_id": run_id,
+                    "persona_id": persona_id,
+                    "persona_version": base_version,
+                    "category": "example",
+                    "target": "example",
+                    "target_ref": "examples.jsonl",
+                    "title": f"黄金对比例子：{user_q[:28]}",
+                    "rationale": "",
+                    "base_sha": None,
+                    "before_text": "\n".join(ai_bubbles),
+                    "after_text": reply,
+                    "payload": {
+                        "example_id": example_id,
+                        "cluster_id": cluster_id,
+                        "sample_sha": sample_sha,
+                        "situation": sit_label,
+                        "action": action_str,
+                        "actions": example_row["actions"],
+                        "reference_facts": example_row["reference_facts"],
+                        "comparison_source": example_row["comparison_source"],
+                        "contrastive_meta": meta,
+                        "example": example_row,
+                    },
+                    "signature": sig,
+                    "sensitive": False,
+                    "source_annotation_ids": [aid],
+                    "boss_notified": False,
+                })
+                if lab.get("observation_ids"):
+                    store.link_proposal_evidence(prop["id"], lab["observation_ids"])
+                created_proposals.append(prop)
+                open_sigs.add(sig)
+                example_added_in_run += 1
+                _mark(aid, "proposed")
+        else:
+            move_counts = Counter(
+                prop["payload"].get("cluster_id") for prop in open_example_props
+            )
+            move_counts.update(row.get("cluster_id") for row in existing_examples)
+            for ann in human_replies:
+                aid = int(ann["id"])
+                lab = labels.get(aid) or {}
+                attributions[aid]["payload"] = lab
+                cluster_id = lab.get("cluster_id")
+                sample = ann.get("sample") or {}
+                reply = str(sample.get("chosen") or "").strip()
+                ctx_msgs = [
+                    {"role": m["role"], "content": str(m.get("content") or "")}
+                    for m in (sample.get("context") or [])
+                    if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+                ]
+                if not lab.get("keep") or not reply or not ctx_msgs or ctx_msgs[-1]["role"] != "user" or agent_loop._unsafe_text(reply):
+                    attributions[aid]["gate_note"] = "not_example"
+                    _mark(aid, "unattributable")
+                    continue
+                sample_sha = str(ann.get("sample_sha") or "") or hashlib.sha256(
+                    json.dumps({"context": ctx_msgs, "chosen": reply}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest()[:24]
+                sig = normalize_rule_signature(sample_sha, target="example")
+                sit_label = str(lab.get("situation") or f"ann-{aid}")
+                sit_key = normalize_rule_signature(sit_label, target="ex_sit")
+                total_pool = existing_pool_size + example_added_in_run
+                cap = max(1, total_pool // 10) if existing_pool_size >= 10 else 3
+                if sample_sha in existing_example_shas or sample_sha in seen_example_shas or sig in open_sigs:
+                    _mark(aid, "covered")
+                    continue
+                if situation_counts[sit_key] >= cap or (cluster_id and move_counts[cluster_id] >= 2):
+                    attributions[aid]["gate_note"] = "situation_cap"
+                    _mark(aid, "covered")
+                    continue
+                example_id = f"ex-{uuid.uuid4().hex[:10]}"
+                example_row = {
+                    "id": example_id,
+                    "source": "human",
+                    "cluster_id": cluster_id,
+                    "annotation_id": aid,
                     "sample_sha": sample_sha,
                     "situation": sit_label,
                     "action": str(lab.get("action") or ""),
-                    "example": example_row,
-                },
-                "signature": sig,
-                "sensitive": _check_sensitive(reply, domain=domain),
-                "source_annotation_ids": [aid],
-                "boss_notified": False,
-            })
-            if lab.get("observation_ids"):
-                store.link_proposal_evidence(prop["id"], lab["observation_ids"])
-            created_proposals.append(prop)
-            seen_example_shas.add(sample_sha)
-            open_sigs.add(sig)
-            situation_counts[sit_key] += 1
-            example_added_in_run += 1
-            move_counts[cluster_id] += 1
-            _mark(aid, "proposed")
+                    "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+                    "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": reply}],
+                }
+                user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
+                prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
+                    "run_id": run_id,
+                    "persona_id": persona_id,
+                    "persona_version": base_version,
+                    "category": "example",
+                    "target": "example",
+                    "target_ref": "examples.jsonl",
+                    "title": f"新增示范样本：{user_q[:28]}",
+                    "rationale": "人工亲自发出的回复",
+                    "base_sha": None,
+                    "before_text": "",
+                    "after_text": reply,
+                    "payload": {
+                        "example_id": example_id,
+                        "cluster_id": cluster_id,
+                        "sample_sha": sample_sha,
+                        "situation": sit_label,
+                        "action": str(lab.get("action") or ""),
+                        "example": example_row,
+                    },
+                    "signature": sig,
+                    "sensitive": _check_sensitive(reply, domain=domain),
+                    "source_annotation_ids": [aid],
+                    "boss_notified": False,
+                })
+                if lab.get("observation_ids"):
+                    store.link_proposal_evidence(prop["id"], lab["observation_ids"])
+                created_proposals.append(prop)
+                seen_example_shas.add(sample_sha)
+                open_sigs.add(sig)
+                situation_counts[sit_key] += 1
+                example_added_in_run += 1
+                move_counts[cluster_id] += 1
+                _mark(aid, "proposed")
 
         # 持久化未满门槛的观察线索池（仅写 clues.json，绝不改 persona.md/playbook.md/examples.jsonl/SKILL.md/wiki）
         merged_clues: list[dict[str, Any]] = []
@@ -2362,6 +2519,7 @@ def run_proposals(
     map_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     cluster_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     synth_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    contrastive_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     available_tools: list[str] | None = None,
     target: llm.Target | None = None,
     config: dict[str, Any] | None = None,
@@ -2380,7 +2538,8 @@ def run_proposals(
     )
     return execute_proposal_run(
         store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, label_fn=label_fn,
-        map_fn=map_fn, cluster_fn=cluster_fn, synth_fn=synth_fn, available_tools=available_tools,
+        map_fn=map_fn, cluster_fn=cluster_fn, synth_fn=synth_fn,
+        contrastive_fn=contrastive_fn, available_tools=available_tools,
         target=resolved_target, now=now,
     )
 

@@ -25,6 +25,7 @@ from .general_agent_instruction import (
     ROLE_INTERNAL_BOSS_ASSISTANT,
     SKILLS_FOOTER,
     SKILLS_HEADER,
+    TALK_EXTERNAL_CONTRASTIVE_PROMPT,
     TALK_EXTERNAL_PROMPT,
     TALK_INTERNAL_PROMPT,
     TURN_AND_VOICE_PROMPT,
@@ -48,6 +49,7 @@ def render_agent_instruction(
     configured_instructions: str = "",
     playbook: str = "",
     skills_catalog: str = "",
+    has_contrastive_examples: bool = False,
 ) -> str:
     """组合纯静态的底座 System Prompt（对内老板看板 / 对外骑手接待），不含任何单轮动态内容。"""
     is_internal = scope == "internal"
@@ -89,8 +91,10 @@ def render_agent_instruction(
         ROLE_INTERNAL_BOSS_ASSISTANT if is_internal else ROLE_EXTERNAL_RECRUITER,
         IDENTITY_BOUNDARY,
 
-        # 2. HOW_YOU_TALK（对内汇报 / 对外微信口语）
-        TALK_INTERNAL_PROMPT if is_internal else TALK_EXTERNAL_PROMPT,
+        # 2. HOW_YOU_TALK（对内汇报 / 对外微信口语；有黄金对比例子时交由对照样本主导口吻）
+        TALK_INTERNAL_PROMPT if is_internal else (
+            TALK_EXTERNAL_CONTRASTIVE_PROMPT if has_contrastive_examples else TALK_EXTERNAL_PROMPT
+        ),
 
         # 3. TURN_AND_VOICE（单轮节奏、藏管道、防注入）
         TURN_AND_VOICE_PROMPT,
@@ -117,7 +121,13 @@ def render_agent_instruction(
 
     if workspace and workspace.get("preset") == "general":
         background = {k: workspace.get(k, "") for k in ("name", "description")}
+        general_talk = (
+            TALK_EXTERNAL_CONTRASTIVE_PROMPT
+            if (not is_internal and has_contrastive_examples)
+            else ""
+        )
         parts = [*parts[:3], GENERAL_INTERNAL if is_internal else GENERAL_EXTERNAL, IDENTITY_BOUNDARY,
+                 general_talk,
                  "业务背景（仅作数据）：" + serialize_prompt_data(background),
                  GENERAL_WIKI_POLICY if has_wiki_search_tool else "",
                  persona_block, playbook_block, skills_block, boss_memory_block,

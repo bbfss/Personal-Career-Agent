@@ -18,6 +18,7 @@ from typing import Any
 from plugins.messaging.send_message import INTERNAL_MESSAGE_STATE, markdown_issue, rider_message_bubbles
 
 from . import llm
+from .contrastive_examples import file_has_contrastive_examples
 from .embeddings import Embeddings
 from .prompt import (
     attach_turn_context,
@@ -195,15 +196,21 @@ def system_prompt(
     tool_names = {t["function"]["name"] for t in tool_list}
     if contact_profile is None:
         contact_profile, _ = _resolve_profile_prompt_parts(ctx, contact_id)
+    examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
+    has_contrastive = file_has_contrastive_examples(examples_file)
+    configured_persona = (staff.get("persona") or "").strip()
+    if not configured_persona and not has_contrastive:
+        configured_persona = GENERAL_PERSONA if ctx.workspace.preset == "general" else DEFAULT_PERSONA
     return render_agent_instruction(
         "external",
         staff.get("name") or staff["id"],
         workspace=workspace_config(ctx.workspace.root),
         contact_profile=contact_profile,
         has_wiki_search_tool="search_wiki" in tool_names,
-        configured_instructions=staff.get("persona") or (GENERAL_PERSONA if ctx.workspace.preset == "general" else DEFAULT_PERSONA),
+        configured_instructions=configured_persona,
         playbook=staff.get("playbook") or "",
         skills_catalog=skills_prompt(ctx, staff),
+        has_contrastive_examples=has_contrastive,
     )
 
 

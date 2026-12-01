@@ -17,7 +17,7 @@ from .tools import load_tools
 
 DISTILL_MAP_SYSTEM_PROMPT = """从对话提取{staff_label}明确说过或做过的事。customer 是{customer_label}，staff 是{staff_label}。
 只引用真实轮次和逐字原文，禁止猜测或添加数字。overlap 轮次仅作为上下文，输出必须由新轮次支持。
-- facts：仅提取可复用的公司/业务事实、政策、价格、条件、流程或例外承诺；用客观陈述句写 claim（如「办理无需缴费」），不要写「{staff_label}表示…」。跳过单次寒暄、发定位/发图/发资料、临时约时间、「离你很近」等一次性沟通细节。仅对超出常规政策、涉及费用/优惠/特殊照顾的个人承诺（如「满10天我给你报销」「免费送你…」）标为 commitment；答应发位置或发资料不算 commitment。
+- facts：仅提取可复用的公司/业务事实、政策、价格、条件、流程或例外承诺；用简洁客观的业务陈述句写 claim（如「办理无需缴费」），完整保留原话中的所有关键数字、金额上限与前提条件，严禁写「{staff_label}表示…」「依据：…」「沟通记录中…」「{staff_label}原话：…」等自指或转述套话。跳过单次寒暄、发定位/发图/发资料、临时约时间、「离你很近」等一次性沟通细节。仅对超出常规政策、涉及费用/优惠/特殊照顾的个人承诺（如「满10天我给你报销」「免费送你…」）标为 commitment；答应发位置或发资料不算 commitment。
 - moves：可复用的业务回应打法，跳过纯寒暄或单次确认。
 - flow：仅当本段体现清晰可复用的多步业务阶段（3–6 个高层阶段，如「了解需求→介绍方案→确认安排→后续跟进」）时输出，不要逐条复述每句聊天。
 - style：可观察、可执行的表达习惯。
@@ -49,7 +49,7 @@ SOP_SYNTHESIS_SYSTEM_PROMPT = """判断流程是否真的需要可复用的多�
 WIKI_SYNTHESIS_SYSTEM_PROMPT = """比较{staff_label}明确说出的事实和 Wiki 片段。若不属于可复用公司业务事实（如一次性沟通约定）选 skip；已准确覆盖时选 confirm。
 需要另建文档时选 create_doc，给出 wiki/learned/ 下的路径；同一文档可以 append 或 replace。
 replace 必须给出目标文档中逐字存在的 stale_quote。存在矛盾时选 conflict，并给出 Wiki 原话或聊天中的另一方原话。
-after_text 用无序列表或简洁陈述句写有引用证据的事实，不要用数字编号，不增加原话未出现的数字，适用条件放在 scope_note。输出 JSON 对象，字段为
+after_text 用简洁平实的无序列表或短句写业务事实，完整保留原话中的所有关键数字、金额上限与前提条件，不增加原话未出现的数字；严禁写「依据：「…」」「沟通记录中」「{staff_label}原话：」「由对接{staff_label}」等自指或转述套话，不要用数字编号，适用条件放在 scope_note。输出 JSON 对象，字段为
 action (confirm|skip|create_doc|append|replace|conflict)、wiki_path、title、claim、stale_quote、after_text、scope_note、needs_confirm。"""
 
 CLUSTER_BATCH_SIZE = 20
@@ -282,9 +282,10 @@ def _cluster_summary(observations):
             for r in observations[:CLUSTER_SUMMARY_LIMIT]]
 
 
-def _cluster(store, persona_id, invoke, domain, *, batch_size=CLUSTER_BATCH_SIZE, max_workers=1):
+def _cluster(store, persona_id, invoke, domain, *, batch_size=CLUSTER_BATCH_SIZE, max_workers=1, include_style=True):
     specs = []
-    for kind in ("fact", "flow", "move", "style"):
+    kinds = ("fact", "flow", "move", "style") if include_style else ("fact", "flow", "move")
+    for kind in kinds:
         scope = "company" if kind in ("fact", "flow") else "persona"
         rows = store.list_observations(kind=kind, persona_id=None if scope == "company" else persona_id)
         groups = defaultdict(list)
@@ -564,10 +565,10 @@ def _obs_identity(row):
 
 
 def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merge, bullets, rules, domain, tools,
-                *, max_workers=1):
+                *, max_workers=1, include_style=True):
     pid = run["persona_id"]
-    style = [r for rows in clusters["style"].values() for r in rows]
-    style_prepared = _prepare_style_inputs(store, pid, style)
+    style = [r for rows in (clusters.get("style") or {}).values() for r in rows] if include_style else []
+    style_prepared = _prepare_style_inputs(store, pid, style) if include_style else None
     company_history = {
         (prop["target"], prop["payload"]["cluster_id"]): prop
         for prop in store.list_proposals(scope="company", limit=2000, order="asc")
@@ -779,7 +780,7 @@ def _persist_candidate(store, run, data, rows, now, domain, tombstones):
 
 def distill(store, ws, run, anns, *, map_invoke, cluster_invoke, synth_invoke, merge_invoke,
             bullets, rules, tombstones, now, domain, available_tools=None,
-            map_workers=1, cluster_workers=1, synth_workers=1):
+            map_workers=1, cluster_workers=1, synth_workers=1, include_style=True):
     with _LOCK:
         mapped, labels, checkpoints = _map(store, ws, run, anns, map_invoke, domain, max_workers=map_workers)
         pid = run["persona_id"]
@@ -792,47 +793,52 @@ def distill(store, ws, run, anns, *, map_invoke, cluster_invoke, synth_invoke, m
             if identity not in seen:
                 seen.add(identity)
                 new.append(row)
-        store.add_observations(new)
-        clusters = _cluster(store, pid, cluster_invoke, domain, max_workers=cluster_workers)
-        open_props = [*store.list_proposals(persona_id=pid, scope="persona", status="open", limit=1000),
-                      *store.list_proposals(scope="company", status="open", limit=1000)]
-        past = [prop for prop in store.list_proposals(persona_id=pid, scope="persona", limit=1000)
-                if prop["status"] in ("rejected", "reverted")]
-        candidates = list(_candidates(store, ws, run, clusters, open_props, past, contacts,
-                                      synth_invoke, merge_invoke, bullets, rules, domain,
-                                      available_tools if available_tools is not None else load_tools(),
-                                      max_workers=synth_workers))
-        # Prefer the most independently corroborated rule when approaching the limits.
-        candidates.sort(key=lambda item: -len({_customer(row) for row in item[1]}))
-        props = {}
-        rule_count = 0
-        total_rules = len(rules) + sum(prop["target"] == "playbook_rule" and not prop["payload"].get("prev_rule")
-                                       for prop in open_props)
-        for data, rows in candidates:
-            target = data["target"]
-            new_rule = not data["payload"].get("prev_rule")
-            if target == "playbook_rule" and (rule_count >= MAX_RULES_PER_PROPOSAL_RUN
-                                             or new_rule and total_rules >= MAX_PLAYBOOK_RULES):
-                continue
-            prop, created = _persist_candidate(store, run, data, rows, now, domain, tombstones)
-            if prop:
-                props[prop["id"]] = prop
-                if created and target == "playbook_rule":
-                    rule_count += 1
-                    total_rules += int(new_rule)
-        staff_moves = defaultdict(list)
-        for rows in clusters["move"].values():
-            for row in rows:
-                for quote in row["quotes"]:
-                    staff_moves[(row["contact_id"], quote["message_id"])].append(row)
-        for ann in anns:
-            if ann["id"] in labels:
-                label = labels[ann["id"]]
-                moves = [row for mid in label.pop("message_ids") for row in staff_moves[(ann["contact_id"], mid)]]
-                label["cluster_id"] = moves[0]["cluster_id"] if moves else None
-                label["observation_ids"] = [row["id"] for row in moves]
-        for cid, message_id in checkpoints.items():
-            if message_id:
-                store.update_distilled_until(cid, message_id)
-        observed_ids = {row["annotation_id"] for row in mapped if row["annotation_id"]}
-        return list(props.values()), labels, observed_ids
+        inserted = store.add_observations(new)
+        try:
+            clusters = _cluster(store, pid, cluster_invoke, domain, max_workers=cluster_workers,
+                                include_style=include_style)
+            open_props = [*store.list_proposals(persona_id=pid, scope="persona", status="open", limit=1000),
+                          *store.list_proposals(scope="company", status="open", limit=1000)]
+            past = [prop for prop in store.list_proposals(persona_id=pid, scope="persona", limit=1000)
+                    if prop["status"] in ("rejected", "reverted")]
+            candidates = list(_candidates(store, ws, run, clusters, open_props, past, contacts,
+                                          synth_invoke, merge_invoke, bullets, rules, domain,
+                                          available_tools if available_tools is not None else load_tools(),
+                                          max_workers=synth_workers, include_style=include_style))
+            # Prefer the most independently corroborated rule when approaching the limits.
+            candidates.sort(key=lambda item: -len({_customer(row) for row in item[1]}))
+            props = {}
+            rule_count = 0
+            total_rules = len(rules) + sum(prop["target"] == "playbook_rule" and not prop["payload"].get("prev_rule")
+                                           for prop in open_props)
+            for data, rows in candidates:
+                target = data["target"]
+                new_rule = not data["payload"].get("prev_rule")
+                if target == "playbook_rule" and (rule_count >= MAX_RULES_PER_PROPOSAL_RUN
+                                                 or new_rule and total_rules >= MAX_PLAYBOOK_RULES):
+                    continue
+                prop, created = _persist_candidate(store, run, data, rows, now, domain, tombstones)
+                if prop:
+                    props[prop["id"]] = prop
+                    if created and target == "playbook_rule":
+                        rule_count += 1
+                        total_rules += int(new_rule)
+            staff_moves = defaultdict(list)
+            for rows in clusters["move"].values():
+                for row in rows:
+                    for quote in row["quotes"]:
+                        staff_moves[(row["contact_id"], quote["message_id"])].append(row)
+            for ann in anns:
+                if ann["id"] in labels:
+                    label = labels[ann["id"]]
+                    moves = [row for mid in label.pop("message_ids") for row in staff_moves[(ann["contact_id"], mid)]]
+                    label["cluster_id"] = moves[0]["cluster_id"] if moves else None
+                    label["observation_ids"] = [row["id"] for row in moves]
+            for cid, message_id in checkpoints.items():
+                if message_id:
+                    store.update_distilled_until(cid, message_id)
+            observed_ids = {row["annotation_id"] for row in mapped if row["annotation_id"]}
+            return list(props.values()), labels, observed_ids
+        except Exception:
+            store.delete_observations_by_ids([row["id"] for row in inserted])
+            raise

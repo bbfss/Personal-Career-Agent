@@ -2058,6 +2058,18 @@ class Store:
                 ((cid,) for cid in contact_ids),
             )
 
+    def delete_observations_by_ids(self, observation_ids: list[int]) -> None:
+        ids = [int(i) for i in observation_ids if i is not None]
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock, self._db:
+            self._db.execute(
+                f"""DELETE FROM observations WHERE id IN ({placeholders})
+                    AND NOT EXISTS (SELECT 1 FROM proposal_evidence WHERE observation_id=observations.id)""",
+                ids,
+            )
+
     def create_proposal(self, data: dict[str, Any]) -> dict:
         now = float(data.get("created_at") or time.time())
         payload_json = (

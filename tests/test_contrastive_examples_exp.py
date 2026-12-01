@@ -184,3 +184,184 @@ def test_fold_retriever_swap_judge_and_summary(tmp_path: Path):
     pack = tmp_path / "blind.md"
     write_blind_review_pack(pack, ledger, replays, sample_n=2)
     assert "选项 1" in pack.read_text(encoding="utf-8")
+
+
+# ---- Phase 2 生产模块单测（core/contrastive_examples + proposing + prompt + agent_loop） ----
+
+def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
+    from core import agent_loop, contrastive_examples as ce
+    from core.agent_registry import Staff
+    from core.prompt.pre_turn_context.agent_turn_context_builder import (
+        CONTRASTIVE_EXAMPLES_HEADER,
+        is_trivial_query,
+        render_turn_context,
+        retrieve_golden_examples,
+    )
+    from core.prompt.system_prompt.general_agent_instruction import TALK_EXTERNAL_CONTRASTIVE_PROMPT
+    from core.store import Store
+    from core.tools import ToolContext
+    from core.workspace import Workspace
+
+    # 1. 口语收尾词过滤（Phase 1 实测暴露的 "好的谢了哈"）
+    assert is_trivial_query("好的谢了哈") is True
+    assert is_trivial_query("谢了哈") is True
+    assert is_trivial_query("工资怎么算") is False
+
+    # 2. 离线构造：白名单隔离 + 数字质检 + 槽位对称脱敏
+    seen_inputs: list[str] = []
+
+    def stub_llm(messages: list[dict]) -> str:
+        seen_inputs.append(messages[-1]["content"])
+        if "动作卡" in messages[0]["content"]:
+            return json.dumps({
+                "actions": [{"verb": "告知", "object": "装备报销", "basis": "communicative"}],
+                "reference_facts": [{"subject": "雨衣", "predicate": "报销", "value": "30块钱左右，满10天报销", "qualifier": None}],
+                "is_substantive": True,
+            }, ensure_ascii=False)
+        return json.dumps({"bubbles": ["您好，雨衣约30块钱左右，满10天可以为您报销。"]}, ensure_ascii=False)
+
+    res = ce.enrich_human_example(
+        [{"role": "user", "content": "雨衣怎么弄呀"}],
+        "雨衣点外卖30块钱左右<sep>跑满10天给你报销哈",
+        stub_llm,
+        domain={"customer_label": "客户", "staff_label": "员工"},
+    )
+    assert res["skip"] is False
+    assert res["comparison_source"] == "synthetic_on_policy"
+    assert res["comparison"] == ["您好，雨衣约30块钱左右，满10天可以为您报销。"]
+    assert res["staff"] == ["雨衣点外卖30块钱左右", "跑满10天给你报销哈"]
+    assert "给你报销哈" not in seen_inputs[1]  # 白名单隔离：生成器看不到 human_reply
+
+    # 纯确认词自动跳过
+    assert ce.enrich_human_example([{"role": "user", "content": "好的"}], "好", stub_llm)["skip"] is True
+
+    # 3. 检索投影 + 槽位脱敏 + 精简 System Prompt + 空 persona.md 不回退 DEFAULT_PERSONA
+    ws = Workspace(tmp_path / "workspace")
+    ws.wiki_dir.mkdir(parents=True)
+    store = Store(tmp_path / "test.db")
+    staff_reg = Staff(ws.root)
+    staff_reg.create({"id": "contrast", "name": "黄金对比例子人格", "persona": ""})
+    v2_row = {
+        "id": "ex-c1",
+        "schema_version": 2,
+        "source": "human",
+        "action": "告知装备报销",
+        "comparison": res["comparison"],
+        "staff": res["staff"],
+        "comparison_source": "synthetic_on_policy",
+        "messages": [
+            {"role": "user", "content": "雨衣怎么弄呀"},
+            {"role": "assistant", "content": "雨衣点外卖30块钱左右<sep>跑满10天给你报销哈"},
+        ],
+    }
+    staff_reg.write_examples("contrast", "v0", [v2_row])
+    ex_path = staff_reg.examples_path("contrast", "v0")
+    assert ce.file_has_contrastive_examples(ex_path) is True
+
+    rendered = retrieve_golden_examples(
+        ex_path,
+        "雨衣怎么弄呀",
+        embed_fn=lambda texts: [[1.0, 0.0] for _ in texts],
+    )
+    assert '"comparison":' in rendered
+    assert "[金额]" in rendered  # 金额双侧脱敏
+    assert "30块钱" not in rendered
+    # staff 永远排在 comparison 之后
+    assert rendered.index('"comparison":') < rendered.index('"staff":')
+
+    turn_ctx = render_turn_context("external", current_time="2026-12-01 14:30", golden_examples=rendered)
+    assert CONTRASTIVE_EXAMPLES_HEADER in turn_ctx
+    assert "严禁把示例中的历史金额/日期/站点或对话阶段/时态带入当前回复" in turn_ctx
+
+    ctx = ToolContext(store=store, workspace=ws)
+    staff_obj = staff_reg.get("contrast", full=True)
+    sys_prompt = agent_loop.system_prompt(ctx, "c1", staff_obj, tools=[{"function": {"name": "search_wiki"}}])
+    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT in sys_prompt
+    assert "你是一位经验丰富的" not in sys_prompt  # 空 persona.md 不注入泛化 DEFAULT_PERSONA
+
+
+def test_prod_proposing_contrastive_skips_persona_style_and_accepts_v2(tmp_path: Path):
+    from core import proposing as p
+    from core.agent_registry import Staff
+    from core.store import Store
+    from core.workspace import Workspace
+
+    ws = Workspace(tmp_path / "workspace")
+    ws.wiki_dir.mkdir(parents=True)
+    store = Store(tmp_path / "test.db")
+    staff_reg = Staff(ws.root)
+    staff_reg.create({"id": "c_agent", "name": "对比人格", "persona": ""})
+
+    now = 1_800_000_000
+    for cid, q, a in (
+        ("c1", "住宿有提供吗？", "有宿舍的<sep>过来就行"),
+        ("c2", "住宿环境怎么样？", "有宿舍的<sep>四人间挺干净"),
+        ("c3", "好的", "好"),
+    ):
+        store.add_message(cid, "customer", q, created_at=now)
+        msg = store.add_message(cid, "human", a, created_at=now + 5)
+        store.upsert_annotation({
+            "contact_id": cid, "turn_key": f"human:{msg['id']}", "message_ids": [msg["id"]],
+            "source": "human_reply", "persona_id": "c_agent", "persona_version": "v0",
+            "sample": {"context": [{"role": "user", "content": q}], "chosen": a, "human_written": True},
+            "sample_sha": f"sha-{cid}",
+        })
+
+    def map_fn(messages):
+        req = json.loads(messages[-1]["content"])
+        turns = [t for t in req["turns"] if t["role"] == "staff" and not t["overlap"]]
+        return {
+            "moves": [{"situation": "询问住宿", "action": "直接确认提供宿舍", "turns": [turns[0]["turn"]]}],
+            "style": [{"habit": "喜欢说有宿舍的", "turns": [turns[0]["turn"]]}],
+        }
+
+    def cluster_fn(messages):
+        req = json.loads(messages[-1]["content"])
+        cur = next(iter(req["clusters"]), None)
+        return {"items": [
+            {"obs_id": r["obs_id"], "cluster_id": cur or "c-move-1", "relation": "same" if cur or i else "distinct"}
+            for i, r in enumerate(req["observations"])
+        ]}
+
+    def synth_fn(messages):
+        req = json.loads(messages[-1]["content"])
+        assert req["target"] != "persona_style"  # 对比模式下禁止自动提议 persona_style
+        if req["target"] == "playbook_rule":
+            return {"situation": "客户询问住宿", "action": "直接确认是否提供宿舍并介绍环境"}
+        return {}
+
+    def contrastive_fn(messages):
+        if "动作卡" in messages[0]["content"]:
+            return json.dumps({
+                "actions": [{"verb": "告知", "object": "住宿情况", "basis": "communicative"}],
+                "reference_facts": [{"subject": "宿舍", "predicate": "提供", "value": "提供宿舍", "qualifier": None}],
+                "is_substantive": True,
+            }, ensure_ascii=False)
+        return json.dumps({"bubbles": ["您好，我们这边是有提供住宿的，欢迎您过来。"]}, ensure_ascii=False)
+
+    run = p.run_proposals(
+        store, ws, "c_agent",
+        llm_fn=lambda _: {}, merge_fn=lambda _: {"same": []},
+        map_fn=map_fn, cluster_fn=cluster_fn, synth_fn=synth_fn,
+        contrastive_fn=contrastive_fn, now=now,
+    )
+    assert run["status"] == "done", run
+    props = store.list_proposals(run_id=run["id"], order="asc")
+    targets = [pr["target"] for pr in props]
+    assert "persona_style" not in targets
+    assert "playbook_rule" in targets
+    ex_props = [pr for pr in props if pr["target"] == "example"]
+    assert len(ex_props) == 2  # c3 的 "好" 自动跳过
+    for ep in ex_props:
+        assert ep["title"].startswith("黄金对比例子：")
+        assert ep["before_text"] == "您好，我们这边是有提供住宿的，欢迎您过来。"
+        assert ep["payload"]["comparison_source"] == "synthetic_on_policy"
+        assert ep["payload"]["example"]["schema_version"] == 2
+        assert ep["sensitive"] is False
+
+    # 一键全部接受写入 examples.jsonl，且保留完整 v2 字段
+    bulk = p.accept_all_proposals(store, ws, persona_id="c_agent", category="example", run_id=run["id"])
+    assert len(bulk["accepted"]) == 2
+    saved_examples = staff_reg.read_examples("c_agent", "v0")
+    assert len(saved_examples) == 2
+    assert all(row.get("schema_version") == 2 and row.get("comparison") for row in saved_examples)
