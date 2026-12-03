@@ -282,10 +282,13 @@ def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
     assert "严禁把示例中的历史金额/日期/站点或对话阶段/时态带入当前回复" in turn_ctx
 
     ctx = ToolContext(store=store, workspace=ws)
+    staff_reg.save_version("contrast", "v0", {"persona": "旧人设不应被注入"})
     staff_obj = staff_reg.get("contrast", full=True)
     sys_prompt = agent_loop.system_prompt(ctx, "c1", staff_obj, tools=[{"function": {"name": "search_wiki"}}])
     assert TALK_EXTERNAL_CONTRASTIVE_PROMPT in sys_prompt
-    assert "你是一位经验丰富的" not in sys_prompt  # 空 persona.md 不注入泛化 DEFAULT_PERSONA
+    assert "<persona>" not in sys_prompt
+    assert "旧人设不应被注入" not in sys_prompt
+    assert "你是一位经验丰富的" not in sys_prompt  # 不注入任何 persona 或 DEFAULT_PERSONA
 
 
 def test_prod_proposing_contrastive_skips_persona_style_and_accepts_v2(tmp_path: Path):

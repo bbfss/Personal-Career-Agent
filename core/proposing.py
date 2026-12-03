@@ -59,7 +59,7 @@ from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wi
 log = logging.getLogger(__name__)
 
 VALID_CATEGORIES = ("feedback", "example")
-VALID_FEEDBACK_TARGETS = ("persona_style", "playbook_rule", "skill_sop", "wiki_fact")
+VALID_FEEDBACK_TARGETS = ("playbook_rule", "skill_sop", "wiki_fact")
 VALID_TARGETS = (*VALID_FEEDBACK_TARGETS, "example")
 VALID_PROPOSAL_STATUSES = ("open", "accepted", "reverted", "rejected", "stale")
 VALID_REASON_CODES = (
@@ -364,17 +364,16 @@ ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（提议机�
 
 核心铁律：
 1. **默认答案是 `unattributable`**！只有当你能从 `rejected / chosen / comment` 中逐字引用证据，指出一个可观察、可复现、与具体{customer_label}无关的 AI 错误行为时，才判为 `attributed`。
-2. 仅涉及语感、语气词、措辞润色或语序微调且没有批注说明可复用规律的，一律判为 `unattributable`（`reason_code="style_nuance"`），绝不强行编造规则。
-3. 严禁输出 `tool_policy` 或任何规定以外的 target！唯一允许的 4 个目标桶为：
-   - `persona_style`：可复现的表达习惯 / 说话规律（归入 persona.md 的「## 说话规律」）。payload: `{"habit": "...", "replace_old": "可选，需替换的旧条目原文"}`
+2. 仅涉及语感、语气词、措辞润色、分段节奏或口语化改写的，一律判为 `unattributable`（`reason_code="style_nuance"`）；这类表达改进由「黄金对比例子」沉淀，绝不强行编造规则。
+3. 严禁输出 `persona_style`、`tool_policy` 或任何规定以外的 target！唯一允许的 3 个目标桶为：
    - `playbook_rule`：业务处理打法与场景级工具用法（例如“查询库存后再确认交付”）（归入 playbook.md 托管块）。payload: `{"situation": "客户情境", "action": "具体处理步骤或工具用法"}`
    - `skill_sop`：多步业务 SOP 修改或新建（归入 workspace/skills/<id>/SKILL.md）。payload: `{"skill_id": "...", "action": "update|create", "before_text": "可选待替换原文片段", "after_text": "修改后的片段或正文", "name": "新建时必填", "description": "新建时选填", "tools": []}`
    - `wiki_fact`：知识库过时事实修订，或工具返回错误数据告警（归入 workspace/wiki/*.md 或工具数据源告警，绝不修改源码）。
      - 若是 Wiki 过时事实：payload: `{"wiki_path": "相对 wiki/ 的 .md 路径", "stale_quote": "文档中原文片段", "correction": "修订后表述", "data_source_issue": false}`
      - 若 tool_trace / tool_feedback 显示错误事实来自工具返回：payload: `{"data_source_issue": true, "tool_name": "工具名", "stale_quote": "错误数据片段", "correction": "实际正确信息（如有）"}`
 4. `evidence` 中的每一条 `quote` 必须逐字出自对应字段（`rejected` / `chosen` / `comment`），禁止改写或臆造。
-5. `situation / habit / action` 不得包含脱敏占位符（如 `<手机号>`、`<姓名>`）或 ≥4 位数字串。
-6. 一条提议只含一件事：每个 item 只写一个 target、一条说话规律 / 一条规则 / 一处 SOP 修改。同一条标注里若有多个互相独立、都有证据支撑的问题，就输出多个 item（共用同一个 `annotation_id`），不要把几件事塞进一个 item；没有可归因的问题时只输出一个 `unattributable` item。
+5. `situation / action` 不得包含脱敏占位符（如 `<手机号>`、`<姓名>`）或 ≥4 位数字串。
+6. 一条提议只含一件事：每个 item 只写一个 target、一条规则或一处 SOP 修改。同一条标注里若有多个互相独立、都有证据支撑的问题，就输出多个 item（共用同一个 `annotation_id`），不要把几件事塞进一个 item；没有可归因的问题时只输出一个 `unattributable` item。
 
 输出严格 JSON（不要附加解释文字）：
 {
@@ -386,7 +385,7 @@ ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（提议机�
       "confidence": 0.85,
       "observed_error": "简洁描述可观察的错误行为",
       "evidence": [{"from": "rejected | chosen | comment", "quote": "逐字引用子串"}],
-      "target": "persona_style | playbook_rule | skill_sop | wiki_fact | null",
+      "target": "playbook_rule | skill_sop | wiki_fact | null",
       "explicit": false,
       "payload": {}
     }
@@ -412,7 +411,6 @@ def _build_attribution_messages(
     general: bool = False,
 ) -> list[dict[str, str]]:
     inventory = {
-        "existing_speaking_habits": persona_speaking_bullets[:20],
         "existing_playbook_rules": [
             {"situation": r.get("situation"), "action": r.get("action")}
             for r in playbook_rules[:MAX_PLAYBOOK_RULES]
@@ -533,11 +531,9 @@ def _semantic_merge(
     - 和被拒绝/撤回过的提议同义 → 不拦截，照常提议并标记 previously_rejected。
     只处理 persona_style 与 playbook_rule；模型失败时保持原样（仍有精确去重兜底）。
     """
-    kinds = {"persona_style": "说话规律", "playbook_rule": "业务规则"}
+    kinds = {"playbook_rule": "业务规则"}
 
     def _text(target: str, p: dict[str, Any]) -> str:
-        if target == "persona_style":
-            return str(p.get("habit") or "")
         return f"遇到「{p.get('situation') or ''}」：{p.get('action') or ''}"
 
     entries: dict[str, dict[str, Any]] = {}
@@ -549,8 +545,6 @@ def _semantic_merge(
             cand_ids.append(eid)
     if not cand_ids:
         return
-    for i, b in enumerate(speaking_bullets):
-        entries[f"H{i}"] = {"target": "persona_style", "payload": {"habit": b}}
     for i, r in enumerate(rules):
         if r.get("situation"):
             entries[f"R{i}"] = {"target": "playbook_rule", "payload": {"situation": r.get("situation"), "action": r.get("action")}}
@@ -1432,7 +1426,6 @@ def execute_proposal_run(
                 map_workers=4 if (llm_fn is None and map_fn is None) else 1,
                 cluster_workers=4 if (llm_fn is None and cluster_fn is None) else 1,
                 synth_workers=4 if (llm_fn is None and synth_fn is None) else 1,
-                include_style=not use_contrastive,
             )
 
         # 被拒绝 / 撤回 / 手动删除过的条目不再拦截：再次出现说明之前可能拒绝错了，照常提议并标记
@@ -1590,116 +1583,15 @@ def execute_proposal_run(
         if merge_invoke is not None:
             _semantic_merge(
                 attributed_pairs,
-                speaking_bullets=speaking_bullets,
+                speaking_bullets=[],
                 rules=active_rules,
                 open_proposals=open_proposals,
                 rejected_proposals=rejected_proposals,
-                clues=[*style_clues.values(), *playbook_clues.values()],
+                clues=[*playbook_clues.values()],
                 invoke=merge_invoke,
             )
 
-        # ---- 2.1 Bucket ①：persona_style（30 天内 >=2 个不同客户；一条提议只含一条说话规律，单次可提多条） ----
-        existing_style_sigs = {
-            normalize_rule_signature(b, target="persona_style") for b in speaking_bullets
-        }
-        style_groups: dict[str, dict[str, Any]] = {}
-        for ann, attr in attributed_pairs:
-            aid = int(ann["id"])
-            if attr["target"] != "persona_style":
-                continue
-            habit = attr["payload"]["habit"]
-            sig = normalize_rule_signature(habit, target="persona_style")
-            if sig in existing_style_sigs:
-                _mark(aid, "covered")
-                continue
-            _flag_rejected(attr, sig)
-            if sig in open_sigs:
-                _mark(aid, "proposed")
-                continue
-            grp = style_groups.setdefault(sig, {
-                "signature": sig,
-                "habit": habit,
-                "replace_old": attr["payload"].get("replace_old"),
-                "contacts": list(style_clues.get(sig, {}).get("contacts") or []),
-                "anns": [],
-                "sensitive": False,
-                "rationales": [],
-            })
-            seen_at = _annotation_seen_at(ann, now_ts=now_ts, now_override=now_override, real_now=real_now)
-            if now_ts - seen_at <= STYLE_PROPOSAL_WINDOW_DAYS * 86400.0:
-                grp["contacts"].append({"contact_id": ann["contact_id"], "seen_at": seen_at, "annotation_id": aid})
-            grp["anns"].append(ann)
-            grp.setdefault("rejected", set()).update(attr.get("previously_rejected") or [])
-            grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
-            if attr["observed_error"]:
-                grp["rationales"].append(attr["observed_error"])
-
-        eligible_styles: list[tuple[int, float, dict[str, Any]]] = []
-        for sig, grp in style_groups.items():
-            grp["contacts"] = _merge_contact_entries(grp["contacts"])
-            distinct_cnt = len({c["contact_id"] for c in grp["contacts"]})
-            latest_ts = max((c["seen_at"] for c in grp["contacts"]), default=now_ts)
-            if distinct_cnt >= STYLE_PROPOSAL_MIN_CONTACTS:
-                eligible_styles.append((distinct_cnt, latest_ts, grp))
-            else:
-                if grp["contacts"]:
-                    style_clues[sig] = {
-                        "target": "persona_style",
-                        "signature": sig,
-                        "habit": grp["habit"],
-                        "replace_old": grp["replace_old"],
-                        "contacts": grp["contacts"],
-                        "seen": distinct_cnt,
-                        "last_seen": date.fromtimestamp(latest_ts).isoformat(),
-                    }
-                for a in grp["anns"]:
-                    _mark(int(a["id"]), "clue")
-
-        eligible_styles.sort(key=lambda x: (-x[0], -x[1]))
-        for distinct_cnt, latest_ts, grp in eligible_styles:
-            sig = grp["signature"]
-            habit = grp["habit"]
-            replace_old = grp.get("replace_old") if grp.get("replace_old") in speaking_bullets else None
-            added_preview = [] if replace_old else [habit]
-            replaced_preview = [{"old": replace_old, "new": habit}] if replace_old else []
-            before_section = extract_persona_speaking_section(cur_persona_md)
-            after_md_preview = update_persona_speaking_section(
-                cur_persona_md, added_preview, replace_bullets=replaced_preview,
-            )
-            after_section = extract_persona_speaking_section(after_md_preview)
-            source_ids = sorted({
-                int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
-            } | {int(a["id"]) for a in grp["anns"]})
-            rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"30 天内 {distinct_cnt} 位不同{customer_label}指向同一表达习惯"
-            prop = _create_proposal(grp.get("rejected"), {
-                "run_id": run_id,
-                "persona_id": persona_id,
-                "persona_version": base_version,
-                "category": "feedback",
-                "target": "persona_style",
-                "target_ref": "persona.md",
-                "title": f"更新说话规律：{habit[:36]}",
-                "rationale": f"{rationale}（{distinct_cnt} 位不同{customer_label}）",
-                "base_sha": _text_sha(cur_persona_md),
-                "before_text": before_section,
-                "after_text": after_section,
-                "payload": {
-                    "habit": habit,
-                    "replace_old": replace_old,
-                    "distinct_contacts": distinct_cnt,
-                },
-                "signature": sig,
-                "sensitive": grp["sensitive"],
-                "source_annotation_ids": source_ids,
-                "boss_notified": False,
-            })
-            created_proposals.append(prop)
-            open_sigs.add(sig)
-            style_clues.pop(sig, None)
-            for a in grp["anns"]:
-                _mark(int(a["id"]), "proposed")
-
-        # ---- 2.2 Bucket ②：playbook_rule（>=2 不同客户或 explicit=True，单次 <=5、总数 <=20） ----
+        # ---- 2.2 Bucket ①：playbook_rule（>=2 不同客户或 explicit=True，单次 <=5、总数 <=20） ----
         active_rule_by_sig: dict[str, dict[str, Any]] = {}
         for r in active_rules:
             sit = str(r.get("situation") or "").strip()
@@ -2106,7 +1998,15 @@ def execute_proposal_run(
         seen_example_shas: set[str] = set()
         example_added_in_run = 0
         existing_pool_size = len(existing_examples) + len(open_example_props)
-        for ann, attr in attributed_pairs:
+        style_rewrite_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = [
+            (ann, attributions[int(ann["id"])])
+            for ann in to_attribute
+            if attributions[int(ann["id"])]["verdict"] == "unattributable"
+            and attributions[int(ann["id"])].get("reason_code") == "style_nuance"
+            and not attributions[int(ann["id"])].get("gate_failed")
+            and float((ann.get("sample") or {}).get("edit_ratio") or 0.0) >= 0.25
+        ]
+        for ann, attr in [*attributed_pairs, *style_rewrite_pairs]:
             aid = int(ann["id"])
             sample = ann.get("sample") or {}
             chosen = str(sample.get("chosen") or "").strip()
@@ -2196,6 +2096,8 @@ def execute_proposal_run(
             open_sigs.add(sig)
             situation_counts[sit_key] += 1
             example_added_in_run += 1
+            if attr.get("verdict") != "attributed":
+                _mark(aid, "proposed")
 
         # ---- Stage 3b：人工亲自发出的回复 → 黄金对比例子（实跑）或传统示范样本（兼容旧测试桩） ----
         if use_contrastive and human_replies:

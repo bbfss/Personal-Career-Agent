@@ -166,8 +166,7 @@ def _check_revision(expected, current, message):
 
 
 def _default_texts(root):
-    texts = {"persona": GENERAL_PERSONA if config(root)["preset"] == "general" else DEFAULT_PERSONA,
-             "playbook": ""}
+    texts = {"persona": "", "playbook": ""}
     for key in texts:
         path = root / (key + ".md")
         if path.is_file():
@@ -416,8 +415,7 @@ class Staff:
                     self._copy_version(src, ver, vdir)
                     base = self.version_model(src["id"], ver)
                 else:
-                    default = GENERAL_PERSONA if config(self.root)["preset"] == "general" else DEFAULT_PERSONA
-                    fields = {"persona": default, "playbook": "", **fields}
+                    fields = {"persona": "", "playbook": "", **fields}
                     base = _model(None)
                 a["model"] = _save_fields(vdir, fields, base)
                 self._write(a, stage)
@@ -607,8 +605,7 @@ def _merge_employee(root, job):
     if not names:
         names = ["v0"]
         if not job.get("root_defaults"):
-            default = GENERAL_PERSONA if config(root)["preset"] == "general" else DEFAULT_PERSONA
-            atomic(versions / "v0/persona.md", default)
+            atomic(versions / "v0/persona.md", "")
     if job.get("root_defaults"):
         for key, value in _default_texts(root).items():
             path = versions / "v0" / (key + ".md")

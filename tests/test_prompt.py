@@ -713,7 +713,7 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
         # 1) 三轮 messages[0]（静态 System Prompt + 冻结骑手基线）字节级完全一致，不含任何单轮动态内容
         assert turn1_msgs[0] == turn2_msgs[0] == turn3_msgs[0]
         sys_text = turn1_msgs[0]["content"]
-        assert "<persona>" in sys_text and "<playbook>" in sys_text
+        assert "<persona>" not in sys_text and "<playbook>" in sys_text
         assert "<contact-profile>" in sys_text and UNTRUSTED_DATA_NOTICE in sys_text
         assert "缓存测试骑手" in sys_text and "杭州" in sys_text
         for forbidden in (

@@ -311,7 +311,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
   };
   const closeDialog = () => { if (!busy) { clientRequestId.current = null; setDialog(null); setMutationError(""); } };
   const changedNames = [...modelDifferences(data.model, draft.model).map(k => modelLabels[k]),
-    ...(draft.persona !== data.persona ? ["人设"] : []), ...(draft.playbook !== data.playbook ? ["接待规则"] : [])];
+    ...(draft.playbook !== data.playbook ? ["接待规则"] : [])];
   const versionHref = (ver: string) => href("agents", agentPath(id, { version: ver === active ? undefined : ver }), device);
   const label = versionDirty ? "存为新版本" : "新建版本";
   const conflict = tab === "prompt" ? versionState : settings;
@@ -332,7 +332,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         <button form="agent-version-form" className="btn-primary" disabled={versionLocked || !versionDirty}>保存</button></>}
       {tab === "setup" && !readOnly && <button form="agent-settings-form" className="btn-primary" disabled={locked || !settingsDirty || !!settings.conflicts.length}>保存</button>}
     </header>
-    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "人设与模型"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
+    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "规则与模型"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
       <a key={key} href={href("agents", agentPath(id, { version, tab: key }), device)} aria-current={tab === key ? "page" : undefined}>{name}
         {(key === "prompt" && versionDirty || key === "setup" && settingsDirty) && <><span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-warn" /><span className="sr-only">未保存</span></>}</a>)}</nav>
     {deleted && <p role="alert" className="px-5 py-2 text-danger">该员工已删除</p>}
@@ -407,8 +407,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
 
         </fieldset>
       </section>
-      <section>{(["persona", "playbook"] as const).map(key => <PromptEditor key={key} label={key === "persona" ? "人设" : "接待规则"}
-        readOnly={locked || !capable} text={draft[key]} onChange={value => updateVersion({ [key]: value })} />)}</section>
+      <section><PromptEditor label="接待规则" readOnly={locked || !capable} text={draft.playbook} onChange={value => updateVersion({ playbook: value })} /></section>
     </form>}
     {tab === "learn" && <Learning agent={data} onTextChanged={scheduleRefresh} />}
     {tab === "setup" && <Setup state={settings} locked={locked} onSubmit={e => { e.preventDefault(); if (settingsDirty) void save("setup"); }}

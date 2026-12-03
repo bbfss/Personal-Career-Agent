@@ -71,7 +71,7 @@ def test_agents_crud_and_single_default(client):
     assert (new["persona_id"], new["persona_version"]) == (new["id"], "v0")
     aid = new["id"]
     plain = client.post("/api/agents", json={"name": "空白", "id": "blank"}).json()
-    assert plain["persona"] == DEFAULT_PERSONA and plain["tools"] == []
+    assert plain["persona"] == "" and plain["tools"] == []
     assert client.post("/api/agents", json={"name": "x", "id": "blank"}).status_code == 409
     assert client.post("/api/agents", json={"name": " "}).status_code == 422
     assert client.post("/api/agents", json={"name": "x", "tools": ["no_such_tool"]}).status_code == 422
@@ -149,9 +149,10 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     }
     assert call["target"].model == "rider-aftersales-v1" and call["target"].base_model == "Qwen/Qwen2.5-7B-Instruct"
     assert call["target"].base_url == "http://127.0.0.1:8000/v1"
-    persona = client.get("/api/agents/laozhan").json()["persona"]
+    laozhan_info = client.get("/api/agents/laozhan").json()
     sys_prompt = call["messages"][0]["content"]
-    assert persona in sys_prompt and "投诉一律转人工" in sys_prompt
+    assert "<persona>" not in sys_prompt
+    assert laozhan_info["description"] in sys_prompt and "投诉一律转人工" in sys_prompt
     assert "<contact-profile>" in sys_prompt and "demo-r003" in sys_prompt
     assert call["messages"][-1]["role"] == "user"
     assert "<contact-profile-update>" not in call["messages"][-1]["content"]
@@ -378,7 +379,7 @@ def test_default_agent_generated_from_legacy(tmp_path):
     full = staff.default(full=True)
     assert full["persona"] == "旧人设" and full["playbook"] == "旧规则"
     assert (tmp_path / "agents" / "default" / "agent.yaml").exists()
-    assert Staff(tmp_path / "empty").default(full=True)["persona"] == DEFAULT_PERSONA
+    assert Staff(tmp_path / "empty").default(full=True)["persona"] == ""
 
 
 def test_old_db_gets_agent_id_column(tmp_path, monkeypatch):

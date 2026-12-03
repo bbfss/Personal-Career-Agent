@@ -275,13 +275,7 @@ def test_all_induction_targets_and_move_example_cap(backend):
 
     def synth_fn(messages):
         req = _request(messages)
-        if req["target"] == "persona_style":
-            assert len(req["sample"]) == 12
-            assert req["observations"]
-            return {"items": [
-                {"habit": "用可以呀开头", "evidence_quotes": [{"contact_id": c, "quote": "可以呀"} for c in ("a", "b")]},
-                {"habit": "证据只有一个来源", "evidence_quotes": [{"contact_id": "a", "quote": "可以呀"}]},
-            ]}
+        assert req["target"] != "persona_style"
         if req["target"] == "playbook_rule":
             return {"situation": "客户希望办理", "action": "先确认需求"}
         if req["target"] == "skill_sop":
@@ -293,11 +287,10 @@ def test_all_induction_targets_and_move_example_cap(backend):
     run = _run(store, ws, "one", map_fn=map_fn, synth_fn=synth_fn)
     assert run["status"] == "done", run
     props = store.list_proposals(run_id=run["id"])
-    assert {prop["target"] for prop in props} == {"wiki_fact", "skill_sop", "example", "persona_style", "playbook_rule"}
+    assert {prop["target"] for prop in props} == {"wiki_fact", "skill_sop", "example", "playbook_rule"}
     assert sum(prop["target"] == "example" for prop in props) == 2
-    assert sum(prop["target"] == "persona_style" for prop in props) == 1
+    assert sum(prop["target"] == "persona_style" for prop in props) == 0
     assert {prop["target"] for prop in store.list_proposals(scope="company")} == {"wiki_fact", "skill_sop"}
-    assert len(store.list_proposals(scope="persona", persona_id="one", target="persona_style")[0]["evidence"]) == 2
 
 
 def test_failure_releases_annotations_and_legacy_label_drops_greetings(backend):
