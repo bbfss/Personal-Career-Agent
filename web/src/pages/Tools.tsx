@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Trash2, Users, Workflow, type LucideIcon } from "lucide-react";
-import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
+import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
 import { useChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
@@ -1481,7 +1481,7 @@ function AddChannelModal({
       const created = await client.createChannel({
         driver: driver.id,
         name: name.trim(),
-        enabled,
+        enabled: managedInstall || enabled,
         ...(managedInstall ? { managed_instance: true }
           : automatic ? { configured_instance: instance?.id } : { id: accountId.trim() || undefined, config }),
       });
@@ -1542,10 +1542,15 @@ function AddChannelModal({
             {automatic && !managedInstall && (instances.length ? (
               <FieldShell label="微信实例">
                 {instances.length === 1 && instance ? <span className="text-sm">{instance.name}</span> : (
-                  <select className="input" aria-label="微信实例" value={instance?.id ?? ""} onChange={(e) => setInstanceId(e.target.value)}>
-                    {!instance && <option value="" disabled>请选择微信实例</option>}
-                    {instances.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-                  </select>
+                  <Select
+                    aria-label="微信实例"
+                    value={instance?.id ?? ""}
+                    onChange={setInstanceId}
+                    options={[
+                      ...(!instance ? [{ value: "", label: "请选择微信实例", muted: true }] : []),
+                      ...instances.map((item) => ({ value: item.id, label: item.name })),
+                    ]}
+                  />
                 )}
               </FieldShell>
             ) : <div className="flex flex-col items-start gap-2">
@@ -1583,13 +1588,13 @@ function AddChannelModal({
 
           {error && <p className="text-danger" role="alert">{error}</p>}
           <div className="-mx-4 -mb-4 flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3">
-            {canCreate && <label className="check-row">
+            {canCreate && !managedInstall && <label className="check-row">
               <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
               创建后立即启用
             </label>}
-            <div className="flex gap-2">
+            <div className="ml-auto flex gap-2">
               <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button>
-              <button className="btn-primary" disabled={busy || !canCreate}>{busy && <Spinner />}添加账号</button>
+              <button className="btn-primary" disabled={busy || !canCreate}>{busy && <Spinner />}{managedInstall ? "安装并扫码登录" : "添加账号"}</button>
             </div>
           </div>
         </form>
@@ -1796,7 +1801,7 @@ function ChannelAccountDetail({
         )}
       </div>
 
-      {showLogin && conn?.canOperate && <ChannelLoginModal key={conn.generation} account={account} conn={conn} close={() => onLoginChange(false)}
+      {showLogin && conn?.canOperate && <ChannelLoginModal key={conn.generation} account={account} conn={conn} close={() => onLoginChange(false)} reload={reload}
         cancelInstall={account.managed_instance ? () => { onLoginChange(false); setRemove(true); } : undefined} />}
       {remove && !readOnly && <DeleteChannelModal account={account} onClose={() => setRemove(false)} onDeleted={async () => {
         go("channels", undefined, device);
@@ -1837,48 +1842,195 @@ function DeleteChannelModal({ account, onClose, onDeleted }: { account: ChannelA
   </Modal>;
 }
 
-function ChannelLoginModal({ account, conn, close, cancelInstall }: {
-  account: ChannelAccount; conn: DeviceConn; close: () => void; cancelInstall?: () => void;
+const LOGIN_POLL_MS: Record<ChannelLoginStage, number> = {
+  starting: 2000,
+  qr_ready: 2500,
+  confirm_on_phone: 2500,
+  syncing: 2500,
+  risk_notice: 5000,
+  verify: 5000,
+  quick_login: 5000,
+  qr_expired: 5000,
+  unavailable: 5000,
+  connected: 5000,
+};
+
+function loginStage(account: ChannelAccount, challenge?: ChannelLoginChallenge): ChannelLoginStage | undefined {
+  if (account.status === "connected") return "connected";
+  if (challenge?.stage) return challenge.stage;
+  if (challenge?.qr_payload) return "qr_ready";
+  if (account.status === "connecting" && account.channel_type === "wechat") return "starting";
+  return undefined;
+}
+
+function ChannelLoginModal({ account, conn, close, reload, cancelInstall }: {
+  account: ChannelAccount; conn: DeviceConn; close: () => void; reload?: () => Promise<void>; cancelInstall?: () => void;
 }) {
-  const [challenge, setChallenge] = useState<{ qr_payload?: string; message?: string }>();
-  const pending = account.enabled && account.status !== "connected" && account.status !== "connecting";
+  const [challenge, setChallenge] = useState<ChannelLoginChallenge>();
+  const [pollError, setPollError] = useState("");
+  const [busyAction, setBusyAction] = useState<ChannelLoginAction | null>(null);
+  const [actionError, setActionError] = useState("");
+  const wechat = account.channel_type === "wechat";
+  const stage = loginStage(account, challenge);
+  const polling = wechat && account.enabled && account.status !== "connected" && challenge?.stage !== "connected";
   const desktopUrl = typeof account.config.novnc_url === "string" && /^https?:\/\//i.test(account.config.novnc_url)
     ? account.config.novnc_url : "";
+
+  // 轮询只随账号、连接代次和是否需要轮询重启；操作期间暂停轮询，seq 防止迟到的旧轮询覆盖操作结果。
+  const latest = useRef({ conn, reload, stage, status: account.status, lastStage: undefined as ChannelLoginStage | undefined,
+    lastStatus: undefined as ChannelAccountStatus | undefined, mounted: true, seq: 0, actionInFlight: false });
+  latest.current.conn = conn;
+  latest.current.reload = reload;
+  latest.current.stage = stage;
+  latest.current.status = account.status;
   useEffect(() => {
-    if (!pending || account.channel_type !== "wechat") return;
+    latest.current.mounted = true;
+    return () => { latest.current.mounted = false; };
+  }, []);
+
+  const apply = useCallback((result: ChannelLoginChallenge) => {
+    const ref = latest.current;
+    const next = result.stage ?? (result.qr_payload ? "qr_ready" : undefined);
+    const entered = (next === "connected" || next === "syncing") && next !== ref.lastStage;
+    const changed = !!result.status && result.status !== ref.status && result.status !== ref.lastStatus;
+    ref.stage = next ?? ref.stage;
+    ref.lastStage = next;
+    ref.lastStatus = result.status;
+    setChallenge(result);
+    if (entered || changed) void Promise.resolve(ref.reload?.()).catch(() => {});
+  }, []);
+
+  const generation = conn.generation;
+  useEffect(() => {
+    if (!polling) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
+    const current = () => active && generation === latest.current.conn.generation;
     const refresh = async () => {
-      const generation = conn.generation;
-      try {
-        const result = await conn.client.channelLoginChallenge(account.id);
-        if (active && generation === conn.generation) setChallenge(result);
-      } catch (e) {
-        if (active && generation === conn.generation) setChallenge({ message: errText(e) });
+      if (!latest.current.actionInFlight) {
+        const reqSeq = ++latest.current.seq;
+        try {
+          const result = await latest.current.conn.client.channelLoginChallenge(account.id);
+          if (!current()) return;
+          if (!latest.current.actionInFlight && reqSeq === latest.current.seq) {
+            setPollError("");
+            apply(result);
+            if (result.stage === "connected") return;
+          }
+        } catch (e) {
+          if (current() && !latest.current.actionInFlight && reqSeq === latest.current.seq) setPollError(errText(e));
+        }
       }
-      if (active) timer = setTimeout(refresh, 5000);
+      if (active) timer = setTimeout(refresh, LOGIN_POLL_MS[latest.current.stage ?? "unavailable"]);
     };
     void refresh();
     return () => { active = false; clearTimeout(timer); };
-  }, [account.id, account.channel_type, conn, pending]);
+  }, [account.id, generation, polling, apply]);
 
-  return <Modal open onClose={close} title="扫码登录">
+  const runLoginAction = async (action: ChannelLoginAction) => {
+    if (busyAction) return;
+    const ref = latest.current;
+    const gen = ref.conn.generation;
+    const reqSeq = ++ref.seq;
+    ref.actionInFlight = true;
+    setBusyAction(action);
+    setActionError("");
+    try {
+      const result = await ref.conn.client.channelLoginAction(account.id, action);
+      if (ref.mounted && gen === ref.conn.generation && reqSeq === ref.seq) {
+        setPollError("");
+        apply(result);
+      }
+    } catch (e) {
+      if (ref.mounted && reqSeq === ref.seq) setActionError(errText(e));
+    } finally {
+      ref.actionInFlight = false;
+      if (ref.mounted) setBusyAction(null);
+    }
+  };
+
+  const canAction = (action: ChannelLoginAction) => !challenge?.actions || challenge.actions.includes(action);
+  const actionButton = (label: string, action: ChannelLoginAction, primary = true) =>
+    <button key={action} type="button" className={primary ? "btn-primary" : "btn-outline"} disabled={busyAction !== null}
+      onClick={() => void runLoginAction(action)}>{busyAction === action && <Spinner />}{label}</button>;
+  const waiting = (text: string) => <p role="status" className="flex items-center gap-2 text-muted"><Spinner />{text}</p>;
+  const notice = challenge?.notice || challenge?.message;
+  const nickname = challenge?.nickname;
+
+  const title = !account.enabled ? "扫码登录"
+    : stage === "starting" ? "安装微信"
+    : stage === "quick_login" ? (nickname ? `登录「${nickname}」` : "重新登录微信")
+    : stage === "risk_notice" ? "登录被微信拒绝"
+    : stage === "verify" ? "需要安全验证"
+    : stage === "syncing" ? "正在连接"
+    : stage === "connected" ? "已连接"
+    : "扫码登录";
+
+  let body: React.ReactNode;
+  let actions: React.ReactNode = null;
+  if (!account.enabled) {
+    body = <p role="status" className="text-muted">账号已停用</p>;
+  } else if (stage === "connected") {
+    body = <p role="status">{wechat ? "微信已连接" : "已登录"}</p>;
+    actions = <button type="button" className="btn-primary" onClick={close}>完成</button>;
+  } else if (!wechat && account.status === "connecting") {
+    body = waiting("正在连接渠道…");
+  } else if (stage === "starting") {
+    body = waiting(challenge?.message || "正在启动微信实例…");
+  } else if (stage === "qr_ready" && challenge?.qr_payload) {
+    body = <>
+      <p>打开手机微信扫一扫，在手机上确认登录。</p>
+      <div className="self-center rounded-lg bg-white p-3"><QRCode value={challenge.qr_payload} size={220} label="微信登录二维码" /></div>
+    </>;
+  } else if (stage === "confirm_on_phone") {
+    body = waiting(challenge?.message || "已扫码，请在手机微信确认登录");
+  } else if (stage === "qr_expired") {
+    body = <p role="status" className="text-muted">二维码已过期</p>;
+    actions = canAction("refresh_qr") ? actionButton("刷新二维码", "refresh_qr") : null;
+  } else if (stage === "quick_login") {
+    body = challenge?.message ? <p role="status" className="text-muted">{challenge.message}</p> : null;
+    const btns = [
+      canAction("switch_to_qr") ? actionButton("换个账号扫码", "switch_to_qr", false) : null,
+      canAction("quick_login") ? actionButton("在手机上确认", "quick_login") : null,
+    ].filter(Boolean);
+    actions = btns.length ? <>{btns}</> : null;
+  } else if (stage === "risk_notice") {
+    body = <div role="alert" className="channel-alert w-full flex-col items-start gap-1">
+      {notice && <p className="whitespace-pre-line">{notice}</p>}
+      <p className="text-fg">请先在手机微信查看安全提醒，再重新登录。</p>
+    </div>;
+    actions = challenge?.actions?.includes("switch_to_qr") ? actionButton("重新扫码", "switch_to_qr")
+      : challenge?.actions?.includes("dismiss_notice") ? actionButton("我知道了", "dismiss_notice") : null;
+  } else if (stage === "verify") {
+    body = <p role="status" className="whitespace-pre-line">{notice || "请在手机微信完成安全验证"}</p>;
+  } else if (stage === "syncing") {
+    body = waiting(challenge?.message || "已登录，正在连接消息数据库…");
+  } else if (account.login_state.qr_url) {
+    body = <>
+      <p>用手机扫描下方二维码，按平台提示确认登录。</p>
+      <img src={conn.client.absUrl(account.login_state.qr_url)} alt="渠道登录二维码" className="h-56 w-56 self-center rounded-lg bg-white p-2 object-contain" />
+    </>;
+  } else {
+    body = <>
+      <p role="status" className="text-muted">{challenge?.message || account.login_state.qr_data || (desktopUrl ? "正在读取二维码…" : "正在等待登录二维码…")}</p>
+      {desktopUrl && <p className="text-2xs text-muted">如果微信要求刷新二维码或填写验证码，请在登录窗口按提示操作。</p>}
+    </>;
+  }
+
+  const showDesktop = !!desktopUrl && account.enabled && stage !== "syncing" && stage !== "connected";
+  const showCancel = !!cancelInstall && stage !== "syncing" && stage !== "connected";
+  const error = actionError || pollError;
+
+  return <Modal open onClose={close} title={title}>
     <div className="flex flex-col items-start gap-4">
       <DeviceBadge name={conn.name} platform={conn.platform} />
-      {account.status === "connected" ? <p role="status">已登录</p>
-        : account.status === "connecting" ? <p role="status">正在连接渠道…</p>
-        : pending && <>
-          {challenge?.qr_payload ? <>
-            <p>打开手机微信扫一扫，扫描下方二维码后在手机上确认登录。</p>
-            <div className="self-center rounded-lg bg-white p-3"><QRCode value={challenge.qr_payload} size={220} label="微信登录二维码" /></div>
-          </> : account.login_state.qr_url ? <>
-            <p>用手机扫描下方二维码，按平台提示确认登录。</p>
-            <img src={conn.client.absUrl(account.login_state.qr_url)} alt="渠道登录二维码" className="h-56 w-56 self-center rounded-lg bg-white p-2 object-contain" />
-          </> : <p role="status" className="text-muted">{challenge?.message ?? (desktopUrl ? "正在读取二维码…" : account.login_state.qr_data) ?? "正在等待登录二维码…"}</p>}
-          {desktopUrl && <a className="btn-outline" href={desktopUrl} target="_blank" rel="noopener noreferrer">打开微信登录窗口</a>}
-          {desktopUrl && !challenge?.qr_payload && <p className="text-2xs text-muted">如果微信要求刷新二维码或填写验证码，请在登录窗口按提示操作。</p>}
-        </>}
-      {cancelInstall && account.status !== "connected" && <button type="button" className="btn-ghost self-end text-danger" onClick={cancelInstall}>取消安装</button>}
+      {body}
+      {showDesktop && <a className="btn-outline" href={desktopUrl} target="_blank" rel="noopener noreferrer">打开微信登录窗口</a>}
+      {error && <p role="alert" className="text-danger">{error}</p>}
+      {(showCancel || actions) && <div className="flex w-full flex-wrap items-center gap-2">
+        {showCancel && <button type="button" className="btn-ghost text-danger" onClick={cancelInstall}>取消安装</button>}
+        {actions && <div className="ml-auto flex flex-wrap gap-2">{actions}</div>}
+      </div>}
     </div>
   </Modal>;
 }

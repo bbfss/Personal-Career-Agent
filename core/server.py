@@ -28,7 +28,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Literal
 from urllib.parse import quote
 
-from fastapi import Depends, Body, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import Headers, UploadFile
@@ -491,6 +491,10 @@ class ChannelAccountCreateBody(BaseModel):
     config: dict[str, Any] = {}
 
 
+class ChannelLoginActionBody(BaseModel):
+    action: str
+
+
 class ChannelAccountPatchBody(BaseModel):
     name: str | None = None
     enabled: bool | None = None
@@ -731,6 +735,7 @@ def create_app() -> FastAPI:
             response = JSONResponse(dict(detail="更新服务暂不可用", code="REQUEST_FAILED", data={}), status_code=500)
         if (
             request.url.path.startswith(("/api/update", "/api/auth/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
+            or re.fullmatch(r"/api/channels/[^/]+/login-(?:challenge|action)", request.url.path)
             or response.status_code in {401, 403}
         ):
             response.headers["Cache-Control"] = "no-store"
@@ -2608,9 +2613,12 @@ def create_app() -> FastAPI:
         return mutate_channel(S.channels.start_login, account_id)
 
     @app.post("/api/channels/{account_id}/login-challenge")
-    def channel_login_challenge(account_id: str, response: Response):
-        response.headers["Cache-Control"] = "no-store"
+    def channel_login_challenge(account_id: str):
         return mutate_channel(S.channels.login_challenge, account_id)
+
+    @app.post("/api/channels/{account_id}/login-action")
+    def channel_login_action(account_id: str, body: ChannelLoginActionBody):
+        return mutate_channel(S.channels.login_action, account_id, body.action)
 
     @app.post("/api/channels/{account_id}/logout")
     def logout_channel_account(account_id: str):

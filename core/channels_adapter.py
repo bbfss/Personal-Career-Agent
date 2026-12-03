@@ -248,8 +248,11 @@ class ChannelAdapter:
     def remove_managed_instance(cls, state_dir: Path) -> None:
         raise ChannelError("此渠道不支持自动卸载")
 
-    def login_challenge(self) -> dict[str, str]:
+    def login_challenge(self) -> dict[str, Any]:
         return {}
+
+    def login_action(self, action: str) -> dict[str, Any]:
+        raise ChannelConflict("此渠道不支持登录操作")
 
     def logout(self) -> None:
         """登出当前账号并清空该账号独占的登录态目录，不影响任何其他账号。"""
@@ -890,6 +893,7 @@ class ChannelManager:
             return
         if acct.get("managed_instance"):
             merged["managed_container"] = f"pca-{account_id}"
+            merged["managed_state_dir"] = str(self._managed_dir(account_id))
         adapter = spec.adapter_cls(
             account_id=account_id,
             name=acct["name"],
@@ -1137,6 +1141,17 @@ class ChannelManager:
             if "config" in fields and fields["config"] is not None:
                 if not isinstance(fields["config"], dict):
                     raise ChannelError("config 必须是对象")
+                if acct.get("managed_instance"):
+                    cur_pub = acct.get("config") or {}
+                    for locked in ("base_url", "api_token", "novnc_url"):
+                        if locked not in fields["config"]:
+                            continue
+                        val = fields["config"][locked]
+                        if locked == "api_token":
+                            if val != "***":
+                                raise ChannelConflict("自动安装的微信实例不支持修改服务地址或凭据")
+                        elif val != cur_pub.get(locked):
+                            raise ChannelConflict("自动安装的微信实例不支持修改服务地址或凭据")
                 if spec is not None:
                     pub_cfg, sec_cfg = self._validate_and_split_config(
                         spec,
@@ -1202,14 +1217,20 @@ class ChannelManager:
             self._notify(account_id)
             return self._public_account(account_id)
 
-    def login_challenge(self, account_id: str) -> dict[str, str]:
+    def login_challenge(self, account_id: str) -> dict[str, Any]:
+        return self._login_request(account_id)
+
+    def login_action(self, account_id: str, action: str) -> dict[str, Any]:
+        return self._login_request(account_id, action)
+
+    def _login_request(self, account_id: str, action: str | None = None) -> dict[str, Any]:
         with self._lock:
             if account_id not in self._accounts:
                 raise KeyError(account_id)
             adapter = self._adapters.get(account_id)
         if adapter is None:
             raise ChannelConflict("请先启用渠道账号")
-        challenge = adapter.login_challenge()
+        challenge = adapter.login_challenge() if action is None else adapter.login_action(action)
         with self._lock:
             if self._adapters.get(account_id) is not adapter:
                 raise ChannelConflict("渠道连接已变化，请重新打开登录窗口")

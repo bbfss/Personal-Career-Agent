@@ -725,6 +725,34 @@ export interface ChannelLoginState {
   updated_at: number;
 }
 
+export type ChannelLoginStage =
+  | "starting"
+  | "qr_ready"
+  | "confirm_on_phone"
+  | "qr_expired"
+  | "quick_login"
+  | "risk_notice"
+  | "verify"
+  | "syncing"
+  | "connected"
+  | "unavailable";
+
+export type ChannelLoginAction =
+  | "dismiss_notice"
+  | "quick_login"
+  | "switch_to_qr"
+  | "refresh_qr";
+
+export interface ChannelLoginChallenge {
+  stage?: ChannelLoginStage;
+  qr_payload?: string;
+  nickname?: string;
+  notice?: string;
+  message?: string;
+  actions?: ChannelLoginAction[];
+  status?: ChannelAccountStatus;
+}
+
 export interface ChannelDriver {
   id: string;
   channel_type: string;

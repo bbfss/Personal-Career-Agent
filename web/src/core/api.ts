@@ -5,7 +5,7 @@ import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
   ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
-  Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity,
+  Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge,
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
@@ -282,7 +282,9 @@ export function createApiClient(options: ClientOptions) {
     disableChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/disable`),
     reconnectChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/reconnect`),
     loginChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/login`),
-    channelLoginChallenge: (id: string) => req<{ qr_payload?: string; message?: string }>("POST", `/api/channels/${enc(id)}/login-challenge`),
+    channelLoginChallenge: (id: string) => req<ChannelLoginChallenge>("POST", `/api/channels/${enc(id)}/login-challenge`),
+    channelLoginAction: (id: string, action: ChannelLoginAction) =>
+      req<ChannelLoginChallenge>("POST", `/api/channels/${enc(id)}/login-action`, { action }),
     logoutChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/logout`),
     deleteChannel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/channels/${enc(id)}`),
     contactIdentities: (id: string) => req<ChannelIdentity[]>("GET", `/api/contacts/${enc(id)}/identities`),
