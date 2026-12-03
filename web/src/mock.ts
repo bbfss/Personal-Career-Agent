@@ -1642,10 +1642,17 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       emit({ type: "channel", account_id: id });
       return structuredClone(acc);
     }
-    if (method === "POST" && (action === "login-challenge" || action === "login-action")) {
-      if (acc.status === "connected") return { stage: "connected", status: acc.status };
-      if (!acc.enabled) return { stage: "unavailable", status: acc.status, message: "账号已停用" };
-      return { stage: "qr_ready", status: acc.status, qr_payload: `http://weixin.qq.com/x/mock-${id}` };
+    if (method === "POST" && action === "login-challenge") {
+      if (!acc.enabled) throw new ApiError(409, "请先启用渠道账号");
+      if (acc.status === "connected") return { stage: "connected", status: acc.status, message: "微信已连接", actions: [] };
+      return { stage: "qr_ready", status: acc.status, qr_payload: `http://weixin.qq.com/x/mock-${id}`, message: "用手机微信扫一扫", actions: [] };
+    }
+    if (method === "POST" && action === "login-action") {
+      if (!acc.enabled) throw new ApiError(409, "请先启用渠道账号");
+      const allowed = new Set(["dismiss_notice", "quick_login", "switch_to_qr", "refresh_qr"]);
+      if (!allowed.has(body?.action)) throw new ApiError(422, "未知的微信登录操作");
+      if (acc.status === "connected") throw new ApiError(409, "微信已登录");
+      return { stage: "qr_ready", status: acc.status, qr_payload: `http://weixin.qq.com/x/mock-${id}`, message: "用手机微信扫一扫", actions: [] };
     }
     if (method === "POST" && action) {
       if (action === "disable") {

@@ -893,6 +893,7 @@ class ChannelManager:
             return
         if acct.get("managed_instance"):
             merged["managed_container"] = f"pca-{account_id}"
+            merged["managed_state_dir"] = str(self._managed_dir(account_id))
         adapter = spec.adapter_cls(
             account_id=account_id,
             name=acct["name"],
@@ -1140,6 +1141,17 @@ class ChannelManager:
             if "config" in fields and fields["config"] is not None:
                 if not isinstance(fields["config"], dict):
                     raise ChannelError("config 必须是对象")
+                if acct.get("managed_instance"):
+                    cur_pub = acct.get("config") or {}
+                    for locked in ("base_url", "api_token", "novnc_url"):
+                        if locked not in fields["config"]:
+                            continue
+                        val = fields["config"][locked]
+                        if locked == "api_token":
+                            if val not in (None, "", "***"):
+                                raise ChannelConflict("自动安装的微信实例不支持修改服务地址或凭据")
+                        elif val != cur_pub.get(locked):
+                            raise ChannelConflict("自动安装的微信实例不支持修改服务地址或凭据")
                 if spec is not None:
                     pub_cfg, sec_cfg = self._validate_and_split_config(
                         spec,

@@ -241,4 +241,29 @@ describe("managed WeChat login dialog", () => {
     await click(dialogButton("完成")!);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
+
+  it("ignores a stale poll that resolves after a newer login action", async () => {
+    let resolveStalePoll!: (val: { stage: "qr_expired"; actions: ["refresh_qr"] }) => void;
+    client.channelLoginChallenge
+      .mockResolvedValueOnce({ stage: "qr_expired", actions: ["refresh_qr"] })
+      .mockImplementationOnce(() => new Promise((r) => { resolveStalePoll = r; }));
+    client.channelLoginAction.mockResolvedValueOnce({ stage: "qr_ready", qr_payload: "http://weixin.qq.com/x/fresh" });
+    await openLogin();
+    await advance(5000);
+    await click(dialogButton("刷新二维码")!);
+    expect(dialog().querySelector('[aria-label="微信登录二维码"]')).not.toBeNull();
+    await act(async () => {
+      resolveStalePoll({ stage: "qr_expired", actions: ["refresh_qr"] });
+      await Promise.resolve();
+    });
+    expect(dialog().querySelector('[aria-label="微信登录二维码"]')).not.toBeNull();
+  });
+});
+
+it("shows the desktop login window link only when novnc_url is configured", async () => {
+  const preconfigured = { ...account("wx-novnc", "预配置微信", "qr_pending"), config: { novnc_url: "https://novnc.example.com/vnc.html" } };
+  client.channelLoginChallenge.mockResolvedValue({ stage: "unavailable", message: "等待微信显示二维码…" });
+  await openLogin(preconfigured);
+  const link = dialog().querySelector<HTMLAnchorElement>('a[href="https://novnc.example.com/vnc.html"]');
+  expect(link?.textContent).toBe("打开微信登录窗口");
 });

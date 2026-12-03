@@ -1876,9 +1876,9 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall }: {
   const desktopUrl = typeof account.config.novnc_url === "string" && /^https?:\/\//i.test(account.config.novnc_url)
     ? account.config.novnc_url : "";
 
-  // 轮询只随账号、连接代次和是否需要轮询重启；其余最新值经 ref 读取。
+  // 轮询只随账号、连接代次和是否需要轮询重启；其余最新值经 ref 读取，seq 防止迟到的旧轮询覆盖操作结果。
   const latest = useRef({ conn, reload, stage, status: account.status, lastStage: undefined as ChannelLoginStage | undefined,
-    lastStatus: undefined as ChannelAccountStatus | undefined, mounted: true });
+    lastStatus: undefined as ChannelAccountStatus | undefined, mounted: true, seq: 0 });
   latest.current.conn = conn;
   latest.current.reload = reload;
   latest.current.stage = stage;
@@ -1907,14 +1907,17 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall }: {
     let timer: ReturnType<typeof setTimeout>;
     const current = () => active && generation === latest.current.conn.generation;
     const refresh = async () => {
+      const reqSeq = ++latest.current.seq;
       try {
         const result = await latest.current.conn.client.channelLoginChallenge(account.id);
         if (!current()) return;
-        setPollError("");
-        apply(result);
-        if (result.stage === "connected") return;
+        if (reqSeq === latest.current.seq) {
+          setPollError("");
+          apply(result);
+          if (result.stage === "connected") return;
+        }
       } catch (e) {
-        if (current()) setPollError(errText(e));
+        if (current() && reqSeq === latest.current.seq) setPollError(errText(e));
       }
       if (active) timer = setTimeout(refresh, LOGIN_POLL_MS[latest.current.stage ?? "unavailable"]);
     };
@@ -1926,13 +1929,17 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall }: {
     if (busyAction) return;
     const ref = latest.current;
     const gen = ref.conn.generation;
+    const reqSeq = ++ref.seq;
     setBusyAction(action);
     setActionError("");
     try {
       const result = await ref.conn.client.channelLoginAction(account.id, action);
-      if (ref.mounted && gen === ref.conn.generation) apply(result);
+      if (ref.mounted && gen === ref.conn.generation && reqSeq === ref.seq) {
+        setPollError("");
+        apply(result);
+      }
     } catch (e) {
-      if (ref.mounted) setActionError(errText(e));
+      if (ref.mounted && reqSeq === ref.seq) setActionError(errText(e));
     } finally {
       if (ref.mounted) setBusyAction(null);
     }
