@@ -252,6 +252,18 @@ export function useAnnotations(cid: string) {
 
 // ---------------------------------------------------------------- 选区与点击高亮 Hook：useBubbleSelection
 
+/** 学习入口：代替回答（人写/改回复文本）| 指出错误（只纠错，不改回复文本） */
+export type AnnotationEntry = "rewrite" | "critique";
+
+/** 只指出了错误、没有真人改写回复文本的标注；不进入黄金对比例子 */
+export function isCritiqueOnly(ann: Annotation): boolean {
+  return (
+    ann.sample?.entry_mode === "critique_only" ||
+    ann.sample?.chosen_human_written === false ||
+    (!ann.has_rewrite && ann.source !== "human_reply")
+  );
+}
+
 export type AnnotationAnchor =
   | {
       mode: "span";
@@ -261,17 +273,20 @@ export type AnnotationAnchor =
       quote: string;
       existingEdit?: AnnotationSpanEdit;
       fallbackRect?: DOMRect;
+      initialMode?: AnnotationEntry;
     }
   | {
       mode: "turn";
       mid: number;
       fallbackRect?: DOMRect;
+      initialMode?: AnnotationEntry;
     }
   | {
       mode: "draft_edit";
       mid: number;
       annotationId: number;
       fallbackRect?: DOMRect;
+      initialMode?: AnnotationEntry;
     };
 
 function closestBubble(node: Node | null): HTMLElement | null {
@@ -661,6 +676,14 @@ export function AnnotationPopover({
   const [turnBubbles, setTurnBubbles] = useState<string[]>(initState.bubbles);
   const [comment, setComment] = useState(initState.comment);
 
+  const defaultEntry: AnnotationEntry = (() => {
+    if (!anchor) return "rewrite";
+    if (anchor.initialMode) return anchor.initialMode;
+    if (anchor.mode === "span") return liveExistingEdit && liveExistingEdit.replacement === null ? "critique" : "rewrite";
+    return annotation && isCritiqueOnly(annotation) ? "critique" : "rewrite";
+  })();
+  const [entry, setEntry] = useState<AnnotationEntry>(defaultEntry);
+
   const targetKey = anchor
     ? anchor.mode === "span"
       ? `s:${anchor.mid}:${anchor.start}:${anchor.end}`
@@ -674,6 +697,11 @@ export function AnnotationPopover({
     setErr(null);
     setSaving(false);
   }, [targetKey]);
+
+  // 换目标或从另一入口打开时切到对应模式；同一目标内的草稿保留
+  useEffect(() => {
+    setEntry(defaultEntry);
+  }, [targetKey, anchor?.initialMode]);
 
   useEffect(() => {
     setSpanText(initState.text);
@@ -718,10 +746,18 @@ export function AnnotationPopover({
   }, [anchor, spanText, cleanedTurnBubbles, origBubbles]);
 
   const existingToolFeedback = annotation?.tool_feedback ?? [];
-  const effectiveHasRewrite = anchor?.mode === "draft_edit" && !bubblesChanged
-    ? Boolean(annotation?.has_rewrite)
-    : hasRewrite;
-  const canSave = !readOnly && !saving && !turnBusy && (effectiveHasRewrite || comment.trim().length > 0 || existingToolFeedback.length > 0);
+  // 草稿审批记录里的 chosen 可能是 AI 重试稿；只有真人改过的才算代替回答
+  const draftHumanRewrite = Boolean(annotation?.has_rewrite) && !!annotation && !isCritiqueOnly(annotation);
+  const rewriteReady = anchor?.mode === "draft_edit" ? (bubblesChanged ? hasRewrite : draftHumanRewrite) : hasRewrite;
+  const critiqueReady = comment.trim().length > 0 || (anchor?.mode !== "span" && existingToolFeedback.length > 0);
+  const canSave = !readOnly && !saving && !turnBusy && (entry === "rewrite" ? rewriteReady : critiqueReady);
+  // 指出错误会去掉此前代替的回答（草稿审批记录不动 chosen）
+  const dropsRewrite =
+    entry === "critique" &&
+    !!anchor &&
+    (anchor.mode === "span"
+      ? !!liveExistingEdit && liveExistingEdit.replacement !== null
+      : anchor.mode === "turn" && !!annotation?.edits.length);
   const canDelete = !readOnly && Boolean(
     anchor && (anchor.mode === "span" ? liveExistingEdit && annotation : annotation),
   );
@@ -818,8 +854,9 @@ export function AnnotationPopover({
     try {
       if (anchor.mode === "draft_edit") {
         if (!annotation || !onPatch) return;
+        // 指出错误绝不传 chosen_bubbles，避免把 AI 重试稿标成真人改写
         await onPatch(annotation.id, {
-          ...(bubblesChanged ? { chosen_bubbles: hasRewrite ? cleanedTurnBubbles : [] } : {}),
+          ...(entry === "rewrite" && bubblesChanged && hasRewrite ? { chosen_bubbles: cleanedTurnBubbles } : {}),
           comment: comment.trim(),
           revision: annotation.revision,
         });
@@ -834,21 +871,21 @@ export function AnnotationPopover({
               e.end === liveExistingEdit.end
             ),
         );
-        const entry: AnnotationSpanEdit = {
+        const spanEntry: AnnotationSpanEdit = {
           message_id: anchor.mid,
           start: anchor.start,
           end: anchor.end,
           quote: anchor.quote,
-          replacement: hasRewrite ? spanText : null,
+          replacement: entry === "rewrite" ? spanText : null,
           comment: comment.trim() || null,
         };
         await onSave(anchor.mid, {
-          edits: [...otherSpans, entry],
+          edits: [...otherSpans, spanEntry],
           comment: annotation?.comment ?? "",
           tool_feedback: existingToolFeedback,
           revision,
         });
-      } else if (hasRewrite) {
+      } else if (entry === "rewrite") {
         await onSave(anchor.mid, {
           edits: [{ message_id: null, bubbles: cleanedTurnBubbles, comment: null }],
           comment: comment.trim(),
@@ -946,11 +983,33 @@ export function AnnotationPopover({
       )}
     >
       <div className="space-y-2.5">
+        <div className="seg w-full" role="tablist" aria-label="标注方式">
+          {([["rewrite", "代替回答"], ["critique", "指出错误"]] as const).map(([key, text]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={entry === key}
+              onClick={() => setEntry(key)}
+              className={cx("seg-item flex-1 justify-center", entry === key && "seg-on")}
+            >
+              {text}
+            </button>
+          ))}
+        </div>
         {anchor.mode === "draft_edit" && annotation?.sample.rejected && (
           <div>
             <span className="mb-1 block text-2xs text-faint">AI 初稿</span>
             <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words border-l border-line pl-2.5 text-[13px] leading-5 text-muted">
               {annotation.sample.rejected.replace(/<sep>/g, "\n")}
+            </p>
+          </div>
+        )}
+        {entry === "critique" && anchor.mode === "span" && (
+          <div>
+            <span className="mb-1 block text-2xs text-faint">原文</span>
+            <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words border-l border-line pl-2.5 text-[13px] leading-5 text-muted">
+              {anchor.quote}
             </p>
           </div>
         )}
@@ -968,67 +1027,87 @@ export function AnnotationPopover({
             </ul>
           </div>
         )}
+        {entry === "rewrite" && (
+          <div>
+            <label className="mb-1 block text-2xs text-faint">{anchor.mode === "span" ? "改成" : "回复"}</label>
+            {anchor.mode === "span" ? (
+              <AutoTextarea
+                value={spanText}
+                onChange={setSpanText}
+                maxRows={6}
+                ariaLabel="改成"
+                autoFocus={!readOnly}
+                readOnly={readOnly}
+              />
+            ) : (
+              <div className="space-y-1.5">
+                {turnBubbles.map((text, idx) => (
+                  <div key={idx} className="relative flex items-start gap-1">
+                    <AutoTextarea
+                      value={text}
+                      onChange={(v) => setTurnBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
+                      maxRows={6}
+                      ariaLabel={`第 ${idx + 1} 条气泡`}
+                      autoFocus={idx === 0 && !readOnly}
+                      readOnly={readOnly}
+                    />
+                    {turnBubbles.length > 1 && !readOnly && (
+                      <button
+                        type="button"
+                        className="icon-btn mt-0.5 h-7 w-7 shrink-0"
+                        aria-label={`删除第 ${idx + 1} 条气泡`}
+                        onClick={() => setTurnBubbles((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {!readOnly && (
+                  <button
+                    type="button"
+                    className="text-action -ml-1.5"
+                    onClick={() => setTurnBubbles((prev) => [...prev, ""])}
+                  >
+                    <Plus className="h-3 w-3" />
+                    分段
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <div>
-          <label className="mb-1 block text-2xs text-faint">{anchor.mode === "draft_edit" ? "改稿定稿" : "改成"}</label>
-          {anchor.mode === "span" ? (
+          {entry === "rewrite" ? (
+            <>
+              <label className="mb-1 block text-2xs text-faint">说明（选填）</label>
+              <AutoTextarea
+                key="note"
+                value={comment}
+                onChange={setComment}
+                maxRows={3}
+                minRows={1}
+                ariaLabel="说明（选填）"
+                readOnly={readOnly}
+              />
+            </>
+          ) : (
             <AutoTextarea
-              value={spanText}
-              onChange={setSpanText}
+              key="critique"
+              value={comment}
+              onChange={setComment}
               maxRows={6}
-              ariaLabel="改成"
+              minRows={2}
+              placeholder="指出哪里错了…"
+              ariaLabel="指出错误"
               autoFocus={!readOnly}
               readOnly={readOnly}
             />
-          ) : (
-            <div className="space-y-1.5">
-              {turnBubbles.map((text, idx) => (
-                <div key={idx} className="relative flex items-start gap-1">
-                  <AutoTextarea
-                    value={text}
-                    onChange={(v) => setTurnBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
-                    maxRows={6}
-                    ariaLabel={`第 ${idx + 1} 条气泡`}
-                    autoFocus={idx === 0 && !readOnly}
-                    readOnly={readOnly}
-                  />
-                  {turnBubbles.length > 1 && !readOnly && (
-                    <button
-                      type="button"
-                      className="icon-btn mt-0.5 h-7 w-7 shrink-0"
-                      aria-label={`删除第 ${idx + 1} 条气泡`}
-                      onClick={() => setTurnBubbles((prev) => prev.filter((_, i) => i !== idx))}
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-              ))}
-              {!readOnly && (
-                <button
-                  type="button"
-                  className="text-action -ml-1.5"
-                  onClick={() => setTurnBubbles((prev) => [...prev, ""])}
-                >
-                  <Plus className="h-3 w-3" />
-                  分段
-                </button>
-              )}
-            </div>
           )}
         </div>
 
-        <div>
-          <label className="mb-1 block text-2xs text-faint">批注（选填）</label>
-          <AutoTextarea
-            value={comment}
-            onChange={setComment}
-            maxRows={3}
-            minRows={1}
-            ariaLabel="批注（选填）"
-            readOnly={readOnly}
-          />
-        </div>
-
+        {dropsRewrite && !readOnly && <p className="text-2xs text-warn">保存后将移除已代替的回答</p>}
         {turnBusy && (
           <p role="alert" className="text-2xs text-warn">
             AI 还在回复
