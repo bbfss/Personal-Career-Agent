@@ -18,6 +18,7 @@ import {
   CircleAlert,
   Download,
   FileText,
+  Flag,
   Hand,
   MapPin,
   MessageSquare,
@@ -81,11 +82,13 @@ import {
 import {
   AnnotationPopover,
   clearHighlights,
+  isCritiqueOnly,
   paintHighlights,
   supportsHighlightApi,
   useAnnotations,
   useBubbleSelection,
   type AnnotationAnchor,
+  type AnnotationEntry,
 } from "./Annotate";
 import Profile, { resolveAgent, useAssignAgent } from "./Profile";
 import { toolArgsBrief, toolLabel, toolMeta } from "../toolMeta";
@@ -408,13 +411,17 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
             </button>
             <Popover open={learnOpen} onClose={() => setLearnOpen(false)} className="right-0 top-full w-72 p-3">
               <p className="text-[13px] font-medium text-fg">这些内容会被 Agent 学习</p>
-              <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-4 text-[12.5px] text-muted">
-                <li>你自己打字发出的回复</li>
-                <li>你改过再发的 AI 草稿</li>
-                <li>你写的批注</li>
-              </ul>
-              <p className="mt-2 flex items-center gap-1 text-[12.5px] text-muted"><CheckCircle2 aria-hidden className="h-3.5 w-3.5 shrink-0 text-ok" />表示这条已加入学习；AI 写的原样发出不学</p>
-              <p className="mt-2 text-2xs text-faint">整理出的提议批准后才生效</p>
+              <dl className="mt-2 flex flex-col gap-2 text-[12.5px]">
+                <div>
+                  <dt className="flex items-center gap-1 font-medium text-fg"><PenLine aria-hidden className="h-3.5 w-3.5 text-primary" />代替回答</dt>
+                  <dd className="mt-0.5 text-muted">手写回复、改写草稿、历史改写<span className="block text-faint">学习说话方式与规则</span></dd>
+                </div>
+                <div>
+                  <dt className="flex items-center gap-1 font-medium text-fg"><Flag aria-hidden className="h-3.5 w-3.5 text-muted" />指出错误</dt>
+                  <dd className="mt-0.5 text-muted">打回理由、纠错批注、工具标错<span className="block text-faint">仅用于纠错与提议规则</span></dd>
+                </div>
+              </dl>
+              <p className="mt-2.5 border-t border-line/60 pt-2 text-2xs text-faint">AI 原稿直接发出不加入学习 · 整理出的提议批准后才生效</p>
             </Popover>
           </div>}
           <button ref={profileToggle} className={cx("icon-btn shrink-0", mobile ? "h-11 w-11 text-fg" : "h-7 w-7")} onClick={() => setProfileOpen(!profileOpen)}
@@ -862,11 +869,11 @@ function Thread({
 
   useEffect(() => () => clearHighlights(), []);
 
-  const openTurnAnnot = useCallback((mid: number) => {
-    setAnchor({ mode: "turn", mid });
+  const openTurnAnnot = useCallback((mid: number, initialMode?: AnnotationEntry) => {
+    setAnchor({ mode: "turn", mid, initialMode });
   }, []);
-  const openDraftAnnot = useCallback((mid: number, annotationId: number) => {
-    setAnchor({ mode: "draft_edit", mid, annotationId });
+  const openDraftAnnot = useCallback((mid: number, annotationId: number, initialMode?: AnnotationEntry) => {
+    setAnchor({ mode: "draft_edit", mid, annotationId, initialMode });
   }, []);
 
   return (
@@ -1000,8 +1007,8 @@ const MessageRow = memo(function MessageRow({
   collabMode?: boolean;
   annotation?: Annotation;
   fallbackHighlight?: boolean;
-  onAnnotate?: (mid: number) => void;
-  onOpenDraftAnnot?: (mid: number, annotationId: number) => void;
+  onAnnotate?: (mid: number, initialMode?: AnnotationEntry) => void;
+  onOpenDraftAnnot?: (mid: number, annotationId: number, initialMode?: AnnotationEntry) => void;
   readOnly?: boolean;
   mobile?: boolean;
 }) {
@@ -1016,7 +1023,18 @@ const MessageRow = memo(function MessageRow({
     ? cx("rounded-[18px]", !first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"))
     : cx("rounded-[14px]", first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"));
   const isHumanLearn = annotation?.source === "human_reply";
-  const showAnnotMark = !!annotation && (isHumanLearn || (isAiText && (isDraftAnnot ? !!onOpenDraftAnnot : !!onAnnotate)));
+  const showAnnotMark = !!annotation && (isHumanLearn || (isDraftAnnot && m.kind === "text" && !!onOpenDraftAnnot) || (isAiText && !!onAnnotate));
+  const critiqueOnly = !!annotation && isCritiqueOnly(annotation);
+  const openAnnot = (mode?: AnnotationEntry) =>
+    isDraftAnnot && annotation && onOpenDraftAnnot ? onOpenDraftAnnot(m.id, annotation.id, mode) : onAnnotate?.(m.id, mode);
+  const triggerCls = cx(
+    "icon-btn h-6 w-6 shrink-0 text-faint transition-opacity focus-visible:opacity-100",
+    annotation
+      ? "opacity-60 group-hover:opacity-100"
+      : collabMode
+        ? "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-50"
+        : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-35",
+  );
   return (
     <div className={cx("group flex gap-2.5", left ? "justify-start" : "justify-end", first ? (mobile ? "mt-3" : "mt-4") : (mobile ? "mt-1" : "mt-[3px]"))}>
       {left && !mobile && <div className="w-7 shrink-0">{first && <Avatar name={name} size={28} />}</div>}
@@ -1035,24 +1053,41 @@ const MessageRow = memo(function MessageRow({
           <LocationCard m={m} />
         ) : (
           <div className="flex max-w-full items-center gap-1">
-            {isAiText && onAnnotate && (!readOnly || annotation) && (
+            {isAiText && onAnnotate && readOnly && annotation && (
               <button
                 type="button"
                 data-annot-trigger={m.id}
-                aria-label={readOnly ? "查看标注" : "标注这条回复"}
-                title={readOnly ? "查看标注" : "标注这条回复"}
-                onClick={() => (isDraftAnnot && annotation && onOpenDraftAnnot ? onOpenDraftAnnot(m.id, annotation.id) : onAnnotate(m.id))}
-                className={cx(
-                  "icon-btn h-6 w-6 shrink-0 text-faint transition-opacity hover:text-primary focus-visible:opacity-100",
-                  annotation
-                    ? "opacity-60 group-hover:opacity-100"
-                    : collabMode
-                      ? "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-40"
-                      : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
-                )}
+                aria-label="查看标注"
+                title="查看标注"
+                onClick={() => openAnnot()}
+                className={cx(triggerCls, "hover:text-primary")}
               >
                 <PenLine className="h-3.5 w-3.5" />
               </button>
+            )}
+            {isAiText && onAnnotate && !readOnly && (
+              <div className="flex shrink-0 items-center" role="group" aria-label="参与学习">
+                <button
+                  type="button"
+                  data-annot-trigger={m.id}
+                  aria-label="代替回答"
+                  title="代替回答"
+                  onClick={() => openAnnot("rewrite")}
+                  className={cx(triggerCls, "hover:text-primary")}
+                >
+                  <PenLine className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-annot-trigger={m.id}
+                  aria-label="指出错误"
+                  title="指出错误"
+                  onClick={() => openAnnot("critique")}
+                  className={cx(triggerCls, "hover:text-warn")}
+                >
+                  <Flag className="h-3.5 w-3.5" />
+                </button>
+              </div>
             )}
             <div
               data-mid={m.id}
@@ -1075,29 +1110,20 @@ const MessageRow = memo(function MessageRow({
               <span className="inline-flex items-center gap-0.5 px-0.5 text-ok" title="已加入学习">
                 <CheckCircle2 aria-hidden className="h-3 w-3" />已加入学习
               </span>
-            ) : isDraftAnnot ? (
-              <button
-                type="button"
-                data-annot-trigger={m.id}
-                onClick={() => onOpenDraftAnnot?.(m.id, annotation.id)}
-                aria-label="已加入学习，查看或编辑审批记录"
-                title="已加入学习 · 点开查看或编辑审批记录"
-                className="inline-flex items-center gap-0.5 rounded px-0.5 text-ok transition-colors hover:text-fg"
-              >
-                <CheckCircle2 aria-hidden className="h-3 w-3" />已加入学习
-              </button>
             ) : (
               <button
                 type="button"
-                onClick={() => onAnnotate?.(m.id)}
-                aria-label={annotation.has_rewrite ? "已改写标注" : "已批注"}
-                title={annotation.has_rewrite ? "已改写标注" : "仅批注"}
+                data-annot-trigger={m.id}
+                onClick={() => openAnnot()}
+                aria-label={critiqueOnly ? "已纠错，查看或编辑" : "已代替回答，查看或编辑"}
+                title={critiqueOnly ? "已纠错" : "已代替回答"}
                 className={cx(
-                  "inline-flex items-center rounded px-0.5 leading-none hover:text-primary",
-                  annotation.has_rewrite ? "font-semibold text-primary" : "text-muted opacity-80",
+                  "inline-flex items-center gap-0.5 rounded px-0.5 transition-colors hover:text-fg",
+                  critiqueOnly ? "text-muted" : "text-primary",
                 )}
               >
-                ✎
+                {critiqueOnly ? <Flag aria-hidden className="h-3 w-3" /> : <PenLine aria-hidden className="h-3 w-3" />}
+                {critiqueOnly ? "已纠错" : "已代替回答"}
               </button>
             )}
           </div>
@@ -1191,9 +1217,12 @@ function FloatingCard({
   label,
   placement = "bottom-end",
   className = "w-72 max-w-[calc(100vw-24px)]",
+  returnFocusRef,
   children,
 }: {
   anchorRef: RefObject<HTMLElement>;
+  /** Esc 关闭后聚焦的控件；缺省聚焦锚点 */
+  returnFocusRef?: RefObject<HTMLElement>;
   open: boolean;
   onClose: () => void;
   label: string;
@@ -1233,7 +1262,7 @@ function FloatingCard({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       e.preventDefault();
       close.current();
-      anchorRef.current?.focus({ preventScroll: true });
+      (returnFocusRef?.current ?? anchorRef.current)?.focus({ preventScroll: true });
     };
     document.addEventListener("pointerdown", down);
     document.addEventListener("keydown", key);
@@ -1241,7 +1270,7 @@ function FloatingCard({
       document.removeEventListener("pointerdown", down);
       document.removeEventListener("keydown", key);
     };
-  }, [open, anchorRef]);
+  }, [open, anchorRef, returnFocusRef]);
 
   if (!open) return null;
   return createPortal(
@@ -1767,6 +1796,8 @@ function CollabApprovalCard({
   const [viewDraftId, setViewDraftId] = useState(draft.id);
   const [busy, setBusy] = useState<null | "send" | "retry" | "regen" | "discard">(null);
   const replyRejectRef = useRef<HTMLButtonElement>(null);
+  const replyRewriteRef = useRef<HTMLButtonElement>(null);
+  const replyControlsRef = useRef<HTMLDivElement>(null);
 
   const latestDraftRef = useRef(draft);
   latestDraftRef.current = draft;
@@ -1949,10 +1980,10 @@ function CollabApprovalCard({
   const setReason = (aid: string, v: string) => setActionReasons((prev) => ({ ...prev, [aid]: v }));
   const closePop = (key: string) => setOpenPop((p) => (p === key ? null : p));
 
-  // 回复行：同意 = 采用 AI 原稿；拒绝 = 弹出浮层写理由打回或直接改写
+  // 回复行三个入口：同意 = 采用 AI 原稿（不学）；代替回答 = 改写回复；指出错误 = 写理由打回
   const finishReply = () => {
     closePop("reply");
-    replyRejectRef.current?.focus({ preventScroll: true });
+    (replyTab === "edit" ? replyRewriteRef : replyRejectRef).current?.focus({ preventScroll: true });
   };
   const openReplyPop = (tab: "reason" | "edit") => {
     setReplyTab(tab);
@@ -1969,6 +2000,13 @@ function CollabApprovalCard({
     }
     setReplyStatus("rejected");
     openReplyPop("reason");
+  };
+  const rewriteReply = () => {
+    if (openPop === "reply" && replyTab === "edit") {
+      closePop("reply");
+      return;
+    }
+    openReplyPop("edit");
   };
   const undoReplyReject = () => {
     setReplyStatus("approved");
@@ -2041,33 +2079,47 @@ function CollabApprovalCard({
                 >
                   {shownReply.join(" ")}
                 </span>
-                <div className="ml-auto flex shrink-0 items-center gap-1">
-                  {replyStatus === "edited" && (
-                    <button
-                      type="button"
-                      aria-haspopup="dialog"
-                      aria-expanded={openPop === "reply"}
-                      aria-label="已改写，继续修改"
-                      onClick={() => openReplyPop("edit")}
-                      className="text-action text-primary hover:text-primary"
-                    >
-                      已改写
-                    </button>
-                  )}
-                  <DecisionSeg
-                    label="拟发回复"
-                    state={replyStatus}
+                <div ref={replyControlsRef} className="seg ml-auto" role="group" aria-label="拟发回复：同意、代替回答或指出错误">
+                  <button
+                    type="button"
                     disabled={!!busy}
-                    expanded={openPop === "reply"}
-                    hasReason={!!replyReason.trim()}
-                    reasonTitle={replyReason.trim() || undefined}
-                    rejectRef={replyRejectRef}
-                    onApprove={approveReply}
-                    onReject={rejectReply}
-                  />
+                    aria-pressed={replyStatus === "approved"}
+                    onClick={approveReply}
+                    className={cx("seg-item", replyStatus === "approved" && "seg-on")}
+                  >
+                    同意
+                  </button>
+                  <button
+                    ref={replyRewriteRef}
+                    type="button"
+                    disabled={!!busy}
+                    aria-pressed={replyStatus === "edited"}
+                    aria-haspopup="dialog"
+                    aria-expanded={openPop === "reply" && replyTab === "edit"}
+                    title={replyStatus === "edited" ? "已代替回答，点击继续修改" : undefined}
+                    onClick={rewriteReply}
+                    className={cx("seg-item", replyStatus === "edited" && "seg-on text-primary hover:text-primary")}
+                  >
+                    代替回答
+                  </button>
+                  <button
+                    ref={replyRejectRef}
+                    type="button"
+                    disabled={!!busy}
+                    aria-pressed={replyStatus === "rejected"}
+                    aria-haspopup="dialog"
+                    aria-expanded={openPop === "reply" && replyTab === "reason"}
+                    title={replyReason.trim() || undefined}
+                    onClick={rejectReply}
+                    className={cx("seg-item", replyStatus === "rejected" && "seg-on text-danger hover:text-danger")}
+                  >
+                    指出错误
+                    {replyStatus === "rejected" && replyReason.trim() && <span aria-hidden className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-primary" />}
+                  </button>
                 </div>
                 <FloatingCard
-                  anchorRef={replyRejectRef}
+                  anchorRef={replyControlsRef}
+                  returnFocusRef={replyTab === "edit" ? replyRewriteRef : replyRejectRef}
                   open={openPop === "reply"}
                   onClose={() => closePop("reply")}
                   label="处理拟发回复"
@@ -2078,7 +2130,7 @@ function CollabApprovalCard({
                     <div className="flex items-center gap-2">
                       <p className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">处理拟发回复</p>
                       <div className="seg" role="tablist" aria-label="处理方式">
-                        {([["reason", "写理由打回"], ["edit", "改写回复"]] as const).map(([key, text]) => (
+                        {([["reason", "指出错误"], ["edit", "代替回答"]] as const).map(([key, text]) => (
                           <button
                             key={key}
                             type="button"
@@ -2094,7 +2146,6 @@ function CollabApprovalCard({
                     </div>
                     {replyTab === "reason" ? (
                       <>
-                        <p className="text-2xs text-muted">填写拒绝原因用于 AI 学习，点「按理由重试」时也会据此重新生成</p>
                         <textarea
                           autoFocus
                           rows={3}
@@ -2109,13 +2160,13 @@ function CollabApprovalCard({
                               confirmReplyReason();
                             }
                           }}
-                          placeholder="说明这条回复哪里不对，或希望怎么调整…"
-                          aria-label="拒绝原因"
+                          placeholder="指出哪里错了，或希望怎么调整…"
+                          aria-label="指出错误"
                           className="note-input"
                         />
                         <div className="flex items-center gap-1">
                           <button type="button" className="text-action" onClick={undoReplyReject}>
-                            撤销拒绝
+                            改回同意
                           </button>
                           <div className="ml-auto flex items-center gap-1">
                             <button
@@ -2143,7 +2194,7 @@ function CollabApprovalCard({
                                 autoFocus={idx === 0}
                                 value={text}
                                 onChange={(v) => setBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
-                                label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "改写回复内容"}
+                                label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "代替回答内容"}
                               />
                               {bubbles.length > 1 && (
                                 <button
@@ -2180,14 +2231,14 @@ function CollabApprovalCard({
                               e.stopPropagation();
                               saveRewrite();
                             }}
-                            placeholder="改稿批注（选填）"
-                            aria-label="改稿批注"
+                            placeholder="说明（选填）"
+                            aria-label="改写说明"
                             className="dock-input"
                           />
                         </div>
                         <div className="flex items-center gap-1">
                           <button type="button" className="text-action" onClick={undoReplyReject}>
-                            撤销拒绝
+                            改回同意
                           </button>
                           <div className="ml-auto flex items-center gap-1.5">
                             {!canSaveRewrite && (
@@ -2200,7 +2251,7 @@ function CollabApprovalCard({
                               title="⌘/Ctrl+Enter 保存"
                               onClick={saveRewrite}
                             >
-                              保存改写
+                              保存
                             </button>
                           </div>
                         </div>
@@ -2245,7 +2296,7 @@ function CollabApprovalCard({
                     type="button"
                     className="btn-outline"
                     disabled={!retryReady || !!busy}
-                    title={retryReady ? "按拒绝理由重新生成" : "请先在拒绝弹框中填写理由"}
+                    title={retryReady ? "按理由重新生成" : "请先填写理由"}
                     onClick={() => void retryWithFeedback()}
                   >
                     {retryIcon}
@@ -2265,12 +2316,12 @@ function CollabApprovalCard({
               </>
             ) : hasItems ? (
               <>
-                {!retryReady && <span className="min-w-0 truncate px-1 text-2xs text-faint">点「拒绝」填原因后可重试</span>}
+                {!retryReady && <span className="min-w-0 truncate px-1 text-2xs text-faint">填写理由后可重试</span>}
                 <button
                   type="button"
                   className="btn-primary"
                   disabled={!retryReady || !!busy}
-                  title={retryReady ? "按拒绝理由重新生成" : "请先在拒绝弹框中填写理由"}
+                  title={retryReady ? "按理由重新生成" : "请先填写理由"}
                   onClick={() => void retryWithFeedback()}
                 >
                   {retryIcon}

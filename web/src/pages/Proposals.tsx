@@ -20,7 +20,7 @@ const RUN_STATUS: Record<ProposalRunStatus, { label: string; pill: string }> = {
   failed: { label: "失败", pill: "pill-red" },
 };
 const TARGET_LABEL: Record<ProposalTarget, string> = {
-  persona_style: "言语风格", playbook_rule: "接待规则", skill_sop: "业务技能", wiki_fact: "知识核对", example: "示范样本",
+  persona_style: "言语风格", playbook_rule: "接待规则", skill_sop: "业务技能", wiki_fact: "知识核对", example: "黄金对比例子",
 };
 const PROPOSAL_STATUS: Record<ProposalStatus, { label: string; pill: string }> = {
   open: { label: "待审阅", pill: "pill-blue" },
@@ -57,7 +57,7 @@ export function useReadOnly() {
 export function loadProposalReview(client: ApiClient, agent: Pick<Agent, "persona_id">) {
   const personaId = agent.persona_id;
   if (!personaId) throw new Error("需更新此设备");
-  return Promise.all([client.proposalRuns({ persona_id: personaId, limit: 50 }), client.proposalProposals({ persona_id: personaId, scope: "persona", limit: 200 })]);
+  return Promise.all([client.proposalRuns({ persona_id: personaId, limit: 50 }), client.proposalProposals({ persona_id: personaId, scope: "persona", limit: 500 })]);
 }
 
 function useProposals(personaId: string) {
@@ -163,8 +163,8 @@ export function ProposalSections({ agent, activeVersion, onTextChanged }: { agen
           {detail && <RunDetail run={run} />}
         </>}
     </section>
-    <ProposalColumn title="规则与说话规律" category="feedback" items={feedback} loaded={!!proposals} {...common} />
-    <ProposalColumn title="示范" category="example" items={examples} loaded={!!proposals} {...common} />
+    <ProposalColumn title="规则与流程" category="feedback" items={feedback} loaded={!!proposals} {...common} />
+    <ProposalColumn title="黄金对比例子" category="example" items={examples} loaded={!!proposals} {...common} />
   </>;
 }
 
@@ -318,9 +318,9 @@ export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, title
       : !items.length ? <p className="text-[13px] text-muted">暂无提议</p>
       : <>
         {pending.length ? <ul className="flex flex-col gap-3">
-          {(pendingOnly ? pending.slice(0,limit) : pending).map((p) => <ProposalCard key={p.id} activeVersion={activeVersion} p={p} {...rowProps} />)}
+          {pending.slice(0, limit).map((p) => <ProposalCard key={p.id} activeVersion={activeVersion} p={p} {...rowProps} />)}
         </ul> : <p className="text-[13px] text-muted">没有待审阅的提议</p>}
-        {pendingOnly && pending.length > limit && <MoreRows more={() => setLimit(limit+20)} />}
+        {pending.length > limit && <MoreRows more={() => setLimit(limit + 20)} />}
         {!pendingOnly && <><SettledGroup label="已接受" items={accepted} {...rowProps} />
         <SettledGroup label="已撤回、忽略或过期" items={closed} {...rowProps} /></>}
       </>}
@@ -465,24 +465,55 @@ function DiffLine({ kind, label, children }: { kind: "del" | "add"; label?: stri
   </div>;
 }
 
+type ExampleFact = { subject?: string; predicate?: string; value?: string; qualifier?: string | null };
+type ExamplePayload = {
+  source?: string;
+  comparison_source?: string;
+  messages?: { role: string; content: string }[];
+  reference_facts?: ExampleFact[];
+};
+
 function ExampleView({ p }: { p: Proposal }) {
   const situation = typeof p.payload.situation === "string" ? p.payload.situation : "";
   const action = typeof p.payload.action === "string" ? p.payload.action : "";
-  const example = p.payload.example as { source?: string; messages?: { role: string; content: string }[] } | undefined;
+  const example = p.payload.example as ExamplePayload | undefined;
+  const factsRaw = Array.isArray(p.payload.reference_facts) ? (p.payload.reference_facts as ExampleFact[]) : (example?.reference_facts ?? []);
+  const facts = factsRaw
+    .map((f) => [f.subject, f.predicate, f.value].filter(Boolean).join("：") + (f.qualifier ? `（${f.qualifier}）` : ""))
+    .filter(Boolean);
   const question = [...(example?.messages ?? [])].reverse().find((m) => m.role === "user")?.content;
+  const compSrc = typeof p.payload.comparison_source === "string" ? p.payload.comparison_source : (example?.comparison_source ?? "");
+  const labels: [string, string] = compSrc === "synthetic_on_policy"
+    ? ["普通 AI 写法", "员工原话"]
+    : compSrc === "real_draft"
+      ? ["原 AI 草稿", "员工改写"]
+      : ["原回复", example?.source === "human" ? "人工回复" : "优质改写"];
   return <>
     {question && <p className="text-[13px] text-muted">客户：{showText(question)}</p>}
-    {(situation || action) && <div className="flex flex-wrap items-center gap-1.5 text-[13px]">
-      {situation && <span className="pill pill-gray">意图 · {situation}</span>}
-      {action && <span className="pill pill-gray">回应 · {action}</span>}
+    {(action || (situation && situation !== action)) && <div className="flex flex-wrap items-center gap-1.5 text-[13px]">
+      {action && <span className="pill pill-gray">动作 · {action}</span>}
+      {situation && situation !== action && <span className="pill pill-gray">意图 · {situation}</span>}
     </div>}
-    <Diff before={p.before_text} after={p.after_text} labels={["原回复", example?.source === "human" ? "人工回复" : "优质改写"]} />
+    {facts.length > 0 && <ul className="flex flex-wrap gap-1 text-2xs text-muted" aria-label="参考事实">
+      {facts.map((text, i) => <li key={i} className="rounded bg-hover px-1.5 py-0.5">{text}</li>)}
+    </ul>}
+    <Diff before={p.before_text} after={p.after_text} labels={labels} />
   </>;
 }
 
 // ---------------------------------------------------------------- 证据
 
 type Quote = { key: string; quote: string; contact_id: string; persona_id: string; at?: number; turn?: string };
+
+function dedupeQuotes(list: Quote[]): Quote[] {
+  const seen = new Set<string>();
+  return list.filter((q) => {
+    const key = `${q.contact_id}\0${q.quote.trim()}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
 
 /** 证据抽屉：company 提议首次展开时拉取完整证据，失败或为空时回退到提议自带的引用。 */
 function EvidenceToggle({ p, lazy }: { p: Proposal; lazy?: boolean }) {
@@ -493,10 +524,10 @@ function EvidenceToggle({ p, lazy }: { p: Proposal; lazy?: boolean }) {
   const conn = useDeviceConn();
   const [open, setOpen] = useState(false);
   const [records, setRecords] = useState<ProposalEvidenceRecord[] | null>();
-  const fallback: Quote[] = (p.evidence ?? []).map((e, i) => ({ key: `e${i}`, quote: e.quote, contact_id: e.contact_id, persona_id: e.persona_id, at: e.observed_at }));
-  const fetched: Quote[] = (records ?? []).flatMap((r) => r.quotes.map((q, i) => ({
+  const fallback = dedupeQuotes((p.evidence ?? []).map((e, i) => ({ key: `e${i}`, quote: e.quote, contact_id: e.contact_id, persona_id: e.persona_id, at: e.observed_at })));
+  const fetched = dedupeQuotes((records ?? []).flatMap((r) => r.quotes.map((q, i) => ({
     key: `${r.observation_id}:${i}`, quote: q.quote, contact_id: r.contact_id, persona_id: r.persona_id, at: q.observed_at ?? r.observed_at, turn: q.turn,
-  })));
+  }))));
   const quotes = fetched.length ? fetched : fallback;
   const loading = lazy && open && records === undefined;
   useEffect(() => {
@@ -892,7 +923,7 @@ function StyleGroups({focus,expandFirst,changed,reportEmpty}: {focus?:string;exp
         {open && (["feedback","example"] as const).map(category => {
           const rows = items.filter(p => p.category === category);
           return !!rows.length && <ProposalColumn key={category} category={category} headingLevel={3} pendingOnly loaded
-            title={category === "feedback" ? "规则与说话规律" : "示范"} items={rows} activeVersion={agent ? onlineVersion(agent) : ""}
+            title={category === "feedback" ? "规则与流程" : "黄金对比例子"} items={rows} activeVersion={agent ? onlineVersion(agent) : ""}
             truncated={!agent || data.truncated} reload={data.load} onUpdate={p => {changed(p);data.update(p);}} onTextChanged={noChange} />;
         })}</section>;
     })}

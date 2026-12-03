@@ -9,7 +9,7 @@ import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-from data.persona import MAX_PLAYBOOK_RULES, MAX_RULES_PER_PROPOSAL_RUN, normalize_rule_signature, style_stats
+from data.persona import MAX_PLAYBOOK_RULES, MAX_RULES_PER_PROPOSAL_RUN, normalize_rule_signature
 from data.redact import Redactor
 
 from . import agent_loop, annotations, proposing as p
@@ -17,16 +17,14 @@ from .tools import load_tools
 
 DISTILL_MAP_SYSTEM_PROMPT = """从对话提取{staff_label}明确说过或做过的事。customer 是{customer_label}，staff 是{staff_label}。
 只引用真实轮次和逐字原文，禁止猜测或添加数字。overlap 轮次仅作为上下文，输出必须由新轮次支持。
-- facts：仅提取可复用的公司/业务事实、政策、价格、条件、流程或例外承诺；用客观陈述句写 claim（如「办理无需缴费」），不要写「{staff_label}表示…」。跳过单次寒暄、发定位/发图/发资料、临时约时间、「离你很近」等一次性沟通细节。仅对超出常规政策、涉及费用/优惠/特殊照顾的个人承诺（如「满10天我给你报销」「免费送你…」）标为 commitment；答应发位置或发资料不算 commitment。
+- facts：仅提取可复用的公司/业务事实、政策、价格、条件、流程或例外承诺；用简洁客观的业务陈述句写 claim（如「办理无需缴费」），完整保留原话中的所有关键数字、金额上限与前提条件，严禁写「{staff_label}表示…」「依据：…」「沟通记录中…」「{staff_label}原话：…」等自指或转述套话。跳过单次寒暄、发定位/发图/发资料、临时约时间、「离你很近」等一次性沟通细节。仅对超出常规政策、涉及费用/优惠/特殊照顾的个人承诺（如「满10天我给你报销」「免费送你…」）标为 commitment；答应发位置或发资料不算 commitment。
 - moves：可复用的业务回应打法，跳过纯寒暄或单次确认。
 - flow：仅当本段体现清晰可复用的多步业务阶段（3–6 个高层阶段，如「了解需求→介绍方案→确认安排→后续跟进」）时输出，不要逐条复述每句聊天。
-- style：可观察、可执行的表达习惯。
 - examples：只收有明确问题、回应有代表性的对话，跳过寒暄和确认。
 输出 JSON 对象：
 - facts: [{"claim","topic","scope_hint","kind":"policy|price|requirement|process|logistics|commitment","quotes":[{"turn":"T12","text":"逐字原文"}]}]
 - moves: [{"situation":"意图，省略数字","action":"回应步骤","turns":["T3"]}]
 - flow: [{"stage":"高层阶段名","turn":"T1"}]
-- style: [{"habit":"可观察、可执行的表达习惯","turns":["T5"]}]
 - examples: [{"turn":"T4","keep":true,"situation":"上条客户发言的意图","action":"回应动作，省略数字"}]
 """
 
@@ -34,10 +32,6 @@ DISTILL_CLUSTER_SYSTEM_PROMPT = """将 observations 分配到已有 clusters 或
 same 是同义，supplements 是可共同成立的补充，conflicts 是同一主题和适用范围内互斥，distinct 是独立条目。
 输出 {"items":[{"obs_id":1,"relation":"same|supplements|conflicts|distinct","cluster_id":"已有 ID 或本批新簇标签","reason":"..."}]}。
 同批条目可复用之前 distinct 条目的新簇标签。"""
-
-STYLE_SYNTHESIS_SYSTEM_PROMPT = """从统计、观察和样本归纳 5–8 条具体可执行的{staff_label}说话习惯，证据不足时少写。
-每条必须由至少两位不同{customer_label}会话的逐字员工原话支持。可引用需替换的现有条目。
-输出 {"items":[{"habit":"...","replace_old":"","evidence_quotes":[{"contact_id":"...","quote":"..."}]}]}。"""
 
 PLAYBOOK_SYNTHESIS_SYSTEM_PROMPT = """把同一回应策略概括成可复用规则。描述{customer_label}意图和{staff_label}具体动作，
 省略并严禁包含任何阿拉伯数字、个人信息和具体业务数字。输出 {"situation":"...","action":"..."}。"""
@@ -49,7 +43,7 @@ SOP_SYNTHESIS_SYSTEM_PROMPT = """判断流程是否真的需要可复用的多�
 WIKI_SYNTHESIS_SYSTEM_PROMPT = """比较{staff_label}明确说出的事实和 Wiki 片段。若不属于可复用公司业务事实（如一次性沟通约定）选 skip；已准确覆盖时选 confirm。
 需要另建文档时选 create_doc，给出 wiki/learned/ 下的路径；同一文档可以 append 或 replace。
 replace 必须给出目标文档中逐字存在的 stale_quote。存在矛盾时选 conflict，并给出 Wiki 原话或聊天中的另一方原话。
-after_text 用无序列表或简洁陈述句写有引用证据的事实，不要用数字编号，不增加原话未出现的数字，适用条件放在 scope_note。输出 JSON 对象，字段为
+after_text 用简洁平实的无序列表或短句写业务事实，完整保留原话中的所有关键数字、金额上限与前提条件，不增加原话未出现的数字；严禁写「依据：「…」」「沟通记录中」「{staff_label}原话：」「由对接{staff_label}」等自指或转述套话，不要用数字编号，适用条件放在 scope_note。输出 JSON 对象，字段为
 action (confirm|skip|create_doc|append|replace|conflict)、wiki_path、title、claim、stale_quote、after_text、scope_note、needs_confirm。"""
 
 CLUSTER_BATCH_SIZE = 20
@@ -180,14 +174,12 @@ def _extract(parsed, turns, fresh, annotations_by_message):
                 record("fact", {"claim": claim, "topic": topic, "scope_hint": _string(fact, "scope_hint"), "kind": kind},
                        sorted(cited, key=lambda t: by_id[t["turn"]]), quotes)
 
-    for kind, key, required in (("move", "moves", ("situation", "action")), ("style", "style", ("habit",))):
-        for row in _items(parsed, key):
-            payload = {field: _string(row, field) for field in required}
-            cited = refs(row.get("turns"))
-            staff = [turn for turn in cited if turn["role"] == "staff"]
-            if (all(payload.values()) and not p._has_long_digits(*payload.values()) and staff
-                    and (kind != "style" or len(cited) == len(staff))):
-                record(kind, payload, staff, [quote(turn) for turn in staff])
+    for row in _items(parsed, "moves"):
+        payload = {field: _string(row, field) for field in ("situation", "action")}
+        cited = refs(row.get("turns"))
+        staff = [turn for turn in cited if turn["role"] == "staff"]
+        if all(payload.values()) and not p._has_long_digits(*payload.values()) and staff:
+            record("move", payload, staff, [quote(turn) for turn in staff])
 
     flow = parsed.get("flow")
     if isinstance(flow, list) and flow and all(isinstance(row, dict) for row in flow):
@@ -284,7 +276,7 @@ def _cluster_summary(observations):
 
 def _cluster(store, persona_id, invoke, domain, *, batch_size=CLUSTER_BATCH_SIZE, max_workers=1):
     specs = []
-    for kind in ("fact", "flow", "move", "style"):
+    for kind in ("fact", "flow", "move"):
         scope = "company" if kind in ("fact", "flow") else "persona"
         rows = store.list_observations(kind=kind, persona_id=None if scope == "company" else persona_id)
         groups = defaultdict(list)
@@ -473,90 +465,6 @@ def _sop_candidate(ws, rows, related_moves, invoke, domain, tools):
                         "description": description, "tools": tool_names, "mode": mode}}
 
 
-def _prepare_style_inputs(store, persona_id, style_rows):
-    replies_by_contact = defaultdict(list)
-    message_ids = set()
-    for ann in store.list_human_replies(persona_id):
-        cid = ann["contact_id"]
-        reply = (ann.get("sample") or {}).get("chosen")
-        if reply:
-            message_ids.update(ann["message_ids"])
-            replies_by_contact[cid].append({
-                "contact_id": cid, "conversation_id": ann["source_conv_key"] or cid,
-                "messages": [{"role": "assistant", "content": reply}],
-                "annotation_id": ann["id"], "observed_at": ann["observed_at"],
-                "message_id": next(iter(ann["message_ids"]), None),
-            })
-    for obs in style_rows:
-        for quote in obs["quotes"]:
-            mid = quote["message_id"]
-            if mid is not None and mid not in message_ids:
-                message_ids.add(mid)
-                replies_by_contact[obs["contact_id"]].append({
-                    "contact_id": obs["contact_id"], "conversation_id": _customer(obs),
-                    "messages": [{"role": "assistant", "content": quote["quote"]}],
-                    "annotation_id": obs["annotation_id"], "observed_at": quote["observed_at"],
-                    "message_id": mid,
-                })
-    replies = {}
-    for group in replies_by_contact.values():
-        key = group[0]["conversation_id"]
-        if len(group) > len(replies.get(key, [])):
-            replies[key] = group
-    all_replies = [row for group in replies.values() for row in group]
-    if len(replies) < 2 or len(all_replies) < 8:
-        return None
-    sample = []
-    for index in range(max(map(len, replies.values()))):
-        sample.extend(group[index] for group in replies.values() if index < len(group))
-        if len(sample) >= 30:
-            break
-    return all_replies, sample[:30]
-
-
-def _style_candidates(persona_id, style_rows, bullets, invoke, domain, prepared):
-    if prepared is None:
-        return []
-    all_replies, sample = prepared
-    output = _request(invoke, STYLE_SYNTHESIS_SYSTEM_PROMPT, {
-        "target": "persona_style", "stats": style_stats(all_replies), "sample": sample,
-        "observations": [r["payload"] for r in style_rows], "existing_habits": bullets,
-    }, domain)
-    by_contact = defaultdict(list)
-    for row in all_replies:
-        by_contact[row["contact_id"]].append(row)
-    candidates = []
-    for item in _items(output, "items")[:8]:
-        habit, replace = _string(item, "habit"), _string(item, "replace_old")
-        if (not habit or not _safe(habit, replace) or p._has_long_digits(habit, replace)
-                or (replace and replace not in bullets)):
-            continue
-        quotes = []
-        for row in _items(item, "evidence_quotes"):
-            cid, quote = _string(row, "contact_id"), _string(row, "quote")
-            if not quote or not _safe(quote):
-                continue
-            match = next((r for r in by_contact.get(cid, [])
-                          if p._compact_ws(quote) in p._compact_ws(r["messages"][-1]["content"].replace("<sep>", ""))), None)
-            if match:
-                quotes.append({**match, "quote": quote})
-        if len({r["conversation_id"] for r in quotes}) < 2:
-            continue
-        evidence = [{"contact_id": r["contact_id"], "persona_id": persona_id,
-                     "observed_at": r["observed_at"], "message_id": r["message_id"], "quote": r["quote"]}
-                    for r in quotes]
-        supporting = [r for r in style_rows if any(
-            r["contact_id"] == q["contact_id"] and any(_text(q["quote"]) in _text(obs_quote["quote"])
-                                                       for obs_quote in r["quotes"]) for q in quotes)]
-        candidates.append(({
-            "target": "persona_style", "title": habit, "after_text": habit, "before_text": replace,
-            "target_ref": "persona.md", "payload": {"habit": habit, "replace_old": replace},
-            "evidence": evidence, "source_annotation_ids": [q["annotation_id"] for q in quotes if q["annotation_id"]],
-            "customer_keys": {q["conversation_id"] for q in quotes},
-        }, supporting))
-    return candidates
-
-
 def _obs_identity(row):
     payload = {key: value for key, value in row["payload"].items() if key != "relation"}
     quotes = [(quote["message_id"], quote["quote"]) for quote in row["quotes"]]
@@ -565,9 +473,6 @@ def _obs_identity(row):
 
 def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merge, bullets, rules, domain, tools,
                 *, max_workers=1):
-    pid = run["persona_id"]
-    style = [r for rows in clusters["style"].values() for r in rows]
-    style_prepared = _prepare_style_inputs(store, pid, style)
     company_history = {
         (prop["target"], prop["payload"]["cluster_id"]): prop
         for prop in store.list_proposals(scope="company", limit=2000, order="asc")
@@ -576,8 +481,6 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
     all_moves = store.list_observations(kind="move") if clusters["flow"] else []
 
     tasks = []
-    if style_prepared is not None:
-        tasks.append(("style", None, None, None, style_prepared))
 
     for kind, target in (("fact", "wiki_fact"), ("flow", "skill_sop"), ("move", "playbook_rule")):
         for cid, group in clusters[kind].items():
@@ -626,8 +529,6 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
 
     def _exec_task(task):
         mode, target, cluster_key, rows, extra = task
-        if mode == "style":
-            return _style_candidates(pid, style, bullets, synth, domain, extra)
         if mode == "ready":
             candidate, _ = extra
         elif mode == "wiki":
@@ -662,17 +563,12 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
     candidates = [item for batch in _run_parallel(_exec_task, tasks, max_workers) for item in batch]
 
     p._semantic_merge(
-        [({}, data) for data, _ in candidates], speaking_bullets=bullets, rules=rules,
+        [({}, data) for data, _ in candidates], speaking_bullets=[], rules=rules,
         open_proposals=open_props, rejected_proposals=past, clues=[], invoke=merge,
     )
     for data, rows in candidates:
         target, payload = data["target"], data["payload"]
-        if target == "persona_style":
-            if payload["habit"] in bullets or str(data.get("merged_with", "")).startswith("H"):
-                continue
-            data["title"] = data["after_text"] = payload["habit"]
-            data["signature"] = normalize_rule_signature(payload["habit"], target=target)
-        elif target == "playbook_rule":
+        if target == "playbook_rule":
             if str(data.get("merged_with", "")).startswith("R") or any(
                 rule.get("situation") == payload["situation"] and rule.get("action") == payload["action"] for rule in rules
             ):
@@ -792,47 +688,51 @@ def distill(store, ws, run, anns, *, map_invoke, cluster_invoke, synth_invoke, m
             if identity not in seen:
                 seen.add(identity)
                 new.append(row)
-        store.add_observations(new)
-        clusters = _cluster(store, pid, cluster_invoke, domain, max_workers=cluster_workers)
-        open_props = [*store.list_proposals(persona_id=pid, scope="persona", status="open", limit=1000),
-                      *store.list_proposals(scope="company", status="open", limit=1000)]
-        past = [prop for prop in store.list_proposals(persona_id=pid, scope="persona", limit=1000)
-                if prop["status"] in ("rejected", "reverted")]
-        candidates = list(_candidates(store, ws, run, clusters, open_props, past, contacts,
-                                      synth_invoke, merge_invoke, bullets, rules, domain,
-                                      available_tools if available_tools is not None else load_tools(),
-                                      max_workers=synth_workers))
-        # Prefer the most independently corroborated rule when approaching the limits.
-        candidates.sort(key=lambda item: -len({_customer(row) for row in item[1]}))
-        props = {}
-        rule_count = 0
-        total_rules = len(rules) + sum(prop["target"] == "playbook_rule" and not prop["payload"].get("prev_rule")
-                                       for prop in open_props)
-        for data, rows in candidates:
-            target = data["target"]
-            new_rule = not data["payload"].get("prev_rule")
-            if target == "playbook_rule" and (rule_count >= MAX_RULES_PER_PROPOSAL_RUN
-                                             or new_rule and total_rules >= MAX_PLAYBOOK_RULES):
-                continue
-            prop, created = _persist_candidate(store, run, data, rows, now, domain, tombstones)
-            if prop:
-                props[prop["id"]] = prop
-                if created and target == "playbook_rule":
-                    rule_count += 1
-                    total_rules += int(new_rule)
-        staff_moves = defaultdict(list)
-        for rows in clusters["move"].values():
-            for row in rows:
-                for quote in row["quotes"]:
-                    staff_moves[(row["contact_id"], quote["message_id"])].append(row)
-        for ann in anns:
-            if ann["id"] in labels:
-                label = labels[ann["id"]]
-                moves = [row for mid in label.pop("message_ids") for row in staff_moves[(ann["contact_id"], mid)]]
-                label["cluster_id"] = moves[0]["cluster_id"] if moves else None
-                label["observation_ids"] = [row["id"] for row in moves]
-        for cid, message_id in checkpoints.items():
-            if message_id:
-                store.update_distilled_until(cid, message_id)
-        observed_ids = {row["annotation_id"] for row in mapped if row["annotation_id"]}
-        return list(props.values()), labels, observed_ids
+        inserted = store.add_observations(new)
+        try:
+            clusters = _cluster(store, pid, cluster_invoke, domain, max_workers=cluster_workers)
+            open_props = [*store.list_proposals(persona_id=pid, scope="persona", status="open", limit=1000),
+                          *store.list_proposals(scope="company", status="open", limit=1000)]
+            past = [prop for prop in store.list_proposals(persona_id=pid, scope="persona", limit=1000)
+                    if prop["status"] in ("rejected", "reverted")]
+            candidates = list(_candidates(store, ws, run, clusters, open_props, past, contacts,
+                                          synth_invoke, merge_invoke, bullets, rules, domain,
+                                          available_tools if available_tools is not None else load_tools(),
+                                          max_workers=synth_workers))
+            # Prefer the most independently corroborated rule when approaching the limits.
+            candidates.sort(key=lambda item: -len({_customer(row) for row in item[1]}))
+            props = {}
+            rule_count = 0
+            total_rules = len(rules) + sum(prop["target"] == "playbook_rule" and not prop["payload"].get("prev_rule")
+                                           for prop in open_props)
+            for data, rows in candidates:
+                target = data["target"]
+                new_rule = not data["payload"].get("prev_rule")
+                if target == "playbook_rule" and (rule_count >= MAX_RULES_PER_PROPOSAL_RUN
+                                                 or new_rule and total_rules >= MAX_PLAYBOOK_RULES):
+                    continue
+                prop, created = _persist_candidate(store, run, data, rows, now, domain, tombstones)
+                if prop:
+                    props[prop["id"]] = prop
+                    if created and target == "playbook_rule":
+                        rule_count += 1
+                        total_rules += int(new_rule)
+            staff_moves = defaultdict(list)
+            for rows in clusters["move"].values():
+                for row in rows:
+                    for quote in row["quotes"]:
+                        staff_moves[(row["contact_id"], quote["message_id"])].append(row)
+            for ann in anns:
+                if ann["id"] in labels:
+                    label = labels[ann["id"]]
+                    moves = [row for mid in label.pop("message_ids") for row in staff_moves[(ann["contact_id"], mid)]]
+                    label["cluster_id"] = moves[0]["cluster_id"] if moves else None
+                    label["observation_ids"] = [row["id"] for row in moves]
+            for cid, message_id in checkpoints.items():
+                if message_id:
+                    store.update_distilled_until(cid, message_id)
+            observed_ids = {row["annotation_id"] for row in mapped if row["annotation_id"]}
+            return list(props.values()), labels, observed_ids
+        except Exception:
+            store.delete_observations_by_ids([row["id"] for row in inserted])
+            raise

@@ -10,6 +10,7 @@ export const AGGREGATE_PAGES = new Set<Page>(["home", "inbox", "contacts", "agen
 /** 资料汇总页：自动范围不因离线设备缓存而挡住在线设备的资料 */
 export const RESOURCE_PAGES = new Set<Page>(["wiki", "jobs", "skills"]);
 export interface Route { device: DeviceKey; page: Page; id?: string }
+export const isGlobalRoute = ({ page, id }: Pick<Route, "page" | "id">) => GLOBAL_PAGES.has(page) || (page === "channels" && !id);
 /** 汇总页的列表（没有打开具体条目）：内容取决于范围，地址里的设备只是最近访问的设备 */
 export const isAggregateList = (route: Pick<Route, "page" | "id">) => AGGREGATE_PAGES.has(route.page) && !route.id;
 const channels = new Set(["web-channel", "feishu", "wecom", "qq-channel", "wechat-channel"]);
@@ -45,11 +46,11 @@ export function parseHash(hash: string, normalizeDevice = defaultDevice): Route 
   const id = parts.map(decode).join("/") || undefined;
   let page: Page = PAGES.includes(name as Page) ? name as Page : "inbox";
   if (name === "tools") page = id && channels.has(id) ? "channels" : /^mcp[-_]/.test(id || "") ? "mcp" : "plugins";
-  return { device: GLOBAL_PAGES.has(page) ? "local" : device, page, id };
+  return { device: isGlobalRoute({ page, id }) ? "local" : device, page, id };
 }
 export function formatHref(page: Page | string, id?: string, device?: DeviceKey | null, normalizeDevice = defaultDevice): string {
   const key = normalizeDevice(device || "local");
-  const prefix = key === "local" || GLOBAL_PAGES.has(page as Page) ? "" : "/d/" + encodeURIComponent(key);
+  const prefix = key === "local" || isGlobalRoute({ page: page as Page, id }) ? "" : "/d/" + encodeURIComponent(key);
   return `#${prefix}/${page}${id ? "/" + id.split("/").map(part => page === "agents" ? encodeURIComponent(part).replace(/%40/g, "@") : encodeURIComponent(part)).join("/") : ""}`;
 }
 

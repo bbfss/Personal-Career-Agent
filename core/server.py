@@ -28,7 +28,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Literal
 from urllib.parse import quote
 
-from fastapi import Depends, Body, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import Headers, UploadFile
@@ -1183,6 +1183,11 @@ def create_app() -> FastAPI:
                         raise HTTPException(409, "草稿已被其他操作处理，请刷新")
 
         cancel_debounce(cid, max_version=snap_ver)
+        if claimed_draft is not None:
+            draft_text = join_bubbles(split_bubbles(claimed_draft.get("text") or ""))
+            body_norm = join_bubbles(split_bubbles(body.text))
+            draft_edited = bool(body_norm) and annotations._compact_ws(body_norm) != annotations._compact_ws(draft_text)
+            c = agent_loop._with_meta(c, {"from_draft": True, "draft_id": body.draft_id, "edited": draft_edited})
         try:
             sent = c.channel_for(cid, account_id=body.account_id).send_text(cid, body.text)
         except (ChannelDeliveryError, RuntimeError) as e:
@@ -1204,12 +1209,19 @@ def create_app() -> FastAPI:
             finalized = S.store.finalize_draft_sent(body.draft_id, cid) or claimed_draft
             try:
                 lineage = S.store.draft_lineage(body.draft_id)
+                sent_list = sent if isinstance(sent, list) else ([sent] if sent else [])
+                sent_text = join_bubbles(
+                    str(m.get("text") or "") for m in sent_list if m and str(m.get("text") or "").strip()
+                )
+                draft_text = join_bubbles(split_bubbles(finalized.get("text") or ""))
+                human_authored_reply = bool(sent_text) and annotations._compact_ws(sent_text) != annotations._compact_ws(draft_text)
                 ann = annotations.record_draft_edit(
                     S.store,
                     S.ws,
                     cid,
                     body.draft_id,
                     sent,
+                    human_authored_reply=human_authored_reply,
                     comment=body.comment,
                     draft=finalized,
                     lineage=lineage,
@@ -1670,6 +1682,7 @@ def create_app() -> FastAPI:
                     cid,
                     draft_id,
                     sent_messages,
+                    human_authored_reply=bool(final_text) and is_text_edited,
                     comment=body.comment,
                     draft=finalized,
                     lineage=lineage,
@@ -2591,6 +2604,11 @@ def create_app() -> FastAPI:
     @app.post("/api/channels/{account_id}/login")
     def login_channel_account(account_id: str):
         return mutate_channel(S.channels.start_login, account_id)
+
+    @app.post("/api/channels/{account_id}/login-challenge")
+    def channel_login_challenge(account_id: str, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return mutate_channel(S.channels.login_challenge, account_id)
 
     @app.post("/api/channels/{account_id}/logout")
     def logout_channel_account(account_id: str):

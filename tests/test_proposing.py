@@ -522,8 +522,7 @@ def test_deterministic_gates_g1_to_g8(client):
     assert by_id[a_g3["id"]]["attribution"]["gate_failed"] == "G3:low_confidence"
     assert by_id[a_g4a["id"]]["attribution"]["gate_failed"] == "G4:redaction_or_digits"
     assert by_id[a_g4b["id"]]["attribution"]["gate_failed"] == "G4:redaction_or_digits"
-    assert by_id[a_g5["id"]]["attribution"]["gate_failed"] == "G5:style_nuance"
-    assert by_id[a_g5["id"]]["attribution"]["reason_code"] == "style_nuance"
+    assert by_id[a_g5["id"]]["attribution"]["gate_failed"] == "G1:invalid_target:persona_style"
     assert by_id[a_g7_skill["id"]]["attribution"]["gate_failed"] == "G7:skill_not_found"
     assert by_id[a_g7_wiki["id"]]["attribution"]["gate_failed"] == "G7:stale_quote_not_found"
     assert by_id[a_g7_py["id"]]["attribution"]["gate_failed"] == "G7:invalid_wiki_path"
@@ -544,114 +543,55 @@ def test_deterministic_gates_g1_to_g8(client):
     assert any(ev.get("type") == "boss_alert" and ev.get("proposal_id") == g8_prop["id"] for ev in sse_events)
 
 
-# ---- 6. persona_style：30天内 >=2 不同骑手、单次可提多条（每条一条规律）、接受与精准单条撤回、stale ----
+# ---- 6. persona_style 已彻底禁用；纯风格大改稿沉淀为 real_draft 黄金对比例子 ----
 
 def test_persona_style_threshold_accept_revert_and_stale(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
-    personas = Staff(S.ws.root)
-    ver = personas.get(pid)["versions"][-1]
-    personas.save_version(
-        pid,
-        ver,
-        {"persona": "# 个人表达习惯\n\n## 说话规律\n\n- 说话简短直接。\n\n## 约束\n\n- 不承诺保底。\n"},
+    t0 = 1_760_000_000.0
+    s1 = _seed_annotation(
+        S.store, S.ws, contact_id="style-r1", persona_id=pid,
+        rejected="您好，欢迎咨询我们的骑手岗位，请问您想了解哪方面？",
+        chosen="哈喽，你在哪个区呀？发个位置我看下附近站",
+        comment="别用客服腔",
+    )
+    s2 = _seed_annotation(
+        S.store, S.ws, contact_id="style-r2", persona_id=pid,
+        rejected="您好，欢迎咨询我们的骑手岗位，请问您目前在哪个区域？",
+        chosen="你在哪个区呀，发位置就近安排",
+        comment="",
     )
 
-    t0 = 1_760_000_000.0
-    # 同一骑手 2 次 → 不应出提议
-    s1 = _seed_annotation(S.store, S.ws, contact_id="same-rider", persona_id=pid, rejected="您好欢迎", chosen="你好欢迎来咨询", comment="称呼用你不用您")
-    s2 = _seed_annotation(S.store, S.ws, contact_id="same-rider", persona_id=pid, rejected="您好请问", chosen="你好请问看哪块", comment="称呼用你不用您")
-
-    def _style_llm(habit: str):
-        def _fn(messages):
-            req = json.loads(messages[1]["content"])
-            return {
-                "items": [
-                    {
-                        "annotation_id": a["annotation_id"],
-                        "verdict": "attributed",
-                        "confidence": 0.9,
-                        "observed_error": "称呼偏官方",
-                        "evidence": [{"from": "comment", "quote": a["comment"]}],
-                        "target": "persona_style",
-                        "explicit": False,
-                        "payload": {"habit": habit},
-                    }
-                    for a in req["annotations"]
-                ]
-            }
-        return _fn
-
-    r1 = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_style_llm("称呼骑手用你不用您。"), now=t0)
-    assert r1["counts"]["feedback_proposals"] == 0
-    assert S.store.list_proposals(persona_id=pid, category="feedback") == []
-    assert S.store.annotation(s1["id"])["proposal_status"] == "clue"
-
-    # 跨 31 天第 2 个不同骑手 → 第 1 个线索已过期，仍不出 feedback 提议
-    s3 = _seed_annotation(S.store, S.ws, contact_id="rider-day31", persona_id=pid, rejected="您好找工作吗", chosen="你好找工作吗", comment="称呼用你不用您")
-    r2 = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_style_llm("称呼骑手用你不用您。"), now=t0 + 31 * 86400)
-    assert r2["counts"]["feedback_proposals"] == 0
-    assert S.store.list_proposals(persona_id=pid, category="feedback") == []
-    assert S.store.annotation(s3["id"])["proposal_status"] == "clue"
-
-    # 第 35 天（距 day31 仅 4 天，在 30 天内）第 3 个不同骑手 → 满足 >=2 不同骑手，出 1 条提议！
-    _seed_annotation(S.store, S.ws, contact_id="rider-day35", persona_id=pid, rejected="您好在吗", chosen="你好在吗", comment="称呼用你不用您")
-    r3 = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_style_llm("称呼骑手用你不用您。"), now=t0 + 35 * 86400)
-    assert r3["status"] == "done"
-    props_a = S.store.list_proposals(persona_id=pid, category="feedback", run_id=r3["id"])
-    assert len(props_a) == 1
-    prop_a = props_a[0]
-    assert prop_a["target"] == "persona_style"
-
-    # 接受提议 A → 立即更新 ## 说话规律 且保留 ## 约束
-    acc_a = client.post(f"/api/proposals/{prop_a['id']}/accept", json={"note": "同意"}).json()
-    assert acc_a["status"] == "accepted"
-    assert acc_a["applied_patch"]["added_bullets"] == ["称呼骑手用你不用您。"]
-    md_after_a = personas.get(pid, full=True, version=ver)["persona"]
-    assert extract_persona_speaking_bullets(md_after_a) == ["说话简短直接。", "称呼骑手用你不用您。"]
-    assert "## 约束\n\n- 不承诺保底。" in md_after_a
-
-    # 再生成第 2 批：同时给 2 组 >=2 骑手 → 一次出 2 条各含一条规律的提议，可依次接受
-    for cid in ("b-r1", "b-r2"):
-        _seed_annotation(S.store, S.ws, contact_id=cid, persona_id=pid, rejected="好的收到。", chosen="好嘞收到哈", comment="常用好嘞收尾")
-    for cid in ("c-r1", "c-r2"):
-        _seed_annotation(S.store, S.ws, contact_id=cid, persona_id=pid, rejected="请问方便吗。", chosen="方便聊两句不", comment="少用句号")
-
-    def _two_habits_llm(messages):
+    def _style_llm(messages):
         req = json.loads(messages[1]["content"])
         items = []
         for a in req["annotations"]:
-            habit = "确认时常用好嘞收尾。" if "好嘞" in a["comment"] else "句末尽量少用句号。"
-            items.append({
-                "annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.9,
-                "observed_error": a["comment"], "evidence": [{"from": "comment", "quote": a["comment"]}],
-                "target": "persona_style", "explicit": False, "payload": {"habit": habit},
-            })
+            if a["annotation_id"] == s1["id"]:
+                # 即使模型违规输出 persona_style，也会被 G1 门禁拦截
+                items.append({
+                    "annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.9,
+                    "observed_error": "称呼偏官方", "evidence": [{"from": "comment", "quote": "别用客服腔"}],
+                    "target": "persona_style", "explicit": False, "payload": {"habit": "称呼骑手用你不用您。"},
+                })
+            else:
+                # 正常归为 style_nuance，但因 edit_ratio >= 0.25，Stage 3a 自动提议为 real_draft 黄金对比例子
+                items.append({
+                    "annotation_id": a["annotation_id"], "verdict": "unattributable", "reason_code": "style_nuance",
+                    "confidence": 0.85, "observed_error": "语气改为口语直问", "evidence": [],
+                    "target": None, "explicit": False, "payload": {},
+                })
         return {"items": items}
 
-    r4 = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_two_habits_llm, now=t0 + 36 * 86400)
-    props_b = S.store.list_proposals(persona_id=pid, category="feedback", run_id=r4["id"])
-    assert len(props_b) == 2  # 每条提议一条规律，单次可提多条
-    assert {p["payload"]["habit"] for p in props_b} == {"确认时常用好嘞收尾。", "句末尽量少用句号。"}
-    prop_b, prop_c = props_b
-    b_habit, c_habit = prop_b["payload"]["habit"], prop_c["payload"]["habit"]
-    assert client.post(f"/api/proposals/{prop_b['id']}/accept").status_code == 200
-    assert client.post(f"/api/proposals/{prop_c['id']}/accept").status_code == 200  # 同批第二条不会因文件已变而过期
-    assert client.post(f"/api/proposals/{prop_c['id']}/revert").status_code == 200
-
-    # Git 式单条撤回 A → 只移除 A，保留原有条目与后接受的 B！
-    rev_a = client.post(f"/api/proposals/{prop_a['id']}/revert", json={"note": "撤回A"})
-    assert rev_a.status_code == 200
-    assert rev_a.json()["status"] == "reverted"
-    md_after_rev_a = personas.get(pid, full=True, version=ver)["persona"]
-    assert extract_persona_speaking_bullets(md_after_rev_a) == ["说话简短直接。", b_habit]
-
-    # 人工改掉 B 的条目后再撤回 B → 409 冲突、绝不盲目覆盖
-    tampered = md_after_rev_a.replace(b_habit, "手工改过的表达习惯。")
-    personas.save_version(pid, ver, {"persona": tampered})
-    rev_b = client.post(f"/api/proposals/{prop_b['id']}/revert")
-    assert rev_b.status_code == 409
-    assert "手工改过的表达习惯。" in personas.get(pid, full=True, version=ver)["persona"]
+    r1 = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_style_llm, now=t0)
+    assert r1["counts"]["feedback_proposals"] == 0
+    assert S.store.list_proposals(persona_id=pid, category="feedback", run_id=r1["id"]) == []
+    ex_props = S.store.list_proposals(persona_id=pid, category="example", run_id=r1["id"])
+    assert len(ex_props) == 1
+    assert ex_props[0]["payload"]["comparison_source"] == "real_draft"
+    assert ex_props[0]["before_text"].startswith("您好，欢迎咨询")
+    assert ex_props[0]["after_text"] == "你在哪个区呀，发位置就近安排"
+    assert S.store.annotation(s1["id"])["attribution"]["gate_failed"] == "G1:invalid_target:persona_style"
+    assert S.store.annotation(s2["id"])["proposal_status"] == "proposed"
 
 
 # ---- 7. playbook_rule：跨骑手/explicit 门槛、托管块保留手写、连续接受 A/B 单条撤回 A、墓碑与人工删除检测 ----
@@ -1291,24 +1231,26 @@ def test_one_annotation_yields_several_single_item_proposals(client):
             ev = [{"from": "comment", "quote": a["comment"]}]
             base = {"annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.9, "evidence": ev, "explicit": False}
             items += [
-                {**base, "observed_error": "称呼用您", "target": "persona_style", "payload": {"habit": "称呼骑手用你不用您。"}},
                 {**base, "observed_error": "没查名额就推荐", "target": "playbook_rule",
                  "payload": {"situation": "骑手询问某站点是否在招", "action": "先查名额再推荐"}},
-                {**base, "observed_error": "重复", "target": "persona_style", "payload": {"habit": "称呼骑手用你不用您。"}},
+                {**base, "observed_error": "需要更新租车技能", "target": "skill_sop",
+                 "payload": {"skill_id": "vehicle-deposit", "action": "update", "after_text": "先确认是否自备车再说明押金"}},
+                {**base, "observed_error": "重复", "target": "playbook_rule",
+                 "payload": {"situation": "骑手询问某站点是否在招", "action": "先查名额再推荐"}},
             ]
         return {"items": items}
 
     run = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_multi_llm, now=1_760_000_000.0)
     props = S.store.list_proposals(persona_id=pid, category="feedback", run_id=run["id"])
-    assert sorted(p["target"] for p in props) == ["persona_style", "playbook_rule"]  # 同 target+payload 去重
+    assert sorted(p["target"] for p in props) == ["playbook_rule", "skill_sop"]  # 同 target+payload 去重
     for p in props:
         assert sorted(p["source_annotation_ids"]) == sorted(a["id"] for a in anns)
     for a in anns:
         assert S.store.annotation(a["id"])["proposal_status"] == "proposed"
     detail = proposing.get_run_detail(S.store, run["id"])
     item = detail["items"][0]
-    assert item["attribution"]["target"] == "persona_style"
-    assert [m["target"] for m in item["attribution"]["more"]] == ["playbook_rule"]
+    assert item["attribution"]["target"] == "playbook_rule"
+    assert [m["target"] for m in item["attribution"]["more"]] == ["skill_sop"]
 
 
 # ---- 语义去重：意思相同、措辞不同的候选由模型对齐；和被拒绝过的相同则照常再提并注明 ----
@@ -1318,12 +1260,15 @@ def test_semantic_merge_combines_paraphrases_and_reproposes_rejected(client):
     pid = S.staff.get("xiaoqi")["persona_id"]
     personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
-    personas.save_version(pid, ver, {"persona": "# 个人表达习惯\n\n## 说话规律\n\n- 说话简短直接。\n"})
+    personas.write_json(pid, ver, "playbook_rules.json", [{
+        "id": "r-exist", "situation": "骑手打招呼", "action": "先问所在区域", "count": 2,
+    }])
+    personas.save_version(pid, ver, {"playbook": "<!-- proposals:begin -->\n- 遇到「骑手打招呼」：先问所在区域\n<!-- proposals:end -->\n"})
     rules = {
         "sem-r1": ("推荐站点", "先查名额再推荐"),
         "sem-r2": ("给骑手推荐站点前", "推荐前先核实名额"),
         "sem-r3": ("骑手问工资", "先问在哪个区再报单价"),
-        "sem-r4": ("骑手打招呼", "回复要短"),
+        "sem-r4": ("骑手首次问好", "先了解对方在哪个区"),
     }
     anns = {cid: _seed_annotation(S.store, S.ws, contact_id=cid, persona_id=pid, comment=f"批注{cid}") for cid in rules}
     by_id = {a["id"]: cid for cid, a in anns.items()}
@@ -1348,11 +1293,8 @@ def test_semantic_merge_combines_paraphrases_and_reproposes_rejected(client):
             base = {"annotation_id": a["annotation_id"], "verdict": "attributed", "confidence": 0.9,
                     "evidence": [{"from": "comment", "quote": a["comment"]}], "explicit": cid != "sem-r1" and cid != "sem-r2",
                     "observed_error": "问题"}
-            if cid == "sem-r4":
-                items.append({**base, "target": "persona_style", "payload": {"habit": "回复简短，不绕弯子。"}})
-            else:
-                sit, act = rules[cid]
-                items.append({**base, "target": "playbook_rule", "payload": {"situation": sit, "action": act}})
+            sit, act = rules[cid]
+            items.append({**base, "target": "playbook_rule", "payload": {"situation": sit, "action": act}})
         return {"items": items}
 
     seen: list[dict] = []
@@ -1364,11 +1306,11 @@ def test_semantic_merge_combines_paraphrases_and_reproposes_rejected(client):
         return {"same": [
             [ids["遇到「推荐站点」：先查名额再推荐"], ids["遇到「给骑手推荐站点前」：推荐前先核实名额"]],
             [ids["遇到「骑手问工资」：先问在哪个区再报单价"], f"X{old['id']}"],
-            [ids["回复简短，不绕弯子。"], "H0"],
+            [ids["遇到「骑手首次问好」：先了解对方在哪个区"], "R0"],
         ]}
 
     run = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_attr_llm, merge_fn=_merge_llm, now=1_760_000_000.0)
-    assert seen and f"X{old['id']}" in seen[0] and "H0" in seen[0]
+    assert seen and f"X{old['id']}" in seen[0] and "R0" in seen[0]
     props = {p["payload"]["situation"]: p for p in
              S.store.list_proposals(persona_id=pid, category="feedback", run_id=run["id"])}
     # 两种说法合成一条，骑手数合计 2，达到门槛
@@ -1377,8 +1319,8 @@ def test_semantic_merge_combines_paraphrases_and_reproposes_rejected(client):
     # 和被拒绝过的同义：照常再提，注明之前被拒绝过
     again = props["骑手问工资"]
     assert again["payload"]["previously_rejected"] == [old["id"]]
-    # 和已有说话规律同义：判为已覆盖，不提议
-    assert all(p["target"] != "persona_style" for p in props.values())
+    # 和已有接待规则同义：判为已覆盖，不提议
+    assert "骑手首次问好" not in props
     assert S.store.annotation(anns["sem-r4"]["id"])["proposal_status"] == "covered"
 
 
@@ -1416,6 +1358,8 @@ def test_human_replies_become_labelled_example_proposals(client):
     assert len(human) == 1  # 连着发的两条并成一轮
     good = S.store.annotation(human[0]["id"])
     assert good["sample"]["chosen"] == "招的<sep>你住哪一片呀，我看下离你近不近"
+    assert good["sample"]["entry_mode"] == "human_reply"
+    assert good["sample"]["chosen_human_written"] is True
     assert good["dpo_eligible"] is False and first
 
     S.store.add_message(cid, "customer", "在吗")

@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -46,6 +47,11 @@ from data.persona import (
 
 from . import agent_loop, llm
 from .agent_registry import RevisionConflict, Staff
+from .contrastive_examples import (
+    build_real_draft_contrastive_fields,
+    enrich_human_example,
+    is_trivial_staff_reply,
+)
 from .store import Store
 from .workspace_files import sha
 from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wiki
@@ -53,7 +59,7 @@ from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wi
 log = logging.getLogger(__name__)
 
 VALID_CATEGORIES = ("feedback", "example")
-VALID_FEEDBACK_TARGETS = ("persona_style", "playbook_rule", "skill_sop", "wiki_fact")
+VALID_FEEDBACK_TARGETS = ("playbook_rule", "skill_sop", "wiki_fact")
 VALID_TARGETS = (*VALID_FEEDBACK_TARGETS, "example")
 VALID_PROPOSAL_STATUSES = ("open", "accepted", "reverted", "rejected", "stale")
 VALID_REASON_CODES = (
@@ -358,17 +364,16 @@ ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（提议机�
 
 核心铁律：
 1. **默认答案是 `unattributable`**！只有当你能从 `rejected / chosen / comment` 中逐字引用证据，指出一个可观察、可复现、与具体{customer_label}无关的 AI 错误行为时，才判为 `attributed`。
-2. 仅涉及语感、语气词、措辞润色或语序微调且没有批注说明可复用规律的，一律判为 `unattributable`（`reason_code="style_nuance"`），绝不强行编造规则。
-3. 严禁输出 `tool_policy` 或任何规定以外的 target！唯一允许的 4 个目标桶为：
-   - `persona_style`：可复现的表达习惯 / 说话规律（归入 persona.md 的「## 说话规律」）。payload: `{"habit": "...", "replace_old": "可选，需替换的旧条目原文"}`
+2. 仅涉及语感、语气词、措辞润色、分段节奏或口语化改写的，一律判为 `unattributable`（`reason_code="style_nuance"`）；这类表达改进由「黄金对比例子」沉淀，绝不强行编造规则。
+3. 严禁输出 `persona_style`、`tool_policy` 或任何规定以外的 target！唯一允许的 3 个目标桶为：
    - `playbook_rule`：业务处理打法与场景级工具用法（例如“查询库存后再确认交付”）（归入 playbook.md 托管块）。payload: `{"situation": "客户情境", "action": "具体处理步骤或工具用法"}`
    - `skill_sop`：多步业务 SOP 修改或新建（归入 workspace/skills/<id>/SKILL.md）。payload: `{"skill_id": "...", "action": "update|create", "before_text": "可选待替换原文片段", "after_text": "修改后的片段或正文", "name": "新建时必填", "description": "新建时选填", "tools": []}`
    - `wiki_fact`：知识库过时事实修订，或工具返回错误数据告警（归入 workspace/wiki/*.md 或工具数据源告警，绝不修改源码）。
      - 若是 Wiki 过时事实：payload: `{"wiki_path": "相对 wiki/ 的 .md 路径", "stale_quote": "文档中原文片段", "correction": "修订后表述", "data_source_issue": false}`
      - 若 tool_trace / tool_feedback 显示错误事实来自工具返回：payload: `{"data_source_issue": true, "tool_name": "工具名", "stale_quote": "错误数据片段", "correction": "实际正确信息（如有）"}`
 4. `evidence` 中的每一条 `quote` 必须逐字出自对应字段（`rejected` / `chosen` / `comment`），禁止改写或臆造。
-5. `situation / habit / action` 不得包含脱敏占位符（如 `<手机号>`、`<姓名>`）或 ≥4 位数字串。
-6. 一条提议只含一件事：每个 item 只写一个 target、一条说话规律 / 一条规则 / 一处 SOP 修改。同一条标注里若有多个互相独立、都有证据支撑的问题，就输出多个 item（共用同一个 `annotation_id`），不要把几件事塞进一个 item；没有可归因的问题时只输出一个 `unattributable` item。
+5. `situation / action` 不得包含脱敏占位符（如 `<手机号>`、`<姓名>`）或 ≥4 位数字串。
+6. 一条提议只含一件事：每个 item 只写一个 target、一条规则或一处 SOP 修改。同一条标注里若有多个互相独立、都有证据支撑的问题，就输出多个 item（共用同一个 `annotation_id`），不要把几件事塞进一个 item；没有可归因的问题时只输出一个 `unattributable` item。
 
 输出严格 JSON（不要附加解释文字）：
 {
@@ -380,7 +385,7 @@ ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（提议机�
       "confidence": 0.85,
       "observed_error": "简洁描述可观察的错误行为",
       "evidence": [{"from": "rejected | chosen | comment", "quote": "逐字引用子串"}],
-      "target": "persona_style | playbook_rule | skill_sop | wiki_fact | null",
+      "target": "playbook_rule | skill_sop | wiki_fact | null",
       "explicit": false,
       "payload": {}
     }
@@ -406,7 +411,6 @@ def _build_attribution_messages(
     general: bool = False,
 ) -> list[dict[str, str]]:
     inventory = {
-        "existing_speaking_habits": persona_speaking_bullets[:20],
         "existing_playbook_rules": [
             {"situation": r.get("situation"), "action": r.get("action")}
             for r in playbook_rules[:MAX_PLAYBOOK_RULES]
@@ -453,7 +457,26 @@ HUMAN_REPLY_LABEL_SYSTEM_PROMPT = """下面是{staff_label}**亲自打字发出*
 
 def _is_human_reply(ann: dict[str, Any]) -> bool:
     """人工亲自发出的回复：没有 AI 草稿可比，不做错误归因，直接作为示范候选。"""
-    return ann.get("source") == "human_reply" or bool((ann.get("sample") or {}).get("human_written"))
+    sample = ann.get("sample") or {}
+    if sample.get("entry_mode") == "critique_only":
+        return False
+    return ann.get("source") == "human_reply" or bool(sample.get("human_written"))
+
+
+def _is_human_authored_chosen(ann: dict[str, Any]) -> bool:
+    """判断最终回复能否用作人工示范；DPO 偏好对可以保留 AI 重试稿。"""
+    sample = ann.get("sample") or {}
+    has_chosen = bool(str(sample.get("chosen") or "").strip())
+    if "chosen_human_written" in sample:
+        return bool(sample["chosen_human_written"]) and has_chosen
+    mode = sample.get("entry_mode")
+    if mode == "critique_only":
+        return False
+    if mode in ("human_reply", "human_rewrite"):
+        return has_chosen
+    if ann.get("source") == "draft_edit" and int(sample.get("retry_count") or 0) > 0:
+        return False
+    return bool(ann.get("has_rewrite") or _is_human_reply(ann)) and has_chosen
 
 
 def _label_human_replies(
@@ -527,11 +550,9 @@ def _semantic_merge(
     - 和被拒绝/撤回过的提议同义 → 不拦截，照常提议并标记 previously_rejected。
     只处理 persona_style 与 playbook_rule；模型失败时保持原样（仍有精确去重兜底）。
     """
-    kinds = {"persona_style": "说话规律", "playbook_rule": "业务规则"}
+    kinds = {"playbook_rule": "业务规则"}
 
     def _text(target: str, p: dict[str, Any]) -> str:
-        if target == "persona_style":
-            return str(p.get("habit") or "")
         return f"遇到「{p.get('situation') or ''}」：{p.get('action') or ''}"
 
     entries: dict[str, dict[str, Any]] = {}
@@ -543,8 +564,6 @@ def _semantic_merge(
             cand_ids.append(eid)
     if not cand_ids:
         return
-    for i, b in enumerate(speaking_bullets):
-        entries[f"H{i}"] = {"target": "persona_style", "payload": {"habit": b}}
     for i, r in enumerate(rules):
         if r.get("situation"):
             entries[f"R{i}"] = {"target": "playbook_rule", "payload": {"situation": r.get("situation"), "action": r.get("action")}}
@@ -1246,6 +1265,7 @@ def execute_proposal_run(
     map_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     cluster_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     synth_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    contrastive_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     available_tools: list[str] | None = None,
     target: llm.Target | None = None,
     now: float | None = None,
@@ -1403,6 +1423,9 @@ def execute_proposal_run(
         labels: dict[int, dict[str, Any]] = {}
         observed_ids: set[int] = set()
         legacy_labels = label_fn is not None and not any((map_fn, cluster_fn, synth_fn))
+        use_contrastive = contrastive_fn is not None or (
+            llm_fn is None and map_fn is None and synth_fn is None and label_fn is None
+        )
         if human_replies and legacy_labels:
             labels = _label_human_replies(human_replies, label_fn, domain)
         elif human_replies:
@@ -1579,116 +1602,15 @@ def execute_proposal_run(
         if merge_invoke is not None:
             _semantic_merge(
                 attributed_pairs,
-                speaking_bullets=speaking_bullets,
+                speaking_bullets=[],
                 rules=active_rules,
                 open_proposals=open_proposals,
                 rejected_proposals=rejected_proposals,
-                clues=[*style_clues.values(), *playbook_clues.values()],
+                clues=[*playbook_clues.values()],
                 invoke=merge_invoke,
             )
 
-        # ---- 2.1 Bucket ①：persona_style（30 天内 >=2 个不同客户；一条提议只含一条说话规律，单次可提多条） ----
-        existing_style_sigs = {
-            normalize_rule_signature(b, target="persona_style") for b in speaking_bullets
-        }
-        style_groups: dict[str, dict[str, Any]] = {}
-        for ann, attr in attributed_pairs:
-            aid = int(ann["id"])
-            if attr["target"] != "persona_style":
-                continue
-            habit = attr["payload"]["habit"]
-            sig = normalize_rule_signature(habit, target="persona_style")
-            if sig in existing_style_sigs:
-                _mark(aid, "covered")
-                continue
-            _flag_rejected(attr, sig)
-            if sig in open_sigs:
-                _mark(aid, "proposed")
-                continue
-            grp = style_groups.setdefault(sig, {
-                "signature": sig,
-                "habit": habit,
-                "replace_old": attr["payload"].get("replace_old"),
-                "contacts": list(style_clues.get(sig, {}).get("contacts") or []),
-                "anns": [],
-                "sensitive": False,
-                "rationales": [],
-            })
-            seen_at = _annotation_seen_at(ann, now_ts=now_ts, now_override=now_override, real_now=real_now)
-            if now_ts - seen_at <= STYLE_PROPOSAL_WINDOW_DAYS * 86400.0:
-                grp["contacts"].append({"contact_id": ann["contact_id"], "seen_at": seen_at, "annotation_id": aid})
-            grp["anns"].append(ann)
-            grp.setdefault("rejected", set()).update(attr.get("previously_rejected") or [])
-            grp["sensitive"] = grp["sensitive"] or attr["sensitive"]
-            if attr["observed_error"]:
-                grp["rationales"].append(attr["observed_error"])
-
-        eligible_styles: list[tuple[int, float, dict[str, Any]]] = []
-        for sig, grp in style_groups.items():
-            grp["contacts"] = _merge_contact_entries(grp["contacts"])
-            distinct_cnt = len({c["contact_id"] for c in grp["contacts"]})
-            latest_ts = max((c["seen_at"] for c in grp["contacts"]), default=now_ts)
-            if distinct_cnt >= STYLE_PROPOSAL_MIN_CONTACTS:
-                eligible_styles.append((distinct_cnt, latest_ts, grp))
-            else:
-                if grp["contacts"]:
-                    style_clues[sig] = {
-                        "target": "persona_style",
-                        "signature": sig,
-                        "habit": grp["habit"],
-                        "replace_old": grp["replace_old"],
-                        "contacts": grp["contacts"],
-                        "seen": distinct_cnt,
-                        "last_seen": date.fromtimestamp(latest_ts).isoformat(),
-                    }
-                for a in grp["anns"]:
-                    _mark(int(a["id"]), "clue")
-
-        eligible_styles.sort(key=lambda x: (-x[0], -x[1]))
-        for distinct_cnt, latest_ts, grp in eligible_styles:
-            sig = grp["signature"]
-            habit = grp["habit"]
-            replace_old = grp.get("replace_old") if grp.get("replace_old") in speaking_bullets else None
-            added_preview = [] if replace_old else [habit]
-            replaced_preview = [{"old": replace_old, "new": habit}] if replace_old else []
-            before_section = extract_persona_speaking_section(cur_persona_md)
-            after_md_preview = update_persona_speaking_section(
-                cur_persona_md, added_preview, replace_bullets=replaced_preview,
-            )
-            after_section = extract_persona_speaking_section(after_md_preview)
-            source_ids = sorted({
-                int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
-            } | {int(a["id"]) for a in grp["anns"]})
-            rationale = "；".join(dict.fromkeys(grp["rationales"])) or f"30 天内 {distinct_cnt} 位不同{customer_label}指向同一表达习惯"
-            prop = _create_proposal(grp.get("rejected"), {
-                "run_id": run_id,
-                "persona_id": persona_id,
-                "persona_version": base_version,
-                "category": "feedback",
-                "target": "persona_style",
-                "target_ref": "persona.md",
-                "title": f"更新说话规律：{habit[:36]}",
-                "rationale": f"{rationale}（{distinct_cnt} 位不同{customer_label}）",
-                "base_sha": _text_sha(cur_persona_md),
-                "before_text": before_section,
-                "after_text": after_section,
-                "payload": {
-                    "habit": habit,
-                    "replace_old": replace_old,
-                    "distinct_contacts": distinct_cnt,
-                },
-                "signature": sig,
-                "sensitive": grp["sensitive"],
-                "source_annotation_ids": source_ids,
-                "boss_notified": False,
-            })
-            created_proposals.append(prop)
-            open_sigs.add(sig)
-            style_clues.pop(sig, None)
-            for a in grp["anns"]:
-                _mark(int(a["id"]), "proposed")
-
-        # ---- 2.2 Bucket ②：playbook_rule（>=2 不同客户或 explicit=True，单次 <=5、总数 <=20） ----
+        # ---- 2.2 Bucket ①：playbook_rule（>=2 不同客户或 explicit=True，单次 <=5、总数 <=20） ----
         active_rule_by_sig: dict[str, dict[str, Any]] = {}
         for r in active_rules:
             sit = str(r.get("situation") or "").strip()
@@ -2095,7 +2017,18 @@ def execute_proposal_run(
         seen_example_shas: set[str] = set()
         example_added_in_run = 0
         existing_pool_size = len(existing_examples) + len(open_example_props)
-        for ann, attr in attributed_pairs:
+        style_rewrite_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = [
+            (ann, attributions[int(ann["id"])])
+            for ann in to_attribute
+            if attributions[int(ann["id"])]["verdict"] == "unattributable"
+            and _is_human_authored_chosen(ann)
+            and attributions[int(ann["id"])].get("reason_code") == "style_nuance"
+            and not attributions[int(ann["id"])].get("gate_failed")
+            and float((ann.get("sample") or {}).get("edit_ratio") or 0.0) >= 0.25
+        ]
+        for ann, attr in [*attributed_pairs, *style_rewrite_pairs]:
+            if not _is_human_authored_chosen(ann):
+                continue
             aid = int(ann["id"])
             sample = ann.get("sample") or {}
             chosen = str(sample.get("chosen") or "").strip()
@@ -2142,6 +2075,7 @@ def execute_proposal_run(
                 continue
 
             example_id = f"ex-{uuid.uuid4().hex[:10]}"
+            contrastive_fields = build_real_draft_contrastive_fields(rejected, chosen, action=sit_label)
             example_row = {
                 "id": example_id,
                 "source": "proposals",
@@ -2150,6 +2084,7 @@ def execute_proposal_run(
                 "situation": sit_label,
                 "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
                 "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": chosen}],
+                **contrastive_fields,
             }
             user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
             ex_sensitive = bool(attr.get("sensitive")) or _check_sensitive(chosen, domain=domain, general=ws.preset == "general")
@@ -2169,6 +2104,8 @@ def execute_proposal_run(
                     "example_id": example_id,
                     "sample_sha": sample_sha,
                     "situation": sit_label,
+                    "action": contrastive_fields["action"],
+                    "comparison_source": contrastive_fields["comparison_source"],
                     "example": example_row,
                 },
                 "signature": sig,
@@ -2181,90 +2118,234 @@ def execute_proposal_run(
             open_sigs.add(sig)
             situation_counts[sit_key] += 1
             example_added_in_run += 1
+            if attr.get("verdict") != "attributed":
+                _mark(aid, "proposed")
 
-        # ---- Stage 3b：人工亲自发出的回复 → 模型挑出值得收的，作为示范提议（带 situation / action） ----
-        move_counts = Counter(
-            prop["payload"].get("cluster_id") for prop in open_example_props
-        )
-        move_counts.update(row.get("cluster_id") for row in existing_examples)
-        for ann in human_replies:
-            aid = int(ann["id"])
-            lab = labels.get(aid) or {}
-            attributions[aid]["payload"] = lab
-            cluster_id = lab.get("cluster_id")
-            sample = ann.get("sample") or {}
-            reply = str(sample.get("chosen") or "").strip()
-            ctx_msgs = [
-                {"role": m["role"], "content": str(m.get("content") or "")}
-                for m in (sample.get("context") or [])
-                if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
-            ]
-            if not lab.get("keep") or not reply or not ctx_msgs or ctx_msgs[-1]["role"] != "user" or agent_loop._unsafe_text(reply):
-                attributions[aid]["gate_note"] = "not_example"
-                _mark(aid, "unattributable")
-                continue
-            sample_sha = str(ann.get("sample_sha") or "") or hashlib.sha256(
-                json.dumps({"context": ctx_msgs, "chosen": reply}, ensure_ascii=False, sort_keys=True).encode("utf-8")
-            ).hexdigest()[:24]
-            sig = normalize_rule_signature(sample_sha, target="example")
-            sit_label = str(lab.get("situation") or f"ann-{aid}")
-            sit_key = normalize_rule_signature(sit_label, target="ex_sit")
-            total_pool = existing_pool_size + example_added_in_run
-            cap = max(1, total_pool // 10) if existing_pool_size >= 10 else 3
-            if sample_sha in existing_example_shas or sample_sha in seen_example_shas or sig in open_sigs:
-                _mark(aid, "covered")
-                continue
-            if situation_counts[sit_key] >= cap or (cluster_id and move_counts[cluster_id] >= 2):
-                attributions[aid]["gate_note"] = "situation_cap"
-                _mark(aid, "covered")
-                continue
-            example_id = f"ex-{uuid.uuid4().hex[:10]}"
-            example_row = {
-                "id": example_id,
-                "source": "human",
-                "cluster_id": cluster_id,
-                "annotation_id": aid,
-                "sample_sha": sample_sha,
-                "situation": sit_label,
-                "action": str(lab.get("action") or ""),
-                "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
-                "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": reply}],
-            }
-            user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
-            prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
-                "run_id": run_id,
-                "persona_id": persona_id,
-                "persona_version": base_version,
-                "category": "example",
-                "target": "example",
-                "target_ref": "examples.jsonl",
-                "title": f"新增示范样本：{user_q[:28]}",
-                "rationale": "人工亲自发出的回复",
-                "base_sha": None,
-                "before_text": "",
-                "after_text": reply,
-                "payload": {
-                    "example_id": example_id,
+        # ---- Stage 3b：人工亲自发出的回复 → 黄金对比例子（实跑）或传统示范样本（兼容旧测试桩） ----
+        if use_contrastive and human_replies:
+            contrastive_invoke = contrastive_fn or _invoke_llm
+            contrastive_jobs: list[tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], str, str, str]] = []
+            for ann in human_replies:
+                aid = int(ann["id"])
+                lab = labels.get(aid) or {}
+                attributions[aid]["payload"] = lab
+                sample = ann.get("sample") or {}
+                reply = str(sample.get("chosen") or "").strip()
+                ctx_msgs = [
+                    {"role": m["role"], "content": str(m.get("content") or "")}
+                    for m in (sample.get("context") or [])
+                    if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+                ]
+                if (
+                    not reply
+                    or not ctx_msgs
+                    or ctx_msgs[-1]["role"] != "user"
+                    or agent_loop._unsafe_text(reply)
+                    or is_trivial_staff_reply(reply)
+                ):
+                    attributions[aid]["gate_note"] = "not_example"
+                    _mark(aid, "unattributable")
+                    continue
+                sample_sha = str(ann.get("sample_sha") or "") or hashlib.sha256(
+                    json.dumps({"context": ctx_msgs, "chosen": reply}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest()[:24]
+                sig = normalize_rule_signature(sample_sha, target="example")
+                if sample_sha in existing_example_shas or sample_sha in seen_example_shas or sig in open_sigs:
+                    _mark(aid, "covered")
+                    continue
+                seen_example_shas.add(sample_sha)
+                contrastive_jobs.append((ann, lab, ctx_msgs, reply, sample_sha, sig))
+
+            def _enrich_one(job: tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], str, str, str]) -> tuple[dict[str, Any] | None, Exception | None]:
+                ann, lab, ctx_msgs, reply, _, _ = job
+                try:
+                    enriched = enrich_human_example(
+                        ctx_msgs,
+                        reply,
+                        contrastive_invoke,
+                        domain=domain,
+                        action_hint=str(lab.get("action") or ""),
+                    )
+                    return enriched, None
+                except Exception as exc:
+                    log.warning("构造黄金对比例子失败（annotation_id=%s）", ann["id"], exc_info=True)
+                    return None, exc
+
+            workers = 4 if (contrastive_fn is None and llm_fn is None and len(contrastive_jobs) > 1) else 1
+            if workers > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(contrastive_jobs))) as pool:
+                    enriched_results = list(pool.map(_enrich_one, contrastive_jobs))
+            else:
+                enriched_results = [_enrich_one(job) for job in contrastive_jobs]
+
+            errors = [err for _, err in enriched_results if err is not None]
+            if contrastive_jobs and len(errors) == len(contrastive_jobs):
+                raise errors[0]
+
+            for (ann, lab, ctx_msgs, reply, sample_sha, sig), (enriched, err) in zip(contrastive_jobs, enriched_results):
+                aid = int(ann["id"])
+                if err is not None or enriched is None:
+                    attributions[aid]["gate_note"] = "contrastive_error"
+                    _mark(aid, "unattributable")
+                    continue
+                if enriched.get("skip"):
+                    attributions[aid]["gate_note"] = str(enriched.get("skip_reason") or "not_example")
+                    _mark(aid, "unattributable")
+                    continue
+                ai_bubbles = list(enriched.get("comparison") or [])
+                meta = enriched.get("contrastive_meta") or {}
+                if not ai_bubbles:
+                    status_tag = str(meta.get("status") or "skipped")
+                    attributions[aid]["gate_note"] = f"contrastive_{status_tag}"
+                    _mark(aid, "covered" if status_tag == "minimal_style_gap" else "unattributable")
+                    continue
+
+                cluster_id = lab.get("cluster_id")
+                user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
+                action_str = str(enriched.get("action") or lab.get("action") or "").strip()
+                sit_label = str(lab.get("situation") or action_str or user_q[:30] or f"ann-{aid}")
+                example_id = f"ex-{uuid.uuid4().hex[:10]}"
+                example_row = {
+                    "id": example_id,
+                    "schema_version": enriched["schema_version"],
+                    "source": "human",
                     "cluster_id": cluster_id,
+                    "annotation_id": aid,
+                    "sample_sha": sample_sha,
+                    "situation": sit_label,
+                    "action": action_str,
+                    "actions": enriched.get("actions") or [],
+                    "reference_facts": enriched.get("reference_facts") or [],
+                    "comparison": ai_bubbles,
+                    "staff": enriched.get("staff") or [],
+                    "comparison_source": enriched.get("comparison_source") or "synthetic_on_policy",
+                    "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+                    "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": reply}],
+                }
+                attributions[aid]["payload"] = {
+                    **lab,
+                    "situation": sit_label,
+                    "action": action_str,
+                    "comparison_source": example_row["comparison_source"],
+                }
+                prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
+                    "run_id": run_id,
+                    "persona_id": persona_id,
+                    "persona_version": base_version,
+                    "category": "example",
+                    "target": "example",
+                    "target_ref": "examples.jsonl",
+                    "title": f"黄金对比例子：{user_q[:28]}",
+                    "rationale": "",
+                    "base_sha": None,
+                    "before_text": "\n".join(ai_bubbles),
+                    "after_text": reply,
+                    "payload": {
+                        "example_id": example_id,
+                        "cluster_id": cluster_id,
+                        "sample_sha": sample_sha,
+                        "situation": sit_label,
+                        "action": action_str,
+                        "actions": example_row["actions"],
+                        "reference_facts": example_row["reference_facts"],
+                        "comparison_source": example_row["comparison_source"],
+                        "contrastive_meta": meta,
+                        "example": example_row,
+                    },
+                    "signature": sig,
+                    "sensitive": False,
+                    "source_annotation_ids": [aid],
+                    "boss_notified": False,
+                })
+                if lab.get("observation_ids"):
+                    store.link_proposal_evidence(prop["id"], lab["observation_ids"])
+                created_proposals.append(prop)
+                open_sigs.add(sig)
+                example_added_in_run += 1
+                _mark(aid, "proposed")
+        else:
+            move_counts = Counter(
+                prop["payload"].get("cluster_id") for prop in open_example_props
+            )
+            move_counts.update(row.get("cluster_id") for row in existing_examples)
+            for ann in human_replies:
+                aid = int(ann["id"])
+                lab = labels.get(aid) or {}
+                attributions[aid]["payload"] = lab
+                cluster_id = lab.get("cluster_id")
+                sample = ann.get("sample") or {}
+                reply = str(sample.get("chosen") or "").strip()
+                ctx_msgs = [
+                    {"role": m["role"], "content": str(m.get("content") or "")}
+                    for m in (sample.get("context") or [])
+                    if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()
+                ]
+                if not lab.get("keep") or not reply or not ctx_msgs or ctx_msgs[-1]["role"] != "user" or agent_loop._unsafe_text(reply):
+                    attributions[aid]["gate_note"] = "not_example"
+                    _mark(aid, "unattributable")
+                    continue
+                sample_sha = str(ann.get("sample_sha") or "") or hashlib.sha256(
+                    json.dumps({"context": ctx_msgs, "chosen": reply}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+                ).hexdigest()[:24]
+                sig = normalize_rule_signature(sample_sha, target="example")
+                sit_label = str(lab.get("situation") or f"ann-{aid}")
+                sit_key = normalize_rule_signature(sit_label, target="ex_sit")
+                total_pool = existing_pool_size + example_added_in_run
+                cap = max(1, total_pool // 10) if existing_pool_size >= 10 else 3
+                if sample_sha in existing_example_shas or sample_sha in seen_example_shas or sig in open_sigs:
+                    _mark(aid, "covered")
+                    continue
+                if situation_counts[sit_key] >= cap or (cluster_id and move_counts[cluster_id] >= 2):
+                    attributions[aid]["gate_note"] = "situation_cap"
+                    _mark(aid, "covered")
+                    continue
+                example_id = f"ex-{uuid.uuid4().hex[:10]}"
+                example_row = {
+                    "id": example_id,
+                    "source": "human",
+                    "cluster_id": cluster_id,
+                    "annotation_id": aid,
                     "sample_sha": sample_sha,
                     "situation": sit_label,
                     "action": str(lab.get("action") or ""),
-                    "example": example_row,
-                },
-                "signature": sig,
-                "sensitive": _check_sensitive(reply, domain=domain),
-                "source_annotation_ids": [aid],
-                "boss_notified": False,
-            })
-            if lab.get("observation_ids"):
-                store.link_proposal_evidence(prop["id"], lab["observation_ids"])
-            created_proposals.append(prop)
-            seen_example_shas.add(sample_sha)
-            open_sigs.add(sig)
-            situation_counts[sit_key] += 1
-            example_added_in_run += 1
-            move_counts[cluster_id] += 1
-            _mark(aid, "proposed")
+                    "time": datetime.fromtimestamp(now_ts).isoformat(timespec="seconds"),
+                    "messages": [*ctx_msgs[-6:], {"role": "assistant", "content": reply}],
+                }
+                user_q = ctx_msgs[-1]["content"].replace("<sep>", " ").strip()
+                prop = _create_proposal(rejected_ids_by_sig.get(sig) or ([0] if sig in tombstone_sigs else []), {
+                    "run_id": run_id,
+                    "persona_id": persona_id,
+                    "persona_version": base_version,
+                    "category": "example",
+                    "target": "example",
+                    "target_ref": "examples.jsonl",
+                    "title": f"新增示范样本：{user_q[:28]}",
+                    "rationale": "人工亲自发出的回复",
+                    "base_sha": None,
+                    "before_text": "",
+                    "after_text": reply,
+                    "payload": {
+                        "example_id": example_id,
+                        "cluster_id": cluster_id,
+                        "sample_sha": sample_sha,
+                        "situation": sit_label,
+                        "action": str(lab.get("action") or ""),
+                        "example": example_row,
+                    },
+                    "signature": sig,
+                    "sensitive": _check_sensitive(reply, domain=domain),
+                    "source_annotation_ids": [aid],
+                    "boss_notified": False,
+                })
+                if lab.get("observation_ids"):
+                    store.link_proposal_evidence(prop["id"], lab["observation_ids"])
+                created_proposals.append(prop)
+                seen_example_shas.add(sample_sha)
+                open_sigs.add(sig)
+                situation_counts[sit_key] += 1
+                example_added_in_run += 1
+                move_counts[cluster_id] += 1
+                _mark(aid, "proposed")
 
         # 持久化未满门槛的观察线索池（仅写 clues.json，绝不改 persona.md/playbook.md/examples.jsonl/SKILL.md/wiki）
         merged_clues: list[dict[str, Any]] = []
@@ -2362,6 +2443,7 @@ def run_proposals(
     map_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     cluster_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     synth_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
+    contrastive_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     available_tools: list[str] | None = None,
     target: llm.Target | None = None,
     config: dict[str, Any] | None = None,
@@ -2380,7 +2462,8 @@ def run_proposals(
     )
     return execute_proposal_run(
         store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, label_fn=label_fn,
-        map_fn=map_fn, cluster_fn=cluster_fn, synth_fn=synth_fn, available_tools=available_tools,
+        map_fn=map_fn, cluster_fn=cluster_fn, synth_fn=synth_fn,
+        contrastive_fn=contrastive_fn, available_tools=available_tools,
         target=resolved_target, now=now,
     )
 
@@ -2799,7 +2882,33 @@ def accept_proposal(
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
             examples = personas.read_examples(pid, ver)
             row = dict(payload.get("example") or {})
+            ann_ids: list[int] = []
+            for raw_aid in [*(prop.get("source_annotation_ids") or []), row.get("annotation_id")]:
+                if raw_aid is None:
+                    continue
+                try:
+                    aid_int = int(raw_aid)
+                except (TypeError, ValueError):
+                    continue
+                if aid_int not in ann_ids:
+                    ann_ids.append(aid_int)
             sample_sha = str(row.get("sample_sha") or payload.get("sample_sha") or "")
+            source_anns = [a for aid in ann_ids if (a := store.annotation(aid, include_deleted=True)) is not None]
+            if source_anns:
+                eligible_anns = [
+                    a for a in source_anns
+                    if _is_human_authored_chosen(a) and (not sample_sha or str(a.get("sample_sha") or "") == sample_sha)
+                ]
+                if not eligible_anns:
+                    store.update_proposal(proposal_id, status="stale", decided_at=now)
+                    store.publish({
+                        "type": "proposal",
+                        "persona_id": pid,
+                        "run_id": prop["run_id"],
+                        "proposal_id": proposal_id,
+                        "status": "stale",
+                    })
+                    raise ProposalConflictError("该示范提议源自非真人改写回复或快照已过期，不符合准入要求，已标记为过期（stale）")
             if sample_sha and any(str(r.get("sample_sha") or "") == sample_sha for r in examples):
                 raise ProposalConflictError("该示范样本已存在于 examples.jsonl 中")
             example_id = str(row.get("id") or payload.get("example_id") or f"ex-{uuid.uuid4().hex[:10]}")
