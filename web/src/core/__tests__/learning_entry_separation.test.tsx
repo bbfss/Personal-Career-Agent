@@ -151,6 +151,30 @@ describe("AnnotationPopover · turn", () => {
     render({ mode: "turn", mid: 2, initialMode: "critique" }, ann);
     expect(saveBtn().disabled).toBe(false);
   });
+
+  it("指出错误 preserves existing span comments instead of wiping edits", async () => {
+    const spanNote = { message_id: 2, start: 0, end: 2, quote: "第一", replacement: null, comment: "这里说错" };
+    const spanRewrite = { message_id: 3, start: 0, end: 2, quote: "第二", replacement: "二段", comment: "语气太硬" };
+    render({ mode: "turn", mid: 2, initialMode: "critique" }, annotation({ edits: [spanNote, spanRewrite], has_rewrite: true }));
+    expect(document.body.textContent).toContain("保存后将移除已代替的回答");
+    type(field("指出错误")!, "整体顺序也不对");
+    await save();
+    expect(onSave).toHaveBeenCalledWith(2, {
+      edits: [
+        spanNote,
+        { message_id: 3, start: 0, end: 2, quote: "第二", replacement: null, comment: "语气太硬" },
+      ],
+      comment: "整体顺序也不对",
+      tool_feedback: [],
+      revision: 4,
+    });
+  });
+
+  it("指出错误 does not warn about dropping rewrites when only span comments exist", () => {
+    const spanNote = { message_id: 2, start: 0, end: 2, quote: "第一", replacement: null, comment: "这里说错" };
+    render({ mode: "turn", mid: 2, initialMode: "critique" }, annotation({ edits: [spanNote], has_rewrite: false }));
+    expect(document.body.textContent).not.toContain("保存后将移除已代替的回答");
+  });
 });
 
 describe("AnnotationPopover · span", () => {
@@ -204,9 +228,20 @@ describe("AnnotationPopover · draft_edit", () => {
     render({ mode: "draft_edit", mid: 2, annotationId: 9, initialMode: "rewrite" }, retried());
     expect(field("第 1 条气泡")!.value).toBe("AI 重试稿");
     expect(saveBtn().disabled).toBe(true);
+    // 仅插入内部空格不构成实质改写
+    type(field("第 1 条气泡")!, "AI  重试 稿");
+    expect(saveBtn().disabled).toBe(true);
     type(field("第 1 条气泡")!, "人工定稿");
     await save();
     expect(onPatch).toHaveBeenCalledWith(9, { chosen_bubbles: ["人工定稿"], comment: "", revision: 4 });
+  });
+
+  it("treats legacy retry draft_edit without provenance fields as critique-only", () => {
+    const legacyRetry = annotation(
+      { source: "draft_edit", has_rewrite: true },
+      { rejected: "AI 初稿", chosen: "AI 重试稿", retry_count: 1 },
+    );
+    expect(isCritiqueOnly(legacyRetry)).toBe(true);
   });
 
   it("代替回答 on an existing human rewrite allows a note-only update", async () => {

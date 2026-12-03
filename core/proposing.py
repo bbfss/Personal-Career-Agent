@@ -2882,6 +2882,27 @@ def accept_proposal(
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
             examples = personas.read_examples(pid, ver)
             row = dict(payload.get("example") or {})
+            ann_ids: list[int] = []
+            for raw_aid in [*(prop.get("source_annotation_ids") or []), row.get("annotation_id")]:
+                if raw_aid is None:
+                    continue
+                try:
+                    aid_int = int(raw_aid)
+                except (TypeError, ValueError):
+                    continue
+                if aid_int not in ann_ids:
+                    ann_ids.append(aid_int)
+            source_anns = [a for aid in ann_ids if (a := store.annotation(aid, include_deleted=True)) is not None]
+            if source_anns and not any(_is_human_authored_chosen(a) for a in source_anns):
+                store.update_proposal(proposal_id, status="stale", decided_at=now)
+                store.publish({
+                    "type": "proposal",
+                    "persona_id": pid,
+                    "run_id": prop["run_id"],
+                    "proposal_id": proposal_id,
+                    "status": "stale",
+                })
+                raise ProposalConflictError("该示范提议源自非真人改写回复，不符合准入要求，已标记为过期（stale）")
             sample_sha = str(row.get("sample_sha") or payload.get("sample_sha") or "")
             if sample_sha and any(str(r.get("sample_sha") or "") == sample_sha for r in examples):
                 raise ProposalConflictError("该示范样本已存在于 examples.jsonl 中")

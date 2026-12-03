@@ -257,11 +257,12 @@ export type AnnotationEntry = "rewrite" | "critique";
 
 /** 只指出了错误、没有真人改写回复文本的标注；不进入黄金对比例子 */
 export function isCritiqueOnly(ann: Annotation): boolean {
-  return (
-    ann.sample?.entry_mode === "critique_only" ||
-    ann.sample?.chosen_human_written === false ||
-    (!ann.has_rewrite && ann.source !== "human_reply")
-  );
+  if (ann.sample?.chosen_human_written === true) return false;
+  if (ann.sample?.chosen_human_written === false) return true;
+  if (ann.sample?.entry_mode === "critique_only") return true;
+  if (ann.sample?.entry_mode === "human_reply" || ann.sample?.entry_mode === "human_rewrite") return false;
+  if (ann.source === "draft_edit" && Number(ann.sample?.retry_count ?? 0) > 0) return true;
+  return !ann.has_rewrite && ann.source !== "human_reply";
 }
 
 export type AnnotationAnchor =
@@ -733,8 +734,10 @@ export function AnnotationPopover({
   const bubblesChanged = useMemo(() => {
     if (!anchor || anchor.mode === "span") return false;
     const initCleaned = initState.bubbles.map((b) => b.trim()).filter(Boolean);
-    if (cleanedTurnBubbles.length !== initCleaned.length) return true;
-    return cleanedTurnBubbles.some((b, i) => b !== initCleaned[i]);
+    return (
+      cleanedTurnBubbles.join("<sep>").replace(/\s+/g, "") !==
+      initCleaned.join("<sep>").replace(/\s+/g, "")
+    );
   }, [anchor, cleanedTurnBubbles, initState.bubbles]);
 
   const hasRewrite = useMemo(() => {
@@ -751,13 +754,14 @@ export function AnnotationPopover({
   const rewriteReady = anchor?.mode === "draft_edit" ? (bubblesChanged ? hasRewrite : draftHumanRewrite) : hasRewrite;
   const critiqueReady = comment.trim().length > 0 || (anchor?.mode !== "span" && existingToolFeedback.length > 0);
   const canSave = !readOnly && !saving && !turnBusy && (entry === "rewrite" ? rewriteReady : critiqueReady);
-  // 指出错误会去掉此前代替的回答（草稿审批记录不动 chosen）
+  // 指出错误会去掉此前代替的回答，但保留已有的划词批注（草稿审批记录不动 chosen）
   const dropsRewrite =
     entry === "critique" &&
     !!anchor &&
     (anchor.mode === "span"
       ? !!liveExistingEdit && liveExistingEdit.replacement !== null
-      : anchor.mode === "turn" && !!annotation?.edits.length);
+      : anchor.mode === "turn" &&
+        Boolean(annotation?.edits.some((e) => e.message_id === null || e.replacement !== null)));
   const canDelete = !readOnly && Boolean(
     anchor && (anchor.mode === "span" ? liveExistingEdit && annotation : annotation),
   );
@@ -893,8 +897,11 @@ export function AnnotationPopover({
           revision,
         });
       } else {
+        const preservedCritiqueSpans: AnnotationSpanEdit[] = (annotation?.edits ?? [])
+          .filter((e): e is AnnotationSpanEdit => e.message_id !== null && Boolean(e.comment?.trim()))
+          .map((e) => ({ ...e, replacement: null }));
         await onSave(anchor.mid, {
-          edits: [],
+          edits: preservedCritiqueSpans,
           comment: comment.trim(),
           tool_feedback: existingToolFeedback,
           revision,

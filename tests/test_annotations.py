@@ -1351,6 +1351,95 @@ def test_retry_example_requires_human_text_edit(client, monkeypatch, hand_edited
     assert [p["comparison_source"] for p in examples] == (["real_draft"] if hand_edited else [])
 
 
+def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_approve_stale(client, monkeypatch):
+    """回归守卫：封堵复盘空格升级、post_message 原文绕过、旧版 open example 落盘与旧 human_reply 补注降级。"""
+    S = client.state
+    cid = "demo-r001"
+    S.store.add_message(cid, "customer", "面试需要准备什么？")
+    drafts = iter([
+        _send_msg("直接来就行"),
+        _send_msg("请携带身份证和健康证，提前约好面试时间。"),
+        _send_msg("直接带身份证来面试就行"),
+        _send_msg("直接带身份证和健康证来面试就行"),
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(drafts))
+
+    # 1) 拒稿重试原样发出 d2 后，PATCH 提交完全相同 d2 或仅加内部空格，绝不能升级为真人改写
+    d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    d2 = client.post(f"/api/contacts/{cid}/drafts/{d1['draft_id']}/retry", json={"reason": "说明所需材料"}).json()["draft"]
+    sent = client.post(f"/api/contacts/{cid}/drafts/{d2['id']}/send", json={"bubbles": d2["bubbles"]}).json()
+    ann = sent["annotation"]
+    assert ann["sample"]["chosen_human_written"] is False
+    assert ann["sample"]["entry_mode"] == "critique_only"
+
+    for attempt_bubbles in (d2["bubbles"], ["请携带 身份证和健康证， 提前约好面试时间。"]):
+        patched = client.patch(
+            f"/api/annotations/{ann['id']}",
+            json={"chosen_bubbles": attempt_bubbles, "comment": "确认说明"},
+        )
+        assert patched.status_code == 200
+        body = patched.json()
+        assert body["dpo_eligible"] is True
+        assert body["sample"]["chosen_human_written"] is False
+        assert body["sample"]["entry_mode"] == "critique_only"
+
+    # 2) 旧版升级前已生成的 open example 提议若源自非真人改写标注，批准时必须拦截并标为 stale，不写 examples.jsonl
+    run = S.store.create_proposal_run(persona_id=ann["persona_id"], base_version=ann["persona_version"] or "v0")
+    stale_prop = S.store.create_proposal({
+        "run_id": run["id"],
+        "persona_id": ann["persona_id"],
+        "persona_version": ann["persona_version"] or "v0",
+        "category": "example",
+        "target": "example",
+        "target_ref": "examples.jsonl",
+        "title": "旧版遗留重试示范",
+        "rationale": "pre-upgrade",
+        "before_text": ann["sample"]["rejected"],
+        "after_text": ann["sample"]["chosen"],
+        "payload": {
+            "example_id": "ex-legacy-retry",
+            "sample_sha": ann["sample_sha"],
+            "example": {"id": "ex-legacy-retry", "annotation_id": ann["id"], "sample_sha": ann["sample_sha"]},
+        },
+        "signature": f"example:{ann['sample_sha']}",
+        "source_annotation_ids": [ann["id"]],
+    })
+    with pytest.raises(proposing.ProposalConflictError):
+        proposing.accept_proposal(S.store, S.ws, stale_prop["id"])
+    assert S.store.get_proposal(stale_prop["id"])["status"] == "stale"
+    assert all(r.get("id") != "ex-legacy-retry" for r in S.ws.staff_registry(S.store).read_examples(ann["persona_id"], ann["persona_version"] or "v0"))
+
+    # 3) POST /api/contacts/{cid}/messages 带 draft_id 提交无修改的 d2 原文，必须同样判为 critique_only
+    S.store.add_message(cid, "customer", "再确认一下需要带什么？")
+    d3 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    d4 = client.post(f"/api/contacts/{cid}/drafts/{d3['draft_id']}/retry", json={"reason": "写清材料清单"}).json()["draft"]
+    res_msg = client.post(
+        f"/api/contacts/{cid}/messages",
+        json={"text": d4["bubbles"][0], "draft_id": d4["id"]},
+    )
+    assert res_msg.status_code == 200
+    d4_ann = next(a for a in S.store.annotations(cid) if a["turn_key"] == f"draft:{d3['draft_id']}")
+    assert d4_ann["sample"]["chosen_human_written"] is False
+    assert d4_ann["sample"]["entry_mode"] == "critique_only"
+
+    # 4) 缺少新字段的旧版 source=human_reply 标注补写 comment，必须保留 human_reply 资格，不得降级为 critique_only
+    S.store.add_message(cid, "customer", "那我明天过去行吗？")
+    m_human = S.store.add_message(cid, "human", "带着身份证原件直接过来找我就行。")
+    legacy_hr = annotations.record_human_reply(
+        S.store, S.ws, cid, [m_human], staff_meta={"agent_id": "xiaoqi", "persona_id": "xiaoqi", "persona_version": "v0"}
+    )
+    assert legacy_hr is not None
+    del legacy_hr["sample"]["entry_mode"], legacy_hr["sample"]["chosen_human_written"]
+    S.store.upsert_annotation(legacy_hr)
+    patched_hr = client.patch(f"/api/annotations/{legacy_hr['id']}", json={"comment": "口语自然，可做示范"})
+    assert patched_hr.status_code == 200
+    hr_body = patched_hr.json()
+    assert hr_body["sample"]["entry_mode"] == "human_reply"
+    assert hr_body["sample"]["chosen_human_written"] is True
+    assert proposing._is_human_reply(hr_body) is True
+    assert proposing._is_human_authored_chosen(hr_body) is True
+
+
 def test_historical_tool_feedback_annotation_and_proposaling(client):
     """验证人机交互模式下对历史工具调用单独标错，持久化 tool_feedback 并馈入 提议。"""
     S = client.state

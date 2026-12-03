@@ -1204,13 +1204,19 @@ def create_app() -> FastAPI:
             finalized = S.store.finalize_draft_sent(body.draft_id, cid) or claimed_draft
             try:
                 lineage = S.store.draft_lineage(body.draft_id)
+                sent_list = sent if isinstance(sent, list) else ([sent] if sent else [])
+                sent_text = join_bubbles(
+                    str(m.get("text") or "") for m in sent_list if m and str(m.get("text") or "").strip()
+                )
+                draft_text = join_bubbles(split_bubbles(finalized.get("text") or ""))
+                human_authored_reply = bool(sent_text) and annotations._compact_ws(sent_text) != annotations._compact_ws(draft_text)
                 ann = annotations.record_draft_edit(
                     S.store,
                     S.ws,
                     cid,
                     body.draft_id,
                     sent,
-                    human_authored_reply=True,
+                    human_authored_reply=human_authored_reply,
                     comment=body.comment,
                     draft=finalized,
                     lineage=lineage,
