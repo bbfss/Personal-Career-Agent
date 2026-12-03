@@ -1638,7 +1638,6 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       emit({ type: "channel", account_id: id });
       return structuredClone(acc);
     }
-    if (method === "POST" && action === "login-challenge") return {};
     if (method === "POST" && action) {
       if (action === "disable") {
         if (acc.builtin) throw new ApiError(409, "内置渠道不能停用");

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { errText, useDeviceAgents, useDeviceConn, type DeviceKey, type Plugin, type SkillSummary } from "./core";
+import { errText, useDeviceAgents, useDeviceConn, type ChannelAccount, type ChannelDriver, type DeviceKey, type Plugin, type SkillSummary } from "./core";
 
 export const CHANNELS = [
   { id: "web", name: "网页", connected: true },
@@ -9,6 +9,40 @@ export const CHANNELS = [
   { id: "qq", name: "QQ", connected: false },
   { id: "wechat", name: "微信", connected: false },
 ];
+
+export function useChannels(device?: DeviceKey) {
+  const conn = useDeviceConn(device);
+  const [accounts, setAccounts] = useState<ChannelAccount[]>();
+  const [drivers, setDrivers] = useState<ChannelDriver[]>();
+  const [error, setError] = useState("");
+  const reload = useCallback(async () => {
+    if (!conn) return;
+    const gen = conn.generation;
+    try {
+      const [a, d] = await Promise.all([conn.client.channels(), conn.client.channelDrivers()]);
+      if (gen !== conn.generation) return;
+      setAccounts(a);
+      setDrivers(d);
+      setError("");
+    } catch (e) {
+      if (gen !== conn.generation) return;
+      setError(errText(e));
+    }
+  }, [conn]);
+  useEffect(() => {
+    setAccounts(undefined);
+    setDrivers(undefined);
+    setError("");
+    if (!conn) return;
+    void reload();
+    const onReturn = () => { if (document.visibilityState === "visible") void reload(); };
+    document.addEventListener("visibilitychange", onReturn);
+    const off = conn.events.onEvent((event) => { if (event.type === "channel") void reload(); });
+    const offReconnect = conn.events.onReconnect(reload);
+    return () => { document.removeEventListener("visibilitychange", onReturn); off(); offReconnect(); };
+  }, [conn, reload]);
+  return { accounts, drivers, error, reload };
+}
 
 export function useSkills(device?: DeviceKey) {
   const conn = useDeviceConn(device);

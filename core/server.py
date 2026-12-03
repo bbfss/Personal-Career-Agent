@@ -28,7 +28,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Literal
 from urllib.parse import quote
 
-from fastapi import Depends, Body, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, Body, FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import Headers, UploadFile
@@ -2604,11 +2604,6 @@ def create_app() -> FastAPI:
     @app.post("/api/channels/{account_id}/login")
     def login_channel_account(account_id: str):
         return mutate_channel(S.channels.start_login, account_id)
-
-    @app.post("/api/channels/{account_id}/login-challenge")
-    def channel_login_challenge(account_id: str, response: Response):
-        response.headers["Cache-Control"] = "no-store"
-        return mutate_channel(S.channels.login_challenge, account_id)
 
     @app.post("/api/channels/{account_id}/logout")
     def logout_channel_account(account_id: str):

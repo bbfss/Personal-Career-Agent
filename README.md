@@ -80,12 +80,6 @@ flowchart TD
 | `wechat-channel` | 微信多账号渠道（MimicWX-Linux v0.6.1，支持多账号隔离与历史补拉） |
 | `wecom`、`qq-channel` | 渠道接入开发中，默认停用 |
 
-微信扫码可在「渠道 → 账号 → 扫码登录」完成。使用 MimicWX-Linux Docker 时，在托管设备上配置：
-
-- 给每个微信实例使用独立容器，并在该容器镜像中安装 `imagemagick` 和 `zbar-tools`。采集使用容器的 `wechat` 用户与 `DISPLAY=:1`。
-- 由设备管理员在 CareerAgent 服务环境中设置 `PCA_WECHAT_LOGIN_CONTAINERS='{"wx-main":"mimicwx"}'`，将渠道账号 ID 映射到对应容器名。服务需要能对该容器执行 `docker exec`。
-- 在渠道高级设置填写微信的 noVNC 地址，供刷新二维码或填写微信验证码时打开登录窗口。二维码通过已授权的设备连接返回，虚拟桌面截图留在托管设备。
-
 **编写插件。** 新建 `plugins/<id>/plugin.yaml`，填写 `id`、`name`、`icon`、`category`、`description`、`version`、`kind`、`auth`、`config_schema`、`default_enabled`。目录名须与 `id` 一致。类别键为 `knowledge`、`rider`、`communication`、`map`、`workflow`、`calendar`、`email`、`channel`、`mcp`。配置项在 `config_schema` 中声明 `name`、`label`、`type`，可选 `secret`、`required`、`options`。在同目录普通 Python 文件里定义工具并重启后端加载清单。
 
 ```python
