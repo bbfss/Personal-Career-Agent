@@ -152,16 +152,21 @@ describe("AnnotationPopover · turn", () => {
     expect(saveBtn().disabled).toBe(false);
   });
 
-  it("指出错误 preserves existing span comments instead of wiping edits", async () => {
+  it("指出错误 preserves existing span comments and commentless highlight spans instead of wiping edits", async () => {
     const spanNote = { message_id: 2, start: 0, end: 2, quote: "第一", replacement: null, comment: "这里说错" };
+    const spanHighlightOnly = { message_id: 2, start: 2, end: 4, quote: "段话", replacement: null, comment: null };
     const spanRewrite = { message_id: 3, start: 0, end: 2, quote: "第二", replacement: "二段", comment: "语气太硬" };
-    render({ mode: "turn", mid: 2, initialMode: "critique" }, annotation({ edits: [spanNote, spanRewrite], has_rewrite: true }));
+    render(
+      { mode: "turn", mid: 2, initialMode: "critique" },
+      annotation({ edits: [spanNote, spanHighlightOnly, spanRewrite], has_rewrite: true }),
+    );
     expect(document.body.textContent).toContain("保存后将移除已代替的回答");
     type(field("指出错误")!, "整体顺序也不对");
     await save();
     expect(onSave).toHaveBeenCalledWith(2, {
       edits: [
         spanNote,
+        spanHighlightOnly,
         { message_id: 3, start: 0, end: 2, quote: "第二", replacement: null, comment: "语气太硬" },
       ],
       comment: "整体顺序也不对",

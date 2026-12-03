@@ -1183,6 +1183,11 @@ def create_app() -> FastAPI:
                         raise HTTPException(409, "草稿已被其他操作处理，请刷新")
 
         cancel_debounce(cid, max_version=snap_ver)
+        if claimed_draft is not None:
+            draft_text = join_bubbles(split_bubbles(claimed_draft.get("text") or ""))
+            body_norm = join_bubbles(split_bubbles(body.text))
+            draft_edited = bool(body_norm) and annotations._compact_ws(body_norm) != annotations._compact_ws(draft_text)
+            c = agent_loop._with_meta(c, {"from_draft": True, "draft_id": body.draft_id, "edited": draft_edited})
         try:
             sent = c.channel_for(cid, account_id=body.account_id).send_text(cid, body.text)
         except (ChannelDeliveryError, RuntimeError) as e:

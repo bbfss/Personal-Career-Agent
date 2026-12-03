@@ -1551,7 +1551,12 @@ def record_human_reply(
     for m in reversed(prior):
         if not is_dialog_message(m):
             continue
-        if m["role"] == "human" and m.get("kind") == "text" and int(m["id"]) not in claimed:
+        if (
+            m["role"] == "human"
+            and m.get("kind") == "text"
+            and int(m["id"]) not in claimed
+            and not (m.get("meta") or {}).get("from_draft")
+        ):
             earlier.insert(0, m)
             continue
         break
@@ -1644,6 +1649,15 @@ def update_annotation_feedback(
     edit_ratio = float(base_sample.get("edit_ratio") or 0.0)
 
     prev_chosen = str(base_sample.get("chosen") or "")
+    prev_raw_bubbles = next(
+        (
+            e.get("bubbles")
+            for e in (existing.get("edits") or [])
+            if isinstance(e, dict) and e.get("message_id") is None and isinstance(e.get("bubbles"), list)
+        ),
+        None,
+    )
+    prev_raw_chosen = join_bubbles(str(b) for b in prev_raw_bubbles if str(b).strip()) if prev_raw_bubbles else ""
     is_legacy_human_reply = existing.get("source") == "human_reply" or bool(base_sample.get("human_written"))
     if "chosen_human_written" in base_sample:
         was_human_written = bool(base_sample["chosen_human_written"]) and bool(prev_chosen.strip())
@@ -1673,9 +1687,11 @@ def update_annotation_feedback(
             chosen_substantively_changed = True
         else:
             raw_chosen = join_bubbles(cleaned)
-            redacted_chosen = redactor(raw_chosen)
-            # 若原定稿为非真人改写（如 AI 重试稿 d2），且本次提交与原定稿无实质改动（含仅空白差异），不得升级为真人改写
-            if not was_human_written and prev_chosen and _compact_ws(redacted_chosen) == _compact_ws(prev_chosen):
+            # 先对未脱敏原稿做去空白比较，避免插入空格打断地址等脱敏模式后误判为实质改写
+            same_as_prev_raw = bool(prev_raw_chosen) and _compact_ws(raw_chosen) == _compact_ws(prev_raw_chosen)
+            redacted_chosen = redactor(raw_chosen) if not (not was_human_written and same_as_prev_raw) else prev_chosen
+            same_as_prev_redacted = bool(prev_chosen) and _compact_ws(redacted_chosen) == _compact_ws(prev_chosen)
+            if not was_human_written and (same_as_prev_raw or same_as_prev_redacted):
                 chosen_substantively_changed = False
             else:
                 chosen_substantively_changed = True

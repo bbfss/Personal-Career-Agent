@@ -1439,6 +1439,74 @@ def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_appr
     assert proposing._is_human_reply(hr_body) is True
     assert proposing._is_human_authored_chosen(hr_body) is True
 
+    # 5) 含地址等脱敏词的 d2 仅插入内部空格（打断脱敏匹配）仍不得升级为真人改写；
+    #    且旧提议在原标注后续被真人改写为 d3 后，因 sample_sha 不匹配仍须判为 stale
+    S.store.add_message(cid, "customer", "站点具体在哪里？")
+    addr_drafts = iter([
+        _send_msg("在望京这边"),
+        _send_msg("面试地点在北京市朝阳区望京路18号，直接过来就行。"),
+        _send_msg("明天上午十点直接来门店找店长就行"),
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(addr_drafts))
+    da1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    da2 = client.post(f"/api/contacts/{cid}/drafts/{da1['draft_id']}/retry", json={"reason": "写清地址"}).json()["draft"]
+    da_ann = client.post(f"/api/contacts/{cid}/drafts/{da2['id']}/send", json={"bubbles": da2["bubbles"]}).json()["annotation"]
+    assert da_ann["sample"]["chosen_human_written"] is False
+    addr_space_patch = client.patch(
+        f"/api/annotations/{da_ann['id']}",
+        json={"chosen_bubbles": ["面试地点在北京市朝 阳区望京路18号，直接过来就行。"], "comment": "核对地址"},
+    )
+    assert addr_space_patch.status_code == 200
+    assert addr_space_patch.json()["sample"]["chosen_human_written"] is False
+    assert addr_space_patch.json()["sample"]["entry_mode"] == "critique_only"
+
+    old_sha = addr_space_patch.json()["sample_sha"]
+    old_d2_prop = S.store.create_proposal({
+        "run_id": run["id"],
+        "persona_id": da_ann["persona_id"],
+        "persona_version": da_ann["persona_version"] or "v0",
+        "category": "example",
+        "target": "example",
+        "target_ref": "examples.jsonl",
+        "title": "旧版冻结 d2 示范",
+        "rationale": "pre-upgrade",
+        "before_text": da_ann["sample"]["rejected"],
+        "after_text": da_ann["sample"]["chosen"],
+        "payload": {
+            "example_id": "ex-frozen-d2",
+            "sample_sha": old_sha,
+            "example": {"id": "ex-frozen-d2", "annotation_id": da_ann["id"], "sample_sha": old_sha},
+        },
+        "signature": f"example:{old_sha}",
+        "source_annotation_ids": [da_ann["id"]],
+    })
+    # 后续真正人工改写成 d3
+    d3_patch = client.patch(
+        f"/api/annotations/{da_ann['id']}",
+        json={"chosen_bubbles": ["地铁望京站B口出来走两百米就到，到了给我打电话。"]},
+    )
+    assert d3_patch.status_code == 200
+    assert d3_patch.json()["sample"]["chosen_human_written"] is True
+    assert d3_patch.json()["sample_sha"] != old_sha
+    # 批准冻结的旧 d2 提议仍必须被拦截并标 stale
+    with pytest.raises(proposing.ProposalConflictError):
+        proposing.accept_proposal(S.store, S.ws, old_d2_prop["id"])
+    assert S.store.get_proposal(old_d2_prop["id"])["status"] == "stale"
+
+    # 6) POST /messages 带 draft_id 原样发出普通 AI 草稿后，紧接手发补充消息不得把前一条 AI 草稿并入 human_reply
+    S.store.add_message(cid, "customer", "明天几点过去合适？")
+    dp = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    res_plain = client.post(f"/api/contacts/{cid}/messages", json={"text": dp["draft"], "draft_id": dp["draft_id"]})
+    assert res_plain.status_code == 200
+    assert res_plain.json()[0]["meta"].get("from_draft") is True
+    res_followup = client.post(f"/api/contacts/{cid}/messages", json={"text": "到了提前跟我说一声"})
+    assert res_followup.status_code == 200
+    assert all(
+        dp["draft"] not in str((a.get("sample") or {}).get("chosen") or "")
+        for a in S.store.annotations(cid)
+        if a.get("source") == "human_reply"
+    )
+
 
 def test_historical_tool_feedback_annotation_and_proposaling(client):
     """验证人机交互模式下对历史工具调用单独标错，持久化 tool_feedback 并馈入 提议。"""

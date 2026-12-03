@@ -897,8 +897,9 @@ export function AnnotationPopover({
           revision,
         });
       } else {
+        const hasTurnComment = comment.trim().length > 0;
         const preservedCritiqueSpans: AnnotationSpanEdit[] = (annotation?.edits ?? [])
-          .filter((e): e is AnnotationSpanEdit => e.message_id !== null && Boolean(e.comment?.trim()))
+          .filter((e): e is AnnotationSpanEdit => e.message_id !== null && (hasTurnComment || Boolean(e.comment?.trim())))
           .map((e) => ({ ...e, replacement: null }));
         await onSave(anchor.mid, {
           edits: preservedCritiqueSpans,
