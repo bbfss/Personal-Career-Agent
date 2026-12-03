@@ -282,6 +282,7 @@ export function createApiClient(options: ClientOptions) {
     disableChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/disable`),
     reconnectChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/reconnect`),
     loginChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/login`),
+    channelLoginChallenge: (id: string) => req<{ qr_payload?: string; message?: string }>("POST", `/api/channels/${enc(id)}/login-challenge`),
     logoutChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/logout`),
     deleteChannel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/channels/${enc(id)}`),
     contactIdentities: (id: string) => req<ChannelIdentity[]>("GET", `/api/contacts/${enc(id)}/identities`),
