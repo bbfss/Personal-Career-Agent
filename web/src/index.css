@@ -364,7 +364,7 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .assign-chip:has(input:focus-visible) { outline: 2px solid rgb(var(--primary) / .6); outline-offset: 1px; }
   .assign-card { @apply cursor-pointer items-center bg-sunken py-4 text-center text-muted sm:py-6; }
   .assign-card .brand-mark { @apply rounded-xl bg-panel; box-shadow: none; }
-  .assign-card:not(.assign-card-on) > span { filter: grayscale(1); }
+  .assign-card-platform, .assign-card-platform:hover { @apply border-primary/35 bg-primary-soft/40 text-fg; }
   .assign-card-on, .assign-card-on:hover {
     @apply border-primary/35 bg-primary-soft text-fg;
     background-image: radial-gradient(ellipse at 50% 20%, rgb(var(--primary) / .12), transparent 70%);

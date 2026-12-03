@@ -80,6 +80,24 @@ flowchart TD
 | `wechat-channel` | 微信多账号渠道（MimicWX-Linux v0.6.1，支持多账号隔离与历史补拉） |
 | `wecom`、`qq-channel` | 渠道接入开发中，默认停用 |
 
+要由渠道页自动安装微信实例，在托管设备的 CareerAgent 服务中设置 `PCA_WECHAT_MANAGED_IMAGE`，指向本机已安装的 MimicWX-Linux v0.6.1 派生 Docker 镜像。镜像内需安装 `imagemagick` 和 `zbar-tools`，服务账号需可调用 Docker。如设备使用自定义 Docker 网络，通过 `PCA_WECHAT_MANAGED_NETWORK` 选择该网络。
+
+如果已有项目默认的 `local/mimicwx-linux:0.6.1` 镜像，可用以下命令构建带二维码识别工具的版本：
+
+```sh
+docker build -t local/mimicwx-with-qr:0.6.1 plugins/wechat-channel
+```
+
+创建时输入账号名称即可。服务为账号分配独立容器、数据目录和仅监听回环的 API 端口，扫码弹层通过设备连接显示二维码。删除或取消安装会清理此账号的容器和登录数据，保留 CareerAgent 的历史会话。
+
+可以由托管设备预先提供微信实例。在服务密钥文件（通常为 `data/secrets.json`）旁放置仅服务账号可读的 `wechat_instances.json`，以账号 ID 为键，每项提供 `name` 和 `config`（`base_url`，以及该实例需要的 `api_token`、`novnc_url` 等）。例如：
+
+```json
+{"wx-main":{"name":"微信主号","config":{"base_url":"http://127.0.0.1:8899"}}}
+```
+
+用户在所选设备上挑选预配置实例并填写账号名称。每个实例需要独立的 MimicWX 服务地址，已被账号使用的实例会从可选项中移除。
+
 微信扫码可在「渠道 → 账号 → 扫码登录」完成。使用 MimicWX-Linux Docker 时，在托管设备上配置：
 
 - 给每个微信实例使用独立容器，并在该容器镜像中安装 `imagemagick` 和 `zbar-tools`。采集使用容器的 `wechat` 用户与 `DISPLAY=:1`。

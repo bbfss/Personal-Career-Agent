@@ -483,6 +483,8 @@ class McpBody(BaseModel):
 
 class ChannelAccountCreateBody(BaseModel):
     driver: str
+    configured_instance: str | None = None
+    managed_instance: bool = False
     name: str
     id: str | None = None
     enabled: bool = True

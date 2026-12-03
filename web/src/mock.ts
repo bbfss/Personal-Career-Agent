@@ -1572,10 +1572,12 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     emit({ type: "plugin", id: item.id });
     return { ok: true };
   }
+  const mockWechatInstance = { id: "wx-ready", name: "微信预配置实例" };
   if (p === "/api/channel-drivers" && method === "GET") {
     return mockChannelDrivers.map((d) => ({
       ...d,
       account_count: mockChannelAccounts.filter((a) => a.driver === d.id).length,
+      ...(d.id === "wechat-channel" && { configured_instances: mockChannelAccounts.some((a) => a.id === mockWechatInstance.id) ? [] : [mockWechatInstance] }),
     }));
   }
   if (p === "/api/channels") {
@@ -1586,11 +1588,13 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       if (!drv.implemented) throw new ApiError(422, `渠道驱动 ${drv.name} 尚未实现`);
       const name = String(body.name ?? "").trim();
       if (!name) throw new ApiError(422, "账号名称不能为空");
-      const id = String(body.id || `${drv.id}-${crypto.randomUUID().slice(0, 6)}`);
+      const preset = body.configured_instance;
+      if (preset && (drv.id !== "wechat-channel" || preset !== mockWechatInstance.id)) throw new ApiError(409, "该微信实例不可用，请刷新后重选");
+      const id = String(preset || body.id || `${drv.id}-${crypto.randomUUID().slice(0, 6)}`);
       if (mockChannelAccounts.some((a) => a.id === id)) throw new ApiError(409, `渠道账号已存在：${id}`);
       const cfg: Record<string, unknown> = {};
       for (const f of drv.config_schema) {
-        const val = body.config?.[f.name];
+        const val = preset && f.name === "base_url" ? "http://127.0.0.1:8899" : body.config?.[f.name];
         if (val !== undefined && val !== "") cfg[f.name] = f.secret ? "***" : val;
       }
       const enabled = body.enabled !== false;

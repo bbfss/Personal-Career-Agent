@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { beforeEach, afterEach, it, expect, vi } from "vitest";
 import { ApiError } from "../api";
+import type { ChannelAccount } from "../types";
 import { UnconfirmedMutation } from "../tunnel/mux";
 import { hasUnsaved } from "../../ui";
 import Agents from "../../pages/Agents";
@@ -14,6 +15,7 @@ const client = {
 const conn = { client, canOperate: true, enabled: true, identityKey: "device", scopes: ["operate"], status: { phase: "online" },
   media: { param: () => "" }, events: { onEvent: vi.fn(), onReconnect: vi.fn(), emit: vi.fn() } };
 const refresh = vi.fn();
+let channelAccounts: Pick<ChannelAccount, "id" | "driver" | "channel_type" | "name" | "status">[] = [];
 vi.mock("../index", async importOriginal => ({
   ...await importOriginal<typeof import("../index")>(),
   supports: () => true, useDeviceKey: () => "local", useDeviceConn: () => conn, useConnections: () => [conn],
@@ -22,7 +24,7 @@ vi.mock("../index", async importOriginal => ({
 }));
 vi.mock("../../management", async importOriginal => ({
   ...await importOriginal<typeof import("../../management")>(),
-  usePlugins: () => ({ data: [] }), useSkills: () => ({ data: [] }), useChannels: () => ({ data: [] }),
+  usePlugins: () => ({ data: [] }), useSkills: () => ({ data: [] }), useChannels: () => ({ accounts: channelAccounts, drivers: [] }),
 }));
 
 const base = { id: "one", name: "One", avatar: "", description: "", enabled: true, default: false,
@@ -30,6 +32,7 @@ const base = { id: "one", name: "One", avatar: "", description: "", enabled: tru
   settings_revision: "settings", channels: [], tools: [], skills: [], model: {}, persona: "original", playbook: "base" };
 let root: Root;
 beforeEach(() => {
+  channelAccounts = [];
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   document.body.replaceChildren();
   root = createRoot(document.body.appendChild(document.createElement("main")));
@@ -120,4 +123,31 @@ it("keeps the local settings draft and uses the refreshed settings revision on r
   expect(document.querySelector<HTMLInputElement>('[name="avatar"]')!.value).toBe("remote avatar");
   await click("保存");
   expect(client.patchAgent).toHaveBeenLastCalledWith("one", { name: "local name", expected_settings_revision: "latest" });
+});
+
+it("highlights inherited account cards as platform rules change without creating account overrides", async () => {
+  channelAccounts = [
+    { id: "wx-main", name: "微信主账号", channel_type: "wechat", driver: "wechat-channel", status: "disabled" },
+    { id: "fs-main", name: "飞书主账号", channel_type: "feishu", driver: "feishu", status: "connected" },
+  ];
+  await render("one/setup");
+  const account = (name: string) => document.querySelector<HTMLInputElement>(`[aria-label="指定账号 ${name}"]`)!;
+  const wechatCard = account("微信主账号").closest("label")!;
+  const feishuCard = account("飞书主账号").closest("label")!;
+  const wechat = [...document.querySelectorAll<HTMLLabelElement>('[aria-label="按平台分配"] label')]
+    .find(label => label.textContent?.includes("微信") && !label.textContent?.includes("企业微信"))!.querySelector("input")!;
+  expect(wechatCard.textContent).toContain("未指定");
+
+  await act(async () => wechat.click());
+  expect(wechatCard.textContent).toContain("跟随平台");
+  expect(wechatCard.textContent).toContain("已停用");
+  expect(wechatCard.classList.contains("assign-card-platform")).toBe(true);
+  expect(account("微信主账号").checked).toBe(false);
+  expect(feishuCard.textContent).toContain("未指定");
+
+  await act(async () => account("微信主账号").click());
+  await act(async () => wechat.click());
+  expect(account("微信主账号").checked).toBe(true);
+  expect(wechatCard.classList.contains("assign-card-on")).toBe(true);
+  expect(wechatCard.textContent).not.toContain("跟随平台");
 });

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import json
 import logging
 import re
 import secrets
@@ -234,6 +235,18 @@ class ChannelAdapter:
         """扫码/会话登录入口；默认凭证类渠道直接重连启动。"""
         self.start()
         return self.state()
+
+    @classmethod
+    def supports_managed_instances(cls) -> bool:
+        return False
+
+    @classmethod
+    def provision_instance(cls, account_id: str, state_dir: Path) -> dict[str, str]:
+        raise ChannelError("此渠道不支持自动安装")
+
+    @classmethod
+    def remove_managed_instance(cls, state_dir: Path) -> None:
+        raise ChannelError("此渠道不支持自动卸载")
 
     def login_challenge(self) -> dict[str, str]:
         return {}
@@ -761,6 +774,7 @@ class ChannelManager:
                     "name": str(item.get("name") or aid).strip() or aid,
                     "enabled": item.get("enabled", True) is not False,
                     "config": dict(item.get("config") or {}),
+                    "managed_instance": item.get("managed_instance") is True,
                     "builtin": False,
                 }
             self._accounts = accounts
@@ -773,6 +787,7 @@ class ChannelManager:
                 "name": a["name"],
                 "enabled": bool(a["enabled"]),
                 "config": dict(a.get("config") or {}),
+                **({"managed_instance": True} if a.get("managed_instance") else {}),
             }
             for a in self._accounts.values()
             if not a.get("builtin")
@@ -793,6 +808,9 @@ class ChannelManager:
     def _merged_config(self, account_id: str) -> dict[str, Any]:
         acct = self._accounts[account_id]
         return {**acct.get("config", {}), **self._saved_secrets(account_id)}
+
+    def _managed_dir(self, account_id: str) -> Path:
+        return self.sessions_root.resolve().parent / "managed_wechat" / _valid_account_id(account_id)
 
     def _session_dir(self, account_id: str) -> Path:
         return self.sessions_root / account_id
@@ -870,6 +888,8 @@ class ChannelManager:
                 error=f"缺少必填配置：{', '.join(missing)}",
             )
             return
+        if acct.get("managed_instance"):
+            merged["managed_container"] = f"pca-{account_id}"
         adapter = spec.adapter_cls(
             account_id=account_id,
             name=acct["name"],
@@ -946,12 +966,44 @@ class ChannelManager:
 
     # ---- 查询 ----
 
+    def _available_wechat_instances(self) -> dict[str, dict[str, Any]]:
+        # Deployment-owned settings, read only on the selected runner.
+        try:
+            entries = json.loads(self.secrets_file.with_name("wechat_instances.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(entries, dict):
+            return {}
+        in_use = {
+            str(account["config"].get("base_url") or "").strip().rstrip("/")
+            for account in self._accounts.values() if account["driver"] == "wechat-channel"
+        }
+        available = {}
+        for aid, instance in entries.items():
+            if not ACCOUNT_ID_RE.fullmatch(aid) or aid in self._accounts or not isinstance(instance, dict):
+                continue
+            config = instance.get("config")
+            base_url = config.get("base_url") if isinstance(config, dict) else None
+            if not isinstance(base_url, str) or not base_url.strip() or base_url.strip().rstrip("/") in in_use:
+                continue
+            available[aid] = instance
+        return available
+
     def drivers(self) -> list[dict[str, Any]]:
         with self._lock:
             counts: dict[str, int] = {}
             for a in self._accounts.values():
                 counts[a["driver"]] = counts.get(a["driver"], 0) + 1
-            return [spec.public(counts.get(spec.id, 0)) for spec in self._drivers.values()]
+            result = [spec.public(counts.get(spec.id, 0)) for spec in self._drivers.values()]
+            for driver in result:
+                if driver["id"] == "wechat-channel":
+                    adapter = self._drivers[driver["id"]].adapter_cls
+                    driver["can_install"] = bool(adapter and adapter.supports_managed_instances())
+                    driver["configured_instances"] = [
+                        {"id": aid, "name": str(instance.get("name") or aid)}
+                        for aid, instance in self._available_wechat_instances().items()
+                    ]
+            return result
 
     def _public_account(self, account_id: str) -> dict[str, Any]:
         acct = self._accounts[account_id]
@@ -986,6 +1038,7 @@ class ChannelManager:
             "name": acct["name"],
             "enabled": bool(acct["enabled"]),
             "builtin": bool(acct.get("builtin")),
+            "managed_instance": bool(acct.get("managed_instance")),
             "status": state.status,
             "login_state": state.to_dict(),
             "error": state.error,
@@ -1030,21 +1083,39 @@ class ChannelManager:
             if not name:
                 raise ChannelError("请输入渠道账号名称")
             raw_id = str(fields.get("id") or "").strip()
-            aid = _valid_account_id(raw_id) if raw_id else f"{spec.channel_type}-{secrets.token_hex(4)}"
+            config = fields.get("config") or {}
+            if instance_id := fields.get("configured_instance"):
+                instance = self._available_wechat_instances().get(instance_id) if driver_id == "wechat-channel" else None
+                if instance is None:
+                    raise ChannelConflict("该微信实例不可用，请刷新后重选")
+                raw_id = instance_id
+                config = instance["config"]
+            managed = fields.get("managed_instance") is True
+            adapter = spec.adapter_cls
+            if managed and (not adapter or not adapter.supports_managed_instances()):
+                raise ChannelConflict("这台设备尚未启用微信实例自动安装")
+            aid = f"{spec.channel_type}-{secrets.token_hex(6)}" if managed else (
+                _valid_account_id(raw_id) if raw_id else f"{spec.channel_type}-{secrets.token_hex(4)}"
+            )
             if aid in self._accounts:
                 raise ChannelConflict(f"渠道账号已存在：{aid}")
             enabled = fields.get("enabled", True) is not False
-            pub_cfg, sec_cfg = self._validate_and_split_config(spec, fields.get("config") or {})
-            self._accounts[aid] = {
-                "id": aid,
-                "driver": driver_id,
-                "name": name,
-                "enabled": enabled,
-                "config": pub_cfg,
-                "builtin": False,
-            }
-            self._write_secrets(aid, sec_cfg)
-            self._save_accounts()
+            if managed:
+                config = adapter.provision_instance(aid, self._managed_dir(aid))
+            try:
+                pub_cfg, sec_cfg = self._validate_and_split_config(spec, config)
+                self._accounts[aid] = {
+                    "id": aid, "driver": driver_id, "name": name, "enabled": enabled,
+                    "config": pub_cfg, "builtin": False, "managed_instance": managed,
+                }
+                self._write_secrets(aid, sec_cfg)
+                self._save_accounts()
+            except Exception:
+                self._accounts.pop(aid, None)
+                if managed:
+                    adapter.remove_managed_instance(self._managed_dir(aid))
+                    self._write_secrets(aid, {})
+                raise
             if self._started:
                 self._start_account_unlocked(aid)
             self._notify(aid)
@@ -1171,6 +1242,16 @@ class ChannelManager:
             if self._accounts[account_id].get("builtin"):
                 raise ChannelConflict("内置网页会话不能删除")
             self._stop_account_unlocked(account_id)
+            account = self._accounts[account_id]
+            if account.get("managed_instance"):
+                spec = self._drivers.get(account["driver"])
+                if spec is None or spec.adapter_cls is None:
+                    raise ChannelConflict("请恢复渠道驱动后再卸载微信实例")
+                try:
+                    spec.adapter_cls.remove_managed_instance(self._managed_dir(account_id))
+                except (ChannelError, OSError, ChannelDeliveryError):
+                    self._start_account_unlocked(account_id)
+                    raise
             self._accounts.pop(account_id, None)
             self._states.pop(account_id, None)
             self._write_secrets(account_id, {})

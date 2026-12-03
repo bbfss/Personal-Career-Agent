@@ -30,6 +30,8 @@ import json
 import logging
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -776,6 +778,60 @@ class WeChatChannelAdapter(ChannelAdapter):
             self.probe_status(update_state=True)
         return self.state()
 
+    @classmethod
+    def supports_managed_instances(cls) -> bool:
+        return bool(os.environ.get("PCA_WECHAT_MANAGED_IMAGE"))
+
+    @staticmethod
+    def _docker(*args: str) -> str:
+        try:
+            return subprocess.run(["docker", *args], capture_output=True, text=True, check=True, timeout=15).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ChannelDeliveryError("微信容器操作失败，请检查托管设备的 Docker 与 MimicWX 镜像") from exc
+
+    @classmethod
+    def provision_instance(cls, account_id: str, state_dir: Path) -> dict[str, str]:
+        image = os.environ.get("PCA_WECHAT_MANAGED_IMAGE")
+        if not image:
+            raise ChannelDeliveryError("这台设备尚未启用微信实例自动安装")
+        cls._docker("image", "inspect", "--format", "{{.ID}}", image)
+        state_dir.mkdir(mode=0o700, parents=True)
+        try:
+            token = secrets.token_urlsafe(32)
+            (state_dir / "wechat").mkdir()
+            (state_dir / "files").mkdir()
+            (state_dir / "config.toml").write_text(f'[api]\ntoken = "{token}"\n', encoding="utf-8")
+            (state_dir / "vnc-password").write_text(secrets.token_hex(4) + "\n", encoding="utf-8")
+            network = os.environ.get("PCA_WECHAT_MANAGED_NETWORK", "bridge")
+            name = f"pca-{account_id}"
+            cls._docker(
+                "create", "--name", name, "--label", f"org.careeragent.wechat={state_dir}",
+                "--network", network, "--init", "--restart", "unless-stopped",
+                "--cap-add=SYS_ADMIN", "--cap-add=SYS_PTRACE", "--security-opt=seccomp=unconfined",
+                "--security-opt=apparmor=unconfined", "--shm-size=512m", "--publish", "127.0.0.1::8899",
+                "--mount", f"type=bind,source={state_dir / 'wechat'},target=/home/wechat/.xwechat",
+                "--mount", f"type=bind,source={state_dir / 'files'},target=/home/wechat/Documents/xwechat_files",
+                "--mount", f"type=bind,source={state_dir / 'config.toml'},target=/home/wechat/mimicwx-linux/config.toml",
+                "--mount", f"type=bind,source={state_dir / 'vnc-password'},target=/run/secrets/vnc_password,readonly",
+                image,
+            )
+            cls._docker("start", name)
+            bind = cls._docker("port", name, "8899/tcp")
+            if not re.fullmatch(r"127\.0\.0\.1:[0-9]+", bind):
+                raise ChannelDeliveryError("无法读取微信实例的本机端口")
+            return {"base_url": f"http://{bind}", "api_token": token}
+        except Exception:
+            cls.remove_managed_instance(state_dir)
+            raise
+
+    @classmethod
+    def remove_managed_instance(cls, state_dir: Path) -> None:
+        ids = cls._docker("ps", "-aq", "--filter", f"label=org.careeragent.wechat={state_dir}").splitlines()
+        if ids:
+            cls._docker("rm", "-f", "-v", *ids)
+        if state_dir.exists():
+            shutil.rmtree(state_dir)
+
     def login_challenge(self) -> dict[str, str]:
         if self.state().status in ("connected", "connecting"):
             return {}
@@ -784,7 +840,9 @@ class WeChatChannelAdapter(ChannelAdapter):
             config = json.loads(os.environ.get("PCA_WECHAT_LOGIN_CONTAINERS", "{}"))
         except ValueError:
             config = {}
-        container = config.get(self.account_id) if isinstance(config, dict) else None
+        container = self.config.get("managed_container")
+        if not container and isinstance(config, dict):
+            container = config.get(self.account_id)
         if not isinstance(container, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container):
             return {"message": "此设备尚未配置二维码读取。请打开微信登录窗口扫码。"}
         docker = ["docker", "exec", "--user", "wechat", "--env", "DISPLAY=:1"]
