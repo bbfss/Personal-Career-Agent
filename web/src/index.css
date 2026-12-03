@@ -337,6 +337,10 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   }
   .channel-card { @apply relative flex aspect-square min-w-0 flex-col justify-between rounded-2xl border border-line bg-panel p-3 transition-colors duration-100 sm:gap-2 sm:p-4; }
   .channel-card-off { @apply bg-sunken text-muted; }
+  .channel-card-enabled { @apply border-ok/40 bg-ok-soft/20; }
+  .channel-card-disconnected { @apply border-danger/40 bg-danger-soft/20; }
+  .channel-card-enabled:has(.channel-card-link):hover { @apply border-ok/60; }
+  .channel-card-disconnected:has(.channel-card-link):hover { @apply border-danger/60; }
   .channel-card:has(.channel-card-link):hover, .assign-card:hover { @apply border-faint/50; }
   .channel-card:has(.channel-card-link:focus-visible), .assign-card:has(input:focus-visible) {
     outline: 2px solid rgb(var(--primary) / .6);

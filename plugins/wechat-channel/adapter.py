@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -774,6 +775,43 @@ class WeChatChannelAdapter(ChannelAdapter):
         else:
             self.probe_status(update_state=True)
         return self.state()
+
+    def login_challenge(self) -> dict[str, str]:
+        if self.state().status in ("connected", "connecting"):
+            return {}
+        # Only the device administrator can authorize which dedicated container an account reads.
+        try:
+            config = json.loads(os.environ.get("PCA_WECHAT_LOGIN_CONTAINERS", "{}"))
+        except ValueError:
+            config = {}
+        container = config.get(self.account_id) if isinstance(config, dict) else None
+        if not isinstance(container, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", container):
+            return {"message": "此设备尚未配置二维码读取。请打开微信登录窗口扫码。"}
+        docker = ["docker", "exec", "--user", "wechat", "--env", "DISPLAY=:1"]
+        try:
+            screen = subprocess.run(
+                [*docker, container, "import", "-window", "root", "png:-"],
+                capture_output=True, timeout=4, check=True,
+            ).stdout
+            codes = subprocess.run(
+                [*docker, "-i", container, "zbarimg", "--quiet", "--raw", "--set", "disable", "--set", "qrcode.enable", "-"],
+                input=screen, capture_output=True, timeout=4,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"message": "暂时无法读取二维码。请打开微信登录窗口检查。"}
+        if self.state().status in ("connected", "connecting"):
+            return {}
+        if codes.returncode == 0:
+            # Re-encode the WeChat QR only; the desktop image never leaves the runner.
+            payloads = [
+                line for line in codes.stdout.decode("utf-8", errors="replace").splitlines()
+                if re.fullmatch(r"https?://(?:login\.weixin\.qq\.com/l|weixin\.qq\.com/x)/[^\s]{1,512}", line)
+            ]
+            if len(payloads) == 1:
+                return {"qr_payload": payloads[0]}
+        if codes.returncode in (0, 4):
+            return {"message": "等待微信显示二维码。可在微信登录窗口刷新二维码。"}
+        return {"message": "暂时无法识别二维码。请打开微信登录窗口检查。"}
 
     # ---- 后台 WS + 历史补拉 + 轮询回退循环 ----
 
