@@ -50,13 +50,6 @@ describe("canonical routes", () => {
     }
     expect(PAGES).not.toContain("boss");
   });
-  it("opens the channel overview globally and keeps duplicate account IDs scoped to their devices", () => {
-    expect(formatHref("channels", undefined, "dev-b")).toBe("#/channels");
-    expect(parseHash("#/d/dev-b/channels")).toEqual({ page: "channels", device: "local", id: undefined });
-    for (const device of ["local", "dev-b"]) {
-      expect(parseHash(formatHref("channels", "wx-main", device))).toEqual({ page: "channels", device, id: "wx-main" });
-    }
-  });
   it("round trips wiki paths and the new-document page", () => {
     expect(parseHash(formatHref("wiki", "docs/中文 %2F.md", "dev-b"))).toEqual({ device: "dev-b", page: "wiki", id: "docs/中文 %2F.md" });
     expect(parseHash("#/wiki/new")).toEqual({ device: "local", page: "wiki", id: "new" });

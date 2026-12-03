@@ -235,9 +235,6 @@ class ChannelAdapter:
         self.start()
         return self.state()
 
-    def login_challenge(self) -> dict[str, str]:
-        return {}
-
     def logout(self) -> None:
         """登出当前账号并清空该账号独占的登录态目录，不影响任何其他账号。"""
         self.stop()
@@ -1130,19 +1127,6 @@ class ChannelManager:
                 self._states[account_id] = state
             self._notify(account_id)
             return self._public_account(account_id)
-
-    def login_challenge(self, account_id: str) -> dict[str, str]:
-        with self._lock:
-            if account_id not in self._accounts:
-                raise KeyError(account_id)
-            adapter = self._adapters.get(account_id)
-        if adapter is None:
-            raise ChannelConflict("请先启用渠道账号")
-        challenge = adapter.login_challenge()
-        with self._lock:
-            if self._adapters.get(account_id) is not adapter:
-                raise ChannelConflict("渠道连接已变化，请重新打开登录窗口")
-        return challenge
 
     def logout(self, account_id: str) -> dict[str, Any]:
         with self._lock:

@@ -2,7 +2,7 @@ import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRe
 import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  editKey, parseAgentRoute, bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, errText, followDevice, formatHref, getHostConn, isGlobalRoute, isAggregateList,
+  editKey, parseAgentRoute, bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
   isControlOnly, isDeviceUpdating, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, platform, RESOURCE_PAGES, retryDevice, scopeTitle,
   setDesktopRole, setScope, setTab, startAttention, startUpdates,
   useConn, useConnections, useConvStore, useDesktopHostState, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision, workspaceTitle,
@@ -198,6 +198,7 @@ const SETTINGS_LINKS = [
   { page: "fields", label: "客户字段", icon: TableProperties },
   { page: "settings", label: "通用", icon: SettingsIcon },
   { page: "models", label: "模型服务", icon: Server },
+  { page: "channels", label: "渠道", icon: Globe },
   { page: "mcp", label: "MCP", icon: Workflow },
   { page: "plugins", label: "插件", icon: Plug },
   { page: "environments", label: "环境", icon: Network },
@@ -286,7 +287,7 @@ function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
   const scope = useConvStore((s) => s.scope);
   const pick = (next: Scope) => {
     onPick();
-    if (next === "all" || isGlobalRoute(route) || (route.device === next && !isAggregateList(route))) return setScope(next);
+    if (next === "all" || GLOBAL_PAGES.has(route.page) || (route.device === next && !isAggregateList(route))) return setScope(next);
     guardLeave(() => {
       setScope(next);
       go(route.page, undefined, next);
@@ -415,7 +416,6 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
           <NavLink page="contacts" label="客户档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
           <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
           {jobs && <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />}
-          <NavLink page="channels" label="渠道" icon={Globe} collapsed={collapsed} active={route.page === "channels"} />
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
         </div>
       </div>
@@ -435,7 +435,6 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
 
 // 手机底部一级导航：工作台、会话、客户、知识库，其余入口收进「更多」
 const MORE_LINKS = [
-  { page: "channels", label: "渠道", icon: Globe },
   { page: "agents", label: "AI 员工", icon: Bot },
   { page: "jobs", label: "岗位", icon: Briefcase },
   { page: "skills", label: "技能", icon: Sparkles },
@@ -654,7 +653,7 @@ export function DeviceBanner({ route }: { route: Route }) {
     text = single ? "实时连接已断开，正在重连" : `${conn.name} 实时连接已断开，正在重连`;
     warn = true;
   }
-  if (!text && view.status === "error" && !isGlobalRoute(route)) return (
+  if (!text && view.status === "error" && !GLOBAL_PAGES.has(route.page)) return (
     <div role="alert" className="flex min-h-8 shrink-0 items-center justify-center gap-2 bg-danger-soft px-4 py-1 text-2xs font-medium text-danger">
       <span className="min-w-0 truncate">工作区信息加载失败：{view.error}</span>
       <button type="button" className="shrink-0 underline underline-offset-2" onClick={() => void conn.workspace.loadWorkspace()}>重试</button>
@@ -773,7 +772,7 @@ export default function App() {
     if (controlOnly) void prepareMedia().catch(() => {});
   }, []);
   // 网页控制端或桌面遥控模式打开设备页但没有指定设备：转到在线的远端设备；首次连接最多等 8 秒
-  const hostScoped = route.device === "local" && !isGlobalRoute(route);
+  const hostScoped = route.device === "local" && !GLOBAL_PAGES.has(route.page);
   const landing = noLocalAgent && hostScoped && remotes.length > 0;
   const [waited, setWaited] = useState(false);
   useEffect(() => {
@@ -786,7 +785,7 @@ export default function App() {
   const explicit = !isAggregateList(route);
   const routeEnabled = !!routeConn?.enabled;
   useEffect(() => {
-    if (routeEnabled && route.page !== "channels" && !isGlobalRoute(route)) followDevice(route.device, explicit);
+    if (routeEnabled && !GLOBAL_PAGES.has(route.page)) followDevice(route.device, explicit);
   }, [routeEnabled, route.device, route.page, route.id, explicit]);
   useEffect(() => {
     if (noLocalAgent && hostScoped && (!controlOnly || enroll.phase === "member") && firstRemote) {
@@ -876,12 +875,11 @@ export default function App() {
                   {route.page === "skills" && <Skills routeId={route.id} />}
                   {route.page === "progress" && <Progress />}
                   {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} onSavedRoute={onSavedRoute} />}
-                  {route.page === "channels" && <Tools key="channels" section="channels" routeId={route.id} />}
                   {isSettingsPage(route.page) && (
                     <SettingsLayout page={route.page}>
                       {route.page === "workspace" && <WorkspaceSettings key={scopeKey} />}
                       {route.page === "fields" && <Fields key={scopeKey} />}
-                      {(route.page === "mcp" || route.page === "plugins") && (
+                      {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
                         <Tools key={scopeKey} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                       )}
                       {route.page === "settings" && <Settings />}
