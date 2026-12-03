@@ -501,6 +501,73 @@ def test_discovery_multi_account_status_probe_and_cold_start(client, mock_mimicw
     assert mock_mimicwx.history_requests[0]["since"] >= now
 
 
+def test_create_wechat_account_from_preconfigured_instance(client, mock_mimicwx):
+    config = {
+        "wx-ready": {"name": "微信实例二", "config": {
+            "base_url": mock_mimicwx.base_url, "api_token": "instance-secret",
+        }},
+        "wx-alias": {"name": "同一实例", "config": {"base_url": mock_mimicwx.base_url + "/"}},
+    }
+    (client.tmp_root / "data" / "wechat_instances.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def instances():
+        response = client.get("/api/channel-drivers")
+        assert "instance-secret" not in response.text
+        wechat = next(item for item in response.json() if item["id"] == "wechat-channel")
+        return wechat["configured_instances"]
+
+    assert instances()[0] == {"id": "wx-ready", "name": "微信实例二"}
+    body = {"name": "微信小号", "driver": "wechat-channel", "configured_instance": "wx-ready", "enabled": False}
+    created = client.post("/api/channels", json=body)
+    assert created.status_code == 200, created.text
+    assert created.json()["id"] == "wx-ready"
+    assert created.json()["config"]["api_token"] == "***"
+    assert instances() == []
+    duplicate = client.post("/api/channels", json={**body, "configured_instance": "wx-alias"})
+    assert duplicate.status_code == 409
+
+
+def test_managed_wechat_create_and_delete_owns_only_the_provisioned_instance(client, mock_mimicwx, monkeypatch):
+    monkeypatch.setenv("PCA_WECHAT_MANAGED_IMAGE", "local/mimicwx-with-qr")
+    calls = []
+    owned_id = "f" * 12
+    port = mock_mimicwx.port
+
+    def docker(*args):
+        calls.append(args)
+        if args[0] == "port":
+            return f"127.0.0.1:{port}"
+        if args[0] == "ps":
+            return owned_id
+        return ""
+
+    monkeypatch.setattr(wechat_mod.WeChatChannelAdapter, "_docker", staticmethod(docker))
+    other = client.post("/api/channels", json={
+        "driver": "wechat-channel", "name": "旧号", "id": "legacy-wx", "enabled": False,
+        "config": {"base_url": "http://127.0.0.1:8899"},
+    })
+    assert other.status_code == 200
+    new = client.post("/api/channels", json={
+        "driver": "wechat-channel", "name": "新号", "managed_instance": True,
+    })
+    assert new.status_code == 200, new.text
+    account = new.json()
+    assert account["managed_instance"] is True
+    assert account["config"]["base_url"] == f"http://127.0.0.1:{port}"
+    assert account["config"]["api_token"] == "***"
+    path = client.tmp_root / "data" / "managed_wechat" / account["id"]
+    assert (path / "wechat").is_dir()
+    create = next(args for args in calls if args[0] == "create")
+    assert f"org.careeragent.wechat={path}" in create
+    assert "127.0.0.1::8899" in create
+    assert client.delete(f"/api/channels/{account['id']}").status_code == 200
+    assert calls[-2:] == [("ps", "-aq", "--filter", f"label=org.careeragent.wechat={path}"), ("rm", "-f", "-v", owned_id)]
+    assert not path.exists()
+    before = len(calls)
+    assert client.delete("/api/channels/legacy-wx").status_code == 200
+    assert len(calls) == before
+
+
 def test_login_challenge_returns_only_the_selected_containers_wechat_qr(client, mock_mimicwx, monkeypatch):
     mock_mimicwx.status_payload = {"status": "等待扫码", "db_available": False}
     for account_id in ("wx-a", "wx-b"):

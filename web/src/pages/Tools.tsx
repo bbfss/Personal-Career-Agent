@@ -1269,6 +1269,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
         <AddChannelModal
           drivers={creatableDrivers}
           initialDriver={addDriver}
+          existing={externalAccounts ?? []}
           onClose={() => setAddDriver(null)}
           onCreated={(account) => {
             setAddDriver(null);
@@ -1423,23 +1424,27 @@ function advancedSummary(schema: PluginField[], values: Record<string, unknown>)
 function AddChannelModal({
   drivers,
   initialDriver,
+  existing,
   onClose,
   onCreated,
   reload,
 }: {
   drivers: ChannelDriver[];
   initialDriver: string;
+  existing: ChannelAccount[];
   onClose: () => void;
   onCreated: (account: ChannelAccount) => void;
   reload: () => Promise<void>;
 }) {
-  const { conn, client, guard } = useScope();
+  const { conn, device, client, guard } = useScope();
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   const [driverId, setDriverId] = useState(initialDriver || drivers[0]?.id || "");
+  const [manual, setManual] = useState(false);
+  const [instanceId, setInstanceId] = useState("");
   const [name, setName] = useState("");
   const [accountId, setAccountId] = useState("");
   const [enabled, setEnabled] = useState(true);
@@ -1448,19 +1453,26 @@ function AddChannelModal({
   const [error, setError] = useState("");
 
   const driver = drivers.find((d) => d.id === driverId);
+  const automatic = driver?.id === "wechat-channel" && !manual;
+  const managedInstall = automatic && !!driver?.can_install;
+  const instances = driver?.configured_instances ?? [];
+  const instance = instanceId ? instances.find((item) => item.id === instanceId) : instances.length === 1 ? instances[0] : undefined;
+  const canCreate = !automatic || managedInstall || !!instance;
   const required = driver?.config_schema.filter((f) => f.required) ?? [];
   const optional = driver?.config_schema.filter((f) => !f.required) ?? [];
 
   const pick = (id: string) => {
     if (id === driverId) return;
     setDriverId(id);
+    setManual(false);
+    setInstanceId("");
     setConfig({});
     setError("");
   };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || !driver || !conn?.canOperate) return;
+    if (busy || !driver || !conn?.canOperate || !canCreate) return;
     const current = guard();
     if (!name.trim()) return setError("请输入账号名称");
     setBusy(true);
@@ -1469,9 +1481,9 @@ function AddChannelModal({
       const created = await client.createChannel({
         driver: driver.id,
         name: name.trim(),
-        id: accountId.trim() || undefined,
         enabled,
-        config,
+        ...(managedInstall ? { managed_instance: true }
+          : automatic ? { configured_instance: instance?.id } : { id: accountId.trim() || undefined, config }),
       });
       await reload();
       if (!mounted.current || !current()) return;
@@ -1502,6 +1514,7 @@ function AddChannelModal({
                   type="button"
                   role="radio"
                   aria-checked={on}
+                  disabled={busy}
                   className={cx("kind-option min-h-12", on && "kind-option-on")}
                   onClick={() => pick(d.id)}
                 >
@@ -1514,7 +1527,7 @@ function AddChannelModal({
           </div>
 
           <div key={driverId} className="anim-in flex flex-col gap-5">
-            <FieldShell label="账号名称" required>
+            {canCreate && <FieldShell label="账号名称" required>
               <input
                 name="name"
                 data-autofocus
@@ -1525,16 +1538,32 @@ function AddChannelModal({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
-            </FieldShell>
+            </FieldShell>}
+            {automatic && !managedInstall && (instances.length ? (
+              <FieldShell label="微信实例">
+                {instances.length === 1 && instance ? <span className="text-sm">{instance.name}</span> : (
+                  <select className="input" aria-label="微信实例" value={instance?.id ?? ""} onChange={(e) => setInstanceId(e.target.value)}>
+                    {!instance && <option value="" disabled>请选择微信实例</option>}
+                    {instances.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                  </select>
+                )}
+              </FieldShell>
+            ) : <div className="flex flex-col items-start gap-2">
+              <p className="text-muted">这台设备尚未准备好微信自动安装，也没有可选的现有实例。</p>
+              {existing.filter((item) => item.driver === driverId).map((item) =>
+                <a key={item.id} className="text-action" href={href("channels", item.id, device)} onClick={onClose}>打开 {item.name}</a>)}
+            </div>)}
+            {driver?.id === "wechat-channel" && !managedInstall && <button type="button" className="text-action self-start" disabled={busy}
+              onClick={() => { setManual(!manual); setError(""); }}>{manual ? "使用预配置实例" : "手动配置实例"}</button>}
 
-            {required.length > 0 && (
+            {!automatic && required.length > 0 && (
               <fieldset className="channel-fieldset">
                 <legend>凭据</legend>
                 <ChannelSchemaFields schema={required} values={config} onChange={setField} />
               </fieldset>
             )}
 
-            <AdvancedFields summary={advancedSummary(optional, config)}>
+            {!automatic && <AdvancedFields summary={advancedSummary(optional, config)}>
               <div className="grid gap-4 sm:grid-cols-2">
                 <FieldShell label="账号 ID">
                   <input
@@ -1549,18 +1578,18 @@ function AddChannelModal({
                 </FieldShell>
               </div>
               {optional.length > 0 && <ChannelSchemaFields schema={optional} values={config} onChange={setField} />}
-            </AdvancedFields>
+            </AdvancedFields>}
           </div>
 
           {error && <p className="text-danger" role="alert">{error}</p>}
           <div className="-mx-4 -mb-4 flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3">
-            <label className="check-row">
+            {canCreate && <label className="check-row">
               <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
               创建后立即启用
-            </label>
+            </label>}
             <div className="flex gap-2">
               <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button>
-              <button className="btn-primary" disabled={busy}>{busy && <Spinner />}添加账号</button>
+              <button className="btn-primary" disabled={busy || !canCreate}>{busy && <Spinner />}添加账号</button>
             </div>
           </div>
         </form>
@@ -1698,7 +1727,7 @@ function ChannelAccountDetail({
                     扫码登录
                   </button>
                 )}
-                {(account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
+                {!account.managed_instance && (account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
                   <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("logout")}>
                     <LogOut className="h-3.5 w-3.5" />
                     退出登录
@@ -1767,7 +1796,8 @@ function ChannelAccountDetail({
         )}
       </div>
 
-      {showLogin && conn?.canOperate && <ChannelLoginModal key={conn.generation} account={account} conn={conn} close={() => onLoginChange(false)} />}
+      {showLogin && conn?.canOperate && <ChannelLoginModal key={conn.generation} account={account} conn={conn} close={() => onLoginChange(false)}
+        cancelInstall={account.managed_instance ? () => { onLoginChange(false); setRemove(true); } : undefined} />}
       {remove && !readOnly && <DeleteChannelModal account={account} onClose={() => setRemove(false)} onDeleted={async () => {
         go("channels", undefined, device);
         await reload();
@@ -1796,7 +1826,8 @@ function DeleteChannelModal({ account, onClose, onDeleted }: { account: ChannelA
     }
   };
   return <Modal open title={`删除「${account.name}」？`} onClose={() => !busy && onClose()}>
-    <p className="text-muted">删除后将断开连接并清理该账号的登录状态，历史会话会保留。</p>
+    <p className="text-muted">{account.managed_instance ? "删除后将卸载该账号的微信实例并清理登录数据，历史会话会保留。"
+        : "删除后将断开连接并清理该账号的登录状态，历史会话会保留。"}</p>
     <div className="mt-4 flex justify-end gap-2">
       <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
       <button type="button" className="btn-danger" disabled={busy || !conn?.canOperate} onClick={() => void remove()}>
@@ -1806,7 +1837,9 @@ function DeleteChannelModal({ account, onClose, onDeleted }: { account: ChannelA
   </Modal>;
 }
 
-function ChannelLoginModal({ account, conn, close }: { account: ChannelAccount; conn: DeviceConn; close: () => void }) {
+function ChannelLoginModal({ account, conn, close, cancelInstall }: {
+  account: ChannelAccount; conn: DeviceConn; close: () => void; cancelInstall?: () => void;
+}) {
   const [challenge, setChallenge] = useState<{ qr_payload?: string; message?: string }>();
   const pending = account.enabled && account.status !== "connected" && account.status !== "connecting";
   const desktopUrl = typeof account.config.novnc_url === "string" && /^https?:\/\//i.test(account.config.novnc_url)
@@ -1845,6 +1878,7 @@ function ChannelLoginModal({ account, conn, close }: { account: ChannelAccount; 
           {desktopUrl && <a className="btn-outline" href={desktopUrl} target="_blank" rel="noopener noreferrer">打开微信登录窗口</a>}
           {desktopUrl && !challenge?.qr_payload && <p className="text-2xs text-muted">如果微信要求刷新二维码或填写验证码，请在登录窗口按提示操作。</p>}
         </>}
+      {cancelInstall && account.status !== "connected" && <button type="button" className="btn-ghost self-end text-danger" onClick={cancelInstall}>取消安装</button>}
     </div>
   </Modal>;
 }

@@ -738,6 +738,8 @@ export interface ChannelDriver {
   implemented: boolean;
   builtin: boolean;
   account_count: number;
+  can_install?: boolean;
+  configured_instances?: { id: string; name: string }[];
 }
 
 export interface ChannelAccount {
@@ -749,6 +751,7 @@ export interface ChannelAccount {
   name: string;
   enabled: boolean;
   builtin: boolean;
+  managed_instance?: boolean;
   status: ChannelAccountStatus;
   login_state: ChannelLoginState;
   error?: string | null;
@@ -761,6 +764,8 @@ export interface ChannelAccount {
 
 export interface ChannelAccountCreate {
   driver: string;
+  configured_instance?: string;
+  managed_instance?: boolean;
   name: string;
   id?: string;
   enabled?: boolean;

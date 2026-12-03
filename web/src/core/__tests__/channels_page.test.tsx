@@ -7,7 +7,8 @@ import type { ChannelAccount } from "../types";
 
 const driver = {
   id: "wechat-channel", channel_type: "wechat", name: "微信", implemented: true,
-  account_count: 3, config_schema: [], capabilities: { qr_login: true },
+  account_count: 3, config_schema: [{ name: "base_url", label: "MimicWX 服务地址", type: "string", required: true }],
+  capabilities: { qr_login: true }, configured_instances: [{ id: "wx-new", name: "微信实例 2" }],
 };
 const account = (id: string, name: string, status: ChannelAccount["status"]): ChannelAccount => ({
   id, name, driver: driver.id, driver_name: driver.name, channel_type: "wechat", icon: "",
@@ -29,12 +30,14 @@ const conn = {
 };
 const reload = vi.fn();
 let accounts: ChannelAccount[];
+let configuredInstances = driver.configured_instances;
+let canInstall = false;
 vi.mock("../index", async (importOriginal) => ({
   ...await importOriginal<typeof import("../index")>(),
   useDeviceKey: () => conn.key, useDeviceConn: () => conn, useClient: () => client,
   useConnections: () => [conn], useDeviceAgents: () => ({}), useConn: () => conn,
 }));
-vi.mock("../../management", () => ({ useChannels: () => ({ accounts, drivers: [driver], reload }) }));
+vi.mock("../../management", () => ({ useChannels: () => ({ accounts, drivers: [{ ...driver, configured_instances: configuredInstances, can_install: canInstall }], reload }) }));
 
 let root: Root;
 let main: HTMLElement;
@@ -50,6 +53,8 @@ beforeEach(() => {
   main = document.body.appendChild(document.createElement("main"));
   root = createRoot(main);
   accounts = [connected, disabled, disconnected];
+  configuredInstances = driver.configured_instances;
+  canInstall = false;
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -85,15 +90,61 @@ it("opens the scan dialog for a newly created remote channel and renders its QR"
   await click(main.querySelector("header .btn-primary")!);
   const form = document.querySelector<HTMLFormElement>('[role="dialog"] form')!;
   expect(form.textContent).toContain("VPS");
+  expect(form.textContent).toContain("微信实例 2");
+  expect(form.querySelector('[name="base_url"]')).toBeNull();
   const name = form.querySelector<HTMLInputElement>('input[name="name"]')!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, created.name);
     name.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
-  expect(client.createChannel).toHaveBeenCalledWith(expect.objectContaining({ name: created.name, enabled: true }));
+  expect(client.createChannel).toHaveBeenCalledWith({ driver: driver.id, name: created.name, enabled: true, configured_instance: "wx-new" });
   expect(location.hash).toBe("#/d/peer/channels/wx-new");
   await render(created.id);
   expect(client.channelLoginChallenge).toHaveBeenCalledWith("wx-new");
   expect(document.querySelector('[role="dialog"] [aria-label="微信登录二维码"]')).not.toBeNull();
+});
+
+
+it("explains an unprovisioned host and reserves manual addresses for the manual setup mode", async () => {
+  configuredInstances = [];
+  await render();
+  await click(main.querySelector("header .btn-primary")!);
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("这台设备尚未准备好微信自动安装");
+  expect(dialog.querySelector('input[name="base_url"]')).toBeNull();
+  expect(dialog.querySelector<HTMLButtonElement>(".btn-primary")?.disabled).toBe(true);
+  expect(dialog.querySelector('a[href="#/d/peer/channels/wx-a"]')).not.toBeNull();
+  const manual = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "手动配置实例");
+  await click(manual!);
+  expect(dialog.querySelector('input[name="base_url"]')).not.toBeNull();
+});
+
+it("requests automatic installation by name and confirms cancellation from the scan dialog", async () => {
+  canInstall = true;
+  configuredInstances = [];
+  client.createChannel.mockImplementation(async () => {
+    const managed = { ...created, managed_instance: true };
+    accounts = [...accounts, managed];
+    return managed;
+  });
+  client.channelLoginChallenge.mockResolvedValue({ qr_payload: "http://weixin.qq.com/x/mock" });
+  await render();
+  await click(main.querySelector("header .btn-primary")!);
+  const form = document.querySelector<HTMLFormElement>('[role="dialog"] form')!;
+  expect(form.querySelector('input[name="base_url"]')).toBeNull();
+  const name = form.querySelector<HTMLInputElement>('input[name="name"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, created.name);
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+  expect(client.createChannel).toHaveBeenCalledWith({ driver: driver.id, name: created.name, enabled: true, managed_instance: true });
+  await render(created.id);
+  const modalButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find((button) => button.textContent === label)!;
+  await click(modalButton("取消安装"));
+  expect(client.deleteChannel).not.toHaveBeenCalled();
+  await click(modalButton("确认删除"));
+  expect(client.deleteChannel).toHaveBeenCalledWith(created.id);
 });
