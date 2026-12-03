@@ -248,8 +248,11 @@ class ChannelAdapter:
     def remove_managed_instance(cls, state_dir: Path) -> None:
         raise ChannelError("此渠道不支持自动卸载")
 
-    def login_challenge(self) -> dict[str, str]:
+    def login_challenge(self) -> dict[str, Any]:
         return {}
+
+    def login_action(self, action: str) -> dict[str, Any]:
+        raise ChannelConflict("此渠道不支持登录操作")
 
     def logout(self) -> None:
         """登出当前账号并清空该账号独占的登录态目录，不影响任何其他账号。"""
@@ -1202,14 +1205,20 @@ class ChannelManager:
             self._notify(account_id)
             return self._public_account(account_id)
 
-    def login_challenge(self, account_id: str) -> dict[str, str]:
+    def login_challenge(self, account_id: str) -> dict[str, Any]:
+        return self._login_request(account_id)
+
+    def login_action(self, account_id: str, action: str) -> dict[str, Any]:
+        return self._login_request(account_id, action)
+
+    def _login_request(self, account_id: str, action: str | None = None) -> dict[str, Any]:
         with self._lock:
             if account_id not in self._accounts:
                 raise KeyError(account_id)
             adapter = self._adapters.get(account_id)
         if adapter is None:
             raise ChannelConflict("请先启用渠道账号")
-        challenge = adapter.login_challenge()
+        challenge = adapter.login_challenge() if action is None else adapter.login_action(action)
         with self._lock:
             if self._adapters.get(account_id) is not adapter:
                 raise ChannelConflict("渠道连接已变化，请重新打开登录窗口")

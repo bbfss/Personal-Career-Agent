@@ -1642,6 +1642,11 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       emit({ type: "channel", account_id: id });
       return structuredClone(acc);
     }
+    if (method === "POST" && (action === "login-challenge" || action === "login-action")) {
+      if (acc.status === "connected") return { stage: "connected", status: acc.status };
+      if (!acc.enabled) return { stage: "unavailable", status: acc.status, message: "账号已停用" };
+      return { stage: "qr_ready", status: acc.status, qr_payload: `http://weixin.qq.com/x/mock-${id}` };
+    }
     if (method === "POST" && action) {
       if (action === "disable") {
         if (acc.builtin) throw new ApiError(409, "内置渠道不能停用");

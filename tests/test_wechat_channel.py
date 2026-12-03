@@ -6,12 +6,14 @@ import asyncio
 import base64
 import importlib
 import json
+import re
 import shutil
 import socket
 import stat
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -530,11 +532,18 @@ def test_create_wechat_account_from_preconfigured_instance(client, mock_mimicwx)
 def test_managed_wechat_create_and_delete_owns_only_the_provisioned_instance(client, mock_mimicwx, monkeypatch):
     monkeypatch.setenv("PCA_WECHAT_MANAGED_IMAGE", "local/mimicwx-with-qr")
     calls = []
+    ownership = []
+    monkeypatch.setattr(wechat_mod.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(wechat_mod.os, "chown", lambda *args: ownership.append(args), raising=False)
     owned_id = "f" * 12
     port = mock_mimicwx.port
 
     def docker(*args):
         calls.append(args)
+        if args[0] == "image":
+            return "sha256:test-managed-image"
+        if args[0] == "run":
+            return "1007\n1008"
         if args[0] == "port":
             return f"127.0.0.1:{port}"
         if args[0] == "ps":
@@ -556,12 +565,24 @@ def test_managed_wechat_create_and_delete_owns_only_the_provisioned_instance(cli
     assert account["config"]["base_url"] == f"http://127.0.0.1:{port}"
     assert account["config"]["api_token"] == "***"
     path = client.tmp_root / "data" / "managed_wechat" / account["id"]
-    assert (path / "wechat").is_dir()
+    assert ownership == [(path / name, 1007, 1008) for name in ("wechat", "files", "config.toml")]
+    for name, mode in ((".", 0o700), ("wechat", 0o700), ("files", 0o700), ("config.toml", 0o600),
+                       ("vnc-password", 0o600), ("machine-id", 0o644)):
+        assert stat.S_IMODE((path / name).stat().st_mode) == mode
+    assert re.fullmatch(r"[a-f0-9]{32}\n", (path / "machine-id").read_text())
     create = next(args for args in calls if args[0] == "create")
     assert f"org.careeragent.wechat={path}" in create
     assert "127.0.0.1::8899" in create
+    assert create[create.index("--hostname") + 1] == f"wechat-{account['id'][-12:]}"
+    assert create[create.index("--stop-timeout") + 1] == "30"
+    mounts = [create[i + 1] for i, arg in enumerate(create) if arg == "--mount"]
+    for dest in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        assert f"type=bind,source={path / 'machine-id'},target={dest},readonly" in mounts
     assert client.delete(f"/api/channels/{account['id']}").status_code == 200
-    assert calls[-2:] == [("ps", "-aq", "--filter", f"label=org.careeragent.wechat={path}"), ("rm", "-f", "-v", owned_id)]
+    assert calls[-3:] == [
+        ("ps", "-aq", "--filter", f"label=org.careeragent.wechat={path}"),
+        ("stop", "-t", "30", owned_id), ("rm", "-f", "-v", owned_id),
+    ]
     assert not path.exists()
     before = len(calls)
     assert client.delete("/api/channels/legacy-wx").status_code == 200
@@ -583,21 +604,27 @@ def test_login_challenge_returns_only_the_selected_containers_wechat_qr(client, 
 
     def run(args, **kwargs):
         calls.append((args, kwargs))
-        stdout = b"screen bytes" if "import" in args else f"https://example.com/other\n{payload}\n".encode()
+        if "/usr/bin/python3" in args:
+            stdout = "[]"
+        elif "import" in args:
+            stdout = b"screen bytes"
+        else:
+            stdout = f"https://example.com/other\n{payload}\n".encode()
         return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr=b"")
 
     monkeypatch.setattr(wechat_mod.subprocess, "run", run)
     response = client.post("/api/channels/wx-b/login-challenge")
     assert response.status_code == 200, response.text
     assert response.headers["Cache-Control"] == "no-store"
-    assert response.json() == {"qr_payload": payload}
-    assert len(calls) == 2
+    assert response.json() == {"qr_payload": payload, "stage": "qr_ready", "actions": [],
+                               "message": "用手机微信扫一扫", "status": "qr_pending"}
+    assert len(calls) == 3
     assert all("mimicwx-b" in args and "mimicwx-a" not in args for args, _ in calls)
-    assert calls[1][1]["input"] == b"screen bytes"
+    assert calls[2][1]["input"] == b"screen bytes"
     assert payload not in client.get("/api/channels").text
     assert client.post("/api/channels/wx-b/disable").status_code == 200
     assert client.post("/api/channels/wx-b/login-challenge").status_code == 409
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx):
@@ -1135,3 +1162,183 @@ def test_reply_rhythm_env_override(monkeypatch):
     assert resolve_reply_rhythm_settings().activation_rate == 0.55
     monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "1.8")
     assert resolve_reply_rhythm_settings().activation_rate == 0.55
+
+
+def _widgets(labels=(), buttons=()):
+    return ([dict(role="label", name=text) for text in labels] +
+            [dict(role="push button", name=text, bounds=[10 + 20 * i, 30, 15, 9])
+             for i, text in enumerate(buttons)])
+
+
+RISK_NOTICE = "账号状态异常，本次登录已失效。请尝试重新登录，并根据弹窗提示操作。"
+QUICK_LOGIN_UI = _widgets(["当前登录用户黄十七"], ["登录", "切换账号"])
+RISK_UI = QUICK_LOGIN_UI + _widgets(["提示", RISK_NOTICE], ["我知道了"])
+
+
+@pytest.mark.parametrize("widgets, stage, actions", [
+    (RISK_UI, "risk_notice", ["switch_to_qr", "dismiss_notice"]),
+    (_widgets(["限制登录"], ["确定"]), "risk_notice", ["dismiss_notice"]),
+    (QUICK_LOGIN_UI + _widgets(["请在手机上完成验证"]), "verify", []),
+    (_widgets(["扫码成功"]), "confirm_on_phone", []),
+    (_widgets(["二维码已失效"], ["刷新"]), "qr_expired", ["refresh_qr"]),
+    (_widgets(buttons=["重新扫码"]), "qr_expired", ["refresh_qr"]),
+    (QUICK_LOGIN_UI, "quick_login", ["quick_login", "switch_to_qr"]),
+    ([], None, []),
+])
+def test_classify_wechat_ui(widgets, stage, actions):
+    result = wechat_mod._classify_wechat_ui(widgets)
+    if stage is None:
+        assert result is None
+        return
+    assert result["stage"] == stage and result["actions"] == actions
+    if stage == "quick_login":
+        assert result["nickname"] == "黄十七"
+    else:
+        assert "nickname" not in result
+    if widgets == RISK_UI:
+        assert result["notice"] == RISK_NOTICE
+
+
+@pytest.fixture()
+def login_account(client, mock_mimicwx, monkeypatch):
+    mock_mimicwx.status_payload = {"status": "等待扫码", "db_available": False}
+    response = client.post("/api/channels", json={
+        "driver": "wechat-channel", "id": "wx-login", "name": "登录测试",
+        "config": {"base_url": mock_mimicwx.base_url},
+    })
+    assert response.status_code == 200
+    monkeypatch.setenv("PCA_WECHAT_LOGIN_CONTAINERS", '{"wx-login":"wechat-test"}')
+    return client.state.channels.live_adapter("wx-login")
+
+
+@pytest.mark.parametrize("action, screens, centers", [
+    ("dismiss_notice", [RISK_UI], [(17, 34)]),
+    ("quick_login", [QUICK_LOGIN_UI], [(17, 34)]),
+    ("switch_to_qr", [QUICK_LOGIN_UI], [(37, 34)]),
+    ("switch_to_qr", [RISK_UI, QUICK_LOGIN_UI], [(17, 34), (37, 34)]),
+    ("refresh_qr", [_widgets(["点击刷新"], ["刷新"])], [(17, 34)]),
+])
+def test_login_action_clicks_and_returns_fresh_challenge(client, login_account, monkeypatch, action, screens, centers):
+    observations = iter([*screens, _widgets(["请在手机上确认"])])
+    monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: next(observations))
+    calls = []
+    monkeypatch.setattr(login_account, "_docker", lambda *args: calls.append(args))
+    url = "/api/channels/wx-login/login-action"
+    response = client.post(url, json={"action": action})
+    assert response.status_code == 200, response.text
+    assert response.json()["stage"] == "confirm_on_phone"
+    assert response.headers["Cache-Control"] == "no-store"
+    expected = [("exec", "--user", "wechat", "--env", "DISPLAY=:1", "wechat-test",
+                 "xdotool", "mousemove", "--sync", str(x), str(y), "click", "1") for x, y in centers]
+    assert calls == expected
+    if action == "switch_to_qr":
+        login_account._last_login_action -= 4
+    limited = client.post(url, json={"action": action})
+    assert limited.headers["Cache-Control"] == "no-store"
+    assert limited.status_code == 409
+    assert "操作过于频繁" in limited.json()["detail"]
+    assert calls == expected
+
+
+def test_login_action_rejects_invalid_or_unavailable_targets(client, login_account, monkeypatch, mock_mimicwx):
+    url = "/api/channels/wx-login/login-action"
+    assert client.post("/api/channels/missing/login-action", json={"action": "quick_login"}).status_code == 404
+    assert client.post(url, json={"action": "click_anything"}).status_code == 422
+    monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: _widgets(["安全验证"], ["登录"]))
+    assert client.post(url, json={"action": "quick_login"}).status_code == 409
+    monkeypatch.delenv("PCA_WECHAT_LOGIN_CONTAINERS")
+    assert client.post(url, json={"action": "dismiss_notice"}).status_code == 409
+    monkeypatch.setenv("PCA_WECHAT_LOGIN_CONTAINERS", '{"wx-login":"wechat-test"}')
+    mock_mimicwx.status_payload = {"status": "已登录", "db_available": False}
+    assert client.post(url, json={"action": "quick_login"}).status_code == 409
+    assert client.post(url.replace("action", "challenge")).json()["stage"] == "syncing"
+    mock_mimicwx.status_payload["db_available"] = True
+    assert client.post(url.replace("action", "challenge")).json()["stage"] == "connected"
+    mock_mimicwx.status_payload["status"] = "等待扫码"
+    monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: QUICK_LOGIN_UI)
+
+    def fail_click(*args):
+        raise wechat_mod.ChannelDeliveryError("点击失败")
+    monkeypatch.setattr(login_account, "_docker", fail_click)
+    assert client.post(url, json={"action": "quick_login"}).status_code == 502
+    assert client.post("/api/channels/wx-login/disable").status_code == 200
+    assert client.post(url, json={"action": "quick_login"}).status_code == 409
+
+
+def test_managed_startup_probe_expiry(client, login_account, monkeypatch):
+    login_account.config["managed_container"] = "wechat-test"
+    def offline(*args, **kwargs):
+        raise httpx.ConnectError("offline")
+    monkeypatch.setattr(login_account._http, "get", offline)
+    started = datetime.now(timezone.utc)
+    monkeypatch.setattr(login_account, "_docker", lambda *args:
+                        "running" if args[2] == "{{.State.Status}}" else started.isoformat())
+    challenge = client.post("/api/channels/wx-login/login-challenge").json()
+    assert (challenge["status"], challenge["stage"]) == ("connecting", "starting")
+    assert login_account.health()["error"] is None
+    assert login_account.state().error is None
+    started = started.replace(year=2000)
+    login_account._startup_inspected_at -= 2
+    challenge = client.post("/api/channels/wx-login/login-challenge").json()
+    assert (challenge["status"], challenge["stage"]) == ("error", "unavailable")
+    assert login_account.state().error
+
+
+def test_image_user_ids_refresh_when_tag_changes(monkeypatch):
+    adapter = wechat_mod.WeChatChannelAdapter
+    monkeypatch.setattr(adapter, "_image_ids_cache", {})
+    runs = []
+    image_id = "first"
+    def docker(*args):
+        if args[0] == "image":
+            return image_id
+        runs.append(args)
+        return "1009\n1010" if image_id == "first" else "not-a-uid"
+    monkeypatch.setattr(adapter, "_docker", staticmethod(docker))
+    assert adapter._image_user_ids("local/image") == (1009, 1010)
+    assert adapter._image_user_ids("local/image") == (1009, 1010)
+    assert len(runs) == 1
+    image_id = "second"
+    assert adapter._image_user_ids("local/image") == (1000, 1000)
+    assert len(runs) == 2
+
+
+def test_challenge_without_qr_handles_window_readiness(login_account, monkeypatch):
+    monkeypatch.setattr(login_account, "_read_qr", lambda _: None)
+    monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: [])
+    assert login_account.login_challenge()["stage"] == "starting"
+    monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: _widgets(["微信"]))
+    response = login_account.login_challenge()
+    assert response == {"stage": "unavailable", "actions": [], "status": "qr_pending", "message": "等待微信显示二维码…"}
+    login_account.config["novnc_url"] = "http://localhost:8080"
+    assert "可在微信登录窗口刷新二维码" in login_account.login_challenge()["message"]
+
+
+def test_switch_rechecks_verification_after_dismissing_notice(client, login_account, monkeypatch):
+    observations = iter([RISK_UI, QUICK_LOGIN_UI + _widgets(["安全验证"])])
+    monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: next(observations))
+    clicks = []
+    monkeypatch.setattr(login_account, "_docker", lambda *args: clicks.append(args))
+    response = client.post("/api/channels/wx-login/login-action", json={"action": "switch_to_qr"})
+    assert response.status_code == 409
+    assert len(clicks) == 1
+
+
+def test_worker_uses_fixed_grace_interval_before_backoff(tmp_path, monkeypatch):
+    adapter = wechat_mod.WeChatChannelAdapter(account_id="wx-boot", name="微信", config={},
+                                              session_dir=tmp_path, store=None, workspace=None)
+    probes = iter([{"starting": True}, {"starting": True}, {}, {}])
+    monkeypatch.setattr(adapter, "probe_status", lambda **kwargs: next(probes))
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 4:
+            adapter._stop_event.set()
+
+    monkeypatch.setattr(adapter, "_sleep_interruptible", sleep)
+    try:
+        asyncio.run(adapter._worker_forever())
+        assert sleeps == [1.5, 1.5, 1.0, 2.0]
+    finally:
+        adapter._http.close()
