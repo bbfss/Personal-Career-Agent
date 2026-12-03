@@ -9,6 +9,7 @@ import json
 import shutil
 import socket
 import stat
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -498,6 +499,38 @@ def test_discovery_multi_account_status_probe_and_cold_start(client, mock_mimicw
     assert mock_mimicwx.history_requests[0]["auth"] == "Bearer wx-secret-061"
     assert mock_mimicwx.history_requests[0]["since"] == saved_state["initialized_at"]
     assert mock_mimicwx.history_requests[0]["since"] >= now
+
+
+def test_login_challenge_returns_only_the_selected_containers_wechat_qr(client, mock_mimicwx, monkeypatch):
+    mock_mimicwx.status_payload = {"status": "等待扫码", "db_available": False}
+    for account_id in ("wx-a", "wx-b"):
+        response = client.post("/api/channels", json={
+            "driver": "wechat-channel", "id": account_id, "name": account_id,
+            "config": {"base_url": mock_mimicwx.base_url},
+        })
+        assert response.status_code == 200, response.text
+
+    monkeypatch.setenv("PCA_WECHAT_LOGIN_CONTAINERS", '{"wx-a":"mimicwx-a","wx-b":"mimicwx-b"}')
+    calls = []
+    payload = "http://weixin.qq.com/x/example-qr"
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        stdout = b"screen bytes" if "import" in args else f"https://example.com/other\n{payload}\n".encode()
+        return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr=b"")
+
+    monkeypatch.setattr(wechat_mod.subprocess, "run", run)
+    response = client.post("/api/channels/wx-b/login-challenge")
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {"qr_payload": payload}
+    assert len(calls) == 2
+    assert all("mimicwx-b" in args and "mimicwx-a" not in args for args, _ in calls)
+    assert calls[1][1]["input"] == b"screen bytes"
+    assert payload not in client.get("/api/channels").text
+    assert client.post("/api/channels/wx-b/disable").status_code == 200
+    assert client.post("/api/channels/wx-b/login-challenge").status_code == 409
+    assert len(calls) == 2
 
 
 def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx):

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, CopyPlus, Plus } from "lucide-react";
+import { ArrowLeft, Bot, ChevronDown, ChevronRight, CopyPlus, Plus } from "lucide-react";
 import {
   activeModel, activeVersion, agentPath, agentVersions, ApiError, changedFields, isUnconfirmed, majorChanges, modelSummary,
   parseAgentRoute, rebaseFields, rebaseVersion, newRequestId, routeWriteScope, sameValue, setupKeys, supports,
@@ -7,14 +7,13 @@ import {
   useWriteTarget, visibleVersions, type Agent, type AgentModel, type AgentTab, type EmbeddingService,
   type ModelKind, type ModelService, type ModelTest, type Plugin, type SkillSummary, type VersionDraft,
 } from "../core";
-import { CHANNELS, useChannels, usePlugins, useSkills } from "../management";
+import { usePlugins, useSkills } from "../management";
 import { Avatar, cx, DeviceBadge, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, Select,
   SourceBadge, Spinner, Switch, toast, useLeaveGuard, type SelectOption } from "../ui";
 import { DpoExportControl } from "./Annotate";
 import { ProposalSections } from "./Proposals";
 import { HistoryImports } from "./HistoryImports";
 import { Field, WriteTargetField } from "./Inbox";
-import { ChannelMark, ChannelStatusBadge } from "./Tools";
 
 export default function Agents({ routeId, onSavedRoute }: { routeId?: string; onSavedRoute: (id: string) => void }) {
   const route = parseAgentRoute(routeId);
@@ -332,7 +331,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         <button form="agent-version-form" className="btn-primary" disabled={versionLocked || !versionDirty}>保存</button></>}
       {tab === "setup" && !readOnly && <button form="agent-settings-form" className="btn-primary" disabled={locked || !settingsDirty || !!settings.conflicts.length}>保存</button>}
     </header>
-    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "规则与模型"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
+    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "规则与模型"], ["learn", "学习与提议"], ["setup", "设置与能力"]] as const).map(([key, name]) =>
       <a key={key} href={href("agents", agentPath(id, { version, tab: key }), device)} aria-current={tab === key ? "page" : undefined}>{name}
         {(key === "prompt" && versionDirty || key === "setup" && settingsDirty) && <><span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-warn" /><span className="sr-only">未保存</span></>}</a>)}</nav>
     {deleted && <p role="alert" className="px-5 py-2 text-danger">该员工已删除</p>}
@@ -464,7 +463,7 @@ export function Learning({ agent, onTextChanged }: { agent: Agent; onTextChanged
 function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState; locked: boolean;
   update: <K extends typeof setupKeys[number]>(key: K, value: Agent[K]) => void; onSubmit: (e: FormEvent) => void; remove: () => void }) {
   const { draft, base: saved } = state;
-  const pluginData = usePlugins(), skillData = useSkills(), channelData = useChannels();
+  const pluginData = usePlugins(), skillData = useSkills();
   return <form id="agent-settings-form" onSubmit={onSubmit}><fieldset className="page-content settings-form" disabled={locked}>
           <section>
             <h2>基本信息</h2>
@@ -478,54 +477,6 @@ function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState;
               {saved?.default ? <span className="quiet-badge">默认员工</span>
                 : <label className="check-row"><input type="checkbox" checked={draft.default} onChange={(e) => update("default", e.target.checked)} />设为默认</label>}
             </div>
-          </section>
-          <section>
-            <h2>自动分配渠道</h2>
-            {channelData.error ? <p role="alert">{channelData.error} <button type="button" className="btn-outline" onClick={channelData.reload}>重试</button></p> : !channelData.accounts || !channelData.drivers ? <Spinner /> : (() => {
-              const toggle = (key: string, on: boolean) => update("channels", on ? [...draft.channels, key] : draft.channels.filter((c) => c !== key));
-              const drivers = channelData.drivers ?? [];
-              const seen = new Set(CHANNELS.map((c) => c.id));
-              const platforms = [
-                ...CHANNELS,
-                ...drivers.filter((d) => !d.builtin && !seen.has(d.channel_type)).map((d) => ({ id: d.channel_type, name: d.name })),
-              ].map((c) => ({ ...c, ready: c.id === "web" || drivers.some((d) => d.channel_type === c.id && d.implemented) }));
-              const accounts = (channelData.accounts ?? []).filter((a) => !a.builtin);
-              return <div className="flex flex-col gap-5">
-                <div role="group" aria-label="按平台分配" className="flex flex-col gap-2">
-                  <span className="text-2xs text-faint">按平台</span>
-                  <div className="flex flex-wrap gap-2">
-                    {platforms.map((c) => {
-                      const on = draft.channels.includes(c.id);
-                      return <label key={c.id} className={cx("assign-chip", on && "assign-chip-on")}>
-                        <input type="checkbox" className="sr-only" checked={on} onChange={(e) => toggle(c.id, e.target.checked)} />
-                        <ChannelMark id={c.id} size={24} muted={!c.ready} />
-                        <span className={cx(!c.ready && "text-muted")}>{c.name}</span>
-                        {on ? <Check className="h-3.5 w-3.5 text-primary" aria-hidden /> : !c.ready && <span className="text-2xs text-faint">开发中</span>}
-                      </label>;
-                    })}
-                  </div>
-                </div>
-                {accounts.length > 0 && <div role="group" aria-label="指定账号" className="flex flex-col gap-2">
-                  <span className="text-2xs text-faint">指定账号 · 优先于平台</span>
-                  <ul className="channel-card-grid">
-                    {accounts.map((acc) => {
-                      const on = draft.channels.includes(acc.id);
-                      return <li key={acc.id}>
-                        <label className={cx("channel-card assign-card", on && "assign-card-on")}>
-                          <input type="checkbox" className="sr-only" aria-label={acc.name} checked={on} onChange={(e) => toggle(acc.id, e.target.checked)} />
-                          <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={48} />
-                          <span className="w-full min-w-0">
-                            <span className="block truncate font-medium" title={acc.name}>{acc.name}</span>
-                            <span className="channel-card-meta font-mono" translate="no" title={acc.id}>{acc.id}</span>
-                          </span>
-                          <ChannelStatusBadge status={acc.status} />
-                        </label>
-                      </li>;
-                    })}
-                  </ul>
-                </div>}
-              </div>;
-            })()}
           </section>
           <section>
             <h2>可用技能</h2>

@@ -1,9 +1,10 @@
-import { useCallback, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Users, Workflow, type LucideIcon } from "lucide-react";
-import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
-import { useChannels, usePlugins } from "../management";
-import { cx, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
+import { isMock, refKey, useConnections, useDeviceResources, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type DeviceConn, type ResourceSpec, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
+import { CHANNELS, usePlugins } from "../management";
+import { cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, SourceEmpty, SourceErrors, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
+import { QRCode } from "../components/EnrollWait";
 
 export type ToolSection = "channels" | "mcp" | "plugins";
 
@@ -91,7 +92,7 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
   const { agents: deviceAgents } = useDeviceAgents();
   const agents = deviceAgents ?? agentsProp ?? [];
   if (section === "channels") {
-    return <ChannelsView key={device} routeId={routeId} />;
+    return <ChannelsView routeId={routeId} />;
   }
   const { plugins: remote, error, reload } = usePlugins();
   const supplemental = remote ? CHANNEL_FALLBACKS.filter((p) => !remote.some((other) => other.id === p.id)) : [];
@@ -1067,212 +1068,200 @@ function capabilitySummary(driver: ChannelDriver) {
   ].filter(Boolean).join(" · ");
 }
 
+const CHANNEL_ROUTING = "routing/edit";
+const channelSpec: ResourceSpec<{ accounts: ChannelAccount[]; drivers: ChannelDriver[] }> = {
+  async load(conn) {
+    const [accounts, drivers] = await Promise.all([conn.client.channels(), conn.client.channelDrivers()]);
+    return { accounts, drivers };
+  },
+  stale: (event) => event.type === "channel",
+};
+
 function ChannelsView({ routeId }: { routeId?: string }) {
-  const { device, client, readOnly } = useScope();
-  const { accounts, drivers, error, reload } = useChannels();
-  const [q, setQ] = useState("");
+  const device = useDeviceKey();
+  const connections = useConnections();
+  const conns = useMemo(() => connections.filter((c) => c.enabled), [connections]);
+  const { sources, reload } = useDeviceResources(conns, channelSpec);
+  const [query, setQuery] = useState("");
   const [addDriver, setAddDriver] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-
-  const externalAccounts = accounts?.filter((a) => !a.builtin);
-  const current = externalAccounts?.find((a) => a.id === routeId);
-  if (current) {
-    const driver = drivers?.find((d) => d.id === current.driver);
-    return <ChannelAccountDetail key={current.id} account={current} driver={driver} reload={reload} />;
+  const [busy, setBusy] = useState<string | null>(null);
+  const current = routeId ? sources.find(({ conn }) => conn.key === device) : undefined;
+  if (routeId && current?.data && routeId === CHANNEL_ROUTING) {
+    return <ChannelRouting key={current.conn.identityKey} conn={current.conn} {...current.data} />;
   }
+  const account = current?.data?.accounts.find((a) => a.id === routeId && !a.builtin);
+  if (current && account) {
+    const driver = current.data?.drivers.find((d) => d.id === account.driver);
+    return <ChannelAccountDetail key={refKey({ device: current.conn.identityKey, id: account.id })} account={account} driver={driver} reload={() => reload(current.conn)} />;
+  }
+  if (routeId) return <div className="page-content channel-page">
+    <a className="btn-ghost self-start" href={href("channels")}><ArrowLeft className="h-4 w-4" />渠道</a>
+    <SourceErrors sources={current ? [current] : []} onRetry={reload} />
+    {current?.loading ? <Spinner /> : !current?.error && <Empty title={current?.data ? "未找到渠道账号" : "设备未连接"} />}
+  </div>;
 
-  const externalDrivers = (drivers ?? []).filter((d) => !d.builtin);
-  const creatableDrivers = externalDrivers.filter((d) => d.implemented);
-  const pendingDrivers = externalDrivers.filter((d) => !d.implemented);
-  const keyword = q.trim().toLowerCase();
-  const filteredAccounts = externalAccounts?.filter((a) => {
-    if (!keyword) return true;
-    return [a.name, a.id, a.driver_name, a.channel_type, a.login_state.account_label ?? ""].join(" ").toLowerCase().includes(keyword);
-  });
-
-  const runQuick = async (account: ChannelAccount, action: "enable" | "disable" | "reconnect") => {
-    if (busyId || readOnly) return;
-    setBusyId(account.id);
+  const accounts = sources.flatMap(({ conn, data }) => (data?.accounts ?? []).filter((a) => !a.builtin).map((account) => ({ conn, account })));
+  const targets = sources.filter(({ conn, data, error }) => conn.canOperate && !error && data?.drivers.some((d) => !d.builtin && d.implemented));
+  const platformById = new Map<string, ChannelDriver>();
+  for (const { data } of sources) for (const driver of data?.drivers ?? []) {
+    if (!driver.builtin && (driver.implemented || !platformById.has(driver.id))) platformById.set(driver.id, driver);
+  }
+  const platforms = [...platformById.values()];
+  const filtered = accounts.filter(({ account: a, conn }) => (
+    [a.name, a.id, a.driver_name, conn.name, a.login_state.account_label ?? ""].join(" ").toLowerCase().includes(query.trim().toLowerCase())
+  ));
+  const runQuick = async (conn: DeviceConn, a: ChannelAccount, action: "enable" | "disable" | "reconnect") => {
+    if (busy || !conn.canOperate) return;
+    setBusy(refKey({ device: conn.key, id: a.id }));
     try {
-      if (action === "enable") await client.enableChannel(account.id);
-      if (action === "disable") await client.disableChannel(account.id);
+      if (action === "enable") await conn.client.enableChannel(a.id);
+      if (action === "disable") await conn.client.disableChannel(a.id);
       if (action === "reconnect") {
-        await client.reconnectChannel(account.id);
+        await conn.client.reconnectChannel(a.id);
         toast("已重新连接", "ok");
       }
-      await reload();
+      await reload(conn);
     } catch (e) {
       toast(errText(e), "error");
     } finally {
-      setBusyId(null);
+      setBusy(null);
     }
   };
 
-  return (
-    <div className="h-full overflow-y-auto">
-      <div className="page-content channel-page">
-        <header className="page-heading">
-          <h1>渠道</h1>
-          <div className="flex items-center gap-2">
-            <DeviceScopeSelect page="channels" />
-            {readOnly ? <ReadOnlyBadge /> : (
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={creatableDrivers.length === 0}
-                title={creatableDrivers.length === 0 ? "暂无可添加的外部渠道驱动" : undefined}
-                onClick={() => setAddDriver(creatableDrivers[0]?.id ?? "")}
-              >
-                <Plus className="h-4 w-4" />
-                添加账号
-              </button>
-            )}
-          </div>
-        </header>
-
-        {error ? (
-          <div role="alert" className="channel-alert">
-            <span className="min-w-0 flex-1">{error}</span>
-            <button type="button" className="btn-outline" onClick={reload}>重试</button>
-          </div>
-        ) : !filteredAccounts || !externalAccounts ? (
-          <Spinner />
-        ) : routeId ? (
-          <Empty title="未找到渠道账号">
-            <a className="btn-outline" href={href("channels", undefined, device)}>返回渠道</a>
-          </Empty>
-        ) : (
-          <div className="flex flex-col gap-10">
-            {externalAccounts.length > 0 && (
-            <section aria-labelledby="channel-accounts">
-              <div className="channel-section-head">
-                <h2 id="channel-accounts">
-                  已接入账号
-                  <span className="channel-count">{externalAccounts.length}</span>
-                </h2>
-                {externalAccounts.length > 2 && (
-                  <label className="relative block w-full sm:w-60">
-                    <Search className="search-icon" />
-                    <input
-                      type="search"
-                      name="channels-search"
-                      className="input pl-8"
-                      aria-label="搜索账号"
-                      placeholder="搜索名称、ID 或平台"
-                      value={q}
-                      onChange={(e) => setQ(e.target.value)}
-                    />
-                  </label>
-                )}
-              </div>
-              {!filteredAccounts.length ? (
-                <div className="channel-empty">
-                  <span>没有匹配「{q.trim()}」的账号</span>
-                  <button type="button" className="text-action" onClick={() => setQ("")}>清除搜索</button>
+  return <div className="h-full overflow-y-auto">
+    <div className="page-content channel-page">
+      <header className="page-heading">
+        <h1>渠道</h1>
+        <button type="button" className="btn-primary" disabled={!targets.length} onClick={() => setAddDriver("")}>
+          <Plus className="h-4 w-4" />添加账号
+        </button>
+      </header>
+      <SourceErrors sources={sources} onRetry={reload} />
+      {sources.filter(({ conn, loading }) => !loading && conn.status.phase !== "online").map(({ conn }) => (
+        <div key={conn.key} className="text-2xs text-muted">{conn.name} · 设备未连接</div>
+      ))}
+      <section aria-labelledby="channel-accounts">
+        <div className="channel-section-head">
+          <h2 id="channel-accounts">已接入账号</h2>
+          {accounts.length > 2 && <label className="relative block w-full sm:w-60">
+            <Search className="search-icon" />
+            <input type="search" className="input pl-8" aria-label="搜索账号" placeholder="搜索账号、平台或设备" value={query} onChange={(e) => setQuery(e.target.value)} />
+          </label>}
+        </div>
+        {!accounts.length ? <SourceEmpty sources={sources} icon={<Globe className="h-6 w-6" />} title="尚未添加渠道账号" />
+          : !filtered.length ? <Empty title="没有匹配的渠道账号" />
+          : <ul className="channel-card-grid">
+            {filtered.map(({ conn, account: a }) => {
+              const key = refKey({ device: conn.key, id: a.id });
+              const writable = conn.canOperate && !busy;
+              return <li key={key} className={cx("channel-card", !a.enabled && "channel-card-off")}>
+                <div className="channel-card-edge">
+                  <ChannelMark id={a.driver} type={a.channel_type} icon={a.icon} size={36} muted={!a.enabled} />
+                  <Switch label={`启用 ${conn.name} 上的 ${a.name}`} checked={a.enabled} disabled={!writable}
+                    onChange={(on) => runQuick(conn, a, on ? "enable" : "disable")} />
                 </div>
-              ) : (
-                <ul className="channel-card-grid">
-                  {filteredAccounts.map((acc) => {
-                    const busy = busyId === acc.id;
-                    const summary = accessSummary(acc);
-                    return (
-                      <li key={acc.id} className={cx("channel-card", !acc.enabled && "channel-card-off")}>
-                        <div className="channel-card-edge">
-                          <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={36} muted={!acc.enabled} />
-                          <div className="channel-card-control">
-                            <Switch
-                              label={`启用 ${acc.name}`}
-                              checked={acc.enabled}
-                              disabled={readOnly || busy}
-                              onChange={(on) => runQuick(acc, on ? "enable" : "disable")}
-                            />
-                          </div>
-                        </div>
-                        <div className="min-w-0">
-                          <a className="channel-card-link" href={href("channels", acc.id, device)} title={acc.name}>
-                            <span className="truncate">{acc.name}</span>
-                          </a>
-                          {acc.error ? (
-                            <span className="channel-card-meta text-danger" title={acc.error}>{acc.error}</span>
-                          ) : (
-                            <span className="channel-card-meta" title={summary || acc.id}>{summary || acc.id}</span>
-                          )}
-                        </div>
-                        <div className="channel-card-edge">
-                          <ChannelStatusBadge status={acc.status} />
-                          <button
-                            type="button"
-                            className="icon-btn channel-card-control -my-1 h-8 w-8"
-                            disabled={readOnly || busy || !acc.enabled}
-                            aria-label={`重连 ${acc.name}`}
-                            title="重连"
-                            onClick={() => runQuick(acc, "reconnect")}
-                          >
-                            <RefreshCw className={cx("h-3.5 w-3.5", busy && "animate-spin")} />
-                          </button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </section>
-            )}
-
-            {externalDrivers.length > 0 && (
-              <section aria-labelledby="channel-drivers">
-                <div className="channel-section-head">
-                  <h2 id="channel-drivers">可接入平台</h2>
+                <div className="min-w-0">
+                  <a className="channel-card-link" href={href("channels", a.id, conn.key)} title={a.name}><span className="truncate">{a.name}</span></a>
+                  <div className="mt-1"><DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} /></div>
+                  {a.error ? <span className="channel-card-meta text-danger" title={a.error}>{a.error}</span>
+                    : a.login_state.account_label && <span className="channel-card-meta">{a.login_state.account_label}</span>}
                 </div>
-                {creatableDrivers.length > 0 && (
-                  <ul className="channel-card-grid">
-                    {creatableDrivers.map((drv) => (
-                      <li key={drv.id} className="channel-card">
-                        <div className="channel-card-edge">
-                          <ChannelMark id={drv.id} type={drv.channel_type} icon={drv.icon} size={36} />
-                          <span className="text-2xs text-muted">
-                            <span className="font-mono tabular-nums">{drv.account_count}</span> 个账号
-                          </span>
-                        </div>
-                        <div className="min-w-0">
-                          <div className="truncate font-medium" title={drv.name}>{drv.name}</div>
-                          <div className="channel-card-meta" title={capabilitySummary(drv)}>{capabilitySummary(drv)}</div>
-                        </div>
-                        <button type="button" className="btn-outline self-start" disabled={readOnly} onClick={() => setAddDriver(drv.id)}>
-                          <Plus className="h-3.5 w-3.5" />
-                          添加账号<span className="sr-only">：{drv.name}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                {pendingDrivers.length > 0 && (
-                  <div className="channel-pending">
-                    <span className="text-faint">开发中</span>
-                    {pendingDrivers.map((drv) => (
-                      <span key={drv.id} className="inline-flex items-center gap-1.5">
-                        <ChannelMark id={drv.id} type={drv.channel_type} icon={drv.icon} size={20} muted />
-                        {drv.name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
-          </div>
-        )}
-      </div>
-
-      {addDriver !== null && !readOnly && (
-        <AddChannelModal
-          drivers={creatableDrivers}
-          initialDriver={addDriver}
-          onClose={() => setAddDriver(null)}
-          reload={reload}
-        />
-      )}
+                <div className="channel-card-edge">
+                  <ChannelStatusBadge status={a.status} />
+                  <button type="button" className="icon-btn -my-1 h-8 w-8" disabled={!writable || !a.enabled}
+                    aria-label={`重连 ${conn.name} 上的 ${a.name}`} title="重连" onClick={() => runQuick(conn, a, "reconnect")}>
+                    <RefreshCw className={cx("h-3.5 w-3.5", busy === key && "animate-spin")} />
+                  </button>
+                </div>
+              </li>;
+            })}
+          </ul>}
+      </section>
+      {platforms.length > 0 && <section aria-labelledby="channel-drivers">
+        <div className="channel-section-head"><h2 id="channel-drivers">可接入平台</h2></div>
+        <ul className="channel-card-grid">
+          {platforms.map((d) => <li key={d.id} className="channel-card">
+            <div className="channel-card-edge"><ChannelMark id={d.id} type={d.channel_type} icon={d.icon} size={36} muted={!d.implemented} /></div>
+            <div className="font-medium">{d.name}</div>
+            <div className="channel-card-meta">{d.implemented ? capabilitySummary(d) : "开发中"}</div>
+            {d.implemented && <button type="button" className="btn-outline self-start"
+              disabled={!targets.some(({ data }) => data?.drivers.some((drv) => drv.id === d.id && drv.implemented))}
+              onClick={() => setAddDriver(d.id)}><Plus className="h-3.5 w-3.5" />添加账号<span className="sr-only">：{d.name}</span></button>}
+          </li>)}
+        </ul>
+      </section>}
+      {sources.some(({ data }) => data) && <section aria-labelledby="channel-routing">
+        <div className="channel-section-head"><h2 id="channel-routing">接待分配</h2></div>
+        <div className="flex flex-wrap gap-2">{sources.filter(({ data }) => data).map(({ conn }) =>
+          <a key={conn.key} className="btn-outline" href={href("channels", CHANNEL_ROUTING, conn.key)}><Server className="h-4 w-4" />{conn.name}</a>
+        )}</div>
+      </section>}
     </div>
-  );
+    {addDriver !== null && <AddChannelModal targets={targets} initialDriver={addDriver} onClose={() => setAddDriver(null)} reload={reload} />}
+  </div>;
+}
+
+function ChannelRouting({ conn, accounts, drivers }: { conn: DeviceConn; accounts: ChannelAccount[]; drivers: ChannelDriver[] }) {
+  const { agents, error, refresh: reload } = useDeviceAgents(conn.key);
+  const [agentId, setAgentId] = useState("");
+  const agent = agents?.find((a) => a.id === agentId) ?? agents?.[0];
+  const names = new Map(CHANNELS.map(({ id, name }) => [id, name]));
+  for (const driver of drivers) names.set(driver.channel_type, driver.name);
+  const external = accounts.filter((a) => !a.builtin);
+
+  return <div className="h-full overflow-y-auto"><div className="page-content settings-form">
+    <a className="btn-ghost self-start" href={href("channels")}><ArrowLeft className="h-4 w-4" />渠道</a>
+    <header className="page-heading"><h1>接待分配</h1><DeviceBadge name={conn.name} platform={conn.platform} /></header>
+    {error ? <p role="alert">{error} <button type="button" className="btn-outline" onClick={reload}>重试</button></p>
+      : !agents ? <Spinner /> : !agent ? <Empty title="暂无员工" /> : <>
+        <FieldShell label="接待员工">
+          <Select aria-label="接待员工" value={agent.id} onChange={setAgentId}
+            options={agents.map((a) => ({ value: a.id, label: a.name }))} />
+        </FieldShell>
+        <ChannelRoutingForm key={agent.id} conn={conn} agent={agent} platforms={[...names]} accounts={external} reload={reload} />
+      </>}
+  </div></div>;
+}
+
+function ChannelRoutingForm({ conn, agent, platforms, accounts, reload }: {
+  conn: DeviceConn; agent: AgentSummary; platforms: [string, string][]; accounts: ChannelAccount[]; reload: () => unknown;
+}) {
+  const [changes, setChanges] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState(false);
+  const choice = (key: string, name: string) => <label key={key} className="check-row">
+    <input type="checkbox" checked={changes[key] ?? agent.channels.includes(key)}
+      onChange={(e) => setChanges({ ...changes, [key]: e.target.checked })} />{name}
+  </label>;
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (busy || !conn.canOperate) return;
+    setBusy(true);
+    const generation = conn.generation;
+    try {
+      const current = await conn.client.agent(agent.id);
+      if (!conn.canOperate || generation !== conn.generation) throw new Error("设备连接已变化，请重试");
+      const next = new Set(current.channels);
+      for (const [id, on] of Object.entries(changes)) {
+        if (on) next.add(id);
+        else next.delete(id);
+      }
+      await conn.client.patchAgent(agent.id, { channels: [...next], expected_settings_revision: current.settings_revision });
+      await reload();
+      setChanges({});
+      toast("接待分配已保存", "ok");
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <form onSubmit={save}><fieldset disabled={!conn.canOperate || busy} className="flex flex-col gap-5">
+    <fieldset className="channel-fieldset"><legend>按平台</legend>{platforms.map(([key, name]) => choice(key, name))}</fieldset>
+    {accounts.length > 0 && <fieldset className="channel-fieldset"><legend>指定账号（优先于平台）</legend>
+      {accounts.map((a) => choice(a.id, a.name))}
+    </fieldset>}
+    <button className="btn-primary self-start" disabled={!Object.keys(changes).length}>保存分配</button>
+  </fieldset></form>;
 }
 
 /** 拆分 “Encrypt Key（Webhook 加密密钥）” 为主标签与补充说明；“留空…” 类说明转为占位提示 */
@@ -1410,18 +1399,22 @@ function advancedSummary(schema: PluginField[], values: Record<string, unknown>)
 }
 
 function AddChannelModal({
-  drivers,
+  targets,
   initialDriver,
   onClose,
   reload,
 }: {
-  drivers: ChannelDriver[];
+  targets: { conn: DeviceConn; data: { drivers: ChannelDriver[] } | null }[];
   initialDriver: string;
   onClose: () => void;
-  reload: () => Promise<void>;
+  reload: (conn: DeviceConn) => Promise<void>;
 }) {
-  const { device, client } = useScope();
-  const [driverId, setDriverId] = useState(initialDriver || drivers[0]?.id || "");
+  const eligible = targets.filter(({ data }) => !initialDriver || data?.drivers.some((d) => d.id === initialDriver && d.implemented));
+  const [target, setTarget] = useState(eligible.length === 1 ? eligible[0].conn.identityKey : "");
+  const selected = eligible.find(({ conn }) => conn.identityKey === target);
+  const drivers = (selected?.data?.drivers ?? []).filter((d) => !d.builtin && d.implemented);
+  const [pickedDriver, setDriverId] = useState(initialDriver);
+  const driverId = drivers.find((d) => d.id === pickedDriver)?.id ?? drivers[0]?.id ?? "";
   const [name, setName] = useState("");
   const [accountId, setAccountId] = useState("");
   const [enabled, setEnabled] = useState(true);
@@ -1442,21 +1435,23 @@ function AddChannelModal({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || !driver) return;
+    const conn = selected?.conn;
+    if (busy || !driver || !conn?.canOperate) return;
     if (!name.trim()) return setError("请输入账号名称");
     setBusy(true);
     setError("");
     try {
-      const created = await client.createChannel({
+      const generation = conn.generation;
+      const created = await conn.client.createChannel({
         driver: driver.id,
         name: name.trim(),
         id: accountId.trim() || undefined,
         enabled,
         config,
       });
-      await reload();
+      await reload(conn);
       onClose();
-      go("channels", created.id, device);
+      if (conn.generation === generation) go("channels", created.id, conn.key);
       toast("渠道账号已添加", "ok");
     } catch (e) {
       setError(errText(e));
@@ -1469,9 +1464,20 @@ function AddChannelModal({
 
   return (
     <Modal open onClose={() => !busy && onClose()} title="添加渠道账号" width={560}>
-      {!drivers.length ? (
-        <p className="text-muted">暂无可添加的外部渠道驱动。</p>
-      ) : (
+      <div className="mb-5">
+        <FieldShell label="托管设备" required>
+          <select className="input" aria-label="托管设备" value={selected ? target : ""} disabled={busy} onChange={(event) => {
+            setTarget(event.target.value);
+            setDriverId(initialDriver);
+            setConfig({});
+            setError("");
+          }}>
+            <option value="" disabled>选择设备</option>
+            {eligible.map(({ conn }) => <option key={conn.identityKey} value={conn.identityKey}>{conn.name}</option>)}
+          </select>
+        </FieldShell>
+      </div>
+      {!selected ? (target || !eligible.length) && <p className="text-muted">请选择在线且可操作的设备。</p> : (
         <form onSubmit={submit} className="flex flex-col gap-5">
           <div role="radiogroup" aria-label="平台" className={cx("grid gap-2", drivers.length > 1 && "grid-cols-2", drivers.length > 2 && "sm:grid-cols-3")}>
             {drivers.map((d) => {
@@ -1501,7 +1507,7 @@ function AddChannelModal({
                 required
                 autoComplete="off"
                 className="input"
-                placeholder={driver ? `如：${driver.name}-售后咨询` : ""}
+                placeholder={driver ? `如：${driver.name}主号` : ""}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
@@ -1509,7 +1515,8 @@ function AddChannelModal({
 
             {required.length > 0 && (
               <fieldset className="channel-fieldset">
-                <legend>凭据</legend>
+                <legend>连接凭据</legend>
+                <p className="text-2xs text-muted">{driver?.channel_type === "wechat" ? "填写托管设备能访问的 MimicWX 服务地址。添加后在此控制台完成扫码。" : "从平台的应用管理后台复制以下凭据。保存后由所选设备连接。"}</p>
                 <ChannelSchemaFields schema={required} values={config} onChange={setField} />
               </fieldset>
             )}
@@ -1558,7 +1565,9 @@ function ChannelAccountDetail({
   driver?: ChannelDriver;
   reload: () => Promise<void>;
 }) {
-  const { device, client, readOnly } = useScope();
+  const { device, client, conn } = useScope();
+  const readOnly = !conn?.canOperate;
+  const [showLogin, setShowLogin] = useState(false);
   const [name, setName] = useState(account.name);
   const [fields, setFields] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
@@ -1587,7 +1596,10 @@ function ChannelAccountDetail({
         await client.reconnectChannel(account.id);
         toast("已重新连接", "ok");
       }
-      if (action === "login") await client.loginChannel(account.id);
+      if (action === "login") {
+        setShowLogin(true);
+        await client.loginChannel(account.id);
+      }
       if (action === "logout") {
         await client.logoutChannel(account.id);
         toast("已退出登录", "ok");
@@ -1651,6 +1663,7 @@ function ChannelAccountDetail({
             <div className="min-w-0 flex-1">
               <h1 className="break-words text-[22px] font-semibold leading-7 tracking-tight">{account.name}</h1>
               <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
+                {conn && <DeviceBadge name={conn.name} platform={conn.platform} offline={conn.status.phase !== "online"} />}
                 <span>{account.driver_name}</span>
                 <span className="font-mono text-faint" translate="no">{account.id}</span>
                 <span className="text-line" aria-hidden>|</span>
@@ -1664,7 +1677,7 @@ function ChannelAccountDetail({
               <ReadOnlyBadge />
             ) : (
               <div className="flex flex-wrap items-center gap-2">
-                {account.capabilities.qr_login && account.enabled && (
+                {account.capabilities.qr_login && account.enabled && account.status !== "connected" && (
                   <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
                     <QrCode className="h-3.5 w-3.5" />
                     扫码登录
@@ -1703,22 +1716,6 @@ function ChannelAccountDetail({
             </div>
           )}
         </div>
-
-        {account.login_state.status === "qr_pending" && (account.login_state.qr_url || account.login_state.qr_data) && (
-          <section>
-            <h2>扫码登录</h2>
-            {account.login_state.qr_url && (
-              <img
-                src={client.absUrl(account.login_state.qr_url)}
-                alt="渠道登录二维码"
-                className="h-48 w-48 rounded-lg border border-line bg-white p-2 object-contain"
-              />
-            )}
-            {account.login_state.qr_data && (
-              <pre className="max-w-full overflow-auto rounded-md bg-sunken p-3 font-mono text-2xs">{account.login_state.qr_data}</pre>
-            )}
-          </section>
-        )}
 
         {!account.builtin && (
           <section>
@@ -1760,6 +1757,7 @@ function ChannelAccountDetail({
         )}
       </div>
 
+      {showLogin && conn?.canOperate && <ChannelLoginModal account={account} conn={conn} close={() => setShowLogin(false)} />}
       <Modal open={remove} title={`删除「${account.name}」？`} onClose={() => !busy && setRemove(false)}>
         <p className="text-muted">删除后将断开连接并清理该账号本地登录态，历史会话保留。</p>
         <div className="mt-4 flex justify-end gap-2">
@@ -1789,4 +1787,49 @@ function ChannelAccountDetail({
       </Modal>
     </div>
   );
+}
+
+
+function ChannelLoginModal({ account, conn, close }: { account: ChannelAccount; conn: DeviceConn; close: () => void }) {
+  const [challenge, setChallenge] = useState<{ qr_payload?: string; message?: string }>();
+  const pending = account.status !== "connected" && account.status !== "connecting" && account.enabled;
+  const desktopUrl = typeof account.config.novnc_url === "string" && /^https?:\/\//i.test(account.config.novnc_url)
+    ? account.config.novnc_url : "";
+  useEffect(() => {
+    if (!pending || account.channel_type !== "wechat") return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      const generation = conn.generation;
+      try {
+        const result = await conn.client.channelLoginChallenge(account.id);
+        if (active && generation === conn.generation) setChallenge(result);
+      } catch (e) {
+        if (active && generation === conn.generation) setChallenge({ message: errText(e) });
+      }
+      if (active) timer = setTimeout(refresh, 5000);
+    };
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [account.id, account.channel_type, conn, pending]);
+
+  return <Modal open onClose={close} title="扫码登录">
+    <div className="flex flex-col items-start gap-4">
+      <DeviceBadge name={conn.name} platform={conn.platform} />
+      {account.status === "connected" ? <p role="status">已登录</p>
+        : account.status === "connecting" ? <p role="status">正在连接渠道…</p>
+        : pending && <>
+          {challenge?.qr_payload ? <>
+            <p>打开手机微信扫一扫，扫描下方二维码后在手机上确认登录。</p>
+            <div className="self-center rounded-lg bg-white p-3"><QRCode value={challenge.qr_payload} size={220} label="微信登录二维码" /></div>
+          </> : account.login_state.qr_url ? <>
+            <p>用手机扫描下方二维码，按平台提示确认登录。</p>
+            <img src={conn.client.absUrl(account.login_state.qr_url)} alt="渠道登录二维码" className="h-56 w-56 self-center rounded-lg bg-white p-2 object-contain" />
+          </> : <p role="status" className="text-muted">{challenge?.message ?? account.login_state.qr_data ?? "正在等待登录二维码…"}</p>}
+          {desktopUrl && <a className="btn-outline" href={desktopUrl} target="_blank" rel="noopener noreferrer">打开微信登录窗口</a>}
+          {desktopUrl && !challenge?.qr_payload && <p className="text-2xs text-muted">如果微信要求刷新二维码或填写验证码，请在登录窗口按提示操作。</p>}
+        </>}
+      <button type="button" className="btn-ghost self-end" onClick={close}>关闭</button>
+    </div>
+  </Modal>;
 }
