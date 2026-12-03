@@ -264,6 +264,8 @@ export interface ToolFeedbackItem {
   reason: string;
 }
 
+export type AnnotationEntryMode = "human_reply" | "human_rewrite" | "critique_only";
+
 export interface AnnotationSample {
   v: number;
   context: { role: string; content: string }[];
@@ -276,6 +278,8 @@ export interface AnnotationSample {
   divergence?: "shared_readonly_prefix" | "tool_path";
   retry_count?: number;
   redaction: Record<string, number>;
+  entry_mode?: AnnotationEntryMode;
+  chosen_human_written?: boolean;
 }
 
 export interface Annotation {

@@ -1358,6 +1358,8 @@ def test_human_replies_become_labelled_example_proposals(client):
     assert len(human) == 1  # 连着发的两条并成一轮
     good = S.store.annotation(human[0]["id"])
     assert good["sample"]["chosen"] == "招的<sep>你住哪一片呀，我看下离你近不近"
+    assert good["sample"]["entry_mode"] == "human_reply"
+    assert good["sample"]["chosen_human_written"] is True
     assert good["dpo_eligible"] is False and first
 
     S.store.add_message(cid, "customer", "在吗")

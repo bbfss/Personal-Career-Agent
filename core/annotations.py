@@ -653,6 +653,8 @@ def freeze(
         "context": redacted_context,
         "rejected": redacted_rejected,
         "chosen": stored_chosen,
+        "entry_mode": "human_rewrite" if has_rewrite else "critique_only",
+        "chosen_human_written": has_rewrite,
         "comment": redacted_comment,
         "edit_ratio": edit_ratio,
         "tool_trace": redacted_tool_trace,
@@ -1201,6 +1203,7 @@ def record_draft_edit(
     lineage: list[dict[str, Any]] | None = None,
     max_edit_ratio: float | None = DRAFT_MAX_EDIT_RATIO,
     allow_comment_only: bool = False,
+    human_authored_reply: bool | None = None,
     rejected_actions: list[dict[str, Any]] | None = None,
     rejected_action_reasons: dict[str, str] | None = None,
     redact_allow: Iterable[str] = (),
@@ -1365,11 +1368,20 @@ def record_draft_edit(
     wiki_sources = _merge_wiki_sources(*chain_samples)
     has_verified_wiki_sources = bool(wiki_sources) or any(isinstance(s.get("wiki_sources"), list) for s in chain_samples if isinstance(s, dict))
 
+    if human_authored_reply is None:
+        if any("role" in m for m in sent_list if m):
+            human_authored_reply = any(m.get("role") == "human" for m in sent_list if m)
+        else:
+            human_authored_reply = not is_retry_chain
+    chosen_human_written = bool(human_authored_reply and has_rewrite and stored_chosen)
+
     sample: dict[str, Any] = {
         "v": 1,
         "context": redacted_context,
         "rejected": redacted_rejected,
         "chosen": stored_chosen,
+        "entry_mode": "human_rewrite" if chosen_human_written else "critique_only",
+        "chosen_human_written": chosen_human_written,
         "comment": redacted_comment,
         "edit_ratio": edit_ratio if has_rewrite else 0.0,
         "tool_trace": list(final_sample.get("tool_trace") or root_sample.get("tool_trace") or []),
@@ -1482,6 +1494,8 @@ def record_draft_discard(
         "retry_count": max(0, len(chain) - 1),
         "redaction": merged_redaction,
         "discarded": True,
+        "entry_mode": "critique_only",
+        "chosen_human_written": False,
     }
     if stale:
         sample["stale"] = True
@@ -1537,7 +1551,12 @@ def record_human_reply(
     for m in reversed(prior):
         if not is_dialog_message(m):
             continue
-        if m["role"] == "human" and m.get("kind") == "text" and int(m["id"]) not in claimed:
+        if (
+            m["role"] == "human"
+            and m.get("kind") == "text"
+            and int(m["id"]) not in claimed
+            and not (m.get("meta") or {}).get("from_draft")
+        ):
             earlier.insert(0, m)
             continue
         break
@@ -1565,6 +1584,8 @@ def record_human_reply(
         "tool_trace": [],
         "tool_feedback": [],
         "human_written": True,
+        "entry_mode": "human_reply",
+        "chosen_human_written": True,
         "redaction": dict(redactor.counts),
     }
     meta = _annotation_meta(staff_meta or {})
@@ -1627,6 +1648,29 @@ def update_annotation_feedback(
     stored_chosen = base_sample.get("chosen")
     edit_ratio = float(base_sample.get("edit_ratio") or 0.0)
 
+    prev_chosen = str(base_sample.get("chosen") or "")
+    prev_raw_bubbles = next(
+        (
+            e.get("bubbles")
+            for e in (existing.get("edits") or [])
+            if isinstance(e, dict) and e.get("message_id") is None and isinstance(e.get("bubbles"), list)
+        ),
+        None,
+    )
+    prev_raw_chosen = join_bubbles(str(b) for b in prev_raw_bubbles if str(b).strip()) if prev_raw_bubbles else ""
+    is_legacy_human_reply = existing.get("source") == "human_reply" or bool(base_sample.get("human_written"))
+    if "chosen_human_written" in base_sample:
+        was_human_written = bool(base_sample["chosen_human_written"]) and bool(prev_chosen.strip())
+    elif base_sample.get("entry_mode") == "critique_only":
+        was_human_written = False
+    elif base_sample.get("entry_mode") in ("human_reply", "human_rewrite"):
+        was_human_written = bool(prev_chosen.strip())
+    elif is_legacy_human_reply:
+        was_human_written = bool(prev_chosen.strip())
+    else:
+        was_human_written = bool(has_rewrite and prev_chosen.strip() and int(base_sample.get("retry_count") or 0) == 0)
+
+    chosen_substantively_changed = False
     if chosen_bubbles is not None:
         if not isinstance(chosen_bubbles, list) or any(not isinstance(b, str) for b in chosen_bubbles):
             raise AnnotationValidationError("chosen_bubbles 必须是字符串列表")
@@ -1640,23 +1684,31 @@ def update_annotation_feedback(
             dpo_eligible = False
             ineligible_reason = "stale_context" if is_stale else "no_rewrite"
             edit_ratio = 0.0
+            chosen_substantively_changed = True
         else:
             raw_chosen = join_bubbles(cleaned)
-            redacted_chosen = redactor(raw_chosen)
-            has_rewrite, dpo_eligible, ineligible_reason = _evaluate_dpo(
-                context=redacted_context,
-                raw_rejected=redacted_rejected,
-                raw_chosen=raw_chosen,
-                redacted_rejected=redacted_rejected,
-                redacted_chosen=redacted_chosen,
-                has_rewrite_input=True,
-                stale=is_stale,
-            )
-            if not has_rewrite and not next_comment and not next_tool_feedback:
-                raise AnnotationValidationError("改写内容与原文相同且批注为空")
-            stored_chosen = redacted_chosen if has_rewrite else None
-            edit_ratio = normalized_edit_distance(redacted_rejected, stored_chosen) if stored_chosen is not None else 0.0
-            next_edits = [{"message_id": None, "bubbles": cleaned, "comment": None}] if has_rewrite else []
+            # 先对未脱敏原稿做去空白比较，避免插入空格打断地址等脱敏模式后误判为实质改写
+            same_as_prev_raw = bool(prev_raw_chosen) and _compact_ws(raw_chosen) == _compact_ws(prev_raw_chosen)
+            redacted_chosen = redactor(raw_chosen) if not (not was_human_written and same_as_prev_raw) else prev_chosen
+            same_as_prev_redacted = bool(prev_chosen) and _compact_ws(redacted_chosen) == _compact_ws(prev_chosen)
+            if not was_human_written and (same_as_prev_raw or same_as_prev_redacted):
+                chosen_substantively_changed = False
+            else:
+                chosen_substantively_changed = True
+                has_rewrite, dpo_eligible, ineligible_reason = _evaluate_dpo(
+                    context=redacted_context,
+                    raw_rejected=redacted_rejected,
+                    raw_chosen=raw_chosen,
+                    redacted_rejected=redacted_rejected,
+                    redacted_chosen=redacted_chosen,
+                    has_rewrite_input=True,
+                    stale=is_stale,
+                )
+                if not has_rewrite and not next_comment and not next_tool_feedback:
+                    raise AnnotationValidationError("改写内容与原文相同且批注为空")
+                stored_chosen = redacted_chosen if has_rewrite else None
+                edit_ratio = normalized_edit_distance(redacted_rejected, stored_chosen) if stored_chosen is not None else 0.0
+                next_edits = [{"message_id": None, "bubbles": cleaned, "comment": None}] if has_rewrite else []
     elif not has_rewrite and not next_comment and not next_tool_feedback:
         raise AnnotationValidationError("改写内容、工具标错与批注不能同时为空")
 
@@ -1679,6 +1731,18 @@ def update_annotation_feedback(
         "edit_ratio": edit_ratio,
         "redaction": merged_redaction,
     }
+    if chosen_bubbles is not None and chosen_substantively_changed:
+        written = bool(has_rewrite and stored_chosen)
+        next_sample["chosen_human_written"] = written
+        next_sample["entry_mode"] = "human_rewrite" if written else "critique_only"
+    elif is_legacy_human_reply:
+        has_chosen = bool(str(stored_chosen or "").strip())
+        next_sample["chosen_human_written"] = bool(next_sample.get("chosen_human_written", has_chosen)) and has_chosen
+        next_sample.setdefault("entry_mode", "human_reply" if next_sample["chosen_human_written"] else "critique_only")
+    else:
+        next_sample["chosen_human_written"] = was_human_written and bool(str(stored_chosen or "").strip())
+        if "entry_mode" not in next_sample or not next_sample["chosen_human_written"]:
+            next_sample["entry_mode"] = "human_rewrite" if next_sample["chosen_human_written"] else "critique_only"
     if is_stale:
         next_sample["stale"] = True
         next_sample["tool_dpo_eligible"] = False
