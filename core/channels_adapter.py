@@ -1148,7 +1148,7 @@ class ChannelManager:
                             continue
                         val = fields["config"][locked]
                         if locked == "api_token":
-                            if val not in (None, "", "***"):
+                            if val != "***":
                                 raise ChannelConflict("自动安装的微信实例不支持修改服务地址或凭据")
                         elif val != cur_pub.get(locked):
                             raise ChannelConflict("自动安装的微信实例不支持修改服务地址或凭据")

@@ -349,10 +349,15 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import dbus
 from dbus.bus import BusConnection
+
+VERIFY_KEYWORDS = ("安全验证", "验证码", "拖动滑块", "拼图", "请在手机上完成验证", "辅助验证")
+RISK_KEYWORDS = ("账号状态异常", "登录已失效", "存在风险", "限制登录", "安全提醒")
+EXPIRED_KEYWORDS = ("二维码已失效", "二维码已过期", "点击刷新")
 
 def bus_address():
     try:
@@ -375,14 +380,20 @@ def bus_address():
     broker = session.get_object("org.a11y.Bus", "/org/a11y/bus", introspect=False)
     return broker.GetAddress(dbus_interface="org.a11y.Bus")
 
-def observe():
+def observe_with_windows():
     bus = BusConnection(bus_address())
     acc = "org.a11y.atspi.Accessible"
     props = "org.freedesktop.DBus.Properties"
+    comp = "org.a11y.atspi.Component"
     def obj(ref):
         return bus.get_object(*ref, introspect=False)
     def name(node):
         return str(node.Get(acc, "Name", dbus_interface=props))
+    def extents(node):
+        try:
+            return [int(v) for v in node.GetExtents(dbus.UInt32(0), dbus_interface=comp)]
+        except dbus.DBusException:
+            return None
     def children(node, limit=200):
         count = int(node.Get(acc, "ChildCount", dbus_interface=props))
         result = []
@@ -398,11 +409,17 @@ def observe():
         return bool(states and (int(states[0]) & (1 << 25)))
     root = obj(("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root"))
     queue = collections.deque()
+    win_bounds = {}
     for ref in children(root, 64):
         try:
             if name(obj(ref)).casefold() == "wechat":
                 for win_idx, top_ref in enumerate(children(obj(ref), 64)):
-                    queue.append((top_ref, win_idx))
+                    top_node = obj(top_ref)
+                    if is_showing(top_node):
+                        b = extents(top_node)
+                        if b and b[2] > 0 and b[3] > 0:
+                            win_bounds[win_idx] = b
+                        queue.append((top_ref, win_idx))
         except dbus.DBusException:
             continue
     widgets = []
@@ -422,8 +439,9 @@ def observe():
             if role in ("label", "push button"):
                 widget = {"role": role, "name": name(node), "win": win_idx}
                 if role == "push button":
-                    widget["bounds"] = [int(v) for v in node.GetExtents(dbus.UInt32(0),
-                        dbus_interface="org.a11y.atspi.Component")]
+                    b = extents(node)
+                    if b:
+                        widget["bounds"] = b
                 widgets.append(widget)
             else:
                 if role in ("window", "frame", "dialog"):
@@ -433,9 +451,64 @@ def observe():
         except dbus.DBusException:
             continue
     # [] denotes an application without a visible login window yet.
-    return widgets if widgets or not window_showing else None
+    return (widgets if widgets or not window_showing else None), win_bounds
 
-print(json.dumps(observe(), ensure_ascii=False))
+def verified_click(expected_stage, names):
+    widgets, win_bounds = observe_with_windows()
+    if not widgets:
+        print("CONFLICT:empty")
+        sys.exit(3)
+    labels = [w["name"] for w in widgets if w["role"] == "label"]
+    if any(any(k in label for k in VERIFY_KEYWORDS) for label in labels):
+        print("CONFLICT:verify")
+        sys.exit(3)
+    grouped = {}
+    for w in widgets:
+        grouped.setdefault(w.get("win"), []).append(w)
+    matched_win = None
+    for win_id, win_widgets in grouped.items():
+        wl = [w["name"] for w in win_widgets if w["role"] == "label"]
+        wb = {w["name"] for w in win_widgets if w["role"] == "push button"}
+        if expected_stage == "risk_notice":
+            if any(any(k in l for k in RISK_KEYWORDS) for l in wl) and wb.intersection(("我知道了", "确定")):
+                matched_win = win_id
+                break
+        elif expected_stage == "qr_expired":
+            if ("重新扫码" in wb or any(any(k in l for k in EXPIRED_KEYWORDS) for l in wl)) and wb.intersection(("重新扫码", "刷新")):
+                matched_win = win_id
+                break
+        elif expected_stage == "quick_login":
+            if {"登录", "切换账号"} <= wb:
+                matched_win = win_id
+                break
+    if matched_win is None:
+        print("CONFLICT:stage")
+        sys.exit(3)
+    target_xy = None
+    for target_name in names:
+        for w in grouped.get(matched_win, []):
+            if w["role"] == "push button" and w["name"] == target_name:
+                b = w.get("bounds")
+                if b and len(b) == 4 and b[2] > 0 and b[3] > 0 and b[0] >= 0 and b[1] >= 0:
+                    target_xy = (b[0] + b[2] // 2, b[1] + b[3] // 2)
+                    break
+        if target_xy is not None:
+            break
+    if target_xy is None:
+        print("CONFLICT:button")
+        sys.exit(3)
+    cx, cy = target_xy
+    for other_win, b in win_bounds.items():
+        if other_win > matched_win and b[0] <= cx < b[0] + b[2] and b[1] <= cy < b[1] + b[3]:
+            print("CONFLICT:occluded")
+            sys.exit(3)
+    subprocess.run(["xdotool", "mousemove", "--sync", str(cx), str(cy), "click", "1"], check=True)
+    print(f"OK:{cx},{cy}")
+
+if len(sys.argv) >= 4 and sys.argv[1] == "click":
+    verified_click(sys.argv[2], json.loads(sys.argv[3]))
+else:
+    print(json.dumps(observe_with_windows()[0], ensure_ascii=False))
 """
 
 
@@ -476,7 +549,8 @@ def _classify_wechat_ui(widgets: list[dict[str, Any]]) -> dict[str, Any] | None:
         win_labels = [w["name"] for w in win_widgets if w["role"] == "label"]
         win_buttons = {w["name"] for w in win_widgets if w["role"] == "push button"}
         if "重新扫码" in win_buttons or matching_in(win_labels, "二维码已失效", "二维码已过期", "点击刷新"):
-            return dict(stage="qr_expired", message="二维码已过期", actions=["refresh_qr"], _action_win=win_id)
+            actions = ["refresh_qr"] if win_buttons.intersection(("重新扫码", "刷新")) else []
+            return dict(stage="qr_expired", message="二维码已过期", actions=actions, _action_win=win_id)
 
     for win_id, win_widgets in _group_widgets_by_window(widgets):
         win_labels = [w["name"] for w in win_widgets if w["role"] == "label"]
@@ -1093,22 +1167,27 @@ class WeChatChannelAdapter(ChannelAdapter):
                     raise ChannelDeliveryError("无法清理微信实例目录，请检查宿主机目录权限") from exc
 
     @staticmethod
-    def _endpoint_host_port(url: str) -> tuple[str, int] | None:
+    def _endpoint_host_port(url: str) -> tuple[str, int, int] | None:
+        """返回 (normalized_host, port, family)，family: 4=IPv4/hostname, 6=IPv6, 0=localhost。"""
         parsed = urllib.parse.urlparse(url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             return None
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         host = parsed.hostname.lower()
-        if host in ("localhost", "::1"):
-            host = "127.0.0.1"
-        return (host, port)
+        if host == "localhost":
+            return ("127.0.0.1", port, 0)
+        if host == "::1":
+            return ("::1", port, 6)
+        if ":" in host:
+            return (host, port, 6)
+        return (host, port, 4)
 
     @staticmethod
     def _port_binding_matches(base_url: str, port_output: str) -> bool:
         target = WeChatChannelAdapter._endpoint_host_port(base_url)
         if target is None:
             return False
-        target_host, target_port = target
+        target_host, target_port, target_family = target
         for raw_line in port_output.splitlines():
             line = raw_line.strip()
             if not line or ":" not in line:
@@ -1119,9 +1198,18 @@ class WeChatChannelAdapter(ChannelAdapter):
                 continue
             if int(port_part) != target_port:
                 continue
-            if host_part in ("0.0.0.0", "::"):
+            # Wildcard host bindings only authorize local loopback endpoints of matching IP family, never remote hosts.
+            if host_part == "0.0.0.0":
+                if target_host == "127.0.0.1" and target_family in (0, 4):
+                    return True
+                continue
+            if host_part == "::":
+                if (target_host == "::1" and target_family == 6) or (target_host == "127.0.0.1" and target_family == 0):
+                    return True
+                continue
+            if host_part == "127.0.0.1" and target_host == "127.0.0.1" and target_family in (0, 4):
                 return True
-            if host_part in ("127.0.0.1", "::1", "localhost") and target_host == "127.0.0.1":
+            if host_part == "::1" and ((target_host == "::1" and target_family == 6) or (target_host == "127.0.0.1" and target_family == 0)):
                 return True
             if host_part == target_host:
                 return True
@@ -1270,12 +1358,27 @@ class WeChatChannelAdapter(ChannelAdapter):
             raise ChannelConflict("微信登录窗口尚未就绪")
         return self._observe_wechat_ui(container) or []
 
+    def _exec_verified_click(self, container: str, stage: str, names: tuple[str, ...]) -> None:
+        try:
+            res = subprocess.run(
+                ["docker", "exec", "--user", "wechat", "--env", "DISPLAY=:1", container,
+                 "/usr/bin/python3", "-c", _ATSPI_OBSERVER, "click", stage, json.dumps(list(names), ensure_ascii=False)],
+                capture_output=True, text=True, timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ChannelDeliveryError("微信容器操作失败，请检查托管设备的 Docker 与 MimicWX 镜像") from exc
+        if res.returncode == 3:
+            raise ChannelConflict("当前登录窗口状态已变化，已取消点击")
+        if res.returncode != 0:
+            raise ChannelDeliveryError("微信容器操作失败，请检查托管设备的 Docker 与 MimicWX 镜像")
+
     def _click_login_button(
         self,
         container: str,
         widgets: list[dict[str, Any]],
         names: tuple[str, ...],
         *,
+        stage: str,
         win_id: Any = None,
     ) -> None:
         candidates = [w for w in widgets if win_id is None or w.get("win") == win_id]
@@ -1290,8 +1393,7 @@ class WeChatChannelAdapter(ChannelAdapter):
                         with self._click_gate:
                             if self._stopped or self._stop_event.is_set():
                                 raise ChannelConflict("渠道连接已停用")
-                            self._docker("exec", "--user", "wechat", "--env", "DISPLAY=:1", container,
-                                         "xdotool", "mousemove", "--sync", str(x + w // 2), str(y + h // 2), "click", "1")
+                            self._exec_verified_click(container, stage, names)
                         return
         raise ChannelConflict("当前登录窗口未显示操作按钮")
 
@@ -1326,14 +1428,14 @@ class WeChatChannelAdapter(ChannelAdapter):
             self._last_login_action = time.monotonic()
             if action == "switch_to_qr":
                 self._last_switch = self._last_login_action
-            self._click_login_button(container, widgets, names, win_id=challenge.get("_action_win"))
+            self._click_login_button(container, widgets, names, stage=challenge["stage"], win_id=challenge.get("_action_win"))
             if action == "switch_to_qr" and challenge["stage"] == "risk_notice":
                 time.sleep(0.6)
                 widgets = self._login_widgets(container)
                 next_stage = _classify_wechat_ui(widgets)
                 if not next_stage or next_stage["stage"] != "quick_login":
                     raise ChannelConflict("当前登录窗口无法切换账号")
-                self._click_login_button(container, widgets, ("切换账号",), win_id=next_stage.get("_action_win"))
+                self._click_login_button(container, widgets, ("切换账号",), stage="quick_login", win_id=next_stage.get("_action_win"))
             time.sleep(0.5)
             return self.login_challenge()
         finally:

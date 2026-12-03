@@ -258,6 +258,21 @@ describe("managed WeChat login dialog", () => {
     });
     expect(dialog().querySelector('[aria-label="微信登录二维码"]')).not.toBeNull();
   });
+  it("pauses polling during an in-flight action so polls cannot drop the action result", async () => {
+    let resolveAction!: (val: { stage: "qr_ready"; qr_payload: string }) => void;
+    client.channelLoginChallenge.mockResolvedValue({ stage: "qr_expired", actions: ["refresh_qr"] });
+    client.channelLoginAction.mockImplementationOnce(() => new Promise((r) => { resolveAction = r; }));
+    await openLogin();
+    const pollsBefore = client.channelLoginChallenge.mock.calls.length;
+    await click(dialogButton("刷新二维码")!);
+    await advance(5000);
+    expect(client.channelLoginChallenge.mock.calls.length).toBe(pollsBefore);
+    await act(async () => {
+      resolveAction({ stage: "qr_ready", qr_payload: "http://weixin.qq.com/x/after-action" });
+      await Promise.resolve();
+    });
+    expect(dialog().querySelector('[aria-label="微信登录二维码"]')).not.toBeNull();
+  });
 });
 
 it("shows the desktop login window link only when novnc_url is configured", async () => {

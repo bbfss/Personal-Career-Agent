@@ -582,6 +582,9 @@ def test_managed_wechat_create_and_delete_owns_only_the_provisioned_instance(cli
         assert f"type=bind,source={path / 'machine-id'},target={dest},readonly" in mounts
     assert client.patch(f"/api/channels/{account['id']}", json={"config": {"base_url": "http://127.0.0.1:9999"}}).status_code == 409
     assert client.patch(f"/api/channels/{account['id']}", json={"config": {"api_token": "tampered"}}).status_code == 409
+    assert client.patch(f"/api/channels/{account['id']}", json={"config": {"api_token": ""}}).status_code == 409
+    assert client.patch(f"/api/channels/{account['id']}", json={"config": {"api_token": None}}).status_code == 409
+    assert client.get(f"/api/channels/{account['id']}").json()["config"]["api_token"] == "***"
     assert client.patch(f"/api/channels/{account['id']}", json={"name": "新号改名", "config": {"allow_groups": True}}).status_code == 200
     assert client.delete(f"/api/channels/{account['id']}").status_code == 200
     assert calls[-4:] == [
@@ -1235,6 +1238,7 @@ RISK_UI = QUICK_LOGIN_UI + _widgets(["提示", RISK_NOTICE], ["我知道了"], w
     (QUICK_LOGIN_UI + _widgets(["请在手机上完成验证"], win=1), "verify", []),
     (_widgets(["扫码成功"], win=0), "confirm_on_phone", []),
     (_widgets(["二维码已失效"], ["刷新"], win=0), "qr_expired", ["refresh_qr"]),
+    (_widgets(["二维码已失效"], [], win=0), "qr_expired", []),
     (_widgets(buttons=["重新扫码"], win=0), "qr_expired", ["refresh_qr"]),
     (QUICK_LOGIN_UI, "quick_login", ["quick_login", "switch_to_qr"]),
     ([], None, []),
@@ -1274,41 +1278,32 @@ def login_account(client, mock_mimicwx, monkeypatch):
     return adapter
 
 
-@pytest.mark.parametrize("action, screens, centers", [
-    ("dismiss_notice", [RISK_UI], [(17, 34)]),
-    ("quick_login", [QUICK_LOGIN_UI], [(17, 34)]),
-    ("switch_to_qr", [QUICK_LOGIN_UI], [(37, 34)]),
-    ("switch_to_qr", [RISK_UI, QUICK_LOGIN_UI], [(17, 34), (37, 34)]),
-    ("refresh_qr", [_widgets(["点击刷新"], ["刷新"], win=0)], [(17, 34)]),
+@pytest.mark.parametrize("action, screens, expected_clicks", [
+    ("dismiss_notice", [RISK_UI], [("wechat-test", "risk_notice", ("我知道了", "确定"))]),
+    ("quick_login", [QUICK_LOGIN_UI], [("wechat-test", "quick_login", ("登录",))]),
+    ("switch_to_qr", [QUICK_LOGIN_UI], [("wechat-test", "quick_login", ("切换账号",))]),
+    ("switch_to_qr", [RISK_UI, QUICK_LOGIN_UI], [("wechat-test", "risk_notice", ("我知道了", "确定")), ("wechat-test", "quick_login", ("切换账号",))]),
+    ("refresh_qr", [_widgets(["点击刷新"], ["刷新"], win=0)], [("wechat-test", "qr_expired", ("重新扫码", "刷新"))]),
 ])
-def test_login_action_clicks_and_returns_fresh_challenge(client, login_account, mock_mimicwx, monkeypatch, action, screens, centers):
+def test_login_action_clicks_and_returns_fresh_challenge(client, login_account, mock_mimicwx, monkeypatch, action, screens, expected_clicks):
     observations = iter([*screens, _widgets(["请在手机上确认"], win=0)])
     monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: next(observations))
     calls = []
-
-    def fake_docker(*args):
-        if args[:2] == ("port", "wechat-test"):
-            return f"127.0.0.1:{mock_mimicwx.port}"
-        calls.append(args)
-        return ""
-
-    monkeypatch.setattr(login_account, "_docker", fake_docker)
+    monkeypatch.setattr(login_account, "_exec_verified_click", lambda c, stage, names: calls.append((c, stage, names)))
     url = "/api/channels/wx-login/login-action"
     response = client.post(url, json={"action": action})
     assert response.status_code == 200, response.text
     assert response.json()["stage"] == "confirm_on_phone"
     assert "_action_win" not in response.json()
     assert response.headers["Cache-Control"] == "no-store"
-    expected = [("exec", "--user", "wechat", "--env", "DISPLAY=:1", "wechat-test",
-                 "xdotool", "mousemove", "--sync", str(x), str(y), "click", "1") for x, y in centers]
-    assert calls == expected
+    assert calls == expected_clicks
     if action == "switch_to_qr":
         login_account._last_login_action -= 4
     limited = client.post(url, json={"action": action})
     assert limited.headers["Cache-Control"] == "no-store"
     assert limited.status_code == 409
     assert "操作过于频繁" in limited.json()["detail"]
-    assert calls == expected
+    assert calls == expected_clicks
 
 
 def test_login_action_rejects_invalid_or_unavailable_targets(client, login_account, monkeypatch, mock_mimicwx):
@@ -1328,12 +1323,14 @@ def test_login_action_rejects_invalid_or_unavailable_targets(client, login_accou
     mock_mimicwx.status_payload["status"] = "等待扫码"
     monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: QUICK_LOGIN_UI)
 
-    def fail_click(*args):
-        if args[:2] == ("port", "wechat-test"):
-            return f"127.0.0.1:{mock_mimicwx.port}"
-        raise wechat_mod.ChannelDeliveryError("点击失败")
-    monkeypatch.setattr(login_account, "_docker", fail_click)
+    def fail_click(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 1, stdout="", stderr="err")
+    monkeypatch.setattr(wechat_mod.subprocess, "run", fail_click)
     assert client.post(url, json={"action": "quick_login"}).status_code == 502
+    # Atomic in-container conflict (exit 3, e.g. occluded or verify popup appeared) -> 409
+    login_account._last_login_action = float("-inf")
+    monkeypatch.setattr(wechat_mod.subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 3, stdout="CONFLICT:occluded\n", stderr=""))
+    assert client.post(url, json={"action": "quick_login"}).status_code == 409
     assert client.post("/api/channels/wx-login/disable").status_code == 200
     assert client.post(url, json={"action": "quick_login"}).status_code == 409
 
@@ -1400,14 +1397,7 @@ def test_switch_rechecks_verification_and_empty_stage_after_dismissing_notice(cl
     observations = iter([RISK_UI, QUICK_LOGIN_UI + _widgets(["安全验证"], win=1)])
     monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: next(observations))
     clicks = []
-
-    def fake_docker(*args):
-        if args[:2] == ("port", "wechat-test"):
-            return f"127.0.0.1:{mock_mimicwx.port}"
-        clicks.append(args)
-        return ""
-
-    monkeypatch.setattr(login_account, "_docker", fake_docker)
+    monkeypatch.setattr(login_account, "_exec_verified_click", lambda c, stage, names: clicks.append((c, stage, names)))
     response = client.post("/api/channels/wx-login/login-action", json={"action": "switch_to_qr"})
     assert response.status_code == 409
     assert len(clicks) == 1
@@ -1423,24 +1413,30 @@ def test_switch_rechecks_verification_and_empty_stage_after_dismissing_notice(cl
 
 
 def test_login_action_blocks_click_when_stopped_mid_flight(client, login_account, mock_mimicwx, monkeypatch):
-    # Blocker #2: disabling/stopping while login_action is observing MUST prevent xdotool click
+    # Blocker #2: disabling/stopping while login_action is observing MUST prevent click
     clicks = []
-
-    def fake_docker(*args):
-        if args[:2] == ("port", "wechat-test"):
-            return f"127.0.0.1:{mock_mimicwx.port}"
-        clicks.append(args)
-        return ""
+    monkeypatch.setattr(login_account, "_exec_verified_click", lambda *args: clicks.append(args))
 
     def observe_then_stop(_container):
         login_account.stop()
         return QUICK_LOGIN_UI
 
-    monkeypatch.setattr(login_account, "_docker", fake_docker)
     monkeypatch.setattr(login_account, "_observe_wechat_ui", observe_then_stop)
     response = client.post("/api/channels/wx-login/login-action", json={"action": "quick_login"})
     assert response.status_code == 409
     assert clicks == []
+
+
+def test_port_binding_matches_rejects_remote_host_on_wildcard():
+    match = wechat_mod.WeChatChannelAdapter._port_binding_matches
+    assert match("http://127.0.0.1:8899", "0.0.0.0:8899") is True
+    assert match("http://localhost:8899", "0.0.0.0:8899") is True
+    assert match("http://[::1]:8899", "[::]:8899") is True
+    assert match("http://[::1]:8899", "0.0.0.0:8899") is False
+    assert match("http://127.0.0.1:8899", "[::]:8899") is False
+    assert match("http://192.168.1.99:8899", "0.0.0.0:8899") is False
+    assert match("http://evil.example.com:8899", "0.0.0.0:8899") is False
+    assert match("http://100.66.156.60:8899", "100.66.156.60:8899") is True
 
 
 def test_login_target_binding_rejects_mismatched_port_or_admin_base_url(client, login_account, mock_mimicwx, monkeypatch):
@@ -1466,28 +1462,38 @@ def test_login_target_binding_rejects_mismatched_port_or_admin_base_url(client, 
     assert observed == []
 
 
-def test_login_action_scopes_click_to_matched_dialog_window(client, login_account, mock_mimicwx, monkeypatch):
-    # Blocker #1: decoy 确定 button in win=0 MUST NOT be clicked when risk_notice is in win=1
+def test_atomic_verified_click_blocks_occluded_and_verify_windows():
+    # Execute _ATSPI_OBSERVER's verified_click logic directly with mocked observe_with_windows & subprocess.run
+    script = wechat_mod._ATSPI_OBSERVER.rsplit("\nif len(sys.argv)", 1)[0]
+    ns: dict[str, Any] = {}
+    exec(compile(script.replace("import dbus\nfrom dbus.bus import BusConnection\n", "dbus = None\nBusConnection = None\n"), "<atspi>", "exec"), ns)
+    clicked = []
+    ns["subprocess"] = type("S", (), {"run": staticmethod(lambda cmd, **kw: clicked.append(cmd))})
+
+    # 1) Normal unoccluded risk_notice in win=1 clicks win=1's button (250, 320), NOT decoy in win=0
     mixed = (
         [dict(role="push button", name="确定", bounds=[10, 10, 20, 20], win=0)]
         + _widgets(["提示", RISK_NOTICE], ["确定"], win=1)
     )
     mixed[-1]["bounds"] = [200, 300, 100, 40]
-    observations = iter([mixed, _widgets(["扫码成功"], win=0)])
-    monkeypatch.setattr(login_account, "_observe_wechat_ui", lambda _: next(observations))
-    clicks = []
+    ns["observe_with_windows"] = lambda: (mixed, {0: [0, 0, 280, 380], 1: [180, 250, 160, 120]})
+    ns["verified_click"]("risk_notice", ["我知道了", "确定"])
+    assert clicked == [["xdotool", "mousemove", "--sync", "250", "320", "click", "1"]]
 
-    def fake_docker(*args):
-        if args[:2] == ("port", "wechat-test"):
-            return f"127.0.0.1:{mock_mimicwx.port}"
-        clicks.append(args)
-        return ""
+    # 2) Occluding overlay window win=2 covering (250, 320) MUST abort with exit 3 and NOT click
+    clicked.clear()
+    ns["observe_with_windows"] = lambda: (mixed, {0: [0, 0, 280, 380], 1: [180, 250, 160, 120], 2: [200, 280, 120, 100]})
+    with pytest.raises(SystemExit) as exc:
+        ns["verified_click"]("risk_notice", ["我知道了", "确定"])
+    assert exc.value.code == 3
+    assert clicked == []
 
-    monkeypatch.setattr(login_account, "_docker", fake_docker)
-    res = client.post("/api/channels/wx-login/login-action", json={"action": "dismiss_notice"})
-    assert res.status_code == 200, res.text
-    assert clicks == [("exec", "--user", "wechat", "--env", "DISPLAY=:1", "wechat-test",
-                       "xdotool", "mousemove", "--sync", "250", "320", "click", "1")]
+    # 3) Safety verification popup appearing right before click MUST abort with exit 3 and NOT click
+    ns["observe_with_windows"] = lambda: (mixed + _widgets(["安全验证"], win=2), {1: [180, 250, 160, 120]})
+    with pytest.raises(SystemExit) as exc2:
+        ns["verified_click"]("risk_notice", ["我知道了", "确定"])
+    assert exc2.value.code == 3
+    assert clicked == []
 
 
 def test_login_action_rejects_readonly_session(client, login_account):
