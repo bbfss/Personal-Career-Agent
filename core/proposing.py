@@ -457,7 +457,26 @@ HUMAN_REPLY_LABEL_SYSTEM_PROMPT = """下面是{staff_label}**亲自打字发出*
 
 def _is_human_reply(ann: dict[str, Any]) -> bool:
     """人工亲自发出的回复：没有 AI 草稿可比，不做错误归因，直接作为示范候选。"""
-    return ann.get("source") == "human_reply" or bool((ann.get("sample") or {}).get("human_written"))
+    sample = ann.get("sample") or {}
+    if sample.get("entry_mode") == "critique_only":
+        return False
+    return ann.get("source") == "human_reply" or bool(sample.get("human_written"))
+
+
+def _is_human_authored_chosen(ann: dict[str, Any]) -> bool:
+    """判断最终回复能否用作人工示范；DPO 偏好对可以保留 AI 重试稿。"""
+    sample = ann.get("sample") or {}
+    has_chosen = bool(str(sample.get("chosen") or "").strip())
+    if "chosen_human_written" in sample:
+        return bool(sample["chosen_human_written"]) and has_chosen
+    mode = sample.get("entry_mode")
+    if mode == "critique_only":
+        return False
+    if mode in ("human_reply", "human_rewrite"):
+        return has_chosen
+    if ann.get("source") == "draft_edit" and int(sample.get("retry_count") or 0) > 0:
+        return False
+    return bool(ann.get("has_rewrite") or _is_human_reply(ann)) and has_chosen
 
 
 def _label_human_replies(
@@ -2002,11 +2021,14 @@ def execute_proposal_run(
             (ann, attributions[int(ann["id"])])
             for ann in to_attribute
             if attributions[int(ann["id"])]["verdict"] == "unattributable"
+            and _is_human_authored_chosen(ann)
             and attributions[int(ann["id"])].get("reason_code") == "style_nuance"
             and not attributions[int(ann["id"])].get("gate_failed")
             and float((ann.get("sample") or {}).get("edit_ratio") or 0.0) >= 0.25
         ]
         for ann, attr in [*attributed_pairs, *style_rewrite_pairs]:
+            if not _is_human_authored_chosen(ann):
+                continue
             aid = int(ann["id"])
             sample = ann.get("sample") or {}
             chosen = str(sample.get("chosen") or "").strip()

@@ -653,6 +653,8 @@ def freeze(
         "context": redacted_context,
         "rejected": redacted_rejected,
         "chosen": stored_chosen,
+        "entry_mode": "human_rewrite" if has_rewrite else "critique_only",
+        "chosen_human_written": has_rewrite,
         "comment": redacted_comment,
         "edit_ratio": edit_ratio,
         "tool_trace": redacted_tool_trace,
@@ -1201,6 +1203,7 @@ def record_draft_edit(
     lineage: list[dict[str, Any]] | None = None,
     max_edit_ratio: float | None = DRAFT_MAX_EDIT_RATIO,
     allow_comment_only: bool = False,
+    human_authored_reply: bool | None = None,
     rejected_actions: list[dict[str, Any]] | None = None,
     rejected_action_reasons: dict[str, str] | None = None,
     redact_allow: Iterable[str] = (),
@@ -1365,11 +1368,20 @@ def record_draft_edit(
     wiki_sources = _merge_wiki_sources(*chain_samples)
     has_verified_wiki_sources = bool(wiki_sources) or any(isinstance(s.get("wiki_sources"), list) for s in chain_samples if isinstance(s, dict))
 
+    if human_authored_reply is None:
+        if any("role" in m for m in sent_list if m):
+            human_authored_reply = any(m.get("role") == "human" for m in sent_list if m)
+        else:
+            human_authored_reply = not is_retry_chain
+    chosen_human_written = bool(human_authored_reply and has_rewrite and stored_chosen)
+
     sample: dict[str, Any] = {
         "v": 1,
         "context": redacted_context,
         "rejected": redacted_rejected,
         "chosen": stored_chosen,
+        "entry_mode": "human_rewrite" if chosen_human_written else "critique_only",
+        "chosen_human_written": chosen_human_written,
         "comment": redacted_comment,
         "edit_ratio": edit_ratio if has_rewrite else 0.0,
         "tool_trace": list(final_sample.get("tool_trace") or root_sample.get("tool_trace") or []),
@@ -1482,6 +1494,8 @@ def record_draft_discard(
         "retry_count": max(0, len(chain) - 1),
         "redaction": merged_redaction,
         "discarded": True,
+        "entry_mode": "critique_only",
+        "chosen_human_written": False,
     }
     if stale:
         sample["stale"] = True
@@ -1565,6 +1579,8 @@ def record_human_reply(
         "tool_trace": [],
         "tool_feedback": [],
         "human_written": True,
+        "entry_mode": "human_reply",
+        "chosen_human_written": True,
         "redaction": dict(redactor.counts),
     }
     meta = _annotation_meta(staff_meta or {})
@@ -1679,6 +1695,16 @@ def update_annotation_feedback(
         "edit_ratio": edit_ratio,
         "redaction": merged_redaction,
     }
+    if chosen_bubbles is not None:
+        written = bool(has_rewrite and stored_chosen)
+        next_sample["chosen_human_written"] = written
+        next_sample["entry_mode"] = "human_rewrite" if written else "critique_only"
+    else:
+        if "chosen_human_written" not in next_sample:
+            next_sample["chosen_human_written"] = bool(
+                has_rewrite and stored_chosen is not None and int(base_sample.get("retry_count") or 0) == 0
+            )
+        next_sample.setdefault("entry_mode", "human_rewrite" if next_sample["chosen_human_written"] else "critique_only")
     if is_stale:
         next_sample["stale"] = True
         next_sample["tool_dpo_eligible"] = False

@@ -138,6 +138,8 @@ def test_wechat_turns_redaction_and_message_flags(client, app):
     first = next(a for a in annotations if a["id"] == msgs[3]["annotation_id"])
     assert first["source"] == first["ineligible_reason"] == "human_reply"
     assert first["dpo_eligible"] is first["has_rewrite"] is False
+    assert first["sample"]["entry_mode"] == "human_reply"
+    assert first["sample"]["chosen_human_written"] is True
     assert first["persona_id"] == PID
     assert first["sample"]["context"] == [{"role": "user", "content": "[语音]<sep>我叫<姓名> 手机<手机号>"}]
     assert first["sample"]["chosen"] == "[图片]<sep>去之前告诉我一声<sep><姓名>帮你查 身份证<身份证>"

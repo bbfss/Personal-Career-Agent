@@ -189,6 +189,7 @@ def import_history(
                     "sample": {
                         "v": 1, "context": context, "rejected": "", "chosen": reply, "comment": "",
                         "edit_ratio": 0.0, "tool_trace": [], "tool_feedback": [], "human_written": True,
+                        "entry_mode": "human_reply", "chosen_human_written": True,
                         "import_batch_id": batch_id, "staff_name": staff_name, "redaction": dict(redactor.counts),
                     },
                     "sample_sha": annotations._sample_sha(context, reply, "", ""),
