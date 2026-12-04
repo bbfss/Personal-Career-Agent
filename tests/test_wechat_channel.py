@@ -2530,6 +2530,43 @@ def test_wechat_version_profile_detection_and_macos_qt4_bridge(monkeypatch):
     assert len(clicked) == 1
     assert 725.0 <= clicked[0][0] <= 1055.0 and 580.0 <= clicked[0][1] <= 675.0
 
+    # 4b) 验证滚出顶部的长消息气泡不会抢占右侧会话标题，且未获焦输入框占位标题不进入入站消息
+    scrolled_snap = {
+        "running": True,
+        "windowCount": 1,
+        "x": 928.0,
+        "y": 85.0,
+        "width": 620.0,
+        "height": 559.0,
+        "texts": [
+            {"role": "AXStaticText", "val": "顶部滚出长气泡文本", "x": 1184.0, "y": 98.0, "w": 360.0, "h": 180.0},
+            {"role": "AXStaticText", "val": "文件传输助手", "x": 1200.0, "y": 102.0, "w": 84.0, "h": 21.0},
+            {"role": "AXTextArea", "val": "文件传输助手", "x": 1204.0, "y": 503.0, "w": 324.0, "h": 85.0},
+            {"role": "AXStaticText", "val": "这是一条真实收到的消息", "x": 1184.0, "y": 260.0, "w": 360.0, "h": 55.0},
+        ],
+    }
+    hdr, msgs = mac._extract_current_header_and_messages(scrolled_snap)
+    assert hdr == "文件传输助手"
+    assert [m[1] for m in msgs] == ["这是一条真实收到的消息"]
+
+    # 4c) 验证微信 4.1.13 搜索下拉弹窗分组过滤：跳过联想词(34px)与聊天记录(68px)，精准点选功能/联系人(64px)
+    clicked.clear()
+    monkeypatch.setattr(mac._ax_client, "_ready", True)
+    monkeypatch.setattr(
+        mac._ax_client,
+        "find_search_dialog_rows",
+        lambda _pid: [
+            {"role": "AXStaticText", "text": "文件传输助手", "x": 980.0, "y": 130.0, "w": 320.0, "h": 34.0},
+            {"role": "AXStaticText", "text": "聊天记录", "x": 980.0, "y": 164.0, "w": 320.0, "h": 32.0},
+            {"role": "AXStaticText", "text": "文件传输助手", "x": 980.0, "y": 196.0, "w": 320.0, "h": 68.0},
+            {"role": "AXStaticText", "text": "功能", "x": 980.0, "y": 264.0, "w": 320.0, "h": 32.0},
+            {"role": "AXStaticText", "text": "文件传输助手", "x": 980.0, "y": 296.0, "w": 320.0, "h": 64.0},
+        ],
+    )
+    assert mac._click_search_dialog_match("文件传输助手") is True
+    assert len(clicked) == 1
+    assert 296.0 <= clicked[0][1] <= 360.0
+
     # 5) 验证一键连接器脚本已接入按版本自动安装 --ensure-deps
     _, mac_zip_b64 = wechat_mod._build_macos_launcher_zip(
         server_url="http://100.66.156.60:8787",

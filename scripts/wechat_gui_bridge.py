@@ -1389,6 +1389,10 @@ class _MacAXClient:
             ax.AXUIElementCopyAttributeValue.restype = c_int32
             ax.AXUIElementCopyMultipleAttributeValues.argtypes = [c_void_p, c_void_p, c_uint32, ctypes.POINTER(c_void_p)]
             ax.AXUIElementCopyMultipleAttributeValues.restype = c_int32
+            ax.AXUIElementSetAttributeValue.argtypes = [c_void_p, c_void_p, c_void_p]
+            ax.AXUIElementSetAttributeValue.restype = c_int32
+            ax.AXUIElementPerformAction.argtypes = [c_void_p, c_void_p]
+            ax.AXUIElementPerformAction.restype = c_int32
             ax.AXValueGetTypeID.argtypes = []
             ax.AXValueGetTypeID.restype = c_ulong
             ax.AXValueGetValue.argtypes = [c_void_p, c_int32, c_void_p]
@@ -1399,7 +1403,24 @@ class _MacAXClient:
             self._str_type_id = int(cf.CFStringGetTypeID())
             self._arr_type_id = int(cf.CFArrayGetTypeID())
             self._axval_type_id = int(ax.AXValueGetTypeID())
-            for name in ("AXWindows", "AXChildren", "AXRole", "AXTitle", "AXValue", "AXDescription", "AXPosition", "AXSize"):
+            self._cf_true: Any = None
+            try:
+                self._cf_true = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue").value
+            except Exception:
+                self._cf_true = None
+            for name in (
+                "AXWindows",
+                "AXChildren",
+                "AXRole",
+                "AXSubrole",
+                "AXTitle",
+                "AXValue",
+                "AXDescription",
+                "AXPosition",
+                "AXSize",
+                "AXFrontmost",
+                "AXRaise",
+            ):
                 self._keys[name] = cf.CFStringCreateWithCString(None, name.encode("utf-8"), self._K_CF_STRING_UTF8)
             self._batch_node_attrs: Any = None
             try:
@@ -1610,6 +1631,9 @@ class _MacAXClient:
                     # macOS 锁屏时会把 AXWindows[0] 脱敏为 AXApplication 占位对象，直接跳过防误判
                     if w_role != "AXWindow":
                         continue
+                    # 当存在多个窗口时跳过搜索下拉弹窗（AXDialog），优先锁定主窗口（「微信」/「WeChat」）
+                    if count > 1 and self._get_str(w, "AXSubrole") == "AXDialog":
+                        continue
                     pos = w_pos or (
                         (float(expected_bounds.get("x") or 0), float(expected_bounds.get("y") or 0))
                         if expected_bounds
@@ -1621,6 +1645,8 @@ class _MacAXClient:
                         else (0.0, 0.0)
                     )
                     score = sz[0] * sz[1]
+                    if w_title in _MACOS_WECHAT_OWNER_NAMES:
+                        score += 1e13
                     if expected_bounds:
                         dx = abs(pos[0] - float(expected_bounds.get("x") or 0))
                         dy = abs(pos[1] - float(expected_bounds.get("y") or 0))
@@ -1764,6 +1790,117 @@ class _MacAXClient:
         finally:
             self._cf.CFRelease(app_ref)
 
+    def raise_app(self, pid: int, *, timeout_sec: float = 0.8) -> bool:
+        """通过 AXFrontmost + AXRaise 将指定进程主窗口强置前台（弥补 osascript activate 偶尔不置顶问题）。"""
+        if not self._ready or pid <= 0:
+            return False
+        app_ref = self._ax.AXUIElementCreateApplication(int(pid))
+        if not app_ref:
+            return False
+        try:
+            self._ax.AXUIElementSetMessagingTimeout(app_ref, float(timeout_sec))
+            if self._cf_true:
+                self._ax.AXUIElementSetAttributeValue(app_ref, self._keys["AXFrontmost"], self._cf_true)
+            wins_ref = self._copy_windows(app_ref)
+            if not wins_ref:
+                return False
+            try:
+                count = int(self._cf.CFArrayGetCount(wins_ref))
+                for i in range(count):
+                    w = self._cf.CFArrayGetValueAtIndex(wins_ref, i)
+                    if not w:
+                        continue
+                    if self._get_str(w, "AXRole") != "AXWindow":
+                        continue
+                    subrole = self._get_str(w, "AXSubrole")
+                    if subrole == "AXStandardWindow" or count == 1:
+                        self._ax.AXUIElementPerformAction(w, self._keys["AXRaise"])
+                        return True
+            finally:
+                self._cf.CFRelease(wins_ref)
+        except Exception as exc:
+            log.debug("AXRaise 置顶失败：%s", exc)
+        finally:
+            self._cf.CFRelease(app_ref)
+        return False
+
+    def find_search_dialog_rows(self, pid: int, *, timeout_sec: float = 0.8) -> list[dict[str, Any]]:
+        """读取微信 4.x Qt 搜索结果下拉弹窗（AXDialog）中的有序行项，供精确点选联系人/功能，避免盲按回车。"""
+        if not self._ready or pid <= 0:
+            return []
+        app_ref = self._ax.AXUIElementCreateApplication(int(pid))
+        if not app_ref:
+            return []
+        rows: list[dict[str, Any]] = []
+        try:
+            self._ax.AXUIElementSetMessagingTimeout(app_ref, float(timeout_sec))
+            wins_ref = self._copy_windows(app_ref)
+            if not wins_ref:
+                return []
+            try:
+                count = int(self._cf.CFArrayGetCount(wins_ref))
+                dialog_win = None
+                for i in range(count):
+                    w = self._cf.CFArrayGetValueAtIndex(wins_ref, i)
+                    if not w:
+                        continue
+                    if self._get_str(w, "AXRole") == "AXWindow" and self._get_str(w, "AXSubrole") == "AXDialog":
+                        dialog_win = w
+                        break
+                if dialog_win is None:
+                    return []
+
+                deadline = time.monotonic() + 1.5
+                visited = 0
+
+                def _collect(el: Any, depth: int) -> None:
+                    nonlocal visited
+                    if depth > 6 or visited >= 60 or time.monotonic() >= deadline:
+                        return
+                    visited += 1
+                    role, pos, sz, title_s, val_s = self._read_node_batch(el)
+                    if not role or role in self._SKIP_ROLES:
+                        return
+                    if role in ("AXStaticText", "AXRow", "AXCell") and pos and sz and sz[0] > 0 and sz[1] > 0:
+                        txt = (title_s or val_s or self._get_str(el, "AXDescription").strip()).strip()
+                        if txt:
+                            rows.append({
+                                "role": role,
+                                "text": txt[:200],
+                                "x": pos[0],
+                                "y": pos[1],
+                                "w": sz[0],
+                                "h": sz[1],
+                            })
+                        if role != "AXRow":
+                            return
+                    if role not in self._CONTAINER_ROLES:
+                        return
+                    err, ch_ref = self._copy_attr(el, "AXChildren")
+                    if err != 0 or not ch_ref:
+                        return
+                    try:
+                        if int(self._cf.CFGetTypeID(ch_ref)) != self._arr_type_id:
+                            return
+                        n = min(int(self._cf.CFArrayGetCount(ch_ref)), 30)
+                        for idx in range(n):
+                            if visited >= 60 or time.monotonic() >= deadline:
+                                break
+                            child = self._cf.CFArrayGetValueAtIndex(ch_ref, idx)
+                            if child:
+                                _collect(child, depth + 1)
+                    finally:
+                        self._cf.CFRelease(ch_ref)
+
+                _collect(dialog_win, 0)
+            finally:
+                self._cf.CFRelease(wins_ref)
+        except Exception as exc:
+            log.debug("读取微信搜索弹窗失败：%s", exc)
+        finally:
+            self._cf.CFRelease(app_ref)
+        return rows
+
 
 class MacOSWeChatGUI(BaseWeChatGUI):
     """macOS 原生官方微信（按版本自动适配 4.x Qt 与 3.x Cocoa：Quartz 极速探活 + C 层 AXUIElement + Apple Vision OCR 核验）。"""
@@ -1863,6 +2000,9 @@ class MacOSWeChatGUI(BaseWeChatGUI):
     def _pick_main_quartz_window(self, windows: list[dict[str, Any]]) -> dict[str, Any] | None:
         if not windows:
             return None
+        onscreen_wechat = [w for w in windows if w["onscreen"] and w["name"] in _MACOS_WECHAT_OWNER_NAMES and w["width"] >= 460 and w["height"] >= 360]
+        if onscreen_wechat:
+            return max(onscreen_wechat, key=lambda w: w["width"] * w["height"])
         onscreen_named = [w for w in windows if w["onscreen"] and w["name"] and w["width"] >= 460 and w["height"] >= 360]
         if onscreen_named:
             return max(onscreen_named, key=lambda w: w["width"] * w["height"])
@@ -1905,9 +2045,10 @@ class MacOSWeChatGUI(BaseWeChatGUI):
             import Quartz  # type: ignore[import-not-found]
             keycodes = {"f": 3, "a": 0, "v": 9}
             code = keycodes[key.lower()]
-            ev_down = Quartz.CGEventCreateKeyboardEvent(None, code, True)
+            src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+            ev_down = Quartz.CGEventCreateKeyboardEvent(src, code, True)
             Quartz.CGEventSetFlags(ev_down, Quartz.kCGEventFlagMaskCommand)
-            ev_up = Quartz.CGEventCreateKeyboardEvent(None, code, False)
+            ev_up = Quartz.CGEventCreateKeyboardEvent(src, code, False)
             Quartz.CGEventSetFlags(ev_up, Quartz.kCGEventFlagMaskCommand)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
             time.sleep(random.uniform(0.02, 0.05))
@@ -1922,8 +2063,11 @@ class MacOSWeChatGUI(BaseWeChatGUI):
     def _press_keycode(self, keycode: int) -> None:
         try:
             import Quartz  # type: ignore[import-not-found]
-            ev_down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
-            ev_up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
+            src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+            ev_down = Quartz.CGEventCreateKeyboardEvent(src, keycode, True)
+            Quartz.CGEventSetFlags(ev_down, 0)
+            ev_up = Quartz.CGEventCreateKeyboardEvent(src, keycode, False)
+            Quartz.CGEventSetFlags(ev_up, 0)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
             time.sleep(random.uniform(0.02, 0.05))
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
@@ -2134,18 +2278,26 @@ else {
             role = str(item.get("role") or "")
             rx = float(item.get("x") or 0) - min_x
             ry = float(item.get("y") or 0) - min_y
-            # 聊天窗口标题位于右侧 pane 顶部（排除窗口控制与工具按钮文字）
-            if rx >= 240 and 0 <= ry <= 88 and val not in _MACOS_CHROME_IGNORE:
+            rh = float(item.get("h") or 0)
+            # 聊天窗口标题位于右侧 pane 顶部窄栏（限定 rh<=42 与底边 <=58，防止滚出顶部的长消息气泡抢占标题）
+            if (
+                role != "AXTextArea"
+                and rx >= 240
+                and 0 <= ry <= 52
+                and (rh <= 42 or rh == 0)
+                and (ry + rh) <= 58
+                and val not in _MACOS_CHROME_IGNORE
+            ):
                 if not re.fullmatch(r"\d{1,2}:\d{2}|\d+", val):
                     rank = (0 if role == "AXStaticText" else 1, int(ry))
                     if rank < header_rank:
                         header_rank = rank
                         header = val
                 continue
-            # 消息内容位于右侧 pane 中部；跳过工具栏按钮及靠右边界的自发气泡
-            if role == "AXButton":
+            # 消息内容位于右侧 pane 中部；跳过工具栏按钮、底部输入框占位标题及靠右边界的自发气泡
+            if role in ("AXButton", "AXTextArea"):
                 continue
-            if rx >= 245 and 80 <= ry <= (win_h - 115):
+            if rx >= 245 and 52 <= ry <= (win_h - 125):
                 if rx > (win_w * 0.62):
                     continue
                 if val in _MACOS_CHROME_IGNORE or re.fullmatch(r"\d{1,2}:\d{2}|昨天.*|星期.*", val):
@@ -2209,12 +2361,12 @@ else {
             if not q_wins:
                 return ""
             target = max(q_wins, key=lambda w: w["width"] * w["height"])
-            # 截取右侧会话标题栏区域（x+252 .. x+w-58, y .. y+72）
+            # 截取右侧纯净会话标题栏区域（x+252 .. x+w-58, y .. y+52，避免切入消息区顶部）
             rect = Quartz.CGRectMake(
                 float(target["x"]) + 252.0,
                 float(target["y"]),
                 max(120.0, float(target["width"]) - 310.0),
-                72.0,
+                52.0,
             )
             cg_img = Quartz.CGWindowListCreateImage(
                 rect,
@@ -2226,10 +2378,12 @@ else {
                 return ""
             req = Vision.VNRecognizeTextRequest.alloc().init()
             req.setRecognitionLanguages_(["zh-Hans", "en-US"])
-            req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelFast)
+            # Apple Vision 仅 Accurate 模式支持中文（zh-Hans），Fast 仅支持 6 种拉丁语系
+            req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
             if hasattr(req, "setUsesLanguageCorrection_"):
                 req.setUsesLanguageCorrection_(False)
-            handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_img, {})
+            # PyObjC 新版对空 dict 会抛 ValueError: key does not exist，须传 None
+            handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_img, None)
             ok, _err = handler.performRequests_error_([req], None)
             if not ok:
                 return ""
@@ -2306,11 +2460,109 @@ else {
             self._human_click_xy(tx, ty)
             human_pause(0.14, 0.28, self.stop_event)
 
+    def _is_wechat_frontmost_quartz(self, pid: int) -> bool:
+        try:
+            import Quartz  # type: ignore[import-not-found]
+            opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+            win_list = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []
+            for w in win_list:
+                if int(w.get("kCGWindowLayer") or 0) != 0:
+                    continue
+                b = w.get("kCGWindowBounds") or {}
+                if float(b.get("Width") or 0) < 100 or float(b.get("Height") or 0) < 80:
+                    continue
+                owner = str(w.get("kCGWindowOwnerName") or "")
+                return int(w.get("kCGWindowOwnerPID") or 0) == pid or owner in _MACOS_WECHAT_OWNER_NAMES
+        except Exception:
+            pass
+        return False
+
     def _activate_wechat(self) -> None:
         try:
             self._run_osascript('tell application id "com.tencent.xinWeChat" to activate')
         except Exception:
             self._run_osascript('tell application "WeChat" to activate')
+        if sys.platform != "darwin":
+            return
+        pid = self._wechat_main_pid()
+        if not pid:
+            return
+        # 微信 4.x 在部分 macOS 场景下 osascript activate 无法压过前台窗口，需补强 NSRunningApplication + AXRaise
+        try:
+            import AppKit  # type: ignore[import-not-found]
+            app_obj = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(int(pid))
+            if app_obj is not None:
+                app_obj.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+        except Exception:
+            pass
+        self._ax_client.raise_app(pid)
+        if not self._is_wechat_frontmost_quartz(pid):
+            try:
+                subprocess.run(["open", "-a", "/Applications/WeChat.app"], capture_output=True, timeout=3)
+            except Exception:
+                pass
+            time.sleep(0.12)
+            self._ax_client.raise_app(pid)
+
+    _SEARCH_ALLOWED_SECTIONS = frozenset({
+        "",
+        "功能",
+        "联系人",
+        "群聊",
+        "最常使用",
+        "最近使用",
+        "置顶聊天",
+        "contacts",
+        "group chats",
+        "features",
+        "frequently used",
+    })
+    _SEARCH_BLOCKED_SECTIONS = frozenset({
+        "聊天记录",
+        "聊天文件",
+        "公众号",
+        "小程序",
+        "视频号",
+        "搜一搜",
+        "网络查找",
+        "chat history",
+        "official accounts",
+        "mini programs",
+        "channels",
+    })
+
+    def _click_search_dialog_match(self, chat_name: str) -> bool:
+        """在微信 4.x 搜索下拉弹窗（AXDialog）中精准点击联系人/功能条目，避免误点联想词或聊天记录。"""
+        if not self._ax_client.available:
+            return False
+        pid = self._wechat_main_pid()
+        if not pid:
+            return False
+        rows = self._ax_client.find_search_dialog_rows(pid)
+        if not rows:
+            return False
+        section = ""
+        for row in rows:
+            text = str(row.get("text") or "").strip()
+            rh = float(row.get("h") or 0)
+            if not text:
+                continue
+            low = text.lower()
+            # 分组标题行（微信 4.1.13 约 32px）
+            if rh <= 38.0 and (text in self._SEARCH_ALLOWED_SECTIONS or low in self._SEARCH_ALLOWED_SECTIONS or text in self._SEARCH_BLOCKED_SECTIONS or low in self._SEARCH_BLOCKED_SECTIONS):
+                section = low
+                continue
+            if section in self._SEARCH_BLOCKED_SECTIONS:
+                continue
+            # 跳过顶部搜索建议词条（rh≈34）与聊天记录命中项（rh≈68）
+            if not (46.0 <= rh <= 66.0):
+                continue
+            if chat_title_matches(chat_name, text) or sidebar_row_matches(chat_name, text):
+                tx, ty = jittered_point(float(row["x"]), float(row["y"]), max(40.0, float(row["w"])), rh)
+                self._human_click_xy(tx, ty)
+                human_pause(0.26, 0.45, self.stop_event)
+                return True
+        return False
 
     def _activate_and_open_chat(self, chat_name: str) -> dict[str, Any]:
         self._activate_wechat()
@@ -2329,7 +2581,9 @@ else {
                 verified = self._ocr_header_via_vision()
             if verified and chat_title_matches(chat_name, verified):
                 return after_click
-        # 2) 左侧未找到时再使用搜索框查找
+        # 2) 左侧未找到时再使用搜索框查找（先按一次 Escape 清理可能残留的搜索弹窗）
+        self._press_keycode(53)  # Escape
+        human_pause(0.08, 0.16, self.stop_event)
         self._keystroke_cmd("f")
         human_pause(0.18, 0.32, self.stop_event)
         self._pbcopy(chat_name)
@@ -2337,9 +2591,11 @@ else {
         self._keystroke_cmd("a")
         human_pause(0.05, 0.12, self.stop_event)
         self._keystroke_cmd("v")
-        human_pause(0.38, 0.65, self.stop_event)
-        self._press_keycode(36)  # Return
-        human_pause(0.28, 0.48, self.stop_event)
+        human_pause(0.45, 0.68, self.stop_event)
+        # 优先在微信 4.x 搜索弹窗中按分组精准点击目标行；无弹窗（如 3.x）时退回显式清零修饰键的回车
+        if not self._click_search_dialog_match(chat_name):
+            self._press_keycode(36)  # Return
+            human_pause(0.28, 0.48, self.stop_event)
         after = self._window_snapshot_script()
         verified, _ = self._extract_current_header_and_messages(after)
         if not verified:
