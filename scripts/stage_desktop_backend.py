@@ -29,6 +29,7 @@ WHITELIST_PREFIXES = (
     "plugins/",
     "data/",
     "examples/workspace/",
+    "scripts/wechat_gui_bridge.py",
 )
 FORBIDDEN_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm", ".log", ".env", ".pem", ".key")
 FORBIDDEN_NAMES = {"secrets.json", "cloud.json", ".device", ".host.lock", ".agent.lock", ".env"}
@@ -77,9 +78,19 @@ def bundled_python_binary(python_dest: Path) -> Path:
     return python_dest / ("python.exe" if os.name == "nt" else Path("bin") / "python3")
 
 
+def _platform_gui_packages() -> list[str]:
+    """随桌面安装包一并打入本机微信 GUI 控制依赖，实现真正零 pip、零终端黑框开箱即连。"""
+    if sys.platform == "darwin":
+        return ["pyobjc-framework-Quartz", "pyobjc-framework-Vision"]
+    if os.name == "nt" or sys.platform == "win32":
+        return ["uiautomation", "pywin32"]
+    return []
+
+
 def _requirements_fingerprint(python_spec: str) -> str:
     req = (ROOT / "requirements.txt").read_bytes()
-    return hashlib.sha256(python_spec.encode("utf-8") + b"\0" + req).hexdigest()
+    extra = ",".join(_platform_gui_packages()).encode("utf-8")
+    return hashlib.sha256(python_spec.encode("utf-8") + b"\0" + sys.platform.encode("utf-8") + b"\0" + extra + b"\0" + req).hexdigest()
 
 
 def stage_python(python_dest: Path, *, python_spec: str = "3.13") -> Path:
@@ -137,6 +148,12 @@ def stage_python(python_dest: Path, *, python_spec: str = "3.13") -> Path:
         [uv_bin, "pip", "install", "--python", str(py_bin), "--no-cache", "-r", str(ROOT / "requirements.txt")],
         cwd=ROOT,
     )
+    gui_pkgs = _platform_gui_packages()
+    if gui_pkgs:
+        subprocess.check_call(
+            [uv_bin, "pip", "install", "--python", str(py_bin), "--no-cache", *gui_pkgs],
+            cwd=ROOT,
+        )
     marker.write_text(
         json.dumps({"python_spec": python_spec, "fingerprint": expected_fp}, indent=2),
         encoding="utf-8",
@@ -158,6 +175,15 @@ def smoke_check_staged(py_bin: Path, backend_dest: Path) -> None:
             cwd=str(backend_dest),
             env=env,
         )
+    bridge_script = backend_dest / "scripts" / "wechat_gui_bridge.py"
+    if not bridge_script.is_file():
+        raise RuntimeError(f"打包树缺少内置微信桥接脚本：{bridge_script}")
+    subprocess.check_call(
+        [str(py_bin), str(bridge_script), "--help"],
+        cwd=str(backend_dest),
+        env=env,
+        stdout=subprocess.DEVNULL,
+    )
     print(f"[stage_desktop_backend] smoke check passed from staged backend ({backend_dest})")
 
 

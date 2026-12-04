@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Tools from "../../pages/Tools";
+import { platform, setPlatform, type DesktopWeChatBridgeState } from "../platform";
 import type { ChannelAccount } from "../types";
 
 const driver = {
@@ -25,7 +26,7 @@ const client = {
   channelLoginChallenge: vi.fn(), channelLoginAction: vi.fn(), wechatBridgeLauncher: vi.fn(), wechatBridgeTest: vi.fn(), patchAgent: vi.fn(), loginChannel: vi.fn(), base: () => "", absUrl: (url: string) => url,
 };
 const conn = {
-  key: "peer", name: "VPS", enabled: true, canOperate: true, platform: "linux", scopes: ["operate"],
+  key: "peer", name: "VPS", enabled: true, canOperate: true, isProxyRoute: false, platform: "linux", scopes: ["operate"],
   status: { phase: "online" }, client, generation: 1, media: { param: () => null },
 };
 const reload = vi.fn();
@@ -923,5 +924,150 @@ describe("wechat home_bridge", () => {
     const saveBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("保存地址"))!;
     await click(saveBtn);
     expect(client.patchChannel).toHaveBeenCalledWith("wx-home-1", { config: { bridge_public_url: "http://100.66.156.60:8787" } });
+    // Plain browser shows recommendation banner for Desktop App
+    expect(dlg.textContent).toContain("推荐使用 ServiceAgent 桌面端");
+  });
+
+  it("supports native 1-click Desktop WeChat bridge over E2EE peer tunnel, macOS permission prompt, tray auto-launch, and cleanup on unbind/delete", async () => {
+    const origPlatform = platform();
+    const listeners = new Set<(state: DesktopWeChatBridgeState) => void>();
+    let deskState: DesktopWeChatBridgeState = {
+      supported: true,
+      platform: "darwin",
+      accessibilityGranted: false,
+      autoLaunch: false,
+      bridges: [],
+    };
+    const emitDesk = (next: DesktopWeChatBridgeState) => {
+      deskState = next;
+      for (const fn of listeners) fn(next);
+    };
+    const getDesktopWeChatBridgeState = vi.fn(async () => deskState);
+    const startDesktopWeChatBridge = vi.fn(async (req) => {
+      const next: DesktopWeChatBridgeState = {
+        ...deskState,
+        accessibilityGranted: true,
+        bridges: [{
+          accountId: req.accountId,
+          accountName: req.accountName,
+          deviceKey: req.deviceKey,
+          deviceName: req.deviceName,
+          targetKind: req.targetKind,
+          running: true,
+          connected: true,
+          wechatStatus: "logged_in",
+          wechatAccount: "桌面主号",
+          platform: "darwin",
+          guiBackend: "macos-ax",
+          error: null,
+        }],
+      };
+      emitDesk(next);
+      return next;
+    });
+    const stopDesktopWeChatBridge = vi.fn(async (accountId: string) => {
+      const next: DesktopWeChatBridgeState = {
+        ...deskState,
+        bridges: deskState.bridges.filter((b) => b.accountId !== accountId),
+      };
+      emitDesk(next);
+      return next;
+    });
+    const checkDesktopWeChatPermission = vi.fn(async () => {
+      emitDesk({ ...deskState, accessibilityGranted: true });
+      return { granted: true, platform: "darwin" };
+    });
+    const setDesktopAutoLaunch = vi.fn(async (enabled: boolean) => {
+      emitDesk({ ...deskState, autoLaunch: enabled });
+      return { enabled };
+    });
+
+    setPlatform({
+      ...origPlatform,
+      isDesktop: true,
+      getDesktopWeChatBridgeState,
+      startDesktopWeChatBridge,
+      stopDesktopWeChatBridge,
+      checkDesktopWeChatPermission,
+      setDesktopAutoLaunch,
+      onDesktopWeChatBridgeState: (fn) => {
+        listeners.add(fn);
+        return () => { listeners.delete(fn); };
+      },
+    });
+    conn.isProxyRoute = true;
+
+    try {
+      const acc = bridgeAccount({ status: "needs_auth", bridge_status: undefined });
+      accounts = [...accounts, acc];
+      client.channelLoginChallenge
+        .mockResolvedValueOnce(makeChallenge({
+          bridge: { server_url: "<placeholder>", server_url_is_placeholder: true, suggested_server_urls: [] },
+        }))
+        .mockResolvedValueOnce(makeChallenge({
+          stage: "connected",
+          status: "connected",
+          bridge: { connected: true, host: "MacBook-Pro", wechat_status: "logged_in", wechat_account: "桌面主号" },
+        }));
+      client.channelLoginAction.mockResolvedValue(makeChallenge({
+        stage: "waiting_bridge",
+        bridge: { bound_bridge_id: "", bound_bridge_host: "" },
+      }));
+      client.deleteChannel.mockResolvedValue(undefined);
+
+      await render(acc.id);
+      const startDetailBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("一键连接这台电脑的微信"))!;
+      expect(startDetailBtn).toBeTruthy();
+      await click(startDetailBtn);
+
+      const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+      expect(dlg.textContent).toContain("直接连接这台电脑上的微信");
+      expect(dlg.textContent).toContain("需要开启「ServiceAgent」辅助功能权限");
+      expect(dlg.textContent).not.toContain("推荐使用 ServiceAgent 桌面端");
+
+      // Check macOS accessibility permission button
+      const permBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("去系统设置开启权限"))!;
+      await click(permBtn);
+      expect(checkDesktopWeChatPermission).toHaveBeenCalledWith(true);
+
+      // Click 1-click connect: must pass targetKind: "peer" for remote VPS E2EE tunnel (zero Tailscale!)
+      const connectBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("一键连接这台电脑上的微信"))!;
+      await click(connectBtn);
+      expect(startDesktopWeChatBridge).toHaveBeenCalledWith({
+        accountId: "wx-home-1",
+        accountName: "Mac mini 主微信",
+        deviceKey: "peer",
+        deviceName: "VPS",
+        targetKind: "peer",
+        token: "tok_secret_123456",
+      });
+
+      // Now modal shows connected tray banner + auto-launch toggle
+      expect(dlg.textContent).toContain("已通过当前桌面端连上「MacBook-Pro」的官方微信 · 桌面主号（托盘常驻）");
+      const autoLaunchCheckbox = dlg.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      expect(autoLaunchCheckbox).not.toBeNull();
+      await act(async () => { autoLaunchCheckbox.click(); });
+      expect(setDesktopAutoLaunch).toHaveBeenCalledWith(true);
+
+      // Close modal: detail page shows tray hosted badge + stop button; unbind stops local bridge first
+      await click(dlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!);
+      expect(main.textContent).toContain("由当前桌面端托盘常驻运行");
+      const unbindBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除当前电脑绑定"))!;
+      await click(unbindBtn);
+      expect(stopDesktopWeChatBridge).toHaveBeenCalledWith("wx-home-1");
+      expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "unbind_bridge");
+
+      // Delete account also stops local bridge
+      stopDesktopWeChatBridge.mockClear();
+      const delBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "删除账号")!;
+      await click(delBtn);
+      const confirmDel = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent === "确认删除")!;
+      await click(confirmDel);
+      expect(stopDesktopWeChatBridge).toHaveBeenCalledWith("wx-home-1");
+      expect(client.deleteChannel).toHaveBeenCalledWith("wx-home-1");
+    } finally {
+      conn.isProxyRoute = false;
+      setPlatform(origPlatform);
+    }
   });
 });

@@ -324,11 +324,13 @@ if [ -x "$VENV_DIR/bin/python" ]; then
   RUN_PY="$VENV_DIR/bin/python"
   if ! "$RUN_PY" -c "import Quartz, Vision" >/dev/null 2>&1; then
     echo "      首次下载安装 macOS 原生辅助组件（pyobjc），请耐心等待…"
-    "$RUN_PY" -m pip install -q --disable-pip-version-check \\
+    if ! "$RUN_PY" -m pip install -q --disable-pip-version-check \\
       -i https://pypi.tuna.tsinghua.edu.cn/simple \\
-      pyobjc-framework-Quartz pyobjc-framework-Vision >/dev/null 2>&1 \\
-    || "$RUN_PY" -m pip install -q --disable-pip-version-check \\
-      pyobjc-framework-Quartz pyobjc-framework-Vision >/dev/null 2>&1 || true
+      pyobjc-framework-Quartz pyobjc-framework-Vision \\
+    && ! "$RUN_PY" -m pip install -q --disable-pip-version-check \\
+      pyobjc-framework-Quartz pyobjc-framework-Vision; then
+      echo "⚠️  macOS 辅助组件安装未成功（将回退基础模式，建议检查网络或直接安装 ServiceAgent 桌面客户端）"
+    fi
   fi
 fi
 
@@ -2346,9 +2348,13 @@ class WeChatChannelAdapter(ChannelAdapter):
         if self._stopped or self._stop_event.is_set():
             return {"status_code": 409, "body": {"error": "微信账号已停用"}}
         expected = self.bridge_token
-        auth = str(headers.get("authorization") or "")
-        scheme, _, provided = auth.partition(" ")
-        if not expected or scheme.lower() != "bearer" or not hmac.compare_digest(provided.strip(), expected):
+        provided = str(headers.get("x-pca-bridge-token") or "").strip()
+        if not provided:
+            auth = str(headers.get("authorization") or "")
+            scheme, _, bearer_tok = auth.partition(" ")
+            if scheme.lower() == "bearer":
+                provided = bearer_tok.strip()
+        if not expected or not provided or not hmac.compare_digest(provided, expected):
             return {"status_code": 401, "body": {"error": "桥接令牌无效"}}
         return None
 

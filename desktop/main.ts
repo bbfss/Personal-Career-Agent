@@ -11,18 +11,29 @@ import {
   Notification,
   powerMonitor,
   powerSaveBlocker,
+  safeStorage,
   session,
   shell,
+  systemPreferences,
   Tray,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from "electron";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
-import { copyFileSync, cpSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
-import type { CloseBehavior, DesktopHostState, DesktopRole } from "./preload";
+import type {
+  CloseBehavior,
+  DesktopHostState,
+  DesktopRole,
+  DesktopWeChatBridgeEntry,
+  DesktopWeChatBridgeStartRequest,
+  DesktopWeChatBridgeState,
+  DesktopWeChatBridgeTargetKind,
+} from "./preload";
 
 const LEGACY_APP_NAME = "骑手招聘客服";
 const APP_NAME = "ServiceAgent";
@@ -43,14 +54,53 @@ if (process.platform === "win32") app.setAppUserModelId("com.pca.rider-console")
 
 // ---------------------------------------------------------------- 桌面配置
 
+interface SavedWeChatBridge {
+  accountId: string;
+  accountName: string;
+  deviceKey: string;
+  deviceName: string;
+  targetKind: DesktopWeChatBridgeTargetKind;
+  directUrl?: string;
+}
+
 interface DesktopConfig {
-  role: DesktopRole | null; // null = 首次启动，等待老板在登录界面明确选择角色
+  role: DesktopRole | null; // null = 首次启动，等待在登录界面明确选择角色
   closeBehavior: CloseBehavior; // 仅在 agent（客服服务端）模式下生效
   port: number;
   legacyDataDir?: string | null;
+  wechatBridges?: SavedWeChatBridge[];
 }
 
+const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_\-.]{0,63}$/;
 const configPath = () => path.join(app.getPath("userData"), "desktop-config.json");
+const bridgeTokensPath = () => path.join(app.getPath("userData"), "wechat-bridge-tokens.json");
+
+function sanitizeSavedBridges(raw: unknown): SavedWeChatBridge[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SavedWeChatBridge[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const accountId = typeof obj.accountId === "string" ? obj.accountId.trim() : "";
+    const targetKind = obj.targetKind;
+    if (!accountId || !ACCOUNT_ID_RE.test(accountId) || seen.has(accountId)) continue;
+    if (targetKind !== "local" && targetKind !== "peer" && targetKind !== "direct") continue;
+    const deviceKey = typeof obj.deviceKey === "string" ? obj.deviceKey.trim() : "local";
+    const directUrl = typeof obj.directUrl === "string" && /^https?:\/\//i.test(obj.directUrl.trim()) ? obj.directUrl.trim() : undefined;
+    if (targetKind === "direct" && !directUrl) continue;
+    seen.add(accountId);
+    out.push({
+      accountId,
+      accountName: typeof obj.accountName === "string" && obj.accountName.trim() ? obj.accountName.trim() : accountId,
+      deviceKey: deviceKey || "local",
+      deviceName: typeof obj.deviceName === "string" ? obj.deviceName.trim() : "",
+      targetKind,
+      ...(directUrl ? { directUrl } : {}),
+    });
+  }
+  return out;
+}
 
 function loadConfig(): DesktopConfig {
   try {
@@ -64,12 +114,13 @@ function loadConfig(): DesktopConfig {
             : "ask",
         port: typeof raw.port === "number" && raw.port > 0 && raw.port < 65536 ? raw.port : DEFAULT_HOST_PORT,
         legacyDataDir: typeof raw.legacyDataDir === "string" && raw.legacyDataDir ? raw.legacyDataDir : null,
+        wechatBridges: sanitizeSavedBridges(raw.wechatBridges),
       };
     }
   } catch (err) {
     console.error("读取桌面端配置失败，使用默认值", err);
   }
-  return { role: null, closeBehavior: "ask", port: DEFAULT_HOST_PORT, legacyDataDir: null };
+  return { role: null, closeBehavior: "ask", port: DEFAULT_HOST_PORT, legacyDataDir: null, wechatBridges: [] };
 }
 
 function saveConfig(next: DesktopConfig) {
@@ -124,12 +175,478 @@ function broadcastDesktopState() {
 }
 
 function updatePowerBlocker() {
-  const need = managedHost && activeRole === "agent" && hostStatus === "ready";
+  const need = (managedHost && activeRole === "agent" && hostStatus === "ready") || hasActiveWeChatBridge();
   if (need && powerBlockerId === null) {
     powerBlockerId = powerSaveBlocker.start("prevent-app-suspension");
   } else if (!need && powerBlockerId !== null) {
     if (powerSaveBlocker.isStarted(powerBlockerId)) powerSaveBlocker.stop(powerBlockerId);
     powerBlockerId = null;
+  }
+}
+
+// ---------------------------------------------------------------- 内置本机微信纯 GUI 桥接托管
+
+interface LiveWeChatBridge {
+  saved: SavedWeChatBridge;
+  proc: ChildProcessWithoutNullStreams | null;
+  stopping: boolean;
+  restartTimer: NodeJS.Timeout | null;
+  backoffMs: number;
+  connected: boolean;
+  wechatStatus: DesktopWeChatBridgeEntry["wechatStatus"];
+  wechatAccount: string;
+  platform: string;
+  guiBackend: string;
+  error: string | null;
+}
+
+const wechatBridges = new Map<string, LiveWeChatBridge>();
+let notifiedBridgeHide = false;
+
+function hasActiveWeChatBridge(): boolean {
+  for (const b of wechatBridges.values()) {
+    if (!b.stopping && (b.proc !== null || b.restartTimer !== null)) return true;
+  }
+  return false;
+}
+
+function readBridgeTokens(): Record<string, string> {
+  try {
+    const file = bridgeTokensPath();
+    if (!existsSync(file)) return {};
+    const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v !== "string" || !v) continue;
+      if (v.startsWith("enc:")) {
+        if (safeStorage.isEncryptionAvailable()) {
+          try {
+            out[k] = safeStorage.decryptString(Buffer.from(v.slice(4), "base64"));
+          } catch {
+            /* ignore corrupted secret */
+          }
+        }
+      } else if (v.startsWith("plain:")) {
+        out[k] = v.slice(6);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeBridgeTokens(tokens: Record<string, string>) {
+  const file = bridgeTokensPath();
+  mkdirSync(path.dirname(file), { recursive: true });
+  const encoded: Record<string, string> = {};
+  const canEncrypt = safeStorage.isEncryptionAvailable();
+  for (const [k, v] of Object.entries(tokens)) {
+    if (!v) continue;
+    encoded[k] = canEncrypt ? "enc:" + safeStorage.encryptString(v).toString("base64") : "plain:" + v;
+  }
+  const tmp = file + ".tmp";
+  writeFileSync(tmp, JSON.stringify(encoded, null, 2), { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") {
+    try {
+      chmodSync(tmp, 0o600);
+    } catch {
+      /* ignore */
+    }
+  }
+  renameSync(tmp, file);
+}
+
+function setBridgeToken(accountId: string, token: string | null) {
+  const map = readBridgeTokens();
+  if (token) map[accountId] = token;
+  else delete map[accountId];
+  writeBridgeTokens(map);
+}
+
+function resolveBridgeRuntime(): { python: string; scriptPath: string; backendDir: string } | null {
+  const bundled = resolveBundledRuntime();
+  if (bundled) {
+    const scriptPath = path.join(bundled.backendDir, "scripts", "wechat_gui_bridge.py");
+    if (existsSync(scriptPath)) {
+      return { python: bundled.python, scriptPath, backendDir: bundled.backendDir };
+    }
+  }
+  if (!app.isPackaged) {
+    const repoRoot = path.resolve(__dirname, "..", "..");
+    const scriptPath = path.join(repoRoot, "scripts", "wechat_gui_bridge.py");
+    if (!existsSync(scriptPath)) return null;
+    const candidates = [
+      process.env.PCA_PYTHON_BIN || "",
+      path.join(repoRoot, ".venv", process.platform === "win32" ? "Scripts" : "bin", process.platform === "win32" ? "python.exe" : "python"),
+      process.platform === "win32" ? "python" : "/opt/homebrew/bin/python3",
+      process.platform === "win32" ? "" : "/usr/local/bin/python3",
+      process.platform === "win32" ? "" : "/usr/bin/python3",
+    ].filter(Boolean);
+    for (const py of candidates) {
+      if (py === "python" || existsSync(py)) {
+        return { python: py, scriptPath, backendDir: repoRoot };
+      }
+    }
+  }
+  return null;
+}
+
+function checkAccessibilityPermission(prompt = false): boolean {
+  if (process.platform !== "darwin") return true;
+  try {
+    const granted = systemPreferences.isTrustedAccessibilityClient(prompt);
+    if (prompt && !granted) {
+      void shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").catch(() => {});
+    }
+    return granted;
+  } catch {
+    return true;
+  }
+}
+
+function getAutoLaunchEnabled(): boolean {
+  try {
+    return Boolean(app.getLoginItemSettings().openAtLogin);
+  } catch {
+    return false;
+  }
+}
+
+function setAutoLaunchEnabled(enabled: boolean): boolean {
+  try {
+    app.setLoginItemSettings({ openAtLogin: enabled });
+  } catch (err) {
+    console.error("设置开机自启失败", err);
+  }
+  return getAutoLaunchEnabled();
+}
+
+function currentWeChatBridgeState(): DesktopWeChatBridgeState {
+  const runtime = resolveBridgeRuntime();
+  const entries: DesktopWeChatBridgeEntry[] = [];
+  for (const item of wechatBridges.values()) {
+    entries.push({
+      accountId: item.saved.accountId,
+      accountName: item.saved.accountName,
+      deviceKey: item.saved.deviceKey,
+      deviceName: item.saved.deviceName,
+      targetKind: item.saved.targetKind,
+      ...(item.saved.directUrl ? { directUrl: item.saved.directUrl } : {}),
+      running: !item.stopping && (item.proc !== null || item.restartTimer !== null),
+      connected: item.connected,
+      wechatStatus: item.wechatStatus,
+      wechatAccount: item.wechatAccount,
+      platform: item.platform,
+      guiBackend: item.guiBackend,
+      error: item.error,
+    });
+  }
+  return {
+    supported: runtime !== null,
+    platform: process.platform,
+    accessibilityGranted: checkAccessibilityPermission(false),
+    autoLaunch: getAutoLaunchEnabled(),
+    bridges: entries,
+  };
+}
+
+function broadcastWeChatBridgeState() {
+  updatePowerBlocker();
+  refreshTrayMenu();
+  win?.webContents.send("pca:wechat-bridge-state", currentWeChatBridgeState());
+}
+
+function resolveBridgeTargetUrl(saved: SavedWeChatBridge): { url: string; useLocalToken: boolean } | null {
+  if (saved.targetKind === "direct") {
+    const url = (saved.directUrl || "").trim().replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(url)) return null;
+    return { url, useLocalToken: false };
+  }
+  const base = activeApiBase.trim().replace(/\/+$/, "");
+  if (!base) return null;
+  if (saved.targetKind === "local") {
+    return { url: base, useLocalToken: managedHost && Boolean(localToken) };
+  }
+  return {
+    url: `${base}/api/peers/${encodeURIComponent(saved.deviceKey)}`,
+    useLocalToken: managedHost && Boolean(localToken),
+  };
+}
+
+async function stopBridgeProcess(entry: LiveWeChatBridge, timeoutMs = 3000): Promise<void> {
+  if (entry.restartTimer) {
+    clearTimeout(entry.restartTimer);
+    entry.restartTimer = null;
+  }
+  const proc = entry.proc;
+  entry.proc = null;
+  if (!proc || proc.exitCode !== null || proc.killed) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve();
+    };
+    proc.once("exit", done);
+    const hardTimer = setTimeout(() => {
+      killProcessTree(proc);
+      setTimeout(done, 400);
+    }, timeoutMs);
+    try {
+      proc.stdin.write(JSON.stringify({ cmd: "stop" }) + "\n");
+      proc.stdin.end();
+    } catch {
+      killProcessTree(proc);
+      setTimeout(done, 200);
+    }
+  });
+}
+
+function spawnBridgeWorker(entry: LiveWeChatBridge, token: string): void {
+  if (quitting || entry.stopping) return;
+  const runtime = resolveBridgeRuntime();
+  if (!runtime) {
+    entry.connected = false;
+    entry.wechatStatus = "stopped";
+    entry.error = "当前桌面端未包含内置微信连接组件";
+    broadcastWeChatBridgeState();
+    return;
+  }
+  const target = resolveBridgeTargetUrl(entry.saved);
+  if (!target) {
+    entry.connected = false;
+    entry.wechatStatus = "starting";
+    entry.error = "正在等待桌面端后台就绪…";
+    broadcastWeChatBridgeState();
+    return;
+  }
+  const hostName = os.hostname() || "ServiceAgent-Desktop";
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: extendedPath(),
+    PYTHONPATH: runtime.backendDir,
+    PYTHONUTF8: "1",
+    PCA_BRIDGE_TOKEN: token,
+  };
+  if (target.useLocalToken && localToken) {
+    env.PCA_LOCAL_TOKEN = localToken;
+  } else {
+    delete env.PCA_LOCAL_TOKEN;
+  }
+  const args = [
+    runtime.scriptPath,
+    "--server",
+    target.url,
+    "--account",
+    entry.saved.accountId,
+    "--host",
+    hostName,
+    "--poll-timeout",
+    "15",
+    "--status-json",
+    "--watch-stdin",
+  ];
+  const child = spawn(runtime.python, args, {
+    cwd: runtime.backendDir,
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  });
+  entry.proc = child;
+  entry.wechatStatus = "starting";
+  entry.error = null;
+  broadcastWeChatBridgeState();
+
+  let outBuf = "";
+  let errBuf = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    outBuf += chunk;
+    let idx = outBuf.indexOf("\n");
+    while (idx >= 0) {
+      const line = outBuf.slice(0, idx).trim();
+      outBuf = outBuf.slice(idx + 1);
+      idx = outBuf.indexOf("\n");
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line) as {
+          event?: string;
+          connected?: boolean;
+          wechat_status?: string;
+          wechat_account?: string;
+          platform?: string;
+          gui_backend?: string;
+          error?: string | null;
+        };
+        if (msg.event === "bridge_state" && entry.proc === child) {
+          entry.connected = Boolean(msg.connected);
+          if (entry.connected) entry.backoffMs = 2000;
+          const ws = msg.wechat_status;
+          entry.wechatStatus =
+            ws === "logged_in" || ws === "waiting_login" || ws === "not_running" || ws === "unknown"
+              ? ws
+              : "unknown";
+          entry.wechatAccount = typeof msg.wechat_account === "string" ? msg.wechat_account : "";
+          entry.platform = typeof msg.platform === "string" ? msg.platform : process.platform;
+          entry.guiBackend = typeof msg.gui_backend === "string" ? msg.gui_backend : "";
+          entry.error = typeof msg.error === "string" && msg.error ? msg.error : null;
+          broadcastWeChatBridgeState();
+        }
+      } catch {
+        /* ignore non-JSON lines */
+      }
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    errBuf = (errBuf + chunk).slice(-1500);
+  });
+  child.once("error", (err) => {
+    if (entry.proc !== child) return;
+    entry.proc = null;
+    entry.connected = false;
+    entry.wechatStatus = "stopped";
+    entry.error = `启动内置微信连接器失败：${err.message}`;
+    broadcastWeChatBridgeState();
+  });
+  child.once("exit", (code) => {
+    if (entry.proc !== child) return;
+    entry.proc = null;
+    entry.connected = false;
+    if (entry.stopping || quitting) {
+      entry.wechatStatus = "stopped";
+      broadcastWeChatBridgeState();
+      return;
+    }
+    entry.wechatStatus = "starting";
+    const tail = errBuf.trim().split("\n").slice(-1)[0] || "";
+    entry.error = tail || `内置微信连接进程意外退出（code=${code}），正在自动重连…`;
+    broadcastWeChatBridgeState();
+    const waitMs = entry.backoffMs;
+    entry.backoffMs = Math.min(15000, Math.round(entry.backoffMs * 2));
+    entry.restartTimer = setTimeout(() => {
+      entry.restartTimer = null;
+      const latestToken = readBridgeTokens()[entry.saved.accountId];
+      if (!entry.stopping && !quitting && latestToken) {
+        spawnBridgeWorker(entry, latestToken);
+      }
+    }, waitMs);
+  });
+}
+
+function saveBridgesToConfig() {
+  const list = [...wechatBridges.values()].filter((b) => !b.stopping).map((b) => b.saved);
+  config = { ...config, wechatBridges: list };
+  saveConfig(config);
+}
+
+async function startWeChatBridge(req: DesktopWeChatBridgeStartRequest): Promise<DesktopWeChatBridgeState> {
+  const accountId = String(req?.accountId || "").trim();
+  const token = String(req?.token || "").trim();
+  const targetKind = req?.targetKind;
+  if (!accountId || !ACCOUNT_ID_RE.test(accountId)) throw new Error("微信账号 ID 不合法");
+  if (!token) throw new Error("缺少微信连接密钥");
+  if (targetKind !== "local" && targetKind !== "peer" && targetKind !== "direct") {
+    throw new Error("不支持的目标连接方式");
+  }
+  const directUrl =
+    targetKind === "direct" && typeof req.directUrl === "string" && /^https?:\/\//i.test(req.directUrl.trim())
+      ? req.directUrl.trim().replace(/\/+$/, "")
+      : undefined;
+  if (targetKind === "direct" && !directUrl) {
+    throw new Error("直连模式缺少合法的服务端地址");
+  }
+  const saved: SavedWeChatBridge = {
+    accountId,
+    accountName: String(req.accountName || accountId).trim() || accountId,
+    deviceKey: String(req.deviceKey || "local").trim() || "local",
+    deviceName: String(req.deviceName || "").trim(),
+    targetKind,
+    ...(directUrl ? { directUrl } : {}),
+  };
+  const existing = wechatBridges.get(accountId);
+  if (existing) {
+    existing.stopping = true;
+    await stopBridgeProcess(existing);
+  }
+  setBridgeToken(accountId, token);
+  const entry: LiveWeChatBridge = {
+    saved,
+    proc: null,
+    stopping: false,
+    restartTimer: null,
+    backoffMs: 2000,
+    connected: false,
+    wechatStatus: "starting",
+    wechatAccount: "",
+    platform: process.platform,
+    guiBackend: "",
+    error: null,
+  };
+  wechatBridges.set(accountId, entry);
+  saveBridgesToConfig();
+  spawnBridgeWorker(entry, token);
+  return currentWeChatBridgeState();
+}
+
+async function stopWeChatBridge(accountId: string, opts?: { forget?: boolean }): Promise<DesktopWeChatBridgeState> {
+  const cleanId = String(accountId || "").trim();
+  const entry = wechatBridges.get(cleanId);
+  if (entry) {
+    entry.stopping = true;
+    await stopBridgeProcess(entry);
+    if (opts?.forget !== false) {
+      wechatBridges.delete(cleanId);
+    }
+  }
+  if (opts?.forget !== false) {
+    setBridgeToken(cleanId, null);
+    saveBridgesToConfig();
+  }
+  broadcastWeChatBridgeState();
+  return currentWeChatBridgeState();
+}
+
+async function stopAllWeChatBridges(): Promise<void> {
+  const tasks: Promise<void>[] = [];
+  for (const entry of wechatBridges.values()) {
+    entry.stopping = true;
+    tasks.push(stopBridgeProcess(entry));
+  }
+  await Promise.all(tasks);
+}
+
+async function restoreSavedWeChatBridges(): Promise<void> {
+  const savedList = config.wechatBridges ?? [];
+  if (!savedList.length) return;
+  const tokens = readBridgeTokens();
+  for (const saved of savedList) {
+    const token = tokens[saved.accountId];
+    if (!token) continue;
+    const prev = wechatBridges.get(saved.accountId);
+    if (prev) {
+      prev.stopping = true;
+      await stopBridgeProcess(prev);
+    }
+    const entry: LiveWeChatBridge = {
+      saved,
+      proc: null,
+      stopping: false,
+      restartTimer: null,
+      backoffMs: 2000,
+      connected: false,
+      wechatStatus: "starting",
+      wechatAccount: "",
+      platform: process.platform,
+      guiBackend: "",
+      error: null,
+    };
+    wechatBridges.set(saved.accountId, entry);
+    spawnBridgeWorker(entry, token);
   }
 }
 
@@ -259,6 +776,7 @@ async function startHost(mode: DesktopRole): Promise<void> {
     hostError = null;
     updatePowerBlocker();
     broadcastDesktopState();
+    void restoreSavedWeChatBridges();
     return;
   }
 
@@ -388,6 +906,7 @@ async function startHost(mode: DesktopRole): Promise<void> {
   hostError = null;
   updatePowerBlocker();
   broadcastDesktopState();
+  void restoreSavedWeChatBridges();
 }
 
 function switchRole(nextRole: DesktopRole, opts?: { forceRestart?: boolean }): Promise<DesktopHostState> {
@@ -461,6 +980,7 @@ async function quitGracefully(): Promise<void> {
   }
   quitInFlight = (async () => {
     try {
+      await stopAllWeChatBridges();
       await stopHost(22000);
     } finally {
       quitDone = true;
@@ -603,8 +1123,19 @@ function handleWindowClose(e: Electron.Event) {
   if (quitting) return;
   const isAgentMode = config.role === "agent" && activeRole === "agent";
   if (!isAgentMode) {
-    // 纯遥控模式绝不弹后台运行确认窗：macOS 按系统习惯隐藏窗口，Windows/Linux 先核验未保存草稿后直接退出
     e.preventDefault();
+    if (hasActiveWeChatBridge()) {
+      win?.hide();
+      if (!notifiedBridgeHide && Notification.isSupported()) {
+        notifiedBridgeHide = true;
+        new Notification({
+          title: APP_NAME,
+          body: "已最小化到系统托盘，本机微信继续保持在线收发；如需完全退出请在托盘右键选择「完全退出」。",
+        }).show();
+      }
+      return;
+    }
+    // 纯遥控模式且未托管本机微信：macOS 隐藏窗口，Windows/Linux 先核验未保存草稿后退出
     if (process.platform === "darwin") {
       win?.hide();
     } else {
@@ -723,9 +1254,22 @@ function refreshTrayMenu() {
         ? "客服服务端运行中"
         : "客服服务端启动中…"
       : "远程遥控模式";
+  const bridgeItems: Electron.MenuItemConstructorOptions[] = [];
+  for (const item of wechatBridges.values()) {
+    if (item.stopping) continue;
+    const statusText = item.connected
+      ? item.wechatStatus === "logged_in"
+        ? `已连接${item.wechatAccount ? `（${item.wechatAccount}）` : ""}`
+        : item.wechatStatus === "waiting_login"
+          ? "等待扫码登录微信"
+          : "请先打开电脑微信"
+      : "连接中…";
+    bridgeItems.push({ label: `本机微信 · ${item.saved.accountName}：${statusText}`, enabled: false });
+  }
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: roleTitle, enabled: false },
+      ...bridgeItems,
       { type: "separator" },
       { label: "显示窗口", click: showWindow },
       { type: "separator" },
@@ -795,6 +1339,30 @@ function setupIpc() {
   ipcMain.handle("pca:desktop-state", (e) => {
     if (!trusted(e)) throw new Error("Untrusted caller");
     return currentDesktopState();
+  });
+  ipcMain.handle("pca:wechat-bridge-state", (e) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    return currentWeChatBridgeState();
+  });
+  ipcMain.handle("pca:wechat-bridge-start", async (e, req: unknown) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    return startWeChatBridge(req as DesktopWeChatBridgeStartRequest);
+  });
+  ipcMain.handle("pca:wechat-bridge-stop", async (e, accountId: unknown) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    return stopWeChatBridge(String(accountId ?? ""), { forget: true });
+  });
+  ipcMain.handle("pca:wechat-bridge-permission", (e, prompt: unknown) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    const granted = checkAccessibilityPermission(Boolean(prompt));
+    broadcastWeChatBridgeState();
+    return { granted, platform: process.platform };
+  });
+  ipcMain.handle("pca:set-auto-launch", (e, enabled: unknown) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    const next = setAutoLaunchEnabled(Boolean(enabled));
+    broadcastWeChatBridgeState();
+    return { enabled: next };
   });
   ipcMain.handle("pca:set-role", async (e, role: unknown) => {
     if (!trusted(e)) throw new Error("Untrusted caller");
@@ -962,7 +1530,7 @@ async function start() {
 app.on("before-quit", (e) => {
   if (quitDone) return;
   if (quitting) {
-    if (hostProc) e.preventDefault();
+    if (hostProc || hasActiveWeChatBridge()) e.preventDefault();
     return;
   }
   // ⌘Q 等系统退出请求先经过未保存草稿保护，再优雅停服
@@ -972,7 +1540,7 @@ app.on("before-quit", (e) => {
 app.on("activate", () => showWindow());
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin" || quitting) {
-    if (!quitDone && hostProc) void quitGracefully();
+    if (!quitDone && (hostProc || hasActiveWeChatBridge())) void quitGracefully();
     else app.quit();
   }
 });

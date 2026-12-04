@@ -4,6 +4,41 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 
 export type DesktopRole = "agent" | "remote";
 export type CloseBehavior = "ask" | "minimize" | "quit";
+export type DesktopWeChatBridgeTargetKind = "local" | "peer" | "direct";
+
+export interface DesktopWeChatBridgeStartRequest {
+  accountId: string;
+  accountName: string;
+  deviceKey: string;
+  deviceName?: string;
+  targetKind: DesktopWeChatBridgeTargetKind;
+  directUrl?: string;
+  token: string;
+}
+
+export interface DesktopWeChatBridgeEntry {
+  accountId: string;
+  accountName: string;
+  deviceKey: string;
+  deviceName: string;
+  targetKind: DesktopWeChatBridgeTargetKind;
+  directUrl?: string;
+  running: boolean;
+  connected: boolean;
+  wechatStatus: "logged_in" | "waiting_login" | "not_running" | "unknown" | "starting" | "stopped";
+  wechatAccount: string;
+  platform: string;
+  guiBackend: string;
+  error: string | null;
+}
+
+export interface DesktopWeChatBridgeState {
+  supported: boolean;
+  platform: string;
+  accessibilityGranted: boolean;
+  autoLaunch: boolean;
+  bridges: DesktopWeChatBridgeEntry[];
+}
 
 export interface DesktopHostState {
   managed: boolean;
@@ -75,5 +110,19 @@ contextBridge.exposeInMainWorld("pcaDesktop", {
     const h = () => cb();
     ipcRenderer.on("pca:quit-guard", h);
     return () => void ipcRenderer.removeListener("pca:quit-guard", h);
+  },
+  getWeChatBridgeState: () => ipcRenderer.invoke("pca:wechat-bridge-state") as Promise<DesktopWeChatBridgeState>,
+  startWeChatBridge: (req: DesktopWeChatBridgeStartRequest) =>
+    ipcRenderer.invoke("pca:wechat-bridge-start", req) as Promise<DesktopWeChatBridgeState>,
+  stopWeChatBridge: (accountId: string) =>
+    ipcRenderer.invoke("pca:wechat-bridge-stop", String(accountId)) as Promise<DesktopWeChatBridgeState>,
+  checkWeChatBridgePermission: (prompt = false) =>
+    ipcRenderer.invoke("pca:wechat-bridge-permission", Boolean(prompt)) as Promise<{ granted: boolean; platform: string }>,
+  setAutoLaunch: (enabled: boolean) =>
+    ipcRenderer.invoke("pca:set-auto-launch", Boolean(enabled)) as Promise<{ enabled: boolean }>,
+  onWeChatBridgeState: (cb: (state: DesktopWeChatBridgeState) => void) => {
+    const h = (_e: IpcRendererEvent, state: DesktopWeChatBridgeState) => cb(state);
+    ipcRenderer.on("pca:wechat-bridge-state", h);
+    return () => void ipcRenderer.removeListener("pca:wechat-bridge-state", h);
   },
 });

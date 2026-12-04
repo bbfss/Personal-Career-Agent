@@ -1465,6 +1465,14 @@ class BridgeHTTPError(RuntimeError):
         self.message = message
 
 
+def _is_loopback_server(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").strip().lower().strip("[]")
+        return host in ("127.0.0.1", "localhost", "::1")
+    except ValueError:
+        return False
+
+
 class HomeWeChatBridge:
     """将本机官方微信 GUI 桥接到远程 ServiceAgent（只做收发，策略全由服务端控制）。"""
 
@@ -1480,10 +1488,14 @@ class HomeWeChatBridge:
         poll_timeout_sec: float = 25.0,
         inbound_interval_sec: float = 1.8,
         stop_event: threading.Event | None = None,
+        local_token: str = "",
+        emit_status_json: bool = False,
     ) -> None:
         self.server_url = server_url.strip().rstrip("/")
         self.account_id = account_id.strip()
         self.token = token.strip()
+        self.local_token = local_token.strip()
+        self.emit_status_json = bool(emit_status_json)
         self.backend = backend
         self.bridge_id = load_or_create_bridge_id(bridge_id)
         self.host_name = (host_name or socket.gethostname()).strip()[:80] or self.bridge_id
@@ -1491,9 +1503,48 @@ class HomeWeChatBridge:
         self.inbound_interval_sec = max(0.2, float(inbound_interval_sec))
         self.stop_event = stop_event or backend.stop_event
         self._gui_lock = threading.Lock()
+        self._status_emit_lock = threading.Lock()
+        self._last_emitted: dict[str, Any] | None = None
         self._paused_until = 0.0
         self._completed_cmds: collections.OrderedDict[str, tuple[bool, str | None]] = collections.OrderedDict()
         self._threads: list[threading.Thread] = []
+        self._opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if _is_loopback_server(self.server_url)
+            else urllib.request.build_opener()
+        )
+
+    def _emit_bridge_state(
+        self,
+        *,
+        connected: bool,
+        status: WeChatStatus | None = None,
+        error: str | None = None,
+        force: bool = False,
+    ) -> None:
+        if not self.emit_status_json:
+            return
+        payload = {
+            "event": "bridge_state",
+            "account_id": self.account_id,
+            "bridge_id": self.bridge_id,
+            "host": self.host_name,
+            "platform": f"{platform.system().lower()}-{platform.machine().lower()}",
+            "gui_backend": self.backend.backend_name,
+            "connected": bool(connected),
+            "wechat_status": status.status if status is not None else "unknown",
+            "wechat_account": status.account if status is not None else "",
+            "error": error,
+        }
+        with self._status_emit_lock:
+            if not force and payload == self._last_emitted:
+                return
+            self._last_emitted = payload
+            try:
+                sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                sys.stdout.flush()
+            except OSError:
+                pass
 
     def _base_payload(self, status: WeChatStatus) -> dict[str, Any]:
         return {
@@ -1507,6 +1558,20 @@ class HomeWeChatBridge:
             "wechat_version": status.version,
         }
 
+    def _request_headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "X-PCA-Bridge-Token": self.token,
+            "User-Agent": f"pca-wechat-bridge/{BRIDGE_VERSION}",
+        }
+        if self.local_token:
+            # 经桌面端本地回环宿主代理（/api/peers/<dev> 或本机托管模式）时携带 X-PCA-Local，
+            # 不带 Authorization，避免触发宿主本地代理的访客令牌校验分支。
+            headers["X-PCA-Local"] = self.local_token
+        else:
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
+
     def _post(self, action: str, body: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         encoded_account = urllib.parse.quote(self.account_id, safe="")
         url = f"{self.server_url}/api/channels/{encoded_account}/bridge/{action}"
@@ -1515,14 +1580,10 @@ class HomeWeChatBridge:
             url,
             data=raw,
             method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.token}",
-                "User-Agent": f"pca-wechat-bridge/{BRIDGE_VERSION}",
-            },
+            headers=self._request_headers(),
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 text = resp.read().decode("utf-8", errors="replace")
                 return json.loads(text) if text.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -1530,8 +1591,8 @@ class HomeWeChatBridge:
             try:
                 err_body = exc.read().decode("utf-8", errors="replace")
                 parsed = json.loads(err_body)
-                if isinstance(parsed, dict) and parsed.get("error"):
-                    err_body = str(parsed["error"])
+                if isinstance(parsed, dict) and (parsed.get("error") or parsed.get("detail")):
+                    err_body = str(parsed.get("error") or parsed.get("detail"))
             except Exception:
                 pass
             raise BridgeHTTPError(exc.code, err_body or f"HTTP {exc.code}") from exc
@@ -1582,6 +1643,7 @@ class HomeWeChatBridge:
             status = self.backend.get_status()
         payload = {**self._base_payload(status), "timeout_sec": self.poll_timeout_sec}
         resp = self._post("poll", payload, timeout=self.poll_timeout_sec + 12.0)
+        self._emit_bridge_state(connected=True, status=status, error=None)
         self.backend.set_policy(resp.get("policy"))
         commands = resp.get("commands") or []
         for cmd in commands:
@@ -1591,6 +1653,7 @@ class HomeWeChatBridge:
             ok, err = self.execute_command(cmd)
             with self._gui_lock:
                 after_status = self.backend.get_status()
+            self._emit_bridge_state(connected=True, status=after_status, error=None)
             res_payload = {
                 **self._base_payload(after_status),
                 "cmd_id": cmd_id,
@@ -1631,18 +1694,22 @@ class HomeWeChatBridge:
                 if exc.status == 409:
                     # 服务端暂停/停用该渠道时安静休眠，不触碰微信界面
                     self._paused_until = time.monotonic() + 6.0
+                    self._emit_bridge_state(connected=False, error=exc.message or "微信账号已停用")
                     log.info("服务端已暂停该微信账号（409），桥接器进入静默待机：%s", exc.message)
                     self.stop_event.wait(5.0)
                 elif exc.status in (401, 403):
                     self._paused_until = time.monotonic() + 12.0
+                    self._emit_bridge_state(connected=False, error=exc.message or f"鉴权或设备绑定被拒绝（HTTP {exc.status}）")
                     log.error("鉴权或设备绑定被拒绝（HTTP %s）：%s", exc.status, exc.message)
                     self.stop_event.wait(10.0)
                 else:
+                    self._emit_bridge_state(connected=False, error=exc.message or f"服务端返回 HTTP {exc.status}")
                     log.warning("服务端返回异常（HTTP %s）：%s", exc.status, exc.message)
                     self.stop_event.wait(backoff)
                     backoff = min(15.0, backoff * 2.0)
             except Exception as exc:
                 if not self.stop_event.is_set():
+                    self._emit_bridge_state(connected=False, error=f"正在重连服务端：{exc}")
                     log.warning("连接服务端失败，%.1fs 后重试：%s", backoff, exc)
                     self.stop_event.wait(backoff)
                     backoff = min(15.0, backoff * 2.0)
@@ -1697,7 +1764,7 @@ class HomeWeChatBridge:
             while not self.stop_event.is_set():
                 self.stop_event.wait(0.5)
         finally:
-            self.stop()
+            self.stop(timeout=0.8)
 
 
 def _load_saved_config(path: Path = BRIDGE_CONFIG_FILE) -> dict[str, str]:
@@ -1749,8 +1816,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--poll-interval", type=float, default=1.8, help="本机入站扫描基础间隔秒数（默认 1.8s，自动附加随机抖动）")
     p.add_argument("--save", action="store_true", help="将连接配置安全保存到 ~/.pca-wechat-bridge.json（权限 0600），下次直接运行无需再填参数")
     p.add_argument("--doctor", action="store_true", help="检查本机无障碍权限、原生微信状态与网络连通性")
+    p.add_argument("--status-json", action="store_true", help="将结构化连接与微信状态以单行 JSON 输出至 stdout（供桌面端宿主订阅）")
+    p.add_argument("--watch-stdin", action="store_true", help="监听 stdin 控制指令或 EOF 优雅退出（供桌面端宿主托管防孤儿进程）")
     p.add_argument("--verbose", action="store_true", help="输出详细调试日志")
     return p
+
+
+def _start_stdin_watcher(stop_event: threading.Event) -> None:
+    def _watch() -> None:
+        try:
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                    if isinstance(msg, dict) and msg.get("cmd") == "stop":
+                        stop_event.set()
+                        return
+                except ValueError:
+                    if line.lower() == "stop":
+                        stop_event.set()
+                        return
+        except OSError:
+            pass
+        finally:
+            stop_event.set()
+
+    threading.Thread(target=_watch, name="wechat-bridge-stdin", daemon=True).start()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1758,6 +1851,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
+        stream=sys.stderr if args.status_json else None,
     )
     stop_event = threading.Event()
     backend = create_gui_backend(args.backend, stop_event=stop_event)
@@ -1766,6 +1860,7 @@ def main(argv: list[str] | None = None) -> int:
     server = args.server.strip() or saved.get("server", "")
     account = args.account.strip() or saved.get("account", "")
     host = args.host.strip() or saved.get("host", "")
+    local_token = str(os.environ.get("PCA_LOCAL_TOKEN") or "").strip()
 
     if args.doctor:
         print(f"Platform : {platform.system()} {platform.release()} ({platform.machine()})")
@@ -1807,6 +1902,9 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _on_signal)
 
+    if args.watch_stdin:
+        _start_stdin_watcher(stop_event)
+
     bridge = HomeWeChatBridge(
         server_url=server,
         account_id=account,
@@ -1817,7 +1915,10 @@ def main(argv: list[str] | None = None) -> int:
         poll_timeout_sec=args.poll_timeout,
         inbound_interval_sec=args.poll_interval,
         stop_event=stop_event,
+        local_token=local_token,
+        emit_status_json=args.status_json,
     )
+    bridge._emit_bridge_state(connected=False, status=backend.get_status(), error=None, force=True)
     bridge.run_forever()
     return 0
 

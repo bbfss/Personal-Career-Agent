@@ -2262,3 +2262,139 @@ def test_home_bridge_reply_mode_and_one_click_test_message(client):
     assert result_box["body"]["ok"] is True
     assert result_box["body"]["chat_name"] == "文件传输助手"
     assert result_box["body"]["bridge_host"] == "Mac-draft"
+
+
+def test_desktop_builtin_bridge_header_auth_tunnel_strip_and_ipc_lifecycle(client, tmp_path):
+    """验证桌面端内置微信桥接的 E2EE 双重鉴权（X-PCA-Bridge-Token + 剥离 X-PCA-Local）、子进程 JSON 状态协议与打包白名单。"""
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+
+    from core import connector
+    assert "x-pca-local" in connector.STRIP
+
+    # 1) 验证 X-PCA-Bridge-Token 独立鉴权（不带 Authorization 头，兼容桌面端 /api/peers 代理）
+    created = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-desk-1",
+        "name": "桌面端直连微信",
+        "config": {"connection_mode": "home_bridge"},
+    })
+    assert created.status_code == 200, created.text
+    token = client.post("/api/channels/wx-desk-1/login-challenge").json()["bridge"]["token"]
+    hb = {"bridge_id": "desk-mac-1", "host": "MacBook-Pro", "wechat_status": "logged_in", "wechat_account": "桌面微信号"}
+
+    assert client.post("/api/channels/wx-desk-1/bridge/poll", headers={"X-PCA-Bridge-Token": "wrong"}, json=hb).status_code == 401
+    poll_ok = client.post(
+        "/api/channels/wx-desk-1/bridge/poll",
+        headers={"X-PCA-Bridge-Token": token},
+        json={**hb, "timeout_sec": 0.05},
+    )
+    assert poll_ok.status_code == 200, poll_ok.text
+    assert poll_ok.json()["ok"] is True
+
+    inb_ok = client.post(
+        "/api/channels/wx-desk-1/bridge/inbound",
+        headers={"X-PCA-Bridge-Token": token},
+        json={**hb, "messages": [{"chat_name": "桌面测试好友", "sender_name": "桌面测试好友", "text": "你好桌面端", "msg_id": "desk-m1"}]},
+    )
+    assert inb_ok.status_code == 200 and inb_ok.json()["accepted"] == 1
+
+    script_ok = client.get("/api/channels/wx-desk-1/bridge/script", headers={"X-PCA-Bridge-Token": token})
+    assert script_ok.status_code == 200 and "class HomeWeChatBridge" in script_ok.text
+
+    # 停用账号后：合法 X-PCA-Bridge-Token 返回 409，错误 token 返回 401
+    assert client.post("/api/channels/wx-desk-1/disable").status_code == 200
+    assert client.post("/api/channels/wx-desk-1/bridge/poll", headers={"X-PCA-Bridge-Token": token}, json=hb).status_code == 409
+    assert client.post("/api/channels/wx-desk-1/bridge/poll", headers={"X-PCA-Bridge-Token": "wrong"}, json=hb).status_code == 401
+
+    # 2) 验证 scripts/wechat_gui_bridge.py 回环代理绕过、双 Header 构造与 --status-json / --watch-stdin 生命周期
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "wechat_gui_bridge.py"
+    spec = importlib.util.spec_from_file_location("wechat_gui_bridge_desktop_test", script_path)
+    assert spec and spec.loader
+    bridge_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = bridge_mod
+    spec.loader.exec_module(bridge_mod)
+
+    assert bridge_mod._is_loopback_server("http://127.0.0.1:8787/api/peers/vps-1") is True
+    assert bridge_mod._is_loopback_server("http://localhost:8787") is True
+    assert bridge_mod._is_loopback_server("http://[::1]:8787") is True
+    assert bridge_mod._is_loopback_server("http://100.66.156.60:8787") is False
+
+    local_bridge = bridge_mod.HomeWeChatBridge(
+        server_url="http://127.0.0.1:8787/api/peers/vps-1",
+        account_id="wx-desk-1",
+        token="bridge-tok-1",
+        backend=bridge_mod.MockWeChatGUI(),
+        local_token="local-tok-xyz",
+        emit_status_json=True,
+    )
+    hdrs = local_bridge._request_headers()
+    assert hdrs["X-PCA-Local"] == "local-tok-xyz"
+    assert hdrs["X-PCA-Bridge-Token"] == "bridge-tok-1"
+    assert "Authorization" not in hdrs
+
+    direct_bridge = bridge_mod.HomeWeChatBridge(
+        server_url="http://100.66.156.60:8787",
+        account_id="wx-desk-1",
+        token="bridge-tok-1",
+        backend=bridge_mod.MockWeChatGUI(),
+    )
+    direct_hdrs = direct_bridge._request_headers()
+    assert direct_hdrs["Authorization"] == "Bearer bridge-tok-1"
+    assert direct_hdrs["X-PCA-Bridge-Token"] == "bridge-tok-1"
+    assert "X-PCA-Local" not in direct_hdrs
+
+    # 启动子进程验证 --status-json 输出与 --watch-stdin 收到 stop 指令优雅退出
+    env = {
+        **os.environ,
+        "PCA_BRIDGE_TOKEN": "tok-subproc-1",
+        "PCA_BRIDGE_ID": "subproc-bridge-1",
+        "PYTHONUTF8": "1",
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(script_path),
+            "--server", "http://127.0.0.1:1",
+            "--account", "wx-desk-1",
+            "--backend", "mock",
+            "--poll-timeout", "1",
+            "--poll-interval", "5",
+            "--status-json",
+            "--watch-stdin",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        first_line = proc.stdout.readline().strip()
+        parsed = json.loads(first_line)
+        assert parsed["event"] == "bridge_state"
+        assert parsed["account_id"] == "wx-desk-1"
+        assert parsed["wechat_status"] == "logged_in"
+        assert parsed["gui_backend"] == "mock"
+        proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        rc = proc.wait(timeout=5.0)
+        assert rc == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+
+    # 3) 验证桌面端打包脚本已把 scripts/wechat_gui_bridge.py 纳入白名单
+    stage_path = Path(__file__).resolve().parent.parent / "scripts" / "stage_desktop_backend.py"
+    stage_spec = importlib.util.spec_from_file_location("stage_desktop_backend_test", stage_path)
+    assert stage_spec and stage_spec.loader
+    stage_mod = importlib.util.module_from_spec(stage_spec)
+    sys.modules[stage_spec.name] = stage_mod
+    stage_spec.loader.exec_module(stage_mod)
+    assert "scripts/wechat_gui_bridge.py" in stage_mod.WHITELIST_PREFIXES
+    assert "scripts/wechat_gui_bridge.py" in set(stage_mod.tracked_files())

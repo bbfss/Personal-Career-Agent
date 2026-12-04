@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, type LucideIcon } from "lucide-react";
-import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
+import { isMock, platform, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DesktopWeChatBridgeStartRequest, type DesktopWeChatBridgeState, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
 import { useChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
@@ -1607,6 +1607,109 @@ function friendlyPlatformName(raw?: string): string {
   return "";
 }
 
+const DESKTOP_RELEASE_URL = "https://github.com/bbfss/Personal-Career-Agent/releases/latest";
+
+function useDesktopWeChatBridge() {
+  const p = platform();
+  const available = Boolean(p.isDesktop && p.getDesktopWeChatBridgeState && p.startDesktopWeChatBridge);
+  const [state, setState] = useState<DesktopWeChatBridgeState | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    const cur = platform();
+    if (!cur.isDesktop || !cur.getDesktopWeChatBridgeState) return null;
+    try {
+      const next = await cur.getDesktopWeChatBridgeState();
+      setState(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!available) return;
+    let alive = true;
+    const cur = platform();
+    void cur.getDesktopWeChatBridgeState?.().then((s) => {
+      if (alive) setState(s);
+    }).catch(() => {});
+    const off = cur.onDesktopWeChatBridgeState?.((s) => {
+      if (alive) setState(s);
+    });
+    return () => {
+      alive = false;
+      off?.();
+    };
+  }, [available]);
+
+  const start = useCallback(async (req: DesktopWeChatBridgeStartRequest) => {
+    const cur = platform();
+    if (!cur.startDesktopWeChatBridge) throw new Error("当前环境不支持桌面端内置连接");
+    setBusy(true);
+    try {
+      const next = await cur.startDesktopWeChatBridge(req);
+      setState(next);
+      return next;
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const stop = useCallback(async (accountId: string) => {
+    const cur = platform();
+    if (!cur.stopDesktopWeChatBridge) return null;
+    setBusy(true);
+    try {
+      const next = await cur.stopDesktopWeChatBridge(accountId);
+      setState(next);
+      return next;
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const checkPermission = useCallback(async (prompt = false) => {
+    const cur = platform();
+    if (!cur.checkDesktopWeChatPermission) return { granted: true, platform: "" };
+    const res = await cur.checkDesktopWeChatPermission(prompt);
+    await refresh();
+    return res;
+  }, [refresh]);
+
+  const setAutoLaunch = useCallback(async (enabled: boolean) => {
+    const cur = platform();
+    if (!cur.setDesktopAutoLaunch) return false;
+    const res = await cur.setDesktopAutoLaunch(enabled);
+    setState((prev) => (prev ? { ...prev, autoLaunch: res.enabled } : prev));
+    return res.enabled;
+  }, []);
+
+  return { available, state, busy, refresh, start, stop, checkPermission, setAutoLaunch };
+}
+
+function buildDesktopBridgeStartRequest(
+  account: ChannelAccount,
+  conn: DeviceConn,
+  bridge: WeChatBridgeChallenge,
+  resolvedDirectUrl: string,
+): DesktopWeChatBridgeStartRequest {
+  const isLocal = conn.key === "local";
+  const isPeer = !isLocal && Boolean(conn.isProxyRoute);
+  const directCandidate = (!isLocal && !isPeer)
+    ? (conn.client.base().trim().replace(/\/+$/, "") || resolvedDirectUrl.trim().replace(/\/+$/, ""))
+    : "";
+  return {
+    accountId: account.id,
+    accountName: account.name,
+    deviceKey: conn.key,
+    deviceName: conn.name,
+    targetKind: isLocal ? "local" : isPeer ? "peer" : "direct",
+    ...(!isLocal && !isPeer && directCandidate ? { directUrl: directCandidate } : {}),
+    token: bridge.token,
+  };
+}
+
 function ChannelAgentPicker({
   account,
   conn,
@@ -2130,19 +2233,40 @@ function ChannelAccountDetail({
     : "";
   const summary = accessSummary(account);
   const bridgeStatus = account.bridge_status;
+  const desktopBridge = useDesktopWeChatBridge();
+  const desktopEntry = desktopBridge.state?.bridges.find((b) => b.accountId === account.id);
+  const desktopSupported = Boolean(desktopBridge.available && desktopBridge.state?.supported);
+  const desktopHostedHere = Boolean(desktopEntry?.running);
 
   const runBridgeControl = async (action: "unbind_bridge" | "rotate_token") => {
     if (actionBusy || readOnly || !account.enabled) return;
     setActionBusy(true);
     try {
+      if (desktopHostedHere) {
+        await desktopBridge.stop(account.id).catch(() => {});
+      }
       await client.channelLoginAction(account.id, action);
       await reload();
       if (action === "unbind_bridge") {
-        toast("已解除当前电脑绑定，可在新电脑运行一键连接器接管该微信", "ok");
+        toast("已解除当前电脑绑定，可在新电脑连接接管该微信", "ok");
       } else {
-        toast("已重置连接密钥，请重新下载一键连接器运行", "ok");
+        toast(desktopSupported ? "已重置连接密钥，请重新点击一键连接本机微信" : "已重置连接密钥，请重新下载一键连接器运行", "ok");
         onLoginChange(true);
       }
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const stopDesktopHere = async () => {
+    if (actionBusy || desktopBridge.busy) return;
+    setActionBusy(true);
+    try {
+      await desktopBridge.stop(account.id);
+      await reload();
+      toast("已停止当前桌面端的本机微信连接", "ok");
     } catch (e) {
       toast(errText(e), "error");
     } finally {
@@ -2169,7 +2293,10 @@ function ChannelAccountDetail({
     setActionBusy(true);
     try {
       if (action === "enable") await client.enableChannel(account.id);
-      if (action === "disable") await client.disableChannel(account.id);
+      if (action === "disable") {
+        if (desktopHostedHere) await desktopBridge.stop(account.id).catch(() => {});
+        await client.disableChannel(account.id);
+      }
       if (action === "reconnect") {
         await client.reconnectChannel(account.id);
         toast("已重新连接", "ok");
@@ -2297,9 +2424,18 @@ function ChannelAccountDetail({
                 {!readOnly && account.enabled && (
                   <div className="flex flex-wrap items-center gap-2">
                     <button type="button" className="btn-primary" disabled={actionBusy} onClick={() => runAction("login")}>
-                      <Download className="h-3.5 w-3.5" />
-                      {bridgeStatus?.connected ? "切换电脑 / 下载连接器" : "下载一键连接器"}
+                      {desktopSupported ? <Laptop className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
+                      {desktopHostedHere
+                        ? "管理本机连接"
+                        : desktopSupported
+                          ? (bridgeStatus?.connected ? "切换到这台电脑" : "一键连接这台电脑的微信")
+                          : (bridgeStatus?.connected ? "切换电脑 / 下载连接器" : "下载一键连接器")}
                     </button>
+                    {desktopHostedHere && (
+                      <button type="button" className="btn-outline" disabled={actionBusy || desktopBridge.busy} onClick={() => void stopDesktopHere()}>
+                        停止本机连接
+                      </button>
+                    )}
                     {bridgeStatus?.connected && bridgeStatus.wechat_status === "logged_in" && (
                       <button type="button" className="btn-outline" disabled={testingSend || actionBusy} onClick={() => void sendTestMessage()}>
                         {testingSend ? <Spinner /> : <Send className="h-3.5 w-3.5" />}
@@ -2325,11 +2461,13 @@ function ChannelAccountDetail({
                   <dd className="mt-0.5 text-fg" title={bridgeStatus?.bound_bridge_id || String(account.config.bound_bridge_id || "")}>
                     {bridgeStatus?.bound_bridge_host || String(account.config.bound_bridge_host || "首次连接后自动锁定")}
                   </dd>
-                  {bridgeStatus?.connected && friendlyPlatformName(bridgeStatus.platform) && (
+                  {desktopHostedHere ? (
+                    <dd className="text-[11px] text-ok">由当前桌面端托盘常驻运行</dd>
+                  ) : bridgeStatus?.connected && friendlyPlatformName(bridgeStatus.platform) ? (
                     <dd className="text-[11px] text-faint">
                       {friendlyPlatformName(bridgeStatus.platform)} 电脑
                     </dd>
-                  )}
+                  ) : null}
                 </div>
                 <div>
                   <dt className="text-faint">电脑与微信状态</dt>
@@ -2345,7 +2483,13 @@ function ChannelAccountDetail({
                     ) : "未连接"}
                   </dd>
                   <dd className="text-[11px] text-faint">
-                    {bridgeStatus?.connected ? "运行期间请保持连接器窗口最小化，勿关闭" : "请点击上方按钮下载并运行连接器"}
+                    {desktopHostedHere
+                      ? "关闭主窗口会自动最小化到托盘，微信继续在线"
+                      : bridgeStatus?.connected
+                        ? "运行期间请保持连接器窗口最小化，勿关闭"
+                        : desktopSupported
+                          ? "点击上方按钮一键直连，免装 Python、免开终端"
+                          : "请点击上方按钮下载并运行连接器"}
                   </dd>
                 </div>
                 <div>
@@ -2459,6 +2603,7 @@ function DeleteChannelModal({ account, onClose, onDeleted }: { account: ChannelA
     const current = guard();
     setBusy(true);
     try {
+      await platform().stopDesktopWeChatBridge?.(account.id).catch(() => {});
       await client.deleteChannel(account.id);
       if (current()) {
         await onDeleted();
@@ -2536,6 +2681,14 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
   const [savingReplyMode, setSavingReplyMode] = useState(false);
   const [testingSend, setTestingSend] = useState(false);
   const [testFeedback, setTestFeedback] = useState("");
+  const desktopBridge = useDesktopWeChatBridge();
+  const desktopSupported = Boolean(desktopBridge.available && desktopBridge.state?.supported);
+  const desktopEntry = desktopBridge.state?.bridges.find((b) => b.accountId === account.id);
+  const desktopRunningHere = Boolean(desktopEntry?.running);
+  const showBrowserDesktopTip = !desktopBridge.available;
+  const needsMacAccessibility = Boolean(
+    desktopSupported && desktopBridge.state?.platform === "darwin" && !desktopBridge.state.accessibilityGranted,
+  );
   useEffect(() => {
     setReplyModeLocal(String(account.config.default_reply_mode || "bot"));
   }, [account.config.default_reply_mode]);
@@ -2617,6 +2770,9 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
     setBusyAction(action);
     setActionError("");
     try {
+      if ((action === "unbind_bridge" || action === "rotate_token") && desktopRunningHere) {
+        await desktopBridge.stop(account.id).catch(() => {});
+      }
       const result = await ref.conn.client.channelLoginAction(account.id, action);
       if (ref.mounted && gen === ref.conn.generation && reqSeq === ref.seq) {
         setPollError("");
@@ -2741,6 +2897,36 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
       if (latest.current.mounted) setActionError(errText(e));
     } finally {
       if (latest.current.mounted) setTestingSend(false);
+    }
+  };
+
+  const startOnThisDesktop = async (bridge: WeChatBridgeChallenge, directUrl: string) => {
+    if (desktopBridge.busy) return;
+    setActionError("");
+    try {
+      const req = buildDesktopBridgeStartRequest(account, conn, bridge, directUrl);
+      await desktopBridge.start(req);
+      toast("已启动本机微信连接，正在自动对接官方微信…", "ok");
+      try {
+        const fresh = await conn.client.channelLoginChallenge(account.id);
+        if (latest.current.mounted) apply(fresh);
+      } catch {
+        /* 轮询会自动拉取最新状态 */
+      }
+    } catch (e) {
+      if (latest.current.mounted) setActionError(errText(e));
+    }
+  };
+
+  const stopOnThisDesktop = async () => {
+    if (desktopBridge.busy) return;
+    setActionError("");
+    try {
+      await desktopBridge.stop(account.id);
+      toast("已停止当前桌面端的微信连接", "ok");
+      void Promise.resolve(reload?.()).catch(() => {});
+    } catch (e) {
+      if (latest.current.mounted) setActionError(errText(e));
     }
   };
 
@@ -2901,10 +3087,12 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
           </div>
         </details>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {bridge.bound_bridge_id && canAction("unbind_bridge") && actionButton("解除当前电脑绑定", "unbind_bridge", false)}
-          {canAction("rotate_token") && actionButton("重置连接密钥", "rotate_token", false)}
-        </div>
+        {(!desktopSupported || stage === "connected") && (
+          <div className="flex flex-wrap items-center gap-2">
+            {bridge.bound_bridge_id && canAction("unbind_bridge") && actionButton("解除当前电脑绑定", "unbind_bridge", false)}
+            {canAction("rotate_token") && actionButton("重置连接密钥", "rotate_token", false)}
+          </div>
+        )}
       </div>
     ) : null;
 
@@ -2913,16 +3101,42 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
       const wxWho = bridge.wechat_account ? ` · ${bridge.wechat_account}` : "";
       body = (
         <div className="flex w-full flex-col gap-3">
-          <div role="status" className="flex items-start gap-2.5 rounded-lg border border-ok/30 bg-ok/5 p-3.5">
-            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-ok" aria-hidden />
-            <div className="min-w-0 flex-1">
-              <div className="text-[14px] font-medium text-fg">
-                已连上「{hostLabel}」的官方微信{wxWho}
+          <div role="status" className="flex flex-col gap-2 rounded-lg border border-ok/30 bg-ok/5 p-3.5">
+            <div className="flex items-start gap-2.5">
+              <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-ok" aria-hidden />
+              <div className="min-w-0 flex-1">
+                <div className="text-[14px] font-medium text-fg">
+                  {desktopRunningHere
+                    ? `已通过当前桌面端连上「${hostLabel}」的官方微信${wxWho}（托盘常驻）`
+                    : `已连上「${hostLabel}」的官方微信${wxWho}`}
+                </div>
+                <p className="mt-0.5 text-2xs text-muted">
+                  {desktopRunningHere
+                    ? "关闭主窗口会自动最小化到系统托盘，微信继续在线；下面确认好接待方式就可以放心使用。"
+                    : "连接器窗口最小化挂在后台即可，请勿关闭；下面确认好接待方式就可以放心使用。"}
+                </p>
               </div>
-              <p className="mt-0.5 text-2xs text-muted">
-                连接器窗口最小化挂在后台即可，请勿关闭；下面确认好接待方式就可以放心使用。
-              </p>
             </div>
+            {desktopRunningHere && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ok/20 pt-2 text-2xs">
+                <label className="flex cursor-pointer items-center gap-1.5 text-fg">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(desktopBridge.state?.autoLaunch)}
+                    onChange={(e) => void desktopBridge.setAutoLaunch(e.target.checked)}
+                  />
+                  <span>开机自动启动 ServiceAgent（推荐，重启电脑后微信自动重连）</span>
+                </label>
+                <button
+                  type="button"
+                  className="text-muted underline-offset-2 hover:text-fg hover:underline"
+                  disabled={desktopBridge.busy}
+                  onClick={() => void stopOnThisDesktop()}
+                >
+                  停止本机连接
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-3.5">
@@ -2993,7 +3207,115 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
                 </span>
               </div>
             </div>
-            {setupBlock}
+            {desktopSupported ? (
+              <>
+                <div className="flex w-full flex-col gap-3 rounded-lg border border-line bg-panel p-4">
+                  <div className="flex items-start gap-2.5">
+                    <Laptop className="mt-0.5 h-4 w-4 shrink-0 text-action" aria-hidden />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[14px] font-medium text-fg">
+                        直接连接这台电脑上的微信
+                      </div>
+                      <p className="mt-0.5 text-2xs text-muted">
+                        由当前 ServiceAgent 桌面端内置托管：免装 Python、免配网络、走端到端加密通道直连，关闭窗口后在系统托盘常驻运行。
+                      </p>
+                    </div>
+                  </div>
+                  <ol className="flex flex-col gap-2.5 text-[13px]">
+                    <li className="flex items-start gap-2.5">
+                      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sunken font-mono text-2xs font-medium text-fg">1</span>
+                      <span>在这台电脑上打开并登录官方桌面版微信。</span>
+                    </li>
+                    {needsMacAccessibility && (
+                      <li className="flex items-start gap-2.5">
+                        <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-warn/15 font-mono text-2xs font-medium text-warn">!</span>
+                        <div className="flex min-w-0 flex-1 flex-col gap-2 rounded-md border border-warn/30 bg-warn/5 p-2.5 text-2xs">
+                          <div className="font-medium text-fg">需要开启「ServiceAgent」辅助功能权限（macOS 首次必填）</div>
+                          <p className="text-muted">请在系统设置的「辅助功能」列表中勾选 <strong>ServiceAgent</strong>，勾选后点击重新检测。</p>
+                          <div className="flex flex-wrap gap-2">
+                            <button type="button" className="btn-outline" onClick={() => void desktopBridge.checkPermission(true)}>
+                              去系统设置开启权限
+                            </button>
+                            <button type="button" className="btn-ghost" onClick={() => void desktopBridge.checkPermission(false)}>
+                              我已开启，重新检测
+                            </button>
+                          </div>
+                        </div>
+                      </li>
+                    )}
+                    <li className="flex items-start gap-2.5">
+                      <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sunken font-mono text-2xs font-medium text-fg">2</span>
+                      <div className="flex min-w-0 flex-1 flex-col gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={desktopBridge.busy}
+                            onClick={() => void startOnThisDesktop(bridge, resolved?.serverUrl || effectiveUrl)}
+                          >
+                            {desktopBridge.busy ? <Spinner /> : <Laptop className="h-3.5 w-3.5" />}
+                            {desktopRunningHere ? "重新连接这台电脑上的微信" : "一键连接这台电脑上的微信"}
+                          </button>
+                          {desktopRunningHere && (
+                            <button
+                              type="button"
+                              className="btn-outline"
+                              disabled={desktopBridge.busy}
+                              onClick={() => void stopOnThisDesktop()}
+                            >
+                              停止本机连接
+                            </button>
+                          )}
+                        </div>
+                        {desktopEntry && (
+                          <div role="status" className="text-2xs text-muted">
+                            {desktopEntry.error ? (
+                              <span className="text-warn">{desktopEntry.error}</span>
+                            ) : desktopEntry.wechatStatus === "not_running" ? (
+                              "连接器已启动，检测到这台电脑尚未打开桌面版微信，请打开并登录微信。"
+                            ) : desktopEntry.wechatStatus === "waiting_login" ? (
+                              "已检测到桌面微信，请在微信窗口扫码完成登录。"
+                            ) : desktopEntry.connected ? (
+                              "已连上服务端，正在同步微信状态…"
+                            ) : (
+                              "正在启动内置连接器并建立安全通道…"
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </li>
+                  </ol>
+                  {(bridge.bound_bridge_id && canAction("unbind_bridge")) || canAction("rotate_token") ? (
+                    <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2.5">
+                      {bridge.bound_bridge_id && canAction("unbind_bridge") && actionButton("解除当前电脑绑定", "unbind_bridge", false)}
+                      {canAction("rotate_token") && actionButton("重置连接密钥", "rotate_token", false)}
+                    </div>
+                  ) : null}
+                </div>
+                <details className="rounded-lg border border-line px-3 py-2 text-2xs">
+                  <summary className="cursor-pointer select-none font-medium text-muted hover:text-fg">
+                    或者在另一台电脑上连接微信（下载一键连接器 / 开发者命令）
+                  </summary>
+                  <div className="mt-3">{setupBlock}</div>
+                </details>
+              </>
+            ) : (
+              <>
+                {showBrowserDesktopTip && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-action/25 bg-action/5 px-3.5 py-2.5 text-2xs">
+                    <div className="min-w-0 flex-1 text-fg">
+                      <strong>推荐使用 ServiceAgent 桌面端（Mac / Windows）：</strong>
+                      <span className="text-muted">免装 Python、免配 Tailscale，打开即可一键直连本机微信并托盘常驻。</span>
+                    </div>
+                    <a className="btn-outline shrink-0" href={DESKTOP_RELEASE_URL} target="_blank" rel="noopener noreferrer">
+                      <Download className="h-3.5 w-3.5" />
+                      下载桌面端
+                    </a>
+                  </div>
+                )}
+                {setupBlock}
+              </>
+            )}
           </div>
         ) : (
           waiting("正在加载连接信息…")
