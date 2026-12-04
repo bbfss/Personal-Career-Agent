@@ -751,6 +751,17 @@ export interface ChannelLoginChallenge {
   message?: string;
   actions?: ChannelLoginAction[];
   status?: ChannelAccountStatus;
+  /** 飞书扫码创建应用：浏览器打开的配置链接，须与 qr_payload 一致 */
+  open_url?: string;
+}
+
+export interface LarkCliProfile {
+  name: string;
+  app_id: string;
+  brand: string;
+  active: boolean;
+  in_use: "external" | "account" | null;
+  bound_account?: { id: string; name: string } | null;
 }
 
 export interface ChannelDriver {
@@ -768,6 +779,7 @@ export interface ChannelDriver {
   account_count: number;
   can_install?: boolean;
   configured_instances?: { id: string; name: string }[];
+  lark_cli?: { available: boolean; profiles: LarkCliProfile[]; error?: string | null };
 }
 
 export interface ChannelAccount {
@@ -794,6 +806,7 @@ export interface ChannelAccountCreate {
   driver: string;
   configured_instance?: string;
   managed_instance?: boolean;
+  cli_setup?: "new";
   name: string;
   id?: string;
   enabled?: boolean;

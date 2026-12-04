@@ -159,6 +159,7 @@ class ChannelAdapter:
         runtime_config: dict[str, Any] | None = None,
         on_inbound: Callable[[InboundEvent], dict[str, Any]] | None = None,
         on_status: Callable[[str, LoginState], None] | None = None,
+        on_config: Callable[[ChannelAdapter, dict[str, Any]], bool] | None = None,
     ) -> None:
         self.account_id = account_id
         self.name = name
@@ -168,6 +169,7 @@ class ChannelAdapter:
         self.workspace = workspace
         self.runtime_config = dict(runtime_config or {})
         self._on_inbound = on_inbound
+        self._on_config = on_config
         self._on_status = on_status
         self._state = LoginState(status="disconnected")
         self._state_lock = threading.RLock()
@@ -175,6 +177,41 @@ class ChannelAdapter:
     @classmethod
     def capabilities(cls) -> ChannelCapabilities:
         return cls.capabilities_spec
+
+    @classmethod
+    def driver_info(cls, accounts: list[dict[str, Any]]) -> dict[str, Any]:
+        return {}
+
+    @classmethod
+    def prepare_account(
+        cls, account_id: str, config: dict[str, Any], setup: str | None, accounts: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        return dict(config), {}
+
+    @classmethod
+    def check_update(
+        cls, current_config: dict[str, Any], updates: dict[str, Any], accounts: list[dict[str, Any]], account_id: str
+    ) -> None:
+        return None
+
+    @classmethod
+    def release_account(cls, config: dict[str, Any], session_dir: Path | None = None) -> None:
+        return None
+
+    @classmethod
+    def account_qr_login(cls, config: dict[str, Any]) -> bool:
+        return False
+
+    @classmethod
+    def allows_logout(cls, config: dict[str, Any]) -> bool:
+        return True
+
+    def persist_config(self, updates: dict[str, Any]) -> bool:
+        if self._on_config is not None:
+            if not self._on_config(self, updates):
+                return False
+        self.config.update(updates)
+        return True
 
     def state(self) -> LoginState:
         with self._state_lock:
@@ -825,6 +862,16 @@ class ChannelManager:
                 event["deleted"] = True
             self._publish(event)
 
+    def _on_adapter_config(self, adapter: ChannelAdapter, updates: dict[str, Any]) -> bool:
+        account_id = adapter.account_id
+        with self._lock:
+            if self._adapters.get(account_id) is not adapter or account_id not in self._accounts:
+                return False
+            self._accounts[account_id]["config"].update(updates)
+            self._save_accounts()
+            self._notify(account_id)
+            return True
+
     def _on_adapter_status(self, account_id: str, state: LoginState) -> None:
         with self._lock:
             self._states[account_id] = state
@@ -904,6 +951,7 @@ class ChannelManager:
             runtime_config=self.runtime_config,
             on_inbound=self._dispatch_inbound,
             on_status=self._on_adapter_status,
+            on_config=self._on_adapter_config,
         )
         self._adapters[account_id] = adapter
         try:
@@ -993,6 +1041,13 @@ class ChannelManager:
             available[aid] = instance
         return available
 
+    def _accounts_snapshot(self) -> list[dict[str, Any]]:
+        return [
+            {"id": a["id"], "driver": a["driver"], "name": a["name"], "enabled": a["enabled"],
+             "config": dict(a.get("config") or {}), "builtin": a.get("builtin", False)}
+            for a in self._accounts.values()
+        ]
+
     def drivers(self) -> list[dict[str, Any]]:
         with self._lock:
             counts: dict[str, int] = {}
@@ -1007,7 +1062,13 @@ class ChannelManager:
                         {"id": aid, "name": str(instance.get("name") or aid)}
                         for aid, instance in self._available_wechat_instances().items()
                     ]
-            return result
+            snapshot = self._accounts_snapshot()
+            pairs = [(entry, self._drivers[entry["id"]].adapter_cls) for entry in result]
+        for entry, adapter in pairs:
+            if adapter:
+                for key, value in adapter.driver_info(snapshot).items():
+                    entry.setdefault(key, value)
+        return result
 
     def _public_account(self, account_id: str) -> dict[str, Any]:
         acct = self._accounts[account_id]
@@ -1033,6 +1094,8 @@ class ChannelManager:
             else:
                 state = LoginState(status="disconnected")
         caps = spec.capabilities.to_dict() if spec else ChannelCapabilities().to_dict()
+        if spec and spec.adapter_cls:
+            caps["qr_login"] = bool(caps["qr_login"] or spec.adapter_cls.account_qr_login(merged))
         return {
             "id": acct["id"],
             "driver": acct["driver"],
@@ -1101,13 +1164,17 @@ class ChannelManager:
             aid = f"{spec.channel_type}-{secrets.token_hex(6)}" if managed else (
                 _valid_account_id(raw_id) if raw_id else f"{spec.channel_type}-{secrets.token_hex(4)}"
             )
-            if aid in self._accounts:
+            if aid.casefold() == "web" or any(existing.casefold() == aid.casefold() for existing in self._accounts):
                 raise ChannelConflict(f"渠道账号已存在：{aid}")
             enabled = fields.get("enabled", True) is not False
             if managed:
                 config = adapter.provision_instance(aid, self._managed_dir(aid))
             try:
+                owned = {}
+                if adapter:
+                    config, owned = adapter.prepare_account(aid, config, fields.get("cli_setup"), self._accounts_snapshot())
                 pub_cfg, sec_cfg = self._validate_and_split_config(spec, config)
+                pub_cfg.update(owned)
                 self._accounts[aid] = {
                     "id": aid, "driver": driver_id, "name": name, "enabled": enabled,
                     "config": pub_cfg, "builtin": False, "managed_instance": managed,
@@ -1137,7 +1204,6 @@ class ChannelManager:
                 clean_name = str(fields["name"]).strip()
                 if not clean_name:
                     raise ChannelError("渠道账号名称不能为空")
-                acct["name"] = clean_name
             if "config" in fields and fields["config"] is not None:
                 if not isinstance(fields["config"], dict):
                     raise ChannelError("config 必须是对象")
@@ -1159,8 +1225,14 @@ class ChannelManager:
                         existing_public=acct.get("config"),
                         existing_secrets=self._saved_secrets(account_id),
                     )
+                    if spec.adapter_cls:
+                        spec.adapter_cls.check_update(
+                            self._merged_config(account_id), fields["config"], self._accounts_snapshot(), account_id
+                        )
                     acct["config"] = pub_cfg
                     self._write_secrets(account_id, sec_cfg)
+            if fields.get("name") is not None:
+                acct["name"] = clean_name
             if "enabled" in fields and fields["enabled"] is not None:
                 acct["enabled"] = bool(fields["enabled"])
             self._save_accounts()
@@ -1243,6 +1315,12 @@ class ChannelManager:
             acct = self._accounts[account_id]
             if acct.get("builtin"):
                 raise ChannelConflict("内置网页会话不支持登出")
+            merged_cfg = self._merged_config(account_id)
+            if merged_cfg.get("cli_profile_owned") is True:
+                raise ChannelConflict("控制台托管创建的飞书账号不支持退出登录，请直接停用或删除账号")
+            spec = self._drivers.get(acct["driver"])
+            if spec and spec.adapter_cls and not spec.adapter_cls.allows_logout(merged_cfg):
+                raise ChannelConflict("控制台托管创建的飞书账号不支持退出登录，请直接停用或删除账号")
             adapter = self._adapters.pop(account_id, None)
             if adapter is not None:
                 adapter.logout()
@@ -1264,15 +1342,20 @@ class ChannelManager:
                 raise ChannelConflict("内置网页会话不能删除")
             self._stop_account_unlocked(account_id)
             account = self._accounts[account_id]
-            if account.get("managed_instance"):
-                spec = self._drivers.get(account["driver"])
-                if spec is None or spec.adapter_cls is None:
-                    raise ChannelConflict("请恢复渠道驱动后再卸载微信实例")
-                try:
+            spec = self._drivers.get(account["driver"])
+            try:
+                merged_cfg = self._merged_config(account_id)
+                if account.get("managed_instance"):
+                    if spec is None or spec.adapter_cls is None:
+                        raise ChannelConflict("请恢复渠道驱动后再卸载微信实例")
                     spec.adapter_cls.remove_managed_instance(self._managed_dir(account_id))
-                except (ChannelError, OSError, ChannelDeliveryError):
-                    self._start_account_unlocked(account_id)
-                    raise
+                if merged_cfg.get("cli_profile_owned") is True and (spec is None or spec.adapter_cls is None):
+                    raise ChannelConflict("请恢复渠道驱动后再删除托管飞书账号")
+                if spec and spec.adapter_cls:
+                    spec.adapter_cls.release_account(merged_cfg, self._session_dir(account_id))
+            except (ChannelError, ChannelConflict, ChannelDeliveryError, OSError):
+                self._start_account_unlocked(account_id)
+                raise
             self._accounts.pop(account_id, None)
             self._states.pop(account_id, None)
             self._write_secrets(account_id, {})
