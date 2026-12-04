@@ -511,13 +511,40 @@ def _cli_run(
     )
 
 
+_CLI_CREDENTIAL_ENV_VARS = frozenset({
+    "LARKSUITE_CLI_APP_ID",
+    "LARKSUITE_CLI_APP_SECRET",
+    "LARKSUITE_CLI_BRAND",
+    "LARKSUITE_CLI_USER_ACCESS_TOKEN",
+    "LARKSUITE_CLI_TENANT_ACCESS_TOKEN",
+    "LARKSUITE_CLI_TENANT_ACCESS_TOKEN_SOURCE",
+    "LARKSUITE_CLI_TOKEN_ONLY",
+    "LARKSUITE_CLI_DEFAULT_AS",
+    "LARKSUITE_CLI_PROFILE",
+    "LARKSUITE_CLI_STRICT_MODE",
+    "LARKSUITE_CLI_AUTH_PROXY",
+    "LARKSUITE_CLI_PROXY_KEY",
+    "FEISHU_APP_ID",
+    "FEISHU_APP_SECRET",
+    "FEISHU_DOMAIN",
+    "FEISHU_PROFILE",
+})
+_CLI_WORKSPACE_ENV_PREFIXES = ("OPENCLAW_", "HERMES_")
+_CLI_WORKSPACE_ENV_VARS = frozenset({"LARK_CHANNEL", "LARK_CHANNEL_CONFIG"})
+
+
 def _query_lark_cli_profiles(
     cli_bin: str = "lark-cli", *, use_cache: bool = True, home_dir: Path | None = None
 ) -> dict[str, Any]:
     exe = FeishuChannelAdapter._find_cli_bin(cli_bin)
     if not exe:
         return {"available": False, "profiles": [], "error": "未找到 lark-cli"}
-    cache_key = (exe, str(home_dir.resolve()) if home_dir is not None else "")
+    if home_dir is not None:
+        scope_key = str(home_dir.resolve())
+    else:
+        raw_cfg = os.environ.get("LARKSUITE_CLI_CONFIG_DIR", "").strip()
+        scope_key = f"host:{Path(raw_cfg).expanduser().resolve()}" if raw_cfg else "host:"
+    cache_key = (exe, scope_key)
     with _PROFILE_LOCK:
         cached = _PROFILE_CACHE.get(cache_key)
         if use_cache and cached and time.monotonic() - cached[0] < _PROFILE_CACHE_TTL:
@@ -665,35 +692,40 @@ class FeishuChannelAdapter(ChannelAdapter):
         if os.name == "nt" or len(str(real_cfg).encode("utf-8")) <= 50:
             return None
         uid = os.getuid() if hasattr(os, "getuid") else 0
+        bases: list[Path] = []
         xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        base: Path | None = None
         if xdg:
-            cand = Path(xdg) / "pca-lc"
-            if len(str(cand).encode("utf-8")) <= 30:
-                base = cand
-        if base is None:
-            base = Path(f"/tmp/pca-lc-{uid}")
-        try:
-            if base.is_symlink():
-                return None
-            base.mkdir(mode=0o700, parents=True, exist_ok=True)
-            st = base.lstat()
-            if hasattr(os, "getuid") and st.st_uid != uid:
-                return None
-            os.chmod(base, 0o700)
-            digest = hashlib.sha256(str(real_cfg).encode("utf-8")).hexdigest()[:12]
-            link = base / digest
-            if link.is_symlink():
-                if os.readlink(link) != str(real_cfg):
-                    link.unlink()
+            xdg_path = Path(xdg)
+            if xdg_path.is_absolute():
+                cand = xdg_path / "pca-lc"
+                if len(str(cand).encode("utf-8")) <= 30:
+                    bases.append(cand)
+        tmp_base = Path(f"/tmp/pca-lc-{uid}")
+        if tmp_base not in bases:
+            bases.append(tmp_base)
+        digest = hashlib.sha256(str(real_cfg).encode("utf-8")).hexdigest()[:12]
+        for base in bases:
+            try:
+                if base.is_symlink():
+                    continue
+                base.mkdir(mode=0o700, parents=True, exist_ok=True)
+                st = base.lstat()
+                if hasattr(os, "getuid") and st.st_uid != uid:
+                    continue
+                os.chmod(base, 0o700)
+                link = base / digest
+                if link.is_symlink():
+                    if os.readlink(link) != str(real_cfg):
+                        link.unlink()
+                        link.symlink_to(real_cfg)
+                elif not link.exists():
                     link.symlink_to(real_cfg)
-            elif not link.exists():
-                link.symlink_to(real_cfg)
-            else:
-                return None
-            return link
-        except OSError:
-            return None
+                else:
+                    continue
+                return link
+            except OSError:
+                continue
+        return None
 
     @classmethod
     def _isolated_config_dir(cls, home_dir: Path, *, create: bool = True) -> Path:
@@ -714,7 +746,7 @@ class FeishuChannelAdapter(ChannelAdapter):
         digest = hashlib.sha256(str(real_cfg).encode("utf-8")).hexdigest()[:12]
         bases = [Path(f"/tmp/pca-lc-{uid}")]
         xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-        if xdg:
+        if xdg and Path(xdg).is_absolute():
             bases.insert(0, Path(xdg) / "pca-lc")
         for base in bases:
             link = base / digest
@@ -728,8 +760,20 @@ class FeishuChannelAdapter(ChannelAdapter):
         return self._isolated_home_dir(self.session_dir) if self.cli_profile_owned else None
 
     @staticmethod
-    def _bindings(accounts: list[dict], profiles: list[dict]) -> tuple[dict[str, dict], dict[str, dict]]:
-        app_ids = {p["name"]: p["app_id"] for p in profiles}
+    def _resolve_profile_entry(profiles: list[dict[str, Any]], selector: str) -> dict[str, Any] | None:
+        clean = selector.strip()
+        if not clean:
+            return None
+        for profile in profiles:
+            if profile.get("name") == clean:
+                return profile
+        for profile in profiles:
+            if profile.get("app_id") == clean:
+                return profile
+        return None
+
+    @classmethod
+    def _bindings(cls, accounts: list[dict], profiles: list[dict]) -> tuple[dict[str, dict], dict[str, dict]]:
         by_profile, by_app = {}, {}
         for account in accounts:
             config = account["config"]
@@ -742,10 +786,15 @@ class FeishuChannelAdapter(ChannelAdapter):
             profile = str(config.get("cli_profile") or "").strip()
             if is_cli and not is_owned and profile:
                 by_profile[profile] = account
+                entry = cls._resolve_profile_entry(profiles, profile)
+                if entry is not None:
+                    by_profile[entry["name"]] = account
+                    if entry.get("app_id"):
+                        by_app[entry["app_id"]] = account
+                elif profile.startswith("cli_"):
+                    by_app[profile] = account
             if config.get("cli_app_id"):
                 by_app[str(config["cli_app_id"]).strip()] = account
-            if is_cli and not is_owned and profile and app_ids.get(profile):
-                by_app[app_ids[profile]] = account
         return by_profile, by_app
 
     @classmethod
@@ -790,11 +839,13 @@ class FeishuChannelAdapter(ChannelAdapter):
                 raise ChannelConflict(f"该飞书配置已被「{other['name']}」使用")
             info = _query_lark_cli_profiles(cli_bin, use_cache=False)
             if info["available"] and info["error"] is None:
-                entry = next((p for p in info["profiles"] if p["name"] == profile), None)
+                entry = cls._resolve_profile_entry(info["profiles"], profile)
                 if entry is None:
                     raise ChannelError(f"未找到 lark-cli Profile：{profile}")
-                _, by_app = cls._bindings(others, info["profiles"])
-                if other := by_app.get(entry["app_id"]):
+                by_profile_resolved, by_app = cls._bindings(others, info["profiles"])
+                if other := by_profile_resolved.get(entry["name"]):
+                    raise ChannelConflict(f"该飞书配置已被「{other['name']}」使用")
+                if entry["app_id"] and (other := by_app.get(entry["app_id"])):
                     raise ChannelConflict(f"该飞书应用已被「{other['name']}」使用")
                 if entry["brand"] and not config.get("domain"):
                     config["domain"] = entry["brand"]
@@ -837,11 +888,32 @@ class FeishuChannelAdapter(ChannelAdapter):
             return
         cli_bin = str(config.get("cli_bin") or "lark-cli").strip() or "lark-cli"
         exe = cls._find_cli_bin(cli_bin)
+        recorded = str(config.get("cli_app_id") or "").strip()
+        cfg_root = isolated_home / ".lark-cli"
+        has_saved_cfg = (cfg_root / "config.json").is_file() or (cfg_root / "profiles.json").is_file()
         if exe:
             try:
                 _cli_run(exe, ["event", "stop", "--all", "--force"], 10, home_dir=isolated_home)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            info = _query_lark_cli_profiles(cli_bin, use_cache=False, home_dir=isolated_home)
+            if info["error"] is not None:
+                if has_saved_cfg:
+                    raise ChannelDeliveryError(f"读取本地飞书配置失败，无法清理凭据：{name or isolated_home.name}")
+            elif name:
+                entry = next((p for p in info["profiles"] if p["name"] == name), None)
+                if entry is not None:
+                    actual_app = str(entry.get("app_id") or "").strip()
+                    if not recorded or actual_app == recorded:
+                        remove_args = ["profile", "remove", "--", name] if len(info["profiles"]) > 1 else ["config", "remove"]
+                        try:
+                            res = _cli_run(exe, remove_args, 10, home_dir=isolated_home)
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            raise ChannelDeliveryError(f"清理本地飞书凭据失败：{name}") from exc
+                        if res.returncode != 0:
+                            raise ChannelDeliveryError(f"清理本地飞书凭据失败：{name}")
+        elif has_saved_cfg:
+            raise ChannelDeliveryError(f"未找到 lark-cli，无法清理本机飞书凭据：{name or isolated_home.name}")
         try:
             shutil.rmtree(isolated_home)
         except OSError as exc:
@@ -859,13 +931,18 @@ class FeishuChannelAdapter(ChannelAdapter):
 
     @classmethod
     def _cli_env(cls, home_dir: Path | None = None) -> dict[str, str]:
-        """构造 lark-cli 子进程环境变量；托管扫码账号隔离到独占目录，复用本机账号自动补全 HOME。"""
+        """构造 lark-cli 子进程环境变量；托管扫码账号隔离到独占目录，复用本机账号自动补全 HOME 并剥离凭据覆盖。"""
         env = dict(os.environ)
         if home_dir is not None:
             resolved = Path(home_dir).resolve()
             resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
             for key in list(env):
-                if key.startswith(("LARKSUITE_CLI_", "LARK_CLI_", "FEISHU_CLI_")) or key in ("FEISHU_PROFILE",):
+                if (
+                    key.startswith(("LARKSUITE_CLI_", "LARK_CLI_", "FEISHU_CLI_"))
+                    or key.startswith(_CLI_WORKSPACE_ENV_PREFIXES)
+                    or key in _CLI_CREDENTIAL_ENV_VARS
+                    or key in _CLI_WORKSPACE_ENV_VARS
+                ):
                     env.pop(key, None)
             cfg_dir = cls._isolated_config_dir(resolved, create=True)
             home_str = str(resolved)
@@ -878,8 +955,12 @@ class FeishuChannelAdapter(ChannelAdapter):
             env["APPDATA"] = str(resolved / "AppData" / "Roaming")
             env["LOCALAPPDATA"] = str(resolved / "AppData" / "Local")
             return env
-        for key in ("LARKSUITE_CLI_APP_ID", "LARKSUITE_CLI_APP_SECRET"):
+        for key in _CLI_CREDENTIAL_ENV_VARS:
             env.pop(key, None)
+        for path_key in ("LARKSUITE_CLI_CONFIG_DIR", "LARKSUITE_CLI_CA_PATH"):
+            raw_path = env.get(path_key, "").strip()
+            if raw_path:
+                env[path_key] = str(Path(raw_path).expanduser().resolve())
         if not env.get("HOME"):
             home = ""
             if pwd is not None and hasattr(os, "getuid"):
@@ -942,7 +1023,11 @@ class FeishuChannelAdapter(ChannelAdapter):
             return f"未找到 lark-cli 可执行文件：{self.cli_bin}"
         if info["error"]:
             return str(info["error"])
-        entry = next((p for p in info["profiles"] if p["name"] == self.cli_profile), None)
+        entry = (
+            next((p for p in info["profiles"] if p["name"] == self.cli_profile), None)
+            if self.cli_profile_owned
+            else self._resolve_profile_entry(info["profiles"], self.cli_profile)
+        )
         actual = str(entry["app_id"] or "").strip() if entry else ""
         if not actual:
             return f"本地飞书配置「{self.cli_profile}」不存在或已失效"
@@ -1002,8 +1087,6 @@ class FeishuChannelAdapter(ChannelAdapter):
                 cmd = [exe, "config", "init", "--new", f"--name={self.cli_profile}", f"--brand={domain}",
                        "--lang", "zh_cn"]
                 env = self._cli_env(home_dir=self._cli_home_dir())
-                if "OPENCLAW_HOME" in env or "HERMES_HOME" in env:
-                    cmd.append("--force-init")
                 proc = _spawn_cli(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, env=env)
             except OSError:
@@ -1474,6 +1557,8 @@ class FeishuChannelAdapter(ChannelAdapter):
         query: dict[str, str],
         method: str = "POST",
     ) -> dict[str, Any]:
+        if self.connection_mode != "webhook":
+            return {"status_code": 403, "body": {"error": "当前飞书账号未启用 Webhook 回调模式"}}
         if method.upper() != "POST":
             return {"status_code": 200, "body": {"ok": True, "account_id": self.account_id}}
         if self.encrypt_key and not verify_feishu_signature(headers, body, self.encrypt_key):

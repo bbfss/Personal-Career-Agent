@@ -610,8 +610,18 @@ with (root / "argv.jsonl").open("a") as f:
     f.write(json.dumps({
         "home": str(home),
         "cfg_dir": str(cfg_dir),
+        "cwd": os.getcwd(),
         "app_id_env": os.environ.get("LARKSUITE_CLI_APP_ID"),
         "app_secret_env": os.environ.get("LARKSUITE_CLI_APP_SECRET"),
+        "cred_envs": {k: os.environ.get(k) for k in (
+            "LARKSUITE_CLI_USER_ACCESS_TOKEN", "LARKSUITE_CLI_TENANT_ACCESS_TOKEN",
+            "LARKSUITE_CLI_TENANT_ACCESS_TOKEN_SOURCE", "LARKSUITE_CLI_AUTH_PROXY",
+            "LARKSUITE_CLI_PROXY_KEY", "LARKSUITE_CLI_PROFILE", "FEISHU_APP_ID", "FEISHU_APP_SECRET",
+        ) if k in os.environ},
+        "ws_envs": {k: os.environ.get(k) for k in (
+            "OPENCLAW_HOME", "OPENCLAW_CLI", "HERMES_HOME", "HERMES_QUIET",
+            "HERMES_GATEWAY_TOKEN", "LARK_CHANNEL",
+        ) if k in os.environ},
         "args": args,
     }) + "\n")
 state = cfg_dir / "profiles.json"
@@ -664,6 +674,11 @@ elif command == ["profile", "use"]:
     for p in profiles:
         p["active"] = p["name"] == args[3]
     state.write_text(json.dumps(profiles))
+elif command == ["config", "remove"]:
+    if options.get("fail_remove"):
+        print(json.dumps({"ok": False, "error": {"message": "keychain remove failed"}}), file=sys.stderr)
+        sys.exit(2)
+    state.write_text(json.dumps([]))
 elif command == ["profile", "remove"]:
     if len(profiles) <= 1 or options.get("fail_remove"):
         print(json.dumps({"ok": False, "error": {"subtype": "failed_precondition", "message": "cannot remove the only profile"}}))
@@ -690,10 +705,20 @@ elif command != ["event", "stop"]:
 """)
     exe.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    for key in ("HERMES_HOME", "OPENCLAW_HOME", "LARKSUITE_CLI_CONFIG_DIR", "LARKSUITE_CLI_APP_ID", "LARKSUITE_CLI_APP_SECRET"):
+    for key in (
+        "HERMES_HOME", "HERMES_QUIET", "HERMES_GATEWAY_TOKEN",
+        "OPENCLAW_HOME", "OPENCLAW_CLI", "LARK_CHANNEL",
+        "LARKSUITE_CLI_CONFIG_DIR", "LARKSUITE_CLI_APP_ID", "LARKSUITE_CLI_APP_SECRET",
+        "LARKSUITE_CLI_USER_ACCESS_TOKEN", "LARKSUITE_CLI_TENANT_ACCESS_TOKEN",
+        "LARKSUITE_CLI_TENANT_ACCESS_TOKEN_SOURCE", "LARKSUITE_CLI_AUTH_PROXY", "LARKSUITE_CLI_PROXY_KEY",
+    ):
         monkeypatch.delenv(key, raising=False)
     yield stub
-    assert all(call[:2] != ["config", "remove"] for call in stub.calls())
+    host_cfg = str((host_home / ".lark-cli").resolve())
+    assert all(
+        call["args"][:2] != ["config", "remove"] or str(Path(call["cfg_dir"]).resolve()) != host_cfg
+        for call in stub.raw_calls()
+    )
     assert all(call[:2] != ["profile", "use"] for call in stub.calls())
 
 
@@ -795,7 +820,7 @@ def test_owned_config_and_update_guards(client, cli):
 
 
 @pytest.mark.parametrize(("explicit", "env_key", "fail_consume"), [
-    (False, None, False), (True, "OPENCLAW_HOME", False), (True, "HERMES_HOME", True),
+    (False, None, False), (True, "OPENCLAW_HOME", False), (True, "HERMES_QUIET", True), (True, "LARK_CHANNEL", False),
 ])
 def test_qr_login_completion(client, cli, monkeypatch, explicit, env_key, fail_consume):
     # Blocker #1/#2/#3: host has profile A active and same-name pca-qr; user switches host to B mid-scan;
@@ -807,7 +832,7 @@ def test_qr_login_completion(client, cli, monkeypatch, explicit, env_key, fail_c
     ])
     cli.configure(flip=True, hold_consume=True, fail_consume=fail_consume)
     if env_key:
-        monkeypatch.setenv(env_key, "test")
+        monkeypatch.setenv(env_key, "1")
     assert _create_cli(client, "qr", setup="new").status_code == 200
     if explicit:
         assert client.post("/api/channels/qr/login").status_code == 200
@@ -818,8 +843,8 @@ def test_qr_login_completion(client, cli, monkeypatch, explicit, env_key, fail_c
     init_calls = [c for c in cli.raw_calls() if c["args"][:2] == ["config", "init"]]
     assert len(init_calls) == 1
     assert init_calls[0]["home"] != str(cli.host_home)
-    assert init_calls[0]["args"] == ["config", "init", "--new", "--name=pca-qr", "--brand=feishu", "--lang", "zh_cn",
-                                     *(["--force-init"] if env_key else [])]
+    assert init_calls[0]["ws_envs"] == {}
+    assert init_calls[0]["args"] == ["config", "init", "--new", "--name=pca-qr", "--brand=feishu", "--lang", "zh_cn"]
     # User switches active profile to host-b while QR is open
     cli.profiles([
         _profile("host-a", "cli_a", active=False),
@@ -911,10 +936,11 @@ def test_fresh_install_delete_interrupted_recovery_and_binding_mismatch(client, 
     assert "cli_created" in (client.get("/api/channels/qr").json()["error"] or "")
     assert sum(1 for c in cli.calls() if c[:2] == ["event", "consume"]) == before_consume
 
-    # Fresh host delete succeeds 200 (never invokes host profile remove or config remove)
+    # Tampered isolated profile (cli_rogue != cli_created) skips CLI keychain remove so unrelated credentials aren't touched
+    remove_before = sum(1 for c in cli.raw_calls() if c["args"][:2] in (["config", "remove"], ["profile", "remove"]))
     assert client.delete("/api/channels/qr").status_code == 200
     assert not iso_home.exists()
-    assert not re.search(r"""config(?:\s+|["']\s*,\s*["'])remove""", (ROOT / "plugins/feishu/adapter.py").read_text())
+    assert sum(1 for c in cli.raw_calls() if c["args"][:2] in (["config", "remove"], ["profile", "remove"])) == remove_before
 
     # Blocker #4b: server restart after isolated CLI save but before PCA persisted cli_app_id recovers on start()
     cli.configure()
@@ -1099,3 +1125,137 @@ def test_round2_env_isolation_short_socket_logout_and_relative_session(client, c
             os.unlink(sock_path)
         FeishuChannelAdapter.release_account({"cli_profile_owned": True, "cli_profile": "pca-deep"}, deep_session)
         assert not deep_home.exists() and not cfg_path.exists() and not cfg_path.is_symlink()
+
+
+def test_round3_security_isolation_and_lifecycle_guards(client, cli, monkeypatch, tmp_path):
+    import os
+    from plugins.feishu.adapter import FeishuChannelAdapter
+
+    # P1 #1: unsigned webhook traffic to lark_cli and websocket accounts is rejected with 403
+    cli.profiles([_profile("prod", "cli_app_1")])
+    assert _create_cli(client, "qr", setup="new").status_code == 200
+    assert _challenge(client)["stage"] == "qr_ready"
+    cli.finish()
+    _until(lambda: _challenge(client)["stage"] == "connected")
+    forged = {
+        "schema": "2.0",
+        "header": {"event_id": "evt_forged_1", "event_type": "im.message.receive_v1"},
+        "event": {
+            "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_attacker"}},
+            "message": {"message_id": "om_forged_1", "chat_id": "oc_forged", "chat_type": "p2p",
+                        "message_type": "text", "content": json.dumps({"text": "spoofed"})},
+        },
+    }
+    before_cids = {c["contact_id"] for c in client.get("/api/conversations").json()}
+    resp = client.post("/api/channels/qr/webhook", json=forged)
+    assert resp.status_code == 403
+    assert client.get("/api/channels/qr/webhook").status_code == 403
+    assert {c["contact_id"] for c in client.get("/api/conversations").json()} == before_cids
+
+    # P1 #2: case-insensitive account ID uniqueness protects macOS/Windows session dirs
+    assert _create_cli(client, "Work", setup="new", enabled=False).status_code == 200
+    assert _create_cli(client, "work", setup="new", enabled=False).status_code == 409
+    assert _create_cli(client, "Web", setup="new", enabled=False).status_code == 409
+    assert client.delete("/api/channels/Work").status_code == 200
+
+    # P1 #8: logout and delete stay guarded even when feishu driver is unavailable
+    iso_home = client.state.channels._session_dir("qr").resolve() / "lark_cli_home"
+    saved_driver = client.state.channels._drivers.pop("feishu")
+    try:
+        assert client.post("/api/channels/qr/logout").status_code == 409
+        assert iso_home.exists()
+        assert client.delete("/api/channels/qr").status_code == 409
+        assert iso_home.exists()
+    finally:
+        client.state.channels._drivers["feishu"] = saved_driver
+
+    # P1 #3: verified owned delete cleans CLI keychain via isolated config remove; failure aborts delete
+    cli.configure(fail_remove=True)
+    assert client.delete("/api/channels/qr").status_code == 502
+    assert iso_home.exists()
+    cli.configure(fail_remove=False)
+    assert client.delete("/api/channels/qr").status_code == 200
+    assert not iso_home.exists()
+    remove_calls = [c for c in cli.raw_calls() if c["args"][:2] == ["config", "remove"]]
+    assert remove_calls and all(c["home"] == str(iso_home) for c in remove_calls)
+
+    # P1 #4, #5, #6: reused profiles strip credential-provider overrides & resolve relative LARKSUITE_CLI_CONFIG_DIR;
+    # owned profiles strip all workspace markers (OPENCLAW_CLI, HERMES_QUIET, HERMES_GATEWAY_TOKEN, LARK_CHANNEL)
+    rel_work = tmp_path / "rel_workspace"
+    rel_cfg = rel_work / "custom_cli_cfg"
+    rel_cfg.mkdir(parents=True)
+    (rel_cfg / "profiles.json").write_text(json.dumps([
+        _profile("prod", "cli_app_1"),
+        _profile("cli_app_1", "cli_app_2"),  # profile whose name equals another profile's App ID (name-first!)
+    ]))
+    monkeypatch.chdir(rel_work)
+    monkeypatch.setenv("LARKSUITE_CLI_CONFIG_DIR", "custom_cli_cfg")
+    monkeypatch.setenv("LARKSUITE_CLI_USER_ACCESS_TOKEN", "u-rogue")
+    monkeypatch.setenv("LARKSUITE_CLI_TENANT_ACCESS_TOKEN", "t-rogue")
+    monkeypatch.setenv("LARKSUITE_CLI_TENANT_ACCESS_TOKEN_SOURCE", "credential-store")
+    monkeypatch.setenv("LARKSUITE_CLI_AUTH_PROXY", "http://127.0.0.1:16384")
+    monkeypatch.setenv("LARKSUITE_CLI_PROXY_KEY", "secret-proxy-key")
+    monkeypatch.setenv("LARKSUITE_CLI_PROFILE", "wrong-profile")
+    monkeypatch.setenv("FEISHU_APP_ID", "cli_wrong")
+    monkeypatch.setenv("FEISHU_APP_SECRET", "sec_wrong")
+    monkeypatch.setenv("OPENCLAW_CLI", "1")
+    monkeypatch.setenv("HERMES_QUIET", "1")
+    monkeypatch.setenv("HERMES_GATEWAY_TOKEN", "gtok")
+    monkeypatch.setenv("LARK_CHANNEL", "1")
+
+    # P1 #7: name-first precedence + App ID selector duplicate detection
+    # 1) Create account selecting "cli_app_1" -> matches profile named "cli_app_1" (appId=cli_app_2) first!
+    assert _create_cli(client, "named-collision", "cli_app_1", enabled=False).status_code == 200
+    # "prod" (appId=cli_app_1) is still distinct and selectable!
+    assert _create_cli(client, "reused-prod", "prod").status_code == 200
+    _until(lambda: client.get("/api/channels/reused-prod").json()["status"] == "connected")
+    # Now remove "named-collision" and switch to a clean 1-profile config to verify App ID selector deduplication
+    assert client.delete("/api/channels/named-collision").status_code == 200
+    assert client.delete("/api/channels/reused-prod").status_code == 200
+    (rel_cfg / "profiles.json").write_text(json.dumps([_profile("prod", "cli_app_1")]))
+    # Existing account selects by App ID "cli_app_1" -> driver_info marks "prod" as bound, and creating "prod" fails 409
+    assert _create_cli(client, "by-appid", "cli_app_1").status_code == 200
+    _until(lambda: client.get("/api/channels/by-appid").json()["status"] == "connected")
+    drivers = {d["id"]: d for d in client.get("/api/channel-drivers").json()}
+    prod_entry = next(p for p in drivers["feishu"]["lark_cli"]["profiles"] if p["name"] == "prod")
+    assert prod_entry["in_use"] == "account" and prod_entry["bound_account"]["id"] == "by-appid"
+    assert _create_cli(client, "dup-by-name", "prod", enabled=False).status_code == 409
+
+    # Verify reused file send resolves relative LARKSUITE_CLI_CONFIG_DIR from server cwd, not attachment dir,
+    # and strips all credential-provider env overrides
+    attach_dir = tmp_path / "attachments_elsewhere"
+    attach_dir.mkdir()
+    sample = attach_dir / "note.txt"
+    sample.write_text("hi")
+    reused_adapter = client.state.channels.live_adapter("by-appid")
+    assert reused_adapter is not None
+    assert reused_adapter.deliver_file({"external_chat_id": "oc_1"}, sample).ok is True
+    send_call = [c for c in cli.raw_calls() if c["args"][:2] == ["im", "+messages-send"]][-1]
+    assert Path(send_call["cwd"]).resolve() == attach_dir.resolve()
+    assert Path(send_call["cfg_dir"]).resolve() == rel_cfg.resolve()
+    assert send_call["cred_envs"] == {}
+    assert client.delete("/api/channels/by-appid").status_code == 200
+
+    # P1 #5: owned account strips OPENCLAW_CLI / HERMES_QUIET / HERMES_GATEWAY_TOKEN / LARK_CHANNEL
+    assert _create_cli(client, "qr2", setup="new").status_code == 200
+    assert _challenge(client, "qr2")["stage"] == "qr_ready"
+    init2 = [c for c in cli.raw_calls() if c["args"][:2] == ["config", "init"]][-1]
+    assert init2["ws_envs"] == {} and init2["cred_envs"] == {}
+    assert client.delete("/api/channels/qr2").status_code == 200
+
+    # P2 #1: relative or unusable XDG_RUNTIME_DIR falls back cleanly to /tmp/pca-lc-<uid>
+    if os.name == "posix":
+        deep_session = tmp_path / ("Library/Application Support/ServiceAgent/" + "y" * 60) / "channel_sessions/feishu-xdg"
+        deep_home = FeishuChannelAdapter._isolated_home_dir(deep_session)
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "rel/xdg")
+        env_rel = FeishuChannelAdapter._cli_env(home_dir=deep_home)
+        assert Path(env_rel["LARKSUITE_CLI_CONFIG_DIR"]).is_absolute()
+        assert env_rel["LARKSUITE_CLI_CONFIG_DIR"].startswith(f"/tmp/pca-lc-{os.getuid()}/")
+        bad_xdg = tmp_path / "bad_xdg_file"
+        bad_xdg.write_text("not a dir")
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(bad_xdg))
+        env_bad = FeishuChannelAdapter._cli_env(home_dir=deep_home)
+        assert Path(env_bad["LARKSUITE_CLI_CONFIG_DIR"]).is_absolute()
+        assert env_bad["LARKSUITE_CLI_CONFIG_DIR"].startswith(f"/tmp/pca-lc-{os.getuid()}/")
+        FeishuChannelAdapter.release_account({"cli_profile_owned": True, "cli_profile": "pca-xdg"}, deep_session)
+        assert not deep_home.exists() and not Path(env_bad["LARKSUITE_CLI_CONFIG_DIR"]).is_symlink()

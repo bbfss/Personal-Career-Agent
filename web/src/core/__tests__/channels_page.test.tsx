@@ -406,22 +406,45 @@ describe("feishu lark-cli", () => {
     expect(client.createChannel).toHaveBeenLastCalledWith({ driver: "feishu", name: "Lark 客服", enabled: true, cli_setup: "new", config: { connection_mode: "lark_cli", domain: "lark" } });
   });
 
-  it("switches to manual setup with required credentials and no cli_profile", async () => {
-    client.createChannel.mockResolvedValue(feishuAccount("fs-m", "手动", { app_id: "cli_x" }, "connected"));
+  it("switches to manual setup with websocket defaults and supports custom-binary lark_cli reuse", async () => {
+    client.createChannel.mockResolvedValue(feishuAccount("fs-m", "手动", { connection_mode: "lark_cli", cli_profile: "custom-p", cli_bin: "/opt/bin/lark-cli" }, "connected"));
     const form = await openAdd();
     await click(button(form, "手动配置")!);
     expect(form.querySelector('[role="radiogroup"][aria-label="接入方式"]')).toBeNull();
     expect(form.querySelector('input[name="app_id"]')?.hasAttribute("required")).toBe(true);
     expect(form.querySelector('input[name="app_secret"]')?.hasAttribute("required")).toBe(true);
     expect(form.querySelector('input[name="cli_profile"]')).toBeNull();
-    expect(form.querySelector('[name="cli_profile"]')).toBeNull();
+    expect(form.querySelector('input[name="cli_bin"]')).toBeNull();
     expect(form.textContent).toContain("创建后立即启用");
-    const modes = openOptions(form.querySelector<HTMLButtonElement>('details [role="combobox"]')!).map((o) => o.textContent);
-    act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
-    expect(modes.some((m) => m?.includes("lark-cli"))).toBe(false);
-    expect(modes.some((m) => m?.includes("Webhook"))).toBe(true);
     await click(button(form, "返回快捷接入")!);
     expect(radio(form, "扫码创建").getAttribute("aria-checked")).toBe("true");
+    await click(button(form, "手动配置")!);
+    const modeTrigger = form.querySelector<HTMLButtonElement>('details [role="combobox"]')!;
+    const modeOpts = openOptions(modeTrigger);
+    expect(modeOpts.some((m) => m.textContent?.includes("Webhook"))).toBe(true);
+    const cliOpt = modeOpts.find((m) => m.textContent?.includes("lark-cli"))!;
+    expect(cliOpt).toBeDefined();
+    act(() => { cliOpt.click(); });
+    expect(form.querySelector('input[name="app_id"]')).toBeNull();
+    const profInput = form.querySelector<HTMLInputElement>('input[name="cli_profile"]')!;
+    const binInput = form.querySelector<HTMLInputElement>('input[name="cli_bin"]')!;
+    expect(profInput?.hasAttribute("required")).toBe(true);
+    expect(binInput).not.toBeNull();
+    await typeName(form, "自定义CLI");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(profInput, "custom-p");
+      profInput.dispatchEvent(new Event("input", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(binInput, "/opt/bin/lark-cli");
+      binInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await submitForm(form);
+    expect(client.createChannel).toHaveBeenCalledWith({
+      driver: "feishu",
+      name: "自定义CLI",
+      enabled: true,
+      id: undefined,
+      config: { connection_mode: "lark_cli", cli_profile: "custom-p", cli_bin: "/opt/bin/lark-cli" },
+    });
   });
 
   it("opens directly in manual mode when lark-cli is unavailable", async () => {

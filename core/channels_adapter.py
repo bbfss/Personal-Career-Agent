@@ -1164,7 +1164,7 @@ class ChannelManager:
             aid = f"{spec.channel_type}-{secrets.token_hex(6)}" if managed else (
                 _valid_account_id(raw_id) if raw_id else f"{spec.channel_type}-{secrets.token_hex(4)}"
             )
-            if aid in self._accounts:
+            if aid.casefold() == "web" or any(existing.casefold() == aid.casefold() for existing in self._accounts):
                 raise ChannelConflict(f"渠道账号已存在：{aid}")
             enabled = fields.get("enabled", True) is not False
             if managed:
@@ -1315,8 +1315,11 @@ class ChannelManager:
             acct = self._accounts[account_id]
             if acct.get("builtin"):
                 raise ChannelConflict("内置网页会话不支持登出")
+            merged_cfg = self._merged_config(account_id)
+            if merged_cfg.get("cli_profile_owned") is True:
+                raise ChannelConflict("控制台托管创建的飞书账号不支持退出登录，请直接停用或删除账号")
             spec = self._drivers.get(acct["driver"])
-            if spec and spec.adapter_cls and not spec.adapter_cls.allows_logout(self._merged_config(account_id)):
+            if spec and spec.adapter_cls and not spec.adapter_cls.allows_logout(merged_cfg):
                 raise ChannelConflict("控制台托管创建的飞书账号不支持退出登录，请直接停用或删除账号")
             adapter = self._adapters.pop(account_id, None)
             if adapter is not None:
@@ -1341,12 +1344,15 @@ class ChannelManager:
             account = self._accounts[account_id]
             spec = self._drivers.get(account["driver"])
             try:
+                merged_cfg = self._merged_config(account_id)
                 if account.get("managed_instance"):
                     if spec is None or spec.adapter_cls is None:
                         raise ChannelConflict("请恢复渠道驱动后再卸载微信实例")
                     spec.adapter_cls.remove_managed_instance(self._managed_dir(account_id))
+                if merged_cfg.get("cli_profile_owned") is True and (spec is None or spec.adapter_cls is None):
+                    raise ChannelConflict("请恢复渠道驱动后再删除托管飞书账号")
                 if spec and spec.adapter_cls:
-                    spec.adapter_cls.release_account(self._merged_config(account_id), self._session_dir(account_id))
+                    spec.adapter_cls.release_account(merged_cfg, self._session_dir(account_id))
             except (ChannelError, ChannelConflict, ChannelDeliveryError, OSError):
                 self._start_account_unlocked(account_id)
                 raise

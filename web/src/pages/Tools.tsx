@@ -1425,11 +1425,14 @@ type FeishuMode = "new" | "reuse" | "manual";
 const feishuDefaultMode = (driver?: ChannelDriver): FeishuMode => (driver?.id === "feishu" && driver.lark_cli?.available ? "new" : "manual");
 const FEISHU_CREDENTIAL_LABELS: Record<string, string> = { app_id: "App ID", app_secret: "App Secret" };
 
-/** 手动接入只保留 WebSocket / Webhook；凭据必填，lark-cli 配置名由快捷接入管理 */
-function feishuManualSchema(schema: PluginField[]): PluginField[] {
-  return schema.filter((f) => f.name !== "cli_profile").map((f) => {
-    if (f.name === "connection_mode") return { ...f, options: (f.options ?? []).filter((o) => o === "websocket" || o === "webhook") };
-    if (FEISHU_CREDENTIAL_LABELS[f.name]) return { ...f, label: FEISHU_CREDENTIAL_LABELS[f.name], required: true };
+/** 手动接入默认 WebSocket / Webhook，也保留 lark_cli 以支持自定义 lark-cli 路径复用 Profile */
+function feishuManualSchema(schema: PluginField[], mode: string): PluginField[] {
+  const hidden = mode === "lark_cli"
+    ? new Set(["app_id", "app_secret", "encrypt_key", "verification_token", "api_base"])
+    : new Set(["cli_profile", "cli_bin"]);
+  return schema.filter((f) => !hidden.has(f.name)).map((f) => {
+    if (mode === "lark_cli" && f.name === "cli_profile") return { ...f, required: true };
+    if (mode !== "lark_cli" && FEISHU_CREDENTIAL_LABELS[f.name]) return { ...f, label: FEISHU_CREDENTIAL_LABELS[f.name], required: true };
     return f;
   });
 }
@@ -1481,7 +1484,8 @@ function AddChannelModal({
   const scanFeishu = quickFeishu && feishuMode === "new";
   const reuseProfile = quickFeishu && feishuMode === "reuse" ? larkCli.profiles.find((p) => p.name === feishuProfile) : undefined;
   const needsConfirm = reuseProfile?.in_use === "external";
-  const schema = driver ? (feishu ? feishuManualSchema(driver.config_schema) : driver.config_schema) : [];
+  const manualFeishuMode = feishu && !quickFeishu ? String(config.connection_mode || "websocket") : "";
+  const schema = driver ? (feishu ? feishuManualSchema(driver.config_schema, manualFeishuMode) : driver.config_schema) : [];
   const required = schema.filter((f) => f.required);
   const optional = schema.filter((f) => !f.required);
   const instanceReady = !automatic || managedInstall || !!instance;
@@ -1514,6 +1518,10 @@ function AddChannelModal({
     if (!name.trim()) return setError("请输入账号名称");
     setBusy(true);
     setError("");
+    const allowedKeys = new Set(schema.map((f) => f.name));
+    const manualConfig = feishu
+      ? Object.fromEntries(Object.entries(config).filter(([k]) => allowedKeys.has(k)))
+      : config;
     const body: ChannelAccountCreate = scanFeishu
       ? { driver: driver.id, name: name.trim(), enabled: true, cli_setup: "new",
           config: { connection_mode: "lark_cli", ...(config.domain ? { domain: config.domain } : {}) } }
@@ -1524,7 +1532,7 @@ function AddChannelModal({
           name: name.trim(),
           enabled: managedInstall || enabled,
           ...(managedInstall ? { managed_instance: true }
-            : automatic ? { configured_instance: instance?.id } : { id: accountId.trim() || undefined, config }),
+            : automatic ? { configured_instance: instance?.id } : { id: accountId.trim() || undefined, config: manualConfig }),
         };
     try {
       const created = await client.createChannel(body);
