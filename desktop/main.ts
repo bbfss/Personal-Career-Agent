@@ -151,6 +151,7 @@ let activeRole: DesktopRole = config.role ?? "remote";
 let activePort = config.port;
 let activeApiBase = process.env.PCA_API_BASE ?? (DEV ? "" : `http://127.0.0.1:${DEFAULT_HOST_PORT}`);
 let powerBlockerId: number | null = null;
+let powerBlockerMode: "prevent-display-sleep" | "prevent-app-suspension" | null = null;
 let roleSwitchChain: Promise<DesktopHostState> = Promise.resolve(currentDesktopState());
 let closePromptFallbackTimer: NodeJS.Timeout | null = null;
 let quitGuardPending = false;
@@ -175,12 +176,25 @@ function broadcastDesktopState() {
 }
 
 function updatePowerBlocker() {
-  const need = (managedHost && activeRole === "agent" && hostStatus === "ready") || hasActiveWeChatBridge();
-  if (need && powerBlockerId === null) {
-    powerBlockerId = powerSaveBlocker.start("prevent-app-suspension");
-  } else if (!need && powerBlockerId !== null) {
+  const bridgeActive = hasActiveWeChatBridge();
+  const hostActive = managedHost && activeRole === "agent" && hostStatus === "ready";
+  // 本机微信纯 GUI 桥接运行期间启用 prevent-display-sleep，防止电脑闲置息屏锁屏后系统隐藏无障碍窗口树
+  const desiredMode: "prevent-display-sleep" | "prevent-app-suspension" | null = bridgeActive
+    ? "prevent-display-sleep"
+    : hostActive
+      ? "prevent-app-suspension"
+      : null;
+  if (desiredMode === powerBlockerMode && (desiredMode === null || powerBlockerId !== null)) {
+    return;
+  }
+  if (powerBlockerId !== null) {
     if (powerSaveBlocker.isStarted(powerBlockerId)) powerSaveBlocker.stop(powerBlockerId);
     powerBlockerId = null;
+    powerBlockerMode = null;
+  }
+  if (desiredMode !== null) {
+    powerBlockerId = powerSaveBlocker.start(desiredMode);
+    powerBlockerMode = desiredMode;
   }
 }
 

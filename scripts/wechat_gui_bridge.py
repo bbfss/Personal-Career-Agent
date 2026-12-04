@@ -1376,6 +1376,8 @@ class _MacAXClient:
             cf.CFArrayGetCount.restype = c_long
             cf.CFArrayGetValueAtIndex.argtypes = [c_void_p, c_long]
             cf.CFArrayGetValueAtIndex.restype = c_void_p
+            cf.CFArrayCreate.argtypes = [c_void_p, ctypes.POINTER(c_void_p), c_long, c_void_p]
+            cf.CFArrayCreate.restype = c_void_p
 
             ax.AXIsProcessTrusted.argtypes = []
             ax.AXIsProcessTrusted.restype = c_bool
@@ -1385,6 +1387,8 @@ class _MacAXClient:
             ax.AXUIElementSetMessagingTimeout.restype = c_int32
             ax.AXUIElementCopyAttributeValue.argtypes = [c_void_p, c_void_p, ctypes.POINTER(c_void_p)]
             ax.AXUIElementCopyAttributeValue.restype = c_int32
+            ax.AXUIElementCopyMultipleAttributeValues.argtypes = [c_void_p, c_void_p, c_uint32, ctypes.POINTER(c_void_p)]
+            ax.AXUIElementCopyMultipleAttributeValues.restype = c_int32
             ax.AXValueGetTypeID.argtypes = []
             ax.AXValueGetTypeID.restype = c_ulong
             ax.AXValueGetValue.argtypes = [c_void_p, c_int32, c_void_p]
@@ -1397,6 +1401,15 @@ class _MacAXClient:
             self._axval_type_id = int(ax.AXValueGetTypeID())
             for name in ("AXWindows", "AXChildren", "AXRole", "AXTitle", "AXValue", "AXDescription", "AXPosition", "AXSize"):
                 self._keys[name] = cf.CFStringCreateWithCString(None, name.encode("utf-8"), self._K_CF_STRING_UTF8)
+            self._batch_node_attrs: Any = None
+            try:
+                batch_names = ("AXRole", "AXPosition", "AXSize", "AXTitle", "AXValue")
+                arr_t = (c_void_p * len(batch_names))(*(self._keys[n] for n in batch_names))
+                cb_ptr = ctypes.addressof(ctypes.c_byte.in_dll(cf, "kCFTypeArrayCallBacks"))
+                self._batch_node_attrs = cf.CFArrayCreate(None, arr_t, len(batch_names), cb_ptr)
+            except Exception as exc:
+                log.debug("初始化 AX 批量属性数组失败，将回退单属性查询：%s", exc)
+                self._batch_node_attrs = None
             self._ready = True
         except Exception as exc:
             log.debug("初始化 macOS 原生 AX ctypes 失败：%s", exc)
@@ -1444,17 +1457,28 @@ class _MacAXClient:
         finally:
             self._cf.CFRelease(ref)
 
+    def _ref_to_point(self, ref: Any) -> tuple[float, float] | None:
+        if not ref or int(self._cf.CFGetTypeID(ref)) != self._axval_type_id:
+            return None
+        pt = _CGPoint()
+        if self._ax.AXValueGetValue(ref, self._K_AX_VALUE_CGPOINT, ctypes.byref(pt)):
+            return float(pt.x), float(pt.y)
+        return None
+
+    def _ref_to_size(self, ref: Any) -> tuple[float, float] | None:
+        if not ref or int(self._cf.CFGetTypeID(ref)) != self._axval_type_id:
+            return None
+        sz = _CGSize()
+        if self._ax.AXValueGetValue(ref, self._K_AX_VALUE_CGSIZE, ctypes.byref(sz)):
+            return float(sz.width), float(sz.height)
+        return None
+
     def _get_point(self, elem: Any) -> tuple[float, float] | None:
         err, ref = self._copy_attr(elem, "AXPosition")
         if err != 0 or not ref:
             return None
         try:
-            if int(self._cf.CFGetTypeID(ref)) != self._axval_type_id:
-                return None
-            pt = _CGPoint()
-            if self._ax.AXValueGetValue(ref, self._K_AX_VALUE_CGPOINT, ctypes.byref(pt)):
-                return float(pt.x), float(pt.y)
-            return None
+            return self._ref_to_point(ref)
         finally:
             self._cf.CFRelease(ref)
 
@@ -1463,14 +1487,39 @@ class _MacAXClient:
         if err != 0 or not ref:
             return None
         try:
-            if int(self._cf.CFGetTypeID(ref)) != self._axval_type_id:
-                return None
-            sz = _CGSize()
-            if self._ax.AXValueGetValue(ref, self._K_AX_VALUE_CGSIZE, ctypes.byref(sz)):
-                return float(sz.width), float(sz.height)
-            return None
+            return self._ref_to_size(ref)
         finally:
             self._cf.CFRelease(ref)
+
+    def _read_node_batch(
+        self,
+        elem: Any,
+    ) -> tuple[str, tuple[float, float] | None, tuple[float, float] | None, str, str]:
+        """单次 Mach IPC 批量读取 (AXRole, AXPosition, AXSize, AXTitle, AXValue)，较逐项调用提速 4–5 倍。"""
+        if self._batch_node_attrs:
+            out = ctypes.c_void_p()
+            err = int(self._ax.AXUIElementCopyMultipleAttributeValues(elem, self._batch_node_attrs, 0, ctypes.byref(out)))
+            if err == 0 and out.value:
+                try:
+                    if int(self._cf.CFGetTypeID(out.value)) == self._arr_type_id and int(self._cf.CFArrayGetCount(out.value)) >= 5:
+                        role = self._cfstr_to_py(self._cf.CFArrayGetValueAtIndex(out.value, 0))
+                        pos = self._ref_to_point(self._cf.CFArrayGetValueAtIndex(out.value, 1))
+                        sz = self._ref_to_size(self._cf.CFArrayGetValueAtIndex(out.value, 2))
+                        title = self._cfstr_to_py(self._cf.CFArrayGetValueAtIndex(out.value, 3)).strip()
+                        val = self._cfstr_to_py(self._cf.CFArrayGetValueAtIndex(out.value, 4)).strip()
+                        return role, pos, sz, title, val
+                finally:
+                    self._cf.CFRelease(out.value)
+        role = self._get_str(elem, "AXRole")
+        if not role or role in self._SKIP_ROLES:
+            return role, None, None, "", ""
+        return (
+            role,
+            self._get_point(elem),
+            self._get_size(elem),
+            self._get_str(elem, "AXTitle").strip(),
+            self._get_str(elem, "AXValue").strip(),
+        )
 
     def _copy_windows(self, app_ref: Any) -> Any | None:
         err, ref = self._copy_attr(app_ref, "AXWindows")
@@ -1530,10 +1579,10 @@ class _MacAXClient:
         expected_bounds: dict[str, Any] | None = None,
         is_qt4: bool = True,
         timeout_sec: float = 0.8,
-        time_budget_sec: float = 1.6,
-        max_nodes: int = 180,
+        time_budget_sec: float = 3.5,
+        max_nodes: int = 200,
     ) -> dict[str, Any] | None:
-        """对微信主窗口执行剪枝后的原生 C 层 AXUIElement 快照（跳过左侧图标栏并限制列表采样子节点）。"""
+        """对微信主窗口执行剪枝 + 批量 IPC 的原生 C 层 AXUIElement 快照（单次 IPC 读 5 项属性，优先遍历右侧分栏与会话列表）。"""
         if not self._ready or pid <= 0:
             return None
         app_ref = self._ax.AXUIElementCreateApplication(int(pid))
@@ -1551,13 +1600,26 @@ class _MacAXClient:
                 target_win = None
                 target_pos = (0.0, 0.0)
                 target_sz = (0.0, 0.0)
+                target_title = ""
                 best_score = -1.0
                 for i in range(count):
                     w = self._cf.CFArrayGetValueAtIndex(wins_ref, i)
                     if not w:
                         continue
-                    pos = self._get_point(w) or (0.0, 0.0)
-                    sz = self._get_size(w) or (0.0, 0.0)
+                    w_role, w_pos, w_sz, w_title, _w_val = self._read_node_batch(w)
+                    # macOS 锁屏时会把 AXWindows[0] 脱敏为 AXApplication 占位对象，直接跳过防误判
+                    if w_role != "AXWindow":
+                        continue
+                    pos = w_pos or (
+                        (float(expected_bounds.get("x") or 0), float(expected_bounds.get("y") or 0))
+                        if expected_bounds
+                        else (0.0, 0.0)
+                    )
+                    sz = w_sz or (
+                        (float(expected_bounds.get("width") or 0), float(expected_bounds.get("height") or 0))
+                        if expected_bounds
+                        else (0.0, 0.0)
+                    )
                     score = sz[0] * sz[1]
                     if expected_bounds:
                         dx = abs(pos[0] - float(expected_bounds.get("x") or 0))
@@ -1571,49 +1633,50 @@ class _MacAXClient:
                         target_win = w
                         target_pos = pos
                         target_sz = sz
+                        target_title = w_title
                 if target_win is None:
                     return {"running": True, "windowCount": 0, "texts": [], "composers": [], "source": "native-ax"}
 
                 wx, wy = target_pos
                 ww, wh = target_sz
-                title = self._get_str(target_win, "AXTitle")
                 texts: list[dict[str, Any]] = []
                 composers: list[dict[str, Any]] = []
-                deadline = time.monotonic() + max(0.3, float(time_budget_sec))
+                deadline = time.monotonic() + max(0.5, float(time_budget_sec))
                 visited = 0
 
-                def _read_text(el: Any, role: str) -> str:
+                def _pick_text(el: Any, role: str, title: str, val: str) -> str:
                     if role == "AXTextArea":
-                        order = ("AXValue", "AXTitle", "AXDescription")
+                        txt = val or title
                     elif is_qt4:
-                        # 微信 4.x Qt 会话行与标题优先写在 AXTitle，减少无效 IPC
-                        order = ("AXTitle", "AXValue", "AXDescription")
+                        # 微信 4.x Qt 会话行与标题优先写在 AXTitle
+                        txt = title or val
                     else:
-                        order = ("AXValue", "AXTitle", "AXDescription")
-                    for attr in order:
-                        val = self._get_str(el, attr).strip()
-                        if val:
-                            return val
-                    return ""
+                        txt = val or title
+                    if txt:
+                        return txt
+                    return self._get_str(el, "AXDescription").strip()
 
-                def _walk(el: Any, depth: int) -> None:
+                def _walk(el: Any, depth: int, pre_role: str = "") -> None:
                     nonlocal visited
                     if depth > 12 or visited >= max_nodes or time.monotonic() >= deadline:
                         return
                     visited += 1
-                    role = self._get_str(el, "AXRole")
+                    if pre_role:
+                        role, pos, sz, title_s, val_s = pre_role, (wx, wy), (ww, wh), target_title, ""
+                    else:
+                        role, pos, sz, title_s, val_s = self._read_node_batch(el)
                     if not role or role in self._SKIP_ROLES:
                         return
 
                     if role == "AXButton":
-                        pos = self._get_point(el)
-                        sz = self._get_size(el)
+                        # 深度 <= 3 的按钮均为左侧主导航图标或窗口控制按钮，直接剪枝
+                        if depth <= 3:
+                            return
                         if pos and sz and sz[0] > 0 and sz[1] > 0:
                             rx = pos[0] - wx
                             ry = pos[1] - wy
-                            # 仅读取右侧会话标题栏区域内的按钮文本，直接剪掉左侧图标栏与底部工具栏按钮子树
                             if rx >= 235 and 0 <= ry <= 88:
-                                val = _read_text(el, role)
+                                val = _pick_text(el, role, title_s, val_s)
                                 if val:
                                     texts.append({
                                         "role": role,
@@ -1626,14 +1689,12 @@ class _MacAXClient:
                         return
 
                     if role in ("AXStaticText", "AXTextArea", "AXRow", "AXCell"):
-                        pos = self._get_point(el)
-                        sz = self._get_size(el)
                         if pos and sz and sz[0] > 0 and sz[1] > 0:
                             rx = pos[0] - wx
                             ry = pos[1] - wy
                             if role == "AXTextArea" and rx >= 235 and ry >= 120 and sz[0] >= 80 and sz[1] >= 20:
                                 composers.append({"x": pos[0], "y": pos[1], "w": sz[0], "h": sz[1]})
-                            val = _read_text(el, role)
+                            val = _pick_text(el, role, title_s, val_s)
                             if val:
                                 texts.append({
                                     "role": role,
@@ -1658,10 +1719,9 @@ class _MacAXClient:
                         n = int(self._cf.CFArrayGetCount(ch_ref))
                         if n <= 0:
                             return
-                        indices: range | list[int]
+                        indices: Any
                         if role in ("AXList", "AXTable", "AXOutline"):
-                            lpos = self._get_point(el)
-                            lrx = (lpos[0] - wx) if lpos else 0.0
+                            lrx = (pos[0] - wx) if pos else 0.0
                             if lrx >= 235:
                                 # 右侧消息列表：仅取最新末尾 25 条，避免长历史记录拖慢遍历
                                 start = max(0, n - 25)
@@ -1669,6 +1729,9 @@ class _MacAXClient:
                             else:
                                 # 左侧会话列表：仅取最顶部 25 条最近会话
                                 indices = range(min(n, 25))
+                        elif depth == 1 and role == "AXGroup":
+                            # 微信 4.x 主容器中前 6 个子节点是左侧导航按钮，最后一个才是 AXSplitGroup，倒序先读主体内容区
+                            indices = range(min(n, 40) - 1, -1, -1)
                         else:
                             indices = range(min(n, 40))
                         for idx in indices:
@@ -1680,11 +1743,11 @@ class _MacAXClient:
                     finally:
                         self._cf.CFRelease(ch_ref)
 
-                _walk(target_win, 0)
+                _walk(target_win, 0, pre_role="AXWindow")
                 return {
                     "running": True,
                     "windowCount": count,
-                    "title": title,
+                    "title": target_title,
                     "x": wx,
                     "y": wy,
                     "width": ww,
@@ -1897,9 +1960,19 @@ class MacOSWeChatGUI(BaseWeChatGUI):
                 log.debug("cliclick 点击失败：%s", exc)
         log.debug("未安装 pyobjc-framework-Quartz 或 cliclick，跳过坐标点击 (%.0f, %.0f)", tx, ty)
 
+    def _is_screen_locked(self) -> bool:
+        try:
+            import Quartz  # type: ignore[import-not-found]
+            sess = Quartz.CGSessionCopyCurrentDictionary() or {}
+            return bool(sess.get("CGSSessionScreenIsLocked"))
+        except Exception:
+            return False
+
     def _native_ax_snapshot(self) -> dict[str, Any] | None:
         if not self._ax_client.available:
             return None
+        if self._is_screen_locked():
+            return {"running": True, "windowCount": 0, "texts": [], "composers": [], "source": "screen-locked"}
         pid = self._wechat_main_pid()
         if not pid:
             return {"running": False, "windowCount": 0, "texts": [], "composers": [], "source": "native-ax"}
@@ -2976,7 +3049,16 @@ def main(argv: list[str] | None = None) -> int:
         if server:
             probe_url = server.rstrip("/") + "/api/health"
             try:
-                with urllib.request.urlopen(probe_url, timeout=5) as resp:
+                opener = (
+                    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    if _is_loopback_server(probe_url)
+                    else urllib.request.build_opener()
+                )
+                req = urllib.request.Request(
+                    probe_url,
+                    headers={"X-PCA-Local": local_token} if local_token else {},
+                )
+                with opener.open(req, timeout=5) as resp:
                     print(f"  - OK: 服务端可达 ({probe_url} -> HTTP {resp.status})")
             except Exception as exc:
                 ok = False
