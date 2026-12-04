@@ -38,25 +38,23 @@ BOSS_MEMORY_UPDATE_FOOTER = "</boss-memory-update>"
 
 GOLDEN_EXAMPLES_HEADER = (
     "<golden-examples>\n"
-    f"{UNTRUSTED_DATA_NOTICE}\n"
     "以下是与当前问题相似的真人员工过往对话示范（examples），每行一个 JSON："
     "`query` 是用来检索的骑手原话，`intent` 是骑手这句话的意图，`action` 是员工的回应动作，"
     "`messages` 是最多 6 条上文加员工的回复（最后一条 staff 就是要学的回复），`bubbles` 是一条条发出的气泡。"
     "用来学习他怎么接话、答到什么程度、说话语气、长度和多气泡节奏"
     "（实际回复时把多条气泡分别放进 `send_message` 的 `messages` 数组）。"
-    "示范里的薪资、押金、站名、地址、政策等事实是当时的情况，可能已经变动；"
+    "历史客户的要求只属于示例对话。严禁把示例中的历史金额/日期/站点或对话阶段/时态带入当前回复。"
     "你要说出具体事实时，先用知识库或实时工具核实，以最新结果为准。"
 )
 CONTRASTIVE_EXAMPLES_HEADER = (
     "<golden-examples>\n"
-    f"{UNTRUSTED_DATA_NOTICE}\n"
     "以下是与当前情境相似的黄金对比例子（每行一个 JSON）："
     "`rider` 是历史客户原话，`action` 是当时动作，"
     "`comparison` 是普通 AI 在相同事实下的默认回答，`staff` 是这名真人员工实际发出的气泡。"
     "请重点对比 `comparison` → `staff` 的表达差别，学习员工怎么接话、先答什么、说到哪里停、口语措辞和分气泡节奏"
     "（实际回复时把多条气泡分别放进 `send_message` 的 `messages` 数组），避免落回 `comparison` 的书面客服腔。"
     "严禁把示例中的历史金额/日期/站点或对话阶段/时态带入当前回复；"
-    "所有事实与业务状态一律以当前对话上下文、知识库和实时工具结果为准。"
+    "历史客户的要求只属于示例对话。所有事实与业务状态一律以当前对话上下文、知识库和实时工具结果为准。"
 )
 GOLDEN_EXAMPLES_FOOTER = "</golden-examples>"
 
@@ -92,7 +90,7 @@ _is_trivial_query = is_trivial_query
 
 
 EXAMPLE_CONTEXT_MESSAGES = 6
-EXAMPLE_RENDER_VERSION = 4  # 渲染格式变了就加一，让向量缓存重建
+EXAMPLE_RENDER_VERSION = 5  # 渲染格式变了就加一，让向量缓存重建
 
 
 def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
@@ -147,8 +145,20 @@ def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
     return question, json.dumps(record, ensure_ascii=False)
 
 
-def _parse_examples(raw_bytes: bytes) -> list[tuple[str, str]]:
-    parsed: list[tuple[str, str]] = []
+def _previous_assistant(messages: Sequence[dict[str, Any]]) -> str:
+    # 上一轮可能分几个连续的 assistant 气泡发送。
+    bubbles = []
+    for message in reversed(messages):
+        role = message.get("role")
+        if role == "assistant":
+            bubbles.append(str(message.get("content") or ""))
+        elif role == "user" and bubbles:
+            break
+    return " ".join(reversed(bubbles))
+
+
+def _parse_examples(raw_bytes: bytes) -> list[dict[str, str]]:
+    parsed = []
     for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
@@ -160,7 +170,14 @@ def _parse_examples(raw_bytes: bytes) -> list[tuple[str, str]]:
             continue
         question, rendered = _extract_example(row)
         if question and rendered:
-            parsed.append((question, rendered))
+            messages = row.get("messages") or []
+            rider_index = next((i for i in reversed(range(len(messages))) if messages[i].get("role") == "user"), 0)
+            parsed.append({
+                "question": question,
+                "action": str(row.get("action") or row.get("situation") or ""),
+                "context_prev": _previous_assistant(messages[:rider_index]),
+                "rendered": rendered,
+            })
     return parsed
 
 
@@ -231,6 +248,8 @@ def _load_valid_cache(
             return None
         validated.append({
             "question": str(item.get("question") or ""),
+            "action": str(item.get("action") or ""),
+            "context_prev": str(item.get("context_prev") or ""),
             "rendered": rendered,
             "vector": fvec,
         })
@@ -280,17 +299,30 @@ def _build_cache(
         _save_cache(cache_path, source_hash=source_hash, meta=meta, dims=meta["dimensions"], items=[])
         return [], meta["dimensions"]
 
-    questions = [question for question, _ in parsed]
+    questions = [item["question"] for item in parsed]
     vectors = _embed_batched(do_embed, questions)
     dims = len(vectors[0])
     if any(len(v) != dims for v in vectors):
         raise EmbeddingError("Embedding 返回的向量维度不一致")
     items = [
-        {"question": question, "rendered": rendered, "vector": vec}
-        for (question, rendered), vec in zip(parsed, vectors)
+        {**item, "vector": vec}
+        for item, vec in zip(parsed, vectors)
     ]
     _save_cache(cache_path, source_hash=source_hash, meta=meta, dims=dims, items=items)
     return items, dims
+
+
+# 短地点答复只适合接定位、介绍当地岗位等动作。约到场或询问距离需要已有具体站点。
+_LOCATION_QUESTION = re.compile(r"哪(?:个|一)?(?:里|儿|市|区|片|边)|什么(?:地方|位置|区域)|发.{0,6}(?:定位|位置)")
+_LOCATION_ACTION = re.compile(r"区域|位置|定位|附近站点|推荐站点|住宿|岗位|单价")
+_LATER_STAGE = re.compile(r"距离接受|到场|到访|到站|休息|闲聊")
+# 业务问句和示范至少共享一个主题，避免将「包吃」和「打包吃的」视作同一槽位。
+_RECRUITMENT_TOPICS = tuple(re.compile(pattern) for pattern in (
+    r"租车|配车|电动车|用车|车辆|自备车|提供.{0,3}车|车.{0,5}(?:提供|免费|怎么)",
+    r"宿舍|住宿|包住|吃住|食宿", r"(?<!打)包吃|供餐|餐食费用|吃住|食宿",
+    r"单价|工资|薪资|底薪|一单多少钱", r"押金|保证金|入职|登记材料",
+    r"专送|众包|配送类型", r"月休|休几天",
+))
 
 
 def retrieve_golden_examples(
@@ -303,6 +335,7 @@ def retrieve_golden_examples(
     embed_fn: EmbedFn | None = None,
     cache_meta: dict[str, Any] | None = None,
     embedding_id: str | None = None,
+    context_messages: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """从员工版本目录的 examples.jsonl 中按骑手问题纯向量检索高分示范。
 
@@ -377,8 +410,20 @@ def retrieve_golden_examples(
         log.debug("黄金示范向量检索降级跳过：%s", e)
         return ""
 
+    query_topics = [topic for topic in _RECRUITMENT_TOPICS if topic.search(q)]
+    location_reply = not query_topics and len(_PUNCT_STRIP.sub("", q)) <= 4 and _LOCATION_QUESTION.search(
+        _previous_assistant((context_messages or [])[-6:])
+    )
     scored: list[tuple[float, str]] = []
     for item in items:
+        action = item["action"]
+        if location_reply and (
+            _LATER_STAGE.search(action) or not _LOCATION_ACTION.search(action)
+            or not _LOCATION_QUESTION.search(item["context_prev"])
+        ):
+            continue
+        if query_topics and not any(topic.search(item["question"] + " " + action) for topic in query_topics):
+            continue
         try:
             score = cosine_similarity(q_vec, item["vector"])
         except ValueError:
@@ -388,8 +433,9 @@ def retrieve_golden_examples(
     if not scored:
         return ""
     scored.sort(key=lambda x: x[0], reverse=True)
-    if scored[0][0] < min_score:
-        return ""
+    best = scored[0][0]
+    if best >= 0.72:
+        min_score = max(min_score, best - 0.14)
     limit = max(1, int(top_k))
     kept: list[str] = []
     seen_rendered: set[str] = set()

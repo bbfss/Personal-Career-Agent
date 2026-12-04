@@ -17,6 +17,7 @@ from data.ingest import split_bubbles
 SCHEMA_VERSION = 2
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?(?:\s*[-–~至到]\s*\d+(?:\.\d+)?)?")
+_VOICE_DURATION_RE = re.compile(r"""\d{1,3}\s*(?:"|''|″|”)""")
 _ACK_ONLY_RE = re.compile(
     r"^(?:好|好的|好呀|好啊|好嘞|好滴|嗯|嗯嗯|行|行吧|可以|收到|ok|okay|okk|哈|哈哈|谢谢|嗯呐|噢|哦)+[。！!~～哈呗呀啊啦吧吗？?]*$",
     re.I,
@@ -29,7 +30,7 @@ _SLOT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("手机号", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
     ("日期", re.compile(r"(?:\d{4}[-/年])?\d{1,2}月\d{1,2}[日号]")),
     ("时间", re.compile(r"(?:上午|下午|中午|晚上|明早|今天|明天|后天)?\d{1,2}[:：点]\d{0,2}(?:\s*[-–~至到]\s*\d{1,2}[:：点]?\d{0,2})?(?:左右|前后)?")),
-    ("金额", re.compile(r"\d+(?:\.\d+)?(?:\s*[-–~至到]\s*\d+(?:\.\d+)?)?\s*(?:块钱|块|元/单|元/月|元|一单|左右/月)(?:左右)?")),
+    ("金额", re.compile(r"\d+(?:\.\d+)?(?:\s*[-–~至到]\s*\d+(?:\.\d+)?)?\s*(?:(?:元|块钱?)?\s*(?:左右)?\s*/\s*[月天单周]|块钱|块|元|一单)(?:左右)?")),
     ("单量", re.compile(r"\d+(?:\s*[-–~至到]\s*\d+)?\s*(?:单|单左右|单/天)")),
 )
 
@@ -216,6 +217,13 @@ def render_contrastive_projection(
         msgs = [m for m in (row.get("messages") or []) if m.get("role") == "assistant"]
         if msgs:
             staff_raw = _row_bubbles(msgs[-1].get("content"))
+
+    cleaned_staff = []
+    for bubble in staff_raw:
+        text = "\n".join(line for line in bubble.splitlines() if not _VOICE_DURATION_RE.fullmatch(line.strip())).strip()
+        if text:
+            cleaned_staff.append(text)
+    staff_raw = cleaned_staff
 
     if slot_mask and comp_raw and staff_raw:
         comp_proj, staff_proj, _ = mask_pair_slots(comp_raw, staff_raw)

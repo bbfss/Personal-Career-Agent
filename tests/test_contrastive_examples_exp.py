@@ -376,3 +376,30 @@ def test_prod_proposing_contrastive_skips_persona_style_and_accepts_v2(tmp_path:
     saved_examples = staff_reg.read_examples("c_agent", "v0")
     assert len(saved_examples) == 2
     assert all(row.get("schema_version") == 2 and row.get("comparison") for row in saved_examples)
+
+
+def test_online_projection_removes_only_standalone_voice_durations():
+    from core.contrastive_examples import render_contrastive_projection
+
+    row = {
+        "comparison": ["标准回复"],
+        "staff": """6"<sep>第一行
+ 14"
+他说“等一下”
+屏幕尺寸是 6″<sep>3''<sep>第二条
+6″
+4”""",
+    }
+    assert render_contrastive_projection(row)["staff"] == [
+        "第一行\n他说“等一下”\n屏幕尺寸是 6″", "第二条",
+    ]
+    row["staff"] = ['4"', '14"']
+    assert render_contrastive_projection(row)["staff"] == []
+
+
+def test_online_projection_masks_pay_periods_on_both_sides():
+    from core.contrastive_examples import render_contrastive_projection
+
+    amounts = ["7000-10000/月", "7000-10000元/月", "6000~8000/月", "300左右/天", "5至7/单", "1500/周"]
+    record = render_contrastive_projection({"comparison": amounts, "staff": amounts})
+    assert record["staff"] == record["comparison"] == ["[金额]"] * len(amounts)
