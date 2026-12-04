@@ -517,7 +517,7 @@ def _query_lark_cli_profiles(
     exe = FeishuChannelAdapter._find_cli_bin(cli_bin)
     if not exe:
         return {"available": False, "profiles": [], "error": "未找到 lark-cli"}
-    cache_key = (exe, str(home_dir) if home_dir is not None else "")
+    cache_key = (exe, str(home_dir.resolve()) if home_dir is not None else "")
     with _PROFILE_LOCK:
         cached = _PROFILE_CACHE.get(cache_key)
         if use_cache and cached and time.monotonic() - cached[0] < _PROFILE_CACHE_TTL:
@@ -658,7 +658,71 @@ class FeishuChannelAdapter(ChannelAdapter):
 
     @staticmethod
     def _isolated_home_dir(session_dir: Path) -> Path:
-        return Path(session_dir) / "lark_cli_home"
+        return Path(session_dir).resolve() / "lark_cli_home"
+
+    @staticmethod
+    def _short_runtime_link(real_cfg: Path) -> Path | None:
+        if os.name == "nt" or len(str(real_cfg).encode("utf-8")) <= 50:
+            return None
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        base: Path | None = None
+        if xdg:
+            cand = Path(xdg) / "pca-lc"
+            if len(str(cand).encode("utf-8")) <= 30:
+                base = cand
+        if base is None:
+            base = Path(f"/tmp/pca-lc-{uid}")
+        try:
+            if base.is_symlink():
+                return None
+            base.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st = base.lstat()
+            if hasattr(os, "getuid") and st.st_uid != uid:
+                return None
+            os.chmod(base, 0o700)
+            digest = hashlib.sha256(str(real_cfg).encode("utf-8")).hexdigest()[:12]
+            link = base / digest
+            if link.is_symlink():
+                if os.readlink(link) != str(real_cfg):
+                    link.unlink()
+                    link.symlink_to(real_cfg)
+            elif not link.exists():
+                link.symlink_to(real_cfg)
+            else:
+                return None
+            return link
+        except OSError:
+            return None
+
+    @classmethod
+    def _isolated_config_dir(cls, home_dir: Path, *, create: bool = True) -> Path:
+        real_cfg = Path(home_dir).resolve() / ".lark-cli"
+        if create:
+            real_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
+            short = cls._short_runtime_link(real_cfg)
+            if short is not None:
+                return short
+        return real_cfg
+
+    @classmethod
+    def _cleanup_short_runtime_link(cls, home_dir: Path) -> None:
+        if os.name == "nt":
+            return
+        real_cfg = Path(home_dir).resolve() / ".lark-cli"
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        digest = hashlib.sha256(str(real_cfg).encode("utf-8")).hexdigest()[:12]
+        bases = [Path(f"/tmp/pca-lc-{uid}")]
+        xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        if xdg:
+            bases.insert(0, Path(xdg) / "pca-lc")
+        for base in bases:
+            link = base / digest
+            try:
+                if link.is_symlink() and os.readlink(link) == str(real_cfg):
+                    link.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _cli_home_dir(self) -> Path | None:
         return self._isolated_home_dir(self.session_dir) if self.cli_profile_owned else None
@@ -769,6 +833,7 @@ class FeishuChannelAdapter(ChannelAdapter):
             return
         isolated_home = cls._isolated_home_dir(session_dir)
         if not isolated_home.exists():
+            cls._cleanup_short_runtime_link(isolated_home)
             return
         cli_bin = str(config.get("cli_bin") or "lark-cli").strip() or "lark-cli"
         exe = cls._find_cli_bin(cli_bin)
@@ -781,29 +846,40 @@ class FeishuChannelAdapter(ChannelAdapter):
             shutil.rmtree(isolated_home)
         except OSError as exc:
             raise ChannelDeliveryError(f"清理本地飞书配置失败：{name or isolated_home.name}") from exc
+        cls._cleanup_short_runtime_link(isolated_home)
         _invalidate_profile_cache()
 
     @classmethod
     def account_qr_login(cls, config: dict[str, Any]) -> bool:
         return config.get("cli_profile_owned") is True and not str(config.get("cli_app_id") or "").strip()
 
-    @staticmethod
-    def _cli_env(home_dir: Path | None = None) -> dict[str, str]:
+    @classmethod
+    def allows_logout(cls, config: dict[str, Any]) -> bool:
+        return config.get("cli_profile_owned") is not True
+
+    @classmethod
+    def _cli_env(cls, home_dir: Path | None = None) -> dict[str, str]:
         """构造 lark-cli 子进程环境变量；托管扫码账号隔离到独占目录，复用本机账号自动补全 HOME。"""
         env = dict(os.environ)
         if home_dir is not None:
-            home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            home_str = str(home_dir)
+            resolved = Path(home_dir).resolve()
+            resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for key in list(env):
+                if key.startswith(("LARKSUITE_CLI_", "LARK_CLI_", "FEISHU_CLI_")) or key in ("FEISHU_PROFILE",):
+                    env.pop(key, None)
+            cfg_dir = cls._isolated_config_dir(resolved, create=True)
+            home_str = str(resolved)
             env["HOME"] = home_str
             env["USERPROFILE"] = home_str
-            env["XDG_DATA_HOME"] = str(home_dir / ".local" / "share")
-            env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
-            env["XDG_CACHE_HOME"] = str(home_dir / ".cache")
-            env["APPDATA"] = str(home_dir / "AppData" / "Roaming")
-            env["LOCALAPPDATA"] = str(home_dir / "AppData" / "Local")
-            for k in ("LARK_CLI_PROFILE", "FEISHU_PROFILE"):
-                env.pop(k, None)
+            env["LARKSUITE_CLI_CONFIG_DIR"] = str(cfg_dir)
+            env["XDG_DATA_HOME"] = str(resolved / ".local" / "share")
+            env["XDG_CONFIG_HOME"] = str(resolved / ".config")
+            env["XDG_CACHE_HOME"] = str(resolved / ".cache")
+            env["APPDATA"] = str(resolved / "AppData" / "Roaming")
+            env["LOCALAPPDATA"] = str(resolved / "AppData" / "Local")
             return env
+        for key in ("LARKSUITE_CLI_APP_ID", "LARKSUITE_CLI_APP_SECRET"):
+            env.pop(key, None)
         if not env.get("HOME"):
             home = ""
             if pwd is not None and hasattr(os, "getuid"):

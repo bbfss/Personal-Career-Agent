@@ -202,6 +202,10 @@ class ChannelAdapter:
     def account_qr_login(cls, config: dict[str, Any]) -> bool:
         return False
 
+    @classmethod
+    def allows_logout(cls, config: dict[str, Any]) -> bool:
+        return True
+
     def persist_config(self, updates: dict[str, Any]) -> bool:
         if self._on_config is not None:
             if not self._on_config(self, updates):
@@ -1311,6 +1315,9 @@ class ChannelManager:
             acct = self._accounts[account_id]
             if acct.get("builtin"):
                 raise ChannelConflict("内置网页会话不支持登出")
+            spec = self._drivers.get(acct["driver"])
+            if spec and spec.adapter_cls and not spec.adapter_cls.allows_logout(self._merged_config(account_id)):
+                raise ChannelConflict("控制台托管创建的飞书账号不支持退出登录，请直接停用或删除账号")
             adapter = self._adapters.pop(account_id, None)
             if adapter is not None:
                 adapter.logout()

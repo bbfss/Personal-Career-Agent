@@ -604,10 +604,17 @@ import time
 
 root = Path(__file__).parent
 home = Path(os.environ.get("HOME") or root)
+cfg_dir = Path(os.environ["LARKSUITE_CLI_CONFIG_DIR"]) if os.environ.get("LARKSUITE_CLI_CONFIG_DIR") else (home / ".lark-cli")
 args = sys.argv[1:]
 with (root / "argv.jsonl").open("a") as f:
-    f.write(json.dumps({"home": str(home), "args": args}) + "\n")
-state = home / ".lark-cli" / "profiles.json"
+    f.write(json.dumps({
+        "home": str(home),
+        "cfg_dir": str(cfg_dir),
+        "app_id_env": os.environ.get("LARKSUITE_CLI_APP_ID"),
+        "app_secret_env": os.environ.get("LARKSUITE_CLI_APP_SECRET"),
+        "args": args,
+    }) + "\n")
+state = cfg_dir / "profiles.json"
 state.parent.mkdir(parents=True, exist_ok=True)
 profiles = json.loads(state.read_text()) if state.exists() else []
 options = json.loads((root / "options.json").read_text())
@@ -676,12 +683,14 @@ elif command == ["event", "consume"]:
         time.sleep(1)
 elif command == ["api", "POST"]:
     print(json.dumps({"ok": True, "data": {"message_id": "om_sent_1"}}))
+elif command == ["im", "+messages-send"]:
+    print(json.dumps({"ok": True, "data": {"message_id": "om_file_1"}}))
 elif command != ["event", "stop"]:
     sys.exit(3)
 """)
     exe.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    for key in ("HERMES_HOME", "OPENCLAW_HOME"):
+    for key in ("HERMES_HOME", "OPENCLAW_HOME", "LARKSUITE_CLI_CONFIG_DIR", "LARKSUITE_CLI_APP_ID", "LARKSUITE_CLI_APP_SECRET"):
         monkeypatch.delenv(key, raising=False)
     yield stub
     assert all(call[:2] != ["config", "remove"] for call in stub.calls())
@@ -1007,3 +1016,86 @@ def test_init_startup_failure_surfaces_unavailable_and_owned_app_stays_bound(cli
     dup_entry = next(p for p in drivers["feishu"]["lark_cli"]["profiles"] if p["name"] == "host-dup")
     assert dup_entry["in_use"] == "account"
     assert dup_entry["bound_account"]["id"] == "qr"
+
+
+def test_round2_env_isolation_short_socket_logout_and_relative_session(client, cli, monkeypatch, tmp_path):
+    import os
+    import socket
+    from plugins.feishu.adapter import FeishuChannelAdapter
+
+    # Round-2 Findings 1 & 3: inherited LARKSUITE_CLI_CONFIG_DIR + APP_ID/APP_SECRET must NEVER affect owned accounts
+    shared_cfg = tmp_path / "shared_cli_cfg"
+    shared_cfg.mkdir()
+    (shared_cfg / "profiles.json").write_text(json.dumps([_profile("pca-qr", "cli_shared_keep", active=True)]))
+    monkeypatch.setenv("LARKSUITE_CLI_CONFIG_DIR", str(shared_cfg))
+    monkeypatch.setenv("LARKSUITE_CLI_APP_ID", "cli_rogue_env")
+    monkeypatch.setenv("LARKSUITE_CLI_APP_SECRET", "sec_rogue_env")
+
+    assert _create_cli(client, "qr", setup="new").status_code == 200
+    assert _challenge(client)["stage"] == "qr_ready"
+    cli.finish()
+    _until(lambda: _challenge(client)["stage"] == "connected")
+    # Shared config dir was NEVER touched; no owned subprocess ever saw rogue APP_ID/APP_SECRET or shared_cfg
+    assert json.loads((shared_cfg / "profiles.json").read_text())[0]["appId"] == "cli_shared_keep"
+    owned_calls = [c for c in cli.raw_calls() if c["args"][:2] in (["config", "init"], ["event", "consume"])]
+    assert owned_calls
+    for call in owned_calls:
+        assert call["cfg_dir"] != str(shared_cfg)
+        assert call["app_id_env"] is None and call["app_secret_env"] is None
+
+    # Round-2 Finding 4: POST /logout rejected with 409 on both enabled and disabled owned accounts, preserving binding
+    iso_home = client.state.channels._session_dir("qr").resolve() / "lark_cli_home"
+    assert client.post("/api/channels/qr/logout").status_code == 409
+    assert iso_home.exists()
+    assert client.post("/api/channels/qr/disable").status_code == 200
+    assert client.post("/api/channels/qr/logout").status_code == 409
+    assert iso_home.exists() and client.get("/api/channels/qr").json()["config"]["cli_app_id"] == "cli_created"
+    assert client.post("/api/channels/qr/enable").status_code == 200
+    _until(lambda: client.get("/api/channels/qr").json()["status"] == "connected")
+
+    # Round-2 Finding 5: relative session_dir resolves to absolute HOME/CONFIG_DIR even when deliver_file changes cwd
+    rel_base = tmp_path / "rel_cwd"
+    rel_base.mkdir()
+    monkeypatch.chdir(rel_base)
+    adapter = client.state.channels.live_adapter("qr")
+    assert adapter is not None
+    rel_session = Path("rel_sessions/qr_rel")
+    rel_home = (rel_base / rel_session / "lark_cli_home").resolve()
+    cli.profiles([_profile("pca-qr", "cli_created")], home=rel_home)
+    adapter.session_dir = rel_session
+    f_dir = tmp_path / "other_files"
+    f_dir.mkdir()
+    sample = f_dir / "doc.pdf"
+    sample.write_bytes(b"%PDF-1.4")
+    receipt = adapter.deliver_file({"external_chat_id": "oc_chat_1"}, sample)
+    assert receipt.ok is True
+    send_call = [c for c in cli.raw_calls() if c["args"][:2] == ["im", "+messages-send"]][-1]
+    assert Path(send_call["home"]).is_absolute() and Path(send_call["cfg_dir"]).is_absolute()
+    assert Path(send_call["home"]) == rel_home
+    assert send_call["app_id_env"] is None and send_call["app_secret_env"] is None
+
+    # Restore original session_dir and verify delete stops ONLY isolated bus (not shared_cfg)
+    adapter.session_dir = client.state.channels._session_dir("qr")
+    assert client.delete("/api/channels/qr").status_code == 200
+    stop_calls = [c for c in cli.raw_calls() if c["args"][:2] == ["event", "stop"]]
+    assert stop_calls and all(c["cfg_dir"] != str(shared_cfg) for c in stop_calls)
+    assert json.loads((shared_cfg / "profiles.json").read_text())[0]["appId"] == "cli_shared_keep"
+
+    # Round-2 Finding 2: long desktop-style path (>130 bytes) gets short AF_UNIX-safe symlink cleaned on release
+    if os.name == "posix":
+        deep_session = tmp_path / ("Library/Application Support/ServiceAgent/" + "x" * 60) / "channel_sessions/feishu-1234abcd"
+        deep_home = FeishuChannelAdapter._isolated_home_dir(deep_session)
+        env = FeishuChannelAdapter._cli_env(home_dir=deep_home)
+        cfg_path = Path(env["LARKSUITE_CLI_CONFIG_DIR"])
+        sock_dir = cfg_path / "events" / "cli_1234567890abcdef"
+        sock_dir.mkdir(parents=True, exist_ok=True)
+        sock_path = str(sock_dir / "bus.sock")
+        assert len(sock_path.encode("utf-8")) <= 100
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind(sock_path)
+        finally:
+            s.close()
+            os.unlink(sock_path)
+        FeishuChannelAdapter.release_account({"cli_profile_owned": True, "cli_profile": "pca-deep"}, deep_session)
+        assert not deep_home.exists() and not cfg_path.exists() and not cfg_path.is_symlink()
