@@ -124,15 +124,25 @@ def stage_python(python_dest: Path, *, python_spec: str = "3.13") -> Path:
             [uv_bin, "python", "install", python_spec, "--install-dir", str(tmp_install)],
             cwd=ROOT,
         )
+        def _is_link_or_junction(path: Path) -> bool:
+            return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+        # 新版 uv 会在 install-dir 下同时创建 minor 版本符号链接/目录联接（如 cpython-3.13-* -> cpython-3.13.18-*），
+        # 字典序排在真实目录前；必须跳过链接并 resolve 到真实目录，防止 tmp_install 清理后变成悬空链接。
         candidates = sorted(
-            p for p in tmp_install.iterdir()
-            if p.is_dir() and bundled_python_binary(p).is_file()
+            {
+                p.resolve()
+                for p in tmp_install.iterdir()
+                if p.is_dir() and not _is_link_or_junction(p) and bundled_python_binary(p).is_file()
+            }
         )
         if not candidates:
             candidates = sorted(
-                p.parent.parent if os.name != "nt" else p.parent
-                for p in tmp_install.rglob("python.exe" if os.name == "nt" else "python3")
-                if p.is_file()
+                {
+                    (p.parent.parent if os.name != "nt" else p.parent).resolve()
+                    for p in tmp_install.rglob("python.exe" if os.name == "nt" else "python3")
+                    if p.is_file()
+                }
             )
         if not candidates:
             raise RuntimeError(f"uv python install 未在 {tmp_install} 生成独立 Python 目录")
@@ -145,13 +155,13 @@ def stage_python(python_dest: Path, *, python_spec: str = "3.13") -> Path:
     if not py_bin.is_file():
         raise RuntimeError(f"打包后的 Python 可执行文件不存在：{py_bin}")
     subprocess.check_call(
-        [uv_bin, "pip", "install", "--python", str(py_bin), "--no-cache", "-r", str(ROOT / "requirements.txt")],
+        [uv_bin, "pip", "install", "--python", str(py_bin), "--break-system-packages", "--no-cache", "-r", str(ROOT / "requirements.txt")],
         cwd=ROOT,
     )
     gui_pkgs = _platform_gui_packages()
     if gui_pkgs:
         subprocess.check_call(
-            [uv_bin, "pip", "install", "--python", str(py_bin), "--no-cache", *gui_pkgs],
+            [uv_bin, "pip", "install", "--python", str(py_bin), "--break-system-packages", "--no-cache", *gui_pkgs],
             cwd=ROOT,
         )
     marker.write_text(
