@@ -178,6 +178,7 @@ def smoke_check_staged(py_bin: Path, backend_dest: Path) -> None:
         **os.environ,
         "PYTHONPATH": str(backend_dest),
         "PYTHONNOUSERSITE": "1",
+        "PYTHONUTF8": "1",
     }
     for mode in ("remote", "agent"):
         subprocess.check_call(
