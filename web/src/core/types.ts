@@ -735,13 +735,48 @@ export type ChannelLoginStage =
   | "verify"
   | "syncing"
   | "connected"
-  | "unavailable";
+  | "unavailable"
+  | "waiting_bridge"
+  | "wechat_not_running"
+  | "wechat_logged_out";
 
 export type ChannelLoginAction =
   | "dismiss_notice"
   | "quick_login"
   | "switch_to_qr"
-  | "refresh_qr";
+  | "refresh_qr"
+  | "rotate_token"
+  | "unbind_bridge";
+
+export interface WeChatBridgeStatus {
+  mode: "home_bridge";
+  connected: boolean;
+  bridge_id: string;
+  host: string;
+  platform: string;
+  gui_backend: string;
+  wechat_status: string;
+  wechat_account: string;
+  wechat_version: string;
+  last_heartbeat_at: number;
+  bound_bridge_id: string;
+  bound_bridge_host: string;
+  msgs_last_minute: number;
+  msgs_last_hour: number;
+  max_msgs_per_minute: number;
+  max_msgs_per_hour: number;
+  quiet_hours: string;
+  in_quiet_hours: boolean;
+}
+
+export interface WeChatBridgeChallenge extends WeChatBridgeStatus {
+  account_id: string;
+  token: string;
+  server_url: string;
+  server_url_is_placeholder?: boolean;
+  command_unix: string;
+  command_win: string;
+}
 
 export interface ChannelLoginChallenge {
   stage?: ChannelLoginStage;
@@ -753,6 +788,8 @@ export interface ChannelLoginChallenge {
   status?: ChannelAccountStatus;
   /** 飞书扫码创建应用：浏览器打开的配置链接，须与 qr_payload 一致 */
   open_url?: string;
+  /** 微信本机纯 GUI 桥接配置与实时状态 */
+  bridge?: WeChatBridgeChallenge;
 }
 
 export interface LarkCliProfile {
@@ -780,6 +817,11 @@ export interface ChannelDriver {
   can_install?: boolean;
   configured_instances?: { id: string; name: string }[];
   lark_cli?: { available: boolean; profiles: LarkCliProfile[]; error?: string | null };
+  home_bridge?: {
+    supported: boolean;
+    default_server_url?: string;
+    bridges: { id: string; name: string; risk_level: string }[];
+  };
 }
 
 export interface ChannelAccount {
@@ -800,6 +842,7 @@ export interface ChannelAccount {
   config: Record<string, unknown>;
   capabilities: ChannelCapabilities;
   webhook_path?: string | null;
+  bridge_status?: WeChatBridgeStatus;
 }
 
 export interface ChannelAccountCreate {

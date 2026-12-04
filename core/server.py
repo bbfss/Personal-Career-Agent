@@ -736,7 +736,7 @@ def create_app() -> FastAPI:
             response = JSONResponse(dict(detail="更新服务暂不可用", code="REQUEST_FAILED", data={}), status_code=500)
         if (
             request.url.path.startswith(("/api/update", "/api/auth/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
-            or re.fullmatch(r"/api/channels/[^/]+/login-(?:challenge|action)", request.url.path)
+            or re.fullmatch(r"/api/channels/[^/]+/(?:login-(?:challenge|action)|bridge/(?:inbound|poll|result))", request.url.path)
             or response.status_code in {401, 403}
         ):
             response.headers["Cache-Control"] = "no-store"
@@ -2653,6 +2653,36 @@ def create_app() -> FastAPI:
         if isinstance(body, str):
             return HTMLResponse(body, status_code=status_code)
         return JSONResponse(content=body, status_code=status_code)
+
+    @app.post("/api/channels/{account_id}/bridge/{action}")
+    async def channel_bridge(account_id: str, action: str, request: Request):
+        if action not in {"inbound", "poll", "result"}:
+            raise HTTPException(404, "不支持的桥接动作")
+        raw_body = await request.body()
+        if len(raw_body) > 4 * 1024 * 1024:
+            raise HTTPException(413, "桥接请求体过大")
+        try:
+            payload = json.loads(raw_body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise HTTPException(400, "桥接 JSON 格式错误") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "桥接载荷必须为 JSON 对象")
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        result = await run_in_threadpool(
+            mutate_channel,
+            S.channels.handle_bridge,
+            account_id,
+            action,
+            headers=headers,
+            payload=payload,
+        )
+        if isinstance(result, dict) and ("body" in result or "status_code" in result):
+            status_code = int(result.get("status_code", 200))
+            body = result.get("body", {"ok": True})
+        else:
+            status_code = 200
+            body = result if result is not None else {"ok": True}
+        return JSONResponse(content=body, status_code=status_code, headers={"Cache-Control": "no-store"})
 
     # ---- 跨渠道共享骑手身份绑定与合并 ----
     @app.get("/api/contacts/{cid}/identities")
