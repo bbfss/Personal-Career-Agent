@@ -466,7 +466,7 @@ def test_feishu_lark_cli_mode_config_inbound_and_outbound(client, monkeypatch, t
     while time.monotonic() < deadline and adapter.state().status != "connected":
         time.sleep(0.02)
     assert adapter.state().status == "connected"
-    assert spawned_cmds and "--profile" in spawned_cmds[0] and "demo-profile" in spawned_cmds[0]
+    assert spawned_cmds and "--profile=demo-profile" in spawned_cmds[0]
     assert "--as" in spawned_cmds[0] and "bot" in spawned_cmds[0]
 
     # 3) 扁平 NDJSON 入站：忽略 bot 自身、剥离 @_user_1、使用 message_id 去重
@@ -512,7 +512,7 @@ def test_feishu_lark_cli_mode_config_inbound_and_outbound(client, monkeypatch, t
     assert sent[0]["meta"]["account_id"] == "feishu-cli-1"
     text_call = cli_calls[-1]
     assert "api" in text_call["cmd"] and "/open-apis/im/v1/messages" in text_call["cmd"]
-    assert "demo-profile" in text_call["cmd"]
+    assert "--profile=demo-profile" in text_call["cmd"]
     body = json.loads(text_call["input"])
     assert body["receive_id"] == "oc_cli_chat_1" and body["msg_type"] == "text"
 
@@ -547,3 +547,372 @@ def test_feishu_lark_cli_mode_config_inbound_and_outbound(client, monkeypatch, t
     monkeypatch.delenv("HOME", raising=False)
     env = adapter._cli_env()
     assert env.get("HOME")
+
+
+class StubCLI:
+    def __init__(self, directory):
+        self.directory = directory
+        self.state = directory / "profiles.json"
+        self.options = directory / "options.json"
+        self.log = directory / "argv.jsonl"
+        self.log.touch()
+        self.configure()
+        self.profiles([])
+
+    def configure(self, **options):
+        self.options.write_text(json.dumps(options))
+
+    def profiles(self, entries):
+        self.state.write_text(json.dumps(entries))
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def finish(self):
+        (self.directory / "finish").touch()
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    stub = StubCLI(tmp_path)
+    exe = tmp_path / "lark-cli"
+    exe.write_text("#!" + sys.executable + "\n" + r"""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+root = Path(__file__).parent
+args = sys.argv[1:]
+with (root / "argv.jsonl").open("a") as f:
+    f.write(json.dumps(args) + "\n")
+state = root / "profiles.json"
+profiles = json.loads(state.read_text())
+options = json.loads((root / "options.json").read_text())
+command = args[:2]
+
+def fork_child():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    # Only the process group signal reaches the child. Reap it for PID checks.
+    def reap(sig, frame):
+        child.wait()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, reap)
+    (root / "child").write_text(str(child.pid))
+
+def wait_for(name):
+    while not (root / name).exists():
+        time.sleep(0.01)
+
+if command == ["profile", "list"]:
+    print(json.dumps(profiles))
+elif command == ["event", "status"]:
+    if options.get("fail_status"):
+        sys.exit(1)
+    print(json.dumps({"apps": options.get("apps", [])}))
+elif command == ["config", "init"]:
+    if options.get("child"):
+        fork_child()
+    if not options.get("silent"):
+        print("████ ▄▄ ██", file=sys.stderr)
+        print(options.get("url", "https://open.feishu.cn/page/cli?user_code=a%2Bb&x=1"), file=sys.stderr, flush=True)
+    wait_for("finish")
+    if options.get("fail_init"):
+        if options.get("init_stderr"):
+            print(options["init_stderr"], file=sys.stderr, flush=True)
+        sys.exit(2)
+    if options.get("flip"):
+        for p in profiles:
+            p["active"] = False
+    profiles.append({"name": next(a[7:] for a in args if a.startswith("--name=")),
+                     "brand": "feishu", "appId": "cli_created", "active": bool(options.get("flip"))})
+    state.write_text(json.dumps(profiles))
+elif command == ["profile", "use"]:
+    for p in profiles:
+        p["active"] = p["name"] == args[3]
+    state.write_text(json.dumps(profiles))
+elif command == ["profile", "remove"]:
+    if options.get("fail_remove"):
+        print(json.dumps({"ok": False}))
+    else:
+        state.write_text(json.dumps([p for p in profiles if p["name"] != args[3]]))
+elif command == ["event", "consume"]:
+    if options.get("child"):
+        fork_child()
+    if options.get("hold_consume"):
+        wait_for("consume")
+    if options.get("fail_consume"):
+        print("test event stream unavailable", file=sys.stderr)
+        sys.exit(1)
+    print("[event] ready", file=sys.stderr, flush=True)
+    while True:
+        time.sleep(1)
+elif command != ["event", "stop"]:
+    sys.exit(3)
+""")
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    for key in ("HERMES_HOME", "OPENCLAW_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    yield stub
+    assert all(call[:2] != ["config", "remove"] for call in stub.calls())
+
+
+def _create_cli(client, aid, profile=None, *, setup=None, enabled=True, **config):
+    if profile is not None:
+        config.update(connection_mode="lark_cli", cli_profile=profile)
+    return client.post("/api/channels", json={
+        "driver": "feishu", "name": aid, "id": aid, "config": config,
+        "cli_setup": setup, "enabled": enabled,
+    })
+
+
+def _profile(name, app, **extra):
+    return {"name": name, "appId": app, "brand": "feishu", **extra}
+
+
+def _until(predicate):
+    import time
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if result := predicate():
+            return result
+        time.sleep(0.025)
+    pytest.fail("Timed out waiting for " + str(predicate))
+
+
+def _challenge(client, aid="qr"):
+    response = client.post(f"/api/channels/{aid}/login-challenge")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _refresh(client, aid="qr"):
+    return client.post(f"/api/channels/{aid}/login-action", json={"action": "refresh_qr"})
+
+
+def test_profile_discovery_and_reuse(client, cli, monkeypatch):
+    cli.profiles([_profile("飞书bot", "cli_a", appSecret="private"), _profile("alias", "cli_a"),
+                  _profile("external", "cli_b"), _profile("free", "cli_c")])
+    cli.configure(apps=[{"app_id": app, "active_consumers": 1} for app in ("cli_a", "cli_b")])
+    assert _create_cli(client, "unknown", "absent").status_code == 422
+    assert _create_cli(client, "bound", "飞书bot").status_code == 200
+    _until(lambda: any("--profile=飞书bot" in cmd for cmd in cli.calls()))
+    assert _create_cli(client, "duplicate", "飞书bot").status_code == 409
+    assert _create_cli(client, "duplicate", "alias").status_code == 409
+
+    def driver():
+        return next(d["lark_cli"] for d in client.get("/api/channel-drivers").json() if d["id"] == "feishu")
+
+    info = driver()
+    assert info["available"] and info["error"] is None
+    assert "secret" not in json.dumps(info).lower() and "private" not in json.dumps(info)
+    bound, alias, external, free = info["profiles"]
+    assert bound["name"] == "飞书bot" and bound["in_use"] == alias["in_use"] == "account"
+    assert bound["bound_account"] == {"name": "bound", "id": "bound"}
+    assert external["in_use"] == "external" and free["in_use"] is None
+    assert free["bound_account"] is external["bound_account"] is None
+    calls = cli.calls()
+    assert driver() == info and cli.calls() == calls
+    assert _create_cli(client, "other", "free", enabled=False).status_code == 200
+    for profile, code in [("absent", 422), ("飞书bot", 409), ("alias", 409)]:
+        assert client.patch("/api/channels/other", json={"config": {"cli_profile": profile}}).status_code == code
+    assert client.delete("/api/channels/bound").status_code == 200
+    assert not any(c[:2] == ["profile", "remove"] for c in cli.calls())
+    monkeypatch.setenv("PATH", "")
+    assert driver() == {"available": False, "error": "未找到 lark-cli", "profiles": []}
+    assert _create_cli(client, "missing", setup="new").status_code == 409
+
+
+def test_owned_config_and_update_guards(client, cli):
+    cli.profiles([_profile("pca-existing", "cli_old")])
+    assert _create_cli(client, "existing", setup="new").status_code == 409
+    assert _create_cli(client, "manual", "profile", setup="new").status_code == 422
+    assert _create_cli(client, "domain", setup="new", domain="other").status_code == 422
+    created = _create_cli(client, "qr", setup="new", domain=" LARK ").json()
+    assert created["capabilities"]["qr_login"] and created["status"] == "needs_auth"
+    assert created["config"]["cli_profile_owned"] is True
+    assert created["config"]["cli_profile"] == "pca-qr" and created["config"]["domain"] == "lark"
+    for key, value in [("cli_profile_owned", True), ("cli_app_id", "cli_xyz")]:
+        assert _create_cli(client, "spoof", setup="new", **{key: value}).status_code == 422
+        assert client.patch("/api/channels/qr", json={"config": {key: value}}).status_code == 422
+    assert client.patch("/api/channels/qr", json={"config": {"cli_profile": "replacement"}}).status_code == 409
+    assert not any(c[:2] == ["config", "init"] for c in cli.calls())
+
+
+@pytest.mark.parametrize(("explicit", "env_key", "fail_consume"), [
+    (False, None, False), (True, "OPENCLAW_HOME", False), (True, "HERMES_HOME", True),
+])
+def test_qr_login_completion(client, cli, monkeypatch, explicit, env_key, fail_consume):
+    cli.profiles([_profile("-previous", "cli_prev", active=True)])
+    cli.configure(flip=True, hold_consume=True, fail_consume=fail_consume)
+    if env_key:
+        monkeypatch.setenv(env_key, "test")
+    assert _create_cli(client, "qr", setup="new").status_code == 200
+    if explicit:
+        assert client.post("/api/channels/qr/login").status_code == 200
+        _until(lambda: _challenge(client)["stage"] == "qr_ready")
+    challenge = _challenge(client)
+    assert challenge["stage"] == "qr_ready"
+    assert challenge["open_url"] == challenge["qr_payload"] == "https://open.feishu.cn/page/cli?user_code=a%2Bb&x=1"
+    cmd, = [c for c in cli.calls() if c[:2] == ["config", "init"]]
+    assert cmd == ["config", "init", "--new", "--name=pca-qr", "--brand=feishu", "--lang", "zh_cn",
+                   *(["--force-init"] if env_key else [])]
+    cli.finish()
+    _until(lambda: _challenge(client)["stage"] == "syncing")
+    acct = client.get("/api/channels/qr").json()
+    assert not acct["capabilities"]["qr_login"] and acct["config"]["cli_app_id"] == "cli_created"
+    assert "cli_app_id: cli_created" in client.state.channels.path.read_text()
+    assert ["profile", "use", "--", "-previous"] in cli.calls()
+    (cli.directory / "consume").touch()
+    _until(lambda: _challenge(client)["stage"] == ("unavailable" if fail_consume else "connected"))
+    if fail_consume:
+        assert "test event stream unavailable" in _challenge(client)["message"]
+    assert client.delete("/api/channels/qr").status_code == 200
+    assert ["profile", "remove", "--", "pca-qr"] in cli.calls()
+    assert ["event", "stop", "--app-id", "cli_created"] in cli.calls()
+
+
+@pytest.mark.parametrize(("line", "brand", "valid"), [
+    ("https://evil.com/page/cli?user_code=x", "feishu", False),
+    ("https://open.larksuite.com/page/cli?user_code=x", "feishu", False),
+    ("https://open.feishu.cn/page/cli?user_code=x", "lark", False),
+    ("https://open.feishu.cn/page/cli?user_code=%20", "feishu", False),
+    ("\x1b[32mhttps://open.larksuite.com/page/cli?user_code=a%2Bb&x=1\x1b[0m", "lark", True),
+])
+def test_cli_qr_url_validation(line, brand, valid):
+    from plugins.feishu.adapter import _validate_feishu_cli_url
+
+    expected = "https://open.larksuite.com/page/cli?user_code=a%2Bb&x=1" if valid else None
+    assert _validate_feishu_cli_url(line, brand) == expected
+
+
+@pytest.mark.parametrize("silent", [False, True])
+def test_init_deadline_and_refresh(client, cli, monkeypatch, silent):
+    import plugins.feishu.adapter as mod
+
+    cli.configure(silent=silent, fail_init=True)
+    if silent:
+        monkeypatch.setattr(mod, "_INIT_TIMEOUT_SEC", 0.25)
+    else:
+        cli.finish()
+    assert _create_cli(client, "qr", setup="new").status_code == 200
+    _until(lambda: _challenge(client)["stage"] == "qr_expired")
+    assert _challenge(client)["actions"] == ["refresh_qr"]
+    cli.configure()
+    (cli.directory / "finish").unlink(missing_ok=True)
+    monkeypatch.setattr(mod, "_INIT_TIMEOUT_SEC", 60)
+    assert _refresh(client).json()["stage"] == "qr_ready"
+    assert _refresh(client).status_code == 409
+    assert client.post("/api/channels/qr/login-action", json={"action": "invalid"}).status_code == 422
+    assert _create_cli(client, "second", setup="new").status_code == 200
+    assert _challenge(client, "second")["stage"] == "unavailable"
+    assert client.delete("/api/channels/qr").status_code == 200
+    assert _refresh(client, "second").json()["stage"] == "qr_ready"
+
+
+def test_owned_profile_removal_failure_and_replacement(client, cli):
+    assert _create_cli(client, "qr", setup="new").status_code == 200
+    assert _challenge(client)["stage"] == "qr_ready"
+    cli.finish()
+    _until(lambda: _challenge(client)["stage"] == "connected")
+    cli.configure(fail_remove=True)
+    assert client.delete("/api/channels/qr").status_code == 502
+    assert client.get("/api/channels/qr").status_code == 200
+    cli.profiles([_profile("pca-qr", "cli_replacement")])
+    assert client.delete("/api/channels/qr").status_code == 200
+    assert cli.calls().count(["profile", "remove", "--", "pca-qr"]) == 1
+    assert not any(c[:2] == ["event", "stop"] for c in cli.calls())
+    import re
+
+    assert not re.search(r"""config(?:\s+|["']\s*,\s*["'])remove""", (ROOT / "plugins/feishu/adapter.py").read_text())
+
+
+@pytest.mark.parametrize("init", [False, True])
+def test_cli_process_group_teardown(client, cli, init):
+    import os
+
+    if os.name != "posix":
+        pytest.skip("POSIX process-group check")
+    cli.configure(child=True)
+    if init:
+        assert _create_cli(client, "qr", setup="new").status_code == 200
+        assert _challenge(client)["stage"] == "qr_ready"
+    else:
+        cli.profiles([_profile("consume", "cli_consume")])
+        assert _create_cli(client, "qr", "consume").status_code == 200
+    child = cli.directory / "child"
+    _until(lambda: child.exists() and child.read_text())
+    pid = int(child.read_text())
+    os.kill(pid, 0)
+    if init:
+        assert client.delete("/api/channels/qr").status_code == 200
+    else:
+        client.state.channels.live_adapter("qr").stop()
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_cli_npm_binary_resolution(tmp_path):
+    import os
+    from plugins.feishu.adapter import FeishuChannelAdapter
+
+    package = tmp_path / "@larksuite/cli"
+    wrapper = package / "scripts/run.js"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.touch()
+    link = tmp_path / "lark-cli"
+    link.symlink_to(wrapper)
+    find = FeishuChannelAdapter._find_cli_bin
+    assert find(str(link)) == str(wrapper)
+    binary = package / "bin" / ("lark-cli.exe" if os.name == "nt" else "lark-cli")
+    binary.parent.mkdir()
+    binary.touch(mode=0o755)
+    assert find(str(link)) == str(binary)
+    custom = tmp_path / "fake-lark-cli"
+    custom.touch(mode=0o755)
+    assert find(str(custom)) == str(custom)
+
+
+def test_event_status_failure_and_cache_expiry(cli, monkeypatch):
+    import plugins.feishu.adapter as mod
+
+    cli.profiles([_profile("first", "cli_first")])
+    cli.configure(fail_status=True)
+    info = mod._query_lark_cli_profiles()
+    assert info["available"] and info["error"] is None
+    assert [p["name"] for p in info["profiles"]] == ["first"]
+    assert info["external_active_app_ids"] == set()
+    cli.profiles([])
+    assert mod._query_lark_cli_profiles()["profiles"] == info["profiles"]
+    monkeypatch.setattr(mod, "_PROFILE_CACHE_TTL", 0)
+    assert mod._query_lark_cli_profiles()["profiles"] == []
+
+
+def test_init_startup_failure_surfaces_unavailable_and_owned_stays_bound(client, cli):
+    cli.configure(silent=True, fail_init=True, init_stderr="keychain access denied")
+    cli.finish()
+    assert _create_cli(client, "qr", setup="new").status_code == 200
+    _until(lambda: _challenge(client)["stage"] == "unavailable")
+    ch = _challenge(client)
+    assert "keychain access denied" in ch["message"]
+    assert ch["actions"] == ["refresh_qr"]
+
+    # Complete init, then switch owned account to websocket: profile must stay bound in driver_info
+    cli.configure()
+    (cli.directory / "finish").unlink(missing_ok=True)
+    assert _refresh(client).json()["stage"] == "qr_ready"
+    cli.finish()
+    _until(lambda: _challenge(client)["stage"] == "connected")
+    assert client.patch("/api/channels/qr", json={"config": {"connection_mode": "websocket", "app_id": "cli_w", "app_secret": "sec_w"}}).status_code == 200
+    drivers = {d["id"]: d for d in client.get("/api/channel-drivers").json()}
+    owned_entry = next(p for p in drivers["feishu"]["lark_cli"]["profiles"] if p["name"] == "pca-qr")
+    assert owned_entry["in_use"] == "account"
+    assert owned_entry["bound_account"]["id"] == "qr"

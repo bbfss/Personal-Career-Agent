@@ -482,6 +482,7 @@ class McpBody(BaseModel):
 
 
 class ChannelAccountCreateBody(BaseModel):
+    cli_setup: Literal["new"] | None = None
     driver: str
     configured_instance: str | None = None
     managed_instance: bool = False

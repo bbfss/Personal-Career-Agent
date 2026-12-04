@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Trash2, Users, Workflow, type LucideIcon } from "lucide-react";
-import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
+import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
 import { useChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
@@ -1421,6 +1421,21 @@ function advancedSummary(schema: PluginField[], values: Record<string, unknown>)
     .join(" · ");
 }
 
+type FeishuMode = "new" | "reuse" | "manual";
+const feishuDefaultMode = (driver?: ChannelDriver): FeishuMode => (driver?.id === "feishu" && driver.lark_cli?.available ? "new" : "manual");
+const FEISHU_CREDENTIAL_LABELS: Record<string, string> = { app_id: "App ID", app_secret: "App Secret" };
+
+/** 手动接入只保留 WebSocket / Webhook；凭据必填，lark-cli 配置名由快捷接入管理 */
+function feishuManualSchema(schema: PluginField[]): PluginField[] {
+  return schema.filter((f) => f.name !== "cli_profile").map((f) => {
+    if (f.name === "connection_mode") return { ...f, options: (f.options ?? []).filter((o) => o === "websocket" || o === "webhook") };
+    if (FEISHU_CREDENTIAL_LABELS[f.name]) return { ...f, label: FEISHU_CREDENTIAL_LABELS[f.name], required: true };
+    return f;
+  });
+}
+
+const FEISHU_DOMAIN_FIELD: PluginField = { name: "domain", label: "服务区域", type: "string", required: false, options: ["feishu", "lark"] };
+
 function AddChannelModal({
   drivers,
   initialDriver,
@@ -1451,15 +1466,27 @@ function AddChannelModal({
   const [config, setConfig] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [feishuMode, setFeishuMode] = useState<FeishuMode>(() => feishuDefaultMode(drivers.find((d) => d.id === driverId)));
+  const [feishuProfile, setFeishuProfile] = useState("");
+  const [confirmShared, setConfirmShared] = useState(false);
 
   const driver = drivers.find((d) => d.id === driverId);
   const automatic = driver?.id === "wechat-channel" && !manual;
   const managedInstall = automatic && !!driver?.can_install;
   const instances = driver?.configured_instances ?? [];
   const instance = instanceId ? instances.find((item) => item.id === instanceId) : instances.length === 1 ? instances[0] : undefined;
-  const canCreate = !automatic || managedInstall || !!instance;
-  const required = driver?.config_schema.filter((f) => f.required) ?? [];
-  const optional = driver?.config_schema.filter((f) => !f.required) ?? [];
+  const feishu = driver?.id === "feishu";
+  const larkCli = feishu && driver.lark_cli?.available ? driver.lark_cli : undefined;
+  const quickFeishu = !!larkCli && feishuMode !== "manual";
+  const scanFeishu = quickFeishu && feishuMode === "new";
+  const reuseProfile = quickFeishu && feishuMode === "reuse" ? larkCli.profiles.find((p) => p.name === feishuProfile) : undefined;
+  const needsConfirm = reuseProfile?.in_use === "external";
+  const schema = driver ? (feishu ? feishuManualSchema(driver.config_schema) : driver.config_schema) : [];
+  const required = schema.filter((f) => f.required);
+  const optional = schema.filter((f) => !f.required);
+  const instanceReady = !automatic || managedInstall || !!instance;
+  const canCreate = instanceReady && (!quickFeishu || scanFeishu || !!reuseProfile);
+  const alwaysEnabled = managedInstall || scanFeishu;
 
   const pick = (id: string) => {
     if (id === driverId) return;
@@ -1468,23 +1495,39 @@ function AddChannelModal({
     setInstanceId("");
     setConfig({});
     setError("");
+    setFeishuMode(feishuDefaultMode(drivers.find((d) => d.id === id)));
+    setFeishuProfile("");
+    setConfirmShared(false);
+  };
+
+  const chooseFeishu = (mode: FeishuMode, profile = "") => {
+    setFeishuMode(mode);
+    setFeishuProfile(profile);
+    setConfirmShared(false);
+    setError("");
   };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || !driver || !conn?.canOperate || !canCreate) return;
+    if (busy || !driver || !conn?.canOperate || !canCreate || (needsConfirm && !confirmShared)) return;
     const current = guard();
     if (!name.trim()) return setError("请输入账号名称");
     setBusy(true);
     setError("");
+    const body: ChannelAccountCreate = scanFeishu
+      ? { driver: driver.id, name: name.trim(), enabled: true, cli_setup: "new",
+          config: { connection_mode: "lark_cli", ...(config.domain ? { domain: config.domain } : {}) } }
+      : reuseProfile
+        ? { driver: driver.id, name: name.trim(), enabled, config: { connection_mode: "lark_cli", cli_profile: reuseProfile.name } }
+        : {
+          driver: driver.id,
+          name: name.trim(),
+          enabled: managedInstall || enabled,
+          ...(managedInstall ? { managed_instance: true }
+            : automatic ? { configured_instance: instance?.id } : { id: accountId.trim() || undefined, config }),
+        };
     try {
-      const created = await client.createChannel({
-        driver: driver.id,
-        name: name.trim(),
-        enabled: managedInstall || enabled,
-        ...(managedInstall ? { managed_instance: true }
-          : automatic ? { configured_instance: instance?.id } : { id: accountId.trim() || undefined, config }),
-      });
+      const created = await client.createChannel(body);
       await reload();
       if (!mounted.current || !current()) return;
       onCreated(created);
@@ -1527,7 +1570,7 @@ function AddChannelModal({
           </div>
 
           <div key={driverId} className="anim-in flex flex-col gap-5">
-            {canCreate && <FieldShell label="账号名称" required>
+            {instanceReady && <FieldShell label="账号名称" required>
               <input
                 name="name"
                 data-autofocus
@@ -1561,14 +1604,61 @@ function AddChannelModal({
             {driver?.id === "wechat-channel" && !managedInstall && <button type="button" className="text-action self-start" disabled={busy}
               onClick={() => { setManual(!manual); setError(""); }}>{manual ? "使用预配置实例" : "手动配置实例"}</button>}
 
-            {!automatic && required.length > 0 && (
+            {feishu && !larkCli && <p className="text-2xs text-muted">这台设备未安装 lark-cli</p>}
+            {quickFeishu && <>
+              <div role="radiogroup" aria-label="接入方式" className="flex flex-col gap-2">
+                <button type="button" role="radio" aria-checked={feishuMode === "new"} disabled={busy}
+                  className={cx("kind-option min-h-11", feishuMode === "new" && "kind-option-on")} onClick={() => chooseFeishu("new")}>
+                  <QrCode className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                  <span className="min-w-0 flex-1 font-medium">扫码创建</span>
+                  <span className={cx("choice-radio", feishuMode === "new" && "choice-radio-on")} aria-hidden />
+                </button>
+                {larkCli.profiles.map((p) => {
+                  const on = feishuMode === "reuse" && feishuProfile === p.name;
+                  const taken = p.in_use === "account";
+                  const marker = p.in_use === "external" ? "使用中"
+                    : taken ? `已用于「${p.bound_account?.name || p.bound_account?.id || "其他账号"}」` : "";
+                  return (
+                    <button key={p.name} type="button" role="radio" aria-checked={on} disabled={busy || taken}
+                      className={cx("kind-option min-h-11 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-panel", on && "kind-option-on")}
+                      onClick={() => chooseFeishu("reuse", p.name)}>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate font-medium" translate="no">{p.name}</span>
+                        <span className="truncate font-mono text-2xs text-faint" translate="no">{p.app_id}</span>
+                      </span>
+                      {marker && <span className="shrink-0 text-2xs text-muted">{marker}</span>}
+                      <span className={cx("choice-radio", on && "choice-radio-on")} aria-hidden />
+                    </button>
+                  );
+                })}
+              </div>
+              {needsConfirm && <>
+                <div role="alert" className="channel-alert">该应用的消息已由本机其他程序接收，两边会同时收到并回复</div>
+                <label className="check-row">
+                  <input type="checkbox" name="confirm_shared" required checked={confirmShared} onChange={(e) => setConfirmShared(e.target.checked)} />
+                  仍然使用
+                </label>
+              </>}
+              {scanFeishu && <AdvancedFields summary={advancedSummary([FEISHU_DOMAIN_FIELD], config)}>
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <FieldShell label="服务区域">
+                    <Select name="domain" aria-label="服务区域" value={String(config.domain || "feishu")} onChange={(v) => setField("domain", v)}
+                      options={FEISHU_DOMAIN_FIELD.options!.map((o) => ({ value: o, label: optionLabel("domain", o) }))} />
+                  </FieldShell>
+                </div>
+              </AdvancedFields>}
+            </>}
+            {larkCli && <button type="button" className="text-action self-start" disabled={busy}
+              onClick={() => chooseFeishu(feishuMode === "manual" ? "new" : "manual")}>{feishuMode === "manual" ? "返回快捷接入" : "手动配置"}</button>}
+
+            {!automatic && !quickFeishu && required.length > 0 && (
               <fieldset className="channel-fieldset">
                 <legend>凭据</legend>
                 <ChannelSchemaFields schema={required} values={config} onChange={setField} />
               </fieldset>
             )}
 
-            {!automatic && <AdvancedFields summary={advancedSummary(optional, config)}>
+            {!automatic && !quickFeishu && <AdvancedFields summary={advancedSummary(optional, config)}>
               <div className="grid gap-4 sm:grid-cols-2">
                 <FieldShell label="账号 ID">
                   <input
@@ -1588,13 +1678,15 @@ function AddChannelModal({
 
           {error && <p className="text-danger" role="alert">{error}</p>}
           <div className="-mx-4 -mb-4 flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3">
-            {canCreate && !managedInstall && <label className="check-row">
+            {instanceReady && !alwaysEnabled && <label className="check-row">
               <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
               创建后立即启用
             </label>}
             <div className="ml-auto flex gap-2">
               <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button>
-              <button className="btn-primary" disabled={busy || !canCreate}>{busy && <Spinner />}{managedInstall ? "安装并扫码登录" : "添加账号"}</button>
+              <button className="btn-primary" disabled={busy || !canCreate || (needsConfirm && !confirmShared)}>
+                {busy && <Spinner />}{managedInstall ? "安装并扫码登录" : scanFeishu ? "创建并扫码" : "添加账号"}
+              </button>
             </div>
           </div>
         </form>
@@ -1625,11 +1717,28 @@ function ChannelAccountDetail({
   const [remove, setRemove] = useState(false);
   const [error, setError] = useState("");
 
-  const schema = account.config_schema;
+  const feishu = account.channel_type === "feishu";
+  const effectiveMode = String(fields.connection_mode ?? account.config.connection_mode ?? "websocket");
+  const larkCliMode = feishu && effectiveMode === "lark_cli";
+  const ownedProfile = feishu && account.config.cli_profile_owned === true;
+  const pendingOwnedFeishu = ownedProfile && !account.config.cli_app_id;
+  const hidden = !feishu ? []
+    : larkCliMode ? ["app_id", "app_secret", "encrypt_key", "verification_token", "cli_profile", ...(ownedProfile ? ["connection_mode"] : [])]
+    : ["cli_profile", "cli_bin"];
+  const schema = account.config_schema.filter((f) => !hidden.includes(f.name));
   const requiredFields = schema.filter((f) => f.required);
   const optionalFields = schema.filter((f) => !f.required);
+  const savedProfile = String(account.config.cli_profile ?? "");
+  const currentProfile = String(fields.cli_profile ?? savedProfile);
+  const cliProfiles = driver?.lark_cli?.profiles ?? [];
+  const profileOptions = [
+    ...(!currentProfile ? [{ value: "", label: "请选择", muted: true }] : []),
+    ...cliProfiles.map((p) => ({ value: p.name, label: p.in_use === "external" ? `${p.name}（使用中）` : p.name,
+      disabled: p.in_use === "account" && p.bound_account?.id !== account.id })),
+    ...(currentProfile && !cliProfiles.some((p) => p.name === currentProfile) ? [{ value: currentProfile, label: `${currentProfile}（未找到）` }] : []),
+  ];
   const dirty = name.trim() !== account.name || Object.keys(fields).length > 0;
-  const hasModeField = schema.some((f) => f.name === "connection_mode");
+  const hasModeField = account.config_schema.some((f) => f.name === "connection_mode");
   const mode = String(account.config.connection_mode ?? "");
   const webhookUrl = account.webhook_path && (!hasModeField || mode === "webhook")
     ? `${client.base() || location.origin}${account.webhook_path}`
@@ -1732,7 +1841,7 @@ function ChannelAccountDetail({
                     扫码登录
                   </button>
                 )}
-                {!account.managed_instance && (account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
+                {!account.managed_instance && !ownedProfile && (account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
                   <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("logout")}>
                     <LogOut className="h-3.5 w-3.5" />
                     退出登录
@@ -1770,10 +1879,16 @@ function ChannelAccountDetail({
                   <input className="input" name="name" required value={name} onChange={(e) => setName(e.target.value)} />
                 </FieldShell>
               </fieldset>
-              {requiredFields.length > 0 && (
+              {(requiredFields.length > 0 || larkCliMode) && (
                 <fieldset className="channel-fieldset">
                   <legend>凭据</legend>
-                  <ChannelSchemaFields schema={requiredFields} savedConfig={account.config} values={fields} onChange={setField} />
+                  {larkCliMode && <FieldShell label="lark-cli Profile" required={!ownedProfile}>
+                    {ownedProfile ? <span className="font-mono text-sm" translate="no">{savedProfile}</span> : (
+                      <Select name="cli_profile" aria-label="lark-cli Profile" required value={currentProfile}
+                        onChange={(v) => setField("cli_profile", v)} options={profileOptions} />
+                    )}
+                  </FieldShell>}
+                  {requiredFields.length > 0 && <ChannelSchemaFields schema={requiredFields} savedConfig={account.config} values={fields} onChange={setField} />}
                 </fieldset>
               )}
               {optionalFields.length > 0 && (
@@ -1802,7 +1917,8 @@ function ChannelAccountDetail({
       </div>
 
       {showLogin && conn?.canOperate && <ChannelLoginModal key={conn.generation} account={account} conn={conn} close={() => onLoginChange(false)} reload={reload}
-        cancelInstall={account.managed_instance ? () => { onLoginChange(false); setRemove(true); } : undefined} />}
+        cancelInstall={account.managed_instance || pendingOwnedFeishu ? () => { onLoginChange(false); setRemove(true); } : undefined}
+        cancelLabel={pendingOwnedFeishu ? "取消配置" : "取消安装"} />}
       {remove && !readOnly && <DeleteChannelModal account={account} onClose={() => setRemove(false)} onDeleted={async () => {
         go("channels", undefined, device);
         await reload();
@@ -1832,7 +1948,9 @@ function DeleteChannelModal({ account, onClose, onDeleted }: { account: ChannelA
   };
   return <Modal open title={`删除「${account.name}」？`} onClose={() => !busy && onClose()}>
     <p className="text-muted">{account.managed_instance ? "删除后将卸载该账号的微信实例并清理登录数据，历史会话会保留。"
-        : "删除后将断开连接并清理该账号的登录状态，历史会话会保留。"}</p>
+        : account.channel_type === "feishu" && account.config.cli_profile_owned === true
+          ? `删除后将断开连接，并移除本机 lark-cli 配置「${String(account.config.cli_profile || "")}」。飞书开放平台上的应用不会删除，历史会话会保留。`
+          : "删除后将断开连接并清理该账号的登录状态，历史会话会保留。"}</p>
     <div className="mt-4 flex justify-end gap-2">
       <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
       <button type="button" className="btn-danger" disabled={busy || !conn?.canOperate} onClick={() => void remove()}>
@@ -1859,20 +1977,25 @@ function loginStage(account: ChannelAccount, challenge?: ChannelLoginChallenge):
   if (account.status === "connected") return "connected";
   if (challenge?.stage) return challenge.stage;
   if (challenge?.qr_payload) return "qr_ready";
-  if (account.status === "connecting" && account.channel_type === "wechat") return "starting";
+  if (account.status === "connecting" && account.capabilities.qr_login) return "starting";
+  if (account.channel_type === "feishu" && account.capabilities.qr_login && account.status === "needs_auth") return "starting";
   return undefined;
 }
 
-function ChannelLoginModal({ account, conn, close, reload, cancelInstall }: {
-  account: ChannelAccount; conn: DeviceConn; close: () => void; reload?: () => Promise<void>; cancelInstall?: () => void;
+function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancelLabel = "取消安装" }: {
+  account: ChannelAccount; conn: DeviceConn; close: () => void; reload?: () => Promise<void>; cancelInstall?: () => void; cancelLabel?: string;
 }) {
   const [challenge, setChallenge] = useState<ChannelLoginChallenge>();
   const [pollError, setPollError] = useState("");
   const [busyAction, setBusyAction] = useState<ChannelLoginAction | null>(null);
   const [actionError, setActionError] = useState("");
   const wechat = account.channel_type === "wechat";
+  const feishu = account.channel_type === "feishu";
   const stage = loginStage(account, challenge);
-  const polling = wechat && account.enabled && account.status !== "connected" && challenge?.stage !== "connected";
+  const polling = (account.capabilities.qr_login || (feishu && stage === "syncing")) && account.enabled && account.status !== "connected" && challenge?.stage !== "connected";
+  // 二维码与浏览器链接都只接受后端给出、且互相一致的飞书 / Lark 开放平台配置链接
+  const validFeishuUrl = feishu && typeof challenge?.open_url === "string" && challenge.open_url === challenge?.qr_payload
+    && /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/page\/cli\?/.test(challenge.open_url) ? challenge.open_url : "";
   const desktopUrl = typeof account.config.novnc_url === "string" && /^https?:\/\//i.test(account.config.novnc_url)
     ? account.config.novnc_url : "";
 
@@ -1958,6 +2081,7 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall }: {
   const nickname = challenge?.nickname;
 
   const title = !account.enabled ? "扫码登录"
+    : feishu ? (stage === "starting" ? "准备飞书配置" : stage === "syncing" ? "正在连接" : stage === "connected" ? "已连接" : "扫码创建飞书应用")
     : stage === "starting" ? "安装微信"
     : stage === "quick_login" ? (nickname ? `登录「${nickname}」` : "重新登录微信")
     : stage === "risk_notice" ? "登录被微信拒绝"
@@ -1971,8 +2095,31 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall }: {
   if (!account.enabled) {
     body = <p role="status" className="text-muted">账号已停用</p>;
   } else if (stage === "connected") {
-    body = <p role="status">{wechat ? "微信已连接" : "已登录"}</p>;
+    body = <p role="status">{wechat ? "微信已连接" : feishu ? "飞书已连接" : "已登录"}</p>;
     actions = <button type="button" className="btn-primary" onClick={close}>完成</button>;
+  } else if (feishu) {
+    if (stage === "qr_ready" && validFeishuUrl) {
+      body = <>
+        <p>用飞书扫码，按提示完成创建</p>
+        <div className="self-center rounded-lg bg-white p-3"><QRCode value={validFeishuUrl} size={220} label="飞书创建应用二维码" /></div>
+        <a className="btn-outline" href={validFeishuUrl} target="_blank" rel="noopener noreferrer">在浏览器中打开</a>
+      </>;
+    } else if (stage === "qr_ready") {
+      body = <p role="status" className="text-muted">配置链接无效，请刷新重试</p>;
+      actions = canAction("refresh_qr") ? actionButton("刷新二维码", "refresh_qr") : null;
+    } else if (stage === "syncing") {
+      body = waiting(challenge?.message || "应用已创建，正在连接飞书…");
+    } else if (stage === "qr_expired") {
+      body = <p role="status" className="text-muted">二维码已失效</p>;
+      actions = canAction("refresh_qr") ? actionButton("刷新二维码", "refresh_qr") : null;
+    } else if (stage === "unavailable") {
+      body = <p role="status" className="text-muted">{challenge?.message || "暂时无法发起扫码配置"}</p>;
+      actions = challenge?.actions?.includes("refresh_qr") ? actionButton("重试", "refresh_qr") : null;
+    } else if (stage === "starting" || !stage) {
+      body = waiting(challenge?.message || "正在向飞书申请扫码配置链接…");
+    } else {
+      body = <p role="status" className="text-muted">{challenge?.message || "暂时无法发起扫码配置"}</p>;
+    }
   } else if (!wechat && account.status === "connecting") {
     body = waiting("正在连接渠道…");
   } else if (stage === "starting") {
@@ -2028,7 +2175,7 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall }: {
       {showDesktop && <a className="btn-outline" href={desktopUrl} target="_blank" rel="noopener noreferrer">打开微信登录窗口</a>}
       {error && <p role="alert" className="text-danger">{error}</p>}
       {(showCancel || actions) && <div className="flex w-full flex-wrap items-center gap-2">
-        {showCancel && <button type="button" className="btn-ghost text-danger" onClick={cancelInstall}>取消安装</button>}
+        {showCancel && <button type="button" className="btn-ghost text-danger" onClick={cancelInstall}>{cancelLabel}</button>}
         {actions && <div className="ml-auto flex flex-wrap gap-2">{actions}</div>}
       </div>}
     </div>

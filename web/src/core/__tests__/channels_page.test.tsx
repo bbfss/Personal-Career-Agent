@@ -32,12 +32,13 @@ const reload = vi.fn();
 let accounts: ChannelAccount[];
 let configuredInstances = driver.configured_instances;
 let canInstall = false;
+let extraDrivers: Record<string, unknown>[] = [];
 vi.mock("../index", async (importOriginal) => ({
   ...await importOriginal<typeof import("../index")>(),
   useDeviceKey: () => conn.key, useDeviceConn: () => conn, useClient: () => client,
   useConnections: () => [conn], useDeviceAgents: () => ({}), useConn: () => conn,
 }));
-vi.mock("../../management", () => ({ useChannels: () => ({ accounts, drivers: [{ ...driver, configured_instances: configuredInstances, can_install: canInstall }], reload }) }));
+vi.mock("../../management", () => ({ useChannels: () => ({ accounts, drivers: [{ ...driver, configured_instances: configuredInstances, can_install: canInstall }, ...extraDrivers], reload }) }));
 
 let root: Root;
 let main: HTMLElement;
@@ -55,6 +56,7 @@ beforeEach(() => {
   accounts = [connected, disabled, disconnected];
   configuredInstances = driver.configured_instances;
   canInstall = false;
+  extraDrivers = [];
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -281,4 +283,297 @@ it("shows the desktop login window link only when novnc_url is configured", asyn
   await openLogin(preconfigured);
   const link = dialog().querySelector<HTMLAnchorElement>('a[href="https://novnc.example.com/vnc.html"]');
   expect(link?.textContent).toBe("打开微信登录窗口");
+});
+
+describe("feishu lark-cli", () => {
+  const OPEN_URL = "https://open.feishu.cn/page/cli?user_code=MOCK-1234";
+  const feishuSchema = [
+    { name: "connection_mode", label: "接入方式", type: "string", required: false, options: ["websocket", "webhook", "lark_cli"] },
+    { name: "app_id", label: "App ID（WebSocket / Webhook 模式必填）", type: "string", required: false },
+    { name: "app_secret", label: "App Secret（WebSocket / Webhook 模式必填）", type: "password", secret: true, required: false },
+    { name: "cli_profile", label: "lark-cli Profile", type: "string", required: false },
+    { name: "cli_bin", label: "lark-cli 路径（留空默认 PATH 中的 lark-cli）", type: "string", required: false },
+    { name: "domain", label: "服务区域", type: "string", required: false, options: ["feishu", "lark"] },
+  ];
+  const profiles = [
+    { name: "飞书bot", app_id: "cli_mock_external", brand: "feishu", active: true, in_use: "external", bound_account: null },
+    { name: "pca-feishu-bot", app_id: "cli_mock_pca", brand: "feishu", active: false, in_use: null, bound_account: null },
+    { name: "pca-old", app_id: "cli_mock_old", brand: "feishu", active: false, in_use: "account", bound_account: { id: "fs-old", name: "售前" } },
+  ];
+  const feishuDriver = (available = true) => ({
+    id: "feishu", channel_type: "feishu", name: "飞书", icon: "", implemented: true, account_count: 0,
+    config_schema: feishuSchema, capabilities: { qr_login: false, webhook: true, long_connection: true },
+    lark_cli: { available, profiles: available ? profiles : [], error: null },
+  });
+  const feishuAccount = (id: string, name: string, config: Record<string, unknown>, status: ChannelAccount["status"] = "needs_auth"): ChannelAccount => ({
+    id, name, driver: "feishu", driver_name: "飞书", channel_type: "feishu", icon: "", enabled: true, builtin: false, status,
+    config_schema: feishuSchema as ChannelAccount["config_schema"], config, auth: "api_key",
+    capabilities: { qr_login: config.cli_profile_owned === true && !config.cli_app_id } as ChannelAccount["capabilities"],
+    webhook_path: null, error: null, login_state: { status, updated_at: 0 },
+  });
+  const owned = feishuAccount("fs-new", "飞书客服", { connection_mode: "lark_cli", cli_profile: "pca-fs-new", cli_profile_owned: true, domain: "feishu" });
+
+  const openAdd = async () => {
+    await render();
+    const add = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "添加账号：飞书")!;
+    await click(add);
+    return document.querySelector<HTMLFormElement>('[role="dialog"] form')!;
+  };
+  const typeName = (form: HTMLFormElement, value: string) => act(async () => {
+    const name = form.querySelector<HTMLInputElement>('input[name="name"]')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, value);
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const submitForm = (form: HTMLFormElement) => act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+  const radios = (form: HTMLFormElement) => [...form.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="接入方式"] [role="radio"]')];
+  const radio = (form: HTMLFormElement, text: string) => radios(form).find((r) => r.textContent?.includes(text))!;
+  const button = (root: ParentNode, label: string) => [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label);
+  const primary = (form: HTMLFormElement) => form.querySelector<HTMLButtonElement>(".btn-primary")!;
+  // jsdom 无布局，Floating UI 的 hide() 会在定位 Promise 结算后收起菜单；同步打开并读取/点击选项
+  const openOptions = (trigger: HTMLButtonElement) => {
+    act(() => { trigger.click(); });
+    return [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+  };
+
+  beforeEach(() => { extraDrivers = [feishuDriver()]; });
+
+  it("defaults to scan-create and lists local profiles with their usage", async () => {
+    const form = await openAdd();
+    expect(form.querySelector('input[name="name"]')?.hasAttribute("required")).toBe(true);
+    expect(radios(form).map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "false", "false", "false"]);
+    expect(radio(form, "扫码创建")).toBeDefined();
+    const external = radio(form, "飞书bot");
+    expect(external.textContent).toContain("cli_mock_external");
+    expect(external.textContent).toContain("使用中");
+    expect(external.disabled).toBe(false);
+    const bound = radio(form, "pca-old");
+    expect(bound.disabled).toBe(true);
+    expect(bound.textContent).toContain("已用于「售前」");
+    expect(form.querySelector('[translate="no"]')).not.toBeNull();
+    expect(form.textContent).not.toContain("创建后立即启用");
+    expect(primary(form).textContent).toBe("创建并扫码");
+    expect(form.querySelector('input[name="app_id"]')).toBeNull();
+    expect(form.querySelector("select")).toBeNull();
+  });
+
+  it("requires confirmation before reusing a profile another local program consumes", async () => {
+    client.createChannel.mockResolvedValue(feishuAccount("fs-r", "复用", { connection_mode: "lark_cli", cli_profile: "飞书bot" }, "connected"));
+    const form = await openAdd();
+    await typeName(form, "复用");
+    await click(radio(form, "飞书bot"));
+    expect(radio(form, "飞书bot").getAttribute("aria-checked")).toBe("true");
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe("该应用的消息已由本机其他程序接收，两边会同时收到并回复");
+    expect(primary(form).disabled).toBe(true);
+    expect(primary(form).textContent).toBe("添加账号");
+    await submitForm(form);
+    expect(client.createChannel).not.toHaveBeenCalled();
+    const confirm = [...form.querySelectorAll<HTMLLabelElement>(".check-row")].find((l) => l.textContent === "仍然使用")!;
+    await click(confirm.querySelector<HTMLInputElement>("input") as unknown as HTMLButtonElement);
+    expect(primary(form).disabled).toBe(false);
+    await submitForm(form);
+    expect(client.createChannel).toHaveBeenCalledWith({ driver: "feishu", name: "复用", enabled: true, config: { connection_mode: "lark_cli", cli_profile: "飞书bot" } });
+  });
+
+  it("resets the shared-use confirmation when switching profiles", async () => {
+    const form = await openAdd();
+    await click(radio(form, "飞书bot"));
+    const confirmBox = () => form.querySelector<HTMLInputElement>('input[name="confirm_shared"]');
+    await click(confirmBox() as unknown as HTMLButtonElement);
+    expect(confirmBox()?.checked).toBe(true);
+    await click(radio(form, "pca-feishu-bot"));
+    expect(form.querySelector('[role="alert"]')).toBeNull();
+    await click(radio(form, "飞书bot"));
+    expect(confirmBox()?.checked).toBe(false);
+  });
+
+  it("submits scan-create with cli_setup and an optional Lark domain", async () => {
+    client.createChannel.mockResolvedValue(owned);
+    let form = await openAdd();
+    await typeName(form, "飞书客服");
+    await submitForm(form);
+    expect(client.createChannel).toHaveBeenLastCalledWith({ driver: "feishu", name: "飞书客服", enabled: true, cli_setup: "new", config: { connection_mode: "lark_cli" } });
+
+    await act(async () => root.unmount());
+    root = createRoot(main);
+    form = await openAdd();
+    await typeName(form, "Lark 客服");
+    const advanced = form.querySelector<HTMLElement>("details.channel-advanced")!;
+    expect(advanced.querySelectorAll('[role="combobox"]').length).toBe(1);
+    const lark = openOptions(advanced.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="服务区域"]')!)
+      .find((o) => o.textContent?.includes("Lark（国际版）"))!;
+    act(() => { lark.click(); });
+    await submitForm(form);
+    expect(client.createChannel).toHaveBeenLastCalledWith({ driver: "feishu", name: "Lark 客服", enabled: true, cli_setup: "new", config: { connection_mode: "lark_cli", domain: "lark" } });
+  });
+
+  it("switches to manual setup with required credentials and no cli_profile", async () => {
+    client.createChannel.mockResolvedValue(feishuAccount("fs-m", "手动", { app_id: "cli_x" }, "connected"));
+    const form = await openAdd();
+    await click(button(form, "手动配置")!);
+    expect(form.querySelector('[role="radiogroup"][aria-label="接入方式"]')).toBeNull();
+    expect(form.querySelector('input[name="app_id"]')?.hasAttribute("required")).toBe(true);
+    expect(form.querySelector('input[name="app_secret"]')?.hasAttribute("required")).toBe(true);
+    expect(form.querySelector('input[name="cli_profile"]')).toBeNull();
+    expect(form.querySelector('[name="cli_profile"]')).toBeNull();
+    expect(form.textContent).toContain("创建后立即启用");
+    const modes = openOptions(form.querySelector<HTMLButtonElement>('details [role="combobox"]')!).map((o) => o.textContent);
+    act(() => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+    expect(modes.some((m) => m?.includes("lark-cli"))).toBe(false);
+    expect(modes.some((m) => m?.includes("Webhook"))).toBe(true);
+    await click(button(form, "返回快捷接入")!);
+    expect(radio(form, "扫码创建").getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("opens directly in manual mode when lark-cli is unavailable", async () => {
+    extraDrivers = [feishuDriver(false)];
+    const form = await openAdd();
+    expect(form.textContent).toContain("这台设备未安装 lark-cli");
+    expect(form.querySelector('[role="radiogroup"][aria-label="接入方式"]')).toBeNull();
+    expect(button(form, "返回快捷接入")).toBeUndefined();
+    expect(button(form, "手动配置")).toBeUndefined();
+    expect(form.querySelector('input[name="app_id"]')?.hasAttribute("required")).toBe(true);
+  });
+
+  it("auto-opens the Feishu QR after scan-create with a byte-identical browser link", async () => {
+    client.createChannel.mockImplementation(async () => {
+      accounts = [...accounts, owned];
+      return owned;
+    });
+    client.channelLoginChallenge.mockResolvedValue({ stage: "qr_ready", qr_payload: OPEN_URL, open_url: OPEN_URL, actions: ["refresh_qr"] });
+    const form = await openAdd();
+    await typeName(form, owned.name);
+    await submitForm(form);
+    expect(location.hash).toBe("#/d/peer/channels/fs-new");
+    await render(owned.id);
+    expect(client.channelLoginChallenge).toHaveBeenCalledWith("fs-new");
+    const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(modal.textContent).toContain("扫码创建飞书应用");
+    expect(modal.querySelector('[aria-label="飞书创建应用二维码"]')).not.toBeNull();
+    const link = [...modal.querySelectorAll<HTMLAnchorElement>("a")].find((a) => a.textContent === "在浏览器中打开")!;
+    expect(link.getAttribute("href")).toBe(OPEN_URL);
+    expect(link.rel).toBe("noopener noreferrer");
+    expect(button(modal, "取消配置")).toBeDefined();
+    expect(button(modal, "取消安装")).toBeUndefined();
+  });
+
+  it.each([
+    ["mismatched qr_payload", { qr_payload: "https://open.feishu.cn/page/cli?user_code=OTHER", open_url: OPEN_URL }],
+    ["non-Feishu host", { qr_payload: "https://evil.example.com/page/cli?x=1", open_url: "https://evil.example.com/page/cli?x=1" }],
+    ["http scheme", { qr_payload: "http://open.feishu.cn/page/cli?x=1", open_url: "http://open.feishu.cn/page/cli?x=1" }],
+    ["missing open_url", { qr_payload: OPEN_URL }],
+  ])("renders no QR and no link for %s", async (_label, payload) => {
+    client.channelLoginChallenge.mockResolvedValue({ stage: "qr_ready", ...payload });
+    accounts = [...accounts, owned];
+    await render(owned.id);
+    await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+    const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(modal.querySelector('[aria-label="飞书创建应用二维码"]')).toBeNull();
+    expect(modal.querySelector("svg[aria-label], canvas, img")).toBeNull();
+    expect(modal.querySelector("a")).toBeNull();
+    expect(modal.querySelector('[role="status"]')?.textContent).toBe("配置链接无效，请刷新重试");
+  });
+
+  it("refreshes an expired Feishu QR", async () => {
+    client.channelLoginChallenge.mockResolvedValue({ stage: "qr_expired", actions: ["refresh_qr"], message: "二维码已失效，请刷新重新扫码" });
+    client.channelLoginAction.mockResolvedValue({ stage: "qr_ready", qr_payload: OPEN_URL, open_url: OPEN_URL });
+    accounts = [...accounts, owned];
+    await render(owned.id);
+    await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+    const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(modal.querySelector('[role="status"]')?.textContent).toBe("二维码已失效");
+    await click(button(modal, "刷新二维码")!);
+    expect(client.channelLoginAction).toHaveBeenCalledWith("fs-new", "refresh_qr");
+    expect(modal.querySelector('[aria-label="飞书创建应用二维码"]')).not.toBeNull();
+  });
+
+  it("shows unavailable message with a retry action", async () => {
+    client.channelLoginChallenge.mockResolvedValue({ stage: "unavailable", message: "飞书应用创建未写入本地配置，请重试", actions: ["refresh_qr"] });
+    accounts = [...accounts, owned];
+    await render(owned.id);
+    await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+    const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(modal.querySelector('[role="status"]')?.textContent).toBe("飞书应用创建未写入本地配置，请重试");
+    await click(button(modal, "重试")!);
+    expect(client.channelLoginAction).toHaveBeenCalledWith("fs-new", "refresh_qr");
+  });
+
+  it("explains which lark-cli profile is removed when deleting an owned account", async () => {
+    accounts = [...accounts, owned];
+    await render();
+    await click(main.querySelector<HTMLButtonElement>('[aria-label="删除 飞书客服"]')!);
+    const text = document.querySelector('[role="dialog"]')!.textContent!;
+    expect(text).toContain("移除本机 lark-cli 配置「pca-fs-new」");
+    expect(text).toContain("飞书开放平台上的应用不会删除");
+  });
+
+  it("keeps the default delete copy for a reused profile", async () => {
+    accounts = [...accounts, feishuAccount("fs-r", "复用", { connection_mode: "lark_cli", cli_profile: "飞书bot" }, "connected")];
+    await render();
+    await click(main.querySelector<HTMLButtonElement>('[aria-label="删除 复用"]')!);
+    const text = document.querySelector('[role="dialog"]')!.textContent!;
+    expect(text).toContain("删除后将断开连接并清理该账号的登录状态，历史会话会保留。");
+    expect(text).not.toContain("lark-cli");
+  });
+
+  it("shows owned profiles read-only and reused profiles as a select in the detail page", async () => {
+    accounts = [...accounts, { ...owned, config: { ...owned.config, cli_app_id: "cli_done" }, status: "connected" },
+      feishuAccount("fs-r", "复用", { connection_mode: "lark_cli", cli_profile: "gone-profile" }, "connected")];
+    await render("fs-new");
+    let form = main.querySelector<HTMLFormElement>("form")!;
+    expect(form.querySelector('[translate="no"].font-mono')?.textContent).toBe("pca-fs-new");
+    expect(form.querySelector('input[name="app_id"]')).toBeNull();
+    expect(form.querySelector('[role="combobox"][aria-label="lark-cli Profile"]')).toBeNull();
+    await render("fs-r");
+    form = main.querySelector<HTMLFormElement>("form")!;
+    expect(form.querySelector('input[name="app_secret"]')).toBeNull();
+    const trigger = form.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="lark-cli Profile"]')!;
+    expect(trigger.textContent).toContain("gone-profile（未找到）");
+    const options = openOptions(trigger).map((o) => o.textContent);
+    expect(options).toContain("飞书bot（使用中）");
+  });
+
+  it("hides lark-cli fields for websocket accounts", async () => {
+    accounts = [...accounts, feishuAccount("fs-ws", "长连接", { connection_mode: "websocket", app_id: "cli_ws", app_secret: "***" }, "connected")];
+    await render("fs-ws");
+    const form = main.querySelector<HTMLFormElement>("form")!;
+    expect(form.querySelector('[name="cli_profile"]')).toBeNull();
+    expect(form.querySelector('[name="cli_bin"]')).toBeNull();
+    expect(form.querySelector('input[name="app_id"]')).not.toBeNull();
+  });
+
+  it("hides webhook URL and logout button on a pending owned lark-cli account", async () => {
+    const pending = { ...owned, status: "qr_pending" as const, webhook_path: "/api/channels/fs-new/webhook" };
+    accounts = [...accounts, pending];
+    await render(pending.id);
+    expect(main.textContent).not.toContain("回调地址");
+    expect(main.textContent).not.toContain("/api/channels/fs-new/webhook");
+    expect(button(main, "退出登录")).toBeUndefined();
+  });
+
+  it("keeps polling through syncing to connected after qr_login flips to false", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const syncingAccount: ChannelAccount = {
+        ...owned,
+        status: "connecting",
+        config: { ...owned.config, cli_app_id: "cli_done" },
+        capabilities: { ...owned.capabilities, qr_login: false },
+      };
+      client.channelLoginChallenge
+        .mockResolvedValueOnce({ stage: "syncing", status: "connecting", message: "应用已创建，正在连接飞书…" })
+        .mockResolvedValueOnce({ stage: "connected", status: "connected" });
+      accounts = [...accounts, owned];
+      await render(owned.id);
+      await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain("应用已创建，正在连接飞书…");
+      // Simulate reload() updating the account after cli_app_id is persisted (qr_login -> false)
+      accounts = accounts.map((a) => (a.id === owned.id ? syncingAccount : a));
+      await render(owned.id);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      expect(client.channelLoginChallenge).toHaveBeenCalledTimes(2);
+      expect(document.querySelector('[role="dialog"] [role="status"]')?.textContent).toBe("飞书已连接");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

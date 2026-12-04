@@ -329,11 +329,21 @@ const mockChannelDrivers: ChannelDriver[] = [
     id: "feishu", channel_type: "feishu", name: "飞书", icon: "", version: "1.0",
     description: "飞书消息渠道（支持多应用账号独立登录）。", auth: "api_key",
     config_schema: [
-      { name: "app_id", label: "App ID", type: "string", required: true },
-      { name: "app_secret", label: "App Secret", type: "password", secret: true, required: true },
+      { name: "connection_mode", label: "接入方式", type: "string", required: false, options: ["websocket", "webhook", "lark_cli"] },
+      { name: "app_id", label: "App ID（WebSocket / Webhook 模式必填）", type: "string", required: false },
+      { name: "app_secret", label: "App Secret（WebSocket / Webhook 模式必填）", type: "password", secret: true, required: false },
+      { name: "cli_profile", label: "lark-cli Profile", type: "string", required: false },
+      { name: "cli_bin", label: "lark-cli 路径（留空默认 PATH 中的 lark-cli）", type: "string", required: false },
+      { name: "domain", label: "服务区域", type: "string", required: false, options: ["feishu", "lark"] },
+      { name: "encrypt_key", label: "Encrypt Key（Webhook 加密密钥）", type: "password", secret: true, required: false },
+      { name: "verification_token", label: "Verification Token（Webhook 校验令牌）", type: "password", secret: true, required: false },
     ],
     capabilities: { text: true, file: true, image: true, location: true, webhook: true, long_connection: true, qr_login: false, group_chat: true },
     implemented: true, builtin: false, account_count: 0,
+    lark_cli: { available: true, error: null, profiles: [
+      { name: "飞书bot", app_id: "cli_mock_external", brand: "feishu", active: true, in_use: "external", bound_account: null },
+      { name: "pca-feishu-bot", app_id: "cli_mock_pca", brand: "feishu", active: false, in_use: null, bound_account: null },
+    ] },
   },
   {
     id: "dingtalk", channel_type: "dingtalk", name: "钉钉", icon: "", version: "1.0",
@@ -364,6 +374,25 @@ const mockChannelAccounts: ChannelAccount[] = [
 ];
 
 const mockIdentities: ChannelIdentity[] = [];
+
+/** 飞书扫码创建：按账号计数轮询次数，第 3 次后视为创建完成 */
+const mockFeishuPolls = new Map<string, number>();
+const mockFeishuQr = (acc: ChannelAccount) => {
+  const url = "https://open.feishu.cn/page/cli?user_code=MOCK-1234";
+  return { stage: "qr_ready", status: acc.status, qr_payload: url, open_url: url };
+};
+const mockChannelMissing = (acc: ChannelAccount) => {
+  if (acc.driver !== "feishu") return acc.config_schema.some((f) => f.required && !acc.config[f.name]);
+  if (acc.config.connection_mode === "lark_cli") return !acc.config.cli_profile || (acc.config.cli_profile_owned === true && !acc.config.cli_app_id);
+  return !acc.config.app_id || !acc.config.app_secret;
+};
+const mockLarkCli = (drv: ChannelDriver) => drv.lark_cli && {
+  ...drv.lark_cli,
+  profiles: drv.lark_cli.profiles.map((p) => {
+    const bound = mockChannelAccounts.find((a) => a.driver === "feishu" && a.config.connection_mode === "lark_cli" && a.config.cli_profile === p.name);
+    return bound ? { ...p, in_use: "account" as const, bound_account: { id: bound.id, name: bound.name } } : p;
+  }),
+};
 
 const files = [
   { path: "docs/岗位介绍.pdf", name: "岗位介绍.pdf", size: 238_112 },
@@ -1578,6 +1607,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       ...d,
       account_count: mockChannelAccounts.filter((a) => a.driver === d.id).length,
       ...(d.id === "wechat-channel" && { configured_instances: mockChannelAccounts.some((a) => a.id === mockWechatInstance.id) ? [] : [mockWechatInstance] }),
+      ...(d.lark_cli && { lark_cli: mockLarkCli(d) }),
     }));
   }
   if (p === "/api/channels") {
@@ -1597,16 +1627,26 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
         const val = preset && f.name === "base_url" ? "http://127.0.0.1:8899" : body.config?.[f.name];
         if (val !== undefined && val !== "") cfg[f.name] = f.secret ? "***" : val;
       }
+      const scan = body.cli_setup === "new";
+      if (scan) {
+        if (drv.id !== "feishu") throw new ApiError(422, `不支持的 cli_setup：${body.cli_setup}`);
+        Object.assign(cfg, { connection_mode: "lark_cli", cli_profile: `pca-${id}`, cli_profile_owned: true, domain: cfg.domain || "feishu" });
+      }
+      if (drv.id === "feishu" && cfg.connection_mode === "lark_cli" && !scan) {
+        const other = mockChannelAccounts.find((a) => a.driver === "feishu" && a.config.cli_profile === cfg.cli_profile);
+        if (other) throw new ApiError(409, `该飞书配置已被「${other.name}」使用`);
+      }
       const enabled = body.enabled !== false;
-      const missing = drv.config_schema.some((f) => f.required && !cfg[f.name]);
-      const status = !enabled ? "disabled" : missing ? "needs_auth" : "connected";
       const acc: ChannelAccount = {
         id, driver: drv.id, driver_name: drv.name, channel_type: drv.channel_type, icon: drv.icon,
         name, enabled, builtin: false,
-        status, login_state: { status, updated_at: now() }, error: null,
+        status: "disabled", login_state: { status: "disabled", updated_at: now() }, error: null,
         auth: drv.auth, config_schema: drv.config_schema, config: cfg,
-        capabilities: drv.capabilities, webhook_path: drv.capabilities.webhook ? `/api/channels/${id}/webhook` : null,
+        capabilities: scan ? { ...drv.capabilities, qr_login: true } : drv.capabilities,
+        webhook_path: drv.capabilities.webhook ? `/api/channels/${id}/webhook` : null,
       };
+      acc.status = !enabled ? "disabled" : mockChannelMissing(acc) ? "needs_auth" : "connected";
+      acc.login_state = { status: acc.status, updated_at: now() };
       mockChannelAccounts.push(acc);
       emit({ type: "channel", account_id: id });
       return structuredClone(acc);
@@ -1621,6 +1661,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     if (method === "DELETE" && !action) {
       if (acc.builtin) throw new ApiError(409, "内置渠道不能删除");
       mockChannelAccounts.splice(idx, 1);
+      mockFeishuPolls.delete(id);
       emit({ type: "channel", account_id: id, deleted: true });
       return { ok: true };
     }
@@ -1636,11 +1677,28 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
         }
       }
       if (body.enabled !== undefined && !acc.builtin) acc.enabled = Boolean(body.enabled);
-      const missing = acc.config_schema.some((f) => f.required && !acc.config[f.name]);
-      acc.status = !acc.enabled ? "disabled" : missing ? "needs_auth" : "connected";
+      acc.status = !acc.enabled ? "disabled" : mockChannelMissing(acc) ? "needs_auth" : "connected";
       acc.login_state = { status: acc.status, updated_at: now() };
       emit({ type: "channel", account_id: id });
       return structuredClone(acc);
+    }
+    const feishuSetup = acc.driver === "feishu" && acc.config.cli_profile_owned === true && !acc.config.cli_app_id;
+    if (method === "POST" && action === "login-challenge" && feishuSetup) {
+      if (!acc.enabled) throw new ApiError(409, "请先启用渠道账号");
+      const polls = (mockFeishuPolls.get(id) ?? 0) + 1;
+      mockFeishuPolls.set(id, polls);
+      if (polls <= 3) return mockFeishuQr(acc);
+      acc.config.cli_app_id = `cli_mock_${id}`;
+      acc.status = "connected";
+      acc.login_state = { status: "connected", account_label: `lark-cli · ${acc.config.cli_profile}`, updated_at: now() };
+      mockFeishuPolls.delete(id);
+      emit({ type: "channel", account_id: id });
+      return { stage: "connected", status: "connected" };
+    }
+    if (method === "POST" && action === "login-action" && feishuSetup) {
+      if (body?.action !== "refresh_qr") throw new ApiError(422, `不支持的登录操作：${body?.action}`);
+      mockFeishuPolls.set(id, 1);
+      return mockFeishuQr(acc);
     }
     if (method === "POST" && action === "login-challenge") {
       if (!acc.enabled) throw new ApiError(409, "请先启用渠道账号");
@@ -1661,8 +1719,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
         acc.status = "disabled";
       } else if (action === "enable" || action === "reconnect" || action === "login") {
         acc.enabled = true;
-        const missing = acc.config_schema.some((f) => f.required && !acc.config[f.name]);
-        acc.status = missing ? "needs_auth" : "connected";
+        acc.status = mockChannelMissing(acc) ? "needs_auth" : "connected";
       } else if (action === "logout") {
         acc.status = "needs_auth";
       }
