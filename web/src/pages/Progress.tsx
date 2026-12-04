@@ -15,6 +15,16 @@ type Preview = { id: string; tag: string; stage: string; title: string; status: 
 
 const UPDATES: Update[] = [
   {
+    id: "wechat-desktop-builtin", area: "渠道", title: "桌面端内置本机微信连接（免 Python · 免 Tailscale · 托盘常驻）",
+    points: [
+      "ServiceAgent 桌面客户端（Mac / Windows）原生内置本机微信纯 GUI 连接能力，捆绑独立 Python 与系统无障碍/UI 自动化依赖，打开即可一键直连，告别终端黑框与环境配置",
+      "支持同时接入本机与远程 VPS 微信：连接远程设备时自动复用已有端到端加密中继通道，无需额外安装 Tailscale 或配置局域网穿透，并自动绕过本机代理干扰",
+      "支持 Electron safeStorage 密钥加密保存、系统托盘实时显示微信在线状态、关闭窗口自动最小化到托盘防掉线、防休眠保活与可选开机自启自动重连",
+      "macOS 桌面端直接检测并引导授予 ServiceAgent 辅助功能权限；解绑电脑、重置密钥、停用或删除渠道账号时自动停止并清理本机连接进程",
+    ],
+    commits: ["79a75bb"],
+  },
+  {
     id: "wechat-home-gui-bridge", area: "渠道", title: "微信本机防风控连接与一键连接器",
     points: [
       "新增「连接我电脑上的微信」防风控模式：在常用 Mac / Windows 电脑直接运行官方桌面微信，零内存注入、模拟真人点击会话与贝塞尔鼠标轨迹收发消息",
@@ -22,7 +32,7 @@ const UPDATES: Update[] = [
       "支持侧边栏直达「渠道接入」、新消息默认「先审核再发」防误回熟人、连接后一键指定负责 AI 员工并向「文件传输助手」发测试消息验证收发",
       "支持单账号锁定执行电脑、一键解除绑定切换设备、重置连接密钥，并在详情页集中配置回复延迟、每分钟/每小时限流与夜间免打扰时段",
     ],
-    commits: ["17366fb", "9758cdc"],
+    commits: ["17366fb", "9758cdc", "79a75bb"],
   },
   {
     id: "feishu-qr-lark-cli", area: "渠道", title: "飞书扫码接入与 lark-cli 凭证托管",
@@ -384,13 +394,6 @@ const UPDATES: Update[] = [
 ];
 
 const PREVIEWS: Preview[] = [
-  {
-    id: "wechat-desktop-builtin", tag: "P2", stage: "渠道网关", title: "桌面端内置本机微信连接", status: "计划中",
-    points: [
-      "将本机原生微信纯 GUI 连接能力直接内嵌进 ServiceAgent 桌面客户端（Mac / Windows），无需单独下载连接器",
-      "支持开机自启、系统托盘常驻状态指示，以及在多台常用电脑之间一键切换执行设备",
-    ],
-  },
   {
     id: "wechat-media-vision", tag: "P2", stage: "渠道网关", title: "本机微信图片/语音与群聊策略增强", status: "计划中",
     points: [

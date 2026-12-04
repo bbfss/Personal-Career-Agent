@@ -1,5 +1,13 @@
 // Electron 桌面端：仅当 preload 注入了 window.pcaDesktop 时启用桌面宿主托管、通知、角标、下载与通知跳转；浏览器里不生效
-import type { CloseBehavior, DesktopHostState, DesktopRole, Platform, Ref } from "../core";
+import type {
+  CloseBehavior,
+  DesktopHostState,
+  DesktopRole,
+  DesktopWeChatBridgeStartRequest,
+  DesktopWeChatBridgeState,
+  Platform,
+  Ref,
+} from "../core";
 
 /** 与 desktop/preload.ts 暴露的 API 保持一致 */
 export interface PcaDesktop {
@@ -24,6 +32,12 @@ export interface PcaDesktop {
   onDesktopState?(cb: (state: DesktopHostState) => void): () => void;
   onClosePrompt?(cb: () => void): () => void;
   onQuitGuard?(cb: () => void): () => void;
+  getWeChatBridgeState?(): Promise<DesktopWeChatBridgeState>;
+  startWeChatBridge?(req: DesktopWeChatBridgeStartRequest): Promise<DesktopWeChatBridgeState>;
+  stopWeChatBridge?(accountId: string): Promise<DesktopWeChatBridgeState>;
+  checkWeChatBridgePermission?(prompt?: boolean): Promise<{ granted: boolean; platform: string }>;
+  setAutoLaunch?(enabled: boolean): Promise<{ enabled: boolean }>;
+  onWeChatBridgeState?(cb: (state: DesktopWeChatBridgeState) => void): () => void;
 }
 
 declare global {
@@ -61,6 +75,12 @@ export function withDesktop(base: Platform): Platform {
     onDesktopState: d.onDesktopState ? (cb) => d.onDesktopState!(cb) : undefined,
     onClosePrompt: d.onClosePrompt ? (cb) => d.onClosePrompt!(cb) : undefined,
     onQuitGuard: d.onQuitGuard ? (cb) => d.onQuitGuard!(cb) : undefined,
+    getDesktopWeChatBridgeState: d.getWeChatBridgeState ? () => d.getWeChatBridgeState!() : undefined,
+    startDesktopWeChatBridge: d.startWeChatBridge ? (req) => d.startWeChatBridge!(req) : undefined,
+    stopDesktopWeChatBridge: d.stopWeChatBridge ? (accountId) => d.stopWeChatBridge!(accountId) : undefined,
+    checkDesktopWeChatPermission: d.checkWeChatBridgePermission ? (prompt) => d.checkWeChatBridgePermission!(prompt) : undefined,
+    setDesktopAutoLaunch: d.setAutoLaunch ? (enabled) => d.setAutoLaunch!(enabled) : undefined,
+    onDesktopWeChatBridgeState: d.onWeChatBridgeState ? (cb) => d.onWeChatBridgeState!(cb) : undefined,
     // 加载的是安装包内的静态网页，没有可比较的服务器构建
     buildId: undefined,
     fetchBuildInfo: undefined,

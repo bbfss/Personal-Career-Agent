@@ -1477,9 +1477,13 @@ class ChannelManager:
         if not enabled or adapter is None:
             # 停用或未就绪前先验证 bridge_token，避免未鉴权请求探测账号存在性或启停状态
             expected = str(merged.get("bridge_token") or "").strip()
-            auth = str(headers.get("authorization") or "")
-            scheme, _, provided = auth.partition(" ")
-            if not expected or scheme.lower() != "bearer" or not hmac.compare_digest(provided.strip(), expected):
+            provided = str(headers.get("x-pca-bridge-token") or "").strip()
+            if not provided:
+                auth = str(headers.get("authorization") or "")
+                scheme, _, bearer_tok = auth.partition(" ")
+                if scheme.lower() == "bearer":
+                    provided = bearer_tok.strip()
+            if not expected or not provided or not hmac.compare_digest(provided, expected):
                 return {"status_code": 401, "body": {"error": "桥接令牌无效"}}
             if not enabled:
                 return {"status_code": 409, "body": {"error": f"渠道账号已停用：{account_id}"}}

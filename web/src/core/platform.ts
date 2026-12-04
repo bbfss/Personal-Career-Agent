@@ -22,6 +22,38 @@ export interface BuildInfo { buildId: string; version: string; commit: string | 
 
 export type DesktopRole = "agent" | "remote";
 export type CloseBehavior = "ask" | "minimize" | "quit";
+export type DesktopWeChatBridgeTargetKind = "local" | "peer" | "direct";
+export interface DesktopWeChatBridgeStartRequest {
+  accountId: string;
+  accountName: string;
+  deviceKey: string;
+  deviceName?: string;
+  targetKind: DesktopWeChatBridgeTargetKind;
+  directUrl?: string;
+  token: string;
+}
+export interface DesktopWeChatBridgeEntry {
+  accountId: string;
+  accountName: string;
+  deviceKey: string;
+  deviceName: string;
+  targetKind: DesktopWeChatBridgeTargetKind;
+  directUrl?: string;
+  running: boolean;
+  connected: boolean;
+  wechatStatus: "logged_in" | "waiting_login" | "not_running" | "unknown" | "starting" | "stopped";
+  wechatAccount: string;
+  platform: string;
+  guiBackend: string;
+  error: string | null;
+}
+export interface DesktopWeChatBridgeState {
+  supported: boolean;
+  platform: string;
+  accessibilityGranted: boolean;
+  autoLaunch: boolean;
+  bridges: DesktopWeChatBridgeEntry[];
+}
 export interface DesktopHostState {
   managed: boolean;
   role: DesktopRole | null;
@@ -87,6 +119,13 @@ export interface Platform {
   onClosePrompt?(cb: () => void): () => void;
   /** 订阅主进程触发的退出前未保存草稿检查事件 */
   onQuitGuard?(cb: () => void): () => void;
+  /** 桌面端内置本机微信纯 GUI 连接状态与控制 */
+  getDesktopWeChatBridgeState?(): Promise<DesktopWeChatBridgeState>;
+  startDesktopWeChatBridge?(req: DesktopWeChatBridgeStartRequest): Promise<DesktopWeChatBridgeState>;
+  stopDesktopWeChatBridge?(accountId: string): Promise<DesktopWeChatBridgeState>;
+  checkDesktopWeChatPermission?(prompt?: boolean): Promise<{ granted: boolean; platform: string }>;
+  setDesktopAutoLaunch?(enabled: boolean): Promise<{ enabled: boolean }>;
+  onDesktopWeChatBridgeState?(cb: (state: DesktopWeChatBridgeState) => void): () => void;
   /** 正在运行的网页构建标识；没有构建身份的环境（开发服务器）留空 */
   buildId?: string;
   /** 读取服务器上的网页构建身份；读不到时返回 null */

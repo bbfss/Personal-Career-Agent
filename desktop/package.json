@@ -50,7 +50,10 @@
     "mac": {
       "category": "public.app-category.business",
       "icon": "build/icon.png",
-      "target": ["dmg"]
+      "target": ["dmg"],
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "ServiceAgent 需要使用辅助功能与自动化权限，以模拟真人方式安全收发本机官方微信消息。"
+      }
     },
     "dmg": { "title": "ServiceAgent ${version}" },
     "win": { "icon": "build/icon.png", "target": ["nsis"] },

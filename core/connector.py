@@ -59,7 +59,7 @@ REQUESTS = "/api/cp/fleet/requests"
 LOG = "/api/cp/fleet/log"
 METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 STRIP = set(
-    "connection keep-alive proxy-authenticate proxy-authorization te trailer transfer-encoding upgrade host forwarded authorization cookie proxy-connection".split()
+    "connection keep-alive proxy-authenticate proxy-authorization te trailer transfer-encoding upgrade host forwarded authorization cookie proxy-connection x-pca-local".split()
 )
 
 
