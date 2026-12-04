@@ -36,6 +36,7 @@ from .prompt import (
 from .reply_delivery import (
     BUBBLE_SEP,
     auto_split_enabled,
+    deliver_bubbles_with_receipt,
     deliver_text,
     humanize_ai_bubbles,
     join_bubble_messages,
@@ -424,7 +425,7 @@ def _exec_tool_calls(
                 and _has_delivered_notice(delivery_state)
                 and ctx.control_current()
             ):
-                break
+                continue
         call_id = str(c.get("id") or "").strip() or name
         private = ctx.plugins is not None and ctx.plugins.external_tool(name)
         raw = fn.get("arguments") or "{}"
@@ -697,10 +698,20 @@ def _loop(
         )
         # 兼容纯文本回退：转人工会使当前轮次失效，须先完成渠道投递。
         if deferred_handoffs and text and ctx.turn_current():
-            delivered = deliver_text(ctx.channel_for(contact_id), contact_id, text)
-            if delivered:
-                delivery_state["delivered_messages"].extend(delivered)
-            delivery_state["final_delivered"] = True
+            items = [
+                {"text": b, "pause": "none" if i == 0 else "brief"}
+                for i, b in enumerate(split_bubbles(text))
+            ]
+            receipt = deliver_bubbles_with_receipt(ctx.channel_for(contact_id), contact_id, items)
+            if receipt["sent"]:
+                delivery_state["delivered_messages"].extend(receipt["sent"])
+            if receipt.get("error"):
+                delivery_state["delivery_interrupted"] = True
+                delivery_state["delivery_uncertain"] = True
+            elif receipt["interrupted"]:
+                delivery_state["delivery_interrupted"] = True
+            else:
+                delivery_state["final_delivered"] = True
             text = ""
         return text, n_calls, trace, pending, trajectory
     except BaseException:
@@ -796,10 +807,11 @@ def _run_tool_rounds(
                 msgs = [*msgs, {"role": "system", "content": reminder}]
                 continue
             if require_send and tool_rounds < MAX_TOOL_ROUNDS:
+                subject = "客户" if ctx.workspace.preset == "general" else "骑手"
                 reasons = [
                     "上一轮只发了过程应声（continuing=true），尚未调用 send_message(continuing=false) 发送最终回复"
                     if delivery_state["had_continuing_send"]
-                    else "未调用 send_message 工具发送回复（直接输出的纯文本骑手看不到）"
+                    else f"未调用 send_message 工具发送回复（直接输出的纯文本{subject}看不到）"
                 ]
                 text_err = _reject_reason(normalize_bubble_sep(text), max_bubbles=max_bubbles)
                 if text_err:

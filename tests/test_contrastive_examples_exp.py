@@ -403,6 +403,7 @@ def test_online_projection_masks_pay_periods_on_both_sides():
     amounts = [
         "7000-10000/月", "7000-10000元/月", "6000~8000/月", "300左右/天", "5至7/单", "1500/周",
         "2,500元/月", "1,200-2,500/月", "HK$300", "HK$300-500", "¥299", "￥1,200/月", "$50",
+        "1,200至HK$2,500", "USD 1,200–2,500",
     ]
     record = render_contrastive_projection({"comparison": amounts, "staff": amounts})
     assert record["staff"] == record["comparison"] == ["[金额]"] * len(amounts)

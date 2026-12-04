@@ -42,6 +42,8 @@ def send_file(ctx: ToolContext, path: str | None = None, caption: str = "", cont
         raise ToolError(f"不能发送“{path}”：只能发送可发送目录内已有的文件。可发送：{names}") from None
     cid = resolve_cid(ctx, contact_id)
     channel = ctx.channel_for(cid)
-    channel.send_file(cid, str(p), caption or "")
+    sent_msg = channel.send_file(cid, str(p), caption or "")
+    if sent_msg == {} or sent_msg is False:
+        raise ToolError("会话负责人或轮次已变更，文件未发送")
     return {"sent": True, "contact_id": cid, "file": p.relative_to(ctx.workspace.files_dir.resolve()).as_posix(),
             "size": p.stat().st_size}

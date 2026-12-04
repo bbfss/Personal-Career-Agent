@@ -41,10 +41,9 @@ def handoff_human(ctx: ToolContext, reason: str, urgency: str = "normal", contac
         urgency,
         turn_version=ctx.turn_version,
         control_version=ctx.control_version,
+        event_actor=ctx.actor,
     )
     if not handoff:
         raise ToolError("会话负责人已变更")
-    ctx.store.add_message(cid, "system", f"已转人工：{reason}", kind="event",
-                          meta={"event": "handoff", "reason": reason, "urgency": urgency, "actor": ctx.actor})
     return {"handoff_id": handoff["id"], "contact_id": cid, "urgency": urgency,
             "status": (ctx.store.conversation(cid) or {}).get("status")}

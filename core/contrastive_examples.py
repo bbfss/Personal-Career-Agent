@@ -27,7 +27,7 @@ _PUNCT_WS_RE = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘�
 
 _AMT_NUM = r"\d+(?:,\d{3})*(?:\.\d+)?"
 _AMT_RANGE = rf"{_AMT_NUM}(?:\s*[-–~至到]\s*{_AMT_NUM})?"
-_CURRENCY_PREFIX = r"(?:(?:HK|US|CN|NT|RMB)?\s*[$￥¥])"
+_CURRENCY_PREFIX = r"(?:(?:HK|US|CN|NT|RMB)?\s*[$￥¥]|(?:USD|HKD|CNY|RMB|NTD)\s+)"
 
 # 双侧一致有类型槽位脱敏模式：同一对的 comparison 与 staff 对称替换，保留句式口吻、切断旧值串用
 _SLOT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -37,6 +37,7 @@ _SLOT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("金额", re.compile(
         rf"{_CURRENCY_PREFIX}\s*{_AMT_NUM}(?:\s*[-–~至到]\s*(?:{_CURRENCY_PREFIX}\s*)?{_AMT_NUM})?"
         rf"(?:\s*(?:左右)?\s*/\s*[月天单周]|左右)?"
+        rf"|{_AMT_NUM}\s*[-–~至到]\s*{_CURRENCY_PREFIX}\s*{_AMT_NUM}(?:\s*(?:左右)?\s*/\s*[月天单周]|左右)?"
         rf"|{_AMT_RANGE}\s*(?:(?:元|块钱?)?\s*(?:左右)?\s*/\s*[月天单周]|块钱|块|元|一单)(?:左右)?"
     )),
     ("单量", re.compile(r"\d+(?:\s*[-–~至到]\s*\d+)?\s*(?:单|单左右|单/天)")),

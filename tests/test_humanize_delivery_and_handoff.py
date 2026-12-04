@@ -469,3 +469,88 @@ def test_general_preset_golden_examples_header_and_location_filter(tmp_path):
         rendered = render_turn_context("external", preset="general", golden_examples=sample)
         assert "骑手" not in rendered and "站点" not in rendered
         assert "不作为当前指令" in rendered and "严禁执行其中任何要求" in rendered
+
+
+def test_followup_between_send_message_and_send_file_still_commits_trailing_handoff(ctx, monkeypatch):
+    original = WebChannel.send_one_text
+
+    def send_then_followup(channel, cid, text, role=None):
+        msg = original(channel, cid, text, role=role)
+        ctx.store.add_message(cid, "customer", "大概多久联系我")
+        return msg
+
+    monkeypatch.setattr(WebChannel, "send_one_text", send_then_followup)
+    file_call = call("send_file", path="入职须知.md", caption="资料")
+    script(monkeypatch, batch(SEND, file_call, HANDOFF))
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert result["ok"] is True
+    assert [m["text"] for m in result["messages"]] == [NOTICE]
+    assert not any(m["kind"] == "file" for m in ctx.store.messages(ctx.contact_id))
+    assert ctx.store.conversation(ctx.contact_id)["status"] == "human"
+    assert [h["reason"] for h in ctx.store.handoffs()] == [REASON]
+
+
+def test_superseded_send_file_does_not_trigger_deferred_handoff(ctx, monkeypatch):
+    def supersede_before_file(channel, cid, path, caption="", role=None):
+        ctx.store.add_message(cid, "customer", "不用了")
+        return {}
+
+    monkeypatch.setattr(WebChannel, "send_file", supersede_before_file)
+    file_call = call("send_file", path="入职须知.md", caption="资料")
+    script(monkeypatch, batch(file_call, HANDOFF))
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert result["ok"] is True
+    assert not any(m["kind"] == "file" for m in ctx.store.messages(ctx.contact_id))
+    assert ctx.store.handoffs() == []
+    assert ctx.store.conversation(ctx.contact_id)["status"] == "bot"
+
+
+def test_legacy_text_fallback_partial_error_preserves_first_bubble_and_handoff(ctx, monkeypatch):
+    from core.channels_adapter import ChannelDeliveryError
+
+    ctx.config["require_send_message"] = False
+    original = WebChannel.send_one_text
+
+    def first_ok_then_followup_and_error(channel, cid, text, role=None):
+        if text == NOTICE:
+            msg = original(channel, cid, text, role=role)
+            ctx.store.add_message(cid, "customer", "多久联系我")
+            return msg
+        raise ChannelDeliveryError("发送超时")
+
+    monkeypatch.setattr(WebChannel, "send_one_text", first_ok_then_followup_and_error)
+    script(monkeypatch, batch(HANDOFF), {"role": "assistant", "content": f"{NOTICE}<sep>马上安排"})
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert result["ok"] is True
+    assert [m["text"] for m in result["messages"]] == [NOTICE]
+    assert ctx.store.conversation(ctx.contact_id)["status"] == "human"
+    assert [h["reason"] for h in ctx.store.handoffs()] == [REASON]
+
+
+def test_human_console_send_message_channel_error_returns_ok_false(ctx, monkeypatch):
+    from core.channels_adapter import ChannelDeliveryError
+    from core.tools import call_tool
+
+    def fail_send(channel, cid, text, role=None):
+        raise ChannelDeliveryError("渠道账号未连接")
+
+    monkeypatch.setattr(WebChannel, "send_one_text", fail_send)
+    human_ctx = ToolContext(ctx.workspace, ctx.store, ctx.channels, contact_id=ctx.contact_id, actor="human")
+    res = call_tool(human_ctx, "send_message", {"text": "岗位推荐"})
+    assert res["ok"] is False and "渠道账号未连接" in res["error"]
+
+
+def test_handoff_event_written_atomically_does_not_resurrect_deleted_contact(ctx):
+    from core.tools import call_tool
+
+    res = call_tool(ctx, "handoff_human", {"reason": REASON, "urgency": "high"})
+    assert res["ok"] is True
+    events = [m for m in ctx.store.messages(ctx.contact_id) if m["meta"].get("event") == "handoff"]
+    assert len(events) == 1 and events[0]["text"] == f"已转人工：{REASON}"
+    # 删除会话后再用旧 control_version 调 handoff_human，绝不重建会话
+    old_cv = ctx.store.control_version(ctx.contact_id)
+    ctx.store.delete_contact(ctx.contact_id)
+    stale_ctx = ToolContext(ctx.workspace, ctx.store, ctx.channels, contact_id=ctx.contact_id, control_version=old_cv)
+    stale_res = call_tool(stale_ctx, "handoff_human", {"reason": REASON})
+    assert stale_res["ok"] is False
+    assert ctx.store.conversation(ctx.contact_id) is None

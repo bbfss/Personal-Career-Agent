@@ -150,5 +150,7 @@ def send_message(
         "_delivered_messages": receipt["sent"],
     }
     if err:
+        if ctx.actor != "agent":
+            raise ToolError(f"发送失败（已发出 {delivered}/{total} 条）：{err}" if delivered else err)
         out["error"] = err
     return out
