@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hmac
 import importlib
 import inspect
 import json
@@ -210,8 +211,16 @@ class ChannelAdapter:
         if self._on_config is not None:
             if not self._on_config(self, updates):
                 return False
-        self.config.update(updates)
+        for key, value in updates.items():
+            if value is None:
+                self.config.pop(key, None)
+            else:
+                self.config[key] = value
         return True
+
+    def public_meta(self) -> dict[str, Any]:
+        """返回只读运行态扩展摘要（绝不含凭据），合并进渠道账号公开视图。"""
+        return {}
 
     def state(self) -> LoginState:
         with self._state_lock:
@@ -306,6 +315,15 @@ class ChannelAdapter:
         method: str = "POST",
     ) -> dict[str, Any]:
         raise ChannelError(f"渠道驱动 {self.driver_id} 不支持 Webhook 回调")
+
+    def handle_bridge(
+        self,
+        action: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        raise ChannelError(f"渠道驱动 {self.driver_id} 不支持边缘桥接协议")
 
     def deliver_text(self, target: dict[str, Any], text: str) -> DeliveryReceipt:
         raise ChannelDeliveryError(f"渠道驱动 {self.driver_id} 未实现文本发送")
@@ -867,8 +885,31 @@ class ChannelManager:
         with self._lock:
             if self._adapters.get(account_id) is not adapter or account_id not in self._accounts:
                 return False
-            self._accounts[account_id]["config"].update(updates)
-            self._save_accounts()
+            acct = self._accounts[account_id]
+            spec = self._drivers.get(acct["driver"])
+            secret_names = {
+                f["name"] for f in (spec.config_schema if spec else []) if isinstance(f, dict) and f.get("secret")
+            }
+            pub_changed = False
+            sec_changed = False
+            sec_cfg = self._saved_secrets(account_id) if any(k in secret_names for k in updates) else {}
+            for key, value in updates.items():
+                if key in secret_names:
+                    sec_changed = True
+                    if value in (None, ""):
+                        sec_cfg.pop(key, None)
+                    else:
+                        sec_cfg[key] = value
+                else:
+                    pub_changed = True
+                    if value is None:
+                        acct["config"].pop(key, None)
+                    else:
+                        acct["config"][key] = value
+            if sec_changed:
+                self._write_secrets(account_id, sec_cfg)
+            if pub_changed:
+                self._save_accounts()
             self._notify(account_id)
             return True
 
@@ -1096,6 +1137,8 @@ class ChannelManager:
         caps = spec.capabilities.to_dict() if spec else ChannelCapabilities().to_dict()
         if spec and spec.adapter_cls:
             caps["qr_login"] = bool(caps["qr_login"] or spec.adapter_cls.account_qr_login(merged))
+        live = self._adapters.get(account_id)
+        extra_meta = live.public_meta() if live is not None else {}
         return {
             "id": acct["id"],
             "driver": acct["driver"],
@@ -1114,6 +1157,7 @@ class ChannelManager:
             "config": masked,
             "capabilities": caps,
             "webhook_path": f"/api/channels/{urllib.parse.quote(acct['id'])}/webhook" if caps.get("webhook") else None,
+            **extra_meta,
         }
 
     def list(self) -> list[dict[str, Any]]:
@@ -1209,13 +1253,16 @@ class ChannelManager:
                     raise ChannelError("config 必须是对象")
                 if acct.get("managed_instance"):
                     cur_pub = acct.get("config") or {}
-                    for locked in ("base_url", "api_token", "novnc_url"):
+                    for locked in ("base_url", "api_token", "novnc_url", "connection_mode"):
                         if locked not in fields["config"]:
                             continue
                         val = fields["config"][locked]
                         if locked == "api_token":
                             if val != "***":
                                 raise ChannelConflict("自动安装的微信实例不支持修改服务地址或凭据")
+                        elif locked == "connection_mode":
+                            if str(val or "mimicwx").strip().lower() != str(cur_pub.get("connection_mode") or "mimicwx").strip().lower():
+                                raise ChannelConflict("自动安装的微信实例不支持切换接入方式")
                         elif val != cur_pub.get(locked):
                             raise ChannelConflict("自动安装的微信实例不支持修改服务地址或凭据")
                 if spec is not None:
@@ -1321,9 +1368,12 @@ class ChannelManager:
             spec = self._drivers.get(acct["driver"])
             if spec and spec.adapter_cls and not spec.adapter_cls.allows_logout(merged_cfg):
                 raise ChannelConflict("控制台托管创建的飞书账号不支持退出登录，请直接停用或删除账号")
-            adapter = self._adapters.pop(account_id, None)
+            adapter = self._adapters.get(account_id)
             if adapter is not None:
-                adapter.logout()
+                try:
+                    adapter.logout()
+                finally:
+                    self._adapters.pop(account_id, None)
             else:
                 sdir = self._session_dir(account_id)
                 if sdir.exists():
@@ -1384,6 +1434,33 @@ class ChannelManager:
         if adapter is None:
             raise ChannelDeliveryError(f"渠道账号未就绪：{account_id}")
         return adapter.handle_webhook(headers=headers, body=body, query=query, method=method)
+
+    def handle_bridge(
+        self,
+        account_id: str,
+        action: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        with self._lock:
+            if account_id not in self._accounts:
+                return {"status_code": 401, "body": {"error": "桥接令牌无效"}}
+            acct = self._accounts[account_id]
+            merged = self._merged_config(account_id)
+            enabled = bool(acct["enabled"])
+            adapter = self._adapters.get(account_id)
+        if not enabled or adapter is None:
+            # 停用或未就绪前先验证 bridge_token，避免未鉴权请求探测账号存在性或启停状态
+            expected = str(merged.get("bridge_token") or "").strip()
+            auth = str(headers.get("authorization") or "")
+            scheme, _, provided = auth.partition(" ")
+            if not expected or scheme.lower() != "bearer" or not hmac.compare_digest(provided.strip(), expected):
+                return {"status_code": 401, "body": {"error": "桥接令牌无效"}}
+            if not enabled:
+                return {"status_code": 409, "body": {"error": f"渠道账号已停用：{account_id}"}}
+            raise ChannelDeliveryError(f"渠道账号未就绪：{account_id}")
+        return adapter.handle_bridge(action, headers=headers, payload=payload)
 
     def bound_channels(self, role: str = "agent") -> dict[str, Any]:
         """构造供单轮 ToolContext 使用的通道映射（web 返回真 WebChannel 以完全兼容既有单测与扩展）。"""

@@ -32,13 +32,23 @@ const reload = vi.fn();
 let accounts: ChannelAccount[];
 let configuredInstances = driver.configured_instances;
 let canInstall = false;
+let homeBridgeInfo: Record<string, unknown> | undefined;
 let extraDrivers: Record<string, unknown>[] = [];
 vi.mock("../index", async (importOriginal) => ({
   ...await importOriginal<typeof import("../index")>(),
   useDeviceKey: () => conn.key, useDeviceConn: () => conn, useClient: () => client,
   useConnections: () => [conn], useDeviceAgents: () => ({}), useConn: () => conn,
 }));
-vi.mock("../../management", () => ({ useChannels: () => ({ accounts, drivers: [{ ...driver, configured_instances: configuredInstances, can_install: canInstall }, ...extraDrivers], reload }) }));
+vi.mock("../../management", () => ({
+  useChannels: () => ({
+    accounts,
+    drivers: [
+      { ...driver, configured_instances: configuredInstances, can_install: canInstall, ...(homeBridgeInfo ? { home_bridge: homeBridgeInfo } : {}) },
+      ...extraDrivers,
+    ],
+    reload,
+  }),
+}));
 
 let root: Root;
 let main: HTMLElement;
@@ -56,6 +66,7 @@ beforeEach(() => {
   accounts = [connected, disabled, disconnected];
   configuredInstances = driver.configured_instances;
   canInstall = false;
+  homeBridgeInfo = undefined;
   extraDrivers = [];
 });
 afterEach(async () => {
@@ -638,5 +649,201 @@ describe("feishu lark-cli", () => {
     const input = main.querySelector<HTMLInputElement>('input[name="cli_profile"]');
     expect(input).not.toBeNull();
     expect(input?.value).toBe("custom-p");
+  });
+});
+
+describe("wechat home_bridge", () => {
+  const WECHAT_FULL_SCHEMA = [
+    { name: "connection_mode", label: "接入方式", type: "string", required: false, options: ["home_bridge", "mimicwx"] },
+    { name: "base_url", label: "MimicWX 服务地址", type: "string", required: false },
+    { name: "api_token", label: "API Token", type: "string", secret: true, required: false },
+    { name: "novnc_url", label: "noVNC 扫码地址", type: "string", required: false },
+    { name: "bridge_token", label: "桥接令牌", type: "string", secret: true, required: false },
+    { name: "bound_bridge_id", label: "绑定桥接设备 ID", type: "string", required: false },
+    { name: "bound_bridge_host", label: "绑定设备名称", type: "string", required: false },
+    { name: "bridge_public_url", label: "桥接接入服务端地址", type: "string", required: false },
+    { name: "min_reply_delay_sec", label: "最小拟人回复延迟（秒）", type: "number", required: false },
+    { name: "max_reply_delay_sec", label: "最大拟人回复延迟（秒）", type: "number", required: false },
+    { name: "max_msgs_per_minute", label: "每分钟发送上限", type: "integer", required: false },
+    { name: "max_msgs_per_hour", label: "每小时发送上限", type: "integer", required: false },
+    { name: "quiet_hours", label: "静默时段", type: "string", required: false },
+    { name: "allow_groups", label: "允许接收群聊消息", type: "boolean", required: false },
+  ];
+
+  const bridgeAccount = (overrides: Partial<ChannelAccount> = {}): ChannelAccount => ({
+    ...account("wx-home-1", "Mac mini 主微信", "needs_auth"),
+    config_schema: WECHAT_FULL_SCHEMA,
+    config: {
+      connection_mode: "home_bridge",
+      bridge_token: "***",
+      bound_bridge_id: "mac-mini-01",
+      bound_bridge_host: "Mac-mini",
+      max_msgs_per_minute: 8,
+      max_msgs_per_hour: 60,
+    },
+    bridge_status: {
+      mode: "home_bridge",
+      connected: true,
+      bridge_id: "mac-mini-01",
+      host: "Mac-mini",
+      platform: "darwin-arm64",
+      gui_backend: "macos-ax",
+      wechat_status: "logged_in",
+      wechat_account: "黄十七",
+      wechat_version: "4.1.2",
+      last_heartbeat_at: 1700000000,
+      bound_bridge_id: "mac-mini-01",
+      bound_bridge_host: "Mac-mini",
+      msgs_last_minute: 2,
+      msgs_last_hour: 15,
+      max_msgs_per_minute: 8,
+      max_msgs_per_hour: 60,
+      quiet_hours: "00:00-07:00",
+      in_quiet_hours: false,
+    },
+    ...overrides,
+  });
+
+  const makeChallenge = (overrides: Record<string, unknown> = {}) => {
+    const { bridge: bridgeOverrides, ...rest } = overrides;
+    return {
+      stage: "waiting_bridge",
+      status: "needs_auth",
+      message: "请在你常用的 Mac / Windows 电脑打开官方微信，并运行下方桥接命令",
+      actions: ["rotate_token", "unbind_bridge"],
+      ...rest,
+      bridge: {
+        mode: "home_bridge",
+        connected: false,
+        bridge_id: "",
+        host: "",
+        platform: "",
+        gui_backend: "",
+        wechat_status: "offline",
+        wechat_account: "",
+        wechat_version: "",
+        last_heartbeat_at: 0,
+        bound_bridge_id: "mac-mini-01",
+        bound_bridge_host: "Mac-mini",
+        msgs_last_minute: 0,
+        msgs_last_hour: 0,
+        max_msgs_per_minute: 8,
+        max_msgs_per_hour: 60,
+        quiet_hours: "",
+        in_quiet_hours: false,
+        account_id: "wx-home-1",
+        token: "tok_secret_123456",
+        server_url: "<placeholder>",
+        server_url_is_placeholder: true,
+        command_unix: "PCA_BRIDGE_TOKEN='tok_secret_123456' python3 scripts/wechat_gui_bridge.py --server '<placeholder>' --account 'wx-home-1'",
+        command_win: "$env:PCA_BRIDGE_TOKEN='tok_secret_123456'; python scripts\\wechat_gui_bridge.py --server '<placeholder>' --account 'wx-home-1'",
+        ...(bridgeOverrides as Record<string, unknown> | undefined),
+      },
+    };
+  };
+
+  beforeEach(() => {
+    homeBridgeInfo = {
+      supported: true,
+      default_server_url: "",
+      bridges: [
+        { id: "home_bridge", name: "本机纯 GUI 桥接（推荐 · 防风控）", risk_level: "low" },
+        { id: "mimicwx", name: "MimicWX 实例 / 容器", risk_level: "elevated" },
+      ],
+    };
+  });
+
+  it("defaults to home_bridge when supported, lets user switch to manual MimicWX, and submits home_bridge cleanly", async () => {
+    const newAcct = bridgeAccount({ status: "needs_auth" });
+    client.createChannel.mockImplementation(async () => {
+      accounts = [...accounts, newAcct];
+      return newAcct;
+    });
+    client.channelLoginChallenge.mockResolvedValue(makeChallenge());
+    await render();
+    await click(main.querySelector("header .btn-primary")!);
+    const form = document.querySelector<HTMLFormElement>('[role="dialog"] form')!;
+    expect(form.textContent).toContain("本机纯 GUI 桥接（推荐 · 防风控）");
+    expect(form.querySelector('input[name="base_url"]')).toBeNull();
+    expect(form.querySelector<HTMLButtonElement>(".btn-primary")?.textContent).toBe("创建并获取桥接命令");
+
+    // Switching to manual MimicWX reveals base_url
+    const manualRadio = [...form.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.includes("手动配置 MimicWX"))!;
+    await click(manualRadio);
+    expect(form.querySelector('input[name="base_url"]')).not.toBeNull();
+
+    // Switch back to home_bridge and create
+    const homeRadio = [...form.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.includes("本机纯 GUI 桥接"))!;
+    await click(homeRadio);
+    const nameInput = form.querySelector<HTMLInputElement>('input[name="name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(nameInput, "Mac mini 主微信");
+      nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => { form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); });
+    expect(client.createChannel).toHaveBeenCalledWith({
+      driver: "wechat-channel",
+      name: "Mac mini 主微信",
+      enabled: true,
+      id: undefined,
+      config: { connection_mode: "home_bridge" },
+    });
+  });
+
+  it("renders home_bridge detail status card, filters MimicWX fields, and supports device unbind & token rotation", async () => {
+    const acc = bridgeAccount({ status: "connected" });
+    accounts = [...accounts, acc];
+    client.channelLoginChallenge.mockResolvedValue(makeChallenge({
+      stage: "connected",
+      status: "connected",
+      message: "已通过「Mac-mini」本机原生微信连接（黄十七）",
+      bridge: { connected: true, host: "Mac-mini", gui_backend: "macos-ax", wechat_status: "logged_in", wechat_account: "黄十七" },
+    }));
+    client.channelLoginAction.mockResolvedValue(makeChallenge({
+      stage: "waiting_bridge",
+      bridge: { bound_bridge_id: "", bound_bridge_host: "", token: "tok_rotated_999" },
+    }));
+
+    await render(acc.id);
+    expect(main.textContent).toContain("本机纯 GUI 桥接（零内存注入 · 防风控）");
+    expect(main.textContent).toContain("Mac-mini");
+    expect(main.textContent).toContain("已登录（黄十七）");
+    expect(main.textContent).toContain("近 1 分 2/8");
+    expect(main.textContent).toContain("近 1 时 15/60");
+    // MimicWX-only fields and raw bridge_token must stay hidden
+    expect(main.querySelector('[name="base_url"]')).toBeNull();
+    expect(main.querySelector('[name="api_token"]')).toBeNull();
+    expect(main.querySelector('[name="bridge_token"]')).toBeNull();
+    // connection_mode remains accessible so user can control which bridge to use
+    expect(main.querySelector('[name="connection_mode"]')).not.toBeNull();
+
+    // Open bridge setup modal even while connected
+    const cfgBtn = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("桥接配置"))!;
+    await click(cfgBtn);
+    const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const cmdPre = dlg.querySelector<HTMLElement>('[aria-label="桥接启动命令"]')!;
+    // Placeholder server URL is automatically replaced with real browser origin
+    expect(cmdPre.textContent).toContain("PCA_BRIDGE_TOKEN='tok_secret_123456'");
+    expect(cmdPre.textContent).not.toContain("<placeholder>");
+    expect(cmdPre.textContent).toContain("http://localhost");
+
+    // Toggle to Windows PowerShell tab
+    const winTab = [...dlg.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "Windows PowerShell")!;
+    await click(winTab);
+    expect(cmdPre.textContent).toContain("$env:PCA_BRIDGE_TOKEN='tok_secret_123456'");
+
+    // Rotate token inside modal updates command and reloads account
+    const rotateBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "重置令牌")!;
+    await click(rotateBtn);
+    expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "rotate_token");
+    expect(cmdPre.textContent).toContain("tok_rotated_999");
+    expect(reload).toHaveBeenCalled();
+
+    // Close modal and trigger unbind directly from detail status card
+    const closeBtn = dlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!;
+    await click(closeBtn);
+    const unbindCardBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除设备绑定"))!;
+    await click(unbindCardBtn);
+    expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "unbind_bridge");
   });
 });

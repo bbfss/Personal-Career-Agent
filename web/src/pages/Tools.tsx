@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, Search, Server, Trash2, Users, Workflow, type LucideIcon } from "lucide-react";
-import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult } from "../core";
+import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, type LucideIcon } from "lucide-react";
+import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult, type WeChatBridgeChallenge } from "../core";
 import { useChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
@@ -1022,6 +1022,8 @@ const OPTION_LABELS: Record<string, Record<string, string>> = {
     stream: "Stream 长连接（推荐，无需公网）",
     webhook: "Webhook 回调",
     lark_cli: "lark-cli 本机凭证托管（无需明文密钥）",
+    home_bridge: "本机纯 GUI 桥接（推荐 · 防风控）",
+    mimicwx: "MimicWX 实例 / 容器",
   },
   domain: { feishu: "飞书（国内版）", lark: "Lark（国际版）" },
 };
@@ -1050,10 +1052,19 @@ function ChannelStateButton({ account, disabled, onClick }: {
   </button>;
 }
 
+function isWeChatHomeBridge(account: ChannelAccount): boolean {
+  return account.channel_type === "wechat" && String(account.config.connection_mode ?? "mimicwx") === "home_bridge";
+}
+
 /** 接入摘要：优先使用驱动上报的登录标签（如 “Webhook · cli_xxx”），否则由配置推导 */
 function accessSummary(account: ChannelAccount) {
   if (account.login_state.account_label) return account.login_state.account_label;
   if (account.builtin) return "控制台内置";
+  if (isWeChatHomeBridge(account)) {
+    const b = account.bridge_status;
+    const host = b?.host || b?.bound_bridge_host || String(account.config.bound_bridge_host ?? account.config.bound_bridge_id ?? "");
+    return ["本机桥接", host || "待连接"].filter(Boolean).join(" · ");
+  }
   const ident = String(account.config.app_id ?? account.config.client_id ?? account.config.cli_profile ?? "");
   const mode = String(account.config.connection_mode ?? "");
   const modeText =
@@ -1065,7 +1076,9 @@ function accessSummary(account: ChannelAccount) {
           ? "长连接"
           : mode === "lark_cli"
             ? "lark-cli"
-            : "";
+            : mode === "mimicwx"
+              ? "MimicWX"
+              : "";
   return [modeText, ident].filter(Boolean).join(" · ");
 }
 
@@ -1439,6 +1452,55 @@ function feishuManualSchema(schema: PluginField[], mode: string): PluginField[] 
 
 const FEISHU_DOMAIN_FIELD: PluginField = { name: "domain", label: "服务区域", type: "string", required: false, options: ["feishu", "lark"] };
 
+type WeChatCreateMode = "home_bridge" | "managed" | "instance" | "manual_mimicwx";
+
+const WECHAT_MIMIC_ONLY = new Set(["base_url", "api_token", "novnc_url", "history_overlap_sec", "poll_interval_sec"]);
+const WECHAT_BRIDGE_ONLY = new Set([
+  "bridge_token",
+  "bound_bridge_id",
+  "bound_bridge_host",
+  "bridge_public_url",
+  "min_reply_delay_sec",
+  "max_reply_delay_sec",
+  "min_same_chat_gap_sec",
+  "max_msgs_per_minute",
+  "max_msgs_per_hour",
+  "quiet_hours",
+]);
+
+function wechatSchemaForMode(schema: PluginField[], mode: string, { hideMode = false, hideDeviceBinding = false } = {}): PluginField[] {
+  const isBridge = mode === "home_bridge";
+  return schema
+    .filter((f) => {
+      if (hideMode && f.name === "connection_mode") return false;
+      if (isBridge) {
+        if (WECHAT_MIMIC_ONLY.has(f.name) || f.name === "bridge_token") return false;
+        if (hideDeviceBinding && (f.name === "bound_bridge_id" || f.name === "bound_bridge_host")) return false;
+        return true;
+      }
+      return !WECHAT_BRIDGE_ONLY.has(f.name);
+    })
+    .map((f) => (!isBridge && f.name === "base_url" ? { ...f, required: true } : f));
+}
+
+function shellQuoteUnix(s: string): string {
+  return `'${s.replace(/'/g, "'\"'\"'")}'`;
+}
+
+function shellQuotePs(s: string): string {
+  return `'${s.replace(/'/g, "''")}'`;
+}
+
+function resolveBridgeCommands(bridge: WeChatBridgeChallenge, fallbackOrigin: string): { serverUrl: string; unix: string; win: string } {
+  const cleanOrigin = fallbackOrigin.trim().replace(/\/+$/, "");
+  if (bridge.server_url_is_placeholder && cleanOrigin && /^https?:\/\//i.test(cleanOrigin)) {
+    const unix = `PCA_BRIDGE_TOKEN=${shellQuoteUnix(bridge.token)} python3 scripts/wechat_gui_bridge.py --server ${shellQuoteUnix(cleanOrigin)} --account ${shellQuoteUnix(bridge.account_id)} --save`;
+    const win = `$env:PCA_BRIDGE_TOKEN=${shellQuotePs(bridge.token)}; python scripts\\wechat_gui_bridge.py --server ${shellQuotePs(cleanOrigin)} --account ${shellQuotePs(bridge.account_id)} --save`;
+    return { serverUrl: cleanOrigin, unix, win };
+  }
+  return { serverUrl: bridge.server_url, unix: bridge.command_unix, win: bridge.command_win };
+}
+
 function AddChannelModal({
   drivers,
   initialDriver,
@@ -1462,6 +1524,7 @@ function AddChannelModal({
   }, []);
   const [driverId, setDriverId] = useState(initialDriver || drivers[0]?.id || "");
   const [manual, setManual] = useState(false);
+  const [wechatMode, setWechatMode] = useState<WeChatCreateMode>("home_bridge");
   const [instanceId, setInstanceId] = useState("");
   const [name, setName] = useState("");
   const [accountId, setAccountId] = useState("");
@@ -1474,10 +1537,20 @@ function AddChannelModal({
   const [confirmShared, setConfirmShared] = useState(false);
 
   const driver = drivers.find((d) => d.id === driverId);
-  const automatic = driver?.id === "wechat-channel" && !manual;
-  const managedInstall = automatic && !!driver?.can_install;
+  const isWechat = driver?.id === "wechat-channel";
+  const supportsHomeBridge = isWechat && Boolean(driver.home_bridge?.supported);
   const instances = driver?.configured_instances ?? [];
   const instance = instanceId ? instances.find((item) => item.id === instanceId) : instances.length === 1 ? instances[0] : undefined;
+
+  const homeBridgeCreate = supportsHomeBridge && wechatMode === "home_bridge";
+  const managedInstall = supportsHomeBridge
+    ? wechatMode === "managed" && !!driver?.can_install
+    : isWechat && !manual && !!driver?.can_install;
+  const useConfiguredInstance = supportsHomeBridge
+    ? wechatMode === "instance"
+    : isWechat && !manual && !driver?.can_install;
+  const automatic = isWechat && (supportsHomeBridge ? wechatMode !== "manual_mimicwx" : !manual);
+
   const feishu = driver?.id === "feishu";
   const larkCli = feishu && driver.lark_cli?.available ? driver.lark_cli : undefined;
   const quickFeishu = !!larkCli && feishuMode !== "manual";
@@ -1485,17 +1558,27 @@ function AddChannelModal({
   const reuseProfile = quickFeishu && feishuMode === "reuse" ? larkCli.profiles.find((p) => p.name === feishuProfile) : undefined;
   const needsConfirm = reuseProfile?.in_use === "external";
   const manualFeishuMode = feishu && !quickFeishu ? String(config.connection_mode || "websocket") : "";
-  const schema = driver ? (feishu ? feishuManualSchema(driver.config_schema, manualFeishuMode) : driver.config_schema) : [];
+  const schema = driver
+    ? feishu
+      ? feishuManualSchema(driver.config_schema, manualFeishuMode)
+      : isWechat && supportsHomeBridge
+        ? wechatSchemaForMode(driver.config_schema, homeBridgeCreate ? "home_bridge" : "mimicwx", {
+          hideMode: true,
+          hideDeviceBinding: homeBridgeCreate,
+        })
+        : driver.config_schema
+    : [];
   const required = schema.filter((f) => f.required);
   const optional = schema.filter((f) => !f.required);
-  const instanceReady = !automatic || managedInstall || !!instance;
+  const instanceReady = !useConfiguredInstance || !!instance;
   const canCreate = instanceReady && (!quickFeishu || scanFeishu || !!reuseProfile);
-  const alwaysEnabled = managedInstall || scanFeishu;
+  const alwaysEnabled = managedInstall || scanFeishu || homeBridgeCreate;
 
   const pick = (id: string) => {
     if (id === driverId) return;
     setDriverId(id);
     setManual(false);
+    setWechatMode("home_bridge");
     setInstanceId("");
     setConfig({});
     setError("");
@@ -1519,7 +1602,7 @@ function AddChannelModal({
     setBusy(true);
     setError("");
     const allowedKeys = new Set(schema.map((f) => f.name));
-    const manualConfig = feishu
+    const filteredConfig = feishu || (isWechat && supportsHomeBridge)
       ? Object.fromEntries(Object.entries(config).filter(([k]) => allowedKeys.has(k)))
       : config;
     const body: ChannelAccountCreate = scanFeishu
@@ -1527,13 +1610,25 @@ function AddChannelModal({
           config: { connection_mode: "lark_cli", ...(config.domain ? { domain: config.domain } : {}) } }
       : reuseProfile
         ? { driver: driver.id, name: name.trim(), enabled, config: { connection_mode: "lark_cli", cli_profile: reuseProfile.name } }
-        : {
-          driver: driver.id,
-          name: name.trim(),
-          enabled: managedInstall || enabled,
-          ...(managedInstall ? { managed_instance: true }
-            : automatic ? { configured_instance: instance?.id } : { id: accountId.trim() || undefined, config: manualConfig }),
-        };
+        : homeBridgeCreate
+          ? {
+            driver: driver.id,
+            name: name.trim(),
+            enabled: true,
+            id: accountId.trim() || undefined,
+            config: { ...filteredConfig, connection_mode: "home_bridge" },
+          }
+          : {
+            driver: driver.id,
+            name: name.trim(),
+            enabled: managedInstall || enabled,
+            ...(managedInstall ? { managed_instance: true }
+              : useConfiguredInstance ? { configured_instance: instance?.id }
+                : {
+                  id: accountId.trim() || undefined,
+                  config: isWechat && supportsHomeBridge ? { ...filteredConfig, connection_mode: "mimicwx" } : filteredConfig,
+                }),
+          };
     try {
       const created = await client.createChannel(body);
       await reload();
@@ -1578,6 +1673,49 @@ function AddChannelModal({
           </div>
 
           <div key={driverId} className="anim-in flex flex-col gap-5">
+            {supportsHomeBridge && (
+              <div role="radiogroup" aria-label="微信桥接方式" className="flex flex-col gap-2">
+                <button type="button" role="radio" aria-checked={wechatMode === "home_bridge"} disabled={busy}
+                  className={cx("kind-option min-h-12", wechatMode === "home_bridge" && "kind-option-on")}
+                  onClick={() => { setWechatMode("home_bridge"); setError(""); }}>
+                  <Laptop className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                  <span className="flex min-w-0 flex-1 flex-col text-left">
+                    <span className="font-medium">本机纯 GUI 桥接（推荐 · 防风控）</span>
+                    <span className="text-2xs text-faint">在你常用电脑运行官方微信，零内存注入，收发与风控由软件统一控制</span>
+                  </span>
+                  <span className={cx("choice-radio", wechatMode === "home_bridge" && "choice-radio-on")} aria-hidden />
+                </button>
+                {driver?.can_install && (
+                  <button type="button" role="radio" aria-checked={wechatMode === "managed"} disabled={busy}
+                    className={cx("kind-option min-h-11", wechatMode === "managed" && "kind-option-on")}
+                    onClick={() => { setWechatMode("managed"); setError(""); }}>
+                    <Server className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                    <span className="flex min-w-0 flex-1 flex-col text-left">
+                      <span className="font-medium">自动安装 MimicWX 容器</span>
+                      <span className="text-2xs text-faint">在当前服务器运行容器化 Linux 微信（机房 IP 风险较高）</span>
+                    </span>
+                    <span className={cx("choice-radio", wechatMode === "managed" && "choice-radio-on")} aria-hidden />
+                  </button>
+                )}
+                {!driver?.can_install && instances.length > 0 && (
+                  <button type="button" role="radio" aria-checked={wechatMode === "instance"} disabled={busy}
+                    className={cx("kind-option min-h-11", wechatMode === "instance" && "kind-option-on")}
+                    onClick={() => { setWechatMode("instance"); setError(""); }}>
+                    <Server className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                    <span className="min-w-0 flex-1 text-left font-medium">预配置 MimicWX 实例</span>
+                    <span className={cx("choice-radio", wechatMode === "instance" && "choice-radio-on")} aria-hidden />
+                  </button>
+                )}
+                <button type="button" role="radio" aria-checked={wechatMode === "manual_mimicwx"} disabled={busy}
+                  className={cx("kind-option min-h-11", wechatMode === "manual_mimicwx" && "kind-option-on")}
+                  onClick={() => { setWechatMode("manual_mimicwx"); setError(""); }}>
+                  <Plug className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                  <span className="min-w-0 flex-1 text-left font-medium">手动配置 MimicWX 地址</span>
+                  <span className={cx("choice-radio", wechatMode === "manual_mimicwx" && "choice-radio-on")} aria-hidden />
+                </button>
+              </div>
+            )}
+
             {instanceReady && <FieldShell label="账号名称" required>
               <input
                 name="name"
@@ -1585,12 +1723,12 @@ function AddChannelModal({
                 required
                 autoComplete="off"
                 className="input"
-                placeholder={driver ? `如：${driver.name}-售后咨询` : ""}
+                placeholder={homeBridgeCreate ? "如：主微信号（Mac mini）" : driver ? `如：${driver.name}-售后咨询` : ""}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
             </FieldShell>}
-            {automatic && !managedInstall && (instances.length ? (
+            {useConfiguredInstance && (instances.length ? (
               <FieldShell label="微信实例">
                 {instances.length === 1 && instance ? <span className="text-sm">{instance.name}</span> : (
                   <Select
@@ -1609,7 +1747,7 @@ function AddChannelModal({
               {existing.filter((item) => item.driver === driverId).map((item) =>
                 <a key={item.id} className="text-action" href={href("channels", item.id, device)} onClick={onClose}>打开 {item.name}</a>)}
             </div>)}
-            {driver?.id === "wechat-channel" && !managedInstall && <button type="button" className="text-action self-start" disabled={busy}
+            {isWechat && !supportsHomeBridge && !managedInstall && <button type="button" className="text-action self-start" disabled={busy}
               onClick={() => { setManual(!manual); setError(""); }}>{manual ? "使用预配置实例" : "手动配置实例"}</button>}
 
             {feishu && !larkCli && <p className="text-2xs text-muted">这台设备未安装 lark-cli</p>}
@@ -1666,7 +1804,7 @@ function AddChannelModal({
               </fieldset>
             )}
 
-            {!automatic && !quickFeishu && <AdvancedFields summary={advancedSummary(optional, config)}>
+            {((!automatic && !quickFeishu) || homeBridgeCreate) && <AdvancedFields summary={advancedSummary(optional, config)}>
               <div className="grid gap-4 sm:grid-cols-2">
                 <FieldShell label="账号 ID">
                   <input
@@ -1693,7 +1831,7 @@ function AddChannelModal({
             <div className="ml-auto flex gap-2">
               <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button>
               <button className="btn-primary" disabled={busy || !canCreate || (needsConfirm && !confirmShared)}>
-                {busy && <Spinner />}{managedInstall ? "安装并扫码登录" : scanFeishu ? "创建并扫码" : "添加账号"}
+                {busy && <Spinner />}{managedInstall ? "安装并扫码登录" : homeBridgeCreate ? "创建并获取桥接命令" : scanFeishu ? "创建并扫码" : "添加账号"}
               </button>
             </div>
           </div>
@@ -1726,16 +1864,21 @@ function ChannelAccountDetail({
   const [error, setError] = useState("");
 
   const feishu = account.channel_type === "feishu";
-  const effectiveMode = String(fields.connection_mode ?? account.config.connection_mode ?? "websocket");
+  const wechat = account.channel_type === "wechat";
+  const wechatHomeBridge = isWeChatHomeBridge(account);
+  const effectiveMode = String(fields.connection_mode ?? account.config.connection_mode ?? (wechat ? "mimicwx" : "websocket"));
   const larkCliMode = feishu && effectiveMode === "lark_cli";
   const ownedProfile = feishu && account.config.cli_profile_owned === true;
   const pendingOwnedFeishu = ownedProfile && !account.config.cli_app_id;
   const hidden = !feishu ? []
     : larkCliMode ? ["app_id", "app_secret", "encrypt_key", "verification_token", "cli_profile", ...(ownedProfile ? ["connection_mode"] : [])]
     : ["cli_profile", "cli_bin"];
-  const schema = account.config_schema.filter((f) => !hidden.includes(f.name));
-  const requiredFields = schema.filter((f) => f.required);
-  const optionalFields = schema.filter((f) => !f.required);
+  const schema = wechat
+    ? wechatSchemaForMode(account.config_schema, effectiveMode, { hideMode: Boolean(account.managed_instance) })
+    : account.config_schema.filter((f) => !hidden.includes(f.name));
+  const primaryFieldNames = new Set(wechat && effectiveMode === "home_bridge" ? ["connection_mode", "allow_groups"] : wechat ? ["connection_mode"] : []);
+  const requiredFields = schema.filter((f) => f.required || primaryFieldNames.has(f.name));
+  const optionalFields = schema.filter((f) => !f.required && !primaryFieldNames.has(f.name));
   const savedProfile = String(account.config.cli_profile ?? "");
   const currentProfile = String(fields.cli_profile ?? savedProfile);
   const customCliBin = Boolean(String(fields.cli_bin ?? account.config.cli_bin ?? "").trim());
@@ -1754,6 +1897,26 @@ function ChannelAccountDetail({
     ? `${client.base() || location.origin}${account.webhook_path}`
     : "";
   const summary = accessSummary(account);
+  const bridgeStatus = account.bridge_status;
+
+  const runBridgeControl = async (action: "unbind_bridge" | "rotate_token") => {
+    if (actionBusy || readOnly || !account.enabled) return;
+    setActionBusy(true);
+    try {
+      await client.channelLoginAction(account.id, action);
+      await reload();
+      if (action === "unbind_bridge") {
+        toast("已解除设备绑定，可在新电脑启动桥接器接管该微信账号", "ok");
+      } else {
+        toast("已重置桥接令牌，请使用新命令重新启动桥接器", "ok");
+        onLoginChange(true);
+      }
+    } catch (e) {
+      toast(errText(e), "error");
+    } finally {
+      setActionBusy(false);
+    }
+  };
 
   const runAction = async (action: "enable" | "disable" | "reconnect" | "login" | "logout") => {
     if (actionBusy || readOnly) return;
@@ -1847,11 +2010,11 @@ function ChannelAccountDetail({
               <div className="flex flex-wrap items-center gap-2">
                 {account.capabilities.qr_login && account.enabled && (
                   <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
-                    <QrCode className="h-3.5 w-3.5" />
-                    扫码登录
+                    {wechatHomeBridge ? <Laptop className="h-3.5 w-3.5" /> : <QrCode className="h-3.5 w-3.5" />}
+                    {wechatHomeBridge ? "桥接配置" : "扫码登录"}
                   </button>
                 )}
-                {!account.managed_instance && !ownedProfile && (account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
+                {!account.managed_instance && !ownedProfile && !wechatHomeBridge && (account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
                   <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("logout")}>
                     <LogOut className="h-3.5 w-3.5" />
                     退出登录
@@ -1868,6 +2031,87 @@ function ChannelAccountDetail({
           </header>
 
           {account.error && <div className="channel-alert" role="alert">{account.error}</div>}
+
+          {wechatHomeBridge && (
+            <div className="rounded-lg border border-line bg-sunken p-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-ok" aria-hidden />
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-fg">
+                      本机纯 GUI 桥接（零内存注入 · 防风控）
+                    </div>
+                    <p className="mt-0.5 text-2xs text-muted">
+                      桥接器仅在本机执行原生微信收发；设备锁定、发送频率、拟人延迟与静默时段全部由本软件统一控制。
+                    </p>
+                  </div>
+                </div>
+                {!readOnly && account.enabled && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
+                      <Laptop className="h-3.5 w-3.5" />
+                      查看桥接命令
+                    </button>
+                    {(bridgeStatus?.bound_bridge_id || account.config.bound_bridge_id) ? (
+                      <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => void runBridgeControl("unbind_bridge")}>
+                        <Unlink className="h-3.5 w-3.5" />
+                        解除设备绑定
+                      </button>
+                    ) : null}
+                    <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => void runBridgeControl("rotate_token")}>
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      重置令牌
+                    </button>
+                  </div>
+                )}
+              </div>
+              <dl className="mt-3 grid gap-2 border-t border-line pt-3 text-2xs sm:grid-cols-3">
+                <div>
+                  <dt className="text-faint">绑定执行设备</dt>
+                  <dd className="mt-0.5 font-mono text-fg" translate="no">
+                    {bridgeStatus?.bound_bridge_host || String(account.config.bound_bridge_host || account.config.bound_bridge_id || "待首次连接自动绑定")}
+                  </dd>
+                  {(bridgeStatus?.bound_bridge_id || account.config.bound_bridge_id) ? (
+                    <dd className="truncate font-mono text-[11px] text-faint" translate="no">
+                      {bridgeStatus?.bound_bridge_id || String(account.config.bound_bridge_id)}
+                    </dd>
+                  ) : null}
+                </div>
+                <div>
+                  <dt className="text-faint">在线桥接 / 微信客户端</dt>
+                  <dd className="mt-0.5 text-fg">
+                    {bridgeStatus?.connected ? (
+                      <>
+                        <span className="font-mono" translate="no">{bridgeStatus.host}</span>
+                        {" · "}
+                        {bridgeStatus.wechat_status === "logged_in"
+                          ? `已登录${bridgeStatus.wechat_account ? `（${bridgeStatus.wechat_account}）` : ""}`
+                          : bridgeStatus.wechat_status === "waiting_login" ? "待扫码登录" : "未检测到微信"}
+                      </>
+                    ) : "离线"}
+                  </dd>
+                  {bridgeStatus?.connected && (bridgeStatus.platform || bridgeStatus.gui_backend) && (
+                    <dd className="font-mono text-[11px] text-faint" translate="no">
+                      {[bridgeStatus.platform, bridgeStatus.gui_backend].filter(Boolean).join(" · ")}
+                    </dd>
+                  )}
+                </div>
+                <div>
+                  <dt className="text-faint">服务端防风控节流</dt>
+                  <dd className="mt-0.5 font-mono tabular-nums text-fg">
+                    近 1 分 {bridgeStatus?.msgs_last_minute ?? 0}/{bridgeStatus?.max_msgs_per_minute ?? Number(account.config.max_msgs_per_minute ?? 8)}
+                    {" · "}
+                    近 1 时 {bridgeStatus?.msgs_last_hour ?? 0}/{bridgeStatus?.max_msgs_per_hour ?? Number(account.config.max_msgs_per_hour ?? 60)}
+                  </dd>
+                  <dd className="text-[11px] text-faint">
+                    {bridgeStatus?.quiet_hours
+                      ? `静默时段 ${bridgeStatus.quiet_hours}${bridgeStatus.in_quiet_hours ? "（当前静默中）" : ""}`
+                      : "未设置静默时段"}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          )}
 
           {webhookUrl && (
             <div className="channel-copybar">
@@ -1891,7 +2135,7 @@ function ChannelAccountDetail({
               </fieldset>
               {(requiredFields.length > 0 || larkCliMode) && (
                 <fieldset className="channel-fieldset">
-                  <legend>凭据</legend>
+                  <legend>{wechat ? "桥接方式与接入" : "凭据"}</legend>
                   {larkCliMode && <FieldShell label="lark-cli Profile" required={!ownedProfile}>
                     {ownedProfile ? <span className="font-mono text-sm" translate="no">{savedProfile}</span> : freeTextProfile ? (
                       <input className="input font-mono" name="cli_profile" required autoComplete="off" spellCheck={false}
@@ -1984,9 +2228,17 @@ const LOGIN_POLL_MS: Record<ChannelLoginStage, number> = {
   qr_expired: 5000,
   unavailable: 5000,
   connected: 5000,
+  waiting_bridge: 2500,
+  wechat_not_running: 2500,
+  wechat_logged_out: 2500,
 };
 
 function loginStage(account: ChannelAccount, challenge?: ChannelLoginChallenge): ChannelLoginStage | undefined {
+  if (isWeChatHomeBridge(account)) {
+    if (challenge?.stage) return challenge.stage;
+    if (account.status === "connected") return "connected";
+    return "waiting_bridge";
+  }
   if (account.status === "connected") return "connected";
   const feishuBound = account.channel_type === "feishu" && Boolean(account.config.cli_app_id);
   if (feishuBound) {
@@ -2008,11 +2260,14 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
   const [pollError, setPollError] = useState("");
   const [busyAction, setBusyAction] = useState<ChannelLoginAction | null>(null);
   const [actionError, setActionError] = useState("");
+  const [cmdOs, setCmdOs] = useState<"unix" | "win">("unix");
   const wechat = account.channel_type === "wechat";
+  const homeBridge = isWeChatHomeBridge(account);
   const feishu = account.channel_type === "feishu";
   const feishuBound = feishu && Boolean(account.config.cli_app_id);
   const stage = loginStage(account, challenge);
-  const polling = (account.capabilities.qr_login || (feishuBound && stage === "syncing")) && account.enabled && account.status !== "connected" && challenge?.stage !== "connected";
+  const needBridgePoll = homeBridge && account.enabled && (!challenge || challenge.stage !== "connected");
+  const polling = needBridgePoll || (!homeBridge && (account.capabilities.qr_login || (feishuBound && stage === "syncing")) && account.enabled && account.status !== "connected" && challenge?.stage !== "connected");
   // 二维码与浏览器链接都只接受后端给出、且互相一致的飞书 / Lark 开放平台配置链接
   const validFeishuUrl = feishu && typeof challenge?.open_url === "string" && challenge.open_url === challenge?.qr_payload
     && /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/page\/cli\?/.test(challenge.open_url) ? challenge.open_url : "";
@@ -2020,12 +2275,13 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
     ? account.config.novnc_url : "";
 
   // 轮询只随账号、连接代次和是否需要轮询重启；操作期间暂停轮询，seq 防止迟到的旧轮询覆盖操作结果。
-  const latest = useRef({ conn, reload, stage, status: account.status, lastStage: undefined as ChannelLoginStage | undefined,
+  const latest = useRef({ conn, reload, stage, status: account.status, hasChallenge: false, lastStage: undefined as ChannelLoginStage | undefined,
     lastStatus: undefined as ChannelAccountStatus | undefined, mounted: true, seq: 0, actionInFlight: false });
   latest.current.conn = conn;
   latest.current.reload = reload;
   latest.current.stage = stage;
   latest.current.status = account.status;
+  latest.current.hasChallenge = challenge !== undefined;
   useEffect(() => {
     latest.current.mounted = true;
     return () => { latest.current.mounted = false; };
@@ -2066,7 +2322,11 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
       }
       if (active) timer = setTimeout(refresh, LOGIN_POLL_MS[latest.current.stage ?? "unavailable"]);
     };
-    void refresh();
+    if (latest.current.hasChallenge) {
+      timer = setTimeout(refresh, LOGIN_POLL_MS[latest.current.stage ?? "unavailable"]);
+    } else {
+      void refresh();
+    }
     return () => { active = false; clearTimeout(timer); };
   }, [account.id, generation, polling, apply]);
 
@@ -2083,6 +2343,9 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
       if (ref.mounted && gen === ref.conn.generation && reqSeq === ref.seq) {
         setPollError("");
         apply(result);
+        if (action === "unbind_bridge" || action === "rotate_token") {
+          void Promise.resolve(ref.reload?.()).catch(() => {});
+        }
       }
     } catch (e) {
       if (ref.mounted && reqSeq === ref.seq) setActionError(errText(e));
@@ -2100,7 +2363,8 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
   const notice = challenge?.notice || challenge?.message;
   const nickname = challenge?.nickname;
 
-  const title = !account.enabled ? "扫码登录"
+  const title = !account.enabled ? (homeBridge ? "本机纯 GUI 桥接配置" : "扫码登录")
+    : homeBridge ? (stage === "connected" ? "本机微信桥接已连接" : "连接本机微信桥接器")
     : feishu ? (stage === "starting" ? "准备飞书配置" : stage === "syncing" ? "正在连接" : stage === "connected" ? "已连接" : "扫码创建飞书应用")
     : stage === "starting" ? "安装微信"
     : stage === "quick_login" ? (nickname ? `登录「${nickname}」` : "重新登录微信")
@@ -2110,10 +2374,82 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
     : stage === "connected" ? "已连接"
     : "扫码登录";
 
+  const copyCommand = async (cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      toast("已复制启动命令", "ok");
+    } catch {
+      toast("复制失败", "error");
+    }
+  };
+
   let body: React.ReactNode;
   let actions: React.ReactNode = null;
   if (!account.enabled) {
     body = <p role="status" className="text-muted">账号已停用</p>;
+  } else if (homeBridge) {
+    const bridge = challenge?.bridge;
+    const resolved = bridge ? resolveBridgeCommands(bridge, conn.client.base() || (typeof location !== "undefined" ? location.origin : "")) : null;
+    const activeCmd = resolved ? (cmdOs === "unix" ? resolved.unix : resolved.win) : "";
+    body = <>
+      {stage === "connected" ? (
+        <p role="status" className="text-fg">{challenge?.message || "已通过本机原生微信连接"}</p>
+      ) : (
+        waiting(challenge?.message || "等待本机微信桥接器连接…")
+      )}
+      {bridge ? (
+        <div className="flex w-full flex-col gap-3">
+          <div className="grid gap-2 rounded-lg border border-line bg-sunken p-3 text-2xs sm:grid-cols-2">
+            <div>
+              <span className="text-faint">绑定设备：</span>
+              <span className="font-mono text-fg" translate="no">
+                {bridge.bound_bridge_host || bridge.bound_bridge_id || "首次连接自动锁定"}
+              </span>
+            </div>
+            <div>
+              <span className="text-faint">当前在线：</span>
+              <span className="font-mono text-fg" translate="no">
+                {bridge.connected ? `${bridge.host} (${bridge.gui_backend || bridge.platform || "GUI"})` : "未连接"}
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-2xs font-medium text-muted">在运行官方微信的电脑终端执行以下命令：</span>
+            <div className="flex items-center gap-1" role="tablist" aria-label="系统命令">
+              <button type="button" role="tab" aria-selected={cmdOs === "unix"}
+                className={cx("rounded px-2 py-0.5 text-2xs", cmdOs === "unix" ? "bg-panel font-medium text-fg ring-1 ring-line" : "text-muted hover:text-fg")}
+                onClick={() => setCmdOs("unix")}>
+                macOS / Linux
+              </button>
+              <button type="button" role="tab" aria-selected={cmdOs === "win"}
+                className={cx("rounded px-2 py-0.5 text-2xs", cmdOs === "win" ? "bg-panel font-medium text-fg ring-1 ring-line" : "text-muted hover:text-fg")}
+                onClick={() => setCmdOs("win")}>
+                Windows PowerShell
+              </button>
+            </div>
+          </div>
+          <pre className="w-full overflow-x-auto rounded-lg border border-line bg-sunken p-3 font-mono text-[12px] leading-relaxed text-fg" aria-label="桥接启动命令" translate="no">
+            {activeCmd}
+          </pre>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className="btn-outline" onClick={() => void copyCommand(activeCmd)}>
+              <Copy className="h-3.5 w-3.5" />
+              复制命令
+            </button>
+            {bridge.bound_bridge_id && canAction("unbind_bridge") && actionButton("解除设备绑定", "unbind_bridge", false)}
+            {canAction("rotate_token") && actionButton("重置令牌", "rotate_token", false)}
+          </div>
+          <p className="text-2xs text-faint">
+            提示：先在本机运行 <code className="font-mono">python3 scripts/wechat_gui_bridge.py --doctor</code> 可一键检查系统无障碍权限与微信状态。
+          </p>
+        </div>
+      ) : (
+        waiting("正在加载桥接配置…")
+      )}
+    </>;
+    if (stage === "connected") {
+      actions = <button type="button" className="btn-primary" onClick={close}>完成</button>;
+    }
   } else if (stage === "connected") {
     body = <p role="status">{wechat ? "微信已连接" : feishu ? "飞书已连接" : "已登录"}</p>;
     actions = <button type="button" className="btn-primary" onClick={close}>完成</button>;
@@ -2191,7 +2527,7 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
   const showCancel = !!cancelInstall && stage !== "syncing" && stage !== "connected";
   const error = actionError || pollError;
 
-  return <Modal open onClose={close} title={title}>
+  return <Modal open onClose={close} title={title} width={homeBridge ? 620 : undefined}>
     <div className="flex flex-col items-start gap-4">
       <DeviceBadge name={conn.name} platform={conn.platform} />
       {body}

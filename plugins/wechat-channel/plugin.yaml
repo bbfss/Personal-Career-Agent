@@ -2,15 +2,63 @@ id: wechat-channel
 name: 微信
 icon: 💬
 category: channel
-description: 微信消息渠道（基于 MimicWX-Linux v0.6.1，支持多账号独立实例、WebSocket 实时推送与历史补拉、文本/文件/定位收发）。
-version: '1.0'
+description: 微信消息渠道（支持家庭本机纯 GUI 桥接防风控模式与 MimicWX-Linux 模式，所有收发策略、设备绑定与防风控节奏均由控制台统一控制）。
+version: '1.1'
 kind: connector
 auth: api_key
 config_schema:
+- name: connection_mode
+  label: 接入方式
+  type: string
+  required: false
+  options:
+  - mimicwx
+  - home_bridge
+- name: bridge_token
+  label: 桥接令牌（本机桥接自动生成，留空保持不变）
+  type: password
+  secret: true
+  required: false
+- name: bound_bridge_id
+  label: 绑定桥接设备 ID（留空由首个接入设备自动绑定）
+  type: string
+  required: false
+- name: bound_bridge_host
+  label: 绑定设备名（留空自动记录）
+  type: string
+  required: false
+- name: bridge_public_url
+  label: 服务端桥接地址（留空自动使用当前服务地址）
+  type: string
+  required: false
+- name: min_reply_delay_sec
+  label: 最小回复延迟秒数（防风控，默认 2.5）
+  type: number
+  required: false
+- name: max_reply_delay_sec
+  label: 最大回复延迟秒数（防风控，默认 6.5）
+  type: number
+  required: false
+- name: min_same_chat_gap_sec
+  label: 同会话最小间隔秒数（防风控，默认 2.0）
+  type: number
+  required: false
+- name: max_msgs_per_minute
+  label: 每分钟发送上限（防风控，默认 8）
+  type: integer
+  required: false
+- name: max_msgs_per_hour
+  label: 每小时发送上限（防风控，默认 60）
+  type: integer
+  required: false
+- name: quiet_hours
+  label: 静默时段（如 00:00-07:00，留空不限制）
+  type: string
+  required: false
 - name: base_url
   label: MimicWX 服务地址（http://127.0.0.1:8899）
   type: string
-  required: true
+  required: false
 - name: api_token
   label: API Token（留空表示 MimicWX 未开启鉴权）
   type: password

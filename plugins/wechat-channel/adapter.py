@@ -26,11 +26,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import hashlib
+import hmac
 import json
 import logging
 import os
+import random
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import threading
@@ -73,6 +77,16 @@ HISTORY_PAGE_LIMIT = 100
 WS_PING_INTERVAL = 30
 WS_PING_TIMEOUT = 15
 
+BRIDGE_HEARTBEAT_TIMEOUT_SEC = 45.0
+BRIDGE_COMMAND_TIMEOUT_SEC = 45.0
+BRIDGE_MAX_POLL_SEC = 25.0
+BRIDGE_MAX_INBOUND_BATCH = 100
+DEFAULT_BRIDGE_MIN_DELAY_SEC = 2.5
+DEFAULT_BRIDGE_MAX_DELAY_SEC = 6.5
+DEFAULT_BRIDGE_SAME_CHAT_GAP_SEC = 2.0
+DEFAULT_BRIDGE_MAX_PER_MINUTE = 8
+DEFAULT_BRIDGE_MAX_PER_HOUR = 60
+
 IGNORED_CONVERSATION_IDS: frozenset[str] = frozenset({
     "filehelper",
     "weixin",
@@ -85,6 +99,129 @@ IGNORED_CONVERSATION_IDS: frozenset[str] = frozenset({
     "weibo",
     "qqmail",
 })
+
+IGNORED_BRIDGE_CHAT_NAMES: frozenset[str] = frozenset({
+    "文件传输助手",
+    "file transfer",
+    "微信团队",
+    "wechat team",
+    "微信支付",
+    "wechat pay",
+    "服务通知",
+    "service notifications",
+    "订阅号消息",
+    "订阅号",
+    "腾讯新闻",
+    "公众号",
+    "折叠的群聊",
+    "折叠置顶聊天",
+    "微信运动",
+    "新的朋友",
+})
+
+_BRIDGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,79}$")
+_QUIET_HOURS_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _default_bridge_server_url() -> str:
+    return str(os.environ.get("PCA_BRIDGE_PUBLIC_URL") or "").strip().rstrip("/")
+
+
+def _parse_quiet_hours(raw: Any) -> tuple[int, int] | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    m = _QUIET_HOURS_RE.fullmatch(text)
+    if not m:
+        raise ChannelError("静默时段格式应为 HH:MM-HH:MM（例如 00:00-07:00）")
+    start_min = int(m.group(1)) * 60 + int(m.group(2))
+    end_min = int(m.group(3)) * 60 + int(m.group(4))
+    if start_min == end_min:
+        raise ChannelError("静默时段起止时间不能相同")
+    return (start_min, end_min)
+
+
+def _in_quiet_hours(window: tuple[int, int] | None, now: datetime | None = None) -> bool:
+    if window is None:
+        return False
+    dt = now or datetime.now()
+    cur = dt.hour * 60 + dt.minute
+    start_min, end_min = window
+    if start_min < end_min:
+        return start_min <= cur < end_min
+    return cur >= start_min or cur < end_min
+
+
+def _parse_strict_float(raw: Any, default: float, *, field_label: str, minimum: float = 0.0, maximum: float | None = None) -> float:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ChannelError(f"{field_label}必须是数字") from exc
+    if val != val or val < minimum or (maximum is not None and val > maximum):
+        bound = f"{minimum}–{maximum}" if maximum is not None else f">= {minimum}"
+        raise ChannelError(f"{field_label}超出允许范围（{bound}）")
+    return val
+
+
+def _parse_strict_int(raw: Any, default: int, *, field_label: str, minimum: int = 1, maximum: int | None = None) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        fval = float(raw)
+        val = int(fval)
+        if fval != val:
+            raise ValueError("not integer")
+    except (TypeError, ValueError) as exc:
+        raise ChannelError(f"{field_label}必须是整数") from exc
+    if val < minimum or (maximum is not None and val > maximum):
+        bound = f"{minimum}–{maximum}" if maximum is not None else f">= {minimum}"
+        raise ChannelError(f"{field_label}超出允许范围（{bound}）")
+    return val
+
+
+def _validate_bridge_config(config: dict[str, Any]) -> None:
+    mode = str(config.get("connection_mode") or "mimicwx").strip().lower()
+    if mode not in ("mimicwx", "home_bridge"):
+        raise ChannelError(f"不支持的微信接入方式：{mode}")
+    if mode != "home_bridge":
+        return
+    min_d = _parse_strict_float(
+        config.get("min_reply_delay_sec"), DEFAULT_BRIDGE_MIN_DELAY_SEC,
+        field_label="最小拟人回复延迟", minimum=0.0, maximum=120.0,
+    )
+    max_d = _parse_strict_float(
+        config.get("max_reply_delay_sec"), DEFAULT_BRIDGE_MAX_DELAY_SEC,
+        field_label="最大拟人回复延迟", minimum=0.0, maximum=180.0,
+    )
+    if max_d < min_d:
+        raise ChannelError("最大回复延迟不能小于最小回复延迟")
+    _parse_strict_float(
+        config.get("min_same_chat_gap_sec"), DEFAULT_BRIDGE_SAME_CHAT_GAP_SEC,
+        field_label="同联系人最小发送间隔", minimum=0.0, maximum=300.0,
+    )
+    per_min = _parse_strict_int(
+        config.get("max_msgs_per_minute"), DEFAULT_BRIDGE_MAX_PER_MINUTE,
+        field_label="每分钟发送上限", minimum=1, maximum=60,
+    )
+    per_hr = _parse_strict_int(
+        config.get("max_msgs_per_hour"), DEFAULT_BRIDGE_MAX_PER_HOUR,
+        field_label="每小时发送上限", minimum=1, maximum=1000,
+    )
+    if per_hr < per_min:
+        raise ChannelError("每小时发送上限不能小于每分钟发送上限")
+    _parse_quiet_hours(config.get("quiet_hours"))
+    bound_id = str(config.get("bound_bridge_id") or "").strip()
+    if bound_id and not _BRIDGE_ID_RE.fullmatch(bound_id):
+        raise ChannelError("绑定桥接设备 ID 格式不合法")
+    pub_url = str(config.get("bridge_public_url") or "").strip()
+    if pub_url:
+        if any(ch in pub_url for ch in ("\r", "\n", "\x00")):
+            raise ChannelError("桥接接入服务端地址包含非法字符")
+        parsed = urllib.parse.urlsplit(pub_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ChannelError("桥接接入服务端地址必须是合法的 http:// 或 https:// 地址")
 
 
 def _parse_bool(value: Any, default: bool = False) -> bool:
@@ -611,8 +748,119 @@ class WeChatChannelAdapter(ChannelAdapter):
         self._skip_first_overlap: bool = False
         self._last_probe: dict[str, Any] = {}
         self._http = self._make_http_client()
+        # 家庭本机纯 GUI 桥接运行态（每账号完全隔离）
+        self._bridge_cond = threading.Condition()
+        self._bridge_send_lock = threading.Lock()
+        self._bridge_queue: collections.deque[dict[str, Any]] = collections.deque()
+        self._bridge_inflight: dict[str, dict[str, Any]] = {}
+        self._bridge_poll_gen: int = 0
+        self._bridge_active: dict[str, Any] = {}
+        self._bridge_sent_times: collections.deque[float] = collections.deque()
+        self._bridge_chat_last_sent: dict[str, float] = {}
 
     # ---- 配置属性 ----
+
+    @property
+    def connection_mode(self) -> str:
+        mode = str(self.config.get("connection_mode") or "mimicwx").strip().lower()
+        return "home_bridge" if mode == "home_bridge" else "mimicwx"
+
+    @property
+    def is_home_bridge(self) -> bool:
+        return self.connection_mode == "home_bridge"
+
+    @property
+    def bridge_token(self) -> str:
+        return str(self.config.get("bridge_token") or "").strip()
+
+    @property
+    def bound_bridge_id(self) -> str:
+        return str(self.config.get("bound_bridge_id") or "").strip()
+
+    @property
+    def bound_bridge_host(self) -> str:
+        return str(self.config.get("bound_bridge_host") or "").strip()
+
+    @property
+    def bridge_public_url(self) -> str:
+        raw = str(self.config.get("bridge_public_url") or "").strip().rstrip("/")
+        return raw or _default_bridge_server_url()
+
+    @property
+    def min_reply_delay_sec(self) -> float:
+        return _parse_float(self.config.get("min_reply_delay_sec"), DEFAULT_BRIDGE_MIN_DELAY_SEC, minimum=0.0)
+
+    @property
+    def max_reply_delay_sec(self) -> float:
+        return max(
+            self.min_reply_delay_sec,
+            _parse_float(self.config.get("max_reply_delay_sec"), DEFAULT_BRIDGE_MAX_DELAY_SEC, minimum=0.0),
+        )
+
+    @property
+    def min_same_chat_gap_sec(self) -> float:
+        return _parse_float(self.config.get("min_same_chat_gap_sec"), DEFAULT_BRIDGE_SAME_CHAT_GAP_SEC, minimum=0.0)
+
+    @property
+    def max_msgs_per_minute(self) -> int:
+        return _parse_int(self.config.get("max_msgs_per_minute"), DEFAULT_BRIDGE_MAX_PER_MINUTE, minimum=1)
+
+    @property
+    def max_msgs_per_hour(self) -> int:
+        return max(
+            self.max_msgs_per_minute,
+            _parse_int(self.config.get("max_msgs_per_hour"), DEFAULT_BRIDGE_MAX_PER_HOUR, minimum=1),
+        )
+
+    @property
+    def quiet_hours_window(self) -> tuple[int, int] | None:
+        try:
+            return _parse_quiet_hours(self.config.get("quiet_hours"))
+        except ChannelError:
+            return None
+
+    @classmethod
+    def driver_info(cls, accounts: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "home_bridge": {
+                "supported": True,
+                "default_server_url": _default_bridge_server_url(),
+                "bridges": [
+                    {"id": "home_bridge", "name": "本机纯 GUI 桥接（推荐 · 防风控）", "risk_level": "low"},
+                    {"id": "mimicwx", "name": "MimicWX 实例 / 容器", "risk_level": "elevated"},
+                ],
+            }
+        }
+
+    @classmethod
+    def prepare_account(
+        cls, account_id: str, config: dict[str, Any], setup: str | None, accounts: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        cfg = dict(config or {})
+        _validate_bridge_config(cfg)
+        mode = str(cfg.get("connection_mode") or "mimicwx").strip().lower()
+        if mode == "home_bridge":
+            cfg["connection_mode"] = "home_bridge"
+            if not str(cfg.get("bridge_token") or "").strip():
+                cfg["bridge_token"] = secrets.token_urlsafe(32)
+            cfg.setdefault("min_reply_delay_sec", DEFAULT_BRIDGE_MIN_DELAY_SEC)
+            cfg.setdefault("max_reply_delay_sec", DEFAULT_BRIDGE_MAX_DELAY_SEC)
+            cfg.setdefault("min_same_chat_gap_sec", DEFAULT_BRIDGE_SAME_CHAT_GAP_SEC)
+            cfg.setdefault("max_msgs_per_minute", DEFAULT_BRIDGE_MAX_PER_MINUTE)
+            cfg.setdefault("max_msgs_per_hour", DEFAULT_BRIDGE_MAX_PER_HOUR)
+        return cfg, {}
+
+    @classmethod
+    def check_update(
+        cls, current_config: dict[str, Any], updates: dict[str, Any], accounts: list[dict[str, Any]], account_id: str
+    ) -> None:
+        merged = dict(current_config or {})
+        for k, v in (updates or {}).items():
+            if v is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = v
+        _validate_bridge_config(merged)
 
     @property
     def base_url(self) -> str:
@@ -887,7 +1135,28 @@ class WeChatChannelAdapter(ChannelAdapter):
         return max(0.0, MANAGED_STARTUP_GRACE_SEC - max(0.0, time.time() - self._managed_started_at))
 
     def probe_status(self, *, update_state: bool = True) -> dict[str, Any]:
-        """探测 MimicWX `GET /status`（免鉴权），返回结构化健康快照并同步 LoginState。"""
+        """探测 MimicWX `GET /status`（免鉴权），或在本机桥接模式下返回桥接实时快照。"""
+        if self.is_home_bridge:
+            snap = self._bridge_public_snapshot()
+            logged_in = bool(snap["connected"] and snap["wechat_status"] == "logged_in")
+            probe = {
+                "reachable": bool(snap["connected"]),
+                "logged_in": logged_in,
+                "raw_status": snap["wechat_status"],
+                "version": snap["wechat_version"],
+                "db_available": logged_in,
+                "contacts": 0,
+                "listen_count": 0,
+                "uptime_secs": 0,
+                "message_cursor": self._message_cursor,
+                "ws_connected": False,
+                "novnc_url": "",
+                "bridge_status": snap,
+                "error": None if snap["connected"] else "等待本机微信桥接连接",
+                "checked_at": time.time(),
+            }
+            self._last_probe = probe
+            return dict(probe)
         if not self.base_url:
             probe = {
                 "reachable": False,
@@ -975,6 +1244,20 @@ class WeChatChannelAdapter(ChannelAdapter):
 
     def health(self) -> dict[str, Any]:
         """返回最近一次探测结果与本地同步位点，供状态检查与测试断言使用。"""
+        if self.is_home_bridge:
+            snap = self._bridge_public_snapshot()
+            logged_in = bool(snap["connected"] and snap["wechat_status"] == "logged_in")
+            with self._state_io_lock:
+                return {
+                    "mode": "home_bridge",
+                    "reachable": bool(snap["connected"]),
+                    "logged_in": logged_in,
+                    "db_available": logged_in,
+                    "bridge_status": snap,
+                    "checkpoint_time": self._checkpoint_time,
+                    "initialized_at": self._initialized_at,
+                    "message_cursor": self._message_cursor,
+                }
         with self._state_io_lock:
             base = dict(self._last_probe)
             base.update({
@@ -989,6 +1272,24 @@ class WeChatChannelAdapter(ChannelAdapter):
     # ---- 生命周期 ----
 
     def start(self) -> None:
+        if self.is_home_bridge:
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            if not self.bridge_token:
+                self.persist_config({"bridge_token": secrets.token_urlsafe(32)})
+            with self._click_gate:
+                self._stopped = False
+                self._stop_event.clear()
+            self._load_or_init_state(initial_cursor=0)
+            bound_hint = self.bound_bridge_host or self.bound_bridge_id
+            label = f"等待本机桥接 · {bound_hint}" if bound_hint else "等待本机微信桥接连接"
+            self.set_state("needs_auth", account_label=label, error=None)
+            self._worker_thread = threading.Thread(
+                target=self._bridge_watchdog_loop,
+                name=f"wechat-bridge-{self.account_id}",
+                daemon=True,
+            )
+            self._worker_thread.start()
+            return
         if not self.base_url:
             self.set_state("needs_auth", error="请配置 MimicWX 服务地址（base_url）")
             return
@@ -1010,6 +1311,9 @@ class WeChatChannelAdapter(ChannelAdapter):
         """仅停止入站 WS/轮询拉取，保留 _http 客户端以便在途回复安全发出。"""
         self._stop_event.set()
         self._ws_connected = False
+        with self._bridge_cond:
+            self._bridge_poll_gen += 1
+            self._bridge_cond.notify_all()
         loop = self._ws_loop
         conn = self._ws_conn
         if loop is not None and not loop.is_closed():
@@ -1036,6 +1340,11 @@ class WeChatChannelAdapter(ChannelAdapter):
         self._stop_event.set()
         with self._click_gate:
             self._stopped = True
+        with self._bridge_cond:
+            self._bridge_poll_gen += 1
+            self._fail_bridge_inflight_unlocked("微信账号已停止")
+            self._bridge_queue.clear()
+            self._bridge_cond.notify_all()
         self.stop_receiving()
         try:
             self._http.close()
@@ -1044,8 +1353,25 @@ class WeChatChannelAdapter(ChannelAdapter):
         self._http = self._make_http_client()
         self.set_state("disconnected")
 
+    def logout(self) -> None:
+        if self.is_home_bridge:
+            self.persist_config({"bound_bridge_id": None, "bound_bridge_host": None})
+            with self._bridge_cond:
+                self._bridge_active.clear()
+                self._bridge_poll_gen += 1
+                self._fail_bridge_inflight_unlocked("已解绑本机桥接")
+                self._bridge_queue.clear()
+                self._bridge_cond.notify_all()
+            self.stop()
+            return
+        super().logout()
+
     def start_login(self) -> LoginState:
         """触发即时状态探活；未登录时返回 qr_pending 并附带 noVNC 扫码指引，已登录则保持连接。"""
+        if self.is_home_bridge:
+            if self._worker_thread is None or not self._worker_thread.is_alive():
+                self.start()
+            return self.state()
         if self._worker_thread is None or not self._worker_thread.is_alive():
             self.start()
         else:
@@ -1313,6 +1639,8 @@ class WeChatChannelAdapter(ChannelAdapter):
     def login_challenge(self) -> dict[str, Any]:
         if self._stopped or self._stop_event.is_set():
             raise ChannelConflict("请先启用渠道账号")
+        if self.is_home_bridge:
+            return self._bridge_login_challenge()
         probe = self.probe_status(update_state=True)
         if probe.get("logged_in"):
             if probe.get("db_available"):
@@ -1398,6 +1726,8 @@ class WeChatChannelAdapter(ChannelAdapter):
         raise ChannelConflict("当前登录窗口未显示操作按钮")
 
     def login_action(self, action: str) -> dict[str, Any]:
+        if self.is_home_bridge:
+            return self._bridge_login_action(action)
         if action not in {"dismiss_notice", "quick_login", "switch_to_qr", "refresh_qr"}:
             raise ChannelError("未知的微信登录操作")
         if self._stopped or self._stop_event.is_set():
@@ -1440,6 +1770,494 @@ class WeChatChannelAdapter(ChannelAdapter):
             return self.login_challenge()
         finally:
             self._login_action_lock.release()
+
+    # ---- 家庭本机纯 GUI 桥接协议与服务端防风控引擎 ----
+
+    def _bridge_is_online_unlocked(self, now_mono: float | None = None) -> bool:
+        hb = _parse_float(self._bridge_active.get("last_heartbeat_mono"), 0.0, minimum=0.0)
+        if hb <= 0:
+            return False
+        cur = time.monotonic() if now_mono is None else now_mono
+        return (cur - hb) <= BRIDGE_HEARTBEAT_TIMEOUT_SEC
+
+    def _bridge_rate_counts_unlocked(self, now_mono: float | None = None) -> tuple[int, int]:
+        cur = time.monotonic() if now_mono is None else now_mono
+        while self._bridge_sent_times and (cur - self._bridge_sent_times[0]) > 3600.0:
+            self._bridge_sent_times.popleft()
+        per_hour = len(self._bridge_sent_times)
+        per_min = sum(1 for ts in self._bridge_sent_times if (cur - ts) <= 60.0)
+        return per_min, per_hour
+
+    def _fail_bridge_inflight_unlocked(self, error: str) -> None:
+        for entry in list(self._bridge_inflight.values()):
+            entry["ok"] = False
+            entry["error"] = error
+            entry["event"].set()
+        self._bridge_inflight.clear()
+
+    def _bridge_public_snapshot(self) -> dict[str, Any]:
+        with self._bridge_cond:
+            online = self._bridge_is_online_unlocked()
+            active = dict(self._bridge_active) if online else {}
+            per_min, per_hour = self._bridge_rate_counts_unlocked()
+        return {
+            "mode": "home_bridge",
+            "connected": online,
+            "bridge_id": str(active.get("bridge_id") or ""),
+            "host": str(active.get("host") or ""),
+            "platform": str(active.get("platform") or ""),
+            "gui_backend": str(active.get("gui_backend") or ""),
+            "wechat_status": str(active.get("wechat_status") or ("offline" if not online else "unknown")),
+            "wechat_account": str(active.get("wechat_account") or ""),
+            "wechat_version": str(active.get("wechat_version") or ""),
+            "last_heartbeat_at": float(active.get("last_heartbeat_at") or 0.0) if online else 0.0,
+            "bound_bridge_id": self.bound_bridge_id,
+            "bound_bridge_host": self.bound_bridge_host,
+            "msgs_last_minute": per_min,
+            "msgs_last_hour": per_hour,
+            "max_msgs_per_minute": self.max_msgs_per_minute,
+            "max_msgs_per_hour": self.max_msgs_per_hour,
+            "quiet_hours": str(self.config.get("quiet_hours") or "").strip(),
+            "in_quiet_hours": _in_quiet_hours(self.quiet_hours_window),
+        }
+
+    def public_meta(self) -> dict[str, Any]:
+        if not self.is_home_bridge:
+            return {}
+        return {"bridge_status": self._bridge_public_snapshot()}
+
+    def _bridge_setup_commands(self) -> dict[str, Any]:
+        configured_url = self.bridge_public_url
+        server_url = configured_url or "<你的服务端地址，如 http://100.66.156.60:8787>"
+        token = self.bridge_token
+        aid = self.account_id
+        unix_cmd = (
+            f"PCA_BRIDGE_TOKEN={shlex.quote(token)} "
+            f"python3 scripts/wechat_gui_bridge.py "
+            f"--server {shlex.quote(server_url)} --account {shlex.quote(aid)} --save"
+        )
+        ps_url = server_url.replace("'", "''")
+        ps_aid = aid.replace("'", "''")
+        ps_tok = token.replace("'", "''")
+        win_cmd = (
+            f"$env:PCA_BRIDGE_TOKEN='{ps_tok}'; "
+            f"python scripts\\wechat_gui_bridge.py --server '{ps_url}' --account '{ps_aid}' --save"
+        )
+        return {
+            "server_url": server_url,
+            "server_url_is_placeholder": not bool(configured_url),
+            "command_unix": unix_cmd,
+            "command_win": win_cmd,
+        }
+
+    def _bridge_login_challenge(self) -> dict[str, Any]:
+        snap = self._bridge_public_snapshot()
+        cmds = self._bridge_setup_commands()
+        actions = ["rotate_token"]
+        if snap["bound_bridge_id"]:
+            actions.append("unbind_bridge")
+        bridge_payload = {
+            **snap,
+            **cmds,
+            "account_id": self.account_id,
+            "token": self.bridge_token,
+        }
+        if not snap["connected"]:
+            bound = snap["bound_bridge_host"] or snap["bound_bridge_id"]
+            msg = (
+                f"等待已绑定设备「{bound}」上的微信桥接器上线…"
+                if bound
+                else "请在你常用的 Mac / Windows 电脑打开官方微信，并运行下方桥接命令"
+            )
+            return dict(
+                stage="waiting_bridge",
+                status=self.state().status,
+                message=msg,
+                actions=actions,
+                bridge=bridge_payload,
+            )
+        wstatus = snap["wechat_status"]
+        host = snap["host"] or snap["bridge_id"]
+        if wstatus == "logged_in":
+            who = f"（{snap['wechat_account']}）" if snap["wechat_account"] else ""
+            return dict(
+                stage="connected",
+                status=self.state().status,
+                message=f"已通过「{host}」本机原生微信连接{who}",
+                actions=actions,
+                bridge=bridge_payload,
+            )
+        if wstatus == "waiting_login":
+            return dict(
+                stage="wechat_logged_out",
+                status=self.state().status,
+                message=f"「{host}」已连接，请在该电脑的官方微信窗口完成扫码登录",
+                actions=actions,
+                bridge=bridge_payload,
+            )
+        return dict(
+            stage="wechat_not_running",
+            status=self.state().status,
+            message=f"「{host}」已连接，但尚未检测到运行中的官方微信，请先打开微信客户端",
+            actions=actions,
+            bridge=bridge_payload,
+        )
+
+    def _bridge_login_action(self, action: str) -> dict[str, Any]:
+        if self._stopped or self._stop_event.is_set():
+            raise ChannelConflict("渠道连接已停用")
+        if action not in {"rotate_token", "unbind_bridge"}:
+            raise ChannelError("未知的桥接操作")
+        if action == "rotate_token":
+            new_token = secrets.token_urlsafe(32)
+            self.persist_config({
+                "bridge_token": new_token,
+                "bound_bridge_id": None,
+                "bound_bridge_host": None,
+            })
+            with self._bridge_cond:
+                self._bridge_active.clear()
+                self._bridge_poll_gen += 1
+                self._fail_bridge_inflight_unlocked("桥接令牌已重置")
+                self._bridge_queue.clear()
+                self._bridge_cond.notify_all()
+            self.set_state("needs_auth", account_label="等待本机微信桥接连接", error=None)
+            return self._bridge_login_challenge()
+        # unbind_bridge：解除当前设备锁定，允许切换到另一台电脑运行微信
+        self.persist_config({"bound_bridge_id": None, "bound_bridge_host": None})
+        with self._bridge_cond:
+            self._bridge_active.clear()
+            self._bridge_poll_gen += 1
+            self._fail_bridge_inflight_unlocked("已解除设备绑定")
+            self._bridge_queue.clear()
+            self._bridge_cond.notify_all()
+        self.set_state("needs_auth", account_label="等待新设备桥接连接", error=None)
+        return self._bridge_login_challenge()
+
+    def _bridge_watchdog_loop(self) -> None:
+        while not self._stop_event.wait(3.0):
+            dropped_host = ""
+            with self._bridge_cond:
+                hb = _parse_float(self._bridge_active.get("last_heartbeat_mono"), 0.0, minimum=0.0)
+                if hb > 0 and (time.monotonic() - hb) > BRIDGE_HEARTBEAT_TIMEOUT_SEC:
+                    dropped_host = str(self._bridge_active.get("host") or self._bridge_active.get("bridge_id") or "")
+                    self._bridge_active.clear()
+                    self._fail_bridge_inflight_unlocked("本机微信桥接心跳超时已离线")
+                    self._bridge_cond.notify_all()
+            if dropped_host and not self._stop_event.is_set():
+                self.set_state(
+                    "disconnected",
+                    account_label=f"桥接离线 · {dropped_host}",
+                    error=f"本机微信桥接「{dropped_host}」心跳超时，请检查该电脑是否休眠或断网",
+                )
+
+    def _verify_bridge_request(
+        self, headers: dict[str, str], payload: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str, str]:
+        if not self.is_home_bridge:
+            return ({"status_code": 403, "body": {"error": "当前微信账号未启用本机桥接模式"}}, "", "")
+        if self._stopped or self._stop_event.is_set():
+            return ({"status_code": 409, "body": {"error": "微信账号已停用"}}, "", "")
+        expected = self.bridge_token
+        auth = str(headers.get("authorization") or "")
+        scheme, _, provided = auth.partition(" ")
+        if not expected or scheme.lower() != "bearer" or not hmac.compare_digest(provided.strip(), expected):
+            return ({"status_code": 401, "body": {"error": "桥接令牌无效"}}, "", "")
+        bridge_id = str(payload.get("bridge_id") or "").strip()
+        if not bridge_id or not _BRIDGE_ID_RE.fullmatch(bridge_id):
+            return ({"status_code": 400, "body": {"error": "缺少合法的 bridge_id"}}, "", "")
+        host = str(payload.get("host") or "").strip()[:80] or bridge_id
+        bound = self.bound_bridge_id
+        if bound and bound != bridge_id:
+            bound_label = self.bound_bridge_host or bound
+            return (
+                {
+                    "status_code": 403,
+                    "body": {"error": f"此账号已绑定设备「{bound_label}」，请先在控制台解除绑定后再切换设备"},
+                },
+                "",
+                "",
+            )
+        if not bound:
+            self.persist_config({"bound_bridge_id": bridge_id, "bound_bridge_host": host})
+        elif host and host != self.bound_bridge_host:
+            self.persist_config({"bound_bridge_host": host})
+        return (None, bridge_id, host)
+
+    def _update_bridge_heartbeat(self, bridge_id: str, host: str, payload: dict[str, Any]) -> None:
+        platform_name = str(payload.get("platform") or "").strip()[:32]
+        gui_backend = str(payload.get("gui_backend") or "").strip()[:48]
+        wechat_status = str(payload.get("wechat_status") or "logged_in").strip().lower()
+        if wechat_status not in ("logged_in", "waiting_login", "not_running"):
+            wechat_status = "unknown"
+        wechat_account = str(payload.get("wechat_account") or "").strip()[:80]
+        wechat_version = str(payload.get("wechat_version") or "").strip()[:32]
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        with self._bridge_cond:
+            prev_status = str(self._bridge_active.get("wechat_status") or "")
+            prev_host = str(self._bridge_active.get("host") or "")
+            self._bridge_active = {
+                "bridge_id": bridge_id,
+                "host": host,
+                "platform": platform_name or self._bridge_active.get("platform") or "",
+                "gui_backend": gui_backend or self._bridge_active.get("gui_backend") or "",
+                "wechat_status": wechat_status,
+                "wechat_account": wechat_account or self._bridge_active.get("wechat_account") or "",
+                "wechat_version": wechat_version or self._bridge_active.get("wechat_version") or "",
+                "last_heartbeat_mono": now_mono,
+                "last_heartbeat_at": now_wall,
+            }
+        cur_state = self.state()
+        if wechat_status == "logged_in":
+            label = " · ".join(p for p in ("本机桥接", host, wechat_account) if p)
+            if cur_state.status != "connected" or cur_state.account_label != label or cur_state.error:
+                self.set_state("connected", account_label=label, error=None)
+        elif wechat_status == "waiting_login":
+            label = f"等待微信扫码 · {host}"
+            if cur_state.status != "qr_pending" or prev_status != wechat_status or prev_host != host:
+                self.set_state("qr_pending", account_label=label, error=None)
+        else:
+            label = f"未打开微信 · {host}"
+            if cur_state.status != "disconnected" or prev_status != wechat_status or prev_host != host:
+                self.set_state("disconnected", account_label=label, error=f"请先在「{host}」打开官方微信客户端")
+
+    def _ingest_bridge_message(self, item: dict[str, Any], *, host: str) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            return {"ok": True, "ignored": "invalid_item"}
+        chat_name = str(item.get("chat_name") or item.get("conversation_name") or "").strip()
+        sender_name = str(item.get("sender_name") or chat_name).strip()
+        text = str(item.get("text") or "").strip()
+        is_group = _parse_bool(item.get("is_group"), default=False)
+        if not chat_name:
+            return {"ok": True, "ignored": "missing_chat_name"}
+        if is_group and not self.allow_groups:
+            return {"ok": True, "ignored": "group_disabled"}
+        if (
+            chat_name.lower() in IGNORED_BRIDGE_CHAT_NAMES
+            or _is_ignored_conversation(chat_name, sender_name, is_group=is_group)
+        ):
+            return {"ok": True, "ignored": "system_or_official_account"}
+        if not text:
+            return {"ok": True, "ignored": "empty_text"}
+        raw_ts = _parse_float(item.get("timestamp"), 0.0, minimum=0.0)
+        ts = raw_ts if raw_ts > 0 else time.time()
+        msg_id = str(item.get("msg_id") or item.get("message_id") or "").strip()
+        if not msg_id:
+            digest = hashlib.sha256(
+                f"{chat_name}\x00{sender_name}\x00{text}\x00{int(ts) // 2}".encode("utf-8")
+            ).hexdigest()[:24]
+            msg_id = f"hb:{digest}"
+        with self._state_io_lock:
+            if msg_id in self._recent_set:
+                return {"ok": True, "duplicate": True}
+            if self._consume_outbound_echo_unlocked(chat_name, text, create_time=int(ts)):
+                self._remember_message_id_unlocked(msg_id)
+                self._save_state_unlocked()
+                return {"ok": True, "ignored": "outbound_echo"}
+            self._remember_message_id_unlocked(msg_id)
+            if int(ts) > self._checkpoint_time:
+                self._checkpoint_time = int(ts)
+            self._save_state_unlocked()
+        inbound = InboundEvent(
+            account_id=self.account_id,
+            driver=self.channel_type,
+            external_event_id=msg_id,
+            external_user_id=sender_name if is_group else chat_name,
+            external_chat_id=chat_name,
+            text=text,
+            kind="text",
+            sender_name=sender_name or chat_name,
+            chat_type="group" if is_group else "direct",
+            meta={
+                "wechat_message_id": msg_id,
+                "wechat_conversation_id": chat_name,
+                "wechat_conversation_name": chat_name,
+                "wechat_sender_name": sender_name,
+                "wechat_is_group": is_group,
+                "wechat_bridge_host": host,
+                "wechat_delivery": "home_bridge",
+            },
+            timestamp=ts,
+        )
+        res = self.emit_inbound(inbound)
+        return {"accepted": True, **res}
+
+    def handle_bridge(
+        self,
+        action: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        err, bridge_id, host = self._verify_bridge_request(headers, payload)
+        if err is not None:
+            return err
+        self._update_bridge_heartbeat(bridge_id, host, payload)
+
+        if action == "inbound":
+            raw_msgs = payload.get("messages")
+            if not isinstance(raw_msgs, list):
+                return {"status_code": 400, "body": {"error": "messages 必须是数组"}}
+            accepted = 0
+            ignored = 0
+            for item in raw_msgs[:BRIDGE_MAX_INBOUND_BATCH]:
+                res = self._ingest_bridge_message(item, host=host)
+                if res.get("accepted"):
+                    accepted += 1
+                else:
+                    ignored += 1
+            return {"ok": True, "accepted": accepted, "ignored": ignored}
+
+        if action == "result":
+            cmd_id = str(payload.get("cmd_id") or "").strip()
+            if not cmd_id:
+                return {"status_code": 400, "body": {"error": "缺少 cmd_id"}}
+            ok = bool(payload.get("ok"))
+            err_msg = str(payload.get("error") or "").strip() or None
+            with self._bridge_cond:
+                entry = self._bridge_inflight.pop(cmd_id, None)
+                if entry is not None:
+                    entry["ok"] = ok
+                    entry["error"] = err_msg
+                    entry["event"].set()
+            return {"ok": True, "matched": entry is not None}
+
+        if action == "poll":
+            timeout_sec = min(
+                BRIDGE_MAX_POLL_SEC,
+                max(0.1, _parse_float(payload.get("timeout_sec"), BRIDGE_MAX_POLL_SEC, minimum=0.1)),
+            )
+            deadline = time.monotonic() + timeout_sec
+            with self._bridge_cond:
+                self._bridge_poll_gen += 1
+                my_gen = self._bridge_poll_gen
+                self._bridge_cond.notify_all()
+                while not self._bridge_queue:
+                    if self._stop_event.is_set() or my_gen != self._bridge_poll_gen:
+                        return {"ok": True, "commands": [], "policy": {"allow_groups": self.allow_groups}}
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if self._bridge_active.get("bridge_id") == bridge_id:
+                            self._bridge_active["last_heartbeat_mono"] = time.monotonic()
+                            self._bridge_active["last_heartbeat_at"] = time.time()
+                        return {"ok": True, "commands": [], "policy": {"allow_groups": self.allow_groups}}
+                    self._bridge_cond.wait(timeout=min(remaining, 1.0))
+                if self._stop_event.is_set() or my_gen != self._bridge_poll_gen:
+                    return {"ok": True, "commands": [], "policy": {"allow_groups": self.allow_groups}}
+                if self._bridge_active.get("bridge_id") == bridge_id:
+                    self._bridge_active["last_heartbeat_mono"] = time.monotonic()
+                    self._bridge_active["last_heartbeat_at"] = time.time()
+                cmd = self._bridge_queue.popleft()
+                return {
+                    "ok": True,
+                    "commands": [cmd],
+                    "policy": {"allow_groups": self.allow_groups},
+                }
+
+        return {"status_code": 404, "body": {"error": "不支持的桥接动作"}}
+
+    def _acquire_bridge_pace_slot(self, chat_name: str, text_len: int) -> None:
+        """服务端统一防风控节流：静默时段、每小时硬上限、每分钟平滑排队、拟人随机延迟与同会话间隔。"""
+        if _in_quiet_hours(self.quiet_hours_window):
+            raise ChannelDeliveryError("当前处于防风控静默时段，已暂停发送微信消息")
+        while True:
+            if self._stopped or self._stop_event.is_set():
+                raise ChannelDeliveryError("微信账号已停用，取消发送")
+            now = time.monotonic()
+            with self._bridge_cond:
+                per_min, per_hour = self._bridge_rate_counts_unlocked(now)
+                if per_hour >= self.max_msgs_per_hour:
+                    raise ChannelDeliveryError(
+                        f"已触发微信每小时防风控发送上限（{self.max_msgs_per_hour} 条/小时），请稍后再试"
+                    )
+                if per_min >= self.max_msgs_per_minute:
+                    oldest_in_min = next((t for t in self._bridge_sent_times if (now - t) <= 60.0), now)
+                    wait_sec = max(0.2, 60.0 - (now - oldest_in_min) + random.uniform(0.2, 0.8))
+                else:
+                    wait_sec = 0.0
+            if wait_sec > 0:
+                if self._stop_event.wait(wait_sec):
+                    raise ChannelDeliveryError("微信账号已停用，取消发送")
+                continue
+            break
+
+        lo = self.min_reply_delay_sec
+        hi = self.max_reply_delay_sec
+        delay = 0.0
+        if hi > 0:
+            mid = (lo + hi) / 2.0
+            sigma = max(0.05, (hi - lo) / 4.0)
+            base = min(hi, max(lo, random.gauss(mid, sigma))) if hi > lo else lo
+            typing_extra = min(2.5, max(0, text_len) * 0.03) if hi > 0 else 0.0
+            delay = min(hi + 2.5, base + typing_extra)
+        last_chat = self._bridge_chat_last_sent.get(chat_name, 0.0)
+        if last_chat > 0 and self.min_same_chat_gap_sec > 0:
+            elapsed = time.monotonic() - last_chat
+            if elapsed + delay < self.min_same_chat_gap_sec:
+                delay = self.min_same_chat_gap_sec - elapsed
+        if delay > 0:
+            if self._stop_event.wait(delay):
+                raise ChannelDeliveryError("微信账号已停用，取消发送")
+
+    def _deliver_via_bridge(
+        self,
+        *,
+        chat_name: str,
+        kind: str,
+        echo_text: str,
+        payload: dict[str, Any],
+    ) -> DeliveryReceipt:
+        with self._bridge_send_lock:
+            with self._bridge_cond:
+                if not self._bridge_is_online_unlocked():
+                    raise ChannelDeliveryError("本机微信桥接未在线，请先在绑定电脑运行桥接程序")
+                if str(self._bridge_active.get("wechat_status") or "") != "logged_in":
+                    raise ChannelDeliveryError("本机微信客户端尚未登录，请先在该电脑扫码登录")
+            self._acquire_bridge_pace_slot(chat_name, len(echo_text))
+            echo_entry = self._record_outbound_echo(chat_name, echo_text)
+            with self._bridge_cond:
+                if not self._bridge_is_online_unlocked():
+                    self._remove_outbound_echo(echo_entry)
+                    raise ChannelDeliveryError("等待防风控节流期间本机微信桥接已离线")
+                if str(self._bridge_active.get("wechat_status") or "") != "logged_in":
+                    self._remove_outbound_echo(echo_entry)
+                    raise ChannelDeliveryError("本机微信客户端已退出登录")
+                host = str(self._bridge_active.get("host") or self._bridge_active.get("bridge_id") or "")
+                cmd_id = f"cmd_{secrets.token_hex(8)}"
+                cmd = {"cmd_id": cmd_id, "kind": kind, "chat_name": chat_name, **payload}
+                waiter = {"event": threading.Event(), "ok": None, "error": None, "cmd": cmd}
+                self._bridge_inflight[cmd_id] = waiter
+                self._bridge_queue.append(cmd)
+                self._bridge_cond.notify_all()
+
+            done = waiter["event"].wait(timeout=BRIDGE_COMMAND_TIMEOUT_SEC)
+            if not done:
+                removed_from_queue = False
+                with self._bridge_cond:
+                    self._bridge_inflight.pop(cmd_id, None)
+                    for idx, queued in enumerate(self._bridge_queue):
+                        if queued.get("cmd_id") == cmd_id:
+                            del self._bridge_queue[idx]
+                            removed_from_queue = True
+                            break
+                if removed_from_queue:
+                    self._remove_outbound_echo(echo_entry)
+                raise ChannelDeliveryError(f"本机微信桥接发送超时（未自动重试以防重复发信，chat={chat_name}）")
+            if not waiter["ok"]:
+                self._remove_outbound_echo(echo_entry)
+                raise ChannelDeliveryError(str(waiter["error"] or "本机微信桥接发送失败"))
+            now_mono = time.monotonic()
+            with self._bridge_cond:
+                self._bridge_sent_times.append(now_mono)
+                self._bridge_chat_last_sent[chat_name] = now_mono
+            self._remember_message_id(cmd_id, persist=True)
+            return DeliveryReceipt(
+                ok=True,
+                external_msg_id=cmd_id,
+                delivery="home_bridge",
+                meta={"conversation_id": chat_name, "bridge_host": host},
+            )
 
     # ---- 后台 WS + 历史补拉 + 轮询回退循环 ----
 
@@ -1875,8 +2693,15 @@ class WeChatChannelAdapter(ChannelAdapter):
 
     def deliver_text(self, target: dict[str, Any], text: str) -> DeliveryReceipt:
         conversation = self._resolve_conversation(target)
-        url = f"{self.base_url}/messages/send"
         text_str = str(text)
+        if self.is_home_bridge:
+            return self._deliver_via_bridge(
+                chat_name=conversation,
+                kind="send_text",
+                echo_text=text_str,
+                payload={"text": text_str},
+            )
+        url = f"{self.base_url}/messages/send"
         # 在发请求前先登记出站回声，避免实时 WS 推送比 HTTP 响应更早到达而造成自回环
         echo_entry = self._record_outbound_echo(conversation, text_str)
         try:
@@ -1931,6 +2756,20 @@ class WeChatChannelAdapter(ChannelAdapter):
                 f"文件「{p.name}」大小 {size} 字节，超过 MimicWX 单文件上限 {MAX_FILE_BYTES} 字节（受 2 MiB JSON 请求体限制）"
             )
         encoded = base64.b64encode(p.read_bytes()).decode("ascii")
+        if self.is_home_bridge:
+            clean_caption = (caption or "").strip()
+            effective_caption = clean_caption if clean_caption and clean_caption != p.name else ""
+            caption_echo = self._record_outbound_echo(conversation, effective_caption) if effective_caption else None
+            try:
+                return self._deliver_via_bridge(
+                    chat_name=conversation,
+                    kind="send_file",
+                    echo_text=f"[文件: {p.name}]",
+                    payload={"filename": p.name, "data_base64": encoded, "caption": effective_caption},
+                )
+            except Exception:
+                self._remove_outbound_echo(caption_echo)
+                raise
         url = f"{self.base_url}/messages/send-file"
         echo_entry = self._record_outbound_echo(conversation, f"[文件: {p.name}]")
         try:

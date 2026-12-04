@@ -11,6 +11,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -413,8 +414,14 @@ def test_discovery_multi_account_status_probe_and_cold_start(client, mock_mimicw
     assert drv["capabilities"]["qr_login"] is True
     assert drv["capabilities"]["file"] is True
     assert drv["capabilities"]["location"] is True
+    assert drv["home_bridge"]["supported"] is True
+    assert {b["id"] for b in drv["home_bridge"]["bridges"]} == {"home_bridge", "mimicwx"}
     assert {f["name"] for f in drv["config_schema"]} == {
-        "base_url", "api_token", "novnc_url", "allow_groups", "history_overlap_sec", "poll_interval_sec",
+        "connection_mode", "base_url", "api_token", "novnc_url", "allow_groups",
+        "history_overlap_sec", "poll_interval_sec", "bridge_token",
+        "bound_bridge_id", "bound_bridge_host", "bridge_public_url",
+        "min_reply_delay_sec", "max_reply_delay_sec", "min_same_chat_gap_sec",
+        "max_msgs_per_minute", "max_msgs_per_hour", "quiet_hours",
     }
 
     # 2) 先模拟未登录状态（等待扫码）+ 历史库里有旧消息（检验冷启动不重放）
@@ -1530,3 +1537,564 @@ def test_worker_uses_fixed_grace_interval_before_backoff(tmp_path, monkeypatch):
         assert sleeps == [1.5, 1.5, 1.0, 2.0]
     finally:
         adapter._http.close()
+
+
+# ---- 本机原生微信纯 GUI 桥接（home_bridge）全链路与服务端防风控测试 ----
+
+
+def test_home_bridge_create_secret_masking_and_device_binding_control(client, tmp_path):
+    created = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-home-1",
+        "name": "主微信号（本机桥接）",
+        "config": {"connection_mode": "home_bridge"},
+    })
+    assert created.status_code == 200, created.text
+    acct = created.json()
+    assert acct["config"]["connection_mode"] == "home_bridge"
+    # bridge_token 必须自动生成、在公开接口中脱敏为 "***"、且不落明文到 channels.yaml
+    assert acct["config"]["bridge_token"] == "***"
+    assert acct["bridge_status"]["connected"] is False
+    assert acct["bridge_status"]["bound_bridge_id"] == ""
+
+    channels_yaml = (client.tmp_root / "workspace" / "channels.yaml").read_text(encoding="utf-8")
+    assert "bridge_token" not in channels_yaml
+
+    # login-challenge 返回明文一次性配置命令与令牌（受操作权限保护且带 no-store）
+    chal_resp = client.post("/api/channels/wx-home-1/login-challenge")
+    assert chal_resp.status_code == 200, chal_resp.text
+    assert chal_resp.headers["Cache-Control"] == "no-store"
+    chal = chal_resp.json()
+    assert chal["stage"] == "waiting_bridge"
+    token = chal["bridge"]["token"]
+    assert len(token) >= 24
+    assert token not in channels_yaml
+    assert "wechat_gui_bridge.py" in chal["bridge"]["command_unix"]
+    assert "wechat_gui_bridge.py" in chal["bridge"]["command_win"]
+
+    # 未携带/错误令牌一律 401，且带 no-store
+    bad = client.post("/api/channels/wx-home-1/bridge/poll", json={"bridge_id": "mac-mini-01", "timeout_sec": 0.1})
+    assert bad.status_code == 401
+    assert bad.headers["Cache-Control"] == "no-store"
+    bad2 = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers={"Authorization": "Bearer wrong-token"},
+        json={"bridge_id": "mac-mini-01", "timeout_sec": 0.1},
+    )
+    assert bad2.status_code == 401
+
+    # 非法 bridge_id 返回 400
+    bad_id = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"bridge_id": "bad id with space!", "timeout_sec": 0.1},
+    )
+    assert bad_id.status_code == 400
+
+    # 首台授权设备 Mac-mini 上线并自动锁定 bound_bridge_id
+    auth_headers = {"Authorization": f"Bearer {token}"}
+    poll1 = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers=auth_headers,
+        json={
+            "bridge_id": "mac-mini-01",
+            "host": "Mac-mini",
+            "platform": "darwin-arm64",
+            "gui_backend": "macos-ax",
+            "wechat_status": "logged_in",
+            "wechat_account": "黄十七",
+            "wechat_version": "4.1.2",
+            "timeout_sec": 0.1,
+        },
+    )
+    assert poll1.status_code == 200, poll1.text
+    assert poll1.json()["commands"] == []
+    assert poll1.json()["policy"]["allow_groups"] is False
+
+    info = client.get("/api/channels/wx-home-1").json()
+    assert info["status"] == "connected"
+    assert info["bridge_status"]["connected"] is True
+    assert info["bridge_status"]["host"] == "Mac-mini"
+    assert info["bridge_status"]["bound_bridge_id"] == "mac-mini-01"
+    assert info["bridge_status"]["wechat_account"] == "黄十七"
+    assert "token" not in info["bridge_status"]
+
+    # 第二台设备试图用同一 token 接入时被拒绝（403），防止多端同时抢登微信触发风控
+    second = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers=auth_headers,
+        json={"bridge_id": "legion-win-02", "host": "联想拯救者", "wechat_status": "logged_in", "timeout_sec": 0.1},
+    )
+    assert second.status_code == 403
+    assert "解除绑定" in second.json()["error"]
+
+    # 在控制台解除设备绑定后，新设备联想拯救者可以顺利接管
+    unbind = client.post("/api/channels/wx-home-1/login-action", json={"action": "unbind_bridge"})
+    assert unbind.status_code == 200, unbind.text
+    assert unbind.json()["stage"] == "waiting_bridge"
+    assert unbind.json()["bridge"]["bound_bridge_id"] == ""
+
+    takeover = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers=auth_headers,
+        json={
+            "bridge_id": "legion-win-02",
+            "host": "联想拯救者",
+            "platform": "windows-amd64",
+            "gui_backend": "windows-uia",
+            "wechat_status": "logged_in",
+            "timeout_sec": 0.1,
+        },
+    )
+    assert takeover.status_code == 200
+    info2 = client.get("/api/channels/wx-home-1").json()
+    assert info2["bridge_status"]["bound_bridge_id"] == "legion-win-02"
+    assert info2["bridge_status"]["host"] == "联想拯救者"
+
+    # 重置桥接令牌：旧令牌立即失效（401），新令牌立即生效
+    rot = client.post("/api/channels/wx-home-1/login-action", json={"action": "rotate_token"})
+    assert rot.status_code == 200
+    new_token = rot.json()["bridge"]["token"]
+    assert new_token != token
+    old_try = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers=auth_headers,
+        json={"bridge_id": "legion-win-02", "timeout_sec": 0.1},
+    )
+    assert old_try.status_code == 401
+    new_try = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers={"Authorization": f"Bearer {new_token}"},
+        json={"bridge_id": "legion-win-02", "host": "联想拯救者", "wechat_status": "logged_in", "timeout_sec": 0.1},
+    )
+    assert new_try.status_code == 200
+
+    # 停用账号后：已鉴权桥接器收到 409（静默待机），未鉴权请求与不存在账号均返回 401（不泄露账号存在性/启停状态）
+    assert client.post("/api/channels/wx-home-1/disable").status_code == 200
+    paused = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers={"Authorization": f"Bearer {new_token}"},
+        json={"bridge_id": "legion-win-02", "timeout_sec": 0.1},
+    )
+    assert paused.status_code == 409
+    unauth_disabled = client.post(
+        "/api/channels/wx-home-1/bridge/poll",
+        headers={"Authorization": "Bearer wrong-token"},
+        json={"bridge_id": "legion-win-02", "timeout_sec": 0.1},
+    )
+    assert unauth_disabled.status_code == 401
+    missing_acct = client.post(
+        "/api/channels/wx-does-not-exist/bridge/poll",
+        headers={"Authorization": f"Bearer {new_token}"},
+        json={"bridge_id": "legion-win-02", "timeout_sec": 0.1},
+    )
+    assert missing_acct.status_code == 401
+
+    # 重新启用并 logout 后，bound_bridge_id 必须落盘清空
+    assert client.post("/api/channels/wx-home-1/enable").status_code == 200
+    assert client.post("/api/channels/wx-home-1/logout").status_code == 200
+    after_logout = client.get("/api/channels/wx-home-1").json()
+    assert not after_logout["config"].get("bound_bridge_id")
+
+    # MimicWX 账号调用 bridge 端点应返回 403
+    mimic = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-mimic-only",
+        "name": "MimicWX 账号",
+        "config": {"connection_mode": "mimicwx", "base_url": "http://127.0.0.1:19999"},
+    })
+    assert mimic.status_code == 200
+    wrong_mode = client.post(
+        "/api/channels/wx-mimic-only/bridge/poll",
+        headers={"Authorization": f"Bearer {new_token}"},
+        json={"bridge_id": "legion-win-02", "timeout_sec": 0.1},
+    )
+    assert wrong_mode.status_code == 403
+
+
+def test_home_bridge_inbound_dedup_echo_and_outbound_delivery(client, tmp_path):
+    created = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-home-io",
+        "name": "本机收发测试",
+        "config": {
+            "connection_mode": "home_bridge",
+            "min_reply_delay_sec": 0,
+            "max_reply_delay_sec": 0,
+            "min_same_chat_gap_sec": 0,
+            "allow_groups": False,
+        },
+    })
+    assert created.status_code == 200, created.text
+    token = client.post("/api/channels/wx-home-io/login-challenge").json()["bridge"]["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    base_hb = {"bridge_id": "mac-io-1", "host": "Mac-mini", "wechat_status": "logged_in"}
+
+    # 上报批量入站：系统号、群聊（默认关）、正常私聊 + 重复消息
+    in_resp = client.post("/api/channels/wx-home-io/bridge/inbound", headers=headers, json={
+        **base_hb,
+        "messages": [
+            {"msg_id": "m-sys", "chat_name": "文件传输助手", "text": "系统消息"},
+            {"msg_id": "m-grp", "chat_name": "杭州骑手群", "sender_name": "小李", "text": "群消息", "is_group": True},
+            {"msg_id": "m-1", "chat_name": "张三", "sender_name": "张三", "text": "你好，请问站点在哪？"},
+            {"msg_id": "m-1", "chat_name": "张三", "sender_name": "张三", "text": "你好，请问站点在哪？"},
+        ],
+    })
+    assert in_resp.status_code == 200, in_resp.text
+    assert in_resp.json()["accepted"] == 1
+    assert in_resp.json()["ignored"] == 3
+
+    # 确认联系人与消息入库
+    convs = client.get("/api/conversations").json()
+    zhangsan = next((c for c in convs if c["name"] == "张三"), None)
+    assert zhangsan is not None
+
+    # 并发测试出站文本 + 长轮询即时唤醒 + 回执 + 回声抑制
+    adapter = client.state.channels.live_adapter("wx-home-io")
+    assert adapter is not None
+    assert adapter.probe_status()["logged_in"] is True
+    assert adapter.health()["mode"] == "home_bridge"
+
+    target = {"external_chat_id": "张三", "external_user_id": "张三"}
+    receipt_holder: dict[str, Any] = {}
+
+    def _send_text() -> None:
+        receipt_holder["text"] = adapter.deliver_text(target, "站点在西湖区文三路 88 号")
+
+    t = threading.Thread(target=_send_text, daemon=True)
+    t.start()
+    poll_res = client.post("/api/channels/wx-home-io/bridge/poll", headers=headers, json={**base_hb, "timeout_sec": 3.0})
+    assert poll_res.status_code == 200
+    cmds = poll_res.json()["commands"]
+    assert len(cmds) == 1
+    assert cmds[0]["kind"] == "send_text"
+    assert cmds[0]["chat_name"] == "张三"
+    assert cmds[0]["text"] == "站点在西湖区文三路 88 号"
+    ack = client.post("/api/channels/wx-home-io/bridge/result", headers=headers, json={
+        **base_hb,
+        "cmd_id": cmds[0]["cmd_id"],
+        "ok": True,
+    })
+    assert ack.status_code == 200 and ack.json()["matched"] is True
+    t.join(timeout=5.0)
+    assert receipt_holder["text"].ok is True
+    assert receipt_holder["text"].delivery == "home_bridge"
+
+    # 自发消息若被 GUI 读屏回采，应被回声抑制拦截
+    echo_resp = client.post("/api/channels/wx-home-io/bridge/inbound", headers=headers, json={
+        **base_hb,
+        "messages": [{"msg_id": "m-echo-1", "chat_name": "张三", "text": "站点在西湖区文三路 88 号"}],
+    })
+    assert echo_resp.status_code == 200
+    assert echo_resp.json()["accepted"] == 0
+    assert echo_resp.json()["ignored"] == 1
+
+    # 出站文件发送
+    sample_file = tmp_path / "岗位介绍.txt"
+    sample_file.write_bytes(b"hello rider")
+
+    def _send_file() -> None:
+        receipt_holder["file"] = adapter.deliver_file(target, sample_file, caption="请查收资料")
+
+    tf = threading.Thread(target=_send_file, daemon=True)
+    tf.start()
+    poll_f = client.post("/api/channels/wx-home-io/bridge/poll", headers=headers, json={**base_hb, "timeout_sec": 3.0})
+    cmds_f = poll_f.json()["commands"]
+    assert len(cmds_f) == 1
+    assert cmds_f[0]["kind"] == "send_file"
+    assert cmds_f[0]["filename"] == "岗位介绍.txt"
+    assert cmds_f[0]["caption"] == "请查收资料"
+    client.post("/api/channels/wx-home-io/bridge/result", headers=headers, json={
+        **base_hb,
+        "cmd_id": cmds_f[0]["cmd_id"],
+        "ok": True,
+    })
+    tf.join(timeout=5.0)
+    assert receipt_holder["file"].ok is True
+
+    # 当桥接器回报发送失败（例如会话标题核验不匹配），deliver_text 应抛 ChannelDeliveryError
+    err_holder: list[Exception] = []
+
+    def _send_fail() -> None:
+        try:
+            adapter.deliver_text(target, "不应该发送给错误联系人")
+        except Exception as exc:
+            err_holder.append(exc)
+
+    te = threading.Thread(target=_send_fail, daemon=True)
+    te.start()
+    poll_e = client.post("/api/channels/wx-home-io/bridge/poll", headers=headers, json={**base_hb, "timeout_sec": 3.0})
+    cmd_e = poll_e.json()["commands"][0]
+    client.post("/api/channels/wx-home-io/bridge/result", headers=headers, json={
+        **base_hb,
+        "cmd_id": cmd_e["cmd_id"],
+        "ok": False,
+        "error": "发送前会话校验失败：期望「张三」，实际窗口为「李四」",
+    })
+    te.join(timeout=5.0)
+    assert len(err_holder) == 1
+    assert "会话校验失败" in str(err_holder[0])
+
+
+def test_home_bridge_server_anti_risk_controls_and_mode_switch(client):
+    # 1) 非法防风控参数校验拦截
+    bad_delay = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-bad-1",
+        "name": "坏配置",
+        "config": {"connection_mode": "home_bridge", "min_reply_delay_sec": 10, "max_reply_delay_sec": 2},
+    })
+    assert bad_delay.status_code in (400, 422)
+    bad_qh = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-bad-2",
+        "name": "坏静默",
+        "config": {"connection_mode": "home_bridge", "quiet_hours": "25:00-07:00"},
+    })
+    assert bad_qh.status_code in (400, 422)
+    bad_rate = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-bad-3",
+        "name": "坏频控",
+        "config": {"connection_mode": "home_bridge", "max_msgs_per_minute": 10, "max_msgs_per_hour": 5},
+    })
+    assert bad_rate.status_code in (400, 422)
+
+    # 2) 创建限流测试账号：每小时上限 2 条
+    created = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-risk-1",
+        "name": "风控测试",
+        "config": {
+            "connection_mode": "home_bridge",
+            "min_reply_delay_sec": 0,
+            "max_reply_delay_sec": 0,
+            "min_same_chat_gap_sec": 0,
+            "max_msgs_per_minute": 2,
+            "max_msgs_per_hour": 2,
+        },
+    })
+    assert created.status_code == 200
+    token = client.post("/api/channels/wx-risk-1/login-challenge").json()["bridge"]["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    hb = {"bridge_id": "mac-risk", "host": "Mac-mini", "wechat_status": "logged_in"}
+    assert client.post("/api/channels/wx-risk-1/bridge/poll", headers=headers, json={**hb, "timeout_sec": 0.1}).status_code == 200
+
+    adapter = client.state.channels.live_adapter("wx-risk-1")
+    target = {"external_chat_id": "王五", "external_user_id": "王五"}
+
+    for idx in range(2):
+        done = threading.Event()
+        err: list[Exception] = []
+
+        def _send(n: int = idx) -> None:
+            try:
+                adapter.deliver_text(target, f"第 {n + 1} 条消息")
+            except Exception as exc:
+                err.append(exc)
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_send, daemon=True)
+        th.start()
+        p = client.post("/api/channels/wx-risk-1/bridge/poll", headers=headers, json={**hb, "timeout_sec": 3.0}).json()
+        assert len(p["commands"]) == 1
+        client.post("/api/channels/wx-risk-1/bridge/result", headers=headers, json={
+            **hb,
+            "cmd_id": p["commands"][0]["cmd_id"],
+            "ok": True,
+        })
+        done.wait(timeout=5.0)
+        assert err == []
+
+    # 第 3 条命中每小时防风控硬上限
+    with pytest.raises(wechat_mod.ChannelDeliveryError, match="每小时防风控发送上限"):
+        adapter.deliver_text(target, "第 3 条超限消息")
+
+    # 3) 配置覆盖当前时间的静默时段 → 拦截发送
+    from datetime import datetime, timedelta
+    now_dt = datetime.now()
+    start_str = (now_dt - timedelta(minutes=10)).strftime("%H:%M")
+    end_str = (now_dt + timedelta(minutes=20)).strftime("%H:%M")
+    patched = client.patch("/api/channels/wx-risk-1", json={
+        "config": {"quiet_hours": f"{start_str}-{end_str}", "max_msgs_per_hour": 60},
+    })
+    assert patched.status_code == 200, patched.text
+    assert client.post("/api/channels/wx-risk-1/bridge/poll", headers=headers, json={**hb, "timeout_sec": 0.1}).status_code == 200
+    adapter2 = client.state.channels.live_adapter("wx-risk-1")
+    assert adapter2.public_meta()["bridge_status"]["in_quiet_hours"] is True
+    with pytest.raises(wechat_mod.ChannelDeliveryError, match="静默时段"):
+        adapter2.deliver_text(target, "静默时段不应发送")
+
+    # 4) 支持在非托管账号上切换桥接方式（home_bridge <-> mimicwx）
+    switched = client.patch("/api/channels/wx-risk-1", json={
+        "config": {"connection_mode": "mimicwx", "base_url": "http://127.0.0.1:18899"},
+    })
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["config"]["connection_mode"] == "mimicwx"
+
+
+def test_home_bridge_script_end_to_end_with_mock_gui(tmp_path, monkeypatch):
+    """使用真实 HTTP 服务 + scripts/wechat_gui_bridge.py 的 HomeWeChatBridge + MockWeChatGUI 跑通全链路收发。"""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "wechat_gui_bridge",
+        Path(__file__).resolve().parent.parent / "scripts" / "wechat_gui_bridge.py",
+    )
+    assert spec and spec.loader
+    bridge_mod = importlib.util.module_from_spec(spec)
+    sys.modules["wechat_gui_bridge"] = bridge_mod
+    spec.loader.exec_module(bridge_mod)
+
+    # 先验证拟人化辅助函数与冷启动增量差分逻辑
+    pts = bridge_mod.bezier_mouse_path(10, 20, 420, 310)
+    assert len(pts) >= 10 and pts[-1] == (420, 310)
+    jx, jy = bridge_mod.jittered_point(100, 100, 80, 40)
+    assert 100 <= jx <= 180 and 100 <= jy <= 140
+    assert bridge_mod.chat_title_matches("杭州骑手群", "杭州骑手群 (23)") is True
+    assert bridge_mod.chat_title_matches("张三", "李四") is False
+
+    gui = bridge_mod.MockWeChatGUI(account="测试微信号")
+    # 冷启动基线不重放历史，后续新增只推增量
+    assert gui._diff_chat_messages("赵六", [("赵六", "旧消息1", False)]) == []
+    gui._baseline_ready = True
+    inc = gui._diff_chat_messages("赵六", [("赵六", "旧消息1", False), ("赵六", "新消息2", False)])
+    assert [m.text for m in inc] == ["新消息2"]
+
+    # 启动真实本地 uvicorn 服务，用 HomeWeChatBridge 真实 HTTP 连通
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PCA_WORKSPACE", str(ws_dir))
+    monkeypatch.setenv("PCA_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("PCA_DB", str(tmp_path / "data" / "console.db"))
+    monkeypatch.setenv("PCA_BUBBLE_DELAY", "0")
+    monkeypatch.setenv("PCA_INBOUND_DEBOUNCE", "0")
+    for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "PCA_SECRETS"):
+        monkeypatch.delenv(k, raising=False)
+    app = create_app()
+    port = _free_port()
+
+    uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    uv_srv = uvicorn.Server(uv_cfg)
+    srv_thread = threading.Thread(target=uv_srv.run, daemon=True)
+    srv_thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+    http_client = httpx.Client(timeout=5.0, trust_env=False)
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        try:
+            if http_client.get(f"{base_url}/api/health").status_code == 200:
+                break
+        except Exception:
+            time.sleep(0.1)
+
+    bridge = None
+    try:
+        r_create = http_client.post(f"{base_url}/api/channels", json={
+            "driver": "wechat-channel",
+            "id": "wx-e2e-bridge",
+            "name": "E2E 本机微信",
+            "config": {
+                "connection_mode": "home_bridge",
+                "min_reply_delay_sec": 0,
+                "max_reply_delay_sec": 0,
+                "min_same_chat_gap_sec": 0,
+            },
+        })
+        assert r_create.status_code == 200, r_create.text
+        token = http_client.post(f"{base_url}/api/channels/wx-e2e-bridge/login-challenge").json()["bridge"]["token"]
+
+        bridge = bridge_mod.HomeWeChatBridge(
+            server_url=base_url,
+            account_id="wx-e2e-bridge",
+            token=token,
+            backend=gui,
+            bridge_id="e2e-mac-mini",
+            host_name="E2E-Mac-mini",
+            poll_timeout_sec=1.0,
+            inbound_interval_sec=0.2,
+        )
+        bridge.start()
+
+        # 等待桥接上线
+        wait_ok = False
+        for _ in range(40):
+            acct = http_client.get(f"{base_url}/api/channels/wx-e2e-bridge").json()
+            if acct["status"] == "connected" and acct["bridge_status"]["host"] == "E2E-Mac-mini":
+                wait_ok = True
+                break
+            time.sleep(0.1)
+        assert wait_ok, "HomeWeChatBridge 未能在预期时间内上线"
+
+        # 1) 家庭电脑收到客户微信消息 → 转发至远程 ServiceAgent
+        gui.push_incoming("李四", "请问怎么报名兼职骑手？", msg_id="gui-msg-1")
+        found_conv = None
+        for _ in range(40):
+            convs = http_client.get(f"{base_url}/api/conversations").json()
+            found_conv = next((c for c in convs if c["name"] == "李四"), None)
+            if found_conv is not None:
+                break
+            time.sleep(0.1)
+        assert found_conv is not None
+
+        # 2) 远程 ServiceAgent 下发回复 → 家庭电脑桥接器通过长轮询即时执行发送并回传回执
+        adapter = app.state.pca.channels.live_adapter("wx-e2e-bridge")
+        assert adapter is not None
+        receipt = adapter.deliver_text({"external_chat_id": "李四", "external_user_id": "李四"}, "你好李四，欢迎报名！")
+        assert receipt.ok is True
+        assert receipt.delivery == "home_bridge"
+        assert len(gui.sent_texts) == 1
+        assert gui.sent_texts[0]["chat_name"] == "李四"
+        assert gui.sent_texts[0]["text"] == "你好李四，欢迎报名！"
+
+        # 3) cmd_id 幂等保护：重复执行相同 cmd_id 不会重复发送
+        ok1, _ = bridge.execute_command({"cmd_id": "dup-cmd-1", "kind": "send_text", "chat_name": "李四", "text": "幂等消息"})
+        ok2, _ = bridge.execute_command({"cmd_id": "dup-cmd-1", "kind": "send_text", "chat_name": "李四", "text": "幂等消息"})
+        assert ok1 is True and ok2 is True
+        assert sum(1 for m in gui.sent_texts if m["text"] == "幂等消息") == 1
+
+        # 4) 验证自然人点击顺序：左侧会话列表可见时直接点击聊天+点击输入框发送，绝不乱按 Cmd+F 搜索
+        mac = bridge_mod.MacOSWeChatGUI()
+        actions: list[str] = []
+        snaps = iter([
+            {
+                "running": True, "windowCount": 1, "x": 100, "y": 50, "width": 960, "height": 700,
+                "texts": [
+                    {"role": "AXStaticText", "val": "王五", "x": 380, "y": 75, "w": 60, "h": 20},
+                    {"role": "AXStaticText", "val": "张三 1条新消息", "x": 160, "y": 140, "w": 140, "h": 32},
+                ],
+            },
+            {
+                "running": True, "windowCount": 1, "x": 100, "y": 50, "width": 960, "height": 700,
+                "texts": [
+                    {"role": "AXStaticText", "val": "张三", "x": 380, "y": 75, "w": 60, "h": 20},
+                ],
+            },
+        ])
+        monkeypatch.setattr(mac, "_is_wechat_running", lambda: True)
+        monkeypatch.setattr(mac, "_run_osascript", lambda s, **kw: actions.append("activate") or "")
+        monkeypatch.setattr(mac, "_window_snapshot_script", lambda: next(snaps))
+        monkeypatch.setattr(mac, "_human_click_xy", lambda tx, ty: actions.append(f"click:{'sidebar' if tx < 370 else 'composer'}"))
+        monkeypatch.setattr(mac, "_pbpaste", lambda: "old-clip")
+        monkeypatch.setattr(mac, "_pbcopy", lambda txt: actions.append(f"copy:{txt}"))
+        monkeypatch.setattr(mac, "_keystroke_cmd", lambda k: actions.append(f"cmd+{k}"))
+        monkeypatch.setattr(mac, "_press_keycode", lambda c: actions.append(f"key:{c}"))
+        monkeypatch.setattr(bridge_mod, "human_pause", lambda *a, **kw: None)
+
+        mac.send_text("张三", "您好，正常点击发送测试")
+        assert "cmd+f" not in actions  # 直接在左侧列表点击，未触发搜索快捷键
+        assert actions.index("click:sidebar") < actions.index("click:composer") < actions.index("cmd+v")
+        assert actions[-1] == "copy:old-clip"  # 恢复原剪贴板
+
+        # 5) 验证 --save 本地配置读写（下次启动无需再手输长命令）
+        cfg_file = tmp_path / "bridge.json"
+        bridge_mod._save_bridge_config("http://100.66.156.60:8787", "wx-home-1", "tok-abc", host="Mac-mini", path=cfg_file)
+        loaded = bridge_mod._load_saved_config(cfg_file)
+        assert loaded == {"server": "http://100.66.156.60:8787", "account": "wx-home-1", "token": "tok-abc", "host": "Mac-mini"}
+    finally:
+        if bridge is not None:
+            bridge.stop()
+        http_client.close()
+        uv_srv.should_exit = True
+        srv_thread.join(timeout=5.0)
