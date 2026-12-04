@@ -1204,19 +1204,34 @@ class Store:
 
     # ---- 转人工 ----
     def create_handoff(self, contact_id: str, reason: str, urgency: str = "normal", *,
-                       turn_version: int | None = None) -> dict:
+                       turn_version: int | None = None,
+                       control_version: int | None = None,
+                       event_actor: str | None = None) -> dict:
         with self._lock:
             if turn_version is not None and self.turn_version(contact_id) != turn_version:
                 return {}
+            if control_version is not None and self.control_version(contact_id) != control_version:
+                return {}
             self.ensure_conversation(contact_id)
+            now = time.time()
             cur = self._db.execute(
                 "INSERT INTO handoffs(contact_id, reason, urgency, created_at) VALUES (?,?,?,?)",
-                (contact_id, reason, urgency, time.time()))
+                (contact_id, reason, urgency, now))
             self._db.execute("UPDATE conversations SET status='human' WHERE contact_id=?", (contact_id,))
+            event_msg = None
+            if event_actor is not None:
+                meta = {"event": "handoff", "reason": reason, "urgency": urgency, "actor": event_actor}
+                ecur = self._db.execute(
+                    "INSERT INTO messages(contact_id, role, kind, text, meta, created_at) VALUES (?,?,?,?,?,?)",
+                    (contact_id, "system", "event", f"已转人工：{reason}", json.dumps(meta, ensure_ascii=False), now),
+                )
+                event_msg = self._row(self._db.execute("SELECT * FROM messages WHERE id=?", (ecur.lastrowid,)).fetchone())
             self._db.commit()
             self._invalidate_turn(contact_id)
             row = dict(self._db.execute("SELECT * FROM handoffs WHERE id=?", (cur.lastrowid,)).fetchone())
             self.publish({"type": "handoff", "contact_id": contact_id, "handoff": row})
+            if event_msg is not None:
+                self.publish({"type": "message", "message": event_msg, "unread": self.conversation(contact_id)["unread"]})
         return row
 
     def handoffs(self, status: str = "open", contact_id: str | None = None) -> list[dict]:

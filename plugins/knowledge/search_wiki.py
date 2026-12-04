@@ -11,6 +11,13 @@ from core.workspace import Doc
 
 from .._common import jsonable
 
+_FACT_COMMENT = re.compile(r"<!--\s*/?fact:[^>]*?-->")
+
+
+def _visible_body(doc: Doc, actor: str) -> str:
+    return _FACT_COMMENT.sub("", doc.body) if actor == "agent" else doc.body
+
+
 _CJK = re.compile(r"[㐀-鿿豈-﫿]+")
 _WORD = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
 # 岗位头部里参与检索的字段（标题单独加权）
@@ -121,10 +128,11 @@ def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | No
 
     out = []
     for score, doc, is_job in scored[:max(1, int(top_k))]:
+        body = _visible_body(doc, ctx.actor)
         item = {
             "path": doc.path.relative_to(wiki).as_posix(),
             "title": _title(doc),
-            "snippet": _snippet(doc.body, qtokens) if rider else section(doc.body, qtokens),
+            "snippet": _snippet(body, qtokens) if rider else section(body, qtokens),
             "score": round(score, 3),
         }
         if is_job:
@@ -155,4 +163,4 @@ def read_wiki(ctx, path):
     doc = parse_wiki(dest, actor=ctx.actor)
     if doc is None:
         raise ToolError("文档不存在")
-    return {"path": path, "title": _title(doc), "body": doc.body[:8000]}
+    return {"path": path, "title": _title(doc), "body": _visible_body(doc, ctx.actor)[:8000]}

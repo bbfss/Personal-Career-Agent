@@ -42,7 +42,7 @@ class ReplyRhythmSettings:
             raise ValueError("version 必须是非空字符串")
 
 
-DEFAULT_REPLY_RHYTHM_SETTINGS = ReplyRhythmSettings()
+DEFAULT_REPLY_RHYTHM_SETTINGS = ReplyRhythmSettings(enabled=False, activation_rate=0.0)
 
 
 def resolve_reply_rhythm_settings(settings: ReplyRhythmSettings | None = None) -> ReplyRhythmSettings:
@@ -56,7 +56,7 @@ def resolve_reply_rhythm_settings(settings: ReplyRhythmSettings | None = None) -
         rate = float(raw_rate)
     except ValueError:
         return DEFAULT_REPLY_RHYTHM_SETTINGS
-    if not math.isfinite(rate) or rate < 0.0 or rate > 1.0:
+    if not math.isfinite(rate) or rate <= 0.0 or rate > 1.0:
         return DEFAULT_REPLY_RHYTHM_SETTINGS
     return ReplyRhythmSettings(activation_rate=rate)
 

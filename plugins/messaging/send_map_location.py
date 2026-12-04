@@ -69,7 +69,9 @@ def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = No
     if channel_account_id and channel_account_id != "web":
         result["account_id"] = channel_account_id
     if callable(send_location):
-        send_location(cid, **location)
+        sent_msg = send_location(cid, **location)
+        if sent_msg == {} or sent_msg is False:
+            raise ToolError("会话负责人或轮次已变更，定位未发送")
         return {**result, "delivery": "channel"}
 
     ctx.store.ensure_conversation(cid, channel=channel_name)

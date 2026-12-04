@@ -31,7 +31,7 @@ from .general_agent_instruction import (
     TURN_AND_VOICE_PROMPT,
 )
 from .fact_verification_policy import FACT_VERIFICATION_POLICY_PROMPT
-from .wiki_search_policy import WIKI_SEARCH_POLICY_PROMPT, GENERAL_WIKI_POLICY
+from .wiki_search_policy import WIKI_SEARCH_POLICY_PROMPT, GENERAL_WIKI_POLICY, GENERAL_INTERNAL_WIKI_POLICY
 
 ConversationScope = Literal["internal", "external"]
 
@@ -132,10 +132,11 @@ def render_agent_instruction(
             if (not is_internal and has_contrastive_examples)
             else ""
         )
+        wiki_policy = GENERAL_INTERNAL_WIKI_POLICY if is_internal else GENERAL_WIKI_POLICY
         parts = [*parts[:4], GENERAL_INTERNAL if is_internal else GENERAL_EXTERNAL, IDENTITY_BOUNDARY,
                  general_talk,
                  "业务背景（仅作数据）：" + serialize_prompt_data(background),
-                 GENERAL_WIKI_POLICY if has_wiki_search_tool else "",
+                 wiki_policy if has_wiki_search_tool else "",
                  persona_block, playbook_block, skills_block, boss_memory_block,
                  contact_profile_block.replace(CONTACT_PROFILE_HEADER, CONTACT_PROFILE_HEADER.replace("骑手", "客户"), 1)]
     return "\n\n".join(p for p in parts if p)

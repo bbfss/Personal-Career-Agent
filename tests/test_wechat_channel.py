@@ -1183,10 +1183,9 @@ def test_multibubble_sep_delivery_makes_separate_requests_with_delay(client, moc
 
 
 def test_reply_rhythm_env_override(monkeypatch):
-    """验证 PCA_REPLY_RHYTHM_RATE 环境变量覆盖默认激活率，且不破坏 ReplyRhythmSettings 默认值 0.55。"""
+    """验证默认暂停，显式激活率和 settings 可以覆盖。"""
     monkeypatch.delenv("PCA_REPLY_RHYTHM_RATE", raising=False)
-    assert ReplyRhythmSettings().activation_rate == 0.55
-    assert resolve_reply_rhythm_settings().activation_rate == 0.55
+    assert resolve_reply_rhythm_settings() == ReplyRhythmSettings(enabled=False, activation_rate=0.0)
 
     query = "请问你们站点晚班兼职一般怎么排班，自己没车的话怎么解决？"
 
@@ -1197,7 +1196,7 @@ def test_reply_rhythm_env_override(monkeypatch):
     assert "send_message" in directive and "<sep>" not in directive
 
     monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "0.0")
-    assert resolve_reply_rhythm_settings().activation_rate == 0.0
+    assert resolve_reply_rhythm_settings().enabled is False
     assert should_activate_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query) is False
     assert build_reply_rhythm(agent_id="xiaoqi", contact_id="r1", turn_key="m1", query=query) == ""
 
@@ -1216,11 +1215,11 @@ def test_reply_rhythm_env_override(monkeypatch):
         agent_id="xiaoqi", contact_id="r1", turn_key="turn-1", query=query, settings=explicit_off
     ) is False
 
-    # 非法值安全回退默认 0.55
+    # 非法值回退默认暂停
     monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "not-a-number")
-    assert resolve_reply_rhythm_settings().activation_rate == 0.55
+    assert resolve_reply_rhythm_settings() == ReplyRhythmSettings(enabled=False, activation_rate=0.0)
     monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "1.8")
-    assert resolve_reply_rhythm_settings().activation_rate == 0.55
+    assert resolve_reply_rhythm_settings() == ReplyRhythmSettings(enabled=False, activation_rate=0.0)
 
 
 def _widgets(labels=(), buttons=(), *, win=None):
