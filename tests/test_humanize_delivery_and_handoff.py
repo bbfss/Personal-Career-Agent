@@ -59,9 +59,10 @@ def test_general_delivery_contract():
     tools = load_tools()
     send = general_tool(tools["send_message"]).description
     handoff = general_tool(tools["handoff_human"]).description
-    for rule in ("messages", "continuing=true", "continuing=false", "none", "brief", "natural",
+    for rule in ("messages", "continuing=false", "none", "brief", "natural",
                  "Markdown", "直接输出的纯文本客户看不到"):
         assert rule in send and rule in GENERAL_EXTERNAL
+    assert "continuing=true" in send and "过场" in send and "过场" in GENERAL_EXTERNAL
     assert "普通答复直接输出即可" not in send
     assert "转人工前先用 send_message" in handoff and "常规咨询" in handoff
 
@@ -238,3 +239,43 @@ def test_file_delivery_finishes_deferred_handoff(ctx, monkeypatch):
     assert result["ok"] and len(seen) == 1
     assert any(m["kind"] == "file" for m in ctx.store.messages(ctx.contact_id))
     assert len(ctx.store.handoffs()) == 1
+
+
+def test_defer_handoff_accepts_empty_contact_id_and_rejects_unknown_field():
+    deferred: list[dict] = []
+    bad = agent_loop._defer_handoff(deferred, "c1", {"reason": "核实", "extra": 1})
+    assert bad["ok"] is False and "extra" in bad["error"]
+    assert deferred == []
+    ok = agent_loop._defer_handoff(deferred, "c1", {"reason": "核实", "contact_id": ""})
+    assert ok["ok"] is True and deferred == [{"reason": "核实", "urgency": "normal", "contact_id": "c1"}]
+
+
+def test_prepare_turn_passes_history_context_to_golden_retrieval(ctx, monkeypatch):
+    ctx.store.add_message(ctx.contact_id, "agent", "你在哪个市哪个区啊？发个定位我帮你看看")
+    ctx.store.add_message(ctx.contact_id, "customer", "厚街")
+    captured: dict = {}
+
+    def spy_retrieve(examples_path, query, **kwargs):
+        captured["query"] = query
+        captured["context_messages"] = kwargs.get("context_messages")
+        return ""
+
+    monkeypatch.setattr(agent_loop, "retrieve_golden_examples", spy_retrieve)
+    staff_reg = ctx.workspace.staff_registry(ctx.store)
+    staff_reg.write_examples("default", "v0", [{
+        "action": "询问区域",
+        "comparison": ["您在哪个区？"],
+        "staff": ["你在哪呀"],
+        "messages": [{"role": "user", "content": "有宿舍吗"}, {"role": "assistant", "content": "你在哪呀"}],
+    }])
+    staff = staff_reg.resolve("default")
+    agent_loop._prepare_turn(
+        ctx,
+        ctx.contact_id,
+        staff=staff,
+        target=llm.Target("m", "http://127.0.0.1/v1", "stub"),
+        allow_compaction=False,
+    )
+    assert captured["query"] == "厚街"
+    assert isinstance(captured["context_messages"], list) and len(captured["context_messages"]) >= 2
+    assert any("哪个区" in m["content"] for m in captured["context_messages"] if m["role"] == "assistant")

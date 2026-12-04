@@ -13,7 +13,7 @@ import time
 import uuid
 import weakref
 from dataclasses import replace
-from typing import Any
+from typing import Any, Sequence
 
 from plugins.messaging.send_message import INTERNAL_MESSAGE_STATE, markdown_issue, rider_message_bubbles
 
@@ -223,6 +223,7 @@ def turn_context(
     contact_profile_update: str | None = None,
     reply_rhythm: str = "",
     turn_instruction: str = "",
+    context_messages: Sequence[dict[str, Any]] | None = None,
 ) -> str:
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文，绝不入库。"""
     if contact_profile_update is None:
@@ -230,7 +231,8 @@ def turn_context(
     examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
     examples = (
         retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx),
-                                 embedding_id=staff.get("active_model", staff["model"]).get("embedding"))
+                                 embedding_id=staff.get("active_model", staff["model"]).get("embedding"),
+                                 context_messages=context_messages)
         if (examples_file and query.strip())
         else ""
     )
@@ -361,12 +363,17 @@ def _tool_is_write(ctx: ToolContext, name: str) -> bool:
     return name in _SENDERS
 
 
-def _defer_handoff(deferred: list[dict], current_contact: str, *, reason: str = "",
-                   urgency: str = "normal", contact_id: str | None = None) -> dict:
-    if contact_id is not None and contact_id != current_contact:
+def _defer_handoff(deferred: list[dict], current_contact: str, args: dict[str, Any]) -> dict:
+    unknown = set(args) - {"reason", "urgency", "contact_id"}
+    if unknown:
+        return {"ok": False, "error": f"参数不合法：未知字段 {', '.join(sorted(unknown))}"}
+    target_cid = str(args.get("contact_id") or "").strip()
+    if target_cid and target_cid != current_contact:
         return {"ok": False, "error": "只能操作当前客户的会话"}
+    reason = args.get("reason", "")
     if not isinstance(reason, str) or not reason.strip():
         return {"ok": False, "error": "请写明转人工原因"}
+    urgency = args.get("urgency", "normal")
     if urgency not in ("low", "normal", "high"):
         return {"ok": False, "error": "urgency 只能是 low / normal / high"}
     if deferred:
@@ -448,7 +455,7 @@ def _exec_tool_calls(
             elif name not in allowed:
                 result = {"ok": False, "error": f"当前不能使用工具：{name}"}
             elif name == "handoff_human" and not stage_writes and deferred_handoffs is not None:
-                result = _defer_handoff(deferred_handoffs, contact_id, **args)
+                result = _defer_handoff(deferred_handoffs, contact_id, args)
             elif stage_writes and _tool_is_write(ctx, name):
                 target_cid = str(args.get("contact_id") or "").strip()
                 if target_cid and target_cid != contact_id:
@@ -628,6 +635,7 @@ def _loop(
     delivered_messages_out: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     deferred_handoffs: list[dict] = []
+    raised = False
     try:
         text, n_calls, trace, pending, trajectory = _run_tool_rounds(
             ctx, contact_id, messages, tools, log, target, stage_writes=stage_writes,
@@ -641,10 +649,13 @@ def _loop(
                 delivered_messages_out.extend(delivered or [])
             text = ""
         return text, n_calls, trace, pending, trajectory
+    except BaseException:
+        raised = True
+        raise
     finally:
         if deferred_handoffs and ctx.turn_current():
             result = call_tool(ctx, "handoff_human", deferred_handoffs[0])
-            if not result["ok"] and ctx.turn_current():
+            if not result["ok"] and ctx.turn_current() and not raised:
                 raise llm.LLMError(f"转人工失败：{result['error']}")
 
 
@@ -932,6 +943,7 @@ def _prepare_turn(
         query=last_user,
         contact_profile_update=profile_update,
         reply_rhythm=rhythm,
+        context_messages=hist,
     )
     messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
     return {

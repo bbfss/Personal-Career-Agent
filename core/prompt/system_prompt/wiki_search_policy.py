@@ -28,6 +28,6 @@ GENERAL_INTERNAL_WIKI_POLICY = f"""<wiki-search-policy>
 GENERAL_WIKI_POLICY = f"""<wiki-search-policy>
 {_GENERAL_LOOKUP}
 找到适用于当前客户的依据就直接答。常规咨询缺细节时，用一句家常话问清关键条件，或说“我帮你问下”。
-仅在客户明确要求人工、投诉或纠纷、越权或破例、确需人工协调时转人工。刚转交只说“我让同事跟进下”；看到同事或站点的真实回执后才能说已经确认。
+仅在客户明确要求人工、投诉或纠纷、越权或破例、确需人工协调时转人工。刚转交只说“我让同事跟进下”；看到同事或相关人员的真实回执后才能说已经确认。
 {WIKI_VOICE}
 </wiki-search-policy>"""
