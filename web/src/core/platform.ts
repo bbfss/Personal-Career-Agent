@@ -43,6 +43,7 @@ export interface DesktopWeChatBridgeEntry {
   connected: boolean;
   wechatStatus: "logged_in" | "waiting_login" | "not_running" | "unknown" | "starting" | "stopped";
   wechatAccount: string;
+  wechatVersion?: string;
   platform: string;
   guiBackend: string;
   error: string | null;

@@ -2398,3 +2398,155 @@ def test_desktop_builtin_bridge_header_auth_tunnel_strip_and_ipc_lifecycle(clien
     stage_spec.loader.exec_module(stage_mod)
     assert "scripts/wechat_gui_bridge.py" in stage_mod.WHITELIST_PREFIXES
     assert "scripts/wechat_gui_bridge.py" in set(stage_mod.tracked_files())
+
+
+def test_wechat_version_profile_detection_and_macos_qt4_bridge(monkeypatch):
+    """验证按微信版本差异化识别依赖（3.x vs 4.x），以及 macOS 微信 4.1.13 极速 Quartz 探活与防超时兜底。"""
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "wechat_gui_bridge.py"
+    spec = importlib.util.spec_from_file_location("wechat_gui_bridge_v4_test", script_path)
+    assert spec and spec.loader
+    bridge_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = bridge_mod
+    spec.loader.exec_module(bridge_mod)
+
+    # 1) 版本识别与按版本差异化依赖清单
+    monkeypatch.setattr(bridge_mod, "_module_available", lambda name: name == "Quartz")
+    mac4 = bridge_mod.detect_wechat_client_profile(platform_override="darwin", version_override="4.1.13")
+    assert mac4["profile"] == "macos-qt4"
+    assert [p["pip"] for p in mac4["required_packages"]] == ["pyobjc-framework-Quartz", "pyobjc-framework-Vision"]
+    assert mac4["missing_packages"] == ["pyobjc-framework-Vision"]
+    ok4, notes4, _ = bridge_mod.ensure_profile_dependencies(mac4, dry_run=True)
+    assert ok4 is False
+    assert any("pyobjc-framework-Vision" in n for n in notes4)
+
+    mac3 = bridge_mod.detect_wechat_client_profile(platform_override="darwin", version_override="3.8.10")
+    assert mac3["profile"] == "macos-cocoa3"
+    assert [p["pip"] for p in mac3["required_packages"]] == ["pyobjc-framework-Quartz"]
+    assert mac3["missing_packages"] == []
+    ok3, notes3, _ = bridge_mod.ensure_profile_dependencies(mac3, dry_run=True)
+    assert ok3 is True
+
+    monkeypatch.setattr(bridge_mod, "_module_available", lambda _name: False)
+    win4 = bridge_mod.detect_wechat_client_profile(platform_override="win32", version_override="4.0.3.22", flavor_override="weixin4")
+    assert win4["profile"] == "win-qt4"
+    assert win4["missing_packages"] == ["uiautomation", "pywin32"]
+    win3 = bridge_mod.detect_wechat_client_profile(platform_override="win32", version_override="3.9.10.27", flavor_override="wechat3")
+    assert win3["profile"] == "win-v3"
+    assert bridge_mod._decode_windows_wechat_dword(0x63090A1B) == "3.9.10.27"
+
+    # --detect-json 命令行模式
+    detect_proc = subprocess.run(
+        [sys.executable, str(script_path), "--detect-json"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    detect_json = json.loads(detect_proc.stdout)
+    assert "profile" in detect_json and "required_packages" in detect_json
+
+    # 2) macOS 微信 4.1.13 极速 Quartz get_status()：兼容中文 OwnerName「微信」，绝不调用 osascript
+    mac = bridge_mod.MacOSWeChatGUI()
+    monkeypatch.setattr(mac, "_refresh_profile", lambda force=False: (setattr(mac, "backend_name", "macos-qt4") or {"installed": True, "version": "4.1.13", "major": 4, "flavor": "macos-qt4"}))
+    monkeypatch.setattr(mac, "_wechat_main_pid", lambda: 83519)
+    monkeypatch.setattr(
+        mac,
+        "_run_osascript",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("get_status 不应调用 osascript")),
+    )
+    monkeypatch.setattr(
+        mac,
+        "_find_wechat_windows_quartz",
+        lambda _pid=None: [
+            {"pid": 83519, "owner": "微信", "name": "微信", "number": 101, "x": 457.0, "y": 152.0, "width": 620.0, "height": 559.0, "onscreen": True},
+            {"pid": 83519, "owner": "微信", "name": "微信", "number": 102, "x": 490.0, "y": 592.0, "width": 280.0, "height": 380.0, "onscreen": False},
+        ],
+    )
+    st_logged = mac.get_status()
+    assert st_logged.status == "logged_in"
+    assert st_logged.version == "4.1.13"
+    assert mac.backend_name == "macos-qt4"
+
+    # 仅有窄登录窗在屏幕上 -> waiting_login
+    monkeypatch.setattr(
+        mac,
+        "_find_wechat_windows_quartz",
+        lambda _pid=None: [
+            {"pid": 83519, "owner": "微信", "name": "微信", "number": 102, "x": 490.0, "y": 592.0, "width": 280.0, "height": 380.0, "onscreen": True},
+        ],
+    )
+    assert mac.get_status().status == "waiting_login"
+
+    # 主窗口关闭到托盘/后台（offscreen >= 460）-> 仍判定 logged_in
+    monkeypatch.setattr(
+        mac,
+        "_find_wechat_windows_quartz",
+        lambda _pid=None: [
+            {"pid": 83519, "owner": "微信", "name": "微信", "number": 101, "x": 457.0, "y": 152.0, "width": 620.0, "height": 559.0, "onscreen": False},
+        ],
+    )
+    assert mac.get_status().status == "logged_in"
+
+    # 3) JXA 兜底遇 TimeoutExpired 时安静降级，绝不抛未捕获异常
+    monkeypatch.setattr(mac, "_native_ax_snapshot", lambda: None)
+
+    def _raise_timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd=["osascript"], timeout=5)
+
+    monkeypatch.setattr(bridge_mod.subprocess, "run", _raise_timeout)
+    fallback_snap = mac._window_snapshot_script()
+    assert fallback_snap["windowCount"] == 0
+    assert fallback_snap["texts"] == []
+
+    # 4) 微信 4.1.13 左侧会话列表 AXTitle 拼接匹配、防前缀误匹配与点击范围校验
+    assert bridge_mod.sidebar_row_matches("文件传输助手", "文件传输助手 [图片] 昨天") is True
+    assert bridge_mod.sidebar_row_matches("张三", "张三 2条未读 你好") is True
+    assert bridge_mod.sidebar_row_matches("张三", "张三丰 你好") is False
+
+    clicked: list[tuple[float, float]] = []
+    monkeypatch.setattr(mac, "_human_click_xy", lambda tx, ty: clicked.append((tx, ty)))
+    monkeypatch.setattr(bridge_mod, "human_pause", lambda *a, **kw: None)
+    qt4_snap = {
+        "running": True,
+        "windowCount": 1,
+        "x": 457.0,
+        "y": 152.0,
+        "width": 620.0,
+        "height": 559.0,
+        "texts": [
+            {"role": "AXStaticText", "val": "文件传输助手", "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0},
+            {"role": "AXStaticText", "val": "文件传输助手 你好 昨天", "x": 517.0, "y": 204.0, "w": 196.0, "h": 65.0},
+        ],
+        "composers": [{"x": 725.0, "y": 580.0, "w": 330.0, "h": 95.0}],
+    }
+    assert mac._click_sidebar_chat(qt4_snap, "文件传输助手") is True
+    assert len(clicked) == 1
+    assert 517.0 <= clicked[0][0] <= 713.0 and 204.0 <= clicked[0][1] <= 269.0
+
+    # _focus_composer 优先点击探测到的右侧输入框控件
+    clicked.clear()
+    mac._focus_composer(qt4_snap)
+    assert len(clicked) == 1
+    assert 725.0 <= clicked[0][0] <= 1055.0 and 580.0 <= clicked[0][1] <= 675.0
+
+    # 5) 验证一键连接器脚本已接入按版本自动安装 --ensure-deps
+    _, mac_zip_b64 = wechat_mod._build_macos_launcher_zip(
+        server_url="http://100.66.156.60:8787",
+        account_id="wx-test",
+        token="tok-123",
+        account_name="测试号",
+    )
+    import io
+    import zipfile
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(mac_zip_b64))) as zf:
+        mac_cmd = zf.read(zf.namelist()[0]).decode("utf-8")
+    assert "--ensure-deps" in mac_cmd
+    _, win_bat = wechat_mod._build_windows_launcher_bat(
+        server_url="http://100.66.156.60:8787",
+        account_id="wx-test",
+        token="tok-123",
+        account_name="测试号",
+    )
+    assert "--ensure-deps" in win_bat

@@ -2477,8 +2477,10 @@ function ChannelAccountDetail({
                         <span>{bridgeStatus.host}</span>
                         {" · "}
                         {bridgeStatus.wechat_status === "logged_in"
-                          ? `微信已登录${bridgeStatus.wechat_account ? `（${bridgeStatus.wechat_account}）` : ""}`
-                          : bridgeStatus.wechat_status === "waiting_login" ? "等待在电脑扫码登录微信" : "未打开桌面微信"}
+                          ? `微信已登录${bridgeStatus.wechat_account ? `（${bridgeStatus.wechat_account}）` : ""}${bridgeStatus.wechat_version ? ` · v${bridgeStatus.wechat_version}` : ""}`
+                          : bridgeStatus.wechat_status === "waiting_login"
+                            ? `等待在电脑扫码登录微信${bridgeStatus.wechat_version ? `（v${bridgeStatus.wechat_version}）` : ""}`
+                            : "未打开桌面微信"}
                       </>
                     ) : "未连接"}
                   </dd>
@@ -3098,6 +3100,7 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
 
     if (stage === "connected" && bridge) {
       const hostLabel = bridge.host || bridge.bound_bridge_host || "已绑定电脑";
+      const wxVer = bridge.wechat_version ? ` ${bridge.wechat_version}` : "";
       const wxWho = bridge.wechat_account ? ` · ${bridge.wechat_account}` : "";
       body = (
         <div className="flex w-full flex-col gap-3">
@@ -3107,8 +3110,8 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
               <div className="min-w-0 flex-1">
                 <div className="text-[14px] font-medium text-fg">
                   {desktopRunningHere
-                    ? `已通过当前桌面端连上「${hostLabel}」的官方微信${wxWho}（托盘常驻）`
-                    : `已连上「${hostLabel}」的官方微信${wxWho}`}
+                    ? `已通过当前桌面端连上「${hostLabel}」的官方微信${wxVer}${wxWho}（托盘常驻）`
+                    : `已连上「${hostLabel}」的官方微信${wxVer}${wxWho}`}
                 </div>
                 <p className="mt-0.5 text-2xs text-muted">
                   {desktopRunningHere
@@ -3274,11 +3277,11 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
                             ) : desktopEntry.wechatStatus === "not_running" ? (
                               "连接器已启动，检测到这台电脑尚未打开桌面版微信，请打开并登录微信。"
                             ) : desktopEntry.wechatStatus === "waiting_login" ? (
-                              "已检测到桌面微信，请在微信窗口扫码完成登录。"
+                              `已检测到桌面微信${desktopEntry.wechatVersion ? ` ${desktopEntry.wechatVersion}` : ""}，请在微信窗口扫码完成登录。`
                             ) : desktopEntry.connected ? (
-                              "已连上服务端，正在同步微信状态…"
+                              `已连上服务端${desktopEntry.wechatVersion ? `（微信 ${desktopEntry.wechatVersion}）` : ""}，正在同步微信状态…`
                             ) : (
-                              "正在启动内置连接器并建立安全通道…"
+                              `正在启动内置连接器${desktopEntry.wechatVersion ? `（已识别微信 ${desktopEntry.wechatVersion}）` : ""}并建立安全通道…`
                             )}
                           </div>
                         )}

@@ -315,22 +315,15 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 1
 fi
 
-echo "[2/4] 正在准备 Mac 原生微信控制组件（首次约需 20–60 秒，请勿关闭窗口）…"
+echo "[2/4] 正在检测本机微信版本并按版本准备控制依赖（首次约需 20–60 秒，请勿关闭窗口）…"
 RUN_PY="$PYTHON_BIN"
 if [ ! -x "$VENV_DIR/bin/python" ]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR" >/dev/null 2>&1 || true
 fi
 if [ -x "$VENV_DIR/bin/python" ]; then
   RUN_PY="$VENV_DIR/bin/python"
-  if ! "$RUN_PY" -c "import Quartz, Vision" >/dev/null 2>&1; then
-    echo "      首次下载安装 macOS 原生辅助组件（pyobjc），请耐心等待…"
-    if ! "$RUN_PY" -m pip install -q --disable-pip-version-check \\
-      -i https://pypi.tuna.tsinghua.edu.cn/simple \\
-      pyobjc-framework-Quartz pyobjc-framework-Vision \\
-    && ! "$RUN_PY" -m pip install -q --disable-pip-version-check \\
-      pyobjc-framework-Quartz pyobjc-framework-Vision; then
-      echo "⚠️  macOS 辅助组件安装未成功（将回退基础模式，建议检查网络或直接安装 ServiceAgent 桌面客户端）"
-    fi
+  if ! "$RUN_PY" "$SCRIPT_PATH" --ensure-deps; then
+    echo "⚠️  按版本自动安装 macOS 辅助组件未完全成功（将回退基础模式，建议检查网络或直接安装 ServiceAgent 桌面客户端）"
   fi
 fi
 
@@ -422,7 +415,7 @@ def _build_windows_launcher_bat(*, server_url: str, account_id: str, token: str,
         "  exit /b 1",
         ")",
         "",
-        "echo [3/4] 正在准备 Windows 原生无障碍组件（首次约需 20-60 秒，请勿关闭窗口）...",
+        "echo [3/4] 正在检测本机微信版本并按版本准备无障碍组件（首次约需 20-60 秒，请勿关闭窗口）...",
         r'if not exist "%VENV_DIR%\Scripts\python.exe" (',
         "  if defined PY_ARGS (",
         r'    "%PY_EXE%" %PY_ARGS% -m venv "%VENV_DIR%"',
@@ -436,9 +429,9 @@ def _build_windows_launcher_bat(*, server_url: str, account_id: str, token: str,
         r'  set "RUN_PY=%PY_EXE%"',
         r'  set "RUN_ARGS=%PY_ARGS%"',
         ")",
-        r'"%RUN_PY%" %RUN_ARGS% -c "import uiautomation" >nul 2>&1',
+        r'"%RUN_PY%" %RUN_ARGS% "%SCRIPT_PATH%" --ensure-deps',
         "if errorlevel 1 (",
-        "  echo       首次下载安装 uiautomation / pywin32，请耐心等待（窗口无刷屏属正常现象）...",
+        "  echo       回退安装 uiautomation / pywin32，请耐心等待（窗口无刷屏属正常现象）...",
         r'  "%RUN_PY%" %RUN_ARGS% -m pip install -q --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple uiautomation pywin32 || "%RUN_PY%" %RUN_ARGS% -m pip install -q --disable-pip-version-check uiautomation pywin32',
         ")",
         "",

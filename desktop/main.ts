@@ -195,6 +195,7 @@ interface LiveWeChatBridge {
   connected: boolean;
   wechatStatus: DesktopWeChatBridgeEntry["wechatStatus"];
   wechatAccount: string;
+  wechatVersion: string;
   platform: string;
   guiBackend: string;
   error: string | null;
@@ -202,6 +203,22 @@ interface LiveWeChatBridge {
 
 const wechatBridges = new Map<string, LiveWeChatBridge>();
 let notifiedBridgeHide = false;
+
+function sanitizeBridgeError(raw: string | null | undefined, fallback = "内置微信连接暂时中断，正在自动重连…"): string | null {
+  if (!raw) return null;
+  const cleaned = String(raw).replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  if (/timed out/i.test(cleaned) && /(osascript|System Events|entireContents|TimeoutExpired)/i.test(cleaned)) {
+    return "读取本机微信窗口超时，正在自动重试…";
+  }
+  if (/(Application\(["']System Events["']\)|Traceback \(most recent call last\)|subprocess\.TimeoutExpired|File "[^"]+\.py")/i.test(cleaned)) {
+    return fallback;
+  }
+  if (cleaned.length > 160) {
+    return `${cleaned.slice(0, 157)}…`;
+  }
+  return cleaned;
+}
 
 function hasActiveWeChatBridge(): boolean {
   for (const b of wechatBridges.values()) {
@@ -337,6 +354,7 @@ function currentWeChatBridgeState(): DesktopWeChatBridgeState {
       connected: item.connected,
       wechatStatus: item.wechatStatus,
       wechatAccount: item.wechatAccount,
+      ...(item.wechatVersion ? { wechatVersion: item.wechatVersion } : {}),
       platform: item.platform,
       guiBackend: item.guiBackend,
       error: item.error,
@@ -478,6 +496,7 @@ function spawnBridgeWorker(entry: LiveWeChatBridge, token: string): void {
           connected?: boolean;
           wechat_status?: string;
           wechat_account?: string;
+          wechat_version?: string;
           platform?: string;
           gui_backend?: string;
           error?: string | null;
@@ -491,9 +510,10 @@ function spawnBridgeWorker(entry: LiveWeChatBridge, token: string): void {
               ? ws
               : "unknown";
           entry.wechatAccount = typeof msg.wechat_account === "string" ? msg.wechat_account : "";
+          entry.wechatVersion = typeof msg.wechat_version === "string" ? msg.wechat_version : entry.wechatVersion;
           entry.platform = typeof msg.platform === "string" ? msg.platform : process.platform;
           entry.guiBackend = typeof msg.gui_backend === "string" ? msg.gui_backend : "";
-          entry.error = typeof msg.error === "string" && msg.error ? msg.error : null;
+          entry.error = sanitizeBridgeError(typeof msg.error === "string" ? msg.error : null);
           broadcastWeChatBridgeState();
         }
       } catch {
@@ -510,7 +530,7 @@ function spawnBridgeWorker(entry: LiveWeChatBridge, token: string): void {
     entry.proc = null;
     entry.connected = false;
     entry.wechatStatus = "stopped";
-    entry.error = `启动内置微信连接器失败：${err.message}`;
+    entry.error = sanitizeBridgeError(`启动内置微信连接器失败：${err.message}`, "启动内置微信连接器失败");
     broadcastWeChatBridgeState();
   });
   child.once("exit", (code) => {
@@ -524,7 +544,8 @@ function spawnBridgeWorker(entry: LiveWeChatBridge, token: string): void {
     }
     entry.wechatStatus = "starting";
     const tail = errBuf.trim().split("\n").slice(-1)[0] || "";
-    entry.error = tail || `内置微信连接进程意外退出（code=${code}），正在自动重连…`;
+    const fallback = `内置微信连接进程意外退出（code=${code}），正在自动重连…`;
+    entry.error = sanitizeBridgeError(tail, fallback) || fallback;
     broadcastWeChatBridgeState();
     const waitMs = entry.backoffMs;
     entry.backoffMs = Math.min(15000, Math.round(entry.backoffMs * 2));
@@ -583,6 +604,7 @@ async function startWeChatBridge(req: DesktopWeChatBridgeStartRequest): Promise<
     connected: false,
     wechatStatus: "starting",
     wechatAccount: "",
+    wechatVersion: "",
     platform: process.platform,
     guiBackend: "",
     error: null,
@@ -641,6 +663,7 @@ async function restoreSavedWeChatBridges(): Promise<void> {
       connected: false,
       wechatStatus: "starting",
       wechatAccount: "",
+      wechatVersion: "",
       platform: process.platform,
       guiBackend: "",
       error: null,

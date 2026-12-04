@@ -25,13 +25,16 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import ctypes
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import logging
 import math
 import os
 import platform
+import plistlib
 import random
 import re
 import secrets
@@ -56,7 +59,7 @@ BRIDGE_CONFIG_FILE = Path.home() / ".pca-wechat-bridge.json"
 MAX_COMPLETED_CMD_CACHE = 512
 MAX_CHAT_SEEN_CACHE = 64
 MAX_INBOUND_PER_SCAN = 30
-BRIDGE_VERSION = "1.0.0"
+BRIDGE_VERSION = "1.1.0"
 
 _SYSTEM_SKIP_CHATS = frozenset({
     "文件传输助手",
@@ -178,6 +181,28 @@ def chat_title_matches(expected: str, actual: str) -> bool:
     return exp == act or exp.casefold() == act.casefold()
 
 
+_SIDEBAR_BOUNDARY_CHARS = frozenset(" \t\r\n,，:：(（[【·|")
+
+
+def sidebar_row_matches(chat_name: str, raw_val: str) -> bool:
+    """判断左侧会话列表单元格文本是否对应目标聊天（兼容微信 3.x 单行标题与 4.x Qt 拼接预览文本）。"""
+    exp = normalize_chat_title(chat_name)
+    raw = str(raw_val or "").strip()
+    if not exp or not raw:
+        return False
+    first_line = raw.splitlines()[0].strip()
+    cleaned = normalize_chat_title(re.sub(r"\d+\s*条(?:新消息|未读).*|未读.*", "", first_line).strip())
+    if chat_title_matches(exp, cleaned) or chat_title_matches(exp, first_line):
+        return True
+    # 微信 4.x Qt 会话列表常把「联系人名 + 最新消息预览 + 时间」合并在 AXTitle / Name 中
+    norm_raw = normalize_chat_title(first_line)
+    if len(norm_raw) > len(exp) and norm_raw[: len(exp)].casefold() == exp.casefold():
+        next_ch = norm_raw[len(exp)]
+        if next_ch in _SIDEBAR_BOUNDARY_CHARS:
+            return True
+    return False
+
+
 def sanitize_filename(name: str) -> str:
     base = Path(str(name or "attachment.bin")).name
     clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", base).strip(" .")
@@ -202,6 +227,417 @@ def load_or_create_bridge_id(explicit: str = "", id_file: Path = BRIDGE_ID_FILE)
     except OSError:
         pass
     return generated
+
+
+# ---- 微信客户端版本探测与按版本差异化依赖管理 ----
+
+WECHAT_PROFILE_SPECS: dict[str, dict[str, Any]] = {
+    "macos-qt4": {
+        "engine_label": "macOS 微信 4.x（Qt 新版引擎）",
+        "required_packages": [
+            {"pip": "pyobjc-framework-Quartz", "import": "Quartz", "purpose": "快速窗口检测、区域截图与贝塞尔拟人鼠键控制"},
+            {"pip": "pyobjc-framework-Vision", "import": "Vision", "purpose": "微信 4.x Qt 折叠标题栏 Apple Vision OCR 核验"},
+        ],
+        "optional_packages": [],
+        "system_bins": [],
+    },
+    "macos-cocoa3": {
+        "engine_label": "macOS 微信 3.x（Cocoa 经典引擎）",
+        "required_packages": [
+            {"pip": "pyobjc-framework-Quartz", "import": "Quartz", "purpose": "窗口检测与贝塞尔拟人鼠键控制"},
+        ],
+        "optional_packages": [
+            {"pip": "pyobjc-framework-Vision", "import": "Vision", "purpose": "可选的标题栏 OCR 兜底核验"},
+        ],
+        "system_bins": [],
+    },
+    "win-qt4": {
+        "engine_label": "Windows 微信 4.x（Weixin Qt 新版引擎）",
+        "required_packages": [
+            {"pip": "uiautomation", "import": "uiautomation", "purpose": "配合 SPI_SETSCREENREADER 唤醒并读写微信 4.x Qt UIA 树"},
+            {"pip": "pywin32", "import": "win32clipboard", "purpose": "Windows 原生剪贴板文本读写"},
+        ],
+        "optional_packages": [],
+        "system_bins": [],
+    },
+    "win-v3": {
+        "engine_label": "Windows 微信 3.9.x（经典 Win32 引擎）",
+        "required_packages": [
+            {"pip": "uiautomation", "import": "uiautomation", "purpose": "读写经典版微信 Win32 UIA 会话与消息控件"},
+            {"pip": "pywin32", "import": "win32clipboard", "purpose": "Windows 原生剪贴板文本读写"},
+        ],
+        "optional_packages": [],
+        "system_bins": [],
+    },
+    "linux-atspi": {
+        "engine_label": "Linux 微信（AT-SPI2 无障碍引擎）",
+        "required_packages": [
+            {"pip": "", "import": "pyatspi", "system_hint": "apt install python3-pyatspi", "purpose": "读取 Linux 微信 AT-SPI2 无障碍树"},
+        ],
+        "optional_packages": [],
+        "system_bins": ["xdotool", "xclip"],
+    },
+}
+
+
+def parse_wechat_version_tuple(version: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(version or ""))[:4]]
+    return tuple(nums)
+
+
+def _decode_windows_wechat_dword(raw_val: int) -> str:
+    """将 Windows 注册表中腾讯微信压缩版本号 DWORD（如 0x63090a1b -> 3.9.10.27）解码为点分版本。"""
+    if not isinstance(raw_val, int) or raw_val <= 0:
+        return ""
+    major = (raw_val >> 24) & 0x0F
+    minor = (raw_val >> 16) & 0xFF
+    patch = (raw_val >> 8) & 0xFF
+    build = raw_val & 0xFF
+    if major <= 0 or major > 9:
+        return ""
+    return f"{major}.{minor}.{patch}.{build}"
+
+
+def _read_macos_app_version(app_path: Path) -> str:
+    plist_path = app_path / "Contents" / "Info.plist"
+    if not plist_path.is_file():
+        return ""
+    try:
+        data = plistlib.loads(plist_path.read_bytes())
+        if isinstance(data, dict):
+            ver = str(data.get("CFBundleShortVersionString") or data.get("CFBundleVersion") or "").strip()
+            if ver:
+                return ver
+    except Exception:
+        pass
+    return ""
+
+
+def detect_macos_wechat_info() -> dict[str, Any]:
+    """探测本机 macOS 官方微信安装路径与精确版本号（纯 plistlib，无子进程超时风险）。"""
+    candidates: list[Path] = [
+        Path("/Applications/WeChat.app"),
+        Path.home() / "Applications" / "WeChat.app",
+    ]
+    # 若微信安装在自定义路径且正在运行，从进程路径反推 .app 目录
+    if sys.platform == "darwin":
+        try:
+            res = subprocess.run(["ps", "-ax", "-o", "command="], capture_output=True, text=True, timeout=1.5)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    idx = line.find("/Contents/MacOS/WeChat")
+                    if idx > 0:
+                        app_dir = Path(line[:idx].strip())
+                        if app_dir.suffix == ".app" and app_dir not in candidates:
+                            candidates.insert(0, app_dir)
+                            break
+        except Exception:
+            pass
+    for app_path in candidates:
+        if (app_path / "Contents" / "Info.plist").is_file():
+            ver = _read_macos_app_version(app_path)
+            vt = parse_wechat_version_tuple(ver)
+            return {
+                "installed": True,
+                "version": ver,
+                "major": vt[0] if vt else 0,
+                "flavor": "macos-qt4" if (vt and vt[0] >= 4) else ("macos-cocoa3" if vt else ""),
+                "app_path": str(app_path),
+            }
+    return {"installed": False, "version": "", "major": 0, "flavor": "", "app_path": ""}
+
+
+def _find_version_subdir(base_dir: Path, exe_name: str) -> str:
+    if not base_dir.is_dir():
+        return ""
+    best_tuple: tuple[int, ...] = ()
+    best_str = ""
+    try:
+        for child in base_dir.iterdir():
+            if not child.is_dir():
+                continue
+            name = child.name.strip("[]")
+            if re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", name) and (child / exe_name).is_file():
+                vt = parse_wechat_version_tuple(name)
+                if vt > best_tuple:
+                    best_tuple = vt
+                    best_str = name
+    except OSError:
+        pass
+    return best_str
+
+
+def detect_windows_wechat_info() -> dict[str, Any]:
+    """探测 Windows 本机安装的官方微信版本与分支（Weixin.exe 4.x Qt vs WeChat.exe 3.9.x 经典版）。"""
+    running_procs = ""
+    if sys.platform == "win32":
+        try:
+            res = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=2.0)
+            if res.returncode == 0:
+                running_procs = res.stdout.lower()
+        except Exception:
+            pass
+    v4_running = '"weixin.exe"' in running_procs
+    v3_running = '"wechat.exe"' in running_procs
+
+    def _probe_reg(subkey: str) -> tuple[str, str]:
+        if sys.platform != "win32":
+            return "", ""
+        try:
+            import winreg  # type: ignore[import-not-found]
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as key:
+                install_path = ""
+                version_str = ""
+                try:
+                    install_path = str(winreg.QueryValueEx(key, "InstallPath")[0] or "").strip()
+                except OSError:
+                    pass
+                try:
+                    raw_ver = winreg.QueryValueEx(key, "Version")[0]
+                    if isinstance(raw_ver, int):
+                        version_str = _decode_windows_wechat_dword(raw_ver)
+                    elif isinstance(raw_ver, str):
+                        version_str = raw_ver.strip()
+                except OSError:
+                    pass
+                return install_path, version_str
+        except Exception:
+            return "", ""
+
+    def _probe_v4() -> dict[str, Any] | None:
+        reg_path, reg_ver = _probe_reg(r"Software\Tencent\Weixin")
+        dirs: list[Path] = []
+        if reg_path:
+            dirs.append(Path(reg_path))
+        for env_key, rel in (
+            ("ProgramFiles", r"Tencent\Weixin"),
+            ("LocalAppData", r"Programs\Tencent\Weixin"),
+            ("ProgramFiles(x86)", r"Tencent\Weixin"),
+        ):
+            base = os.environ.get(env_key, "").strip()
+            if base:
+                dirs.append(Path(base) / rel)
+        for d in dirs:
+            if (d / "Weixin.exe").is_file() or _find_version_subdir(d, "Weixin.exe"):
+                ver = _find_version_subdir(d, "Weixin.exe") or reg_ver
+                vt = parse_wechat_version_tuple(ver)
+                return {
+                    "installed": True,
+                    "version": ver,
+                    "major": vt[0] if vt else 4,
+                    "flavor": "weixin4",
+                    "app_path": str(d),
+                }
+        if v4_running or reg_ver:
+            vt = parse_wechat_version_tuple(reg_ver)
+            return {
+                "installed": True,
+                "version": reg_ver,
+                "major": vt[0] if vt else 4,
+                "flavor": "weixin4",
+                "app_path": reg_path,
+            }
+        return None
+
+    def _probe_v3() -> dict[str, Any] | None:
+        reg_path, reg_ver = _probe_reg(r"Software\Tencent\WeChat")
+        dirs: list[Path] = []
+        if reg_path:
+            dirs.append(Path(reg_path))
+        for env_key, rel in (
+            ("ProgramFiles(x86)", r"Tencent\WeChat"),
+            ("ProgramFiles", r"Tencent\WeChat"),
+        ):
+            base = os.environ.get(env_key, "").strip()
+            if base:
+                dirs.append(Path(base) / rel)
+        for d in dirs:
+            if (d / "WeChat.exe").is_file() or _find_version_subdir(d, "WeChatWin.dll"):
+                ver = _find_version_subdir(d, "WeChatWin.dll") or reg_ver
+                vt = parse_wechat_version_tuple(ver)
+                return {
+                    "installed": True,
+                    "version": ver,
+                    "major": vt[0] if vt else 3,
+                    "flavor": "wechat3",
+                    "app_path": str(d),
+                }
+        if v3_running or reg_ver:
+            vt = parse_wechat_version_tuple(reg_ver)
+            return {
+                "installed": True,
+                "version": reg_ver,
+                "major": vt[0] if vt else 3,
+                "flavor": "wechat3",
+                "app_path": reg_path,
+            }
+        return None
+
+    # 若某一分支当前正在运行，优先按正在运行的微信版本选型；否则优先 4.x 新版
+    order = (_probe_v3, _probe_v4) if (v3_running and not v4_running) else (_probe_v4, _probe_v3)
+    for fn in order:
+        info = fn()
+        if info is not None:
+            return info
+    return {"installed": False, "version": "", "major": 0, "flavor": "", "app_path": ""}
+
+
+def detect_linux_wechat_info() -> dict[str, Any]:
+    for cand in (shutil.which("wechat") or "", "/usr/bin/wechat", "/opt/wechat/wechat"):
+        if cand and Path(cand).is_file():
+            return {"installed": True, "version": "", "major": 0, "flavor": "linux", "app_path": cand}
+    return {"installed": False, "version": "", "major": 0, "flavor": "", "app_path": ""}
+
+
+def _module_available(mod_name: str) -> bool:
+    if not mod_name:
+        return True
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except Exception:
+        return False
+
+
+def detect_wechat_client_profile(
+    *,
+    platform_override: str = "",
+    version_override: str = "",
+    flavor_override: str = "",
+) -> dict[str, Any]:
+    """检测本机微信版本并返回精准匹配的 GUI 适配档案与按版本所需的 Python 依赖清单。"""
+    plat = (platform_override or sys.platform).strip().lower()
+    if plat.startswith("darwin") or plat == "macos":
+        plat = "darwin"
+        info = (
+            {"installed": True, "version": version_override, "major": (parse_wechat_version_tuple(version_override) or (0,))[0], "flavor": flavor_override, "app_path": "/Applications/WeChat.app"}
+            if (version_override or flavor_override)
+            else detect_macos_wechat_info()
+        )
+        major = int(info.get("major") or 0)
+        if flavor_override in ("macos-qt4", "macos-cocoa3"):
+            profile_id = flavor_override
+        elif major >= 4 or major == 0:
+            # 未知/新装默认按当前主流 4.x Qt 档案准备依赖，向下兼容 3.x
+            profile_id = "macos-qt4"
+        else:
+            profile_id = "macos-cocoa3"
+    elif plat.startswith("win"):
+        plat = "win32"
+        info = (
+            {"installed": True, "version": version_override, "major": (parse_wechat_version_tuple(version_override) or (0,))[0], "flavor": flavor_override, "app_path": ""}
+            if (version_override or flavor_override)
+            else detect_windows_wechat_info()
+        )
+        major = int(info.get("major") or 0)
+        flavor = str(info.get("flavor") or "").lower()
+        if flavor in ("weixin4", "win-qt4") or major >= 4:
+            profile_id = "win-qt4"
+        elif flavor in ("wechat3", "win-v3") or (0 < major < 4):
+            profile_id = "win-v3"
+        else:
+            profile_id = "win-qt4"
+    else:
+        plat = "linux"
+        info = (
+            {"installed": True, "version": version_override, "major": (parse_wechat_version_tuple(version_override) or (0,))[0], "flavor": flavor_override, "app_path": ""}
+            if (version_override or flavor_override)
+            else detect_linux_wechat_info()
+        )
+        profile_id = "linux-atspi"
+
+    spec = WECHAT_PROFILE_SPECS[profile_id]
+    req_pkgs: list[dict[str, Any]] = []
+    missing_pip: list[str] = []
+    missing_system: list[str] = []
+    for pkg in spec["required_packages"]:
+        installed = _module_available(pkg["import"])
+        entry = {**pkg, "installed": installed}
+        req_pkgs.append(entry)
+        if not installed:
+            if pkg.get("pip"):
+                missing_pip.append(str(pkg["pip"]))
+            elif pkg.get("system_hint"):
+                missing_system.append(str(pkg["system_hint"]))
+
+    opt_pkgs = [{**pkg, "installed": _module_available(pkg["import"])} for pkg in spec["optional_packages"]]
+    sys_bins = [{"bin": b, "installed": bool(shutil.which(b))} for b in spec["system_bins"]]
+    for sb in sys_bins:
+        if not sb["installed"]:
+            missing_system.append(str(sb["bin"]))
+
+    return {
+        "platform": plat,
+        "profile": profile_id,
+        "engine_label": spec["engine_label"],
+        "installed": bool(info.get("installed")),
+        "wechat_version": str(info.get("version") or ""),
+        "wechat_major": int(info.get("major") or 0),
+        "app_path": str(info.get("app_path") or ""),
+        "required_packages": req_pkgs,
+        "optional_packages": opt_pkgs,
+        "system_bins": sys_bins,
+        "missing_packages": missing_pip,
+        "missing_system": missing_system,
+    }
+
+
+def ensure_profile_dependencies(
+    profile: dict[str, Any] | None = None,
+    *,
+    dry_run: bool = False,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """按检测到的本机微信版本自动安装当前版本所需的缺失 Python 依赖（不盲目下载无关组件）。"""
+    prof = profile if profile is not None else detect_wechat_client_profile()
+    notes: list[str] = []
+    ver_desc = prof.get("wechat_version") or "未检测到具体版本号"
+    notes.append(f"检测到客户端：{ver_desc} -> 适配方案：{prof['engine_label']} ({prof['profile']})")
+
+    missing_pip: list[str] = list(prof.get("missing_packages") or [])
+    missing_sys: list[str] = list(prof.get("missing_system") or [])
+    if not missing_pip and not missing_sys:
+        notes.append("OK: 当前微信版本所需依赖已全部就绪")
+        return True, notes, prof
+
+    if missing_pip:
+        if dry_run:
+            notes.append(f"PLAN: 需要安装依赖：{' '.join(missing_pip)}")
+            return False, notes, prof
+        notes.append(f"正在为 {prof['engine_label']} 安装所需依赖：{' '.join(missing_pip)} …")
+        mirrors = [
+            [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-i", "https://pypi.tuna.tsinghua.edu.cn/simple", *missing_pip],
+            [sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", *missing_pip],
+        ]
+        installed_ok = False
+        last_err = ""
+        for cmd in mirrors:
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                if res.returncode == 0:
+                    installed_ok = True
+                    break
+                last_err = (res.stderr or res.stdout or "").strip().splitlines()[-1:] or [""]
+                last_err = str(last_err[0]) if isinstance(last_err, list) else str(last_err)
+            except Exception as exc:
+                last_err = str(exc)
+        if not installed_ok:
+            notes.append(f"FAIL: 自动安装依赖失败（{last_err or 'pip 错误'}），可手动运行：pip install {' '.join(missing_pip)}")
+            return False, notes, prof
+        # 刷新导入缓存并复核
+        importlib.invalidate_caches()
+        prof = detect_wechat_client_profile(
+            platform_override=prof["platform"],
+            version_override=prof["wechat_version"],
+            flavor_override=prof["profile"] if prof["platform"] == "darwin" else ("weixin4" if prof["profile"] == "win-qt4" else ("wechat3" if prof["profile"] == "win-v3" else "")),
+        )
+        if prof["missing_packages"]:
+            notes.append(f"FAIL: 安装后仍缺少模块：{', '.join(prof['missing_packages'])}")
+            return False, notes, prof
+        notes.append(f"OK: 已完成当前微信版本所需依赖安装：{' '.join(missing_pip)}")
+
+    if missing_sys:
+        notes.append(f"MISSING: 缺少系统工具/包：{', '.join(missing_sys)}")
+        return False, notes, prof
+    return True, notes, prof
 
 
 # ---- 抽象纯 GUI 后端接口 ----
@@ -365,7 +801,7 @@ class MockWeChatGUI(BaseWeChatGUI):
 
 
 class WindowsWeChatGUI(BaseWeChatGUI):
-    """Windows 原生官方微信（支持 4.x Qt `mmui::MainWindow` 与 3.9.x `WeChatMainWndForPC`）。"""
+    """Windows 原生官方微信（按版本自动适配 4.x Qt `mmui::MainWindow` 与 3.9.x `WeChatMainWndForPC`）。"""
 
     backend_name = "windows-uia"
     MAIN_CLASSES = ("mmui::MainWindow", "WeChatMainWndForPC")
@@ -375,15 +811,37 @@ class WindowsWeChatGUI(BaseWeChatGUI):
         super().__init__(stop_event=stop_event)
         self._uia_enabled = False
         self._self_name = ""
+        self._profile_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._refresh_profile(force=True)
+
+    def _refresh_profile(self, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        cached_at, cached = self._profile_cache
+        if not force and cached and (now - cached_at) < 30.0:
+            return cached
+        info = detect_windows_wechat_info() if sys.platform == "win32" else {"installed": False, "version": "", "major": 0, "flavor": ""}
+        flavor = str(info.get("flavor") or "")
+        if flavor == "weixin4" or int(info.get("major") or 0) >= 4:
+            self.backend_name = "win-qt4"
+        elif flavor == "wechat3" or 0 < int(info.get("major") or 0) < 4:
+            self.backend_name = "win-v3"
+        else:
+            self.backend_name = "windows-uia"
+        self._profile_cache = (now, info)
+        return info
+
+    def _ordered_classes(self, classes: tuple[str, ...]) -> tuple[str, ...]:
+        if self.backend_name == "win-v3":
+            return tuple(reversed(classes))
+        return classes
 
     def _enable_screen_reader_flag(self) -> None:
         if self._uia_enabled or sys.platform != "win32":
             return
         try:
-            import ctypes
             # 官方 Windows 无障碍标志（SPI_SETSCREENREADER=0x0047, SPIF_SENDCHANGE=0x0002）
             # 唤醒微信 4.x Qt 原生 UIA 树，不修改任何进程内存或二进制
-            ctypes.windll.user32.SystemParametersInfoW(0x0047, 1, None, 0x0002)
+            ctypes.windll.user32.SystemParametersInfoW(0x0047, 1, None, 0x0002)  # type: ignore[attr-defined]
             self._uia_enabled = True
         except Exception as exc:
             log.debug("SPI_SETSCREENREADER 设置失败：%s", exc)
@@ -394,9 +852,13 @@ class WindowsWeChatGUI(BaseWeChatGUI):
 
     def _find_window(self, classes: tuple[str, ...]) -> Any | None:
         auto = self._import_uia()
-        for cls_name in classes:
+        for cls_name in self._ordered_classes(classes):
             win = auto.WindowControl(searchDepth=1, ClassName=cls_name)
             if win.Exists(0.3, 0.05):
+                if cls_name.startswith("mmui::"):
+                    self.backend_name = "win-qt4"
+                elif cls_name.startswith("WeChat"):
+                    self.backend_name = "win-v3"
                 return win
         return None
 
@@ -461,34 +923,40 @@ class WindowsWeChatGUI(BaseWeChatGUI):
     def doctor(self) -> tuple[bool, list[str]]:
         notes: list[str] = []
         ok = True
-        try:
-            self._import_uia()
-            notes.append("OK: uiautomation 已安装")
-        except ImportError:
-            ok = False
-            notes.append("MISSING: 请安装 uiautomation（pip install uiautomation pywin32）")
+        prof = detect_wechat_client_profile()
+        ver_str = prof.get("wechat_version") or "-"
+        notes.append(f"WeChat 版本: {ver_str} -> 适配方案: {prof['engine_label']} ({prof['profile']})")
+        for pkg in prof["required_packages"]:
+            if pkg["installed"]:
+                notes.append(f"OK: {pkg['pip'] or pkg['import']} 已安装（{pkg['purpose']}）")
+            else:
+                ok = False
+                notes.append(f"MISSING: 请安装 {pkg['pip']}（pip install {pkg['pip']}）")
+        if not ok:
             return ok, notes
         self._enable_screen_reader_flag()
         st = self.get_status()
-        notes.append(f"WeChat 状态: {st.status} (account={st.account or '-'})")
+        notes.append(f"WeChat 状态: {st.status} (version={st.version or ver_str}, account={st.account or '-'})")
         if st.status == "not_running":
             notes.append("HINT: 请先打开 Windows 官方微信客户端并登录")
         return ok, notes
 
     def get_status(self) -> WeChatStatus:
+        info = self._refresh_profile()
+        version = str(info.get("version") or "")
         try:
             self._enable_screen_reader_flag()
             main = self._find_window(self.MAIN_CLASSES)
             if main is not None:
                 acct = self._detect_self_name(main)
-                return WeChatStatus(status="logged_in", account=acct)
+                return WeChatStatus(status="logged_in", account=acct, version=version)
             login_win = self._find_window(self.LOGIN_CLASSES)
             if login_win is not None:
-                return WeChatStatus(status="waiting_login")
-            return WeChatStatus(status="not_running")
+                return WeChatStatus(status="waiting_login", version=version)
+            return WeChatStatus(status="not_running", version=version)
         except Exception as exc:
             log.debug("Windows 探测微信状态失败：%s", exc)
-            return WeChatStatus(status="unknown")
+            return WeChatStatus(status="unknown", version=version)
 
     def _detect_self_name(self, main_win: Any) -> str:
         if self._self_name:
@@ -646,8 +1114,7 @@ class WindowsWeChatGUI(BaseWeChatGUI):
             raw = str(row.Name or "").strip()
             if not raw:
                 continue
-            cleaned = normalize_chat_title(re.sub(r"\d+\s*条新消息.*|未读.*", "", raw).strip())
-            if chat_title_matches(chat_name, cleaned) or chat_title_matches(chat_name, raw.splitlines()[0]):
+            if sidebar_row_matches(chat_name, raw):
                 self._human_click_control(row)
                 human_pause(0.22, 0.42, self.stop_event)
                 return True
@@ -796,15 +1263,477 @@ class WindowsWeChatGUI(BaseWeChatGUI):
 
 # ---- macOS 原生无障碍 + Quartz 拟人化后端（Mac mini / macOS，零内存修改） ----
 
+_MACOS_WECHAT_OWNER_NAMES = frozenset({"WeChat", "微信"})
+_MACOS_CHROME_IGNORE = frozenset({
+    "搜索",
+    "Search",
+    "微信",
+    "WeChat",
+    "聊天信息",
+    "Chat Info",
+    "置顶",
+    "最小化",
+    "最大化",
+    "关闭",
+    "语音通话",
+    "视频通话",
+    "表情",
+    "发送文件",
+    "截图",
+    "聊天记录",
+    "语音消息",
+    "更多",
+    "发送",
+    "Send",
+    "折叠的群聊",
+    "折叠置顶聊天",
+})
+
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _CGSize(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+
+class _MacAXClient:
+    """基于 macOS 系统内置 ApplicationServices / CoreFoundation 的零依赖原生 C 层 AXUIElement 读取器。
+
+    彻底避开 System Events JXA `w.entireContents()` 在微信 4.x Qt 界面上必然超时卡死的问题。
+    """
+
+    _K_CF_STRING_UTF8 = 0x08000100
+    _K_AX_VALUE_CGPOINT = 1
+    _K_AX_VALUE_CGSIZE = 2
+    _K_AX_ERROR_CANNOT_COMPLETE = -25204
+    _SKIP_ROLES = frozenset({
+        "AXMenuBar",
+        "AXMenuBarItem",
+        "AXMenu",
+        "AXImage",
+        "AXScrollBar",
+        "AXValueIndicator",
+        "AXGrowArea",
+        "AXSplitter",
+        "AXToolbar",
+        "AXPopUpButton",
+    })
+    _CONTAINER_ROLES = frozenset({
+        "AXWindow",
+        "AXGroup",
+        "AXSplitGroup",
+        "AXScrollArea",
+        "AXList",
+        "AXTable",
+        "AXOutline",
+        "AXRow",
+        "AXWebArea",
+        "AXSheet",
+        "AXLayoutArea",
+    })
+
+    def __init__(self) -> None:
+        self._ready = False
+        self._cf: Any = None
+        self._ax: Any = None
+        self._str_type_id = 0
+        self._arr_type_id = 0
+        self._axval_type_id = 0
+        self._keys: dict[str, Any] = {}
+        if sys.platform != "darwin":
+            return
+        try:
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            ax = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+
+            c_void_p = ctypes.c_void_p
+            c_long = ctypes.c_long
+            c_ulong = ctypes.c_ulong
+            c_int32 = ctypes.c_int32
+            c_uint32 = ctypes.c_uint32
+            c_float = ctypes.c_float
+            c_bool = ctypes.c_bool
+
+            cf.CFRelease.argtypes = [c_void_p]
+            cf.CFRelease.restype = None
+            cf.CFGetTypeID.argtypes = [c_void_p]
+            cf.CFGetTypeID.restype = c_ulong
+            cf.CFStringGetTypeID.argtypes = []
+            cf.CFStringGetTypeID.restype = c_ulong
+            cf.CFArrayGetTypeID.argtypes = []
+            cf.CFArrayGetTypeID.restype = c_ulong
+            cf.CFStringCreateWithCString.argtypes = [c_void_p, ctypes.c_char_p, c_uint32]
+            cf.CFStringCreateWithCString.restype = c_void_p
+            cf.CFStringGetLength.argtypes = [c_void_p]
+            cf.CFStringGetLength.restype = c_long
+            cf.CFStringGetMaximumSizeForEncoding.argtypes = [c_long, c_uint32]
+            cf.CFStringGetMaximumSizeForEncoding.restype = c_long
+            cf.CFStringGetCString.argtypes = [c_void_p, ctypes.c_char_p, c_long, c_uint32]
+            cf.CFStringGetCString.restype = c_bool
+            cf.CFArrayGetCount.argtypes = [c_void_p]
+            cf.CFArrayGetCount.restype = c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [c_void_p, c_long]
+            cf.CFArrayGetValueAtIndex.restype = c_void_p
+
+            ax.AXIsProcessTrusted.argtypes = []
+            ax.AXIsProcessTrusted.restype = c_bool
+            ax.AXUIElementCreateApplication.argtypes = [c_int32]
+            ax.AXUIElementCreateApplication.restype = c_void_p
+            ax.AXUIElementSetMessagingTimeout.argtypes = [c_void_p, c_float]
+            ax.AXUIElementSetMessagingTimeout.restype = c_int32
+            ax.AXUIElementCopyAttributeValue.argtypes = [c_void_p, c_void_p, ctypes.POINTER(c_void_p)]
+            ax.AXUIElementCopyAttributeValue.restype = c_int32
+            ax.AXValueGetTypeID.argtypes = []
+            ax.AXValueGetTypeID.restype = c_ulong
+            ax.AXValueGetValue.argtypes = [c_void_p, c_int32, c_void_p]
+            ax.AXValueGetValue.restype = c_bool
+
+            self._cf = cf
+            self._ax = ax
+            self._str_type_id = int(cf.CFStringGetTypeID())
+            self._arr_type_id = int(cf.CFArrayGetTypeID())
+            self._axval_type_id = int(ax.AXValueGetTypeID())
+            for name in ("AXWindows", "AXChildren", "AXRole", "AXTitle", "AXValue", "AXDescription", "AXPosition", "AXSize"):
+                self._keys[name] = cf.CFStringCreateWithCString(None, name.encode("utf-8"), self._K_CF_STRING_UTF8)
+            self._ready = True
+        except Exception as exc:
+            log.debug("初始化 macOS 原生 AX ctypes 失败：%s", exc)
+            self._ready = False
+
+    @property
+    def available(self) -> bool:
+        return self._ready
+
+    def is_trusted(self) -> bool:
+        if not self._ready:
+            return False
+        try:
+            return bool(self._ax.AXIsProcessTrusted())
+        except Exception:
+            return False
+
+    def _copy_attr(self, elem: Any, key_name: str) -> tuple[int, Any]:
+        out = ctypes.c_void_p()
+        err = int(self._ax.AXUIElementCopyAttributeValue(elem, self._keys[key_name], ctypes.byref(out)))
+        if err != 0 or not out.value:
+            return err, None
+        return 0, out.value
+
+    def _cfstr_to_py(self, ref: Any) -> str:
+        if not ref or int(self._cf.CFGetTypeID(ref)) != self._str_type_id:
+            return ""
+        length = int(self._cf.CFStringGetLength(ref))
+        if length <= 0:
+            return ""
+        max_size = int(self._cf.CFStringGetMaximumSizeForEncoding(length, self._K_CF_STRING_UTF8)) + 1
+        if max_size <= 1 or max_size > 262144:
+            return ""
+        buf = ctypes.create_string_buffer(max_size)
+        if self._cf.CFStringGetCString(ref, buf, max_size, self._K_CF_STRING_UTF8):
+            return buf.value.decode("utf-8", errors="replace")
+        return ""
+
+    def _get_str(self, elem: Any, key_name: str) -> str:
+        err, ref = self._copy_attr(elem, key_name)
+        if err != 0 or not ref:
+            return ""
+        try:
+            return self._cfstr_to_py(ref)
+        finally:
+            self._cf.CFRelease(ref)
+
+    def _get_point(self, elem: Any) -> tuple[float, float] | None:
+        err, ref = self._copy_attr(elem, "AXPosition")
+        if err != 0 or not ref:
+            return None
+        try:
+            if int(self._cf.CFGetTypeID(ref)) != self._axval_type_id:
+                return None
+            pt = _CGPoint()
+            if self._ax.AXValueGetValue(ref, self._K_AX_VALUE_CGPOINT, ctypes.byref(pt)):
+                return float(pt.x), float(pt.y)
+            return None
+        finally:
+            self._cf.CFRelease(ref)
+
+    def _get_size(self, elem: Any) -> tuple[float, float] | None:
+        err, ref = self._copy_attr(elem, "AXSize")
+        if err != 0 or not ref:
+            return None
+        try:
+            if int(self._cf.CFGetTypeID(ref)) != self._axval_type_id:
+                return None
+            sz = _CGSize()
+            if self._ax.AXValueGetValue(ref, self._K_AX_VALUE_CGSIZE, ctypes.byref(sz)):
+                return float(sz.width), float(sz.height)
+            return None
+        finally:
+            self._cf.CFRelease(ref)
+
+    def _copy_windows(self, app_ref: Any) -> Any | None:
+        err, ref = self._copy_attr(app_ref, "AXWindows")
+        if err == self._K_AX_ERROR_CANNOT_COMPLETE:
+            time.sleep(0.08)
+            err, ref = self._copy_attr(app_ref, "AXWindows")
+        if err != 0 or not ref:
+            return None
+        if int(self._cf.CFGetTypeID(ref)) != self._arr_type_id:
+            self._cf.CFRelease(ref)
+            return None
+        return ref
+
+    def get_main_window_bounds(self, pid: int, *, timeout_sec: float = 0.8) -> dict[str, Any] | None:
+        """极轻量只读 AXWindows 尺寸（不遍历子节点），供无 Quartz 环境兜底状态检测。"""
+        if not self._ready or pid <= 0:
+            return None
+        app_ref = self._ax.AXUIElementCreateApplication(int(pid))
+        if not app_ref:
+            return None
+        try:
+            self._ax.AXUIElementSetMessagingTimeout(app_ref, float(timeout_sec))
+            wins_ref = self._copy_windows(app_ref)
+            if not wins_ref:
+                return None
+            try:
+                count = int(self._cf.CFArrayGetCount(wins_ref))
+                best: dict[str, Any] | None = None
+                for i in range(count):
+                    w = self._cf.CFArrayGetValueAtIndex(wins_ref, i)
+                    if not w:
+                        continue
+                    pos = self._get_point(w) or (0.0, 0.0)
+                    sz = self._get_size(w) or (0.0, 0.0)
+                    cand = {
+                        "x": pos[0],
+                        "y": pos[1],
+                        "width": sz[0],
+                        "height": sz[1],
+                        "windowCount": count,
+                    }
+                    if best is None or (sz[0] * sz[1]) > (best["width"] * best["height"]):
+                        best = cand
+                return best
+            finally:
+                self._cf.CFRelease(wins_ref)
+        except Exception as exc:
+            log.debug("AX 读取窗口尺寸失败：%s", exc)
+            return None
+        finally:
+            self._cf.CFRelease(app_ref)
+
+    def snapshot_pid(
+        self,
+        pid: int,
+        *,
+        expected_bounds: dict[str, Any] | None = None,
+        is_qt4: bool = True,
+        timeout_sec: float = 0.8,
+        time_budget_sec: float = 1.6,
+        max_nodes: int = 180,
+    ) -> dict[str, Any] | None:
+        """对微信主窗口执行剪枝后的原生 C 层 AXUIElement 快照（跳过左侧图标栏并限制列表采样子节点）。"""
+        if not self._ready or pid <= 0:
+            return None
+        app_ref = self._ax.AXUIElementCreateApplication(int(pid))
+        if not app_ref:
+            return None
+        try:
+            self._ax.AXUIElementSetMessagingTimeout(app_ref, float(timeout_sec))
+            wins_ref = self._copy_windows(app_ref)
+            if not wins_ref:
+                return None
+            try:
+                count = int(self._cf.CFArrayGetCount(wins_ref))
+                if count <= 0:
+                    return {"running": True, "windowCount": 0, "texts": [], "composers": [], "source": "native-ax"}
+                target_win = None
+                target_pos = (0.0, 0.0)
+                target_sz = (0.0, 0.0)
+                best_score = -1.0
+                for i in range(count):
+                    w = self._cf.CFArrayGetValueAtIndex(wins_ref, i)
+                    if not w:
+                        continue
+                    pos = self._get_point(w) or (0.0, 0.0)
+                    sz = self._get_size(w) or (0.0, 0.0)
+                    score = sz[0] * sz[1]
+                    if expected_bounds:
+                        dx = abs(pos[0] - float(expected_bounds.get("x") or 0))
+                        dy = abs(pos[1] - float(expected_bounds.get("y") or 0))
+                        dw = abs(sz[0] - float(expected_bounds.get("width") or 0))
+                        dh = abs(sz[1] - float(expected_bounds.get("height") or 0))
+                        if dx <= 10 and dy <= 10 and dw <= 10 and dh <= 10:
+                            score += 1e12
+                    if score > best_score:
+                        best_score = score
+                        target_win = w
+                        target_pos = pos
+                        target_sz = sz
+                if target_win is None:
+                    return {"running": True, "windowCount": 0, "texts": [], "composers": [], "source": "native-ax"}
+
+                wx, wy = target_pos
+                ww, wh = target_sz
+                title = self._get_str(target_win, "AXTitle")
+                texts: list[dict[str, Any]] = []
+                composers: list[dict[str, Any]] = []
+                deadline = time.monotonic() + max(0.3, float(time_budget_sec))
+                visited = 0
+
+                def _read_text(el: Any, role: str) -> str:
+                    if role == "AXTextArea":
+                        order = ("AXValue", "AXTitle", "AXDescription")
+                    elif is_qt4:
+                        # 微信 4.x Qt 会话行与标题优先写在 AXTitle，减少无效 IPC
+                        order = ("AXTitle", "AXValue", "AXDescription")
+                    else:
+                        order = ("AXValue", "AXTitle", "AXDescription")
+                    for attr in order:
+                        val = self._get_str(el, attr).strip()
+                        if val:
+                            return val
+                    return ""
+
+                def _walk(el: Any, depth: int) -> None:
+                    nonlocal visited
+                    if depth > 12 or visited >= max_nodes or time.monotonic() >= deadline:
+                        return
+                    visited += 1
+                    role = self._get_str(el, "AXRole")
+                    if not role or role in self._SKIP_ROLES:
+                        return
+
+                    if role == "AXButton":
+                        pos = self._get_point(el)
+                        sz = self._get_size(el)
+                        if pos and sz and sz[0] > 0 and sz[1] > 0:
+                            rx = pos[0] - wx
+                            ry = pos[1] - wy
+                            # 仅读取右侧会话标题栏区域内的按钮文本，直接剪掉左侧图标栏与底部工具栏按钮子树
+                            if rx >= 235 and 0 <= ry <= 88:
+                                val = _read_text(el, role)
+                                if val:
+                                    texts.append({
+                                        "role": role,
+                                        "val": val[:500],
+                                        "x": pos[0],
+                                        "y": pos[1],
+                                        "w": sz[0],
+                                        "h": sz[1],
+                                    })
+                        return
+
+                    if role in ("AXStaticText", "AXTextArea", "AXRow", "AXCell"):
+                        pos = self._get_point(el)
+                        sz = self._get_size(el)
+                        if pos and sz and sz[0] > 0 and sz[1] > 0:
+                            rx = pos[0] - wx
+                            ry = pos[1] - wy
+                            if role == "AXTextArea" and rx >= 235 and ry >= 120 and sz[0] >= 80 and sz[1] >= 20:
+                                composers.append({"x": pos[0], "y": pos[1], "w": sz[0], "h": sz[1]})
+                            val = _read_text(el, role)
+                            if val:
+                                texts.append({
+                                    "role": role,
+                                    "val": val[:500],
+                                    "x": pos[0],
+                                    "y": pos[1],
+                                    "w": sz[0],
+                                    "h": sz[1],
+                                })
+                        if role != "AXRow":
+                            return
+
+                    if role not in self._CONTAINER_ROLES:
+                        return
+
+                    err, ch_ref = self._copy_attr(el, "AXChildren")
+                    if err != 0 or not ch_ref:
+                        return
+                    try:
+                        if int(self._cf.CFGetTypeID(ch_ref)) != self._arr_type_id:
+                            return
+                        n = int(self._cf.CFArrayGetCount(ch_ref))
+                        if n <= 0:
+                            return
+                        indices: range | list[int]
+                        if role in ("AXList", "AXTable", "AXOutline"):
+                            lpos = self._get_point(el)
+                            lrx = (lpos[0] - wx) if lpos else 0.0
+                            if lrx >= 235:
+                                # 右侧消息列表：仅取最新末尾 25 条，避免长历史记录拖慢遍历
+                                start = max(0, n - 25)
+                                indices = range(start, n)
+                            else:
+                                # 左侧会话列表：仅取最顶部 25 条最近会话
+                                indices = range(min(n, 25))
+                        else:
+                            indices = range(min(n, 40))
+                        for idx in indices:
+                            if visited >= max_nodes or time.monotonic() >= deadline:
+                                break
+                            child = self._cf.CFArrayGetValueAtIndex(ch_ref, idx)
+                            if child:
+                                _walk(child, depth + 1)
+                    finally:
+                        self._cf.CFRelease(ch_ref)
+
+                _walk(target_win, 0)
+                return {
+                    "running": True,
+                    "windowCount": count,
+                    "title": title,
+                    "x": wx,
+                    "y": wy,
+                    "width": ww,
+                    "height": wh,
+                    "texts": texts,
+                    "composers": composers,
+                    "source": "native-ax",
+                }
+            finally:
+                self._cf.CFRelease(wins_ref)
+        except Exception as exc:
+            log.debug("macOS 原生 AX 快照失败：%s", exc)
+            return None
+        finally:
+            self._cf.CFRelease(app_ref)
+
 
 class MacOSWeChatGUI(BaseWeChatGUI):
-    """macOS 原生官方微信（Accessibility AXUIElement + Quartz CGEvent + 可选 Apple Vision OCR 标题核验）。"""
+    """macOS 原生官方微信（按版本自动适配 4.x Qt 与 3.x Cocoa：Quartz 极速探活 + C 层 AXUIElement + Apple Vision OCR 核验）。"""
 
     backend_name = "macos-ax"
 
     def __init__(self, *, stop_event: threading.Event | None = None, allow_unverified_header: bool = False) -> None:
         super().__init__(stop_event=stop_event)
         self.allow_unverified_header = allow_unverified_header
+        self._ax_client = _MacAXClient()
+        self._profile_cache: tuple[float, dict[str, Any]] = (0.0, {})
+        self._refresh_profile(force=True)
+
+    def _refresh_profile(self, *, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        cached_at, cached = self._profile_cache
+        if not force and cached and (now - cached_at) < 30.0:
+            return cached
+        info = detect_macos_wechat_info() if sys.platform == "darwin" else {"installed": False, "version": "", "major": 0, "flavor": ""}
+        flavor = str(info.get("flavor") or "")
+        if flavor in ("macos-qt4", "macos-cocoa3"):
+            self.backend_name = flavor
+        elif int(info.get("major") or 0) >= 4:
+            self.backend_name = "macos-qt4"
+        elif 0 < int(info.get("major") or 0) < 4:
+            self.backend_name = "macos-cocoa3"
+        else:
+            self.backend_name = "macos-ax"
+        self._profile_cache = (now, info)
+        return info
+
+    def _is_qt4(self) -> bool:
+        return self.backend_name != "macos-cocoa3"
 
     def _run_osascript(self, script: str, *, timeout: float = 8.0) -> str:
         res = subprocess.run(
@@ -817,11 +1746,77 @@ class MacOSWeChatGUI(BaseWeChatGUI):
             raise RuntimeError(res.stderr.strip() or f"osascript exited {res.returncode}")
         return res.stdout.strip()
 
+    def _wechat_main_pid(self) -> int | None:
+        try:
+            res = subprocess.run(["pgrep", "-x", "WeChat"], capture_output=True, text=True, timeout=2.0)
+            if res.returncode != 0:
+                return None
+            pids = [int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()]
+            return min(pids) if pids else None
+        except Exception:
+            return None
+
     def _is_wechat_running(self) -> bool:
-        res = subprocess.run(["pgrep", "-x", "WeChat"], capture_output=True)
-        return res.returncode == 0
+        return self._wechat_main_pid() is not None
+
+    def _find_wechat_windows_quartz(self, main_pid: int | None = None) -> list[dict[str, Any]]:
+        """使用 Quartz CGWindowListCopyWindowInfo 极速读取微信窗口（~40ms，兼容中英文 OwnerName「微信」/「WeChat」）。"""
+        try:
+            import Quartz  # type: ignore[import-not-found]
+        except ImportError:
+            return []
+        try:
+            win_list = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID) or []
+            out: list[dict[str, Any]] = []
+            for w in win_list:
+                layer = int(w.get("kCGWindowLayer") or 0)
+                if layer != 0:
+                    continue
+                owner = str(w.get("kCGWindowOwnerName") or "")
+                pid = int(w.get("kCGWindowOwnerPID") or 0)
+                if owner not in _MACOS_WECHAT_OWNER_NAMES and (not main_pid or pid != main_pid):
+                    continue
+                b = w.get("kCGWindowBounds") or {}
+                width = float(b.get("Width") or 0)
+                height = float(b.get("Height") or 0)
+                if width <= 0 or height <= 0:
+                    continue
+                out.append({
+                    "pid": pid,
+                    "owner": owner,
+                    "name": str(w.get("kCGWindowName") or ""),
+                    "number": int(w.get("kCGWindowNumber") or 0),
+                    "x": float(b.get("X") or 0),
+                    "y": float(b.get("Y") or 0),
+                    "width": width,
+                    "height": height,
+                    "onscreen": bool(w.get("kCGWindowIsOnscreen")),
+                })
+            return out
+        except Exception as exc:
+            log.debug("Quartz 读取微信窗口列表失败：%s", exc)
+            return []
+
+    def _pick_main_quartz_window(self, windows: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not windows:
+            return None
+        onscreen_named = [w for w in windows if w["onscreen"] and w["name"] and w["width"] >= 460 and w["height"] >= 360]
+        if onscreen_named:
+            return max(onscreen_named, key=lambda w: w["width"] * w["height"])
+        onscreen_main = [w for w in windows if w["onscreen"] and w["width"] >= 460 and w["height"] >= 360]
+        if onscreen_main:
+            return max(onscreen_main, key=lambda w: w["width"] * w["height"])
+        offscreen_main = [w for w in windows if (not w["onscreen"]) and w["name"] and w["width"] >= 460 and w["height"] >= 360]
+        if offscreen_main:
+            return max(offscreen_main, key=lambda w: w["width"] * w["height"])
+        onscreen_any = [w for w in windows if w["onscreen"]]
+        if onscreen_any:
+            return max(onscreen_any, key=lambda w: w["width"] * w["height"])
+        return max(windows, key=lambda w: w["width"] * w["height"])
 
     def _ax_trusted(self) -> bool:
+        if self._ax_client.available:
+            return self._ax_client.is_trusted()
         try:
             import ApplicationServices  # type: ignore[import-not-found]
             return bool(ApplicationServices.AXIsProcessTrusted())
@@ -902,11 +1897,48 @@ class MacOSWeChatGUI(BaseWeChatGUI):
                 log.debug("cliclick 点击失败：%s", exc)
         log.debug("未安装 pyobjc-framework-Quartz 或 cliclick，跳过坐标点击 (%.0f, %.0f)", tx, ty)
 
+    def _native_ax_snapshot(self) -> dict[str, Any] | None:
+        if not self._ax_client.available:
+            return None
+        pid = self._wechat_main_pid()
+        if not pid:
+            return {"running": False, "windowCount": 0, "texts": [], "composers": [], "source": "native-ax"}
+        q_wins = self._find_wechat_windows_quartz(pid)
+        main_q = self._pick_main_quartz_window(q_wins)
+        target_pid = int(main_q["pid"]) if (main_q and main_q.get("pid")) else pid
+        snap = self._ax_client.snapshot_pid(
+            target_pid,
+            expected_bounds=main_q,
+            is_qt4=self._is_qt4(),
+        )
+        if snap is not None:
+            return snap
+        # 若微信窗口已最小化或无障碍暂未就绪，仍回传 Quartz 已知窗口坐标，避免降级到慢速 JXA
+        if main_q is not None:
+            return {
+                "running": True,
+                "windowCount": len(q_wins),
+                "title": main_q.get("name", ""),
+                "x": main_q["x"],
+                "y": main_q["y"],
+                "width": main_q["width"],
+                "height": main_q["height"],
+                "texts": [],
+                "composers": [],
+                "source": "quartz-only",
+            }
+        return None
+
     def _window_snapshot_script(self) -> dict[str, Any]:
-        # 通过官方 System Events Accessibility 读取窗口尺寸与静态文本（不碰任何内存）
+        # 优先使用零超时原生 C 层 AXUIElement + Quartz 方案，彻底避免 JXA entireContents() 在微信 4.x 上卡死
+        native = self._native_ax_snapshot()
+        if native is not None:
+            return native
         jxa = r'''
 const se = Application("System Events");
-const procs = se.processes.whose({name: "WeChat"});
+let procs = se.processes.whose({bundleIdentifier: "com.tencent.xinWeChat"});
+if (!procs.length) procs = se.processes.whose({name: "WeChat"});
+if (!procs.length) procs = se.processes.whose({name: "微信"});
 if (!procs.length) { JSON.stringify({running: false}); }
 else {
   const proc = procs[0];
@@ -923,14 +1955,14 @@ else {
     const texts = [];
     try {
       const els = w.entireContents();
-      const limit = Math.min(els.length, 300);
+      const limit = Math.min(els.length, 100);
       for (let i = 0; i < limit; i++) {
         const el = els[i];
         let role = "";
         try { role = String(el.role() || ""); } catch(e) { continue; }
         if (role !== "AXStaticText" && role !== "AXTextArea" && role !== "AXButton" && role !== "AXRow") continue;
         let val = "";
-        try { val = String(el.value() || el.title() || el.description() || "").trim(); } catch(e) {}
+        try { val = String(el.title() || el.value() || el.description() || "").trim(); } catch(e) {}
         if (!val) continue;
         let epos = [0, 0], sz = [0, 0];
         try { epos = el.position(); sz = el.size(); } catch(e) {}
@@ -941,88 +1973,109 @@ else {
   }
 }
 '''
-        res = subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa], capture_output=True, text=True, timeout=6)
+        try:
+            res = subprocess.run(["osascript", "-l", "JavaScript", "-e", jxa], capture_output=True, text=True, timeout=5)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            log.debug("JXA 微信快照兜底超时或不可用：%s", exc)
+            return {"running": self._is_wechat_running(), "windowCount": 0, "texts": []}
         if res.returncode != 0 or not res.stdout.strip():
-            return {"running": self._is_wechat_running()}
+            return {"running": self._is_wechat_running(), "windowCount": 0, "texts": []}
         try:
             return json.loads(res.stdout.strip())
         except ValueError:
-            return {"running": self._is_wechat_running()}
+            return {"running": self._is_wechat_running(), "windowCount": 0, "texts": []}
 
     def doctor(self) -> tuple[bool, list[str]]:
         notes: list[str] = []
         ok = True
+        prof = detect_wechat_client_profile()
+        ver_str = prof.get("wechat_version") or "-"
+        notes.append(f"WeChat 版本: {ver_str} -> 适配方案: {prof['engine_label']} ({prof['profile']})")
         if self._ax_trusted():
             notes.append("OK: macOS 辅助功能（Accessibility）权限已授予")
         else:
             ok = False
-            notes.append("MISSING: 请在 系统设置 → 隐私与安全性 → 辅助功能 中授权当前终端/Python")
-        try:
-            import Quartz  # type: ignore[import-not-found]
-            _ = Quartz
-            notes.append("OK: pyobjc-framework-Quartz 已安装（启用贝塞尔拟人鼠标轨迹）")
-        except ImportError:
-            notes.append("INFO: 可选安装 pyobjc-framework-Quartz 以获得更精细的贝塞尔鼠标控制（当前使用系统 AppleScript）")
+            notes.append("MISSING: 请在 系统设置 → 隐私与安全性 → 辅助功能 中授权当前终端/ServiceAgent")
+        for pkg in prof["required_packages"]:
+            if pkg["installed"]:
+                notes.append(f"OK: {pkg['pip']} 已安装（{pkg['purpose']}）")
+            else:
+                notes.append(f"INFO: 建议安装 {pkg['pip']}（{pkg['purpose']}）：pip install {pkg['pip']}")
+        for pkg in prof["optional_packages"]:
+            if pkg["installed"]:
+                notes.append(f"OK: 可选依赖 {pkg['pip']} 已安装")
         st = self.get_status()
-        notes.append(f"WeChat 状态: {st.status} (version={st.version or '-'})")
+        notes.append(f"WeChat 状态: {st.status} (version={st.version or ver_str}, backend={self.backend_name})")
         if st.status == "not_running":
             notes.append("HINT: 请先打开 macOS 官方微信客户端并扫码登录")
         return ok, notes
 
     def get_status(self) -> WeChatStatus:
-        if not self._is_wechat_running():
-            return WeChatStatus(status="not_running")
-        version = ""
-        try:
-            plist = Path("/Applications/WeChat.app/Contents/Info.plist")
-            if plist.is_file():
-                out = subprocess.run(
-                    ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", str(plist)],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                )
-                if out.returncode == 0:
-                    version = out.stdout.strip()
-        except Exception:
-            pass
-        snap = self._window_snapshot_script()
-        width = int(snap.get("width") or 0)
-        texts = [str(t.get("val") or "") for t in (snap.get("texts") or [])]
-        if any(k in t for t in texts for k in ("扫码登录", "登录微信", "切换账号", "请在手机上确认")):
+        """极速微信状态探活（~40ms，纯 Quartz + Info.plist，零 JXA / 零 OCR / 绝不抛出超时异常）。"""
+        info = self._refresh_profile()
+        version = str(info.get("version") or "")
+        pid = self._wechat_main_pid()
+        if not pid:
+            return WeChatStatus(status="not_running", version=version)
+
+        # 1) 首选 Quartz 窗口枚举（~40ms，同时识别中文「微信」与英文「WeChat」）
+        q_wins = self._find_wechat_windows_quartz(pid)
+        if q_wins:
+            has_onscreen_main = any(w["onscreen"] and w["width"] >= 460 and w["height"] >= 360 for w in q_wins)
+            if has_onscreen_main:
+                return WeChatStatus(status="logged_in", version=version)
+            has_onscreen_login = any(w["onscreen"] and 0 < w["width"] < 460 for w in q_wins)
+            if has_onscreen_login:
+                return WeChatStatus(status="waiting_login", version=version)
+            # 窗口全部最小化或关闭到菜单栏时：存在带标题的 >= 460px 主窗口（排除无标题 500x500 Qt 辅助面）即仍为已登录
+            has_offscreen_main = any(w["name"] and w["width"] >= 460 and w["height"] >= 360 for w in q_wins)
+            if has_offscreen_main:
+                return WeChatStatus(status="logged_in", version=version)
             return WeChatStatus(status="waiting_login", version=version)
-        # 登录窗口通常较窄（< 450px），主窗口宽度 >= 600px
-        if width > 0 and width < 460:
-            return WeChatStatus(status="waiting_login", version=version)
+
+        # 2) 无 Quartz 时的零依赖兜底：仅读 C 层 AXWindows 尺寸（不遍历子节点）
+        ax_bounds = self._ax_client.get_main_window_bounds(pid)
+        if ax_bounds is not None:
+            width = float(ax_bounds.get("width") or 0)
+            if 0 < width < 460:
+                return WeChatStatus(status="waiting_login", version=version)
+            return WeChatStatus(status="logged_in", version=version)
+
         return WeChatStatus(status="logged_in", version=version)
 
     def _extract_current_header_and_messages(self, snap: dict[str, Any]) -> tuple[str, list[tuple[str, str, bool]]]:
         texts = snap.get("texts") or []
         win_w = float(snap.get("width") or 900)
+        win_h = float(snap.get("height") or 700)
         if not texts:
             return "", []
         min_x = float(snap["x"]) if snap.get("x") is not None else min(float(t.get("x") or 0) for t in texts)
         min_y = float(snap["y"]) if snap.get("y") is not None else min(float(t.get("y") or 0) for t in texts)
         header = ""
-        header_y = 10 ** 9
+        header_rank = (10 ** 9, 10 ** 9)
         msgs: list[tuple[str, str, bool]] = []
         for item in texts:
             val = str(item.get("val") or "").strip()
             if not val:
                 continue
+            role = str(item.get("role") or "")
             rx = float(item.get("x") or 0) - min_x
             ry = float(item.get("y") or 0) - min_y
-            # 聊天窗口标题位于右侧 pane 顶部
-            if rx > 240 and 0 <= ry <= 85 and val not in ("搜索", "Search", "微信", "WeChat"):
-                if ry < header_y:
-                    header_y = ry
-                    header = val
+            # 聊天窗口标题位于右侧 pane 顶部（排除窗口控制与工具按钮文字）
+            if rx >= 240 and 0 <= ry <= 88 and val not in _MACOS_CHROME_IGNORE:
+                if not re.fullmatch(r"\d{1,2}:\d{2}|\d+", val):
+                    rank = (0 if role == "AXStaticText" else 1, int(ry))
+                    if rank < header_rank:
+                        header_rank = rank
+                        header = val
                 continue
-            # 消息内容位于右侧 pane 中部；靠右侧边界气泡属于自己发送，跳过
-            if rx > 260 and 95 <= ry <= (float(snap.get("height") or 700) - 130):
+            # 消息内容位于右侧 pane 中部；跳过工具栏按钮及靠右边界的自发气泡
+            if role == "AXButton":
+                continue
+            if rx >= 245 and 80 <= ry <= (win_h - 115):
                 if rx > (win_w * 0.62):
                     continue
-                if re.fullmatch(r"\d{1,2}:\d{2}|昨天.*|星期.*", val):
+                if val in _MACOS_CHROME_IGNORE or re.fullmatch(r"\d{1,2}:\d{2}|昨天.*|星期.*", val):
                     continue
                 msgs.append((normalize_chat_title(header), val, False))
         return normalize_chat_title(header), msgs
@@ -1043,17 +2096,23 @@ else {
         if header and header.lower() not in _SYSTEM_SKIP_CHATS:
             collected.extend(self._diff_chat_messages(header, msgs))
         # 若左侧会话栏存在未读标记，点击并读取
+        win_x = float(snap.get("x") or 0)
+        win_y = float(snap.get("y") or 0)
+        win_h = float(snap.get("height") or 600)
         for item in (snap.get("texts") or []):
             if len(collected) >= MAX_INBOUND_PER_SCAN or self.stop_event.is_set():
                 break
             val = str(item.get("val") or "").strip()
-            if not re.search(r"(\d+)\s*条新消息|未读|new message", val, re.I):
+            if not re.search(r"(\d+)\s*条(?:新消息|未读)|未读|new message", val, re.I):
                 continue
-            rx = float(item.get("x") or 0)
-            ry = float(item.get("y") or 0)
-            rw = max(20.0, float(item.get("w") or 120))
-            rh = max(20.0, float(item.get("h") or 40))
-            tx, ty = jittered_point(rx, ry, rw, rh)
+            ix = float(item.get("x") or 0)
+            iy = float(item.get("y") or 0)
+            rw = float(item.get("w") or 120)
+            rh = float(item.get("h") or 40)
+            if rw <= 0 or rh <= 0 or (ix - win_x) > 275 or (iy + rh - win_y) < 52:
+                continue
+            clamped_y = max(win_y + 54.0, min(iy, win_y + win_h - 52.0))
+            tx, ty = jittered_point(ix, clamped_y, max(20.0, rw), max(20.0, min(rh, 48.0)))
             self._human_click_xy(tx, ty)
             human_pause(0.22, 0.42, self.stop_event)
             after = self._window_snapshot_script()
@@ -1063,36 +2122,31 @@ else {
         return collected[:MAX_INBOUND_PER_SCAN]
 
     def _ocr_header_via_vision(self) -> str:
-        """当 macOS 微信 4.x Qt 折叠部分 AXStaticText 时，使用系统原生 Apple Vision 对标题栏做轻量 OCR 核验。"""
+        """当 macOS 微信 4.x Qt 折叠聊天标题栏 AXStaticText 时，使用系统原生 Apple Vision 对右侧标题栏做轻量 OCR 核验。"""
         try:
             import Quartz  # type: ignore[import-not-found]
             import Vision  # type: ignore[import-not-found]
         except ImportError:
             return ""
         try:
-            opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
-            win_list = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []
-            target = None
-            for w in win_list:
-                if str(w.get("kCGWindowOwnerName") or "") == "WeChat":
-                    b = w.get("kCGWindowBounds") or {}
-                    if float(b.get("Width", 0)) >= 500 and float(b.get("Height", 0)) >= 400:
-                        target = w
-                        break
-            if not target:
+            if hasattr(Quartz, "CGPreflightScreenCaptureAccess") and not Quartz.CGPreflightScreenCaptureAccess():
                 return ""
-            b = target["kCGWindowBounds"]
-            # 截取右侧会话标题栏区域（x+250 .. x+w-90, y .. y+75）
+            pid = self._wechat_main_pid()
+            q_wins = [w for w in self._find_wechat_windows_quartz(pid) if w["onscreen"] and w["width"] >= 460 and w["height"] >= 360]
+            if not q_wins:
+                return ""
+            target = max(q_wins, key=lambda w: w["width"] * w["height"])
+            # 截取右侧会话标题栏区域（x+252 .. x+w-58, y .. y+72）
             rect = Quartz.CGRectMake(
-                float(b["X"]) + 250.0,
-                float(b["Y"]),
-                max(120.0, float(b["Width"]) - 340.0),
-                75.0,
+                float(target["x"]) + 252.0,
+                float(target["y"]),
+                max(120.0, float(target["width"]) - 310.0),
+                72.0,
             )
             cg_img = Quartz.CGWindowListCreateImage(
                 rect,
                 Quartz.kCGWindowListOptionIncludingWindow,
-                int(target["kCGWindowNumber"]),
+                int(target["number"]),
                 Quartz.kCGWindowImageBoundsIgnoreFraming,
             )
             if cg_img is None:
@@ -1100,6 +2154,8 @@ else {
             req = Vision.VNRecognizeTextRequest.alloc().init()
             req.setRecognitionLanguages_(["zh-Hans", "en-US"])
             req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelFast)
+            if hasattr(req, "setUsesLanguageCorrection_"):
+                req.setUsesLanguageCorrection_(False)
             handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_img, {})
             ok, _err = handler.performRequests_error_([req], None)
             if not ok:
@@ -1110,7 +2166,7 @@ else {
                 cands = obs.topCandidates_(1)
                 if cands:
                     txt = str(cands[0].string() or "").strip()
-                    if txt:
+                    if txt and txt not in _MACOS_CHROME_IGNORE:
                         lines.append(txt)
             return normalize_chat_title(lines[0]) if lines else ""
         except Exception as exc:
@@ -1118,23 +2174,32 @@ else {
             return ""
 
     def _click_sidebar_chat(self, snap: dict[str, Any], chat_name: str) -> bool:
-        """优先像正常人一样在左侧聊天列表直接点击目标会话。"""
+        """优先像正常人一样在左侧聊天列表直接点击目标会话（兼容微信 3.x 与 4.x Qt AXTitle 拼接格式）。"""
         win_x = float(snap.get("x") or 0)
         win_y = float(snap.get("y") or 0)
+        win_h = float(snap.get("height") or 600)
         for item in (snap.get("texts") or []):
             val = str(item.get("val") or "").strip()
             if not val:
                 continue
             ix = float(item.get("x") or 0)
             iy = float(item.get("y") or 0)
-            # 位于左侧会话列表区域
-            if (ix - win_x) > 270 or (iy - win_y) < 55:
+            rw = float(item.get("w") or 120)
+            rh = float(item.get("h") or 36)
+            if rw <= 0 or rh <= 0:
                 continue
-            cleaned = normalize_chat_title(re.sub(r"\d+\s*条新消息.*|未读.*", "", val).strip())
-            if chat_title_matches(chat_name, cleaned) or chat_title_matches(chat_name, val.splitlines()[0]):
-                rw = max(24.0, float(item.get("w") or 120))
-                rh = max(20.0, float(item.get("h") or 36))
-                tx, ty = jittered_point(ix, iy, rw, rh)
+            rel_x = ix - win_x
+            rel_y = iy - win_y
+            # 位于左侧会话列表区域（微信 4.1.13 会话列表从 ry=52 开始，允许首行部分滚出顶边）
+            if rel_x > 275 or (rel_y + rh) < 52 or rel_y > (win_h - 32):
+                continue
+            if rel_y < 42 and (rel_y + rh) < 62:
+                continue
+            if sidebar_row_matches(chat_name, val):
+                vis_top = max(iy, win_y + 54.0)
+                vis_bottom = min(iy + rh, win_y + win_h - 46.0)
+                vis_h = max(18.0, vis_bottom - vis_top)
+                tx, ty = jittered_point(ix, vis_top, max(24.0, rw), vis_h)
                 self._human_click_xy(tx, ty)
                 human_pause(0.24, 0.44, self.stop_event)
                 return True
@@ -1142,23 +2207,40 @@ else {
 
     def _focus_composer(self, snap: dict[str, Any]) -> None:
         """像正常人一样先将鼠标自然移入右下角输入框并点击获焦。"""
+        composers = snap.get("composers") or []
+        if composers:
+            box = max(composers, key=lambda c: float(c.get("y") or 0))
+            tx, ty = jittered_point(
+                float(box["x"]),
+                float(box["y"]),
+                max(60.0, float(box.get("w") or 180)),
+                max(24.0, float(box.get("h") or 40)),
+                sigma_px=5.0,
+            )
+            self._human_click_xy(tx, ty)
+            human_pause(0.14, 0.28, self.stop_event)
+            return
         win_x = float(snap.get("x") or 0)
         win_y = float(snap.get("y") or 0)
         win_w = float(snap.get("width") or 0)
         win_h = float(snap.get("height") or 0)
-        if win_w >= 480 and win_h >= 360:
-            tx, ty = jittered_point(
-                win_x + max(300.0, win_w * 0.48),
-                win_y + win_h - 110.0,
-                max(80.0, win_w * 0.30),
-                45.0,
-                sigma_px=6.0,
-            )
+        if win_w >= 460 and win_h >= 360:
+            left = win_x + max(270.0, win_w * 0.48)
+            width = max(60.0, min(win_w * 0.30, (win_x + win_w - 28.0) - left))
+            top = win_y + max(win_h * 0.72, win_h - 108.0)
+            height = max(22.0, min(44.0, (win_y + win_h - 24.0) - top))
+            tx, ty = jittered_point(left, top, width, height, sigma_px=6.0)
             self._human_click_xy(tx, ty)
             human_pause(0.14, 0.28, self.stop_event)
 
+    def _activate_wechat(self) -> None:
+        try:
+            self._run_osascript('tell application id "com.tencent.xinWeChat" to activate')
+        except Exception:
+            self._run_osascript('tell application "WeChat" to activate')
+
     def _activate_and_open_chat(self, chat_name: str) -> dict[str, Any]:
-        self._run_osascript('tell application "WeChat" to activate')
+        self._activate_wechat()
         human_pause(0.18, 0.34, self.stop_event)
         snap = self._window_snapshot_script()
         cur_header, _ = self._extract_current_header_and_messages(snap)
@@ -1194,7 +2276,7 @@ else {
                 self._press_keycode(53)  # Escape
                 raise RuntimeError(
                     "无法读取当前微信会话标题以核验发送目标（已中止以防发错人）："
-                    "请在 macOS 授予辅助功能/屏幕录制权限并安装 pyobjc-framework-Quartz pyobjc-framework-Vision"
+                    "请在 macOS「系统设置 → 隐私与安全性」同时开启 ServiceAgent 的「辅助功能」与「屏幕录制」权限"
                 )
             return after
         if not chat_title_matches(chat_name, verified):
@@ -1534,6 +2616,7 @@ class HomeWeChatBridge:
             "connected": bool(connected),
             "wechat_status": status.status if status is not None else "unknown",
             "wechat_account": status.account if status is not None else "",
+            "wechat_version": status.version if status is not None else "",
             "error": error,
         }
         with self._status_emit_lock:
@@ -1815,6 +2898,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--poll-timeout", type=float, default=25.0, help="长轮询超时秒数（默认 25s）")
     p.add_argument("--poll-interval", type=float, default=1.8, help="本机入站扫描基础间隔秒数（默认 1.8s，自动附加随机抖动）")
     p.add_argument("--save", action="store_true", help="将连接配置安全保存到 ~/.pca-wechat-bridge.json（权限 0600），下次直接运行无需再填参数")
+    p.add_argument("--detect-json", action="store_true", help="检测本机官方微信版本、适配引擎与按版本所需依赖，输出 JSON 后退出")
+    p.add_argument("--ensure-deps", action="store_true", help="按检测到的本机微信版本自动安装当前版本缺失的 Python 依赖后退出")
     p.add_argument("--doctor", action="store_true", help="检查本机无障碍权限、原生微信状态与网络连通性")
     p.add_argument("--status-json", action="store_true", help="将结构化连接与微信状态以单行 JSON 输出至 stdout（供桌面端宿主订阅）")
     p.add_argument("--watch-stdin", action="store_true", help="监听 stdin 控制指令或 EOF 优雅退出（供桌面端宿主托管防孤儿进程）")
@@ -1854,6 +2939,15 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
     args = build_arg_parser().parse_args(argv)
+    if args.detect_json:
+        print(json.dumps(detect_wechat_client_profile(), ensure_ascii=False, indent=2))
+        return 0
+    if args.ensure_deps:
+        ok, notes, _prof = ensure_profile_dependencies()
+        for line in notes:
+            print(line)
+        return 0 if ok else 1
+
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -1869,9 +2963,12 @@ def main(argv: list[str] | None = None) -> int:
     local_token = str(os.environ.get("PCA_LOCAL_TOKEN") or "").strip()
 
     if args.doctor:
+        prof = detect_wechat_client_profile()
         print(f"Platform : {platform.system()} {platform.release()} ({platform.machine()})")
         print(f"Python   : {sys.version.split()[0]}")
         print(f"BridgeID : {load_or_create_bridge_id(args.bridge_id)}")
+        print(f"WeChat   : {prof.get('wechat_version') or '-'} ({prof['engine_label']})")
+        print(f"Profile  : {prof['profile']}")
         print(f"Backend  : {backend.backend_name}")
         ok, notes = backend.doctor()
         for line in notes:
@@ -1924,7 +3021,12 @@ def main(argv: list[str] | None = None) -> int:
         local_token=local_token,
         emit_status_json=args.status_json,
     )
-    bridge._emit_bridge_state(connected=False, status=backend.get_status(), error=None, force=True)
+    try:
+        initial_status = backend.get_status()
+    except Exception as exc:
+        log.warning("启动探测本机微信状态异常（将自动重试）：%s", exc)
+        initial_status = WeChatStatus(status="unknown")
+    bridge._emit_bridge_state(connected=False, status=initial_status, error=None, force=True)
     bridge.run_forever()
     return 0
 
