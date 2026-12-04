@@ -5,7 +5,7 @@ import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
   ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
-  Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge,
+  Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, WeChatBridgeLauncher,
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
@@ -285,6 +285,8 @@ export function createApiClient(options: ClientOptions) {
     channelLoginChallenge: (id: string) => req<ChannelLoginChallenge>("POST", `/api/channels/${enc(id)}/login-challenge`),
     channelLoginAction: (id: string, action: ChannelLoginAction) =>
       req<ChannelLoginChallenge>("POST", `/api/channels/${enc(id)}/login-action`, { action }),
+    wechatBridgeLauncher: (id: string, body: { platform: "macos" | "windows"; server_url?: string }) =>
+      req<WeChatBridgeLauncher>("POST", `/api/channels/${enc(id)}/bridge/launcher`, body),
     logoutChannel: (id: string) => req<ChannelAccount>("POST", `/api/channels/${enc(id)}/logout`),
     deleteChannel: (id: string) => req<{ ok: boolean }>("DELETE", `/api/channels/${enc(id)}`),
     contactIdentities: (id: string) => req<ChannelIdentity[]>("GET", `/api/contacts/${enc(id)}/identities`),

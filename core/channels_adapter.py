@@ -325,6 +325,9 @@ class ChannelAdapter:
     ) -> dict[str, Any]:
         raise ChannelError(f"渠道驱动 {self.driver_id} 不支持边缘桥接协议")
 
+    def bridge_launcher(self, platform_name: str, *, server_url: str = "") -> dict[str, Any]:
+        raise ChannelError(f"渠道驱动 {self.driver_id} 不支持生成本机一键连接器")
+
     def deliver_text(self, target: dict[str, Any], text: str) -> DeliveryReceipt:
         raise ChannelDeliveryError(f"渠道驱动 {self.driver_id} 未实现文本发送")
 
@@ -1434,6 +1437,15 @@ class ChannelManager:
         if adapter is None:
             raise ChannelDeliveryError(f"渠道账号未就绪：{account_id}")
         return adapter.handle_webhook(headers=headers, body=body, query=query, method=method)
+
+    def bridge_launcher(self, account_id: str, platform_name: str, *, server_url: str = "") -> dict[str, Any]:
+        with self._lock:
+            if account_id not in self._accounts:
+                raise KeyError(account_id)
+            adapter = self._adapters.get(account_id)
+        if adapter is None:
+            raise ChannelConflict("请先启用渠道账号")
+        return adapter.bridge_launcher(platform_name, server_url=server_url)
 
     def handle_bridge(
         self,

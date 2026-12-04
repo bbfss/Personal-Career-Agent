@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, type LucideIcon } from "lucide-react";
-import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult, type WeChatBridgeChallenge } from "../core";
+import { ArrowLeft, BookOpen, CalendarDays, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, type LucideIcon } from "lucide-react";
+import { isMock, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
 import { useChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
@@ -1022,8 +1022,8 @@ const OPTION_LABELS: Record<string, Record<string, string>> = {
     stream: "Stream 长连接（推荐，无需公网）",
     webhook: "Webhook 回调",
     lark_cli: "lark-cli 本机凭证托管（无需明文密钥）",
-    home_bridge: "本机纯 GUI 桥接（推荐 · 防风控）",
-    mimicwx: "MimicWX 实例 / 容器",
+    home_bridge: "连接我电脑上的微信（推荐 · 不易封号）",
+    mimicwx: "云端微信容器 / MimicWX",
   },
   domain: { feishu: "飞书（国内版）", lark: "Lark（国际版）" },
 };
@@ -1491,14 +1491,70 @@ function shellQuotePs(s: string): string {
   return `'${s.replace(/'/g, "''")}'`;
 }
 
-function resolveBridgeCommands(bridge: WeChatBridgeChallenge, fallbackOrigin: string): { serverUrl: string; unix: string; win: string } {
-  const cleanOrigin = fallbackOrigin.trim().replace(/\/+$/, "");
-  if (bridge.server_url_is_placeholder && cleanOrigin && /^https?:\/\//i.test(cleanOrigin)) {
-    const unix = `PCA_BRIDGE_TOKEN=${shellQuoteUnix(bridge.token)} python3 scripts/wechat_gui_bridge.py --server ${shellQuoteUnix(cleanOrigin)} --account ${shellQuoteUnix(bridge.account_id)} --save`;
-    const win = `$env:PCA_BRIDGE_TOKEN=${shellQuotePs(bridge.token)}; python scripts\\wechat_gui_bridge.py --server ${shellQuotePs(cleanOrigin)} --account ${shellQuotePs(bridge.account_id)} --save`;
-    return { serverUrl: cleanOrigin, unix, win };
+function isLoopbackUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "0.0.0.0";
+  } catch {
+    return false;
   }
-  return { serverUrl: bridge.server_url, unix: bridge.command_unix, win: bridge.command_win };
+}
+
+function isHostedConsole(): boolean {
+  return import.meta.env.VITE_PCA_HOSTED === "1";
+}
+
+function resolveBridgeServerUrl(bridge: WeChatBridgeChallenge, clientBase: string): { url: string; ready: boolean } {
+  const fromServer = bridge.server_url_is_placeholder ? "" : bridge.server_url.trim().replace(/\/+$/, "");
+  if (fromServer && /^https?:\/\//i.test(fromServer) && !isLoopbackUrl(fromServer)) {
+    return { url: fromServer, ready: true };
+  }
+  const cleanClient = clientBase.trim().replace(/\/+$/, "");
+  if (cleanClient && /^https?:\/\//i.test(cleanClient) && !isLoopbackUrl(cleanClient)) {
+    return { url: cleanClient, ready: true };
+  }
+  const suggested = (bridge.suggested_server_urls ?? []).find((u) => /^https?:\/\//i.test(u) && !isLoopbackUrl(u));
+  if (suggested) {
+    return { url: suggested.trim().replace(/\/+$/, ""), ready: true };
+  }
+  const origin = typeof location !== "undefined" ? location.origin.trim().replace(/\/+$/, "") : "";
+  if (origin && !isHostedConsole() && /^https?:\/\//i.test(origin) && !isLoopbackUrl(origin)) {
+    return { url: origin, ready: true };
+  }
+  return { url: "", ready: false };
+}
+
+function resolveBridgeCommands(
+  bridge: WeChatBridgeChallenge,
+  resolvedUrl: string,
+): { serverUrl: string; ready: boolean; unix: string; win: string } {
+  const cleanUrl = resolvedUrl.trim().replace(/\/+$/, "");
+  if (cleanUrl && /^https?:\/\//i.test(cleanUrl)) {
+    const unix = `PCA_BRIDGE_TOKEN=${shellQuoteUnix(bridge.token)} python3 scripts/wechat_gui_bridge.py --server ${shellQuoteUnix(cleanUrl)} --account ${shellQuoteUnix(bridge.account_id)} --save`;
+    const win = `$env:PCA_BRIDGE_TOKEN=${shellQuotePs(bridge.token)}; python scripts\\wechat_gui_bridge.py --server ${shellQuotePs(cleanUrl)} --account ${shellQuotePs(bridge.account_id)} --save`;
+    return { serverUrl: cleanUrl, ready: true, unix, win };
+  }
+  return { serverUrl: bridge.server_url, ready: false, unix: bridge.command_unix, win: bridge.command_win };
+}
+
+function triggerLauncherDownload(launcher: WeChatBridgeLauncher): void {
+  let blob: Blob;
+  if (launcher.encoding === "base64") {
+    const bin = atob(launcher.content);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    blob = new Blob([bytes], { type: launcher.mime || "application/octet-stream" });
+  } else {
+    blob = new Blob([launcher.content], { type: launcher.mime || "text/plain; charset=utf-8" });
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = launcher.filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function AddChannelModal({
@@ -1649,7 +1705,7 @@ function AddChannelModal({
       {!drivers.length ? (
         <p className="text-muted">暂无可添加的外部渠道驱动。</p>
       ) : (
-        <form onSubmit={submit} className="flex flex-col gap-5">
+        <form onSubmit={submit} className="flex flex-col gap-4">
           {conn && <div className="flex items-center gap-2 text-2xs text-muted">托管设备 <DeviceBadge name={conn.name} platform={conn.platform} /></div>}
           <div role="radiogroup" aria-label="平台" className={cx("grid gap-2", drivers.length > 1 && "grid-cols-2", drivers.length > 2 && "sm:grid-cols-3")}>
             {drivers.map((d) => {
@@ -1661,10 +1717,10 @@ function AddChannelModal({
                   role="radio"
                   aria-checked={on}
                   disabled={busy}
-                  className={cx("kind-option min-h-12", on && "kind-option-on")}
+                  className={cx("kind-option min-h-11", on && "kind-option-on")}
                   onClick={() => pick(d.id)}
                 >
-                  <ChannelMark id={d.id} type={d.channel_type} icon={d.icon} size={28} />
+                  <ChannelMark id={d.id} type={d.channel_type} icon={d.icon} size={26} />
                   <span className="min-w-0 flex-1 truncate font-medium">{d.name}</span>
                   <span className={cx("choice-radio", on && "choice-radio-on")} aria-hidden />
                 </button>
@@ -1672,16 +1728,16 @@ function AddChannelModal({
             })}
           </div>
 
-          <div key={driverId} className="anim-in flex flex-col gap-5">
+          <div key={driverId} className="anim-in flex flex-col gap-4">
             {supportsHomeBridge && (
-              <div role="radiogroup" aria-label="微信桥接方式" className="flex flex-col gap-2">
+              <div role="radiogroup" aria-label="微信连接方式" className="flex flex-col gap-2">
                 <button type="button" role="radio" aria-checked={wechatMode === "home_bridge"} disabled={busy}
-                  className={cx("kind-option min-h-12", wechatMode === "home_bridge" && "kind-option-on")}
+                  className={cx("kind-option min-h-11", wechatMode === "home_bridge" && "kind-option-on")}
                   onClick={() => { setWechatMode("home_bridge"); setError(""); }}>
                   <Laptop className="h-4 w-4 shrink-0 text-muted" aria-hidden />
                   <span className="flex min-w-0 flex-1 flex-col text-left">
-                    <span className="font-medium">本机纯 GUI 桥接（推荐 · 防风控）</span>
-                    <span className="text-2xs text-faint">在你常用电脑运行官方微信，零内存注入，收发与风控由软件统一控制</span>
+                    <span className="font-medium">连接我电脑上的微信（推荐 · 不易封号）</span>
+                    <span className="text-2xs text-faint">使用你平时挂微信的 Mac 或 Windows 电脑，模拟真人操作，大幅降低封号风险</span>
                   </span>
                   <span className={cx("choice-radio", wechatMode === "home_bridge" && "choice-radio-on")} aria-hidden />
                 </button>
@@ -1691,8 +1747,8 @@ function AddChannelModal({
                     onClick={() => { setWechatMode("managed"); setError(""); }}>
                     <Server className="h-4 w-4 shrink-0 text-muted" aria-hidden />
                     <span className="flex min-w-0 flex-1 flex-col text-left">
-                      <span className="font-medium">自动安装 MimicWX 容器</span>
-                      <span className="text-2xs text-faint">在当前服务器运行容器化 Linux 微信（机房 IP 风险较高）</span>
+                      <span className="font-medium">云端自动安装微信（风险较高）</span>
+                      <span className="text-2xs text-faint">在服务器内运行独立微信容器，机房 IP 较容易触发风控</span>
                     </span>
                     <span className={cx("choice-radio", wechatMode === "managed" && "choice-radio-on")} aria-hidden />
                   </button>
@@ -1702,7 +1758,7 @@ function AddChannelModal({
                     className={cx("kind-option min-h-11", wechatMode === "instance" && "kind-option-on")}
                     onClick={() => { setWechatMode("instance"); setError(""); }}>
                     <Server className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-                    <span className="min-w-0 flex-1 text-left font-medium">预配置 MimicWX 实例</span>
+                    <span className="min-w-0 flex-1 text-left font-medium">预配置云端微信实例</span>
                     <span className={cx("choice-radio", wechatMode === "instance" && "choice-radio-on")} aria-hidden />
                   </button>
                 )}
@@ -1710,7 +1766,7 @@ function AddChannelModal({
                   className={cx("kind-option min-h-11", wechatMode === "manual_mimicwx" && "kind-option-on")}
                   onClick={() => { setWechatMode("manual_mimicwx"); setError(""); }}>
                   <Plug className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-                  <span className="min-w-0 flex-1 text-left font-medium">手动配置 MimicWX 地址</span>
+                  <span className="min-w-0 flex-1 text-left font-medium">连接已有的云端微信服务（高级）</span>
                   <span className={cx("choice-radio", wechatMode === "manual_mimicwx" && "choice-radio-on")} aria-hidden />
                 </button>
               </div>
@@ -1723,7 +1779,7 @@ function AddChannelModal({
                 required
                 autoComplete="off"
                 className="input"
-                placeholder={homeBridgeCreate ? "如：主微信号（Mac mini）" : driver ? `如：${driver.name}-售后咨询` : ""}
+                placeholder={homeBridgeCreate ? "如：我的主微信号" : driver ? `如：${driver.name}-售后咨询` : ""}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
@@ -1823,7 +1879,7 @@ function AddChannelModal({
           </div>
 
           {error && <p className="text-danger" role="alert">{error}</p>}
-          <div className="-mx-4 -mb-4 flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 py-3">
+          <div className="-mx-4 -mb-1 flex flex-wrap items-center justify-between gap-3 border-t border-line px-4 pt-3 pb-1">
             {instanceReady && !alwaysEnabled && <label className="check-row">
               <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
               创建后立即启用
@@ -1831,7 +1887,7 @@ function AddChannelModal({
             <div className="ml-auto flex gap-2">
               <button type="button" className="btn-ghost" onClick={onClose} disabled={busy}>取消</button>
               <button className="btn-primary" disabled={busy || !canCreate || (needsConfirm && !confirmShared)}>
-                {busy && <Spinner />}{managedInstall ? "安装并扫码登录" : homeBridgeCreate ? "创建并获取桥接命令" : scanFeishu ? "创建并扫码" : "添加账号"}
+                {busy && <Spinner />}{managedInstall ? "安装并扫码登录" : homeBridgeCreate ? "创建并开始连接" : scanFeishu ? "创建并扫码" : "添加账号"}
               </button>
             </div>
           </div>
@@ -1877,8 +1933,12 @@ function ChannelAccountDetail({
     ? wechatSchemaForMode(account.config_schema, effectiveMode, { hideMode: Boolean(account.managed_instance) })
     : account.config_schema.filter((f) => !hidden.includes(f.name));
   const primaryFieldNames = new Set(wechat && effectiveMode === "home_bridge" ? ["connection_mode", "allow_groups"] : wechat ? ["connection_mode"] : []);
+  const pacingFieldNames = new Set(wechat && effectiveMode === "home_bridge"
+    ? ["min_reply_delay_sec", "max_reply_delay_sec", "min_same_chat_gap_sec", "max_msgs_per_minute", "max_msgs_per_hour", "quiet_hours"]
+    : []);
   const requiredFields = schema.filter((f) => f.required || primaryFieldNames.has(f.name));
-  const optionalFields = schema.filter((f) => !f.required && !primaryFieldNames.has(f.name));
+  const pacingFields = schema.filter((f) => pacingFieldNames.has(f.name));
+  const optionalFields = schema.filter((f) => !f.required && !primaryFieldNames.has(f.name) && !pacingFieldNames.has(f.name));
   const savedProfile = String(account.config.cli_profile ?? "");
   const currentProfile = String(fields.cli_profile ?? savedProfile);
   const customCliBin = Boolean(String(fields.cli_bin ?? account.config.cli_bin ?? "").trim());
@@ -2011,7 +2071,7 @@ function ChannelAccountDetail({
                 {account.capabilities.qr_login && account.enabled && (
                   <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
                     {wechatHomeBridge ? <Laptop className="h-3.5 w-3.5" /> : <QrCode className="h-3.5 w-3.5" />}
-                    {wechatHomeBridge ? "桥接配置" : "扫码登录"}
+                    {wechatHomeBridge ? "连接电脑" : "扫码登录"}
                   </button>
                 )}
                 {!account.managed_instance && !ownedProfile && !wechatHomeBridge && (account.status === "connected" || account.status === "qr_pending") && account.capabilities.qr_login && (
@@ -2039,37 +2099,37 @@ function ChannelAccountDetail({
                   <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-ok" aria-hidden />
                   <div className="min-w-0">
                     <div className="text-[13px] font-medium text-fg">
-                      本机纯 GUI 桥接（零内存注入 · 防风控）
+                      本机微信连接（防风控模式）
                     </div>
                     <p className="mt-0.5 text-2xs text-muted">
-                      桥接器仅在本机执行原生微信收发；设备锁定、发送频率、拟人延迟与静默时段全部由本软件统一控制。
+                      由你绑定的常用电脑运行官方微信收发消息；发送频率、模拟真人延迟和夜间免打扰全部在这里统一控制。
                     </p>
                   </div>
                 </div>
                 {!readOnly && account.enabled && (
                   <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => runAction("login")}>
-                      <Laptop className="h-3.5 w-3.5" />
-                      查看桥接命令
+                    <button type="button" className="btn-primary" disabled={actionBusy} onClick={() => runAction("login")}>
+                      <Download className="h-3.5 w-3.5" />
+                      连接 / 切换电脑
                     </button>
                     {(bridgeStatus?.bound_bridge_id || account.config.bound_bridge_id) ? (
                       <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => void runBridgeControl("unbind_bridge")}>
                         <Unlink className="h-3.5 w-3.5" />
-                        解除设备绑定
+                        解除当前电脑绑定
                       </button>
                     ) : null}
                     <button type="button" className="btn-outline" disabled={actionBusy} onClick={() => void runBridgeControl("rotate_token")}>
                       <RotateCcw className="h-3.5 w-3.5" />
-                      重置令牌
+                      重置连接密钥
                     </button>
                   </div>
                 )}
               </div>
               <dl className="mt-3 grid gap-2 border-t border-line pt-3 text-2xs sm:grid-cols-3">
                 <div>
-                  <dt className="text-faint">绑定执行设备</dt>
+                  <dt className="text-faint">已绑定电脑</dt>
                   <dd className="mt-0.5 font-mono text-fg" translate="no">
-                    {bridgeStatus?.bound_bridge_host || String(account.config.bound_bridge_host || account.config.bound_bridge_id || "待首次连接自动绑定")}
+                    {bridgeStatus?.bound_bridge_host || String(account.config.bound_bridge_host || account.config.bound_bridge_id || "首次连接后自动锁定")}
                   </dd>
                   {(bridgeStatus?.bound_bridge_id || account.config.bound_bridge_id) ? (
                     <dd className="truncate font-mono text-[11px] text-faint" translate="no">
@@ -2078,17 +2138,17 @@ function ChannelAccountDetail({
                   ) : null}
                 </div>
                 <div>
-                  <dt className="text-faint">在线桥接 / 微信客户端</dt>
+                  <dt className="text-faint">电脑与微信状态</dt>
                   <dd className="mt-0.5 text-fg">
                     {bridgeStatus?.connected ? (
                       <>
                         <span className="font-mono" translate="no">{bridgeStatus.host}</span>
                         {" · "}
                         {bridgeStatus.wechat_status === "logged_in"
-                          ? `已登录${bridgeStatus.wechat_account ? `（${bridgeStatus.wechat_account}）` : ""}`
-                          : bridgeStatus.wechat_status === "waiting_login" ? "待扫码登录" : "未检测到微信"}
+                          ? `微信已登录${bridgeStatus.wechat_account ? `（${bridgeStatus.wechat_account}）` : ""}`
+                          : bridgeStatus.wechat_status === "waiting_login" ? "等待在电脑扫码登录微信" : "未打开桌面微信"}
                       </>
-                    ) : "离线"}
+                    ) : "未连接"}
                   </dd>
                   {bridgeStatus?.connected && (bridgeStatus.platform || bridgeStatus.gui_backend) && (
                     <dd className="font-mono text-[11px] text-faint" translate="no">
@@ -2097,7 +2157,7 @@ function ChannelAccountDetail({
                   )}
                 </div>
                 <div>
-                  <dt className="text-faint">服务端防风控节流</dt>
+                  <dt className="text-faint">发送节奏监控</dt>
                   <dd className="mt-0.5 font-mono tabular-nums text-fg">
                     近 1 分 {bridgeStatus?.msgs_last_minute ?? 0}/{bridgeStatus?.max_msgs_per_minute ?? Number(account.config.max_msgs_per_minute ?? 8)}
                     {" · "}
@@ -2105,8 +2165,8 @@ function ChannelAccountDetail({
                   </dd>
                   <dd className="text-[11px] text-faint">
                     {bridgeStatus?.quiet_hours
-                      ? `静默时段 ${bridgeStatus.quiet_hours}${bridgeStatus.in_quiet_hours ? "（当前静默中）" : ""}`
-                      : "未设置静默时段"}
+                      ? `免打扰 ${bridgeStatus.quiet_hours}${bridgeStatus.in_quiet_hours ? "（生效中）" : ""}`
+                      : "未设置夜间免打扰"}
                   </dd>
                 </div>
               </dl>
@@ -2135,7 +2195,7 @@ function ChannelAccountDetail({
               </fieldset>
               {(requiredFields.length > 0 || larkCliMode) && (
                 <fieldset className="channel-fieldset">
-                  <legend>{wechat ? "桥接方式与接入" : "凭据"}</legend>
+                  <legend>{wechat ? "连接方式与群聊设置" : "凭据"}</legend>
                   {larkCliMode && <FieldShell label="lark-cli Profile" required={!ownedProfile}>
                     {ownedProfile ? <span className="font-mono text-sm" translate="no">{savedProfile}</span> : freeTextProfile ? (
                       <input className="input font-mono" name="cli_profile" required autoComplete="off" spellCheck={false}
@@ -2146,6 +2206,12 @@ function ChannelAccountDetail({
                     )}
                   </FieldShell>}
                   {requiredFields.length > 0 && <ChannelSchemaFields schema={requiredFields} savedConfig={account.config} values={fields} onChange={setField} />}
+                </fieldset>
+              )}
+              {pacingFields.length > 0 && (
+                <fieldset className="channel-fieldset">
+                  <legend>防风控发送节奏</legend>
+                  <ChannelSchemaFields schema={pacingFields} savedConfig={account.config} values={fields} onChange={setField} />
                 </fieldset>
               )}
               {optionalFields.length > 0 && (
@@ -2261,6 +2327,10 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
   const [busyAction, setBusyAction] = useState<ChannelLoginAction | null>(null);
   const [actionError, setActionError] = useState("");
   const [cmdOs, setCmdOs] = useState<"unix" | "win">("unix");
+  const [downloadingOs, setDownloadingOs] = useState<"macos" | "windows" | null>(null);
+  const [editingServerUrl, setEditingServerUrl] = useState(false);
+  const [serverUrlDraft, setServerUrlDraft] = useState("");
+  const [savingServerUrl, setSavingServerUrl] = useState(false);
   const wechat = account.channel_type === "wechat";
   const homeBridge = isWeChatHomeBridge(account);
   const feishu = account.channel_type === "feishu";
@@ -2363,8 +2433,8 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
   const notice = challenge?.notice || challenge?.message;
   const nickname = challenge?.nickname;
 
-  const title = !account.enabled ? (homeBridge ? "本机纯 GUI 桥接配置" : "扫码登录")
-    : homeBridge ? (stage === "connected" ? "本机微信桥接已连接" : "连接本机微信桥接器")
+  const title = !account.enabled ? (homeBridge ? "连接电脑上的微信" : "扫码登录")
+    : homeBridge ? (stage === "connected" ? "电脑微信已连接" : "连接电脑上的微信")
     : feishu ? (stage === "starting" ? "准备飞书配置" : stage === "syncing" ? "正在连接" : stage === "connected" ? "已连接" : "扫码创建飞书应用")
     : stage === "starting" ? "安装微信"
     : stage === "quick_login" ? (nickname ? `登录「${nickname}」` : "重新登录微信")
@@ -2383,68 +2453,227 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
     }
   };
 
+  const downloadLauncher = async (plat: "macos" | "windows", targetUrl: string) => {
+    if (downloadingOs) return;
+    setDownloadingOs(plat);
+    setActionError("");
+    try {
+      const launcher = await conn.client.wechatBridgeLauncher(account.id, {
+        platform: plat,
+        ...(targetUrl ? { server_url: targetUrl } : {}),
+      });
+      triggerLauncherDownload(launcher);
+      toast(
+        plat === "macos"
+          ? `已下载 ${launcher.filename}，双击解压后再双击里面的文件即可`
+          : `已下载 ${launcher.filename}，直接双击运行即可`,
+        "ok",
+      );
+    } catch (e) {
+      setActionError(errText(e));
+    } finally {
+      setDownloadingOs(null);
+    }
+  };
+
+  const saveServerUrl = async (nextUrl: string) => {
+    if (savingServerUrl) return;
+    const clean = nextUrl.trim().replace(/\/+$/, "");
+    setSavingServerUrl(true);
+    setActionError("");
+    try {
+      await conn.client.patchChannel(account.id, { config: { bridge_public_url: clean } });
+      const fresh = await conn.client.channelLoginChallenge(account.id);
+      if (latest.current.mounted) {
+        apply(fresh);
+        setEditingServerUrl(false);
+        void Promise.resolve(reload?.()).catch(() => {});
+        toast("服务端访问地址已保存", "ok");
+      }
+    } catch (e) {
+      if (latest.current.mounted) setActionError(errText(e));
+    } finally {
+      if (latest.current.mounted) setSavingServerUrl(false);
+    }
+  };
+
   let body: React.ReactNode;
   let actions: React.ReactNode = null;
   if (!account.enabled) {
     body = <p role="status" className="text-muted">账号已停用</p>;
   } else if (homeBridge) {
     const bridge = challenge?.bridge;
-    const resolved = bridge ? resolveBridgeCommands(bridge, conn.client.base() || (typeof location !== "undefined" ? location.origin : "")) : null;
+    const detected = bridge ? resolveBridgeServerUrl(bridge, conn.client.base()) : { url: "", ready: false };
+    const needManualUrl = !!bridge && !detected.ready;
+    const showUrlEditor = editingServerUrl || needManualUrl;
+    const effectiveUrl = (editingServerUrl ? serverUrlDraft : (serverUrlDraft || detected.url)).trim();
+    const resolved = bridge ? resolveBridgeCommands(bridge, effectiveUrl) : null;
     const activeCmd = resolved ? (cmdOs === "unix" ? resolved.unix : resolved.win) : "";
+    const suggestedUrls = (bridge?.suggested_server_urls ?? []).filter((u) => !isLoopbackUrl(u));
     body = <>
       {stage === "connected" ? (
-        <p role="status" className="text-fg">{challenge?.message || "已通过本机原生微信连接"}</p>
+        <p role="status" className="text-fg">{challenge?.message || "已连接电脑上的官方微信"}</p>
       ) : (
-        waiting(challenge?.message || "等待本机微信桥接器连接…")
+        waiting(challenge?.message || "正在等待电脑端连接…")
       )}
       {bridge ? (
         <div className="flex w-full flex-col gap-3">
           <div className="grid gap-2 rounded-lg border border-line bg-sunken p-3 text-2xs sm:grid-cols-2">
             <div>
-              <span className="text-faint">绑定设备：</span>
+              <span className="text-faint">已绑定电脑：</span>
               <span className="font-mono text-fg" translate="no">
-                {bridge.bound_bridge_host || bridge.bound_bridge_id || "首次连接自动锁定"}
+                {bridge.bound_bridge_host || bridge.bound_bridge_id || "首次连接后自动锁定"}
               </span>
             </div>
             <div>
-              <span className="text-faint">当前在线：</span>
+              <span className="text-faint">当前状态：</span>
               <span className="font-mono text-fg" translate="no">
-                {bridge.connected ? `${bridge.host} (${bridge.gui_backend || bridge.platform || "GUI"})` : "未连接"}
+                {bridge.connected ? `${bridge.host}（已在线）` : "未连接"}
               </span>
             </div>
           </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-2xs font-medium text-muted">在运行官方微信的电脑终端执行以下命令：</span>
-            <div className="flex items-center gap-1" role="tablist" aria-label="系统命令">
-              <button type="button" role="tab" aria-selected={cmdOs === "unix"}
-                className={cx("rounded px-2 py-0.5 text-2xs", cmdOs === "unix" ? "bg-panel font-medium text-fg ring-1 ring-line" : "text-muted hover:text-fg")}
-                onClick={() => setCmdOs("unix")}>
-                macOS / Linux
-              </button>
-              <button type="button" role="tab" aria-selected={cmdOs === "win"}
-                className={cx("rounded px-2 py-0.5 text-2xs", cmdOs === "win" ? "bg-panel font-medium text-fg ring-1 ring-line" : "text-muted hover:text-fg")}
-                onClick={() => setCmdOs("win")}>
-                Windows PowerShell
-              </button>
+
+          <ol className="flex flex-col gap-2.5 rounded-lg border border-line bg-panel p-3.5 text-[13px]">
+            <li className="flex items-start gap-2.5">
+              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sunken font-mono text-2xs font-medium text-fg">1</span>
+              <span>在你平时挂微信的 <strong>Mac</strong> 或 <strong>Windows</strong> 电脑上，先登录官方桌面版微信。</span>
+            </li>
+            <li className="flex items-start gap-2.5">
+              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sunken font-mono text-2xs font-medium text-fg">2</span>
+              <div className="flex min-w-0 flex-1 flex-col gap-2">
+                <span>点击下载一键连接器并双击运行（自动装好所需组件，无需手动输命令）：</span>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={downloadingOs !== null || !resolved?.ready}
+                    onClick={() => void downloadLauncher("macos", resolved?.serverUrl ?? "")}
+                  >
+                    {downloadingOs === "macos" ? <Spinner /> : <Download className="h-3.5 w-3.5" />}
+                    下载 Mac 一键连接器（.zip）
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={downloadingOs !== null || !resolved?.ready}
+                    onClick={() => void downloadLauncher("windows", resolved?.serverUrl ?? "")}
+                  >
+                    {downloadingOs === "windows" ? <Spinner /> : <Download className="h-3.5 w-3.5" />}
+                    下载 Windows 一键连接器（.bat）
+                  </button>
+                </div>
+                <p className="text-2xs text-faint">
+                  Mac 下载后双击解压，再双击里面的「连接微信」文件；若首次提示未验证开发者，右键点「打开」并按提示勾选「辅助功能」即可。
+                </p>
+              </div>
+            </li>
+            <li className="flex items-start gap-2.5">
+              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sunken font-mono text-2xs font-medium text-fg">3</span>
+              <span>连接器启动后，这里会自动变为<strong>「已连接」</strong>，无需再操作。</span>
+            </li>
+          </ol>
+
+          <div className="flex flex-col gap-2 rounded-lg border border-line bg-sunken p-3 text-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="text-faint">服务端访问地址：</span>
+                {resolved?.ready ? (
+                  <code className="font-mono text-fg" translate="no">{resolved.serverUrl}</code>
+                ) : (
+                  <span className="text-danger">尚未识别到家庭电脑可直连的地址，请先填写</span>
+                )}
+              </div>
+              {!needManualUrl && (
+                <button
+                  type="button"
+                  className="text-action"
+                  onClick={() => {
+                    setServerUrlDraft(resolved?.serverUrl ?? "");
+                    setEditingServerUrl((v) => !v);
+                  }}
+                >
+                  {editingServerUrl ? "收起" : "修改地址"}
+                </button>
+              )}
             </div>
+            {showUrlEditor && (
+              <div className="flex flex-col gap-2 pt-1">
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="url"
+                    aria-label="服务端访问地址"
+                    className="input min-w-0 flex-1 font-mono"
+                    placeholder="如 http://100.66.156.60:8787 或 https://你的域名"
+                    value={editingServerUrl ? serverUrlDraft : (serverUrlDraft || detected.url)}
+                    onChange={(e) => {
+                      setEditingServerUrl(true);
+                      setServerUrlDraft(e.target.value);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn-outline"
+                    disabled={savingServerUrl || !effectiveUrl}
+                    onClick={() => void saveServerUrl(effectiveUrl)}
+                  >
+                    {savingServerUrl && <Spinner />}
+                    保存地址
+                  </button>
+                </div>
+                {suggestedUrls.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-faint">
+                    <span>检测到本机地址：</span>
+                    {suggestedUrls.map((u) => (
+                      <button key={u} type="button" className="rounded bg-panel px-1.5 py-0.5 font-mono text-fg ring-1 ring-line hover:bg-sunken"
+                        onClick={() => setServerUrlDraft(u)}>
+                        {u}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-          <pre className="w-full overflow-x-auto rounded-lg border border-line bg-sunken p-3 font-mono text-[12px] leading-relaxed text-fg" aria-label="桥接启动命令" translate="no">
-            {activeCmd}
-          </pre>
+
+          <details className="rounded-lg border border-line px-3 py-2 text-2xs">
+            <summary className="cursor-pointer select-none font-medium text-muted hover:text-fg">
+              高级：使用终端命令启动（适合开发者）
+            </summary>
+            <div className="mt-2.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-faint">在已有源码仓库的电脑终端执行：</span>
+                <div className="flex items-center gap-1" role="tablist" aria-label="系统命令">
+                  <button type="button" role="tab" aria-selected={cmdOs === "unix"}
+                    className={cx("rounded px-2 py-0.5 text-2xs", cmdOs === "unix" ? "bg-panel font-medium text-fg ring-1 ring-line" : "text-muted hover:text-fg")}
+                    onClick={() => setCmdOs("unix")}>
+                    macOS / Linux
+                  </button>
+                  <button type="button" role="tab" aria-selected={cmdOs === "win"}
+                    className={cx("rounded px-2 py-0.5 text-2xs", cmdOs === "win" ? "bg-panel font-medium text-fg ring-1 ring-line" : "text-muted hover:text-fg")}
+                    onClick={() => setCmdOs("win")}>
+                    Windows PowerShell
+                  </button>
+                </div>
+              </div>
+              <pre className="w-full whitespace-pre-wrap break-all rounded-md border border-line bg-sunken p-2.5 font-mono text-[11px] leading-relaxed text-fg" aria-label="桥接启动命令" translate="no">
+                {activeCmd}
+              </pre>
+              <div>
+                <button type="button" className="btn-outline" onClick={() => void copyCommand(activeCmd)}>
+                  <Copy className="h-3.5 w-3.5" />
+                  复制命令
+                </button>
+              </div>
+            </div>
+          </details>
+
           <div className="flex flex-wrap items-center gap-2">
-            <button type="button" className="btn-outline" onClick={() => void copyCommand(activeCmd)}>
-              <Copy className="h-3.5 w-3.5" />
-              复制命令
-            </button>
-            {bridge.bound_bridge_id && canAction("unbind_bridge") && actionButton("解除设备绑定", "unbind_bridge", false)}
-            {canAction("rotate_token") && actionButton("重置令牌", "rotate_token", false)}
+            {bridge.bound_bridge_id && canAction("unbind_bridge") && actionButton("解除当前电脑绑定", "unbind_bridge", false)}
+            {canAction("rotate_token") && actionButton("重置连接密钥", "rotate_token", false)}
           </div>
-          <p className="text-2xs text-faint">
-            提示：先在本机运行 <code className="font-mono">python3 scripts/wechat_gui_bridge.py --doctor</code> 可一键检查系统无障碍权限与微信状态。
-          </p>
         </div>
       ) : (
-        waiting("正在加载桥接配置…")
+        waiting("正在加载连接信息…")
       )}
     </>;
     if (stage === "connected") {

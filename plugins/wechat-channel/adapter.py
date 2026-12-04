@@ -28,6 +28,8 @@ import base64
 import collections
 import hashlib
 import hmac
+import io
+import ipaddress
 import json
 import logging
 import os
@@ -40,6 +42,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -121,10 +124,291 @@ IGNORED_BRIDGE_CHAT_NAMES: frozenset[str] = frozenset({
 
 _BRIDGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,79}$")
 _QUIET_HOURS_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
+_IGNORED_IFACE_PREFIXES = ("lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "podman", "cali", "kube")
+_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+_DETECTED_URLS_CACHE: tuple[float, list[str]] = (0.0, [])
+_DETECTED_URLS_LOCK = threading.Lock()
+_BRIDGE_SCRIPT_PATH = Path(__file__).resolve().parents[2] / "scripts" / "wechat_gui_bridge.py"
+_LAUNCHER_BAD_URL_CHARS = frozenset('\r\n\x00"%&|<>^!\'`$')
+
+
+def _bridge_listen_port() -> int:
+    for key in ("PCA_PORT", "PORT"):
+        raw = str(os.environ.get(key) or "").strip()
+        if raw.isdecimal():
+            p = int(raw)
+            if 1 <= p <= 65535:
+                return p
+    return 8787
+
+
+def _detect_bridge_server_urls() -> list[str]:
+    """自动发现本服务端可被家庭电脑直连的非回环地址（优先 Tailscale，其次局域网，自动跳过 Docker 虚拟网桥）。"""
+    env_url = str(os.environ.get("PCA_BRIDGE_PUBLIC_URL") or "").strip().rstrip("/")
+    if env_url:
+        return [env_url]
+    now = time.monotonic()
+    with _DETECTED_URLS_LOCK:
+        cached_at, cached_urls = _DETECTED_URLS_CACHE
+        if cached_at > 0 and (now - cached_at) < 60.0:
+            return list(cached_urls)
+
+    port = _bridge_listen_port()
+    tailscale_ips: list[str] = []
+    lan_ips: list[str] = []
+    public_ips: list[str] = []
+
+    def _classify(ip_str: str, iface: str = "") -> None:
+        try:
+            addr = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return
+        if addr.version != 4 or addr.is_loopback or addr.is_link_local or addr.is_multicast:
+            return
+        iface_low = iface.lower()
+        if any(iface_low.startswith(p) for p in _IGNORED_IFACE_PREFIXES):
+            return
+        if addr in _TAILSCALE_NET or iface_low.startswith("tailscale"):
+            if ip_str not in tailscale_ips:
+                tailscale_ips.append(ip_str)
+        elif addr.is_private:
+            if ip_str not in lan_ips:
+                lan_ips.append(ip_str)
+        elif addr.is_global:
+            if ip_str not in public_ips:
+                public_ips.append(ip_str)
+
+    try:
+        res = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, text=True, timeout=1.5)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] == "inet":
+                    iface = parts[1].rstrip(":")
+                    ip_str = parts[3].split("/", 1)[0]
+                    _classify(ip_str, iface)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if not tailscale_ips:
+        try:
+            res = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=1.5)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    _classify(line.strip(), "tailscale0")
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not tailscale_ips and not lan_ips:
+        try:
+            from core.access import lan_addresses
+            for ip_str in lan_addresses():
+                _classify(ip_str)
+        except Exception:
+            pass
+
+    ordered = [*tailscale_ips, *lan_ips, *public_ips]
+    urls = [f"http://{ip}:{port}" for ip in ordered]
+    with _DETECTED_URLS_LOCK:
+        globals()["_DETECTED_URLS_CACHE"] = (now, urls)
+    return list(urls)
 
 
 def _default_bridge_server_url() -> str:
-    return str(os.environ.get("PCA_BRIDGE_PUBLIC_URL") or "").strip().rstrip("/")
+    urls = _detect_bridge_server_urls()
+    return urls[0] if urls else ""
+
+
+def _validate_launcher_server_url(raw: str) -> str:
+    url = str(raw or "").strip().rstrip("/")
+    if not url:
+        raise ChannelError("请先填写家庭电脑可访问的服务端地址（如 Tailscale 或局域网地址）")
+    if any(ch in url for ch in _LAUNCHER_BAD_URL_CHARS):
+        raise ChannelError("服务端地址包含不支持的特殊字符")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ChannelError("服务端地址必须是合法的 http:// 或 https:// 网址")
+    if _is_loopback_url(url):
+        raise ChannelError("服务端地址不能填写本机回环地址（127.0.0.1 / localhost），请填写局域网、Tailscale 或公网地址")
+    return url
+
+
+def _build_macos_launcher_zip(*, server_url: str, account_id: str, token: str, account_name: str) -> tuple[str, str]:
+    """打包 Mac 双击即可运行的 .command 脚本（Zip 内保留 0755 可执行权限，双击解压后可直接运行）。"""
+    safe_label = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff._-]+", "-", account_name or account_id).strip("-")[:32] or account_id
+    cmd_filename = f"连接微信-{safe_label}.command"
+    zip_filename = f"连接微信-{safe_label}-Mac.zip"
+    q_url = shlex.quote(server_url)
+    q_aid = shlex.quote(account_id)
+    q_tok = shlex.quote(token)
+    script = f"""#!/bin/bash
+set -u
+export LANG=zh_CN.UTF-8
+
+SERVER_URL={q_url}
+ACCOUNT_ID={q_aid}
+BRIDGE_TOKEN={q_tok}
+APP_DIR="$HOME/.pca-wechat-bridge"
+SCRIPT_PATH="$APP_DIR/wechat_gui_bridge.py"
+TOKEN_FILE="$APP_DIR/token-$ACCOUNT_ID.txt"
+VENV_DIR="$APP_DIR/venv"
+
+clear
+echo "=================================================="
+echo "   ServiceAgent 本机微信连接器（Mac 防风控版）"
+echo "=================================================="
+echo "服务端地址：$SERVER_URL"
+echo "微信账号 ID：$ACCOUNT_ID"
+echo ""
+
+mkdir -p "$APP_DIR"
+chmod 700 "$APP_DIR"
+umask 077
+printf '%s\\n' "$BRIDGE_TOKEN" > "$TOKEN_FILE"
+chmod 600 "$TOKEN_FILE"
+
+echo "[1/4] 正在从服务端同步最新版微信连接器…"
+if ! curl -fsSL --connect-timeout 10 -H "Authorization: Bearer $BRIDGE_TOKEN" \\
+  "$SERVER_URL/api/channels/$ACCOUNT_ID/bridge/script" -o "$SCRIPT_PATH.tmp"; then
+  rm -f "$SCRIPT_PATH.tmp"
+  echo ""
+  echo "❌ 无法连接到服务端：$SERVER_URL"
+  echo "   请确认："
+  echo "   1) 这台 Mac 已开启 Tailscale 或与服务端在同一网络"
+  echo "   2) 控制台里填写的服务端地址正确无误"
+  echo "   3) 若在控制台重置了密钥，请重新下载连接器"
+  read -r -p "按回车键退出…" _
+  exit 1
+fi
+mv "$SCRIPT_PATH.tmp" "$SCRIPT_PATH"
+chmod +x "$SCRIPT_PATH"
+
+PYTHON_BIN="$(command -v python3 || true)"
+if [ -z "$PYTHON_BIN" ]; then
+  echo ""
+  echo "❌ 当前 Mac 未检测到 Python 3，请先安装 Python 3（或 Xcode 命令行工具）后重试。"
+  read -r -p "按回车键退出…" _
+  exit 1
+fi
+
+echo "[2/4] 正在准备本机原生控制环境（首次约需 20–60 秒）…"
+RUN_PY="$PYTHON_BIN"
+if [ ! -x "$VENV_DIR/bin/python" ]; then
+  "$PYTHON_BIN" -m venv "$VENV_DIR" >/dev/null 2>&1 || true
+fi
+if [ -x "$VENV_DIR/bin/python" ]; then
+  RUN_PY="$VENV_DIR/bin/python"
+  if ! "$RUN_PY" -c "import Quartz, Vision" >/dev/null 2>&1; then
+    echo "      首次安装 macOS 原生辅助组件（pyobjc）…"
+    "$RUN_PY" -m pip install -q --disable-pip-version-check \\
+      -i https://pypi.tuna.tsinghua.edu.cn/simple \\
+      pyobjc-framework-Quartz pyobjc-framework-Vision >/dev/null 2>&1 \\
+    || "$RUN_PY" -m pip install -q --disable-pip-version-check \\
+      pyobjc-framework-Quartz pyobjc-framework-Vision >/dev/null 2>&1 || true
+  fi
+fi
+
+echo "[3/4] 正在检查系统「辅助功能」权限与微信状态…"
+if ! "$RUN_PY" "$SCRIPT_PATH" --doctor >/dev/null 2>&1; then
+  echo ""
+  echo "⚠️  需要授予「辅助功能」权限，才能像真人一样帮您收发微信："
+  echo "   1) 即将为您自动打开「系统设置 → 隐私与安全性 → 辅助功能」"
+  echo "   2) 请在列表中勾选「终端（Terminal）」后返回此窗口"
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" >/dev/null 2>&1 || true
+  read -r -p "勾选完成后，请按回车键继续…" _
+fi
+
+echo "[4/4] 正在连接 ServiceAgent（请保持官方桌面微信已登录，勿关闭此窗口）…"
+echo "      停止连接请按 Ctrl + C"
+echo ""
+"$RUN_PY" "$SCRIPT_PATH" --server "$SERVER_URL" --account "$ACCOUNT_ID" --token-file "$TOKEN_FILE" --save
+EXIT_CODE=$?
+echo ""
+echo "连接器已退出（代码 $EXIT_CODE）。"
+read -r -p "按回车键关闭窗口…" _
+exit $EXIT_CODE
+"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        info = zipfile.ZipInfo(cmd_filename)
+        info.create_system = 3  # Unix
+        info.external_attr = (0o100755 & 0xFFFF) << 16
+        zf.writestr(info, script.encode("utf-8"))
+    return zip_filename, base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _build_windows_launcher_bat(*, server_url: str, account_id: str, token: str, account_name: str) -> tuple[str, str]:
+    """生成 Windows 双击即可运行的 .bat 连接器（零 git、自动拉脚本、自动装 uiautomation）。"""
+    safe_label = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff._-]+", "-", account_name or account_id).strip("-")[:32] or account_id
+    bat_filename = f"连接微信-{safe_label}-Windows.bat"
+    lines = [
+        "@echo off",
+        "chcp 65001 >nul",
+        "setlocal EnableDelayedExpansion",
+        f"set \"SERVER_URL={server_url}\"",
+        f"set \"ACCOUNT_ID={account_id}\"",
+        f"set \"BRIDGE_TOKEN={token}\"",
+        "set \"APP_DIR=%USERPROFILE%\\.pca-wechat-bridge\"",
+        "set \"SCRIPT_PATH=%APP_DIR%\\wechat_gui_bridge.py\"",
+        "set \"TOKEN_FILE=%APP_DIR%\\token-%ACCOUNT_ID%.txt\"",
+        "set \"VENV_DIR=%APP_DIR%\\venv\"",
+        "",
+        "cls",
+        "echo ==================================================",
+        "echo    ServiceAgent 本机微信连接器（Windows 防风控版）",
+        "echo ==================================================",
+        "echo 服务端地址：%SERVER_URL%",
+        "echo 微信账号 ID：%ACCOUNT_ID%",
+        "echo.",
+        "",
+        "if not exist \"%APP_DIR%\" mkdir \"%APP_DIR%\"",
+        "powershell -NoProfile -Command \"Set-Content -Path '%TOKEN_FILE%' -Value '%BRIDGE_TOKEN%' -NoNewline -Encoding UTF8\"",
+        "",
+        "echo [1/4] 正在从服务端同步最新版微信连接器...",
+        "powershell -NoProfile -Command \"$h=@{Authorization='Bearer %BRIDGE_TOKEN%'}; Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Headers $h -Uri '%SERVER_URL%/api/channels/%ACCOUNT_ID%/bridge/script' -OutFile '%SCRIPT_PATH%'\"",
+        "if errorlevel 1 (",
+        "  echo.",
+        "  echo [错误] 无法连接到服务端：%SERVER_URL%",
+        "  echo 请确认：1. 已开启 Tailscale 或与服务端在同一局域网；2. 服务端地址正确；3. 密钥未被重置。",
+        "  pause",
+        "  exit /b 1",
+        ")",
+        "",
+        "echo [2/4] 正在检查 Python 3 运行环境...",
+        "set \"PY_CMD=\"",
+        "where py >nul 2>&1 && py -3 --version >nul 2>&1 && set \"PY_CMD=py -3\"",
+        "if not defined PY_CMD where python >nul 2>&1 && python --version >nul 2>&1 && set \"PY_CMD=python\"",
+        "if not defined PY_CMD (",
+        "  echo 未检测到 Python 3，正在尝试通过 winget 自动安装...",
+        "  where winget >nul 2>&1 && winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements",
+        "  where py >nul 2>&1 && set \"PY_CMD=py -3\"",
+        "  if not defined PY_CMD where python >nul 2>&1 && set \"PY_CMD=python\"",
+        ")",
+        "if not defined PY_CMD (",
+        "  echo [错误] 请先安装 Python 3（https://www.python.org/downloads/，安装时勾选 Add python.exe to PATH）后重新双击本文件。",
+        "  pause",
+        "  exit /b 1",
+        ")",
+        "",
+        "echo [3/4] 正在准备 Windows 原生无障碍组件（首次约需 20-60 秒）...",
+        "if not exist \"%VENV_DIR%\\Scripts\\python.exe\" %PY_CMD% -m venv \"%VENV_DIR%\"",
+        "set \"RUN_PY=%VENV_DIR%\\Scripts\\python.exe\"",
+        "if not exist \"%RUN_PY%\" set \"RUN_PY=%PY_CMD%\"",
+        "\"%RUN_PY%\" -c \"import uiautomation\" >nul 2>&1",
+        "if errorlevel 1 (",
+        "  \"%RUN_PY%\" -m pip install -q --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple uiautomation pywin32 || \"%RUN_PY%\" -m pip install -q --disable-pip-version-check uiautomation pywin32",
+        ")",
+        "",
+        "echo [4/4] 正在连接 ServiceAgent（请先打开并登录 Windows 官方微信，勿关闭此窗口）...",
+        "echo 停止连接请按 Ctrl + C",
+        "echo.",
+        "\"%RUN_PY%\" \"%SCRIPT_PATH%\" --server \"%SERVER_URL%\" --account \"%ACCOUNT_ID%\" --token-file \"%TOKEN_FILE%\" --save",
+        "echo.",
+        "echo 连接器已停止。",
+        "pause",
+        "",
+    ]
+    return bat_filename, "\r\n".join(lines)
 
 
 def _parse_quiet_hours(raw: Any) -> tuple[int, int] | None:
@@ -826,8 +1110,8 @@ class WeChatChannelAdapter(ChannelAdapter):
                 "supported": True,
                 "default_server_url": _default_bridge_server_url(),
                 "bridges": [
-                    {"id": "home_bridge", "name": "本机纯 GUI 桥接（推荐 · 防风控）", "risk_level": "low"},
-                    {"id": "mimicwx", "name": "MimicWX 实例 / 容器", "risk_level": "elevated"},
+                    {"id": "home_bridge", "name": "连接我电脑上的微信（推荐 · 不易封号）", "risk_level": "low"},
+                    {"id": "mimicwx", "name": "云端微信容器 / MimicWX", "risk_level": "elevated"},
                 ],
             }
         }
@@ -1828,7 +2112,8 @@ class WeChatChannelAdapter(ChannelAdapter):
 
     def _bridge_setup_commands(self) -> dict[str, Any]:
         configured_url = self.bridge_public_url
-        server_url = configured_url or "<你的服务端地址，如 http://100.66.156.60:8787>"
+        suggested = _detect_bridge_server_urls()
+        server_url = configured_url or "<请填写家庭电脑可访问的服务端地址，如 http://100.66.156.60:8787>"
         token = self.bridge_token
         aid = self.account_id
         unix_cmd = (
@@ -1846,8 +2131,50 @@ class WeChatChannelAdapter(ChannelAdapter):
         return {
             "server_url": server_url,
             "server_url_is_placeholder": not bool(configured_url),
+            "suggested_server_urls": suggested,
             "command_unix": unix_cmd,
             "command_win": win_cmd,
+        }
+
+    def bridge_launcher(self, platform_name: str, *, server_url: str = "") -> dict[str, Any]:
+        if not self.is_home_bridge:
+            raise ChannelConflict("当前微信账号未启用本机电脑连接模式")
+        if self._stopped or self._stop_event.is_set():
+            raise ChannelConflict("请先启用渠道账号")
+        plat = str(platform_name or "").strip().lower()
+        if plat not in ("macos", "windows"):
+            raise ChannelError("请选择要下载的系统版本（macos 或 windows）")
+        resolved_url = _validate_launcher_server_url(server_url or self.bridge_public_url)
+        if not self.bridge_token:
+            self.persist_config({"bridge_token": secrets.token_urlsafe(32)})
+        if plat == "macos":
+            filename, b64 = _build_macos_launcher_zip(
+                server_url=resolved_url,
+                account_id=self.account_id,
+                token=self.bridge_token,
+                account_name=self.name,
+            )
+            return {
+                "platform": "macos",
+                "filename": filename,
+                "mime": "application/zip",
+                "encoding": "base64",
+                "content": b64,
+                "server_url": resolved_url,
+            }
+        filename, text = _build_windows_launcher_bat(
+            server_url=resolved_url,
+            account_id=self.account_id,
+            token=self.bridge_token,
+            account_name=self.name,
+        )
+        return {
+            "platform": "windows",
+            "filename": filename,
+            "mime": "text/plain; charset=utf-8",
+            "encoding": "utf-8",
+            "content": text,
+            "server_url": resolved_url,
         }
 
     def _bridge_login_challenge(self) -> dict[str, Any]:
@@ -1865,9 +2192,9 @@ class WeChatChannelAdapter(ChannelAdapter):
         if not snap["connected"]:
             bound = snap["bound_bridge_host"] or snap["bound_bridge_id"]
             msg = (
-                f"等待已绑定设备「{bound}」上的微信桥接器上线…"
+                f"正在等待已绑定的电脑「{bound}」连接…"
                 if bound
-                else "请在你常用的 Mac / Windows 电脑打开官方微信，并运行下方桥接命令"
+                else "请在常用电脑登录官方微信，下载下方一键连接器并双击运行"
             )
             return dict(
                 stage="waiting_bridge",
@@ -1951,18 +2278,24 @@ class WeChatChannelAdapter(ChannelAdapter):
                     error=f"本机微信桥接「{dropped_host}」心跳超时，请检查该电脑是否休眠或断网",
                 )
 
-    def _verify_bridge_request(
-        self, headers: dict[str, str], payload: dict[str, Any]
-    ) -> tuple[dict[str, Any] | None, str, str]:
+    def _verify_bridge_token(self, headers: dict[str, str]) -> dict[str, Any] | None:
         if not self.is_home_bridge:
-            return ({"status_code": 403, "body": {"error": "当前微信账号未启用本机桥接模式"}}, "", "")
+            return {"status_code": 403, "body": {"error": "当前微信账号未启用本机桥接模式"}}
         if self._stopped or self._stop_event.is_set():
-            return ({"status_code": 409, "body": {"error": "微信账号已停用"}}, "", "")
+            return {"status_code": 409, "body": {"error": "微信账号已停用"}}
         expected = self.bridge_token
         auth = str(headers.get("authorization") or "")
         scheme, _, provided = auth.partition(" ")
         if not expected or scheme.lower() != "bearer" or not hmac.compare_digest(provided.strip(), expected):
-            return ({"status_code": 401, "body": {"error": "桥接令牌无效"}}, "", "")
+            return {"status_code": 401, "body": {"error": "桥接令牌无效"}}
+        return None
+
+    def _verify_bridge_request(
+        self, headers: dict[str, str], payload: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str, str]:
+        tok_err = self._verify_bridge_token(headers)
+        if tok_err is not None:
+            return (tok_err, "", "")
         bridge_id = str(payload.get("bridge_id") or "").strip()
         if not bridge_id or not _BRIDGE_ID_RE.fullmatch(bridge_id):
             return ({"status_code": 400, "body": {"error": "缺少合法的 bridge_id"}}, "", "")
@@ -2090,6 +2423,15 @@ class WeChatChannelAdapter(ChannelAdapter):
         headers: dict[str, str],
         payload: dict[str, Any],
     ) -> dict[str, Any]:
+        if action == "script":
+            tok_err = self._verify_bridge_token(headers)
+            if tok_err is not None:
+                return tok_err
+            try:
+                content = _BRIDGE_SCRIPT_PATH.read_text(encoding="utf-8")
+            except OSError:
+                return {"status_code": 500, "body": {"error": "服务端未找到本机微信连接器脚本"}}
+            return {"status_code": 200, "body": content}
         err, bridge_id, host = self._verify_bridge_request(headers, payload)
         if err is not None:
             return err

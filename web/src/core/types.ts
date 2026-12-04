@@ -774,8 +774,18 @@ export interface WeChatBridgeChallenge extends WeChatBridgeStatus {
   token: string;
   server_url: string;
   server_url_is_placeholder?: boolean;
+  suggested_server_urls?: string[];
   command_unix: string;
   command_win: string;
+}
+
+export interface WeChatBridgeLauncher {
+  platform: "macos" | "windows";
+  filename: string;
+  mime: string;
+  encoding: "utf-8" | "base64";
+  content: string;
+  server_url: string;
 }
 
 export interface ChannelLoginChallenge {

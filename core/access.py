@@ -514,7 +514,10 @@ def authorize(request: Request):
     if re.fullmatch(r"/api/channels/[^/]+/webhook", path):
         return
     # 边缘桥接节点（如家庭主机纯 GUI 微信桥接）只持单账号专属 bridge_token，由渠道驱动在 handle_bridge 里恒定时间验权。
-    if method == "POST" and re.fullmatch(r"/api/channels/[^/]+/bridge/(?:inbound|poll|result)", path):
+    if (
+        (method == "POST" and re.fullmatch(r"/api/channels/[^/]+/bridge/(?:inbound|poll|result)", path))
+        or (method == "GET" and re.fullmatch(r"/api/channels/[^/]+/bridge/script", path))
+    ):
         return
     # 客户端声明期望的目标设备 ID 时，先核验再鉴权与放行：覆盖请求头（API）与查询参数（下载、SSE），避免回环换机瞬间请求误落到新设备。
     target_device = request.headers.get("x-target-device-id") or request.query_params.get("target_device")
