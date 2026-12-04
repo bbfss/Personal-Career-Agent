@@ -2098,3 +2098,93 @@ def test_home_bridge_script_end_to_end_with_mock_gui(tmp_path, monkeypatch):
         http_client.close()
         uv_srv.should_exit = True
         srv_thread.join(timeout=5.0)
+
+
+def test_home_bridge_script_download_and_one_click_launchers(client, monkeypatch):
+    import io
+    import zipfile
+
+    monkeypatch.setenv("PCA_BRIDGE_PUBLIC_URL", "http://100.66.156.60:8787")
+    created = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-launcher-1",
+        "name": "主微信号",
+        "config": {"connection_mode": "home_bridge"},
+    })
+    assert created.status_code == 200, created.text
+    chal = client.post("/api/channels/wx-launcher-1/login-challenge").json()
+    token = chal["bridge"]["token"]
+    assert chal["bridge"]["server_url"] == "http://100.66.156.60:8787"
+    assert chal["bridge"]["server_url_is_placeholder"] is False
+    assert "http://100.66.156.60:8787" in chal["bridge"]["suggested_server_urls"]
+
+    # 1) GET /bridge/script 必须校验 bridge_token 且不泄露账号存在性、不误绑定设备
+    assert client.get("/api/channels/wx-launcher-1/bridge/script").status_code == 401
+    assert client.get(
+        "/api/channels/wx-does-not-exist/bridge/script",
+        headers={"Authorization": f"Bearer {token}"},
+    ).status_code == 401
+    script_resp = client.get(
+        "/api/channels/wx-launcher-1/bridge/script",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert script_resp.status_code == 200, script_resp.text
+    assert script_resp.headers["Cache-Control"] == "no-store"
+    assert "class HomeWeChatBridge" in script_resp.text
+    assert client.get("/api/channels/wx-launcher-1").json()["bridge_status"]["bound_bridge_id"] == ""
+
+    # 2) POST /bridge/launcher 拦截回环地址与危险注入字符
+    bad_loopback = client.post("/api/channels/wx-launcher-1/bridge/launcher", json={
+        "platform": "windows",
+        "server_url": "http://127.0.0.1:8787",
+    })
+    assert bad_loopback.status_code in (400, 422)
+    bad_inject = client.post("/api/channels/wx-launcher-1/bridge/launcher", json={
+        "platform": "windows",
+        "server_url": "http://100.66.156.60:8787&calc",
+    })
+    assert bad_inject.status_code in (400, 422)
+
+    # 3) Mac 一键连接器（.zip 内含 0755 可执行 .command）
+    mac_resp = client.post("/api/channels/wx-launcher-1/bridge/launcher", json={"platform": "macos"})
+    assert mac_resp.status_code == 200, mac_resp.text
+    assert mac_resp.headers["Cache-Control"] == "no-store"
+    mac_data = mac_resp.json()
+    assert mac_data["encoding"] == "base64"
+    assert mac_data["filename"].endswith("-Mac.zip")
+    zf = zipfile.ZipFile(io.BytesIO(base64.b64decode(mac_data["content"])))
+    infos = zf.infolist()
+    assert len(infos) == 1
+    assert infos[0].filename.endswith(".command")
+    assert ((infos[0].external_attr >> 16) & 0o777) == 0o755
+    mac_script = zf.read(infos[0].filename).decode("utf-8")
+    assert "http://100.66.156.60:8787" in mac_script
+    assert "/api/channels/$ACCOUNT_ID/bridge/script" in mac_script
+    assert token in mac_script
+    assert "Privacy_Accessibility" in mac_script
+
+    # 4) Windows 一键连接器（.bat，UTF-8 CRLF，零 git 自动拉脚本）
+    win_resp = client.post("/api/channels/wx-launcher-1/bridge/launcher", json={"platform": "windows"})
+    assert win_resp.status_code == 200, win_resp.text
+    assert win_resp.headers["Cache-Control"] == "no-store"
+    win_data = win_resp.json()
+    assert win_data["encoding"] == "utf-8"
+    assert win_data["filename"].endswith("-Windows.bat")
+    assert "\r\n" in win_data["content"]
+    assert "chcp 65001" in win_data["content"]
+    assert "http://100.66.156.60:8787" in win_data["content"]
+    assert "uiautomation pywin32" in win_data["content"]
+    assert token in win_data["content"]
+
+    # 5) 只读会话禁止调用 /bridge/launcher（必须 operate 权限）
+    pairing = client.post("/api/auth/pairings", json={"scopes": ["read"]})
+    exchanged = client.post("/api/auth/pair", json={"code": pairing.json()["code"], "client_label": "readonly"})
+    ro_headers = {"Authorization": f"Bearer {exchanged.json()['token']}"}
+    ro_resp = client.post("/api/channels/wx-launcher-1/bridge/launcher", json={"platform": "macos"}, headers=ro_headers)
+    assert ro_resp.status_code == 403
+    assert ro_resp.headers["Cache-Control"] == "no-store"
+
+    # 6) 停用账号后，合法 token 下载脚本返回 409，非法 token 返回 401
+    assert client.post("/api/channels/wx-launcher-1/disable").status_code == 200
+    assert client.get("/api/channels/wx-launcher-1/bridge/script", headers={"Authorization": f"Bearer {token}"}).status_code == 409
+    assert client.get("/api/channels/wx-launcher-1/bridge/script", headers={"Authorization": "Bearer wrong"}).status_code == 401

@@ -34,7 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import Headers, UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictBool, StrictInt, ValidationError, model_validator
 
 from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
@@ -736,7 +736,7 @@ def create_app() -> FastAPI:
             response = JSONResponse(dict(detail="更新服务暂不可用", code="REQUEST_FAILED", data={}), status_code=500)
         if (
             request.url.path.startswith(("/api/update", "/api/auth/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
-            or re.fullmatch(r"/api/channels/[^/]+/(?:login-(?:challenge|action)|bridge/(?:inbound|poll|result))", request.url.path)
+            or re.fullmatch(r"/api/channels/[^/]+/(?:login-(?:challenge|action)|bridge/(?:inbound|poll|result|script|launcher))", request.url.path)
             or response.status_code in {401, 403}
         ):
             response.headers["Cache-Control"] = "no-store"
@@ -2653,6 +2653,49 @@ def create_app() -> FastAPI:
         if isinstance(body, str):
             return HTMLResponse(body, status_code=status_code)
         return JSONResponse(content=body, status_code=status_code)
+
+    @app.post("/api/channels/{account_id}/bridge/launcher")
+    async def channel_bridge_launcher(account_id: str, request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "请求体必须是 JSON 对象")
+        platform_name = str(payload.get("platform") or "").strip().lower()
+        server_url = str(payload.get("server_url") or "").strip()
+        result = await run_in_threadpool(
+            mutate_channel,
+            S.channels.bridge_launcher,
+            account_id,
+            platform_name,
+            server_url=server_url,
+        )
+        return JSONResponse(content=result, status_code=200, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/channels/{account_id}/bridge/script")
+    async def channel_bridge_script(account_id: str, request: Request):
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        result = await run_in_threadpool(
+            mutate_channel,
+            S.channels.handle_bridge,
+            account_id,
+            "script",
+            headers=headers,
+            payload={},
+        )
+        if isinstance(result, dict) and ("body" in result or "status_code" in result):
+            status_code = int(result.get("status_code", 200))
+            body = result.get("body", "")
+            if isinstance(body, str):
+                return PlainTextResponse(
+                    body,
+                    status_code=status_code,
+                    media_type="text/x-python; charset=utf-8",
+                    headers={"Cache-Control": "no-store"},
+                )
+            return JSONResponse(content=body, status_code=status_code, headers={"Cache-Control": "no-store"})
+        return JSONResponse(content=result or {"ok": True}, status_code=200, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/channels/{account_id}/bridge/{action}")
     async def channel_bridge(account_id: str, action: str, request: Request):

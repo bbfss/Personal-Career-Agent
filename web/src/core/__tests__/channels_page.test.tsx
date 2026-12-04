@@ -21,8 +21,8 @@ const disabled = account("wx-b", "备用账号", "disabled");
 const disconnected = account("wx-c", "测试账号", "disconnected");
 const created = account("wx-new", "新账号", "qr_pending");
 const client = {
-  createChannel: vi.fn(), enableChannel: vi.fn(), disableChannel: vi.fn(), deleteChannel: vi.fn(),
-  channelLoginChallenge: vi.fn(), channelLoginAction: vi.fn(), loginChannel: vi.fn(), base: () => "", absUrl: (url: string) => url,
+  createChannel: vi.fn(), patchChannel: vi.fn(), enableChannel: vi.fn(), disableChannel: vi.fn(), deleteChannel: vi.fn(),
+  channelLoginChallenge: vi.fn(), channelLoginAction: vi.fn(), wechatBridgeLauncher: vi.fn(), loginChannel: vi.fn(), base: () => "", absUrl: (url: string) => url,
 };
 const conn = {
   key: "peer", name: "VPS", enabled: true, canOperate: true, platform: "linux", scopes: ["operate"],
@@ -733,10 +733,11 @@ describe("wechat home_bridge", () => {
         in_quiet_hours: false,
         account_id: "wx-home-1",
         token: "tok_secret_123456",
-        server_url: "<placeholder>",
-        server_url_is_placeholder: true,
-        command_unix: "PCA_BRIDGE_TOKEN='tok_secret_123456' python3 scripts/wechat_gui_bridge.py --server '<placeholder>' --account 'wx-home-1'",
-        command_win: "$env:PCA_BRIDGE_TOKEN='tok_secret_123456'; python scripts\\wechat_gui_bridge.py --server '<placeholder>' --account 'wx-home-1'",
+        server_url: "http://100.66.156.60:8787",
+        server_url_is_placeholder: false,
+        suggested_server_urls: ["http://100.66.156.60:8787"],
+        command_unix: "PCA_BRIDGE_TOKEN='tok_secret_123456' python3 scripts/wechat_gui_bridge.py --server 'http://100.66.156.60:8787' --account 'wx-home-1' --save",
+        command_win: "$env:PCA_BRIDGE_TOKEN='tok_secret_123456'; python scripts\\wechat_gui_bridge.py --server 'http://100.66.156.60:8787' --account 'wx-home-1' --save",
         ...(bridgeOverrides as Record<string, unknown> | undefined),
       },
     };
@@ -745,10 +746,10 @@ describe("wechat home_bridge", () => {
   beforeEach(() => {
     homeBridgeInfo = {
       supported: true,
-      default_server_url: "",
+      default_server_url: "http://100.66.156.60:8787",
       bridges: [
-        { id: "home_bridge", name: "本机纯 GUI 桥接（推荐 · 防风控）", risk_level: "low" },
-        { id: "mimicwx", name: "MimicWX 实例 / 容器", risk_level: "elevated" },
+        { id: "home_bridge", name: "连接我电脑上的微信（推荐 · 不易封号）", risk_level: "low" },
+        { id: "mimicwx", name: "云端微信容器 / MimicWX", risk_level: "elevated" },
       ],
     };
   });
@@ -763,17 +764,17 @@ describe("wechat home_bridge", () => {
     await render();
     await click(main.querySelector("header .btn-primary")!);
     const form = document.querySelector<HTMLFormElement>('[role="dialog"] form')!;
-    expect(form.textContent).toContain("本机纯 GUI 桥接（推荐 · 防风控）");
+    expect(form.textContent).toContain("连接我电脑上的微信（推荐 · 不易封号）");
     expect(form.querySelector('input[name="base_url"]')).toBeNull();
-    expect(form.querySelector<HTMLButtonElement>(".btn-primary")?.textContent).toBe("创建并获取桥接命令");
+    expect(form.querySelector<HTMLButtonElement>(".btn-primary")?.textContent).toBe("创建并开始连接");
 
-    // Switching to manual MimicWX reveals base_url
-    const manualRadio = [...form.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.includes("手动配置 MimicWX"))!;
+    // Switching to manual cloud WeChat reveals base_url
+    const manualRadio = [...form.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.includes("连接已有的云端微信服务"))!;
     await click(manualRadio);
     expect(form.querySelector('input[name="base_url"]')).not.toBeNull();
 
     // Switch back to home_bridge and create
-    const homeRadio = [...form.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.includes("本机纯 GUI 桥接"))!;
+    const homeRadio = [...form.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.includes("连接我电脑上的微信"))!;
     await click(homeRadio);
     const nameInput = form.querySelector<HTMLInputElement>('input[name="name"]')!;
     await act(async () => {
@@ -790,7 +791,7 @@ describe("wechat home_bridge", () => {
     });
   });
 
-  it("renders home_bridge detail status card, filters MimicWX fields, and supports device unbind & token rotation", async () => {
+  it("renders home_bridge detail status card, downloads one-click launchers, never leaks localhost, and supports device unbind & token rotation", async () => {
     const acc = bridgeAccount({ status: "connected" });
     accounts = [...accounts, acc];
     client.channelLoginChallenge.mockResolvedValue(makeChallenge({
@@ -803,47 +804,107 @@ describe("wechat home_bridge", () => {
       stage: "waiting_bridge",
       bridge: { bound_bridge_id: "", bound_bridge_host: "", token: "tok_rotated_999" },
     }));
+    client.wechatBridgeLauncher.mockResolvedValue({
+      platform: "macos",
+      filename: "连接微信-Mac-mini-Mac.zip",
+      mime: "application/zip",
+      encoding: "base64",
+      content: btoa("fakezip"),
+      server_url: "http://100.66.156.60:8787",
+    });
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-launcher");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      await render(acc.id);
+      expect(main.textContent).toContain("本机微信连接（防风控模式）");
+      expect(main.textContent).toContain("防风控发送节奏");
+      expect(main.textContent).toContain("Mac-mini");
+      expect(main.textContent).toContain("微信已登录（黄十七）");
+      expect(main.textContent).toContain("近 1 分 2/8");
+      expect(main.textContent).toContain("近 1 时 15/60");
+      // MimicWX-only fields and raw bridge_token must stay hidden
+      expect(main.querySelector('[name="base_url"]')).toBeNull();
+      expect(main.querySelector('[name="api_token"]')).toBeNull();
+      expect(main.querySelector('[name="bridge_token"]')).toBeNull();
+      // connection_mode remains accessible so user can control which bridge to use
+      expect(main.querySelector('[name="connection_mode"]')).not.toBeNull();
+
+      // Open beginner-friendly 3-step connect modal even while connected
+      const cfgBtn = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
+      await click(cfgBtn);
+      const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+      expect(dlg.textContent).toContain("下载 Mac 一键连接器（.zip）");
+      expect(dlg.textContent).toContain("下载 Windows 一键连接器（.bat）");
+      expect(dlg.textContent).toContain("http://100.66.156.60:8787");
+      expect(dlg.textContent).not.toContain("http://localhost");
+
+      // Download Mac one-click launcher
+      const macBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("下载 Mac 一键连接器"))!;
+      await click(macBtn);
+      expect(client.wechatBridgeLauncher).toHaveBeenCalledWith("wx-home-1", {
+        platform: "macos",
+        server_url: "http://100.66.156.60:8787",
+      });
+      expect(URL.createObjectURL).toHaveBeenCalled();
+
+      // Advanced CLI command stays tucked inside <details> and switches OS cleanly
+      const cmdPre = dlg.querySelector<HTMLElement>('[aria-label="桥接启动命令"]')!;
+      expect(cmdPre.textContent).toContain("PCA_BRIDGE_TOKEN='tok_secret_123456'");
+      expect(cmdPre.textContent).toContain("http://100.66.156.60:8787");
+
+      const winTab = [...dlg.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "Windows PowerShell")!;
+      await click(winTab);
+      expect(cmdPre.textContent).toContain("$env:PCA_BRIDGE_TOKEN='tok_secret_123456'");
+
+      // Rotate token inside modal updates command and reloads account
+      const rotateBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "重置连接密钥")!;
+      await click(rotateBtn);
+      expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "rotate_token");
+      expect(cmdPre.textContent).toContain("tok_rotated_999");
+      expect(reload).toHaveBeenCalled();
+
+      // Close modal and trigger unbind directly from detail status card
+      const closeBtn = dlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!;
+      await click(closeBtn);
+      const unbindCardBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除当前电脑绑定"))!;
+      await click(unbindCardBtn);
+      expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "unbind_bridge");
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("refuses to substitute localhost when server URL is missing and lets user save a reachable URL inline", async () => {
+    const acc = bridgeAccount({ status: "needs_auth" });
+    accounts = [...accounts, acc];
+    client.channelLoginChallenge
+      .mockResolvedValueOnce(makeChallenge({
+        bridge: { server_url: "<placeholder>", server_url_is_placeholder: true, suggested_server_urls: [] },
+      }))
+      .mockResolvedValueOnce(makeChallenge({
+        bridge: { server_url: "http://100.66.156.60:8787", server_url_is_placeholder: false },
+      }));
+    client.patchChannel.mockResolvedValue(acc);
 
     await render(acc.id);
-    expect(main.textContent).toContain("本机纯 GUI 桥接（零内存注入 · 防风控）");
-    expect(main.textContent).toContain("Mac-mini");
-    expect(main.textContent).toContain("已登录（黄十七）");
-    expect(main.textContent).toContain("近 1 分 2/8");
-    expect(main.textContent).toContain("近 1 时 15/60");
-    // MimicWX-only fields and raw bridge_token must stay hidden
-    expect(main.querySelector('[name="base_url"]')).toBeNull();
-    expect(main.querySelector('[name="api_token"]')).toBeNull();
-    expect(main.querySelector('[name="bridge_token"]')).toBeNull();
-    // connection_mode remains accessible so user can control which bridge to use
-    expect(main.querySelector('[name="connection_mode"]')).not.toBeNull();
-
-    // Open bridge setup modal even while connected
-    const cfgBtn = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("桥接配置"))!;
+    const cfgBtn = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
     await click(cfgBtn);
     const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    const cmdPre = dlg.querySelector<HTMLElement>('[aria-label="桥接启动命令"]')!;
-    // Placeholder server URL is automatically replaced with real browser origin
-    expect(cmdPre.textContent).toContain("PCA_BRIDGE_TOKEN='tok_secret_123456'");
-    expect(cmdPre.textContent).not.toContain("<placeholder>");
-    expect(cmdPre.textContent).toContain("http://localhost");
+    expect(dlg.textContent).toContain("尚未识别到家庭电脑可直连的地址");
+    const macBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("下载 Mac 一键连接器"))!;
+    expect(macBtn.disabled).toBe(true);
 
-    // Toggle to Windows PowerShell tab
-    const winTab = [...dlg.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "Windows PowerShell")!;
-    await click(winTab);
-    expect(cmdPre.textContent).toContain("$env:PCA_BRIDGE_TOKEN='tok_secret_123456'");
-
-    // Rotate token inside modal updates command and reloads account
-    const rotateBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "重置令牌")!;
-    await click(rotateBtn);
-    expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "rotate_token");
-    expect(cmdPre.textContent).toContain("tok_rotated_999");
-    expect(reload).toHaveBeenCalled();
-
-    // Close modal and trigger unbind directly from detail status card
-    const closeBtn = dlg.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!;
-    await click(closeBtn);
-    const unbindCardBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("解除设备绑定"))!;
-    await click(unbindCardBtn);
-    expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "unbind_bridge");
+    const urlInput = dlg.querySelector<HTMLInputElement>('input[aria-label="服务端访问地址"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(urlInput, "http://100.66.156.60:8787");
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("保存地址"))!;
+    await click(saveBtn);
+    expect(client.patchChannel).toHaveBeenCalledWith("wx-home-1", { config: { bridge_public_url: "http://100.66.156.60:8787" } });
   });
 });
