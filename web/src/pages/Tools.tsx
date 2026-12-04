@@ -1494,8 +1494,8 @@ function shellQuotePs(s: string): string {
 function resolveBridgeCommands(bridge: WeChatBridgeChallenge, fallbackOrigin: string): { serverUrl: string; unix: string; win: string } {
   const cleanOrigin = fallbackOrigin.trim().replace(/\/+$/, "");
   if (bridge.server_url_is_placeholder && cleanOrigin && /^https?:\/\//i.test(cleanOrigin)) {
-    const unix = `PCA_BRIDGE_TOKEN=${shellQuoteUnix(bridge.token)} python3 scripts/wechat_gui_bridge.py --server ${shellQuoteUnix(cleanOrigin)} --account ${shellQuoteUnix(bridge.account_id)}`;
-    const win = `$env:PCA_BRIDGE_TOKEN=${shellQuotePs(bridge.token)}; python scripts\\wechat_gui_bridge.py --server ${shellQuotePs(cleanOrigin)} --account ${shellQuotePs(bridge.account_id)}`;
+    const unix = `PCA_BRIDGE_TOKEN=${shellQuoteUnix(bridge.token)} python3 scripts/wechat_gui_bridge.py --server ${shellQuoteUnix(cleanOrigin)} --account ${shellQuoteUnix(bridge.account_id)} --save`;
+    const win = `$env:PCA_BRIDGE_TOKEN=${shellQuotePs(bridge.token)}; python scripts\\wechat_gui_bridge.py --server ${shellQuotePs(cleanOrigin)} --account ${shellQuotePs(bridge.account_id)} --save`;
     return { serverUrl: cleanOrigin, unix, win };
   }
   return { serverUrl: bridge.server_url, unix: bridge.command_unix, win: bridge.command_win };

@@ -1834,14 +1834,14 @@ class WeChatChannelAdapter(ChannelAdapter):
         unix_cmd = (
             f"PCA_BRIDGE_TOKEN={shlex.quote(token)} "
             f"python3 scripts/wechat_gui_bridge.py "
-            f"--server {shlex.quote(server_url)} --account {shlex.quote(aid)}"
+            f"--server {shlex.quote(server_url)} --account {shlex.quote(aid)} --save"
         )
         ps_url = server_url.replace("'", "''")
         ps_aid = aid.replace("'", "''")
         ps_tok = token.replace("'", "''")
         win_cmd = (
             f"$env:PCA_BRIDGE_TOKEN='{ps_tok}'; "
-            f"python scripts\\wechat_gui_bridge.py --server '{ps_url}' --account '{ps_aid}'"
+            f"python scripts\\wechat_gui_bridge.py --server '{ps_url}' --account '{ps_aid}' --save"
         )
         return {
             "server_url": server_url,

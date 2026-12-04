@@ -2053,6 +2053,45 @@ def test_home_bridge_script_end_to_end_with_mock_gui(tmp_path, monkeypatch):
         ok2, _ = bridge.execute_command({"cmd_id": "dup-cmd-1", "kind": "send_text", "chat_name": "李四", "text": "幂等消息"})
         assert ok1 is True and ok2 is True
         assert sum(1 for m in gui.sent_texts if m["text"] == "幂等消息") == 1
+
+        # 4) 验证自然人点击顺序：左侧会话列表可见时直接点击聊天+点击输入框发送，绝不乱按 Cmd+F 搜索
+        mac = bridge_mod.MacOSWeChatGUI()
+        actions: list[str] = []
+        snaps = iter([
+            {
+                "running": True, "windowCount": 1, "x": 100, "y": 50, "width": 960, "height": 700,
+                "texts": [
+                    {"role": "AXStaticText", "val": "王五", "x": 380, "y": 75, "w": 60, "h": 20},
+                    {"role": "AXStaticText", "val": "张三 1条新消息", "x": 160, "y": 140, "w": 140, "h": 32},
+                ],
+            },
+            {
+                "running": True, "windowCount": 1, "x": 100, "y": 50, "width": 960, "height": 700,
+                "texts": [
+                    {"role": "AXStaticText", "val": "张三", "x": 380, "y": 75, "w": 60, "h": 20},
+                ],
+            },
+        ])
+        monkeypatch.setattr(mac, "_is_wechat_running", lambda: True)
+        monkeypatch.setattr(mac, "_run_osascript", lambda s, **kw: actions.append("activate") or "")
+        monkeypatch.setattr(mac, "_window_snapshot_script", lambda: next(snaps))
+        monkeypatch.setattr(mac, "_human_click_xy", lambda tx, ty: actions.append(f"click:{'sidebar' if tx < 370 else 'composer'}"))
+        monkeypatch.setattr(mac, "_pbpaste", lambda: "old-clip")
+        monkeypatch.setattr(mac, "_pbcopy", lambda txt: actions.append(f"copy:{txt}"))
+        monkeypatch.setattr(mac, "_keystroke_cmd", lambda k: actions.append(f"cmd+{k}"))
+        monkeypatch.setattr(mac, "_press_keycode", lambda c: actions.append(f"key:{c}"))
+        monkeypatch.setattr(bridge_mod, "human_pause", lambda *a, **kw: None)
+
+        mac.send_text("张三", "您好，正常点击发送测试")
+        assert "cmd+f" not in actions  # 直接在左侧列表点击，未触发搜索快捷键
+        assert actions.index("click:sidebar") < actions.index("click:composer") < actions.index("cmd+v")
+        assert actions[-1] == "copy:old-clip"  # 恢复原剪贴板
+
+        # 5) 验证 --save 本地配置读写（下次启动无需再手输长命令）
+        cfg_file = tmp_path / "bridge.json"
+        bridge_mod._save_bridge_config("http://100.66.156.60:8787", "wx-home-1", "tok-abc", host="Mac-mini", path=cfg_file)
+        loaded = bridge_mod._load_saved_config(cfg_file)
+        assert loaded == {"server": "http://100.66.156.60:8787", "account": "wx-home-1", "token": "tok-abc", "host": "Mac-mini"}
     finally:
         if bridge is not None:
             bridge.stop()

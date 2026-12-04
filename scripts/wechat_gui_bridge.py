@@ -52,6 +52,7 @@ from typing import Any
 log = logging.getLogger("pca.wechat_bridge")
 
 BRIDGE_ID_FILE = Path.home() / ".pca-wechat-bridge-id"
+BRIDGE_CONFIG_FILE = Path.home() / ".pca-wechat-bridge.json"
 MAX_COMPLETED_CMD_CACHE = 512
 MAX_CHAT_SEEN_CACHE = 64
 MAX_INBOUND_PER_SCAN = 30
@@ -632,6 +633,82 @@ class WindowsWeChatGUI(BaseWeChatGUI):
                 log.debug("读取未读会话 %s 失败：%s", chat_name, exc)
         return collected[:MAX_INBOUND_PER_SCAN]
 
+    def _click_sidebar_chat(self, main_win: Any, chat_name: str) -> bool:
+        """像正常人一样优先在左侧会话列表直接点击目标聊天，不触发无谓搜索。"""
+        sess_list = self._find_session_list(main_win)
+        if sess_list is None:
+            return False
+        try:
+            rows = sess_list.GetChildren()[:25]
+        except Exception:
+            return False
+        for row in rows:
+            raw = str(row.Name or "").strip()
+            if not raw:
+                continue
+            cleaned = normalize_chat_title(re.sub(r"\d+\s*条新消息.*|未读.*", "", raw).strip())
+            if chat_title_matches(chat_name, cleaned) or chat_title_matches(chat_name, raw.splitlines()[0]):
+                self._human_click_control(row)
+                human_pause(0.22, 0.42, self.stop_event)
+                return True
+        return False
+
+    def _focus_search_box(self, main_win: Any) -> None:
+        """优先用拟人鼠标点击左上角搜索框；找不到控件时才退回 Ctrl+F。"""
+        auto = self._import_uia()
+        for name in ("搜索", "Search"):
+            box = main_win.EditControl(Name=name)
+            if box.Exists(0.25, 0.05):
+                self._human_click_control(box)
+                human_pause(0.16, 0.30, self.stop_event)
+                return
+        auto.SendKeys("{Ctrl}f")
+        human_pause(0.18, 0.34, self.stop_event)
+
+    def _focus_composer(self, main_win: Any) -> None:
+        """像正常人一样先将鼠标自然移入右下角聊天输入框并点击获焦。"""
+        auto = self._import_uia()
+        mrect = main_win.BoundingRectangle
+        try:
+            for ctrl, _ in self._iter_controls(main_win, max_depth=8):
+                if ctrl.ControlTypeName != "EditControl":
+                    continue
+                name = str(ctrl.Name or "").strip()
+                if name in ("搜索", "Search"):
+                    continue
+                rect = ctrl.BoundingRectangle
+                if rect and mrect and (rect.left - mrect.left) > 240 and rect.top > (mrect.top + mrect.height() * 0.55):
+                    self._human_click_control(ctrl)
+                    human_pause(0.14, 0.28, self.stop_event)
+                    return
+        except Exception:
+            pass
+        if mrect and mrect.width() > 400 and mrect.height() > 300:
+            tx, ty = jittered_point(
+                mrect.left + max(300.0, mrect.width() * 0.48),
+                mrect.bottom - 115.0,
+                max(80.0, mrect.width() * 0.30),
+                45.0,
+                sigma_px=6.0,
+            )
+            cx, cy = auto.GetCursorPos()
+            for px, py in bezier_mouse_path(cx, cy, tx, ty):
+                auto.SetCursorPos(px, py)
+                time.sleep(random.uniform(0.004, 0.011))
+            human_pause(0.05, 0.12, self.stop_event)
+            auto.Click(tx, ty)
+            human_pause(0.14, 0.28, self.stop_event)
+
+    def _submit_message(self, main_win: Any) -> None:
+        """优先像正常人一样点击发送按钮或按回车发出消息。"""
+        auto = self._import_uia()
+        for name in ("发送(S)", "发送", "Send"):
+            btn = main_win.ButtonControl(Name=name)
+            if btn.Exists(0.15, 0.05):
+                self._human_click_control(btn)
+                return
+        auto.SendKeys("{Enter}")
+
     def _open_and_verify_chat(self, main_win: Any, chat_name: str) -> None:
         auto = self._import_uia()
         main_win.SetActive()
@@ -639,15 +716,19 @@ class WindowsWeChatGUI(BaseWeChatGUI):
         cur = self._current_chat_title(main_win)
         if chat_title_matches(chat_name, cur):
             return
-        # 通过官方快捷键 Ctrl+F 搜索目标联系人/群名
-        auto.SendKeys("{Ctrl}f")
-        human_pause(0.18, 0.34, self.stop_event)
+        # 1) 像正常人一样优先在左侧会话列表直接点选该聊天
+        if self._click_sidebar_chat(main_win, chat_name):
+            verified = self._current_chat_title(main_win)
+            if chat_title_matches(chat_name, verified):
+                return
+        # 2) 左侧前排未看到时，再点击搜索框查找联系人
+        self._focus_search_box(main_win)
         self._clipboard_set_text(chat_name)
         human_pause(0.08, 0.16, self.stop_event)
         auto.SendKeys("{Ctrl}a{Ctrl}v")
-        human_pause(0.35, 0.60, self.stop_event)
+        human_pause(0.40, 0.68, self.stop_event)
         auto.SendKeys("{Enter}")
-        human_pause(0.25, 0.45, self.stop_event)
+        human_pause(0.28, 0.48, self.stop_event)
         verified = self._current_chat_title(main_win)
         if not chat_title_matches(chat_name, verified):
             # 按 Escape 退出可能残留在搜索框的焦点，绝不误发给错误联系人
@@ -663,11 +744,12 @@ class WindowsWeChatGUI(BaseWeChatGUI):
         saved_clip = self._clipboard_get()
         try:
             self._open_and_verify_chat(main_win, chat_name)
+            self._focus_composer(main_win)
             self._clipboard_set_text(text)
-            human_pause(0.10, 0.22, self.stop_event)
+            human_pause(0.12, 0.24, self.stop_event)
             auto.SendKeys("{Ctrl}v")
-            human_pause(0.16, 0.32, self.stop_event)
-            auto.SendKeys("{Enter}")
+            human_pause(0.20, 0.42, self.stop_event)
+            self._submit_message(main_win)
             human_pause(0.15, 0.30, self.stop_event)
         finally:
             if saved_clip is not None:
@@ -688,6 +770,7 @@ class WindowsWeChatGUI(BaseWeChatGUI):
         try:
             tmp_file.write_bytes(data)
             self._open_and_verify_chat(main_win, chat_name)
+            self._focus_composer(main_win)
             self._clipboard_set_file(tmp_file)
             human_pause(0.18, 0.35, self.stop_event)
             auto.SendKeys("{Ctrl}v")
@@ -695,11 +778,12 @@ class WindowsWeChatGUI(BaseWeChatGUI):
             auto.SendKeys("{Enter}")
             human_pause(0.35, 0.65, self.stop_event)
             if caption.strip():
+                self._focus_composer(main_win)
                 self._clipboard_set_text(caption.strip())
                 human_pause(0.12, 0.24, self.stop_event)
                 auto.SendKeys("{Ctrl}v")
-                human_pause(0.16, 0.30, self.stop_event)
-                auto.SendKeys("{Enter}")
+                human_pause(0.18, 0.34, self.stop_event)
+                self._submit_message(main_win)
                 human_pause(0.15, 0.28, self.stop_event)
         finally:
             if saved_clip is not None:
@@ -805,8 +889,18 @@ class MacOSWeChatGUI(BaseWeChatGUI):
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
             time.sleep(random.uniform(0.03, 0.07))
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+            return
+        except ImportError:
+            pass
         except Exception as exc:
             log.debug("Quartz 点击失败：%s", exc)
+        if shutil.which("cliclick"):
+            try:
+                subprocess.run(["cliclick", f"c:{int(round(tx))},{int(round(ty))}"], check=True, timeout=5)
+                return
+            except Exception as exc:
+                log.debug("cliclick 点击失败：%s", exc)
+        log.debug("未安装 pyobjc-framework-Quartz 或 cliclick，跳过坐标点击 (%.0f, %.0f)", tx, ty)
 
     def _window_snapshot_script(self) -> dict[str, Any]:
         # 通过官方 System Events Accessibility 读取窗口尺寸与静态文本（不碰任何内存）
@@ -820,8 +914,10 @@ else {
   if (!wins.length) { JSON.stringify({running: true, windowCount: 0}); }
   else {
     const w = wins[0];
+    let pos = [0, 0];
     let size = [0, 0];
     let title = "";
+    try { pos = w.position(); } catch(e) {}
     try { size = w.size(); } catch(e) {}
     try { title = String(w.name() || ""); } catch(e) {}
     const texts = [];
@@ -836,12 +932,12 @@ else {
         let val = "";
         try { val = String(el.value() || el.title() || el.description() || "").trim(); } catch(e) {}
         if (!val) continue;
-        let pos = [0, 0], sz = [0, 0];
-        try { pos = el.position(); sz = el.size(); } catch(e) {}
-        texts.push({role, val: val.slice(0, 500), x: pos[0], y: pos[1], w: sz[0], h: sz[1]});
+        let epos = [0, 0], sz = [0, 0];
+        try { epos = el.position(); sz = el.size(); } catch(e) {}
+        texts.push({role, val: val.slice(0, 500), x: epos[0], y: epos[1], w: sz[0], h: sz[1]});
       }
     } catch(e) {}
-    JSON.stringify({running: true, windowCount: wins.length, title, width: size[0], height: size[1], texts});
+    JSON.stringify({running: true, windowCount: wins.length, title, x: pos[0], y: pos[1], width: size[0], height: size[1], texts});
   }
 }
 '''
@@ -905,8 +1001,8 @@ else {
         win_w = float(snap.get("width") or 900)
         if not texts:
             return "", []
-        min_x = min(float(t.get("x") or 0) for t in texts)
-        min_y = min(float(t.get("y") or 0) for t in texts)
+        min_x = float(snap["x"]) if snap.get("x") is not None else min(float(t.get("x") or 0) for t in texts)
+        min_y = float(snap["y"]) if snap.get("y") is not None else min(float(t.get("y") or 0) for t in texts)
         header = ""
         header_y = 10 ** 9
         msgs: list[tuple[str, str, bool]] = []
@@ -1021,7 +1117,47 @@ else {
             log.debug("macOS Vision 标题 OCR 失败：%s", exc)
             return ""
 
-    def _activate_and_open_chat(self, chat_name: str) -> None:
+    def _click_sidebar_chat(self, snap: dict[str, Any], chat_name: str) -> bool:
+        """优先像正常人一样在左侧聊天列表直接点击目标会话。"""
+        win_x = float(snap.get("x") or 0)
+        win_y = float(snap.get("y") or 0)
+        for item in (snap.get("texts") or []):
+            val = str(item.get("val") or "").strip()
+            if not val:
+                continue
+            ix = float(item.get("x") or 0)
+            iy = float(item.get("y") or 0)
+            # 位于左侧会话列表区域
+            if (ix - win_x) > 270 or (iy - win_y) < 55:
+                continue
+            cleaned = normalize_chat_title(re.sub(r"\d+\s*条新消息.*|未读.*", "", val).strip())
+            if chat_title_matches(chat_name, cleaned) or chat_title_matches(chat_name, val.splitlines()[0]):
+                rw = max(24.0, float(item.get("w") or 120))
+                rh = max(20.0, float(item.get("h") or 36))
+                tx, ty = jittered_point(ix, iy, rw, rh)
+                self._human_click_xy(tx, ty)
+                human_pause(0.24, 0.44, self.stop_event)
+                return True
+        return False
+
+    def _focus_composer(self, snap: dict[str, Any]) -> None:
+        """像正常人一样先将鼠标自然移入右下角输入框并点击获焦。"""
+        win_x = float(snap.get("x") or 0)
+        win_y = float(snap.get("y") or 0)
+        win_w = float(snap.get("width") or 0)
+        win_h = float(snap.get("height") or 0)
+        if win_w >= 480 and win_h >= 360:
+            tx, ty = jittered_point(
+                win_x + max(300.0, win_w * 0.48),
+                win_y + win_h - 110.0,
+                max(80.0, win_w * 0.30),
+                45.0,
+                sigma_px=6.0,
+            )
+            self._human_click_xy(tx, ty)
+            human_pause(0.14, 0.28, self.stop_event)
+
+    def _activate_and_open_chat(self, chat_name: str) -> dict[str, Any]:
         self._run_osascript('tell application "WeChat" to activate')
         human_pause(0.18, 0.34, self.stop_event)
         snap = self._window_snapshot_script()
@@ -1029,7 +1165,16 @@ else {
         if not cur_header:
             cur_header = self._ocr_header_via_vision()
         if chat_title_matches(chat_name, cur_header):
-            return
+            return snap
+        # 1) 优先在左侧会话栏自然点击目标聊天
+        if self._click_sidebar_chat(snap, chat_name):
+            after_click = self._window_snapshot_script()
+            verified, _ = self._extract_current_header_and_messages(after_click)
+            if not verified:
+                verified = self._ocr_header_via_vision()
+            if verified and chat_title_matches(chat_name, verified):
+                return after_click
+        # 2) 左侧未找到时再使用搜索框查找
         self._keystroke_cmd("f")
         human_pause(0.18, 0.32, self.stop_event)
         self._pbcopy(chat_name)
@@ -1051,21 +1196,23 @@ else {
                     "无法读取当前微信会话标题以核验发送目标（已中止以防发错人）："
                     "请在 macOS 授予辅助功能/屏幕录制权限并安装 pyobjc-framework-Quartz pyobjc-framework-Vision"
                 )
-            return
+            return after
         if not chat_title_matches(chat_name, verified):
             self._press_keycode(53)  # Escape
             raise RuntimeError(f"发送前会话校验失败：期望「{chat_name}」，实际窗口为「{verified}」")
+        return after
 
     def send_text(self, chat_name: str, text: str) -> None:
         if not self._is_wechat_running():
             raise RuntimeError("macOS 官方微信未运行")
         saved_clip = self._pbpaste()
         try:
-            self._activate_and_open_chat(chat_name)
+            snap = self._activate_and_open_chat(chat_name)
+            self._focus_composer(snap)
             self._pbcopy(text)
-            human_pause(0.10, 0.22, self.stop_event)
+            human_pause(0.12, 0.24, self.stop_event)
             self._keystroke_cmd("v")
-            human_pause(0.16, 0.32, self.stop_event)
+            human_pause(0.20, 0.40, self.stop_event)
             self._press_keycode(36)  # Return
             human_pause(0.16, 0.30, self.stop_event)
         finally:
@@ -1083,7 +1230,8 @@ else {
         tmp_file = tmp_dir / sanitize_filename(filename)
         try:
             tmp_file.write_bytes(data)
-            self._activate_and_open_chat(chat_name)
+            snap = self._activate_and_open_chat(chat_name)
+            self._focus_composer(snap)
             escaped = str(tmp_file.resolve()).replace("\\", "\\\\").replace('"', '\\"')
             self._run_osascript(f'set the clipboard to (POSIX file "{escaped}")')
             human_pause(0.18, 0.34, self.stop_event)
@@ -1092,10 +1240,11 @@ else {
             self._press_keycode(36)  # Return
             human_pause(0.35, 0.65, self.stop_event)
             if caption.strip():
+                self._focus_composer(snap)
                 self._pbcopy(caption.strip())
                 human_pause(0.12, 0.24, self.stop_event)
                 self._keystroke_cmd("v")
-                human_pause(0.16, 0.30, self.stop_event)
+                human_pause(0.18, 0.34, self.stop_event)
                 self._press_keycode(36)
                 human_pause(0.15, 0.28, self.stop_event)
         finally:
@@ -1551,12 +1700,40 @@ class HomeWeChatBridge:
             self.stop()
 
 
-def _resolve_token(args: argparse.Namespace) -> str:
+def _load_saved_config(path: Path = BRIDGE_CONFIG_FILE) -> dict[str, str]:
+    try:
+        if path.is_file():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if isinstance(v, str) and v.strip()}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_bridge_config(server: str, account: str, token: str, host: str = "", path: Path = BRIDGE_CONFIG_FILE) -> None:
+    data = {"server": server, "account": account, "token": token}
+    if host:
+        data["host"] = host
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _resolve_token(args: argparse.Namespace, saved: dict[str, str] | None = None) -> str:
     if args.token:
         return str(args.token).strip()
     if args.token_file:
         return Path(args.token_file).read_text(encoding="utf-8").strip()
-    return str(os.environ.get("PCA_BRIDGE_TOKEN") or "").strip()
+    env_tok = str(os.environ.get("PCA_BRIDGE_TOKEN") or "").strip()
+    if env_tok:
+        return env_tok
+    return str((saved or {}).get("token") or "").strip()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1570,6 +1747,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", default="auto", choices=("auto", "windows", "macos", "linux", "mock"), help="GUI 后端实现")
     p.add_argument("--poll-timeout", type=float, default=25.0, help="长轮询超时秒数（默认 25s）")
     p.add_argument("--poll-interval", type=float, default=1.8, help="本机入站扫描基础间隔秒数（默认 1.8s，自动附加随机抖动）")
+    p.add_argument("--save", action="store_true", help="将连接配置安全保存到 ~/.pca-wechat-bridge.json（权限 0600），下次直接运行无需再填参数")
     p.add_argument("--doctor", action="store_true", help="检查本机无障碍权限、原生微信状态与网络连通性")
     p.add_argument("--verbose", action="store_true", help="输出详细调试日志")
     return p
@@ -1584,6 +1762,11 @@ def main(argv: list[str] | None = None) -> int:
     stop_event = threading.Event()
     backend = create_gui_backend(args.backend, stop_event=stop_event)
 
+    saved = _load_saved_config()
+    server = args.server.strip() or saved.get("server", "")
+    account = args.account.strip() or saved.get("account", "")
+    host = args.host.strip() or saved.get("host", "")
+
     if args.doctor:
         print(f"Platform : {platform.system()} {platform.release()} ({platform.machine()})")
         print(f"Python   : {sys.version.split()[0]}")
@@ -1592,8 +1775,8 @@ def main(argv: list[str] | None = None) -> int:
         ok, notes = backend.doctor()
         for line in notes:
             print(f"  - {line}")
-        if args.server:
-            probe_url = args.server.strip().rstrip("/") + "/api/health"
+        if server:
+            probe_url = server.rstrip("/") + "/api/health"
             try:
                 with urllib.request.urlopen(probe_url, timeout=5) as resp:
                     print(f"  - OK: 服务端可达 ({probe_url} -> HTTP {resp.status})")
@@ -1602,16 +1785,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - FAIL: 无法连接服务端 {probe_url}: {exc}")
         return 0 if ok else 1
 
-    token = _resolve_token(args)
-    if not args.server.strip():
+    token = _resolve_token(args, saved)
+    if not server:
         log.error("缺少 --server（或环境变量 PCA_BRIDGE_SERVER）")
         return 2
-    if not args.account.strip():
+    if not account:
         log.error("缺少 --account（或环境变量 PCA_BRIDGE_ACCOUNT）")
         return 2
     if not token:
         log.error("缺少桥接令牌：请通过 PCA_BRIDGE_TOKEN 环境变量、--token-file 或 --token 传入")
         return 2
+    if args.save:
+        _save_bridge_config(server, account, token, host=host)
+        log.info("已保存桥接配置至 %s（下次直接运行 python3 scripts/wechat_gui_bridge.py 即可）", BRIDGE_CONFIG_FILE)
 
     def _on_signal(_signum: int, _frame: Any) -> None:
         log.info("收到退出信号，正在停止桥接器…")
@@ -1622,12 +1808,12 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _on_signal)
 
     bridge = HomeWeChatBridge(
-        server_url=args.server,
-        account_id=args.account,
+        server_url=server,
+        account_id=account,
         token=token,
         backend=backend,
         bridge_id=args.bridge_id,
-        host_name=args.host,
+        host_name=host,
         poll_timeout_sec=args.poll_timeout,
         inbound_interval_sec=args.poll_interval,
         stop_event=stop_event,
