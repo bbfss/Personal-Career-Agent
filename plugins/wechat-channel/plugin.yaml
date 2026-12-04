@@ -72,6 +72,14 @@ config_schema:
   label: 接收微信群聊消息
   type: boolean
   required: false
+- name: default_reply_mode
+  label: 新消息默认回复方式
+  type: string
+  required: false
+  options:
+  - draft
+  - bot
+  - human
 - name: history_overlap_sec
   label: 历史补拉重叠秒数（默认 30）
   type: integer

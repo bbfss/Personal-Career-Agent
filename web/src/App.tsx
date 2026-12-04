@@ -417,11 +417,12 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
           <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
           {jobs && <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />}
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
+          <NavLink page="channels" label="渠道接入" icon={Globe} collapsed={collapsed} active={route.page === "channels"} />
         </div>
       </div>
       <div className="shrink-0 space-y-1.5 pt-1.5">
         <div className={cx("flex gap-0.5", collapsed && "flex-col")}>
-          <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={settings} />
+          <NavLink page="settings" label="设置" icon={SettingsIcon} collapsed={collapsed} active={settings && route.page !== "channels"} />
           <Optional><ProgressNavLink collapsed={collapsed} active={route.page === "progress"} /></Optional>
           <UpdateButton collapsed={collapsed} onOpen={onUpdates} />
           {collapsed && <button className="nav-link nav-collapsed" onClick={toggle} aria-label="展开侧边栏" title="展开侧边栏"><PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} /></button>}
@@ -436,6 +437,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
 // 手机底部一级导航：工作台、会话、客户、知识库，其余入口收进「更多」
 const MORE_LINKS = [
   { page: "agents", label: "AI 员工", icon: Bot },
+  { page: "channels", label: "渠道接入", icon: Globe },
   { page: "jobs", label: "岗位", icon: Briefcase },
   { page: "skills", label: "技能", icon: Sparkles },
   { page: "settings", label: "设置", icon: SettingsIcon },

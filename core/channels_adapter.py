@@ -1447,6 +1447,18 @@ class ChannelManager:
             raise ChannelConflict("请先启用渠道账号")
         return adapter.bridge_launcher(platform_name, server_url=server_url)
 
+    def send_bridge_test(self, account_id: str, *, chat_name: str = "文件传输助手", text: str = "") -> dict[str, Any]:
+        with self._lock:
+            if account_id not in self._accounts:
+                raise KeyError(account_id)
+            adapter = self._adapters.get(account_id)
+        if adapter is None:
+            raise ChannelConflict("请先启用渠道账号")
+        fn = getattr(adapter, "send_bridge_test_message", None)
+        if not callable(fn):
+            raise ChannelConflict("该渠道暂不支持一键连通测试")
+        return fn(chat_name=chat_name, text=text)
+
     def handle_bridge(
         self,
         account_id: str,
