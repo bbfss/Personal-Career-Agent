@@ -15,6 +15,23 @@ type Preview = { id: string; tag: string; stage: string; title: string; status: 
 
 const UPDATES: Update[] = [
   {
+    id: "wechat-home-gui-bridge", area: "渠道", title: "微信本机防风控连接与一键连接器",
+    points: [
+      "新增「连接我电脑上的微信」防风控模式：在常用 Mac / Windows 电脑直接运行官方桌面微信，零内存注入、模拟真人点击会话与贝塞尔鼠标轨迹收发消息",
+      "提供 Mac（.zip）与 Windows（.bat）一键连接器下载，双击自动拉取连接程序、安装系统无障碍组件并引导授权，自动识别 Tailscale 与局域网服务端地址",
+      "支持单账号锁定执行电脑、一键解除绑定切换设备、重置连接密钥，并在详情页集中配置回复延迟、每分钟/每小时限流与夜间免打扰时段",
+    ],
+    commits: ["17366fb", "9758cdc"],
+  },
+  {
+    id: "feishu-qr-lark-cli", area: "渠道", title: "飞书扫码接入与 lark-cli 凭证托管",
+    points: [
+      "支持通过飞书扫码一键创建应用并自动建立长连接，同时支持复用本机已有 lark-cli Profile",
+      "账号详情页按连接方式自动隐藏无关凭据字段，删除托管创建的账号时自动清理本地凭证目录与密钥",
+    ],
+    commits: ["b5da828"],
+  },
+  {
     id: "mobile-conversation-workflow", area: "会话", title: "手机会话与 AI 回复流程改版",
     points: [
       "手机会话列表重排筛选、状态和未读提示，聊天顶栏集中管理接待状态与员工改派",
@@ -366,6 +383,20 @@ const UPDATES: Update[] = [
 ];
 
 const PREVIEWS: Preview[] = [
+  {
+    id: "wechat-desktop-builtin", tag: "P2", stage: "渠道网关", title: "桌面端内置本机微信连接", status: "计划中",
+    points: [
+      "将本机原生微信纯 GUI 连接能力直接内嵌进 ServiceAgent 桌面客户端（Mac / Windows），无需单独下载连接器",
+      "支持开机自启、系统托盘常驻状态指示，以及在多台常用电脑之间一键切换执行设备",
+    ],
+  },
+  {
+    id: "wechat-media-vision", tag: "P2", stage: "渠道网关", title: "本机微信图片/语音与群聊策略增强", status: "计划中",
+    points: [
+      "补齐本机纯 GUI 模式下的入站图片、语音转文字与引用回复消息读取能力",
+      "增加群聊 @触发 精准响应与联系人白名单/黑名单控制，进一步降低群聊误触发风险",
+    ],
+  },
   {
     id: "wecom-qq", tag: "P2", stage: "渠道网关", title: "企业微信与 QQ 官方机器人", status: "开发中",
     points: ["补齐企业微信与 QQ 官方机器人多账号适配器，消息统一进入同一收件箱", "在渠道栏目统一配置账号与一键启停，在 AI 员工页多选认领入站渠道"],
