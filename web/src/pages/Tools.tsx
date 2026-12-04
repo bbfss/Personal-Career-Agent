@@ -1730,7 +1730,9 @@ function ChannelAccountDetail({
   const optionalFields = schema.filter((f) => !f.required);
   const savedProfile = String(account.config.cli_profile ?? "");
   const currentProfile = String(fields.cli_profile ?? savedProfile);
+  const customCliBin = Boolean(String(fields.cli_bin ?? account.config.cli_bin ?? "").trim());
   const cliProfiles = driver?.lark_cli?.profiles ?? [];
+  const freeTextProfile = customCliBin || (!driver?.lark_cli?.available && cliProfiles.length === 0);
   const profileOptions = [
     ...(!currentProfile ? [{ value: "", label: "请选择", muted: true }] : []),
     ...cliProfiles.map((p) => ({ value: p.name, label: p.in_use === "external" ? `${p.name}（使用中）` : p.name,
@@ -1883,7 +1885,10 @@ function ChannelAccountDetail({
                 <fieldset className="channel-fieldset">
                   <legend>凭据</legend>
                   {larkCliMode && <FieldShell label="lark-cli Profile" required={!ownedProfile}>
-                    {ownedProfile ? <span className="font-mono text-sm" translate="no">{savedProfile}</span> : (
+                    {ownedProfile ? <span className="font-mono text-sm" translate="no">{savedProfile}</span> : freeTextProfile ? (
+                      <input className="input font-mono" name="cli_profile" required autoComplete="off" spellCheck={false}
+                        value={currentProfile} onChange={(e) => setField("cli_profile", e.target.value)} />
+                    ) : (
                       <Select name="cli_profile" aria-label="lark-cli Profile" required value={currentProfile}
                         onChange={(v) => setField("cli_profile", v)} options={profileOptions} />
                     )}
@@ -1975,6 +1980,12 @@ const LOGIN_POLL_MS: Record<ChannelLoginStage, number> = {
 
 function loginStage(account: ChannelAccount, challenge?: ChannelLoginChallenge): ChannelLoginStage | undefined {
   if (account.status === "connected") return "connected";
+  const feishuBound = account.channel_type === "feishu" && Boolean(account.config.cli_app_id);
+  if (feishuBound) {
+    if (challenge?.stage === "connected") return "connected";
+    if (account.status === "error" || challenge?.stage === "unavailable") return "unavailable";
+    return "syncing";
+  }
   if (challenge?.stage) return challenge.stage;
   if (challenge?.qr_payload) return "qr_ready";
   if (account.status === "connecting" && account.capabilities.qr_login) return "starting";
@@ -1991,8 +2002,9 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
   const [actionError, setActionError] = useState("");
   const wechat = account.channel_type === "wechat";
   const feishu = account.channel_type === "feishu";
+  const feishuBound = feishu && Boolean(account.config.cli_app_id);
   const stage = loginStage(account, challenge);
-  const polling = (account.capabilities.qr_login || (feishu && stage === "syncing")) && account.enabled && account.status !== "connected" && challenge?.stage !== "connected";
+  const polling = (account.capabilities.qr_login || (feishuBound && stage === "syncing")) && account.enabled && account.status !== "connected" && challenge?.stage !== "connected";
   // 二维码与浏览器链接都只接受后端给出、且互相一致的飞书 / Lark 开放平台配置链接
   const validFeishuUrl = feishu && typeof challenge?.open_url === "string" && challenge.open_url === challenge?.qr_payload
     && /^https:\/\/open\.(feishu\.cn|larksuite\.com)\/page\/cli\?/.test(challenge.open_url) ? challenge.open_url : "";
@@ -2113,8 +2125,11 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
       body = <p role="status" className="text-muted">二维码已失效</p>;
       actions = canAction("refresh_qr") ? actionButton("刷新二维码", "refresh_qr") : null;
     } else if (stage === "unavailable") {
-      body = <p role="status" className="text-muted">{challenge?.message || "暂时无法发起扫码配置"}</p>;
-      actions = challenge?.actions?.includes("refresh_qr") ? actionButton("重试", "refresh_qr") : null;
+      const unavailableMsg = feishuBound
+        ? (account.error || (challenge?.stage === "unavailable" ? challenge.message : "") || "连接飞书事件流失败")
+        : (challenge?.message || "暂时无法发起扫码配置");
+      body = <p role="status" className="text-muted">{unavailableMsg}</p>;
+      actions = !feishuBound && challenge?.actions?.includes("refresh_qr") ? actionButton("重试", "refresh_qr") : null;
     } else if (stage === "starting" || !stage) {
       body = waiting(challenge?.message || "正在向飞书申请扫码配置链接…");
     } else {

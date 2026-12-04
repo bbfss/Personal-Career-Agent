@@ -576,4 +576,44 @@ describe("feishu lark-cli", () => {
       vi.useRealTimers();
     }
   });
+
+  it("leaves qr_ready and keeps polling when cli_app_id arrives before a syncing poll, surfacing consumer errors", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const boundConnecting: ChannelAccount = {
+        ...owned,
+        status: "connecting",
+        config: { ...owned.config, cli_app_id: "cli_done" },
+        capabilities: { ...owned.capabilities, qr_login: false },
+      };
+      client.channelLoginChallenge
+        .mockResolvedValueOnce({ stage: "qr_ready", qr_payload: OPEN_URL, open_url: OPEN_URL, status: "qr_pending" })
+        .mockResolvedValueOnce({ stage: "unavailable", status: "error", message: "未发布事件订阅" });
+      accounts = [...accounts, owned];
+      await render(owned.id);
+      await click([...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent === "扫码登录")!);
+      expect(document.querySelector('[role="dialog"] [aria-label="飞书创建应用二维码"]')).not.toBeNull();
+      // Account SSE update clears qr_login and persists cli_app_id while last challenge is still qr_ready
+      accounts = accounts.map((a) => (a.id === owned.id ? boundConnecting : a));
+      await render(owned.id);
+      expect(document.querySelector('[role="dialog"] [aria-label="飞书创建应用二维码"]')).toBeNull();
+      expect(document.querySelector('[role="dialog"] [role="status"]')?.textContent).toContain("正在连接飞书");
+      await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+      expect(client.channelLoginChallenge).toHaveBeenCalledTimes(2);
+      expect(document.querySelector('[role="dialog"] [role="status"]')?.textContent).toBe("未发布事件订阅");
+      expect(button(document.querySelector('[role="dialog"]')!, "重试")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows free-text cli_profile input when custom cli_bin is configured", async () => {
+    accounts = [...accounts, feishuAccount("fs-custom", "自定义CLI", {
+      connection_mode: "lark_cli", cli_profile: "custom-p", cli_bin: "/opt/bin/lark-cli",
+    }, "connected")];
+    await render("fs-custom");
+    const input = main.querySelector<HTMLInputElement>('input[name="cli_profile"]');
+    expect(input).not.toBeNull();
+    expect(input?.value).toBe("custom-p");
+  });
 });

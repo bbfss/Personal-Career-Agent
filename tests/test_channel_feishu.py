@@ -550,9 +550,11 @@ def test_feishu_lark_cli_mode_config_inbound_and_outbound(client, monkeypatch, t
 
 
 class StubCLI:
-    def __init__(self, directory):
+    def __init__(self, directory, host_home):
         self.directory = directory
-        self.state = directory / "profiles.json"
+        self.host_home = host_home
+        self.state = host_home / ".lark-cli" / "profiles.json"
+        self.state.parent.mkdir(parents=True, exist_ok=True)
         self.options = directory / "options.json"
         self.log = directory / "argv.jsonl"
         self.log.touch()
@@ -562,11 +564,20 @@ class StubCLI:
     def configure(self, **options):
         self.options.write_text(json.dumps(options))
 
-    def profiles(self, entries):
-        self.state.write_text(json.dumps(entries))
+    def profiles(self, entries, *, home: Path | None = None):
+        target = (home / ".lark-cli" / "profiles.json") if home is not None else self.state
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(entries))
+
+    def read_profiles(self, *, home: Path | None = None):
+        target = (home / ".lark-cli" / "profiles.json") if home is not None else self.state
+        return json.loads(target.read_text()) if target.exists() else []
+
+    def raw_calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines() if line.strip()]
 
     def calls(self):
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [entry["args"] for entry in self.raw_calls()]
 
     def finish(self):
         (self.directory / "finish").touch()
@@ -577,7 +588,10 @@ def cli(tmp_path, monkeypatch):
     import os
     import sys
 
-    stub = StubCLI(tmp_path)
+    host_home = tmp_path / "host_home"
+    host_home.mkdir()
+    monkeypatch.setenv("HOME", str(host_home))
+    stub = StubCLI(tmp_path, host_home)
     exe = tmp_path / "lark-cli"
     exe.write_text("#!" + sys.executable + "\n" + r"""
 import json
@@ -589,11 +603,13 @@ import sys
 import time
 
 root = Path(__file__).parent
+home = Path(os.environ.get("HOME") or root)
 args = sys.argv[1:]
 with (root / "argv.jsonl").open("a") as f:
-    f.write(json.dumps(args) + "\n")
-state = root / "profiles.json"
-profiles = json.loads(state.read_text())
+    f.write(json.dumps({"home": str(home), "args": args}) + "\n")
+state = home / ".lark-cli" / "profiles.json"
+state.parent.mkdir(parents=True, exist_ok=True)
+profiles = json.loads(state.read_text()) if state.exists() else []
 options = json.loads((root / "options.json").read_text())
 command = args[:2]
 
@@ -623,23 +639,28 @@ elif command == ["config", "init"]:
         print("████ ▄▄ ██", file=sys.stderr)
         print(options.get("url", "https://open.feishu.cn/page/cli?user_code=a%2Bb&x=1"), file=sys.stderr, flush=True)
     wait_for("finish")
-    if options.get("fail_init"):
+    if options.get("fail_init") and not options.get("save_then_fail"):
         if options.get("init_stderr"):
             print(options["init_stderr"], file=sys.stderr, flush=True)
         sys.exit(2)
+    name = next(a[7:] for a in args if a.startswith("--name="))
+    profiles = [p for p in profiles if p["name"] != name]
     if options.get("flip"):
         for p in profiles:
             p["active"] = False
-    profiles.append({"name": next(a[7:] for a in args if a.startswith("--name=")),
-                     "brand": "feishu", "appId": "cli_created", "active": bool(options.get("flip"))})
+    profiles.append({"name": name, "brand": "feishu", "appId": options.get("created_app_id", "cli_created"), "active": True})
     state.write_text(json.dumps(profiles))
+    if options.get("save_then_fail"):
+        print("probe failed after save", file=sys.stderr, flush=True)
+        sys.exit(2)
 elif command == ["profile", "use"]:
     for p in profiles:
         p["active"] = p["name"] == args[3]
     state.write_text(json.dumps(profiles))
 elif command == ["profile", "remove"]:
-    if options.get("fail_remove"):
-        print(json.dumps({"ok": False}))
+    if len(profiles) <= 1 or options.get("fail_remove"):
+        print(json.dumps({"ok": False, "error": {"subtype": "failed_precondition", "message": "cannot remove the only profile"}}))
+        sys.exit(2)
     else:
         state.write_text(json.dumps([p for p in profiles if p["name"] != args[3]]))
 elif command == ["event", "consume"]:
@@ -653,6 +674,8 @@ elif command == ["event", "consume"]:
     print("[event] ready", file=sys.stderr, flush=True)
     while True:
         time.sleep(1)
+elif command == ["api", "POST"]:
+    print(json.dumps({"ok": True, "data": {"message_id": "om_sent_1"}}))
 elif command != ["event", "stop"]:
     sys.exit(3)
 """)
@@ -662,6 +685,7 @@ elif command != ["event", "stop"]:
         monkeypatch.delenv(key, raising=False)
     yield stub
     assert all(call[:2] != ["config", "remove"] for call in stub.calls())
+    assert all(call[:2] != ["profile", "use"] for call in stub.calls())
 
 
 def _create_cli(client, aid, profile=None, *, setup=None, enabled=True, **config):
@@ -732,8 +756,14 @@ def test_profile_discovery_and_reuse(client, cli, monkeypatch):
 
 
 def test_owned_config_and_update_guards(client, cli):
-    cli.profiles([_profile("pca-existing", "cli_old")])
-    assert _create_cli(client, "existing", setup="new").status_code == 409
+    # Host already has a profile named pca-existing AND another profile for PATCH mode-flip check
+    cli.profiles([_profile("pca-existing", "cli_host_keep", active=True), _profile("飞书bot", "cli_bot")])
+    # Owned QR accounts run in isolated home so they never collide with or touch host profiles
+    assert _create_cli(client, "existing", setup="new").status_code == 200
+    assert client.delete("/api/channels/existing").status_code == 200
+    assert cli.read_profiles()[0]["appId"] == "cli_host_keep"
+    assert not any(c[:2] == ["profile", "remove"] for c in cli.calls())
+
     assert _create_cli(client, "manual", "profile", setup="new").status_code == 422
     assert _create_cli(client, "domain", setup="new", domain="other").status_code == 422
     created = _create_cli(client, "qr", setup="new", domain=" LARK ").json()
@@ -746,12 +776,26 @@ def test_owned_config_and_update_guards(client, cli):
     assert client.patch("/api/channels/qr", json={"config": {"cli_profile": "replacement"}}).status_code == 409
     assert not any(c[:2] == ["config", "init"] for c in cli.calls())
 
+    # Blocker #6 guard: PATCH switching non-CLI account with pre-saved cli_profile into lark_cli cannot bypass duplicate check
+    assert client.post("/api/channels", json={
+        "driver": "feishu", "id": "ws-sneak", "name": "ws-sneak", "enabled": False,
+        "config": {"connection_mode": "websocket", "cli_profile": "飞书bot"},
+    }).status_code == 200
+    assert _create_cli(client, "holder", "飞书bot", enabled=False).status_code == 200
+    assert client.patch("/api/channels/ws-sneak", json={"config": {"connection_mode": "lark_cli"}}).status_code == 409
+
 
 @pytest.mark.parametrize(("explicit", "env_key", "fail_consume"), [
     (False, None, False), (True, "OPENCLAW_HOME", False), (True, "HERMES_HOME", True),
 ])
 def test_qr_login_completion(client, cli, monkeypatch, explicit, env_key, fail_consume):
-    cli.profiles([_profile("-previous", "cli_prev", active=True)])
+    # Blocker #1/#2/#3: host has profile A active and same-name pca-qr; user switches host to B mid-scan;
+    # fresh/isolated deletion works cleanly and NEVER alters host profiles or active selection!
+    cli.profiles([
+        _profile("host-a", "cli_a", active=True),
+        _profile("host-b", "cli_b", active=False),
+        _profile("pca-qr", "cli_host_unrelated", active=False),
+    ])
     cli.configure(flip=True, hold_consume=True, fail_consume=fail_consume)
     if env_key:
         monkeypatch.setenv(env_key, "test")
@@ -762,22 +806,36 @@ def test_qr_login_completion(client, cli, monkeypatch, explicit, env_key, fail_c
     challenge = _challenge(client)
     assert challenge["stage"] == "qr_ready"
     assert challenge["open_url"] == challenge["qr_payload"] == "https://open.feishu.cn/page/cli?user_code=a%2Bb&x=1"
-    cmd, = [c for c in cli.calls() if c[:2] == ["config", "init"]]
-    assert cmd == ["config", "init", "--new", "--name=pca-qr", "--brand=feishu", "--lang", "zh_cn",
-                   *(["--force-init"] if env_key else [])]
+    init_calls = [c for c in cli.raw_calls() if c["args"][:2] == ["config", "init"]]
+    assert len(init_calls) == 1
+    assert init_calls[0]["home"] != str(cli.host_home)
+    assert init_calls[0]["args"] == ["config", "init", "--new", "--name=pca-qr", "--brand=feishu", "--lang", "zh_cn",
+                                     *(["--force-init"] if env_key else [])]
+    # User switches active profile to host-b while QR is open
+    cli.profiles([
+        _profile("host-a", "cli_a", active=False),
+        _profile("host-b", "cli_b", active=True),
+        _profile("pca-qr", "cli_host_unrelated", active=False),
+    ])
     cli.finish()
     _until(lambda: _challenge(client)["stage"] == "syncing")
     acct = client.get("/api/channels/qr").json()
     assert not acct["capabilities"]["qr_login"] and acct["config"]["cli_app_id"] == "cli_created"
     assert "cli_app_id: cli_created" in client.state.channels.path.read_text()
-    assert ["profile", "use", "--", "-previous"] in cli.calls()
+    # Host active profile stayed host-b and host pca-qr was untouched
+    host_after = {p["name"]: p for p in cli.read_profiles()}
+    assert host_after["host-b"]["active"] is True
+    assert host_after["pca-qr"]["appId"] == "cli_host_unrelated"
     (cli.directory / "consume").touch()
     _until(lambda: _challenge(client)["stage"] == ("unavailable" if fail_consume else "connected"))
     if fail_consume:
         assert "test event stream unavailable" in _challenge(client)["message"]
+    iso_home = client.state.channels._session_dir("qr") / "lark_cli_home"
+    assert iso_home.exists()
     assert client.delete("/api/channels/qr").status_code == 200
-    assert ["profile", "remove", "--", "pca-qr"] in cli.calls()
-    assert ["event", "stop", "--app-id", "cli_created"] in cli.calls()
+    assert not iso_home.exists()
+    assert any(c["args"] == ["event", "stop", "--all", "--force"] and c["home"] == str(iso_home) for c in cli.raw_calls())
+    assert {p["name"]: p for p in cli.read_profiles()}["pca-qr"]["appId"] == "cli_host_unrelated"
 
 
 @pytest.mark.parametrize(("line", "brand", "valid"), [
@@ -812,27 +870,59 @@ def test_init_deadline_and_refresh(client, cli, monkeypatch, silent):
     assert _refresh(client).json()["stage"] == "qr_ready"
     assert _refresh(client).status_code == 409
     assert client.post("/api/channels/qr/login-action", json={"action": "invalid"}).status_code == 422
+    # Two owned accounts use separate isolated homes so both can generate QR concurrently without clobbering
     assert _create_cli(client, "second", setup="new").status_code == 200
-    assert _challenge(client, "second")["stage"] == "unavailable"
+    assert _challenge(client, "second")["stage"] == "qr_ready"
     assert client.delete("/api/channels/qr").status_code == 200
-    assert _refresh(client, "second").json()["stage"] == "qr_ready"
+    assert client.delete("/api/channels/second").status_code == 200
 
 
-def test_owned_profile_removal_failure_and_replacement(client, cli):
+def test_fresh_install_delete_interrupted_recovery_and_binding_mismatch(client, cli):
+    import re
+    from core.channels_adapter import ChannelDeliveryError
+
+    # Blocker #3: fresh host (0 host profiles) can create, scan, and delete its first QR account cleanly
+    cli.profiles([])
+    cli.configure(save_then_fail=True)  # Blocker #4a: CLI saves profile in isolated home then probe exits nonzero
     assert _create_cli(client, "qr", setup="new").status_code == 200
     assert _challenge(client)["stage"] == "qr_ready"
     cli.finish()
     _until(lambda: _challenge(client)["stage"] == "connected")
-    cli.configure(fail_remove=True)
-    assert client.delete("/api/channels/qr").status_code == 502
-    assert client.get("/api/channels/qr").status_code == 200
-    cli.profiles([_profile("pca-qr", "cli_replacement")])
-    assert client.delete("/api/channels/qr").status_code == 200
-    assert cli.calls().count(["profile", "remove", "--", "pca-qr"]) == 1
-    assert not any(c[:2] == ["event", "stop"] for c in cli.calls())
-    import re
+    assert client.get("/api/channels/qr").json()["config"]["cli_app_id"] == "cli_created"
 
+    # Blocker #5: replacing isolated profile appId blocks BOTH outbound delivery AND reconnect inbound consume
+    iso_home = client.state.channels._session_dir("qr") / "lark_cli_home"
+    cli.profiles([_profile("pca-qr", "cli_rogue")], home=iso_home)
+    adapter = client.state.channels.live_adapter("qr")
+    with pytest.raises(ChannelDeliveryError, match="cli_created"):
+        adapter.deliver_text({"external_chat_id": "oc_1"}, "hello")
+    before_consume = sum(1 for c in cli.calls() if c[:2] == ["event", "consume"])
+    assert client.post("/api/channels/qr/reconnect").status_code == 200
+    _until(lambda: client.get("/api/channels/qr").json()["status"] == "error")
+    assert "cli_created" in (client.get("/api/channels/qr").json()["error"] or "")
+    assert sum(1 for c in cli.calls() if c[:2] == ["event", "consume"]) == before_consume
+
+    # Fresh host delete succeeds 200 (never invokes host profile remove or config remove)
+    assert client.delete("/api/channels/qr").status_code == 200
+    assert not iso_home.exists()
     assert not re.search(r"""config(?:\s+|["']\s*,\s*["'])remove""", (ROOT / "plugins/feishu/adapter.py").read_text())
+
+    # Blocker #4b: server restart after isolated CLI save but before PCA persisted cli_app_id recovers on start()
+    cli.configure()
+    assert _create_cli(client, "rec", setup="new", enabled=False).status_code == 200
+    rec_iso = client.state.channels._session_dir("rec") / "lark_cli_home"
+    cli.profiles([_profile("pca-rec", "cli_recovered")], home=rec_iso)
+    assert client.post("/api/channels/rec/enable").status_code == 200
+    _until(lambda: client.get("/api/channels/rec").json()["status"] == "connected")
+    assert client.get("/api/channels/rec").json()["config"]["cli_app_id"] == "cli_recovered"
+
+    # Blocker #4c: stale adapter cannot write cli_app_id after being replaced under ChannelManager._lock
+    old_adapter = client.state.channels.live_adapter("rec")
+    assert client.post("/api/channels/rec/reconnect").status_code == 200
+    new_adapter = client.state.channels.live_adapter("rec")
+    assert old_adapter is not new_adapter
+    assert old_adapter.persist_config({"cli_app_id": "cli_stale"}) is False
+    assert client.get("/api/channels/rec").json()["config"]["cli_app_id"] == "cli_recovered"
 
 
 @pytest.mark.parametrize("init", [False, True])
@@ -896,8 +986,8 @@ def test_event_status_failure_and_cache_expiry(cli, monkeypatch):
     assert mod._query_lark_cli_profiles()["profiles"] == []
 
 
-def test_init_startup_failure_surfaces_unavailable_and_owned_stays_bound(client, cli):
-    cli.configure(silent=True, fail_init=True, init_stderr="keychain access denied")
+def test_init_startup_failure_surfaces_unavailable_and_owned_app_stays_bound(client, cli):
+    cli.configure(silent=True, fail_init=True, init_stderr='{"ok": false, "error": {"message": "keychain access denied"}}')
     cli.finish()
     assert _create_cli(client, "qr", setup="new").status_code == 200
     _until(lambda: _challenge(client)["stage"] == "unavailable")
@@ -905,14 +995,15 @@ def test_init_startup_failure_surfaces_unavailable_and_owned_stays_bound(client,
     assert "keychain access denied" in ch["message"]
     assert ch["actions"] == ["refresh_qr"]
 
-    # Complete init, then switch owned account to websocket: profile must stay bound in driver_info
+    # Complete init, then if host also has the same cli_app_id and owned account switches to websocket, app_id stays marked bound
     cli.configure()
     (cli.directory / "finish").unlink(missing_ok=True)
     assert _refresh(client).json()["stage"] == "qr_ready"
     cli.finish()
     _until(lambda: _challenge(client)["stage"] == "connected")
+    cli.profiles([_profile("host-dup", "cli_created")])
     assert client.patch("/api/channels/qr", json={"config": {"connection_mode": "websocket", "app_id": "cli_w", "app_secret": "sec_w"}}).status_code == 200
     drivers = {d["id"]: d for d in client.get("/api/channel-drivers").json()}
-    owned_entry = next(p for p in drivers["feishu"]["lark_cli"]["profiles"] if p["name"] == "pca-qr")
-    assert owned_entry["in_use"] == "account"
-    assert owned_entry["bound_account"]["id"] == "qr"
+    dup_entry = next(p for p in drivers["feishu"]["lark_cli"]["profiles"] if p["name"] == "host-dup")
+    assert dup_entry["in_use"] == "account"
+    assert dup_entry["bound_account"]["id"] == "qr"

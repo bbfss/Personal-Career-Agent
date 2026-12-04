@@ -426,9 +426,8 @@ def _extract_cli_message_id(payload: dict[str, Any]) -> str:
 # ---- 飞书多账号适配器实现 ----
 
 _PROFILE_CACHE_TTL = 15.0
-_PROFILE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_PROFILE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _PROFILE_LOCK = threading.Lock()
-_INIT_GATE = threading.Lock()
 _INIT_TIMEOUT_SEC = 600.0
 _REFRESH_COOLDOWN_SEC = 5.0
 
@@ -436,6 +435,23 @@ _REFRESH_COOLDOWN_SEC = 5.0
 def _invalidate_profile_cache() -> None:
     with _PROFILE_LOCK:
         _PROFILE_CACHE.clear()
+
+
+def _format_init_error(lines: list[str]) -> str:
+    joined = "\n".join(lines)
+    parsed = _parse_cli_json(joined)
+    if parsed:
+        extracted = _extract_cli_error(parsed)
+        if extracted:
+            return extracted[:200]
+    for raw in reversed(lines):
+        line = "".join(c for c in raw.strip() if c.isprintable())
+        if not line or "http" in line.lower() or any(ch in line for ch in "█▄▀"):
+            continue
+        if line.startswith(("{", "}", "[", "]")):
+            continue
+        return line[:200]
+    return "飞书扫码配置启动失败，请重试"
 
 
 def _spawn_cli(
@@ -481,22 +497,34 @@ def _terminate_proc_group(proc: subprocess.Popen[str], timeout: float = 3.0) -> 
             pass
 
 
-def _cli_run(exe: str, args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=timeout, env=FeishuChannelAdapter._cli_env())
+def _cli_run(
+    exe: str, args: list[str], timeout: int, *, home_dir: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [exe, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=FeishuChannelAdapter._cli_env(home_dir=home_dir),
+    )
 
 
-def _query_lark_cli_profiles(cli_bin: str = "lark-cli", *, use_cache: bool = True) -> dict[str, Any]:
+def _query_lark_cli_profiles(
+    cli_bin: str = "lark-cli", *, use_cache: bool = True, home_dir: Path | None = None
+) -> dict[str, Any]:
     exe = FeishuChannelAdapter._find_cli_bin(cli_bin)
     if not exe:
         return {"available": False, "profiles": [], "error": "未找到 lark-cli"}
+    cache_key = (exe, str(home_dir) if home_dir is not None else "")
     with _PROFILE_LOCK:
-        cached = _PROFILE_CACHE.get(exe)
+        cached = _PROFILE_CACHE.get(cache_key)
         if use_cache and cached and time.monotonic() - cached[0] < _PROFILE_CACHE_TTL:
             return cached[1]
         result = {"available": True, "profiles": [], "external_active_app_ids": set(), "error": None}
         try:
-            res = _cli_run(exe, ["profile", "list"], 5)
+            res = _cli_run(exe, ["profile", "list"], 5, home_dir=home_dir)
             profiles = json.loads(res.stdout)
             if res.returncode or not isinstance(profiles, list):
                 raise ValueError
@@ -507,17 +535,18 @@ def _query_lark_cli_profiles(cli_bin: str = "lark-cli", *, use_cache: bool = Tru
             ]
         except (OSError, subprocess.TimeoutExpired, ValueError):
             result["error"] = "无法读取 lark-cli Profile 列表"
-        try:
-            res = _cli_run(exe, ["event", "status", "--json"], 5)
-            if not res.returncode:
-                apps = json.loads(res.stdout)["apps"]
-                result["external_active_app_ids"] = {
-                    a["app_id"] for a in apps if a.get("active_consumers", 0) > 0
-                }
-        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, AttributeError, TypeError):
-            pass
+        if home_dir is None:
+            try:
+                res = _cli_run(exe, ["event", "status", "--json"], 5)
+                if not res.returncode:
+                    apps = json.loads(res.stdout)["apps"]
+                    result["external_active_app_ids"] = {
+                        a["app_id"] for a in apps if a.get("active_consumers", 0) > 0
+                    }
+            except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, AttributeError, TypeError):
+                pass
         if result["error"] is None:
-            _PROFILE_CACHE[exe] = time.monotonic(), result
+            _PROFILE_CACHE[cache_key] = time.monotonic(), result
         return result
 
 
@@ -568,7 +597,6 @@ class FeishuChannelAdapter(ChannelAdapter):
         self._init_url = ""
         self._init_url_event = threading.Event()
         self._init_gen = 0
-        self._owns_init_gate = False
         self._last_refresh_at = float("-inf")
         self._cli_lock = threading.Lock()
         self._cli_proc: subprocess.Popen[str] | None = None
@@ -629,6 +657,13 @@ class FeishuChannelAdapter(ChannelAdapter):
         return self._find_cli_bin(self.cli_bin)
 
     @staticmethod
+    def _isolated_home_dir(session_dir: Path) -> Path:
+        return Path(session_dir) / "lark_cli_home"
+
+    def _cli_home_dir(self) -> Path | None:
+        return self._isolated_home_dir(self.session_dir) if self.cli_profile_owned else None
+
+    @staticmethod
     def _bindings(accounts: list[dict], profiles: list[dict]) -> tuple[dict[str, dict], dict[str, dict]]:
         app_ids = {p["name"]: p["app_id"] for p in profiles}
         by_profile, by_app = {}, {}
@@ -636,14 +671,17 @@ class FeishuChannelAdapter(ChannelAdapter):
             config = account["config"]
             if account["driver"] != "feishu":
                 continue
-            if str(config.get("connection_mode")).strip().lower() != "lark_cli" and config.get("cli_profile_owned") is not True:
+            is_cli = str(config.get("connection_mode")).strip().lower() == "lark_cli"
+            is_owned = config.get("cli_profile_owned") is True
+            if not is_cli and not is_owned:
                 continue
             profile = str(config.get("cli_profile") or "").strip()
-            if profile:
+            if is_cli and not is_owned and profile:
                 by_profile[profile] = account
-            for app_id in (config.get("cli_app_id"), app_ids.get(profile)):
-                if app_id:
-                    by_app[app_id] = account
+            if config.get("cli_app_id"):
+                by_app[str(config["cli_app_id"]).strip()] = account
+            if is_cli and not is_owned and profile and app_ids.get(profile):
+                by_app[app_ids[profile]] = account
         return by_profile, by_app
 
     @classmethod
@@ -668,8 +706,7 @@ class FeishuChannelAdapter(ChannelAdapter):
         cli_bin = str(config.get("cli_bin") or "lark-cli").strip() or "lark-cli"
         profile = str(config.get("cli_profile") or "").strip()
         if setup == "new":
-            info = _query_lark_cli_profiles(cli_bin, use_cache=False)
-            if not info["available"]:
+            if not cls._find_cli_bin(cli_bin):
                 raise ChannelConflict("这台设备未安装 lark-cli")
             if profile:
                 raise ChannelError("扫码新建飞书应用不支持手动指定 cli_profile")
@@ -677,14 +714,12 @@ class FeishuChannelAdapter(ChannelAdapter):
             if domain not in ("feishu", "lark"):
                 raise ChannelError("服务区域仅支持 feishu 或 lark")
             profile = f"pca-{account_id}"
-            if any(p["name"] == profile for p in info["profiles"]):
-                raise ChannelConflict(f"本机已存在同名 lark-cli 配置：{profile}")
             config.update(connection_mode="lark_cli", cli_profile=profile, domain=domain)
             _invalidate_profile_cache()
             return config, {"cli_profile_owned": True}
         if setup is not None:
             raise ChannelError(f"不支持的 cli_setup：{setup}")
-        if str(config.get("connection_mode") or "").strip().lower() == "lark_cli" and profile:
+        if str(config.get("connection_mode") or "").strip().lower() == "lark_cli" and profile and config.get("cli_profile_owned") is not True:
             others = [a for a in accounts if a["id"] != account_id]
             by_profile, _ = cls._bindings(others, [])
             if other := by_profile.get(profile):
@@ -706,58 +741,69 @@ class FeishuChannelAdapter(ChannelAdapter):
     def check_update(
         cls, current_config: dict[str, Any], updates: dict[str, Any], accounts: list[dict[str, Any]], account_id: str
     ) -> None:
-        if "cli_profile" not in updates:
-            return
-        old = str(current_config.get("cli_profile") or "").strip()
-        if old == str(updates["cli_profile"] or "").strip():
-            return
-        if current_config.get("cli_profile_owned") is True:
+        is_owned = current_config.get("cli_profile_owned") is True
+        old_prof = str(current_config.get("cli_profile") or "").strip()
+        if "cli_profile" in updates and str(updates["cli_profile"] or "").strip() != old_prof and is_owned:
             raise ChannelConflict("此账号的 lark-cli 配置由控制台创建，不能更换；请新建账号")
-        cls.prepare_account(account_id, {**current_config, **updates}, None, accounts)
+        merged = dict(current_config)
+        for k, v in (updates or {}).items():
+            if v is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = v
+        old_mode = str(current_config.get("connection_mode") or "websocket").strip().lower()
+        new_mode = str(merged.get("connection_mode") or "websocket").strip().lower()
+        new_prof = str(merged.get("cli_profile") or "").strip()
+        if new_mode == "lark_cli" and new_prof and not is_owned:
+            if old_mode != "lark_cli" or new_prof != old_prof or "cli_bin" in updates:
+                cls.prepare_account(account_id, merged, None, accounts)
 
     @classmethod
-    def release_account(cls, config: dict[str, Any]) -> None:
+    def release_account(cls, config: dict[str, Any], session_dir: Path | None = None) -> None:
         name = str(config.get("cli_profile") or "").strip()
-        if config.get("cli_profile_owned") is not True or not name:
+        if config.get("cli_profile_owned") is not True:
             if name:
                 _invalidate_profile_cache()
             return
+        if session_dir is None:
+            return
+        isolated_home = cls._isolated_home_dir(session_dir)
+        if not isolated_home.exists():
+            return
         cli_bin = str(config.get("cli_bin") or "lark-cli").strip() or "lark-cli"
-        info = _query_lark_cli_profiles(cli_bin, use_cache=False)
-        if info["available"] and info["error"]:
-            raise ChannelDeliveryError(info["error"])
-        entry = next((p for p in info["profiles"] if p["name"] == name), None)
-        if not entry:
-            return
-        actual = str(entry["app_id"] or "").strip()
-        recorded = str(config.get("cli_app_id") or "").strip()
-        if actual and recorded and actual != recorded:
-            log.warning("本机 Profile %s 的应用 ID 已变更，保留该配置", name)
-            return
         exe = cls._find_cli_bin(cli_bin)
-        if not exe:
-            return
-        try:
-            res = _cli_run(exe, ["profile", "remove", "--", name], 15)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ChannelDeliveryError(f"移除本机 Profile 失败：{name}") from exc
-        if res.returncode or _parse_cli_json(res.stdout).get("ok") is False or _parse_cli_json(res.stderr).get("ok") is False:
-            raise ChannelDeliveryError(f"移除本机 Profile 失败：{name}")
-        _invalidate_profile_cache()
-        if actual:
+        if exe:
             try:
-                _cli_run(exe, ["event", "stop", "--app-id", actual], 10)
+                _cli_run(exe, ["event", "stop", "--all", "--force"], 10, home_dir=isolated_home)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        try:
+            shutil.rmtree(isolated_home)
+        except OSError as exc:
+            raise ChannelDeliveryError(f"清理本地飞书配置失败：{name or isolated_home.name}") from exc
+        _invalidate_profile_cache()
 
     @classmethod
     def account_qr_login(cls, config: dict[str, Any]) -> bool:
         return config.get("cli_profile_owned") is True and not str(config.get("cli_app_id") or "").strip()
 
     @staticmethod
-    def _cli_env() -> dict[str, str]:
-        """构造 lark-cli 子进程环境变量；systemd 等未注入 HOME 时自动按当前用户补全，便于读取本机 ~/.lark-cli。"""
+    def _cli_env(home_dir: Path | None = None) -> dict[str, str]:
+        """构造 lark-cli 子进程环境变量；托管扫码账号隔离到独占目录，复用本机账号自动补全 HOME。"""
         env = dict(os.environ)
+        if home_dir is not None:
+            home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            home_str = str(home_dir)
+            env["HOME"] = home_str
+            env["USERPROFILE"] = home_str
+            env["XDG_DATA_HOME"] = str(home_dir / ".local" / "share")
+            env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
+            env["XDG_CACHE_HOME"] = str(home_dir / ".cache")
+            env["APPDATA"] = str(home_dir / "AppData" / "Roaming")
+            env["LOCALAPPDATA"] = str(home_dir / "AppData" / "Local")
+            for k in ("LARK_CLI_PROFILE", "FEISHU_PROFILE"):
+                env.pop(k, None)
+            return env
         if not env.get("HOME"):
             home = ""
             if pwd is not None and hasattr(os, "getuid"):
@@ -792,10 +838,41 @@ class FeishuChannelAdapter(ChannelAdapter):
 
     # ---- 生命周期（单账号隔离） ----
 
-    def _release_init_gate(self) -> None:
-        if self._owns_init_gate:
-            self._owns_init_gate = False
-            _INIT_GATE.release()
+    def _recover_isolated_binding(self) -> str:
+        if not self.cli_profile_owned or not self.cli_profile:
+            return ""
+        home_dir = self._cli_home_dir()
+        if home_dir is None or not home_dir.exists():
+            return ""
+        info = _query_lark_cli_profiles(self.cli_bin, use_cache=False, home_dir=home_dir)
+        if not info["available"] or info["error"]:
+            return ""
+        return next((str(p["app_id"] or "").strip() for p in info["profiles"] if p["name"] == self.cli_profile), "")
+
+    def _commit_cli_app_id(self, app_id: str) -> bool:
+        if not app_id:
+            return False
+        if not self.persist_config({"cli_app_id": app_id}):
+            return False
+        _invalidate_profile_cache()
+        return True
+
+    def _verify_cli_binding(self) -> str | None:
+        recorded = self.cli_app_id
+        if not recorded:
+            return None
+        info = _query_lark_cli_profiles(self.cli_bin, use_cache=False, home_dir=self._cli_home_dir())
+        if not info["available"]:
+            return f"未找到 lark-cli 可执行文件：{self.cli_bin}"
+        if info["error"]:
+            return str(info["error"])
+        entry = next((p for p in info["profiles"] if p["name"] == self.cli_profile), None)
+        actual = str(entry["app_id"] or "").strip() if entry else ""
+        if not actual:
+            return f"本地飞书配置「{self.cli_profile}」不存在或已失效"
+        if actual != recorded:
+            return f"本地飞书配置「{self.cli_profile}」的应用 ID 已变更（期望 {recorded}，实际 {actual}），已停止使用"
+        return None
 
     def _stop_init_process(self) -> None:
         with self._setup_lock:
@@ -809,7 +886,6 @@ class FeishuChannelAdapter(ChannelAdapter):
             self._init_url = ""
             self._init_stage = "idle"
             self._init_url_event.set()
-            self._release_init_gate()
 
     def _expire_init(self, proc: subprocess.Popen[str], gen: int) -> None:
         with self._setup_lock:
@@ -827,33 +903,34 @@ class FeishuChannelAdapter(ChannelAdapter):
             if self._init_proc is not None or self._stop_event.is_set():
                 return self.state()
             exe = self._resolve_cli_bin()
-            if not exe or not _INIT_GATE.acquire(blocking=False):
+            if not exe:
                 self._init_stage = "unavailable"
-                self._init_message = (f"未找到 lark-cli 可执行文件：{self.cli_bin}" if not exe
-                                      else "已有另一个飞书账号正在扫码配置，请稍后再试")
+                self._init_message = f"未找到 lark-cli 可执行文件：{self.cli_bin}"
                 self._init_url_event.set()
                 return self.state()
-            self._owns_init_gate = True
-            try:
-                info = _query_lark_cli_profiles(self.cli_bin, use_cache=False)
-                profiles = info["profiles"]
-                if info["error"] or any(p["name"] == self.cli_profile for p in profiles):
-                    self._init_stage = "unavailable"
-                    self._init_message = info["error"] or f"本机已存在同名配置：{self.cli_profile}"
+        recovered = self._recover_isolated_binding()
+        if recovered:
+            if self._commit_cli_app_id(recovered):
+                with self._setup_lock:
+                    self._init_stage = "syncing"
+                    self._init_url = ""
+                    self._init_message = "应用已创建，正在连接飞书…"
                     self._init_url_event.set()
-                    self._release_init_gate()
-                    return self.state()
-                prev_active = next((p["name"] for p in profiles if p["active"]), "")
+                self._start_cli_consumer()
+            return self.state()
+        with self._setup_lock:
+            if self._init_proc is not None or self._stop_event.is_set() or self.cli_app_id:
+                return self.state()
+            try:
                 domain = str(self.config.get("domain") or "feishu").strip().lower()
                 cmd = [exe, "config", "init", "--new", f"--name={self.cli_profile}", f"--brand={domain}",
                        "--lang", "zh_cn"]
-                env = self._cli_env()
+                env = self._cli_env(home_dir=self._cli_home_dir())
                 if "OPENCLAW_HOME" in env or "HERMES_HOME" in env:
                     cmd.append("--force-init")
                 proc = _spawn_cli(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, env=env)
             except OSError:
-                self._release_init_gate()
                 self._init_stage = "unavailable"
                 self._init_message = "无法启动 lark-cli"
                 self._init_url_event.set()
@@ -872,11 +949,11 @@ class FeishuChannelAdapter(ChannelAdapter):
                 self._init_timer = threading.Timer(_INIT_TIMEOUT_SEC, self._expire_init, args=(proc, gen))
                 self._init_timer.daemon = True
                 self._init_timer.start()
-                threading.Thread(target=self._run_init_thread, args=(proc, prev_active, domain, gen),
+                threading.Thread(target=self._run_init_thread, args=(proc, domain, gen),
                                  name=f"feishu-init-{self.account_id}", daemon=True).start()
         return self.state()
 
-    def _run_init_thread(self, proc: subprocess.Popen[str], prev_active: str, domain: str, gen: int) -> None:
+    def _run_init_thread(self, proc: subprocess.Popen[str], domain: str, gen: int) -> None:
         recent = deque(maxlen=20)
         try:
             for line in proc.stdout:
@@ -897,42 +974,33 @@ class FeishuChannelAdapter(ChannelAdapter):
                 if self._init_timer:
                     self._init_timer.cancel()
                     self._init_timer = None
-                if rc or self._init_stage == "qr_expired":
-                    if self._init_stage == "starting" and rc:
-                        hint = next((line for line in reversed(recent) if line), "")
-                        self._init_stage = "unavailable"
-                        self._init_url = ""
-                        self._init_message = hint or "飞书扫码配置启动失败，请重试"
-                    else:
-                        self._init_stage = "qr_expired"
-                        self._init_url = ""
-                        self._init_message = "二维码已失效，请刷新重新扫码"
-                    return
-                self._init_stage = "starting"
-                self._init_url = ""
-                self._init_message = "正在保存飞书应用配置…"
-            profiles = _query_lark_cli_profiles(self.cli_bin, use_cache=False)["profiles"]
-            active = next((p["name"] for p in profiles if p["active"]), "")
-            exe = self._resolve_cli_bin()
-            if exe and prev_active and active != prev_active:
-                log.warning("扫码配置改变了活动 Profile，正在恢复 %s", prev_active)
-                try:
-                    res = _cli_run(exe, ["profile", "use", "--", prev_active], 5)
-                    if res.returncode:
-                        log.warning("恢复活动 Profile 失败：%s", prev_active)
-                except (OSError, subprocess.TimeoutExpired):
-                    log.warning("恢复活动 Profile 失败：%s", prev_active)
-            app_id = next((p["app_id"] for p in profiles if p["name"] == self.cli_profile), "")
+                prev_stage = self._init_stage
+                timed_out = prev_stage == "qr_expired"
+                if not timed_out:
+                    self._init_stage = "starting"
+                    self._init_url = ""
+                    self._init_message = "正在保存飞书应用配置…"
+            # Even if the CLI exited nonzero during its post-save probe, recover any profile saved in our isolated home.
+            app_id = "" if timed_out else self._recover_isolated_binding()
             with self._setup_lock:
                 if gen != self._init_gen or self._stop_event.is_set():
                     return
                 if not app_id:
-                    self._init_stage = "unavailable"
-                    self._init_url = ""
-                    self._init_message = "飞书应用创建未写入本地配置，请重试"
+                    if timed_out or (rc and prev_stage != "starting"):
+                        self._init_stage = "qr_expired"
+                        self._init_url = ""
+                        self._init_message = "二维码已失效，请刷新重新扫码"
+                    elif rc:
+                        self._init_stage = "unavailable"
+                        self._init_url = ""
+                        self._init_message = _format_init_error(list(recent))
+                    else:
+                        self._init_stage = "unavailable"
+                        self._init_url = ""
+                        self._init_message = "飞书应用创建未写入本地配置，请重试"
                     return
-            self.persist_config({"cli_app_id": app_id})
-            _invalidate_profile_cache()
+            if not self._commit_cli_app_id(app_id):
+                return
             with self._setup_lock:
                 if gen != self._init_gen or self._stop_event.is_set():
                     return
@@ -956,7 +1024,6 @@ class FeishuChannelAdapter(ChannelAdapter):
                         self._init_timer = None
                     self._init_proc = None
                     self._init_url_event.set()
-                    self._release_init_gate()
 
     def login_challenge(self) -> dict[str, Any]:
         st = self.state()
@@ -1027,6 +1094,10 @@ class FeishuChannelAdapter(ChannelAdapter):
         self._stop_event.clear()
         if self.connection_mode == "lark_cli":
             if self.cli_profile_owned and not self.cli_app_id:
+                recovered = self._recover_isolated_binding()
+                if recovered and self._commit_cli_app_id(recovered):
+                    self._start_cli_consumer()
+                    return
                 self.set_state("needs_auth", account_label="lark-cli · 待扫码")
                 return
             if not self.cli_profile:
@@ -1427,6 +1498,9 @@ class FeishuChannelAdapter(ChannelAdapter):
             if not exe:
                 self.set_state("error", error=f"未找到 lark-cli 可执行文件：{self.cli_bin}")
                 break
+            if binding_err := self._verify_cli_binding():
+                self.set_state("error", error=binding_err)
+                break
             cmd = [
                 exe,
                 "event",
@@ -1446,7 +1520,7 @@ class FeishuChannelAdapter(ChannelAdapter):
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    env=self._cli_env(),
+                    env=self._cli_env(home_dir=self._cli_home_dir()),
                 )
                 with self._cli_lock:
                     if self._stop_event.is_set():
@@ -1635,6 +1709,8 @@ class FeishuChannelAdapter(ChannelAdapter):
         exe = self._resolve_cli_bin()
         if not exe:
             raise ChannelDeliveryError(f"未找到 lark-cli 可执行文件：{self.cli_bin}")
+        if binding_err := self._verify_cli_binding():
+            raise ChannelDeliveryError(binding_err)
         cmd = [exe, *args, f"--profile={self.cli_profile}", "--as", "bot"]
         try:
             res = subprocess.run(
@@ -1646,7 +1722,7 @@ class FeishuChannelAdapter(ChannelAdapter):
                 errors="replace",
                 timeout=30.0,
                 cwd=cwd,
-                env=self._cli_env(),
+                env=self._cli_env(home_dir=self._cli_home_dir()),
                 check=False,
             )
         except Exception as exc:

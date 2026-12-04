@@ -159,7 +159,7 @@ class ChannelAdapter:
         runtime_config: dict[str, Any] | None = None,
         on_inbound: Callable[[InboundEvent], dict[str, Any]] | None = None,
         on_status: Callable[[str, LoginState], None] | None = None,
-        on_config: Callable[[str, dict[str, Any]], None] | None = None,
+        on_config: Callable[[ChannelAdapter, dict[str, Any]], bool] | None = None,
     ) -> None:
         self.account_id = account_id
         self.name = name
@@ -195,17 +195,19 @@ class ChannelAdapter:
         return None
 
     @classmethod
-    def release_account(cls, config: dict[str, Any]) -> None:
+    def release_account(cls, config: dict[str, Any], session_dir: Path | None = None) -> None:
         return None
 
     @classmethod
     def account_qr_login(cls, config: dict[str, Any]) -> bool:
         return False
 
-    def persist_config(self, updates: dict[str, Any]) -> None:
+    def persist_config(self, updates: dict[str, Any]) -> bool:
         if self._on_config is not None:
-            self._on_config(self.account_id, updates)
+            if not self._on_config(self, updates):
+                return False
         self.config.update(updates)
+        return True
 
     def state(self) -> LoginState:
         with self._state_lock:
@@ -856,12 +858,15 @@ class ChannelManager:
                 event["deleted"] = True
             self._publish(event)
 
-    def _on_adapter_config(self, account_id: str, updates: dict[str, Any]) -> None:
+    def _on_adapter_config(self, adapter: ChannelAdapter, updates: dict[str, Any]) -> bool:
+        account_id = adapter.account_id
         with self._lock:
-            if account_id in self._accounts:
-                self._accounts[account_id]["config"].update(updates)
-                self._save_accounts()
-                self._notify(account_id)
+            if self._adapters.get(account_id) is not adapter or account_id not in self._accounts:
+                return False
+            self._accounts[account_id]["config"].update(updates)
+            self._save_accounts()
+            self._notify(account_id)
+            return True
 
     def _on_adapter_status(self, account_id: str, state: LoginState) -> None:
         with self._lock:
@@ -1334,7 +1339,7 @@ class ChannelManager:
                         raise ChannelConflict("请恢复渠道驱动后再卸载微信实例")
                     spec.adapter_cls.remove_managed_instance(self._managed_dir(account_id))
                 if spec and spec.adapter_cls:
-                    spec.adapter_cls.release_account(self._merged_config(account_id))
+                    spec.adapter_cls.release_account(self._merged_config(account_id), self._session_dir(account_id))
             except (ChannelError, ChannelConflict, ChannelDeliveryError, OSError):
                 self._start_account_unlocked(account_id)
                 raise
