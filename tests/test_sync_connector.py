@@ -1077,3 +1077,71 @@ def test_verified_removal_proof_stops_channels_and_lan_guest_proxy_with_global_k
 
     asyncio.run(asyncio.wait_for(run(), 15))
 
+
+def test_desktop_local_token_peer_sse_with_remote_ticket_and_query_strip(tmp_path, monkeypatch):
+    """桌面端通过 /api/peers/<vps>/api/events 携带 local_token（即便含远端 ticket）必须放行，且 local_token 绝不透传到远端。"""
+    monkeypatch.setenv("PCA_LOCAL_TOKEN", "desk-local-secret-42")
+
+    async def run():
+        async with pair(tmp_path, monkeypatch) as (host, vps, loopback_http, prefix):
+            # 1) 没有 local_token 且携带非本机 ticket -> 必须继续返回 403
+            bad = await loopback_http.get(
+                prefix + "/api/events",
+                params={"ticket": "remote-vps-ticket", "target_device": vps.access.device_id},
+            )
+            assert bad.status_code == 403
+
+            # 2) 携带正确 local_token + 远端 ticket 打开 SSE -> 必须放行 (200) 并正常推送事件
+            path = prefix + "/api/events"
+            seen_queries: list[str] = []
+            orig_open = host.peer
+
+            async def spy_peer(dev):
+                link = await orig_open(dev)
+                if not getattr(link.mux, "_pca_spied", False):
+                    raw_open = link.mux.open
+
+                    async def _open(meta):
+                        seen_queries.append(meta.get("query", ""))
+                        return await raw_open(meta)
+
+                    link.mux.open = _open
+                    link.mux._pca_spied = True
+                return link
+
+            monkeypatch.setattr(host, "peer", spy_peer)
+
+            scope = dict(
+                type="http",
+                asgi={"version": "3.0", "spec_version": "2.3"},
+                scheme="http",
+                http_version="1.1",
+                method="GET",
+                path=path,
+                root_path="",
+                raw_path=path.encode(),
+                query_string=f"ticket=remote-vps-ticket&local_token=desk-local-secret-42&target_device={vps.access.device_id}".encode(),
+                headers=[],
+                client=("127.0.0.1", 55432),
+                server=("127.0.0.1", 8787),
+            )
+            incoming = asyncio.Queue()
+            incoming.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+            statuses: list[int] = []
+            chunks: list[bytes] = []
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    statuses.append(message["status"])
+                elif message["type"] == "http.response.body" and message.get("body"):
+                    chunks.append(message["body"])
+                    incoming.put_nowait({"type": "http.disconnect"})
+
+            await host.app(scope, incoming.get, send)
+            assert statuses == [200]
+            assert chunks == [b": connected\n\n"]
+            # local_token 必须已被剥离，不得泄漏给远端 VPS
+            assert seen_queries and "local_token" not in seen_queries[-1]
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+

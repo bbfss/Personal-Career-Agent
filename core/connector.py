@@ -696,7 +696,10 @@ class Connector:
                     ),
                 )
                 async with websockets.connect(
-                    ticket["room_url"] + "?" + urlencode({"ticket": ticket["ticket"]})
+                    ticket["room_url"] + "?" + urlencode({"ticket": ticket["ticket"]}),
+                    ping_interval=25,
+                    ping_timeout=30,
+                    open_timeout=15,
                 ) as ws:
                     self.room = ws
                     await self.sync()
@@ -1006,9 +1009,10 @@ async def proxy(request: Request, device: str, path: str):
             eff = ["read", "operate"] if guest_level == "operate" and peer_scope == "operate" else ["read"]
             return {"session_id": guest_sid, "scopes": eff}
     raw_query = request.scope["query_string"].decode()
-    if guest_sid and raw_query:
-        # 剥离宿主本地的 ticket / media 鉴权参数，避免透传给目标设备
-        raw_query = urlencode([(k, v) for k, v in parse_qsl(raw_query, keep_blank_values=True) if k not in {"ticket", "media"}])
+    if raw_query:
+        # 始终剥离本机 local_token 防止外泄给远端节点；临时局域网访客额外剥离宿主本地 ticket / media 参数
+        drop = {"local_token", "ticket", "media"} if guest_sid else {"local_token"}
+        raw_query = urlencode([(k, v) for k, v in parse_qsl(raw_query, keep_blank_values=True) if k not in drop])
     try:
         link = await c.peer(device)
         outbound = [(k.decode("ascii"), v.decode("latin1")) for k, v in headers(request.headers.items())]

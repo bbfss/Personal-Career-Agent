@@ -399,12 +399,19 @@ def direct_loopback(request: Request) -> bool:
         return False
 
 
+def _explicit_local_token_ok(request: Request) -> bool:
+    expected = os.environ.get("PCA_LOCAL_TOKEN", "")
+    if not expected:
+        return False
+    got = request.headers.get("x-pca-local") or request.query_params.get("local_token") or ""
+    return bool(got) and hmac.compare_digest(got, expected)
+
+
 def _local_token_ok(request: Request) -> bool:
     expected = os.environ.get("PCA_LOCAL_TOKEN", "")
     if not expected:
         return True
-    got = request.headers.get("x-pca-local") or request.query_params.get("local_token") or ""
-    return bool(got) and hmac.compare_digest(got, expected)
+    return _explicit_local_token_ok(request)
 
 
 def open_loopback(request: Request) -> bool:
@@ -464,10 +471,15 @@ def authorize(request: Request):
             raise HTTPException(421, "目标设备身份不匹配")
         if (
             direct_loopback(request)
-            and _local_token_ok(request)
             and "authorization" not in request.headers
-            and "ticket" not in request.query_params
-            and "media" not in request.query_params
+            and (
+                _explicit_local_token_ok(request)
+                or (
+                    _local_token_ok(request)
+                    and "ticket" not in request.query_params
+                    and "media" not in request.query_params
+                )
+            )
         ):
             request.state.session_id, request.state.level = None, "operate"
             return

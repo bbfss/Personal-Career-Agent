@@ -896,3 +896,51 @@ it("keeps lan_guest endpoints online via host presence across room events and di
     online: false, connections: 0, status: "offline",
   });
 });
+
+it("omits remote ticket on owner /api/peers SSE URL and wakes offline peer when directory flips back online", async () => {
+  const sseUrls: string[] = [];
+  let peerStreamHandlers: { onOpen(): void; onError(): void } | undefined;
+  let failProbe = false;
+  setPlatform({
+    ...original,
+    isDesktop: true,
+    defaultApiBase: "http://127.0.0.1:8787",
+    localToken: "desk-local-tok",
+    openEventStream(url, handlers) {
+      sseUrls.push(url);
+      if (url.includes("/api/peers/vps-1/api/events")) peerStreamHandlers = handlers;
+      queueMicrotask(() => handlers.onOpen());
+      return { close() {} };
+    },
+  });
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.includes("/api/peers/vps-1/api/env/info")) {
+      if (failProbe) throw new Error("transient network blip");
+      return Response.json({ device_id: "vps-1", name: "VPS", platform: "linux" });
+    }
+    if (url.endsWith("/api/env/info")) {
+      return Response.json({ device_id: "mac-1", name: "Mac mini", platform: "mac", capabilities: ["remote_only"] });
+    }
+    if (url.endsWith("/api/auth/session")) return Response.json({ scopes: ["read", "operate"] });
+    if (url.endsWith("/api/auth/ticket")) return Response.json({ ticket: "remote-vps-ticket" });
+    return Response.json([]);
+  }));
+
+  mergeDirectory([cloudDevice("vps-1")]);
+  startDevices();
+  await vi.waitFor(() => expect(getConn("vps-1")?.status.phase).toBe("online"));
+  const peerSse = sseUrls.find((u) => u.includes("/api/peers/vps-1/api/events"));
+  expect(peerSse).toBeTruthy();
+  expect(peerSse).toContain("local_token=desk-local-tok");
+  expect(peerSse).not.toContain("ticket=");
+
+  // Simulate peer going offline transiently then flipping back online via directory update
+  failProbe = true;
+  mergeDirectory([{ ...cloudDevice("vps-1"), online: false }]);
+  peerStreamHandlers!.onError();
+  await vi.waitFor(() => expect(getConn("vps-1")?.status.phase).toBe("offline"));
+
+  failProbe = false;
+  mergeDirectory([{ ...cloudDevice("vps-1"), online: true }]);
+  await vi.waitFor(() => expect(getConn("vps-1")?.status.phase).toBe("online"));
+});

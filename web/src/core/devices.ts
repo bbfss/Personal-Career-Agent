@@ -298,6 +298,12 @@ export function mergeDirectory(next: CloudDevice[], trustChanged = false) {
           metaUpdated = true;
         }
       }
+      if (running && current.online && !previous.online) {
+        const target = registry.get(id);
+        if (target && !target.isLocal && target.enabled && target.status.phase === "offline") {
+          target.wake();
+        }
+      }
       continue;
     }
     const conn = registry.get(id);
@@ -608,7 +614,7 @@ class Connection implements DeviceConn {
       const route = await this.selectRoute(gen);
       if (!route || gen !== this.generation) return;
       const params = new URLSearchParams();
-      if (route.ticket) params.set("ticket", route.ticket);
+      if (route.ticket && (!this.isProxyRoute || this.token)) params.set("ticket", route.ticket);
       if (!this.transport && isLocalHostTarget(this.base) && platform().localToken) {
         params.set("local_token", platform().localToken!);
       }
