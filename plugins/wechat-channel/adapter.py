@@ -274,24 +274,48 @@ if ! curl -fsSL --connect-timeout 10 -H "Authorization: Bearer $BRIDGE_TOKEN" \\
   echo ""
   echo "❌ 无法连接到服务端：$SERVER_URL"
   echo "   请确认："
-  echo "   1) 这台 Mac 已开启 Tailscale 或与服务端在同一网络"
-  echo "   2) 控制台里填写的服务端地址正确无误"
-  echo "   3) 若在控制台重置了密钥，请重新下载连接器"
+  echo "   1) 如果上方地址是 100.x 开头，请先在这台 Mac 打开并登录同一个 Tailscale 账号"
+  echo "   2) 如果是 192.168 / 10.x 局域网地址，请确认与服务端在同一个 Wi-Fi / 路由器下"
+  echo "   3) 若在控制台重置了密钥，请重新下载一键连接器"
   read -r -p "按回车键退出…" _
   exit 1
 fi
 mv "$SCRIPT_PATH.tmp" "$SCRIPT_PATH"
 chmod +x "$SCRIPT_PATH"
 
-PYTHON_BIN="$(command -v python3 || true)"
+find_python3() {{
+  local cand
+  for cand in \\
+    "/opt/homebrew/bin/python3" \\
+    "/usr/local/bin/python3" \\
+    "/Library/Frameworks/Python.framework/Versions/Current/bin/python3" \\
+    "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$cand" ] && [ -x "$cand" ] || continue
+    # 避免命中未安装命令行工具时的 /usr/bin/python3 系统占位符
+    if [ "$cand" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; then
+      continue
+    fi
+    if "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}}
+
+PYTHON_BIN="$(find_python3 || true)"
 if [ -z "$PYTHON_BIN" ]; then
   echo ""
-  echo "❌ 当前 Mac 未检测到 Python 3，请先安装 Python 3（或 Xcode 命令行工具）后重试。"
+  echo "⚠️  当前 Mac 首次运行需要安装系统基础运行组件（Python 3）："
+  echo "   1) 即将为您弹出苹果官方安装提示，请点「安装」等待完成"
+  echo "   2) 或者访问 https://www.python.org/downloads/macos/ 下载安装包双击安装"
+  echo "   3) 安装完成后，重新双击本「连接微信」文件即可自动连上"
+  xcode-select --install >/dev/null 2>&1 || true
   read -r -p "按回车键退出…" _
   exit 1
 fi
 
-echo "[2/4] 正在准备本机原生控制环境（首次约需 20–60 秒）…"
+echo "[2/4] 正在准备 Mac 原生微信控制组件（首次约需 20–60 秒，请勿关闭窗口）…"
 RUN_PY="$PYTHON_BIN"
 if [ ! -x "$VENV_DIR/bin/python" ]; then
   "$PYTHON_BIN" -m venv "$VENV_DIR" >/dev/null 2>&1 || true
@@ -299,7 +323,7 @@ fi
 if [ -x "$VENV_DIR/bin/python" ]; then
   RUN_PY="$VENV_DIR/bin/python"
   if ! "$RUN_PY" -c "import Quartz, Vision" >/dev/null 2>&1; then
-    echo "      首次安装 macOS 原生辅助组件（pyobjc）…"
+    echo "      首次下载安装 macOS 原生辅助组件（pyobjc），请耐心等待…"
     "$RUN_PY" -m pip install -q --disable-pip-version-check \\
       -i https://pypi.tuna.tsinghua.edu.cn/simple \\
       pyobjc-framework-Quartz pyobjc-framework-Vision >/dev/null 2>&1 \\
@@ -313,13 +337,16 @@ if ! "$RUN_PY" "$SCRIPT_PATH" --doctor >/dev/null 2>&1; then
   echo ""
   echo "⚠️  需要授予「辅助功能」权限，才能像真人一样帮您收发微信："
   echo "   1) 即将为您自动打开「系统设置 → 隐私与安全性 → 辅助功能」"
-  echo "   2) 请在列表中勾选「终端（Terminal）」后返回此窗口"
+  echo "   2) 请在列表中找到并勾选「终端」（英文名 Terminal）"
+  echo "   3) 若列表里找不到「终端」，请点左下角「+」，在「应用程序 → 实用工具」里添加「终端」"
   open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility" >/dev/null 2>&1 || true
   read -r -p "勾选完成后，请按回车键继续…" _
 fi
 
-echo "[4/4] 正在连接 ServiceAgent（请保持官方桌面微信已登录，勿关闭此窗口）…"
-echo "      停止连接请按 Ctrl + C"
+echo "[4/4] 正在连接 ServiceAgent…"
+echo "      · 请保持桌面版官方微信已登录"
+echo "      · 连上后可将此窗口最小化（切勿点左上角红叉关闭）"
+echo "      · 如需主动停止连接，按 Ctrl + C"
 echo ""
 "$RUN_PY" "$SCRIPT_PATH" --server "$SERVER_URL" --account "$ACCOUNT_ID" --token-file "$TOKEN_FILE" --save
 EXIT_CODE=$?
@@ -369,43 +396,75 @@ def _build_windows_launcher_bat(*, server_url: str, account_id: str, token: str,
         "if errorlevel 1 (",
         "  echo.",
         "  echo [错误] 无法连接到服务端：%SERVER_URL%",
-        "  echo 请确认：1. 已开启 Tailscale 或与服务端在同一局域网；2. 服务端地址正确；3. 密钥未被重置。",
+        "  echo 请确认：",
+        "  echo   1. 若地址为 100.x 开头，请先在这台电脑打开并登录同一个 Tailscale 账号",
+        "  echo   2. 若地址为 192.168 / 10.x，请确认与服务端在同一个 Wi-Fi / 局域网",
+        "  echo   3. 若在控制台重置了密钥，请重新下载一键连接器",
         "  pause",
         "  exit /b 1",
         ")",
         "",
         "echo [2/4] 正在检查 Python 3 运行环境...",
-        "set \"PY_CMD=\"",
-        "where py >nul 2>&1 && py -3 --version >nul 2>&1 && set \"PY_CMD=py -3\"",
-        "if not defined PY_CMD where python >nul 2>&1 && python --version >nul 2>&1 && set \"PY_CMD=python\"",
-        "if not defined PY_CMD (",
-        "  echo 未检测到 Python 3，正在尝试通过 winget 自动安装...",
-        "  where winget >nul 2>&1 && winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements",
-        "  where py >nul 2>&1 && set \"PY_CMD=py -3\"",
-        "  if not defined PY_CMD where python >nul 2>&1 && set \"PY_CMD=python\"",
+        "call :find_python",
+        "if not defined PY_EXE (",
+        "  echo       未检测到 Python 3，正在尝试自动安装（首次约需 1-2 分钟，请稍候）...",
+        "  where winget >nul 2>&1 && winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements",
+        "  call :find_python",
         ")",
-        "if not defined PY_CMD (",
-        "  echo [错误] 请先安装 Python 3（https://www.python.org/downloads/，安装时勾选 Add python.exe to PATH）后重新双击本文件。",
+        "if not defined PY_EXE (",
+        "  echo.",
+        "  echo [提示] 自动安装未成功，请按以下 2 步完成首次环境准备：",
+        "  echo   1. 打开 https://www.python.org/downloads/windows/ 下载并运行安装包",
+        "  echo   2. 安装界面最下方请勾选「Add python.exe to PATH」，装完后重新双击本文件即可",
         "  pause",
         "  exit /b 1",
         ")",
         "",
-        "echo [3/4] 正在准备 Windows 原生无障碍组件（首次约需 20-60 秒）...",
-        "if not exist \"%VENV_DIR%\\Scripts\\python.exe\" %PY_CMD% -m venv \"%VENV_DIR%\"",
-        "set \"RUN_PY=%VENV_DIR%\\Scripts\\python.exe\"",
-        "if not exist \"%RUN_PY%\" set \"RUN_PY=%PY_CMD%\"",
-        "\"%RUN_PY%\" -c \"import uiautomation\" >nul 2>&1",
+        "echo [3/4] 正在准备 Windows 原生无障碍组件（首次约需 20-60 秒，请勿关闭窗口）...",
+        r'if not exist "%VENV_DIR%\Scripts\python.exe" (',
+        "  if defined PY_ARGS (",
+        r'    "%PY_EXE%" %PY_ARGS% -m venv "%VENV_DIR%"',
+        "  ) else (",
+        r'    "%PY_EXE%" -m venv "%VENV_DIR%"',
+        "  )",
+        ")",
+        r'set "RUN_PY=%VENV_DIR%\Scripts\python.exe"',
+        r'set "RUN_ARGS="',
+        r'if not exist "%RUN_PY%" (',
+        r'  set "RUN_PY=%PY_EXE%"',
+        r'  set "RUN_ARGS=%PY_ARGS%"',
+        ")",
+        r'"%RUN_PY%" %RUN_ARGS% -c "import uiautomation" >nul 2>&1',
         "if errorlevel 1 (",
-        "  \"%RUN_PY%\" -m pip install -q --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple uiautomation pywin32 || \"%RUN_PY%\" -m pip install -q --disable-pip-version-check uiautomation pywin32",
+        "  echo       首次下载安装 uiautomation / pywin32，请耐心等待（窗口无刷屏属正常现象）...",
+        r'  "%RUN_PY%" %RUN_ARGS% -m pip install -q --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple uiautomation pywin32 || "%RUN_PY%" %RUN_ARGS% -m pip install -q --disable-pip-version-check uiautomation pywin32',
         ")",
         "",
-        "echo [4/4] 正在连接 ServiceAgent（请先打开并登录 Windows 官方微信，勿关闭此窗口）...",
-        "echo 停止连接请按 Ctrl + C",
+        "echo [4/4] 正在连接 ServiceAgent...",
+        "echo       - 请先打开并登录 Windows 官方微信客户端",
+        "echo       - 连上后可将此窗口最小化（切勿点右上角红叉关闭）",
+        "echo       - 如需主动停止连接，按 Ctrl + C",
         "echo.",
-        "\"%RUN_PY%\" \"%SCRIPT_PATH%\" --server \"%SERVER_URL%\" --account \"%ACCOUNT_ID%\" --token-file \"%TOKEN_FILE%\" --save",
+        r'"%RUN_PY%" %RUN_ARGS% "%SCRIPT_PATH%" --server "%SERVER_URL%" --account "%ACCOUNT_ID%" --token-file "%TOKEN_FILE%" --save',
         "echo.",
         "echo 连接器已停止。",
         "pause",
+        "exit /b 0",
+        "",
+        ":find_python",
+        r'set "PY_EXE="',
+        r'set "PY_ARGS="',
+        r'if exist "%SystemRoot%\py.exe" (',
+        r'  "%SystemRoot%\py.exe" -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3,9) else 1)" >nul 2>&1 && (set "PY_EXE=%SystemRoot%\py.exe" & set "PY_ARGS=-3" & exit /b 0)',
+        ")",
+        r'where py >nul 2>&1 && py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3,9) else 1)" >nul 2>&1 && (set "PY_EXE=py" & set "PY_ARGS=-3" & exit /b 0)',
+        r'for /d %%D in ("%LocalAppData%\Programs\Python\Python3*" "%ProgramFiles%\Python3*") do (',
+        r'  if exist "%%~D\python.exe" (',
+        r'    "%%~D\python.exe" -c "import sys; raise SystemExit(0 if sys.version_info >= (3,9) else 1)" >nul 2>&1 && (set "PY_EXE=%%~D\python.exe" & exit /b 0)',
+        "  )",
+        ")",
+        r'where python >nul 2>&1 && python -c "import sys; raise SystemExit(0 if sys.version_info >= (3,9) else 1)" >nul 2>&1 && (set "PY_EXE=python" & exit /b 0)',
+        "exit /b 1",
         "",
     ]
     return bat_filename, "\r\n".join(lines)
@@ -469,6 +528,9 @@ def _validate_bridge_config(config: dict[str, Any]) -> None:
     mode = str(config.get("connection_mode") or "mimicwx").strip().lower()
     if mode not in ("mimicwx", "home_bridge"):
         raise ChannelError(f"不支持的微信接入方式：{mode}")
+    reply_mode = str(config.get("default_reply_mode") or "").strip().lower()
+    if reply_mode and reply_mode not in ("bot", "draft", "human"):
+        raise ChannelError(f"不支持的新消息默认回复方式：{reply_mode}")
     if mode != "home_bridge":
         return
     min_d = _parse_strict_float(
@@ -1565,7 +1627,7 @@ class WeChatChannelAdapter(ChannelAdapter):
                 self._stop_event.clear()
             self._load_or_init_state(initial_cursor=0)
             bound_hint = self.bound_bridge_host or self.bound_bridge_id
-            label = f"等待本机桥接 · {bound_hint}" if bound_hint else "等待本机微信桥接连接"
+            label = f"等待电脑微信 · {bound_hint}" if bound_hint else "等待电脑微信连接"
             self.set_state("needs_auth", account_label=label, error=None)
             self._worker_thread = threading.Thread(
                 target=self._bridge_watchdog_loop,
@@ -2248,7 +2310,7 @@ class WeChatChannelAdapter(ChannelAdapter):
                 self._fail_bridge_inflight_unlocked("桥接令牌已重置")
                 self._bridge_queue.clear()
                 self._bridge_cond.notify_all()
-            self.set_state("needs_auth", account_label="等待本机微信桥接连接", error=None)
+            self.set_state("needs_auth", account_label="等待电脑微信连接", error=None)
             return self._bridge_login_challenge()
         # unbind_bridge：解除当前设备锁定，允许切换到另一台电脑运行微信
         self.persist_config({"bound_bridge_id": None, "bound_bridge_host": None})
@@ -2258,7 +2320,7 @@ class WeChatChannelAdapter(ChannelAdapter):
             self._fail_bridge_inflight_unlocked("已解除设备绑定")
             self._bridge_queue.clear()
             self._bridge_cond.notify_all()
-        self.set_state("needs_auth", account_label="等待新设备桥接连接", error=None)
+        self.set_state("needs_auth", account_label="等待新电脑连接", error=None)
         return self._bridge_login_challenge()
 
     def _bridge_watchdog_loop(self) -> None:
@@ -2269,13 +2331,13 @@ class WeChatChannelAdapter(ChannelAdapter):
                 if hb > 0 and (time.monotonic() - hb) > BRIDGE_HEARTBEAT_TIMEOUT_SEC:
                     dropped_host = str(self._bridge_active.get("host") or self._bridge_active.get("bridge_id") or "")
                     self._bridge_active.clear()
-                    self._fail_bridge_inflight_unlocked("本机微信桥接心跳超时已离线")
+                    self._fail_bridge_inflight_unlocked("电脑微信连接已超时离线")
                     self._bridge_cond.notify_all()
             if dropped_host and not self._stop_event.is_set():
                 self.set_state(
                     "disconnected",
-                    account_label=f"桥接离线 · {dropped_host}",
-                    error=f"本机微信桥接「{dropped_host}」心跳超时，请检查该电脑是否休眠或断网",
+                    account_label=f"电脑微信离线 · {dropped_host}",
+                    error=f"电脑「{dropped_host}」的微信连接已断开，请检查该电脑是否休眠、断网或关闭了连接器窗口",
                 )
 
     def _verify_bridge_token(self, headers: dict[str, str]) -> dict[str, Any] | None:
@@ -2343,7 +2405,7 @@ class WeChatChannelAdapter(ChannelAdapter):
             }
         cur_state = self.state()
         if wechat_status == "logged_in":
-            label = " · ".join(p for p in ("本机桥接", host, wechat_account) if p)
+            label = " · ".join(p for p in ("电脑微信", host, wechat_account) if p)
             if cur_state.status != "connected" or cur_state.account_label != label or cur_state.error:
                 self.set_state("connected", account_label=label, error=None)
         elif wechat_status == "waiting_login":
@@ -2542,6 +2604,28 @@ class WeChatChannelAdapter(ChannelAdapter):
             if self._stop_event.wait(delay):
                 raise ChannelDeliveryError("微信账号已停用，取消发送")
 
+    def send_bridge_test_message(self, *, chat_name: str = "文件传输助手", text: str = "") -> dict[str, Any]:
+        """由操作员主动发起的一键收发连通测试（默认发往「文件传输助手」，不打扰任何联系人）。"""
+        if not self.is_home_bridge:
+            raise ChannelConflict("当前微信账号未启用电脑微信连接模式")
+        if self._stopped or self._stop_event.is_set():
+            raise ChannelConflict("请先启用渠道账号")
+        target_chat = str(chat_name or "").strip()[:80] or "文件传输助手"
+        body = str(text or "").strip()[:300] or "✅ ServiceAgent 已成功连接你的电脑微信，收发测试正常！"
+        receipt = self._deliver_via_bridge(
+            chat_name=target_chat,
+            kind="send_text",
+            echo_text=body,
+            payload={"text": body},
+            skip_delay=True,
+        )
+        return {
+            "ok": True,
+            "chat_name": target_chat,
+            "text": body,
+            "bridge_host": str((receipt.meta or {}).get("bridge_host") or ""),
+        }
+
     def _deliver_via_bridge(
         self,
         *,
@@ -2549,14 +2633,16 @@ class WeChatChannelAdapter(ChannelAdapter):
         kind: str,
         echo_text: str,
         payload: dict[str, Any],
+        skip_delay: bool = False,
     ) -> DeliveryReceipt:
         with self._bridge_send_lock:
             with self._bridge_cond:
                 if not self._bridge_is_online_unlocked():
-                    raise ChannelDeliveryError("本机微信桥接未在线，请先在绑定电脑运行桥接程序")
+                    raise ChannelDeliveryError("电脑微信连接未在线，请先在绑定电脑运行一键连接器")
                 if str(self._bridge_active.get("wechat_status") or "") != "logged_in":
-                    raise ChannelDeliveryError("本机微信客户端尚未登录，请先在该电脑扫码登录")
-            self._acquire_bridge_pace_slot(chat_name, len(echo_text))
+                    raise ChannelDeliveryError("电脑版微信尚未登录，请先在该电脑扫码登录微信")
+            if not skip_delay:
+                self._acquire_bridge_pace_slot(chat_name, len(echo_text))
             echo_entry = self._record_outbound_echo(chat_name, echo_text)
             with self._bridge_cond:
                 if not self._bridge_is_online_unlocked():

@@ -736,7 +736,7 @@ def create_app() -> FastAPI:
             response = JSONResponse(dict(detail="更新服务暂不可用", code="REQUEST_FAILED", data={}), status_code=500)
         if (
             request.url.path.startswith(("/api/update", "/api/auth/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
-            or re.fullmatch(r"/api/channels/[^/]+/(?:login-(?:challenge|action)|bridge/(?:inbound|poll|result|script|launcher))", request.url.path)
+            or re.fullmatch(r"/api/channels/[^/]+/(?:login-(?:challenge|action)|bridge/(?:inbound|poll|result|script|launcher|test))", request.url.path)
             or response.status_code in {401, 403}
         ):
             response.headers["Cache-Control"] = "no-store"
@@ -794,7 +794,8 @@ def create_app() -> FastAPI:
                     "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
-                       cid: str | None = None, *, account_id: str = "", fields=None, enforce_required=True) -> str:
+                       cid: str | None = None, *, account_id: str = "", fields=None, enforce_required=True,
+                       initial_status: str | None = None) -> str:
         prefix = "r" if S.ws.preset == "rider" else "c"
         cid = cid or f"{prefix}{time.strftime('%Y%m%d%H%M%S')}{secrets.token_hex(2)}"
         schema = {f["name"]: f for f in effective_client_schema()}
@@ -825,7 +826,7 @@ def create_app() -> FastAPI:
         meta["id"] = cid
         if not S.ws.create_client(cid, meta, f"# {name}\n\n"):
             raise HTTPException(409, f"骑手已存在：{cid}")
-        S.store.ensure_conversation(cid, channel=channel, channel_account_id=account_id)
+        S.store.ensure_conversation(cid, channel=channel, channel_account_id=account_id, status=initial_status)
         S.store.publish({"type": "contact", "contact_id": cid})
         return cid
 
@@ -869,11 +870,15 @@ def create_app() -> FastAPI:
                 if cid is None:
                     display_name = (event.sender_name or "").strip() or event.external_user_id
                     clean_phone = Store.normalize_phone(event.phone) or (event.phone or "").strip() or None
+                    acct_cfg = acct.get("config") if isinstance(acct.get("config"), dict) else {}
+                    reply_mode = str(acct_cfg.get("default_reply_mode") or "").strip().lower()
+                    init_status = reply_mode if reply_mode in ("bot", "draft", "human") else None
                     cid = create_contact(
                         display_name,
                         phone=clean_phone,
                         channel=channel_type,
                         account_id=event.account_id, enforce_required=False,
+                        initial_status=init_status,
                     )
                 S.store.upsert_channel_identity(
                     event.account_id,
@@ -2670,6 +2675,25 @@ def create_app() -> FastAPI:
             account_id,
             platform_name,
             server_url=server_url,
+        )
+        return JSONResponse(content=result, status_code=200, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/channels/{account_id}/bridge/test")
+    async def channel_bridge_test(account_id: str, request: Request):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "请求体必须是 JSON 对象")
+        chat_name = str(payload.get("chat_name") or "").strip() or "文件传输助手"
+        text = str(payload.get("text") or "").strip()
+        result = await run_in_threadpool(
+            mutate_channel,
+            S.channels.send_bridge_test,
+            account_id,
+            chat_name=chat_name,
+            text=text,
         )
         return JSONResponse(content=result, status_code=200, headers={"Cache-Control": "no-store"})
 

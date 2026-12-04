@@ -417,7 +417,7 @@ def test_discovery_multi_account_status_probe_and_cold_start(client, mock_mimicw
     assert drv["home_bridge"]["supported"] is True
     assert {b["id"] for b in drv["home_bridge"]["bridges"]} == {"home_bridge", "mimicwx"}
     assert {f["name"] for f in drv["config_schema"]} == {
-        "connection_mode", "base_url", "api_token", "novnc_url", "allow_groups",
+        "connection_mode", "base_url", "api_token", "novnc_url", "allow_groups", "default_reply_mode",
         "history_overlap_sec", "poll_interval_sec", "bridge_token",
         "bound_bridge_id", "bound_bridge_host", "bridge_public_url",
         "min_reply_delay_sec", "max_reply_delay_sec", "min_same_chat_gap_sec",
@@ -2162,8 +2162,10 @@ def test_home_bridge_script_download_and_one_click_launchers(client, monkeypatch
     assert "/api/channels/$ACCOUNT_ID/bridge/script" in mac_script
     assert token in mac_script
     assert "Privacy_Accessibility" in mac_script
+    assert "xcode-select -p" in mac_script
+    assert "终端" in mac_script
 
-    # 4) Windows 一键连接器（.bat，UTF-8 CRLF，零 git 自动拉脚本）
+    # 4) Windows 一键连接器（.bat，UTF-8 CRLF，零 git 自动拉脚本 + winget 后即时探测新装 Python）
     win_resp = client.post("/api/channels/wx-launcher-1/bridge/launcher", json={"platform": "windows"})
     assert win_resp.status_code == 200, win_resp.text
     assert win_resp.headers["Cache-Control"] == "no-store"
@@ -2174,17 +2176,89 @@ def test_home_bridge_script_download_and_one_click_launchers(client, monkeypatch
     assert "chcp 65001" in win_data["content"]
     assert "http://100.66.156.60:8787" in win_data["content"]
     assert "uiautomation pywin32" in win_data["content"]
+    assert ":find_python" in win_data["content"]
+    assert r"%LocalAppData%\Programs\Python\Python3*" in win_data["content"]
     assert token in win_data["content"]
 
-    # 5) 只读会话禁止调用 /bridge/launcher（必须 operate 权限）
+    # 5) 只读会话禁止调用 /bridge/launcher 与 /bridge/test（必须 operate 权限）
     pairing = client.post("/api/auth/pairings", json={"scopes": ["read"]})
     exchanged = client.post("/api/auth/pair", json={"code": pairing.json()["code"], "client_label": "readonly"})
     ro_headers = {"Authorization": f"Bearer {exchanged.json()['token']}"}
     ro_resp = client.post("/api/channels/wx-launcher-1/bridge/launcher", json={"platform": "macos"}, headers=ro_headers)
     assert ro_resp.status_code == 403
     assert ro_resp.headers["Cache-Control"] == "no-store"
+    ro_test = client.post("/api/channels/wx-launcher-1/bridge/test", json={}, headers=ro_headers)
+    assert ro_test.status_code == 403
+    assert ro_test.headers["Cache-Control"] == "no-store"
 
     # 6) 停用账号后，合法 token 下载脚本返回 409，非法 token 返回 401
     assert client.post("/api/channels/wx-launcher-1/disable").status_code == 200
     assert client.get("/api/channels/wx-launcher-1/bridge/script", headers={"Authorization": f"Bearer {token}"}).status_code == 409
     assert client.get("/api/channels/wx-launcher-1/bridge/script", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_home_bridge_reply_mode_and_one_click_test_message(client):
+    """验证新消息默认回复方式（draft/human 防误回）与一键向文件传输助手发送测试消息。"""
+    bad = client.post("/api/channels", json={
+        "driver": "wechat-channel",
+        "id": "wx-mode-bad",
+        "name": "非法回复模式",
+        "config": {"connection_mode": "home_bridge", "default_reply_mode": "invalid"},
+    })
+    assert bad.status_code in (400, 422)
+
+    for aid, mode in (("wx-mode-draft", "draft"), ("wx-mode-human", "human")):
+        r = client.post("/api/channels", json={
+            "driver": "wechat-channel",
+            "id": aid,
+            "name": f"微信-{mode}",
+            "config": {
+                "connection_mode": "home_bridge",
+                "default_reply_mode": mode,
+                "min_reply_delay_sec": 15,
+                "max_reply_delay_sec": 20,
+            },
+        })
+        assert r.status_code == 200, r.text
+        tok = client.post(f"/api/channels/{aid}/login-challenge").json()["bridge"]["token"]
+        headers = {"Authorization": f"Bearer {tok}"}
+        hb = {"bridge_id": f"mac-{mode}", "host": f"Mac-{mode}", "wechat_status": "logged_in", "wechat_account": "张店长"}
+        inb = client.post(
+            f"/api/channels/{aid}/bridge/inbound",
+            headers=headers,
+            json={**hb, "messages": [{"chat_name": f"熟人-{mode}", "sender_name": f"熟人-{mode}", "text": "晚上回家吃饭吗？", "msg_id": f"m-{mode}-1"}]},
+        )
+        assert inb.status_code == 200 and inb.json()["accepted"] == 1
+        convs = client.get("/api/conversations").json()
+        conv = next((c for c in convs if c["name"] == f"熟人-{mode}"), None)
+        assert conv is not None
+        assert conv["status"] == mode
+
+    # 一键发测试消息：跳过拟人等待立即下发到「文件传输助手」并返回确认结果
+    tok_d = client.post("/api/channels/wx-mode-draft/login-challenge").json()["bridge"]["token"]
+    headers_d = {"Authorization": f"Bearer {tok_d}"}
+    hb_d = {"bridge_id": "mac-draft", "host": "Mac-draft", "wechat_status": "logged_in", "wechat_account": "张店长"}
+    result_box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _call_test() -> None:
+        resp = client.post("/api/channels/wx-mode-draft/bridge/test", json={})
+        result_box["status"] = resp.status_code
+        result_box["body"] = resp.json()
+        done.set()
+
+    th = threading.Thread(target=_call_test, daemon=True)
+    th.start()
+    polled = client.post("/api/channels/wx-mode-draft/bridge/poll", headers=headers_d, json={**hb_d, "timeout_sec": 3.0}).json()
+    assert len(polled["commands"]) == 1
+    cmd = polled["commands"][0]
+    assert cmd["kind"] == "send_text"
+    assert cmd["chat_name"] == "文件传输助手"
+    assert "ServiceAgent" in cmd["text"]
+    ack = client.post("/api/channels/wx-mode-draft/bridge/result", headers=headers_d, json={**hb_d, "cmd_id": cmd["cmd_id"], "ok": True})
+    assert ack.status_code == 200
+    assert done.wait(timeout=3.0)
+    assert result_box["status"] == 200
+    assert result_box["body"]["ok"] is True
+    assert result_box["body"]["chat_name"] == "文件传输助手"
+    assert result_box["body"]["bridge_host"] == "Mac-draft"

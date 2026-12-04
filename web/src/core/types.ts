@@ -788,6 +788,13 @@ export interface WeChatBridgeLauncher {
   server_url: string;
 }
 
+export interface WeChatBridgeTestResult {
+  ok: boolean;
+  chat_name: string;
+  text: string;
+  bridge_host?: string;
+}
+
 export interface ChannelLoginChallenge {
   stage?: ChannelLoginStage;
   qr_payload?: string;

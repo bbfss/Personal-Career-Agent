@@ -22,7 +22,7 @@ const disconnected = account("wx-c", "测试账号", "disconnected");
 const created = account("wx-new", "新账号", "qr_pending");
 const client = {
   createChannel: vi.fn(), patchChannel: vi.fn(), enableChannel: vi.fn(), disableChannel: vi.fn(), deleteChannel: vi.fn(),
-  channelLoginChallenge: vi.fn(), channelLoginAction: vi.fn(), wechatBridgeLauncher: vi.fn(), loginChannel: vi.fn(), base: () => "", absUrl: (url: string) => url,
+  channelLoginChallenge: vi.fn(), channelLoginAction: vi.fn(), wechatBridgeLauncher: vi.fn(), wechatBridgeTest: vi.fn(), patchAgent: vi.fn(), loginChannel: vi.fn(), base: () => "", absUrl: (url: string) => url,
 };
 const conn = {
   key: "peer", name: "VPS", enabled: true, canOperate: true, platform: "linux", scopes: ["operate"],
@@ -787,11 +787,11 @@ describe("wechat home_bridge", () => {
       name: "Mac mini 主微信",
       enabled: true,
       id: undefined,
-      config: { connection_mode: "home_bridge" },
+      config: { connection_mode: "home_bridge", default_reply_mode: "draft" },
     });
   });
 
-  it("renders home_bridge detail status card, downloads one-click launchers, never leaks localhost, and supports device unbind & token rotation", async () => {
+  it("renders home_bridge detail status card, connected next-steps modal, one-click launcher/test-send, never leaks localhost, and supports device unbind & token rotation", async () => {
     const acc = bridgeAccount({ status: "connected" });
     accounts = [...accounts, acc];
     client.channelLoginChallenge.mockResolvedValue(makeChallenge({
@@ -812,6 +812,12 @@ describe("wechat home_bridge", () => {
       content: btoa("fakezip"),
       server_url: "http://100.66.156.60:8787",
     });
+    client.wechatBridgeTest.mockResolvedValue({
+      ok: true,
+      chat_name: "文件传输助手",
+      text: "✅ ServiceAgent 已成功连接你的电脑微信，收发测试正常！",
+      bridge_host: "Mac-mini",
+    });
     const origCreateObjectURL = URL.createObjectURL;
     const origRevokeObjectURL = URL.revokeObjectURL;
     URL.createObjectURL = vi.fn(() => "blob:mock-launcher");
@@ -820,11 +826,14 @@ describe("wechat home_bridge", () => {
     try {
       await render(acc.id);
       expect(main.textContent).toContain("本机微信连接（防风控模式）");
+      expect(main.textContent).toContain("AI 接待与防误回设置");
       expect(main.textContent).toContain("防风控发送节奏");
       expect(main.textContent).toContain("Mac-mini");
       expect(main.textContent).toContain("微信已登录（黄十七）");
       expect(main.textContent).toContain("近 1 分 2/8");
       expect(main.textContent).toContain("近 1 时 15/60");
+      // Raw internal backend jargon must not clutter status card
+      expect(main.textContent).not.toContain("macos-ax");
       // MimicWX-only fields and raw bridge_token must stay hidden
       expect(main.querySelector('[name="base_url"]')).toBeNull();
       expect(main.querySelector('[name="api_token"]')).toBeNull();
@@ -832,14 +841,23 @@ describe("wechat home_bridge", () => {
       // connection_mode remains accessible so user can control which bridge to use
       expect(main.querySelector('[name="connection_mode"]')).not.toBeNull();
 
-      // Open beginner-friendly 3-step connect modal even while connected
+      // Open connected modal: shows next-steps checklist & test-send button cleanly
       const cfgBtn = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
       await click(cfgBtn);
       const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+      expect(dlg.textContent).toContain("开始使用前确认 3 件事");
+      expect(dlg.textContent).toContain("去会话页查看");
+      expect(dlg.textContent).toContain("网络前提：这是 Tailscale 专网地址");
       expect(dlg.textContent).toContain("下载 Mac 一键连接器（.zip）");
       expect(dlg.textContent).toContain("下载 Windows 一键连接器（.bat）");
       expect(dlg.textContent).toContain("http://100.66.156.60:8787");
       expect(dlg.textContent).not.toContain("http://localhost");
+
+      // One-click test send to 文件传输助手
+      const testBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("文件传输助手"))!;
+      await click(testBtn);
+      expect(client.wechatBridgeTest).toHaveBeenCalledWith("wx-home-1");
+      expect(dlg.textContent).toContain("已向「文件传输助手」发送测试消息");
 
       // Download Mac one-click launcher
       const macBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("下载 Mac 一键连接器"))!;
@@ -851,19 +869,18 @@ describe("wechat home_bridge", () => {
       expect(URL.createObjectURL).toHaveBeenCalled();
 
       // Advanced CLI command stays tucked inside <details> and switches OS cleanly
-      const cmdPre = dlg.querySelector<HTMLElement>('[aria-label="桥接启动命令"]')!;
-      expect(cmdPre.textContent).toContain("PCA_BRIDGE_TOKEN='tok_secret_123456'");
-      expect(cmdPre.textContent).toContain("http://100.66.156.60:8787");
+      expect(dlg.querySelector<HTMLElement>('[aria-label="桥接启动命令"]')!.textContent).toContain("PCA_BRIDGE_TOKEN='tok_secret_123456'");
+      expect(dlg.querySelector<HTMLElement>('[aria-label="桥接启动命令"]')!.textContent).toContain("http://100.66.156.60:8787");
 
       const winTab = [...dlg.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === "Windows PowerShell")!;
       await click(winTab);
-      expect(cmdPre.textContent).toContain("$env:PCA_BRIDGE_TOKEN='tok_secret_123456'");
+      expect(dlg.querySelector<HTMLElement>('[aria-label="桥接启动命令"]')!.textContent).toContain("$env:PCA_BRIDGE_TOKEN='tok_secret_123456'");
 
-      // Rotate token inside modal updates command and reloads account
+      // Rotate token inside modal switches back to waiting_bridge and updates command
       const rotateBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "重置连接密钥")!;
       await click(rotateBtn);
       expect(client.channelLoginAction).toHaveBeenCalledWith("wx-home-1", "rotate_token");
-      expect(cmdPre.textContent).toContain("tok_rotated_999");
+      expect(dlg.querySelector<HTMLElement>('[aria-label="桥接启动命令"]')!.textContent).toContain("tok_rotated_999");
       expect(reload).toHaveBeenCalled();
 
       // Close modal and trigger unbind directly from detail status card
@@ -894,7 +911,7 @@ describe("wechat home_bridge", () => {
     const cfgBtn = [...main.querySelectorAll<HTMLButtonElement>("header button")].find((b) => b.textContent?.includes("连接电脑"))!;
     await click(cfgBtn);
     const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(dlg.textContent).toContain("尚未识别到家庭电脑可直连的地址");
+    expect(dlg.textContent).toContain("尚未识别到电脑可直连的地址");
     const macBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("下载 Mac 一键连接器"))!;
     expect(macBtn.disabled).toBe(true);
 
