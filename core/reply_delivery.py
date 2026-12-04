@@ -319,6 +319,7 @@ def deliver_bubbles_with_receipt(
     if callable(send_one):
         sent: list[dict[str, Any]] = []
         interrupted = False
+        error: str | None = None
         for i, item in enumerate(items):
             bubble = item["text"]
             pause = str(item.get("pause") or ("none" if i == 0 else "brief")).lower()
@@ -333,16 +334,32 @@ def deliver_bubbles_with_receipt(
                 )
                 if wait_sec > 0:
                     time.sleep(wait_sec)
-            msg = send_one(contact_id, bubble, role=role) if role is not None else send_one(contact_id, bubble)
+            try:
+                msg = send_one(contact_id, bubble, role=role) if role is not None else send_one(contact_id, bubble)
+            except Exception as exc:
+                interrupted = True
+                error = str(exc) or type(exc).__name__
+                break
             if not msg:
                 interrupted = True
                 break
             sent.append(msg)
-        return {"sent": sent, "total": len(items), "interrupted": interrupted}
+        out: dict[str, Any] = {"sent": sent, "total": len(items), "interrupted": interrupted}
+        if error is not None:
+            out["error"] = error
+        return out
 
     # 兼容仅实现 send_text 的单测/旧版 mock 渠道
     joined = join_bubble_messages(items)
-    res = channel.send_text(contact_id, joined, role=role) if role is not None else channel.send_text(contact_id, joined)
+    try:
+        res = channel.send_text(contact_id, joined, role=role) if role is not None else channel.send_text(contact_id, joined)
+    except Exception as exc:
+        return {
+            "sent": [],
+            "total": len(items),
+            "interrupted": True,
+            "error": str(exc) or type(exc).__name__,
+        }
     if isinstance(res, list):
         return {"sent": res, "total": len(items), "interrupted": len(res) < len(items)}
     if isinstance(res, dict):

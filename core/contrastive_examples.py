@@ -25,12 +25,20 @@ _ACK_ONLY_RE = re.compile(
 _MEDIA_ONLY_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+$")
 _PUNCT_WS_RE = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘’()（）\[\]【】<>《》\-—_]+")
 
+_AMT_NUM = r"\d+(?:,\d{3})*(?:\.\d+)?"
+_AMT_RANGE = rf"{_AMT_NUM}(?:\s*[-–~至到]\s*{_AMT_NUM})?"
+_CURRENCY_PREFIX = r"(?:(?:HK|US|CN|NT|RMB)?\s*[$￥¥])"
+
 # 双侧一致有类型槽位脱敏模式：同一对的 comparison 与 staff 对称替换，保留句式口吻、切断旧值串用
 _SLOT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("手机号", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")),
     ("日期", re.compile(r"(?:\d{4}[-/年])?\d{1,2}月\d{1,2}[日号]")),
     ("时间", re.compile(r"(?:上午|下午|中午|晚上|明早|今天|明天|后天)?\d{1,2}[:：点]\d{0,2}(?:\s*[-–~至到]\s*\d{1,2}[:：点]?\d{0,2})?(?:左右|前后)?")),
-    ("金额", re.compile(r"\d+(?:\.\d+)?(?:\s*[-–~至到]\s*\d+(?:\.\d+)?)?\s*(?:(?:元|块钱?)?\s*(?:左右)?\s*/\s*[月天单周]|块钱|块|元|一单)(?:左右)?")),
+    ("金额", re.compile(
+        rf"{_CURRENCY_PREFIX}\s*{_AMT_NUM}(?:\s*[-–~至到]\s*(?:{_CURRENCY_PREFIX}\s*)?{_AMT_NUM})?"
+        rf"(?:\s*(?:左右)?\s*/\s*[月天单周]|左右)?"
+        rf"|{_AMT_RANGE}\s*(?:(?:元|块钱?)?\s*(?:左右)?\s*/\s*[月天单周]|块钱|块|元|一单)(?:左右)?"
+    )),
     ("单量", re.compile(r"\d+(?:\s*[-–~至到]\s*\d+)?\s*(?:单|单左右|单/天)")),
 )
 

@@ -353,6 +353,18 @@ def _preview(result: dict) -> str:
 _SENDERS = {"send_message", "send_file", "send_map_location"}
 
 
+def _has_delivered_notice(delivery_state: dict[str, Any] | None) -> bool:
+    if not delivery_state:
+        return False
+    return bool(
+        delivery_state.get("delivered_messages")
+        or delivery_state.get("final_delivered")
+        or delivery_state.get("had_continuing_send")
+        or delivery_state.get("other_sender_sent")
+        or delivery_state.get("delivery_uncertain")
+    )
+
+
 def _tool_is_write(ctx: ToolContext, name: str) -> bool:
     if name == READ_SKILL_TOOL.name:
         return False
@@ -402,16 +414,25 @@ def _exec_tool_calls(
 ) -> list[dict]:
     msgs = []
     for c in calls:
-        if not ctx.turn_current():
-            break
         fn = c.get("function") or {}
         name = ctx.registry().resolve(fn.get("name", ""))
+        if not ctx.turn_current():
+            if not (
+                name == "handoff_human"
+                and not stage_writes
+                and deferred_handoffs is not None
+                and _has_delivered_notice(delivery_state)
+                and ctx.control_current()
+            ):
+                break
         call_id = str(c.get("id") or "").strip() or name
         private = ctx.plugins is not None and ctx.plugins.external_tool(name)
         raw = fn.get("arguments") or "{}"
         args: dict[str, Any] = {}
+        key = None
         staged = False
         feedback_leak = False
+        send_attempted = False
         try:
             args = json.loads(raw) if isinstance(raw, str) else dict(raw)
             if not isinstance(args, dict):
@@ -425,15 +446,13 @@ def _exec_tool_calls(
                     bubble_items = rider_message_bubbles(args.get("messages"), text=args.get("text"))
                 except ValueError as e:
                     bubble_parse_err = str(e)
-            key = None
             if name == "send_message" and bubble_items is not None:
                 key = (
                     name,
                     json.dumps(
                         {
-                            "messages": bubble_items,
-                            "continuing": continuing,
-                            "contact_id": args.get("contact_id") if stage_writes else args.get("contact_id") or contact_id,
+                            "texts": [item["text"] for item in bubble_items],
+                            "contact_id": str(args.get("contact_id") or "").strip() or contact_id,
                         },
                         ensure_ascii=False,
                         sort_keys=True,
@@ -444,6 +463,10 @@ def _exec_tool_calls(
             if FEEDBACK_TAG_RE.search(args_blob) or (isinstance(raw, str) and FEEDBACK_TAG_RE.search(raw)):
                 feedback_leak = True
                 result = {"ok": False, "error": "工具参数包含内部评审标签，禁止执行或暂存"}
+            elif delivery_state is not None and delivery_state.get("delivery_interrupted") and name in _SENDERS:
+                result = {"ok": False, "error": "本轮发送已中断或状态未知，严禁继续或重试发送"}
+            elif name == "send_message" and delivery_state is not None and delivery_state.get("final_delivered"):
+                result = {"ok": False, "error": "本轮最终回复已发出，不要重复调用 send_message"}
             elif name == "send_message" and bubble_parse_err:
                 result = {"ok": False, "error": f"消息未发送：{bubble_parse_err}。请修改后重新调用 send_message"}
             elif name == "send_message" and bubble_items is not None and (
@@ -496,27 +519,47 @@ def _exec_tool_calls(
                             delivery_state["other_sender_sent"] = True
                         result = {"ok": True, "result": {"done": True, "tool": name}}
             else:
+                send_attempted = name in _SENDERS
                 result = call_tool(ctx, name, args)
                 if key and result.get("ok"):
                     sent.add(key)
                 if result.get("ok") and name == "send_message":
                     res_obj = result.get("result")
                     delivered_batch = res_obj.pop("_delivered_messages", None) if isinstance(res_obj, dict) else None
+                    send_err = res_obj.get("error") if isinstance(res_obj, dict) else None
                     if delivery_state is not None:
                         if isinstance(delivered_batch, list) and delivered_batch:
                             delivery_state["delivered_messages"].extend(delivered_batch)
-                        if not res_obj.get("sent"):
+                        if send_err:
+                            delivery_state["delivery_interrupted"] = True
+                            delivery_state["delivery_uncertain"] = True
+                        elif not (isinstance(res_obj, dict) and res_obj.get("sent")):
                             delivery_state["delivery_interrupted"] = True
                         elif continuing:
                             delivery_state["had_continuing_send"] = True
                         else:
                             delivery_state["final_delivered"] = True
+                    if send_err:
+                        delivered_n = res_obj.get("delivered", 0) if isinstance(res_obj, dict) else 0
+                        total_n = res_obj.get("bubbles", 0) if isinstance(res_obj, dict) else 0
+                        result = {
+                            "ok": False,
+                            "error": f"外部发送中断（已发出 {delivered_n}/{total_n} 条，严禁重试发送相同内容）：{send_err}",
+                        }
                 elif result.get("ok") and name in _SENDERS and key is not None and delivery_state is not None:
                     delivery_state["other_sender_sent"] = True
         except ValueError as e:  # 含 JSONDecodeError
             args, result = {"_raw": raw}, {"ok": False, "error": f"参数不合法：{e}"}
         except Exception:  # 工具内部的意外错误也不让循环崩
-            result = {"ok": False, "error": "工具执行失败，请重试或联系人工"}
+            if send_attempted:
+                if key:
+                    sent.add(key)
+                if delivery_state is not None:
+                    delivery_state["delivery_interrupted"] = True
+                    delivery_state["delivery_uncertain"] = True
+                result = {"ok": False, "error": "外部发送异常或状态未知，严禁重试发送相同内容"}
+            else:
+                result = {"ok": False, "error": "工具执行失败，请重试或联系人工"}
         preview = (("已暂存待确认" if staged else "执行成功") if result.get("ok") else "执行失败") if private else _preview(result)
         if tool_trace is not None:
             trace_item: dict[str, Any] = {
@@ -634,29 +677,50 @@ def _loop(
     max_bubbles: int | None = None,
     delivered_messages_out: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    if ctx.control_version is None and ctx.store is not None and hasattr(ctx.store, "control_version"):
+        ctx = replace(ctx, control_version=ctx.store.control_version(contact_id))
     deferred_handoffs: list[dict] = []
+    delivery_state: dict[str, Any] = {
+        "final_delivered": False,
+        "had_continuing_send": False,
+        "other_sender_sent": False,
+        "delivery_interrupted": False,
+        "delivery_uncertain": False,
+        "delivered_messages": [],
+    }
     raised = False
     try:
         text, n_calls, trace, pending, trajectory = _run_tool_rounds(
             ctx, contact_id, messages, tools, log, target, stage_writes=stage_writes,
             max_bubbles=max_bubbles, delivered_messages_out=delivered_messages_out,
-            deferred_handoffs=deferred_handoffs,
+            deferred_handoffs=deferred_handoffs, delivery_state=delivery_state,
         )
         # 兼容纯文本回退：转人工会使当前轮次失效，须先完成渠道投递。
         if deferred_handoffs and text and ctx.turn_current():
             delivered = deliver_text(ctx.channel_for(contact_id), contact_id, text)
-            if delivered_messages_out is not None:
-                delivered_messages_out.extend(delivered or [])
+            if delivered:
+                delivery_state["delivered_messages"].extend(delivered)
+            delivery_state["final_delivered"] = True
             text = ""
         return text, n_calls, trace, pending, trajectory
     except BaseException:
         raised = True
         raise
     finally:
-        if deferred_handoffs and ctx.turn_current():
-            result = call_tool(ctx, "handoff_human", deferred_handoffs[0])
-            if not result["ok"] and ctx.turn_current() and not raised:
-                raise llm.LLMError(f"转人工失败：{result['error']}")
+        if delivered_messages_out is not None:
+            delivered_messages_out[:] = delivery_state["delivered_messages"]
+        if deferred_handoffs:
+            notice_sent = _has_delivered_notice(delivery_state)
+            if notice_sent:
+                if ctx.control_current():
+                    handoff_ctx = replace(ctx, turn_version=None)
+                    result = call_tool(handoff_ctx, "handoff_human", deferred_handoffs[0])
+                    if not result["ok"] and handoff_ctx.control_current() and not raised:
+                        raise llm.LLMError(f"转人工失败：{result['error']}")
+            elif ctx.turn_current():
+                result = call_tool(ctx, "handoff_human", deferred_handoffs[0])
+                if not result["ok"] and ctx.turn_current() and not raised:
+                    raise llm.LLMError(f"转人工失败：{result['error']}")
 
 
 def _run_tool_rounds(
@@ -668,6 +732,7 @@ def _run_tool_rounds(
     target: llm.Target | None = None,
     *,
     deferred_handoffs: list[dict],
+    delivery_state: dict[str, Any],
     stage_writes: bool = False,
     max_bubbles: int | None = None,
     delivered_messages_out: list[dict[str, Any]] | None = None,
@@ -682,12 +747,6 @@ def _run_tool_rounds(
     pending_actions: list[dict[str, Any]] = []
     staged_messages: list[str] = []
     trajectory: list[dict[str, Any]] = []
-    delivery_state: dict[str, Any] = {
-        "final_delivered": False,
-        "had_continuing_send": False,
-        "other_sender_sent": False,
-        "delivered_messages": [],
-    }
     retried_empty = False
     retried_text = False
     msgs = list(messages)
@@ -701,11 +760,11 @@ def _run_tool_rounds(
 
     for _ in range(MAX_TOOL_ROUNDS + 3):
         if not ctx.turn_current():
-            return "", n_calls, tool_trace, pending_actions, trajectory
+            return _finish("")
         offer_tools = tools if (tools and tool_rounds < MAX_TOOL_ROUNDS and (require_send or not retried_empty)) else None
         msg = llm.chat(msgs, tools=offer_tools, target=target)
         if not ctx.turn_current():
-            return "", n_calls, tool_trace, pending_actions, trajectory
+            return _finish("")
         raw_calls = msg.get("tool_calls")
         if raw_calls is not None:
             if not isinstance(raw_calls, list):
@@ -989,7 +1048,13 @@ def run_turn(ctx: ToolContext, contact_id: str, force: bool = False, *, mode: st
 
 
 def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | None = None) -> dict:
-    ctx = replace(ctx, contact_id=contact_id, actor="agent", turn_version=ctx.store.turn_version(contact_id))
+    ctx = replace(
+        ctx,
+        contact_id=contact_id,
+        actor="agent",
+        turn_version=ctx.store.turn_version(contact_id),
+        control_version=ctx.store.control_version(contact_id),
+    )
     conv = ctx.store.ensure_conversation(contact_id)
     if conv.get("source") == "import":
         return {"ok": True, "skipped": "import"}

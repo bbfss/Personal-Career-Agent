@@ -127,6 +127,7 @@ def send_message(
     channel = ctx.channel_for(cid)
     receipt = deliver_bubbles_with_receipt(channel, cid, items)
     total = int(receipt["total"])
+    err = receipt.get("error")
     if callable(getattr(channel, "send_one_text", None)):
         delivered = len(receipt["sent"])
         interrupted = bool(receipt["interrupted"]) or (delivered < total) or not ctx.turn_current()
@@ -138,7 +139,7 @@ def send_message(
         else:
             delivered = 0
         interrupted = bool(receipt["interrupted"]) or not ctx.turn_current()
-    return {
+    out = {
         "sent": not interrupted and delivered > 0,
         "delivered": delivered,
         "bubbles": total,
@@ -148,3 +149,6 @@ def send_message(
         "channel": getattr(channel, "name", None),
         "_delivered_messages": receipt["sent"],
     }
+    if err:
+        out["error"] = err
+    return out

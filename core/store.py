@@ -1204,9 +1204,12 @@ class Store:
 
     # ---- 转人工 ----
     def create_handoff(self, contact_id: str, reason: str, urgency: str = "normal", *,
-                       turn_version: int | None = None) -> dict:
+                       turn_version: int | None = None,
+                       control_version: int | None = None) -> dict:
         with self._lock:
             if turn_version is not None and self.turn_version(contact_id) != turn_version:
+                return {}
+            if control_version is not None and self.control_version(contact_id) != control_version:
                 return {}
             self.ensure_conversation(contact_id)
             cur = self._db.execute(
