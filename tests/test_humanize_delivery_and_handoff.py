@@ -1,0 +1,240 @@
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from core import agent_loop, llm
+from core.channels_adapter import WebChannel
+from core.prompt import render_agent_instruction
+from core.prompt.system_prompt.general_agent_instruction import GENERAL_EXTERNAL, TALK_EXTERNAL_CONTRASTIVE_PROMPT
+from core.prompt.system_prompt.wiki_search_policy import GENERAL_WIKI_POLICY, WIKI_SEARCH_POLICY_PROMPT
+from core.store import Store
+from core.tools import ToolContext, general_tool, load_tools
+from core.workspace import Workspace, extract_wiki_sources
+from plugins.knowledge.search_wiki import read_wiki, search_wiki
+
+
+@pytest.fixture
+def ctx(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "examples/workspace", root)
+    ws = Workspace(root)
+    store = Store(":memory:")
+    channel = WebChannel(store, ws, config={"bubble_delay": 0})
+    cid = "demo-r001"
+    store.add_message(cid, "customer", "帮我找人工")
+    monkeypatch.setattr(agent_loop, "retrieve_golden_examples", lambda *a, **kw: "")
+    return ToolContext(ws, store, {"web": channel}, contact_id=cid)
+
+
+def call(name, **args):
+    return {"function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+def batch(*calls):
+    return {"role": "assistant", "content": "", "tool_calls": list(calls)}
+
+
+NOTICE = "我让同事跟进下"
+REASON = "请同事核实订单，联系站点确认退款进度"
+SEND = call("send_message", messages=[{"text": NOTICE, "pause": "none"}], continuing=False)
+HANDOFF = call("handoff_human", reason=REASON, urgency="high")
+
+
+def script(monkeypatch, *steps):
+    responses = iter(steps)
+    seen = []
+
+    def chat(messages, **kwargs):
+        seen.append(list(messages))
+        response = next(responses)
+        return response() if callable(response) else response
+
+    monkeypatch.setattr(llm, "chat", chat)
+    return seen
+
+
+def test_general_delivery_contract():
+    tools = load_tools()
+    send = general_tool(tools["send_message"]).description
+    handoff = general_tool(tools["handoff_human"]).description
+    for rule in ("messages", "continuing=true", "continuing=false", "none", "brief", "natural",
+                 "Markdown", "直接输出的纯文本客户看不到"):
+        assert rule in send and rule in GENERAL_EXTERNAL
+    assert "普通答复直接输出即可" not in send
+    assert "转人工前先用 send_message" in handoff and "常规咨询" in handoff
+
+
+def test_general_prompt_routes_by_evidence_and_keeps_wiki_voice_separate():
+    prompt = render_agent_instruction("external", "小周", workspace={"preset": "general"})
+    for policy in (GENERAL_EXTERNAL, GENERAL_WIKI_POLICY):
+        assert policy in prompt
+        for rule in ("适用", "常规咨询", "我帮你问下", "明确要求人工", "投诉或纠纷", "越权或破例",
+                     "确需人工协调", "真实回执"):
+            assert rule in policy
+    for policy in (GENERAL_WIKI_POLICY, TALK_EXTERNAL_CONTRASTIVE_PROMPT, WIKI_SEARCH_POLICY_PROMPT):
+        for rule in ("FAQ", "<!-- fact:", "适用范围", "公文句式", "法务免责套话", "大白话", "staff"):
+            assert rule in policy
+
+
+@pytest.mark.parametrize("steps", [
+    (batch(HANDOFF), batch(SEND)),
+    (batch(HANDOFF, SEND),),
+    (batch(SEND, HANDOFF),),
+    (batch(HANDOFF, HANDOFF, SEND),),
+    (batch(SEND, HANDOFF, call("send_message", contact_id="demo-r001",
+                               messages=[{"text": NOTICE, "pause": "none"}])),),
+])
+def test_live_handoff_after_delivery(ctx, monkeypatch, steps):
+    seen = script(monkeypatch, *steps)
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert result["ok"] and [m["text"] for m in result["messages"]] == [NOTICE]
+    if len(steps) == 2:
+        feedback = json.loads(seen[1][-1]["content"])["result"]
+        assert feedback["deferred"] and "continuing=false" in feedback["message"]
+    assert ctx.store.conversation(ctx.contact_id)["status"] == "human"
+    assert [h["reason"] for h in ctx.store.handoffs()] == [REASON]
+    events = [m["text"] for m in ctx.store.messages(ctx.contact_id)
+              if m["role"] == "agent" or m["meta"].get("event") == "handoff"]
+    assert events == [NOTICE, "已转人工：" + REASON]
+
+
+@pytest.mark.parametrize("invalid", [{"reason": " "}, {"reason": "x", "urgency": "asap"},
+                                     {"reason": "x", "contact_id": "other"}])
+def test_invalid_handoff_is_rejected_before_registration(ctx, monkeypatch, invalid):
+    seen = script(monkeypatch, batch(call("handoff_human", **invalid)), batch(SEND))
+    assert agent_loop.run_turn(ctx, ctx.contact_id, force=True)["ok"]
+    assert not json.loads(seen[1][-1]["content"])["ok"]
+    assert ctx.store.handoffs() == []
+
+
+@pytest.mark.parametrize("outcome", ["channel_failure", "round_limit", "model_error", "partial_delivery"])
+def test_handoff_survives_without_final_delivery(ctx, monkeypatch, outcome):
+    if outcome in ("channel_failure", "partial_delivery"):
+        original = WebChannel.send_one_text
+
+        def deliver(channel, cid, text):
+            if outcome == "partial_delivery" and text == "收到":
+                return original(channel, cid, text)
+            return None
+
+        monkeypatch.setattr(WebChannel, "send_one_text", deliver)
+        send = call("send_message", messages=[{"text": "收到", "pause": "none"},
+                                              {"text": NOTICE, "pause": "none"}])
+        script(monkeypatch, batch(HANDOFF, send))
+    elif outcome == "round_limit":
+        monkeypatch.setattr(agent_loop, "MAX_TOOL_ROUNDS", 1)
+        script(monkeypatch, batch(HANDOFF), batch(SEND))
+    else:
+        def fail():
+            raise llm.LLMError("模型不可用")
+
+        script(monkeypatch, batch(HANDOFF), fail)
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert [h["reason"] for h in ctx.store.handoffs()] == [REASON]
+    assert ctx.store.conversation(ctx.contact_id)["status"] == "human"
+    assert [m["text"] for m in ctx.store.messages(ctx.contact_id) if m["role"] == "agent"] == (
+        ["收到"] if outcome == "partial_delivery" else [])
+    if outcome == "model_error":
+        assert result["error"] == "模型不可用"
+
+
+@pytest.mark.parametrize("interrupt", ["customer", "human"])
+def test_deferred_handoff_respects_turn_version(ctx, monkeypatch, interrupt):
+    def supersede():
+        if interrupt == "customer":
+            ctx.store.add_message(ctx.contact_id, "customer", "不用了")
+        else:
+            ctx.store.create_handoff(ctx.contact_id, "班长接手")
+        return batch(SEND)
+
+    script(monkeypatch, batch(HANDOFF), supersede)
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert result["messages"] == []
+    assert [h["reason"] for h in ctx.store.handoffs()] == (["班长接手"] if interrupt == "human" else [])
+
+
+def test_draft_handoff_remains_pending(ctx, monkeypatch):
+    script(monkeypatch, batch(HANDOFF, SEND))
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True, mode="draft")
+    assert result["ok"] and result["messages"] == []
+    assert [a["arguments"]["reason"] for a in result["pending_actions"]] == [REASON]
+    assert result["draft"]["text"] == NOTICE
+    assert ctx.store.handoffs() == []
+
+
+def test_model_history_hides_handoff_reason():
+    rows = [{"role": "system", "text": text, "meta": {"event": "handoff"}}
+            for text in ("已转人工：" + REASON, "已转人工", "班长接手")]
+    assert [m["content"] for m in agent_loop._rows_to_history(rows)] == [
+        "（系统记录：已转人工）", "（系统记录：已转人工）", "（系统记录：班长接手）"]
+
+
+def test_contrastive_persona_skips_reply_rhythm(ctx, monkeypatch):
+    monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "1.0")
+    reg = ctx.workspace.staff_registry(ctx.store)
+    staff = agent_loop.staff_of(ctx, ctx.contact_id)
+    path = reg.examples_path(staff["id"], staff["active_version"])
+    path.write_text(json.dumps({"comparison": ["您好"], "staff": ["在呀"]}), encoding="utf-8")
+
+    def unexpected(**kwargs):
+        pytest.fail("不应为黄金对比例子构建 reply-rhythm")
+
+    monkeypatch.setattr(agent_loop, "build_reply_rhythm", unexpected)
+    prepared = agent_loop._prepare_turn(ctx, ctx.contact_id, staff=staff, target=agent_loop.target_of(ctx, staff),
+                                        allow_compaction=False)
+    assert all("<reply-rhythm>" not in m["content"] for m in prepared["messages"])
+    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT in prepared["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("preset", ["general", "rider"])
+def test_wiki_annotations_only_hidden_in_agent_output(tmp_path, preset):
+    (tmp_path / "workspace.yaml").write_text("preset: " + preset, encoding="utf-8")
+    ws = Workspace(tmp_path)
+    ws.wiki_dir.mkdir(parents=True)
+    path = ws.wiki_dir / "服务.md"
+    body = "# 服务时间\n<!-- fact:p17 -->\n适用范围：周末。九点开门。\n<!-- /fact:p17 -->"
+    path.write_text(body, encoding="utf-8")
+    ctx = ToolContext(ws, Store(":memory:"))
+    for actor in ("agent", "human"):
+        ctx.actor = actor
+        hits = search_wiki(ctx, "服务时间")
+        doc = read_wiki(ctx, path.name)
+        for text in (hits[0]["snippet"], doc["body"]):
+            assert "适用范围：周末。九点开门。" in text
+            assert ("fact:p17" in text) == (actor == "human")
+        assert extract_wiki_sources([{"name": "search_wiki", "result": hits}]) == [path.name]
+    assert path.read_text(encoding="utf-8") == body
+
+
+def test_process_acknowledgement_does_not_commit_handoff(ctx, monkeypatch):
+    ack = call("send_message", messages=[{"text": "收到", "pause": "none"}], continuing=True)
+
+    def final_reply():
+        assert ctx.store.handoffs() == []
+        assert ctx.store.messages(ctx.contact_id)[-1]["text"] == "收到"
+        return batch(SEND)
+
+    script(monkeypatch, batch(HANDOFF, ack), final_reply)
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert [m["text"] for m in result["messages"]] == ["收到", NOTICE]
+    assert len(ctx.store.handoffs()) == 1
+
+
+def test_legacy_text_fallback_delivered_before_handoff(ctx, monkeypatch):
+    ctx.config["require_send_message"] = False
+    script(monkeypatch, batch(HANDOFF), {"role": "assistant", "content": NOTICE})
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert [m["text"] for m in result["messages"]] == [NOTICE]
+    assert [m["text"] for m in ctx.store.messages(ctx.contact_id) if m["role"] == "agent"] == [NOTICE]
+    assert len(ctx.store.handoffs()) == 1
+
+
+def test_file_delivery_finishes_deferred_handoff(ctx, monkeypatch):
+    file_call = call("send_file", path="入职须知.md", caption=NOTICE)
+    seen = script(monkeypatch, batch(HANDOFF, file_call))
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert result["ok"] and len(seen) == 1
+    assert any(m["kind"] == "file" for m in ctx.store.messages(ctx.contact_id))
+    assert len(ctx.store.handoffs()) == 1

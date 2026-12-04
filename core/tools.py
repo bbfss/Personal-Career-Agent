@@ -161,9 +161,9 @@ def general_tool(t: Tool) -> Tool:
     descriptions = {
         "search_wiki": "按关键词检索公司知识库，返回相关文档小节，必要时用 read_wiki 核实上下文。",
         "search_chat_history": "按关键词查找客户聊天记录，AI 只可查询当前会话。",
-        "send_message": "向当前客户发送需要立即送达的文字。普通答复直接输出即可。",
+        "send_message": "所有给客户看的话必须通过 send_message 的 messages 数组按顺序发送；直接输出的纯文本客户看不到。只发纯文本，禁止 Markdown。首条 pause 为 none，后续可选 none、brief 或 natural；过程应声用 continuing=true，最终答复用 continuing=false（默认）。",
         "send_file": "列出可发送的文件，或向当前客户发送指定文件。",
-        "handoff_human": "客户要求人工服务、投诉或问题超出授权时，说明原因并转交人工。",
+        "handoff_human": "仅在客户明确要求人工、投诉或纠纷、越权或破例、确需人工协调时使用。常规咨询缺细节先问清。转人工前先用 send_message 给客户一句简短自然的说明，如“我让同事跟进下”。",
         "amap_query": "查询地址、周边设施、距离与出行路线。",
     }
     if t.name not in descriptions:

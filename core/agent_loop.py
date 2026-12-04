@@ -188,6 +188,7 @@ def system_prompt(
     tools: list[dict[str, Any]] | None = None,
     read_only: bool = False,
     contact_profile: str | None = None,
+    has_contrastive: bool | None = None,
 ) -> str:
     """只拼会话级静态 System Prompt（messages[0]），含冻结骑手基线，不含任何单轮动态字段。"""
     staff = staff or staff_of(ctx, contact_id)
@@ -195,8 +196,9 @@ def system_prompt(
     tool_names = {t["function"]["name"] for t in tool_list}
     if contact_profile is None:
         contact_profile, _ = _resolve_profile_prompt_parts(ctx, contact_id)
-    examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
-    has_contrastive = file_has_contrastive_examples(examples_file)
+    if has_contrastive is None:
+        examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
+        has_contrastive = file_has_contrastive_examples(examples_file)
     return render_agent_instruction(
         "external",
         staff.get("name") or staff["id"],
@@ -257,7 +259,8 @@ def _rows_to_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             meta = m["meta"]
             if meta.get("event") != "handoff":
                 continue
-            role, content = "system", f"（系统记录：{m['text']}）"
+            status = "已转人工" if m["text"].startswith("已转人工：") else m["text"]
+            role, content = "system", f"（系统记录：{status}）"
         else:
             role = "user" if m["role"] == "customer" else "assistant"
             content = _render(m)
@@ -358,6 +361,21 @@ def _tool_is_write(ctx: ToolContext, name: str) -> bool:
     return name in _SENDERS
 
 
+def _defer_handoff(deferred: list[dict], current_contact: str, *, reason: str = "",
+                   urgency: str = "normal", contact_id: str | None = None) -> dict:
+    if contact_id is not None and contact_id != current_contact:
+        return {"ok": False, "error": "只能操作当前客户的会话"}
+    if not isinstance(reason, str) or not reason.strip():
+        return {"ok": False, "error": "请写明转人工原因"}
+    if urgency not in ("low", "normal", "high"):
+        return {"ok": False, "error": "urgency 只能是 low / normal / high"}
+    if deferred:
+        return {"ok": False, "error": "本轮已登记转人工，不要重复调用"}
+    deferred.append({"reason": reason.strip(), "urgency": urgency, "contact_id": current_contact})
+    message = "本轮转人工已登记，最终回复送达后生效。如尚未告知客户，请用 send_message(..., continuing=false) 简短说明。"
+    return {"ok": True, "result": {"deferred": True, "message": message}}
+
+
 def _exec_tool_calls(
     ctx: ToolContext,
     contact_id: str,
@@ -373,6 +391,7 @@ def _exec_tool_calls(
     trajectory_out: list[dict[str, Any]] | None = None,
     max_bubbles: int | None = None,
     delivery_state: dict[str, Any] | None = None,
+    deferred_handoffs: list[dict] | None = None,
 ) -> list[dict]:
     msgs = []
     for c in calls:
@@ -407,7 +426,7 @@ def _exec_tool_calls(
                         {
                             "messages": bubble_items,
                             "continuing": continuing,
-                            "contact_id": args.get("contact_id"),
+                            "contact_id": args.get("contact_id") if stage_writes else args.get("contact_id") or contact_id,
                         },
                         ensure_ascii=False,
                         sort_keys=True,
@@ -428,6 +447,8 @@ def _exec_tool_calls(
                 result = {"ok": False, "error": "本轮已经发过相同内容，不要重复发送"}
             elif name not in allowed:
                 result = {"ok": False, "error": f"当前不能使用工具：{name}"}
+            elif name == "handoff_human" and not stage_writes and deferred_handoffs is not None:
+                result = _defer_handoff(deferred_handoffs, contact_id, **args)
             elif stage_writes and _tool_is_write(ctx, name):
                 target_cid = str(args.get("contact_id") or "").strip()
                 if target_cid and target_cid != contact_id:
@@ -477,7 +498,9 @@ def _exec_tool_calls(
                     if delivery_state is not None:
                         if isinstance(delivered_batch, list) and delivered_batch:
                             delivery_state["delivered_messages"].extend(delivered_batch)
-                        if continuing:
+                        if not res_obj.get("sent"):
+                            delivery_state["delivery_interrupted"] = True
+                        elif continuing:
                             delivery_state["had_continuing_send"] = True
                         else:
                             delivery_state["final_delivered"] = True
@@ -600,6 +623,40 @@ def _loop(
     log: bool,
     target: llm.Target | None = None,
     *,
+    stage_writes: bool = False,
+    max_bubbles: int | None = None,
+    delivered_messages_out: list[dict[str, Any]] | None = None,
+) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    deferred_handoffs: list[dict] = []
+    try:
+        text, n_calls, trace, pending, trajectory = _run_tool_rounds(
+            ctx, contact_id, messages, tools, log, target, stage_writes=stage_writes,
+            max_bubbles=max_bubbles, delivered_messages_out=delivered_messages_out,
+            deferred_handoffs=deferred_handoffs,
+        )
+        # 兼容纯文本回退：转人工会使当前轮次失效，须先完成渠道投递。
+        if deferred_handoffs and text and ctx.turn_current():
+            delivered = deliver_text(ctx.channel_for(contact_id), contact_id, text)
+            if delivered_messages_out is not None:
+                delivered_messages_out.extend(delivered or [])
+            text = ""
+        return text, n_calls, trace, pending, trajectory
+    finally:
+        if deferred_handoffs and ctx.turn_current():
+            result = call_tool(ctx, "handoff_human", deferred_handoffs[0])
+            if not result["ok"] and ctx.turn_current():
+                raise llm.LLMError(f"转人工失败：{result['error']}")
+
+
+def _run_tool_rounds(
+    ctx: ToolContext,
+    contact_id: str,
+    messages: list[dict],
+    tools: list[dict],
+    log: bool,
+    target: llm.Target | None = None,
+    *,
+    deferred_handoffs: list[dict],
     stage_writes: bool = False,
     max_bubbles: int | None = None,
     delivered_messages_out: list[dict[str, Any]] | None = None,
@@ -759,8 +816,11 @@ def _loop(
             trajectory_out=trajectory,
             max_bubbles=max_bubbles,
             delivery_state=delivery_state,
+            deferred_handoffs=deferred_handoffs,
         ))
-        if delivery_state["final_delivered"]:
+        if delivery_state.get("delivery_interrupted") or delivery_state["final_delivered"] or (
+            deferred_handoffs and delivery_state["other_sender_sent"] and not delivery_state["had_continuing_send"]
+        ):
             return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
     draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
     return _finish(draft_text)
@@ -855,13 +915,16 @@ def _prepare_turn(
     last_msg_id = next((int(m["id"]) for m in reversed(snapshot_rows) if m.get("role") == "customer"), None)
     last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
     turn_key = str(last_msg_id) if last_msg_id is not None else ""
-    rhythm = build_reply_rhythm(
+    examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
+    has_contrastive = file_has_contrastive_examples(examples_file)
+    rhythm = "" if has_contrastive else build_reply_rhythm(
         agent_id=staff["id"],
         contact_id=contact_id,
         turn_key=turn_key,
         query=last_user,
     )
-    prompt = system_prompt(ctx, contact_id, staff, tools=tools, contact_profile=baseline_profile)
+    prompt = system_prompt(ctx, contact_id, staff, tools=tools, contact_profile=baseline_profile,
+                           has_contrastive=has_contrastive)
     dynamic_ctx = turn_context(
         ctx,
         contact_id,
