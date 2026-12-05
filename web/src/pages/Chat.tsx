@@ -135,7 +135,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   const device = useDeviceKey();
   const conn = useDeviceConn();
   const client = useClient();
-  const multiDevice = useConnections().filter((c) => c.enabled).length > 1;
+  const multiDevice = useConnections().filter((c) => c.enabled && c.status.phase === "online").length > 1;
   const { agents: deviceAgents } = useDeviceAgents(device);
   const agents: AgentSummary[] = deviceAgents?.length ? deviceAgents : fallbackAgents;
   const phase = conn?.status.phase;

@@ -236,6 +236,7 @@ class Connector:
         self.waiters = {}
         self.locks = {}
         self.presence = {}
+        self.presence_synced = False
         self.requests = []
         self.endpoint_names = {}
         self.cached_directory = []
@@ -512,6 +513,7 @@ class Connector:
             self.links.pop(key, None)
             await link.close()
         self.presence.clear()
+        self.presence_synced = False
         self.event("account.revoked")
         self.event("account.changed")
         self.event("fleet.changed")
@@ -698,6 +700,7 @@ class Connector:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.presence.clear()
+        self.presence_synced = False
 
     async def close(self):
         await self.stop()
@@ -795,6 +798,7 @@ class Connector:
             finally:
                 self.room = None
                 self.presence.clear()
+                self.presence_synced = False
                 self.pending.clear()
                 for key, link in list(self.links.items()):
                     if isinstance(key[1], str) and key[1].startswith("room"):
@@ -886,6 +890,7 @@ class Connector:
             kind = event.get("type") or event.get("t")
             if kind == "presence.snapshot":
                 self.presence = {e["fp"]: e for e in event["endpoints"]}
+                self.presence_synced = True
                 self.event("fleet.changed")
             elif kind == "presence.update":
                 if event["online"]:
@@ -1089,6 +1094,8 @@ class Connector:
                 direct_link = await self._connect_direct_hints(device, pub, hints)
                 if direct_link is not None:
                     return direct_link
+            if not self.room or (self.presence_synced and fp not in self.presence):
+                raise ConnectionError("Peer offline")
             hs = self.handshake(InitiatorHandshake, device)
             future = self.waiters[fp] = asyncio.get_running_loop().create_future()
             try:
@@ -1383,8 +1390,9 @@ async def directory(request: Request):
             c.endpoint_names[row["public_key"]] = row["name"]
         fp = fingerprint(row["public_key"])
         presence = c.presence.get(fp)
+        online = bool(presence is not None) if (c.room and c.presence_synced) else bool(row.get("online"))
         row.update(
-            online=bool(presence is not None or row.get("online")),
+            online=online,
             member=c.fleet.device_public_key(row["device_id"]) == row["public_key"],
         )
         if presence:

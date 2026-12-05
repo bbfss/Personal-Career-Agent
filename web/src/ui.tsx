@@ -34,7 +34,6 @@ import {
   useWorkspaceRevision,
   type DeviceConn,
   type DeviceKey,
-  type DevicePhase,
   type DevicePlatform,
   type FieldSpec,
   type ResourceSource,
@@ -152,12 +151,12 @@ export function DeviceBadge({
   );
 }
 
-/** 条目所属的工作区或设备；只有一台设备时不显示 */
+/** 条目所属的工作区或设备；只有一台在线设备时不显示 */
 export function SourceBadge({ conn, className }: { conn?: DeviceConn | null; className?: string }) {
   useWorkspaceRevision();
-  const enabled = useConnections().filter((c) => c.enabled);
-  if (!conn || enabled.length <= 1) return null;
-  return <DeviceBadge name={sourceLabel(conn, enabled)} platform={conn.platform} offline={conn.status.phase !== "online"} className={className} />;
+  const online = useConnections().filter((c) => c.enabled && c.status.phase === "online");
+  if (!conn || online.length <= 1) return null;
+  return <DeviceBadge name={sourceLabel(conn, online)} platform={conn.platform} offline={conn.status.phase !== "online"} className={className} />;
 }
 
 /** 某台设备读取失败时单独提示，不影响其余设备的内容 */
@@ -195,14 +194,7 @@ export function NoWriteTarget({ conns, label, outdated, waiting, onBack }: {
   </Empty>;
 }
 
-const SCOPE_PHASE_LABEL: Partial<Record<DevicePhase, string>> = {
-  offline: "离线",
-  unauthorized: "授权失效",
-  mismatch: "身份不匹配",
-  connecting: "连接中",
-};
-
-/** 作用域页面统一设备选择器：仅多设备（或当前处于非本机路由）时出现 */
+/** 作用域页面统一设备选择器：仅列出已连接在线设备，且仅多台在线（或当前位于断开设备需切走）时出现 */
 export function DeviceScopeSelect({
   page,
   device,
@@ -219,13 +211,14 @@ export function DeviceScopeSelect({
   const ctxDevice = useDeviceKey();
   const current = normalizeDeviceKey(device ?? ctxDevice);
   const connections = useConnections();
-  const enabled = connections.filter((c) => c.enabled);
-  if (enabled.length <= 1 && current === "local") return null;
-  const activeConn = enabled.find((c) => c.key === current);
-  const options: SelectOption[] = enabled.map((c) => {
-    const readOnly = c.status.phase === "online" && !c.scopes.includes("operate");
-    const suffix = SCOPE_PHASE_LABEL[c.status.phase] ?? (readOnly ? "只读" : "");
-    const disabled = c.key !== current && (c.status.phase === "unauthorized" || c.status.phase === "mismatch" || (operateOnly && !c.canOperate));
+  const online = connections.filter((c) => c.enabled && c.status.phase === "online");
+  const activeConn = online.find((c) => c.key === current) ?? connections.find((c) => c.enabled && c.key === current);
+  const activeOnline = !!activeConn && activeConn.status.phase === "online";
+  if (online.length === 0 || (online.length <= 1 && (activeOnline || current === "local"))) return null;
+  const options: SelectOption[] = online.map((c) => {
+    const readOnly = !c.scopes.includes("operate");
+    const suffix = readOnly ? "只读" : "";
+    const disabled = c.key !== current && !!operateOnly && !c.canOperate;
     const label = `${c.name}${c.isLocal ? "（本机）" : ""}${suffix ? ` · ${suffix}` : ""}`;
     return {
       value: c.key,
@@ -239,8 +232,7 @@ export function DeviceScopeSelect({
       ),
     };
   });
-  if (!activeConn) options.push({ value: current, label: "未知设备" });
-  const activeLabel = resolveSelectOption(options, current)?.label ?? "未知设备";
+  const activeLabel = resolveSelectOption(options, current)?.label ?? (activeConn ? `${activeConn.name} · 未连接` : "选择在线设备");
   return (
     <Select
       variant="compact"

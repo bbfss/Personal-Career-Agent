@@ -337,11 +337,13 @@ export function moduleGate(conns: readonly DeviceConn[], name: string): "ready" 
   if (views.some((v) => v.status === "error")) return "error";
   return known ? "disabled" : "offline";
 }
-/** 「全部」范围内名称一致时用该名称 */
+/** 「全部」范围内仅一台在线设备或名称一致时用该名称 */
 export function scopeTitle(conns: DeviceConn[]): string {
   const { scope } = getConvState();
   if (scope !== "all") return workspaceTitle(conns.find((c) => c.key === scope));
-  const names = new Set(conns.filter((c) => c.enabled && c.status.phase === "online").map(companyName));
+  const online = conns.filter((c) => c.enabled && c.status.phase === "online");
+  if (online.length === 1) return workspaceTitle(online[0]);
+  const names = new Set(online.map(companyName));
   return names.size === 1 && [...names][0] ? [...names][0] : "全部工作区";
 }
 

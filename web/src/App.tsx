@@ -166,12 +166,13 @@ function useCollapsed() {
   return [collapsed, toggle] as const;
 }
 
-const BAD_PHASES = new Set(["offline", "unauthorized", "mismatch"]);
-const isBad = (c: DeviceConn) => BAD_PHASES.has(c.status.phase);
+const AUTH_ERR_PHASES = new Set(["unauthorized", "mismatch"]);
+const isAuthErr = (c: DeviceConn) => AUTH_ERR_PHASES.has(c.status.phase);
 /** 因更新重启而暂时断开：显示更新状态，不当作故障；授权失效和身份不匹配仍照常提示 */
 const isRestarting = (c: DeviceConn) => isDeviceUpdating(c.key) &&
   (c.status.phase === "offline" || c.status.phase === "connecting" || (c.status.phase === "online" && c.connState === "down"));
 const useEnabledConns = () => useConnections().filter((c) => c.enabled);
+const useOnlineConns = () => useConnections().filter((c) => c.enabled && c.status.phase === "online");
 
 function NavLink({
   page, id, device, label, icon: Icon, collapsed, active, onClick, inset, count, urgent, avatar, status, badge,
@@ -210,41 +211,53 @@ const MODEL_PAGES = new Set<Page>(["embeddings", "proposals"]);
 const isSettingsPage = (page: Page) => SETTINGS_LINKS.some((item) => item.page === page) || MODEL_PAGES.has(page);
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
-/** 左栏底部设备卡片：单设备显示本机状态，多设备或遥控模式汇总并直达环境页 */
+/** 左栏底部设备卡片：展示本机与当前在线设备数量，不把离线历史设备当成故障告警 */
 function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
   useUpdatesRevision();
   const enabled = useEnabledConns();
+  const online = enabled.filter((c) => c.status.phase === "online");
   const restarting = enabled.filter(isRestarting);
+  const authErrors = enabled.filter((c) => isAuthErr(c) && !restarting.includes(c));
   const host = getHostConn();
   const controlOnly = isControlOnly();
   const remoteOnly = host.isRemoteOnly;
   const noLocalAgent = controlOnly || remoteOnly;
   let text: string, dot: string;
   if (noLocalAgent) {
-    // 网页控制端或桌面遥控模式没有本机客服服务端：汇总远端设备
-    const online = enabled.filter((c) => c.status.phase === "online").length;
-    text = restarting.length ? "正在更新" : enabled.length ? `${online}/${enabled.length} 台在线` : "未连接服务端";
-    dot = restarting.length ? "bg-primary" : online ? "bg-ok" : enabled.length ? "bg-danger" : "bg-faint";
-  } else if (restarting.length && !enabled.some((c) => isBad(c) && !restarting.includes(c))) {
+    // 网页控制端或桌面遥控模式没有本机客服服务端：仅统计已连接在线设备
+    if (restarting.length) {
+      text = "正在更新";
+      dot = "bg-primary";
+    } else if (online.length > 0) {
+      text = `在线 · ${online.length} 台设备`;
+      dot = "bg-ok";
+    } else if (enabled.some((c) => c.status.phase === "connecting")) {
+      text = "连接中";
+      dot = "bg-warn";
+    } else if (authErrors.length > 0) {
+      text = "授权异常";
+      dot = "bg-danger";
+    } else {
+      text = "未连接服务端";
+      dot = "bg-faint";
+    }
+  } else if (isRestarting(host)) {
     text = "正在更新";
     dot = "bg-primary";
-  } else if (enabled.length <= 1) {
+  } else if (host.status.phase !== "online") {
     const phase = host.status.phase;
-    const err = phase === "unauthorized" || phase === "mismatch";
-    text = phase === "online" ? `在线 · ${Math.max(1, enabled.length)} 台设备` : phase === "connecting" ? "连接中" : err ? "异常" : "离线";
-    dot = phase === "online" ? "bg-ok" : phase === "connecting" ? "bg-warn" : "bg-danger";
+    const err = isAuthErr(host);
+    text = phase === "connecting" ? "连接中" : err ? "异常" : "离线";
+    dot = phase === "connecting" ? "bg-warn" : "bg-danger";
+  } else if (restarting.length) {
+    text = "正在更新";
+    dot = "bg-primary";
+  } else if (authErrors.length) {
+    text = `${authErrors.length} 台设备异常`;
+    dot = "bg-danger";
   } else {
-    const bad = enabled.filter((c) => isBad(c) && !restarting.includes(c));
-    if (bad.length) {
-      text = `${bad.length} 台设备${bad.every((c) => c.status.phase === "offline") ? "离线" : "异常"}`;
-      dot = "bg-danger";
-    } else if (enabled.some((c) => c.status.phase === "connecting")) {
-      text = `连接中 · ${enabled.length} 台设备`;
-      dot = "bg-warn";
-    } else {
-      text = `在线 · ${enabled.length} 台设备`;
-      dot = "bg-ok";
-    }
+    text = `在线 · ${Math.max(1, online.length)} 台设备`;
+    dot = "bg-ok";
   }
   const link = enabled.length > 1 || noLocalAgent || !!platform().isDesktop;
   const name = controlOnly ? "网页控制端" : remoteOnly ? "遥控端" : "本机客服服务端";
@@ -273,18 +286,16 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
 function useScopeTitle() {
   useWorkspaceRevision();
   useConvStore((s) => s.scope);
+  const online = useOnlineConns();
   const enabled = useEnabledConns();
-  return (enabled.length && scopeTitle(enabled)) || PRODUCT_NAME;
+  const list = online.length ? online : enabled;
+  return (list.length && scopeTitle(list)) || PRODUCT_NAME;
 }
 
-const PHASE_LABEL: Partial<Record<DeviceConn["status"]["phase"], string>> = {
-  offline: "离线", unauthorized: "授权失效", mismatch: "身份不匹配", connecting: "连接中",
-};
-
-/** 范围切换菜单项：每台设备一项，多台时加「全部」。离开设备级页面前先确认未保存的修改 */
+/** 范围切换菜单项：仅列出已连接在线设备，多台在线时加「全部」。离开设备级页面前先确认未保存的修改 */
 function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
   useWorkspaceRevision();
-  const enabled = useEnabledConns();
+  const online = useOnlineConns();
   const scope = useConvStore((s) => s.scope);
   const pick = (next: Scope) => {
     onPick();
@@ -304,12 +315,8 @@ function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
     </button>
   );
   return <>
-    {enabled.map((c) => {
-      const phase = PHASE_LABEL[c.status.phase];
-      const sub = [companyName(c) && c.name, phase].filter(Boolean).join(" · ");
-      return item(c.key, workspaceTitle(c), sub);
-    })}
-    {enabled.length > 1 && item("all", "全部")}
+    {online.map((c) => item(c.key, workspaceTitle(c), companyName(c) ? c.name : ""))}
+    {online.length > 1 && item("all", "全部")}
   </>;
 }
 
@@ -325,7 +332,8 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
   const currentAgentId = route.page === "agents" ? parseAgentRoute(route.id).id : undefined;
   const isCurrentAgent = (a: { id: string; device: DeviceKey }) => route.device === a.device && a.id === currentAgentId;
   const agents = useScopedAgents().filter(a => a.enabled || isCurrentAgent(a));
-  const multi = useEnabledConns().length > 1 && scope === "all";
+  const onlineConns = useOnlineConns();
+  const multi = onlineConns.length > 1 && scope === "all";
   const jobs = useScopeModule("jobs");
   const counts = useMemo(() => countConvs(convs), [convs]);
   const inbox = route.page === "inbox";
@@ -381,7 +389,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
         {!collapsed && <button className="sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" strokeWidth={1.75} /></button>}
         <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-1 top-full mt-1 max-h-[70vh] w-60 overflow-y-auto">
           <ScopeItems route={route} onPick={() => setWorkspaceOpen(false)} />
-          <div role="separator" className="-mx-1 my-1 h-px bg-line" />
+          {onlineConns.length > 0 && <div role="separator" className="-mx-1 my-1 h-px bg-line" />}
           <a className="popover-action" role="menuitem" tabIndex={-1} href={href("environments")} onClick={() => setWorkspaceOpen(false)}>
             <Network className="h-4 w-4 text-muted" aria-hidden />管理设备与环境
           </a>
@@ -468,7 +476,7 @@ const MORE_LINKS = [
 function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }) {
   const human = useConvStore((s) => countConvs(s.scoped).human);
   const jobs = useScopeModule("jobs");
-  const multi = useEnabledConns().length > 1;
+  const multi = useOnlineConns().length > 1;
   const [more, setMore] = useState(false);
   useEffect(() => setMore(false), [route.page, route.id]);
   if (route.page === "inbox" && route.id) return null;
@@ -563,7 +571,7 @@ function SettingsLayout({ page, children }: { page: Page; children: ReactNode })
 function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
   const convs = useConvStore((s) => s.scoped);
   const scope = useConvStore((s) => s.scope);
-  const multi = useEnabledConns().length > 1 && scope === "all";
+  const multi = useOnlineConns().length > 1 && scope === "all";
   const jobs = useScopeModule("jobs");
   const [q, setQ] = useState("");
   const [i, setI] = useState(0);

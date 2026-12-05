@@ -280,3 +280,54 @@ describe("remote-only peers excluded from service targets", () => {
     expect(getConnections().filter((c) => c.enabled).map((c) => c.key)).toEqual(["peer-agent"]);
   });
 });
+
+describe("DeviceScopeSelect online-only visibility", () => {
+  it("hides unconnected devices and collapses when only one device is online", async () => {
+    const { DeviceScopeSelect } = await import("../../ui");
+    setPlatform(makePlatform({
+      isDesktop: true,
+      defaultApiBase: "http://127.0.0.1:8787",
+      localToken: "tok",
+    }));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/api/peers/vps-online/api/env/info")) {
+        return Response.json({ device_id: "vps-online", name: "VPS", platform: "linux" });
+      }
+      if (url.endsWith("/api/env/info")) {
+        return Response.json({ device_id: "mac-local", name: "Mac mini", platform: "mac" });
+      }
+      if (url.endsWith("/api/auth/session")) return Response.json({ scopes: ["read", "operate"] });
+      if (url.endsWith("/api/auth/ticket")) return Response.json({ ticket: "t" });
+      return Response.json([]);
+    }));
+    const mk = (id: string, name: string, online: boolean): CloudDevice => ({
+      device_id: id,
+      public_key: `pub-${id}`,
+      endpoint_fp: `fp-${id}`,
+      kind: "device",
+      name,
+      platform: "windows",
+      capabilities: [],
+      route_hints: [],
+      online,
+      last_seen_at: 1000,
+    });
+    const { startDevices, getConn } = await import("../devices");
+    // Only local online + one offline Windows peer -> picker stays hidden completely
+    mergeDirectory([mk("win-off", "黄十七联想拯救者", false)]);
+    startDevices();
+    await vi.waitFor(() => expect(getConn("local")?.status.phase).toBe("online"));
+    expect(getConn("win-off")?.status.phase).toBe("offline");
+    const singleOnlineHtml = renderToStaticMarkup(createElement(DeviceScopeSelect, { page: "channels", device: "local" }));
+    expect(singleOnlineHtml).toBe("");
+
+    // When a second device comes online, picker appears but ONLY for online devices (never offline peer)
+    mergeDirectory([mk("win-off", "黄十七联想拯救者", false), mk("vps-online", "VPS", true)]);
+    await vi.waitFor(() => expect(getConn("vps-online")?.status.phase).toBe("online"));
+    const multiOnlineHtml = renderToStaticMarkup(createElement(DeviceScopeSelect, { page: "channels", device: "local" }));
+    expect(multiOnlineHtml).toContain("Mac mini（本机）");
+    expect(multiOnlineHtml).not.toContain("黄十七联想拯救者");
+    expect(multiOnlineHtml).not.toContain("连接中");
+    expect(multiOnlineHtml).not.toContain("离线");
+  });
+});

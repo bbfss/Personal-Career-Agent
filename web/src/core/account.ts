@@ -22,7 +22,7 @@ import {
   type DeviceCodeLookup,
 } from "./cp-types";
 import { localBase, localTokenHeaders } from "./api";
-import { getHostConn, mergeDirectory, notifyPresenceOnline, setTunnelFactory, syncEndpointNames } from "./devices";
+import { getHostConn, mergeDirectory, setTunnelFactory, syncDirectoryPresence, syncEndpointNames } from "./devices";
 import { resetScope } from "./store";
 import { platform, isControlOnly, setControlOnly } from "./platform";
 import { b64, fingerprint, hex, loadIdentity, raw, sha, sign } from "./tunnel/crypto";
@@ -333,13 +333,10 @@ async function installTunnel(account: string, epoch: number) {
     const updatePresence = (event: Event) => {
       if (epoch !== sessionEpoch) return;
       const msg = (event as CustomEvent).detail;
-      let wakeupFps: Iterable<string> | null = null;
       if (event.type === "presence.snapshot") {
         liveTabsByKey.clear();
         const eps = (msg.endpoints ?? []) as { fp: string; key_fp?: string }[];
-        const fps = new Set<string>();
         for (const e of eps) {
-          fps.add(e.fp);
           const kfp = e.key_fp ?? e.fp;
           let tabs = liveTabsByKey.get(kfp);
           if (!tabs) {
@@ -348,7 +345,6 @@ async function installTunnel(account: string, epoch: number) {
           }
           tabs.add(e.fp);
         }
-        wakeupFps = fps;
       } else {
         const keyFp: string = msg.key_fp ?? msg.fp;
         if (msg.online) {
@@ -358,7 +354,6 @@ async function installTunnel(account: string, epoch: number) {
             liveTabsByKey.set(keyFp, tabs);
           }
           tabs.add(msg.fp);
-          wakeupFps = [msg.fp];
         } else {
           const tabs = liveTabsByKey.get(keyFp);
           if (tabs) {
@@ -373,7 +368,7 @@ async function installTunnel(account: string, epoch: number) {
       }));
       const endpoints = applyRoomPresenceToEndpoints(state.endpoints, devices);
       patch({ devices, endpoints, presenceReady: event.type === "presence.snapshot" || state.presenceReady });
-      if (wakeupFps) notifyPresenceOnline(wakeupFps);
+      syncDirectoryPresence(liveTabsByKey.keys());
     };
     room.addEventListener("disconnect", () => {
       if (epoch === sessionEpoch) {
@@ -616,7 +611,7 @@ async function refreshOnce(epoch: number) {
     if (epoch !== sessionEpoch) return state;
     if (isControlOnly() && !mock) await installTunnel(me.account.id, epoch);
     if (epoch === sessionEpoch) {
-      mergeDirectory(devices.devices, trustChanged);
+      mergeDirectory(nextDevices, trustChanged);
       if (endpointsRes?.endpoints) syncEndpointNames(endpointsRes.endpoints);
     }
     return state;

@@ -216,16 +216,31 @@ export function setTunnelFactory(factory?: typeof openTunnel) {
   if (running && becameReady && isControlOnly()) {
     for (const d of directory) {
       const conn = registry.get(d.device_id);
-      if (conn?.enabled && (!conn.hasStarted || conn.status.phase === "offline")) conn.wake();
+      if (conn?.enabled && !conn.isKnownCloudOffline && (!conn.hasStarted || conn.status.phase === "offline")) conn.wake();
     }
   }
 }
 export function notifyPresenceOnline(endpointFps: Iterable<string>) {
-  if (!running) return;
   const online = new Set(endpointFps);
   for (const d of directory) {
+    if (!online.has(d.endpoint_fp)) continue;
+    d.online = true;
     const conn = registry.get(d.device_id);
-    if (online.has(d.endpoint_fp) && conn?.status.phase === "offline") conn.wake();
+    if (running && conn?.enabled && (!conn.hasStarted || conn.status.phase === "offline")) conn.wake();
+  }
+}
+export function syncDirectoryPresence(onlineFps: Iterable<string>) {
+  const online = new Set(onlineFps);
+  for (const d of directory) {
+    const isOnline = online.has(d.endpoint_fp);
+    d.online = isOnline;
+    const conn = registry.get(d.device_id);
+    if (!conn || conn.isLocal || !conn.enabled) continue;
+    if (isOnline) {
+      if (running && (!conn.hasStarted || conn.status.phase === "offline")) conn.wake();
+    } else if (conn.isKnownCloudOffline && conn.status.phase !== "online") {
+      conn.markCloudOffline();
+    }
   }
 }
 function mergedDevices(): SavedDevice[] {
@@ -274,8 +289,9 @@ function mergedDevices(): SavedDevice[] {
 export function mergeDirectory(next: CloudDevice[], trustChanged = false) {
   const changedIds = new Set([...directory, ...next].map((d) => d.device_id));
   const old = new Map(directory.map((d) => [d.device_id, d]));
-  const fresh = new Map(next.map((d) => [d.device_id, d]));
-  directory = next;
+  const copied = next.map((d) => ({ ...d }));
+  const fresh = new Map(copied.map((d) => [d.device_id, d]));
+  directory = copied;
   let metaUpdated = false;
   for (const id of changedIds) {
     const previous = old.get(id),
@@ -300,8 +316,13 @@ export function mergeDirectory(next: CloudDevice[], trustChanged = false) {
       }
       if (running && current.online) {
         const target = registry.get(id);
-        if (target && !target.isLocal && target.enabled && target.status.phase === "offline") {
-          if (!previous.online || target.isBackedOff) target.wake();
+        if (target && !target.isLocal && target.enabled && (!target.hasStarted || target.status.phase === "offline")) {
+          if (!previous.online || !target.hasStarted || target.isBackedOff) target.wake();
+        }
+      } else if (running && !current.online) {
+        const target = registry.get(id);
+        if (target && !target.isLocal && target.isKnownCloudOffline && target.status.phase !== "online") {
+          target.markCloudOffline();
         }
       }
       continue;
@@ -362,6 +383,29 @@ class Connection implements DeviceConn {
   private started = false;
   get hasStarted() { return this.started; }
   get isBackedOff() { return this.delay > 2000; }
+  private cloudDirectoryEntry(): CloudDevice | undefined {
+    return this.isLocal ? undefined : directory.find((d) => d.device_id === this.key);
+  }
+  private cloudLastSeen(): number | undefined {
+    const ts = this.cloudDirectoryEntry()?.last_seen_at;
+    if (!ts) return undefined;
+    return ts < 1e12 ? ts * 1000 : ts;
+  }
+  /** 仅通过云中继连接且云端在线态明确为离线时，不盲连、不定时重连，等云端推送上线事件再建连 */
+  get isKnownCloudOffline(): boolean {
+    const entry = this.cloudDirectoryEntry();
+    if (!entry || entry.online) return false;
+    const manual = list().find((d) => d.id === this.key);
+    return !manual || routesOf(manual).length === 0;
+  }
+  markCloudOffline() {
+    const lastSeen = this.status.lastSeen ?? this.cloudLastSeen();
+    if (this.status.phase === "offline" && !this.retryTimer && this.status.lastSeen === lastSeen) return;
+    this.invalidate();
+    this.events.setConnState("down");
+    this.status = { phase: "offline", lastSeen };
+    changed();
+  }
   wake() {
     this.delay = 1000;
     void this.connect();
@@ -379,7 +423,11 @@ class Connection implements DeviceConn {
   scopes: DeviceScope[];
   constructor(readonly key: DeviceKey, private saved?: SavedDevice) {
     this.scopes = this.storedScopes() ?? (this.isLocal && !this.token ? defaultScopes : []);
-    this.status = { phase: this.enabled ? "connecting" : "disabled" };
+    this.status = !this.enabled
+      ? { phase: "disabled" }
+      : this.isKnownCloudOffline
+        ? { phase: "offline", lastSeen: this.cloudLastSeen() }
+        : { phase: "connecting" };
     this.client = createApiClient({
       transport: () => this.transport ?? new HttpTransport(this.base), unavailable: () => this.retired || (this.isLocal ? isControlOnly() : !this.verified),
       device: key, base: () => this.base, token: () => this.token, media: () => this.media.param(),
@@ -429,7 +477,9 @@ class Connection implements DeviceConn {
     this.generation = ++nextGeneration;
     this.verified = false;
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     clearTimeout(this.mediaTimer);
+    this.mediaTimer = undefined;
     this.ticket = undefined;
     this.stream?.close();
     this.stream = null;
@@ -447,8 +497,8 @@ class Connection implements DeviceConn {
   private fail(phase: "unauthorized" | "offline" | "mismatch") {
     this.invalidate();
     this.events.setConnState("down");
-    this.status = { phase, lastSeen: this.status.lastSeen };
-    if (phase === "offline" && !this.retired) {
+    this.status = { phase, lastSeen: this.status.lastSeen ?? this.cloudLastSeen() };
+    if (phase === "offline" && !this.retired && !this.isKnownCloudOffline) {
       this.retryTimer = setTimeout(() => void this.connect(), this.delay);
       this.delay = Math.min(30000, this.delay * 2);
     }
@@ -601,8 +651,12 @@ class Connection implements DeviceConn {
     }
     this.fail(sawMismatch && !sawReachable ? "mismatch" : legacyLoopback && !sawReachable ? "unauthorized" : "offline");
   }
-  async connect() {
+  async connect(opts?: { force?: boolean }) {
     if (this.retired || (!this.isLocal && !this.enabled) || (this.isLocal && isControlOnly())) return;
+    if (!opts?.force && this.isKnownCloudOffline) {
+      this.markCloudOffline();
+      return;
+    }
     this.started = true;
     this.invalidate();
     this.route = undefined;
@@ -667,7 +721,10 @@ class Connection implements DeviceConn {
     }
   }
   async probe() {
-    if (this.status.phase === "offline") return this.connect();
+    if (this.status.phase === "offline") {
+      if (this.isKnownCloudOffline) return;
+      return this.connect();
+    }
     if (this.status.phase !== "online" || isMock()) return;
     const gen = this.generation;
     try {
@@ -731,7 +788,7 @@ function reconcile() {
       conn = new Connection(key, d);
       registry.set(key, conn);
     }
-    if (running && d.enabled && !conn.hasStarted) void conn.connect();
+    if (running && d.enabled && !conn.hasStarted && !conn.isKnownCloudOffline) void conn.connect();
   }
   changed();
 }
@@ -747,8 +804,9 @@ function buildSnapshot() {
   const connections = getConnections();
   return { local: getHostConn(), devices: mergedDevices(), statuses: Object.fromEntries(connections.map(c => [c.key, c.status])), connections };
 }
-export const useDevices = () => useSyncExternalStore(subscribeDevices, () => deviceSnapshot ??= buildSnapshot());
-export const useConnections = () => useSyncExternalStore(subscribeDevices, getConnections);
+const getDeviceSnapshot = () => deviceSnapshot ??= buildSnapshot();
+export const useDevices = () => useSyncExternalStore(subscribeDevices, getDeviceSnapshot, getDeviceSnapshot);
+export const useConnections = () => useSyncExternalStore(subscribeDevices, getConnections, getConnections);
 export function useConn(key: DeviceKey) { useConnections(); return getConn(key); }
 export const DeviceContext = createContext<DeviceKey>("local");
 export const useDeviceKey = () => useContext(DeviceContext);
@@ -770,7 +828,7 @@ export function startDevices(): () => void {
   running = true;
   getHostConn();
   stopForeground = platform().onForeground(() => {
-    for (const c of registry.values()) if (c.status.phase === "offline") c.wake();
+    for (const c of registry.values()) if (c.status.phase === "offline" && !c.isKnownCloudOffline) c.wake();
   });
   if (isControlOnly()) reconcile(); else void registry.get("local")!.connect();
   return stopDevices;
@@ -875,7 +933,7 @@ export function retryDevice(key: DeviceKey) {
   const conn = registry.get(normalizeDeviceKey(key));
   if (!conn) return;
   if (conn.isLocal && conn.status.phase === "mismatch") conn.resetIdentity();
-  return conn.connect();
+  return conn.connect({ force: true });
 }
 export function watchDevices(intervalMs = 15000) {
   const timer = setInterval(() => { for (const c of registry.values()) void c.probe(); }, intervalMs);

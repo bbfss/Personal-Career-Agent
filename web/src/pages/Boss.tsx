@@ -267,7 +267,7 @@ export default function Boss({ routeId }: { routeId?: string; agents?: AgentSumm
   useMinuteTick();
   const wide = useMedia("(min-width: 768px)");
   const enabled = useEnabled();
-  const multi = enabled.length > 1;
+  const multi = enabled.filter((c) => c.status.phase === "online").length > 1;
   const agents = useScopedAgents();
   const staff = useStaff(agents);
   const g = useGroups();
@@ -721,9 +721,12 @@ function PhoneRow({ c, kind, card }: Item & {card?: boolean}) {
 const kindIcon = {knowledge: BookOpen, skill: Sparkles, style: Drama};
 function FeedErrors() {
   const {sources,enabled} = useContext(BossCtx);
+  const anyOnline = enabled.some(c => c.status.phase === "online");
   return <>{enabled.map(c => {
     const source = sources.find(s => s.conn === c);
     const offline = c.status.phase !== "online" && c.status.phase !== "connecting";
+    const authErr = c.status.phase === "unauthorized" || c.status.phase === "mismatch";
+    if (offline && !authErr && anyOnline) return null;
     const error = offline ? "设备未连接" : source?.error;
     return error && <p role="alert" key={c.key} className="px-3 py-2 text-[13px] text-muted">{c.name} · {error}
       <button className="btn-ghost" onClick={() => void (offline ? retryDevice(c.key) : source?.reload())}>重试</button></p>;

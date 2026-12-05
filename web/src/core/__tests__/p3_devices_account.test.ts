@@ -12,11 +12,14 @@ import {
   getHostConn,
   mergeDirectory,
   notifyPresenceOnline,
+  retryDevice,
   setTunnelFactory,
+  syncDirectoryPresence,
   resetDevicesForTest,
   routesOf,
   startDevices,
   useClient,
+  watchDevices,
 } from "../devices";
 import { platform, setPlatform } from "../platform";
 vi.mock("react", async (original) => ({
@@ -577,16 +580,16 @@ it("stops AccountRoom reconnect on 4003 eviction and signs LAN guest revocation"
   expect(verifiedRevoke).toBe(true);
 });
 
-function cloudDevice(id: string) {
+function cloudDevice(id: string, online = true) {
   return { device_id: id, name: id, kind: "device" as const, public_key: id, endpoint_fp: id,
-    platform: "linux", online: false, capabilities: [], route_hints: [], last_seen_at: 0 };
+    platform: "linux", online, capabilities: [], route_hints: [], last_seen_at: 0 };
 }
 
 it.each(["directory first", "start first", "repeated directory"])("starts each hosted connection once: %s", order => {
   configureAccountRuntime({ controlOnly: true });
   const dial = vi.fn(() => new Promise<never>(() => {}));
   setTunnelFactory(dial);
-  const devices = ["a", "b", "c"].map(cloudDevice);
+  const devices = ["a", "b", "c"].map((id) => cloudDevice(id));
   if (order === "start first") startDevices();
   mergeDirectory(devices);
   startDevices();
@@ -1005,6 +1008,76 @@ it("avoids duplicate self-aborting conversation loads while async SSE is opening
     mergeDirectory([{ ...cloudDevice("win-1"), online: true }]);
     await vi.waitFor(() => expect(getConn("win-1")?.status.phase).toBe("online"));
   } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps offline cloud-only devices quiet without blind dialing, timers, watch probes, or foreground wakes until online or manual retry", async () => {
+  let onForeground: (() => void) | undefined;
+  let peerProbeCount = 0;
+  setPlatform({
+    ...original,
+    isDesktop: true,
+    defaultApiBase: "http://127.0.0.1:8787",
+    localToken: "desk-local-tok",
+    onForeground(cb) {
+      onForeground = cb;
+      return () => { onForeground = undefined; };
+    },
+    openEventStream(_url, handlers) {
+      queueMicrotask(() => handlers.onOpen());
+      return { close() {} };
+    },
+  });
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.includes("/api/peers/sleeping-win/api/env/info")) {
+      peerProbeCount++;
+      return new Response(JSON.stringify({ detail: "Peer offline" }), { status: 503 });
+    }
+    if (url.endsWith("/api/env/info")) {
+      return Response.json({ device_id: "mac-local", name: "Mac mini", platform: "mac" });
+    }
+    if (url.endsWith("/api/auth/session")) return Response.json({ scopes: ["read", "operate"] });
+    if (url.endsWith("/api/auth/ticket")) return Response.json({ ticket: "tok" });
+    return Response.json([]);
+  }));
+
+  vi.useFakeTimers();
+  const stopWatch = watchDevices(5000);
+  try {
+    mergeDirectory([{ ...cloudDevice("sleeping-win", false), name: "黄十七联想拯救者", last_seen_at: 1795933841 }]);
+    startDevices();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(getConn("local")?.status.phase).toBe("online");
+    expect(getConn("sleeping-win")?.status.phase).toBe("offline");
+    expect(getConn("sleeping-win")?.status.lastSeen).toBe(1795933841 * 1000);
+    expect(peerProbeCount).toBe(0);
+
+    // Foreground resume and periodic watchDevices probes must NEVER dial a known-offline cloud peer
+    onForeground?.();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(peerProbeCount).toBe(0);
+    expect(getConn("sleeping-win")?.status.phase).toBe("offline");
+
+    // Explicit manual retry does one on-demand check and does NOT arm a repeating retry loop
+    await retryDevice("sleeping-win");
+    expect(peerProbeCount).toBe(1);
+    expect(getConn("sleeping-win")?.status.phase).toBe("offline");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(peerProbeCount).toBe(1);
+
+    // Presence flipping online wakes it immediately
+    syncDirectoryPresence(["sleeping-win"]);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(peerProbeCount).toBe(2);
+
+    // Presence flipping back offline stops retrying and clears any backoff timer
+    syncDirectoryPresence([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(peerProbeCount).toBe(2);
+    expect(getConn("sleeping-win")?.status.phase).toBe("offline");
+  } finally {
+    stopWatch();
     vi.useRealTimers();
   }
 });

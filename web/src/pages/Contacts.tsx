@@ -198,7 +198,7 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
   const canCreate = createTargetState(connections, scope, routeDevice).canCreate;
   const canEditFields = !!connections.find((c) => c.key === scopeDevice)?.canOperate;
   const fieldByName = useMemo(() => new Map(fields.map((f) => [f.name, f])), [fields]);
-  const multi = conns.length > 1;
+  const multi = conns.filter((c) => c.status.phase === "online").length > 1;
   const [q, setQ] = useState("");
   const keyword = useDeferredValue(q.trim().toLowerCase());
   const [chosen, setFilters] = useState<FieldFilters>({});
@@ -681,7 +681,7 @@ export function Settings() {
             </div>}
           </dl>
           {enabled.length > 1 && <a href={href("environments")} className="row-link mt-1 text-[13px]">
-            <span className="flex-1">已连接 <span className="tabular-nums">{online}/{enabled.length}</span> 台环境</span>
+            <span className="flex-1">{online > 0 ? <>已连接 <span className="tabular-nums">{online}</span> 台环境</> : "暂无已连接环境"}</span>
             <ChevronRight aria-hidden className="h-4 w-4 text-faint" />
           </a>}
         </section>

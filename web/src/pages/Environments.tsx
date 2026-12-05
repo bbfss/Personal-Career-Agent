@@ -1063,6 +1063,7 @@ export function LanSharingSection() {
   const st = useEnrollState();
   const { connections } = useDevices();
   const servers = connections.filter((c) => c.enabled);
+  const onlineServers = servers.filter((c) => c.status.phase === "online");
   const [picked, setPicked] = useState<DeviceKey | null>(null);
   const conn =
     (picked ? servers.find((c) => c.key === picked) : undefined) ??
@@ -1106,7 +1107,7 @@ export function LanSharingSection() {
   const header = (
     <div className="flex items-center gap-2">
       {readOnly && <ReadOnlyBadge />}
-      {servers.length > 1 && <DeviceScopeSelect page="account" device={conn.key} onChange={setPicked} />}
+      {onlineServers.length > 1 && <DeviceScopeSelect page="account" device={conn.key} onChange={setPicked} />}
     </div>
   );
   if (!online) {

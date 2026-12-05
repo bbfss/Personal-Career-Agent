@@ -178,3 +178,35 @@ def test_fleet_members_persist_and_backfill_legacy_labels(tmp_path, vectors):
     assert a_info["platform"] == add["subject"]["platform"]
     assert store.member_labels()[genesis["subject"]["public_key"]] == genesis["subject"]["label"]
 
+
+def test_connector_peer_fails_fast_when_presence_synced_and_peer_offline(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from core import access, connector
+
+    dev = access.DeviceAccess(tmp_path / "dev")
+    flt = fleet.FleetStore(tmp_path / "fleet.sqlite3")
+    envelopes = []
+
+    async def run():
+        c = connector.Connector(SimpleNamespace(), SimpleNamespace(access=dev, fleet=flt))
+        try:
+            peer_pub = p.b64e(b"\x01" * 32)
+            c.fleet.device_public_key = lambda device: peer_pub if device == "offline-win" else None
+            c.fleet.member_scope_for_device = lambda pub, device: "operate" if device == "offline-win" else None
+            c.room = object()
+            c.presence = {}
+            c.presence_synced = True
+
+            async def fake_envelope(*args, **kwargs):
+                envelopes.append((args, kwargs))
+
+            c.envelope = fake_envelope
+            with pytest.raises(ConnectionError, match="Peer offline"):
+                await c.peer("offline-win")
+        finally:
+            await c.http.aclose()
+
+    asyncio.run(run())
+    assert envelopes == []
+

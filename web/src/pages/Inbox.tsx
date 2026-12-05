@@ -48,7 +48,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
   const connections = useConnections();
   const enabled = connections.filter((c) => c.enabled && (scope === "all" || c.key === scope));
   const canCreate = createTargetState(connections, scope, routeDevice).canCreate;
-  const multi = enabled.length > 1;
+  const multi = enabled.filter((c) => c.status.phase === "online").length > 1;
   const agentOptions = useScopedAgents();
   const paneAgents = useDeviceAgents(routeDevice).agents;
   const [q, setQ] = useState(() => getQuery());
@@ -116,7 +116,9 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
     return oldest ? items.reverse() : items;
   }, [convs, byDevice, tab, agentKey, defaults, oldest]);
   const selected = routeId ? convs?.find((c) => c.contact_id === routeId && c.device === routeDevice) : undefined;
-  const troubled = enabled.filter(isBad);
+  const troubled = enabled.filter((c) =>
+    scope === "all" ? c.status.phase === "unauthorized" || c.status.phase === "mismatch" : isBad(c),
+  );
 
   const listBesideChat = compactDock && profileOpen ? false : !listHidden || (compactDock && listPreview);
   const showList = !routeId || (md && listBesideChat);
