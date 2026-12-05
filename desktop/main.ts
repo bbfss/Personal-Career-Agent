@@ -22,7 +22,7 @@ import {
 } from "electron";
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
-import { chmodSync, copyFileSync, cpSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -1992,73 +1992,6 @@ function setupIpc() {
     }
     if (action === "minimize") win?.hide();
     else requestQuitWithUnsavedGuard();
-  });
-  ipcMain.handle("pca:adopt-legacy-data", async (e) => {
-    if (!trusted(e) || !win) throw new Error("Untrusted caller");
-    const picked = await dialog.showOpenDialog(win, {
-      title: "选择旧版 ServiceAgent 工作区目录",
-      properties: ["openDirectory"],
-    });
-    if (picked.canceled || !picked.filePaths[0]) return { ok: false };
-    const srcDir = picked.filePaths[0];
-    const managedDeviceDir = path.join(app.getPath("userData"), "agent", "device");
-    const backupDir = path.join(app.getPath("userData"), "agent", "backups", String(Date.now()));
-    mkdirSync(backupDir, { recursive: true });
-
-    // 串行停服后再复制旧版 .device 身份与凭据，确保沿用原有 device_id / 密钥 / fleet 信任链
-    roleSwitchChain = roleSwitchChain
-      .catch(() => currentDesktopState())
-      .then(async () => {
-        const prevConfig = { ...config };
-        const prevActive = activeRole;
-        const hadPrevDevice = existsSync(managedDeviceDir);
-        const prevBackup = path.join(backupDir, "previous-device");
-        try {
-          if (managedHost) await stopHost();
-          if (hadPrevDevice) {
-            cpSync(managedDeviceDir, prevBackup, { recursive: true });
-          }
-          const legacyDevDir = path.join(srcDir, ".device");
-          if (existsSync(legacyDevDir)) {
-            cpSync(legacyDevDir, path.join(backupDir, "legacy-device"), { recursive: true });
-            rmSync(managedDeviceDir, { recursive: true, force: true });
-            cpSync(legacyDevDir, managedDeviceDir, { recursive: true });
-            rmSync(path.join(managedDeviceDir, ".host.lock"), { force: true });
-          }
-          for (const candidate of [path.join(srcDir, ".data", "console.db"), path.join(path.dirname(srcDir), "data", "console.db")]) {
-            if (existsSync(candidate)) {
-              copyFileSync(candidate, path.join(backupDir, "console.db"));
-              break;
-            }
-          }
-          config = { ...config, legacyDataDir: srcDir, role: "agent" };
-          saveConfig(config);
-          if (managedHost) {
-            await startHost("agent");
-          } else {
-            activeRole = "agent";
-            broadcastDesktopState();
-          }
-          return currentDesktopState();
-        } catch (err) {
-          config = prevConfig;
-          saveConfig(config);
-          if (hadPrevDevice && existsSync(prevBackup)) {
-            rmSync(managedDeviceDir, { recursive: true, force: true });
-            cpSync(prevBackup, managedDeviceDir, { recursive: true });
-          }
-          if (managedHost) {
-            try {
-              await startHost(prevActive);
-            } catch {
-              /* 保持 error 状态 */
-            }
-          }
-          throw err;
-        }
-      });
-    await roleSwitchChain;
-    return { ok: true, path: srcDir };
   });
 }
 

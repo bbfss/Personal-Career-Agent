@@ -151,8 +151,6 @@ export interface Platform {
   ackQuitGuard?(hasUnsaved: boolean): void;
   /** 回复主进程的退出前未保存检查结果 */
   replyQuitGuard?(proceed: boolean): void;
-  /** 选择旧版工作区目录并备份沿用 */
-  adoptLegacyData?(): Promise<{ ok: boolean; path?: string; error?: string }>;
   /** 订阅桌面端宿主状态推送 */
   onDesktopState?(cb: (state: DesktopHostState) => void): () => void;
   /** 订阅主进程触发的关闭窗口确认事件 */

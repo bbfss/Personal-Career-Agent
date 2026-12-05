@@ -140,7 +140,6 @@ contextBridge.exposeInMainWorld("pcaDesktop", {
   ackClosePrompt: () => ipcRenderer.send("pca:close-prompt-shown"),
   ackQuitGuard: (hasUnsaved: boolean) => ipcRenderer.send("pca:quit-guard-shown", { hasUnsaved: Boolean(hasUnsaved) }),
   replyQuitGuard: (proceed: boolean) => ipcRenderer.send("pca:quit-guard-reply", { proceed: Boolean(proceed) }),
-  adoptLegacyData: () => ipcRenderer.invoke("pca:adopt-legacy-data") as Promise<{ ok: boolean; path?: string; error?: string }>,
   onDesktopState: (cb: (state: DesktopHostState) => void) => {
     const h = (_e: IpcRendererEvent, state: DesktopHostState) => cb(state);
     ipcRenderer.on("pca:desktop-state", h);

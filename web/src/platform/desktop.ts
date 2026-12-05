@@ -30,7 +30,6 @@ export interface PcaDesktop {
   ackClosePrompt?(): void;
   ackQuitGuard?(hasUnsaved: boolean): void;
   replyQuitGuard?(proceed: boolean): void;
-  adoptLegacyData?(): Promise<{ ok: boolean; path?: string; error?: string }>;
   onDesktopState?(cb: (state: DesktopHostState) => void): () => void;
   onClosePrompt?(cb: () => void): () => void;
   onQuitGuard?(cb: () => void): () => void;
@@ -82,7 +81,6 @@ export function withDesktop(base: Platform): Platform {
     ackClosePrompt: d.ackClosePrompt ? () => d.ackClosePrompt!() : undefined,
     ackQuitGuard: d.ackQuitGuard ? (hasUnsaved) => d.ackQuitGuard!(hasUnsaved) : undefined,
     replyQuitGuard: d.replyQuitGuard ? (proceed) => d.replyQuitGuard!(proceed) : undefined,
-    adoptLegacyData: d.adoptLegacyData ? () => d.adoptLegacyData!() : undefined,
     onDesktopState: d.onDesktopState ? (cb) => d.onDesktopState!(cb) : undefined,
     onClosePrompt: d.onClosePrompt ? (cb) => d.onClosePrompt!(cb) : undefined,
     onQuitGuard: d.onQuitGuard ? (cb) => d.onQuitGuard!(cb) : undefined,

@@ -553,7 +553,7 @@ function LanPair({ revoked, name, initialError }: { revoked: boolean; name?: str
   return (
     <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
       {revoked && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-2xs text-danger">此浏览器的配对已失效</p>}
-      <p className="text-sm text-muted">在 {name || "该设备"} 上打开 设置 › 账号与访问，开启局域网访问并生成配对码。</p>
+      <p className="text-sm text-muted">在 {name || "该设备"} 上打开 设置 › 环境与账号，开启局域网访问并生成配对码。</p>
       <label className="sr-only" htmlFor="lan-pair-code">配对码或链接</label>
       <input id="lan-pair-code" className="input h-10 font-mono" placeholder="配对码或链接" autoComplete="off" autoCapitalize="characters" spellCheck={false}
         value={value} onChange={(e) => setValue(e.target.value)} />
@@ -593,7 +593,7 @@ const ROLE_OPTIONS: { id: DesktopRole; title: string; summary: string; hint: str
     id: "remote",
     title: "仅远程遥控",
     summary: "远程遥控同账号其他设备上的客服服务端",
-    hint: "本机不运行客服 Agent，可随时在「设置 › 环境」开启。",
+    hint: "本机不运行客服 Agent，可随时在「设置 › 环境与账号」开启。",
     icon: Monitor,
   },
 ];
@@ -747,40 +747,15 @@ function DesktopSetup({ email }: { email?: string | null }) {
       writeKey("session", DESKTOP_ROLE_KEY, null);
       void refreshDirectory().catch(() => {});
     } catch (e) {
-      setError(accountError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const adopt = async () => {
-    const fn = platform().adoptLegacyData;
-    if (!fn || busy) return;
-    setBusy(true);
-    setError("");
-    try {
-      const res = await fn();
-      if (res.ok) {
-        writeKey("session", DESKTOP_ROLE_KEY, null);
-        toast("已关联旧工作区目录", "ok");
-        void refreshDirectory().catch(() => {});
-      }
-    } catch (e) {
-      setError(accountError(e));
+      const raw = e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim() : "";
+      setError(raw || accountError(e));
     } finally {
       setBusy(false);
     }
   };
 
   const selected = ROLE_OPTIONS.find((o) => o.id === role);
-  const footer = (
-    <>
-      <SignOutButton />
-      {role === "agent" && platform().adoptLegacyData && (
-        <button type="button" className="text-action" disabled={busy} onClick={() => void adopt()}>沿用旧数据目录</button>
-      )}
-    </>
-  );
+  const footer = <SignOutButton />;
 
   return (
     <Standalone title="选择本机模式" aside={email ?? undefined} footer={footer}>
