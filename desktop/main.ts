@@ -54,7 +54,10 @@ app.setName(APP_NAME);
 if (existsSync(legacyUserData) && !existsSync(nextUserData)) {
   app.setPath("userData", legacyUserData);
 }
-if (process.platform === "win32") app.setAppUserModelId("com.pca.rider-console");
+if (process.platform === "win32") {
+  // 开发态与正式安装包区分 AUMID，避免 node_modules\electron.exe 的临时快捷方式抢占开始菜单中的 ServiceAgent 索引项
+  app.setAppUserModelId(app.isPackaged ? "com.pca.rider-console" : "com.pca.rider-console.dev");
+}
 
 // ---------------------------------------------------------------- 桌面配置
 
