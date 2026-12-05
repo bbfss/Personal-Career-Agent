@@ -3278,9 +3278,8 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
                       <span>在这台电脑上打开并登录官方桌面版微信。</span>
                     </li>
                     {showRichPermPanel && modalPermGuide && (
-                      <li className="flex items-start gap-2.5">
-                        <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-warn/15 font-mono text-2xs font-medium text-warn">!</span>
-                        <div className="min-w-0 flex-1">
+                      <li className="pl-[30px]">
+                        <div className="min-w-0">
                           <DesktopPermissionPanel
                             compact
                             guide={modalPermGuide}
@@ -3300,17 +3299,15 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
                       </li>
                     )}
                     {needsMacAccessibility && (
-                      <li className="flex items-start gap-2.5">
-                        <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-warn/15 font-mono text-2xs font-medium text-warn">!</span>
-                        <div className="flex min-w-0 flex-1 flex-col gap-2 rounded-md border border-warn/30 bg-warn/5 p-2.5 text-2xs">
-                          <div className="font-medium text-fg">需要开启「ServiceAgent」辅助功能权限（macOS 首次必填）</div>
-                          <p className="text-muted">请在系统设置的「辅助功能」列表中勾选 <strong>ServiceAgent</strong>，勾选后点击重新检测。</p>
-                          <div className="flex flex-wrap gap-2">
-                            <button type="button" className="btn-outline" onClick={() => void desktopBridge.checkPermission(true)}>
+                      <li className="pl-[30px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line/70 px-3 py-2">
+                          <span className="text-[13px] font-medium text-fg">需要开启「ServiceAgent」辅助功能权限</span>
+                          <div className="flex items-center gap-1">
+                            <button type="button" className="btn-outline h-7 px-2.5 text-2xs" onClick={() => void desktopBridge.checkPermission(true)}>
                               去系统设置开启权限
                             </button>
-                            <button type="button" className="btn-ghost" onClick={() => void desktopBridge.checkPermission(false)}>
-                              我已开启，重新检测
+                            <button type="button" className="text-action" onClick={() => void desktopBridge.checkPermission(false)}>
+                              重新检测
                             </button>
                           </div>
                         </div>

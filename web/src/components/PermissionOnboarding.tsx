@@ -1,20 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  CheckCircle2,
-  Copy,
-  ExternalLink,
-  FolderOpen,
-  GripVertical,
-  RefreshCw,
-  RotateCw,
-  ShieldAlert,
-  ShieldCheck,
-} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowRight, ArrowUpRight, Check, Copy, RefreshCw } from "lucide-react";
 import {
   platform,
   type DesktopPermissionGuide,
   type DesktopPermissionItem,
+  type DesktopPermissionKey,
   type DesktopPermissionTarget,
 } from "../core";
 import { cx, Modal, Spinner, toast } from "../ui";
@@ -35,6 +25,24 @@ export function platformDisplayName(raw: string): string {
   if (s.includes("win")) return "Windows";
   if (s.includes("linux")) return "Linux";
   return raw || "桌面端";
+}
+
+/**
+ * 工作台是否已「正式就绪」、可以自动弹出权限引导：
+ * - 遥控模式（本机不跑服务端）：必须已登录，且已离开加载 / 空设备占位，落在可用页面；
+ * - 本机模式：本机服务在线，且账号探测已结束（不在启动检查中途弹出）。
+ */
+export function permissionAutoOpenReady(i: {
+  remoteOnly: boolean;
+  signedIn: boolean;
+  /** 遥控模式设备页仍在显示加载或「还没有可连接的客服服务端」 */
+  placeholder: boolean;
+  unknownDevice: boolean;
+  hostPhase: string;
+  session: string;
+}): boolean {
+  if (i.remoteOnly) return i.signedIn && !i.placeholder && !i.unknownDevice;
+  return i.hostPhase === "online" && i.session !== "unknown";
 }
 
 export function shouldAutoOpenPermissionOnboarding(
@@ -130,7 +138,7 @@ export function useDesktopPermissionGuide(opts?: { poll?: boolean }) {
       }
       return null;
     } catch {
-      toast("无法打开系统设置，请手动前往系统偏好设置", "error");
+      toast("无法打开系统设置，请手动前往", "error");
       return null;
     } finally {
       setBusyAction(null);
@@ -147,7 +155,7 @@ export function useDesktopPermissionGuide(opts?: { poll?: boolean }) {
         toast(res.message, "error");
       }
     } catch {
-      toast("无法直接打开系统设置，请手动打开", "error");
+      toast("无法打开系统设置，请手动前往", "error");
     } finally {
       setBusyAction(null);
     }
@@ -157,7 +165,7 @@ export function useDesktopPermissionGuide(opts?: { poll?: boolean }) {
     const cur = platform();
     if (!cur.revealDesktopApp) return;
     const res = await cur.revealDesktopApp().catch(() => ({ ok: false }));
-    if (!res.ok) toast("当前为开发运行模式，打包安装包后支持在访达定位应用", "error");
+    if (!res.ok) toast("开发模式下无法定位应用", "error");
   }, []);
 
   const startDragApp = useCallback(() => {
@@ -172,7 +180,7 @@ export function useDesktopPermissionGuide(opts?: { poll?: boolean }) {
       await cur.relaunchDesktopApp();
     } catch {
       setBusyAction(null);
-      toast("重启失败，请手动退出后重新打开 ServiceAgent", "error");
+      toast("重启失败，请手动退出后重新打开", "error");
     }
   }, []);
 
@@ -195,19 +203,52 @@ export function useDesktopPermissionGuide(opts?: { poll?: boolean }) {
   };
 }
 
-function statusPill(item: DesktopPermissionItem, needsRestart: boolean) {
-  if (item.status === "granted") {
-    if (item.key === "screen_recording" && needsRestart) {
-      return { label: "已开启 · 待重启", cls: "bg-primary-soft text-primary-ink" };
-    }
-    return { label: "已就绪", cls: "bg-ok-soft text-ok" };
-  }
-  if (item.status === "attention") {
-    return { label: item.required ? "建议确认" : "未检测到", cls: "bg-warn-soft text-warn" };
-  }
-  return { label: "待开启", cls: "bg-warn-soft text-warn" };
+// ---------------------------------------------------------------- 文案：短名称 + 4~6 字用途
+
+/** 各项权限的短名称与极短用途；旧版桌面端返回长标题时也以此为准 */
+const ITEM_COPY: Record<DesktopPermissionKey, { name: string; use: string }> = {
+  accessibility: { name: "辅助功能", use: "控制微信收发" },
+  screen_recording: { name: "录屏与系统录音", use: "校验当前会话" },
+  uia_automation: { name: "UI 自动化", use: "读取微信界面" },
+  wechat_installed: { name: "桌面微信", use: "本机收发消息" },
+  display_session: { name: "图形会话", use: "X11 · XWayland" },
+  atspi_accessibility: { name: "AT-SPI2", use: "读取微信界面" },
+  x11_tools: { name: "xdotool · xclip", use: "切换窗口与粘贴" },
+};
+
+export function permissionItemName(item: DesktopPermissionItem) {
+  return ITEM_COPY[item.key]?.name ?? item.title;
+}
+/** 已就绪显示固定用途；未就绪时若宿主给了极短原因（如「缺少 xclip」「未检测到」）就直接显示原因 */
+export function permissionItemUse(item: DesktopPermissionItem) {
+  const fixed = ITEM_COPY[item.key]?.use;
+  if (item.status !== "granted" && item.description && item.description.length <= 24 && /^(缺少|未检测|需要)/.test(item.description)) return item.description;
+  return fixed ?? item.description;
 }
 
+export function permissionTitle(guide: DesktopPermissionGuide) {
+  return guide.platform === "darwin" ? "开启系统权限" : "运行环境检查";
+}
+
+/** 标题下的一行引导；全部就绪且无需重启时返回空 */
+export function permissionLead(guide: DesktopPermissionGuide) {
+  if (guide.needsRestart) return "已开启，重启一次即可生效";
+  if (guide.ready) return "";
+  if (guide.platform === "darwin") return "点击直达系统设置，拖入应用即可";
+  if (guide.platform === "win32") return "";
+  return "安装缺少的组件后重新检测";
+}
+
+const firstMissingTarget = (guide: DesktopPermissionGuide) =>
+  guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget)?.settingsTarget;
+
+// ---------------------------------------------------------------- 复用列表
+
+/**
+ * 权限 / 依赖清单。完整弹窗与渠道页共用：
+ * - 未授权项整行可点，macOS 直达对应系统设置并弹出右侧置顶拖拽浮框；
+ * - compact 时额外带一行标题（渠道页不另起弹窗标题）。
+ */
 export function DesktopPermissionPanel({
   guide,
   compact = false,
@@ -215,8 +256,6 @@ export function DesktopPermissionPanel({
   onRefresh,
   onOpenHelper,
   onOpenSettings,
-  onRevealApp,
-  onStartDragApp,
   onRelaunch,
   onOpenFullModal,
 }: {
@@ -226,6 +265,7 @@ export function DesktopPermissionPanel({
   onRefresh: (force?: boolean) => Promise<unknown> | void;
   onOpenHelper: (target?: DesktopPermissionTarget) => Promise<unknown> | void;
   onOpenSettings: (target: DesktopPermissionTarget) => Promise<unknown> | void;
+  /** 兼容旧调用：拖拽与访达定位已移入置顶浮框 */
   onRevealApp?: () => Promise<unknown> | void;
   onStartDragApp?: () => void;
   onRelaunch?: () => Promise<unknown> | void;
@@ -233,24 +273,25 @@ export function DesktopPermissionPanel({
 }) {
   const [refreshing, setRefreshing] = useState(false);
   const isMac = guide.platform === "darwin";
-  const firstMissing = guide.items.find((i) => i.required && i.status !== "granted");
+  const isWin = guide.platform === "win32";
+  const isLinux = !isMac && !isWin;
 
-  // 合并 Linux 多项共用的同一条安装命令，避免界面重复贴出两遍
-  const sharedCommand = useMemo(() => {
-    const cmds = guide.items.map((i) => i.command).filter((c): c is string => Boolean(c));
-    return cmds.length > 0 ? cmds[0] : "";
-  }, [guide.items]);
+  // Linux 多项共用同一条安装命令，只显示一次
+  const command = useMemo(
+    () => guide.items.find((i) => i.command && i.status !== "granted")?.command ?? "",
+    [guide.items],
+  );
 
-  const copyCommand = async (cmd: string) => {
+  const copyCommand = async () => {
     try {
-      await platform().clipboard.writeText(cmd);
-      toast("已复制安装命令，请在终端粘贴执行后点击「重新检测」", "ok");
+      await platform().clipboard.writeText(command);
+      toast("已复制，粘贴到终端执行", "ok");
     } catch {
-      toast("复制失败，请手动选中命令复制", "error");
+      toast("复制失败，请手动选中复制", "error");
     }
   };
 
-  const handleRefresh = async () => {
+  const recheck = async () => {
     setRefreshing(true);
     try {
       await onRefresh(true);
@@ -259,220 +300,189 @@ export function DesktopPermissionPanel({
     }
   };
 
-  const title = isMac
-    ? !guide.ready
-      ? "需要开启「ServiceAgent」macOS 系统权限"
-      : guide.needsRestart
-        ? "系统权限已开启，重启后立即生效"
-        : "macOS 系统权限已全部就绪"
-    : guide.platform === "win32"
-      ? guide.ready
-        ? "Windows 运行环境与权限已就绪"
-        : "Windows 运行环境检查"
-      : guide.ready
-        ? "Linux 无障碍与桌面依赖已就绪"
-        : "需要准备 Linux 无障碍与窗口依赖";
+  const go = (target: DesktopPermissionTarget) => {
+    if (guide.supportsFloatingHelper) void onOpenHelper(target);
+    else void onOpenSettings(target);
+  };
+
+  const grantedCount = guide.items.filter((i) => i.status === "granted").length;
 
   return (
-    <div
-      className={cx(
-        "flex w-full flex-col gap-3 rounded-lg border p-3.5 text-left",
-        !guide.ready
-          ? "border-warn/35 bg-warn-soft/50"
-          : guide.needsRestart
-            ? "border-primary/30 bg-primary-soft/40"
-            : "border-ok/30 bg-ok-soft/45",
-      )}
-    >
-      <div className="flex flex-wrap items-start justify-between gap-2.5">
-        <div className="flex min-w-0 flex-1 items-start gap-2.5">
-          {!guide.ready ? (
-            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-warn" aria-hidden />
-          ) : guide.needsRestart ? (
-            <RotateCw className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden />
-          ) : (
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-ok" aria-hidden />
-          )}
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-fg">
-              <span>{title}</span>
-              <span className="rounded bg-panel/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted ring-1 ring-line">
-                {platformDisplayName(guide.platform)}
-              </span>
-            </div>
-            <p className="mt-0.5 text-2xs leading-relaxed text-muted">{guide.summary}</p>
+    <div className="flex w-full flex-col gap-2.5 text-left">
+      {compact && (
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-baseline gap-2">
+            <span className="text-[13px] font-medium text-fg">{permissionTitle(guide)}</span>
+            <span className="font-mono text-2xs tabular-nums text-faint">{grantedCount}/{guide.items.length}</span>
           </div>
-        </div>
-        {compact && onOpenFullModal && (
-          <button type="button" className="btn-ghost shrink-0 text-2xs" onClick={onOpenFullModal}>
-            详细引导
-          </button>
-        )}
-      </div>
-
-      {/* macOS 核心一步到位引导：点击直接跳到对应系统设置 + 右侧弹出置顶拖拽框 */}
-      {isMac && !guide.ready && (
-        <div className="flex flex-col gap-2.5 rounded-lg border border-primary/25 bg-panel p-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0 flex-1">
-              <div className="text-[12.5px] font-medium text-fg">
-                {guide.helperOpen ? "拖拽悬浮框已在屏幕右侧置顶显示" : "推荐：直达系统设置 + 弹出置顶拖拽框"}
-              </div>
-              <p className="mt-0.5 text-2xs text-muted">
-                点击按钮会自动跳到对应设置页并在旁侧浮出 ServiceAgent 图标，直接拖进左侧授权列表松手即可。
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn-primary shrink-0"
-              disabled={busyAction !== null}
-              onClick={() => void onOpenHelper(firstMissing?.settingsTarget ?? "accessibility")}
-            >
-              {busyAction && busyAction !== "relaunch" ? <Spinner /> : <ExternalLink className="h-3.5 w-3.5" />}
-              {guide.helperOpen ? "重新定位拖拽浮框" : "去系统设置开启权限（弹出拖拽框）"}
-            </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {guide.needsRestart && onRelaunch ? (
+              <button type="button" className="btn-primary h-7 px-2.5 text-2xs" disabled={busyAction === "relaunch"} onClick={() => void onRelaunch()}>
+                {busyAction === "relaunch" ? <Spinner /> : "重启生效"}
+              </button>
+            ) : (
+              <button type="button" className="text-action" disabled={refreshing} onClick={() => void recheck()}>
+                <RefreshCw className={cx("h-3 w-3", refreshing && "animate-spin")} aria-hidden />
+                重新检测
+              </button>
+            )}
+            {onOpenFullModal && (
+              <button type="button" className="text-action" onClick={onOpenFullModal}>引导</button>
+            )}
           </div>
-
-          {!compact && guide.canDragApp && onStartDragApp && (
-            <div
-              draggable
-              role="button"
-              tabIndex={0}
-              aria-label="按住拖拽 ServiceAgent.app 到 macOS 系统设置授权列表"
-              onDragStart={(e) => {
-                e.preventDefault();
-                onStartDragApp();
-              }}
-              className="flex cursor-grab items-center justify-between gap-3 rounded-lg border border-dashed border-primary/50 bg-primary-soft/35 px-3 py-2.5 transition-colors hover:bg-primary-soft/60 active:cursor-grabbing"
-            >
-              <div className="flex min-w-0 items-center gap-2.5">
-                <GripVertical className="h-4 w-4 shrink-0 text-primary" aria-hidden />
-                <div className="min-w-0">
-                  <div className="text-[12.5px] font-medium text-fg">ServiceAgent.app</div>
-                  <div className="truncate text-2xs text-muted">也可直接按住此卡片，拖进系统设置的授权列表</div>
-                </div>
-              </div>
-              <span className="shrink-0 rounded-md bg-panel px-2 py-0.5 text-[11px] font-medium text-primary-ink ring-1 ring-primary/25">
-                按住拖拽
-              </span>
-            </div>
-          )}
         </div>
       )}
 
-      {/* 权限 / 依赖清单 */}
-      <ul className="flex flex-col gap-2">
-        {guide.items.map((item) => {
-          const pill = statusPill(item, guide.needsRestart);
-          const done = item.status === "granted";
-          return (
-            <li
-              key={item.key}
-              className="flex flex-col gap-1.5 rounded-md border border-line bg-panel px-3 py-2.5 text-2xs"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  {done ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-ok" aria-hidden />
-                  ) : (
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-warn" aria-hidden />
-                  )}
-                  <span className="font-medium text-fg">{item.title}</span>
-                  <span className={cx("rounded px-1.5 py-0.5 text-[10px] font-medium", pill.cls)}>
-                    {pill.label}
-                  </span>
-                </div>
-                {item.settingsTarget && (
-                  <button
-                    type="button"
-                    className={done ? "btn-ghost h-7 px-2 text-2xs" : "btn-outline h-7 px-2.5 text-2xs"}
-                    disabled={busyAction !== null}
-                    onClick={() => {
-                      if (guide.supportsFloatingHelper) {
-                        void onOpenHelper(item.settingsTarget);
-                      } else {
-                        void onOpenSettings(item.settingsTarget!);
-                      }
-                    }}
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                    {item.actionLabel || "打开设置"}
-                  </button>
-                )}
-              </div>
-              <p className="pl-6 text-muted">{item.description}</p>
-              {!compact && item.hint && (
-                <p className="pl-6 text-[11px] text-faint">{item.hint}</p>
-              )}
-            </li>
-          );
-        })}
+      <ul className="overflow-hidden rounded-lg border border-line/70 bg-panel [&>li+li]:border-t [&>li+li]:border-line/60">
+        {guide.items.map((item, idx) => (
+          <PermissionRow
+            key={item.key}
+            item={item}
+            index={idx + 1}
+            platformKind={isMac ? "mac" : isWin ? "win" : "linux"}
+            needsRestart={guide.needsRestart}
+            busy={!!item.settingsTarget && busyAction === item.settingsTarget}
+            disabled={busyAction !== null}
+            onGo={go}
+          />
+        ))}
       </ul>
 
-      {/* Linux 一键复制安装命令 */}
-      {sharedCommand && (
-        <div className="flex flex-col gap-1.5 rounded-md border border-line bg-panel p-2.5 text-2xs">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-medium text-fg">在终端执行以下命令安装缺少的组件：</span>
-            <button
-              type="button"
-              className="btn-outline h-7 px-2.5 text-2xs"
-              onClick={() => void copyCommand(sharedCommand)}
-            >
-              <Copy className="h-3 w-3" />
-              复制安装命令
-            </button>
-          </div>
-          <pre
-            className="overflow-x-auto whitespace-pre-wrap break-all rounded bg-sunken px-2.5 py-2 font-mono text-[11px] text-fg"
-            translate="no"
-          >
-            {sharedCommand}
-          </pre>
+      {isLinux && command && (
+        <div className="flex items-center gap-1 rounded-md bg-sunken py-1 pl-2.5 pr-1">
+          <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[11px] text-fg [scrollbar-width:none]" translate="no" title={command}>
+            {command}
+          </code>
+          <button type="button" className="btn-ghost h-7 shrink-0 px-2 text-2xs" onClick={() => void copyCommand()}>
+            <Copy className="h-3 w-3" aria-hidden />
+            复制
+          </button>
         </div>
       )}
 
-      {/* 底部操作栏：重启生效 / 访达定位 / 重新检测 */}
-      <div className="flex flex-wrap items-center gap-2">
-        {guide.needsRestart && onRelaunch && (
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={busyAction === "relaunch"}
-            onClick={() => void onRelaunch()}
-          >
-            {busyAction === "relaunch" ? <Spinner /> : <RotateCw className="h-3.5 w-3.5" />}
-            立即重启 ServiceAgent 使权限生效
-          </button>
-        )}
-        <button
-          type="button"
-          className="btn-outline"
-          disabled={refreshing}
-          onClick={() => void handleRefresh()}
-        >
-          <RefreshCw className={cx("h-3.5 w-3.5", refreshing && "animate-spin")} />
-          {guide.ready ? "重新检测" : "我已开启，重新检测"}
-        </button>
-        {isMac && guide.appPath && onRevealApp && (
-          <button type="button" className="btn-ghost" onClick={() => void onRevealApp()}>
-            <FolderOpen className="h-3.5 w-3.5" />
-            在访达中显示应用
-          </button>
-        )}
-      </div>
+      {isMac && !guide.ready && (
+        <p className="text-[11px] text-faint">已有旧条目请先点「-」移除再拖入</p>
+      )}
+      {isWin && <p className="text-[11px] text-faint">请与微信以同等权限运行</p>}
     </div>
   );
 }
 
-/** 桌面端启动权限引导弹窗：启动时自动检测 macOS / Windows / Linux 权限与依赖，并支持随时从设置或托盘重新打开 */
-export function PermissionOnboardingModal() {
+function PermissionRow({
+  item,
+  index,
+  platformKind,
+  needsRestart,
+  busy,
+  disabled,
+  onGo,
+}: {
+  item: DesktopPermissionItem;
+  index: number;
+  platformKind: "mac" | "win" | "linux";
+  needsRestart: boolean;
+  busy: boolean;
+  disabled: boolean;
+  onGo: (target: DesktopPermissionTarget) => void;
+}) {
+  const done = item.status === "granted";
+  const pendingRestart = done && needsRestart && item.key === "screen_recording";
+  const name = permissionItemName(item);
+  const use = permissionItemUse(item);
+
+  const mark = (
+    <span
+      aria-hidden
+      className={cx(
+        "flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10.5px] font-medium tabular-nums",
+        done ? "bg-ok-soft text-ok" : "border border-line text-muted",
+      )}
+    >
+      {done ? <Check className="h-3 w-3" strokeWidth={2.5} /> : index}
+    </span>
+  );
+  const text = (
+    <span className="flex min-w-0 flex-1 items-baseline gap-2">
+      <span className="shrink-0 text-[13px] font-medium text-fg">{name}</span>
+      <span className="truncate text-2xs text-faint">{use}</span>
+    </span>
+  );
+
+  // macOS 未授权：整行直达系统设置 + 浮框；Windows / Linux：右侧直达系统设置
+  const target = item.settingsTarget;
+  const rowClickable = platformKind === "mac" && !done && !!target;
+  if (rowClickable) {
+    return (
+      <li>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onGo(target!)}
+          className="group flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors hover:bg-hover disabled:opacity-60"
+        >
+          {mark}
+          {text}
+          <span className="flex shrink-0 items-center gap-1 text-2xs font-medium text-primary-ink">
+            {busy ? <Spinner /> : null}
+            前往设置
+            <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" aria-hidden />
+          </span>
+        </button>
+      </li>
+    );
+  }
+
+  return (
+    <li className="flex items-center gap-3 px-3 py-2.5">
+      {mark}
+      {text}
+      {platformKind === "mac" ? (
+        <span className={cx("shrink-0 text-2xs", pendingRestart ? "text-primary-ink" : "text-ok")}>{pendingRestart ? "待重启" : "已开启"}</span>
+      ) : target && (platformKind === "win" || !done) ? (
+        <button
+          type="button"
+          className="text-action shrink-0"
+          disabled={disabled}
+          onClick={() => onGo(target)}
+          aria-label={`${name} 系统设置`}
+        >
+          系统设置
+          <ArrowUpRight className="h-3 w-3" aria-hidden />
+        </button>
+      ) : done ? (
+        <span className="shrink-0 text-2xs text-ok">已就绪</span>
+      ) : null}
+    </li>
+  );
+}
+
+// ---------------------------------------------------------------- 启动引导弹窗
+
+/**
+ * 桌面端启动权限引导。
+ * - `ready`：工作台正式就绪（已登录 / 本机服务在线）后才允许自动弹出；手动打开不受限。
+ * - `autoOpenDelayMs`：就绪后稍作过渡再弹，避免和工作台首帧抢视线。
+ */
+export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }: { ready?: boolean; autoOpenDelayMs?: number } = {}) {
   const [open, setOpen] = useState(false);
   const [sessionDismissed, setSessionDismissed] = useState(false);
+  const [armed, setArmed] = useState(false);
+  const [autoChecked, setAutoChecked] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
   const perm = useDesktopPermissionGuide({ poll: open });
-  const autoChecked = useRef(false);
 
-  // 允许从设置页或系统托盘主动唤起
+  // 就绪后再「上膛」；就绪前离开（如退出登录）会取消计时
+  useEffect(() => {
+    if (!ready || armed) return;
+    if (autoOpenDelayMs <= 0) {
+      setArmed(true);
+      return;
+    }
+    const t = setTimeout(() => setArmed(true), autoOpenDelayMs);
+    return () => clearTimeout(t);
+  }, [ready, armed, autoOpenDelayMs]);
+
+  // 允许从设置页、渠道页或系统托盘主动唤起，不受自动弹出门控限制
   useEffect(() => {
     const onOpen = () => {
       setSessionDismissed(false);
@@ -487,10 +497,10 @@ export function PermissionOnboardingModal() {
     };
   }, [perm.refresh]);
 
-  // 启动时按平台与授权状态自动决定是否展示引导
+  // 启动时按平台与授权状态决定是否展示引导（只判定一次）
   useEffect(() => {
-    if (!perm.available || !perm.guide || autoChecked.current) return;
-    autoChecked.current = true;
+    if (!armed || !perm.available || !perm.guide || autoChecked) return;
+    setAutoChecked(true);
     const storage = platform().storage;
     const seen = storage.get(PERM_ONBOARDING_SEEN_KEY) === "1";
     const dismissedForever = storage.get(PERM_ONBOARDING_DISMISSED_KEY) === "1";
@@ -499,54 +509,62 @@ export function PermissionOnboardingModal() {
     } else if (perm.guide.ready && !perm.guide.needsRestart && !seen) {
       storage.set(PERM_ONBOARDING_SEEN_KEY, "1");
     }
-  }, [perm.available, perm.guide, sessionDismissed]);
+  }, [armed, perm.available, perm.guide, sessionDismissed, autoChecked]);
 
-  // 如果原本在会话中已关闭，但用户刚授予了录屏权限触发 needsRestart，再次温和提醒重启
+  // 刚授予录屏权限需要重启：温和地再提醒一次
   useEffect(() => {
-    if (perm.guide?.needsRestart && !sessionDismissed) {
-      setOpen(true);
-    }
-  }, [perm.guide?.needsRestart, sessionDismissed]);
+    if (armed && perm.guide?.needsRestart && !sessionDismissed) setOpen(true);
+  }, [armed, perm.guide?.needsRestart, sessionDismissed]);
 
   if (!perm.available || !perm.guide) return null;
 
   const guide = perm.guide;
-  const markSeen = () => {
-    platform().storage.set(PERM_ONBOARDING_SEEN_KEY, "1");
-  };
-
-  const dismissThisSession = () => {
-    if (guide.ready && !guide.needsRestart) markSeen();
+  const isMac = guide.platform === "darwin";
+  const markSeen = () => platform().storage.set(PERM_ONBOARDING_SEEN_KEY, "1");
+  const close = () => {
     setSessionDismissed(true);
     setOpen(false);
     void perm.closeHelper();
   };
-
+  const later = () => {
+    if (guide.ready && !guide.needsRestart) markSeen();
+    close();
+  };
   const dismissForever = () => {
     markSeen();
     platform().storage.set(PERM_ONBOARDING_DISMISSED_KEY, "1");
-    setSessionDismissed(true);
-    setOpen(false);
-    void perm.closeHelper();
-    toast("已关闭启动权限提醒，可随时在「设置 → 通用」中重新打开", "ok");
+    close();
+    toast("可在「设置 → 通用」重新打开", "ok");
   };
-
   const finish = () => {
     markSeen();
-    setSessionDismissed(true);
-    setOpen(false);
-    void perm.closeHelper();
+    close();
+  };
+  const relaunch = async () => {
+    markSeen();
+    await perm.relaunchApp();
   };
 
-  const modalTitle =
-    guide.platform === "darwin"
-      ? "开始前准备：macOS 系统权限引导"
-      : guide.platform === "win32"
-        ? "开始前准备：Windows 环境与权限检查"
-        : "开始前准备：Linux 无障碍与依赖检查";
+  const recheck = async () => {
+    setRechecking(true);
+    try {
+      await perm.refresh(true);
+    } finally {
+      setRechecking(false);
+    }
+  };
+
+  const target = firstMissingTarget(guide);
+  const lead = permissionLead(guide);
+
+  let primary: { label: string; onClick: () => void; busy?: boolean } | null = null;
+  if (guide.needsRestart) primary = { label: "重启生效", onClick: () => void relaunch(), busy: perm.busyAction === "relaunch" };
+  else if (guide.ready) primary = { label: "完成", onClick: finish };
+  else if (isMac && target) primary = { label: "打开系统设置", onClick: () => void perm.openHelper(target), busy: perm.busyAction !== null && perm.busyAction !== "relaunch" };
+  else if (!isMac) primary = { label: "重新检测", onClick: () => void recheck(), busy: rechecking };
 
   return (
-    <Modal open={open} onClose={dismissThisSession} title={modalTitle} width={540}>
+    <Modal open={open} onClose={later} title={permissionTitle(guide)} description={lead || undefined} width={420}>
       <div className="flex flex-col gap-4">
         <DesktopPermissionPanel
           guide={guide}
@@ -554,29 +572,19 @@ export function PermissionOnboardingModal() {
           onRefresh={perm.refresh}
           onOpenHelper={perm.openHelper}
           onOpenSettings={perm.openSettings}
-          onRevealApp={perm.revealApp}
-          onStartDragApp={perm.startDragApp}
-          onRelaunch={async () => {
-            markSeen();
-            await perm.relaunchApp();
-          }}
+          onRelaunch={relaunch}
         />
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+        <div className="flex items-center justify-between gap-2">
           {!guide.ready ? (
-            <button type="button" className="btn-ghost text-2xs text-muted" onClick={dismissForever}>
-              暂不使用本机微信，不再提示
-            </button>
-          ) : (
-            <span className="text-2xs text-faint">可随时在「设置 → 通用」或托盘菜单再次检查</span>
-          )}
+            <button type="button" className="text-action" onClick={dismissForever}>不再提示</button>
+          ) : <span />}
           <div className="flex items-center gap-2">
-            {guide.ready && !guide.needsRestart ? (
-              <button type="button" className="btn-primary" onClick={finish}>
-                完成，开始使用
-              </button>
-            ) : (
-              <button type="button" className="btn-outline" onClick={dismissThisSession}>
-                稍后再说
+            {!(guide.ready && !guide.needsRestart) && (
+              <button type="button" className="btn-ghost" onClick={later}>稍后</button>
+            )}
+            {primary && (
+              <button type="button" className="btn-primary" data-autofocus disabled={primary.busy} onClick={primary.onClick}>
+                {primary.busy ? <Spinner /> : primary.label}
               </button>
             )}
           </div>

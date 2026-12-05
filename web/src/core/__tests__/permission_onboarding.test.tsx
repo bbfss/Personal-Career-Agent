@@ -4,9 +4,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import {
+  DesktopPermissionPanel,
   openPermissionOnboardingModal,
   PERM_ONBOARDING_DISMISSED_KEY,
   PERM_ONBOARDING_SEEN_KEY,
+  permissionAutoOpenReady,
   PermissionOnboardingModal,
   shouldAutoOpenPermissionOnboarding,
 } from "../../components/PermissionOnboarding";
@@ -34,6 +36,7 @@ function makePlatform(over: Partial<Platform> = {}): Platform {
   };
 }
 
+// 旧版桌面端返回的长标题：前端应统一显示为短名称 + 极短用途
 function macGuide(over: Partial<DesktopPermissionGuide> = {}): DesktopPermissionGuide {
   return {
     platform: "darwin",
@@ -43,25 +46,25 @@ function macGuide(over: Partial<DesktopPermissionGuide> = {}): DesktopPermission
     canDragApp: true,
     supportsFloatingHelper: true,
     helperOpen: false,
-    summary: "只需把右侧置顶浮框里的 ServiceAgent 图标拖进系统设置列表，即可一步完成授权。",
+    summary: "点击直达系统设置，拖入应用即可",
     items: [
       {
         key: "accessibility",
         title: "辅助功能（控制键盘与点击）",
-        description: "用于安全切换目标微信会话并发送回复。",
+        description: "用于安全切换目标微信会话并发送回复，不会读取系统密码或其他应用数据。",
         required: true,
         status: "missing",
-        actionLabel: "前往辅助功能设置",
+        actionLabel: "前往设置",
         settingsTarget: "accessibility",
-        hint: "若列表里已有旧的 ServiceAgent，先选中点左下角「-」移除再拖入。",
+        hint: "旧条目先点「-」移除再拖入",
       },
       {
         key: "screen_recording",
         title: "录屏与系统录音（防发错联系人校验）",
-        description: "仅用于本地 OCR 核验当前微信会话标题。",
+        description: "仅在本地通过系统 OCR 核验当前微信会话标题，确保回复绝对不会发错人。",
         required: true,
         status: "missing",
-        actionLabel: "前往录屏权限设置",
+        actionLabel: "前往设置",
         settingsTarget: "screen_recording",
       },
     ],
@@ -78,25 +81,25 @@ function winGuide(over: Partial<DesktopPermissionGuide> = {}): DesktopPermission
     canDragApp: false,
     supportsFloatingHelper: false,
     helperOpen: false,
-    summary: "Windows 无需手动拖拽授权，确认微信与 ServiceAgent 同权限运行即可直接连接。",
+    summary: "请与微信以同等权限运行",
     items: [
       {
         key: "uia_automation",
-        title: "Windows 无障碍与 UI 自动化（UIA）",
-        description: "已内置 Windows 官方 UIA 自动化组件，无需手动弹窗授权。",
+        title: "UI 自动化",
+        description: "读取微信界面",
         required: true,
         status: "granted",
-        actionLabel: "打开 Windows 辅助功能设置",
+        actionLabel: "系统设置",
         settingsTarget: "windows_accessibility",
-        hint: "请让 ServiceAgent 与桌面微信保持相同权限级别运行。",
+        hint: "请与微信以同等权限运行",
       },
       {
         key: "wechat_installed",
-        title: "本机官方桌面版微信",
-        description: "已检测到微信客户端（Weixin.exe）。",
+        title: "桌面微信",
+        description: "已安装 · Weixin.exe",
         required: false,
         status: "granted",
-        actionLabel: "查看已安装应用",
+        actionLabel: "系统设置",
         settingsTarget: "windows_apps",
       },
     ],
@@ -104,8 +107,8 @@ function winGuide(over: Partial<DesktopPermissionGuide> = {}): DesktopPermission
   };
 }
 
+const LINUX_CMD = "sudo apt update && sudo apt install -y python3-pyatspi xdotool xclip";
 function linuxGuide(over: Partial<DesktopPermissionGuide> = {}): DesktopPermissionGuide {
-  const cmd = "sudo apt update && sudo apt install -y python3-pyatspi xdotool xclip";
   return {
     platform: "linux",
     ready: false,
@@ -114,33 +117,20 @@ function linuxGuide(over: Partial<DesktopPermissionGuide> = {}): DesktopPermissi
     canDragApp: false,
     supportsFloatingHelper: false,
     helperOpen: false,
-    summary: "请先安装缺少的无障碍依赖与窗口工具，安装后点击「重新检测」即可立即生效。",
+    summary: "安装缺少的组件后重新检测",
     items: [
-      {
-        key: "display_session",
-        title: "桌面图形会话（X11 / XWayland）",
-        description: "已检测到标准 X11 桌面会话。",
-        required: true,
-        status: "granted",
-      },
+      { key: "display_session", title: "图形会话", description: "X11", required: true, status: "granted" },
       {
         key: "atspi_accessibility",
-        title: "AT-SPI2 无障碍服务（python3-pyatspi）",
-        description: "缺少 python3-pyatspi。",
+        title: "AT-SPI2",
+        description: "缺少 python3-pyatspi",
         required: true,
         status: "missing",
-        actionLabel: "打开系统无障碍设置",
+        actionLabel: "系统设置",
         settingsTarget: "linux_accessibility",
-        command: cmd,
+        command: LINUX_CMD,
       },
-      {
-        key: "x11_tools",
-        title: "窗口与剪贴板工具（xdotool / xclip）",
-        description: "缺少 xdotool、xclip。",
-        required: true,
-        status: "missing",
-        command: cmd,
-      },
+      { key: "x11_tools", title: "xdotool · xclip", description: "缺少 xdotool、xclip", required: true, status: "missing", command: LINUX_CMD },
     ],
     ...over,
   };
@@ -169,6 +159,9 @@ async function click(el: HTMLElement) {
     el.click();
   });
 }
+const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+const buttons = (scope: ParentNode) => [...scope.querySelectorAll<HTMLButtonElement>("button")];
+const btn = (scope: ParentNode, text: string) => buttons(scope).find((b) => b.textContent?.trim() === text || b.getAttribute("aria-label") === text);
 
 describe("shouldAutoOpenPermissionOnboarding", () => {
   it("opens on macOS/Linux when missing permissions, stays silent when already ready, and prioritizes needsRestart", () => {
@@ -183,50 +176,90 @@ describe("shouldAutoOpenPermissionOnboarding", () => {
   });
 });
 
+describe("permissionAutoOpenReady (only after signing in and entering the workspace)", () => {
+  const base = { remoteOnly: true, signedIn: true, placeholder: false, unknownDevice: false, hostPhase: "online", session: "ok" };
+  it("remote-control mode requires an account and a real workspace page", () => {
+    expect(permissionAutoOpenReady(base)).toBe(true);
+    expect(permissionAutoOpenReady({ ...base, signedIn: false })).toBe(false);
+    expect(permissionAutoOpenReady({ ...base, placeholder: true })).toBe(false);
+    expect(permissionAutoOpenReady({ ...base, unknownDevice: true })).toBe(false);
+  });
+  it("local agent mode waits for the local service and the account probe", () => {
+    const local = { ...base, remoteOnly: false, signedIn: false };
+    expect(permissionAutoOpenReady(local)).toBe(true); // 本机模式账号可选
+    expect(permissionAutoOpenReady({ ...local, session: "unknown" })).toBe(false);
+    expect(permissionAutoOpenReady({ ...local, hostPhase: "connecting" })).toBe(false);
+    expect(permissionAutoOpenReady({ ...local, session: "unauthorized" })).toBe(true);
+  });
+});
+
 describe("PermissionOnboardingModal", () => {
   it("renders nothing in browser mode (non-desktop)", async () => {
     setPlatform(makePlatform({ isDesktop: false }));
     await act(async () => {
       root.render(<PermissionOnboardingModal />);
     });
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(dialog()).toBeNull();
   });
 
-  it("drives macOS floating drag-to-grant helper, inline drag, reveal, live status update, relaunch, and persistent dismiss", async () => {
+  it("does not auto-open before the workspace is ready, opens once ready (after the transition delay), and manual open is never gated", async () => {
+    setPlatform(makePlatform({ isDesktop: true, getDesktopPermissionGuide: vi.fn(async () => macGuide()) }));
+    await act(async () => {
+      root.render(<PermissionOnboardingModal ready={false} autoOpenDelayMs={30} />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    expect(dialog()).toBeNull();
+
+    // 登录 / 进入工作台后：过渡后才弹出
+    await act(async () => {
+      root.render(<PermissionOnboardingModal ready autoOpenDelayMs={30} />);
+    });
+    expect(dialog()).toBeNull();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    expect(dialog()).not.toBeNull();
+    expect(dialog()!.textContent).toContain("开启系统权限");
+  });
+
+  it("can still be opened manually from settings / tray while auto-open is gated", async () => {
+    setPlatform(makePlatform({ isDesktop: true, getDesktopPermissionGuide: vi.fn(async () => macGuide()) }));
+    await act(async () => {
+      root.render(<PermissionOnboardingModal ready={false} />);
+    });
+    expect(dialog()).toBeNull();
+    await act(async () => {
+      openPermissionOnboardingModal();
+    });
+    expect(dialog()).not.toBeNull();
+  });
+
+  it("macOS: minimal rows jump straight to settings + floating drag helper, short footnote, relaunch and persistent dismiss", async () => {
     const guideListeners = new Set<(g: DesktopPermissionGuide) => void>();
-    const openListeners = new Set<() => void>();
     let currentGuide = macGuide();
     const emitGuide = (next: DesktopPermissionGuide) => {
       currentGuide = next;
       for (const fn of guideListeners) fn(next);
     };
-
-    const getDesktopPermissionGuide = vi.fn(async () => currentGuide);
     const openDesktopPermissionHelper = vi.fn(async (_target?: DesktopPermissionTarget) => {
       const next = { ...currentGuide, helperOpen: true };
       emitGuide(next);
       return next;
     });
     const closeDesktopPermissionHelper = vi.fn(async () => {});
-    const revealDesktopApp = vi.fn(async () => ({ ok: true }));
-    const startDesktopAppDrag = vi.fn();
     const relaunchDesktopApp = vi.fn(async () => {});
 
     const p = makePlatform({
       isDesktop: true,
-      getDesktopPermissionGuide,
+      getDesktopPermissionGuide: vi.fn(async () => currentGuide),
       openDesktopPermissionHelper,
       closeDesktopPermissionHelper,
-      revealDesktopApp,
-      startDesktopAppDrag,
       relaunchDesktopApp,
       onDesktopPermissionGuide: (cb) => {
         guideListeners.add(cb);
         return () => { guideListeners.delete(cb); };
-      },
-      onOpenDesktopPermissionOnboarding: (cb) => {
-        openListeners.add(cb);
-        return () => { openListeners.delete(cb); };
       },
     });
     setPlatform(p);
@@ -235,69 +268,58 @@ describe("PermissionOnboardingModal", () => {
       root.render(<PermissionOnboardingModal />);
     });
 
-    const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const dlg = dialog()!;
     expect(dlg).not.toBeNull();
-    expect(dlg.textContent).toContain("开始前准备：macOS 系统权限引导");
-    expect(dlg.textContent).toContain("辅助功能（控制键盘与点击）");
-    expect(dlg.textContent).toContain("录屏与系统录音（防发错联系人校验）");
+    const text = dlg.textContent ?? "";
+    expect(text).toContain("开启系统权限");
+    expect(text).toContain("点击直达系统设置，拖入应用即可");
+    expect(text).toContain("辅助功能");
+    expect(text).toContain("控制微信收发");
+    expect(text).toContain("录屏与系统录音");
+    expect(text).toContain("校验当前会话");
+    expect(text).toContain("已有旧条目请先点「-」移除再拖入");
+    // 去长文案 / 去勋章 / 去告警套娃
+    expect(text).not.toContain("防发错联系人校验");
+    expect(text).not.toContain("不会读取系统密码");
+    expect(dlg.querySelector(".bg-warn-soft, [class*='bg-warn-soft']")).toBeNull();
+    expect(dlg.querySelector('[draggable="true"]')).toBeNull();
 
-    // Clicking primary button launches System Settings + floating drag helper
-    const helperBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("去系统设置开启权限（弹出拖拽框）"),
-    )!;
-    await click(helperBtn);
-    expect(openDesktopPermissionHelper).toHaveBeenCalledWith("accessibility");
+    // 点击任一未授权整行：直达对应系统设置 + 弹出右侧置顶拖拽浮框
+    const screenRow = buttons(dlg).find((b) => b.textContent?.includes("录屏与系统录音"))!;
+    expect(screenRow.textContent).toContain("前往设置");
+    await click(screenRow);
+    expect(openDesktopPermissionHelper).toHaveBeenLastCalledWith("screen_recording");
 
-    // Inline drag card triggers native startDrag
-    const dragCard = dlg.querySelector<HTMLElement>('[draggable="true"]')!;
-    expect(dragCard).not.toBeNull();
-    await act(async () => {
-      dragCard.dispatchEvent(new Event("dragstart", { bubbles: true, cancelable: true }));
-    });
-    expect(startDesktopAppDrag).toHaveBeenCalledTimes(1);
+    // 底部单一主按钮：打开系统设置（首个未授权项）
+    await click(btn(dlg, "打开系统设置")!);
+    expect(openDesktopPermissionHelper).toHaveBeenLastCalledWith("accessibility");
 
-    // Reveal in Finder fallback button
-    const revealBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("在访达中显示应用"),
-    )!;
-    await click(revealBtn);
-    expect(revealDesktopApp).toHaveBeenCalledTimes(1);
-
-    // Dismiss forever persists flag and closes modal
-    const dismissBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("暂不使用本机微信，不再提示"),
-    )!;
-    await click(dismissBtn);
+    // 不再提示：持久化并关闭，同时收起浮框
+    await click(btn(dlg, "不再提示")!);
     expect(p.storage.get(PERM_ONBOARDING_DISMISSED_KEY)).toBe("1");
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(closeDesktopPermissionHelper).toHaveBeenCalled();
+    expect(dialog()).toBeNull();
 
-    // Can still be reopened manually from Settings or Tray
+    // 仍可从设置 / 托盘手动打开
     await act(async () => {
       openPermissionOnboardingModal();
     });
-    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(dialog()).not.toBeNull();
 
-    // Live grant of both permissions with needsRestart shows 1-click relaunch button
+    // 两项均已开启但需重启：单一主按钮「重启生效」
     await act(async () => {
-      emitGuide(
-        macGuide({
-          ready: true,
-          needsRestart: true,
-          items: macGuide().items.map((item) => ({ ...item, status: "granted" as const })),
-        }),
-      );
+      emitGuide(macGuide({ ready: true, needsRestart: true, items: macGuide().items.map((i) => ({ ...i, status: "granted" as const })) }));
     });
-    const relaunchDlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    const relaunchBtn = [...relaunchDlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("立即重启 ServiceAgent 使权限生效"),
-    )!;
-    expect(relaunchBtn).toBeTruthy();
-    await click(relaunchBtn);
+    const relaunchDlg = dialog()!;
+    expect(relaunchDlg.textContent).toContain("已开启，重启一次即可生效");
+    expect(relaunchDlg.textContent).toContain("待重启");
+    expect(relaunchDlg.textContent).not.toContain("已有旧条目");
+    await click(btn(relaunchDlg, "重启生效")!);
     expect(relaunchDesktopApp).toHaveBeenCalledTimes(1);
     expect(p.storage.get(PERM_ONBOARDING_SEEN_KEY)).toBe("1");
   });
 
-  it("shows Windows first-run readiness & privilege parity check and opens Windows accessibility settings", async () => {
+  it("Windows: two short rows, one-line parity note, direct settings link, done", async () => {
     const openDesktopPermissionSettings = vi.fn(async () => ({ opened: true }));
     const p = makePlatform({
       isDesktop: true,
@@ -310,75 +332,78 @@ describe("PermissionOnboardingModal", () => {
       root.render(<PermissionOnboardingModal />);
     });
 
-    const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(dlg.textContent).toContain("开始前准备：Windows 环境与权限检查");
-    expect(dlg.textContent).toContain("Windows 无障碍与 UI 自动化（UIA）");
-    expect(dlg.textContent).toContain("保持相同权限级别");
+    const dlg = dialog()!;
+    expect(dlg.textContent).toContain("运行环境检查");
+    expect(dlg.textContent).toContain("UI 自动化");
+    expect(dlg.textContent).toContain("桌面微信");
+    expect(dlg.textContent).toContain("请与微信以同等权限运行");
+    expect(dlg.textContent).not.toContain("不再提示");
 
-    const settingsBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("打开 Windows 辅助功能设置"),
-    )!;
-    await click(settingsBtn);
+    await click(btn(dlg, "UI 自动化 系统设置")!);
     expect(openDesktopPermissionSettings).toHaveBeenCalledWith("windows_accessibility");
 
-    const doneBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("完成，开始使用"),
-    )!;
-    await click(doneBtn);
+    await click(btn(dlg, "完成")!);
     expect(p.storage.get(PERM_ONBOARDING_SEEN_KEY)).toBe("1");
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(dialog()).toBeNull();
   });
 
-  it("shows Linux missing AT-SPI2/X11 dependencies with single deduplicated copyable command and live re-check", async () => {
+  it("Linux: three short rows, single compact copyable command and live re-check", async () => {
     const writeText = vi.fn(async () => {});
     const openDesktopPermissionSettings = vi.fn(async () => ({ opened: true }));
     let current = linuxGuide();
     const getDesktopPermissionGuide = vi.fn(async (force?: boolean) => {
       if (force) {
-        current = linuxGuide({
-          ready: true,
-          summary: "Linux 无障碍与桌面工具均已就绪。",
-          items: linuxGuide().items.map((item) => ({ ...item, status: "granted" as const, command: undefined })),
-        });
+        current = linuxGuide({ ready: true, items: linuxGuide().items.map((i) => ({ ...i, status: "granted" as const, command: undefined })) });
       }
       return current;
     });
-
-    setPlatform(
-      makePlatform({
-        isDesktop: true,
-        clipboard: { writeText },
-        getDesktopPermissionGuide,
-        openDesktopPermissionSettings,
-      }),
-    );
+    setPlatform(makePlatform({ isDesktop: true, clipboard: { writeText }, getDesktopPermissionGuide, openDesktopPermissionSettings }));
 
     await act(async () => {
       root.render(<PermissionOnboardingModal />);
     });
 
-    const dlg = document.querySelector<HTMLElement>('[role="dialog"]')!;
-    expect(dlg.textContent).toContain("开始前准备：Linux 无障碍与依赖检查");
-    // Shared install command should appear once, not duplicated per item
-    expect(dlg.querySelectorAll("pre").length).toBe(1);
+    const dlg = dialog()!;
+    expect(dlg.textContent).toContain("运行环境检查");
+    expect(dlg.textContent).toContain("图形会话");
+    expect(dlg.textContent).toContain("AT-SPI2");
+    expect(dlg.textContent).toContain("xdotool · xclip");
+    expect(dlg.textContent).toContain("缺少 xdotool、xclip");
+    // 多项共用的安装命令只出现一次
+    const codes = dlg.querySelectorAll("code");
+    expect(codes.length).toBe(1);
+    expect(codes[0].textContent).toBe(LINUX_CMD);
 
-    const copyBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("复制安装命令"),
-    )!;
-    await click(copyBtn);
-    expect(writeText).toHaveBeenCalledWith("sudo apt update && sudo apt install -y python3-pyatspi xdotool xclip");
+    await click(btn(dlg, "复制")!);
+    expect(writeText).toHaveBeenCalledWith(LINUX_CMD);
 
-    const linuxSettingsBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("打开系统无障碍设置"),
-    )!;
-    await click(linuxSettingsBtn);
+    await click(btn(dlg, "AT-SPI2 系统设置")!);
     expect(openDesktopPermissionSettings).toHaveBeenCalledWith("linux_accessibility");
 
-    const recheckBtn = [...dlg.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("我已开启，重新检测"),
-    )!;
-    await click(recheckBtn);
+    await click(btn(dlg, "重新检测")!);
     expect(getDesktopPermissionGuide).toHaveBeenCalledWith(true);
-    expect(dlg.textContent).toContain("完成，开始使用");
+    expect(dlg.querySelectorAll("code").length).toBe(0);
+    expect(btn(dlg, "完成")).toBeTruthy();
+  });
+});
+
+describe("DesktopPermissionPanel compact (channel page)", () => {
+  it("renders a terse header with progress, row-level jump and a quiet link to the full guide", async () => {
+    setPlatform(makePlatform({ isDesktop: true }));
+    const onOpenHelper = vi.fn();
+    const onOpenFullModal = vi.fn();
+    const guide = macGuide({ items: macGuide().items.map((i) => (i.key === "screen_recording" ? { ...i, status: "granted" as const } : i)) });
+    await act(async () => {
+      root.render(
+        <DesktopPermissionPanel compact guide={guide} onRefresh={vi.fn()} onOpenHelper={onOpenHelper} onOpenSettings={vi.fn()} onOpenFullModal={onOpenFullModal} />,
+      );
+    });
+    expect(host.textContent).toContain("开启系统权限");
+    expect(host.textContent).toContain("1/2");
+    expect(host.textContent).toContain("已开启");
+    await click(buttons(host).find((b) => b.textContent?.includes("辅助功能"))!);
+    expect(onOpenHelper).toHaveBeenCalledWith("accessibility");
+    await click(btn(host, "引导")!);
+    expect(onOpenFullModal).toHaveBeenCalled();
   });
 });

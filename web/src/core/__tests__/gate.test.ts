@@ -103,6 +103,19 @@ describe("deriveGate: local", () => {
     expect(s(local({ phase: "offline", everOnline: true, timedOut: true }))).toBe("ready");
     expect(s(base({ mode: "local", session: "unauthorized" }, { phase: "online" }))).toBe("ready");
   });
+  it("desktop remote-control mode never skips the login step", () => {
+    const remote = (over: Partial<GateInput>) => base({ mode: "local", desktopNeedsLogin: true, ...over }, { phase: "online", everOnline: true });
+    expect(s(remote({ session: "unknown" }))).toBe("checking");
+    expect(deriveGate(remote({ session: "unauthorized" }))).toEqual({ s: "signed-out", authError: undefined });
+    expect(deriveGate(remote({ session: "unauthorized", authError: "INVALID_STATE" }))).toEqual({ s: "signed-out", authError: "INVALID_STATE" });
+    expect(deriveGate(remote({ session: "error" }))).toEqual({ s: "unreachable", target: "cp" });
+    expect(s(remote({ session: "ok", signedIn: true }))).toBe("ready");
+    // 本机服务尚未起来时仍先等本机连接；首次选角色优先于登录
+    expect(s(base({ mode: "local", desktopNeedsLogin: true, session: "unauthorized" }, { phase: "connecting" }))).toBe("checking");
+    expect(s(remote({ session: "unauthorized", desktopNeedsSetup: true }))).toBe("desktop-setup");
+    // 本机 agent 模式（无 desktopNeedsLogin）账号仍可选
+    expect(s(base({ mode: "local", desktopNeedsLogin: false, session: "unauthorized" }, { phase: "online" }))).toBe("ready");
+  });
 });
 
 describe("deriveGate: lan", () => {
@@ -194,6 +207,8 @@ describe("gate screens never render the workspace shell", () => {
     ["lan", { s: "pair", reason: "revoked" }],
     ["lan", { s: "unreachable", target: "device" }],
     ["local", { s: "unreachable", target: "device" }],
+    ["local", { s: "signed-out" }],
+    ["local", { s: "unreachable", target: "cp" }],
   ];
   for (const [mode, gate] of cases) {
     it(`${mode} · ${gate.s}${"reason" in gate ? ` · ${gate.reason}` : ""}`, () => {

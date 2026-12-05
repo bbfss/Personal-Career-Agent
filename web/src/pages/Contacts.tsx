@@ -600,40 +600,36 @@ function DesktopPermissionSettings() {
   const perm = useDesktopPermissionGuide();
   if (!perm.available || !perm.guide) return null;
   const guide = perm.guide;
-  const statusText = !guide.ready
-    ? "有必需权限待开启"
-    : guide.needsRestart
-      ? "权限已开启，重启后生效"
-      : "全部权限与依赖已就绪";
+  const pending = guide.items.filter((i) => i.required && i.status !== "granted").length;
+  const statusText = !guide.ready ? `${pending} 项待开启` : guide.needsRestart ? "重启后生效" : "已就绪";
+  const target = guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget)?.settingsTarget;
   return (
     <section>
-      <h2>系统权限与启动引导</h2>
+      <h2>系统权限</h2>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-[13px]">
-            <span
-              className={cx(
-                "h-1.5 w-1.5 shrink-0 rounded-full",
-                !guide.ready ? "bg-warn" : guide.needsRestart ? "bg-primary" : "bg-ok",
-              )}
-            />
-            <span>{platformDisplayName(guide.platform)} · {statusText}</span>
-          </div>
-          <p className="mt-0.5 text-2xs text-muted">{guide.summary}</p>
+        <div className="flex min-w-0 items-center gap-2 text-[13px]">
+          <span
+            aria-hidden
+            className={cx(
+              "h-1.5 w-1.5 shrink-0 rounded-full",
+              !guide.ready ? "bg-warn" : guide.needsRestart ? "bg-primary" : "bg-ok",
+            )}
+          />
+          <span className="text-fg">{platformDisplayName(guide.platform)}</span>
+          <span className="text-muted">{statusText}</span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {guide.needsRestart && (
+          {guide.needsRestart ? (
             <button type="button" className="btn-primary" onClick={() => void perm.relaunchApp()}>
-              重启使权限生效
+              重启生效
             </button>
-          )}
-          {guide.supportsFloatingHelper && !guide.ready && (
-            <button type="button" className="btn-primary" onClick={() => void perm.openHelper()}>
-              去系统设置（弹出拖拽框）
+          ) : guide.supportsFloatingHelper && !guide.ready ? (
+            <button type="button" className="btn-primary" onClick={() => void perm.openHelper(target)}>
+              前往设置
             </button>
-          )}
+          ) : null}
           <button type="button" className="btn-outline" onClick={openPermissionOnboardingModal}>
-            打开权限引导
+            查看
           </button>
         </div>
       </div>

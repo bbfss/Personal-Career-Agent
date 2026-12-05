@@ -96,6 +96,8 @@ export interface GateInput {
   desktopLoading?: boolean;
   /** 托管桌面端首次启动、尚未选择本机角色 */
   desktopNeedsSetup?: boolean;
+  /** 托管桌面端处于遥控模式（本机不跑服务端）且未登录：必须先走登录页，不能直接进工作台 */
+  desktopNeedsLogin?: boolean;
   host: {
     phase: DevicePhase;
     everOnline: boolean;
@@ -138,6 +140,12 @@ export function deriveGate(i: GateInput): GateState {
     if (dev.s !== "ready") return dev;
     if (i.desktopLoading) return { s: "checking" };
     if (i.desktopNeedsSetup) return { s: "desktop-setup" };
+    // 遥控模式下工作台的一切都依赖账号：未登录时停在登录页，账号探测中先停启动页，避免闪出空工作台或提前弹权限
+    if (i.desktopNeedsLogin && !i.signedIn) {
+      if (i.session === "unknown") return { s: "checking" };
+      if (i.session === "error") return { s: "unreachable", target: "cp" };
+      return { s: "signed-out", authError: i.authError || undefined };
+    }
     return dev;
   }
   const name = i.host.name || undefined;
@@ -694,6 +702,29 @@ function DesktopSetup({ email, signedIn }: { email?: string | null; signedIn: bo
   );
 }
 
+/** 桌面遥控模式登录页的退路：改为本机运行服务端（无需账号） */
+function SwitchToLocalAgent() {
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      await setDesktopRole("agent");
+    } catch (e) {
+      toast(accountError(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <span className="text-2xs text-faint">遥控模式需登录</span>
+      <button type="button" className="text-action" disabled={busy} onClick={() => void run()}>
+        {busy ? <Spinner /> : "改在本机运行"}
+      </button>
+    </>
+  );
+}
+
 /** 未通过认证时的界面（不含工作台）；测试也直接渲染它 */
 export function GateScreen({ gate, mode, email, signedIn: accountSignedIn, userCode, enrollError, onRetry, onApproved }: {
   gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; signedIn?: boolean; userCode?: string | null;
@@ -719,19 +750,23 @@ export function GateScreen({ gate, mode, email, signedIn: accountSignedIn, userC
       return <BootSplash text="正在加入…" />;
     case "unreachable": {
       const title = gate.target === "cp" ? "无法连接账号服务" : mode === "lan" ? `无法连接 ${gate.name || "该设备"}` : "本机服务未响应";
+      const offlineEscape = gate.target === "cp" && mode === "local" && !!platform().isDesktop && !!platform().setRole;
       return (
-        <Standalone title={title}>
+        <Standalone title={title} footer={offlineEscape ? <SwitchToLocalAgent /> : undefined}>
           <button type="button" className="btn-primary h-10" onClick={onRetry}>重试</button>
         </Standalone>
       );
     }
-    case "signed-out":
+    case "signed-out": {
+      // 桌面遥控模式未登录：给离线用户留一条退路，改在本机运行服务端
+      const desktopRemote = mode === "local" && !!platform().isDesktop && !!platform().setRole;
       return (
-        <Standalone title="登录">
+        <Standalone title="登录" footer={desktopRemote ? <SwitchToLocalAgent /> : undefined}>
           {userCode && <p className="text-2xs text-muted">登录后批准服务器 <span className="font-mono text-fg">{fmtCode(userCode)}</span></p>}
           <LoginForm authError={gate.authError} />
         </Standalone>
       );
+    }
     case "waiting":
       return <EnrollWait submitError={enrollError} frame={({ title, children }) => <Standalone title={title} aside={aside} footer={footer}>{children}</Standalone>} />;
     case "approve-device":
@@ -805,9 +840,10 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
   const desktopManaged = mode === "local" && !!platform().isDesktop && !!platform().managedHost;
   const desktopLoading = desktopManaged && !desktopHost.loaded;
   const desktopNeedsSetup = desktopManaged && desktopHost.loaded && !!desktopHost.state?.managed && desktopHost.state.role === null;
+  const desktopNeedsLogin = desktopManaged && desktopHost.loaded && !!desktopHost.state?.managed && desktopHost.state.activeRole === "remote" && !st.account;
   const input: GateInput = {
     mode, session: st.session, signedIn: !!st.account, signedInHint: hint, enrollPhase: st.phase, deviceCount, userCode, authError: intents.authError,
-    desktopLoading, desktopNeedsSetup,
+    desktopLoading, desktopNeedsSetup, desktopNeedsLogin,
     host: {
       phase, everOnline, hasToken, timedOut, name: host.info?.name ?? probe.info?.name,
       access: host.info?.access ?? probe.info?.access, probe: lanUntrusted ? probe.status : undefined,

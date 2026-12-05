@@ -12,7 +12,7 @@ import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, Leave
 import Inbox, { NewContactModal } from "./pages/Inbox";
 import ApprovalBanner from "./components/ApprovalBanner";
 import { useEnrollState } from "./components/EnrollWait";
-import { PermissionOnboardingModal } from "./components/PermissionOnboarding";
+import { PermissionOnboardingModal, permissionAutoOpenReady } from "./components/PermissionOnboarding";
 // 静态引入：旧页面的懒加载资源失效后，更新入口仍然可用
 import { RefreshButton, UpdateButton, UpdateMenuItem, UpdateMoreDot, UpdatesDialog } from "./components/Updates";
 import { prepareMedia } from "./core/tunnel/transport";
@@ -841,6 +841,15 @@ export default function App() {
       </div>
     </Empty>
   );
+  // 启动权限引导只在「正式进入工作台」后自动弹出：遥控模式须已登录且已落到可用设备页；本机模式须服务在线且账号探测结束
+  const permissionReady = permissionAutoOpenReady({
+    remoteOnly: noLocalAgent,
+    signedIn: Boolean(enroll.account),
+    placeholder: controlGate !== null,
+    unknownDevice,
+    hostPhase: host.status.phase,
+    session: enroll.session,
+  });
 
   return (
     <div className="app-shell">
@@ -905,7 +914,7 @@ export default function App() {
       <UpdatesDialog open={updates} onClose={() => setUpdates(false)} />
       <LeaveDialog />
       <CloseConfirmModal />
-      <PermissionOnboardingModal />
+      <PermissionOnboardingModal ready={permissionReady} autoOpenDelayMs={350} />
     </div>
   );
 }

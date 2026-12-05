@@ -378,7 +378,7 @@ function getAppDragIcon(): Electron.NativeImage {
 
 function getAppIconDataUrl(): string {
   const img = nativeImage.createFromPath(resource("icon.png"));
-  if (!img.isEmpty()) return img.resize({ width: 84, height: 84, quality: "best" }).toDataURL();
+  if (!img.isEmpty()) return img.resize({ width: 128, height: 128, quality: "best" }).toDataURL();
   return "";
 }
 
@@ -455,31 +455,31 @@ function inspectPermissionGuide(forceRefresh = false): DesktopPermissionGuide {
     const items: DesktopPermissionItem[] = [
       {
         key: "accessibility",
-        title: "辅助功能（控制键盘与点击）",
-        description: "用于安全切换目标微信会话并发送回复，不会读取系统密码或其他应用数据。",
+        title: "辅助功能",
+        description: "控制微信收发",
         required: true,
         status: axGranted ? "granted" : "missing",
-        actionLabel: axGranted ? "查看辅助功能设置" : "前往辅助功能设置",
+        actionLabel: "前往设置",
         settingsTarget: "accessibility",
-        hint: "若列表里已有旧的 ServiceAgent，请先选中它点左下角「-」移除，再将悬浮框里的图标拖进去。",
+        hint: "旧条目先点「-」移除再拖入",
       },
       {
         key: "screen_recording",
-        title: "录屏与系统录音（防发错联系人校验）",
-        description: "仅在本地通过系统 OCR 核验当前微信会话标题，确保回复绝对不会发错人。",
+        title: "录屏与系统录音",
+        description: "校验当前会话",
         required: true,
         status: screenGranted ? "granted" : "missing",
-        actionLabel: screenGranted ? "查看录屏设置" : "前往录屏权限设置",
+        actionLabel: "前往设置",
         settingsTarget: "screen_recording",
-        hint: "将悬浮框里的 ServiceAgent 拖入列表并打开开关；首次授权后重启一次应用即可生效。",
+        hint: "首次开启需重启生效",
       },
     ];
     const ready = axGranted && screenGranted;
     const summary = ready
       ? needsRestart
-        ? "两项 macOS 权限均已开启，重启一次 ServiceAgent 后立即生效。"
-        : "macOS 系统权限已全部就绪，可直接一键连接本机微信。"
-      : "只需把右侧置顶浮框里的 ServiceAgent 图标拖进系统设置列表，即可一步完成授权。";
+        ? "已开启，重启一次即可生效"
+        : "系统权限已就绪"
+      : "点击直达系统设置，拖入应用即可";
     return {
       platform: "darwin",
       ready,
@@ -502,25 +502,21 @@ function inspectPermissionGuide(forceRefresh = false): DesktopPermissionGuide {
     const items: DesktopPermissionItem[] = [
       {
         key: "uia_automation",
-        title: "Windows 无障碍与 UI 自动化（UIA）",
-        description: uiaOk
-          ? "已内置 Windows 官方 UIA 自动化组件，无需手动弹窗授权；连接微信时会自动启用读屏接口。"
-          : "当前开发环境缺少 uiautomation / pywin32 组件，打包版已自动内置。",
+        title: "UI 自动化",
+        description: uiaOk ? "读取微信界面" : "缺少 uiautomation",
         required: true,
         status: uiaOk ? "granted" : "missing",
-        actionLabel: "打开 Windows 辅助功能设置",
+        actionLabel: "系统设置",
         settingsTarget: "windows_accessibility",
-        hint: "请让 ServiceAgent 与桌面微信保持相同权限级别（建议均以普通用户直接运行，勿单独以管理员身份运行微信）。",
+        hint: "请与微信以同等权限运行",
       },
       {
         key: "wechat_installed",
-        title: "本机官方桌面版微信",
-        description: wechatExe
-          ? `已检测到微信客户端（${path.basename(wechatExe)}），登录后即可在渠道页一键连接。`
-          : "未在默认安装目录检测到微信；如果安装在自定义目录，直接打开并登录微信即可正常连接。",
+        title: "桌面微信",
+        description: wechatExe ? `已安装 · ${path.basename(wechatExe)}` : "未检测到",
         required: false,
         status: wechatExe ? "granted" : "attention",
-        actionLabel: "查看已安装应用",
+        actionLabel: "系统设置",
         settingsTarget: "windows_apps",
       },
     ];
@@ -533,9 +529,7 @@ function inspectPermissionGuide(forceRefresh = false): DesktopPermissionGuide {
       supportsFloatingHelper: false,
       helperOpen: false,
       items,
-      summary: uiaOk
-        ? "Windows 无需手动拖拽授权，确认微信与 ServiceAgent 同权限运行即可直接连接。"
-        : "检测到 Windows UIA 自动化组件尚未就绪，请检查桌面运行环境。",
+      summary: uiaOk ? "请与微信以同等权限运行" : "UI 自动化组件未就绪",
     };
   }
 
@@ -553,37 +547,26 @@ function inspectPermissionGuide(forceRefresh = false): DesktopPermissionGuide {
   const items: DesktopPermissionItem[] = [
     {
       key: "display_session",
-      title: "桌面图形会话（X11 / XWayland）",
-      description: hasX11
-        ? hasWayland
-          ? "已检测到 XWayland 图形会话（DISPLAY 可用）。"
-          : "已检测到标准 X11 桌面会话，支持窗口焦点与自动化操作。"
-        : hasWayland
-          ? "当前为纯 Wayland 会话，窗口切换工具需要 X11 / XWayland 环境。"
-          : "未检测到图形会话（DISPLAY），请在桌面环境下运行 ServiceAgent。",
+      title: "图形会话",
+      description: hasX11 ? (hasWayland ? "XWayland" : "X11") : hasWayland ? "需要 XWayland" : "未检测到",
       required: true,
       status: hasX11 ? "granted" : hasWayland ? "attention" : "missing",
-      hint: hasWayland ? "如遇窗口无法自动切回，请在系统登录界面切换为 X11 会话。" : undefined,
+      hint: hasWayland && !hasX11 ? "登录时切换为 X11 会话" : undefined,
     },
     {
       key: "atspi_accessibility",
-      title: "AT-SPI2 无障碍服务（python3-pyatspi）",
-      description: pyatspiOk
-        ? "已检测到 pyatspi 无障碍接口，可安全读取微信界面结构。"
-        : "缺少 python3-pyatspi，无法读取桌面版微信聊天列表与会话标题。",
+      title: "AT-SPI2",
+      description: pyatspiOk ? "读取微信界面" : "缺少 python3-pyatspi",
       required: true,
       status: pyatspiOk ? "granted" : "missing",
-      actionLabel: "打开系统无障碍设置",
+      actionLabel: "系统设置",
       settingsTarget: "linux_accessibility",
       command: pyatspiOk ? undefined : installCmd,
-      hint: "建议同时在系统设置中开启「屏幕阅读器 / 无障碍支持」。",
     },
     {
       key: "x11_tools",
-      title: "窗口与剪贴板工具（xdotool / xclip）",
-      description: missingTools.length === 0
-        ? "已安装 xdotool 与 xclip，支持安全切换窗口与粘贴回复。"
-        : `缺少 ${missingTools.join("、")}，用于激活微信窗口与读写剪贴板。`,
+      title: "xdotool · xclip",
+      description: missingTools.length === 0 ? "切换窗口与粘贴" : `缺少 ${missingTools.join("、")}`,
       required: true,
       status: missingTools.length === 0 ? "granted" : "missing",
       command: missingTools.length === 0 ? undefined : installCmd,
@@ -599,9 +582,7 @@ function inspectPermissionGuide(forceRefresh = false): DesktopPermissionGuide {
     supportsFloatingHelper: false,
     helperOpen: false,
     items,
-    summary: ready
-      ? "Linux 无障碍与桌面工具均已就绪，可直接一键连接本机微信。"
-      : "请先安装缺少的无障碍依赖与窗口工具，安装后点击「重新检测」即可立即生效。",
+    summary: ready ? "依赖已就绪" : "安装缺少的组件后重新检测",
   };
 }
 
@@ -675,7 +656,7 @@ async function openPermissionSettings(target: DesktopPermissionTarget): Promise<
         /* try next */
       }
     }
-    return { opened: false, message: "未检测到系统无障碍设置面板，请在终端执行上方安装命令。" };
+    return { opened: false, message: "未找到无障碍设置，请执行安装命令" };
   }
   return { opened: false, message: "当前系统不支持直接跳转设置面板" };
 }
@@ -707,8 +688,8 @@ async function openPermissionHelperWindow(requestedTarget?: DesktopPermissionTar
   // macOS：先直达对应系统设置页面，同时在屏幕右侧弹出置顶拖拽浮框，用户只需把图标拖进左侧列表。
   await openPermissionSettings(effectiveTarget).catch(() => {});
 
-  const width = 356;
-  const height = 508;
+  const width = 300;
+  const height = 396;
   const anchorPoint =
     win && !win.isDestroyed()
       ? { x: win.getBounds().x + Math.round(win.getBounds().width / 2), y: win.getBounds().y + 100 }
@@ -731,9 +712,13 @@ async function openPermissionHelperWindow(requestedTarget?: DesktopPermissionTar
       alwaysOnTop: true,
       skipTaskbar: false,
       show: false,
-      title: `${APP_NAME} 权限引导`,
+      title: `${APP_NAME} 授权`,
       titleBarStyle: "hiddenInset",
-      backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#fafafa",
+      trafficLightPosition: { x: 12, y: 13 },
+      // 原生毛玻璃底：页面背景半透明，深浅色随系统
+      vibrancy: "under-window",
+      visualEffectState: "active",
+      backgroundColor: "#00000000",
       webPreferences: {
         preload: path.join(__dirname, "permission-preload.js"),
         contextIsolation: true,
@@ -1797,7 +1782,7 @@ function refreshTrayMenu() {
       { type: "separator" },
       { label: "显示窗口", click: showWindow },
       {
-        label: process.platform === "darwin" ? "系统权限与拖拽授权…" : "系统权限与环境检查…",
+        label: "系统权限…",
         click: () => {
           if (process.platform === "darwin") {
             void openPermissionHelperWindow();
