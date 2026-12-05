@@ -125,29 +125,30 @@ it("keeps the local settings draft and uses the refreshed settings revision on r
   expect(client.patchAgent).toHaveBeenLastCalledWith("one", { name: "local name", expected_settings_revision: "latest" });
 });
 
-it("highlights inherited account cards as platform rules change without creating account overrides", async () => {
+it("assigns specific channel accounts directly without platform-level rules and strips legacy platform keys on toggle", async () => {
+  client.agent.mockResolvedValue({ ...base, channels: ["wechat"] });
   channelAccounts = [
     { id: "wx-main", name: "微信主账号", channel_type: "wechat", driver: "wechat-channel", status: "disabled" },
     { id: "fs-main", name: "飞书主账号", channel_type: "feishu", driver: "feishu", status: "connected" },
   ];
   await render("one/setup");
+  expect(document.querySelector('[aria-label="按平台分配"]')).toBeNull();
   const account = (name: string) => document.querySelector<HTMLInputElement>(`[aria-label="指定账号 ${name}"]`)!;
   const wechatCard = account("微信主账号").closest("label")!;
   const feishuCard = account("飞书主账号").closest("label")!;
-  const wechat = [...document.querySelectorAll<HTMLLabelElement>('[aria-label="按平台分配"] label')]
-    .find(label => label.textContent?.includes("微信") && !label.textContent?.includes("企业微信"))!.querySelector("input")!;
   expect(wechatCard.textContent).toContain("未指定");
-
-  await act(async () => wechat.click());
-  expect(wechatCard.textContent).toContain("跟随平台");
   expect(wechatCard.textContent).toContain("已停用");
-  expect(wechatCard.classList.contains("assign-card-platform")).toBe(true);
-  expect(account("微信主账号").checked).toBe(false);
   expect(feishuCard.textContent).toContain("未指定");
 
   await act(async () => account("微信主账号").click());
-  await act(async () => wechat.click());
   expect(account("微信主账号").checked).toBe(true);
   expect(wechatCard.classList.contains("assign-card-on")).toBe(true);
-  expect(wechatCard.textContent).not.toContain("跟随平台");
+  expect(wechatCard.textContent).toContain("已指定");
+
+  client.patchAgent.mockResolvedValue({ ...base, channels: ["wx-main"], settings_revision: "next" });
+  await click("保存");
+  expect(client.patchAgent).toHaveBeenCalledWith("one", {
+    channels: ["wx-main"],
+    expected_settings_revision: "settings",
+  });
 });

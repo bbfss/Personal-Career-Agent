@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CopyPlus, Plus } from "lucide-react";
+import { ArrowLeft, Bot, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CopyPlus, Plus } from "lucide-react";
 import {
   activeModel, activeVersion, agentPath, agentVersions, ApiError, changedFields, isUnconfirmed, majorChanges, modelSummary,
   parseAgentRoute, rebaseFields, rebaseVersion, newRequestId, routeWriteScope, sameValue, setupKeys, supports,
@@ -7,7 +7,7 @@ import {
   useWriteTarget, visibleVersions, type Agent, type AgentModel, type AgentTab, type EmbeddingService,
   type ModelKind, type ModelService, type ModelTest, type Plugin, type SkillSummary, type VersionDraft,
 } from "../core";
-import { CHANNELS, useChannels, usePlugins, useSkills } from "../management";
+import { useChannels, usePlugins, useSkills } from "../management";
 import { Avatar, cx, DeviceBadge, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, Select,
   SourceBadge, Spinner, Switch, toast, useLeaveGuard, type SelectOption } from "../ui";
 import { DpoExportControl } from "./Annotate";
@@ -514,6 +514,7 @@ function LearningFold({ title, summary, children }: { title: string; summary: st
 function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState; locked: boolean;
   update: <K extends typeof setupKeys[number]>(key: K, value: Agent[K]) => void; onSubmit: (e: FormEvent) => void; remove: () => void }) {
   const { draft, base: saved } = state;
+  const device = useDeviceKey();
   const pluginData = usePlugins(), skillData = useSkills(), channelData = useChannels();
   const { agents } = useDeviceAgents();
   return <form id="agent-settings-form" onSubmit={onSubmit}><fieldset className="page-content settings-form" disabled={locked}>
@@ -532,57 +533,41 @@ function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState;
           </section>
           <section>
             <h2>自动分配渠道</h2>
-            {channelData.error ? <p role="alert">{channelData.error} <button type="button" className="btn-outline" onClick={channelData.reload}>重试</button></p> : !channelData.accounts || !channelData.drivers ? <Spinner /> : (() => {
-              const toggle = (key: string, on: boolean) => update("channels", on ? [...draft.channels, key] : draft.channels.filter((c) => c !== key));
-              const drivers = channelData.drivers ?? [];
-              const seen = new Set(CHANNELS.map((c) => c.id));
-              const platforms = [
-                ...CHANNELS,
-                ...drivers.filter((d) => !d.builtin && !seen.has(d.channel_type)).map((d) => ({ id: d.channel_type, name: d.name })),
-              ].map((c) => ({ ...c, ready: c.id === "web" || drivers.some((d) => d.channel_type === c.id && d.implemented) }));
+            {channelData.error ? <p role="alert">{channelData.error} <button type="button" className="btn-outline" onClick={channelData.reload}>重试</button></p> : !channelData.accounts ? <Spinner /> : (() => {
               const accounts = (channelData.accounts ?? []).filter((a) => !a.builtin);
-              return <div className="flex flex-col gap-5">
-                <div role="group" aria-label="按平台分配" className="flex flex-col gap-2">
-                  <span className="text-2xs text-faint">按平台分配</span>
-                  <div className="flex flex-wrap gap-2">
-                    {platforms.map((c) => {
-                      const on = draft.channels.includes(c.id);
-                      return <label key={c.id} className={cx("assign-chip", on && "assign-chip-on")}>
-                        <input type="checkbox" className="sr-only" checked={on} onChange={(e) => toggle(c.id, e.target.checked)} />
-                        <ChannelMark id={c.id} size={24} muted={!c.ready} />
-                        <span className={cx(!c.ready && "text-muted")}>{c.name}</span>
-                        {on ? <Check className="h-3.5 w-3.5 text-primary" aria-hidden /> : !c.ready && <span className="text-2xs text-faint">开发中</span>}
-                      </label>;
-                    })}
-                  </div>
-                </div>
-                {accounts.length > 0 && <div role="group" aria-label="指定账号" className="flex flex-col gap-2">
-                  <span className="text-2xs text-faint">指定账号 · 优先于平台</span>
-                  <ul className="channel-card-grid">
-                    {accounts.map((acc) => {
-                      const explicit = draft.channels.includes(acc.id);
-                      const other = agents?.find((a) => a.id !== draft.id && a.enabled && a.channels.includes(acc.id));
-                      const follows = !explicit && !other && draft.channels.includes(acc.channel_type);
-                      const assignment = explicit ? "指定账号" : follows ? "跟随平台" : other ? `指定给 ${other.name}` : "未指定";
-                      return <li key={acc.id}>
-                        <label className={cx("channel-card assign-card", explicit && "assign-card-on", follows && "assign-card-platform")}>
-                          <input type="checkbox" className="sr-only" aria-label={`指定账号 ${acc.name}`}
-                            checked={explicit} onChange={(e) => toggle(acc.id, e.target.checked)} />
-                          <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={48} />
-                          <span className="w-full min-w-0">
-                            <span className="block truncate font-medium" title={acc.name}>{acc.name}</span>
-                            <span className="channel-card-meta font-mono" translate="no" title={acc.id}>{acc.id}</span>
-                          </span>
-                          <span className="flex min-w-0 max-w-full flex-col items-center gap-1">
-                            <span className={cx("max-w-full truncate text-2xs", (explicit || follows) && "text-primary-ink")}
-                              title={assignment}>{assignment}</span>
-                            <ChannelStatusBadge status={acc.status} />
-                          </span>
-                        </label>
-                      </li>;
-                    })}
-                  </ul>
-                </div>}
+              const accountIds = new Set(accounts.map((a) => a.id));
+              const toggle = (key: string, on: boolean) => {
+                const cleaned = draft.channels.filter((c) => accountIds.has(c) && c !== key);
+                update("channels", on ? [...cleaned, key] : cleaned);
+              };
+              if (!accounts.length) {
+                return <p className="text-muted">暂无渠道账号，<a className="text-primary underline" href={href("channels", undefined, device)}>去渠道接入添加</a>。</p>;
+              }
+              return <div role="group" aria-label="指定账号" className="flex flex-col gap-2">
+                <span className="text-2xs text-faint">选择由该员工自动接待的渠道账号</span>
+                <ul className="channel-card-grid">
+                  {accounts.map((acc) => {
+                    const explicit = draft.channels.includes(acc.id);
+                    const other = agents?.find((a) => a.id !== draft.id && a.enabled && a.channels.includes(acc.id));
+                    const assignment = explicit ? "已指定" : other ? `已指定给 ${other.name}` : "未指定";
+                    return <li key={acc.id}>
+                      <label className={cx("channel-card assign-card", explicit && "assign-card-on")}>
+                        <input type="checkbox" className="sr-only" aria-label={`指定账号 ${acc.name}`}
+                          checked={explicit} onChange={(e) => toggle(acc.id, e.target.checked)} />
+                        <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={48} />
+                        <span className="w-full min-w-0">
+                          <span className="block truncate font-medium" title={acc.name}>{acc.name}</span>
+                          <span className="channel-card-meta font-mono" translate="no" title={acc.id}>{acc.id}</span>
+                        </span>
+                        <span className="flex min-w-0 max-w-full flex-col items-center gap-1">
+                          <span className={cx("max-w-full truncate text-2xs", explicit && "text-primary-ink")}
+                            title={assignment}>{assignment}</span>
+                          <ChannelStatusBadge status={acc.status} />
+                        </span>
+                      </label>
+                    </li>;
+                  })}
+                </ul>
               </div>;
             })()}
           </section>
