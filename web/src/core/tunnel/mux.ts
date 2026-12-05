@@ -21,11 +21,16 @@ function windowBytes(n: number) {
   new DataView(b.buffer).setUint32(0, n);
   return b;
 }
+const STREAM_WINDOW_THRESHOLD = P.MUX_INIT_STREAM_WINDOW >> 1;
+const CONN_WINDOW_THRESHOLD = P.MUX_INIT_CONN_WINDOW >> 2;
+const SSE_IDLE_TIMEOUT_MS = 45000;
+
 interface Stream {
   method: string;
   response: ReturnType<typeof deferred<Response>>;
   sendCredit: number;
   recvCredit: number;
+  recvUnrefunded: number;
   chunks: Uint8Array[];
   waiting: boolean;
   ended: boolean;
@@ -40,6 +45,7 @@ export class MuxClient {
   private streams = new Map<number, Stream>();
   private sending = P.MUX_INIT_CONN_WINDOW;
   private receiving = P.MUX_INIT_CONN_WINDOW;
+  private connUnrefunded = 0;
   private wake = deferred<void>();
   private closed = false;
   constructor(private send: (wire: Uint8Array) => void | Promise<void>) {}
@@ -76,21 +82,36 @@ export class MuxClient {
       void s.reader?.cancel().catch(() => {});
     }
     const unread = s.chunks.reduce((n, b) => n + b.length, 0);
-    if (unread && !this.closed) this.credit(0, unread);
+    if (unread && !this.closed) this.refundConn(unread);
     s.chunks = [];
   }
-  private credit(id: number, n: number) {
-    if (!id) this.receiving += n;
-    void this.frame(P.MUX_WINDOW, id, windowBytes(n)).catch(() => {});
+  private refundConn(n: number) {
+    if (n <= 0 || this.closed) return;
+    this.connUnrefunded += n;
+    if (this.connUnrefunded >= CONN_WINDOW_THRESHOLD || this.receiving <= CONN_WINDOW_THRESHOLD) {
+      const delta = this.connUnrefunded;
+      this.connUnrefunded = 0;
+      this.receiving += delta;
+      void this.frame(P.MUX_WINDOW, 0, windowBytes(delta)).catch(() => {});
+    }
   }
   private drain(id: number, s: Stream) {
     if (s.waiting && s.chunks.length) {
       const b = s.chunks.shift()!;
       s.waiting = false;
       s.controller!.enqueue(b);
-      s.recvCredit += b.length;
-      this.credit(id, b.length);
-      this.credit(0, b.length);
+      s.recvUnrefunded += b.length;
+      this.refundConn(b.length);
+      if (
+        !this.closed &&
+        !s.ended &&
+        (s.recvUnrefunded >= STREAM_WINDOW_THRESHOLD || (s.recvUnrefunded > 0 && s.recvCredit === 0))
+      ) {
+        const delta = s.recvUnrefunded;
+        s.recvUnrefunded = 0;
+        s.recvCredit += delta;
+        void this.frame(P.MUX_WINDOW, id, windowBytes(delta)).catch(() => {});
+      }
     }
     if (s.ended && !s.chunks.length && s.controller) {
       s.controller.close();
@@ -129,7 +150,7 @@ export class MuxClient {
         if (type === P.MUX_DATA) {
           if (b.length > this.receiving || b.length > P.MUX_MAX_DATA_CHUNK) throw Error("Invalid late DATA");
           this.receiving -= b.length;
-          this.credit(0, b.length);
+          this.refundConn(b.length);
         }
         return;
       }
@@ -207,7 +228,18 @@ export class MuxClient {
       )
     )
       throw Error("Forbidden tunnel header");
-    if (this.closed || this.streams.size >= P.MUX_MAX_STREAMS || this.id > 0xffffffff)
+    while (!this.closed && this.streams.size >= P.MUX_MAX_STREAMS) {
+      request.signal.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(request.signal.reason ?? new DOMException("Aborted", "AbortError"));
+        request.signal.addEventListener("abort", onAbort, { once: true });
+        void this.wake.promise.then(() => {
+          request.signal.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+    }
+    if (this.closed || this.id > 0xffffffff)
       throw Error("Tunnel unavailable");
     request.signal.throwIfAborted();
     const id = this.id;
@@ -218,6 +250,7 @@ export class MuxClient {
       response: deferred<Response>(),
       sendCredit: P.MUX_INIT_STREAM_WINDOW,
       recvCredit: P.MUX_INIT_STREAM_WINDOW,
+      recvUnrefunded: 0,
       chunks: [],
       waiting: false,
       ended: false,
@@ -266,11 +299,26 @@ export function openSse(
   fetcher: (path: string, init: RequestInit) => Promise<Response>,
   path: string,
   h: StreamHandlers,
+  idleTimeoutMs = SSE_IDLE_TIMEOUT_MS,
 ) {
   const ctl = new AbortController();
+  let timedOut = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetIdle = () => {
+    clearTimeout(idleTimer);
+    if (idleTimeoutMs > 0 && !ctl.signal.aborted) {
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        ctl.abort();
+        h.onError();
+      }, idleTimeoutMs);
+    }
+  };
   void (async () => {
+    resetIdle();
     const res = await fetcher(path, { signal: ctl.signal, headers: { accept: "text/event-stream" } });
     if (!res.ok || !res.body) throw Error("SSE unavailable");
+    resetIdle();
     h.onOpen();
     const reader = res.body.getReader(),
       decoder = new TextDecoder();
@@ -279,6 +327,7 @@ export function openSse(
     while (!ctl.signal.aborted) {
       const { value, done } = await reader.read();
       if (done) break;
+      resetIdle();
       buffer += decoder.decode(value, { stream: true });
       let match;
       while ((match = /\r\n|\n|\r(?!$)/.exec(buffer))) {
@@ -290,9 +339,16 @@ export function openSse(
         } else if (line === "data" || line.startsWith("data:")) lines.push(line.slice(5).replace(/^ /, ""));
       }
     }
-    if (!ctl.signal.aborted) h.onError();
+    clearTimeout(idleTimer);
+    if (!ctl.signal.aborted && !timedOut) h.onError();
   })().catch(() => {
-    if (!ctl.signal.aborted) h.onError();
+    clearTimeout(idleTimer);
+    if (!ctl.signal.aborted && !timedOut) h.onError();
   });
-  return { close: () => ctl.abort() };
+  return {
+    close: () => {
+      clearTimeout(idleTimer);
+      ctl.abort();
+    },
+  };
 }

@@ -1145,3 +1145,153 @@ def test_desktop_local_token_peer_sse_with_remote_ticket_and_query_strip(tmp_pat
 
     asyncio.run(asyncio.wait_for(run(), 15))
 
+
+def test_late_mux_headers_after_stream_cancel_keeps_tunnel_and_sse_alive(tmp_path, monkeypatch):
+    """客户端在收到响应头前取消请求后，远端已在途的 MUX_HEADERS / MUX_DATA / MUX_END 到达不得击穿整条隧道与 SSE。"""
+
+    async def run():
+        async with pair(tmp_path, monkeypatch) as (a, b, http, prefix):
+            # 1) 建立隧道并打开一条长期 SSE 流
+            link = await a.peer(b.access.device_id)
+            sse_stream = await link.mux.open(dict(method="GET", path="/api/events", query="", headers=[]))
+            await sse_stream.frame(p.MUX_END)
+            assert (await sse_stream.headers)["status"] == 200
+            assert await sse_stream.read() == b": connected\n\n"
+
+            # 2) 打开一条普通请求，在响应头到达前立即本地取消并移除流
+            cancelled = await link.mux.open(dict(method="GET", path="/api/conversations", query="", headers=[]))
+            cancelled_sid = cancelled.sid
+            await cancelled.frame(p.MUX_END)
+            await cancelled.release(cancel=True)
+
+            # 3) 模拟远端在收到 MUX_CANCEL 之前已发出的 MUX_HEADERS + MUX_DATA + MUX_END 晚到
+            await link.mux.feed(
+                p.encode_mux_frame(p.MUX_HEADERS, cancelled_sid, p.jcs_bytes({"status": 200, "headers": []}))
+            )
+            await link.mux.feed(p.encode_mux_frame(p.MUX_DATA, cancelled_sid, b"[]"))
+            await link.mux.feed(p.encode_mux_frame(p.MUX_END, cancelled_sid, b""))
+
+            # 4) 整条隧道与 SSE 流必须依然存活且能继续收发事件与普通 HTTP 请求
+            assert not link.channel.closed and not link.mux.closed
+            b.state.store.publish({"type": "fleet.changed"})
+            ev = await sse_stream.read()
+            assert b"fleet.changed" in ev
+            r = await http.get(prefix + "/api/env/info")
+            assert r.status_code == 200 and r.json()["device_id"] == b.access.device_id
+            await sse_stream.release(cancel=True)
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+
+
+def test_expired_record_channel_transparently_rehandshakes_without_server_task_crash(tmp_path, monkeypatch):
+    """RecordChannel 到达 1 小时上限后，proxy 必须自动重建隧道返回 200，且服务端不得残留未捕获任务异常。"""
+
+    async def run():
+        async with pair(tmp_path, monkeypatch) as (a, b, http, prefix):
+            r1 = await http.get(prefix + "/api/env/info")
+            assert r1.status_code == 200
+            old_out = a.links[b.access.public_key, "room-out"]
+            old_in = b.links[a.access.public_key, "room-in:" + fingerprint(a.access.public_key)]
+
+            # 模拟双向 RecordChannel 到期（3600s）
+            old_out.channel._started -= p.RECORD_MAX_AGE_SEC
+            old_in.channel._started -= p.RECORD_MAX_AGE_SEC
+
+            r2 = await http.get(prefix + "/api/env/info")
+            assert r2.status_code == 200
+            assert r2.json()["device_id"] == b.access.device_id
+            new_out = a.links[b.access.public_key, "room-out"]
+            assert new_out is not old_out
+            assert old_out.channel.closed and old_out.mux.closed
+
+    asyncio.run(asyncio.wait_for(run(), 15))
+
+
+def test_mux_max_streams_overflow_resets_single_stream_and_preserves_tunnel():
+    """服务端流数量达到上限时，仅对超出流返回 MUX_RESET(503)，不得击穿已有连接与其他流。"""
+
+    async def run():
+        gate = asyncio.Event()
+
+        async def slow(stream, meta):
+            await stream.frame(p.MUX_HEADERS, b'{"status":200,"headers":[]}')
+            await gate.wait()
+            await stream.frame(p.MUX_END)
+
+        client = server = None
+        client = MuxConnection(lambda raw: server.feed(raw))
+        server = MuxConnection(lambda raw: client.feed(raw), slow)
+
+        opened = [await client.open({"i": i}) for i in range(p.MUX_MAX_STREAMS)]
+        # 等待所有 16 条流都在 server 上注册完毕
+        await asyncio.sleep(0.02)
+        assert len(server.streams) == p.MUX_MAX_STREAMS
+
+        # 直接向 server 发送第 17 条 MUX_OPEN：server 应仅回 MUX_RESET，不抛异常、不断链
+        overflow_sid = opened[-1].sid + 2
+        resets: list[int] = []
+        orig_client_feed = client.feed
+
+        async def spy_feed(raw):
+            kind, sid, _ = p.decode_mux_frame(raw)
+            if kind == p.MUX_RESET:
+                resets.append(sid)
+                return
+            await orig_client_feed(raw)
+
+        client.feed = spy_feed
+        await server.feed(p.encode_mux_frame(p.MUX_OPEN, overflow_sid, b"{}"))
+        assert resets == [overflow_sid]
+        assert not server.closed and len(server.streams) == p.MUX_MAX_STREAMS
+
+        gate.set()
+        for s in opened:
+            assert (await s.headers)["status"] == 200
+            assert await s.read() is None
+            await s.release()
+        await client.close()
+        await server.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_concurrent_mux_open_keeps_strictly_monotonic_stream_ids():
+    """并发 open() 在发送锁竞争下必须严格按递增 stream_id 发出 MUX_OPEN，避免被对端判定为非法旧流。"""
+
+    async def run():
+        seen_sids: list[int] = []
+
+        async def slow_send(raw):
+            kind, sid, _ = p.decode_mux_frame(raw)
+            if kind == p.MUX_OPEN:
+                seen_sids.append(sid)
+            await asyncio.sleep(0.005)
+
+        mux = MuxConnection(slow_send)
+        streams = await asyncio.gather(*[mux.open({"i": i}) for i in range(8)])
+        assert seen_sids == sorted(seen_sids)
+        assert len(set(seen_sids)) == 8
+        for s in streams:
+            await s.release()
+        await mux.close()
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
+def test_room_notice_transient_http_error_does_not_crash_message_loop(tmp_path, monkeypatch):
+    """控制面推送 fleet.updated / fleet.enroll_request 时若临时拉取失败，不得向上抛错导致 Room WebSocket 断连。"""
+
+    async def run():
+        async with app_at(tmp_path / "node", monkeypatch) as app:
+            c = app.state.pca.connector
+
+            async def boom(*_args, **_kwargs):
+                raise httpx.ReadTimeout("transient cp timeout")
+
+            monkeypatch.setattr(c, "sync", boom)
+            monkeypatch.setattr(c, "pending_requests", boom)
+            await c.message(json.dumps({"type": "fleet.updated", "head_seq": 1, "head_hash": "0" * 64}))
+            await c.message(json.dumps({"type": "fleet.enroll_request", "request_id": "req-1"}))
+
+    asyncio.run(asyncio.wait_for(run(), 10))
+

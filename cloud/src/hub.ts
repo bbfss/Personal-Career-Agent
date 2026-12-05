@@ -61,8 +61,8 @@ export class RoomFull extends Error {}
 export const MAX_DEVICE_SOCKETS = 32;
 export const MAX_CLIENT_SOCKETS = 64;
 export const MAX_CLIENT_TABS_PER_KEY = 8;
-const BURST = 256;
-const TOKENS_PER_SECOND = 128;
+const BURST = 512;
+const TOKENS_PER_SECOND = 256;
 
 function endpoint(id: RoomIdentity): Endpoint {
   const out: Endpoint = { fp: id.fp, kind: id.kind, device_id: id.device_id, route_hints: id.route_hints };

@@ -27,7 +27,12 @@ it("streams uploads within both credits and replenishes download credit only on 
   for (let n = 0; n < 4; n++) receive(P.MUX_DATA, 1, bytes.slice(0, 16384));
   expect(frames.filter((f) => f.type === P.MUX_WINDOW)).toHaveLength(0);
   const body = (await pending).arrayBuffer();
-  await vi.waitFor(() => expect(frames.filter((f) => f.type === P.MUX_WINDOW)).toHaveLength(8));
+  const streamCredit = () =>
+    frames
+      .filter((f) => f.type === P.MUX_WINDOW && f.streamId === 1)
+      .reduce((sum, f) => sum + new DataView(f.payload.buffer, f.payload.byteOffset, 4).getUint32(0), 0);
+  await vi.waitFor(() => expect(streamCredit()).toBeGreaterThanOrEqual(49152));
+  expect(frames.filter((f) => f.type === P.MUX_WINDOW).length).toBeLessThan(8);
   receive(P.MUX_DATA, 1, bytes.slice(65536));
   receive(P.MUX_END, 1);
   expect(new Uint8Array(await body)).toEqual(bytes);
@@ -317,5 +322,145 @@ it.each([1000, 4003] as const)("ignores a stale socket close (%s) after a replac
     room.close();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  }
+});
+
+it("closes a half-open AccountRoom socket when pong times out and reconnects with a fresh ticket", async () => {
+  const { AccountRoom } = await import("../tunnel/room");
+  vi.useFakeTimers();
+  class Socket {
+    static opened: Socket[] = [];
+    readyState = 0;
+    binaryType = "";
+    onopen?: () => void;
+    onclose?: (ev?: { code: number; reason: string }) => void;
+    onmessage?: (msg: { data: unknown }) => void;
+    send = vi.fn();
+    close() {
+      this.readyState = 3;
+      this.onclose?.({ code: 1006, reason: "" });
+    }
+    constructor(readonly url: URL) {
+      Socket.opened.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  const ticket = vi.fn(async () => ({ ticket: "tok-" + Socket.opened.length, room_url: "/api/cp/room" }));
+  const room = new AccountRoom("aa".repeat(16), ticket, "https://control.example");
+  const onDisconnect = vi.fn();
+  room.addEventListener("disconnect", onDisconnect);
+  try {
+    await room.connect();
+    const first = Socket.opened[0];
+    // First ping receives pong -> stays open
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(first.send).toHaveBeenCalledWith("ping");
+    first.onmessage?.({ data: "pong" });
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(first.readyState).toBe(1);
+    expect(onDisconnect).not.toHaveBeenCalled();
+
+    // Next ping gets no pong (half-open TCP) -> closed after 15s watchdog and retried
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(first.send).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(first.readyState).toBe(3);
+    expect(onDisconnect).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(ticket).toHaveBeenCalledTimes(2);
+    expect(Socket.opened).toHaveLength(2);
+  } finally {
+    room.close();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("tears down an established TunnelTransport when peer presence drops offline", async () => {
+  const { connectTunnel } = await import("../tunnel/transport");
+  const { generateKey, respond, finishServer, json, parse } = await import("../tunnel/crypto");
+  const peerFp = "bb".repeat(16);
+  const serverId = await generateKey("Ed25519");
+  const clientId = await generateKey("Ed25519");
+  const head = { seq: 0, hash: "0".repeat(64) };
+  let serverState: Awaited<ReturnType<typeof respond>> | undefined;
+  const room = Object.assign(new EventTarget(), {
+    connect: async () => {},
+    hasPresence: true,
+    isPeerOnline: () => true,
+    send: vi.fn((kind: number, _to: string, data: Uint8Array) => {
+      if (kind === 1) {
+        const msg = parse(data);
+        if (msg.t === "c1") {
+          void respond(msg, serverId, head).then((st) => {
+            serverState = st;
+            room.dispatchEvent(new CustomEvent("binary", { detail: { from: peerFp, kind: 1, payload: json(st.s1) } }));
+          });
+        } else if (msg.t === "c2" && serverState) {
+          void finishServer(serverState, msg, async () => {});
+        }
+      }
+    }),
+  });
+  const transport = await connectTunnel(
+    room as unknown as import("../tunnel/room").AccountRoom,
+    peerFp,
+    "acct",
+    "dev-1",
+    clientId,
+    head,
+    async () => {},
+  );
+  const pending = transport.fetch("/api/events");
+  room.dispatchEvent(new CustomEvent("presence.update", { detail: { fp: peerFp, online: false } }));
+  await expect(pending).rejects.toThrow("Tunnel closed");
+  transport.close();
+});
+
+it("queues a 17th concurrent MuxClient fetch until a stream slot opens and times out idle SSE", async () => {
+  vi.useFakeTimers();
+  try {
+    const { mux, receive, headers } = setup();
+    const responses = Array.from({ length: 16 }, () => mux.fetch("/api/ping"));
+    const queued = mux.fetch("/api/queued");
+    await Promise.resolve();
+    // Complete stream 1 so slot frees up for stream 33
+    headers(1);
+    receive(P.MUX_END, 1);
+    await (await responses[0]).arrayBuffer();
+    await vi.waitFor(() => {
+      headers(33);
+      receive(P.MUX_END, 33);
+    });
+    expect((await queued).status).toBe(200);
+    mux.drop();
+    await Promise.allSettled(responses);
+
+    // Idle SSE watchdog fires onError once if no heartbeat arrives
+    const { openSse } = await import("../tunnel/mux");
+    const handlers = { onOpen: vi.fn(), onMessage: vi.fn(), onError: vi.fn() };
+    const handle = openSse(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start() {},
+          }),
+          { status: 200 },
+        ),
+      "/api/events",
+      handlers,
+      1000,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(handlers.onOpen).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(handlers.onError).toHaveBeenCalledTimes(1);
+    handle.close();
+  } finally {
+    vi.useRealTimers();
   }
 });

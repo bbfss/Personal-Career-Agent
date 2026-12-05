@@ -298,10 +298,10 @@ export function mergeDirectory(next: CloudDevice[], trustChanged = false) {
           metaUpdated = true;
         }
       }
-      if (running && current.online && !previous.online) {
+      if (running && current.online) {
         const target = registry.get(id);
         if (target && !target.isLocal && target.enabled && target.status.phase === "offline") {
-          target.wake();
+          if (!previous.online || target.isBackedOff) target.wake();
         }
       }
       continue;
@@ -361,6 +361,7 @@ class Connection implements DeviceConn {
   private retired = false;
   private started = false;
   get hasStarted() { return this.started; }
+  get isBackedOff() { return this.delay > 2000; }
   wake() {
     this.delay = 1000;
     void this.connect();
@@ -654,7 +655,7 @@ class Connection implements DeviceConn {
         this.workspace.reset();
         resetScope();
         changed();
-      } else if (this.connState !== "open") {
+      } else if (!stream && this.connState !== "open") {
         void this.convs.load();
         void this.agents.refresh();
         void this.workspace.load();
@@ -769,7 +770,7 @@ export function startDevices(): () => void {
   running = true;
   getHostConn();
   stopForeground = platform().onForeground(() => {
-    for (const c of registry.values()) if (c.status.phase === "offline") void c.connect();
+    for (const c of registry.values()) if (c.status.phase === "offline") c.wake();
   });
   if (isControlOnly()) reconcile(); else void registry.get("local")!.connect();
   return stopDevices;
