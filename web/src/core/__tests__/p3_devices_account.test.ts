@@ -944,3 +944,67 @@ it("omits remote ticket on owner /api/peers SSE URL and wakes offline peer when 
   mergeDirectory([{ ...cloudDevice("vps-1"), online: true }]);
   await vi.waitFor(() => expect(getConn("vps-1")?.status.phase).toBe("online"));
 });
+
+it("avoids duplicate self-aborting conversation loads while async SSE is opening and wakes backed-off offline peer when directory stays online", async () => {
+  let peerHandlers: { onOpen(): void; onError(): void } | undefined;
+  let abortedConvs = 0;
+  let convFetches = 0;
+  let failProbe = false;
+  setPlatform({
+    ...original,
+    isDesktop: true,
+    defaultApiBase: "http://127.0.0.1:8787",
+    localToken: "desk-local-tok",
+    openEventStream(url, handlers) {
+      if (url.includes("/api/peers/win-1/api/events")) {
+        peerHandlers = handlers;
+      } else {
+        queueMicrotask(() => handlers.onOpen());
+      }
+      return { close() {} };
+    },
+  });
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.includes("/api/peers/win-1/api/conversations")) {
+      convFetches++;
+      init?.signal?.addEventListener("abort", () => { abortedConvs++; });
+      return Response.json([]);
+    }
+    if (url.includes("/api/peers/win-1/api/env/info")) {
+      if (failProbe) throw new Error("blip");
+      return Response.json({ device_id: "win-1", name: "Win", platform: "windows" });
+    }
+    if (url.endsWith("/api/env/info")) {
+      return Response.json({ device_id: "mac-1", name: "Mac", platform: "mac", capabilities: ["remote_only"] });
+    }
+    if (url.endsWith("/api/auth/session")) return Response.json({ scopes: ["read", "operate"] });
+    if (url.endsWith("/api/auth/ticket")) return Response.json({ ticket: "remote-ticket" });
+    return Response.json([]);
+  }));
+
+  mergeDirectory([{ ...cloudDevice("win-1"), online: true }]);
+  startDevices();
+  await vi.waitFor(() => expect(peerHandlers).toBeDefined());
+  // Before async SSE onOpen fires, conversations must NOT have been fetched prematurely (and then aborted on onOpen)
+  expect(convFetches).toBe(0);
+  peerHandlers!.onOpen();
+  await vi.waitFor(() => expect(convFetches).toBe(1));
+  expect(abortedConvs).toBe(0);
+
+  // If peer enters backoff while directory still reports online=true, next directory refresh wakes it
+  vi.useFakeTimers();
+  try {
+    failProbe = true;
+    peerHandlers!.onError();
+    expect(getConn("win-1")?.status.phase).toBe("offline");
+    await vi.advanceTimersByTimeAsync(1000); // delay becomes 2000 -> fails -> delay becomes 4000
+    await vi.advanceTimersByTimeAsync(2000); // delay becomes 4000 -> fails -> delay becomes 8000
+    expect(getConn("win-1")?.status.phase).toBe("offline");
+
+    failProbe = false;
+    mergeDirectory([{ ...cloudDevice("win-1"), online: true }]);
+    await vi.waitFor(() => expect(getConn("win-1")?.status.phase).toBe("online"));
+  } finally {
+    vi.useRealTimers();
+  }
+});

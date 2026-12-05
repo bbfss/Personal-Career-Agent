@@ -190,11 +190,28 @@ export async function connectTunnel(
       const gone = event.type === "presence.snapshot"
         ? !msg.endpoints.some((e: { fp: string }) => e.fp === to)
         : msg.fp === to && msg.online === false;
-      if (!channel && gone) close(Error("Peer offline"));
+      if (gone) close(Error("Peer offline"));
     };
     const stopPresence = () => {
       room.removeEventListener("presence.snapshot", presence);
       room.removeEventListener("presence.update", presence);
+    };
+    const PACE_BURST = 180;
+    const PACE_RATE = 100;
+    let tokens = PACE_BURST;
+    let tokensAt = Date.now();
+    const pace = async () => {
+      const now = Date.now();
+      tokens = Math.min(PACE_BURST, tokens + (Math.max(0, now - tokensAt) * PACE_RATE) / 1000);
+      tokensAt = now;
+      if (tokens < 1) {
+        const waitMs = Math.ceil(((1 - tokens) / PACE_RATE) * 1000);
+        await new Promise((r) => setTimeout(r, waitMs));
+        const after = Date.now();
+        tokens = Math.min(PACE_BURST, tokens + (Math.max(0, after - tokensAt) * PACE_RATE) / 1000);
+        tokensAt = after;
+      }
+      tokens = Math.max(0, tokens - 1);
     };
     const timer = setTimeout(close, 15000);
     const message = (event: Event) => {
@@ -206,13 +223,17 @@ export async function connectTunnel(
           if (kind === 1 && !channel) {
             const result = await finishClient(start, parse(payload), id, "client", head, authorize);
             if (closed) return;
-            stopPresence();
             channel = new RecordChannel(result.keys, 0);
             room.send(1, to, json(result.c2));
             const mux = new MuxClient(
               (data) =>
                 (outgoing = outgoing
-                  .then(async () => room.send(2, to, await channel!.seal(data)))
+                  .then(async () => {
+                    if (closed) throw Error("Tunnel disconnected");
+                    await pace();
+                    if (closed) throw Error("Tunnel disconnected");
+                    room.send(2, to, await channel!.seal(data));
+                  })
                   .catch((e) => {
                     close();
                     throw e;

@@ -172,23 +172,43 @@ def fingerprint(pub):
 
 
 class Link:
-    def __init__(self, channel, transmit, dispatch_request=None, shutdown=None):
-        self.channel, self.shutdown = channel, shutdown
+    def __init__(self, channel, transmit, dispatch_request=None, shutdown=None, on_error=None):
+        self.channel, self.shutdown, self.on_error = channel, shutdown, on_error
 
         async def send(raw):
-            await transmit(channel.encrypt(raw))
+            try:
+                wire = channel.encrypt(raw)
+            except ValueError as exc:
+                self._fail_async()
+                raise ConnectionError(str(exc)) from exc
+            try:
+                await transmit(wire)
+            except Exception as exc:
+                self._fail_async()
+                raise ConnectionError(str(exc)) from exc
 
         self.mux = MuxConnection(send, dispatch_request)
 
+    def _fail_async(self):
+        self.channel.close()
+        if self.on_error:
+            cb, self.on_error = self.on_error, None
+            cb(self)
+
     async def close(self):
+        self.on_error = None
         self.channel.close()
         await self.mux.close()
         if self.shutdown:
             shutdown, self.shutdown = self.shutdown, None
-            await shutdown()
+            with suppress(Exception):
+                await shutdown()
 
 
 class Connector:
+    ROOM_PACE_BURST = 180.0
+    ROOM_PACE_RATE = 100.0
+
     def __init__(self, app, state):
         self.app, self.state = app, state
         self.remote_only = bool(getattr(state, "remote_only", False))
@@ -207,10 +227,11 @@ class Connector:
             self.save()
         else:
             self.cp = saved_cp or env_cp
-        self.http = httpx.AsyncClient()
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=10.0))
         self.room = self.worker = None
         self.links = {}
         self.hints = {}
+        self._bad_hints = {}
         self.pending = {}
         self.waiters = {}
         self.locks = {}
@@ -220,6 +241,11 @@ class Connector:
         self.cached_directory = []
         self.cached_endpoints = []
         self.last_auth_sync = 0.0
+        self._last_register_at = 0.0
+        self._room_tokens = self.ROOM_PACE_BURST
+        self._room_tokens_at = time.monotonic()
+        self._room_rate_lock = asyncio.Lock()
+        self._periodic_sync_task = None
 
         self.oauth = {}
         self.tasks = set()
@@ -232,6 +258,14 @@ class Connector:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         return task
+
+    def _drop_link(self, link):
+        removed = False
+        for key in [k for k, active in list(self.links.items()) if active is link]:
+            self.links.pop(key, None)
+            removed = True
+        if removed or not link.mux.closed:
+            self.background(link.close())
 
     def removed(self, pub):
         self.access.revoke_for_key(pub)
@@ -550,6 +584,7 @@ class Connector:
                 sig=p.b64e(self.access.sign_protocol(p.DOMAIN_REGISTER + msg)),
             ),
         )
+        self._last_register_at = time.monotonic()
 
     async def pending_requests(self):
         self.requests = (await self.api("GET", REQUESTS))["requests"]
@@ -668,17 +703,46 @@ class Connector:
         await self.stop()
         await self.http.aclose()
 
+    async def _post_connect_sync(self, ws):
+        try:
+            now = time.monotonic()
+            if (now - self._last_register_at) > 300:
+                await self.register()
+            await self.sync()
+            await self.sync_lan_guests()
+            await self.pending_requests()
+            me = await self.api("GET", "/api/cp/me")
+            if isinstance(me, dict) and "identities" in me:
+                self.cloud["identities"] = me["identities"]
+                self.save()
+        except HTTPException as err:
+            if err.status_code == 401 and await self.check_removal_and_self_stop():
+                with suppress(Exception):
+                    await ws.close(4003)
+        except Exception as err:
+            logging.getLogger(__name__).debug("Post-connect control plane sync skipped (%s)", type(err).__name__)
+
+    async def _periodic_sync(self, ws):
+        try:
+            await self.sync()
+            await self.sync_lan_guests()
+        except HTTPException as err:
+            if err.status_code == 401 and await self.check_removal_and_self_stop():
+                with suppress(Exception):
+                    await ws.close(4003)
+        except Exception:
+            pass
+
     async def run(self):
         delay = 1
         while True:
             try:
-                await self.register()
-                await self.sync()
-                await self._ensure_genesis()
-                me = await self.api("GET", "/api/cp/me")
-                self.cloud["identities"] = me["identities"]
-                self.save()
-                await self.pending_requests()
+                now = time.monotonic()
+                if self._last_register_at == 0.0 or (now - self._last_register_at) > 300:
+                    await self.register()
+                if self.last_auth_sync == 0.0 or (now - self.last_auth_sync) > 240:
+                    await self.sync()
+                    await self._ensure_genesis()
                 ticket_ts = int(time.time())
                 ticket_msg = (
                     f"pca-room-ticket-v1:{self.cloud['account_id']}:device:{self.access.device_id}::{ticket_ts}".encode()
@@ -702,17 +766,18 @@ class Connector:
                     open_timeout=15,
                 ) as ws:
                     self.room = ws
-                    await self.sync()
-                    await self.sync_lan_guests()
-                    await self.pending_requests()
+                    self._room_tokens = self.ROOM_PACE_BURST
+                    self._room_tokens_at = time.monotonic()
                     delay = 1
                     heartbeat = asyncio.create_task(self.heartbeat(ws))
+                    post_sync = asyncio.create_task(self._post_connect_sync(ws))
                     try:
                         async for message in ws:
                             await self.message(message)
                     finally:
                         heartbeat.cancel()
-                        await asyncio.gather(heartbeat, return_exceptions=True)
+                        post_sync.cancel()
+                        await asyncio.gather(heartbeat, post_sync, return_exceptions=True)
                         if getattr(ws, "close_code", None) == 4003:
                             if await self.check_removal_and_self_stop():
                                 return
@@ -722,7 +787,7 @@ class Connector:
                     if await self.check_removal_and_self_stop():
                         return
             except Exception as err:
-                logging.getLogger(__name__).warning("Room connection interrupted (%s)", type(err).__name__)
+                logging.getLogger(__name__).warning("Room connection interrupted (%s: %s)", type(err).__name__, err)
                 close_code = getattr(getattr(err, "rcvd", None), "code", None) or getattr(err, "code", None)
                 if close_code == 4003:
                     if await self.check_removal_and_self_stop():
@@ -744,18 +809,8 @@ class Connector:
             await asyncio.sleep(20)
             await ws.send("ping")
             ticks += 1
-            if ticks % 3 == 0:
-                try:
-                    await self.sync()
-                    await self.sync_lan_guests()
-                except HTTPException as err:
-                    if err.status_code == 401:
-                        if await self.check_removal_and_self_stop():
-                            with suppress(Exception):
-                                await ws.close(4003)
-                            return
-                except Exception:
-                    pass
+            if ticks % 3 == 0 and (self._periodic_sync_task is None or self._periodic_sync_task.done()):
+                self._periodic_sync_task = self.background(self._periodic_sync(ws))
 
     def handshake(self, cls, device):
         return cls(self.fleet, self.cloud["account_id"], device, self.access._identity)
@@ -793,12 +848,33 @@ class Connector:
             self.access.device_id,
             self.fleet.head()[0],
         )
-        return Link(channel, transmit, partial(dispatch, self.app, ctx), shutdown)
+        return Link(channel, transmit, partial(dispatch, self.app, ctx), shutdown, on_error=self._drop_link)
+
+    async def _pace_room(self, kind):
+        async with self._room_rate_lock:
+            now = time.monotonic()
+            elapsed = max(0.0, now - self._room_tokens_at)
+            self._room_tokens = min(self.ROOM_PACE_BURST, self._room_tokens + elapsed * self.ROOM_PACE_RATE)
+            self._room_tokens_at = now
+            if kind == p.ROOM_BIN_RECORD and self._room_tokens < 1.0:
+                wait = (1.0 - self._room_tokens) / self.ROOM_PACE_RATE
+                await asyncio.sleep(wait)
+                now = time.monotonic()
+                self._room_tokens = min(
+                    self.ROOM_PACE_BURST,
+                    self._room_tokens + max(0.0, now - self._room_tokens_at) * self.ROOM_PACE_RATE,
+                )
+                self._room_tokens_at = now
+            self._room_tokens = max(0.0, self._room_tokens - 1.0)
 
     async def envelope(self, fp, kind, payload):
         if not self.room:
             raise ConnectionError("Room offline")
-        await self.room.send(
+        await self._pace_room(kind)
+        room = self.room
+        if not room:
+            raise ConnectionError("Room offline")
+        await room.send(
             bytes([kind]) + bytes.fromhex(fp) + bytes.fromhex(fingerprint(self.access.public_key)) + payload
         )
 
@@ -825,7 +901,15 @@ class Connector:
                             await link.close()
                 self.event("fleet.changed")
             elif kind == "fleet.updated":
-                await self.sync()
+                try:
+                    await self.sync()
+                except HTTPException as err:
+                    if err.status_code == 401 and await self.check_removal_and_self_stop():
+                        if self.room:
+                            with suppress(Exception):
+                                await self.room.close(4003)
+                except Exception as err:
+                    logging.getLogger(__name__).warning("Fleet sync on notice failed (%s)", type(err).__name__)
             elif kind == "fleet.endpoint_updated":
                 fp = event.get("key_fp")
                 name = sanitize_device_name(str(event.get("name") or ""))
@@ -847,7 +931,16 @@ class Connector:
             elif kind in {"fleet.enroll_response", "fleet.enroll_request", "fleet.enroll_challenge", "fleet.enroll_resolved"}:
                 if event.get("reason") == "TOO_MANY_ATTEMPTS":
                     self.event("enroll.pin_rejected", request_id=event["request_id"], attempts_left=0)
-                await self.pending_requests()
+                try:
+                    await self.pending_requests()
+                except HTTPException as err:
+                    if err.status_code == 401 and await self.check_removal_and_self_stop():
+                        if self.room:
+                            with suppress(Exception):
+                                await self.room.close(4003)
+                        return
+                except Exception as err:
+                    logging.getLogger(__name__).warning("Pending requests refresh failed (%s)", type(err).__name__)
                 self.event("fleet.changed")
                 self.event(kind, request_id=event.get("request_id"))
             return
@@ -858,13 +951,17 @@ class Connector:
             await self.room_payload(raw[0], fp, data)
         except Exception as exc:
             self.pending.pop(fp, None)
+            only_in = raw[0] == p.ROOM_BIN_RECORD and len(data) >= 2 and data[1] == 0
+            only_out = raw[0] == p.ROOM_BIN_RECORD and len(data) >= 2 and data[1] != 0
             for key in list(self.links):
                 if isinstance(key[1], str) and (
-                    key[1] == "room-in:" + fp
-                    or (key[1] == "room-out" and fingerprint(key[0]) == fp)
+                    (not only_out and key[1] == "room-in:" + fp)
+                    or (not only_in and key[1] == "room-out" and fingerprint(key[0]) == fp)
                 ):
-                    await self.links.pop(key).close()
-            logging.getLogger(__name__).info("Peer tunnel closed (%s)", type(exc).__name__)
+                    link = self.links.pop(key, None)
+                    if link:
+                        await link.close()
+            logging.getLogger(__name__).info("Peer tunnel closed (%s: %s)", type(exc).__name__, exc)
 
     async def room_payload(self, kind, fp, data):
         if kind == p.ROOM_BIN_HANDSHAKE:
@@ -889,17 +986,90 @@ class Connector:
                     await self.links[key].close()
                 self.links[key] = self.incoming(hs, channel, partial(self.envelope, fp, 2))
         elif kind == p.ROOM_BIN_RECORD:
+            if len(data) < 2:
+                raise ValueError("Truncated record frame")
+            target = None
             if data[1] == 0:
                 want = "room-in:" + fp
-                for (pub, route), link in self.links.items():
+                for (_pub, route), link in list(self.links.items()):
                     if route == want:
-                        await link.mux.feed(link.channel.decrypt(data))
+                        target = link
                         break
             else:
-                for (pub, route), link in self.links.items():
+                for (pub, route), link in list(self.links.items()):
                     if route == "room-out" and fingerprint(pub) == fp:
-                        await link.mux.feed(link.channel.decrypt(data))
+                        target = link
                         break
+            if target is not None:
+                await target.mux.feed(target.channel.decrypt(data))
+
+    async def _connect_direct_hints(self, device, pub, hints):
+        now = time.monotonic()
+        urls = []
+        seen = set()
+        for hint in hints:
+            if hint.get("kind") not in ("lan", "tailscale", "ts"):
+                continue
+            parts = urlsplit(hint["url"])
+            if parts.scheme not in ("http", "https", "ws", "wss") or not parts.netloc:
+                continue
+            url = ("wss" if parts.scheme in ("https", "wss") else "ws") + "://" + parts.netloc + "/api/tunnel"
+            if url in seen or (now - self._bad_hints.get(url, 0.0)) < 60.0:
+                continue
+            seen.add(url)
+            urls.append(url)
+        if not urls:
+            return None
+
+        async def try_one(url):
+            sock = None
+            try:
+                sock = await websockets.connect(url, open_timeout=1.5)
+                hs = self.handshake(InitiatorHandshake, device)
+                await sock.send(json.dumps(hs.start()))
+                _, (c2, channel) = await self.finish_handshake(
+                    hs, "receive_s1", json.loads(await asyncio.wait_for(sock.recv(), 2.5))
+                )
+                await sock.send(json.dumps(c2))
+                return url, sock, channel
+            except asyncio.CancelledError:
+                if sock:
+                    with suppress(Exception):
+                        await sock.close()
+                raise
+            except Exception:
+                if sock:
+                    with suppress(Exception):
+                        await sock.close()
+                self._bad_hints[url] = time.monotonic()
+                raise
+
+        tasks = [asyncio.create_task(try_one(u)) for u in urls]
+        winner = None
+        try:
+            for done in asyncio.as_completed(tasks):
+                try:
+                    winner = await done
+                    break
+                except Exception:
+                    continue
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, tuple) and (winner is None or res[1] is not winner[1]):
+                    with suppress(Exception):
+                        await res[1].close()
+        if winner is None:
+            return None
+        url, sock, channel = winner
+        self._bad_hints.pop(url, None)
+        link = Link(channel, sock.send, shutdown=sock.close, on_error=self._drop_link)
+        self.links[pub, "direct-out"] = link
+        self.background(self.read_direct(sock, link))
+        return link
 
     async def peer(self, device):
         pub = self.fleet.device_public_key(device)
@@ -908,37 +1078,17 @@ class Connector:
         async with self.locks.setdefault(pub, asyncio.Lock()):
             for route in ("direct-out", "room-out"):
                 link = self.links.get((pub, route))
-                if link and not link.channel.closed:
-                    return link
+                if link:
+                    if not link.channel.closed and not link.mux.closed:
+                        return link
+                    self.links.pop((pub, route), None)
+                    self.background(link.close())
             fp = fingerprint(pub)
-            for hint in self.presence.get(fp, {}).get("route_hints") or self.hints.get(pub, []):
-                if hint.get("kind") not in ("lan", "tailscale", "ts"):
-                    continue
-                parts = urlsplit(hint["url"])
-                if parts.scheme not in ("http", "https", "ws", "wss"):
-                    continue
-                sock = None
-                try:
-                    url = (
-                        ("wss" if parts.scheme in ("https", "wss") else "ws")
-                        + "://"
-                        + parts.netloc
-                        + "/api/tunnel"
-                    )
-                    sock = await websockets.connect(url, open_timeout=2)
-                    hs = self.handshake(InitiatorHandshake, device)
-                    await sock.send(json.dumps(hs.start()))
-                    _, (c2, channel) = await self.finish_handshake(
-                        hs, "receive_s1", json.loads(await asyncio.wait_for(sock.recv(), 3))
-                    )
-                    await sock.send(json.dumps(c2))
-                    link = Link(channel, sock.send, shutdown=sock.close)
-                    self.links[pub, "direct-out"] = link
-                    self.background(self.read_direct(sock, link))
-                    return link
-                except Exception:
-                    if sock:
-                        await sock.close()
+            hints = self.presence.get(fp, {}).get("route_hints") or self.hints.get(pub, [])
+            if hints:
+                direct_link = await self._connect_direct_hints(device, pub, hints)
+                if direct_link is not None:
+                    return direct_link
             hs = self.handshake(InitiatorHandshake, device)
             future = self.waiters[fp] = asyncio.get_running_loop().create_future()
             try:
@@ -946,7 +1096,7 @@ class Connector:
                 _, (c2, channel) = await self.finish_handshake(
                     hs, "receive_s1", await asyncio.wait_for(future, 8)
                 )
-                link = Link(channel, partial(self.envelope, fp, 2))
+                link = Link(channel, partial(self.envelope, fp, 2), on_error=self._drop_link)
                 self.links[pub, "room-out"] = link
                 await self.envelope(fp, 1, p.jcs_bytes(c2))
                 return link
@@ -958,11 +1108,11 @@ class Connector:
             async for data in sock:
                 await link.mux.feed(link.channel.decrypt(data))
         except Exception as exc:
-            logging.getLogger(__name__).info("Direct tunnel closed (%s)", type(exc).__name__)
+            logging.getLogger(__name__).info("Direct tunnel closed (%s: %s)", type(exc).__name__, exc)
         finally:
             await link.close()
-            for key in [key for key, active in self.links.items() if active is link]:
-                self.links.pop(key)
+            for key in [key for key, active in list(self.links.items()) if active is link]:
+                self.links.pop(key, None)
 
 
 @router.websocket("/api/tunnel")
@@ -1014,16 +1164,20 @@ async def proxy(request: Request, device: str, path: str):
         drop = {"local_token", "ticket", "media"} if guest_sid else {"local_token"}
         raw_query = urlencode([(k, v) for k, v in parse_qsl(raw_query, keep_blank_values=True) if k not in drop])
     try:
-        link = await c.peer(device)
         outbound = [(k.decode("ascii"), v.decode("latin1")) for k, v in headers(request.headers.items())]
-        stream = await link.mux.open(
-            dict(
-                method=request.method,
-                path="/" + quote(path, safe="/"),
-                query=raw_query,
-                headers=outbound,
-            )
+        req_meta = dict(
+            method=request.method,
+            path="/" + quote(path, safe="/"),
+            query=raw_query,
+            headers=outbound,
         )
+        link = await c.peer(device)
+        try:
+            stream = await link.mux.open(req_meta)
+        except ConnectionError:
+            c._drop_link(link)
+            link = await c.peer(device)
+            stream = await link.mux.open(req_meta)
     except (ConnectionError, TimeoutError):
         raise HTTPException(503, "Peer unavailable")
 

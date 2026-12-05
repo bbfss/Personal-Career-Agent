@@ -11,15 +11,15 @@ export class AccountRoom extends EventTarget {
   private stopped = false;
   private timer?: ReturnType<typeof setTimeout>;
   private delay = 500;
-  private heartbeat?: ReturnType<typeof setInterval>;
+  private stopHeartbeat?: () => void;
   private onlineFps = new Set<string>();
   private presenceSynced = false;
   private cancelOpen?: () => void;
   get hasPresence() { return this.presenceSynced; }
   isPeerOnline(fp: string) { return this.onlineFps.has(fp); }
   private resetPresence() {
-    clearInterval(this.heartbeat);
-    this.heartbeat = undefined;
+    this.stopHeartbeat?.();
+    this.stopHeartbeat = undefined;
     this.onlineFps.clear();
     this.presenceSynced = false;
   }
@@ -51,9 +51,15 @@ export class AccountRoom extends EventTarget {
       controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }));
     let ws: WebSocket | undefined;
     let wsHeartbeat: ReturnType<typeof setInterval> | undefined;
+    let wsPongTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearPongTimer = () => {
+      clearTimeout(wsPongTimer);
+      wsPongTimer = undefined;
+    };
     const stopWsHeartbeat = () => {
       clearInterval(wsHeartbeat);
       wsHeartbeat = undefined;
+      clearPongTimer();
     };
     try {
       const ticketPromise = this.ticket();
@@ -87,9 +93,13 @@ export class AccountRoom extends EventTarget {
               stopWsHeartbeat();
               return;
             }
-            try { current.send("ping"); } catch { current.close(); }
+            clearPongTimer();
+            wsPongTimer = setTimeout(() => {
+              if (this.socket === current) current.close();
+            }, 15000);
+            try { current.send("ping"); } catch { clearPongTimer(); current.close(); }
           }, 25000);
-          this.heartbeat = wsHeartbeat;
+          this.stopHeartbeat = stopWsHeartbeat;
           resolve();
         };
         current.onerror = () => {
@@ -112,6 +122,7 @@ export class AccountRoom extends EventTarget {
         };
         current.onmessage = ({ data }) => {
           if (this.socket !== current) return;
+          clearPongTimer();
           try {
             if (typeof data === "string") {
               if (data === "pong") return;

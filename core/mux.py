@@ -1,16 +1,22 @@
 """Credit-limited multiplexing over an ordered duplex record stream."""
 
 import asyncio
+from contextlib import suppress
 import json
 import struct
 
 from . import p3_types as p
+
+STREAM_WINDOW_THRESHOLD = p.MUX_INIT_STREAM_WINDOW // 2
+CONN_WINDOW_THRESHOLD = p.MUX_INIT_CONN_WINDOW // 4
+STREAM_SLOT_WAIT_SEC = 5.0
 
 
 class Stream:
     def __init__(self, mux, sid):
         self.mux, self.sid = mux, sid
         self.credit = self.remaining = p.MUX_INIT_STREAM_WINDOW
+        self._unrefunded = 0
         self.queue = asyncio.Queue()
         self.headers = asyncio.get_running_loop().create_future()
         self.ended = self.closed = False
@@ -42,10 +48,16 @@ class Stream:
         if self.closed:
             raise ConnectionError("Stream closed")
         if data is not None:
-            self.remaining += len(data)
+            self._unrefunded += len(data)
             await self.mux.refund(len(data))
-            if not self.closed:
-                await self.frame(p.MUX_WINDOW, struct.pack(">I", len(data)))
+            if not self.closed and (
+                self._unrefunded >= STREAM_WINDOW_THRESHOLD
+                or (self._unrefunded > 0 and self.remaining == 0)
+            ):
+                delta = self._unrefunded
+                self._unrefunded = 0
+                self.remaining += delta
+                await self.frame(p.MUX_WINDOW, struct.pack(">I", delta))
         return data
 
     def stop(self):
@@ -59,9 +71,14 @@ class Stream:
         if self.mux.streams.pop(self.sid, None) is None:
             return
         self.stop()
-        if cancel:
-            await self.frame(p.MUX_CANCEL, b'{"reason":"closed"}')
-        await self.mux.refund(p.MUX_INIT_STREAM_WINDOW - self.remaining)
+        if self.mux.closed:
+            return
+        unread = p.MUX_INIT_STREAM_WINDOW - self.remaining - self._unrefunded
+        with suppress(ConnectionError):
+            if cancel:
+                await self.frame(p.MUX_CANCEL, b'{"reason":"closed"}')
+            if unread > 0:
+                await self.mux.refund(unread)
 
 
 class MuxConnection:
@@ -74,6 +91,7 @@ class MuxConnection:
         self.lock = asyncio.Lock()
         self.changed = asyncio.Event()
         self.credit = self.remaining = p.MUX_INIT_CONN_WINDOW
+        self._unrefunded = 0
 
     async def frame(self, kind, sid, data):
         async with self.lock:
@@ -82,9 +100,16 @@ class MuxConnection:
             await self.send(p.encode_mux_frame(kind, sid, bytes(data)))
 
     async def refund(self, size):
-        if size:
-            self.remaining += size
-            await self.frame(p.MUX_WINDOW, 0, struct.pack(">I", size))
+        if size <= 0 or self.closed:
+            return
+        self._unrefunded += size
+        if self._unrefunded >= CONN_WINDOW_THRESHOLD or (
+            self._unrefunded > 0 and self.remaining <= CONN_WINDOW_THRESHOLD
+        ):
+            delta = self._unrefunded
+            self._unrefunded = 0
+            self.remaining += delta
+            await self.frame(p.MUX_WINDOW, 0, struct.pack(">I", delta))
 
     def stream(self, sid):
         if self.closed or len(self.streams) >= p.MUX_MAX_STREAMS:
@@ -94,11 +119,26 @@ class MuxConnection:
         return stream
 
     async def open(self, metadata):
-        stream = self.stream(self.last + (2 if self.last else 1))
+        if not self.closed and len(self.streams) >= p.MUX_MAX_STREAMS:
+            deadline = asyncio.get_running_loop().time() + STREAM_SLOT_WAIT_SEC
+            while not self.closed and len(self.streams) >= p.MUX_MAX_STREAMS:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                self.changed.clear()
+                try:
+                    await asyncio.wait_for(self.changed.wait(), remaining)
+                except asyncio.TimeoutError:
+                    break
+        payload = p.jcs_bytes(metadata)
+        stream = None
         try:
-            await stream.frame(p.MUX_OPEN, p.jcs_bytes(metadata))
+            async with self.lock:
+                stream = self.stream(self.last + (2 if self.last else 1))
+                await self.send(p.encode_mux_frame(p.MUX_OPEN, stream.sid, payload))
         except BaseException:
-            await stream.release()
+            if stream is not None:
+                await stream.release()
             raise
         return stream
 
@@ -108,8 +148,9 @@ class MuxConnection:
         except ConnectionError:
             pass
         except Exception:
-            if not stream.closed:
-                await stream.frame(p.MUX_RESET, b'{"code":500,"detail":"Request failed"}')
+            if not stream.closed and not self.closed:
+                with suppress(ConnectionError):
+                    await stream.frame(p.MUX_RESET, b'{"code":500,"detail":"Request failed"}')
         finally:
             await stream.release()
 
@@ -120,6 +161,10 @@ class MuxConnection:
                 await self.frame(p.MUX_PONG, 0, data)
             return
         if kind == p.MUX_OPEN and self.dispatch and sid % 2 and sid > self.last:
+            if not self.closed and len(self.streams) >= p.MUX_MAX_STREAMS:
+                self.last = sid
+                await self.frame(p.MUX_RESET, sid, b'{"code":503,"detail":"Too many concurrent streams"}')
+                return
             stream = self.stream(sid)
             stream.task = asyncio.create_task(self.serve(stream, json.loads(data)))
             self.tasks.add(stream.task)
@@ -130,7 +175,11 @@ class MuxConnection:
             if kind == p.MUX_DATA and 0 < len(data) <= min(self.remaining, p.MUX_MAX_DATA_CHUNK):
                 self.remaining -= len(data)
                 await self.refund(len(data))
-            elif kind not in (p.MUX_END, p.MUX_CANCEL, p.MUX_WINDOW, p.MUX_RESET):
+            elif kind not in (
+                (p.MUX_END, p.MUX_CANCEL, p.MUX_WINDOW, p.MUX_RESET)
+                if self.dispatch
+                else (p.MUX_HEADERS, p.MUX_END, p.MUX_CANCEL, p.MUX_WINDOW, p.MUX_RESET)
+            ):
                 raise ValueError("Invalid retired stream frame")
             return
         if kind == p.MUX_WINDOW and (not sid or stream):
@@ -168,6 +217,7 @@ class MuxConnection:
         for stream in self.streams.values():
             stream.stop()
         self.streams.clear()
+        self.changed.set()
         if self.tasks:
             _, pending = await asyncio.wait(tuple(self.tasks), timeout=0.1)
             for task in pending:

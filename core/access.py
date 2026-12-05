@@ -155,6 +155,10 @@ class DeviceAccess:
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
         os.chmod(self.path, 0o600)
         self.name = detect_device_name()
+        with closing(sqlite3.connect(self.path, timeout=15.0)) as db:
+            db.execute("PRAGMA busy_timeout=15000")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
         with self.transaction() as db:
             db.execute("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), "
                        "device_id TEXT NOT NULL, private_key BLOB NOT NULL)")
@@ -232,8 +236,9 @@ class DeviceAccess:
 
     @contextmanager
     def transaction(self, *, write=True):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=15.0)) as db, db:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=15000")
             db.execute("PRAGMA foreign_keys=ON")
             if write:
                 db.execute("BEGIN IMMEDIATE")
@@ -295,8 +300,17 @@ class DeviceAccess:
             return row["id"], row["level"]
 
     def touch_session(self, session_id: str) -> bool:
+        now = time()
+        with self.transaction(write=False) as db:
+            row = db.execute(
+                "SELECT used FROM sessions WHERE id=? AND used>? AND (expires IS NULL OR expires>?)",
+                (session_id, now - SESSION_TTL, now),
+            ).fetchone()
+            if row is None:
+                return False
+            if now - float(row["used"]) < 30.0:
+                return True
         with self.transaction() as db:
-            now = time()
             return bool(db.execute("UPDATE sessions SET used=? WHERE id=? AND used>? AND (expires IS NULL OR expires>?)",
                                    (now, session_id, now - SESSION_TTL, now)).rowcount)
 
