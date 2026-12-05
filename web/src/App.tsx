@@ -346,6 +346,26 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
       <ChevronDown aria-hidden className={cx("h-3 w-3", !groups[key] && "-rotate-90")} />
     </button>;
   };
+  const onInboxClick = () => {
+    if (collapsed) {
+      setTab("all");
+      return;
+    }
+    if (inbox && tab === "all" && groups.inbox) {
+      setGroups((previous) => ({ ...previous, inbox: false }));
+      return;
+    }
+    setTab("all");
+    if (!groups.inbox) setGroups((previous) => ({ ...previous, inbox: true }));
+  };
+  const onAgentsClick = (e: { preventDefault: () => void }) => {
+    if (route.page === "agents" && !route.id && groups.agents) {
+      e.preventDefault();
+      setGroups((previous) => ({ ...previous, agents: false }));
+      return;
+    }
+    if (!groups.agents) setGroups((previous) => ({ ...previous, agents: true }));
+  };
   const divider = <div className="mx-3 my-2 h-px bg-sidebar-border" aria-hidden />;
   return (
     <nav aria-label="主导航" className={cx("hidden h-full shrink-0 flex-col py-2.5 text-sidebar-fg md:flex", collapsed ? "w-14 px-2" : "w-56 px-2")}>
@@ -381,8 +401,8 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
         <div className="space-y-px">
           <NavLink page="home" label="工作台" icon={LayoutDashboard} collapsed={collapsed} active={route.page === "home"} />
           <div className="group/grp relative">
-            <NavLink page="inbox" id={inboxId} device={inboxDevice} label="会话" icon={MessagesSquare} collapsed={collapsed} active={inbox && (collapsed ? tab !== "human" : tab === "all")}
-              count={collapsed || !groups.inbox ? undefined : counts.all} urgent={collapsed && counts.human > 0} onClick={() => setTab("all")} />
+            <NavLink page="inbox" id={inboxId} device={inboxDevice} label="会话" icon={MessagesSquare} collapsed={collapsed} active={inbox && (collapsed ? tab !== "human" : !groups.inbox || tab === "all")}
+              count={collapsed || !groups.inbox ? undefined : counts.all} urgent={collapsed && counts.human > 0} onClick={onInboxClick} />
             {!collapsed && !groups.inbox && groupToggle("inbox", "会话", "absolute right-1 top-[5px]")}
             {!collapsed && groups.inbox && groupToggle("inbox", "会话", "absolute right-6 top-[5px]")}
           </div>
@@ -390,7 +410,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
             <NavLink key={key} page="inbox" id={inboxId} device={inboxDevice} label={label} icon={icon} inset active={inbox && tab === key}
               count={key === "resolved" ? undefined : counts[key]} urgent={key === "human"} onClick={() => setTab(key)} />
           ))}
-          {(collapsed || !groups.inbox) && <NavLink page="inbox" id={inboxId} device={inboxDevice} label="待人工" icon={Hand} collapsed={collapsed} inset={!collapsed} active={inbox && tab === "human"}
+          {collapsed && <NavLink page="inbox" id={inboxId} device={inboxDevice} label="待人工" icon={Hand} collapsed active={inbox && tab === "human"}
             count={counts.human} urgent={counts.human > 0} onClick={() => setTab("human")} />}
         </div>
         {collapsed ? <>
@@ -400,6 +420,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
         </> : <>
           <div className="nav-group group/grp mt-3">
             <a href={href("agents")} aria-current={route.page === "agents" && !route.id ? "page" : undefined}
+              onClick={onAgentsClick}
               className={cx("min-w-0 flex-1 truncate rounded transition-colors hover:text-sidebar-fg", route.page === "agents" && !route.id && "text-sidebar-fg")}>AI 员工</a>
             {groupToggle("agents", "AI 员工")}
             <a className="sidebar-icon-btn h-5 w-5 shrink-0" href={href("agents", "new")} aria-label="添加 AI 员工" title="添加 AI 员工"><Plus className="h-3.5 w-3.5" /></a>
