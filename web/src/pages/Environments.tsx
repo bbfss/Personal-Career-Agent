@@ -1,21 +1,24 @@
-// 设置 › 环境（以及提供给「账号与访问」复用的临时局域网配对区）。布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow：
-// 分组卡片 + 设备行；「环境」管本机角色与跨设备连接拓扑，「账号与访问」统一管理账号设备与局域网临时配对。
+// 设置 › 环境与账号：把原「环境」与「账号与访问」融合为一页（`#/environments` 与 `#/account` 均渲染本页）。
+// 自上而下：账号与本机角色 → 全网多端连接拓扑（左列全部客户端、右列全部客服服务端，支持双向选择高亮）→ 访问与安全（折叠收纳）。
+// 布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、EnvironmentsMap：分组卡片 + 设备行 + 连线地图；
 // 账号目录里的设备（云端）与离线配对的设备（Phase 2）合并显示；添加环境按电脑 / 服务器 / 手机分别引导。
 import {
-  Check, ChevronRight, Copy, Ellipsis, Laptop, Link2, MessagesSquare, Monitor, Plus, RefreshCw, Server, SlidersHorizontal, Smartphone, Terminal,
-  Trash2, UserMinus, UserRound, Wifi,
+  Check, ChevronDown, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, MessagesSquare, Monitor, Plus, RefreshCw, Server, ShieldCheck,
+  SlidersHorizontal, Smartphone, Terminal, Trash2, UserMinus, Wifi,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   addDevice, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, pairingLink, parsePairing, platform,
-  refreshDirectory, renameEndpoint, retryDevice, revokeLanGuest, revokeMember, setDesktopRole, setDeviceEnabled, setScope, useDesktopHostState,
-  useDevices, watchDevices,
-  type ApiClient, type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind, type SavedDevice,
+  refreshDirectory, renameEndpoint, retryDevice, revokeLanGuest, revokeMember, setDesktopRole, setDeviceEnabled, setRequireApproval, setScope,
+  unlinkIdentity, useAccount, useDesktopHostState, useDevices, watchDevices,
+  type AccountMember, type ApiClient, type AuthSession, type DeviceKey, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind,
+  type SavedDevice,
 } from "../core";
-import type { CloudDevice, CloudEndpoint, EnrollRequest } from "../core/cp-types";
+import type { CloudDevice, CloudEndpoint, CloudIdentity, EnrollRequest } from "../core/cp-types";
 import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Spinner, Switch, toast, useMedia } from "../ui";
 import { ApprovalModal, requestIcon } from "../components/ApprovalBanner";
 import EnrollWait, { accountError, browserLabel, QRCode, Step, useEnrollState } from "../components/EnrollWait";
+import { EmailOtp, LoginForm, OAuthButtons, PROVIDER, signOut, useProviders } from "../Gate";
 
 export const CONTROL_URL = "https://serviceagent.bbfss.net";
 
@@ -65,11 +68,11 @@ const STATUS_DOT_META: Record<StatusDot, { cls: string; label: string }> = {
   connecting: { cls: "bg-warn", label: "连接中" },
 };
 
-function DeviceIconBadge({ icon, dot, dimmed }: { icon: ReactNode; dot?: StatusDot; dimmed?: boolean }) {
+function DeviceIconBadge({ icon, dot, dimmed, tone }: { icon: ReactNode; dot?: StatusDot; dimmed?: boolean; tone?: "self" }) {
   const meta = dot ? STATUS_DOT_META[dot] : null;
   return (
-    <span className="relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sunken/80">
-      <span className={cx("text-muted [&>svg]:h-4 [&>svg]:w-4", dimmed && "opacity-60")}>{icon}</span>
+    <span className={cx("relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg", tone === "self" ? "bg-primary/10" : "bg-sunken/80")}>
+      <span className={cx("[&>svg]:h-4 [&>svg]:w-4", tone === "self" ? "text-primary" : "text-muted", dimmed && "opacity-60")}>{icon}</span>
       {meta && (
         <span
           role="img"
@@ -218,128 +221,122 @@ const ENDPOINT_STATUS_TEXT: Record<CloudEndpoint["status"], string> = {
   signed_out: "已退出登录",
 };
 
-/** 账号下全部接入设备与遥控端统一列表（支持点击名称改名与任意端一键踢出） */
-export function AccountEndpointsList({
-  endpoints,
-  selfKey,
-  canManageAll,
-}: {
-  endpoints: CloudEndpoint[];
-  selfKey: string | null;
-  canManageAll: boolean;
-}) {
-  const kick = async (ep: CloudEndpoint) => {
-    if (ep.role === "lan_guest" && ep.host_device_id && ep.session_id) {
-      const disconnectNote = ep.online
-        ? "它会立即断开连接，无法继续查看或操作账号设备。"
-        : "当前宿主机离线，待宿主机恢复联网后将自动断开该临时访问。";
-      if (!window.confirm(`踢出临时局域网设备「${ep.name}」？\n${disconnectNote}`)) return;
-      try {
-        const res = await revokeLanGuest(ep.host_device_id, ep.session_id);
-        toast(
-          res.delivery === "queued"
-            ? `已登记踢出 ${ep.name}，待宿主机恢复联网后自动断开`
-            : `已踢出 ${ep.name}`,
-          "ok",
-        );
-      } catch (e) {
-        toast(accountError(e), "error");
-      }
-      return;
-    }
-    const roleHint = ep.role === "server" ? "\n它是客服服务端，移出后将自动停止对外回复。" : "";
-    const identityLine = `平台：${ep.platform || "unknown"} · 指纹：${ep.key_fp.slice(0, 8)}`;
-    if (
-      !window.confirm(
-        `把「${ep.name}」踢出账号？\n${identityLine}\n它将立即断开连接，需重新批准才能再连。${roleHint}`,
-      )
-    )
-      return;
+export const isLanGuestEndpoint = (ep: CloudEndpoint) => ep.role === "lan_guest" || ep.kind === "lan_guest" || ep.temporary === true;
+const isMobileName = (s: string) => /iphone|ipad|android|ios/i.test(s);
+const scopeText = (scopes: readonly string[]) => (scopes.includes("operate") ? "可操作" : "只读");
+const targetsText = (targets: "*" | string[]) => (targets === "*" ? "全部服务端" : `限 ${targets.length} 台服务端`);
+
+/** 踢出任意端：局域网访客经由宿主机撤销临时会话，其余端移出账号信任组 */
+async function kickEndpoint(ep: CloudEndpoint) {
+  if (isLanGuestEndpoint(ep) && ep.host_device_id && ep.session_id) {
+    const disconnectNote = ep.online
+      ? "它会立即断开连接，无法继续查看或操作账号设备。"
+      : "当前宿主机离线，待宿主机恢复联网后将自动断开该临时访问。";
+    if (!window.confirm(`踢出临时局域网设备「${ep.name}」？\n${disconnectNote}`)) return;
     try {
-      await revokeMember(ep.public_key);
-      toast(`已踢出 ${ep.name}`, "ok");
+      const res = await revokeLanGuest(ep.host_device_id, ep.session_id);
+      toast(res.delivery === "queued" ? `已登记踢出 ${ep.name}，待宿主机恢复联网后自动断开` : `已踢出 ${ep.name}`, "ok");
     } catch (e) {
       toast(accountError(e), "error");
     }
-  };
-  if (!endpoints.length) return null;
+    return;
+  }
+  const roleHint = ep.role === "server" ? "\n它是客服服务端，移出后将自动停止对外回复。" : "";
+  const identityLine = `平台：${ep.platform || "unknown"} · 指纹：${ep.key_fp.slice(0, 8)}`;
+  if (!window.confirm(`把「${ep.name}」踢出账号？\n${identityLine}\n它将立即断开连接，需重新批准才能再连。${roleHint}`)) return;
+  try {
+    await revokeMember(ep.public_key);
+    toast(`已踢出 ${ep.name}`, "ok");
+  } catch (e) {
+    toast(accountError(e), "error");
+  }
+}
+
+async function kickMember(m: AccountMember, name: string) {
+  if (!window.confirm(`把「${name}」移出信任组？\n它会立即断开，需重新登录并批准才能再连。`)) return;
+  try {
+    await revokeMember(m.public_key);
+    toast(`已移出 ${name}`, "ok");
+  } catch (e) {
+    toast(accountError(e), "error");
+  }
+}
+
+function clientIcon(c: TopoClient) {
+  if (c.kind === "lan_guest") return <Wifi />;
+  const plat = c.platform.toLowerCase();
+  if (isMobileName(c.name + plat)) return <Smartphone />;
+  if (plat === "browser") return <Globe />;
+  if (plat === "linux") return <Server />;
+  if (plat === "mac") return <Laptop />;
+  return c.kind === "self" ? <Laptop /> : <Monitor />;
+}
+
+/** 客户端一行的状态摘要：地图节点副标题与列表行共用 */
+function clientSummary(c: TopoClient, links?: { live: number; total: number }, compact = false) {
+  if (c.kind === "self") {
+    if (compact) return ["当前客户端", links && links.total ? `${links.live}/${links.total} 在线` : null].filter(Boolean).join(" · ");
+    return [
+      "当前客户端",
+      links && links.total ? `${links.live}/${links.total} 台服务端在线` : null,
+      scopeText(c.scopes),
+      c.targets === "*" ? null : targetsText(c.targets),
+    ].filter(Boolean).join(" · ");
+  }
+  if (c.kind === "lan_guest") {
+    return [`局域网访客 · 经由 ${c.hostName || "局域网主机"}`, c.online ? "在线" : "离线", scopeText(c.scopes)].join(" · ");
+  }
+  const status = c.endpoint
+    ? c.endpoint.status === "online" && c.connections > 1 ? `在线 · ${c.connections} 个连接` : ENDPOINT_STATUS_TEXT[c.endpoint.status]
+    : "遥控端";
+  return [
+    status,
+    !c.online && c.lastSeen ? `${ago(c.lastSeen)}在线` : null,
+    scopeText(c.scopes),
+    c.targets === "*" ? null : targetsText(c.targets),
+  ].filter(Boolean).join(" · ");
+}
+
+function SelfBadge() {
+  return <span className="shrink-0 rounded bg-primary px-1.5 py-px text-[10px] font-medium leading-4 text-primary-fg">本机</span>;
+}
+function TempBadge() {
+  return <span className="shrink-0 rounded bg-warn-soft px-1.5 py-px text-[10px] font-medium leading-4 text-warn">临时</span>;
+}
+
+/** 客户端（控制端）一行：在线改名、在线状态 / 连接数、权限、踢出；地图选中详情条与列表视图共用 */
+export function ClientRow({ client, canManageAll, links }: { client: TopoClient; canManageAll: boolean; links?: { live: number; total: number } }) {
+  const self = client.kind === "self";
+  const lan = client.kind === "lan_guest";
+  const ep = client.endpoint;
+  const canEdit = !lan && (self || canManageAll);
   return (
-    <>
-      {endpoints.map((ep) => {
-        const isLanGuest = ep.role === "lan_guest" || ep.temporary === true;
-        const self = !isLanGuest && ep.public_key === selfKey;
-        const canEdit = !isLanGuest && (self || canManageAll);
-        const plat = (ep.platform || "").toLowerCase();
-        const icon = isLanGuest ? (
-          <Wifi />
-        ) : plat === "linux" ? (
-          <Server />
-        ) : /iphone|ipad|android|ios/i.test(ep.name + plat) ? (
-          <Smartphone />
-        ) : plat === "mac" ? (
-          <Laptop />
-        ) : (
-          <Monitor />
-        );
-        const roleLabel = isLanGuest
-          ? `经由 ${ep.host_name || "局域网主机"}`
-          : ep.role === "server"
-            ? "客服服务端"
-            : "遥控端";
-        const statusText =
-          ep.status === "online" && ep.connections > 1
-            ? `在线 · ${ep.connections} 个连接`
-            : ENDPOINT_STATUS_TEXT[ep.status];
-        const parts = [
-          self ? "本机" : null,
-          roleLabel,
-          statusText,
-          ep.status !== "online" && ep.last_seen_at ? `${ago(ms(ep.last_seen_at))}在线` : null,
-          ep.scopes.includes("operate") ? "可操作" : "只读",
-        ].filter(Boolean);
-        return (
-          <EnvironmentRow
-            key={ep.key_fp}
-            icon={icon}
-            dot={ep.online ? "online" : "offline"}
-            label={
-              <span className="inline-flex max-w-full items-center gap-1.5">
-                <InlineEndpointName endpoint={ep} fallbackName={ep.name} canEdit={canEdit} />
-                {isLanGuest && (
-                  <span className="shrink-0 rounded bg-warn-soft px-1.5 py-px text-[10px] font-medium text-warn">
-                    临时
-                  </span>
-                )}
-              </span>
-            }
-            subtitle={parts.join(" · ")}
-          >
-            {ep.role === "server" && ep.device_id && (
-              <button
-                className="icon-btn h-7 w-7"
-                aria-label="查看会话"
-                title="查看会话"
-                onClick={() => viewConversations(self ? "local" : ep.device_id!)}
-              >
-                <MessagesSquare className="h-4 w-4" />
-              </button>
-            )}
-            {!self && canManageAll && (
-              <button className="text-action text-danger" onClick={() => void kick(ep)}>
-                踢出
-              </button>
-            )}
-          </EnvironmentRow>
-        );
-      })}
-    </>
+    <EnvironmentRow
+      icon={clientIcon(client)}
+      dot={client.online ? "online" : "offline"}
+      label={
+        <span className="inline-flex max-w-full items-center gap-1.5">
+          <InlineEndpointName endpoint={ep} fallbackName={client.name} canEdit={canEdit} />
+          {self && <SelfBadge />}
+          {lan && <TempBadge />}
+        </span>
+      }
+      subtitle={clientSummary(client, links)}
+    >
+      {!self && canManageAll && ep && (
+        <button className="text-action text-danger" onClick={() => void kickEndpoint(ep)}>踢出</button>
+      )}
+      {!self && canManageAll && !ep && client.member && (
+        <button className="text-action text-danger" onClick={() => void kickMember(client.member!, client.name)}>踢出</button>
+      )}
+    </EnvironmentRow>
   );
 }
 
-export function Page({ title, children }: { title: string; children: ReactNode }) {
+export function Page({ title, wide, children }: { title: string; wide?: boolean; children: ReactNode }) {
   return (
     <div className="h-full overflow-y-auto bg-app">
-      <div className="mx-auto flex w-full max-w-[760px] flex-col gap-8 px-4 pb-12 pt-7 sm:px-8 sm:pt-9">
+      <div className={cx("mx-auto flex w-full flex-col gap-8 px-4 pb-12 pt-7 sm:px-8 sm:pt-9", wide ? "max-w-[880px]" : "max-w-[760px]")}>
         <h1 className="sr-only">{title}</h1>
         {children}
       </div>
@@ -422,31 +419,6 @@ export function AccountAvatar({ name, size = 36 }: { name: string; size?: number
   return (
     <span aria-hidden className="flex shrink-0 items-center justify-center rounded-full bg-primary font-semibold text-primary-fg"
       style={{ width: size, height: size, fontSize: Math.round(size * 0.4) }}>{initials || "?"}</span>
-  );
-}
-
-function AccountCard() {
-  const st = useEnrollState();
-  const card = "flex items-center gap-3 rounded-xl border border-line/60 bg-panel px-4 py-3 shadow-[0_1px_2px_rgb(0_0_0/0.04)]";
-  if (!st.account) {
-    return (
-      <div className={card}>
-        <UserRound className="h-5 w-5 shrink-0 text-muted" aria-hidden />
-        <p className="min-w-0 flex-1 text-sm font-medium text-fg">登录账号自动连接设备</p>
-        <a className="btn-primary" href={href("account")}>登录</a>
-      </div>
-    );
-  }
-  return (
-    <a href={href("account")} className={cx(card, "transition-colors hover:bg-hover")}>
-      <AccountAvatar name={st.account.display_name} />
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-medium text-fg">{st.account.display_name}</p>
-        <p className="truncate text-2xs text-muted">{[st.account.contact_email, `${st.members.length} 台设备已加入`].filter(Boolean).join(" · ")}</p>
-      </div>
-      {st.incoming.length > 0 && <span className="shrink-0 rounded-full bg-warn-soft px-2 py-px text-2xs font-medium text-warn">{st.incoming.length} 个待批准</span>}
-      <ChevronRight className="h-4 w-4 shrink-0 text-faint" aria-hidden />
-    </a>
   );
 }
 
@@ -659,7 +631,7 @@ function LanPairDialog({ open, onClose, localId, localName }: {
               placeholder="XXXXX-XXXXX" spellCheck={false} autoCapitalize="characters" />
           </label>
         )}
-        <p className="text-2xs text-muted">在对方设备的「设置 › 账号与访问」开启局域网访问并创建配对链接。</p>
+        <p className="text-2xs text-muted">在对方设备的「设置 › 环境与账号 › 临时局域网配对」开启局域网访问并创建配对链接。</p>
         {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
         <div className="flex justify-end gap-2">
           <button type="button" className="btn-ghost" onClick={onClose}>取消</button>
@@ -729,16 +701,171 @@ function deviceSubtitle(device: SavedDevice, status?: DeviceStatus) {
   return parts.join(" · ");
 }
 
-// ---------------------------------------------------------------- 地图（参照 T3 EnvironmentsMap / FleetCanvas）
-// 左边是这台客户端，右边一列设备；连线即路线，线型表示状态：在用 = 绿色实线，离线 = 虚线，授权失效 = 红色虚线，待批准 = 黄色点线。
+// ---------------------------------------------------------------- 拓扑模型（纯函数，地图、列表与单测共用）
+// 左列全部客户端（当前客户端置顶 + 其他遥控端 + 局域网访客），右列全部客服服务端（含待批准请求）。
+// 连线 = 客户端 ↔ 服务端的真实连接关系：当前客户端用实时路线与延迟；其他遥控端按信任组 targets 连向服务端、按双方在线态决定线型；
+// 局域网访客只连向它实际归属的宿主服务端（host_device_id）。
 
-type WireState = "in-use" | "trying" | "down" | "refused" | "off";
+export type WireState = "in-use" | "trying" | "down" | "refused" | "off";
+
+export interface TopoServer {
+  /** 选择键：local / 设备 ID / req:<请求 ID> */
+  id: string;
+  /** 与 targets、host_device_id 匹配用的设备 ID */
+  deviceId?: string | null;
+  name: string;
+  /** 账号目录或实时连接给出的在线态，决定其他客户端到它的线型 */
+  online: boolean;
+  /** 当前客户端到它的实时线路 */
+  selfWire: WireState;
+  /** 本机 / 云中继 · 540 ms / 局域网 / 离线 / 授权失效 / 待批准 */
+  selfLabel: string;
+  pending?: boolean;
+  local?: boolean;
+  // 以下仅用于展示
+  icon?: ReactNode;
+  sub?: string;
+  dot?: StatusDot;
+  bad?: boolean;
+  dim?: boolean;
+}
+
+export type TopoClientKind = "self" | "remote" | "lan_guest";
+export interface TopoClient {
+  id: string;
+  kind: TopoClientKind;
+  name: string;
+  platform: string;
+  online: boolean;
+  scopes: string[];
+  targets: "*" | string[];
+  connections: number;
+  lastSeen?: number;
+  hostDeviceId?: string | null;
+  hostName?: string | null;
+  endpoint?: CloudEndpoint;
+  member?: AccountMember;
+}
+export interface TopoLink { id: string; from: string; to: string; wire: WireState; label: string }
+export interface Topology { clients: TopoClient[]; servers: TopoServer[]; links: TopoLink[] }
+
+export const SELF_CLIENT = "self";
+
+export interface TopologyInput {
+  self: { key: string | null; name: string; platform: string; endpoint?: CloudEndpoint };
+  endpoints: CloudEndpoint[];
+  members: AccountMember[];
+  servers: TopoServer[];
+}
+
+const cleanLabel = (raw?: string | null) => {
+  const s = raw?.trim();
+  return s && !/^[0-9a-f]{32}$/i.test(s) ? s : null;
+};
+
+export function buildTopology({ self, endpoints, members, servers }: TopologyInput): Topology {
+  const memberByKey = new Map(members.map((m) => [m.public_key, m]));
+  const selfMember = self.key ? memberByKey.get(self.key) : undefined;
+  const me: TopoClient = {
+    id: SELF_CLIENT,
+    kind: "self",
+    name: self.name,
+    platform: self.platform,
+    online: true,
+    scopes: selfMember?.scopes ?? self.endpoint?.scopes ?? ["read", "operate"],
+    targets: selfMember?.targets ?? "*",
+    connections: 1,
+    endpoint: self.endpoint,
+    member: selfMember,
+  };
+  const remotes: TopoClient[] = [];
+  const guests: TopoClient[] = [];
+  for (const ep of endpoints) {
+    if (isLanGuestEndpoint(ep)) {
+      guests.push({
+        id: `lan:${ep.session_id || ep.key_fp}`, kind: "lan_guest", name: ep.name, platform: ep.platform, online: ep.online, scopes: ep.scopes,
+        targets: ep.host_device_id ? [ep.host_device_id] : [], connections: ep.connections,
+        lastSeen: ep.last_seen_at ? ms(ep.last_seen_at) : undefined, hostDeviceId: ep.host_device_id ?? null, hostName: ep.host_name ?? null, endpoint: ep,
+      });
+      continue;
+    }
+    if (ep.role !== "remote" || (self.key && ep.public_key === self.key)) continue;
+    const m = memberByKey.get(ep.public_key);
+    remotes.push({
+      id: `ep:${ep.key_fp}`, kind: "remote", name: ep.name, platform: ep.platform, online: ep.online, scopes: m?.scopes ?? ep.scopes,
+      targets: m?.targets ?? ep.targets ?? "*", connections: ep.connections, lastSeen: ep.last_seen_at ? ms(ep.last_seen_at) : undefined, endpoint: ep, member: m,
+    });
+  }
+  // 旧版目录没有端点列表时，用信任组成员兜底：没有设备 ID 的成员即遥控端（在线态未知，按离线画虚线）
+  if (!endpoints.length) {
+    for (const m of members) {
+      if (m.public_key === self.key || m.kind === "device" || (m.device_id && m.kind !== "client")) continue;
+      remotes.push({
+        id: `m:${m.public_key}`, kind: "remote", name: cleanLabel(m.label) ?? "未命名遥控端", platform: m.platform ?? "", online: false,
+        scopes: m.scopes, targets: m.targets, connections: 0, member: m,
+      });
+    }
+  }
+  remotes.sort((a, b) => Number(b.online) - Number(a.online));
+
+  const links: TopoLink[] = servers.map((s) => ({ id: `${SELF_CLIENT}>${s.id}`, from: SELF_CLIENT, to: s.id, wire: s.selfWire, label: s.selfLabel }));
+  const active = servers.filter((s) => !s.pending);
+  for (const c of remotes) {
+    for (const s of active) {
+      if (c.endpoint?.device_id && c.endpoint.device_id === s.deviceId) continue;
+      if (c.targets !== "*" && !(s.deviceId && c.targets.includes(s.deviceId))) continue;
+      const live = c.online && s.online;
+      links.push({ id: `${c.id}>${s.id}`, from: c.id, to: s.id, wire: live ? "in-use" : "down", label: live ? `在线 · ${scopeText(c.scopes)}` : "离线" });
+    }
+  }
+  for (const g of guests) {
+    const host = g.hostDeviceId ? active.find((s) => s.deviceId === g.hostDeviceId) : undefined;
+    if (!host) continue;
+    links.push({ id: `${g.id}>${host.id}`, from: g.id, to: host.id, wire: g.online && host.online ? "in-use" : "down", label: "局域网访客" });
+  }
+  return { clients: [me, ...remotes, ...guests], servers, links };
+}
+
+export type TopoSide = "client" | "server";
+export type TopoSelection = { side: TopoSide; id: string } | null;
+export interface TopoFocus {
+  /** 聚焦的节点：显式选中的节点，否则默认是当前客户端 */
+  anchor: { side: TopoSide; id: string };
+  /** 是否为用户显式选中（决定是否展示详情操作条） */
+  explicit: boolean;
+  clients: Set<string>;
+  servers: Set<string>;
+  links: Set<string>;
+}
+
+/** 双向高亮：选客户端 → 高亮它的全部连线与右侧服务端；选服务端 → 高亮连向它的全部客户端；未选 → 聚焦当前客户端 */
+export function topologyFocus(t: Topology, sel: TopoSelection): TopoFocus {
+  const exists = !!sel && (sel.side === "client" ? t.clients : t.servers).some((n) => n.id === sel.id);
+  const anchor = exists ? sel! : { side: "client" as const, id: SELF_CLIENT };
+  const links = t.links.filter((l) => (anchor.side === "client" ? l.from : l.to) === anchor.id);
+  return {
+    anchor,
+    explicit: exists,
+    links: new Set(links.map((l) => l.id)),
+    clients: new Set(anchor.side === "client" ? [anchor.id] : links.map((l) => l.from)),
+    servers: new Set(anchor.side === "server" ? [anchor.id] : links.map((l) => l.to)),
+  };
+}
+
+/** 再次点击已选节点 → 回到默认聚焦 */
+export const toggleSelection = (cur: TopoSelection, next: { side: TopoSide; id: string }): TopoSelection =>
+  cur && cur.side === next.side && cur.id === next.id ? null : next;
+
+// ---------------------------------------------------------------- 地图（参照 T3 EnvironmentsMap / FleetCanvas）
+// 线型表示状态：在用 = 绿色实线，离线 = 虚线，授权失效 = 红色虚线，待批准 = 黄色点线。
+// 底层常驻一层退暗的细线保留全局关系；聚焦的连线在上层以状态色加粗淡入，只显示聚焦连线的路线标签，节点多时也不互相遮挡。
+
 const WIRE: Record<WireState, { cls: string; width: number; dash?: string; pill: string }> = {
-  "in-use": { cls: "text-ok", width: 1.75, pill: "border-ok/70 font-medium text-fg" },
-  trying: { cls: "text-warn", width: 1, dash: "1 4", pill: "border-warn/60" },
-  down: { cls: "text-muted/60", width: 1, dash: "4 4", pill: "border-dashed" },
-  refused: { cls: "text-danger/80", width: 1, dash: "4 4", pill: "border-dashed border-danger/60 text-danger" },
-  off: { cls: "text-muted/40", width: 1, dash: "4 4", pill: "border-dashed" },
+  "in-use": { cls: "text-ok", width: 2, pill: "border-ok/60 font-medium text-fg" },
+  trying: { cls: "text-warn", width: 1.5, dash: "1 4", pill: "border-warn/60 text-warn" },
+  down: { cls: "text-muted", width: 1.5, dash: "4 4", pill: "border-dashed border-line text-muted" },
+  refused: { cls: "text-danger", width: 1.5, dash: "4 4", pill: "border-dashed border-danger/60 text-danger" },
+  off: { cls: "text-faint", width: 1.25, dash: "4 4", pill: "border-dashed border-line text-faint" },
 };
 function wireState(enabled: boolean, st?: DeviceStatus): WireState {
   if (!enabled) return "off";
@@ -749,78 +876,237 @@ function wireState(enabled: boolean, st?: DeviceStatus): WireState {
     default: return "trying";
   }
 }
+/** 当前客户端到某服务端的路线标签：本机 / 云中继 · 540 ms / 局域网 / 离线 / 授权失效 */
+function selfRouteLabel(route: string, enabled: boolean, st?: DeviceStatus) {
+  if (!enabled) return "已关闭";
+  switch (st?.phase) {
+    case "online": return st.latencyMs !== undefined && st.routeKind !== "loopback" ? `${route} · ${st.latencyMs} ms` : route;
+    case "unauthorized": case "mismatch": return "授权失效";
+    case "offline": return "离线";
+    case "disabled": return "已关闭";
+    default: return "连接中";
+  }
+}
 
-interface MapRow { id: string; name: string; icon: ReactNode; wire: WireState; dot: StatusDot; pill: string; sub: string; bad?: boolean; dashed?: boolean; dim?: boolean }
-const NODE_W = 200, NODE_H = 52, COL_GAP = 168, ROW_GAP = 16, PAD = 24;
+const NODE_W = 224, NODE_H = 56, COL_GAP = 216, ROW_GAP = 14, PAD_X = 20, PAD_Y = 14, HEAD = 30;
+const colSpan = (n: number) => Math.max(n, 1) * (NODE_H + ROW_GAP) - ROW_GAP;
+const EASE = "duration-200 ease-out motion-reduce:transition-none";
 
-function FleetMap({ client, rows, selected, onSelect }: {
-  client: string; rows: MapRow[]; selected: string | null; onSelect: (id: string | null) => void;
+type NodeState = "anchor" | "related" | "dim";
+
+function MapNode({ left, top, icon, dot, name, sub, subCls, badge, self, dashed, state, onClick }: {
+  left: number; top: number; icon: ReactNode; dot?: StatusDot; name: string; sub: string; subCls?: string; badge?: ReactNode;
+  self?: boolean; dashed?: boolean; state: NodeState; onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={state === "anchor"}
+      title={`${name} · ${sub}`}
+      onClick={(e) => { e.stopPropagation(); onClick(); }}
+      className={cx(
+        "absolute flex items-center gap-2.5 rounded-lg border px-2.5 text-left shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-[opacity,border-color,box-shadow,background-color]",
+        EASE,
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+        self ? "bg-primary-soft/70 hover:bg-primary-soft" : "bg-panel hover:bg-hover",
+        state === "anchor"
+          ? "border-primary ring-[3px] ring-primary/15"
+          : state === "related"
+            ? self ? "border-primary/60" : "border-fg/25"
+            : self ? "border-primary/40" : "border-line",
+        state === "dim" && "opacity-40 hover:opacity-100",
+        dashed && "border-dashed",
+      )}
+      style={{ left, top, width: NODE_W, height: NODE_H }}
+    >
+      <DeviceIconBadge icon={icon} dot={dot} tone={self ? "self" : undefined} />
+      <span className="min-w-0 flex-1">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-sm font-medium text-fg">{name}</span>
+          {badge}
+        </span>
+        <span className={cx("block truncate text-2xs", subCls ?? "text-muted")}>{sub}</span>
+      </span>
+    </button>
+  );
+}
+
+function TopologyMap({ topo, focus, onSelect, onAdd }: {
+  topo: Topology; focus: TopoFocus; onSelect: (sel: TopoSelection) => void; onAdd: () => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(640);
+  const [width, setWidth] = useState(720);
   useLayoutEffect(() => {
     const el = box.current;
-    if (!el) return;
+    if (!el || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(([e]) => setWidth(e.contentRect.width));
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const count = Math.max(rows.length, 1);
-  const height = Math.max(160, count * (NODE_H + ROW_GAP) - ROW_GAP + PAD * 2 + 32);
+  const { clients, servers } = topo;
+  const inner = colSpan(Math.max(clients.length, servers.length, 1));
   const content = NODE_W * 2 + COL_GAP;
-  const scale = Math.min(1, (width - PAD * 2) / content);
-  const ox = Math.max(PAD, (width - content * scale) / 2);
-  const colY = (i: number) => PAD + i * (NODE_H + ROW_GAP);
-  const clientY = (count * (NODE_H + ROW_GAP) - ROW_GAP) / 2 + PAD - NODE_H / 2;
+  const height = PAD_Y * 2 + HEAD + inner;
+  const scale = Math.min(1, (width - PAD_X * 2) / content);
+  const ox = Math.max(PAD_X, (width - content * scale) / 2);
+  const top = (n: number) => PAD_Y + HEAD + (inner - colSpan(n)) / 2;
+  const cTop = top(clients.length), sTop = top(servers.length);
+  const cIndex = new Map(clients.map((c, i) => [c.id, i]));
+  const sIndex = new Map(servers.map((s, i) => [s.id, i]));
+  const x1 = NODE_W, x2 = NODE_W + COL_GAP, mx = (x1 + x2) / 2;
+  const wires = topo.links.flatMap((l) => {
+    const ci = cIndex.get(l.from), si = sIndex.get(l.to);
+    if (ci === undefined || si === undefined) return [];
+    const y1 = cTop + ci * (NODE_H + ROW_GAP) + NODE_H / 2;
+    const y2 = sTop + si * (NODE_H + ROW_GAP) + NODE_H / 2;
+    return [{ ...l, y1, y2, d: `M${x1} ${y1}C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`, on: focus.links.has(l.id) }];
+  });
+  const stateOf = (side: TopoSide, id: string): NodeState =>
+    focus.anchor.side === side && focus.anchor.id === id ? "anchor" : (side === "client" ? focus.clients : focus.servers).has(id) ? "related" : "dim";
+  const liveSelf = topo.links.filter((l) => l.from === SELF_CLIENT && !l.to.startsWith("req:"));
+  const selfLinks = { live: liveSelf.filter((l) => l.wire === "in-use").length, total: liveSelf.length };
+  const pendingCount = servers.filter((s) => s.pending).length;
   return (
-    <div ref={box} className="relative select-none overflow-hidden bg-[radial-gradient(rgb(var(--line))_1px,transparent_1px)] [background-size:16px_16px]" style={{ height }}>
-      <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${ox}px,0) scale(${scale})`, width: content }}>
+    <div
+      ref={box}
+      role="group"
+      aria-label="全网多端连接拓扑"
+      className="relative select-none overflow-hidden bg-[radial-gradient(rgb(var(--line)/0.9)_1px,transparent_1px)] [background-size:16px_16px]"
+      style={{ height: height * scale }}
+      onClick={() => onSelect(null)}
+      onKeyDown={(e) => { if (e.key === "Escape") onSelect(null); }}
+    >
+      <div className="absolute left-0 top-0 origin-top-left" style={{ transform: `translate(${ox}px,0) scale(${scale})`, width: content, height }}>
+        {/* 列标题 */}
+        <p className="absolute flex items-baseline gap-1.5 text-2xs font-medium text-muted" style={{ left: 2, top: PAD_Y }}>
+          客户端<span className="tabular-nums text-faint">{clients.length}</span>
+        </p>
+        <p className="absolute flex items-baseline gap-1.5 text-2xs font-medium text-muted" style={{ left: x2 + 2, top: PAD_Y }}>
+          客服服务端<span className="tabular-nums text-faint">{servers.length - pendingCount}</span>
+          {pendingCount > 0 && <span className="text-warn">· {pendingCount} 个待批准</span>}
+        </p>
         <svg className="pointer-events-none absolute left-0 top-0 overflow-visible" width={content} height={height} aria-hidden>
-          {rows.map((r, i) => {
-            const x1 = NODE_W, y1 = clientY + NODE_H / 2, x2 = NODE_W + COL_GAP, y2 = colY(i) + NODE_H / 2, mx = (x1 + x2) / 2;
-            return <path key={r.id} d={`M${x1} ${y1}C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`} fill="none" stroke="currentColor"
-              className={WIRE[r.wire].cls} strokeWidth={WIRE[r.wire].width} strokeDasharray={WIRE[r.wire].dash} />;
-          })}
+          {/* 底层：全部关系的退暗细线 */}
+          <g className="text-faint" opacity={0.28}>
+            {wires.map((w) => (
+              <path key={w.id} d={w.d} fill="none" stroke="currentColor" strokeWidth={1} strokeDasharray={w.wire === "in-use" ? undefined : WIRE[w.wire].dash} />
+            ))}
+          </g>
+          {/* 上层：聚焦的连线以状态色加粗淡入 */}
+          {wires.map((w) => (
+            <g key={w.id} className={cx(WIRE[w.wire].cls, "transition-opacity", EASE)} style={{ opacity: w.on ? 1 : 0 }}>
+              <path d={w.d} fill="none" stroke="currentColor" strokeWidth={WIRE[w.wire].width} strokeDasharray={WIRE[w.wire].dash} strokeLinecap="round" />
+              <circle cx={x1} cy={w.y1} r={2.75} fill="currentColor" />
+              <circle cx={x2} cy={w.y2} r={2.75} fill="currentColor" />
+            </g>
+          ))}
         </svg>
-        {/* 路线标签：放在连线中段 */}
-        {rows.map((r, i) => {
-          const y = (clientY + NODE_H / 2 + colY(i) + NODE_H / 2) / 2;
-          return <span key={r.id} className={cx("absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 text-muted", WIRE[r.wire].pill)}
-            style={{ left: NODE_W + COL_GAP / 2, top: y }}>{r.pill}</span>;
-        })}
-        <div className="absolute flex items-center gap-2.5 rounded-lg border border-line bg-panel px-3 shadow-[0_1px_2px_rgb(0_0_0/0.04)]"
-          style={{ left: 0, top: clientY, width: NODE_W, height: NODE_H }}>
-          <Laptop className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-          <div className="min-w-0"><p className="truncate text-sm font-medium">这台客户端</p><p className="truncate text-2xs text-muted">{client}</p></div>
-        </div>
-        {rows.map((r, i) => (
-          <button key={r.id} type="button" onClick={() => onSelect(selected === r.id ? null : r.id)} aria-pressed={selected === r.id}
-            className={cx("absolute flex items-center gap-2.5 rounded-lg border bg-panel px-2.5 text-left shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-colors hover:bg-hover",
-              selected === r.id ? "border-primary ring-2 ring-primary/20" : "border-line", r.dashed && "border-dashed")}
-            style={{ left: NODE_W + COL_GAP, top: colY(i), width: NODE_W, height: NODE_H }}>
-            <DeviceIconBadge icon={r.icon} dot={r.dot} dimmed={r.dim} />
-            <span className={cx("min-w-0 flex-1", r.dim && "opacity-60")}>
-              <span className="block truncate text-sm font-medium">{r.name}</span>
-              <span className={cx("block truncate text-2xs", r.bad ? "text-danger" : r.wire === "trying" && r.pill === "待批准" ? "text-warn" : "text-muted")}>{r.sub}</span>
-            </span>
-          </button>
+        {/* 路线标签：只显示聚焦连线的标签，放在曲线中点 */}
+        {wires.map((w) => (
+          <span
+            key={w.id}
+            aria-hidden={!w.on}
+            className={cx(
+              "pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-opacity",
+              EASE,
+              WIRE[w.wire].pill,
+              w.on ? "opacity-100" : "opacity-0",
+            )}
+            style={{ left: mx, top: (w.y1 + w.y2) / 2 }}
+          >
+            {w.label}
+          </span>
         ))}
+        {clients.map((c, i) => (
+          <MapNode
+            key={c.id}
+            left={0}
+            top={cTop + i * (NODE_H + ROW_GAP)}
+            icon={clientIcon(c)}
+            dot={c.online ? "online" : "offline"}
+            name={c.name}
+            sub={c.kind === "self" ? clientSummary(c, selfLinks, true) : clientSummary(c)}
+            badge={c.kind === "self" ? <SelfBadge /> : c.kind === "lan_guest" ? <TempBadge /> : undefined}
+            self={c.kind === "self"}
+            dashed={c.kind === "lan_guest"}
+            state={stateOf("client", c.id)}
+            onClick={() => onSelect(toggleSelection(focus.explicit ? focus.anchor : null, { side: "client", id: c.id }))}
+          />
+        ))}
+        {servers.map((s, i) => (
+          <MapNode
+            key={s.id}
+            left={x2}
+            top={sTop + i * (NODE_H + ROW_GAP)}
+            icon={s.icon ?? <Server />}
+            dot={s.dot}
+            name={s.name}
+            sub={s.sub ?? ""}
+            subCls={s.bad ? "text-danger" : s.pending ? "text-warn" : undefined}
+            badge={s.local ? <span className="shrink-0 rounded border border-line px-1 text-[10px] leading-4 text-muted">本机</span> : undefined}
+            dashed={s.pending || s.dim}
+            state={stateOf("server", s.id)}
+            onClick={() => onSelect(toggleSelection(focus.explicit ? focus.anchor : null, { side: "server", id: s.id }))}
+          />
+        ))}
+        {servers.length === 0 && (
+          <button
+            type="button"
+            onClick={(e) => { e.stopPropagation(); onAdd(); }}
+            className="absolute flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-line bg-panel/70 text-2xs text-muted transition-colors hover:bg-hover hover:text-fg"
+            style={{ left: x2, top: sTop, width: NODE_W, height: NODE_H }}
+          >
+            <Plus className="h-3.5 w-3.5" />添加客服服务端
+          </button>
+        )}
       </div>
-      <ul aria-label="连线说明" className="absolute bottom-2.5 left-3 flex items-center gap-x-3 text-2xs text-muted">
-        {(["in-use", "down", "refused"] as const).map((k) => (
-          <li key={k} className="flex items-center gap-1.5">
-            <svg aria-hidden viewBox="0 0 18 4" className={cx("h-1 w-[18px]", WIRE[k].cls)}><path d="M0 2H18" stroke="currentColor" strokeWidth={WIRE[k].width + 0.25} strokeDasharray={WIRE[k].dash} /></svg>
-            {k === "in-use" ? "在用" : k === "down" ? "离线" : "授权失效"}
+    </div>
+  );
+}
+
+const LEGEND: { key: WireState; label: string }[] = [
+  { key: "in-use", label: "在用" },
+  { key: "down", label: "离线" },
+  { key: "refused", label: "授权失效" },
+  { key: "trying", label: "待批准" },
+];
+
+function MapFooter({ topo, focus, onReset }: { topo: Topology; focus: TopoFocus; onReset: () => void }) {
+  const node = focus.explicit
+    ? (focus.anchor.side === "client" ? topo.clients : topo.servers).find((n) => n.id === focus.anchor.id)
+    : undefined;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 px-3 py-2 sm:px-4">
+      <ul aria-label="连线说明" className="flex flex-wrap items-center gap-x-3 text-2xs text-muted">
+        {LEGEND.map(({ key, label }) => (
+          <li key={key} className="flex items-center gap-1.5">
+            <svg aria-hidden viewBox="0 0 18 4" className={cx("h-1 w-[18px]", WIRE[key].cls)}>
+              <path d="M0 2H18" stroke="currentColor" strokeWidth={WIRE[key].width} strokeDasharray={WIRE[key].dash} />
+            </svg>
+            {label}
           </li>
         ))}
       </ul>
+      <p className="flex min-w-0 items-center gap-1 text-2xs text-muted" aria-live="polite">
+        {node ? (
+          <>
+            <span className="truncate">已选 <span className="font-medium text-fg">{node.name}</span> · {focus.links.size} 条连线</span>
+            <button type="button" className="text-action" onClick={onReset}>回到本机视图</button>
+          </>
+        ) : (
+          <span>点击任一客户端或服务端，高亮它的全部连线</span>
+        )}
+      </p>
     </div>
   );
 }
 
 const VIEW_KEY = "environments-view";
 
-function DesktopRoleCard({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolean }) {
+// ---------------------------------------------------------------- 账号与本机角色
+
+/** 桌面端本机角色：在这台电脑运行客服服务端 / 仅远程遥控 */
+function DesktopRoleRow({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolean }) {
   const { state } = useDesktopHostState();
   const [busy, setBusy] = useState(false);
   if (!platform().isDesktop || !platform().setRole) return null;
@@ -828,23 +1114,11 @@ function DesktopRoleCard({ hasOtherOnlineServer }: { hasOtherOnlineServer: boole
   const switching = busy || state?.hostStatus === "switching" || state?.hostStatus === "starting";
 
   const toggle = async (nextAgent: boolean) => {
-    if (switching) return;
+    if (switching || nextAgent === isAgent) return;
     if (nextAgent && hasOtherOnlineServer) {
-      if (
-        !window.confirm(
-          "账号下已有其他在线客服服务端。\n开启后本机将独立运行客服 Agent（数据与远端分开），请避免在两台设备上同时登录同一外部渠道账号。确认开启？",
-        )
-      ) {
-        return;
-      }
+      if (!window.confirm("账号下已有其他在线客服服务端。\n开启后本机将独立运行客服 Agent（数据与远端分开），请避免在两台设备上同时登录同一外部渠道账号。确认开启？")) return;
     } else if (!nextAgent) {
-      if (
-        !window.confirm(
-          "关闭后将停止本机客服服务端，本地资料与配置会保留在磁盘上，可随时重新开启。确认切换为仅远程遥控？",
-        )
-      ) {
-        return;
-      }
+      if (!window.confirm("关闭后将停止本机客服服务端，本地资料与配置会保留在磁盘上，可随时重新开启。确认切换为仅远程遥控？")) return;
     }
     setBusy(true);
     try {
@@ -863,29 +1137,200 @@ function DesktopRoleCard({ hasOtherOnlineServer }: { hasOtherOnlineServer: boole
   ) : state?.hostStatus === "error" && state.error ? (
     <span className="text-danger">{state.error}</span>
   ) : isAgent ? (
-    "客服 Agent 正在本机运行"
+    "客服 Agent 正在这台电脑运行，同账号其他设备可远程遥控它"
   ) : (
-    "远程遥控同账号其他设备上的客服服务端"
+    "这台电脑只作为客户端，远程遥控同账号其他设备上的客服服务端"
   );
-
   return (
-    <SettingsSection title="本机角色">
-      <SettingsRow
-        title="在这台电脑运行客服服务端"
-        description={desc}
-        control={
-          <>
-            {switching && <Spinner className="h-3.5 w-3.5" />}
-            <Switch checked={isAgent} disabled={switching} onChange={(v) => void toggle(v)} label="在这台电脑运行客服服务端" />
-          </>
-        }
-      />
+    <SettingsRow
+      title="本机角色"
+      description={desc}
+      control={
+        <>
+          {switching && <Spinner className="h-3.5 w-3.5" />}
+          <div className="seg" role="radiogroup" aria-label="本机角色">
+            {([true, false] as const).map((agent) => (
+              <button
+                key={String(agent)}
+                type="button"
+                role="radio"
+                aria-checked={isAgent === agent}
+                disabled={switching}
+                className={cx("seg-item gap-1.5", isAgent === agent && "seg-on")}
+                title={agent ? "在这台电脑运行客服服务端" : "仅远程遥控"}
+                onClick={() => void toggle(agent)}
+              >
+                {agent ? <Server className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
+                {agent ? "运行客服服务端" : "仅远程遥控"}
+              </button>
+            ))}
+          </div>
+        </>
+      }
+    />
+  );
+}
+
+/** 顶部账号区：已登录为紧凑账号栏，未登录直接内联登录表单；桌面端在同一卡片内切换本机角色 */
+function AccountHeader({ hasOtherOnlineServer, onLan }: { hasOtherOnlineServer: boolean; onLan: () => void }) {
+  const st = useEnrollState();
+  const card = "overflow-visible rounded-xl border border-line/60 bg-panel shadow-[0_1px_2px_rgb(0_0_0/0.04)] [&>*+*]:border-t [&>*+*]:border-line/50";
+  if (!st.account) {
+    return (
+      <SettingsSection title="登录账号">
+        <div className="flex flex-col gap-3 px-3 py-4 sm:px-4">
+          <p className="text-2xs text-muted">登录后，同一账号下的电脑、服务器与手机自动互相发现并连接。</p>
+          <div className="max-w-[380px] space-y-3"><LoginForm /></div>
+          {!isControlOnly() && (
+            <button type="button" className="text-action self-start" onClick={onLan}><Wifi className="h-3.5 w-3.5" />连接到局域网中的其他设备</button>
+          )}
+        </div>
+        <DesktopRoleRow hasOtherOnlineServer={hasOtherOnlineServer} />
+      </SettingsSection>
+    );
+  }
+  const a = st.account;
+  return (
+    <section className={card} aria-label="账号">
+      <div className="flex items-center gap-3 px-3 py-3.5 sm:px-4">
+        <AccountAvatar name={a.display_name} size={40} />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-semibold text-fg">{a.display_name}</p>
+          <p className="truncate text-2xs text-muted">{[a.contact_email ?? "未设置邮箱", st.members.length ? `${st.members.length} 台设备已加入` : null].filter(Boolean).join(" · ")}</p>
+        </div>
+        {st.incoming.length > 0 && <span className="shrink-0 rounded-full bg-warn-soft px-2 py-px text-2xs font-medium text-warn">{st.incoming.length} 个待批准</span>}
+        <button className="btn-ghost shrink-0" onClick={() => void signOut().catch((e) => toast(accountError(e), "error"))}>
+          <LogOut className="h-4 w-4" />退出登录
+        </button>
+      </div>
+      <DesktopRoleRow hasOtherOnlineServer={hasOtherOnlineServer} />
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------- 访问与安全（折叠收纳，不抢地图焦点）
+
+function Disclosure({ icon, title, summary, defaultOpen, children }: {
+  icon: ReactNode; title: string; summary: ReactNode; defaultOpen?: boolean; children: ReactNode;
+}) {
+  const [open, setOpen] = useState(!!defaultOpen);
+  const id = useId();
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-3 px-3 py-3 text-left transition-colors duration-100 hover:bg-hover/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40 sm:px-4"
+      >
+        <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sunken/80 text-muted [&>svg]:h-4 [&>svg]:w-4">{icon}</span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-sm font-medium text-fg">{title}</span>
+          <span className="block truncate text-2xs text-muted">{summary}</span>
+        </span>
+        <ChevronDown className={cx("h-4 w-4 shrink-0 text-faint transition-transform", EASE, open && "rotate-180")} aria-hidden />
+      </button>
+      {open && (
+        <div id={id} className="border-t border-line/50 bg-sunken/40 [&>*+*]:border-t [&>*+*]:border-line/50">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const fmtDate = (t: number) => new Date(t < 1e12 ? t * 1000 : t).toLocaleDateString("zh-CN");
+
+/** 登录方式：已绑定的 OAuth / 邮箱，可解绑或绑定更多 */
+function IdentityRows() {
+  const { identities } = useAccount();
+  const p = useProviders();
+  const [linkEmail, setLinkEmail] = useState(false);
+  const linked = new Set(identities.map((i) => i.provider));
+  const more = p.oauth.filter((id) => !linked.has(id));
+  const only = identities.length <= 1;
+  const unlink = async (i: CloudIdentity) => {
+    if (!window.confirm(`解绑${PROVIDER[i.provider].name}「${i.email ?? i.subject_masked}」？之后不能再用它登录这个账号。`)) return;
+    try {
+      await unlinkIdentity(i.id);
+      toast("已解绑", "ok");
+    } catch (e) {
+      toast(accountError(e), "error");
+    }
+  };
+  return (
+    <>
+      {identities.map((i) => {
+        const Icon = PROVIDER[i.provider].icon;
+        return (
+          <EnvironmentRow key={i.id} icon={<Icon />} label={PROVIDER[i.provider].name} subtitle={`${i.email ?? i.subject_masked} · ${fmtDate(i.created_at)} 绑定`}>
+            <button className="text-action" disabled={only} title={only ? "至少保留一种登录方式" : undefined} onClick={() => void unlink(i)}>解绑</button>
+          </EnvironmentRow>
+        );
+      })}
+      {(more.length > 0 || p.email) && (
+        <SettingsRow
+          title="绑定更多"
+          control={p.email && !linkEmail ? <button className="btn-outline" onClick={() => setLinkEmail(true)}><Plus className="h-4 w-4" />邮箱</button> : undefined}
+        >
+          {more.length > 0 && <div className="mt-2.5"><OAuthButtons ids={more} intent="link" /></div>}
+          {linkEmail && (
+            <div className="mt-2.5 max-w-[360px]">
+              <EmailOtp intent="link" onDone={() => { setLinkEmail(false); toast("已绑定邮箱", "ok"); }} />
+            </div>
+          )}
+        </SettingsRow>
+      )}
+    </>
+  );
+}
+
+function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
+  const st = useEnrollState();
+  const [changing, setChanging] = useState(false);
+  const signedIn = !!st.account;
+  const canManageAll = st.canApprove && st.member?.targets === "*";
+  const toggle = async () => {
+    setChanging(true);
+    try { await setRequireApproval(!st.requireApproval); }
+    catch (e) { toast(accountError(e), "error"); }
+    finally { setChanging(false); }
+  };
+  const providers = st.identities.map((i) => PROVIDER[i.provider]?.name).filter(Boolean);
+  if (!signedIn && !hasLanServer) return null;
+  return (
+    <SettingsSection title="访问与安全">
+      {signedIn && (
+        <SettingsRow
+          title={<span className="inline-flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-muted" aria-hidden />新设备二次验证</span>}
+          description={st.requireApproval ? "开启：新设备需已有设备批准并核对 6 位码" : "关闭：新设备验证后自动加入"}
+          control={<>{changing && <Spinner />}<Switch label="新设备二次验证" checked={st.requireApproval} disabled={changing || !canManageAll} onChange={() => void toggle()} /></>}
+        />
+      )}
+      {signedIn && (
+        <Disclosure icon={<KeyRound />} title="登录方式" summary={providers.length ? `已绑定 ${providers.join(" · ")}` : "绑定 OAuth 或邮箱登录"}>
+          <IdentityRows />
+        </Disclosure>
+      )}
+      {hasLanServer && (
+        <Disclosure icon={<Wifi />} title="临时局域网配对" summary="同一网络的设备免账号扫码临时连入，可随时踢出" defaultOpen={!signedIn}>
+          <LanSharingSection inline />
+        </Disclosure>
+      )}
+      {signedIn && (
+        <Disclosure icon={<Terminal />} title="绑定无界面服务器（VPS）" summary="输入服务器设备码，或生成一键接入命令">
+          <VpsBind />
+        </Disclosure>
+      )}
     </SettingsSection>
   );
 }
 
+// ---------------------------------------------------------------- 环境与账号（融合页）
+
 export default function Environments({ routeId }: { routeId?: string }) {
-  const { local, devices, statuses } = useDevices();
+  const { local, devices, statuses, connections } = useDevices();
   const st = useEnrollState();
   const controlOnly = isControlOnly();
   const localIsServer = !controlOnly && !local.isRemoteOnly;
@@ -905,18 +1350,22 @@ export default function Environments({ routeId }: { routeId?: string }) {
     setPicked(v);
     try { localStorage.setItem(VIEW_KEY, v); } catch { /* 存储不可用 */ }
   };
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selection, setSelection] = useState<TopoSelection>(null);
   useEffect(() => watchDevices(), []);
+
   const info = local.info;
   const cloudById = new Map(st.devices.map((d) => [d.device_id, d]));
-  const endpointByDevice = new Map(st.endpoints.filter((e) => e.device_id).map((e) => [e.device_id!, e]));
-  const localEndpoint = (info?.device_id && endpointByDevice.get(info.device_id)) || st.endpoints.find((e) => e.public_key === st.self);
+  const endpointByDevice = new Map(st.endpoints.filter((e) => e.device_id && !isLanGuestEndpoint(e)).map((e) => [e.device_id!, e]));
+  const localEndpoint = (info?.device_id && endpointByDevice.get(info.device_id)) || undefined;
+  const selfEndpoint = st.self ? st.endpoints.find((e) => e.public_key === st.self && !isLanGuestEndpoint(e)) : undefined;
   const canManageAll = st.canApprove && st.member?.targets === "*";
   const others = devices.filter((d) => d.id !== info?.device_id);
   const statusOf = (d: SavedDevice) => statuses[d.id] ?? cloudStatus(cloudById.get(d.id));
   const anyRemote = others.some((d) => d.enabled);
   const hasOtherOnlineServer = others.some((d) => d.enabled && statusOf(d)?.phase === "online");
+  const hasLanServer = connections.some((c) => c.enabled);
   const pending = st.incoming;
+
   const row = (d: SavedDevice) => {
     const status = statusOf(d);
     const cloud = cloudById.get(d.id);
@@ -937,49 +1386,94 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const localErr = localStatus?.phase === "unauthorized" || localStatus?.phase === "mismatch";
   const localRow = !localIsServer ? null : (
     <EnvironmentRow icon={<Laptop />} dot={statusDotOf(true, localStatus)}
-      label={<InlineEndpointName endpoint={localEndpoint} fallbackName={local.name} canEdit={!!localEndpoint} />}
+      label={
+        <span className="inline-flex max-w-full items-center gap-1.5">
+          <InlineEndpointName endpoint={localEndpoint} fallbackName={local.name} canEdit={!!localEndpoint} />
+          <span className="shrink-0 rounded border border-line px-1 text-[10px] leading-4 text-muted">本机</span>
+        </span>
+      }
       subtitle={localErr
         ? <span className="text-danger">{PHASE_TEXT[localStatus.phase]}</span>
         : info ? `本机 · 客服服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
       {(anyRemote || isTroubled(localStatus)) && <DeviceActions id="local" enabled status={localStatus} />}
     </EnvironmentRow>
   );
-  const mapRows: MapRow[] = [
+
+  const servers: TopoServer[] = [
     ...(!localIsServer ? [] : [{
-      id: "local", name: local.name, icon: <Laptop />, wire: wireState(true, localStatus), dot: statusDotOf(true, localStatus), pill: "本机",
-      sub: localStatus?.phase === "online" ? "本机" : PHASE_TEXT[localStatus?.phase ?? "connecting"], bad: localErr,
-      dashed: localStatus?.phase === "offline",
-    }]),
-    ...others.map((d): MapRow => {
+      id: "local", deviceId: info?.device_id ?? null, name: localEndpoint?.name ?? local.name, local: true,
+      online: localStatus?.phase === "online" || !!localEndpoint?.online,
+      selfWire: wireState(true, localStatus), selfLabel: selfRouteLabel("本机", true, localStatus),
+      icon: <Laptop />, dot: statusDotOf(true, localStatus), bad: localErr,
+      sub: localStatus?.phase === "online" ? "客服服务端 · 正在运行" : PHASE_TEXT[localStatus?.phase ?? "connecting"],
+    } satisfies TopoServer]),
+    ...others.map((d): TopoServer => {
       const s = statusOf(d);
+      const ep = endpointByDevice.get(d.id);
       return {
-        id: d.id, name: d.name, icon: deviceIcon(d), wire: wireState(d.enabled, s), dot: statusDotOf(d.enabled, s), pill: routeText(d.url, s), dim: !d.enabled, dashed: s?.phase === "offline",
+        id: d.id, deviceId: d.id, name: d.name,
+        online: ep?.online ?? cloudById.get(d.id)?.online ?? s?.phase === "online",
+        selfWire: wireState(d.enabled, s), selfLabel: selfRouteLabel(routeText(d.url, s), d.enabled, s),
+        icon: deviceIcon(d), dot: statusDotOf(d.enabled, s), dim: !d.enabled, bad: s?.phase === "unauthorized" || s?.phase === "mismatch",
         sub: !d.enabled ? PHASE_TEXT.disabled : s?.phase === "online" ? (s.latencyMs !== undefined ? `已连接 · ${s.latencyMs} ms` : "已连接") : PHASE_TEXT[s?.phase ?? "connecting"],
       };
     }),
-    ...pending.map((r): MapRow => ({ id: "req:" + r.id, name: r.name, icon: requestIcon(r), wire: "trying", dot: "connecting", pill: "待批准", sub: "待批准 · 点击处理", dashed: true })),
+    ...pending.map((r): TopoServer => ({
+      id: "req:" + r.id, deviceId: r.device_id ?? null, name: r.name, online: false, selfWire: "trying", selfLabel: "待批准", pending: true,
+      icon: requestIcon(r), dot: "connecting", sub: "待批准 · 点击处理",
+    })),
   ];
-  const selectedDevice = selected ? others.find((d) => d.id === selected) : undefined;
-  const selectedRequest = selected?.startsWith("req:") ? pending.filter((r) => "req:" + r.id === selected) : [];
+  const selfName = selfEndpoint?.name ?? (controlOnly ? browserLabel() : local.name);
+  const topo = buildTopology({
+    self: { key: st.self, name: selfName, platform: controlOnly ? "browser" : selfEndpoint?.platform ?? "", endpoint: selfEndpoint },
+    endpoints: st.endpoints,
+    members: st.members,
+    servers,
+  });
+  const focus = topologyFocus(topo, selection);
+  const selfLinks = topo.links.filter((l) => l.from === SELF_CLIENT && !l.to.startsWith("req:"));
+  const selfLinkSummary = { live: selfLinks.filter((l) => l.wire === "in-use").length, total: selfLinks.length };
+  const clientRow = (c: TopoClient) => (
+    <ClientRow key={c.id} client={c} canManageAll={canManageAll} links={c.kind === "self" ? selfLinkSummary : undefined} />
+  );
+  const serverDetail = (id: string) => {
+    if (id === "local") return localRow;
+    if (id.startsWith("req:")) return <PendingRows requests={pending.filter((r) => "req:" + r.id === id)} />;
+    const d = others.find((x) => x.id === id);
+    return d ? row(d) : null;
+  };
+  const detail = !focus.explicit
+    ? null
+    : focus.anchor.side === "client"
+      ? (() => { const c = topo.clients.find((x) => x.id === focus.anchor.id); return c ? clientRow(c) : null; })()
+      : serverDetail(focus.anchor.id);
+  const serverCount = servers.filter((s) => !s.pending).length;
+  const groupLabel = (text: string, count: number) => (
+    <div className="flex items-baseline gap-1.5 bg-sunken/60 px-3 py-1.5 text-2xs font-medium text-muted sm:px-4">
+      {text}<span className="tabular-nums text-faint">{count}</span>
+    </div>
+  );
+
   return (
-    <Page title="环境">
-      <DesktopRoleCard hasOtherOnlineServer={hasOtherOnlineServer} />
-      <AccountCard />
-      {!controlOnly && <EnrollWait />}
-      <SettingsSection title="环境"
+    <Page title="环境与账号" wide>
+      <AccountHeader hasOtherOnlineServer={hasOtherOnlineServer} onLan={() => setLan(true)} />
+      {st.account && <EnrollWait />}
+      <SettingsSection title="连接拓扑"
         titleAction={roomForMap ? (
           <div className="seg" role="group" aria-label="显示方式">
             {(["map", "list"] as const).map((v) => <button key={v} className={cx("seg-item", view === v && "seg-on")} aria-pressed={view === v} onClick={() => pick(v)}>{v === "map" ? "地图" : "列表"}</button>)}
           </div>
         ) : null}
         headerAction={<button className="text-action" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" />添加环境</button>}>
-        {view === "map" && mapRows.length > 0 ? (
+        {view === "map" ? (
           <>
-            <FleetMap client={controlOnly ? browserLabel() : local.name} rows={mapRows} selected={selected} onSelect={setSelected} />
-            {selected && (selectedDevice ? row(selectedDevice) : selected === "local" ? localRow : selectedRequest.length ? <PendingRows requests={selectedRequest} /> : null)}
+            <TopologyMap topo={topo} focus={focus} onSelect={setSelection} onAdd={() => setAdding(true)} />
+            <MapFooter topo={topo} focus={focus} onReset={() => setSelection(null)} />
+            {detail}
           </>
         ) : (
           <>
+            {groupLabel("客服服务端", serverCount + pending.length)}
             {localRow}
             {others.map(row)}
             <PendingRows requests={pending} />
@@ -990,21 +1484,19 @@ export default function Environments({ routeId }: { routeId?: string }) {
                 control={<button className="btn-outline" onClick={() => setAdding(true)}><Plus className="h-4 w-4" />添加环境</button>}
               />
             )}
+            {groupLabel("客户端", topo.clients.length)}
+            {topo.clients.map(clientRow)}
           </>
         )}
       </SettingsSection>
-      {st.endpoints.length > 0 && (
-        <SettingsSection title="账号下所有设备">
-          <AccountEndpointsList endpoints={st.endpoints} selfKey={st.self} canManageAll={canManageAll} />
-        </SettingsSection>
-      )}
+      <AccessSecurity hasLanServer={hasLanServer} />
       <AddEnvironmentModal open={adding} onClose={() => { setAdding(false); leaveRoute(); }} onLan={() => { setAdding(false); setLan(true); }} />
       <LanPairDialog open={lan} onClose={() => { setLan(false); leaveRoute(); }} localId={info?.device_id} localName={info?.name} />
     </Page>
   );
 }
 
-// ---------------------------------------------------------------- 临时局域网配对（合并在「账号与访问」页内）
+// ---------------------------------------------------------------- 临时局域网配对（收纳在「访问与安全」内）
 
 function PairingPanel({ client, network, base, readOnly }: { client: ApiClient; network: NetworkAccess; base: string; readOnly: boolean }) {
   const [scope, setScope] = useState<"operate" | "read">("operate");
@@ -1058,8 +1550,8 @@ function PairingPanel({ client, network, base, readOnly }: { client: ApiClient; 
   );
 }
 
-/** 临时局域网共享与配对区：自动选择可用客服服务端，多台服务端时可在右上角切换 */
-export function LanSharingSection() {
+/** 临时局域网共享与配对区：自动选择可用客服服务端，多台服务端时可切换；inline 时嵌入折叠块，不再自带分区标题 */
+export function LanSharingSection({ inline = false }: { inline?: boolean } = {}) {
   const st = useEnrollState();
   const { connections } = useDevices();
   const servers = connections.filter((c) => c.enabled);
@@ -1104,29 +1596,43 @@ export function LanSharingSection() {
     }
   };
   const self = conn.isLocal ? "本机" : conn.name;
-  const header = (
+  const header = readOnly || onlineServers.length > 1 ? (
     <div className="flex items-center gap-2">
       {readOnly && <ReadOnlyBadge />}
       {onlineServers.length > 1 && <DeviceScopeSelect page="account" device={conn.key} onChange={setPicked} />}
     </div>
+  ) : null;
+  // 普通函数而非组件：避免每次渲染生成新组件类型导致配对面板状态被重置
+  const shell = (title: string, children: ReactNode) =>
+    inline ? <>{children}</> : <SettingsSection title={title} headerAction={header}>{children}</SettingsSection>;
+  const info = conn.info;
+  const hostRow = (
+    <SettingsRow title={info?.name ?? conn.name} description={info ? `设备 ID ${info.device_id}` : undefined} control={inline ? header : undefined} />
   );
   if (!online) {
     return (
-      <SettingsSection title="临时局域网配对" headerAction={header}>
+      shell("临时局域网配对", <>
         {phase === "connecting"
-          ? <SettingsRow title={<Spinner />} />
+          ? <SettingsRow title={<Spinner />} control={inline ? header : undefined} />
           : <SettingsRow title={`${conn.name} 未连接`} description={phase ? PHASE_TEXT[phase] : undefined}
-            control={<button className="btn-outline" onClick={() => void retryDevice(conn.key)}><RefreshCw className="h-4 w-4" />重试</button>} />}
-      </SettingsSection>
+            control={<>{inline && header}<button className="btn-outline" onClick={() => void retryDevice(conn.key)}><RefreshCw className="h-4 w-4" />重试</button></>} />}
+      </>)
     );
   }
-  const info = conn.info;
   const base = client.base() || (typeof location !== "undefined" ? location.origin : "");
   const pendingRestart = network && network.lan !== network.listening;
+  const sessionRows = sessions === null ? <SettingsRow title={<Spinner />} />
+    : sessions.length === 0 ? <SettingsRow title={`还没有其他设备连接${self}`} />
+    : sessions.map((s) => (
+      <EnvironmentRow key={s.id} icon={<Wifi />} dot="online" label={s.client_label}
+        subtitle={`${s.scopes.includes("operate") ? "可操作" : "只读"} · ${ago(s.last_used_at * 1000)}使用`}>
+        <button className="text-action text-danger" disabled={readOnly} onClick={() => void revoke(s)}>踢出</button>
+      </EnvironmentRow>
+    ));
   return (
     <>
-      <SettingsSection title="临时局域网配对" headerAction={header}>
-        <SettingsRow title={info?.name ?? conn.name} description={info ? `设备 ID ${info.device_id}` : undefined} />
+      {shell("临时局域网配对", <>
+        {hostRow}
         <SettingsRow title="局域网访问"
           description={pendingRestart ? <span className="text-warn">重启服务后生效</span>
             : network?.listening ? network.addresses.join(" · ") || "已开启" : `允许同一网络的设备连接${self}`}
@@ -1134,20 +1640,14 @@ export function LanSharingSection() {
         {network?.lan && network.listening && (
           <PairingPanel key={conn.key} client={client} network={network} base={base} readOnly={readOnly} />
         )}
-      </SettingsSection>
-      {!st.account && (
-        <SettingsSection title="已配对的局域网设备">
-          {sessions === null ? <SettingsRow title={<Spinner />} />
-            : sessions.length === 0 ? <SettingsRow title={`还没有其他设备连接${self}`} />
-            : sessions.map((s) => (
-              <EnvironmentRow key={s.id} icon={<Wifi />} dot="online" label={s.client_label}
-                subtitle={`${s.scopes.includes("operate") ? "可操作" : "只读"} · ${ago(s.last_used_at * 1000)}使用`}>
-                <button className="text-action text-danger" disabled={readOnly} onClick={() => void revoke(s)}>踢出</button>
-              </EnvironmentRow>
-            ))}
-        </SettingsSection>
-      )}
+        {inline && !st.account && (
+          <>
+            <div className="bg-sunken/60 px-3 py-1.5 text-2xs font-medium text-muted sm:px-4">已配对的局域网设备</div>
+            {sessionRows}
+          </>
+        )}
+      </>)}
+      {!inline && !st.account && <SettingsSection title="已配对的局域网设备">{sessionRows}</SettingsSection>}
     </>
   );
 }
-

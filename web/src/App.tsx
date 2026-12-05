@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { BookMarked, BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookMarked, BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, TableProperties, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
   agentPath, editKey, makeRef, parseAgentRoute, refKey, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
@@ -203,12 +203,12 @@ const SETTINGS_LINKS = [
   { page: "channels", label: "渠道", icon: Globe },
   { page: "mcp", label: "MCP", icon: Workflow },
   { page: "plugins", label: "插件", icon: Plug },
-  { page: "environments", label: "环境", icon: Network },
-  { page: "account", label: "账号与访问", icon: UserRound },
+  // 「环境」与「账号与访问」已融合为一页；`#/account` 仍可访问并高亮此标签
+  { page: "environments", label: "环境与账号", icon: Network },
 ] as const;
 // 「模型服务」下的子页：对话模型（models）之外的标签页
 const MODEL_PAGES = new Set<Page>(["embeddings", "proposals"]);
-const isSettingsPage = (page: Page) => SETTINGS_LINKS.some((item) => item.page === page) || MODEL_PAGES.has(page);
+const isSettingsPage = (page: Page) => SETTINGS_LINKS.some((item) => item.page === page) || MODEL_PAGES.has(page) || page === "account";
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
 /** 左栏底部设备卡片：展示本机与当前在线设备数量，不把离线历史设备当成故障告警 */
@@ -606,7 +606,7 @@ function SettingsLayout({ page, children }: { page: Page; children: ReactNode })
     <div className="flex h-full min-h-0 flex-col bg-panel">
       <nav ref={navRef} className="page-tabs scroll-px-5 [scrollbar-width:none] sm:scroll-px-8 [&::-webkit-scrollbar]:hidden" aria-label="设置" onScroll={measure}
         style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}>
-        {SETTINGS_LINKS.map(({ page: dest, label }) => <a key={dest} href={href(dest, undefined, device)} aria-current={page === dest || (dest === "models" && MODEL_PAGES.has(page)) ? "page" : undefined}>{label}</a>)}
+        {SETTINGS_LINKS.map(({ page: dest, label }) => <a key={dest} href={href(dest, undefined, device)} aria-current={page === dest || (dest === "models" && MODEL_PAGES.has(page)) || (dest === "environments" && page === "account") ? "page" : undefined}>{label}</a>)}
       </nav>
       <div className="min-h-0 flex-1">{children}</div>
     </div>
