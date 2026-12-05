@@ -2,14 +2,14 @@ import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRe
 import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  editKey, parseAgentRoute, bannerDevice, canonicalHash, companyName, countConvs, createTargetState, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
+  editKey, parseAgentRoute, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
   isControlOnly, isDeviceUpdating, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, platform, RESOURCE_PAGES, retryDevice, scopeTitle,
   setDesktopRole, setScope, setTab, startAttention, startUpdates,
   useConn, useConnections, useConvStore, useDesktopHostState, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision, workspaceTitle,
   type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
 } from "./core";
 import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Optional, Popover, Spinner, toast, useMedia } from "./ui";
-import Inbox, { NewContactModal } from "./pages/Inbox";
+import Inbox from "./pages/Inbox";
 import ApprovalBanner from "./components/ApprovalBanner";
 import { useEnrollState } from "./components/EnrollWait";
 import { PermissionOnboardingModal, permissionAutoOpenReady } from "./components/PermissionOnboarding";
@@ -313,8 +313,8 @@ function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
   </>;
 }
 
-const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNew, onUpdates }: {
-  route: Route; collapsed: boolean; toggle: () => void; onSearch: () => void; onNew: () => void; onUpdates: () => void;
+const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUpdates }: {
+  route: Route; collapsed: boolean; toggle: () => void; onSearch: () => void; onUpdates: () => void;
 }) {
   const workspace = useScopeTitle();
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
@@ -327,7 +327,6 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
   const agents = useScopedAgents().filter(a => a.enabled || isCurrentAgent(a));
   const multi = useEnabledConns().length > 1 && scope === "all";
   const jobs = useScopeModule("jobs");
-  const canCreate = createTargetState(useConnections(), scope, route.device).canCreate;
   const counts = useMemo(() => countConvs(convs), [convs]);
   const inbox = route.page === "inbox";
   const inboxId = inbox ? route.id : undefined;
@@ -352,7 +351,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
     <nav aria-label="主导航" className={cx("hidden h-full shrink-0 flex-col py-2.5 text-sidebar-fg md:flex", collapsed ? "w-14 px-2" : "w-56 px-2")}>
       <div className={cx("relative flex h-8 shrink-0 items-center gap-2", collapsed ? "justify-center" : "pl-2 pr-0.5")}>
         <button type="button" className={cx("flex min-w-0 items-center gap-2 rounded-md text-left", !collapsed && "flex-1")} aria-expanded={workspaceOpen} aria-haspopup="menu"
-          aria-label={`切换工作区，当前 ${workspace}`} title={workspace} onClick={() => setWorkspaceOpen(!workspaceOpen)}>
+          aria-label={`切换设备，当前 ${workspace}`} title={workspace} onClick={() => setWorkspaceOpen(!workspaceOpen)}>
           <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>{[...workspace][0]}</span>
           {!collapsed && <>
             <span className="min-w-0 truncate text-[13px] font-semibold text-sidebar-fg">{workspace}</span>
@@ -363,8 +362,9 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onNe
         <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-1 top-full mt-1 max-h-[70vh] w-60 overflow-y-auto">
           <ScopeItems route={route} onPick={() => setWorkspaceOpen(false)} />
           <div role="separator" className="-mx-1 my-1 h-px bg-line" />
-          <a className="popover-action" role="menuitem" tabIndex={-1} href={href("workspace")} onClick={() => setWorkspaceOpen(false)}><SettingsIcon className="h-4 w-4" />工作区设置</a>
-          {canCreate && <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setWorkspaceOpen(false); onNew(); }}><Plus className="h-4 w-4" />新建客户</button>}
+          <a className="popover-action" role="menuitem" tabIndex={-1} href={href("environments")} onClick={() => setWorkspaceOpen(false)}>
+            <Network className="h-4 w-4 text-muted" aria-hidden />管理设备与环境
+          </a>
         </Popover>
       </div>
       <div className="shrink-0 pb-2 pt-2.5">
@@ -750,7 +750,6 @@ export default function App() {
   const { route, onSavedRoute } = useRoute();
   useDesktopHostState();
   const [jump, setJump] = useState(false);
-  const [newContact, setNewContact] = useState(false);
   const [updates, setUpdates] = useState(false);
   const [enablingLocal, setEnablingLocal] = useState(false);
   const openUpdates = useCallback(() => setUpdates(true), []);
@@ -854,7 +853,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content" onClick={(e) => { e.preventDefault(); document.getElementById("main-content")?.focus(); }}>跳到主内容</a>
-      <Sidebar route={route} collapsed={collapsed} toggle={toggle} onSearch={() => setJump(true)} onNew={() => setNewContact(true)} onUpdates={openUpdates} />
+      <Sidebar route={route} collapsed={collapsed} toggle={toggle} onSearch={() => setJump(true)} onUpdates={openUpdates} />
       <DeviceContext.Provider value={device}>
         <main id="main-content" tabIndex={-1} className="app-card">
           <DeviceBanner route={route} />
@@ -908,7 +907,6 @@ export default function App() {
           </div>
           <MobileNav route={route} onUpdates={openUpdates} />
         </main>
-        <NewContactModal open={newContact} onClose={() => setNewContact(false)} />
       </DeviceContext.Provider>
       <QuickJump open={jump} onClose={() => setJump(false)} />
       <UpdatesDialog open={updates} onClose={() => setUpdates(false)} />
