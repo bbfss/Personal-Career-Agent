@@ -711,9 +711,9 @@ describe("reminders", () => {
     const button = () => renderToStaticMarkup(createElement(UpdateButton, { collapsed: false, onOpen: () => {} }));
     expect(button()).toContain('aria-label="1 项可更新"');
     expect(button()).toContain('data-update-dot="update"');
-    // 查看完更新弹窗后右上角红点消失
+    // 只要还有设备未更新，查看过更新弹窗后右上角红点仍持续亮起
     acknowledgeUpdates();
-    expect(button()).not.toContain("data-update-dot");
+    expect(button()).toContain('data-update-dot="update"');
     local.down();
     expect(isDeviceUpdating("local")).toBe(false);
     expect(banner()).toContain("无法连接后端");
@@ -792,7 +792,7 @@ describe("web build and desktop app", () => {
     });
     local.state.desktop_release = release("0.9.0");
     await checkUpdates();
-    expect(getUpdatesView()).toMatchObject({ desktop: { state: "current", url: null }, allCurrent: true });
+    expect(getUpdatesView()).toMatchObject({ desktop: { state: "current", url: null }, allCurrent: true, unseenDot: null });
     for (const bad of [null, release("latest"), release("0.10.0", "https://example.com/app.dmg"), release("0.10.0", "https://github.com.evil.test/x")]) {
       local.state.desktop_release = bad;
       await checkUpdates();

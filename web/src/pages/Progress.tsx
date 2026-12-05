@@ -478,15 +478,15 @@ export function ProgressMark({ className }: { className?: string }) {
 
 // 以下入口由工作台懒加载；云端托管构建下随工作台一起受认证门与私有资源鉴权保护
 
-/** 侧栏「设置」旁的入口：有未看过的更新时带圆点 */
+/** 侧栏「设置」旁的入口：有未看过的更新时右上角亮红点，打开看过一次后消失 */
 export function ProgressNavLink({ collapsed, active }: { collapsed: boolean; active: boolean }) {
   const unseen = useProgressUnseen();
   const label = unseen ? "开发进度，有新更新" : "开发进度";
   return (
     <a href={href("progress")} aria-current={active ? "page" : undefined} aria-label={label} title={label}
-      className={cx("nav-link nav-collapsed", !collapsed && "w-[30px] shrink-0", active && "nav-active")}>
+      className={cx("nav-link nav-collapsed relative", !collapsed && "w-[30px] shrink-0", active && "nav-active")}>
       <ProgressMark />
-      {unseen && <span aria-hidden className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-primary" />}
+      {unseen && <span data-progress-dot aria-hidden className="pointer-events-none absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-danger ring-2 ring-sidebar" />}
     </a>
   );
 }
@@ -496,13 +496,13 @@ export function ProgressMenuItem({ active, onClick }: { active: boolean; onClick
   const unseen = useProgressUnseen();
   return (
     <a className={cx("popover-action", active && "font-medium")} role="menuitem" tabIndex={-1} href={href("progress")} aria-current={active ? "page" : undefined}
-      onClick={onClick}><ProgressMark />开发进度{unseen && <span className="ml-auto h-1.5 w-1.5 rounded-full bg-primary" role="img" aria-label="有新更新" />}</a>
+      onClick={onClick}><ProgressMark />开发进度{unseen && <span data-progress-dot className="ml-auto h-1.5 w-1.5 rounded-full bg-danger" role="img" aria-label="有新更新" />}</a>
   );
 }
 
-/** 手机「更多」按钮上的新更新圆点 */
+/** 手机「更多」按钮上的新更新红点 */
 export function ProgressMoreDot() {
-  return useProgressUnseen() ? <span aria-hidden className="absolute left-[calc(50%+8px)] top-2 h-1.5 w-1.5 rounded-full bg-primary" /> : null;
+  return useProgressUnseen() ? <span data-progress-dot aria-hidden className="absolute left-[calc(50%+8px)] top-2 h-1.5 w-1.5 rounded-full bg-danger" /> : null;
 }
 
 /** 设置 › 通用（手机）里的入口 */
