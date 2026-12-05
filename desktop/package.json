@@ -1,7 +1,7 @@
 {
   "name": "serviceagent-desktop",
   "productName": "ServiceAgent",
-  "version": "0.3.12",
+  "version": "0.3.13",
   "private": true,
   "description": "ServiceAgent 通用客服控制台桌面端（Electron）",
   "author": {
