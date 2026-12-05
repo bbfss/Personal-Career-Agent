@@ -1,10 +1,13 @@
 {
   "name": "serviceagent-desktop",
   "productName": "ServiceAgent",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "description": "ServiceAgent 通用客服控制台桌面端（Electron）",
-  "author": { "name": "PCA", "email": "noreply@pca.local" },
+  "author": {
+    "name": "PCA",
+    "email": "noreply@pca.local"
+  },
   "homepage": "https://github.com/",
   "main": "dist/main.js",
   "scripts": {
@@ -38,32 +41,82 @@
     "productName": "ServiceAgent",
     "artifactName": "ServiceAgent-${version}-${os}-${arch}.${ext}",
     "afterPack": "./scripts/sign-mac.cjs",
-    "directories": { "output": "release", "buildResources": "build" },
-    "files": ["dist/**/*", "permission-helper.html", "package.json"],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "permission-helper.html",
+      "package.json"
+    ],
     "extraResources": [
-      { "from": "../web/dist", "to": "web", "filter": ["**/*"] },
-      { "from": "stage/backend", "to": "backend", "filter": ["**/*"] },
-      { "from": "stage/python", "to": "python", "filter": ["**/*"] },
-      { "from": "build/icon.png", "to": "icon.png" },
-      { "from": "build/tray.png", "to": "tray.png" },
-      { "from": "build/tray@2x.png", "to": "tray@2x.png" }
+      {
+        "from": "../web/dist",
+        "to": "web",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "stage/backend",
+        "to": "backend",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "stage/python",
+        "to": "python",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      },
+      {
+        "from": "build/tray.png",
+        "to": "tray.png"
+      },
+      {
+        "from": "build/tray@2x.png",
+        "to": "tray@2x.png"
+      }
     ],
     "mac": {
       "category": "public.app-category.business",
       "icon": "build/icon.png",
       "identity": null,
-      "target": ["dmg"],
+      "target": [
+        "dmg"
+      ],
       "extendInfo": {
         "NSAppleEventsUsageDescription": "ServiceAgent 需要使用辅助功能与自动化权限，以模拟真人方式安全收发本机官方微信消息。",
         "NSScreenCaptureUsageDescription": "ServiceAgent 仅在核验当前微信会话标题时使用屏幕录制权限，确保消息不会发错联系人。"
       }
     },
-    "dmg": { "title": "ServiceAgent ${version}" },
-    "win": { "icon": "build/icon.png", "target": ["nsis"] },
-    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true, "shortcutName": "ServiceAgent" },
+    "dmg": {
+      "title": "ServiceAgent ${version}"
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "ServiceAgent"
+    },
     "linux": {
       "icon": "build/icon.png",
-      "target": ["AppImage", "deb"],
+      "target": [
+        "AppImage",
+        "deb"
+      ],
       "category": "Office",
       "maintainer": "PCA <noreply@pca.local>",
       "synopsis": "ServiceAgent 通用客服控制台"
