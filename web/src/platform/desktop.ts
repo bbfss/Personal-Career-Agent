@@ -9,7 +9,9 @@ import type {
   DesktopWeChatBridgeState,
   Platform,
   Ref,
+  WindowTheme,
 } from "../core";
+import type { WindowChromeState } from "./chrome";
 
 /** 与 desktop/preload.ts 暴露的 API 保持一致 */
 export interface PcaDesktop {
@@ -48,6 +50,14 @@ export interface PcaDesktop {
   relaunchApp?(): Promise<void>;
   onPermissionGuide?(cb: (guide: DesktopPermissionGuide) => void): () => void;
   onOpenPermissionOnboarding?(cb: () => void): () => void;
+  /** 宿主平台（darwin / win32 / linux），经 additionalArguments 首屏同步注入 */
+  platform?: string;
+  /** 页面缩放系数（webFrame），用于把交通灯的物理像素换算为 CSS 避让量 */
+  getZoomFactor?(): number;
+  getWindowChrome?(): Promise<WindowChromeState>;
+  onWindowChrome?(cb: (state: WindowChromeState) => void): () => void;
+  /** 外观 / 配色变化时同步窗口外壳：Windows 标题栏覆盖层图标色、窗口底色、原生深浅 */
+  setWindowTheme?(theme: WindowTheme): void;
 }
 
 declare global {
@@ -60,8 +70,7 @@ export const desktop: PcaDesktop | undefined = typeof window !== "undefined" ? w
 export const isDesktop = !!desktop;
 
 /** 在浏览器实现上叠加桌面能力 */
-export function withDesktop(base: Platform): Platform {
-  const d = desktop;
+export function withDesktop(base: Platform, d: PcaDesktop | undefined = desktop): Platform {
   if (!d) return base;
   return {
     ...base,
@@ -99,6 +108,7 @@ export function withDesktop(base: Platform): Platform {
     relaunchDesktopApp: d.relaunchApp ? () => d.relaunchApp!() : undefined,
     onDesktopPermissionGuide: d.onPermissionGuide ? (cb) => d.onPermissionGuide!(cb) : undefined,
     onOpenDesktopPermissionOnboarding: d.onOpenPermissionOnboarding ? (cb) => d.onOpenPermissionOnboarding!(cb) : undefined,
+    setWindowTheme: d.setWindowTheme ? (theme) => d.setWindowTheme!(theme) : undefined,
     // 加载的是安装包内的静态网页，没有可比较的服务器构建
     buildId: undefined,
     fetchBuildInfo: undefined,

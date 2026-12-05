@@ -330,7 +330,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1">
       <section aria-label="聊天" className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
-        <header className={cx("chat-header", mobile && "h-12 px-1.5")} style={{ containerType: "inline-size" }}>
+        <header className={cx("chat-header app-drag", !(profileOpen && docked) && "titlebar-end", mobile && "h-12 px-1.5")} style={{ containerType: "inline-size" }}>
           {!docked && <button className={cx("icon-btn shrink-0", mobile && "h-11 w-11 text-fg")} onClick={onBack} aria-label="返回会话列表">{mobile ? <ChevronLeft className="h-7 w-7" strokeWidth={1.8} /> : <ArrowLeft className="h-[18px] w-[18px]" />}</button>}
           {onShowList && <button className="icon-btn shrink-0" onClick={onShowList} aria-label="展开会话列表"><PanelLeftOpen className="h-[18px] w-[18px]" /></button>}
           {mobile ? (

@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { createPortal } from "react-dom";
 import { ArrowDown, ChevronLeft, ChevronRight, X } from "lucide-react";
 import { platform } from "../core";
-import { cx, href } from "../ui";
+import { cx, href, TitlebarStrip } from "../ui";
 
 // ---------------------------------------------------------------- 数据（最新在前）
 
@@ -790,7 +790,7 @@ function Lightbox({ shots, index, onIndex, onClose }: { shots: Shot[]; index: nu
   };
   return createPortal(
     <div role="dialog" aria-modal="true" aria-label={shot.alt} tabIndex={-1} onKeyDown={onKeyDown}
-      className="fixed inset-0 z-[60] flex flex-col bg-[rgb(12_13_18/0.9)] text-white anim-in outline-none"
+      className="chrome-overlay fixed inset-0 z-[60] flex flex-col bg-[rgb(12_13_18/0.9)] text-white anim-in outline-none"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="flex h-14 shrink-0 items-center justify-between px-4">
         <span className="text-[13px] tabular-nums text-white/70">{index + 1} / {shots.length}</span>
@@ -835,6 +835,7 @@ export default function Progress() {
 
   return (
     <div className="h-full overflow-y-auto bg-panel">
+      <TitlebarStrip />
       <div className="page-content page-wide">
         <header className="page-heading">
           <h1>开发进度</h1>

@@ -195,7 +195,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
   const status = convStatus(conversation.status, (contact.handoffs?.length ?? 0) > 0);
 
   return <div className="flex min-h-0 flex-1 flex-col">
-    <div className="flex h-[52px] shrink-0 items-center gap-1 border-b border-line pl-3 pr-2.5">
+    <div className={cx("app-drag flex h-[52px] shrink-0 items-center gap-1 border-b border-line pl-3 pr-2.5", onClose && "titlebar-end")}>
       <div className="flex flex-1 items-center gap-1" role="group" aria-label="详情面板">
         {([["profile", "档案"], ["assistant", "AI 助手"]] as const).map(([id, label]) => (
           <button key={id} className="flex h-[26px] items-center rounded-md px-2.5 text-[12px] text-muted transition-colors hover:text-fg aria-pressed:bg-select aria-pressed:font-medium aria-pressed:text-fg [@media(pointer:coarse)]:min-h-11"

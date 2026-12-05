@@ -104,6 +104,13 @@ export interface DesktopHostState {
   port: number;
   error?: string | null;
 }
+/** 桌面端窗口外壳主题：外观、深浅、窗口底色与 Windows 右上角按钮图标色（#rrggbb） */
+export interface WindowTheme {
+  appearance: "light" | "dark" | "system";
+  dark: boolean;
+  background: string;
+  symbol: string;
+}
 
 export interface Platform {
   storage: KVStorage;
@@ -174,6 +181,8 @@ export interface Platform {
   relaunchDesktopApp?(): Promise<void>;
   onDesktopPermissionGuide?(cb: (guide: DesktopPermissionGuide) => void): () => void;
   onOpenDesktopPermissionOnboarding?(cb: () => void): () => void;
+  /** 桌面端：把当前外观与配色同步给窗口外壳（标题栏覆盖层图标色、窗口底色、原生深浅） */
+  setWindowTheme?(theme: WindowTheme): void;
   /** 正在运行的网页构建标识；没有构建身份的环境（开发服务器）留空 */
   buildId?: string;
   /** 读取服务器上的网页构建身份；读不到时返回 null */

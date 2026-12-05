@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type RefObject,
@@ -1293,6 +1294,15 @@ function NumberText({ kind, value, onChange, ...rest }: { kind: "int" | "number"
 
 // ---------------------------------------------------------------- 浮层
 
+/**
+ * 无标题栏滚动页的顶部安全拖拽条：桌面无边框窗口里吸顶、可拖动窗口，并让正文避开 macOS 交通灯与 Windows 右上角窗口按钮；
+ * 浏览器与 Linux 不显示、不占位。放在滚动容器的第一个子元素位置；overlap 为其后正文自带的上内边距（默认 page-content 的 28px），
+ * 拖拽条与这段空白重叠，避免叠加出额外留白。
+ */
+export function TitlebarStrip({ overlap }: { overlap?: number }) {
+  return <div className="titlebar-strip" aria-hidden style={overlap === undefined ? undefined : ({ "--titlebar-strip-overlap": `${overlap}px` } as CSSProperties)} />;
+}
+
 export function Modal({
   open,
   onClose,
@@ -1349,7 +1359,7 @@ export function Modal({
   }, [open]);
   if (!open) return null;
   return createPortal(
-    <div className={fullScreen ? "fixed inset-0 z-50 flex overscroll-contain" : "dialog-overlay"}
+    <div className={fullScreen ? "chrome-overlay app-drag fixed inset-0 z-50 flex overscroll-contain bg-panel" : "dialog-overlay"}
       onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={description ? descriptionId : undefined} tabIndex={-1}
         className={cx("anim-in flex max-h-full w-full flex-col", fullScreen ? "bg-panel" : "glass-pop rounded-2xl")}

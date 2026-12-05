@@ -274,7 +274,7 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
   return (
     <div className="flex h-full min-h-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
-        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 md:min-h-[52px] md:flex-nowrap md:px-5 md:py-0">
+        <header className={cx("app-drag flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 md:min-h-[52px] md:flex-nowrap md:px-5 md:py-0", !(detail && docked) && "titlebar-end")}>
           <h1 className="shrink-0 text-[15px] font-semibold">客户档案</h1>
           <span className="shrink-0 text-[13px] tabular-nums text-faint">{shown.length === rows.length ? rows.length : `${shown.length} / ${rows.length}`}</span>
           <span className="flex-1" />

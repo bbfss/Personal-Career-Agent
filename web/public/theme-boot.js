@@ -157,4 +157,13 @@
       }
     }
   } catch (e) {}
+  // 桌面端沉浸式窗口外壳：preload 经 additionalArguments 同步注入平台标识，首帧即挂上 data-desktop / data-chrome，
+  // 侧栏交通灯避让与 Windows 右上角安全区从第一帧生效，不闪烁；浏览器端无 pcaDesktop，不写任何属性（规则与 src/platform/chrome.ts 一致）
+  try {
+    var os = window.pcaDesktop && window.pcaDesktop.platform;
+    if (os === "darwin" || os === "win32" || os === "linux") {
+      document.documentElement.setAttribute("data-desktop", os);
+      if (os !== "linux") document.documentElement.setAttribute("data-chrome", "frameless");
+    }
+  } catch (e) {}
 })();

@@ -189,7 +189,8 @@ const TITLES: Record<GateState["s"], string> = {
 /** 与 index.html 的启动提示同结构同样式，React 接管时不跳变 */
 export function BootSplash({ text = "加载中…" }: { text?: string }) {
   return (
-    <div id="boot" role="status" style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 10, font: "13px/1 system-ui,sans-serif", opacity: 0.6 }}>
+    // 桌面无边框窗口：启动页整页可拖动窗口（无可交互元素）
+    <div id="boot" role="status" className="app-drag" style={{ position: "fixed", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", gap: 10, font: "13px/1 system-ui,sans-serif", opacity: 0.6 }}>
       <span style={{ width: 14, height: 14, borderRadius: "50%", border: "2px solid currentColor", borderTopColor: "transparent", animation: "boot-spin .7s linear infinite" }} />
       <span>{text}</span>
     </div>
@@ -198,17 +199,21 @@ export function BootSplash({ text = "加载中…" }: { text?: string }) {
 
 function Standalone({ title, children, footer, aside }: { title: string; children: ReactNode; footer?: ReactNode; aside?: ReactNode }) {
   return (
-    <div className="flex h-full overflow-y-auto bg-app px-0 py-0 min-[480px]:px-4 min-[480px]:py-10">
-      <main className="m-auto flex min-h-full w-full flex-col bg-panel px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))] min-[480px]:min-h-0 min-[480px]:max-w-[400px] min-[480px]:rounded-xl min-[480px]:border min-[480px]:border-line/60 min-[480px]:p-6 min-[480px]:shadow-[0_1px_2px_rgb(0_0_0/0.04)]">
-        <header className="flex items-center gap-2">
-          <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-fg text-[12px] font-semibold text-panel" aria-hidden>C</span>
-          <span className="text-[13px] font-semibold text-fg">{PRODUCT_NAME}</span>
-          {aside && <span className="ml-auto min-w-0 truncate text-2xs text-muted">{aside}</span>}
-        </header>
-        <h1 className="mt-6 text-lg font-semibold text-fg">{title}</h1>
-        <div className="mt-5 flex flex-col gap-4">{children}</div>
-        {footer && <div className="mt-5 flex items-center justify-between gap-3 border-t border-line/50 pt-3">{footer}</div>}
-      </main>
+    <div className="flex h-full flex-col bg-app">
+      {/* 桌面无边框窗口顶部拖拽条：避开 macOS 交通灯与 Windows 右上角窗口按钮，浏览器端不占位 */}
+      <div className="titlebar-spacer" aria-hidden />
+      <div className="flex min-h-0 flex-1 overflow-y-auto px-0 py-0 min-[480px]:px-4 min-[480px]:py-10">
+        <main className="m-auto flex min-h-full w-full flex-col bg-panel px-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] pt-[max(1.5rem,env(safe-area-inset-top))] min-[480px]:min-h-0 min-[480px]:max-w-[400px] min-[480px]:rounded-xl min-[480px]:border min-[480px]:border-line/60 min-[480px]:p-6 min-[480px]:shadow-[0_1px_2px_rgb(0_0_0/0.04)]">
+          <header className="flex items-center gap-2">
+            <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-fg text-[12px] font-semibold text-panel" aria-hidden>C</span>
+            <span className="text-[13px] font-semibold text-fg">{PRODUCT_NAME}</span>
+            {aside && <span className="ml-auto min-w-0 truncate text-2xs text-muted">{aside}</span>}
+          </header>
+          <h1 className="mt-6 text-lg font-semibold text-fg">{title}</h1>
+          <div className="mt-5 flex flex-col gap-4">{children}</div>
+          {footer && <div className="mt-5 flex items-center justify-between gap-3 border-t border-line/50 pt-3">{footer}</div>}
+        </main>
+      </div>
     </div>
   );
 }

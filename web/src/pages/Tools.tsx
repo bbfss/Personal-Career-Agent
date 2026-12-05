@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, type LucideIcon } from "lucide-react";
 import { isMock, platform, useClient, useConnections, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, useDeviceResources, useScopedOnlineConns, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DesktopWeChatBridgeStartRequest, type DesktopWeChatBridgeState, type DeviceConn, type DeviceKey, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ResourceSpec, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
 import { useChannels, usePlugins } from "../management";
-import { cx, DeviceBadge, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, ServerTargetField, Spinner, Switch, TagInput, toast } from "../ui";
+import { cx, DeviceBadge, DeviceIcon, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, ServerTargetField, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 import { QRCode } from "../components/EnrollWait";
 import { DesktopPermissionPanel, openPermissionOnboardingModal, useDesktopPermissionGuide } from "../components/PermissionOnboarding";
@@ -82,6 +82,57 @@ export function sectionOfPlugin(p: Plugin): ToolSection {
   return "plugins";
 }
 
+function normalizeCommandName(cmd: string): string {
+  const trimmed = cmd.trim();
+  const base = trimmed.split(/[\\/]/).pop() ?? trimmed;
+  return base.replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
+}
+
+/** 多设备混合视图下判断「同一插件 / 同一 MCP」的去重键：内置插件按 id，MCP 按传输与端点（兼容不同系统可执行后缀） */
+export function pluginGroupKey(plugin: Plugin): string {
+  if (plugin.kind !== "mcp") return `plugin:${plugin.id}`;
+  const transport = plugin.config.transport === "http" ? "http" : "stdio";
+  if (transport === "http") {
+    const url = String(plugin.config.url ?? "").trim().replace(/\/+$/, "").toLowerCase();
+    if (url) return `mcp:http:${url}`;
+  } else {
+    const command = String(plugin.config.command ?? "").trim();
+    if (command) {
+      const args = Array.isArray(plugin.config.args) ? plugin.config.args.map((a) => String(a).trim()) : [];
+      return `mcp:stdio:${normalizeCommandName(command)}:${JSON.stringify(args)}`;
+    }
+  }
+  return `mcp:name:${plugin.name.trim().toLowerCase()}`;
+}
+
+type ScopedPluginItem = { plugin: Plugin; conn?: DeviceConn; deviceKey: DeviceKey; directoryOnly: boolean };
+type PluginGroup = { key: string; primary: ScopedPluginItem; entries: ScopedPluginItem[] };
+
+function groupScopedPlugins(items: ScopedPluginItem[]): PluginGroup[] {
+  const groups: PluginGroup[] = [];
+  const byKey = new Map<string, PluginGroup>();
+  for (const item of items) {
+    const baseKey = pluginGroupKey(item.plugin);
+    const existing = byKey.get(baseKey);
+    // 同一设备上的两条不同 MCP 绝不互相覆盖；仅跨设备合并同类项
+    if (existing && !existing.entries.some((e) => e.deviceKey === item.deviceKey)) {
+      existing.entries.push(item);
+      if (
+        (existing.primary.plugin.status !== "enabled" && item.plugin.status === "enabled")
+        || (existing.primary.plugin.tools.length === 0 && item.plugin.tools.length > 0)
+      ) {
+        existing.primary = item;
+      }
+      continue;
+    }
+    const uniqueKey = existing ? `${baseKey}#${item.deviceKey}:${item.plugin.id}` : baseKey;
+    const group: PluginGroup = { key: uniqueKey, primary: item, entries: [item] };
+    groups.push(group);
+    if (!existing) byKey.set(baseKey, group);
+  }
+  return groups;
+}
+
 const typeOf = (s: JsonSchema): string => {
   const t = Array.isArray(s.type) ? s.type.find((x) => x !== "null") : s.type;
   return t ?? (s.enum ? "string" : s.properties ? "object" : "string");
@@ -141,7 +192,6 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
     }
   }
 
-  type ScopedPluginItem = { plugin: Plugin; conn?: DeviceConn; deviceKey: DeviceKey; directoryOnly: boolean };
   const allItems: ScopedPluginItem[] | undefined = isMulti
     ? (multi.sources.some((s) => s.data !== null) || multi.sources.every((s) => !s.loading)
       ? multi.sources.flatMap((s) => (s.data ?? []).map((plugin) => ({ plugin, conn: s.conn, deviceKey: s.conn.key, directoryOnly: false })))
@@ -152,14 +202,34 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
   const SectionIcon = meta.icon;
   const scoped = allItems?.filter((item) => item.plugin.category !== "model" && sectionOfPlugin(item.plugin) === section);
   const keyword = q.trim().toLowerCase();
-  const filtered = scoped?.filter(({ plugin: p, conn }) => {
+
+  const platformCounts = new Map<string, number>();
+  for (const c of scopedConns) {
+    const plat = c.platform ?? "windows";
+    platformCounts.set(plat, (platformCounts.get(plat) ?? 0) + 1);
+  }
+  const duplicatePlatforms = new Set([...platformCounts.entries()].filter(([, n]) => n > 1).map(([plat]) => plat));
+
+  const groups: PluginGroup[] | undefined = scoped
+    ? (isMulti
+      ? groupScopedPlugins(scoped)
+      : scoped.map((item) => ({ key: `${item.deviceKey}:${item.plugin.id}`, primary: item, entries: [item] })))
+    : undefined;
+
+  const filtered = groups?.filter((group) => {
+    const p = group.primary.plugin;
     const category = p.category === "mail" ? "email" : p.category === "messaging" ? "communication" : p.category;
     const matchCategory = section !== "plugins"
       || filter === "all"
       || filter === category
       || (filter === "calendar" && p.id === "outlook")
-      || (filter === "enabled" && p.status === "enabled");
-    const matchKeyword = !keyword || [p.name, p.description, conn?.name ?? "", String(p.config.url ?? ""), String(p.config.command ?? ""), ...p.tools.map((t) => t.name)].join(" ").toLowerCase().includes(keyword);
+      || (filter === "enabled" && group.entries.some((e) => e.plugin.status === "enabled"));
+    const matchKeyword = !keyword || group.entries.some(({ plugin: ep, conn }) =>
+      [ep.name, ep.description, conn?.name ?? "", String(ep.config.url ?? ""), String(ep.config.command ?? ""), ...ep.tools.map((t) => t.name)]
+        .join(" ")
+        .toLowerCase()
+        .includes(keyword),
+    );
     return matchCategory && matchKeyword;
   });
 
@@ -251,34 +321,65 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
           </Empty>
         ) : (
           <ul className="plugin-grid">
-            {filtered.map(({ plugin: p, conn: itemConn, deviceKey, directoryOnly: isDirOnly }) => {
+            {filtered.map((group) => {
+              const { plugin: p, conn: itemConn, deviceKey, directoryOnly: isDirOnly } = group.primary;
               const mcpMeta = p.kind === "mcp"
                 ? (p.config.transport === "http" ? `HTTP · ${String(p.config.url ?? "")}` : `stdio · ${String(p.config.command ?? "")}`)
                 : "";
+              const toolCount = Math.max(...group.entries.map((e) => e.plugin.tools.length));
+              const enabledCount = group.entries.filter((e) => e.plugin.status === "enabled").length;
+              const hasError = group.entries.some((e) => e.plugin.status === "error");
+              const hasNeedsAuth = group.entries.some((e) => e.plugin.status === "needs_auth");
               return (
-                <li key={`${deviceKey}:${p.id}`} className="plugin-card">
+                <li key={group.key} className="plugin-card" data-plugin-card={group.key}>
                   <div className="flex items-center gap-3">
                     <PluginIcon plugin={p} targetConn={itemConn} />
                     <h2 className="min-w-0 flex-1 truncate font-semibold" title={p.name}>
                       <a className="plugin-card-link" href={href(section, p.id, deviceKey)}>{p.name}</a>
                     </h2>
-                    {!isDirOnly && <PluginAction plugin={p} section={section} targetConn={itemConn} reload={() => reloadAll(itemConn)} compact />}
+                    {isMulti ? (
+                      (p.kind === "mcp" || toolCount > 0) && (
+                        <span className="shrink-0 text-2xs text-muted">{toolCount} 个工具</span>
+                      )
+                    ) : (
+                      !isDirOnly && <PluginAction plugin={p} section={section} targetConn={itemConn} reload={() => reloadAll(itemConn)} compact />
+                    )}
                   </div>
                   <p className={cx("line-clamp-2 text-[13px] leading-5 text-muted", mcpMeta && "font-mono text-2xs")}>
                     {mcpMeta || p.description}
                   </p>
                   <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
-                    <PluginStatus status={p.status} />
-                    <div className="flex min-w-0 items-center gap-2">
-                      {isMulti && itemConn && <DeviceBadge name={itemConn.name} platform={itemConn.platform} className="max-w-[150px]" />}
-                      {p.kind === "mcp" ? (
-                        <span className="shrink-0 text-2xs text-muted">{p.tools.length} 个工具</span>
-                      ) : p.tools.length > 0 ? (
-                        <span className="shrink-0 text-2xs text-muted">
-                          {p.tools.length} 个工具{p.status === "needs_auth" && " · 授权后可用"}
-                        </span>
-                      ) : null}
-                    </div>
+                    {isMulti && group.entries.length > 1 ? (
+                      <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs text-muted">
+                        <span className={cx("h-1.5 w-1.5 rounded-full", enabledCount > 0 ? "bg-ok" : hasError ? "bg-danger" : hasNeedsAuth ? "bg-warn" : "bg-faint")} />
+                        {enabledCount > 0 ? `已启用 ${enabledCount}/${group.entries.length}` : hasError ? "出错" : hasNeedsAuth ? "需要授权" : "未启用"}
+                      </span>
+                    ) : (
+                      <PluginStatus status={p.status} />
+                    )}
+                    {isMulti ? (
+                      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5" role="group" aria-label={`${p.name} 设备开关`}>
+                        {group.entries.map((entry) => (
+                          <PluginDeviceToggle
+                            key={entry.deviceKey}
+                            entry={entry}
+                            section={section}
+                            showShortName={duplicatePlatforms.has(entry.conn?.platform ?? "windows")}
+                            reload={reloadAll}
+                          />
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="flex min-w-0 items-center gap-2">
+                        {p.kind === "mcp" ? (
+                          <span className="shrink-0 text-2xs text-muted">{p.tools.length} 个工具</span>
+                        ) : p.tools.length > 0 ? (
+                          <span className="shrink-0 text-2xs text-muted">
+                            {p.tools.length} 个工具{p.status === "needs_auth" && " · 授权后可用"}
+                          </span>
+                        ) : null}
+                      </div>
+                    )}
                   </div>
                 </li>
               );
@@ -295,6 +396,89 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
         />
       )}
     </div>
+  );
+}
+
+/** 混合多设备卡片右下角的小设备 Logo 开关：开启绿色高亮，未开启灰色，点击直接切换该设备上的启停 */
+function PluginDeviceToggle({
+  entry,
+  section,
+  showShortName,
+  reload,
+}: {
+  entry: ScopedPluginItem;
+  section: ToolSection;
+  showShortName: boolean;
+  reload: (targetConn?: DeviceConn) => Promise<void>;
+}) {
+  const { plugin, conn, deviceKey } = entry;
+  const [busy, setBusy] = useState(false);
+  const enabled = plugin.status === "enabled";
+  const readOnly = !!conn && conn.status.phase === "online" && !conn.canOperate;
+  const unsupported = (plugin.kind === "connector" && plugin.auth === "none" && !enabled) || plugin.id === "web-channel";
+  const needsConfig = plugin.auth !== "none" && plugin.config_schema.some((f) => f.required && (plugin.config[f.name] == null || plugin.config[f.name] === ""));
+  const needsOAuth = plugin.auth === "oauth2" && !plugin.account;
+  const deviceName = conn?.name ?? deviceKey;
+
+  const toggle = async (e: MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (busy || readOnly || unsupported || !conn) return;
+    if (!enabled && (needsConfig || needsOAuth)) {
+      toast(`请先在「${deviceName}」完成「${plugin.name}」${needsOAuth ? "授权连接" : "配置"}`);
+      go(section, plugin.id, deviceKey);
+      return;
+    }
+    setBusy(true);
+    try {
+      if (enabled) {
+        await conn.client.disablePlugin(plugin.id);
+      } else {
+        await conn.client.enablePlugin(plugin.id);
+      }
+      await reload(conn);
+    } catch (err) {
+      toast(errText(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stateText = enabled
+    ? "已开启，点击关闭"
+    : unsupported
+      ? (plugin.id === "web-channel" ? "内置常驻" : "开发中")
+      : readOnly
+        ? "只读权限"
+        : (needsConfig || needsOAuth)
+          ? "未开启，点击前往配置"
+          : plugin.status === "error"
+            ? "出错，点击重试开启"
+            : "未开启，点击开启";
+
+  const shortLabel = deviceName.length > 6 ? `${deviceName.slice(0, 6)}…` : deviceName;
+
+  return (
+    <button
+      type="button"
+      disabled={busy || readOnly || unsupported}
+      onClick={toggle}
+      aria-pressed={enabled}
+      data-device-toggle={deviceKey}
+      data-state={enabled ? "on" : "off"}
+      aria-label={`${deviceName} · ${plugin.name}（${stateText}）`}
+      title={`${deviceName} · ${stateText}`}
+      className={cx(
+        "relative z-10 inline-flex h-7 items-center justify-center gap-1 rounded-md border transition-all duration-150 select-none disabled:cursor-not-allowed disabled:opacity-55",
+        showShortName ? "px-1.5" : "w-7",
+        enabled
+          ? "border-ok/50 bg-ok-soft text-ok ring-1 ring-ok/25 shadow-[0_1px_6px_rgb(var(--ok)/0.22)] hover:border-ok/75 hover:bg-ok-soft"
+          : "border-line bg-sunken text-faint hover:border-input-line hover:bg-hover hover:text-muted",
+      )}
+    >
+      {busy ? <Spinner className="h-3 w-3" /> : <DeviceIcon platform={conn?.platform} className="h-3.5 w-3.5" />}
+      {showShortName && <span className="max-w-[54px] truncate text-[10px] font-medium leading-none">{shortLabel}</span>}
+    </button>
   );
 }
 
@@ -433,7 +617,24 @@ function PluginDetail({
   openTool?: string;
   directoryOnly: boolean;
 }) {
-  const { device, client, readOnly } = useScope();
+  const { device, conn: currentConn, client, readOnly } = useScope();
+  const allConns = useConnections();
+  const onlineConns = useMemo(() => allConns.filter((c) => c.enabled && c.status.phase === "online"), [allConns]);
+  const { sources: siblingSources, reload: reloadSiblings } = useDeviceResources(onlineConns.length > 1 ? onlineConns : NO_CONNS, PLUGINS_SPEC);
+  const siblings = useMemo(() => {
+    if (onlineConns.length <= 1) return [];
+    const targetKey = pluginGroupKey(plugin);
+    const out: { conn: DeviceConn; plugin: Plugin }[] = [];
+    for (const s of siblingSources) {
+      const hit = (s.data ?? []).find((p) => p.category !== "model" && sectionOfPlugin(p) === section && pluginGroupKey(p) === targetKey);
+      if (hit) out.push({ conn: s.conn, plugin: hit });
+    }
+    return out;
+  }, [onlineConns.length, siblingSources, plugin, section]);
+  const reloadDetail = useCallback(async () => {
+    await reload();
+    if (onlineConns.length > 1) await reloadSiblings(currentConn);
+  }, [reload, onlineConns.length, reloadSiblings, currentConn]);
   const [remove, setRemove] = useState(false);
   const [busy, setBusy] = useState(false);
   const sectionTitle = SECTION_META[section].title;
@@ -445,6 +646,32 @@ function PluginDetail({
           <ArrowLeft className="h-4 w-4" />
           {sectionTitle}
         </a>
+        {siblings.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="切换设备配置">
+            {siblings.map((s) => {
+              const active = s.conn.key === device;
+              const on = s.plugin.status === "enabled";
+              return (
+                <a
+                  key={s.conn.key}
+                  role="tab"
+                  aria-selected={active}
+                  href={href(section, s.plugin.id, s.conn.key)}
+                  className={cx(
+                    "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors",
+                    active
+                      ? "border-primary/50 bg-primary-soft/50 text-fg"
+                      : "border-line bg-panel text-muted hover:bg-hover hover:text-fg",
+                  )}
+                >
+                  <DeviceIcon platform={s.conn.platform} className={cx("h-3.5 w-3.5", on ? "text-ok" : "text-faint")} />
+                  <span className="max-w-[160px] truncate">{s.conn.name}</span>
+                  <span className={cx("h-1.5 w-1.5 rounded-full", on ? "bg-ok" : "bg-faint")} />
+                </a>
+              );
+            })}
+          </div>
+        )}
         <header className="flex flex-wrap items-start gap-3">
           <PluginIcon plugin={plugin} />
           <div className="min-w-0 flex-1">
@@ -452,7 +679,7 @@ function PluginDetail({
             <p className="mt-1 text-[13px] text-muted">{plugin.description}</p>
             <div className="mt-2"><PluginStatus status={plugin.status} /></div>
           </div>
-          {readOnly ? <ReadOnlyBadge /> : !directoryOnly && <PluginAction plugin={plugin} section={section} reload={reload} />}
+          {readOnly ? <ReadOnlyBadge /> : !directoryOnly && <PluginAction plugin={plugin} section={section} reload={reloadDetail} />}
         </header>
         {plugin.error && <p className="text-danger" role="alert">{plugin.error}</p>}
         {plugin.auth === "oauth2" && plugin.account && (
@@ -461,8 +688,8 @@ function PluginDetail({
             <p className="break-words text-muted">{plugin.account}</p>
           </section>
         )}
-        {plugin.kind === "mcp" && <McpConfiguration plugin={plugin} reload={reload} />}
-        {plugin.config_schema.length > 0 && <PluginConfiguration plugin={plugin} reload={reload} />}
+        {plugin.kind === "mcp" && <McpConfiguration plugin={plugin} reload={reloadDetail} />}
+        {plugin.config_schema.length > 0 && <PluginConfiguration plugin={plugin} reload={reloadDetail} />}
         {(plugin.tools.length > 0 || plugin.kind === "mcp") && (
           <section>
             <h2>提供的工具</h2>

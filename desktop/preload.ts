@@ -1,6 +1,6 @@
 // 预加载脚本（sandbox）：只通过 contextBridge 暴露最小 API，前端用 window.pcaDesktop 检测桌面端。
 // 接口与 web/src/platform/desktop.ts 的 PcaDesktop 保持一致。
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import { contextBridge, ipcRenderer, webFrame, type IpcRendererEvent } from "electron";
 
 export type DesktopRole = "agent" | "remote";
 export type CloseBehavior = "ask" | "minimize" | "quit";
@@ -96,6 +96,20 @@ export interface DesktopHostState {
   error?: string | null;
 }
 
+/** 沉浸式窗口外壳状态（macOS 全屏时交通灯隐藏，渲染层据此收回侧栏左侧避让） */
+export interface DesktopWindowChrome {
+  platform: string;
+  fullscreen: boolean;
+}
+
+/** 渲染层主题同步到窗口外壳：原生深浅、窗口底色、Windows 右上角按钮图标色 */
+export interface DesktopWindowTheme {
+  appearance: "light" | "dark" | "system";
+  dark: boolean;
+  background: string;
+  symbol: string;
+}
+
 const arg = (name: string) => {
   const p = `--${name}=`;
   return process.argv.find((a) => a.startsWith(p))?.slice(p.length) ?? "";
@@ -106,6 +120,21 @@ contextBridge.exposeInMainWorld("pcaDesktop", {
   appVersion: arg("pca-app-version"),
   localToken: arg("pca-local-token") || undefined,
   managedHost: arg("pca-managed-host") === "1",
+  platform: arg("pca-platform") || process.platform,
+  getZoomFactor: () => webFrame.getZoomFactor(),
+  getWindowChrome: () => ipcRenderer.invoke("pca:window-chrome") as Promise<DesktopWindowChrome>,
+  onWindowChrome: (cb: (chrome: DesktopWindowChrome) => void) => {
+    const h = (_e: IpcRendererEvent, chrome: DesktopWindowChrome) => cb(chrome);
+    ipcRenderer.on("pca:window-chrome", h);
+    return () => void ipcRenderer.removeListener("pca:window-chrome", h);
+  },
+  setWindowTheme: (theme: DesktopWindowTheme) =>
+    ipcRenderer.send("pca:window-theme", {
+      appearance: String(theme?.appearance ?? ""),
+      dark: theme?.dark === true,
+      background: String(theme?.background ?? ""),
+      symbol: String(theme?.symbol ?? ""),
+    }),
   notify: (title: string, body: string, contactId?: string, device?: string) =>
     ipcRenderer.send("pca:notify", {
       title: String(title),

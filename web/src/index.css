@@ -474,3 +474,95 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .task-check::after { content: ""; position: absolute; inset: -12px; }
   .task-check-on { @apply mt-0 border-transparent bg-muted text-panel hover:border-transparent; }
 }
+
+/* ---------------------------------------------------------------- 桌面端沉浸式窗口外壳
+ * 参考 T3 Code：macOS / Windows 去掉原生标题栏与菜单栏，侧栏与主区齐顶，顶部各栏兼作标题栏（拖动窗口、双击最大化）。
+ * <html> 属性由 public/theme-boot.js 首帧写入、src/platform/chrome.ts 校准：
+ *   data-desktop="darwin|win32|linux"、data-chrome="frameless"（仅 macOS / Windows）、data-fullscreen（macOS 全屏）、--chrome-zoom（页面缩放）。
+ * 浏览器与 Linux 不带 data-chrome，以下规则全部不生效，不增加任何内边距或偏移。
+ * 几何与 desktop/main.ts 一致：
+ *   macOS 交通灯 trafficLightPosition {x:14,y:18}：可见圆点约 15–67px、垂直中心 26px → 侧栏顶部行 52px、左侧预留 76px；
+ *   收起态侧栏 56px 放不下交通灯（约 54px 宽 + 边距），加宽为 80px，交通灯独占顶行、图标从其下方开始。
+ *   Windows titleBarOverlay 高 48px、右上角三枚按钮约 138px：贴窗口右上角的顶栏用 .titlebar-end 让出安全区。
+ */
+html {
+  --titlebar-h: 0px;
+  --sidebar-head-h: 52px;
+  --mac-lights-inset: 0px;
+  --win-controls-inset: 0px;
+}
+html[data-desktop="darwin"][data-chrome="frameless"] {
+  --titlebar-h: 52px;
+  /* 交通灯按物理像素固定，页面缩放时换算为 CSS 像素，保证顶部行始终与交通灯垂直居中 */
+  --sidebar-head-h: calc(52px / var(--chrome-zoom, 1));
+}
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) {
+  --mac-lights-inset: calc(76px / var(--chrome-zoom, 1));
+}
+html[data-desktop="win32"][data-chrome="frameless"] {
+  --titlebar-h: env(titlebar-area-height, 48px);
+  /* 右上角窗口按钮宽度 = 视口宽 − 标题栏可用区；不支持 env(titlebar-area-*) 时回退到 138px */
+  --win-controls-inset: max(0px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, calc(100vw - 138px))));
+}
+
+/* 主内容卡片齐顶贴边：去掉外边距与圆角，只保留与侧栏之间的 1px 竖向分隔线，不再出现双层留白 */
+@media (min-width: 768px) {
+  html[data-chrome="frameless"] .app-card {
+    margin: 0;
+    border-width: 0 0 0 1px;
+    border-radius: 0;
+    box-shadow: none;
+  }
+}
+
+/* 侧栏顶部行即标题栏：52px 高、内容垂直居中（与交通灯中心、主区 52px 顶栏对齐） */
+html[data-chrome="frameless"] .sidebar { padding-top: 0; }
+html[data-chrome="frameless"] .sidebar-head { height: var(--sidebar-head-h); }
+html[data-chrome="frameless"] .sidebar-head:not(.is-collapsed) { padding-left: max(8px, calc(var(--mac-lights-inset) - 8px)); }
+/* macOS 展开态：交通灯右侧空间有限，省去设备首字方块，设备名完整保留（悬停显示全称） */
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head:not(.is-collapsed) .scope-mark { display: none; }
+/* macOS 收起态：侧栏加宽到可容纳交通灯，顶部行加高，交通灯独占上方、设备按钮落在其下方 */
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar.is-collapsed { width: max(56px, calc(80px / var(--chrome-zoom, 1))); }
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head.is-collapsed {
+  height: calc(40px / var(--chrome-zoom, 1) + 32px);
+  align-items: flex-end;
+  padding-bottom: 5px;
+}
+
+/* 拖动区：顶部各栏空白处可拖动窗口；其中所有可交互元素与浮层显式豁免，避免点击失灵 */
+html[data-chrome="frameless"] :is(.app-drag, .sidebar-head) { -webkit-app-region: drag; }
+html[data-chrome="frameless"] :is(.app-drag, .sidebar-head) :is(
+  button, a, input, textarea, select, label, summary, video, audio, iframe,
+  [role="button"], [role="tab"], [role="link"], [role="menuitem"], [role="radio"], [role="checkbox"], [role="switch"], [role="combobox"], [role="slider"],
+  [contenteditable]:not([contenteditable="false"]), .app-no-drag
+) { -webkit-app-region: no-drag; }
+html[data-chrome="frameless"] :is(.dialog-overlay, [role="dialog"], [role="menu"], [role="listbox"], .select-menu, .glass-pop, .skip-link) { -webkit-app-region: no-drag; }
+
+/* Windows：贴窗口右上角的顶栏为最小化 / 最大化 / 关闭让出安全区（+12px 呼吸间距） */
+html[data-desktop="win32"][data-chrome="frameless"] .titlebar-end { padding-right: calc(var(--win-controls-inset) + 12px); }
+
+/* 顶部拖拽占位：Gate 引导页（.titlebar-spacer）与无标题栏滚动页（.titlebar-strip，吸顶并与正文上边距重叠）；浏览器端不占位 */
+.titlebar-spacer, .titlebar-strip { display: none; }
+html[data-chrome="frameless"] .titlebar-spacer {
+  display: block;
+  flex-shrink: 0;
+  height: var(--titlebar-h);
+  -webkit-app-region: drag;
+}
+html[data-chrome="frameless"] .titlebar-strip {
+  display: block;
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  height: var(--titlebar-h);
+  margin-bottom: calc(var(--titlebar-strip-overlap, 28px) - var(--titlebar-h));
+  background: rgb(var(--panel));
+  -webkit-app-region: drag;
+}
+@media (min-width: 768px) {
+  html[data-chrome="frameless"] .titlebar-spacer.titlebar-spacer-compact { display: none; }
+}
+
+/* 全窗口浮层（手机式全屏弹窗、截图灯箱）：顶部让出窗口按钮所在行 */
+html[data-chrome="frameless"] .chrome-overlay { padding-top: var(--titlebar-h); }
+html[data-chrome="frameless"] .skip-link { top: calc(var(--titlebar-h) + 8px); }

@@ -9,7 +9,7 @@ import {
 } from "../core";
 import { useChannels, usePlugins, useSkills } from "../management";
 import { Avatar, cx, DeviceBadge, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, Select,
-  SourceBadge, Spinner, Switch, toast, useLeaveGuard, type SelectOption } from "../ui";
+  SourceBadge, Spinner, Switch, TitlebarStrip, toast, useLeaveGuard, type SelectOption } from "../ui";
 import { DpoExportControl } from "./Annotate";
 import { ProposalSections } from "./Proposals";
 import { HistoryImports } from "./HistoryImports";
@@ -54,6 +54,7 @@ function AgentList() {
           ))}</ul>;
   return (
     <div className="h-full overflow-y-auto bg-panel">
+      <TitlebarStrip />
       <div className="page-content">
         <header className="page-heading">
           <h1>AI 员工</h1>
@@ -103,7 +104,7 @@ function NewAgent() {
     } finally { if (alive.current) setBusy(false); }
   };
   return <div className="h-full overflow-auto bg-panel">
-    <header className="editor-bar"><a className="icon-btn" aria-label="返回 AI 员工" href={href("agents")}><ArrowLeft /></a>
+    <header className="editor-bar app-drag titlebar-end"><a className="icon-btn" aria-label="返回 AI 员工" href={href("agents")}><ArrowLeft /></a>
       <h1 className="flex-1">添加员工</h1><button className="btn-primary" form="agent-new" disabled={!target.canWrite || busy || !name.trim()}>创建员工</button></header>
     <form className="page-content settings-form" id="agent-new" onSubmit={submit}><section>
       {error && <p role="alert" className="text-danger">{error}</p>}
@@ -319,7 +320,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
   const conflict = tab === "prompt" ? versionState : settings;
   const setConflict = tab === "prompt" ? setVersionState : setSettings;
   return <div className="flex h-full min-h-0 flex-col bg-panel">
-    <header className="editor-bar">
+    <header className="editor-bar app-drag titlebar-end">
       <a href={href("agents", undefined, device)} className="icon-btn" aria-label="返回 AI 员工"><ArrowLeft className="h-4 w-4" /></a>
       <Avatar name={saved.name} image={saved.avatar} device={device} size={28} />
       <div className="min-w-0 flex-1">

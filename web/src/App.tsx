@@ -394,11 +394,12 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
   };
   const divider = <div className="mx-3 my-2 h-px bg-sidebar-border" aria-hidden />;
   return (
-    <nav aria-label="主导航" className={cx("hidden h-full shrink-0 flex-col py-2.5 text-sidebar-fg md:flex", collapsed ? "w-14 px-2" : "w-56 px-2")}>
-      <div className={cx("relative flex h-8 shrink-0 items-center gap-2", collapsed ? "justify-center" : "pl-2 pr-0.5")}>
+    // 桌面无边框窗口：顶部行即标题栏（可拖动窗口、双击最大化），macOS 左侧为交通灯预留空间，收起态加宽并让交通灯独占顶行（见 index.css「沉浸式窗口外壳」）
+    <nav aria-label="主导航" className={cx("sidebar hidden h-full shrink-0 flex-col py-2.5 text-sidebar-fg md:flex", collapsed ? "is-collapsed w-14 px-2" : "w-56 px-2")}>
+      <div className={cx("sidebar-head relative flex h-8 shrink-0 items-center gap-2", collapsed ? "is-collapsed justify-center" : "pl-2 pr-0.5")}>
         <button type="button" className={cx("flex min-w-0 items-center gap-2 rounded-md text-left", !collapsed && "flex-1")} aria-expanded={workspaceOpen} aria-haspopup="menu"
           aria-label={`切换设备，当前 ${workspace}`} title={workspace} onClick={() => setWorkspaceOpen(!workspaceOpen)}>
-          <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>{[...workspace][0]}</span>
+          <span className="scope-mark flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>{[...workspace][0]}</span>
           {!collapsed && <>
             <span className="min-w-0 truncate text-[13px] font-semibold text-sidebar-fg">{workspace}</span>
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sidebar-muted" aria-hidden />
@@ -605,7 +606,7 @@ function SettingsLayout({ page, children }: { page: Page; children: ReactNode })
     : undefined;
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
-      <nav ref={navRef} className="page-tabs scroll-px-5 [scrollbar-width:none] sm:scroll-px-8 [&::-webkit-scrollbar]:hidden" aria-label="设置" onScroll={measure}
+      <nav ref={navRef} className="page-tabs app-drag titlebar-end scroll-px-5 [scrollbar-width:none] sm:scroll-px-8 [&::-webkit-scrollbar]:hidden" aria-label="设置" onScroll={measure}
         style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}>
         {SETTINGS_LINKS.map(({ page: dest, label }) => <a key={dest} href={href(dest, undefined, device)} aria-current={page === dest || (dest === "models" && MODEL_PAGES.has(page)) || (dest === "environments" && page === "account") ? "page" : undefined}>{label}</a>)}
       </nav>
@@ -718,7 +719,7 @@ export function DeviceBanner({ route }: { route: Route }) {
   const view = useWorkspace(device ?? route.device);
   if (device === null || !conn?.enabled) return null;
   if (isRestarting(conn)) return (
-    <div role="status" className="flex h-8 shrink-0 items-center justify-center gap-2 border-b border-line bg-sunken px-4 text-2xs text-muted">
+    <div role="status" className="app-drag titlebar-end flex h-8 shrink-0 items-center justify-center gap-2 border-b border-line bg-sunken px-4 text-2xs text-muted">
       <Spinner className="h-3.5 w-3.5 motion-reduce:animate-none" />
       <span className="min-w-0 truncate">{single ? "正在更新，等待重新连接" : `正在更新，等待 ${conn.name} 重新连接`}</span>
     </div>
@@ -733,14 +734,14 @@ export function DeviceBanner({ route }: { route: Route }) {
     warn = true;
   }
   if (!text && view.status === "error" && !GLOBAL_PAGES.has(route.page)) return (
-    <div role="alert" className="flex min-h-8 shrink-0 items-center justify-center gap-2 bg-danger-soft px-4 py-1 text-2xs font-medium text-danger">
+    <div role="alert" className="app-drag titlebar-end flex min-h-8 shrink-0 items-center justify-center gap-2 bg-danger-soft px-4 py-1 text-2xs font-medium text-danger">
       <span className="min-w-0 truncate">工作区信息加载失败：{view.error}</span>
       <button type="button" className="shrink-0 underline underline-offset-2" onClick={() => void conn.workspace.loadWorkspace()}>重试</button>
     </div>
   );
   if (!text) return null;
   return (
-    <div role="status" className={cx("flex h-8 shrink-0 items-center justify-center gap-2 text-2xs font-medium", warn ? "bg-warn-soft text-warn" : "bg-danger-soft text-danger")}>
+    <div role="status" className={cx("app-drag titlebar-end flex h-8 shrink-0 items-center justify-center gap-2 text-2xs font-medium", warn ? "bg-warn-soft text-warn" : "bg-danger-soft text-danger")}>
       <WifiOff className="h-3.5 w-3.5" aria-hidden />
       {text}
       {conn.isLocal && phase === "mismatch" && (
@@ -928,6 +929,8 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      {/* 无边框桌面窗口在窄布局（如放大页面后侧栏隐藏）时的顶部拖拽条，为交通灯 / 右上角窗口按钮留出位置；宽布局与浏览器不显示 */}
+      <div className="titlebar-spacer titlebar-spacer-compact" aria-hidden />
       <a className="skip-link" href="#main-content" onClick={(e) => { e.preventDefault(); document.getElementById("main-content")?.focus(); }}>跳到主内容</a>
       <Sidebar route={route} collapsed={collapsed} toggle={toggle} onSearch={() => setJump(true)} onUpdates={openUpdates} />
       <DeviceContext.Provider value={device}>

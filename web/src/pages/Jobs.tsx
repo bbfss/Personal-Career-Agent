@@ -48,11 +48,13 @@ export default function Jobs({ routeId }: { routeId?: string }) {
     return n;
   }, [jobs, city]);
   const open = jobs.find((j) => j.device === routeDevice && j.id === routeId);
+  // 与 JobDetail 同一断点：≥1024px 详情停靠在右侧，列表顶栏不再贴窗口右上角
+  const detailDocked = useMedia("(min-width: 1024px)");
 
   return (
     <div className="flex h-full min-h-0">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
-        <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 sm:min-h-[52px] sm:px-5">
+        <header className={cx("app-drag flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 sm:min-h-[52px] sm:px-5", !(open && detailDocked) && "titlebar-end")}>
           <h1 className="mr-1 text-[15px] font-semibold">岗位</h1>
           <div role="group" aria-label="岗位状态" className="flex flex-wrap gap-0.5">
             {[["open", "在招"], ["paused", "暂停"], ["closed", "已关闭"], ["", "全部"]].map(([k, label]) => (
@@ -210,7 +212,7 @@ function JobDetail({ job, onClose }: { job: Sourced<Job>; onClose: () => void })
   );
   return desktop
     ? <aside aria-label="岗位详情" className="flex w-[360px] shrink-0 flex-col border-l border-line bg-panel xl:w-[410px]">
-        <header className="flex items-start gap-2 border-b border-line px-5 py-4">
+        <header className="app-drag titlebar-end flex items-start gap-2 border-b border-line px-5 py-4">
           <h2 className="min-w-0 flex-1 break-words text-[15px] font-semibold">{job.title}</h2>
           <span className="mt-0.5"><Pill tone={st.tone}>{st.label}</Pill></span>
           <button className="icon-btn -mr-1" onClick={onClose} aria-label="关闭详情"><X className="h-4 w-4" /></button>

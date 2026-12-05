@@ -2,7 +2,7 @@
 // 配色完整复用 T3 Code 6 套内置主题（T3 Code / T3 Chat / Grove / Ocean / Ember / Iris）的浅深色角色表，
 // 保留完整 OKLCH 彩度与独立侧栏层级，并保留「经典」方案；index.css 首屏默认即为 T3 Code 配色。
 import { useSyncExternalStore } from "react";
-import { platform } from "./core";
+import { platform, type WindowTheme } from "./core";
 
 export type Appearance = "light" | "dark" | "system";
 /** 兼容旧名 */
@@ -722,6 +722,16 @@ function apply() {
     root.style.removeProperty("-moz-osx-font-smoothing");
   }
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", toHex(tokens.sidebar));
+  // 桌面端：同步窗口外壳（Windows 右上角按钮图标色、窗口底色、原生深浅）；浏览器端无此能力，直接跳过
+  platform().setWindowTheme?.(windowThemeOf(state.appearance, dark, tokens));
+}
+
+/**
+ * 窗口外壳主题：底色取侧栏画布（无边框窗口的最底层），右上角按钮图标取正文色。
+ * 正文色在所有配色的主画布 / 侧栏 / 工作区上均满足 ≥ 7:1 对比度（tests/test_web_theme.py 与单测守卫）。
+ */
+export function windowThemeOf(appearance: Appearance, dark: boolean, tokens: Record<keyof RoleSpec, RGB>): WindowTheme {
+  return { appearance, dark, background: toHex(tokens.sidebar), symbol: toHex(tokens.fg) };
 }
 
 function update(next: Partial<State>) {

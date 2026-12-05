@@ -12,7 +12,7 @@ import {
   type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
 import { ProposalInbox } from "./Proposals";
-import { SourceBadge, Avatar, cx, DeviceBadge, DeviceIcon, go, href, Popover, relTime, toast, useMedia, useMinuteTick } from "../ui";
+import { SourceBadge, Avatar, cx, DeviceBadge, DeviceIcon, go, href, Popover, relTime, TitlebarStrip, toast, useMedia, useMinuteTick } from "../ui";
 
 const WINDOW_SEC = 48 * 3600;
 
@@ -282,7 +282,7 @@ export default function Boss({ routeId }: { routeId?: string; agents?: AgentSumm
   const counts = taskCounts(g.need.length, sources.flatMap(s => s.data ? proposalTasks(s.data,s.identity) : []));
   const alerts = counts.assistant;
   const scopeKey = JSON.stringify(enabled.map(c => c.identityKey));
-  const detail = route.view === "proposals" && <div className="min-h-0 flex-1 overflow-auto"><ProposalInbox key={routeId + device} kind={route.kind} connections={enabled}
+  const detail = route.view === "proposals" && <div className="min-h-0 flex-1 overflow-auto">{wide && <TitlebarStrip overlap={20} />}<ProposalInbox key={routeId + device} kind={route.kind} connections={enabled}
     focus={route.personaId ? {device, personaId:route.personaId} : undefined} /></div>;
   const reasonOf = useHandoffReasons(g.need);
   const stage = stageField(useScopeFields());
@@ -491,7 +491,7 @@ function BossNav({ selected, view, filter, g, alerts }: { selected?: ProposalKin
     <span className={cx("ml-auto text-2xs tabular-nums", hot && !!n ? "font-semibold text-warn" : "text-faint")} aria-label={n === null ? "加载中" : (lowerBound ? "至少 " : "")+n}>{n === null ? "—" : n > 999 ? "999+" : lowerBound ? n+"+" : n}</span>;
   return (
     <aside className="flex w-[220px] shrink-0 flex-col border-r border-line xl:w-[240px]">
-      <div className="flex h-14 shrink-0 items-center border-b border-line px-4 text-[14px] font-semibold">工作台</div>
+      <div className="app-drag flex h-14 shrink-0 items-center border-b border-line px-4 text-[14px] font-semibold">工作台</div>
       <nav aria-label="工作台" className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto p-2">
         <a href={href("home")} aria-current={todoOn ? "page" : undefined} className={cx(NAV, todoOn && NAV_ON)}>
           <ListChecks className="h-4 w-4 shrink-0" aria-hidden />待办<Count n={customersReady ? g.need.length : null} hot /></a>
@@ -513,7 +513,7 @@ function Todo({ g, filter }: { g: Groups; filter: Kind | null }) {
   const items = itemsOf(g, filter);
   const shown = filter === "settled" ? items.slice(0, SETTLED_CAP) : items;
   return <>
-    <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line px-6">
+    <header className="app-drag titlebar-end flex h-14 shrink-0 items-center gap-3 border-b border-line px-6">
       <h1 className="text-[14px] font-semibold">{filter ? KIND[filter].label : "待办"}</h1>
       <span className="text-2xs tabular-nums text-faint">{today()}</span>
     </header>
@@ -807,7 +807,7 @@ function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boole
   useEffect(() => () => sourceRef.current.forEach(s => s.resetLegacy()),[]);
   const {visible,more} = visibleTasks(tasks,seenOpen.current,expanded);
   return <>
-    {back ? <PhoneHead title="助理" back={href("home")} /> : <header className="flex h-14 shrink-0 items-center border-b border-line px-6"><h1>助理</h1></header>}
+    {back ? <PhoneHead title="助理" back={href("home")} /> : <header className="app-drag titlebar-end flex h-14 shrink-0 items-center border-b border-line px-6"><h1>助理</h1></header>}
     <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-4 py-6">
       <FeedErrors />
       <Bubble><Summary g={g} />{alerts > 0 && (alertsLowerBound ? ` 另有至少 ${alerts} 条未完成的提醒。` : ` 另有 ${alerts} 条未完成的提醒。`)}</Bubble>
@@ -910,7 +910,7 @@ function StatusPanel({ all }: { all: Conv[] }) {
   const tabs = [["status", "状态"], ["follow", "跟进"], ["memory", "记忆"]] as const;
   return (
     <aside className="hidden w-[280px] shrink-0 flex-col border-l border-line xl:flex">
-      <nav className="flex h-14 shrink-0 items-end gap-5 border-b border-line px-4" role="tablist">
+      <nav className="app-drag flex h-14 shrink-0 items-end gap-5 border-b border-line px-4" role="tablist">
         {tabs.map(([k, label]) => <button key={k} type="button" role="tab" aria-selected={tab === k} onClick={() => setTab(k)}
           className={cx("border-b-2 pb-3.5 text-[13px]", tab === k ? "border-fg font-medium text-fg" : "border-transparent text-faint hover:text-fg")}>{label}</button>)}
       </nav>

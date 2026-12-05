@@ -1682,6 +1682,145 @@ function handleWindowClose(e: Electron.Event) {
   }
 }
 
+// ---------------------------------------------------------------- 沉浸式窗口外壳（无原生标题栏）
+//
+// macOS：hiddenInset 隐藏标题栏，红黄绿交通灯嵌入侧栏顶部行（52px 行高，垂直居中于 y=26）。
+//   交通灯按钮帧 14×16、间距 20，x=14 时可见圆点约占 15–67px，渲染层侧栏顶部行左侧预留 76px（见 web/src/index.css）。
+// Windows：hidden + titleBarOverlay，右上角保留系统最小化/最大化/关闭（支持 Win11 贴靠布局），
+//   覆盖层背景透明、图标色随应用主题同步；渲染层用 env(titlebar-area-*) 计算右上角安全区。
+// Linux：保留系统窗口装饰，只隐藏无用的默认菜单栏。
+// 以上几何常量与 web/src/platform/chrome.ts 保持一致。
+
+const IS_MAC = process.platform === "darwin";
+const IS_WIN = process.platform === "win32";
+const MAC_TRAFFIC_LIGHTS = { x: 14, y: 18 } as const;
+const WIN_TITLEBAR_HEIGHT = 48;
+const WIN_OVERLAY_COLOR = "#00000000";
+const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+
+type WindowAppearance = "light" | "dark" | "system";
+interface WindowThemeRequest {
+  appearance: WindowAppearance;
+  dark: boolean;
+  background: string;
+  symbol: string;
+}
+
+const defaultWindowTheme = (): WindowThemeRequest => {
+  const dark = nativeTheme.shouldUseDarkColors;
+  return { appearance: "system", dark, background: dark ? "#000000" : "#fafafa", symbol: dark ? "#f5f5f5" : "#27272a" };
+};
+// 延迟到首次创建窗口（app ready 之后）再读取系统深浅，避免在 ready 前访问 nativeTheme
+let windowTheme: WindowThemeRequest | null = null;
+const currentWindowTheme = () => (windowTheme ??= defaultWindowTheme());
+
+function parseWindowTheme(raw: unknown): WindowThemeRequest | null {
+  if (!raw || typeof raw !== "object") return null;
+  const p = raw as Record<string, unknown>;
+  const appearance = p.appearance === "light" || p.appearance === "dark" || p.appearance === "system" ? p.appearance : null;
+  const background = typeof p.background === "string" && HEX_COLOR_RE.test(p.background) ? p.background : null;
+  const symbol = typeof p.symbol === "string" && HEX_COLOR_RE.test(p.symbol) ? p.symbol : null;
+  if (!appearance || !background || !symbol) return null;
+  return { appearance, dark: p.dark === true, background, symbol };
+}
+
+/** 渲染层切换外观 / 配色后同步：原生控件深浅、窗口底色、Windows 右上角按钮图标色 */
+function applyWindowTheme(next: WindowThemeRequest) {
+  windowTheme = next;
+  // 让原生菜单、对话框、macOS 交通灯失焦态等跟随应用内外观；"system" 时恢复跟随系统
+  if (nativeTheme.themeSource !== next.appearance) nativeTheme.themeSource = next.appearance;
+  if (!win || win.isDestroyed()) return;
+  win.setBackgroundColor(next.background);
+  if (IS_WIN) {
+    try {
+      win.setTitleBarOverlay({ color: WIN_OVERLAY_COLOR, symbolColor: next.symbol, height: WIN_TITLEBAR_HEIGHT });
+    } catch (err) {
+      console.error("更新标题栏覆盖层失败：", err);
+    }
+  }
+}
+
+const currentWindowChrome = () => ({
+  platform: process.platform,
+  fullscreen: !!win && !win.isDestroyed() && win.isFullScreen(),
+});
+
+function broadcastWindowChrome() {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  win.webContents.send("pca:window-chrome", currentWindowChrome());
+}
+
+/** 各平台窗口外壳参数：macOS 交通灯内嵌、Windows 覆盖层、Linux 系统装饰 */
+function windowChromeOptions(): Electron.BrowserWindowConstructorOptions {
+  if (IS_MAC) return { titleBarStyle: "hiddenInset", trafficLightPosition: { ...MAC_TRAFFIC_LIGHTS } };
+  if (IS_WIN) {
+    return {
+      titleBarStyle: "hidden",
+      titleBarOverlay: { color: WIN_OVERLAY_COLOR, symbolColor: currentWindowTheme().symbol, height: WIN_TITLEBAR_HEIGHT },
+      autoHideMenuBar: true,
+    };
+  }
+  return { autoHideMenuBar: true };
+}
+
+/**
+ * 应用菜单：macOS 保留标准菜单以承载 ⌘C/V/X/A/Z、⌘W/Q/H/M 等系统快捷键；
+ * Windows / Linux 去掉无用的 File/Edit/View/Window 菜单栏（输入框 Ctrl+C/V/X/A/Z 由 Chromium 原生处理，Ctrl+K 由页面处理）。
+ */
+function setupApplicationMenu() {
+  if (!IS_MAC) {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+  const view: Electron.MenuItemConstructorOptions[] = [
+    ...(DEV ? [{ role: "reload" } as const, { role: "toggleDevTools" } as const, { type: "separator" } as const] : []),
+    { role: "resetZoom" },
+    { role: "zoomIn" },
+    { role: "zoomOut" },
+    { type: "separator" },
+    { role: "togglefullscreen" },
+  ];
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      { role: "appMenu" },
+      { role: "editMenu" },
+      { label: "显示", submenu: view },
+      { role: "windowMenu" },
+    ]),
+  );
+}
+
+/** Windows / Linux 去掉菜单后补回缩放快捷键（开发模式另含 F12 / Ctrl+Shift+I / Ctrl+R） */
+function setupWindowShortcuts(target: BrowserWindow) {
+  if (IS_MAC) return;
+  target.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const wc = target.webContents;
+    const key = input.key.toLowerCase();
+    if (DEV && (input.key === "F12" || (input.control && input.shift && key === "i"))) {
+      wc.toggleDevTools();
+      event.preventDefault();
+      return;
+    }
+    if (DEV && input.control && !input.shift && key === "r") {
+      wc.reload();
+      event.preventDefault();
+      return;
+    }
+    if (!input.control || input.alt || input.meta) return;
+    if (key === "=" || key === "+") {
+      wc.setZoomLevel(Math.min(wc.getZoomLevel() + 0.5, 3));
+    } else if (key === "-" || key === "_") {
+      wc.setZoomLevel(Math.max(wc.getZoomLevel() - 0.5, -3));
+    } else if (key === "0") {
+      wc.setZoomLevel(0);
+    } else {
+      return;
+    }
+    event.preventDefault();
+  });
+}
+
 async function createWindow() {
   const url = DEV ? DEV_URL : await serveStatic(webRoot());
   if (DEV && (!isWeb(url) || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(url).hostname))) {
@@ -1693,6 +1832,8 @@ async function createWindow() {
     `--pca-api-base=${activeApiBase}`,
     `--pca-app-version=${app.getVersion()}`,
     `--pca-managed-host=${managedHost ? "1" : "0"}`,
+    // 首屏同步平台标识：theme-boot.js 在 React 挂载前写入 <html data-desktop / data-chrome>，杜绝顶栏布局闪烁
+    `--pca-platform=${process.platform}`,
   ];
   if (localToken) extraArgs.push(`--pca-local-token=${localToken}`);
 
@@ -1703,8 +1844,9 @@ async function createWindow() {
     minHeight: 600,
     title: APP_NAME,
     show: false,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#000000" : "#fafafa",
+    backgroundColor: currentWindowTheme().background,
     icon: resource("icon.png"),
+    ...windowChromeOptions(),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -1715,7 +1857,11 @@ async function createWindow() {
       additionalArguments: extraArgs,
     },
   });
+  if (!IS_MAC) win.setMenuBarVisibility(false);
+  setupWindowShortcuts(win);
   win.once("ready-to-show", () => win?.show());
+  win.on("enter-full-screen", broadcastWindowChrome);
+  win.on("leave-full-screen", broadcastWindowChrome);
   win.on("focus", () => {
     broadcastPermissionGuide(false);
   });
@@ -1892,6 +2038,15 @@ function setupIpc() {
     if (!trusted(e)) throw new Error("Untrusted caller");
     return currentDesktopState();
   });
+  ipcMain.handle("pca:window-chrome", (e) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    return currentWindowChrome();
+  });
+  ipcMain.on("pca:window-theme", (e, raw: unknown) => {
+    if (!trusted(e)) return;
+    const next = parseWindowTheme(raw);
+    if (next) applyWindowTheme(next);
+  });
   ipcMain.handle("pca:wechat-bridge-state", (e) => {
     if (!trusted(e)) throw new Error("Untrusted caller");
     return currentWeChatBridgeState();
@@ -2034,6 +2189,7 @@ async function start() {
     callback({ requestHeaders: details.requestHeaders });
   });
   screenGrantedAtBoot = checkScreenCapturePermission();
+  setupApplicationMenu();
   setupIpc();
   setupDownloads();
   setupTray();

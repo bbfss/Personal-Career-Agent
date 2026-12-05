@@ -338,13 +338,13 @@ export default function ApprovalBanner() {
   return (
     <>
       {first ? (
-        <div role="status" className="flex min-h-9 shrink-0 items-center justify-center gap-2 bg-primary-soft px-3 py-1.5 text-2xs font-medium text-fg">
+        <div role="status" className="app-drag titlebar-end flex min-h-9 shrink-0 items-center justify-center gap-2 bg-primary-soft px-3 py-1.5 text-2xs font-medium text-fg">
           <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
           <span className="truncate">{st.incoming.length === 1 ? `「${first.name}」请求加入你的设备` : `${st.incoming.length} 台设备请求加入`}</span>
           <button type="button" className="shrink-0 underline underline-offset-2" onClick={() => setOpen(first)}>{st.incoming.length === 1 ? "批准" : "查看"}</button>
         </div>
       ) : waiting ? (
-        <div role="status" className="flex min-h-9 shrink-0 items-center justify-center gap-2 bg-warn-soft px-3 py-1.5 text-2xs font-medium text-warn">
+        <div role="status" className="app-drag titlebar-end flex min-h-9 shrink-0 items-center justify-center gap-2 bg-warn-soft px-3 py-1.5 text-2xs font-medium text-warn">
           <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden />
           <span className="truncate">本机等待加入信任组</span>
           <a className="shrink-0 underline underline-offset-2" href={href("account")}>查看进度</a>

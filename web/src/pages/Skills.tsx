@@ -80,7 +80,7 @@ export default function Skills({ routeId }: { routeId?: string }) {
     <div className="flex h-full min-h-0 bg-panel">
       {showList && (
         <aside aria-label="技能列表" className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-72 xl:w-80">
-          <div className="px-4 pb-3 pt-4">
+          <div className="app-drag px-4 pb-3 pt-4">
             <div className="mb-3 flex items-center gap-2">
               <h1 className="mr-auto text-[16px] font-semibold">技能</h1>
               {readOnly ? <ReadOnlyBadge /> : create.canCreate && (
@@ -340,7 +340,7 @@ function SkillEditor({ id, target, plugins, reloadList, onEditingChange, onBack 
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
-      <header className="editor-bar">
+      <header className="editor-bar app-drag titlebar-end">
         {onBack && (
           <button type="button" onClick={onBack} className="icon-btn" aria-label="返回技能列表">
             <ArrowLeft className="h-4 w-4" />

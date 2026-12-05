@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import Tools from "../../pages/Tools";
+import Tools, { pluginGroupKey } from "../../pages/Tools";
 import Models from "../../pages/Models";
 import AgentSkills from "../../components/AgentSkills";
 import { parseAgentRoute, type Agent, type ChannelAccount, type ChannelDriver, type DeviceConn, type ModelService, type Plugin } from "../index";
@@ -68,22 +68,49 @@ const makeModel = (id: string, label: string): ModelService => ({
   virtual: false,
 });
 
-const makeMcp = (id: string, name: string): Plugin => ({
+const makeMcp = (
+  id: string,
+  name: string,
+  opts: { status?: Plugin["status"]; transport?: "http" | "stdio"; url?: string; command?: string; args?: string[] } = {},
+): Plugin => ({
   id,
   name,
   category: "mcp",
   description: "MCP",
-  status: "enabled",
+  status: opts.status ?? "enabled",
   icon: "",
   version: "1.0",
   kind: "mcp",
   auth: "none",
   config_schema: [],
-  config: { transport: "http", url: "https://mcp.example.com" },
+  config: opts.transport === "stdio"
+    ? { transport: "stdio", command: opts.command ?? "npx", args: opts.args ?? ["@amap/mcp"] }
+    : { transport: "http", url: opts.url ?? `https://${id}.example.com/mcp` },
   tools: [],
 });
 
-function fakeConn(key: string, name: string, platform: "windows" | "linux", isLocal: boolean) {
+const makePlugin = (
+  id: string,
+  name: string,
+  status: Plugin["status"] = "enabled",
+  extra: Partial<Plugin> = {},
+): Plugin => ({
+  id,
+  name,
+  category: "map",
+  description: "高德地图路线与站点查询",
+  status,
+  icon: "",
+  version: "1.0",
+  kind: "builtin",
+  auth: "none",
+  config_schema: [],
+  config: {},
+  tools: [{ name: "amap_route", description: "查路线", writes: false, parameters: {} }],
+  ...extra,
+});
+
+function fakeConn(key: string, name: string, platform: "mac" | "windows" | "linux", isLocal: boolean) {
   const client = {
     channels: vi.fn<() => Promise<ChannelAccount[]>>(),
     channelDrivers: vi.fn<() => Promise<ChannelDriver[]>>(),
@@ -92,6 +119,8 @@ function fakeConn(key: string, name: string, platform: "windows" | "linux", isLo
     agents: vi.fn(async () => []),
     createModel: vi.fn(),
     plugins: vi.fn<() => Promise<Plugin[]>>(),
+    enablePlugin: vi.fn(async () => ({})),
+    disablePlugin: vi.fn(async () => ({})),
     createMcp: vi.fn(),
     skill: vi.fn(),
     skills: vi.fn(),
@@ -254,15 +283,109 @@ describe("unified top-left multi-server views and target server selection on cre
     expect(vpsConn.client.createModel).not.toHaveBeenCalled();
   });
 
-  it("merges MCP servers across online servers and lets AddMcp choose target server", async () => {
-    winConn.client.plugins.mockResolvedValue([makeMcp("mcp-win", "本机 MCP")]);
-    vpsConn.client.plugins.mockResolvedValue([makeMcp("mcp-vps", "云端 MCP")]);
+  it("deduplicates identical plugins across devices into one card with per-device green/gray logo toggles", async () => {
+    const macConn = fakeConn("mac", "黄十七的Mac mini", "mac", false);
+    mockConns = [macConn, winConn, vpsConn];
+    macConn.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "enabled")]);
+    winConn.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "disabled")]);
+    vpsConn.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "enabled")]);
+
+    await act(async () => { root.render(<Tools section="plugins" />); });
+    await flush();
+
+    // 3 台设备的同一个插件只渲染 1 张卡片
+    const cards = host.querySelectorAll("li.plugin-card");
+    expect(cards.length).toBe(1);
+    expect(host.textContent).toContain("高德地图");
+    expect(host.textContent).toContain("已启用 2/3");
+
+    // 右下角 3 个设备小 logo 开关：开启绿色高亮（data-state="on"），关闭灰色（data-state="off"）
+    const macBtn = host.querySelector<HTMLButtonElement>('button[data-device-toggle="mac"]')!;
+    const winBtn = host.querySelector<HTMLButtonElement>('button[data-device-toggle="local"]')!;
+    const vpsBtn = host.querySelector<HTMLButtonElement>('button[data-device-toggle="vps"]')!;
+    expect(macBtn.dataset.state).toBe("on");
+    expect(macBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(macBtn.className).toContain("bg-ok-soft");
+    expect(macBtn.className).toContain("text-ok");
+
+    expect(winBtn.dataset.state).toBe("off");
+    expect(winBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(winBtn.className).toContain("text-faint");
+    expect(winBtn.className).not.toContain("bg-ok-soft");
+
+    expect(vpsBtn.dataset.state).toBe("on");
+
+    // 点击灰色的 Windows logo → 调用 winConn.enablePlugin("amap")
+    await act(async () => { winBtn.click(); });
+    await flush();
+    expect(winConn.client.enablePlugin).toHaveBeenCalledWith("amap");
+    expect(macConn.client.disablePlugin).not.toHaveBeenCalled();
+
+    // 点击绿色的 Mac mini logo → 调用 macConn.disablePlugin("amap")
+    await act(async () => { macBtn.click(); });
+    await flush();
+    expect(macConn.client.disablePlugin).toHaveBeenCalledWith("amap");
+  });
+
+  it("navigates to target device config when clicking gray logo of a plugin requiring API key", async () => {
+    const needsKey = makePlugin("amap", "高德地图", "needs_auth", {
+      auth: "api_key",
+      config_schema: [{ name: "api_key", label: "API Key", type: "string", required: true, secret: true }],
+      config: {},
+    });
+    winConn.client.plugins.mockResolvedValue([needsKey]);
+    vpsConn.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "enabled")]);
+
+    await act(async () => { root.render(<Tools section="plugins" />); });
+    await flush();
+
+    const winBtn = host.querySelector<HTMLButtonElement>('button[data-device-toggle="local"]')!;
+    expect(winBtn.dataset.state).toBe("off");
+    await act(async () => { winBtn.click(); });
+    await flush();
+
+    expect(winConn.client.enablePlugin).not.toHaveBeenCalled();
+    expect(location.hash).toBe("#/plugins/amap");
+  });
+
+  it("deduplicates identical MCP servers across devices while keeping distinct MCP servers separate", async () => {
+    // 相同 stdio（npx.cmd 与 npx 归一化一致）应合并为 1 张卡片；不同 HTTP URL 应分开展示
+    const sharedStdioWin = makeMcp("mcp-1111", "高德 MCP", { status: "disabled", transport: "stdio", command: "npx.cmd", args: ["-y", "@amap/mcp"] });
+    const sharedStdioVps = makeMcp("mcp-2222", "高德 MCP", { status: "enabled", transport: "stdio", command: "npx", args: ["-y", "@amap/mcp"] });
+    expect(pluginGroupKey(sharedStdioWin)).toBe(pluginGroupKey(sharedStdioVps));
+
+    winConn.client.plugins.mockResolvedValue([
+      sharedStdioWin,
+      makeMcp("mcp-win", "本机 MCP", { url: "https://win-only.example.com/mcp" }),
+    ]);
+    vpsConn.client.plugins.mockResolvedValue([
+      sharedStdioVps,
+      makeMcp("mcp-vps", "云端 MCP", { url: "https://vps-only.example.com/mcp" }),
+    ]);
 
     await act(async () => { root.render(<Tools section="mcp" />); });
     await flush();
+
+    const cards = host.querySelectorAll("li.plugin-card");
+    expect(cards.length).toBe(3); // 1 共享高德 MCP + 1 本机 MCP + 1 云端 MCP
+    expect(host.textContent).toContain("高德 MCP");
     expect(host.textContent).toContain("本机 MCP");
     expect(host.textContent).toContain("云端 MCP");
     expect(host.querySelector('[aria-label="选择设备"]')).toBeNull();
+
+    // 共享高德 MCP 卡片右下角有两台设备 logo，VPS 绿色高亮、Windows 灰色
+    const sharedKey = pluginGroupKey(sharedStdioVps);
+    const sharedCard = [...host.querySelectorAll<HTMLElement>("li.plugin-card")].find((el) => el.dataset.pluginCard === sharedKey)!;
+    expect(sharedCard).toBeDefined();
+    expect(sharedCard.querySelector<HTMLButtonElement>('button[data-device-toggle="vps"]')?.dataset.state).toBe("on");
+    expect(sharedCard.querySelector<HTMLButtonElement>('button[data-device-toggle="local"]')?.dataset.state).toBe("off");
+
+    // 点击 Windows 灰色 logo 启用其高德 MCP（使用 Windows 自己的 mcp-1111 ID）
+    await act(async () => {
+      sharedCard.querySelector<HTMLButtonElement>('button[data-device-toggle="local"]')!.click();
+    });
+    await flush();
+    expect(winConn.client.enablePlugin).toHaveBeenCalledWith("mcp-1111");
   });
 
   it("supports skills SOP tab under AI 员工 and renders full Skill SOP Markdown content", async () => {

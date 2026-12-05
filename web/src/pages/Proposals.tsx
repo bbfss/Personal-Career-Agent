@@ -814,7 +814,7 @@ function BulkButton({target,data,onApplied}: QueueProps) {
 }
 export function CompanyQueue({ target, data, onApplied, onBack }: { target: CompanyTarget; data: CompanyProposals; onApplied: () => void; onBack?: () => void }) {
   return <div className="flex h-full min-h-0 flex-col bg-panel">
-    <header className="editor-bar">
+    <header className="editor-bar app-drag titlebar-end">
       {onBack && <button type="button" onClick={onBack} className="icon-btn" aria-label="返回"><ArrowLeft className="h-4 w-4" /></button>}
       <h1 className="min-w-0 flex-1 truncate">{QUEUE_TITLE[target]}{data.open > 0 && <span className="ml-2 text-[13px] font-normal tabular-nums text-muted">{data.open}</span>}</h1>
       <BulkButton target={target} data={data} onApplied={onApplied} />

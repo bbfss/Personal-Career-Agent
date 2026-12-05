@@ -131,7 +131,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
           aria-label="会话列表"
           className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-[272px] xl:w-[304px]"
         >
-          <div className="flex h-14 shrink-0 items-center gap-0.5 pl-4 pr-1.5 md:h-[52px] md:border-b md:border-line md:pr-2.5">
+          <div className="app-drag flex h-14 shrink-0 items-center gap-0.5 pl-4 pr-1.5 md:h-[52px] md:border-b md:border-line md:pr-2.5">
             <h1 className="min-w-0 flex-1 truncate text-[22px] font-bold tracking-tight md:text-[14px] md:font-semibold md:tracking-normal">{!md || tab === "all" ? "会话" : TABS.find((t) => t.key === tab)?.label}</h1>
             {md ? <>
               {agentOptions.length > 0 && (
