@@ -314,10 +314,6 @@
         opacity: 0.4;
         cursor: default;
       }
-      .note {
-        font-size: 11px;
-        color: var(--faint);
-      }
       @media (prefers-reduced-motion: reduce) {
         .hint .arrow,
         .done {
@@ -360,7 +356,6 @@
           <span aria-hidden="true">·</span>
           <button id="refresh" type="button" class="link">刷新</button>
         </div>
-        <div class="note" id="note">旧条目先点「-」移除再拖入</div>
       </div>
     </div>
 
@@ -380,7 +375,6 @@
         const primary = $("primary");
         const reveal = $("reveal");
         const refresh = $("refresh");
-        const note = $("note");
         const foot = $("foot");
 
         const SHORT = { accessibility: "辅助功能", screen_recording: "录屏" };
@@ -436,7 +430,6 @@
           if (next.ready) {
             tile.style.display = "none";
             hint.style.display = "none";
-            note.style.display = "none";
             foot.style.visibility = "hidden";
             done.classList.add("visible");
             if (next.needsRestart) {
@@ -459,7 +452,6 @@
           done.classList.remove("visible");
           tile.style.display = "flex";
           hint.style.display = "inline-flex";
-          note.style.display = "block";
           foot.style.visibility = "visible";
           if (next.canDragApp) {
             tile.classList.remove("disabled");

@@ -360,9 +360,6 @@ export function DesktopPermissionPanel({
         </div>
       )}
 
-      {isMac && !guide.ready && (
-        <p className="text-[11px] text-faint">已有旧条目请先点「-」移除再拖入</p>
-      )}
       {isWin && <p className="text-[11px] text-faint">请与微信以同等权限运行</p>}
     </div>
   );

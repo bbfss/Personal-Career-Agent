@@ -56,7 +56,6 @@ function macGuide(over: Partial<DesktopPermissionGuide> = {}): DesktopPermission
         status: "missing",
         actionLabel: "前往设置",
         settingsTarget: "accessibility",
-        hint: "旧条目先点「-」移除再拖入",
       },
       {
         key: "screen_recording",
@@ -277,8 +276,8 @@ describe("PermissionOnboardingModal", () => {
     expect(text).toContain("控制微信收发");
     expect(text).toContain("录屏与系统录音");
     expect(text).toContain("校验当前会话");
-    expect(text).toContain("已有旧条目请先点「-」移除再拖入");
-    // 去长文案 / 去勋章 / 去告警套娃
+    // 去长文案 / 去勋章 / 去告警套娃 / 去多余旧条目提示
+    expect(text).not.toContain("旧条目");
     expect(text).not.toContain("防发错联系人校验");
     expect(text).not.toContain("不会读取系统密码");
     expect(dlg.querySelector(".bg-warn-soft, [class*='bg-warn-soft']")).toBeNull();

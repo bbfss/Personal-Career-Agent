@@ -461,7 +461,6 @@ function inspectPermissionGuide(forceRefresh = false): DesktopPermissionGuide {
         status: axGranted ? "granted" : "missing",
         actionLabel: "前往设置",
         settingsTarget: "accessibility",
-        hint: "旧条目先点「-」移除再拖入",
       },
       {
         key: "screen_recording",
