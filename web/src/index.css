@@ -288,11 +288,7 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .kind-option { @apply flex min-h-14 items-center gap-3 rounded-lg border border-line bg-panel px-3 py-2.5 text-left transition-colors hover:bg-hover; }
   .kind-option-on { @apply border-primary bg-primary-soft/40 hover:bg-primary-soft/60; }
   .boss-mark { @apply flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-fg text-panel; }
-  .boss-ask { @apply mt-2 rounded-lg border border-line p-3; }
   .boss-quote { @apply mb-3 line-clamp-3 border-l-2 border-line pl-2.5 text-[13px] text-muted; }
-  .view-tab { @apply -mb-px flex h-9 items-center gap-1.5 border-b-2 border-transparent px-2 text-[13px] text-muted transition-colors hover:text-fg; }
-  .view-tab-on { @apply border-fg font-medium text-fg; }
-  .tool-btn { @apply flex h-7 items-center rounded-md px-2 text-[13px] text-muted transition-colors hover:bg-hover focus-within:bg-hover; }
   .db-table { @apply table-fixed border-separate border-spacing-0 text-[13px]; }
   .db-table th { @apply sticky top-0 z-10 h-9 border-b border-r border-line bg-panel px-2 text-left font-normal text-faint last:border-r-0; }
   .db-table td { @apply h-[38px] max-w-0 truncate whitespace-nowrap border-b border-r border-line bg-panel px-2 last:border-r-0; }
@@ -364,7 +360,6 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .assign-chip:has(input:focus-visible) { outline: 2px solid rgb(var(--primary) / .6); outline-offset: 1px; }
   .assign-card { @apply cursor-pointer items-center bg-sunken py-4 text-center text-muted sm:py-6; }
   .assign-card .brand-mark { @apply rounded-xl bg-panel; box-shadow: none; }
-  .assign-card-platform, .assign-card-platform:hover { @apply border-primary/35 bg-primary-soft/40 text-fg; }
   .assign-card-on, .assign-card-on:hover {
     @apply border-primary/35 bg-primary-soft text-fg;
     background-image: radial-gradient(ellipse at 50% 20%, rgb(var(--primary) / .12), transparent 70%);
@@ -429,16 +424,6 @@ code, pre, .font-mono { font-family: var(--font-mono); }
 @media (prefers-reduced-motion: reduce) {
   .anim-in, .animate-pulse { animation: none; }
   .transition-colors, .transition-shadow, .transition-transform, .flag-trigger { transition-duration: 0ms; }
-}
-
-.profile-summary {
-  @apply flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 px-4 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg focus-visible:-outline-offset-2 [&::-webkit-details-marker]:hidden;
-}
-
-@media (max-width: 767px) {
-  .chat-status { gap: .25rem; padding-inline: .375rem; }
-  .chat-status-label { font-size: 12px; }
-  .chat-status > svg:last-child { display: none; }
 }
 
 .dialog-overlay {
