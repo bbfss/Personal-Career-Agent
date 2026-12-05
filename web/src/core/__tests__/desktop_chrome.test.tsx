@@ -12,6 +12,7 @@ import {
   installWindowChrome,
   MAC_LIGHTS_INSET,
   MAC_TRAFFIC_LIGHTS,
+  TITLEBAR_HEIGHT,
   WIN_CONTROLS_WIDTH,
   WIN_TITLEBAR_HEIGHT,
   type WindowChromeState,
@@ -201,8 +202,11 @@ describe("theme → window overlay sync", () => {
 describe("macOS & Windows safe areas", () => {
   it("keeps renderer geometry in lockstep with the Electron window options", () => {
     const main = src("desktop/main.ts");
-    expect(main).toContain(`MAC_TRAFFIC_LIGHTS = { x: ${MAC_TRAFFIC_LIGHTS.x}, y: ${MAC_TRAFFIC_LIGHTS.y} }`);
-    expect(main).toContain(`WIN_TITLEBAR_HEIGHT = ${WIN_TITLEBAR_HEIGHT};`);
+    expect(main).toContain(`const TITLEBAR_HEIGHT = ${TITLEBAR_HEIGHT};`);
+    expect(main).toContain(`MAC_LIGHT_FRAME_H = IS_MAC && Number.parseInt(os.release(), 10) >= 25 ? ${MAC_TRAFFIC_LIGHTS.height} : 16;`);
+    expect(main).toContain(`MAC_TRAFFIC_LIGHTS = { x: ${MAC_TRAFFIC_LIGHTS.x}, y: (TITLEBAR_HEIGHT - MAC_LIGHT_FRAME_H) / 2 }`);
+    expect(main).toContain("WIN_TITLEBAR_HEIGHT = TITLEBAR_HEIGHT;");
+    expect(WIN_TITLEBAR_HEIGHT).toBe(TITLEBAR_HEIGHT);
     expect(main).toMatch(/titleBarStyle: "hiddenInset", trafficLightPosition/);
     expect(main).toMatch(/titleBarStyle: "hidden",\s*titleBarOverlay:/);
     expect(main).toMatch(/win\.on\("enter-full-screen", broadcastWindowChrome\)/);
@@ -212,27 +216,54 @@ describe("macOS & Windows safe areas", () => {
     expect(main).toMatch(/\{ role: "appMenu" \},\s*\{ role: "editMenu" \}/);
     expect(main).toContain("win.setMenuBarVisibility(false)");
 
-    // 交通灯可见区（x+1 … x+width-1）右侧留出呼吸间距，且垂直中心与 52px 顶部行中心重合
-    expect(MAC_TRAFFIC_LIGHTS.x + MAC_TRAFFIC_LIGHTS.width + 8).toBeLessThanOrEqual(MAC_LIGHTS_INSET);
-    expect(MAC_TRAFFIC_LIGHTS.y + MAC_TRAFFIC_LIGHTS.height / 2).toBe(52 / 2);
+    // 交通灯（macOS 26+ 帧 14×14）垂直中心与 48px 顶部行中线重合；旧版 14×16 帧按 y=(48−16)/2 同样居中
+    expect(MAC_TRAFFIC_LIGHTS.y).toBe((TITLEBAR_HEIGHT - MAC_TRAFFIC_LIGHTS.height) / 2);
+    expect(MAC_TRAFFIC_LIGHTS.y + MAC_TRAFFIC_LIGHTS.height / 2).toBe(TITLEBAR_HEIGHT / 2);
+    expect((TITLEBAR_HEIGHT - 16) / 2 + 16 / 2).toBe(TITLEBAR_HEIGHT / 2);
+    // 交通灯右侧至少留 14px 呼吸间距，且左右留白对称
+    expect(MAC_TRAFFIC_LIGHTS.x + MAC_TRAFFIC_LIGHTS.width + 14).toBeLessThanOrEqual(MAC_LIGHTS_INSET);
+    expect(MAC_LIGHTS_INSET - MAC_TRAFFIC_LIGHTS.x - MAC_TRAFFIC_LIGHTS.width).toBe(MAC_TRAFFIC_LIGHTS.x);
     expect(css).toContain(`--mac-lights-inset: calc(${MAC_LIGHTS_INSET}px / var(--chrome-zoom, 1))`);
-    expect(css).toContain("--sidebar-head-h: calc(52px / var(--chrome-zoom, 1))");
+    expect(css).toContain(`--titlebar-h: calc(${TITLEBAR_HEIGHT}px / var(--chrome-zoom, 1))`);
   });
 
-  it("widens the collapsed rail on macOS so traffic lights never cover an icon", () => {
-    const rail = css.match(/:not\(\[data-fullscreen\]\) \.sidebar\.is-collapsed \{ width: max\(56px, calc\((\d+)px/);
-    expect(rail).not.toBeNull();
-    const width = Number(rail![1]);
-    // 收起态宽度必须容纳交通灯（x + 可见宽度）并左右对称留白
-    expect(width).toBeGreaterThanOrEqual(MAC_TRAFFIC_LIGHTS.x + MAC_TRAFFIC_LIGHTS.width + 8);
-    expect(css).toMatch(/\.sidebar-head\.is-collapsed \{\s*height: calc\(40px \/ var\(--chrome-zoom, 1\) \+ 32px\);\s*align-items: flex-end;/);
+  it("gives macOS traffic lights their own top row and keeps the device switcher intact below it", () => {
+    const mac = 'html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen])';
+    // 顶部行 = 交通灯 + 右侧收起按钮；设备切换（含首字方块）在第二行，横跨整行
+    expect(css).toContain(`${mac} .sidebar-head {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  grid-template-rows: var(--titlebar-h) 32px;\n  gap: 0 8px;`);
+    expect(css).toContain(`${mac} .sidebar-head > .scope-switch { grid-area: 2 / 1 / 3 / -1; }`);
+    expect(css).toContain(`${mac} .sidebar-head > .sidebar-toggle { grid-area: 1 / 2 / 2 / 3; }`);
+    expect(css).toContain(`${mac} .sidebar-head.is-collapsed > .scope-switch { justify-self: center; }`);
+    // 收起态宽度 = 交通灯宽度 + 左右对称留白
+    expect(css).toContain(`${mac} .sidebar.is-collapsed { width: max(56px, var(--mac-lights-inset)); }`);
+    // 不再藏掉设备首字方块，也不再给顶部行加左侧避让把文字挤到交通灯旁
+    expect(css).not.toMatch(/scope-mark[^{}]*\{[^}]*display: none/);
+    expect(css).not.toMatch(/\.sidebar-head[^{}]*\{[^}]*padding-left/);
     // 全屏时交通灯消失，所有避让收回（规则都带 :not([data-fullscreen])）
-    for (const rule of css.match(/^html\[data-desktop="darwin"\][^{]*(?:mac-lights-inset|is-collapsed|scope-mark)[^{]*\{/gm) ?? []) {
-      expect(rule).toContain(":not([data-fullscreen])");
-    }
+    const darwinRules = css.match(/^html\[data-desktop="darwin"\][^{]*(?:sidebar|scope)[^{]*\{/gm) ?? [];
+    expect(darwinRules.length).toBeGreaterThanOrEqual(5);
+    for (const rule of darwinRules) expect(rule).toContain(":not([data-fullscreen])");
     const app = src("App.tsx");
     expect(app).toMatch(/"sidebar hidden h-full[^"]*", collapsed \? "is-collapsed/);
-    expect(app).toMatch(/"sidebar-head relative flex[^"]*", collapsed \? "is-collapsed/);
+    expect(app).toMatch(/"sidebar-head relative flex h-12[^"]*", collapsed \? "is-collapsed/);
+    expect(app).toMatch(/cx\("scope-switch flex/);
+    expect(app).toContain('className="sidebar-toggle sidebar-icon-btn"');
+  });
+
+  it("aligns every top bar to one 48px line across sidebar, list and detail columns", () => {
+    expect(css).toMatch(/\.chat-header \{ @apply relative z-10 flex h-12 /);
+    expect(css).toMatch(/\.editor-bar \{ @apply flex h-12 /);
+    expect(css).toMatch(/\.page-tabs \{ @apply flex h-12 /);
+    for (const page of ["App.tsx", "pages/Chat.tsx", "pages/Profile.tsx", "pages/Contacts.tsx", "pages/Jobs.tsx", "pages/Boss.tsx", "pages/Wiki.tsx", "pages/Inbox.tsx", "pages/Skills.tsx", "pages/Agents.tsx", "pages/Proposals.tsx"]) {
+      // 兼作标题栏的顶栏（app-drag）不得再出现 52 / 56 / 64px 等其他高度
+      for (const cls of src(page).match(/className=(?:"[^"]*app-drag[^"]*"|\{cx\("[^"]*app-drag[^"]*")/g) ?? []) {
+        // 手机布局可保留更高的大标题栏，前提是桌面断点（md:）回到 48px
+        const desktop = /(?:^|[\s"])md:(?:min-)?h-12(?=[\s"])/.test(cls) ? cls.replace(/(?:^|\s)(?:min-)?h-\S+/g, " ") : cls;
+        expect(desktop, `${page}: ${cls}`).not.toMatch(/(?:^|[\s"])(?:md:|sm:)?(?:min-)?h-(?:\[52px\]|14|16)(?=[\s"])/);
+      }
+    }
+    // 未选会话时右栏顶部只有不画线的拖拽区，与列表顶栏同高
+    expect(src("pages/Inbox.tsx")).toContain('<div className="app-drag absolute inset-x-0 top-0 h-12" aria-hidden />');
   });
 
   it("reserves the Windows caption-button area with env(titlebar-area-*) and a 138px fallback", () => {
@@ -277,7 +308,7 @@ describe("drag regions & browser parity", () => {
     expect(rules.length).toBeGreaterThan(10);
     for (const { selector, body } of rules) {
       if (selector === "html") {
-        // 默认值全部为 0（浏览器 / Linux）；52px 只是无边框模式下才会用到的侧栏顶部行高
+        // 默认值全部为 0（浏览器 / Linux）
         expect(body).toMatch(/--titlebar-h: 0px;[\s\S]*--mac-lights-inset: 0px;[\s\S]*--win-controls-inset: 0px;/);
         continue;
       }
@@ -287,6 +318,24 @@ describe("drag regions & browser parity", () => {
       }
       expect(selector, selector).toMatch(/^html\[data-(desktop="(darwin|win32)"\]\[data-)?chrome="frameless"\]/);
     }
+  });
+
+  it("keeps the skip link visually hidden until it receives keyboard focus, on every platform", () => {
+    const rule = css.match(/^\s*\.skip-link \{ @apply ([^;]*); \}/m);
+    expect(rule).not.toBeNull();
+    const classes = rule![1].split(/\s+/);
+    // 非聚焦态：sr-only（1×1px、clip、绝对定位），任何样式都只挂在 focus: 变体上
+    expect(classes[0]).toBe("sr-only");
+    for (const c of classes.slice(1)) expect(c, c).toMatch(/^focus:/);
+    expect(classes).toEqual(expect.arrayContaining(["focus:not-sr-only", "focus:fixed", "focus:top-2", "focus:bg-primary"]));
+    expect(rule![1]).not.toMatch(/translate/);
+    // 无边框窗口只在聚焦时下移避开顶部行；不存在作用于非聚焦态的 .skip-link 定位规则
+    for (const m of css.matchAll(/^([^{}\n]*\.skip-link[^{}\n]*)\{([^}]*)\}/gm)) {
+      const [selector, body] = [m[1].trim(), m[2]];
+      if (/(?:^|[;{\s])(?:top|left|transform|translate)\s*:/.test(body)) expect(selector, selector).toMatch(/\.skip-link:focus$/);
+    }
+    expect(css).toContain("html[data-chrome=\"frameless\"] .skip-link:focus { top: calc(var(--titlebar-h) + 8px); }");
+    expect(src("App.tsx")).toContain('<a className="skip-link" href="#main-content"');
   });
 
   it("renders the Gate and boot screens with a drag strip that only exists on frameless desktops", () => {

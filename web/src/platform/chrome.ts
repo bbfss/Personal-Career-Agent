@@ -8,12 +8,17 @@
 // 首屏由 public/theme-boot.js 依据 preload 注入的 window.pcaDesktop.platform 同步写入（杜绝布局闪烁），
 // 这里在启动后再次校准并订阅全屏 / 缩放变化。几何常量与 desktop/main.ts 一致。
 
-/** macOS 交通灯：trafficLightPosition {x:14,y:18}，按钮帧 14×16、间距 20 → 可见圆点约 15–67px、垂直中心 26px */
-export const MAC_TRAFFIC_LIGHTS = { x: 14, y: 18, width: 54, height: 16 } as const;
-/** 侧栏顶部行左侧为交通灯预留的宽度（含 9px 呼吸间距） */
-export const MAC_LIGHTS_INSET = 76;
+/** 桌面端所有顶栏（侧栏顶部行、主区各栏顶栏、Windows 标题栏覆盖层）统一高度 */
+export const TITLEBAR_HEIGHT = 48;
+/**
+ * macOS 交通灯（以 macOS 26+ 为准，本机 macOS 27 实测）：按钮帧 14×14、步距 23，trafficLightPosition {x:14, y:17}
+ * → 占 14–74px、垂直中心 24px，与 48px 顶部行中线重合。更早的 macOS 帧为 14×16、步距 20，主进程按系统版本取 y=16，同样居中。
+ */
+export const MAC_TRAFFIC_LIGHTS = { x: 14, y: 17, width: 60, height: 14 } as const;
+/** 交通灯占用的左侧宽度：左右各 14px 留白（收起态侧栏宽度） */
+export const MAC_LIGHTS_INSET = 88;
 /** Windows titleBarOverlay 高度；右上角三枚按钮共约 138px 宽 */
-export const WIN_TITLEBAR_HEIGHT = 48;
+export const WIN_TITLEBAR_HEIGHT = TITLEBAR_HEIGHT;
 export const WIN_CONTROLS_WIDTH = 138;
 
 export type DesktopOS = "darwin" | "win32" | "linux";

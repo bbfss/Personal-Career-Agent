@@ -1684,8 +1684,10 @@ function handleWindowClose(e: Electron.Event) {
 
 // ---------------------------------------------------------------- 沉浸式窗口外壳（无原生标题栏）
 //
-// macOS：hiddenInset 隐藏标题栏，红黄绿交通灯嵌入侧栏顶部行（52px 行高，垂直居中于 y=26）。
-//   交通灯按钮帧 14×16、间距 20，x=14 时可见圆点约占 15–67px，渲染层侧栏顶部行左侧预留 76px（见 web/src/index.css）。
+// macOS：hiddenInset 隐藏标题栏，红黄绿交通灯独占侧栏 48px 顶部行左侧（与主区各栏顶栏同高，垂直中心 y=24）。
+//   Electron 把按钮帧垂直居中在高 (帧高 + 2y) 的容器里，中心 = y + 帧高/2，故 y = (48 − 帧高)/2。
+//   macOS 26+ 按钮帧 14×14、步距 23（本机 macOS 27 实测），x=14 时占 14–74px；更早版本帧 14×16、步距 20，占 14–68px。
+//   渲染层收起态侧栏宽 88px，交通灯左右各留 14px（见 web/src/index.css）。
 // Windows：hidden + titleBarOverlay，右上角保留系统最小化/最大化/关闭（支持 Win11 贴靠布局），
 //   覆盖层背景透明、图标色随应用主题同步；渲染层用 env(titlebar-area-*) 计算右上角安全区。
 // Linux：保留系统窗口装饰，只隐藏无用的默认菜单栏。
@@ -1693,8 +1695,10 @@ function handleWindowClose(e: Electron.Event) {
 
 const IS_MAC = process.platform === "darwin";
 const IS_WIN = process.platform === "win32";
-const MAC_TRAFFIC_LIGHTS = { x: 14, y: 18 } as const;
-const WIN_TITLEBAR_HEIGHT = 48;
+const TITLEBAR_HEIGHT = 48;
+const MAC_LIGHT_FRAME_H = IS_MAC && Number.parseInt(os.release(), 10) >= 25 ? 14 : 16;
+const MAC_TRAFFIC_LIGHTS = { x: 14, y: (TITLEBAR_HEIGHT - MAC_LIGHT_FRAME_H) / 2 } as const;
+const WIN_TITLEBAR_HEIGHT = TITLEBAR_HEIGHT;
 const WIN_OVERLAY_COLOR = "#00000000";
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 

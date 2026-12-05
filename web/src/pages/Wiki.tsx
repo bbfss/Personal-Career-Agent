@@ -111,7 +111,7 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     <div className="flex h-full min-h-0">
       {(md || !routeId) && (
         <aside aria-label="文档目录" className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-72">
-          <div className="app-drag flex h-[52px] shrink-0 items-center gap-1 border-b border-line pl-4 pr-2">
+          <div className="app-drag flex h-12 shrink-0 items-center gap-1 border-b border-line pl-4 pr-2">
             <h1 className="mr-auto text-[15px] font-semibold">知识库</h1>
             {create.canCreate && <>
               <button type="button" className="icon-btn" aria-label="管理分类" title="管理分类" onClick={() => setManaging(true)}><Tags className="h-4 w-4" aria-hidden /></button>
@@ -258,7 +258,7 @@ function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, on
   const text = doc && body.trimStart().startsWith(`# ${doc.title}\n`) ? body.trimStart().split("\n").slice(1).join("\n").trimStart() : body;
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="app-drag titlebar-end flex h-[52px] shrink-0 items-center gap-1 border-b border-line px-2 text-[13px] md:px-6">
+      <div className="app-drag titlebar-end flex h-12 shrink-0 items-center gap-1 border-b border-line px-2 text-[13px] md:px-6">
         <nav aria-label="位置" className="flex min-w-0 flex-1 items-center gap-1">
           {onBack
             ? <button type="button" className="btn-ghost shrink-0 px-1.5" onClick={onBack}><ChevronLeft className="h-4 w-4" aria-hidden />目录</button>
@@ -430,7 +430,7 @@ function DocEditor({ conn, base: initial, target, latest, gone, locked, categori
   const options = categories.some((c) => c.id === draft.category) || !draft.category ? categories : [...categories, { id: draft.category, name: draft.category }];
   return (
     <form onSubmit={save} className="flex h-full min-h-0 flex-col max-md:fixed max-md:inset-0 max-md:z-30 max-md:bg-panel">
-      <header className="app-drag titlebar-end flex h-[52px] shrink-0 items-center gap-2 border-b border-line px-2 md:px-6">
+      <header className="app-drag titlebar-end flex h-12 shrink-0 items-center gap-2 border-b border-line px-2 md:px-6">
         <button type="button" className="btn-ghost shrink-0 px-2" onClick={() => guardLeave(onCancel)}>取消</button>
         <div className="flex min-w-0 flex-1 flex-col items-center md:items-start">
           <h1 className="max-w-full truncate text-[14px] font-semibold">{base ? "编辑文档" : "新建文档"}</h1>

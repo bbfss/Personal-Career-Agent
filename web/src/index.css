@@ -202,10 +202,10 @@ code, pre, .font-mono { font-family: var(--font-mono); }
   .nav-link.nav-inset { @apply pl-[18px]; }
   .nav-link.nav-collapsed { @apply justify-center px-0; }
   .nav-group { @apply flex h-8 items-end gap-1 px-2 pb-1 text-[11px] font-medium text-sidebar-muted; }
-  .skip-link { @apply fixed left-2 top-2 z-[70] -translate-y-[150%] rounded bg-primary px-3 py-2 text-primary-fg focus:translate-y-0; }
+  .skip-link { @apply sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-[70] focus:rounded focus:bg-primary focus:px-3 focus:py-2 focus:text-primary-fg; }
   .demo-indicator { @apply pointer-events-none absolute bottom-2 right-3 z-10 hidden rounded border border-line bg-sunken px-1.5 py-0.5 text-[11px] text-muted md:block; }
-  .editor-bar { @apply flex h-16 shrink-0 items-center gap-2 border-b border-line bg-panel px-4; }
-  .chat-header { @apply relative z-10 flex h-[52px] shrink-0 items-center gap-2.5 border-b border-line/70 bg-panel pl-5 pr-3; }
+  .editor-bar { @apply flex h-12 shrink-0 items-center gap-2 border-b border-line bg-panel px-4; }
+  .chat-header { @apply relative z-10 flex h-12 shrink-0 items-center gap-2.5 border-b border-line/70 bg-panel pl-5 pr-3; }
   .editor-bar h1 { @apply text-[16px] font-semibold; }
   .chat-composer { @apply relative z-10 -mt-8 bg-gradient-to-t from-panel from-60% to-transparent pt-8; padding-bottom: max(14px, env(safe-area-inset-bottom)); }
   .chat-composer.hidden { display: none; }
@@ -480,24 +480,22 @@ code, pre, .font-mono { font-family: var(--font-mono); }
  * <html> 属性由 public/theme-boot.js 首帧写入、src/platform/chrome.ts 校准：
  *   data-desktop="darwin|win32|linux"、data-chrome="frameless"（仅 macOS / Windows）、data-fullscreen（macOS 全屏）、--chrome-zoom（页面缩放）。
  * 浏览器与 Linux 不带 data-chrome，以下规则全部不生效，不增加任何内边距或偏移。
- * 几何与 desktop/main.ts 一致：
- *   macOS 交通灯 trafficLightPosition {x:14,y:18}：可见圆点约 15–67px、垂直中心 26px → 侧栏顶部行 52px、左侧预留 76px；
- *   收起态侧栏 56px 放不下交通灯（约 54px 宽 + 边距），加宽为 80px，交通灯独占顶行、图标从其下方开始。
+ * 几何与 desktop/main.ts 一致，所有顶栏统一 48px：
+ *   macOS 交通灯 trafficLightPosition {x:14, y:(48 − 帧高)/2}：macOS 26+ 帧 14×14、步距 23 → 占 14–74px、垂直中心 24px；
+ *     展开态交通灯独占侧栏顶部行（右侧只放收起按钮），设备切换在第二行；收起态侧栏宽 88px（交通灯左右各留 14px）。
  *   Windows titleBarOverlay 高 48px、右上角三枚按钮约 138px：贴窗口右上角的顶栏用 .titlebar-end 让出安全区。
  */
 html {
   --titlebar-h: 0px;
-  --sidebar-head-h: 52px;
   --mac-lights-inset: 0px;
   --win-controls-inset: 0px;
 }
 html[data-desktop="darwin"][data-chrome="frameless"] {
-  --titlebar-h: 52px;
   /* 交通灯按物理像素固定，页面缩放时换算为 CSS 像素，保证顶部行始终与交通灯垂直居中 */
-  --sidebar-head-h: calc(52px / var(--chrome-zoom, 1));
+  --titlebar-h: calc(48px / var(--chrome-zoom, 1));
 }
 html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) {
-  --mac-lights-inset: calc(76px / var(--chrome-zoom, 1));
+  --mac-lights-inset: calc(88px / var(--chrome-zoom, 1));
 }
 html[data-desktop="win32"][data-chrome="frameless"] {
   --titlebar-h: env(titlebar-area-height, 48px);
@@ -515,19 +513,22 @@ html[data-desktop="win32"][data-chrome="frameless"] {
   }
 }
 
-/* 侧栏顶部行即标题栏：52px 高、内容垂直居中（与交通灯中心、主区 52px 顶栏对齐） */
+/* 侧栏顶部行即标题栏：与主区各栏顶栏同高、内容垂直居中，底边与主区顶栏分隔线落在同一水平线 */
 html[data-chrome="frameless"] .sidebar { padding-top: 0; }
-html[data-chrome="frameless"] .sidebar-head { height: var(--sidebar-head-h); }
-html[data-chrome="frameless"] .sidebar-head:not(.is-collapsed) { padding-left: max(8px, calc(var(--mac-lights-inset) - 8px)); }
-/* macOS 展开态：交通灯右侧空间有限，省去设备首字方块，设备名完整保留（悬停显示全称） */
-html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head:not(.is-collapsed) .scope-mark { display: none; }
-/* macOS 收起态：侧栏加宽到可容纳交通灯，顶部行加高，交通灯独占上方、设备按钮落在其下方 */
-html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar.is-collapsed { width: max(56px, calc(80px / var(--chrome-zoom, 1))); }
-html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head.is-collapsed {
-  height: calc(40px / var(--chrome-zoom, 1) + 32px);
-  align-items: flex-end;
-  padding-bottom: 5px;
+html[data-chrome="frameless"] .sidebar-head { height: var(--titlebar-h); }
+/* macOS（非全屏）：交通灯独占顶部行左侧、右侧只放收起按钮；设备切换（含首字方块）落到第二行，名称完整、互不挤压 */
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: var(--titlebar-h) 32px;
+  gap: 0 8px;
+  height: auto;
 }
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head > .scope-switch { grid-area: 2 / 1 / 3 / -1; }
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head > .sidebar-toggle { grid-area: 1 / 2 / 2 / 3; }
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head.is-collapsed > .scope-switch { justify-self: center; }
+/* macOS 收起态：侧栏加宽到交通灯宽度 + 左右等距留白，图标从交通灯下方开始 */
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar.is-collapsed { width: max(56px, var(--mac-lights-inset)); }
 
 /* 拖动区：顶部各栏空白处可拖动窗口；其中所有可交互元素与浮层显式豁免，避免点击失灵 */
 html[data-chrome="frameless"] :is(.app-drag, .sidebar-head) { -webkit-app-region: drag; }
@@ -565,4 +566,5 @@ html[data-chrome="frameless"] .titlebar-strip {
 
 /* 全窗口浮层（手机式全屏弹窗、截图灯箱）：顶部让出窗口按钮所在行 */
 html[data-chrome="frameless"] .chrome-overlay { padding-top: var(--titlebar-h); }
-html[data-chrome="frameless"] .skip-link { top: calc(var(--titlebar-h) + 8px); }
+/* 跳到主内容：平时完全视觉隐藏（sr-only），只有键盘聚焦时才出现，并避开交通灯 / 窗口按钮所在行 */
+html[data-chrome="frameless"] .skip-link:focus { top: calc(var(--titlebar-h) + 8px); }

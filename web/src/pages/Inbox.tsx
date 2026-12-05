@@ -131,7 +131,7 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
           aria-label="会话列表"
           className="flex min-h-0 w-full shrink-0 flex-col border-r border-line bg-panel md:w-[272px] xl:w-[304px]"
         >
-          <div className="app-drag flex h-14 shrink-0 items-center gap-0.5 pl-4 pr-1.5 md:h-[52px] md:border-b md:border-line md:pr-2.5">
+          <div className="app-drag flex h-14 shrink-0 items-center gap-0.5 pl-4 pr-1.5 md:h-12 md:border-b md:border-line md:pr-2.5">
             <h1 className="min-w-0 flex-1 truncate text-[22px] font-bold tracking-tight md:text-[14px] md:font-semibold md:tracking-normal">{!md || tab === "all" ? "会话" : TABS.find((t) => t.key === tab)?.label}</h1>
             {md ? <>
               {agentOptions.length > 0 && (
@@ -286,7 +286,9 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
                 } : undefined} />
             </DeviceContext.Provider>
           ) : (
-            <div className="flex-1">
+            // 未选会话：顶部只留一条不画线的拖拽区（与左侧列表顶栏同高），避免右栏出现孤立分隔线或双层留白
+            <div className="relative flex-1">
+              <div className="app-drag absolute inset-x-0 top-0 h-12" aria-hidden />
               <Empty icon={<InboxIcon className="h-8 w-8" />} title="选择一个会话" />
             </div>
           )}

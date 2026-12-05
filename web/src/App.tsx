@@ -394,10 +394,11 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
   };
   const divider = <div className="mx-3 my-2 h-px bg-sidebar-border" aria-hidden />;
   return (
-    // 桌面无边框窗口：顶部行即标题栏（可拖动窗口、双击最大化），macOS 左侧为交通灯预留空间，收起态加宽并让交通灯独占顶行（见 index.css「沉浸式窗口外壳」）
-    <nav aria-label="主导航" className={cx("sidebar hidden h-full shrink-0 flex-col py-2.5 text-sidebar-fg md:flex", collapsed ? "is-collapsed w-14 px-2" : "w-56 px-2")}>
-      <div className={cx("sidebar-head relative flex h-8 shrink-0 items-center gap-2", collapsed ? "is-collapsed justify-center" : "pl-2 pr-0.5")}>
-        <button type="button" className={cx("flex min-w-0 items-center gap-2 rounded-md text-left", !collapsed && "flex-1")} aria-expanded={workspaceOpen} aria-haspopup="menu"
+    // 顶部行与主区各栏顶栏同为 48px、底边对齐（浏览器端主区是带 8px 外边距 + 1px 边框的浮起卡片，故顶部留 9px）；桌面无边框窗口里它兼作标题栏（可拖动窗口、双击最大化）。
+    // macOS 交通灯独占顶部行左侧，设备切换落到第二行；收起态侧栏加宽到可容纳交通灯（见 index.css「沉浸式窗口外壳」）
+    <nav aria-label="主导航" className={cx("sidebar hidden h-full shrink-0 flex-col pb-2.5 pt-[9px] text-sidebar-fg md:flex", collapsed ? "is-collapsed w-14 px-2" : "w-56 px-2")}>
+      <div className={cx("sidebar-head relative flex h-12 shrink-0 items-center gap-2", collapsed ? "is-collapsed justify-center" : "pl-2 pr-0.5")}>
+        <button type="button" className={cx("scope-switch flex min-w-0 items-center gap-2 rounded-md text-left", !collapsed && "flex-1")} aria-expanded={workspaceOpen} aria-haspopup="menu"
           aria-label={`切换设备，当前 ${workspace}`} title={workspace} onClick={() => setWorkspaceOpen(!workspaceOpen)}>
           <span className="scope-mark flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md bg-sidebar-fg text-[12px] font-semibold text-sidebar" aria-hidden>{[...workspace][0]}</span>
           {!collapsed && <>
@@ -405,7 +406,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sidebar-muted" aria-hidden />
           </>}
         </button>
-        {!collapsed && <button className="sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" strokeWidth={1.75} /></button>}
+        {!collapsed && <button className="sidebar-toggle sidebar-icon-btn" onClick={toggle} aria-label="收起侧边栏" title="收起侧边栏"><PanelLeftClose className="h-4 w-4" strokeWidth={1.75} /></button>}
         <Popover open={workspaceOpen} onClose={() => setWorkspaceOpen(false)} className="left-1 top-full mt-1 max-h-[70vh] w-60 overflow-y-auto">
           <ScopeItems route={route} onPick={() => setWorkspaceOpen(false)} />
           {onlineConns.length > 0 && <div role="separator" className="-mx-1 my-1 h-px bg-line" />}
