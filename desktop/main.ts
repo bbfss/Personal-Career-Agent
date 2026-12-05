@@ -12,6 +12,7 @@ import {
   powerMonitor,
   powerSaveBlocker,
   safeStorage,
+  screen,
   session,
   shell,
   systemPreferences,
@@ -19,7 +20,7 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from "electron";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import { chmodSync, copyFileSync, cpSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -28,6 +29,9 @@ import path from "node:path";
 import type {
   CloseBehavior,
   DesktopHostState,
+  DesktopPermissionGuide,
+  DesktopPermissionItem,
+  DesktopPermissionTarget,
   DesktopRole,
   DesktopWeChatBridgeEntry,
   DesktopWeChatBridgeStartRequest,
@@ -134,7 +138,11 @@ function saveConfig(next: DesktopConfig) {
 // ---------------------------------------------------------------- 全局状态
 
 let win: BrowserWindow | null = null;
+let permHelperWin: BrowserWindow | null = null;
 let tray: Tray | null = null;
+let screenGrantedAtBoot: boolean | null = null;
+let lastPermissionSignature = "";
+let legacyKeychainAccounts = new Set<string>();
 let quitting = false;
 let quitDone = false;
 let quitInFlight: Promise<void> | null = null;
@@ -230,23 +238,33 @@ function hasActiveWeChatBridge(): boolean {
 function readBridgeTokens(): Record<string, string> {
   try {
     const file = bridgeTokensPath();
-    if (!existsSync(file)) return {};
+    if (!existsSync(file)) {
+      legacyKeychainAccounts = new Set();
+      return {};
+    }
     const raw = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
     const out: Record<string, string> = {};
+    const nextLegacy = new Set<string>();
+    // macOS 禁止在启动/重连期触发 safeStorage（会调起登录钥匙串 SecurityAgent 弹窗并阻塞主线程）；
+    // 改用仅当前用户可读的 0600 文件保存可随时轮换的桥接令牌。
+    const allowSafeStorage = process.platform !== "darwin";
     for (const [k, v] of Object.entries(raw)) {
       if (typeof v !== "string" || !v) continue;
       if (v.startsWith("enc:")) {
-        if (safeStorage.isEncryptionAvailable()) {
+        if (allowSafeStorage && safeStorage.isEncryptionAvailable()) {
           try {
             out[k] = safeStorage.decryptString(Buffer.from(v.slice(4), "base64"));
           } catch {
             /* ignore corrupted secret */
           }
+        } else if (process.platform === "darwin") {
+          nextLegacy.add(k);
         }
       } else if (v.startsWith("plain:")) {
         out[k] = v.slice(6);
       }
     }
+    legacyKeychainAccounts = nextLegacy;
     return out;
   } catch {
     return {};
@@ -257,7 +275,7 @@ function writeBridgeTokens(tokens: Record<string, string>) {
   const file = bridgeTokensPath();
   mkdirSync(path.dirname(file), { recursive: true });
   const encoded: Record<string, string> = {};
-  const canEncrypt = safeStorage.isEncryptionAvailable();
+  const canEncrypt = process.platform !== "darwin" && safeStorage.isEncryptionAvailable();
   for (const [k, v] of Object.entries(tokens)) {
     if (!v) continue;
     encoded[k] = canEncrypt ? "enc:" + safeStorage.encryptString(v).toString("base64") : "plain:" + v;
@@ -272,6 +290,7 @@ function writeBridgeTokens(tokens: Record<string, string>) {
     }
   }
   renameSync(tmp, file);
+  if (process.platform === "darwin") legacyKeychainAccounts.clear();
 }
 
 function setBridgeToken(accountId: string, token: string | null) {
@@ -322,6 +341,460 @@ function checkAccessibilityPermission(prompt = false): boolean {
   }
 }
 
+function checkScreenCapturePermission(): boolean {
+  if (process.platform !== "darwin") return true;
+  try {
+    return systemPreferences.getMediaAccessStatus("screen") === "granted";
+  } catch {
+    return false;
+  }
+}
+
+function resolveMacAppBundlePath(): string | null {
+  if (process.platform !== "darwin" || !app.isPackaged) return null;
+  let cur = path.dirname(process.execPath);
+  for (let i = 0; i < 5; i++) {
+    if (cur.endsWith(".app") && existsSync(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+let cachedDragIcon: Electron.NativeImage | null = null;
+const FALLBACK_DRAG_ICON_DATA_URL =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+
+function getAppDragIcon(): Electron.NativeImage {
+  if (cachedDragIcon && !cachedDragIcon.isEmpty()) return cachedDragIcon;
+  const img = nativeImage.createFromPath(resource("icon.png"));
+  if (!img.isEmpty()) {
+    cachedDragIcon = img.resize({ width: 56, height: 56, quality: "best" });
+    return cachedDragIcon;
+  }
+  return nativeImage.createFromDataURL(FALLBACK_DRAG_ICON_DATA_URL);
+}
+
+function getAppIconDataUrl(): string {
+  const img = nativeImage.createFromPath(resource("icon.png"));
+  if (!img.isEmpty()) return img.resize({ width: 84, height: 84, quality: "best" }).toDataURL();
+  return "";
+}
+
+function findExecutableInPath(bin: string): string | null {
+  const dirs = extendedPath().split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, bin);
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function detectLinuxInstallCommand(): string {
+  if (findExecutableInPath("apt-get")) return "sudo apt update && sudo apt install -y python3-pyatspi xdotool xclip";
+  if (findExecutableInPath("dnf")) return "sudo dnf install -y python3-pyatspi xdotool xclip";
+  if (findExecutableInPath("pacman")) return "sudo pacman -S --noconfirm python-atspi xdotool xclip";
+  return "sudo apt install -y python3-pyatspi xdotool xclip";
+}
+
+let probeCache: { at: number; key: string; value: boolean } | null = null;
+function probePythonImport(importExpr: string, forceRefresh = false): boolean {
+  const now = Date.now();
+  if (!forceRefresh && probeCache && probeCache.key === importExpr && now - probeCache.at < 3000) {
+    return probeCache.value;
+  }
+  const runtime = resolveBridgeRuntime();
+  const py = runtime?.python || (process.platform === "win32" ? "python" : "python3");
+  let ok = false;
+  try {
+    const res = spawnSync(py, ["-c", importExpr], {
+      timeout: 2000,
+      windowsHide: true,
+      stdio: "ignore",
+      env: { ...process.env, PATH: extendedPath() },
+    });
+    ok = res.status === 0;
+  } catch {
+    ok = false;
+  }
+  probeCache = { at: now, key: importExpr, value: ok };
+  return ok;
+}
+
+function detectWindowsWeChatPath(): string | null {
+  if (process.platform !== "win32") return null;
+  const roots = [
+    process.env.ProgramFiles || "C:\\Program Files",
+    process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)",
+    process.env.LOCALAPPDATA || "",
+  ].filter(Boolean);
+  const rels = [
+    path.join("Tencent", "Weixin", "Weixin.exe"),
+    path.join("Tencent", "WeChat", "WeChat.exe"),
+  ];
+  for (const root of roots) {
+    for (const rel of rels) {
+      const full = path.join(root, rel);
+      if (existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+function inspectPermissionGuide(forceRefresh = false): DesktopPermissionGuide {
+  const helperOpen = Boolean(permHelperWin && !permHelperWin.isDestroyed() && permHelperWin.isVisible());
+
+  if (process.platform === "darwin") {
+    const appPath = resolveMacAppBundlePath();
+    const axGranted = checkAccessibilityPermission(false);
+    const screenGranted = checkScreenCapturePermission();
+    if (screenGrantedAtBoot === null) screenGrantedAtBoot = screenGranted;
+    if (!screenGranted) screenGrantedAtBoot = false;
+    const needsRestart = screenGrantedAtBoot === false && screenGranted;
+    const items: DesktopPermissionItem[] = [
+      {
+        key: "accessibility",
+        title: "辅助功能（控制键盘与点击）",
+        description: "用于安全切换目标微信会话并发送回复，不会读取系统密码或其他应用数据。",
+        required: true,
+        status: axGranted ? "granted" : "missing",
+        actionLabel: axGranted ? "查看辅助功能设置" : "前往辅助功能设置",
+        settingsTarget: "accessibility",
+        hint: "若列表里已有旧的 ServiceAgent，请先选中它点左下角「-」移除，再将悬浮框里的图标拖进去。",
+      },
+      {
+        key: "screen_recording",
+        title: "录屏与系统录音（防发错联系人校验）",
+        description: "仅在本地通过系统 OCR 核验当前微信会话标题，确保回复绝对不会发错人。",
+        required: true,
+        status: screenGranted ? "granted" : "missing",
+        actionLabel: screenGranted ? "查看录屏设置" : "前往录屏权限设置",
+        settingsTarget: "screen_recording",
+        hint: "将悬浮框里的 ServiceAgent 拖入列表并打开开关；首次授权后重启一次应用即可生效。",
+      },
+    ];
+    const ready = axGranted && screenGranted;
+    const summary = ready
+      ? needsRestart
+        ? "两项 macOS 权限均已开启，重启一次 ServiceAgent 后立即生效。"
+        : "macOS 系统权限已全部就绪，可直接一键连接本机微信。"
+      : "只需把右侧置顶浮框里的 ServiceAgent 图标拖进系统设置列表，即可一步完成授权。";
+    return {
+      platform: "darwin",
+      ready,
+      needsRestart,
+      appPath,
+      canDragApp: Boolean(appPath),
+      supportsFloatingHelper: true,
+      helperOpen,
+      items,
+      summary,
+    };
+  }
+
+  if (process.platform === "win32") {
+    const runtime = resolveBridgeRuntime();
+    const uiaOk = app.isPackaged
+      ? runtime !== null
+      : runtime !== null && probePythonImport("import uiautomation, win32clipboard", forceRefresh);
+    const wechatExe = detectWindowsWeChatPath();
+    const items: DesktopPermissionItem[] = [
+      {
+        key: "uia_automation",
+        title: "Windows 无障碍与 UI 自动化（UIA）",
+        description: uiaOk
+          ? "已内置 Windows 官方 UIA 自动化组件，无需手动弹窗授权；连接微信时会自动启用读屏接口。"
+          : "当前开发环境缺少 uiautomation / pywin32 组件，打包版已自动内置。",
+        required: true,
+        status: uiaOk ? "granted" : "missing",
+        actionLabel: "打开 Windows 辅助功能设置",
+        settingsTarget: "windows_accessibility",
+        hint: "请让 ServiceAgent 与桌面微信保持相同权限级别（建议均以普通用户直接运行，勿单独以管理员身份运行微信）。",
+      },
+      {
+        key: "wechat_installed",
+        title: "本机官方桌面版微信",
+        description: wechatExe
+          ? `已检测到微信客户端（${path.basename(wechatExe)}），登录后即可在渠道页一键连接。`
+          : "未在默认安装目录检测到微信；如果安装在自定义目录，直接打开并登录微信即可正常连接。",
+        required: false,
+        status: wechatExe ? "granted" : "attention",
+        actionLabel: "查看已安装应用",
+        settingsTarget: "windows_apps",
+      },
+    ];
+    return {
+      platform: "win32",
+      ready: uiaOk,
+      needsRestart: false,
+      appPath: app.isPackaged ? process.execPath : null,
+      canDragApp: false,
+      supportsFloatingHelper: false,
+      helperOpen: false,
+      items,
+      summary: uiaOk
+        ? "Windows 无需手动拖拽授权，确认微信与 ServiceAgent 同权限运行即可直接连接。"
+        : "检测到 Windows UIA 自动化组件尚未就绪，请检查桌面运行环境。",
+    };
+  }
+
+  // Linux（AT-SPI2 无障碍 + xdotool / xclip）
+  const hasX11 = Boolean(process.env.DISPLAY);
+  const hasWayland = Boolean(process.env.WAYLAND_DISPLAY);
+  const installCmd = detectLinuxInstallCommand();
+  const pyatspiOk = probePythonImport("import pyatspi", forceRefresh);
+  const hasXdotool = Boolean(findExecutableInPath("xdotool"));
+  const hasXclip = Boolean(findExecutableInPath("xclip"));
+  const missingTools = [
+    ...(!hasXdotool ? ["xdotool"] : []),
+    ...(!hasXclip ? ["xclip"] : []),
+  ];
+  const items: DesktopPermissionItem[] = [
+    {
+      key: "display_session",
+      title: "桌面图形会话（X11 / XWayland）",
+      description: hasX11
+        ? hasWayland
+          ? "已检测到 XWayland 图形会话（DISPLAY 可用）。"
+          : "已检测到标准 X11 桌面会话，支持窗口焦点与自动化操作。"
+        : hasWayland
+          ? "当前为纯 Wayland 会话，窗口切换工具需要 X11 / XWayland 环境。"
+          : "未检测到图形会话（DISPLAY），请在桌面环境下运行 ServiceAgent。",
+      required: true,
+      status: hasX11 ? "granted" : hasWayland ? "attention" : "missing",
+      hint: hasWayland ? "如遇窗口无法自动切回，请在系统登录界面切换为 X11 会话。" : undefined,
+    },
+    {
+      key: "atspi_accessibility",
+      title: "AT-SPI2 无障碍服务（python3-pyatspi）",
+      description: pyatspiOk
+        ? "已检测到 pyatspi 无障碍接口，可安全读取微信界面结构。"
+        : "缺少 python3-pyatspi，无法读取桌面版微信聊天列表与会话标题。",
+      required: true,
+      status: pyatspiOk ? "granted" : "missing",
+      actionLabel: "打开系统无障碍设置",
+      settingsTarget: "linux_accessibility",
+      command: pyatspiOk ? undefined : installCmd,
+      hint: "建议同时在系统设置中开启「屏幕阅读器 / 无障碍支持」。",
+    },
+    {
+      key: "x11_tools",
+      title: "窗口与剪贴板工具（xdotool / xclip）",
+      description: missingTools.length === 0
+        ? "已安装 xdotool 与 xclip，支持安全切换窗口与粘贴回复。"
+        : `缺少 ${missingTools.join("、")}，用于激活微信窗口与读写剪贴板。`,
+      required: true,
+      status: missingTools.length === 0 ? "granted" : "missing",
+      command: missingTools.length === 0 ? undefined : installCmd,
+    },
+  ];
+  const ready = hasX11 && pyatspiOk && missingTools.length === 0;
+  return {
+    platform: process.platform,
+    ready,
+    needsRestart: false,
+    appPath: app.isPackaged ? process.execPath : null,
+    canDragApp: false,
+    supportsFloatingHelper: false,
+    helperOpen: false,
+    items,
+    summary: ready
+      ? "Linux 无障碍与桌面工具均已就绪，可直接一键连接本机微信。"
+      : "请先安装缺少的无障碍依赖与窗口工具，安装后点击「重新检测」即可立即生效。",
+  };
+}
+
+function permissionGuideSignature(guide: DesktopPermissionGuide): string {
+  return JSON.stringify([
+    guide.ready,
+    guide.needsRestart,
+    guide.helperOpen,
+    guide.items.map((i) => `${i.key}:${i.status}`),
+  ]);
+}
+
+function broadcastPermissionGuide(forceRefresh = false): DesktopPermissionGuide {
+  const guide = inspectPermissionGuide(forceRefresh);
+  const sig = permissionGuideSignature(guide);
+  const changed = sig !== lastPermissionSignature;
+  lastPermissionSignature = sig;
+  if (win && !win.isDestroyed()) {
+    win.webContents.send("pca:permission-guide", guide);
+  }
+  if (permHelperWin && !permHelperWin.isDestroyed()) {
+    permHelperWin.webContents.send("pca:permission-guide", guide);
+  }
+  if (changed) {
+    broadcastWeChatBridgeState();
+  }
+  return guide;
+}
+
+async function openPermissionSettings(target: DesktopPermissionTarget): Promise<{ opened: boolean; message?: string }> {
+  if (process.platform === "darwin") {
+    const url =
+      target === "screen_recording"
+        ? "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        : "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    if (target === "accessibility") {
+      try {
+        systemPreferences.isTrustedAccessibilityClient(false);
+      } catch {
+        /* ignore */
+      }
+    }
+    await shell.openExternal(url);
+    return { opened: true };
+  }
+  if (process.platform === "win32") {
+    const url = target === "windows_apps" ? "ms-settings:appsfeatures" : "ms-settings:easeofaccess";
+    await shell.openExternal(url);
+    return { opened: true };
+  }
+  if (process.platform === "linux") {
+    const candidates: Array<[string, string[]]> = [
+      ["gnome-control-center", ["universal-access"]],
+      ["systemsettings", ["kcm_access"]],
+      ["systemsettings5", ["kcm_access"]],
+      ["xfce4-accessibility-settings", []],
+      ["cinnamon-settings", ["universal-access"]],
+    ];
+    for (const [bin, args] of candidates) {
+      const resolved = findExecutableInPath(bin);
+      if (!resolved) continue;
+      try {
+        const child = spawn(resolved, args, {
+          detached: true,
+          stdio: "ignore",
+          env: { ...process.env, PATH: extendedPath() },
+        });
+        child.unref();
+        return { opened: true };
+      } catch {
+        /* try next */
+      }
+    }
+    return { opened: false, message: "未检测到系统无障碍设置面板，请在终端执行上方安装命令。" };
+  }
+  return { opened: false, message: "当前系统不支持直接跳转设置面板" };
+}
+
+function closePermissionHelperWindow() {
+  if (permHelperWin && !permHelperWin.isDestroyed()) {
+    permHelperWin.close();
+  }
+  permHelperWin = null;
+}
+
+async function openPermissionHelperWindow(requestedTarget?: DesktopPermissionTarget): Promise<DesktopPermissionGuide> {
+  const guide = inspectPermissionGuide(true);
+  const firstMissing = guide.items.find((i) => i.required && i.status !== "granted");
+  const effectiveTarget: DesktopPermissionTarget =
+    requestedTarget ??
+    firstMissing?.settingsTarget ??
+    (process.platform === "darwin"
+      ? "accessibility"
+      : process.platform === "win32"
+        ? "windows_accessibility"
+        : "linux_accessibility");
+
+  if (process.platform !== "darwin") {
+    await openPermissionSettings(effectiveTarget).catch(() => {});
+    return broadcastPermissionGuide(true);
+  }
+
+  // macOS：先直达对应系统设置页面，同时在屏幕右侧弹出置顶拖拽浮框，用户只需把图标拖进左侧列表。
+  await openPermissionSettings(effectiveTarget).catch(() => {});
+
+  const width = 356;
+  const height = 508;
+  const anchorPoint =
+    win && !win.isDestroyed()
+      ? { x: win.getBounds().x + Math.round(win.getBounds().width / 2), y: win.getBounds().y + 100 }
+      : screen.getCursorScreenPoint();
+  const workArea = screen.getDisplayNearestPoint(anchorPoint).workArea;
+  const x = Math.max(workArea.x + 16, workArea.x + workArea.width - width - 32);
+  const y = workArea.y + Math.max(40, Math.round((workArea.height - height) / 2));
+
+  if (!permHelperWin || permHelperWin.isDestroyed()) {
+    const helperHtml = path.join(__dirname, "..", "permission-helper.html");
+    permHelperWin = new BrowserWindow({
+      width,
+      height,
+      x,
+      y,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      alwaysOnTop: true,
+      skipTaskbar: false,
+      show: false,
+      title: `${APP_NAME} 权限引导`,
+      titleBarStyle: "hiddenInset",
+      backgroundColor: nativeTheme.shouldUseDarkColors ? "#111113" : "#fafafa",
+      webPreferences: {
+        preload: path.join(__dirname, "permission-preload.js"),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
+        spellcheck: false,
+      },
+    });
+    permHelperWin.setAlwaysOnTop(true, "floating");
+    permHelperWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    permHelperWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    permHelperWin.webContents.on("will-navigate", (e) => e.preventDefault());
+    permHelperWin.on("closed", () => {
+      permHelperWin = null;
+      broadcastPermissionGuide(false);
+    });
+    await permHelperWin.loadFile(helperHtml, { query: { target: effectiveTarget } });
+  } else {
+    permHelperWin.setPosition(x, y);
+    permHelperWin.webContents.send("pca:permission-target", effectiveTarget);
+  }
+
+  // 稍作等待让「系统设置」完成前台弹出，再以不抢系统设置焦点的方式浮现在右侧
+  setTimeout(() => {
+    if (!permHelperWin || permHelperWin.isDestroyed()) return;
+    permHelperWin.setAlwaysOnTop(true, "floating");
+    permHelperWin.showInactive();
+    broadcastPermissionGuide(true);
+  }, 320);
+
+  return broadcastPermissionGuide(true);
+}
+
+function handleStartDragApp(sender: Electron.WebContents): boolean {
+  const appPath = resolveMacAppBundlePath();
+  if (!appPath) return false;
+  try {
+    sender.startDrag({
+      file: appPath,
+      icon: getAppDragIcon(),
+    });
+    return true;
+  } catch (err) {
+    console.error("拖拽 ServiceAgent.app 失败", err);
+    return false;
+  }
+}
+
+function revealAppInFinder(): { ok: boolean } {
+  const target = resolveMacAppBundlePath() || (app.isPackaged ? process.execPath : null);
+  if (!target || !existsSync(target)) return { ok: false };
+  shell.showItemInFolder(target);
+  return { ok: true };
+}
+
+async function relaunchGracefully(): Promise<void> {
+  app.relaunch();
+  await quitGracefully();
+}
+
 function getAutoLaunchEnabled(): boolean {
   try {
     return Boolean(app.getLoginItemSettings().openAtLogin);
@@ -360,10 +833,13 @@ function currentWeChatBridgeState(): DesktopWeChatBridgeState {
       error: item.error,
     });
   }
+  const permissionGuide = inspectPermissionGuide(false);
   return {
     supported: runtime !== null,
     platform: process.platform,
     accessibilityGranted: checkAccessibilityPermission(false),
+    screenCaptureGranted: checkScreenCapturePermission(),
+    permissionGuide,
     autoLaunch: getAutoLaunchEnabled(),
     bridges: entries,
   };
@@ -646,9 +1122,29 @@ async function restoreSavedWeChatBridges(): Promise<void> {
   const savedList = config.wechatBridges ?? [];
   if (!savedList.length) return;
   const tokens = readBridgeTokens();
+  let hadLegacyHint = false;
   for (const saved of savedList) {
     const token = tokens[saved.accountId];
-    if (!token) continue;
+    if (!token) {
+      if (legacyKeychainAccounts.has(saved.accountId)) {
+        wechatBridges.set(saved.accountId, {
+          saved,
+          proc: null,
+          stopping: true,
+          restartTimer: null,
+          backoffMs: 2000,
+          connected: false,
+          wechatStatus: "stopped",
+          wechatAccount: "",
+          wechatVersion: "",
+          platform: process.platform,
+          guiBackend: "",
+          error: "已移除钥匙串弹窗依赖，请重新点击一次「一键连接」以刷新本机凭证。",
+        });
+        hadLegacyHint = true;
+      }
+      continue;
+    }
     const prev = wechatBridges.get(saved.accountId);
     if (prev) {
       prev.stopping = true;
@@ -671,6 +1167,7 @@ async function restoreSavedWeChatBridges(): Promise<void> {
     wechatBridges.set(saved.accountId, entry);
     spawnBridgeWorker(entry, token);
   }
+  if (hadLegacyHint) broadcastWeChatBridgeState();
 }
 
 // ---------------------------------------------------------------- 内置 Python 宿主托管
@@ -997,6 +1494,7 @@ async function quitGracefully(): Promise<void> {
   if (quitInFlight) return quitInFlight;
   quitting = true;
   clearQuitGuard();
+  closePermissionHelperWindow();
   if (closePromptFallbackTimer) {
     clearTimeout(closePromptFallbackTimer);
     closePromptFallbackTimer = null;
@@ -1222,6 +1720,9 @@ async function createWindow() {
     },
   });
   win.once("ready-to-show", () => win?.show());
+  win.on("focus", () => {
+    broadcastPermissionGuide(false);
+  });
   win.on("close", handleWindowClose);
   win.on("session-end", () => {
     void quitGracefully();
@@ -1295,6 +1796,17 @@ function refreshTrayMenu() {
       ...bridgeItems,
       { type: "separator" },
       { label: "显示窗口", click: showWindow },
+      {
+        label: process.platform === "darwin" ? "系统权限与拖拽授权…" : "系统权限与环境检查…",
+        click: () => {
+          if (process.platform === "darwin") {
+            void openPermissionHelperWindow();
+          } else {
+            showWindow();
+            win?.webContents.send("pca:open-permission-onboarding");
+          }
+        },
+      },
       { type: "separator" },
       { label: "完全退出", click: () => requestQuitWithUnsavedGuard() },
     ]),
@@ -1337,6 +1849,27 @@ function notify({ title, body, contactId, device }: { title: string; body: strin
 const trusted = (e: IpcMainEvent | IpcMainInvokeEvent) =>
   e.sender === win?.webContents && e.senderFrame === e.sender.mainFrame && isApp(e.senderFrame.url);
 
+const isPermHelper = (e: IpcMainEvent | IpcMainInvokeEvent) =>
+  permHelperWin !== null &&
+  !permHelperWin.isDestroyed() &&
+  e.sender === permHelperWin.webContents &&
+  e.senderFrame === e.sender.mainFrame;
+
+const trustedOrHelper = (e: IpcMainEvent | IpcMainInvokeEvent) => trusted(e) || isPermHelper(e);
+
+const VALID_PERM_TARGETS = new Set<DesktopPermissionTarget>([
+  "accessibility",
+  "screen_recording",
+  "windows_accessibility",
+  "windows_apps",
+  "linux_accessibility",
+]);
+
+function parsePermTarget(raw: unknown): DesktopPermissionTarget | undefined {
+  if (typeof raw !== "string") return undefined;
+  return VALID_PERM_TARGETS.has(raw as DesktopPermissionTarget) ? (raw as DesktopPermissionTarget) : undefined;
+}
+
 function setupIpc() {
   ipcMain.on("pca:notify", (e, p: { title?: unknown; body?: unknown; contactId?: unknown; device?: unknown }) => {
     if (!trusted(e)) return;
@@ -1378,8 +1911,47 @@ function setupIpc() {
   ipcMain.handle("pca:wechat-bridge-permission", (e, prompt: unknown) => {
     if (!trusted(e)) throw new Error("Untrusted caller");
     const granted = checkAccessibilityPermission(Boolean(prompt));
+    broadcastPermissionGuide(true);
     broadcastWeChatBridgeState();
     return { granted, platform: process.platform };
+  });
+  ipcMain.handle("pca:perm-guide", (e, refresh: unknown) => {
+    if (!trustedOrHelper(e)) throw new Error("Untrusted caller");
+    return broadcastPermissionGuide(Boolean(refresh));
+  });
+  ipcMain.handle("pca:perm-app-icon", (e) => {
+    if (!trustedOrHelper(e)) throw new Error("Untrusted caller");
+    return getAppIconDataUrl();
+  });
+  ipcMain.handle("pca:perm-open-settings", async (e, target: unknown) => {
+    if (!trustedOrHelper(e)) throw new Error("Untrusted caller");
+    const parsed = parsePermTarget(target);
+    if (!parsed) throw new Error("Invalid permission target");
+    return openPermissionSettings(parsed);
+  });
+  ipcMain.handle("pca:perm-open-helper", async (e, target: unknown) => {
+    if (!trusted(e)) throw new Error("Untrusted caller");
+    return openPermissionHelperWindow(parsePermTarget(target));
+  });
+  ipcMain.handle("pca:perm-close-helper", (e) => {
+    if (!trustedOrHelper(e)) throw new Error("Untrusted caller");
+    closePermissionHelperWindow();
+  });
+  ipcMain.handle("pca:perm-reveal-app", (e) => {
+    if (!trustedOrHelper(e)) throw new Error("Untrusted caller");
+    return revealAppInFinder();
+  });
+  ipcMain.on("pca:perm-drag-app", (e) => {
+    if (!trustedOrHelper(e)) return;
+    handleStartDragApp(e.sender);
+  });
+  ipcMain.handle("pca:perm-relaunch", async (e) => {
+    if (!trustedOrHelper(e)) throw new Error("Untrusted caller");
+    await relaunchGracefully();
+  });
+  ipcMain.handle("pca:perm-focus-main", (e) => {
+    if (!trustedOrHelper(e)) throw new Error("Untrusted caller");
+    showWindow();
   });
   ipcMain.handle("pca:set-auto-launch", (e, enabled: unknown) => {
     if (!trusted(e)) throw new Error("Untrusted caller");
@@ -1532,6 +2104,7 @@ async function start() {
     }
     callback({ requestHeaders: details.requestHeaders });
   });
+  screenGrantedAtBoot = checkScreenCapturePermission();
   setupIpc();
   setupDownloads();
   setupTray();

@@ -2,6 +2,8 @@
 import type {
   CloseBehavior,
   DesktopHostState,
+  DesktopPermissionGuide,
+  DesktopPermissionTarget,
   DesktopRole,
   DesktopWeChatBridgeStartRequest,
   DesktopWeChatBridgeState,
@@ -38,6 +40,15 @@ export interface PcaDesktop {
   checkWeChatBridgePermission?(prompt?: boolean): Promise<{ granted: boolean; platform: string }>;
   setAutoLaunch?(enabled: boolean): Promise<{ enabled: boolean }>;
   onWeChatBridgeState?(cb: (state: DesktopWeChatBridgeState) => void): () => void;
+  getPermissionGuide?(refresh?: boolean): Promise<DesktopPermissionGuide>;
+  openPermissionSettings?(target: DesktopPermissionTarget): Promise<{ opened: boolean; message?: string }>;
+  openPermissionHelper?(target?: DesktopPermissionTarget): Promise<DesktopPermissionGuide>;
+  closePermissionHelper?(): Promise<void>;
+  revealAppInFinder?(): Promise<{ ok: boolean }>;
+  startDragApp?(): void;
+  relaunchApp?(): Promise<void>;
+  onPermissionGuide?(cb: (guide: DesktopPermissionGuide) => void): () => void;
+  onOpenPermissionOnboarding?(cb: () => void): () => void;
 }
 
 declare global {
@@ -81,6 +92,15 @@ export function withDesktop(base: Platform): Platform {
     checkDesktopWeChatPermission: d.checkWeChatBridgePermission ? (prompt) => d.checkWeChatBridgePermission!(prompt) : undefined,
     setDesktopAutoLaunch: d.setAutoLaunch ? (enabled) => d.setAutoLaunch!(enabled) : undefined,
     onDesktopWeChatBridgeState: d.onWeChatBridgeState ? (cb) => d.onWeChatBridgeState!(cb) : undefined,
+    getDesktopPermissionGuide: d.getPermissionGuide ? (refresh) => d.getPermissionGuide!(refresh) : undefined,
+    openDesktopPermissionSettings: d.openPermissionSettings ? (target) => d.openPermissionSettings!(target) : undefined,
+    openDesktopPermissionHelper: d.openPermissionHelper ? (target) => d.openPermissionHelper!(target) : undefined,
+    closeDesktopPermissionHelper: d.closePermissionHelper ? () => d.closePermissionHelper!() : undefined,
+    revealDesktopApp: d.revealAppInFinder ? () => d.revealAppInFinder!() : undefined,
+    startDesktopAppDrag: d.startDragApp ? () => d.startDragApp!() : undefined,
+    relaunchDesktopApp: d.relaunchApp ? () => d.relaunchApp!() : undefined,
+    onDesktopPermissionGuide: d.onPermissionGuide ? (cb) => d.onPermissionGuide!(cb) : undefined,
+    onOpenDesktopPermissionOnboarding: d.onOpenPermissionOnboarding ? (cb) => d.onOpenPermissionOnboarding!(cb) : undefined,
     // 加载的是安装包内的静态网页，没有可比较的服务器构建
     buildId: undefined,
     fetchBuildInfo: undefined,

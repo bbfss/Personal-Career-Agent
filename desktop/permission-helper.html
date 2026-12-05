@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ServiceAgent 权限引导</title>
+    <style>
+      :root {
+        --bg: #fafafa;
+        --panel: #ffffff;
+        --sunken: #f4f4f5;
+        --line: #e4e4e7;
+        --line-strong: #d4d4d8;
+        --fg: #18181b;
+        --muted: #52525b;
+        --faint: #71717a;
+        --primary: #1b4ed8;
+        --primary-hover: #1d4ed8;
+        --primary-soft: rgba(27, 78, 216, 0.08);
+        --ok: #047857;
+        --ok-soft: #ecfdf5;
+        --ok-line: rgba(4, 120, 87, 0.25);
+        --warn: #b45309;
+        --warn-soft: #fffbeb;
+        --warn-line: rgba(180, 83, 9, 0.28);
+        --shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+        color-scheme: light;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111113;
+          --panel: #18181b;
+          --sunken: #202024;
+          --line: #2a2a30;
+          --line-strong: #3f3f46;
+          --fg: #f4f4f5;
+          --muted: #a1a1aa;
+          --faint: #8b8b95;
+          --primary: #3b82f6;
+          --primary-hover: #60a5fa;
+          --primary-soft: rgba(59, 130, 246, 0.14);
+          --ok: #34d399;
+          --ok-soft: rgba(16, 185, 129, 0.12);
+          --ok-line: rgba(52, 211, 153, 0.3);
+          --warn: #fbbf24;
+          --warn-soft: rgba(245, 158, 11, 0.12);
+          --warn-line: rgba(251, 191, 36, 0.32);
+          --shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+          color-scheme: dark;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        user-select: none;
+      }
+      .shell {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+      }
+      .titlebar {
+        height: 36px;
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0 14px;
+        border-bottom: 1px solid var(--line);
+        -webkit-app-region: drag;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted);
+        letter-spacing: 0.01em;
+      }
+      .body {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        padding: 14px 16px 16px;
+        overflow-y: auto;
+      }
+      .head h1 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 650;
+        line-height: 1.3;
+        letter-spacing: -0.01em;
+      }
+      .head p {
+        margin: 4px 0 0;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+      .steps {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .step {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 11px;
+        border-radius: 10px;
+        border: 1px solid var(--line);
+        background: var(--panel);
+        transition: border-color 140ms ease, background-color 140ms ease;
+      }
+      .step.active {
+        border-color: var(--primary);
+        background: var(--primary-soft);
+      }
+      .step.done {
+        border-color: var(--ok-line);
+        background: var(--ok-soft);
+      }
+      .badge-dot {
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+        font-weight: 700;
+        background: var(--sunken);
+        color: var(--muted);
+      }
+      .step.done .badge-dot {
+        background: var(--ok);
+        color: #ffffff;
+      }
+      .step.active .badge-dot {
+        background: var(--primary);
+        color: #ffffff;
+      }
+      .step-info {
+        min-width: 0;
+        flex: 1;
+      }
+      .step-title {
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.3;
+      }
+      .step-status {
+        margin-top: 2px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .step.done .step-status {
+        color: var(--ok);
+      }
+      .step-btn {
+        flex: none;
+        padding: 5px 10px;
+        border-radius: 7px;
+        border: 1px solid var(--line-strong);
+        background: var(--panel);
+        color: var(--fg);
+        font-size: 11.5px;
+        font-weight: 550;
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+        transition: background-color 120ms ease, border-color 120ms ease;
+      }
+      .step-btn:hover {
+        background: var(--sunken);
+      }
+      .drag-zone {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        gap: 10px;
+        padding: 18px 14px;
+        border-radius: 14px;
+        border: 2px dashed var(--primary);
+        background: var(--panel);
+        box-shadow: var(--shadow);
+        cursor: grab;
+        -webkit-app-region: no-drag;
+        transition: transform 140ms ease, background-color 140ms ease, border-color 140ms ease;
+      }
+      .drag-zone:hover {
+        background: var(--primary-soft);
+        transform: translateY(-1px);
+      }
+      .drag-zone:active,
+      .drag-zone.dragging {
+        cursor: grabbing;
+        transform: scale(0.985);
+      }
+      .drag-zone.disabled {
+        cursor: default;
+        border-color: var(--line-strong);
+        background: var(--sunken);
+        box-shadow: none;
+      }
+      .drag-zone.disabled:hover {
+        transform: none;
+        background: var(--sunken);
+      }
+      .drag-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 14px 9px 10px;
+        border-radius: 12px;
+        border: 1px solid var(--line);
+        background: var(--bg);
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+      }
+      .drag-icon {
+        width: 42px;
+        height: 42px;
+        border-radius: 10px;
+        object-fit: cover;
+        flex: none;
+        pointer-events: none;
+      }
+      .drag-icon-fallback {
+        width: 42px;
+        height: 42px;
+        border-radius: 10px;
+        background: var(--primary);
+        color: #fff;
+        font-size: 18px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+      }
+      .drag-app-meta {
+        text-align: left;
+      }
+      .drag-app-name {
+        font-size: 13.5px;
+        font-weight: 650;
+        line-height: 1.25;
+      }
+      .drag-app-sub {
+        margin-top: 2px;
+        font-size: 11px;
+        color: var(--faint);
+      }
+      .drag-arrow-row {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--primary);
+      }
+      .drag-hint {
+        font-size: 11px;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+      .done-card {
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        gap: 8px;
+        padding: 20px 14px;
+        border-radius: 14px;
+        border: 1px solid var(--ok-line);
+        background: var(--ok-soft);
+      }
+      .done-card.visible {
+        display: flex;
+      }
+      .done-check {
+        width: 38px;
+        height: 38px;
+        border-radius: 999px;
+        background: var(--ok);
+        color: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 20px;
+        font-weight: 700;
+      }
+      .done-title {
+        font-size: 14px;
+        font-weight: 650;
+        color: var(--fg);
+      }
+      .done-desc {
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+      .tip-box {
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--warn-line);
+        background: var(--warn-soft);
+        font-size: 11px;
+        line-height: 1.45;
+        color: var(--warn);
+      }
+      .actions {
+        margin-top: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding-top: 4px;
+      }
+      .btn-primary {
+        width: 100%;
+        height: 36px;
+        border: none;
+        border-radius: 9px;
+        background: var(--primary);
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+      }
+      .btn-primary:hover {
+        background: var(--primary-hover);
+      }
+      .btn-row {
+        display: flex;
+        gap: 8px;
+      }
+      .btn-secondary {
+        flex: 1;
+        height: 31px;
+        border-radius: 8px;
+        border: 1px solid var(--line-strong);
+        background: var(--panel);
+        color: var(--fg);
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+      }
+      .btn-secondary:hover {
+        background: var(--sunken);
+      }
+      .btn-secondary:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .live-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        color: var(--faint);
+      }
+      .pulse {
+        display: inline-block;
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--ok);
+        margin-right: 5px;
+        vertical-align: middle;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <div class="titlebar">ServiceAgent · 系统授权助手</div>
+      <div class="body">
+        <div class="head">
+          <h1 id="headline">拖入「系统设置」即可完成授权</h1>
+          <p id="subline">此窗口会保持置顶在右侧，按住下方图标拖进左侧列表松手即可，状态会自动刷新。</p>
+        </div>
+
+        <div class="steps" id="steps"></div>
+
+        <div id="dragZone" class="drag-zone" draggable="true" role="button" tabindex="0" aria-label="拖拽 ServiceAgent.app 到系统设置列表">
+          <div class="drag-pill">
+            <img id="appIcon" class="drag-icon" alt="" style="display: none" />
+            <div id="appIconFallback" class="drag-icon-fallback">S</div>
+            <div class="drag-app-meta">
+              <div class="drag-app-name">ServiceAgent.app</div>
+              <div class="drag-app-sub" id="appPathHint">应用程序</div>
+            </div>
+          </div>
+          <div class="drag-arrow-row" id="dragPrompt">← 按住这里，直接拖到左侧授权列表</div>
+          <div class="drag-hint" id="dragSubHint">拖进去松手并确认开启开关即可；无需再在访达里翻找目录</div>
+        </div>
+
+        <div id="doneCard" class="done-card">
+          <div class="done-check">✓</div>
+          <div class="done-title" id="doneTitle">系统权限已全部就绪</div>
+          <div class="done-desc" id="doneDesc">ServiceAgent 已获得所需权限，可以安全收发本机微信消息。</div>
+        </div>
+
+        <div id="staleTip" class="tip-box">
+          升级用户提示：若左侧列表里已有旧的 <strong>ServiceAgent</strong>，请先选中它点左下角「<strong>-</strong>」移除，再把上方图标拖进去。
+        </div>
+
+        <div class="actions">
+          <button id="primaryAction" type="button" class="btn-primary" style="display: none"></button>
+          <div class="btn-row">
+            <button id="revealBtn" type="button" class="btn-secondary">在访达中显示</button>
+            <button id="refreshBtn" type="button" class="btn-secondary">立即检测</button>
+          </div>
+          <div class="live-bar">
+            <span><span class="pulse"></span>每秒自动检测授权状态</span>
+            <span id="statusCounter"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      (function () {
+        const api = window.pcaPermHelper;
+        if (!api) return;
+
+        const stepsEl = document.getElementById("steps");
+        const dragZone = document.getElementById("dragZone");
+        const doneCard = document.getElementById("doneCard");
+        const staleTip = document.getElementById("staleTip");
+        const primaryAction = document.getElementById("primaryAction");
+        const revealBtn = document.getElementById("revealBtn");
+        const refreshBtn = document.getElementById("refreshBtn");
+        const appIcon = document.getElementById("appIcon");
+        const appIconFallback = document.getElementById("appIconFallback");
+        const appPathHint = document.getElementById("appPathHint");
+        const dragPrompt = document.getElementById("dragPrompt");
+        const dragSubHint = document.getElementById("dragSubHint");
+        const doneTitle = document.getElementById("doneTitle");
+        const doneDesc = document.getElementById("doneDesc");
+        const statusCounter = document.getElementById("statusCounter");
+
+        let currentGuide = null;
+        let activeTarget = new URLSearchParams(window.location.search).get("target") || null;
+
+        api.getAppIconDataUrl().then((url) => {
+          if (url) {
+            appIcon.src = url;
+            appIcon.style.display = "block";
+            appIconFallback.style.display = "none";
+          }
+        }).catch(() => {});
+
+        function shortStepName(item) {
+          if (item.key === "accessibility") return "辅助功能";
+          if (item.key === "screen_recording") return "录屏与系统录音";
+          return item.title;
+        }
+
+        function render(guide) {
+          if (!guide) return;
+          currentGuide = guide;
+          const items = Array.isArray(guide.items) ? guide.items : [];
+          const grantedCount = items.filter((i) => i.status === "granted").length;
+          statusCounter.textContent = grantedCount + " / " + items.length + " 已完成";
+
+          const firstMissing = items.find((i) => i.required && i.status !== "granted");
+          if (!activeTarget || (firstMissing && items.find((i) => i.settingsTarget === activeTarget)?.status === "granted")) {
+            activeTarget = firstMissing ? firstMissing.settingsTarget : null;
+          }
+
+          stepsEl.innerHTML = "";
+          items.forEach((item, idx) => {
+            const done = item.status === "granted";
+            const isActive = !done && item.settingsTarget && item.settingsTarget === activeTarget;
+            const row = document.createElement("div");
+            row.className = "step" + (done ? " done" : isActive ? " active" : "");
+
+            const dot = document.createElement("div");
+            dot.className = "badge-dot";
+            dot.textContent = done ? "✓" : String(idx + 1);
+
+            const info = document.createElement("div");
+            info.className = "step-info";
+
+            const title = document.createElement("div");
+            title.className = "step-title";
+            title.textContent = shortStepName(item);
+
+            const st = document.createElement("div");
+            st.className = "step-status";
+            if (done) {
+              st.textContent = item.key === "screen_recording" && guide.needsRestart ? "已授权 · 需重启生效" : "已授权";
+            } else {
+              st.textContent = "等待拖入授权";
+            }
+
+            info.appendChild(title);
+            info.appendChild(st);
+            row.appendChild(dot);
+            row.appendChild(info);
+
+            if (item.settingsTarget) {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "step-btn";
+              btn.textContent = done ? "查看" : "打开设置";
+              btn.addEventListener("click", () => {
+                activeTarget = item.settingsTarget;
+                void api.openSettings(item.settingsTarget);
+                render(currentGuide);
+              });
+              row.appendChild(btn);
+            }
+            stepsEl.appendChild(row);
+          });
+
+          if (guide.appPath) {
+            appPathHint.textContent = guide.appPath;
+            revealBtn.disabled = false;
+          } else {
+            appPathHint.textContent = "开发预览模式";
+            revealBtn.disabled = true;
+          }
+
+          if (guide.ready) {
+            dragZone.style.display = "none";
+            staleTip.style.display = "none";
+            doneCard.classList.add("visible");
+            primaryAction.style.display = "block";
+            if (guide.needsRestart) {
+              doneTitle.textContent = "权限已授予，重启后立即生效";
+              doneDesc.textContent = "macOS 要求重启一次应用，才能让新开启的「录屏与系统录音」权限生效。";
+              primaryAction.textContent = "立即重启 ServiceAgent 使权限生效";
+              primaryAction.onclick = () => void api.relaunchApp();
+            } else {
+              doneTitle.textContent = "两项系统权限已全部就绪";
+              doneDesc.textContent = "现在可以回到主窗口一键连接本机微信并正常收发消息。";
+              primaryAction.textContent = "完成并返回 ServiceAgent";
+              primaryAction.onclick = () => {
+                void api.focusMainWindow();
+                void api.closeHelper();
+              };
+            }
+          } else {
+            doneCard.classList.remove("visible");
+            dragZone.style.display = "flex";
+            staleTip.style.display = "block";
+            if (guide.canDragApp) {
+              dragZone.classList.remove("disabled");
+              dragZone.setAttribute("draggable", "true");
+              const targetItem = items.find((i) => i.settingsTarget === activeTarget) || firstMissing;
+              dragPrompt.textContent = targetItem
+                ? "← 按住这里，拖进左侧「" + shortStepName(targetItem) + "」"
+                : "← 按住这里，直接拖到左侧授权列表";
+              dragSubHint.textContent = "拖进去松手并确认开启开关即可；无需再在访达里翻找目录";
+            } else {
+              dragZone.classList.add("disabled");
+              dragZone.setAttribute("draggable", "false");
+              dragPrompt.textContent = "当前为开发运行模式，暂不支持拖出 .app";
+              dragSubHint.textContent = "安装正式 DMG 后可直接按住此处拖拽到系统设置列表";
+            }
+
+            if (firstMissing && firstMissing.settingsTarget) {
+              primaryAction.style.display = "block";
+              primaryAction.textContent = "跳转到「" + shortStepName(firstMissing) + "」设置";
+              primaryAction.onclick = () => {
+                activeTarget = firstMissing.settingsTarget;
+                void api.openSettings(firstMissing.settingsTarget);
+                render(currentGuide);
+              };
+            } else {
+              primaryAction.style.display = "none";
+            }
+          }
+        }
+
+        dragZone.addEventListener("dragstart", (e) => {
+          e.preventDefault();
+          if (!currentGuide || !currentGuide.canDragApp) return;
+          dragZone.classList.add("dragging");
+          api.startDragApp();
+          setTimeout(() => dragZone.classList.remove("dragging"), 450);
+        });
+
+        revealBtn.addEventListener("click", () => {
+          void api.revealApp();
+        });
+
+        refreshBtn.addEventListener("click", () => {
+          void api.getGuide(true).then(render).catch(() => {});
+        });
+
+        api.onGuideUpdate(render);
+        if (typeof api.onTargetChange === "function") {
+          api.onTargetChange((nextTarget) => {
+            if (nextTarget) activeTarget = nextTarget;
+            if (currentGuide) render(currentGuide);
+          });
+        }
+        void api.getGuide(true).then(render).catch(() => {});
+
+        const timer = setInterval(() => {
+          void api.getGuide(false).then(render).catch(() => {});
+        }, 1200);
+        window.addEventListener("focus", () => {
+          void api.getGuide(true).then(render).catch(() => {});
+        });
+        window.addEventListener("beforeunload", () => clearInterval(timer));
+      })();
+    </script>
+  </body>
+</html>

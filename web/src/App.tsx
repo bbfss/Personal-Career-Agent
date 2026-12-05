@@ -12,6 +12,7 @@ import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, Leave
 import Inbox, { NewContactModal } from "./pages/Inbox";
 import ApprovalBanner from "./components/ApprovalBanner";
 import { useEnrollState } from "./components/EnrollWait";
+import { PermissionOnboardingModal } from "./components/PermissionOnboarding";
 // 静态引入：旧页面的懒加载资源失效后，更新入口仍然可用
 import { RefreshButton, UpdateButton, UpdateMenuItem, UpdateMoreDot, UpdatesDialog } from "./components/Updates";
 import { prepareMedia } from "./core/tunnel/transport";
@@ -904,6 +905,7 @@ export default function App() {
       <UpdatesDialog open={updates} onClose={() => setUpdates(false)} />
       <LeaveDialog />
       <CloseConfirmModal />
+      <PermissionOnboardingModal />
     </div>
   );
 }

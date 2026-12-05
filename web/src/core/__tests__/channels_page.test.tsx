@@ -1070,4 +1070,115 @@ describe("wechat home_bridge", () => {
       setPlatform(origPlatform);
     }
   });
+
+  it("surfaces macOS floating drag-to-grant permission banner on connected WeChat bridge when accessibility is missing", async () => {
+    const origPlatform = platform();
+    const openDesktopPermissionHelper = vi.fn(async () => ({
+      platform: "darwin",
+      ready: false,
+      needsRestart: false,
+      appPath: "/Applications/ServiceAgent.app",
+      canDragApp: true,
+      supportsFloatingHelper: true,
+      helperOpen: true,
+      summary: "只需把右侧置顶浮框里的 ServiceAgent 图标拖进系统设置列表，即可一步完成授权。",
+      items: [
+        {
+          key: "accessibility" as const,
+          title: "辅助功能（控制键盘与点击）",
+          description: "用于安全切换目标微信会话并发送回复。",
+          required: true,
+          status: "missing" as const,
+          actionLabel: "前往辅助功能设置",
+          settingsTarget: "accessibility" as const,
+        },
+        {
+          key: "screen_recording" as const,
+          title: "录屏与系统录音（防发错联系人校验）",
+          description: "仅用于本地 OCR 核验当前微信会话标题。",
+          required: true,
+          status: "granted" as const,
+          actionLabel: "查看录屏设置",
+          settingsTarget: "screen_recording" as const,
+        },
+      ],
+    }));
+    const initialGuide = {
+      platform: "darwin",
+      ready: false,
+      needsRestart: false,
+      appPath: "/Applications/ServiceAgent.app",
+      canDragApp: true,
+      supportsFloatingHelper: true,
+      helperOpen: false,
+      summary: "只需把右侧置顶浮框里的 ServiceAgent 图标拖进系统设置列表，即可一步完成授权。",
+      items: [
+        {
+          key: "accessibility" as const,
+          title: "辅助功能（控制键盘与点击）",
+          description: "用于安全切换目标微信会话并发送回复。",
+          required: true,
+          status: "missing" as const,
+          actionLabel: "前往辅助功能设置",
+          settingsTarget: "accessibility" as const,
+        },
+        {
+          key: "screen_recording" as const,
+          title: "录屏与系统录音（防发错联系人校验）",
+          description: "仅用于本地 OCR 核验当前微信会话标题。",
+          required: true,
+          status: "granted" as const,
+          actionLabel: "查看录屏设置",
+          settingsTarget: "screen_recording" as const,
+        },
+      ],
+    };
+
+    setPlatform({
+      ...origPlatform,
+      isDesktop: true,
+      getDesktopWeChatBridgeState: vi.fn(async () => ({
+        supported: true,
+        platform: "darwin",
+        accessibilityGranted: false,
+        screenCaptureGranted: true,
+        permissionGuide: initialGuide,
+        autoLaunch: true,
+        bridges: [{
+          accountId: "wx-home-1",
+          accountName: "Mac mini 主微信",
+          deviceKey: "peer",
+          deviceName: "VPS",
+          targetKind: "peer" as const,
+          running: true,
+          connected: true,
+          wechatStatus: "logged_in" as const,
+          wechatAccount: "桌面主号",
+          wechatVersion: "4.1.13",
+          platform: "darwin",
+          guiBackend: "macos-qt4",
+          error: null,
+        }],
+      })),
+      startDesktopWeChatBridge: vi.fn(),
+      stopDesktopWeChatBridge: vi.fn(),
+      getDesktopPermissionGuide: vi.fn(async () => initialGuide),
+      openDesktopPermissionHelper,
+    });
+
+    try {
+      const acc = bridgeAccount({ status: "connected" });
+      accounts = [...accounts, acc];
+      await render(acc.id);
+      expect(main.textContent).toContain("需要开启「ServiceAgent」macOS 系统权限");
+      const helperBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes("去系统设置开启权限（弹出拖拽框）"),
+      )!;
+      expect(helperBtn).toBeTruthy();
+      await click(helperBtn);
+      expect(openDesktopPermissionHelper).toHaveBeenCalledWith("accessibility");
+    } finally {
+      setPlatform(origPlatform);
+    }
+  });
 });

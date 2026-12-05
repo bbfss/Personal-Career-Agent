@@ -5,6 +5,7 @@ import { useChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 import { QRCode } from "../components/EnrollWait";
+import { DesktopPermissionPanel, openPermissionOnboardingModal, useDesktopPermissionGuide } from "../components/PermissionOnboarding";
 
 export type ToolSection = "channels" | "mcp" | "plugins";
 
@@ -2234,9 +2235,14 @@ function ChannelAccountDetail({
   const summary = accessSummary(account);
   const bridgeStatus = account.bridge_status;
   const desktopBridge = useDesktopWeChatBridge();
+  const desktopPerm = useDesktopPermissionGuide();
   const desktopEntry = desktopBridge.state?.bridges.find((b) => b.accountId === account.id);
   const desktopSupported = Boolean(desktopBridge.available && desktopBridge.state?.supported);
   const desktopHostedHere = Boolean(desktopEntry?.running);
+  const detailPermGuide = desktopPerm.guide ?? desktopBridge.state?.permissionGuide ?? null;
+  const showDetailPermWarning = Boolean(
+    desktopSupported && detailPermGuide && (!detailPermGuide.ready || detailPermGuide.needsRestart),
+  );
 
   const runBridgeControl = async (action: "unbind_bridge" | "rotate_token") => {
     if (actionBusy || readOnly || !account.enabled) return;
@@ -2455,6 +2461,25 @@ function ChannelAccountDetail({
                   </div>
                 )}
               </div>
+              {showDetailPermWarning && detailPermGuide && (
+                <div className="mt-3">
+                  <DesktopPermissionPanel
+                    compact
+                    guide={detailPermGuide}
+                    busyAction={desktopPerm.busyAction}
+                    onRefresh={async (force) => {
+                      await desktopPerm.refresh(force);
+                      await desktopBridge.refresh();
+                    }}
+                    onOpenHelper={desktopPerm.openHelper}
+                    onOpenSettings={desktopPerm.openSettings}
+                    onRevealApp={desktopPerm.revealApp}
+                    onStartDragApp={desktopPerm.startDragApp}
+                    onRelaunch={desktopPerm.relaunchApp}
+                    onOpenFullModal={openPermissionOnboardingModal}
+                  />
+                </div>
+              )}
               <dl className="mt-3 grid gap-2 border-t border-line pt-3 text-2xs sm:grid-cols-3">
                 <div>
                   <dt className="text-faint">已绑定电脑</dt>
@@ -2685,11 +2710,16 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
   const [testFeedback, setTestFeedback] = useState("");
   const desktopBridge = useDesktopWeChatBridge();
   const desktopSupported = Boolean(desktopBridge.available && desktopBridge.state?.supported);
+  const desktopPerm = useDesktopPermissionGuide({ poll: isWeChatHomeBridge(account) && desktopSupported });
   const desktopEntry = desktopBridge.state?.bridges.find((b) => b.accountId === account.id);
   const desktopRunningHere = Boolean(desktopEntry?.running);
   const showBrowserDesktopTip = !desktopBridge.available;
+  const modalPermGuide = desktopPerm.guide ?? desktopBridge.state?.permissionGuide ?? null;
+  const showRichPermPanel = Boolean(
+    desktopSupported && modalPermGuide && (!modalPermGuide.ready || modalPermGuide.needsRestart),
+  );
   const needsMacAccessibility = Boolean(
-    desktopSupported && desktopBridge.state?.platform === "darwin" && !desktopBridge.state.accessibilityGranted,
+    !showRichPermPanel && desktopSupported && desktopBridge.state?.platform === "darwin" && !desktopBridge.state.accessibilityGranted,
   );
   useEffect(() => {
     setReplyModeLocal(String(account.config.default_reply_mode || "bot"));
@@ -3142,6 +3172,24 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
             )}
           </div>
 
+          {showRichPermPanel && modalPermGuide && (
+            <DesktopPermissionPanel
+              compact
+              guide={modalPermGuide}
+              busyAction={desktopPerm.busyAction}
+              onRefresh={async (force) => {
+                await desktopPerm.refresh(force);
+                await desktopBridge.refresh();
+              }}
+              onOpenHelper={desktopPerm.openHelper}
+              onOpenSettings={desktopPerm.openSettings}
+              onRevealApp={desktopPerm.revealApp}
+              onStartDragApp={desktopPerm.startDragApp}
+              onRelaunch={desktopPerm.relaunchApp}
+              onOpenFullModal={openPermissionOnboardingModal}
+            />
+          )}
+
           <div className="flex flex-col gap-3 rounded-lg border border-line bg-panel p-3.5">
             <div className="text-[13px] font-medium text-fg">开始使用前确认 3 件事</div>
             <div className="flex flex-col gap-1">
@@ -3229,6 +3277,28 @@ function ChannelLoginModal({ account, conn, close, reload, cancelInstall, cancel
                       <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sunken font-mono text-2xs font-medium text-fg">1</span>
                       <span>在这台电脑上打开并登录官方桌面版微信。</span>
                     </li>
+                    {showRichPermPanel && modalPermGuide && (
+                      <li className="flex items-start gap-2.5">
+                        <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-warn/15 font-mono text-2xs font-medium text-warn">!</span>
+                        <div className="min-w-0 flex-1">
+                          <DesktopPermissionPanel
+                            compact
+                            guide={modalPermGuide}
+                            busyAction={desktopPerm.busyAction}
+                            onRefresh={async (force) => {
+                              await desktopPerm.refresh(force);
+                              await desktopBridge.refresh();
+                            }}
+                            onOpenHelper={desktopPerm.openHelper}
+                            onOpenSettings={desktopPerm.openSettings}
+                            onRevealApp={desktopPerm.revealApp}
+                            onStartDragApp={desktopPerm.startDragApp}
+                            onRelaunch={desktopPerm.relaunchApp}
+                            onOpenFullModal={openPermissionOnboardingModal}
+                          />
+                        </div>
+                      </li>
+                    )}
                     {needsMacAccessibility && (
                       <li className="flex items-start gap-2.5">
                         <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-warn/15 font-mono text-2xs font-medium text-warn">!</span>
