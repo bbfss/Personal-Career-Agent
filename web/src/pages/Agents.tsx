@@ -28,7 +28,7 @@ function AgentList() {
   const agents = useScopedAgents();
   const { scope: range, device: target } = useMergedConvs();
   const scope = useConnections().filter((c) => c.enabled && (range === "all" || c.key === range));
-  const multi = scope.length > 1;
+  const multi = scope.filter((c) => c.status.phase === "online").length > 1;
   const failed = scope.filter((c) => c.agents.error && !c.agents.agents);
   const loading = scope.some((c) => !c.agents.agents && !c.agents.error && (c.status.phase === "online" || c.status.phase === "connecting"));
   const disabled = agents.filter(a => !a.enabled);
@@ -152,7 +152,7 @@ function modelDifferences(a: AgentModel, b: AgentModel) {
 function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?: string; tab: AgentTab; onSavedRoute: (id: string) => void }) {
   const device = useDeviceKey(), conn = useDeviceConn(), client = useClient();
   const capable = supports(conn, "agent_versions_v1"), readOnly = !conn?.canOperate;
-  const multi = useConnections().filter(c => c.enabled).length > 1;
+  const multi = useConnections().filter(c => c.enabled && c.status.phase === "online").length > 1;
   const [versionState, setVersionState] = useState<DraftState | null>(null), [settings, setSettings] = useState<DraftState | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [deleted, setDeleted] = useState(false);
   const [mutationError, setMutationError] = useState("");
