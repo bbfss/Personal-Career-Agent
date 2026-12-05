@@ -1,7 +1,7 @@
 {
   "name": "serviceagent-desktop",
   "productName": "ServiceAgent",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "description": "ServiceAgent 通用客服控制台桌面端（Electron）",
   "author": { "name": "PCA", "email": "noreply@pca.local" },
