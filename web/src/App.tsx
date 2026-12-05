@@ -1,12 +1,12 @@
-import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, Globe, Hand, Handshake, LayoutDashboard, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { BookMarked, BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, TableProperties, UserRound, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
-  editKey, parseAgentRoute, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
+  agentPath, editKey, makeRef, parseAgentRoute, refKey, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
   isControlOnly, isDeviceUpdating, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, platform, RESOURCE_PAGES, retryDevice,
   setDesktopRole, setScope, setTab, startAttention, startUpdates,
   useConn, useConnections, useConvStore, useDesktopHostState, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision,
-  type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
+  type AgentTab, type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
 } from "./core";
 import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Optional, Popover, Spinner, toast, useMedia } from "./ui";
 import Inbox from "./pages/Inbox";
@@ -178,7 +178,7 @@ function NavLink({
   page, id, device, label, icon: Icon, collapsed, active, onClick, inset, count, urgent, avatar, status, badge,
 }: {
   page: Page; id?: string; device?: DeviceKey; label: string; icon?: LucideIcon; collapsed?: boolean;
-  active?: boolean; onClick?: () => void; inset?: boolean; count?: number; urgent?: boolean; avatar?: string; status?: boolean; badge?: ReactNode;
+  active?: boolean; onClick?: (e: MouseEvent<HTMLAnchorElement>) => void; inset?: boolean; count?: number; urgent?: boolean; avatar?: string; status?: boolean; badge?: ReactNode;
 }) {
   return (
     <a href={href(page, id, device)} onClick={onClick} aria-current={active ? "page" : undefined}
@@ -333,9 +333,22 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
   const convs = useConvStore((s) => s.scoped);
   const tab = useConvStore((s) => s.tab);
   const scope = useConvStore((s) => s.scope);
-  const currentAgentId = route.page === "agents" ? parseAgentRoute(route.id).id : undefined;
+  const parsedAgent = route.page === "agents" ? parseAgentRoute(route.id) : null;
+  const currentAgentId = parsedAgent?.id && parsedAgent.id !== "new" ? parsedAgent.id : undefined;
+  const currentAgentTab = parsedAgent?.tab ?? "prompt";
+  const currentAgentKey = currentAgentId ? refKey(makeRef(route.device, currentAgentId)) : null;
+  const [expandedAgent, setExpandedAgent] = useState<string | null>(currentAgentKey);
+  useEffect(() => {
+    setExpandedAgent(currentAgentKey);
+  }, [currentAgentKey]);
   const isCurrentAgent = (a: { id: string; device: DeviceKey }) => route.device === a.device && a.id === currentAgentId;
   const agents = useScopedAgents().filter(a => a.enabled || isCurrentAgent(a));
+  const agentAssets: { tab: AgentTab; label: string; icon: LucideIcon }[] = [
+    { tab: "prompt", label: "接待规则", icon: FileText },
+    { tab: "examples", label: "黄金例子", icon: BookMarked },
+    { tab: "learn", label: "学习与提议", icon: ListChecks },
+    { tab: "setup", label: "渠道与能力", icon: SlidersHorizontal },
+  ];
   const onlineConns = useOnlineConns();
   const multi = onlineConns.length > 1 && scope === "all";
   const jobs = useScopeModule("jobs");
@@ -438,11 +451,40 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
             <a className="sidebar-icon-btn h-5 w-5 shrink-0" href={href("agents", "new")} aria-label="添加 AI 员工" title="添加 AI 员工"><Plus className="h-3.5 w-3.5" /></a>
           </div>
           {groups.agents && <div className="space-y-px">
-            {agents.map((agent) => (
-              <NavLink key={agent.refKey} page="agents" id={agent.id} device={agent.device} label={agent.name} avatar={agent.avatar} status={agent.enabled}
-                count={agent.conversations} active={isCurrentAgent(agent)}
-                badge={multi ? <DeviceBadge name={agent.deviceName} platform={agent.devicePlatform} compact /> : undefined} />
-            ))}
+            {agents.map((agent) => {
+              const current = isCurrentAgent(agent);
+              const expanded = expandedAgent === agent.refKey;
+              return (
+                <div key={agent.refKey}>
+                  <NavLink page="agents" id={agent.id} device={agent.device} label={agent.name} avatar={agent.avatar} status={agent.enabled}
+                    count={agent.conversations} active={current && !expanded}
+                    onClick={(e) => {
+                      if (expanded && current) {
+                        e.preventDefault();
+                        setExpandedAgent(null);
+                        return;
+                      }
+                      setExpandedAgent(agent.refKey);
+                    }}
+                    badge={multi ? <DeviceBadge name={agent.deviceName} platform={agent.devicePlatform} compact /> : undefined} />
+                  {expanded && (
+                    <div className="mb-1 ml-4 mt-0.5 space-y-px border-l border-sidebar-border pl-2" role="group" aria-label={`${agent.name} 专属资产`}>
+                      {agentAssets.map(({ tab: assetTab, label, icon }) => (
+                        <NavLink
+                          key={assetTab}
+                          page="agents"
+                          id={agentPath(agent.id, { version: current ? parsedAgent?.version : undefined, tab: assetTab })}
+                          device={agent.device}
+                          label={label}
+                          icon={icon}
+                          active={current && currentAgentTab === assetTab}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>}
           <div className="nav-group mt-3">资料</div>
         </>}

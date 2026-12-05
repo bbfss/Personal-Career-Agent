@@ -1016,3 +1016,33 @@ def test_create_replay_preserves_rollback(client):
     client.patch(base, json={"active_version": "v0"}).raise_for_status()
     replay = client.post(base + "/versions", json=version).json()
     assert (replay["version"], replay["active_version"], replay["versions"]) == ("v1", "v0", ["v0", "v1"])
+
+
+def test_agent_examples_crud(client):
+    base = "/api/agents/laozhan/examples"
+    initial = client.get(base).json()
+    assert initial["version"] == "v0"
+    before_total = initial["total"]
+    assert before_total == len(initial["items"])
+
+    created = client.post(base, json={
+        "situation": "询问薪资",
+        "customer": "一个月大概多少钱？",
+        "comparison": "你好，我们的薪资非常有竞争力。",
+        "staff": "看你每天跑多少单\n一般熟手六七千很稳",
+    })
+    assert created.status_code == 201
+    item = created.json()["item"]
+    assert item["situation"] == "询问薪资"
+    assert item["is_contrastive"] is True
+    assert item["comparison"] == ["你好，我们的薪资非常有竞争力。"]
+    assert item["staff"] == ["看你每天跑多少单", "一般熟手六七千很稳"]
+
+    listed = client.get(base).json()
+    assert listed["total"] == before_total + 1
+    assert listed["items"][0]["id"] == item["id"]
+
+    deleted = client.delete(f"{base}/{item['id']}")
+    assert deleted.status_code == 200
+    assert deleted.json()["total"] == before_total
+    assert client.get(base).json()["total"] == before_total

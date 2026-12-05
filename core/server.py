@@ -2049,6 +2049,102 @@ def create_app() -> FastAPI:
         publish_version_change(aid)
         return agent_payload(result)
 
+    def _split_example_bubbles(val: Any) -> list[str]:
+        if isinstance(val, list):
+            out: list[str] = []
+            for item in val:
+                out.extend(p.strip() for p in str(item).split("<sep>") if p.strip())
+            return out
+        if isinstance(val, str) and val.strip():
+            return [p.strip() for p in val.split("<sep>") if p.strip()]
+        return []
+
+    def _serialize_example(row: dict[str, Any], idx: int) -> dict[str, Any]:
+        raw_msgs = [
+            m for m in (row.get("messages") or [])
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+        ]
+        ctx_msgs = list(raw_msgs)
+        last_assistant: list[str] = []
+        if ctx_msgs and ctx_msgs[-1].get("role") == "assistant":
+            last_assistant = _split_example_bubbles(ctx_msgs.pop().get("content"))
+        context = [
+            {"role": str(m["role"]), "text": "\n".join(_split_example_bubbles(m.get("content")))}
+            for m in ctx_msgs
+            if _split_example_bubbles(m.get("content"))
+        ]
+        staff = _split_example_bubbles(row.get("staff") or row.get("human_reply")) or last_assistant
+        comparison = _split_example_bubbles(row.get("comparison") or row.get("ai_reply"))
+        return {
+            "id": str(row.get("id") or f"row-{idx}"),
+            "index": idx,
+            "source": str(row.get("source") or ""),
+            "situation": str(row.get("situation") or ""),
+            "action": str(row.get("action") or ""),
+            "time": str(row.get("time") or ""),
+            "comparison_source": str(row.get("comparison_source") or ""),
+            "proposal_id": row.get("proposal_id"),
+            "context": context,
+            "comparison": comparison,
+            "staff": staff,
+            "is_contrastive": bool(comparison),
+        }
+
+    @app.get("/api/agents/{aid}/examples")
+    def list_agent_examples(aid: str, version: str | None = None):
+        agent = get_agent_or_404(aid, full=True, version=version)
+        ver = agent["version"]
+        rows = S.staff.read_examples(aid, ver)
+        items = [_serialize_example(row, idx) for idx, row in enumerate(rows)]
+        items.reverse()
+        return {"version": ver, "total": len(items), "items": items}
+
+    @app.post("/api/agents/{aid}/examples", status_code=201)
+    def create_agent_example(aid: str, body: dict[str, Any] = Body(...)):
+        agent = get_agent_or_404(aid, full=True, version=body.get("version"))
+        ver = agent["version"]
+        customer = str(body.get("customer") or "").strip()
+        staff_raw = str(body.get("staff") or "").strip()
+        comparison_raw = str(body.get("comparison") or "").strip()
+        situation = str(body.get("situation") or "").strip()
+        if not customer:
+            raise HTTPException(422, "客户消息不能为空")
+        if not staff_raw:
+            raise HTTPException(422, "理想回复不能为空")
+        staff_bubbles = [line.strip() for line in staff_raw.splitlines() if line.strip()]
+        comp_bubbles = [line.strip() for line in comparison_raw.splitlines() if line.strip()]
+        row: dict[str, Any] = {
+            "id": f"ex-{secrets.token_hex(5)}",
+            "source": "manual",
+            "situation": situation,
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "messages": [
+                {"role": "user", "content": customer},
+                {"role": "assistant", "content": join_bubbles(staff_bubbles)},
+            ],
+            "staff": staff_bubbles,
+        }
+        if comp_bubbles:
+            row["comparison"] = comp_bubbles
+            row["comparison_source"] = "manual"
+        rows = S.staff.read_examples(aid, ver)
+        rows.append(row)
+        S.staff.write_examples(aid, ver, rows)
+        publish_version_change(aid)
+        return {"version": ver, "total": len(rows), "item": _serialize_example(row, len(rows) - 1)}
+
+    @app.delete("/api/agents/{aid}/examples/{example_id}")
+    def delete_agent_example(aid: str, example_id: str, version: str | None = None):
+        agent = get_agent_or_404(aid, full=True, version=version)
+        ver = agent["version"]
+        rows = S.staff.read_examples(aid, ver)
+        remaining = [row for idx, row in enumerate(rows) if str(row.get("id") or f"row-{idx}") != example_id]
+        if len(remaining) == len(rows):
+            raise HTTPException(404, f"示范例子不存在：{example_id}")
+        S.staff.write_examples(aid, ver, remaining)
+        publish_version_change(aid)
+        return {"ok": True, "version": ver, "total": len(remaining)}
+
     # ---- 提议归因引擎与 Boss Bot 错误汇报 ----
     @app.post("/api/agents/{aid}/imports", status_code=201)
     async def upload_history(aid: str, request: Request):

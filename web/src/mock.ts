@@ -1789,6 +1789,30 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     agents.push(fresh);
     return withPersona(fresh);
   }
+  if ((m = p.match(/^\/api\/agents\/([^/]+)\/examples(?:\/([^/]+))?$/))) {
+    const agent = agents.find(a => a.id === decodeURIComponent(m![1]));
+    if (!agent) throw new ApiError(404, "员工不存在");
+    const ver = u.searchParams.get("version") || body?.version || agent.persona_version || "v0";
+    if (method === "GET") return { version: ver, total: 0, items: [] };
+    if (method === "POST") {
+      const item = {
+        id: `ex-${crypto.randomUUID().slice(0, 8)}`,
+        index: 0,
+        source: "manual",
+        situation: String(body?.situation || ""),
+        action: "",
+        time: new Date().toISOString().slice(0, 19),
+        comparison_source: body?.comparison ? "manual" : "",
+        proposal_id: null,
+        context: [{ role: "user" as const, text: String(body?.customer || "") }],
+        comparison: body?.comparison ? [String(body.comparison)] : [],
+        staff: [String(body?.staff || "")],
+        is_contrastive: Boolean(body?.comparison),
+      };
+      return { version: ver, total: 1, item };
+    }
+    if (method === "DELETE") return { ok: true, version: ver, total: 0 };
+  }
   if ((m = p.match(/^\/api\/agents\/([^/]+)\/versions(?:\/([^/]+))?$/))) {
     const agent = agents.find(a => a.id === decodeURIComponent(m![1]));
     if (!agent) throw new ApiError(404, "员工不存在");

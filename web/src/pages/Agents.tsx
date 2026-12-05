@@ -13,6 +13,7 @@ import { Avatar, cx, DeviceBadge, Empty, errText, go, href, Markdown, Modal, NoW
 import { DpoExportControl } from "./Annotate";
 import { ProposalSections } from "./Proposals";
 import { HistoryImports } from "./HistoryImports";
+import AgentExamples from "../components/AgentExamples";
 import { Field, WriteTargetField } from "./Inbox";
 import { ChannelMark, ChannelStatusBadge } from "./Tools";
 
@@ -332,12 +333,12 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         <button form="agent-version-form" className="btn-primary" disabled={versionLocked || !versionDirty}>保存</button></>}
       {tab === "setup" && !readOnly && <button form="agent-settings-form" className="btn-primary" disabled={locked || !settingsDirty || !!settings.conflicts.length}>保存</button>}
     </header>
-    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "规则与模型"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
+    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "接待规则"], ["examples", "黄金例子"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
       <a key={key} href={href("agents", agentPath(id, { version, tab: key }), device)} aria-current={tab === key ? "page" : undefined}>{name}
         {(key === "prompt" && versionDirty || key === "setup" && settingsDirty) && <><span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-warn" /><span className="sr-only">未保存</span></>}</a>)}</nav>
     {deleted && <p role="alert" className="px-5 py-2 text-danger">该员工已删除</p>}
     {(error || mutationError) && !dialog && <p role="alert" className="px-5 py-2 text-danger">{mutationError || error} <button className="btn-outline" onClick={load}>重试</button></p>}
-    {tab !== "learn" && conflict.conflicts.length > 0 && <div role="status" className="flex flex-wrap items-center gap-2 bg-warn-soft px-5 py-2">
+    {(tab === "prompt" || tab === "setup") && conflict.conflicts.length > 0 && <div role="status" className="flex flex-wrap items-center gap-2 bg-warn-soft px-5 py-2">
       {tab === "prompt" ? "当前版本已有新内容" : "设置已有新内容"}
       {tab === "prompt" && <button className="btn-primary" disabled={!canCreateVersion} onClick={() => open("create")}>存为新版本</button>}
       <button className="btn-outline" onClick={() => setConflict(prev => prev && resolveDraft(prev, false))}>载入最新</button>
@@ -409,6 +410,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
       </section>
       <section><PromptEditor label="接待规则" readOnly={locked || !capable} text={draft.playbook} onChange={value => updateVersion({ playbook: value })} /></section>
     </form>}
+    {tab === "examples" && <AgentExamples agent={data} version={viewing} />}
     {tab === "learn" && <Learning agent={data} onTextChanged={scheduleRefresh} />}
     {tab === "setup" && <Setup state={settings} locked={locked} onSubmit={e => { e.preventDefault(); if (settingsDirty) void save("setup"); }}
       update={(key, value) => setSettings(prev => prev && { ...prev, draft: { ...prev.draft, [key]: value } })} remove={() => open("delete")} />}

@@ -5,7 +5,7 @@ import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
   ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
-  Agent, AgentCreate, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, WeChatBridgeLauncher, WeChatBridgeTestResult,
+  Agent, AgentCreate, AgentExample, AgentExamplesResponse, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, CreateAgentExampleInput, WeChatBridgeLauncher, WeChatBridgeTestResult,
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
@@ -312,6 +312,12 @@ export function createApiClient(options: ClientOptions) {
       req<Agent>("PUT", `/api/agents/${enc(id)}/versions/${enc(version)}`, body),
     createAgentVersion: (id: string, body: AgentVersionCreate) =>
       req<Agent>("POST", `/api/agents/${enc(id)}/versions`, body),
+    agentExamples: (id: string, version?: string) =>
+      req<AgentExamplesResponse>("GET", `/api/agents/${enc(id)}/examples${qs({ version })}`),
+    createAgentExample: (id: string, body: CreateAgentExampleInput) =>
+      req<{ version: string; total: number; item: AgentExample }>("POST", `/api/agents/${enc(id)}/examples`, body),
+    deleteAgentExample: (id: string, exampleId: string, version?: string) =>
+      req<{ ok: boolean; version: string; total: number }>("DELETE", `/api/agents/${enc(id)}/examples/${enc(exampleId)}${qs({ version })}`),
     imports: async (agent: LearningAgent) => req<ImportBatch[]>("GET", `${learningBase(agent)}/imports`),
     importDetail: async (agent: LearningAgent, batchId: string) => req<ImportBatchDetail>("GET", `${learningBase(agent)}/imports/${enc(batchId)}`),
     uploadImports: async (agent: LearningAgent, files: Upload[], opts: { staff_name?: string; label?: string } = {}) => {

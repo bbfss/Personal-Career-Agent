@@ -83,6 +83,7 @@ describe("agent editor routes", () => {
       expect(canonicalHash(prefix + next)).toBeNull();
     }
     expect(parseAgentRoute(parseHash("#/personas/p%20x%40v2").id)).toEqual({ id: "p x", version: "v2", tab: "prompt" });
+    expect(parseAgentRoute(parseHash("#/agents/default@v1/examples").id)).toEqual({ id: "default", version: "v1", tab: "examples" });
   });
 });
 

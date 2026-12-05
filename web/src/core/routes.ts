@@ -53,11 +53,11 @@ export function formatHref(page: Page | string, id?: string, device?: DeviceKey 
   return `#${prefix}/${page}${id ? "/" + id.split("/").map(part => page === "agents" ? encodeURIComponent(part).replace(/%40/g, "@") : encodeURIComponent(part)).join("/") : ""}`;
 }
 
-export type AgentTab = "prompt" | "learn" | "setup";
+export type AgentTab = "prompt" | "examples" | "learn" | "setup";
 export function parseAgentRoute(raw?: string): { id?: string; version?: string; tab: AgentTab } {
   const [resource, tab] = (raw || "").split("/");
   const [id, version] = resource.split("@");
-  return { id: id || undefined, version, tab: tab === "learn" || tab === "setup" ? tab : "prompt" };
+  return { id: id || undefined, version, tab: tab === "examples" || tab === "learn" || tab === "setup" ? tab : "prompt" };
 }
 export function agentPath(id: string, { version, tab }: { version?: string; tab?: AgentTab } = {}) {
   return id + (version ? "@" + version : "") + (tab && tab !== "prompt" ? "/" + tab : "");

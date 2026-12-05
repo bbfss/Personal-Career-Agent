@@ -581,6 +581,40 @@ export type AgentVersionPut = AgentVersionSave;
 export type AgentVersionCreate = AgentVersionPut & { client_request_id?: string; from_version: string; activate?: boolean };
 export type AgentCreate = Partial<AgentSetup> & AgentVersionPut & { client_request_id?: string; name: string; id?: string; copy_from?: string; copy_from_version?: string };
 
+export interface AgentExampleMessage {
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface AgentExample {
+  id: string;
+  index: number;
+  source: string;
+  situation: string;
+  action: string;
+  time: string;
+  comparison_source: string;
+  proposal_id?: number | null;
+  context: AgentExampleMessage[];
+  comparison: string[];
+  staff: string[];
+  is_contrastive: boolean;
+}
+
+export interface AgentExamplesResponse {
+  version: string;
+  total: number;
+  items: AgentExample[];
+}
+
+export interface CreateAgentExampleInput {
+  version?: string;
+  situation?: string;
+  customer: string;
+  staff: string;
+  comparison?: string;
+}
+
 export interface ModelLora { name: string; label: string; base?: string }
 
 export type ModelKind = "local" | "remote";
