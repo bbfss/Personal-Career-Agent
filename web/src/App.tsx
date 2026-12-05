@@ -3,9 +3,9 @@ import { BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, 
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
   editKey, parseAgentRoute, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
-  isControlOnly, isDeviceUpdating, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, platform, RESOURCE_PAGES, retryDevice, scopeTitle,
+  isControlOnly, isDeviceUpdating, isMock, landingDevice, loadProviders, moduleGate, normalizeDeviceKey, parseHash, platform, RESOURCE_PAGES, retryDevice,
   setDesktopRole, setScope, setTab, startAttention, startUpdates,
-  useConn, useConnections, useConvStore, useDesktopHostState, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision, workspaceTitle,
+  useConn, useConnections, useConvStore, useDesktopHostState, useDeviceAgents, useScopedAgents, useScopedConns, useScopeModule, useUpdatesRevision, useWorkspace, useWorkspaceRevision,
   type DeviceConn, type DeviceKey, type Page, type Ref, type Route, type Scope, type Tab,
 } from "./core";
 import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Optional, Popover, Spinner, toast, useMedia } from "./ui";
@@ -282,17 +282,18 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     : <div className={cls} role="status" title={label}>{body}{sr}</div>;
 }
 
-/** 当前范围的名称：工作区名，未命名时用设备名 */
+/** 左上角与窗口标题：始终显示当前选中的设备名，多台汇总时显示「全部设备」 */
 function useScopeTitle() {
-  useWorkspaceRevision();
-  useConvStore((s) => s.scope);
+  const scope = useConvStore((s) => s.scope);
   const online = useOnlineConns();
   const enabled = useEnabledConns();
   const list = online.length ? online : enabled;
-  return (list.length && scopeTitle(list)) || PRODUCT_NAME;
+  if (!list.length) return PRODUCT_NAME;
+  if (scope !== "all") return list.find((c) => c.key === scope)?.name || enabled.find((c) => c.key === scope)?.name || PRODUCT_NAME;
+  return list.length === 1 ? list[0].name : "全部设备";
 }
 
-/** 范围切换菜单项：仅列出已连接在线设备，多台在线时加「全部」。离开设备级页面前先确认未保存的修改 */
+/** 范围切换菜单项：仅列出已连接在线设备（主标题始终为设备名，工作区名作为副标题），多台在线时加「全部设备」 */
 function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
   useWorkspaceRevision();
   const online = useOnlineConns();
@@ -315,8 +316,11 @@ function ScopeItems({ route, onPick }: { route: Route; onPick: () => void }) {
     </button>
   );
   return <>
-    {online.map((c) => item(c.key, workspaceTitle(c), companyName(c) ? c.name : ""))}
-    {online.length > 1 && item("all", "全部")}
+    {online.map((c) => {
+      const sub = [c.isLocal && "本机", companyName(c)].filter(Boolean).join(" · ");
+      return item(c.key, c.name, sub);
+    })}
+    {online.length > 1 && item("all", "全部设备")}
   </>;
 }
 
