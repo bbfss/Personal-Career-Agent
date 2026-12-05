@@ -174,9 +174,12 @@ class RemoteError(Exception):
 
 
 def remote(repo, *args):
+    kwargs = {"stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=repo,
                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
-                            capture_output=True, timeout=60)
+                            capture_output=True, timeout=60, **kwargs)
     if result.returncode:
         auth = re.search(rb"authentication|permission denied|username|repository not found|403", result.stderr, re.I)
         raise RemoteError("REMOTE_AUTH" if auth else "REMOTE_UNREACHABLE")
@@ -191,7 +194,9 @@ class Updater:
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.store, self.gate, self.turns = store, gate, turns
         self.lock = threading.Condition(threading.RLock())
-        top = local_git(repo, "rev-parse", "--show-toplevel")
+        # 仅当目标目录自身带有 .git（普通仓库目录或 worktree 文件）时才调用 git，
+        # 避免桌面打包目录（非 Git 仓库）启动时无谓拉起 git.exe。
+        top = local_git(repo, "rev-parse", "--show-toplevel") if os.path.lexists(Path(repo) / ".git") else None
         self.is_checkout = bool(top and Path(top).resolve() == repo.resolve())
         self.current = dict(version=VERSION, commit=self.disk_commit(), epoch=store.epoch,
                             dirty=self.is_checkout and bool(local_git(repo, "status", "--porcelain", "-uno")))
@@ -303,7 +308,8 @@ class Updater:
         service = manifest.get("service")
         if service and shutil.which("systemctl"):
             state = subprocess.run(["systemctl", "show", "pca-updater-" + service,
-                                    "-p", "ActiveState", "--value"], capture_output=True, timeout=5)
+                                    "-p", "ActiveState", "--value"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
             if state.stdout.strip() in (b"active", b"activating", b"deactivating"):
                 return runner.read(self.jobfile)
         job = runner.read(self.jobfile)

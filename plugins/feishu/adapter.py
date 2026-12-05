@@ -467,7 +467,13 @@ def _terminate_proc_group(proc: subprocess.Popen[str], timeout: float = 3.0) -> 
     if isinstance(pid, int) and pid > 0:
         if os.name == "nt":
             try:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True, timeout=timeout)
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=timeout,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
             except (OSError, subprocess.TimeoutExpired):
                 pass
         else:
@@ -500,14 +506,17 @@ def _terminate_proc_group(proc: subprocess.Popen[str], timeout: float = 3.0) -> 
 def _cli_run(
     exe: str, args: list[str], timeout: int, *, home_dir: Path | None = None
 ) -> subprocess.CompletedProcess[str]:
+    extra = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
     return subprocess.run(
         [exe, *args],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
         env=FeishuChannelAdapter._cli_env(home_dir=home_dir),
+        **extra,
     )
 
 

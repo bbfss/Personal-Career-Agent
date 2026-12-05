@@ -270,12 +270,58 @@ def _emit_ready(event: dict) -> None:
         pass
 
 
+def _detach_stdin_control_stream():
+    """将父进程控制管道从标准输入 fd 0 / Win32 STD_INPUT_HANDLE 剥离到私有不可继承 fd。
+
+    Windows 上若读线程阻塞在同步匿名管道（stdin），后续任何未显式指定 stdin=DEVNULL 的子进程
+    （如 Git for Windows 的 git.exe）都会继承该管道并在初始化时与主进程读锁死锁。
+    将控制管道 dup 到不可继承 fd 并把 fd 0 / STD_INPUT_HANDLE 重定向到 os.devnull 后，
+    所有子进程天然隔离，同时父进程写入 stop 或崩溃关闭管道（EOF）仍能即时触发停服。
+    """
+    try:
+        orig_fd = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return sys.stdin
+    try:
+        ctrl_fd = os.dup(orig_fd)
+    except OSError:
+        return sys.stdin
+    with suppress(OSError):
+        os.set_inheritable(ctrl_fd, False)
+    try:
+        devnull_fd = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(devnull_fd, orig_fd)
+        finally:
+            if devnull_fd != orig_fd:
+                with suppress(OSError):
+                    os.close(devnull_fd)
+        if os.name == "nt":
+            try:
+                import ctypes
+                import msvcrt
+
+                kernel32 = ctypes.windll.kernel32
+                kernel32.SetStdHandle.argtypes = [ctypes.c_ulong, ctypes.c_void_p]
+                kernel32.SetStdHandle.restype = ctypes.c_int
+                # STD_INPUT_HANDLE = (DWORD)-10 = 0xFFFFFFF6
+                kernel32.SetStdHandle(0xFFFFFFF6, ctypes.c_void_p(msvcrt.get_osfhandle(orig_fd)))
+            except Exception:
+                pass
+    except OSError:
+        # devnull 重定向失败时仍使用私有 ctrl_fd，确保控制管道可正常读取
+        pass
+    return os.fdopen(ctrl_fd, "r", encoding="utf-8", errors="replace")
+
+
 def _watch_stdin_control(on_stop) -> threading.Thread:
     """监听父进程（Electron）通过 stdin 发送的 JSON 控制指令；管道 EOF（父进程异常退出）时自动触发停服。"""
+    stream = _detach_stdin_control_stream()
 
     def reader() -> None:
+        stopped = False
         try:
-            for line in sys.stdin:
+            for line in stream:
                 text = line.strip()
                 if not text:
                     continue
@@ -284,12 +330,18 @@ def _watch_stdin_control(on_stop) -> threading.Thread:
                 except ValueError:
                     continue
                 if isinstance(msg, dict) and msg.get("cmd") == "stop":
+                    stopped = True
                     on_stop("stdin_stop")
                     return
         except Exception:
             pass
-        # stdin EOF -> 父进程已退出，立即收尾防止孤儿进程
-        on_stop("stdin_eof")
+        finally:
+            if stream is not sys.stdin:
+                with suppress(OSError):
+                    stream.close()
+        if not stopped:
+            # stdin EOF -> 父进程已退出，立即收尾防止孤儿进程
+            on_stop("stdin_eof")
 
     t = threading.Thread(target=reader, name="pca-stdin-control", daemon=True)
     t.start()

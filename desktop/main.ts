@@ -1382,20 +1382,32 @@ async function startHost(mode: DesktopRole): Promise<void> {
       });
     });
 
+  const isPortBindError = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /error while attempting to bind|address already in use|eaddrinuse|errno 98|errno 48|errno 10048|errno 10013|winerror 10048|winerror 10013|only one usage of each socket address/i.test(
+      msg,
+    );
+  };
+
   let started: { proc: ChildProcessWithoutNullStreams; port: number };
   try {
-    started = await trySpawn(desiredPort);
-  } catch (err) {
-    // 默认端口被其他非 ServiceAgent 进程占用时自动回退到空闲端口并记住
-    if (desiredPort === DEFAULT_HOST_PORT && !String(err).includes("已被其他实例占用")) {
-      started = await trySpawn(0);
-    } else {
-      hostStatus = "error";
-      hostError = err instanceof Error ? err.message : String(err);
-      updatePowerBlocker();
-      broadcastDesktopState();
-      throw err;
+    try {
+      started = await trySpawn(desiredPort);
+    } catch (err) {
+      // 仅当端口被其他非 ServiceAgent 进程占用/绑定失败时自动回退到空闲端口并记住；
+      // 超时、锁占用或启动异常直接报错，避免再白等 20s 或误改 config.port。
+      if (isPortBindError(err) && !String(err).includes("已被其他实例占用")) {
+        started = await trySpawn(0);
+      } else {
+        throw err;
+      }
     }
+  } catch (err) {
+    hostStatus = "error";
+    hostError = err instanceof Error ? err.message : String(err);
+    updatePowerBlocker();
+    broadcastDesktopState();
+    throw err;
   }
 
   hostProc = started.proc;

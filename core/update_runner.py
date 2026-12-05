@@ -41,9 +41,16 @@ def read(path, default=None):
         return default
 
 
+def _subproc_kwargs() -> dict:
+    kwargs: dict = {"stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return kwargs
+
+
 def run(args, cwd=None, env=None, timeout=60):
     result = subprocess.run(args, cwd=cwd, env=env, capture_output=True,
-                            timeout=timeout, check=False)
+                            timeout=timeout, check=False, **_subproc_kwargs())
     if result.returncode:
         # Commands (especially git and package managers) can print credentialed URLs.
         raise RuntimeError(f"{Path(args[0]).name} {args[1]} failed ({result.returncode})")
@@ -94,7 +101,7 @@ def verify_signature(repo, target, folder=None, *, allowed_signers=None, gpg_hom
                     "-c", f"gpg.ssh.allowedSignersFile={signers}",
                     "verify-commit", "--raw", target,
                 ],
-                cwd=repo, env=clean_env, capture_output=True, timeout=30, check=False,
+                cwd=repo, env=clean_env, capture_output=True, timeout=30, check=False, **_subproc_kwargs(),
             )
             if res.returncode == 0 and b'Good "git" signature' in res.stderr:
                 return True
@@ -110,7 +117,7 @@ def verify_signature(repo, target, folder=None, *, allowed_signers=None, gpg_hom
                     "verify-commit", "--raw", target,
                 ],
                 cwd=repo, env={**clean_env, "GNUPGHOME": str(gnupg)},
-                capture_output=True, timeout=30, check=False,
+                capture_output=True, timeout=30, check=False, **_subproc_kwargs(),
             )
             if (
                 res.returncode == 0
@@ -177,7 +184,7 @@ def _export_archive(repo, target, dest):
                 ["git", "-c", "core.hooksPath=/dev/null", "archive", "--format=tar", target],
                 cwd=repo, stdout=out, stderr=subprocess.PIPE,
                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"},
-                timeout=120, check=False,
+                timeout=120, check=False, **_subproc_kwargs(),
             )
         if res.returncode:
             raise RuntimeError(f"git archive failed ({res.returncode})")
@@ -671,7 +678,7 @@ def _rollback(m, folder, rec, cause):
             raise RuntimeError("Checkout HEAD does not match from_commit; refusing to start unverified code")
         if mutating:
             _restore_persona_merge(m, rec.get("update_started_at"))
-        subprocess.run(["systemctl", "reset-failed", service], capture_output=True, timeout=60, check=False)
+        subprocess.run(["systemctl", "reset-failed", service], capture_output=True, timeout=60, check=False, **_subproc_kwargs())
         ctl("start")
         health(m, folder, m["from_commit"], require_new_epoch=True)
         return ("rolled_back" if mutating else "failed"), cause
