@@ -395,6 +395,14 @@ const UPDATES: Update[] = [
 
 const PREVIEWS: Preview[] = [
   {
+    id: "desktop-auto-update", tag: "桌面端", stage: "发布与更新", title: "桌面端应用内一键自动更新", status: "计划中",
+    points: [
+      "仓库公开或接入公开下载源（如 Cloudflare R2）后，更新弹窗的桌面端从「跳转下载」升级为「应用内一键更新」",
+      "Windows（NSIS）与 Linux（AppImage）接入 electron-updater，支持后台下载、校验与自动重启安装",
+      "macOS 基于固定签名证书实现内置更新器（下载 DMG、校验 SHA-256、优雅停服替换 .app 并自动重启，保留已有系统权限），或后续接入 Apple Developer ID 公证走原生热更新",
+    ],
+  },
+  {
     id: "wechat-media-vision", tag: "P2", stage: "渠道网关", title: "本机微信图片/语音与群聊策略增强", status: "计划中",
     points: [
       "补齐本机纯 GUI 模式下的入站图片、语音转文字与引用回复消息读取能力",
