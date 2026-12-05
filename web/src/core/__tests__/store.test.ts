@@ -16,26 +16,28 @@ const device = (key: string, name: string, fields: FieldSpec[] = []) => h.add(ke
 
 describe("default scope", () => {
   const c = (key: string, name: string, extra: Partial<ScopeCandidate> = {}): ScopeCandidate => ({ key, name, online: true, loaded: true, ...extra });
-  it("shows everything only when every online workspace has the same name", () => {
+  it("defaults to all devices whenever multiple active devices exist", () => {
     expect(defaultScope([c("local", "甲"), c("b", "甲")], "local")).toBe("all");
-    expect(defaultScope([c("local", "甲"), c("b", "乙")], "local")).toBe("local");
-    expect(defaultScope([c("local", "甲"), c("b", "")], "b")).toBe("b");
-    expect(defaultScope([c("local", ""), c("b", "")], "local")).toBe("local");
+    expect(defaultScope([c("local", "甲"), c("b", "乙")], "local")).toBe("all");
+    expect(defaultScope([c("local", "甲"), c("b", "")], "b")).toBe("all");
+    expect(defaultScope([c("local", ""), c("b", "")], "local")).toBe("all");
+    expect(defaultScope([c("local", "甲"), c("b", "乙"), c("d", "丙")], "d")).toBe("all");
+    expect(defaultScope([c("local", "", { online: false, loaded: false }), c("b", "乙"), c("d", "丙")], "local")).toBe("all");
   });
-  it("prefers the current device, then the first online one", () => {
-    expect(defaultScope([c("local", "甲"), c("b", "乙"), c("d", "丙")], "d")).toBe("d");
-    expect(defaultScope([c("local", "", { online: false, loaded: false }), c("b", "乙"), c("d", "丙")], "local")).toBe("b");
+  it("falls back to single active device or current/first when none active", () => {
+    expect(defaultScope([c("local", "甲"), c("b", "乙", { online: false, loaded: false })], "local")).toBe("local");
+    expect(defaultScope([c("local", "", { online: false, loaded: false }), c("b", "乙")], "local")).toBe("b");
     expect(defaultScope([c("local", "", { online: false, loaded: false })], "local")).toBe("local");
     expect(defaultScope([], "local")).toBe("all");
   });
-  it("does not mix companies when one briefly goes offline", () => {
-    expect(defaultScope([c("local", "甲", { online: false }), c("b", "乙")], "local")).toBe("local");
+  it("includes loaded offline devices in active multi-device default", () => {
+    expect(defaultScope([c("local", "甲", { online: false }), c("b", "乙")], "local")).toBe("all");
     expect(defaultScope([c("local", "", { online: false, loaded: false }), c("b", "乙"), c("d", "乙")], "local")).toBe("all");
   });
 });
 
 describe("global scope", () => {
-  it("merges same-named workspaces and filters different ones", async () => {
+  it("defaults to all devices and still allows filtering to a single device", async () => {
     device("local", "甲");
     device("b", "甲");
     await h.boot();
@@ -44,29 +46,38 @@ describe("global scope", () => {
     expect(scopeTitle(getConnections())).toBe("甲");
 
     getConn("b")!.workspace.applyWorkspace(workspaceOf("乙"));
-    const state = getConvState();
-    expect(state).toMatchObject({ scope: "local", device: "local" });
-    expect(state.scoped?.map((x) => x.device)).toEqual(["local"]);
+    const merged = getConvState();
+    expect(merged).toMatchObject({ scope: "all", device: "local" });
+    expect(merged.scoped).toHaveLength(2);
+    expect(scopeTitle(getConnections())).toBe("全部工作区");
+
+    setScope("local");
+    const filtered = getConvState();
+    expect(filtered).toMatchObject({ scope: "local", device: "local" });
+    expect(filtered.scoped?.map((x) => x.device)).toEqual(["local"]);
     expect(scopeTitle(getConnections())).toBe("甲");
     // 角标和系统提醒仍覆盖全部设备
-    expect(totalUnread(state.convs)).toBe(2);
-    expect(countConvs(state.scoped).all).toBe(1);
+    expect(totalUnread(filtered.convs)).toBe(2);
+    expect(countConvs(filtered.scoped).all).toBe(1);
 
     setScope("all");
     expect(getConvState().scoped).toHaveLength(2);
     expect(scopeTitle(getConnections())).toBe("全部工作区");
   });
-  it("treats unnamed and legacy workspaces as separate companies", async () => {
+  it("defaults to all devices even when workspaces are unnamed or legacy", async () => {
     device("local", "");
     h.add("b");
     await h.boot();
-    expect(getConvState().scope).toBe("local");
-    expect(scopeTitle(getConnections())).toBe("HOST-UUID");
+    expect(getConvState().scope).toBe("all");
   });
-  it("follows links to another device but keeps a chosen all scope", async () => {
+  it("follows links to another device when filtered to a single device, and keeps all scope", async () => {
     device("local", "甲");
     device("b", "乙");
     await h.boot();
+    expect(getConvState().scope).toBe("all");
+    followDevice("b", true);
+    expect(getConvState()).toMatchObject({ scope: "all", device: "b" });
+    setScope("local");
     followDevice("b", true);
     expect(getConvState()).toMatchObject({ scope: "b", device: "b" });
     followDevice("local", false);
@@ -75,7 +86,7 @@ describe("global scope", () => {
     followDevice("b", true);
     expect(getConvState()).toMatchObject({ scope: "all", device: "b" });
   });
-  it("falls back when the chosen device is removed, and resets on request", async () => {
+  it("falls back when the chosen device is removed, and resets back to all on request", async () => {
     device("local", "甲");
     device("b", "乙");
     await h.boot();
@@ -86,21 +97,21 @@ describe("global scope", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(getConvState().scope).toBe("b");
     resetScope();
-    expect(getConvState().scope).toBe("local");
+    expect(getConvState().scope).toBe("all");
   });
   it("resets scope and drops old rows when the host identity changes", async () => {
     const host = device("local", "甲");
     device("b", "乙");
     await h.boot();
-    setScope("all");
+    setScope("b");
     host.id = "host-other";
     host.routes["GET /api/conversations"] = () => reply([]);
     await retryDevice("local");
     await retryDevice("local");
     await vi.advanceTimersByTimeAsync(0);
     expect(getHostConn().info?.device_id).toBe("host-other");
-    expect(getConvState().scope).toBe("local");
-    expect(getConvState().scoped).toEqual([]);
+    expect(getConvState().scope).toBe("all");
+    expect(getConvState().scoped?.map((x) => x.device)).toEqual(["b"]);
   });
 });
 

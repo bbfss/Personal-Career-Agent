@@ -42,8 +42,15 @@ export function UpdateButton({ collapsed, onOpen }: { collapsed: boolean; onOpen
   const view = useUpdates();
   const label = ICON_LABEL[view.icon](view);
   return (
-    <button type="button" className={cx("nav-link nav-collapsed", !collapsed && "w-[30px] shrink-0")} aria-label={label} title={label} onClick={() => trigger(onOpen)}>
+    <button type="button" className={cx("nav-link nav-collapsed relative", !collapsed && "w-[30px] shrink-0")} aria-label={label} title={label} onClick={() => trigger(onOpen)}>
       <UpdateGlyph view={view} />
+      {view.unseenDot && (
+        <span
+          data-update-dot={view.unseenDot}
+          aria-hidden
+          className="pointer-events-none absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-danger ring-2 ring-sidebar"
+        />
+      )}
     </button>
   );
 }
@@ -61,8 +68,8 @@ export function UpdateMenuItem({ onOpen, onClick }: { onOpen: () => void; onClic
 /** 手机「更多」按钮上的状态点 */
 export function UpdateMoreDot() {
   const view = useUpdates();
-  if (view.icon === "idle" || view.icon === "checking") return null;
-  return <span className={cx("absolute left-[calc(50%+8px)] top-2 h-1.5 w-1.5 rounded-full", view.icon === "failed" ? "bg-danger" : "bg-primary")}>
+  if (!view.unseenDot) return null;
+  return <span data-update-dot={view.unseenDot} className="absolute left-[calc(50%+8px)] top-2 h-1.5 w-1.5 rounded-full bg-danger">
     <span className="sr-only">{ICON_LABEL[view.icon](view)}</span>
   </span>;
 }

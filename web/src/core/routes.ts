@@ -5,8 +5,11 @@ export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "ch
 export type Page = (typeof PAGES)[number];
 /** 与设备无关的页面，地址不带 /d/:device。workspace、fields 属于设备，不能放进来 */
 export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);
-/** 汇总当前范围内各设备数据的页面 */
-export const AGGREGATE_PAGES = new Set<Page>(["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills"]);
+/** 汇总当前范围内各设备数据的页面（统一由左上角设备范围调控，打开具体条目才按条目所属设备加载） */
+export const AGGREGATE_PAGES = new Set<Page>([
+  "home", "inbox", "contacts", "agents", "wiki", "jobs", "skills",
+  "channels", "models", "embeddings", "proposals", "mcp", "plugins", "workspace", "fields",
+]);
 /** 资料汇总页：自动范围不因离线设备缓存而挡住在线设备的资料 */
 export const RESOURCE_PAGES = new Set<Page>(["wiki", "jobs", "skills"]);
 export interface Route { device: DeviceKey; page: Page; id?: string }
@@ -53,11 +56,11 @@ export function formatHref(page: Page | string, id?: string, device?: DeviceKey 
   return `#${prefix}/${page}${id ? "/" + id.split("/").map(part => page === "agents" ? encodeURIComponent(part).replace(/%40/g, "@") : encodeURIComponent(part)).join("/") : ""}`;
 }
 
-export type AgentTab = "prompt" | "examples" | "learn" | "setup";
+export type AgentTab = "prompt" | "examples" | "skills" | "learn" | "setup";
 export function parseAgentRoute(raw?: string): { id?: string; version?: string; tab: AgentTab } {
   const [resource, tab] = (raw || "").split("/");
   const [id, version] = resource.split("@");
-  return { id: id || undefined, version, tab: tab === "examples" || tab === "learn" || tab === "setup" ? tab : "prompt" };
+  return { id: id || undefined, version, tab: tab === "examples" || tab === "skills" || tab === "learn" || tab === "setup" ? tab : "prompt" };
 }
 export function agentPath(id: string, { version, tab }: { version?: string; tab?: AgentTab } = {}) {
   return id + (version ? "@" + version : "") + (tab && tab !== "prompt" ? "/" + tab : "");

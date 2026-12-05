@@ -98,6 +98,7 @@ const runs = new Map<DeviceKey, Run>();
 const slots = new Map<DeviceKey, Slot>();
 const inflight = new Set<Promise<void>>();
 let marks: Record<string, Mark> = {};
+let seenAvailableSig = "";
 let web: "unknown" | "current" | "available" = "unknown";
 let webTask: Promise<WebBuildState> | null = null;
 let checkingAll: Promise<void> | null = null;
@@ -134,8 +135,13 @@ function load() {
   if (loaded) return;
   loaded = true;
   try {
-    const saved = JSON.parse(platform().storage.get(STORE_KEY) ?? "{}") as { runs?: SavedRun[]; marks?: Record<string, Mark> };
+    const saved = JSON.parse(platform().storage.get(STORE_KEY) ?? "{}") as {
+      runs?: SavedRun[];
+      marks?: Record<string, Mark>;
+      seenAvailableSig?: string;
+    };
     marks = saved.marks ?? {};
+    seenAvailableSig = typeof saved.seenAvailableSig === "string" ? saved.seenAvailableSig : "";
     for (const item of saved.runs ?? []) {
       if (runs.has(item.key) || !(Date.now() - item.startedAt < RESTORE_WITHIN)) continue;
       const { result, ...base } = item;
@@ -154,8 +160,14 @@ function save() {
       return { key, deviceId, name, requestId, from, target, fromVersion, targetVersion, baseEpoch, startedAt, viaHost, ...(!isRunning(run) && { result: { state, job, error } }) };
     });
   try {
-    if (pending.length || Object.keys(marks).length) platform().storage.set(STORE_KEY, JSON.stringify({ runs: pending, marks }));
-    else platform().storage.remove(STORE_KEY);
+    if (pending.length || Object.keys(marks).length || seenAvailableSig) {
+      platform().storage.set(
+        STORE_KEY,
+        JSON.stringify({ runs: pending, marks, ...(seenAvailableSig ? { seenAvailableSig } : {}) }),
+      );
+    } else {
+      platform().storage.remove(STORE_KEY);
+    }
   } catch {
     /* 存储不可用 */
   }
@@ -490,6 +502,9 @@ export async function retryUpdate(rawKey: DeviceKey): Promise<void> {
 
 /** 用户看过弹窗：清除普通失败提示；全部结束后收起本轮结果。回滚失败一直保留 */
 export function acknowledgeUpdates() {
+  const current = getUpdatesView();
+  const sig = currentAvailableSignature(current);
+  if (sig) seenAvailableSig = sig;
   const busy = [...runs.values()].some(isRunning);
   for (const run of runs.values()) {
     if (FAILED.has(run.state) && run.state !== "rollback_failed") {
@@ -748,8 +763,11 @@ export interface DeviceUpdateRow {
   jobId: string | null;
 }
 export type UpdateIcon = "idle" | "checking" | "available" | "updating" | "failed";
+export type UpdateDot = "update" | "failed" | null;
 export interface UpdatesView {
   icon: UpdateIcon;
+  /** 右上角未查看提醒圆点：有新更新或未查看的更新失败时亮起，查看完弹窗后消失，待更版本变化时再次亮起 */
+  unseenDot: UpdateDot;
   groups: Record<UpdateGroup, DeviceUpdateRow[]>;
   web: WebBuildState;
   desktop: DesktopUpdate;
@@ -866,6 +884,28 @@ function describeRun(run: Run, conn: DeviceConn | undefined): DeviceUpdateRow {
   };
 }
 
+function buildAvailableSignature(
+  groups: UpdatesView["groups"],
+  webState: WebBuildState,
+  desktop: DesktopUpdate,
+): string {
+  const parts: string[] = [];
+  if (webState === "available") parts.push("web:available");
+  if (desktop.state === "available" && desktop.latest) parts.push(`desktop:${desktop.latest}`);
+  const rows = [
+    ...groups.action.filter((row) => row.action === "update" || row.action === "restart" || row.action === "retry"),
+    ...groups.manual.filter((row) => !row.readOnly),
+  ]
+    .map((row) => `${row.key}:${row.to ?? row.state}`)
+    .sort();
+  parts.push(...rows);
+  return parts.join("|");
+}
+
+function currentAvailableSignature(current: UpdatesView): string {
+  return buildAvailableSignature(current.groups, current.web, current.desktop);
+}
+
 function buildView(): UpdatesView {
   const conns = getConnections().filter((conn) => conn.enabled);
   const rows = conns.map((conn) => {
@@ -893,8 +933,15 @@ function buildView(): UpdatesView {
     groups.manual.filter((row) => !row.readOnly).length;
   const blocked = groups.unchecked.filter((row) => row.state !== "checking" && !(row.state === "unchecked" && !row.reasons.length));
   const checking = !!checkingAll;
+  const availableSig = buildAvailableSignature(groups, webState, desktop);
+  const unseenDot: UpdateDot = alert
+    ? "failed"
+    : available > 0 && !!availableSig && availableSig !== seenAvailableSig
+      ? "update"
+      : null;
   return {
     icon: updating ? "updating" : checking ? "checking" : alert ? "failed" : available ? "available" : "idle",
+    unseenDot,
     groups, web: webState, desktop, checking, updating,
     submitting: shown.some((run) => run.state === "queued" || run.state === "submitting"),
     total: round.length, succeeded, failed, reconfirm, finished: succeeded + failed + reconfirm,
@@ -917,6 +964,7 @@ export function resetUpdatesForTest() {
   inflight.clear();
   limited = createLimiter(MAX_CHECKS);
   marks = {};
+  seenAvailableSig = "";
   web = "unknown";
   webTask = checkingAll = null;
   loaded = false;

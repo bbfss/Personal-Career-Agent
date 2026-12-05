@@ -255,13 +255,12 @@ export function createDeviceAgentStore(client: ApiClient, events: EventBus, onAg
 export interface DeviceAgentStore extends ReturnType<typeof createDeviceAgentStore> {}
 
 export interface ScopeCandidate { key: DeviceKey; online: boolean; /** 已有数据在合并列表里 */ loaded: boolean; name: string }
-/** 自动范围：工作区都已命名且名称相同时看全部，否则只看一家（当前设备，其次第一台在线设备） */
+/** 自动范围：多台在线或已加载设备默认「全部设备」，单台时默认该设备 */
 export function defaultScope(candidates: readonly ScopeCandidate[], current: DeviceKey): Scope {
-  // 短暂离线的设备仍有数据在列表里，一并参与判断，避免把两家公司混在一起
   const active = candidates.filter((c) => c.online || c.loaded);
   if (!active.length) return (candidates.find((c) => c.key === current) ?? candidates[0])?.key ?? "all";
-  if (active.length > 1 && active[0].name && active.every((c) => c.name === active[0].name)) return "all";
-  return (active.find((c) => c.key === current) ?? active.find((c) => c.online) ?? active[0]).key;
+  if (active.length > 1) return "all";
+  return active[0].key;
 }
 
 /** 地址没有指定设备时的落点：在线优先；wait 期间仍有设备在连接就返回 undefined 先等结果，避免落到离线设备 */

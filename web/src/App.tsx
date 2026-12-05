@@ -346,6 +346,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
   const agentAssets: { tab: AgentTab; label: string; icon: LucideIcon }[] = [
     { tab: "prompt", label: "接待规则", icon: FileText },
     { tab: "examples", label: "黄金例子", icon: BookMarked },
+    { tab: "skills", label: "技能 SOP", icon: Sparkles },
     { tab: "learn", label: "学习与提议", icon: ListChecks },
     { tab: "setup", label: "渠道与能力", icon: SlidersHorizontal },
   ];
@@ -963,17 +964,17 @@ export default function App() {
                   {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} onSavedRoute={onSavedRoute} />}
                   {isSettingsPage(route.page) && (
                     <SettingsLayout page={route.page}>
-                      {route.page === "workspace" && <WorkspaceSettings key={scopeKey} />}
-                      {route.page === "fields" && <Fields key={scopeKey} />}
+                      {route.page === "workspace" && <WorkspaceSettings key="workspace" />}
+                      {route.page === "fields" && <Fields key="fields" />}
                       {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
-                        <Tools key={scopeKey} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
+                        <Tools key={route.id ? scopeKey : route.page} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                       )}
                       {route.page === "settings" && <Settings />}
                       {route.page === "environments" && <Environments routeId={route.id} />}
                       {route.page === "account" && <Account />}
-                      {route.page === "models" && <Models key={scopeKey} tab="chat" routeId={route.id} />}
-                      {route.page === "embeddings" && <Models key={scopeKey} tab="embeddings" routeId={route.id} />}
-                      {route.page === "proposals" && <Models key={scopeKey} tab="proposals" routeId={route.id} />}
+                      {route.page === "models" && <Models key={route.id ? scopeKey : "models"} tab="chat" routeId={route.id} />}
+                      {route.page === "embeddings" && <Models key={route.id ? scopeKey : "embeddings"} tab="embeddings" routeId={route.id} />}
+                      {route.page === "proposals" && <Models key="proposals" tab="proposals" routeId={route.id} />}
                     </SettingsLayout>
                   )}
                 </Suspense>

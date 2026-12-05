@@ -10,13 +10,13 @@ export const CHANNELS = [
   { id: "wechat", name: "微信", connected: false },
 ];
 
-export function useChannels(device?: DeviceKey) {
+export function useChannels(device?: DeviceKey, enabled = true) {
   const conn = useDeviceConn(device);
   const [accounts, setAccounts] = useState<ChannelAccount[]>();
   const [drivers, setDrivers] = useState<ChannelDriver[]>();
   const [error, setError] = useState("");
   const reload = useCallback(async () => {
-    if (!conn) return;
+    if (!conn || !enabled) return;
     const gen = conn.generation;
     try {
       const [a, d] = await Promise.all([conn.client.channels(), conn.client.channelDrivers()]);
@@ -28,19 +28,19 @@ export function useChannels(device?: DeviceKey) {
       if (gen !== conn.generation) return;
       setError(errText(e));
     }
-  }, [conn]);
+  }, [conn, enabled]);
   useEffect(() => {
     setAccounts(undefined);
     setDrivers(undefined);
     setError("");
-    if (!conn) return;
+    if (!conn || !enabled) return;
     void reload();
     const onReturn = () => { if (document.visibilityState === "visible") void reload(); };
     document.addEventListener("visibilitychange", onReturn);
     const off = conn.events.onEvent((event) => { if (event.type === "channel") void reload(); });
     const offReconnect = conn.events.onReconnect(reload);
     return () => { document.removeEventListener("visibilitychange", onReturn); off(); offReconnect(); };
-  }, [conn, reload]);
+  }, [conn, enabled, reload]);
   return { accounts, drivers, error, reload };
 }
 
@@ -75,12 +75,12 @@ export function useSkills(device?: DeviceKey) {
   return { skills, error, reload };
 }
 
-export function usePlugins(device?: DeviceKey) {
+export function usePlugins(device?: DeviceKey, enabled = true) {
   const conn = useDeviceConn(device);
   const [plugins, setPlugins] = useState<Plugin[]>();
   const [error, setError] = useState("");
   const reload = useCallback(async () => {
-    if (!conn) return;
+    if (!conn || !enabled) return;
     const gen = conn.generation;
     try {
       const data = await conn.client.plugins();
@@ -91,18 +91,18 @@ export function usePlugins(device?: DeviceKey) {
       if (gen !== conn.generation) return;
       setError(errText(e));
     }
-  }, [conn]);
+  }, [conn, enabled]);
   useEffect(() => {
     setPlugins(undefined);
     setError("");
-    if (!conn) return;
+    if (!conn || !enabled) return;
     void reload();
     const onReturn = () => { if (document.visibilityState === "visible") void reload(); };
     document.addEventListener("visibilitychange", onReturn);
     const off = conn.events.onEvent((event) => { if (event.type === "plugin") void reload(); });
     const offReconnect = conn.events.onReconnect(reload);
     return () => { document.removeEventListener("visibilitychange", onReturn); off(); offReconnect(); };
-  }, [conn, reload]);
+  }, [conn, enabled, reload]);
   return { plugins, error, reload };
 }
 

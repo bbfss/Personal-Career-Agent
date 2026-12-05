@@ -1,11 +1,11 @@
 // 资料页（知识库、岗位、技能）的多设备汇总：每台设备各自读取、互不阻塞，条目始终带着所属设备
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { errText } from "./api";
-import { makeRef, refKey, useConnections, type DeviceConn, type DeviceKey } from "./devices";
+import { makeRef, refKey, useConnections, useDeviceConn, useDeviceKey, type DeviceConn, type DeviceKey } from "./devices";
 import { platform } from "./platform";
 import { useMergedConvs, type Scope } from "./store";
 import type { ServerEvent } from "./types";
-import { companyName, useWorkspaceRevision, workspaceTitle, workspaceView } from "./workspace";
+import { useWorkspaceRevision, workspaceTitle, workspaceView } from "./workspace";
 
 // ---------------------------------------------------------------- 读取
 
@@ -143,10 +143,7 @@ export function resourceScopeConns(connections: readonly DeviceConn[], scope: Sc
   if (current?.status.phase === "online") return [current];
   const online = enabled.filter((c) => c.status.phase === "online");
   if (!online.length) return current ? [current] : [];
-  if (online.length > 1) {
-    const first = companyName(online[0]);
-    if (first && online.every((c) => companyName(c) === first)) return online;
-  }
+  if (online.length > 1) return online;
   return [online[0]];
 }
 
@@ -156,6 +153,28 @@ export function effectiveResourceScope(connections: readonly DeviceConn[], scope
   const conns = resourceScopeConns(connections, scope, scopeManual);
   if (conns.length > 1) return "all";
   return conns[0]?.key ?? scope;
+}
+
+/** 跟随左上角全局 scope 的在线服务端列表：全部设备时返回全部在线服务端；指定设备时仅返回该设备；无在线设备时回退到当前路由设备 */
+export function useScopedOnlineConns(): DeviceConn[] {
+  const routeDevice = useDeviceKey();
+  const routeConn = useDeviceConn();
+  const connections = useConnections();
+  const { scope } = useMergedConvs();
+  return useMemo(() => {
+    const enabled = connections.filter((c) => c.enabled);
+    const online = enabled.filter((c) => c.status.phase === "online");
+    if (scope === "all") {
+      if (online.length) return online;
+      if (routeConn) return [routeConn];
+      return enabled.slice(0, 1);
+    }
+    const picked = enabled.find((c) => c.key === scope);
+    if (picked) return [picked];
+    if (online.length) return online;
+    if (routeConn) return [routeConn];
+    return enabled.filter((c) => c.key === routeDevice);
+  }, [connections, scope, routeConn, routeDevice]);
 }
 
 export function useResourceScope(): Scope {

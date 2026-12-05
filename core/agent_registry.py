@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import secrets
 import shutil
@@ -135,7 +136,14 @@ def _new_package(destination):
     with tempfile.TemporaryDirectory(prefix=".publish-", dir=destination.parent) as tmp:
         stage = Path(tmp) / "package"
         yield stage
-        stage.rename(destination)
+        for attempt in range(6 if os.name == "nt" else 1):
+            try:
+                stage.rename(destination)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
 
 def _save_fields(directory, fields, base_model):

@@ -3,11 +3,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, 
 import { ArrowDown, ArrowUp, ChevronRight, Ellipsis, EyeOff, GripVertical, Network, Plus, TableProperties, Trash2, Undo2, X } from "lucide-react";
 import {
   AI_ACCESS_LABEL, ApiError, canHideField, errCode, errText, FIELD_KIND_LABEL, fieldKind, fieldOrder, isEmptyValue, isSystemField, isUnconfirmed,
-  moveField, optionChanges, optionsProblem, placeField, placementOf, requestIds, useDeviceConn, useLegacySchema, useSchema, useWorkspace, valueProblem,
+  moveField, optionChanges, optionsProblem, placeField, placementOf, requestIds, useDeviceConn, useLegacySchema, useSchema, useScopedOnlineConns, useWorkspace, valueProblem,
   type DeviceConn, type FieldAiAccess, type FieldCreate, type FieldKind, type FieldOrderItem, type FieldPlacement, type FieldSpec, type FieldUsage,
   type OptionRow, type OptionTone, type WorkspaceInfo,
 } from "../core";
-import { cx, DeviceScopeSelect, Empty, FieldInput, guardLeave, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast, useLeaveGuard, useMedia } from "../ui";
+import { cx, DeviceBadge, Empty, FieldInput, guardLeave, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast, useLeaveGuard, useMedia } from "../ui";
 import { Field, FormRow } from "./Inbox";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -37,32 +37,53 @@ const MODULE_LABEL: Record<string, string> = { jobs: "岗位", interview: "面�
 const NAME_MAX = 80, DESCRIPTION_MAX = 200;
 
 export function WorkspaceSettings() {
-  const conn = useDeviceConn();
-  const view = useWorkspace();
-  const readOnly = !conn?.canOperate;
+  const routeConn = useDeviceConn();
+  const scopedConns = useScopedOnlineConns();
+  const targets = scopedConns.length ? scopedConns : routeConn ? [routeConn] : [];
+  const isMulti = targets.length > 1;
   return (
     <div className="h-full overflow-y-auto bg-panel">
       <div className="page-content settings-form">
         <header className="page-heading mb-0">
           <h1>工作区</h1>
-          <div className="flex items-center gap-2">
-            <DeviceScopeSelect page="workspace" />
-            {view.info && (view.legacy ? <span className="quiet-badge">需更新此设备</span> : readOnly && <ReadOnlyBadge />)}
-          </div>
         </header>
-        {conn && view.info ? <>
-          {view.error && <LoadState status="error" error={view.error} what="工作区信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
-          {!view.legacy && <WorkspaceForm conn={conn} info={view.info} readOnly={readOnly} />}
-          <section>
-            <h2>功能</h2>
-            <dl className="divide-y divide-line text-[13px]">
-              {[["预设", PRESET_LABEL[view.info.preset]], ["已启用模块", view.modules.map((m) => MODULE_LABEL[m] ?? m).join("、") || "无"]].map(([k, v]) => (
-                <div key={k} className="flex items-center justify-between gap-3 py-2.5"><dt>{k}</dt><dd className="text-muted">{v}</dd></div>
-              ))}
-            </dl>
-          </section>
-        </> : <LoadState status={view.status} error={view.error} what="工作区信息" onRetry={() => void conn?.workspace.loadWorkspace()} />}
+        {!targets.length ? (
+          <LoadState status="offline" error={null} what="工作区信息" onRetry={() => {}} />
+        ) : (
+          <div className={cx("flex flex-col", isMulti && "gap-8")}>
+            {targets.map((c) => (
+              <WorkspaceServerSection key={`${c.key}:${c.identityKey}`} conn={c} showDevice={isMulti} />
+            ))}
+          </div>
+        )}
       </div>
+    </div>
+  );
+}
+
+function WorkspaceServerSection({ conn, showDevice }: { conn: DeviceConn; showDevice: boolean }) {
+  const view = useWorkspace(conn.key);
+  const readOnly = !conn.canOperate;
+  return (
+    <div className={cx("flex flex-col gap-5", showDevice && "rounded-xl border border-line bg-panel p-5")}>
+      {(showDevice || (view.info && (view.legacy || readOnly))) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {showDevice ? <DeviceBadge name={conn.name} platform={conn.platform} /> : <span />}
+          {view.info && (view.legacy ? <span className="quiet-badge">需更新此设备</span> : readOnly && <ReadOnlyBadge />)}
+        </div>
+      )}
+      {view.info ? <>
+        {view.error && <LoadState status="error" error={view.error} what="工作区信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
+        {!view.legacy && <WorkspaceForm conn={conn} info={view.info} readOnly={readOnly} />}
+        <section>
+          <h2>功能</h2>
+          <dl className="divide-y divide-line text-[13px]">
+            {[["预设", PRESET_LABEL[view.info.preset]], ["已启用模块", view.modules.map((m) => MODULE_LABEL[m] ?? m).join("、") || "无"]].map(([k, v]) => (
+              <div key={k} className="flex items-center justify-between gap-3 py-2.5"><dt>{k}</dt><dd className="text-muted">{v}</dd></div>
+            ))}
+          </dl>
+        </section>
+      </> : <LoadState status={view.status} error={view.error} what="工作区信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
     </div>
   );
 }
@@ -135,9 +156,29 @@ const NEW = Symbol("new");
 type Selection = string | typeof NEW | null;
 
 export default function Fields() {
-  const conn = useDeviceConn();
-  const view = useSchema();
-  const docked = useMedia("(min-width: 1024px)");
+  const routeConn = useDeviceConn();
+  const scopedConns = useScopedOnlineConns();
+  const targets = scopedConns.length ? scopedConns : routeConn ? [routeConn] : [];
+  if (targets.length <= 1) {
+    return <FieldsSingle key={targets[0]?.identityKey ?? "none"} conn={targets[0]} />;
+  }
+  return (
+    <div className="h-full overflow-y-auto bg-panel">
+      <div className="page-content flex flex-col gap-6">
+        <header className="page-heading mb-0">
+          <h1>客户字段</h1>
+        </header>
+        {targets.map((c) => (
+          <FieldsSingle key={`${c.key}:${c.identityKey}`} conn={c} embedded />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function FieldsSingle({ conn, embedded = false }: { conn?: DeviceConn; embedded?: boolean }) {
+  const view = useSchema(conn?.key);
+  const docked = useMedia("(min-width: 1024px)") && !embedded;
   const legacyConns = useMemo(() => (conn ? [conn] : []), [conn]);
   useLegacySchema(legacyConns);
   const [selected, setSelected] = useState<Selection>(null);
@@ -165,9 +206,9 @@ export default function Fields() {
 
   useLayoutEffect(() => {
     if (!refocus.current) return;
-    document.getElementById(`field-${refocus.current}`)?.focus({ preventScroll: true });
+    document.getElementById(`field-${conn?.key ?? "local"}-${refocus.current}`)?.focus({ preventScroll: true });
     refocus.current = null;
-  }, [order]);
+  }, [order, conn?.key]);
 
   /** 先按新顺序显示，再依次保存；失败回到服务端顺序 */
   const reorder = async (items: FieldOrderItem[]) => {
@@ -237,86 +278,97 @@ export default function Fields() {
   );
   const editorTitle = selected === NEW ? "新建字段" : (typeof selected === "string" && byName.get(selected)?.label) || "字段";
 
+  const content = (
+    <div className={cx(embedded ? "rounded-xl border border-line bg-panel p-5" : "page-content")}>
+      <header className={cx(embedded ? "mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3" : "page-heading")}>
+        {embedded && conn ? <DeviceBadge name={conn.name} platform={conn.platform} /> : <h1>客户字段</h1>}
+        <div className="flex items-center gap-2">
+          {view.legacy || (conn?.info && !conn.info.capabilities?.includes("client_schema_v1")) ? <span className="quiet-badge">需更新此设备</span>
+            : view.payload && readOnly ? <ReadOnlyBadge />
+            : view.payload && <button type="button" className="btn-primary" onClick={() => select(NEW)}><Plus className="h-4 w-4" aria-hidden />新建字段</button>}
+        </div>
+      </header>
+      <p className="sr-only" role="status">{announce}</p>
+      {view.payload && view.error && <div className="mb-4"><LoadState status="error" error={view.error} what="客户字段" onRetry={() => void conn?.workspace.loadSchema()} /></div>}
+      {!view.payload ? (
+        conn?.info && !conn.info.capabilities?.includes("client_schema_v1") && conn.status.phase === "online"
+          ? <Empty icon={<TableProperties className="h-6 w-6" />} title="更新此设备后可查看和编辑字段" />
+          : <LoadState status={view.status} error={view.error} what="客户字段" onRetry={() => void conn?.workspace.loadSchema()} />
+      ) : <>
+        {GROUPS.map(([placement, title]) => {
+          const names = order.filter((i) => i.placement === placement).map((i) => i.name);
+          return <section key={placement} className="mb-6" aria-label={title}>
+            <h2 className="mb-1 px-2 text-2xs font-medium text-faint">{title}</h2>
+            <ul className="min-h-10 rounded-lg" onDragOver={(e) => dropAt(e, placement, -1, names)} onDrop={drop}>
+              {names.map((name, index) => {
+                const f = byName.get(name);
+                if (!f) return null;
+                const on = selected === name;
+                const mark = drag?.over?.placement === placement && drag.over.before === name;
+                return <li key={name} draggable={!readOnly} className={cx("group/row relative flex min-h-11 items-center gap-1 rounded-lg pr-1 transition-colors", on ? "bg-select" : "hover:bg-hover", drag?.name === name && "opacity-50")}
+                  onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", name); setDrag({ name }); }}
+                  onDragEnd={() => setDrag(null)} onDragOver={(e) => dropAt(e, placement, index, names)} onDrop={drop}>
+                  {mark && <span aria-hidden className="absolute inset-x-0 -top-px h-0.5 rounded-full bg-primary" />}
+                  {drag?.over?.placement === placement && drag.over.before === null && index === names.length - 1 && <span aria-hidden className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-primary" />}
+                  {readOnly ? <span className="w-2" /> : <GripVertical aria-hidden className="h-4 w-4 shrink-0 cursor-grab text-faint opacity-0 group-hover/row:opacity-100 [@media(pointer:coarse)]:hidden" />}
+                  <button type="button" id={`field-${conn?.key ?? "local"}-${name}`} aria-current={on || undefined} aria-keyshortcuts={readOnly ? undefined : "Alt+ArrowUp Alt+ArrowDown"}
+                    className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg px-1 text-left text-[13px]" onClick={() => select(name)}
+                    onKeyDown={(e: KeyboardEvent) => {
+                      if (readOnly || !e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+                      e.preventDefault();
+                      move(name, e.key === "ArrowUp" ? -1 : 1);
+                    }}>
+                    <span className="min-w-0 truncate font-medium">{f.label}{f.required && <span className="text-danger" title="必填"> *<span className="sr-only">必填</span></span>}</span>
+                    <span className="ml-auto shrink-0 text-2xs text-faint">{FIELD_KIND_LABEL[fieldKind(f)]}</span>
+                  </button>
+                  {!readOnly && <div className="relative shrink-0">
+                    <button type="button" className="icon-btn" aria-label={`${f.label} 的操作`} aria-haspopup="menu" aria-expanded={menu === name}
+                      onClick={() => setMenu(menu === name ? null : name)}><Ellipsis className="h-4 w-4" aria-hidden /></button>
+                    <Popover open={menu === name} onClose={() => setMenu(null)} className="right-0 top-full mt-1 w-44">
+                      <button type="button" role="menuitem" tabIndex={-1} className="popover-action" disabled={same(moveField(order, name, -1), order)} onClick={() => { setMenu(null); move(name, -1); }}><ArrowUp className="h-4 w-4" aria-hidden />上移</button>
+                      <button type="button" role="menuitem" tabIndex={-1} className="popover-action" disabled={same(moveField(order, name, 1), order)} onClick={() => { setMenu(null); move(name, 1); }}><ArrowDown className="h-4 w-4" aria-hidden />下移</button>
+                      {GROUPS.filter(([p]) => p !== placement).map(([p, label]) => <button key={p} type="button" role="menuitem" tabIndex={-1} className="popover-action"
+                        onClick={() => { setMenu(null); refocus.current = name; void reorder(placeField(order, name, p, null)); }}><ChevronRight className="h-4 w-4" aria-hidden />移到{label}</button>)}
+                      {canHideField(f) && <button type="button" role="menuitem" tabIndex={-1} className="popover-action" disabled={busy} onClick={() => { setMenu(null); setHidden(f, true); }}><EyeOff className="h-4 w-4" aria-hidden />停用</button>}
+                    </Popover>
+                  </div>}
+                </li>;
+              })}
+              {!names.length && <li className={cx("flex h-11 items-center rounded-lg border border-dashed px-3 text-2xs text-faint", drag?.over?.placement === placement ? "border-primary" : "border-line")}>暂无</li>}
+            </ul>
+          </section>;
+        })}
+        {hidden.length > 0 && <details className="group">
+          <summary className="flex min-h-9 cursor-pointer list-none items-center gap-1 rounded-lg px-2 text-2xs font-medium text-faint hover:text-fg [&::-webkit-details-marker]:hidden [@media(pointer:coarse)]:min-h-11">
+            <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden />已停用 {hidden.length}
+          </summary>
+          <ul>
+            {hidden.map((f) => <li key={f.name} className="flex min-h-11 items-center gap-1 rounded-lg px-3 text-[13px] text-muted">
+              <span className="min-w-0 flex-1 truncate">{f.label}</span>
+              {!readOnly && <>
+                <button type="button" className="btn-ghost shrink-0" disabled={busy} aria-label={`恢复 ${f.label}`} onClick={() => setHidden(f, false)}><Undo2 className="h-4 w-4" aria-hidden />恢复</button>
+                {!isSystemField(f) && <button type="button" className="icon-btn shrink-0" aria-label={`删除 ${f.label}`} title="删除" onClick={() => setDeleting(f)}><Trash2 className="h-4 w-4" aria-hidden /></button>}
+              </>}
+            </li>)}
+          </ul>
+        </details>}
+      </>}
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <>
+        {content}
+        {editor && <Modal open title={conn ? `${editorTitle} · ${conn.name}` : editorTitle} width={480} onClose={() => select(null)}>{editor}</Modal>}
+        {deleting && conn && <DeleteDialog conn={conn} spec={byName.get(deleting.name) ?? deleting} onClose={() => setDeleting(null)} />}
+      </>
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0 bg-panel">
-      <div className="min-w-0 flex-1 overflow-y-auto">
-        <div className="page-content">
-          <header className="page-heading">
-            <h1>客户字段</h1>
-            <div className="flex items-center gap-2">
-              <DeviceScopeSelect page="fields" />
-              {view.legacy || (conn?.info && !conn.info.capabilities?.includes("client_schema_v1")) ? <span className="quiet-badge">需更新此设备</span>
-                : view.payload && readOnly ? <ReadOnlyBadge />
-                : view.payload && <button type="button" className="btn-primary" onClick={() => select(NEW)}><Plus className="h-4 w-4" aria-hidden />新建字段</button>}
-            </div>
-          </header>
-          <p className="sr-only" role="status">{announce}</p>
-          {view.payload && view.error && <div className="mb-4"><LoadState status="error" error={view.error} what="客户字段" onRetry={() => void conn?.workspace.loadSchema()} /></div>}
-          {!view.payload ? (
-            conn?.info && !conn.info.capabilities?.includes("client_schema_v1") && conn.status.phase === "online"
-              ? <Empty icon={<TableProperties className="h-6 w-6" />} title="更新此设备后可查看和编辑字段" />
-              : <LoadState status={view.status} error={view.error} what="客户字段" onRetry={() => void conn?.workspace.loadSchema()} />
-          ) : <>
-            {GROUPS.map(([placement, title]) => {
-              const names = order.filter((i) => i.placement === placement).map((i) => i.name);
-              return <section key={placement} className="mb-6" aria-label={title}>
-                <h2 className="mb-1 px-2 text-2xs font-medium text-faint">{title}</h2>
-                <ul className="min-h-10 rounded-lg" onDragOver={(e) => dropAt(e, placement, -1, names)} onDrop={drop}>
-                  {names.map((name, index) => {
-                    const f = byName.get(name);
-                    if (!f) return null;
-                    const on = selected === name;
-                    const mark = drag?.over?.placement === placement && drag.over.before === name;
-                    return <li key={name} draggable={!readOnly} className={cx("group/row relative flex min-h-11 items-center gap-1 rounded-lg pr-1 transition-colors", on ? "bg-select" : "hover:bg-hover", drag?.name === name && "opacity-50")}
-                      onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", name); setDrag({ name }); }}
-                      onDragEnd={() => setDrag(null)} onDragOver={(e) => dropAt(e, placement, index, names)} onDrop={drop}>
-                      {mark && <span aria-hidden className="absolute inset-x-0 -top-px h-0.5 rounded-full bg-primary" />}
-                      {drag?.over?.placement === placement && drag.over.before === null && index === names.length - 1 && <span aria-hidden className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-primary" />}
-                      {readOnly ? <span className="w-2" /> : <GripVertical aria-hidden className="h-4 w-4 shrink-0 cursor-grab text-faint opacity-0 group-hover/row:opacity-100 [@media(pointer:coarse)]:hidden" />}
-                      <button type="button" id={`field-${name}`} aria-current={on || undefined} aria-keyshortcuts={readOnly ? undefined : "Alt+ArrowUp Alt+ArrowDown"}
-                        className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-lg px-1 text-left text-[13px]" onClick={() => select(name)}
-                        onKeyDown={(e: KeyboardEvent) => {
-                          if (readOnly || !e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
-                          e.preventDefault();
-                          move(name, e.key === "ArrowUp" ? -1 : 1);
-                        }}>
-                        <span className="min-w-0 truncate font-medium">{f.label}{f.required && <span className="text-danger" title="必填"> *<span className="sr-only">必填</span></span>}</span>
-                        <span className="ml-auto shrink-0 text-2xs text-faint">{FIELD_KIND_LABEL[fieldKind(f)]}</span>
-                      </button>
-                      {!readOnly && <div className="relative shrink-0">
-                        <button type="button" className="icon-btn" aria-label={`${f.label} 的操作`} aria-haspopup="menu" aria-expanded={menu === name}
-                          onClick={() => setMenu(menu === name ? null : name)}><Ellipsis className="h-4 w-4" aria-hidden /></button>
-                        <Popover open={menu === name} onClose={() => setMenu(null)} className="right-0 top-full mt-1 w-44">
-                          <button type="button" role="menuitem" tabIndex={-1} className="popover-action" disabled={same(moveField(order, name, -1), order)} onClick={() => { setMenu(null); move(name, -1); }}><ArrowUp className="h-4 w-4" aria-hidden />上移</button>
-                          <button type="button" role="menuitem" tabIndex={-1} className="popover-action" disabled={same(moveField(order, name, 1), order)} onClick={() => { setMenu(null); move(name, 1); }}><ArrowDown className="h-4 w-4" aria-hidden />下移</button>
-                          {GROUPS.filter(([p]) => p !== placement).map(([p, label]) => <button key={p} type="button" role="menuitem" tabIndex={-1} className="popover-action"
-                            onClick={() => { setMenu(null); refocus.current = name; void reorder(placeField(order, name, p, null)); }}><ChevronRight className="h-4 w-4" aria-hidden />移到{label}</button>)}
-                          {canHideField(f) && <button type="button" role="menuitem" tabIndex={-1} className="popover-action" disabled={busy} onClick={() => { setMenu(null); setHidden(f, true); }}><EyeOff className="h-4 w-4" aria-hidden />停用</button>}
-                        </Popover>
-                      </div>}
-                    </li>;
-                  })}
-                  {!names.length && <li className={cx("flex h-11 items-center rounded-lg border border-dashed px-3 text-2xs text-faint", drag?.over?.placement === placement ? "border-primary" : "border-line")}>暂无</li>}
-                </ul>
-              </section>;
-            })}
-            {hidden.length > 0 && <details className="group">
-              <summary className="flex min-h-9 cursor-pointer list-none items-center gap-1 rounded-lg px-2 text-2xs font-medium text-faint hover:text-fg [&::-webkit-details-marker]:hidden [@media(pointer:coarse)]:min-h-11">
-                <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden />已停用 {hidden.length}
-              </summary>
-              <ul>
-                {hidden.map((f) => <li key={f.name} className="flex min-h-11 items-center gap-1 rounded-lg px-3 text-[13px] text-muted">
-                  <span className="min-w-0 flex-1 truncate">{f.label}</span>
-                  {!readOnly && <>
-                    <button type="button" className="btn-ghost shrink-0" disabled={busy} aria-label={`恢复 ${f.label}`} onClick={() => setHidden(f, false)}><Undo2 className="h-4 w-4" aria-hidden />恢复</button>
-                    {!isSystemField(f) && <button type="button" className="icon-btn shrink-0" aria-label={`删除 ${f.label}`} title="删除" onClick={() => setDeleting(f)}><Trash2 className="h-4 w-4" aria-hidden /></button>}
-                  </>}
-                </li>)}
-              </ul>
-            </details>}
-          </>}
-        </div>
-      </div>
+      <div className="min-w-0 flex-1 overflow-y-auto">{content}</div>
       {editor && (docked
         ? <aside aria-label="字段设置" className="flex w-[360px] shrink-0 flex-col border-l border-line">
             <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pl-5 pr-3">

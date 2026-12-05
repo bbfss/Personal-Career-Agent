@@ -710,6 +710,10 @@ describe("reminders", () => {
     const banner = () => renderToStaticMarkup(createElement(DeviceBanner, { route: parseHash("#/inbox") }));
     const button = () => renderToStaticMarkup(createElement(UpdateButton, { collapsed: false, onOpen: () => {} }));
     expect(button()).toContain('aria-label="1 项可更新"');
+    expect(button()).toContain('data-update-dot="update"');
+    // 查看完更新弹窗后右上角红点消失
+    acknowledgeUpdates();
+    expect(button()).not.toContain("data-update-dot");
     local.down();
     expect(isDeviceUpdating("local")).toBe(false);
     expect(banner()).toContain("无法连接后端");

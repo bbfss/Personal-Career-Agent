@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Trash2, Unlink, Users, Workflow, type LucideIcon } from "lucide-react";
-import { isMock, platform, useClient, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DesktopWeChatBridgeStartRequest, type DesktopWeChatBridgeState, type DeviceConn, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
+import { isMock, platform, useClient, useConnections, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, useDeviceResources, useScopedOnlineConns, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DesktopWeChatBridgeStartRequest, type DesktopWeChatBridgeState, type DeviceConn, type DeviceKey, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ResourceSpec, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
 import { useChannels, usePlugins } from "../management";
-import { cx, DeviceBadge, DeviceScopeSelect, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, Spinner, Switch, TagInput, toast } from "../ui";
+import { cx, DeviceBadge, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, ServerTargetField, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 import { QRCode } from "../components/EnrollWait";
 import { DesktopPermissionPanel, openPermissionOnboardingModal, useDesktopPermissionGuide } from "../components/PermissionOnboarding";
@@ -50,9 +50,25 @@ function useScope() {
   return { device, conn, client, guard, readOnly };
 }
 
+const NO_CONNS: DeviceConn[] = [];
+const PLUGINS_SPEC: ResourceSpec<Plugin[]> = {
+  stale: (e) => e.type === "plugin",
+  load: (conn) => conn.client.plugins(),
+};
+const CHANNELS_SPEC: ResourceSpec<{ accounts: ChannelAccount[]; drivers: ChannelDriver[] }> = {
+  stale: (e) => e.type === "channel",
+  load: async (conn) => {
+    const [accounts, drivers] = await Promise.all([conn.client.channels(), conn.client.channelDrivers()]);
+    return { accounts, drivers };
+  },
+};
+let pendingChannelLogin: { device: DeviceKey; id: string } | null = null;
+
 /** 解析设备内 /api 图片地址；媒体票据刷新后重新计算，失败状态按解析后的地址记录 */
-function useImageSrc(path?: string) {
-  const { conn, client } = useScope();
+function useImageSrc(path?: string, targetConn?: DeviceConn) {
+  const scope = useScope();
+  const conn = targetConn ?? scope.conn;
+  const client = targetConn?.client ?? scope.client;
   const [failed, setFailed] = useState<string>();
   void conn?.media.param();
   const isUrl = !!path && /^(https?:\/\/|\/(?!\/))/i.test(path);
@@ -71,8 +87,8 @@ const typeOf = (s: JsonSchema): string => {
   return t ?? (s.enum ? "string" : s.properties ? "object" : "string");
 };
 
-function PluginIcon({ plugin }: { plugin: Plugin }) {
-  const img = useImageSrc(plugin.icon);
+function PluginIcon({ plugin, targetConn }: { plugin: Plugin; targetConn?: DeviceConn }) {
+  const img = useImageSrc(plugin.icon, targetConn);
   if (brandOf(plugin.id)) return <ChannelMark id={plugin.id} size={36} muted={plugin.status !== "enabled"} />;
   const Icon = ICONS[plugin.category] ?? Plug;
   return <span aria-hidden className="plugin-icon">
@@ -89,50 +105,74 @@ function PluginStatus({ status }: { status: Plugin["status"] }) {
 }
 
 export default function Tools({ section = "plugins", routeId, agents: agentsProp }: { section?: ToolSection; routeId?: string; agents?: AgentSummary[] }) {
-  const { device, readOnly } = useScope();
+  const { device, conn: routeConn, readOnly: routeReadOnly } = useScope();
   const { agents: deviceAgents } = useDeviceAgents();
   const agents = deviceAgents ?? agentsProp ?? [];
   if (section === "channels") {
-    return <ChannelsView key={device} routeId={routeId} />;
+    return <ChannelsView routeId={routeId} />;
   }
-  const { plugins: remote, error, reload } = usePlugins();
-  const supplemental = remote ? CHANNEL_FALLBACKS.filter((p) => !remote.some((other) => other.id === p.id)) : [];
-  const allPlugins = remote && [...remote, ...supplemental];
-  const directoryOnly = (plugin: Plugin) => supplemental.some((p) => p.id === plugin.id);
+  const scopedConns = useScopedOnlineConns();
+  const isMulti = !routeId && scopedConns.length > 1;
+  const single = usePlugins(undefined, !isMulti);
+  const multi = useDeviceResources(isMulti ? scopedConns : NO_CONNS, PLUGINS_SPEC);
 
   const [filter, setFilter] = useState<string>("all");
   const [q, setQ] = useState("");
   const [add, setAdd] = useState(false);
 
-  const current = allPlugins?.find((p) => p.id === routeId) ?? allPlugins?.find((p) => p.tools.some((t) => t.name === routeId));
-  if (current) {
-    return (
-      <PluginDetail
-        key={`${device}:${current.id}`}
-        plugin={current}
-        section={sectionOfPlugin(current)}
-        agents={agents}
-        reload={reload}
-        directoryOnly={directoryOnly(current)}
-        openTool={current.id !== routeId ? routeId : undefined}
-      />
-    );
+  const singleSupplemental = single.plugins ? CHANNEL_FALLBACKS.filter((p) => !single.plugins!.some((other) => other.id === p.id)) : [];
+  const singleAll = single.plugins && [...single.plugins, ...singleSupplemental];
+  const directoryOnly = (plugin: Plugin) => singleSupplemental.some((p) => p.id === plugin.id);
+
+  if (routeId) {
+    const current = singleAll?.find((p) => p.id === routeId) ?? singleAll?.find((p) => p.tools.some((t) => t.name === routeId));
+    if (current) {
+      return (
+        <PluginDetail
+          key={`${device}:${current.id}`}
+          plugin={current}
+          section={sectionOfPlugin(current)}
+          agents={agents}
+          reload={single.reload}
+          directoryOnly={directoryOnly(current)}
+          openTool={current.id !== routeId ? routeId : undefined}
+        />
+      );
+    }
   }
+
+  type ScopedPluginItem = { plugin: Plugin; conn?: DeviceConn; deviceKey: DeviceKey; directoryOnly: boolean };
+  const allItems: ScopedPluginItem[] | undefined = isMulti
+    ? (multi.sources.some((s) => s.data !== null) || multi.sources.every((s) => !s.loading)
+      ? multi.sources.flatMap((s) => (s.data ?? []).map((plugin) => ({ plugin, conn: s.conn, deviceKey: s.conn.key, directoryOnly: false })))
+      : undefined)
+    : singleAll?.map((plugin) => ({ plugin, conn: routeConn, deviceKey: device, directoryOnly: directoryOnly(plugin) }));
 
   const meta = SECTION_META[section];
   const SectionIcon = meta.icon;
-  const scoped = allPlugins?.filter((p) => p.category !== "model" && sectionOfPlugin(p) === section);
+  const scoped = allItems?.filter((item) => item.plugin.category !== "model" && sectionOfPlugin(item.plugin) === section);
   const keyword = q.trim().toLowerCase();
-  const filtered = scoped?.filter((p) => {
+  const filtered = scoped?.filter(({ plugin: p, conn }) => {
     const category = p.category === "mail" ? "email" : p.category === "messaging" ? "communication" : p.category;
     const matchCategory = section !== "plugins"
       || filter === "all"
       || filter === category
       || (filter === "calendar" && p.id === "outlook")
       || (filter === "enabled" && p.status === "enabled");
-    const matchKeyword = !keyword || [p.name, p.description, String(p.config.url ?? ""), String(p.config.command ?? ""), ...p.tools.map((t) => t.name)].join(" ").toLowerCase().includes(keyword);
+    const matchKeyword = !keyword || [p.name, p.description, conn?.name ?? "", String(p.config.url ?? ""), String(p.config.command ?? ""), ...p.tools.map((t) => t.name)].join(" ").toLowerCase().includes(keyword);
     return matchCategory && matchKeyword;
   });
+
+  const writableTargets = isMulti
+    ? scopedConns.filter((c) => c.canOperate)
+    : routeConn && !routeReadOnly ? [routeConn] : [];
+  const readOnly = isMulti ? writableTargets.length === 0 : routeReadOnly;
+  const failedSources = isMulti ? multi.sources.filter((s) => s.error) : [];
+  const error = isMulti ? "" : single.error;
+  const reloadAll = async (targetConn?: DeviceConn) => {
+    if (isMulti) await multi.reload(targetConn);
+    else await single.reload();
+  };
 
   return (
     <div className="h-full overflow-y-auto">
@@ -140,7 +180,6 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
         <header className="page-heading">
           <h1>{meta.title}</h1>
           <div className="flex items-center gap-2">
-            <DeviceScopeSelect page={section} />
             {readOnly ? <ReadOnlyBadge /> : section === "mcp" && (
               <button type="button" className="btn-primary" onClick={() => setAdd(true)}>
                 <Plus className="h-4 w-4" />
@@ -149,6 +188,17 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
             )}
           </div>
         </header>
+
+        {failedSources.length > 0 && (
+          <div className="mb-4 flex flex-col gap-2">
+            {failedSources.map((s) => (
+              <p key={s.conn.key} role="alert" className="flex flex-wrap items-center gap-2 text-2xs text-danger">
+                <span>{s.conn.name}：{s.error}</span>
+                <button type="button" className="btn-outline h-7 px-2 text-2xs" onClick={() => void multi.reload(s.conn)}>重试</button>
+              </p>
+            ))}
+          </div>
+        )}
 
         {(section === "plugins" || (scoped && scoped.length > 0)) && (
           <div className="plugin-toolbar">
@@ -166,7 +216,7 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
             </label>
             {section === "plugins" && (
               <div className="flex flex-wrap gap-1" role="group" aria-label="插件类别">
-                {PLUGIN_CATEGORIES.filter(([key]) => key !== "rider" || scoped?.some((p) => p.category === "rider")).map(([key, label]) => (
+                {PLUGIN_CATEGORIES.filter(([key]) => key !== "rider" || scoped?.some((item) => item.plugin.category === "rider")).map(([key, label]) => (
                   <button
                     type="button"
                     className={cx("filter-button", filter === key && "filter-active")}
@@ -183,7 +233,7 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
         )}
 
         {error ? (
-          <p role="alert" className="text-danger">{error} <button className="btn-outline" onClick={reload}>重试</button></p>
+          <p role="alert" className="text-danger">{error} <button className="btn-outline" onClick={() => void reloadAll()}>重试</button></p>
         ) : !filtered ? (
           <Spinner />
         ) : routeId ? (
@@ -201,31 +251,34 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
           </Empty>
         ) : (
           <ul className="plugin-grid">
-            {filtered.map((p) => {
+            {filtered.map(({ plugin: p, conn: itemConn, deviceKey, directoryOnly: isDirOnly }) => {
               const mcpMeta = p.kind === "mcp"
                 ? (p.config.transport === "http" ? `HTTP · ${String(p.config.url ?? "")}` : `stdio · ${String(p.config.command ?? "")}`)
                 : "";
               return (
-                <li key={p.id} className="plugin-card">
+                <li key={`${deviceKey}:${p.id}`} className="plugin-card">
                   <div className="flex items-center gap-3">
-                    <PluginIcon plugin={p} />
+                    <PluginIcon plugin={p} targetConn={itemConn} />
                     <h2 className="min-w-0 flex-1 truncate font-semibold" title={p.name}>
-                      <a className="plugin-card-link" href={href(section, p.id, device)}>{p.name}</a>
+                      <a className="plugin-card-link" href={href(section, p.id, deviceKey)}>{p.name}</a>
                     </h2>
-                    {!directoryOnly(p) && <PluginAction plugin={p} section={section} reload={reload} compact />}
+                    {!isDirOnly && <PluginAction plugin={p} section={section} targetConn={itemConn} reload={() => reloadAll(itemConn)} compact />}
                   </div>
                   <p className={cx("line-clamp-2 text-[13px] leading-5 text-muted", mcpMeta && "font-mono text-2xs")}>
                     {mcpMeta || p.description}
                   </p>
                   <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-3">
                     <PluginStatus status={p.status} />
-                    {p.kind === "mcp" ? (
-                      <span className="text-2xs text-muted">{p.tools.length} 个工具</span>
-                    ) : p.tools.length > 0 ? (
-                      <span className="text-2xs text-muted">
-                        {p.tools.length} 个工具{p.status === "needs_auth" && " · 授权后可用"}
-                      </span>
-                    ) : null}
+                    <div className="flex min-w-0 items-center gap-2">
+                      {isMulti && itemConn && <DeviceBadge name={itemConn.name} platform={itemConn.platform} className="max-w-[150px]" />}
+                      {p.kind === "mcp" ? (
+                        <span className="shrink-0 text-2xs text-muted">{p.tools.length} 个工具</span>
+                      ) : p.tools.length > 0 ? (
+                        <span className="shrink-0 text-2xs text-muted">
+                          {p.tools.length} 个工具{p.status === "needs_auth" && " · 授权后可用"}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
                 </li>
               );
@@ -233,7 +286,14 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
           </ul>
         )}
       </div>
-      {add && !readOnly && <AddMcp onClose={() => setAdd(false)} reload={reload} />}
+      {add && !readOnly && (
+        <AddMcp
+          targets={writableTargets}
+          initialTargetKey={writableTargets.find((c) => c.key === device)?.key ?? writableTargets.find((c) => c.isLocal)?.key ?? writableTargets[0]?.key ?? device}
+          onClose={() => setAdd(false)}
+          reload={reloadAll}
+        />
+      )}
     </div>
   );
 }
@@ -241,15 +301,20 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
 function PluginAction({
   plugin,
   section,
+  targetConn,
   reload,
   compact,
 }: {
   plugin: Plugin;
   section: ToolSection;
+  targetConn?: DeviceConn;
   reload: () => Promise<void>;
   compact?: boolean;
 }) {
-  const { device, client, readOnly } = useScope();
+  const scope = useScope();
+  const device = targetConn?.key ?? scope.device;
+  const client = targetConn?.client ?? scope.client;
+  const readOnly = targetConn ? targetConn.status.phase === "online" && !targetConn.scopes.includes("operate") : scope.readOnly;
   const [busy, setBusy] = useState(false);
   const [disconnect, setDisconnect] = useState(false);
   const enabled = plugin.status === "enabled";
@@ -690,13 +755,28 @@ function PluginConfiguration({ plugin, reload }: { plugin: Plugin; reload: () =>
   </section>;
 }
 
-function AddMcp({ onClose, reload }: { onClose: () => void; reload: () => Promise<void> }) {
-  const { device, client } = useScope();
+function AddMcp({
+  targets,
+  initialTargetKey,
+  onClose,
+  reload,
+}: {
+  targets: readonly DeviceConn[];
+  initialTargetKey: DeviceKey;
+  onClose: () => void;
+  reload: (targetConn?: DeviceConn) => Promise<void>;
+}) {
+  const scope = useScope();
+  const [targetKey, setTargetKey] = useState<DeviceKey>(initialTargetKey);
+  const targetConn = targets.find((c) => c.key === targetKey) ?? targets[0] ?? scope.conn;
+  const effectiveDevice = targetConn?.key ?? scope.device;
+  const effectiveClient = targetConn?.client ?? scope.client;
   const [transport, setTransport] = useState<McpSettings["transport"]>("stdio");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (busy || (targetConn && !targetConn.canOperate)) return;
     const data = new FormData(event.currentTarget);
     const name = String(data.get("name") ?? "").trim();
     if (!name) return setError("请输入服务器名称");
@@ -716,16 +796,17 @@ function AddMcp({ onClose, reload }: { onClose: () => void; reload: () => Promis
     setBusy(true);
     setError("");
     try {
-      const plugin = await client.createMcp(config);
-      await reload();
+      const plugin = await effectiveClient.createMcp(config);
+      await reload(targetConn);
       onClose();
-      if (plugin?.id) go("mcp", plugin.id, device);
+      if (plugin?.id) go("mcp", plugin.id, effectiveDevice);
       toast("MCP 服务器已添加", "ok");
     } catch (e) { setError(errText(e)); }
     finally { setBusy(false); }
   };
   return <Modal open onClose={() => !busy && onClose()} title="添加 MCP 服务" width={520}>
     <form onSubmit={submit} className="space-y-4">
+      <ServerTargetField targets={targets} value={effectiveDevice} onChange={setTargetKey} disabled={busy} />
       <Field label="名称" required><input name="name" data-autofocus autoComplete="off" required className="input" /></Field>
       <Field label="传输方式">
         <Select
@@ -1106,46 +1187,129 @@ function capabilitySummary(driver: ChannelDriver) {
   ].filter(Boolean).join(" · ");
 }
 
+type ChannelTarget = { conn: DeviceConn; drivers: ChannelDriver[]; accounts: ChannelAccount[] };
+type ScopedChannelItem = { account: ChannelAccount; conn?: DeviceConn; deviceKey: DeviceKey };
+
+function mergeChannelDrivers(driverLists: readonly (readonly ChannelDriver[])[]): ChannelDriver[] {
+  const byId = new Map<string, ChannelDriver>();
+  for (const list of driverLists) {
+    for (const drv of list) {
+      if (drv.builtin) continue;
+      const existing = byId.get(drv.id);
+      if (!existing) {
+        byId.set(drv.id, { ...drv });
+      } else {
+        byId.set(drv.id, {
+          ...existing,
+          implemented: existing.implemented || drv.implemented,
+          account_count: existing.account_count + drv.account_count,
+          can_install: existing.can_install || drv.can_install,
+          home_bridge: existing.home_bridge?.supported ? existing.home_bridge : drv.home_bridge ?? existing.home_bridge,
+        });
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
 function ChannelsView({ routeId }: { routeId?: string }) {
   const { device, client, conn } = useScope();
-  const readOnly = !conn?.canOperate;
-  const { accounts, drivers, error, reload } = useChannels();
+  const scopedConns = useScopedOnlineConns();
+  const isMulti = !routeId && scopedConns.length > 1;
+  const single = useChannels(undefined, !isMulti);
+  const multi = useDeviceResources(isMulti ? scopedConns : NO_CONNS, CHANNELS_SPEC);
   const [q, setQ] = useState("");
   const [addDriver, setAddDriver] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [remove, setRemove] = useState<ChannelAccount | null>(null);
-  const [loginId, setLoginId] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [remove, setRemove] = useState<ScopedChannelItem | null>(null);
+  const [loginId, setLoginId] = useState<string | null>(() =>
+    pendingChannelLogin && pendingChannelLogin.device === device && pendingChannelLogin.id === routeId
+      ? pendingChannelLogin.id
+      : null,
+  );
 
-  const externalAccounts = accounts?.filter((a) => !a.builtin);
-  const current = externalAccounts?.find((a) => a.id === routeId);
+  useEffect(() => {
+    if (routeId && pendingChannelLogin && pendingChannelLogin.device === device && pendingChannelLogin.id === routeId) {
+      setLoginId(routeId);
+      pendingChannelLogin = null;
+    }
+  }, [device, routeId]);
+
+  const singleExternalAccounts = single.accounts?.filter((a) => !a.builtin);
+  const current = routeId ? singleExternalAccounts?.find((a) => a.id === routeId) : undefined;
   if (current) {
-    const driver = drivers?.find((d) => d.id === current.driver);
-    return <ChannelAccountDetail key={current.id} account={current} driver={driver} reload={reload}
+    const driver = single.drivers?.find((d) => d.id === current.driver);
+    return <ChannelAccountDetail key={`${device}:${current.id}`} account={current} driver={driver} reload={single.reload}
       showLogin={loginId === current.id} onLoginChange={(open) => setLoginId(open ? current.id : null)} />;
   }
 
-  const externalDrivers = (drivers ?? []).filter((d) => !d.builtin);
+  const scopedItems: ScopedChannelItem[] | undefined = isMulti
+    ? (multi.sources.some((s) => s.data !== null) || multi.sources.every((s) => !s.loading)
+      ? multi.sources.flatMap((s) =>
+        (s.data?.accounts ?? [])
+          .filter((a) => !a.builtin)
+          .map((account) => ({ account, conn: s.conn, deviceKey: s.conn.key })),
+      )
+      : undefined)
+    : singleExternalAccounts?.map((account) => ({ account, conn, deviceKey: device }));
+
+  const externalDrivers = isMulti
+    ? mergeChannelDrivers(multi.sources.map((s) => s.data?.drivers ?? []))
+    : (single.drivers ?? []).filter((d) => !d.builtin);
   const creatableDrivers = externalDrivers.filter((d) => d.implemented);
   const pendingDrivers = externalDrivers.filter((d) => !d.implemented);
+
+  const writableTargets: ChannelTarget[] = isMulti
+    ? multi.sources
+      .filter((s) => s.conn.canOperate && s.data !== null)
+      .map((s) => ({
+        conn: s.conn,
+        drivers: s.data!.drivers.filter((d) => !d.builtin && d.implemented),
+        accounts: s.data!.accounts.filter((a) => !a.builtin),
+      }))
+      .filter((t) => t.drivers.length > 0)
+    : conn && conn.canOperate && creatableDrivers.length > 0
+      ? [{ conn, drivers: creatableDrivers, accounts: singleExternalAccounts ?? [] }]
+      : [];
+
+  const readOnly = isMulti
+    ? !scopedConns.some((c) => c.canOperate)
+    : !conn?.canOperate;
+  const failedSources = isMulti ? multi.sources.filter((s) => s.error) : [];
+  const error = isMulti ? "" : single.error;
+  const reloadTarget = async (targetConn?: DeviceConn) => {
+    if (isMulti) await multi.reload(targetConn);
+    else await single.reload();
+  };
+
   const keyword = q.trim().toLowerCase();
-  const filteredAccounts = externalAccounts?.filter((a) => {
+  const filteredAccounts = scopedItems?.filter(({ account: a, conn: itemConn }) => {
     if (!keyword) return true;
-    return [a.name, a.id, a.driver_name, a.channel_type, a.login_state.account_label ?? ""].join(" ").toLowerCase().includes(keyword);
+    return [a.name, a.id, a.driver_name, a.channel_type, a.login_state.account_label ?? "", itemConn?.name ?? ""].join(" ").toLowerCase().includes(keyword);
   });
 
-  const setEnabled = async (account: ChannelAccount) => {
-    if (busyId || readOnly) return;
-    setBusyId(account.id);
+  const setEnabled = async (item: ScopedChannelItem) => {
+    const itemConn = item.conn ?? conn;
+    const itemClient = itemConn?.client ?? client;
+    if (busyKey || !itemConn?.canOperate) return;
+    const key = `${item.deviceKey}:${item.account.id}`;
+    setBusyKey(key);
     try {
-      if (account.enabled) await client.disableChannel(account.id);
-      else await client.enableChannel(account.id);
-      await reload();
+      if (item.account.enabled) await itemClient.disableChannel(item.account.id);
+      else await itemClient.enableChannel(item.account.id);
+      await reloadTarget(itemConn);
     } catch (e) {
       toast(errText(e), "error");
     } finally {
-      setBusyId(null);
+      setBusyKey(null);
     }
   };
+
+  const defaultTargetKey =
+    writableTargets.find((t) => t.conn.key === device)?.conn.key
+    ?? writableTargets.find((t) => t.conn.isLocal)?.conn.key
+    ?? writableTargets[0]?.conn.key
+    ?? device;
 
   return (
     <div className="h-full overflow-y-auto">
@@ -1153,12 +1317,11 @@ function ChannelsView({ routeId }: { routeId?: string }) {
         <header className="page-heading">
           <h1>渠道</h1>
           <div className="flex items-center gap-2">
-            <DeviceScopeSelect page="channels" />
-            {readOnly ? conn?.status.phase === "online" && <ReadOnlyBadge /> : (
+            {readOnly ? (!isMulti ? conn?.status.phase === "online" && <ReadOnlyBadge /> : <ReadOnlyBadge />) : (
               <button
                 type="button"
                 className="btn-primary"
-                disabled={creatableDrivers.length === 0}
+                disabled={creatableDrivers.length === 0 || writableTargets.length === 0}
                 title={creatableDrivers.length === 0 ? "暂无可添加的外部渠道驱动" : undefined}
                 onClick={() => setAddDriver(creatableDrivers[0]?.id ?? "")}
               >
@@ -1169,12 +1332,23 @@ function ChannelsView({ routeId }: { routeId?: string }) {
           </div>
         </header>
 
+        {failedSources.length > 0 && (
+          <div className="mb-4 flex flex-col gap-2">
+            {failedSources.map((s) => (
+              <div key={s.conn.key} role="alert" className="channel-alert">
+                <span className="min-w-0 flex-1">{s.conn.name}：{s.error}</span>
+                <button type="button" className="btn-outline" onClick={() => void multi.reload(s.conn)}>重试</button>
+              </div>
+            ))}
+          </div>
+        )}
+
         {error ? (
           <div role="alert" className="channel-alert">
             <span className="min-w-0 flex-1">{error}</span>
-            <button type="button" className="btn-outline" onClick={reload}>重试</button>
+            <button type="button" className="btn-outline" onClick={() => void reloadTarget()}>重试</button>
           </div>
-        ) : !filteredAccounts || !externalAccounts ? (
+        ) : !filteredAccounts || !scopedItems ? (
           <Spinner />
         ) : routeId ? (
           <Empty title="未找到渠道账号">
@@ -1182,14 +1356,14 @@ function ChannelsView({ routeId }: { routeId?: string }) {
           </Empty>
         ) : (
           <div className="flex flex-col gap-10">
-            {externalAccounts.length > 0 && (
+            {scopedItems.length > 0 && (
             <section aria-labelledby="channel-accounts">
               <div className="channel-section-head">
                 <h2 id="channel-accounts">
                   已接入账号
-                  <span className="channel-count">{externalAccounts.length}</span>
+                  <span className="channel-count">{scopedItems.length}</span>
                 </h2>
-                {externalAccounts.length > 2 && (
+                {scopedItems.length > 2 && (
                   <label className="relative block w-full sm:w-60">
                     <Search className="search-icon" />
                     <input
@@ -1211,22 +1385,24 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                 </div>
               ) : (
                 <ul className="channel-card-grid">
-                  {filteredAccounts.map((acc) => {
+                  {filteredAccounts.map((item) => {
+                    const acc = item.account;
+                    const itemReadOnly = !(item.conn ?? conn)?.canOperate;
                     const broken = acc.status === "error" || acc.status === "disconnected";
                     const summary = accessSummary(acc);
                     return (
-                      <li key={acc.id} className={cx("channel-card", !acc.enabled ? "channel-card-off" :
+                      <li key={`${item.deviceKey}:${acc.id}`} className={cx("channel-card", !acc.enabled ? "channel-card-off" :
                         broken ? "channel-card-disconnected" : "channel-card-enabled")}>
                         <div className="channel-card-edge">
                           <ChannelMark id={acc.driver} type={acc.channel_type} icon={acc.icon} size={36} muted={!acc.enabled} />
-                          {!readOnly && <button type="button" className="icon-btn channel-card-control h-8 w-8 text-muted hover:text-danger"
-                            aria-label={`删除 ${acc.name}`} title="删除账号" disabled={!!busyId}
-                            onClick={() => setRemove(acc)}>
+                          {!itemReadOnly && <button type="button" className="icon-btn channel-card-control h-8 w-8 text-muted hover:text-danger"
+                            aria-label={`删除 ${acc.name}`} title="删除账号" disabled={!!busyKey}
+                            onClick={() => setRemove(item)}>
                             <Trash2 className="h-4 w-4" />
                           </button>}
                         </div>
                         <div className="min-w-0">
-                          <a className="channel-card-link" href={href("channels", acc.id, device)} title={acc.name}>
+                          <a className="channel-card-link" href={href("channels", acc.id, item.deviceKey)} title={acc.name}>
                             <span className="truncate">{acc.name}</span>
                           </a>
                           {acc.error ? (
@@ -1236,8 +1412,11 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                           )}
                         </div>
                         <div className="channel-card-edge">
-                          {readOnly ? <ChannelStatusBadge status={acc.enabled ? acc.status : "disabled"} />
-                            : <ChannelStateButton account={acc} disabled={!!busyId} onClick={() => void setEnabled(acc)} />}
+                          {itemReadOnly ? <ChannelStatusBadge status={acc.enabled ? acc.status : "disabled"} />
+                            : <ChannelStateButton account={acc} disabled={!!busyKey} onClick={() => void setEnabled(item)} />}
+                          {isMulti && item.conn && (
+                            <DeviceBadge name={item.conn.name} platform={item.conn.platform} className="min-w-0 max-w-[150px]" />
+                          )}
                         </div>
                       </li>
                     );
@@ -1266,7 +1445,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                           <div className="truncate font-medium" title={drv.name}>{drv.name}</div>
                           <div className="channel-card-meta" title={capabilitySummary(drv)}>{capabilitySummary(drv)}</div>
                         </div>
-                        <button type="button" className="btn-outline self-start" disabled={readOnly} onClick={() => setAddDriver(drv.id)}>
+                        <button type="button" className="btn-outline self-start" disabled={readOnly || writableTargets.length === 0} onClick={() => setAddDriver(drv.id)}>
                           <Plus className="h-3.5 w-3.5" />
                           添加账号<span className="sr-only">：{drv.name}</span>
                         </button>
@@ -1291,24 +1470,36 @@ function ChannelsView({ routeId }: { routeId?: string }) {
         )}
       </div>
 
-      {addDriver !== null && !readOnly && (
+      {addDriver !== null && !readOnly && writableTargets.length > 0 && (
         <AddChannelModal
-          drivers={creatableDrivers}
+          targets={writableTargets}
+          initialTargetKey={defaultTargetKey}
           initialDriver={addDriver}
-          existing={externalAccounts ?? []}
           onClose={() => setAddDriver(null)}
-          onCreated={(account) => {
+          onCreated={(account, targetKey) => {
             setAddDriver(null);
-            if (account.enabled && account.capabilities.qr_login && account.status !== "connected") setLoginId(account.id);
-            go("channels", account.id, device);
+            if (account.enabled && account.capabilities.qr_login && account.status !== "connected") {
+              setLoginId(account.id);
+              pendingChannelLogin = { device: targetKey, id: account.id };
+            }
+            go("channels", account.id, targetKey);
           }}
-          reload={reload}
+          reload={reloadTarget}
         />
       )}
-      {remove && !readOnly && <DeleteChannelModal account={remove} onClose={() => setRemove(null)} onDeleted={async () => {
-        setRemove(null);
-        await reload();
-      }} />}
+      {remove && (remove.conn ?? conn)?.canOperate && (
+        <DeleteChannelModal
+          account={remove.account}
+          targetConn={remove.conn ?? conn}
+          showDevice={isMulti}
+          onClose={() => setRemove(null)}
+          onDeleted={async () => {
+            const target = remove.conn ?? conn;
+            setRemove(null);
+            await reloadTarget(target);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1809,27 +2000,40 @@ function ChannelAgentPicker({
 }
 
 function AddChannelModal({
-  drivers,
+  targets,
+  initialTargetKey,
   initialDriver,
-  existing,
   onClose,
   onCreated,
   reload,
 }: {
-  drivers: ChannelDriver[];
+  targets: ChannelTarget[];
+  initialTargetKey: DeviceKey;
   initialDriver: string;
-  existing: ChannelAccount[];
   onClose: () => void;
-  onCreated: (account: ChannelAccount) => void;
-  reload: () => Promise<void>;
+  onCreated: (account: ChannelAccount, targetKey: DeviceKey) => void;
+  reload: (targetConn?: DeviceConn) => Promise<void>;
 }) {
-  const { conn, device, client, guard } = useScope();
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const [driverId, setDriverId] = useState(initialDriver || drivers[0]?.id || "");
+  const [targetKey, setTargetKey] = useState<DeviceKey>(() =>
+    targets.find((t) => t.conn.key === initialTargetKey)?.conn.key ?? targets[0]?.conn.key ?? initialTargetKey,
+  );
+  const target = targets.find((t) => t.conn.key === targetKey) ?? targets[0];
+  const conn = target?.conn;
+  const device = conn?.key ?? targetKey;
+  const client = conn?.client;
+  const drivers = target?.drivers ?? [];
+  const existing = target?.accounts ?? [];
+  const targetRef = useRef(conn);
+  targetRef.current = conn;
+
+  const [driverId, setDriverId] = useState(() =>
+    drivers.some((d) => d.id === initialDriver) ? initialDriver : drivers[0]?.id || "",
+  );
   const [manual, setManual] = useState(false);
   const [wechatMode, setWechatMode] = useState<WeChatCreateMode>("home_bridge");
   const [replyMode, setReplyMode] = useState<"draft" | "bot" | "human">("draft");
@@ -1840,11 +2044,28 @@ function AddChannelModal({
   const [config, setConfig] = useState<Record<string, unknown>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [feishuMode, setFeishuMode] = useState<FeishuMode>(() => feishuDefaultMode(drivers.find((d) => d.id === driverId)));
+  const [feishuMode, setFeishuMode] = useState<FeishuMode>(() => feishuDefaultMode(drivers.find((d) => d.id === (drivers.some((x) => x.id === initialDriver) ? initialDriver : drivers[0]?.id))));
   const [feishuProfile, setFeishuProfile] = useState("");
   const [confirmShared, setConfirmShared] = useState(false);
 
-  const driver = drivers.find((d) => d.id === driverId);
+  const pickTarget = (nextKey: DeviceKey) => {
+    if (nextKey === targetKey) return;
+    setTargetKey(nextKey);
+    const nextTarget = targets.find((t) => t.conn.key === nextKey);
+    const nextDrivers = nextTarget?.drivers ?? [];
+    const nextDriverId = nextDrivers.some((d) => d.id === driverId) ? driverId : nextDrivers[0]?.id || "";
+    setDriverId(nextDriverId);
+    setManual(false);
+    setWechatMode("home_bridge");
+    setInstanceId("");
+    setConfig({});
+    setError("");
+    setFeishuMode(feishuDefaultMode(nextDrivers.find((d) => d.id === nextDriverId)));
+    setFeishuProfile("");
+    setConfirmShared(false);
+  };
+
+  const driver = drivers.find((d) => d.id === driverId) ?? drivers[0];
   const isWechat = driver?.id === "wechat-channel";
   const supportsHomeBridge = isWechat && Boolean(driver.home_bridge?.supported);
   const instances = driver?.configured_instances ?? [];
@@ -1905,8 +2126,10 @@ function AddChannelModal({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy || !driver || !conn?.canOperate || !canCreate || (needsConfirm && !confirmShared)) return;
-    const current = guard();
+    if (busy || !driver || !conn?.canOperate || !client || !canCreate || (needsConfirm && !confirmShared)) return;
+    const submitConn = conn;
+    const submitGen = conn.generation;
+    const stillValid = () => targetRef.current === submitConn && submitConn.generation === submitGen;
     if (!name.trim()) return setError("请输入账号名称");
     setBusy(true);
     setError("");
@@ -1940,9 +2163,9 @@ function AddChannelModal({
           };
     try {
       const created = await client.createChannel(body);
-      await reload();
-      if (!mounted.current || !current()) return;
-      onCreated(created);
+      await reload(submitConn);
+      if (!mounted.current || !stillValid()) return;
+      onCreated(created, submitConn.key);
       toast("渠道账号已添加", "ok");
     } catch (e) {
       setError(errText(e));
@@ -1959,7 +2182,12 @@ function AddChannelModal({
         <p className="text-muted">暂无可添加的外部渠道驱动。</p>
       ) : (
         <form onSubmit={submit} className="flex flex-col gap-4">
-          {conn && <div className="flex items-center gap-2 text-2xs text-muted">当前服务端 <DeviceBadge name={conn.name} platform={conn.platform} /></div>}
+          <ServerTargetField
+            targets={targets.map((t) => t.conn)}
+            value={device}
+            onChange={pickTarget}
+            disabled={busy}
+          />
           <div role="radiogroup" aria-label="平台" className={cx("grid gap-2", drivers.length > 1 && "grid-cols-2", drivers.length > 2 && "sm:grid-cols-3")}>
             {drivers.map((d) => {
               const on = d.id === driverId;
@@ -2180,6 +2408,7 @@ function ChannelAccountDetail({
   onLoginChange: (open: boolean) => void;
 }) {
   const { device, client, conn } = useScope();
+  const multiServer = useConnections().filter((c) => c.enabled && c.status.phase === "online").length > 1;
   const readOnly = !conn?.canOperate;
   const [name, setName] = useState(account.name);
   const [fields, setFields] = useState<Record<string, unknown>>({});
@@ -2376,6 +2605,7 @@ function ChannelAccountDetail({
               <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
                 <span>{account.driver_name}</span>
                 <span className="font-mono text-faint" translate="no">{account.id}</span>
+                {multiServer && conn && <><span className="text-line" aria-hidden>|</span><DeviceBadge name={conn.name} platform={conn.platform} /></>}
                 <span className="text-line" aria-hidden>|</span>
                 <ChannelStatusBadge status={account.status} />
                 {summary && !account.builtin && <span className="font-mono text-faint" translate="no">{summary}</span>}
@@ -2622,17 +2852,31 @@ function ChannelAccountDetail({
   );
 }
 
-function DeleteChannelModal({ account, onClose, onDeleted }: { account: ChannelAccount; onClose: () => void; onDeleted: () => Promise<void> }) {
-  const { client, conn, guard } = useScope();
+function DeleteChannelModal({
+  account,
+  targetConn,
+  showDevice,
+  onClose,
+  onDeleted,
+}: {
+  account: ChannelAccount;
+  targetConn?: DeviceConn;
+  showDevice?: boolean;
+  onClose: () => void;
+  onDeleted: () => Promise<void>;
+}) {
+  const scope = useScope();
+  const conn = targetConn ?? scope.conn;
+  const client = targetConn?.client ?? scope.client;
   const [busy, setBusy] = useState(false);
   const remove = async () => {
     if (busy || !conn?.canOperate) return;
-    const current = guard();
+    const gen = conn.generation;
     setBusy(true);
     try {
       await platform().stopDesktopWeChatBridge?.(account.id).catch(() => {});
       await client.deleteChannel(account.id);
-      if (current()) {
+      if (conn.generation === gen) {
         await onDeleted();
         toast("渠道账号已删除", "ok");
       }
@@ -2643,6 +2887,11 @@ function DeleteChannelModal({ account, onClose, onDeleted }: { account: ChannelA
     }
   };
   return <Modal open title={`删除「${account.name}」？`} onClose={() => !busy && onClose()}>
+    {showDevice && conn && (
+      <div className="mb-3 flex items-center gap-2 text-2xs text-muted">
+        所属服务端 <DeviceBadge name={conn.name} platform={conn.platform} />
+      </div>
+    )}
     <p className="text-muted">{account.managed_instance ? "删除后将卸载该账号的微信实例并清理登录数据，历史会话会保留。"
         : account.channel_type === "feishu" && account.config.cli_profile_owned === true
           ? `删除后将断开连接，并移除本机 lark-cli 配置「${String(account.config.cli_profile || "")}」。飞书开放平台上的应用不会删除，历史会话会保留。`

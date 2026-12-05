@@ -258,6 +258,65 @@ export function DeviceScopeSelect({
   );
 }
 
+/** 创建弹窗 / 表单内的目标服务端选择器：多台可写服务端时可自由切换，单台时只读标明所属服务端 */
+export function ServerTargetField({
+  targets,
+  value,
+  onChange,
+  disabled,
+  label = "创建到服务端",
+}: {
+  targets: readonly DeviceConn[];
+  value: DeviceKey;
+  onChange: (next: DeviceKey) => void;
+  disabled?: boolean;
+  label?: string;
+}) {
+  if (!targets.length) return null;
+  const active = targets.find((c) => c.key === value) ?? targets[0];
+  if (targets.length === 1) {
+    return (
+      <div className="flex items-center gap-2 text-2xs text-muted">
+        <span>{label}</span>
+        <DeviceBadge name={active.name} platform={active.platform} />
+      </div>
+    );
+  }
+  const options: SelectOption[] = targets.map((c) => {
+    const text = `${c.name}${c.isLocal ? "（本机）" : ""}`;
+    return {
+      value: c.key,
+      label: text,
+      content: (
+        <span className="flex min-w-0 items-center gap-1.5">
+          <DeviceIcon platform={c.platform} className="h-3.5 w-3.5 shrink-0 text-muted" />
+          <span className="truncate">{text}</span>
+        </span>
+      ),
+    };
+  });
+  return (
+    <div className="block min-w-0">
+      <span className="mb-1.5 flex items-baseline gap-1.5 text-[13px]">
+        <span className="font-medium text-muted">{label}<span className="text-danger"> *</span></span>
+      </span>
+      <Select
+        name="target_device"
+        aria-label={label}
+        disabled={disabled}
+        value={active.key}
+        options={options}
+        onChange={(next) => onChange(next as DeviceKey)}
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <DeviceIcon platform={active.platform} className="h-3.5 w-3.5 shrink-0 text-muted" />
+          <span className="truncate">{`${active.name}${active.isLocal ? "（本机）" : ""}`}</span>
+        </span>
+      </Select>
+    </div>
+  );
+}
+
 export function ReadOnlyBadge({ className }: { className?: string }) {
   return <span className={cx("quiet-badge shrink-0", className)}>只读</span>;
 }

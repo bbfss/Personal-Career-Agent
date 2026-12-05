@@ -237,13 +237,13 @@ describe("write target", () => {
     setDeviceEnabled("c", false);
     expect(resolvePinnedTarget(getConnections(), pinned, writable)).toMatchObject({ device: "c", canWrite: false, showPicker: true });
   });
-  it("keeps the target when the automatic scope changes, and refuses a host that changed identity", async () => {
+  it("keeps the target when the scope changes, and refuses a host that changed identity", async () => {
     const host = device("local", "甲");
     device("b", "甲");
     await h.boot();
     expect(getConvState().scope).toBe("all");
     const pinned = pinWriteTarget(getConnections(), getConvState().scope, "b")!;
-    conn("b").workspace.applyWorkspace(workspaceOf("乙"));
+    setScope("local");
     expect(getConvState().scope).toBe("local");
     expect(resolvePinnedTarget(getConnections(), pinned)).toMatchObject({ device: "b", canWrite: true });
 
@@ -288,25 +288,22 @@ describe("write target", () => {
     // 「全部」范围保持跨设备并默认选中路由设备
     expect(routeWriteScope("all", "b")).toBe("all");
   });
-  it("does not cross-write to another company's online device when opening a read-only new-item deep link under an offline cached single scope", async () => {
+  it("respects single-device scope when opening a read-only new-item deep link", async () => {
     device("local", "乙");
     device("b", "甲");
     device("c", "甲");
     await h.boot();
     await settle(100);
-    // local（乙）加载过数据后离线；b（甲）只读，c（甲）可写
-    h.devices.get("local")!.down = true;
-    await retryDevice("local");
     Object.defineProperty(conn("b"), "canOperate", { value: false, configurable: true });
     Object.defineProperty(conn("c"), "canOperate", { value: true, configurable: true });
-    const state = getConvState();
-    expect(state).toMatchObject({ scope: "local", scopeManual: false });
-    expect(effectiveResourceScope(getConnections(), state.scope, state.scopeManual)).toBe("all");
-    // 新建深链接必须按全局 scope（而非资料页回退的 "all"）初始化：b 只读时绝不锁到 c
-    const deepScope = routeWriteScope(state.scope, "b");
+    // 手动限定单设备范围时，b 只读绝不跨写到 c
+    setScope("local");
+    const deepScope = routeWriteScope(getConvState().scope, "b");
     expect(deepScope).toBe("b");
     expect(pinWriteTarget(getConnections(), deepScope, "b")).toBeNull();
-    // 只有全局范围为「全部」时才允许跨设备选择
+    // 回到默认「全部」范围（仅 c 可写）时跨设备选择 c
+    h.devices.get("local")!.down = true;
+    await retryDevice("local");
     setScope("all");
     expect(pinWriteTarget(getConnections(), routeWriteScope(getConvState().scope, "b"), "b")?.device).toBe("c");
   });
@@ -367,17 +364,17 @@ describe("landing and banner", () => {
   it("uses the offline banner only for a page that belongs to that one device", async () => {
     await bootTwoOffline();
     const all = getConnections(), vps = [conn("vps")];
-    for (const page of ["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills"]) {
+    for (const page of ["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills", "channels", "models", "embeddings", "proposals", "mcp", "plugins", "workspace", "fields"]) {
       expect(bannerDevice(route(`#/d/laptop/${page}`), all)).toBeNull();
       // 范围只有在线设备时，地址里残留的离线设备不再触发告警
       expect(bannerDevice(route(`#/d/laptop/${page}`), vps)).not.toBe("laptop");
     }
     expect(bannerDevice(route("#/d/vps/wiki"), [conn("laptop")])).toBe("laptop");
     expect(bannerDevice(route("#/d/laptop/wiki/faq.md"), all)).toBe("laptop");
-    expect(bannerDevice(route("#/d/laptop/models"), all)).toBe("laptop");
+    expect(bannerDevice(route("#/d/laptop/models/deepseek"), all)).toBe("laptop");
     expect(bannerDevice(route("#/environments"), all)).toBeNull();
   });
-  it("prefers online devices on resource lists even when an offline device still has cached data, while honoring manual scope", async () => {
+  it("prefers online devices on auto fallback while honoring manual single scope", async () => {
     device("local", "丙", { down: true });
     device("b", "乙");
     device("a", "甲");
@@ -388,13 +385,12 @@ describe("landing and banner", () => {
     h.devices.get("b")!.down = true;
     await retryDevice("b");
     await settle(100);
-    // 自动范围下访问 B 的知识库列表：全局默认范围保留给会话防混公司，资料页自动改用在线 A，且不弹 B 的红条
+    // 默认范围为全部设备，列表不弹离线红条
     const list = route("#/d/b/wiki");
     followDevice(list.device, !isAggregateList(list));
-    const auto = getConvState();
-    expect(auto).toMatchObject({ scope: "b", scopeManual: false });
-    expect(effectiveResourceScope(getConnections(), auto.scope, auto.scopeManual)).toBe("a");
-    const autoConns = resourceScopeConns(getConnections(), auto.scope, auto.scopeManual);
+    expect(getConvState()).toMatchObject({ scope: "all", scopeManual: false });
+    expect(effectiveResourceScope(getConnections(), "b", false)).toBe("a");
+    const autoConns = resourceScopeConns(getConnections(), "b", false);
     expect(autoConns.map((c) => c.key)).toEqual(["a"]);
     expect(bannerDevice(list, autoConns)).toBe("a");
     expect(renderToStaticMarkup(createElement(DeviceBanner, { route: list }))).toBe("");
@@ -411,19 +407,18 @@ describe("landing and banner", () => {
     expect(bannerDevice(list, manualConns)).toBe("b");
     expect(renderToStaticMarkup(createElement(DeviceBanner, { route: list }))).toContain("离线");
   });
-  it("merges same-named online workspaces on auto fallback without mixing offline other-company cache or different online companies", async () => {
+  it("merges all online workspaces on auto fallback when previous device goes offline", async () => {
     device("local", "乙");
     device("a", "甲");
-    device("d", "甲");
+    device("d", "丙");
     await h.boot();
     await settle(100);
-    // 先加载 local（乙）的文档，再让 local 离线
     const { store, sources } = await mount(WIKI, [conn("local")]);
     expect(mergeSources(sources(), (l) => l, (d) => d.path).map((d) => d.refKey)).toEqual(["local:faq.md"]);
     h.devices.get("local")!.down = true;
     await retryDevice("local");
     await settle(100);
-    // 自动回退只纳入同属甲公司的在线设备 a、d，绝不把离线缓存的乙公司 local 混入列表
+    // 自动回退纳入全部在线设备 a、d
     expect(effectiveResourceScope(getConnections(), "local", false)).toBe("all");
     const fallbackConns = resourceScopeConns(getConnections(), "local", false);
     expect(fallbackConns.map((c) => c.key)).toEqual(["a", "d"]);
@@ -432,10 +427,6 @@ describe("landing and banner", () => {
     expect(mergeSources(resourceSources(fallbackConns, store.getSnapshot()), (l) => l, (d) => d.path).map((d) => d.refKey)).toEqual(["a:faq.md", "d:faq.md"]);
     // 用户手动选择「全部」时保留全部已启用设备
     expect(resourceScopeConns(getConnections(), "all", true).map((c) => c.key)).toEqual(["local", "a", "d"]);
-    // 在线设备属于不同公司时不混并
-    conn("d").workspace.applyWorkspace(workspaceOf("丙"));
-    expect(effectiveResourceScope(getConnections(), "local", false)).toBe("a");
-    expect(resourceScopeConns(getConnections(), "local", false).map((c) => c.key)).toEqual(["a"]);
   });
   it("calls all hooks unconditionally in DeviceBanner when enabling a second device", async () => {
     device("local", "甲");
@@ -505,6 +496,7 @@ describe("lists", () => {
 
 describe("resource pages", () => {
   const pages = import.meta.glob("../../pages/{Wiki,Jobs,Skills}.tsx", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+  const settingsPages = import.meta.glob("../../pages/{Tools,Models,Fields}.tsx", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
   it("stay merged across devices and bind details to the owning device", () => {
     expect(Object.keys(pages)).toHaveLength(3);
     for (const [path, text] of Object.entries(pages)) {
@@ -517,6 +509,10 @@ describe("resource pages", () => {
           expect(text, path).toContain(part);
         }
       }
+    }
+    expect(Object.keys(settingsPages)).toHaveLength(3);
+    for (const [path, text] of Object.entries(settingsPages)) {
+      expect(text, path).not.toContain("DeviceScopeSelect");
     }
   });
 });

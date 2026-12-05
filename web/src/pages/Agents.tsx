@@ -14,6 +14,7 @@ import { DpoExportControl } from "./Annotate";
 import { ProposalSections } from "./Proposals";
 import { HistoryImports } from "./HistoryImports";
 import AgentExamples from "../components/AgentExamples";
+import AgentSkills from "../components/AgentSkills";
 import { Field, WriteTargetField } from "./Inbox";
 import { ChannelMark, ChannelStatusBadge } from "./Tools";
 
@@ -333,7 +334,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         <button form="agent-version-form" className="btn-primary" disabled={versionLocked || !versionDirty}>保存</button></>}
       {tab === "setup" && !readOnly && <button form="agent-settings-form" className="btn-primary" disabled={locked || !settingsDirty || !!settings.conflicts.length}>保存</button>}
     </header>
-    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "接待规则"], ["examples", "黄金例子"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
+    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "接待规则"], ["examples", "黄金例子"], ["skills", "技能 SOP"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
       <a key={key} href={href("agents", agentPath(id, { version, tab: key }), device)} aria-current={tab === key ? "page" : undefined}>{name}
         {(key === "prompt" && versionDirty || key === "setup" && settingsDirty) && <><span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-warn" /><span className="sr-only">未保存</span></>}</a>)}</nav>
     {deleted && <p role="alert" className="px-5 py-2 text-danger">该员工已删除</p>}
@@ -411,6 +412,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
       <section><PromptEditor label="接待规则" readOnly={locked || !capable} text={draft.playbook} onChange={value => updateVersion({ playbook: value })} /></section>
     </form>}
     {tab === "examples" && <AgentExamples agent={data} version={viewing} />}
+    {tab === "skills" && <AgentSkills agent={data} version={viewing} />}
     {tab === "learn" && <Learning agent={data} onTextChanged={scheduleRefresh} />}
     {tab === "setup" && <Setup state={settings} locked={locked} onSubmit={e => { e.preventDefault(); if (settingsDirty) void save("setup"); }}
       update={(key, value) => setSettings(prev => prev && { ...prev, draft: { ...prev.draft, [key]: value } })} remove={() => open("delete")} />}
