@@ -198,45 +198,57 @@ describe("desktop first-launch setup gate", () => {
     ...over,
   });
 
-  it("derives checking while desktop state loads and desktop-setup when role is null", () => {
+  it("enforces strict desktop order: login → permissions → mode setup → ready", () => {
     expect(deriveGate(localInput({ desktopLoading: true })).s).toBe("checking");
-    expect(deriveGate(localInput({ desktopNeedsSetup: true })).s).toBe("desktop-setup");
-    expect(deriveGate(localInput({ desktopNeedsSetup: false })).s).toBe("ready");
+    // 未登录时，即使尚未选模式或未授权，也必须先停在登录页（账号探测中停启动页）
+    expect(deriveGate(localInput({ desktopNeedsLogin: true, desktopNeedsPermissions: true, desktopNeedsSetup: true, session: "unknown" })).s).toBe("checking");
+    expect(deriveGate(localInput({ desktopNeedsLogin: true, desktopNeedsPermissions: true, desktopNeedsSetup: true, session: "unauthorized" })).s).toBe("signed-out");
+    expect(deriveGate(localInput({ desktopNeedsLogin: true, session: "error" }))).toEqual({ s: "unreachable", target: "cp" });
+    // 登录后：先等权限状态 → 授权页 → 选模式页 → 正式进入工作台
+    expect(deriveGate(localInput({ desktopNeedsLogin: false, signedIn: true, session: "ok", desktopPermissionsLoading: true })).s).toBe("checking");
+    expect(deriveGate(localInput({ desktopNeedsLogin: false, signedIn: true, session: "ok", desktopNeedsPermissions: true, desktopNeedsSetup: true })).s).toBe("desktop-permissions");
+    expect(deriveGate(localInput({ desktopNeedsLogin: false, signedIn: true, session: "ok", desktopNeedsPermissions: false, desktopNeedsSetup: true })).s).toBe("desktop-setup");
+    expect(deriveGate(localInput({ desktopNeedsLogin: false, signedIn: true, session: "ok", desktopNeedsPermissions: false, desktopNeedsSetup: false })).s).toBe("ready");
   });
 
-  it("renders both explicit role choices on GateScreen desktop-setup", () => {
-    const html = renderToStaticMarkup(
+  it("renders role selection and permissions step cleanly with zero login-bypass buttons", () => {
+    setPlatform(makePlatform({ isDesktop: true, managedHost: true, setRole: vi.fn(async () => ({}) as DesktopHostState) }));
+    const signedOutHtml = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "signed-out" }, mode: "local" }));
+    expect(signedOutHtml).toContain("登录");
+    expect(signedOutHtml).not.toContain("改在本机运行");
+    expect(signedOutHtml).not.toContain("暂不登录");
+
+    const offlineHtml = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "unreachable", target: "cp" }, mode: "local" }));
+    expect(offlineHtml).not.toContain("改在本机运行");
+
+    const permHtml = renderToStaticMarkup(
+      createElement(GateScreen, {
+        gate: { s: "desktop-permissions" },
+        mode: "local",
+        email: "demo@example.com",
+        signedIn: true,
+        desktopNeedsSetup: true,
+      }),
+    );
+    expect(permHtml).toContain("开启系统权限");
+    expect(permHtml).toContain("退出登录");
+    expect(permHtml).toContain("授权");
+    expect(permHtml).toContain("模式");
+
+    const setupHtml = renderToStaticMarkup(
       createElement(GateScreen, {
         gate: { s: "desktop-setup" },
         mode: "local",
-        signedIn: false,
+        email: "demo@example.com",
+        signedIn: true,
       }),
     );
-    expect(html).toContain("运行客服服务端");
-    expect(html).toContain("仅远程遥控");
-    expect(html).toContain("客服 Agent");
-  });
-
-  it("remote-control desktop without an account stays on the login page instead of jumping into the workspace", () => {
-    expect(deriveGate(localInput({ desktopNeedsLogin: true, session: "unknown" })).s).toBe("checking");
-    expect(deriveGate(localInput({ desktopNeedsLogin: true, session: "unauthorized" })).s).toBe("signed-out");
-    expect(deriveGate(localInput({ desktopNeedsLogin: true, session: "error" }))).toEqual({ s: "unreachable", target: "cp" });
-    expect(deriveGate(localInput({ desktopNeedsLogin: true, session: "ok", signedIn: true })).s).toBe("ready");
-    // 本机 agent 模式：账号可选
-    expect(deriveGate(localInput({ desktopNeedsLogin: false, session: "unauthorized" })).s).toBe("ready");
-  });
-
-  it("desktop signed-out screen offers a quiet switch to run locally; browsers do not", () => {
-    setPlatform(makePlatform({ isDesktop: true, managedHost: true, setRole: vi.fn(async () => ({}) as DesktopHostState) }));
-    const desktopHtml = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "signed-out" }, mode: "local" }));
-    expect(desktopHtml).toContain("登录");
-    expect(desktopHtml).toContain("改在本机运行");
-    const offlineHtml = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "unreachable", target: "cp" }, mode: "local" }));
-    expect(offlineHtml).toContain("改在本机运行");
-
-    setPlatform(makePlatform());
-    const browserHtml = renderToStaticMarkup(createElement(GateScreen, { gate: { s: "signed-out" }, mode: "local" }));
-    expect(browserHtml).not.toContain("改在本机运行");
+    expect(setupHtml).toContain("选择本机模式");
+    expect(setupHtml).toContain("运行客服服务端");
+    expect(setupHtml).toContain("仅远程遥控");
+    expect(setupHtml).toContain("客服 Agent");
+    expect(setupHtml).not.toContain("暂不登录");
+    expect(setupHtml).not.toContain("改在本机运行");
   });
 });
 

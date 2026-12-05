@@ -103,17 +103,21 @@ describe("deriveGate: local", () => {
     expect(s(local({ phase: "offline", everOnline: true, timedOut: true }))).toBe("ready");
     expect(s(base({ mode: "local", session: "unauthorized" }, { phase: "online" }))).toBe("ready");
   });
-  it("desktop remote-control mode never skips the login step", () => {
-    const remote = (over: Partial<GateInput>) => base({ mode: "local", desktopNeedsLogin: true, ...over }, { phase: "online", everOnline: true });
-    expect(s(remote({ session: "unknown" }))).toBe("checking");
-    expect(deriveGate(remote({ session: "unauthorized" }))).toEqual({ s: "signed-out", authError: undefined });
-    expect(deriveGate(remote({ session: "unauthorized", authError: "INVALID_STATE" }))).toEqual({ s: "signed-out", authError: "INVALID_STATE" });
-    expect(deriveGate(remote({ session: "error" }))).toEqual({ s: "unreachable", target: "cp" });
-    expect(s(remote({ session: "ok", signedIn: true }))).toBe("ready");
-    // 本机服务尚未起来时仍先等本机连接；首次选角色优先于登录
+  it("managed desktop enforces login first, then permissions, then mode selection", () => {
+    const desk = (over: Partial<GateInput>) => base({ mode: "local", desktopNeedsLogin: true, ...over }, { phase: "online", everOnline: true });
+    expect(s(desk({ session: "unknown" }))).toBe("checking");
+    expect(deriveGate(desk({ session: "unauthorized" }))).toEqual({ s: "signed-out", authError: undefined });
+    expect(deriveGate(desk({ session: "unauthorized", authError: "INVALID_STATE" }))).toEqual({ s: "signed-out", authError: "INVALID_STATE" });
+    expect(deriveGate(desk({ session: "error" }))).toEqual({ s: "unreachable", target: "cp" });
+    // 未登录时绝不能跳过登录进入授权页或模式选择页
+    expect(s(desk({ session: "unauthorized", desktopNeedsPermissions: true, desktopNeedsSetup: true }))).toBe("signed-out");
     expect(s(base({ mode: "local", desktopNeedsLogin: true, session: "unauthorized" }, { phase: "connecting" }))).toBe("checking");
-    expect(s(remote({ session: "unauthorized", desktopNeedsSetup: true }))).toBe("desktop-setup");
-    // 本机 agent 模式（无 desktopNeedsLogin）账号仍可选
+    // 登录后依次走：权限加载 → 权限授权 → 模式选择 → 工作台
+    expect(s(desk({ session: "ok", signedIn: true, desktopPermissionsLoading: true, desktopNeedsSetup: true }))).toBe("checking");
+    expect(s(desk({ session: "ok", signedIn: true, desktopNeedsPermissions: true, desktopNeedsSetup: true }))).toBe("desktop-permissions");
+    expect(s(desk({ session: "ok", signedIn: true, desktopNeedsPermissions: false, desktopNeedsSetup: true }))).toBe("desktop-setup");
+    expect(s(desk({ session: "ok", signedIn: true, desktopNeedsPermissions: false, desktopNeedsSetup: false }))).toBe("ready");
+    // 非桌面本机浏览器访问仍免账号可用
     expect(s(base({ mode: "local", desktopNeedsLogin: false, session: "unauthorized" }, { phase: "online" }))).toBe("ready");
   });
 });

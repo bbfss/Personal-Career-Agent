@@ -10,6 +10,16 @@ import {
 import type { DeviceCodeLookup, ProviderId } from "./core/cp-types";
 import { cx, Spinner, toast, Toaster } from "./ui";
 import EnrollWait, { accountError, browserLabel, retryEnroll, useEnrollDriver, useEnrollState, type EnrollPhase } from "./components/EnrollWait";
+import {
+  DesktopPermissionPanel,
+  firstMissingTarget,
+  PERM_ONBOARDING_DISMISSED_KEY,
+  PERM_ONBOARDING_SEEN_KEY,
+  permissionLead,
+  permissionTitle,
+  shouldAutoOpenPermissionOnboarding,
+  useDesktopPermissionGuide,
+} from "./components/PermissionOnboarding";
 
 export const PRODUCT_NAME = "ServiceAgent";
 export const CONTROL_ORIGIN = "https://serviceagent.bbfss.net";
@@ -74,6 +84,7 @@ export type GateState =
   | { s: "checking" }
   | { s: "unreachable"; target: "cp" | "device"; name?: string }
   | { s: "signed-out"; authError?: string }
+  | { s: "desktop-permissions" }
   | { s: "desktop-setup" }
   | { s: "joining" }
   | { s: "waiting" }
@@ -94,10 +105,14 @@ export interface GateInput {
   authError?: string | null;
   /** 托管桌面端宿主状态尚未读完：先停留启动页 */
   desktopLoading?: boolean;
+  /** 托管桌面端必须先登录账号（无论本机后续选遥控还是服务端模式，绝不允许绕过登录进入工作台） */
+  desktopNeedsLogin?: boolean;
+  /** 托管桌面端登录后正在读取系统权限状态：短暂停留启动页 */
+  desktopPermissionsLoading?: boolean;
+  /** 托管桌面端登录后、进入模式选择/工作台前的系统权限授权步骤 */
+  desktopNeedsPermissions?: boolean;
   /** 托管桌面端首次启动、尚未选择本机角色 */
   desktopNeedsSetup?: boolean;
-  /** 托管桌面端处于遥控模式（本机不跑服务端）且未登录：必须先走登录页，不能直接进工作台 */
-  desktopNeedsLogin?: boolean;
   host: {
     phase: DevicePhase;
     everOnline: boolean;
@@ -139,13 +154,15 @@ export function deriveGate(i: GateInput): GateState {
     const dev = deviceGate(i);
     if (dev.s !== "ready") return dev;
     if (i.desktopLoading) return { s: "checking" };
-    if (i.desktopNeedsSetup) return { s: "desktop-setup" };
-    // 遥控模式下工作台的一切都依赖账号：未登录时停在登录页，账号探测中先停启动页，避免闪出空工作台或提前弹权限
+    // 托管桌面端严格顺序：1) 登录（不可跳过） → 2) 系统权限授权 → 3) 选择本机模式（遥控 / 服务端） → 4) 工作台
     if (i.desktopNeedsLogin && !i.signedIn) {
       if (i.session === "unknown") return { s: "checking" };
       if (i.session === "error") return { s: "unreachable", target: "cp" };
       return { s: "signed-out", authError: i.authError || undefined };
     }
+    if (i.desktopPermissionsLoading) return { s: "checking" };
+    if (i.desktopNeedsPermissions) return { s: "desktop-permissions" };
+    if (i.desktopNeedsSetup) return { s: "desktop-setup" };
     return dev;
   }
   const name = i.host.name || undefined;
@@ -161,7 +178,8 @@ export function deriveGate(i: GateInput): GateState {
 
 const TITLES: Record<GateState["s"], string> = {
   checking: PRODUCT_NAME, joining: PRODUCT_NAME, ready: PRODUCT_NAME, unreachable: PRODUCT_NAME,
-  "signed-out": `登录 · ${PRODUCT_NAME}`, "desktop-setup": `选择本机角色 · ${PRODUCT_NAME}`,
+  "signed-out": `登录 · ${PRODUCT_NAME}`, "desktop-permissions": `开启系统权限 · ${PRODUCT_NAME}`,
+  "desktop-setup": `选择本机模式 · ${PRODUCT_NAME}`,
   waiting: `等待批准 · ${PRODUCT_NAME}`, "approve-device": `批准服务器 · ${PRODUCT_NAME}`,
   empty: `连接设备 · ${PRODUCT_NAME}`, pair: `配对 · ${PRODUCT_NAME}`,
 };
@@ -580,15 +598,139 @@ const ROLE_OPTIONS: { id: DesktopRole; title: string; summary: string; hint: str
   },
 ];
 
-function DesktopSetup({ email, signedIn }: { email?: string | null; signedIn: boolean }) {
+/** 桌面端引导步骤条：清晰呈现「登录 → 授权 → 模式」三步顺序 */
+function DesktopStepStrip({ step }: { step: 2 | 3 }) {
+  const steps = [
+    { n: 1, label: "登录" },
+    { n: 2, label: "授权" },
+    { n: 3, label: "模式" },
+  ] as const;
+  return (
+    <ol aria-label="启动步骤" className="-mt-2 flex items-center gap-2 text-2xs text-faint">
+      {steps.map((item, idx) => {
+        const done = item.n < step;
+        const active = item.n === step;
+        return (
+          <li key={item.n} className="flex items-center gap-1.5">
+            {idx > 0 && <span aria-hidden className="text-line">/</span>}
+            <span className={cx("inline-flex items-center gap-1", active && "font-medium text-fg", done && "text-ok")}>
+              {done ? <Check className="h-3 w-3" aria-hidden /> : <span className="tabular-nums">{item.n}</span>}
+              {item.label}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** 桌面端第 2 步：登录后进行系统权限授权，完成后进入模式选择或工作台 */
+function DesktopPermissionsStep({
+  email,
+  needsRoleSetup,
+  onContinue,
+  onSkip,
+}: {
+  email?: string | null;
+  needsRoleSetup?: boolean;
+  onContinue?: () => void;
+  onSkip?: () => void;
+}) {
+  const perm = useDesktopPermissionGuide({ poll: true });
+  const [rechecking, setRechecking] = useState(false);
+  const guide = perm.guide;
+
+  if (!guide) {
+    return (
+      <Standalone title="开启系统权限" aside={email ?? undefined} footer={<SignOutButton />}>
+        {needsRoleSetup && <DesktopStepStrip step={2} />}
+        <div className="flex justify-center py-6 text-muted"><Spinner /></div>
+      </Standalone>
+    );
+  }
+
+  const isMac = guide.platform === "darwin";
+  const target = firstMissingTarget(guide);
+  const lead = permissionLead(guide);
+
+  const recheck = async () => {
+    setRechecking(true);
+    try {
+      await perm.refresh(true);
+    } finally {
+      setRechecking(false);
+    }
+  };
+
+  const handleContinue = () => {
+    platform().storage.set(PERM_ONBOARDING_SEEN_KEY, "1");
+    void perm.closeHelper();
+    onContinue?.();
+  };
+
+  const handleSkip = () => {
+    void perm.closeHelper();
+    onSkip?.();
+  };
+
+  const handleRelaunch = async () => {
+    platform().storage.set(PERM_ONBOARDING_SEEN_KEY, "1");
+    await perm.relaunchApp();
+  };
+
+  let primary: { label: string; onClick: () => void; busy?: boolean } | null = null;
+  if (guide.needsRestart) {
+    primary = { label: "重启使权限生效", onClick: () => void handleRelaunch(), busy: perm.busyAction === "relaunch" };
+  } else if (guide.ready) {
+    primary = { label: needsRoleSetup ? "下一步：选择模式" : "进入工作台", onClick: handleContinue };
+  } else if (isMac && target) {
+    primary = {
+      label: "打开系统设置",
+      onClick: () => void perm.openHelper(target),
+      busy: perm.busyAction !== null && perm.busyAction !== "relaunch",
+    };
+  } else if (!isMac) {
+    primary = { label: "重新检测", onClick: () => void recheck(), busy: rechecking };
+  }
+
+  const footer = (
+    <>
+      <SignOutButton />
+      {!guide.ready && !guide.needsRestart && onSkip && (
+        <button type="button" className="text-action" onClick={handleSkip}>暂时跳过</button>
+      )}
+    </>
+  );
+
+  return (
+    <Standalone title={permissionTitle(guide)} aside={email ?? undefined} footer={footer}>
+      {needsRoleSetup && <DesktopStepStrip step={2} />}
+      {lead && <p className="-mt-1 text-2xs text-muted">{lead}</p>}
+      <DesktopPermissionPanel
+        guide={guide}
+        busyAction={perm.busyAction}
+        onRefresh={perm.refresh}
+        onOpenHelper={perm.openHelper}
+        onOpenSettings={perm.openSettings}
+        onRelaunch={handleRelaunch}
+      />
+      {primary && (
+        <button type="button" className="btn-primary h-10" disabled={primary.busy} onClick={primary.onClick}>
+          {primary.busy ? <Spinner /> : primary.label}
+        </button>
+      )}
+    </Standalone>
+  );
+}
+
+/** 桌面端第 3 步：已登录并完成权限引导后，选择当前设备是遥控模式还是服务端模式 */
+function DesktopSetup({ email }: { email?: string | null }) {
   const [role, setRole] = useState<DesktopRole | null>(() => {
     const saved = readKey("session", DESKTOP_ROLE_KEY);
     return saved === "agent" || saved === "remote" ? saved : null;
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const wasSignedIn = useRef(signedIn);
-  const autoApplied = useRef(false);
 
   const pick = (next: DesktopRole) => {
     setRole(next);
@@ -605,21 +747,11 @@ function DesktopSetup({ email, signedIn }: { email?: string | null; signedIn: bo
       writeKey("session", DESKTOP_ROLE_KEY, null);
       void refreshDirectory().catch(() => {});
     } catch (e) {
-      autoApplied.current = false;
       setError(accountError(e));
     } finally {
       setBusy(false);
     }
   };
-
-  // 用户先选好角色再完成登录时，自动应用所选角色并进入工作台；若进入页面时已登录，则等待点击「进入工作台」
-  useEffect(() => {
-    if (!wasSignedIn.current && signedIn && role && !busy && !autoApplied.current) {
-      autoApplied.current = true;
-      void applyRole(role);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signedIn, role]);
 
   const adopt = async () => {
     const fn = platform().adoptLegacyData;
@@ -643,11 +775,7 @@ function DesktopSetup({ email, signedIn }: { email?: string | null; signedIn: bo
   const selected = ROLE_OPTIONS.find((o) => o.id === role);
   const footer = (
     <>
-      {signedIn ? <SignOutButton /> : (
-        role === "agent"
-          ? <button type="button" className="text-action" disabled={busy} onClick={() => void applyRole("agent")}>暂不登录，仅本机运行</button>
-          : <span className="text-2xs text-muted">选择角色后登录账号</span>
-      )}
+      <SignOutButton />
       {role === "agent" && platform().adoptLegacyData && (
         <button type="button" className="text-action" disabled={busy} onClick={() => void adopt()}>沿用旧数据目录</button>
       )}
@@ -655,7 +783,8 @@ function DesktopSetup({ email, signedIn }: { email?: string | null; signedIn: bo
   );
 
   return (
-    <Standalone title={signedIn ? "选择本机角色" : "登录并选择本机角色"} aside={signedIn ? email ?? undefined : undefined} footer={footer}>
+    <Standalone title="选择本机模式" aside={email ?? undefined} footer={footer}>
+      <DesktopStepStrip step={3} />
       <div role="radiogroup" aria-label="本机角色" className="flex flex-col gap-2">
         {ROLE_OPTIONS.map((opt) => {
           const Icon = opt.icon;
@@ -689,46 +818,37 @@ function DesktopSetup({ email, signedIn }: { email?: string | null; signedIn: bo
       </div>
       {selected && <p className="rounded-lg bg-sunken px-3 py-2 text-2xs text-muted">{selected.hint}</p>}
       {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
-      {signedIn ? (
-        <button type="button" className="btn-primary h-10" disabled={!role || busy} onClick={() => role && void applyRole(role)}>
-          {busy ? <Spinner /> : "进入工作台"}
-        </button>
-      ) : (
-        <div className="flex flex-col gap-3 border-t border-line/50 pt-3">
-          <LoginForm />
-        </div>
-      )}
+      <button type="button" className="btn-primary h-10" disabled={!role || busy} onClick={() => role && void applyRole(role)}>
+        {busy ? <Spinner /> : "进入工作台"}
+      </button>
     </Standalone>
   );
 }
 
-/** 桌面遥控模式登录页的退路：改为本机运行服务端（无需账号） */
-function SwitchToLocalAgent() {
-  const [busy, setBusy] = useState(false);
-  const run = async () => {
-    setBusy(true);
-    try {
-      await setDesktopRole("agent");
-    } catch (e) {
-      toast(accountError(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <>
-      <span className="text-2xs text-faint">遥控模式需登录</span>
-      <button type="button" className="text-action" disabled={busy} onClick={() => void run()}>
-        {busy ? <Spinner /> : "改在本机运行"}
-      </button>
-    </>
-  );
-}
-
 /** 未通过认证时的界面（不含工作台）；测试也直接渲染它 */
-export function GateScreen({ gate, mode, email, signedIn: accountSignedIn, userCode, enrollError, onRetry, onApproved }: {
-  gate: Exclude<GateState, { s: "ready" }>; mode: Mode; email?: string | null; signedIn?: boolean; userCode?: string | null;
-  enrollError?: string | null; onRetry?: () => void; onApproved?: () => void;
+export function GateScreen({
+  gate,
+  mode,
+  email,
+  userCode,
+  enrollError,
+  desktopNeedsSetup,
+  onRetry,
+  onApproved,
+  onPermissionsDone,
+  onPermissionsSkip,
+}: {
+  gate: Exclude<GateState, { s: "ready" }>;
+  mode: Mode;
+  email?: string | null;
+  signedIn?: boolean;
+  userCode?: string | null;
+  enrollError?: string | null;
+  desktopNeedsSetup?: boolean;
+  onRetry?: () => void;
+  onApproved?: () => void;
+  onPermissionsDone?: () => void;
+  onPermissionsSkip?: () => void;
 }) {
   const signedIn = mode === "hosted" && gate.s !== "signed-out" && gate.s !== "unreachable";
   const aside = signedIn ? email ?? undefined : undefined;
@@ -736,8 +856,17 @@ export function GateScreen({ gate, mode, email, signedIn: accountSignedIn, userC
   switch (gate.s) {
     case "checking":
       return <BootSplash />;
+    case "desktop-permissions":
+      return (
+        <DesktopPermissionsStep
+          email={email}
+          needsRoleSetup={desktopNeedsSetup}
+          onContinue={onPermissionsDone}
+          onSkip={onPermissionsSkip}
+        />
+      );
     case "desktop-setup":
-      return <DesktopSetup email={email} signedIn={accountSignedIn ?? !!email} />;
+      return <DesktopSetup email={email} />;
     case "joining":
       if (enrollError) {
         return (
@@ -750,23 +879,19 @@ export function GateScreen({ gate, mode, email, signedIn: accountSignedIn, userC
       return <BootSplash text="正在加入…" />;
     case "unreachable": {
       const title = gate.target === "cp" ? "无法连接账号服务" : mode === "lan" ? `无法连接 ${gate.name || "该设备"}` : "本机服务未响应";
-      const offlineEscape = gate.target === "cp" && mode === "local" && !!platform().isDesktop && !!platform().setRole;
       return (
-        <Standalone title={title} footer={offlineEscape ? <SwitchToLocalAgent /> : undefined}>
+        <Standalone title={title}>
           <button type="button" className="btn-primary h-10" onClick={onRetry}>重试</button>
         </Standalone>
       );
     }
-    case "signed-out": {
-      // 桌面遥控模式未登录：给离线用户留一条退路，改在本机运行服务端
-      const desktopRemote = mode === "local" && !!platform().isDesktop && !!platform().setRole;
+    case "signed-out":
       return (
-        <Standalone title="登录" footer={desktopRemote ? <SwitchToLocalAgent /> : undefined}>
+        <Standalone title="登录">
           {userCode && <p className="text-2xs text-muted">登录后批准服务器 <span className="font-mono text-fg">{fmtCode(userCode)}</span></p>}
           <LoginForm authError={gate.authError} />
         </Standalone>
       );
-    }
     case "waiting":
       return <EnrollWait submitError={enrollError} frame={({ title, children }) => <Standalone title={title} aside={aside} footer={footer}>{children}</Standalone>} />;
     case "approve-device":
@@ -840,10 +965,45 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
   const desktopManaged = mode === "local" && !!platform().isDesktop && !!platform().managedHost;
   const desktopLoading = desktopManaged && !desktopHost.loaded;
   const desktopNeedsSetup = desktopManaged && desktopHost.loaded && !!desktopHost.state?.managed && desktopHost.state.role === null;
-  const desktopNeedsLogin = desktopManaged && desktopHost.loaded && !!desktopHost.state?.managed && desktopHost.state.activeRole === "remote" && !st.account;
+  // 托管桌面端任何模式都必须先登录账号，绝不允许绕过登录直接进入工作台
+  const desktopNeedsLogin = desktopManaged && desktopHost.loaded && !!desktopHost.state?.managed && !st.account;
+  const [permStepPassed, setPermStepPassed] = useState(false);
+  const [permStepVisited, setPermStepVisited] = useState(false);
+  // 退出登录或切换账号后重置权限步骤会话状态
+  const prevAccountId = useRef(st.account?.id ?? null);
+  useEffect(() => {
+    const nextId = st.account?.id ?? null;
+    if (prevAccountId.current !== nextId) {
+      prevAccountId.current = nextId;
+      setPermStepPassed(false);
+      setPermStepVisited(false);
+    }
+  }, [st.account?.id]);
+  const desktopPerm = useDesktopPermissionGuide({ poll: false });
+  const permSeen = platform().storage.get(PERM_ONBOARDING_SEEN_KEY) === "1";
+  const permDismissed = platform().storage.get(PERM_ONBOARDING_DISMISSED_KEY) === "1";
+  const desktopPermissionsLoading = Boolean(desktopManaged && st.account && desktopPerm.available && desktopPerm.loading);
+  const permGuideRequired = Boolean(
+    desktopManaged &&
+    st.account &&
+    desktopPerm.available &&
+    desktopPerm.guide &&
+    shouldAutoOpenPermissionOnboarding(desktopPerm.guide, {
+      seen: permSeen,
+      dismissedForever: permDismissed,
+      sessionDismissed: permStepPassed,
+    }),
+  );
+  // 若用户已进入授权步骤且权限刚全部变绿，保留在该步骤让用户明确点击「下一步 / 进入工作台」再前进
+  const desktopNeedsPermissions = Boolean(
+    !permStepPassed && (permGuideRequired || (permStepVisited && desktopPerm.guide)),
+  );
+  useEffect(() => {
+    if (permGuideRequired && !permStepVisited) setPermStepVisited(true);
+  }, [permGuideRequired, permStepVisited]);
   const input: GateInput = {
     mode, session: st.session, signedIn: !!st.account, signedInHint: hint, enrollPhase: st.phase, deviceCount, userCode, authError: intents.authError,
-    desktopLoading, desktopNeedsSetup, desktopNeedsLogin,
+    desktopLoading, desktopNeedsLogin, desktopPermissionsLoading, desktopNeedsPermissions, desktopNeedsSetup,
     host: {
       phase, everOnline, hasToken, timedOut, name: host.info?.name ?? probe.info?.name,
       access: host.info?.access ?? probe.info?.access, probe: lanUntrusted ? probe.status : undefined,
@@ -871,13 +1031,13 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
   const runDevices = mode === "local" || (mode === "lan" && (hasToken || probe.info?.access === "open")) || (mode === "hosted" && st.phase === "member");
   useEffect(() => (runDevices ? startDevices() : undefined), [runDevices]);
 
-  // 仅在服务端会话确认、本机或已配对时预取工作台；避免云端 Cookie 失效时预拉私有 chunk 触发 401 污染浏览器 ES 模块缓存
+  // 仅在服务端会话确认、非托管本机或已配对时预取工作台；避免未登录时预拉工作台分块
   const session = st.session;
   useEffect(() => {
-    if (mode === "local" || (mode === "lan" && hasToken) || (mode === "hosted" && session === "ok")) {
+    if ((mode === "local" && (!desktopManaged || session === "ok")) || (mode === "lan" && hasToken) || (mode === "hosted" && session === "ok")) {
       void loadApp().catch(() => {});
     }
-  }, [mode, hasToken, session]);
+  }, [mode, desktopManaged, hasToken, session]);
 
   // 登录提示位（仅布尔，非机密）；其他标签页退出时回到登录页
   useEffect(() => {
@@ -943,10 +1103,22 @@ export default function Gate({ mode, intents = {} }: { mode: Mode; intents?: Gat
       <GateErrorBoundary>
         {ready ? (
           <Suspense fallback={<BootSplash />}>
-            <App key={mode === "hosted" ? accountId ?? "anon" : "local"} />
+            <App key={accountId ?? (mode === "hosted" ? "anon" : "local")} />
           </Suspense>
         ) : (
-          <GateScreen gate={gate} mode={mode} email={st.account?.contact_email ?? st.account?.display_name} signedIn={!!st.account} userCode={userCode} enrollError={enrollError} onRetry={retry} onApproved={approved} />
+          <GateScreen
+            gate={gate}
+            mode={mode}
+            email={st.account?.contact_email ?? st.account?.display_name}
+            signedIn={!!st.account}
+            userCode={userCode}
+            enrollError={enrollError}
+            desktopNeedsSetup={desktopNeedsSetup}
+            onRetry={retry}
+            onApproved={approved}
+            onPermissionsDone={() => setPermStepPassed(true)}
+            onPermissionsSkip={() => setPermStepPassed(true)}
+          />
         )}
       </GateErrorBoundary>
       <Toaster />

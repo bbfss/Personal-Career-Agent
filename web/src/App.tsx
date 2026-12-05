@@ -914,7 +914,7 @@ export default function App() {
       <UpdatesDialog open={updates} onClose={() => setUpdates(false)} />
       <LeaveDialog />
       <CloseConfirmModal />
-      <PermissionOnboardingModal ready={permissionReady} autoOpenDelayMs={350} />
+      <PermissionOnboardingModal ready={!platform().managedHost && permissionReady} autoOpenDelayMs={350} />
     </div>
   );
 }

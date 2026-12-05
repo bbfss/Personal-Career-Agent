@@ -239,7 +239,7 @@ export function permissionLead(guide: DesktopPermissionGuide) {
   return "安装缺少的组件后重新检测";
 }
 
-const firstMissingTarget = (guide: DesktopPermissionGuide) =>
+export const firstMissingTarget = (guide: DesktopPermissionGuide) =>
   guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget)?.settingsTarget;
 
 // ---------------------------------------------------------------- 复用列表
