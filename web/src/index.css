@@ -482,7 +482,7 @@ code, pre, .font-mono { font-family: var(--font-mono); }
  * 浏览器与 Linux 不带 data-chrome，以下规则全部不生效，不增加任何内边距或偏移。
  * 几何与 desktop/main.ts 一致，所有顶栏统一 48px：
  *   macOS 交通灯 trafficLightPosition {x:14, y:(48 − 帧高)/2}：macOS 26+ 帧 14×14、步距 23 → 占 14–74px、垂直中心 24px；
- *     展开态交通灯独占侧栏顶部行（右侧只放收起按钮），设备切换在第二行；收起态侧栏宽 88px（交通灯左右各留 14px）。
+ *     展开态单行 48px（参考 T3 Code：交通灯留足 14px 间距后紧接收起按钮与设备名）；收起态侧栏宽 88px（交通灯左右各留 14px，设备方块在其下方）。
  *   Windows titleBarOverlay 高 48px、右上角三枚按钮约 138px：贴窗口右上角的顶栏用 .titlebar-end 让出安全区。
  */
 html {
@@ -516,19 +516,27 @@ html[data-desktop="win32"][data-chrome="frameless"] {
 /* 侧栏顶部行即标题栏：与主区各栏顶栏同高、内容垂直居中，底边与主区顶栏分隔线落在同一水平线 */
 html[data-chrome="frameless"] .sidebar { padding-top: 0; }
 html[data-chrome="frameless"] .sidebar-head { height: var(--titlebar-h); }
-/* macOS（非全屏）：交通灯独占顶部行左侧、右侧只放收起按钮；设备切换（含首字方块）落到第二行，名称完整、互不挤压 */
-html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head {
+/* macOS（非全屏，展开态）：参考 T3 Code 单行 48px 顶栏，交通灯留足 14px 呼吸间距后依次排「收起侧栏」与设备名 */
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar:not(.is-collapsed) { width: max(236px, calc(var(--mac-lights-inset) + 148px)); }
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head:not(.is-collapsed) {
+  padding-left: max(8px, calc(var(--mac-lights-inset) - 8px));
+  padding-right: 4px;
+  gap: 6px;
+}
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head:not(.is-collapsed) > .sidebar-toggle { order: -1; }
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head:not(.is-collapsed) .scope-mark { display: none; }
+/* macOS（非全屏，收起态）：侧栏加宽到交通灯宽度 + 左右等距留白，交通灯独占顶行、设备方块居中落在其下方 */
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar.is-collapsed { width: max(56px, var(--mac-lights-inset)); }
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head.is-collapsed {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--titlebar-h) 32px;
-  gap: 0 8px;
   height: auto;
 }
-html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head > .scope-switch { grid-area: 2 / 1 / 3 / -1; }
-html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head > .sidebar-toggle { grid-area: 1 / 2 / 2 / 3; }
-html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head.is-collapsed > .scope-switch { justify-self: center; }
-/* macOS 收起态：侧栏加宽到交通灯宽度 + 左右等距留白，图标从交通灯下方开始 */
-html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar.is-collapsed { width: max(56px, var(--mac-lights-inset)); }
+html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen]) .sidebar-head.is-collapsed > .scope-switch {
+  grid-row: 2;
+  justify-self: center;
+}
 
 /* 拖动区：顶部各栏空白处可拖动窗口；其中所有可交互元素与浮层显式豁免，避免点击失灵 */
 html[data-chrome="frameless"] :is(.app-drag, .sidebar-head) { -webkit-app-region: drag; }

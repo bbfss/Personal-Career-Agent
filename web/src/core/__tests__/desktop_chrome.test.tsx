@@ -227,21 +227,19 @@ describe("macOS & Windows safe areas", () => {
     expect(css).toContain(`--titlebar-h: calc(${TITLEBAR_HEIGHT}px / var(--chrome-zoom, 1))`);
   });
 
-  it("gives macOS traffic lights their own top row and keeps the device switcher intact below it", () => {
+  it("places macOS collapse toggle and device switcher inline beside traffic lights (like T3 Code) and stacks below when collapsed", () => {
     const mac = 'html[data-desktop="darwin"][data-chrome="frameless"]:not([data-fullscreen])';
-    // 顶部行 = 交通灯 + 右侧收起按钮；设备切换（含首字方块）在第二行，横跨整行
-    expect(css).toContain(`${mac} .sidebar-head {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  grid-template-rows: var(--titlebar-h) 32px;\n  gap: 0 8px;`);
-    expect(css).toContain(`${mac} .sidebar-head > .scope-switch { grid-area: 2 / 1 / 3 / -1; }`);
-    expect(css).toContain(`${mac} .sidebar-head > .sidebar-toggle { grid-area: 1 / 2 / 2 / 3; }`);
-    expect(css).toContain(`${mac} .sidebar-head.is-collapsed > .scope-switch { justify-self: center; }`);
-    // 收起态宽度 = 交通灯宽度 + 左右对称留白
+    // 展开态单行 48px：交通灯留足 88px（绿灯右缘 74px + 14px 呼吸间距）后，依次排「收起侧栏」与设备切换
+    expect(css).toContain(`${mac} .sidebar:not(.is-collapsed) { width: max(236px, calc(var(--mac-lights-inset) + 148px)); }`);
+    expect(css).toContain(`${mac} .sidebar-head:not(.is-collapsed) {\n  padding-left: max(8px, calc(var(--mac-lights-inset) - 8px));\n  padding-right: 4px;\n  gap: 6px;\n}`);
+    expect(css).toContain(`${mac} .sidebar-head:not(.is-collapsed) > .sidebar-toggle { order: -1; }`);
+    expect(css).toContain(`${mac} .sidebar-head:not(.is-collapsed) .scope-mark { display: none; }`);
+    // 收起态宽度 = 交通灯宽度 + 左右对称留白，交通灯独占顶行、设备方块居中落在其下方
     expect(css).toContain(`${mac} .sidebar.is-collapsed { width: max(56px, var(--mac-lights-inset)); }`);
-    // 不再藏掉设备首字方块，也不再给顶部行加左侧避让把文字挤到交通灯旁
-    expect(css).not.toMatch(/scope-mark[^{}]*\{[^}]*display: none/);
-    expect(css).not.toMatch(/\.sidebar-head[^{}]*\{[^}]*padding-left/);
+    expect(css).toContain(`${mac} .sidebar-head.is-collapsed {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  grid-template-rows: var(--titlebar-h) 32px;\n  height: auto;\n}`);
     // 全屏时交通灯消失，所有避让收回（规则都带 :not([data-fullscreen])）
     const darwinRules = css.match(/^html\[data-desktop="darwin"\][^{]*(?:sidebar|scope)[^{]*\{/gm) ?? [];
-    expect(darwinRules.length).toBeGreaterThanOrEqual(5);
+    expect(darwinRules.length).toBeGreaterThanOrEqual(6);
     for (const rule of darwinRules) expect(rule).toContain(":not([data-fullscreen])");
     const app = src("App.tsx");
     expect(app).toMatch(/"sidebar hidden h-full[^"]*", collapsed \? "is-collapsed/);
