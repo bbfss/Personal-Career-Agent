@@ -39,7 +39,7 @@
     "artifactName": "ServiceAgent-${version}-${os}-${arch}.${ext}",
     "afterPack": "./scripts/sign-mac.cjs",
     "directories": { "output": "release", "buildResources": "build" },
-    "files": ["dist/**/*", "package.json"],
+    "files": ["dist/**/*", "permission-helper.html", "package.json"],
     "extraResources": [
       { "from": "../web/dist", "to": "web", "filter": ["**/*"] },
       { "from": "stage/backend", "to": "backend", "filter": ["**/*"] },

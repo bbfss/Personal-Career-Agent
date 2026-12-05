@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "files": ["main.ts", "preload.ts"]
+  "files": ["main.ts", "preload.ts", "permission-preload.ts"]
 }

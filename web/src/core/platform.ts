@@ -23,6 +23,43 @@ export interface BuildInfo { buildId: string; version: string; commit: string | 
 export type DesktopRole = "agent" | "remote";
 export type CloseBehavior = "ask" | "minimize" | "quit";
 export type DesktopWeChatBridgeTargetKind = "local" | "peer" | "direct";
+export type DesktopPermissionKey =
+  | "accessibility"
+  | "screen_recording"
+  | "uia_automation"
+  | "wechat_installed"
+  | "display_session"
+  | "atspi_accessibility"
+  | "x11_tools";
+export type DesktopPermissionStatus = "granted" | "missing" | "attention" | "unsupported";
+export type DesktopPermissionTarget =
+  | "accessibility"
+  | "screen_recording"
+  | "windows_accessibility"
+  | "windows_apps"
+  | "linux_accessibility";
+export interface DesktopPermissionItem {
+  key: DesktopPermissionKey;
+  title: string;
+  description: string;
+  required: boolean;
+  status: DesktopPermissionStatus;
+  actionLabel?: string;
+  settingsTarget?: DesktopPermissionTarget;
+  command?: string;
+  hint?: string;
+}
+export interface DesktopPermissionGuide {
+  platform: string;
+  ready: boolean;
+  needsRestart: boolean;
+  appPath: string | null;
+  canDragApp: boolean;
+  supportsFloatingHelper: boolean;
+  helperOpen: boolean;
+  items: DesktopPermissionItem[];
+  summary: string;
+}
 export interface DesktopWeChatBridgeStartRequest {
   accountId: string;
   accountName: string;
@@ -52,6 +89,8 @@ export interface DesktopWeChatBridgeState {
   supported: boolean;
   platform: string;
   accessibilityGranted: boolean;
+  screenCaptureGranted?: boolean;
+  permissionGuide?: DesktopPermissionGuide;
   autoLaunch: boolean;
   bridges: DesktopWeChatBridgeEntry[];
 }
@@ -127,6 +166,16 @@ export interface Platform {
   checkDesktopWeChatPermission?(prompt?: boolean): Promise<{ granted: boolean; platform: string }>;
   setDesktopAutoLaunch?(enabled: boolean): Promise<{ enabled: boolean }>;
   onDesktopWeChatBridgeState?(cb: (state: DesktopWeChatBridgeState) => void): () => void;
+  /** 跨平台桌面权限检测、直达系统设置、macOS 置顶拖拽引导窗与重启生效 */
+  getDesktopPermissionGuide?(refresh?: boolean): Promise<DesktopPermissionGuide>;
+  openDesktopPermissionSettings?(target: DesktopPermissionTarget): Promise<{ opened: boolean; message?: string }>;
+  openDesktopPermissionHelper?(target?: DesktopPermissionTarget): Promise<DesktopPermissionGuide>;
+  closeDesktopPermissionHelper?(): Promise<void>;
+  revealDesktopApp?(): Promise<{ ok: boolean }>;
+  startDesktopAppDrag?(): void;
+  relaunchDesktopApp?(): Promise<void>;
+  onDesktopPermissionGuide?(cb: (guide: DesktopPermissionGuide) => void): () => void;
+  onOpenDesktopPermissionOnboarding?(cb: () => void): () => void;
   /** 正在运行的网页构建标识；没有构建身份的环境（开发服务器）留空 */
   buildId?: string;
   /** 读取服务器上的网页构建身份；读不到时返回 null */

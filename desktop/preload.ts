@@ -6,6 +6,48 @@ export type DesktopRole = "agent" | "remote";
 export type CloseBehavior = "ask" | "minimize" | "quit";
 export type DesktopWeChatBridgeTargetKind = "local" | "peer" | "direct";
 
+export type DesktopPermissionKey =
+  | "accessibility"
+  | "screen_recording"
+  | "uia_automation"
+  | "wechat_installed"
+  | "display_session"
+  | "atspi_accessibility"
+  | "x11_tools";
+
+export type DesktopPermissionStatus = "granted" | "missing" | "attention" | "unsupported";
+
+export type DesktopPermissionTarget =
+  | "accessibility"
+  | "screen_recording"
+  | "windows_accessibility"
+  | "windows_apps"
+  | "linux_accessibility";
+
+export interface DesktopPermissionItem {
+  key: DesktopPermissionKey;
+  title: string;
+  description: string;
+  required: boolean;
+  status: DesktopPermissionStatus;
+  actionLabel?: string;
+  settingsTarget?: DesktopPermissionTarget;
+  command?: string;
+  hint?: string;
+}
+
+export interface DesktopPermissionGuide {
+  platform: string;
+  ready: boolean;
+  needsRestart: boolean;
+  appPath: string | null;
+  canDragApp: boolean;
+  supportsFloatingHelper: boolean;
+  helperOpen: boolean;
+  items: DesktopPermissionItem[];
+  summary: string;
+}
+
 export interface DesktopWeChatBridgeStartRequest {
   accountId: string;
   accountName: string;
@@ -37,6 +79,8 @@ export interface DesktopWeChatBridgeState {
   supported: boolean;
   platform: string;
   accessibilityGranted: boolean;
+  screenCaptureGranted?: boolean;
+  permissionGuide?: DesktopPermissionGuide;
   autoLaunch: boolean;
   bridges: DesktopWeChatBridgeEntry[];
 }
@@ -125,5 +169,29 @@ contextBridge.exposeInMainWorld("pcaDesktop", {
     const h = (_e: IpcRendererEvent, state: DesktopWeChatBridgeState) => cb(state);
     ipcRenderer.on("pca:wechat-bridge-state", h);
     return () => void ipcRenderer.removeListener("pca:wechat-bridge-state", h);
+  },
+  getPermissionGuide: (refresh = false) =>
+    ipcRenderer.invoke("pca:perm-guide", Boolean(refresh)) as Promise<DesktopPermissionGuide>,
+  openPermissionSettings: (target: DesktopPermissionTarget) =>
+    ipcRenderer.invoke("pca:perm-open-settings", String(target)) as Promise<{ opened: boolean; message?: string }>,
+  openPermissionHelper: (target?: DesktopPermissionTarget) =>
+    ipcRenderer.invoke("pca:perm-open-helper", target ? String(target) : undefined) as Promise<DesktopPermissionGuide>,
+  closePermissionHelper: () =>
+    ipcRenderer.invoke("pca:perm-close-helper") as Promise<void>,
+  revealAppInFinder: () =>
+    ipcRenderer.invoke("pca:perm-reveal-app") as Promise<{ ok: boolean }>,
+  startDragApp: () =>
+    ipcRenderer.send("pca:perm-drag-app"),
+  relaunchApp: () =>
+    ipcRenderer.invoke("pca:perm-relaunch") as Promise<void>,
+  onPermissionGuide: (cb: (guide: DesktopPermissionGuide) => void) => {
+    const h = (_e: IpcRendererEvent, guide: DesktopPermissionGuide) => cb(guide);
+    ipcRenderer.on("pca:permission-guide", h);
+    return () => void ipcRenderer.removeListener("pca:permission-guide", h);
+  },
+  onOpenPermissionOnboarding: (cb: () => void) => {
+    const h = () => cb();
+    ipcRenderer.on("pca:open-permission-onboarding", h);
+    return () => void ipcRenderer.removeListener("pca:open-permission-onboarding", h);
   },
 });
