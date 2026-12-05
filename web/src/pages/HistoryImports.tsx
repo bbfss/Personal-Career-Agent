@@ -6,6 +6,7 @@ import {
   type Agent, type ImportBatch, type ImportBatchDetail, type ImportedMessage,
 } from "../core";
 import { cx, errText, Modal, Spinner, toast } from "../ui";
+import { CountPill, FoldSection, useFold } from "./Proposals";
 
 const ACCEPT = ".csv,.jsonl,.ndjson";
 const okFile = (f: File) => /\.(csv|jsonl|ndjson)$/i.test(f.name);
@@ -46,6 +47,9 @@ export function HistoryImports({ agent }: { agent: Pick<Agent, "id" | "persona_i
   const [dragging, setDragging] = useState(false);
   const [detailTick, setDetailTick] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  // 没有批次时展开（露出拖放区），有批次在提议中时展开，其余默认收起：批次详情里的对话流很长
+  const busyBatches = batches?.filter((b) => b.running || b.pending_count > 0).length ?? 0;
+  const fold = useFold(batches === undefined ? undefined : !batches.length || busyBatches > 0);
 
   const load = useCallback(() => {
     const gen = conn?.generation;
@@ -99,7 +103,8 @@ export function HistoryImports({ agent }: { agent: Pick<Agent, "id" | "persona_i
     if (!readOnly) addFiles(e.dataTransfer.files);
   };
   const dragProps = readOnly ? {} : {
-    onDragOver: (e: DragEvent) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } },
+    // 收起时拖入文件自动展开，露出拖放区
+    onDragOver: (e: DragEvent) => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); if (!fold.open) fold.set(true); } },
     onDragLeave: (e: DragEvent) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false); },
     onDrop,
   };
@@ -108,6 +113,7 @@ export function HistoryImports({ agent }: { agent: Pick<Agent, "id" | "persona_i
     closeUpload();
     setBatches((cur) => [b, ...(cur ?? []).filter((x) => x.id !== b.id)]);
     setPicked(b.id);
+    fold.set(true);
     toast(`已导入 ${b.conversation_count} 段对话 · ${b.reply_count} 条人工回复`, "ok");
     void load();
   };
@@ -117,61 +123,69 @@ export function HistoryImports({ agent }: { agent: Pick<Agent, "id" | "persona_i
     void load();
   };
 
-  return <section aria-labelledby="import-heading" {...dragProps}>
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <h2 id="import-heading">历史导入</h2>
+  const replies = batches?.reduce((n, b) => n + b.reply_count, 0) ?? 0;
+  return <FoldSection fold={fold} title="历史对话导入" {...dragProps}
+    summary={error && !batches ? <span className="pill pill-red">加载失败</span>
+      : !batches ? <span className="text-faint">加载中…</span>
+      : !batches.length ? <CountPill active={false}>未导入</CountPill>
+      : <>
+        <CountPill active={busyBatches > 0}>{busyBatches > 0 ? `${busyBatches} 个批次提议中` : `${batches.length} 个导入批次`}</CountPill>
+        <span className="tabular-nums text-faint">{busyBatches > 0 ? `共 ${batches.length} 个批次` : `${replies} 条人工回复`}</span>
+      </>}
+    actions={<>
       {!readOnly && <button type="button" className="btn-outline" onClick={pick}><Upload className="h-4 w-4" aria-hidden />上传聊天记录</button>}
       <input ref={input} type="file" multiple accept={ACCEPT} className="hidden" aria-hidden tabIndex={-1}
         onChange={(e) => { addFiles(e.target.files); e.target.value = ""; }} />
-    </div>
-
+    </>}>
     {error && !batches ? <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={() => void load()}>重试</button></p>
       : !batches ? <Spinner />
-      : batches.length > 0 && <>
+      : batches.length > 0 ? <>
         <BatchTable batches={batches} selectedId={selected?.id} onPick={(id) => setPicked(id === selected?.id ? null : id)} />
         {selected && <BatchViewer key={selected.id} agent={agent} batch={selected} tick={detailTick} onDeleted={removed} />}
-      </>}
+      </>
+      : readOnly && <p className="rounded-lg border border-dashed border-line px-3 py-4 text-center text-[13px] text-muted">还没有导入的聊天记录</p>}
 
     {!readOnly && <button type="button" onClick={pick}
-      className={cx("flex w-full flex-col items-center gap-1 rounded-lg border-[1.5px] border-dashed px-4 py-4 text-center text-[13px] transition-colors",
-        dragging ? "border-primary bg-primary-soft/40 text-primary" : "border-line text-muted hover:bg-hover")}>
+      className={cx("flex w-full flex-col items-center gap-1.5 rounded-lg border border-dashed px-4 py-5 text-center text-[13px] transition-colors duration-150",
+        dragging ? "border-primary bg-primary-soft/40 text-primary" : "border-input-line text-muted hover:border-faint/60 hover:bg-hover/60 hover:text-fg")}>
+      <Upload className={cx("h-4 w-4", dragging ? "text-primary" : "text-faint")} aria-hidden />
       <span>拖入 CSV 或 JSONL 聊天记录 · 一个文件对应一位客户</span>
       <span className="text-2xs text-faint">手机号、身份证等自动脱敏</span>
     </button>}
 
     <UploadModal open={uploadOpen} agent={agent} files={files} onFiles={setFiles} onAdd={pick} onClose={closeUpload} onDone={uploaded} />
-  </section>;
+  </FoldSection>;
 }
 
 // ---------------------------------------------------------------- 批次列表
 
 function BatchTable({ batches, selectedId, onPick }: { batches: ImportBatch[]; selectedId?: string; onPick: (id: string) => void }) {
-  return <div className="overflow-x-auto">
+  return <div className="overflow-x-auto rounded-lg border border-line">
     <table className="w-full border-collapse text-[13px]">
       <thead>
-        <tr className="border-b border-line text-left text-2xs text-muted">
-          <th scope="col" className="px-2 py-1.5 font-medium">批次</th>
-          <th scope="col" className="px-2 py-1.5 font-medium">员工</th>
-          <th scope="col" className="px-2 py-1.5 text-right font-medium">对话</th>
-          <th scope="col" className="px-2 py-1.5 text-right font-medium">人工回复</th>
-          <th scope="col" className="px-2 py-1.5 font-medium">状态</th>
-          <th scope="col" className="px-2 py-1.5 font-medium"><span className="sr-only">导入日期</span></th>
+        <tr className="border-b border-line bg-sunken/60 text-left text-2xs text-muted">
+          <th scope="col" className="px-3 py-2 font-medium">批次</th>
+          <th scope="col" className="px-3 py-2 font-medium">员工</th>
+          <th scope="col" className="px-3 py-2 text-right font-medium">对话</th>
+          <th scope="col" className="px-3 py-2 text-right font-medium">人工回复</th>
+          <th scope="col" className="px-3 py-2 font-medium">状态</th>
+          <th scope="col" className="px-3 py-2 font-medium"><span className="sr-only">导入日期</span></th>
         </tr>
       </thead>
       <tbody>
         {batches.map((b) => {
           const on = b.id === selectedId;
           return <tr key={b.id} onClick={() => onPick(b.id)}
-            className={cx("cursor-pointer border-b border-line last:border-b-0 transition-colors", on ? "bg-hover" : "hover:bg-hover/60")}>
-            <td className="max-w-[260px] px-2 py-2">
+            className={cx("cursor-pointer border-b border-line transition-colors duration-100 last:border-b-0", on ? "bg-hover" : "hover:bg-hover/60")}>
+            <td className="max-w-[260px] px-3 py-2">
               <button type="button" aria-expanded={on} className="block max-w-full truncate text-left font-medium"
                 onClick={(e) => { e.stopPropagation(); onPick(b.id); }} title={b.file_names.join("、")}>{b.label}</button>
             </td>
-            <td className="whitespace-nowrap px-2 py-2 text-muted">{b.staff_name || "—"}</td>
-            <td className="px-2 py-2 text-right tabular-nums">{b.conversation_count}</td>
-            <td className="px-2 py-2 text-right tabular-nums">{b.reply_count}</td>
-            <td className="px-2 py-2"><StatusPill b={b} /></td>
-            <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-faint">{shortDate(b.created_at)}</td>
+            <td className="whitespace-nowrap px-3 py-2 text-muted">{b.staff_name || "—"}</td>
+            <td className="px-3 py-2 text-right tabular-nums">{b.conversation_count}</td>
+            <td className="px-3 py-2 text-right tabular-nums">{b.reply_count}</td>
+            <td className="px-3 py-2"><StatusPill b={b} /></td>
+            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums text-faint">{shortDate(b.created_at)}</td>
           </tr>;
         })}
       </tbody>
@@ -217,7 +231,7 @@ function BatchViewer({ agent, batch, tick, onDeleted }: { agent: Pick<Agent, "id
   };
 
   return <div className="overflow-hidden rounded-lg border border-line">
-    <div className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-[13px]">
+    <div className="flex items-center gap-2 border-b border-line bg-sunken/60 px-3 py-1.5 text-[13px]">
       <span className="min-w-0 truncate font-medium">{batch.label}</span>
       <span className="shrink-0 text-2xs text-faint">只读 · 不进收件箱</span>
       <span className="flex-1" />

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, CopyPlus, Plus } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ArrowLeft, Bot, Check, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CopyPlus, Plus } from "lucide-react";
 import {
   activeModel, activeVersion, agentPath, agentVersions, ApiError, changedFields, isUnconfirmed, majorChanges, modelSummary,
   parseAgentRoute, rebaseFields, rebaseVersion, newRequestId, routeWriteScope, sameValue, setupKeys, supports,
@@ -454,11 +454,61 @@ function SaveVersionDialog({ open, major, viewing, changes, activate, setActivat
 
 export function Learning({ agent, onTextChanged }: { agent: Agent; onTextChanged: () => void }) {
   const learningAgent = useMemo(() => ({ id: agent.id, persona_id: agent.persona_id }), [agent.id, agent.persona_id]);
-  return <div className="page-content settings-form">
+  const scope = useRef<HTMLDivElement>(null);
+  // 由各栏目自行响应（见 Proposals.tsx FoldSection），这里只广播，不卸载子栏目
+  const foldAll = (open: boolean) => scope.current?.dispatchEvent(new CustomEvent("fold-all", { detail: open }));
+  return <div ref={scope} data-fold-scope className="page-content settings-form">
+    <div className="-mb-3 flex items-center justify-end gap-0.5" role="group" aria-label="栏目展开">
+      <button type="button" className="text-action" onClick={() => foldAll(true)}><ChevronsUpDown aria-hidden className="h-3.5 w-3.5" />全部展开</button>
+      <button type="button" className="text-action" onClick={() => foldAll(false)}><ChevronsDownUp aria-hidden className="h-3.5 w-3.5" />全部收起</button>
+    </div>
     {agent.persona_id ? <><ProposalSections agent={agent} activeVersion={activeVersion(agent)} onTextChanged={onTextChanged} />
       <HistoryImports agent={learningAgent} /></> : <span className="quiet-badge">需更新此设备</span>}
-    <section><h2>DPO 偏好数据</h2><DpoExportControl agentId={agent.id} /></section>
+    <LearningFold title="DPO 偏好数据" summary="按来源与格式导出偏好对 · JSONL"><DpoExportControl agentId={agent.id} /></LearningFold>
   </div>;
+}
+
+/** DPO 等低频栏目：默认收起；与 Proposals.tsx 的 FoldSection 同一套视觉与交互。不从 Proposals 引入：测试里该模块只模拟了 ProposalSections。 */
+function LearningFold({ title, summary, children }: { title: string; summary: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const [touched, setTouched] = useState(false);
+  const [settledAt, setSettledAt] = useState(open);
+  const settled = !touched || settledAt === open;
+  const id = useId();
+  const section = useRef<HTMLElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const toggle = useCallback((next: boolean) => { setTouched(true); setOpen(next); }, []);
+  useEffect(() => {
+    if (settledAt === open) return;
+    const timer = setTimeout(() => setSettledAt(open), 240);
+    return () => clearTimeout(timer);
+  }, [open, settledAt]);
+  useEffect(() => { body.current?.toggleAttribute("inert", !open); }, [open]);
+  useEffect(() => {
+    const scope = section.current?.closest("[data-fold-scope]");
+    const onAll = (e: Event) => toggle(!!(e as CustomEvent<boolean>).detail);
+    scope?.addEventListener("fold-all", onAll);
+    return () => scope?.removeEventListener("fold-all", onAll);
+  }, [toggle]);
+  return <section ref={section} aria-labelledby={`${id}-h`} className="gap-0">
+    <div onClick={() => toggle(!open)}
+      className="group/fold -mx-2 flex min-h-10 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg px-2 py-1 transition-colors duration-100 hover:bg-hover/60">
+      <h2 id={`${id}-h`} className="min-w-0">
+        <button type="button" aria-expanded={open} aria-controls={`${id}-b`} className="-ml-0.5 flex min-w-0 items-center gap-1.5 rounded-md text-left">
+          <ChevronRight aria-hidden strokeWidth={2.25}
+            className={cx("h-4 w-4 shrink-0 text-faint transition-transform duration-200 ease-out group-hover/fold:text-muted motion-reduce:transition-none", open && "rotate-90")} />
+          <span className="truncate">{title}</span>
+        </button>
+      </h2>
+      <span className="min-w-0 truncate text-2xs text-faint">{summary}</span>
+    </div>
+    <div id={`${id}-b`} ref={body}
+      className={cx("grid", touched && "transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none", open ? "grid-rows-[1fr]" : "grid-rows-[0fr]")}>
+      <div className={cx("min-h-0", !(open && settled) && "overflow-hidden", !open && settled && "invisible")}>
+        <div className="flex flex-col gap-4 pt-4">{children}</div>
+      </div>
+    </div>
+  </section>;
 }
 
 function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState; locked: boolean;

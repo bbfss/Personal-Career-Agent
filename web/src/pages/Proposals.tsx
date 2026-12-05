@@ -1,6 +1,6 @@
 // 员工页「提议」：自动整理（可手动立即整理）、逐条归因明细，以及「反馈机制」「示范样本」两个审阅栏目。
 // 提议接受即刻生效；待审阅的在上，已接受与已处理的折叠在下方，展开后可逐条查看、撤回。
-import { useId, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useId, useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, ListChecks } from "lucide-react";
 import {
   agentPath, activeVersion as onlineVersion, DeviceContext, kindLabel, proposalKind, type DeviceConn, type DeviceKey, type ProposalKind, useMergedConvs, type Agent, type ApiClient, resolveHistoryAgent, useDeviceAgents, ApiError, useClient, useDeviceConn, useDeviceKey,
@@ -46,6 +46,84 @@ const isDataIssue = (target: ProposalTarget, payload: Record<string, unknown> | 
   target === "wiki_fact" && !!(flag ?? payload?.data_source_issue);
 const targetPill = (target: ProposalTarget, dataIssue: boolean) =>
   dataIssue ? <span className="pill pill-warn">数据源异常</span> : <span className="pill pill-gray">{TARGET_LABEL[target] ?? target}</span>;
+
+// ---------------------------------------------------------------- 折叠栏目
+
+/** 「学习与提议」页的全部展开 / 收起：在带 data-fold-scope 的容器上派发，容器内的栏目各自响应。 */
+export const FOLD_ALL_EVENT = "fold-all";
+
+/**
+ * 栏目展开状态：数据首次就绪时按 auto 定下默认（未知前视为收起），之后不再随数据自动开合，
+ * 免得接受完最后一条或批次处理完时栏目突然收起；用户切换后保持其选择。
+ */
+export function useFold(auto?: boolean) {
+  const [initial, setInitial] = useState(auto);
+  if (initial === undefined && auto !== undefined) setInitial(auto);
+  const [user, setUser] = useState<boolean>();
+  const [touched, setTouched] = useState(false);
+  const set = useCallback((open: boolean) => { setTouched(true); setUser(open); }, []);
+  return { open: user ?? initial ?? auto ?? false, set, animate: touched };
+}
+export type FoldState = ReturnType<typeof useFold>;
+
+type FoldProps = {
+  fold: FoldState; title: ReactNode; summary?: ReactNode; actions?: ReactNode; children: ReactNode; level?: 2 | 3;
+} & Omit<HTMLAttributes<HTMLElement>, "title" | "children">;
+
+/**
+ * 可折叠栏目：整行标题可点，箭头旋转指示状态；右侧操作区点击不触发折叠。
+ * 内容始终挂载（保留编辑中的表单与已加载数据），收起后 inert 且不可见；高度用 grid 行 0fr↔1fr 平滑过渡。
+ */
+export function FoldSection({ fold, title, summary, actions, children, level = 2, className, ...rest }: FoldProps) {
+  const { open, set, animate } = fold;
+  const id = useId();
+  const section = useRef<HTMLElement>(null);
+  const body = useRef<HTMLDivElement>(null);
+  // 过渡结束前保持裁切，展开稳定后放开 overflow，避免内部弹层与焦点环被裁掉
+  const [settledAt, setSettledAt] = useState(open);
+  const settled = !animate || settledAt === open;
+  useEffect(() => {
+    if (settledAt === open) return;
+    const timer = setTimeout(() => setSettledAt(open), 240);
+    return () => clearTimeout(timer);
+  }, [open, settledAt]);
+  useEffect(() => { body.current?.toggleAttribute("inert", !open); }, [open]);
+  const setRef = useRef(set);
+  setRef.current = set;
+  useEffect(() => {
+    const scope = section.current?.closest("[data-fold-scope]");
+    if (!scope) return;
+    const onAll = (e: Event) => setRef.current(!!(e as CustomEvent<boolean>).detail);
+    scope.addEventListener(FOLD_ALL_EVENT, onAll);
+    return () => scope.removeEventListener(FOLD_ALL_EVENT, onAll);
+  }, []);
+  const Heading = `h${level}` as const;
+  return <section ref={section} aria-labelledby={`${id}-h`} className={cx("gap-0", className)} {...rest}>
+    <div onClick={() => set(!open)}
+      className="group/fold -mx-2 flex min-h-10 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg px-2 py-1 transition-colors duration-100 hover:bg-hover/60">
+      <Heading id={`${id}-h`} className="min-w-0">
+        <button type="button" aria-expanded={open} aria-controls={`${id}-b`} className="-ml-0.5 flex min-w-0 items-center gap-1.5 rounded-md text-left">
+          <ChevronRight aria-hidden strokeWidth={2.25}
+            className={cx("h-4 w-4 shrink-0 text-faint transition-transform duration-200 ease-out group-hover/fold:text-muted motion-reduce:transition-none", open && "rotate-90")} />
+          <span className="truncate">{title}</span>
+        </button>
+      </Heading>
+      {summary && <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-2xs">{summary}</span>}
+      {actions && <div className="ml-auto flex shrink-0 cursor-default items-center gap-2" onClick={(e) => e.stopPropagation()}>{actions}</div>}
+    </div>
+    <div id={`${id}-b`} ref={body}
+      className={cx("grid", animate && "transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none", open ? "grid-rows-[1fr]" : "grid-rows-[0fr]")}>
+      <div className={cx("min-h-0", !(open && settled) && "overflow-hidden", !open && settled && "invisible")}>
+        <div className="flex flex-col gap-4 pt-4">{children}</div>
+      </div>
+    </div>
+  </section>;
+}
+
+/** 栏目标题旁的计数药丸：有待办时用强调色，清空后退回中性灰。 */
+export function CountPill({ active, children }: { active: boolean; children: ReactNode }) {
+  return <span className={cx("pill tabular-nums", active ? "pill-blue" : "pill-gray")}>{children}</span>;
+}
 
 // ---------------------------------------------------------------- 数据
 
@@ -139,32 +217,42 @@ export function ProposalSections({ agent, activeVersion, onTextChanged }: { agen
     }
   };
   const common = { activeVersion, reload: load, onUpdate: updateProposal, onTextChanged };
+  const overview = useFold(true);
+  const pendingTotal = proposals?.filter((p) => p.status === "open").length ?? 0;
+  const runState = run && (RUN_STATUS[run.status] ?? { label: run.status, pill: "pill-gray" });
+  const modelMissing = modelError || (!!model && !model.usable);
 
   return <>
-    <section aria-labelledby="proposal-heading">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 id="proposal-heading">提议</h2>
-        <div className="flex items-center gap-2">
-          {active && <span role="status" className="flex items-center gap-1.5 text-[13px] text-muted"><Spinner />{RUN_STATUS[active.status].label}…</span>}
-          <button type="button" className="btn-outline" disabled={readOnly || starting || !!active || !runs || !model?.usable || modelError} onClick={start}>{starting && <Spinner />}立即整理</button>
-        </div>
+    <FoldSection fold={overview} title="提议"
+      summary={<>
+        {active ? <span role="status" className="pill pill-blue gap-1"><Spinner className="h-3 w-3" />{RUN_STATUS[active.status].label}…</span>
+          : !overview.open && run && runState && <>
+            <span className={cx("pill", runState.pill)}>{run.status === "failed" ? "整理失败" : runState.label}</span>
+            <span className="tabular-nums text-faint">整理于 {relTime(run.started_at)}</span>
+          </>}
+        {modelMissing && <span className="pill pill-warn">{modelError ? "模型信息加载失败" : "没有可用模型"}</span>}
+        {!!proposals && pendingTotal > 0 && <CountPill active>{pendingTotal} 条待审阅</CountPill>}
+      </>}
+      actions={<button type="button" className="btn-outline" disabled={readOnly || starting || !!active || !runs || !model?.usable || modelError} onClick={start}>{starting && <Spinner />}立即整理</button>}>
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        {modelError ? <p role="alert" className="flex flex-wrap items-center gap-2 text-[13px] text-danger">模型信息加载失败<button type="button" className="btn-outline h-7 px-2.5 text-[12.5px]" onClick={refreshModel}>重试</button></p>
+          : !model ? <Spinner /> : <p role={model.usable ? undefined : "alert"} className="flex min-w-0 flex-wrap items-center gap-x-1.5 text-[13px] text-muted">
+            {model.usable ? <><span className="text-faint">提议模型</span><span className="min-w-0 truncate text-fg">{model.label}</span></> : <span className="text-warn">没有可用的提议模型</span>}
+            <a className="text-primary hover:underline" href={href("proposals", undefined, device)}>{model.usable ? "更改" : "去设置"}</a>
+          </p>}
+        <CompanyQueueLinks />
       </div>
-      {modelError ? <p role="alert">模型信息加载失败 <button type="button" className="btn-outline" onClick={refreshModel}>重试</button></p>
-        : !model ? <Spinner /> : <p role={model.usable ? undefined : "alert"} className="text-[13px] text-muted">
-          {model.usable ? `提议模型 · ${model.label}` : "没有可用的提议模型"} <a className="text-primary" href={href("proposals", undefined, device)}>{model.usable ? "更改" : "去设置"}</a>
-        </p>}
-      <CompanyQueueLinks />
       {error && !runs ? <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={() => void load()}>重试</button></p>
         : !runs ? <Spinner />
-        : !run ? <p className="text-[13px] text-muted">暂无提议记录，有新人工回复、改稿或批注时会自动整理</p>
+        : !run ? <p className="rounded-lg border border-dashed border-line px-3 py-4 text-center text-[13px] text-muted">暂无提议记录，有新人工回复、改稿或批注时会自动整理</p>
         : <>
           <RunSummary runs={runs} run={run} onPick={(id) => setRunId(id)} open={detail} onToggle={() => setDetail((v) => !v)} />
-          {run.status === "failed" && run.error && <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-[13px] text-danger">{run.error}</p>}
+          {run.status === "failed" && run.error && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-[13px] text-danger">{run.error}</p>}
           {detail && <RunDetail run={run} />}
         </>}
-    </section>
-    <ProposalColumn title="规则与流程" category="feedback" items={feedback} loaded={!!proposals} {...common} />
-    <ProposalColumn title="黄金对比例子" category="example" items={examples} loaded={!!proposals} {...common} />
+    </FoldSection>
+    <ProposalColumn collapsible title="规则与流程" category="feedback" items={feedback} loaded={!!proposals} {...common} />
+    <ProposalColumn collapsible title="黄金对比例子" category="example" items={examples} loaded={!!proposals} {...common} />
   </>;
 }
 
@@ -172,7 +260,8 @@ function RunSummary({ runs, run, onPick, open, onToggle }: { runs: ProposalRun[]
   const st = RUN_STATUS[run.status] ?? { label: run.status, pill: "pill-gray" };
   const c = run.counts;
   const full = `标注 ${c.total} · 归因 ${c.attributed} · 无法归因 ${c.unattributable} · 已覆盖 ${c.covered} · 线索 ${c.clues} · 已忽略 ${c.expired} · 提议 ${c.proposals} · 数据告警 ${c.boss_alerts}`;
-  return <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
+  const stats: [string, number][] = [["标注", c.total], ["归因", c.attributed], ["反馈", c.feedback_proposals], ["示范", c.example_proposals]];
+  return <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-line bg-sunken/50 px-3 py-2 text-[13px]">
     {runs.length > 1
       ? <Select
           variant="compact"
@@ -185,14 +274,16 @@ function RunSummary({ runs, run, onPick, open, onToggle }: { runs: ProposalRun[]
             label: `#${r.id} · ${r.base_version} · ${relTime(r.started_at)}${r.trigger === "auto" ? " · 自动" : ""} · ${RUN_STATUS[r.status]?.label ?? r.status}`,
           }))}
         />
-      : <span className="text-muted"><span className="font-mono">#{run.id}</span> · {run.base_version} · {relTime(run.started_at)}</span>}
+      : <span className="text-muted"><span className="font-mono tabular-nums">#{run.id}</span> · {run.base_version} · {relTime(run.started_at)}</span>}
     <span className={cx("pill", st.pill)}>{st.label}</span>
     {run.trigger === "auto" && <span className="pill pill-gray">自动</span>}
-    {!ACTIVE.has(run.status) && <span className="tabular-nums text-muted" title={full}>
-      {c.total} 条标注 · 归因 {c.attributed} · 反馈 {c.feedback_proposals} · 示范 {c.example_proposals}
+    {!ACTIVE.has(run.status) && <span className="flex flex-wrap items-center gap-x-3 gap-y-1" title={full}>
+      {stats.map(([label, n]) => <span key={label} className="inline-flex items-baseline gap-1">
+        <span className="text-2xs text-faint">{label}</span><span className="font-medium tabular-nums">{n}</span>
+      </span>)}
     </span>}
-    {run.annotation_ids.length > 0 && <button type="button" className="btn-ghost ml-auto" aria-expanded={open} onClick={onToggle}>
-      归因明细<ChevronDown aria-hidden className={cx("h-3.5 w-3.5 transition-transform", open && "rotate-180")} />
+    {run.annotation_ids.length > 0 && <button type="button" className="btn-ghost -my-1 -mr-1.5 ml-auto h-7 px-2" aria-expanded={open} onClick={onToggle}>
+      归因明细<ChevronDown aria-hidden className={cx("h-3.5 w-3.5 transition-transform duration-200", open && "rotate-180")} />
     </button>}
   </div>;
 }
@@ -214,7 +305,7 @@ function RunDetail({ run }: { run: ProposalRun }) {
   if (error) return <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">{error}<button type="button" className="btn-outline" onClick={load}>重试</button></p>;
   if (!data || data.id !== run.id) return <Spinner />;
   if (!data.items.length) return <p className="text-[13px] text-muted">本次没有处理标注。</p>;
-  return <ul className="flex flex-col gap-2" aria-label={`第 ${run.id} 次整理的归因明细`}>
+  return <ul className="anim-in flex flex-col gap-2" aria-label={`第 ${run.id} 次整理的归因明细`}>
     {data.items.map((item) => <AttributionItem key={item.annotation_id} item={item} />)}
   </ul>;
 }
@@ -224,7 +315,7 @@ function AttributionItem({ item }: { item: ProposalRunItem }) {
   const attributed = a?.verdict === "attributed" && !!a.target;
   const statusLabel = item.proposal_status === "proposed" ? null : ITEM_STATUS[item.proposal_status] ?? item.proposal_status;
   const srcBadge = SOURCE_BADGE[item.source];
-  return <li className="flex flex-col gap-2 rounded-lg border border-line p-3">
+  return <li className="flex flex-col gap-2 rounded-lg border border-line bg-panel p-3">
     <div className="flex flex-wrap items-center gap-1.5">
       {attributed ? targetPill(a.target!, isDataIssue(a.target!, a.payload, a.data_source_issue)) : <span className="pill pill-gray">无法归因</span>}
       {srcBadge && <span className={cx("pill", srcBadge.pill)}>{srcBadge.label}</span>}
@@ -236,7 +327,7 @@ function AttributionItem({ item }: { item: ProposalRunItem }) {
       {a?.gate_failed && <span className="pill pill-red" title={a.gate_note ?? undefined}>门禁 {a.gate_failed}</span>}
       {a?.data_source_issue && <span className="pill pill-warn">G8 数据源异常</span>}
       {a?.sensitive && <span className="pill pill-red">敏感</span>}
-      <span className="ml-auto font-mono text-2xs text-faint">#{item.annotation_id}</span>
+      <span className="ml-auto font-mono text-2xs tabular-nums text-faint">#{item.annotation_id}</span>
     </div>
     <dl className="grid grid-cols-[3rem_1fr] gap-x-2 gap-y-1 text-[13px]">
       <dt className="text-2xs leading-5 text-faint">原回复</dt><dd className="whitespace-pre-wrap break-words text-muted">{showText(item.rejected)}</dd>
@@ -265,11 +356,13 @@ const byNewest = (a: Proposal, b: Proposal) => b.id - a.id;
 
 type ColumnProps = {
   headingLevel?: 2 | 3 | 4; pendingOnly?: boolean; truncated?: boolean;
+  /** 员工「学习与提议」页：标题行可折叠，有待审阅时默认展开 */
+  collapsible?: boolean;
   title: string; category: ProposalCategory; items: Proposal[]; loaded: boolean; activeVersion: string;
   reload: () => Promise<unknown>; onUpdate: (p: Proposal) => void; onTextChanged: () => void;
 };
 
-export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, title, items, loaded, activeVersion, reload, onUpdate, onTextChanged }: ColumnProps) {
+export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, collapsible, title, items, loaded, activeVersion, reload, onUpdate, onTextChanged }: ColumnProps) {
   const conn = useDeviceConn();
   const client = useClient();
   const readOnly = useReadOnly();
@@ -307,23 +400,40 @@ export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, title
     void reload();
   };
 
+  const bulkButton = <button type="button" className="btn-outline" disabled={readOnly || truncated || !open || bulk} onClick={acceptAll}>
+    {bulk && <Spinner />}{mixed ? "接受线上版" : "一键全部接受"}{open > 0 && <span className="tabular-nums text-faint">{open}</span>}
+  </button>;
+  const empty = (text: string) => <p className="rounded-lg border border-dashed border-line px-3 py-4 text-center text-[13px] text-muted">{text}</p>;
+  const settledCount = accepted.length + closed.length;
+  const body = !loaded ? <Spinner />
+    : !items.length ? empty("暂无提议")
+    : <>
+      {pending.length ? <ul className="flex flex-col gap-3">
+        {pending.slice(0, limit).map((p) => <ProposalCard key={p.id} activeVersion={activeVersion} p={p} {...rowProps} />)}
+      </ul> : empty("没有待审阅的提议")}
+      {pending.length > limit && <MoreRows more={() => setLimit(limit + 20)} />}
+      {!pendingOnly && settledCount > 0 && <div className="flex flex-col gap-0.5">
+        <SettledGroup label="已接受" items={accepted} {...rowProps} />
+        <SettledGroup label="已撤回、忽略或过期" items={closed} {...rowProps} />
+      </div>}
+    </>;
+
+  const fold = useFold(loaded ? pending.length > 0 : undefined);
+  if (collapsible) return <FoldSection fold={fold} title={title} level={headingLevel === 4 ? 3 : headingLevel}
+    summary={!loaded ? <span className="text-faint">加载中…</span> : <>
+      <CountPill active={pending.length > 0}>{pending.length ? `${pending.length} 条待审阅` : "无待审阅"}</CountPill>
+      {accepted.length > 0 && <span className="tabular-nums text-faint">已接受 {accepted.length}</span>}
+    </>}
+    actions={pending.length > 0 ? bulkButton : undefined}>
+    {body}
+  </FoldSection>;
+
   return <section aria-labelledby={id}>
     <div className="flex flex-wrap items-center justify-between gap-3">
       <Heading id={id}>{title}</Heading>
-      <button type="button" className="btn-outline" disabled={readOnly || truncated || !open || bulk} onClick={acceptAll}>
-        {bulk && <Spinner />}{mixed ? "接受线上版" : "一键全部接受"}{open > 0 && <span className="tabular-nums text-faint">{open}</span>}
-      </button>
+      {bulkButton}
     </div>
-    {!loaded ? <Spinner />
-      : !items.length ? <p className="text-[13px] text-muted">暂无提议</p>
-      : <>
-        {pending.length ? <ul className="flex flex-col gap-3">
-          {pending.slice(0, limit).map((p) => <ProposalCard key={p.id} activeVersion={activeVersion} p={p} {...rowProps} />)}
-        </ul> : <p className="text-[13px] text-muted">没有待审阅的提议</p>}
-        {pending.length > limit && <MoreRows more={() => setLimit(limit + 20)} />}
-        {!pendingOnly && <><SettledGroup label="已接受" items={accepted} {...rowProps} />
-        <SettledGroup label="已撤回、忽略或过期" items={closed} {...rowProps} /></>}
-      </>}
+    {body}
   </section>;
 }
 
@@ -362,11 +472,11 @@ export function SettledGroup({ label, items, ...rowProps }: { label: string; ite
   if (!items.length) return null;
   return <div>
     <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}
-      className="-mx-2 flex min-h-8 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-muted hover:bg-hover hover:text-fg">
-      <ChevronRight aria-hidden className={cx("h-3.5 w-3.5 transition-transform", open && "rotate-90")} />
+      className="-mx-2 flex min-h-8 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-muted transition-colors duration-100 hover:bg-hover hover:text-fg">
+      <ChevronRight aria-hidden className={cx("h-3.5 w-3.5 transition-transform duration-200", open && "rotate-90")} />
       {label}<span className="tabular-nums text-faint">{items.length}</span>
     </button>
-    {open && <ul className="mt-1 divide-y divide-line rounded-lg border border-line">
+    {open && <ul className="anim-in mt-1 divide-y divide-line overflow-hidden rounded-lg border border-line">
       {items.slice(0,limit).map((p) => <SettledRow key={p.id} p={p} {...rowProps} />)}
     </ul>}
     {open && items.length > limit && <MoreRows more={() => setLimit(limit+20)} />}
@@ -381,19 +491,19 @@ function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
   const when = p.status === "reverted" ? p.reverted_at : p.decided_at ?? p.created_at;
   const note = p.status === "reverted" ? p.revert_note : p.decision_note;
   return <li className={cx(p.status !== "accepted" && "text-muted")}>
-    <div className="flex items-center gap-2 px-3 py-2">
+    <div className="flex items-center gap-2 px-3 py-2 transition-colors duration-100 hover:bg-hover/50">
       <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-        <ChevronRight aria-hidden className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-transform", open && "rotate-90")} />
+        <ChevronRight aria-hidden className={cx("h-3.5 w-3.5 shrink-0 text-faint transition-transform duration-200", open && "rotate-90")} />
         {p.scope !== "company" ? targetPill(p.target, isDataIssue(p.target, p.payload)) : p.target === "skill_sop" && <span className="pill pill-gray">{skillAction(p)}</span>}
         {p.status !== "accepted" && <span className={cx("pill", st.pill)}>{st.label}</span>}
         <span className="min-w-0 truncate text-[13px]">{p.title}</span>
-        {when && <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(when)}</span>}
+        {when && <span className="ml-auto shrink-0 text-2xs tabular-nums text-faint">{relTime(when)}</span>}
       </button>
       {p.status === "accepted" && <button type="button" className="btn-outline h-7 shrink-0 px-3 text-[12.5px]" disabled={readOnly || !!busy} onClick={() => act("revert")}>
         {busy === "revert" && <Spinner />}撤回<span className="sr-only">：{p.title}</span>
       </button>}
     </div>
-    {open && <div className="flex flex-col gap-2.5 px-3 pb-3 pl-8">
+    {open && <div className="anim-in flex flex-col gap-2.5 px-3 pb-3 pl-8">
       {p.rationale && <p className="text-[13px] text-muted">{p.rationale}</p>}
       {p.category === "example" ? <ExampleView p={p} /> : <Diff before={p.before_text} after={p.after_text} labels={diffLabels(p)} />}
       <p className="text-2xs text-muted">
@@ -411,7 +521,7 @@ function ProposalCard({ p, activeVersion, ...rowProps }: { p: Proposal; activeVe
   const dataIssue = isDataIssue(p.target, p.payload);
   const faded = p.status === "reverted" || p.status === "rejected" || p.status === "stale";
 
-  return <li data-proposal={p.id} className={cx("flex flex-col gap-2.5 rounded-lg border border-line p-3.5", faded && "text-muted")}>
+  return <li data-proposal={p.id} className={cx("flex flex-col gap-3 rounded-xl border border-line bg-panel p-4 shadow-[0_1px_2px_rgb(0_0_0/0.03)] transition-colors duration-150 hover:border-input-line", faded && "text-muted")}>
     <div className="flex flex-wrap items-center gap-1.5">
       {targetPill(p.target, dataIssue)}
       {activeVersion && p.status === "open" && p.persona_version !== activeVersion && <span className="pill pill-warn">写入 {p.persona_version} · 非线上</span>}
@@ -419,11 +529,11 @@ function ProposalCard({ p, activeVersion, ...rowProps }: { p: Proposal; activeVe
       {!!p.payload?.previously_rejected && <span className="pill pill-warn" title="之前被拒绝或撤回过，又有新客户出现同样的情况">曾被拒绝</span>}
       <span className={cx("pill", st.pill)}>{st.label}</span>
       {p.target_ref && <span className="min-w-0 truncate font-mono text-2xs text-faint" title={p.target_ref}>{p.target_ref}</span>}
-      <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(p.created_at)}</span>
+      <span className="ml-auto shrink-0 text-2xs tabular-nums text-faint">{relTime(p.created_at)}</span>
     </div>
     <div>
-      <p className="font-medium">{p.title}</p>
-      {p.rationale && <p className="mt-0.5 text-[13px] text-muted">{p.rationale}</p>}
+      <p className="font-medium leading-6">{p.title}</p>
+      {p.rationale && <p className="mt-0.5 text-[13px] leading-5 text-muted">{p.rationale}</p>}
     </div>
     {p.category === "example" ? <ExampleView p={p} /> : <Diff before={p.before_text} after={p.after_text} />}
     {!!p.evidence?.length && <EvidenceToggle p={p} />}
@@ -813,11 +923,11 @@ function CompanyCard({ p, reload, onUpdate, onTextChanged: onApplied }: { p: Pro
       {!!p.payload?.previously_rejected && <span className="pill pill-warn" title="之前被拒绝或撤回过，又有新客户出现同样的情况">曾被拒绝</span>}
       {(p.source_persona_ids ?? []).map((id) => <span key={id} className="pill pill-gray" title="来源员工">{resolveHistoryAgent(agents ?? [], id)?.name ?? id}</span>)}
       {(skillId || p.target_ref) && <span className="min-w-0 truncate font-mono text-2xs text-faint" title={skillId || p.target_ref || undefined}>{skillId || p.target_ref}</span>}
-      <span className="ml-auto shrink-0 text-2xs text-faint">{relTime(p.created_at)}</span>
+      <span className="ml-auto shrink-0 text-2xs tabular-nums text-faint">{relTime(p.created_at)}</span>
     </div>
     <div>
-      <p className="font-medium">{p.title}</p>
-      {p.rationale && <p className="mt-0.5 text-[13px] text-muted">{p.rationale}</p>}
+      <p className="font-medium leading-6">{p.title}</p>
+      {p.rationale && <p className="mt-0.5 text-[13px] leading-5 text-muted">{p.rationale}</p>}
     </div>
     {tools.length > 0 && <ul className="flex flex-wrap gap-1" aria-label="关联工具">
       {tools.map((t) => <li key={t} className="pill pill-gray font-mono" translate="no">{t}</li>)}
