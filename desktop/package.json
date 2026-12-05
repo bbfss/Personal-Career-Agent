@@ -37,6 +37,7 @@
     "appId": "com.pca.rider-console",
     "productName": "ServiceAgent",
     "artifactName": "ServiceAgent-${version}-${os}-${arch}.${ext}",
+    "afterPack": "./scripts/sign-mac.cjs",
     "directories": { "output": "release", "buildResources": "build" },
     "files": ["dist/**/*", "package.json"],
     "extraResources": [
@@ -50,9 +51,11 @@
     "mac": {
       "category": "public.app-category.business",
       "icon": "build/icon.png",
+      "identity": null,
       "target": ["dmg"],
       "extendInfo": {
-        "NSAppleEventsUsageDescription": "ServiceAgent 需要使用辅助功能与自动化权限，以模拟真人方式安全收发本机官方微信消息。"
+        "NSAppleEventsUsageDescription": "ServiceAgent 需要使用辅助功能与自动化权限，以模拟真人方式安全收发本机官方微信消息。",
+        "NSScreenCaptureUsageDescription": "ServiceAgent 仅在核验当前微信会话标题时使用屏幕录制权限，确保消息不会发错联系人。"
       }
     },
     "dmg": { "title": "ServiceAgent ${version}" },
