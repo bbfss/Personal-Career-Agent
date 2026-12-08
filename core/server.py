@@ -592,6 +592,8 @@ def create_app() -> FastAPI:
         merge_started = prepare_release_persona_merge(S.ws.root, device_dir)
         S.store = Store(db, persona_merge_started_at=merge_started)
         S.config = {
+            "research_prompt_strategy": os.getenv("PCA_RESEARCH_PROMPT_STRATEGY", ""),
+            "research_style_model": os.getenv("PCA_RESEARCH_STYLE_MODEL", ""),
             "bubble_delay": _env_float("PCA_BUBBLE_DELAY", 0.8),
             "inbound_debounce": _env_float("PCA_INBOUND_DEBOUNCE", DEFAULT_INBOUND_DEBOUNCE),
             "inbound_max_wait": _env_float("PCA_INBOUND_MAX_WAIT", DEFAULT_INBOUND_MAX_WAIT),

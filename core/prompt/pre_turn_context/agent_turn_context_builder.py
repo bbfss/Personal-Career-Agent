@@ -333,6 +333,7 @@ def retrieve_golden_examples(
     *,
     embeddings: Embeddings | None = None,
     top_k: int = 3,
+    contrastive_only: bool = False,
     min_score: float = DEFAULT_MIN_SCORE,
     embed_fn: EmbedFn | None = None,
     cache_meta: dict[str, Any] | None = None,
@@ -418,6 +419,13 @@ def retrieve_golden_examples(
     )
     scored: list[tuple[float, str]] = []
     for item in items:
+        if contrastive_only:
+            try:
+                rendered = json.loads(item["rendered"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(rendered, dict) or not rendered.get("comparison") or not rendered.get("staff"):
+                continue
         action = item["action"]
         if location_reply and (
             _LATER_STAGE.search(action) or not _LOCATION_ACTION.search(action)
