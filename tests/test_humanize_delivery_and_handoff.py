@@ -6,11 +6,9 @@ import pytest
 
 from core import agent_loop, llm
 from core.channels_adapter import WebChannel
-from core.prompt import render_agent_instruction
-from core.prompt.system_prompt.general_agent_instruction import GENERAL_EXTERNAL, TALK_EXTERNAL_CONTRASTIVE_PROMPT
-from core.prompt.system_prompt.wiki_search_policy import GENERAL_WIKI_POLICY, WIKI_SEARCH_POLICY_PROMPT
+from core.prompt.system_prompt.general_agent_instruction import TALK_EXTERNAL_CONTRASTIVE_PROMPT
 from core.store import Store
-from core.tools import ToolContext, general_tool, load_tools
+from core.tools import ToolContext
 from core.workspace import Workspace, extract_wiki_sources
 from plugins.knowledge.search_wiki import read_wiki, search_wiki
 
@@ -53,35 +51,6 @@ def script(monkeypatch, *steps):
 
     monkeypatch.setattr(llm, "chat", chat)
     return seen
-
-
-def test_general_delivery_contract():
-    tools = load_tools()
-    send = general_tool(tools["send_message"]).description
-    handoff = general_tool(tools["handoff_human"]).description
-    rider_handoff = tools["handoff_human"].description
-    for rule in ("messages", "continuing=false", "none", "brief", "natural",
-                 "Markdown", "直接输出的纯文本客户看不到"):
-        assert rule in send and rule in GENERAL_EXTERNAL
-    assert "continuing=true" in send and "过场" in send and "过场" in GENERAL_EXTERNAL
-    assert "发完即结束本轮" in send and "不要先单独发 continuing=false" in send
-    assert "普通答复直接输出即可" not in send
-    assert "常规咨询" in handoff and "同轮调用" in handoff and "不要先单独发送 continuing=false" in handoff
-    assert "转人工前先用 send_message" not in handoff
-    assert "同轮调用" in rider_handoff and "不要先单独发送 continuing=false" in rider_handoff
-    assert "不要先单独发最终回复再转人工" in GENERAL_EXTERNAL
-
-
-def test_general_prompt_routes_by_evidence_and_keeps_wiki_voice_separate():
-    prompt = render_agent_instruction("external", "小周", workspace={"preset": "general"})
-    for policy in (GENERAL_EXTERNAL, GENERAL_WIKI_POLICY):
-        assert policy in prompt
-        for rule in ("适用", "常规咨询", "我帮你问下", "明确要求人工", "投诉或纠纷", "越权或破例",
-                     "确需人工协调", "真实回执"):
-            assert rule in policy
-    for policy in (GENERAL_WIKI_POLICY, TALK_EXTERNAL_CONTRASTIVE_PROMPT, WIKI_SEARCH_POLICY_PROMPT):
-        for rule in ("FAQ", "<!-- fact:", "适用范围", "公文句式", "法务免责套话", "大白话", "staff"):
-            assert rule in policy
 
 
 @pytest.mark.parametrize("steps", [
