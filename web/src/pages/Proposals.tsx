@@ -3,10 +3,10 @@
 import { useId, useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, ListChecks } from "lucide-react";
 import {
-  agentPath, activeVersion as onlineVersion, DeviceContext, kindLabel, proposalKind, type DeviceConn, type DeviceKey, type ProposalKind, useMergedConvs, type Agent, type ApiClient, resolveHistoryAgent, useDeviceAgents, ApiError, useClient, useDeviceConn, useDeviceKey,
+  useMergedConvs, type Agent, type ApiClient, resolveHistoryAgent, useDeviceAgents, ApiError, useClient, useDeviceConn, useDeviceKey,
   type ConflictChoice, type ProposalCategory, type Proposal, type ProposalEvidenceRecord, type ProposalStatus, type ProposalRun, type ProposalRunDetail, type ProposalRunItem, type ProposalRunStatus, type ProposalTarget,
 } from "../core";
-import { Avatar, SourceBadge, cx, errText, href, relTime, Select, Spinner, toast } from "../ui";
+import { cx, errText, href, relTime, Select, Spinner, toast } from "../ui";
 
 // ---------------------------------------------------------------- 文案映射
 
@@ -19,10 +19,10 @@ const RUN_STATUS: Record<ProposalRunStatus, { label: string; pill: string }> = {
   no_change: { label: "无新标注", pill: "pill-gray" },
   failed: { label: "失败", pill: "pill-red" },
 };
-const TARGET_LABEL: Record<ProposalTarget, string> = {
+export const TARGET_LABEL: Record<ProposalTarget, string> = {
   persona_style: "言语风格", playbook_rule: "接待规则", skill_sop: "业务技能", wiki_fact: "知识核对", example: "黄金对比例子",
 };
-const PROPOSAL_STATUS: Record<ProposalStatus, { label: string; pill: string }> = {
+export const PROPOSAL_STATUS: Record<ProposalStatus, { label: string; pill: string }> = {
   open: { label: "待审阅", pill: "pill-blue" },
   accepted: { label: "已接受", pill: "pill-ok" },
   reverted: { label: "已撤回", pill: "pill-gray" },
@@ -362,22 +362,14 @@ type ColumnProps = {
   reload: () => Promise<unknown>; onUpdate: (p: Proposal) => void; onTextChanged: () => void;
 };
 
-export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, collapsible, title, items, loaded, activeVersion, reload, onUpdate, onTextChanged }: ColumnProps) {
+export function PersonaBulkButton({ pending, activeVersion, truncated, reload, onUpdate, onTextChanged }: Pick<ColumnProps, "activeVersion" | "truncated" | "reload" | "onUpdate" | "onTextChanged"> & { pending: Proposal[] }) {
   const conn = useDeviceConn();
   const client = useClient();
   const readOnly = useReadOnly();
   const [bulk, setBulk] = useState(false);
-  const id = useId();
-  const Heading = (`h${headingLevel}` as const);
-  const [limit,setLimit] = useState(20);
-  const pending = items.filter((p) => p.status === "open").sort(byNewest);
-  const accepted = items.filter((p) => p.status === "accepted").sort(byNewest);
-  const closed = items.filter((p) => p.status !== "open" && p.status !== "accepted")
-    .sort((a, b) => ORDER[a.status] - ORDER[b.status] || byNewest(a, b));
   const mixed = pending.some(p => p.persona_version !== activeVersion);
   const eligible = bulkReviewItems(pending, activeVersion);
   const open = eligible.length;
-  const rowProps = { reload, onUpdate, onTextChanged };
 
   const acceptAll = async () => {
     setBulk(true);
@@ -400,9 +392,21 @@ export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, colla
     void reload();
   };
 
-  const bulkButton = <button type="button" className="btn-outline" disabled={readOnly || truncated || !open || bulk} onClick={acceptAll}>
+  return <button type="button" className="btn-outline" disabled={readOnly || truncated || !open || bulk} onClick={acceptAll}>
     {bulk && <Spinner />}{mixed ? "接受线上版" : "一键全部接受"}{open > 0 && <span className="tabular-nums text-faint">{open}</span>}
   </button>;
+}
+
+export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, collapsible, title, items, loaded, activeVersion, reload, onUpdate, onTextChanged }: ColumnProps) {
+  const id = useId();
+  const Heading = (`h${headingLevel}` as const);
+  const [limit,setLimit] = useState(20);
+  const pending = items.filter((p) => p.status === "open").sort(byNewest);
+  const accepted = items.filter((p) => p.status === "accepted").sort(byNewest);
+  const closed = items.filter((p) => p.status !== "open" && p.status !== "accepted")
+    .sort((a, b) => ORDER[a.status] - ORDER[b.status] || byNewest(a, b));
+  const rowProps = { reload, onUpdate, onTextChanged };
+  const bulkButton = <PersonaBulkButton pending={pending} activeVersion={activeVersion} truncated={truncated} {...rowProps} />;
   const empty = (text: string) => <p className="rounded-lg border border-dashed border-line px-3 py-4 text-center text-[13px] text-muted">{text}</p>;
   const settledCount = accepted.length + closed.length;
   const body = !loaded ? <Spinner />
@@ -484,7 +488,7 @@ export function SettledGroup({ label, items, ...rowProps }: { label: string; ite
 }
 
 /** 已处理提议的一行：标题与时间一眼扫过，点开看改动；已接受的可直接撤回。 */
-function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
+export function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
   const [open, setOpen] = useState(false);
   const { busy, act, readOnly } = useProposalAction(p, rowProps);
   const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
@@ -515,7 +519,7 @@ function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
   </li>;
 }
 
-function ProposalCard({ p, activeVersion, ...rowProps }: { p: Proposal; activeVersion?: string } & RowProps) {
+export function ProposalCard({ p, activeVersion, ...rowProps }: { p: Proposal; activeVersion?: string } & RowProps) {
   const { busy, act, readOnly } = useProposalAction(p, rowProps);
   const st = PROPOSAL_STATUS[p.status] ?? { label: p.status, pill: "pill-gray" };
   const dataIssue = isDataIssue(p.target, p.payload);
@@ -679,7 +683,7 @@ const hasFlag = (p: Proposal, f: string) => !!p.flags?.includes(f);
 const isConflict = (p: Proposal) => p.target === "wiki_fact" && (p.payload?.action === "conflict" || hasFlag(p, "conflict"));
 const isCommitment = (p: Proposal) => p.payload?.action === "commitment" || hasFlag(p, "commitment");
 /** 与后端一键接受的跳过规则一致：需逐条人工确认 */
-const needsManual = (p: Proposal) => isConflict(p) || isCommitment(p) || hasFlag(p, "single_source") || !!p.payload?.data_source_issue
+export const needsManual = (p: Proposal) => isConflict(p) || isCommitment(p) || hasFlag(p, "single_source") || !!p.payload?.data_source_issue
   || (p.target === "wiki_fact" && !p.payload?.action && !(p.payload?.wiki_path && p.before_text && p.after_text));
 export function bulkReviewItems(pending: Proposal[], activeVersion: string) {
   return pending.filter(p => p.status === "open" && p.persona_version === activeVersion && !p.sensitive && !needsManual(p))
@@ -692,7 +696,7 @@ const diffLabels = (p: Proposal): [string, string] | undefined =>
 const openCount = (items?: Proposal[]) => items?.filter((p) => p.status === "open").length ?? 0;
 
 /** 公司级提议列表：按设备连接代次丢弃过期响应，收到提议 / 告警事件或重连后刷新。 */
-function usePendingList(target?: CompanyTarget, openOnly = false) {
+export function usePendingList(target?: CompanyTarget, openOnly = false) {
   const conn = useDeviceConn();
   const client = useClient();
   const [items, setItems] = useState<Proposal[]>();
@@ -806,7 +810,7 @@ function useCompanyBulk(data: CompanyProposals, onApplied: () => void) {
 
   return {readOnly,bulk,auto,acceptAll};
 }
-function BulkButton({target,data,onApplied}: QueueProps) {
+export function BulkButton({target,data,onApplied}: QueueProps) {
   const {readOnly,bulk,auto,acceptAll} = useCompanyBulk(data,onApplied);
   return <>{target === "wiki_fact" && <button type="button" className="btn-outline" disabled={data.truncated || !!data.error || readOnly || bulk || !auto.length} onClick={acceptAll}>
         {bulk && <Spinner />}一键全部接受{auto.length > 0 && <span className="tabular-nums text-faint">{auto.length}</span>}
@@ -857,7 +861,7 @@ function CompanyQueueBody({target,data,onApplied}: QueueProps) {
 
 type Busy = "accept" | "reject" | ConflictChoice;
 
-function CompanyCard({ p, reload, onUpdate, onTextChanged: onApplied }: { p: Proposal } & RowProps) {
+export function CompanyCard({ p, reload, onUpdate, onTextChanged: onApplied }: { p: Proposal } & RowProps) {
   const { agents } = useDeviceAgents();
   const device = useDeviceKey();
   const client = useClient();
@@ -961,81 +965,4 @@ function CompanyCard({ p, reload, onUpdate, onTextChanged: onApplied }: { p: Pro
       </>}
     </div>
   </li>;
-}
-
-type InboxFocus = {device: DeviceKey; personaId: string};
-type Changed = (p: Proposal) => void;
-export function ProposalInbox({kind, focus, connections}: {kind: ProposalKind; focus?: InboxFocus; connections: DeviceConn[]}) {
-  const heading = useRef<HTMLHeadingElement>(null);
-  const lastFocusedCard = useRef<HTMLElement | null>(null);
-  const [status,setStatus] = useState("");
-  const [emptySources,setEmptySources] = useState<ReadonlySet<string>>(new Set());
-  const reportEmpty = useCallback((id: string, empty: boolean) => setEmptySources(previous => {
-    if (previous.has(id) === empty) return previous;
-    const next = new Set(previous);
-    if (empty) next.add(id); else next.delete(id);
-    return next;
-  }),[]);
-  const sorted = [...connections].sort((a,b) => Number(b.key === focus?.device)-Number(a.key === focus?.device));
-  const first = sorted.find(c => c.status.phase === "online" && !emptySources.has(c.identityKey));
-  function changed(p: Proposal) {
-    setStatus(p.title+" · "+PROPOSAL_STATUS[p.status].label);
-    const card = document.activeElement === document.body ? lastFocusedCard.current : document.activeElement?.closest<HTMLElement>("[data-proposal]");
-    if (card?.dataset.proposal !== String(p.id)) return;
-    const cards = Array.from(heading.current?.parentElement?.querySelectorAll("[data-proposal]") ?? []);
-    const following = cards.slice(cards.indexOf(card)+1);
-    requestAnimationFrame(() => {
-      if (card.isConnected || !heading.current) return;
-      const next = following.find(el => el.isConnected)?.querySelector<HTMLButtonElement>("button:not(:disabled)");
-      (next ?? heading.current).focus();
-    });
-  }
-  return <section className="mx-auto w-full max-w-[880px] space-y-5 px-6 py-5" onFocusCapture={e => { lastFocusedCard.current = e.target.closest("[data-proposal]"); }}>
-    <h1 tabIndex={-1} ref={heading}>{kindLabel[kind]}</h1><span className="sr-only" role="status">{status}</span>
-    {sorted.map((conn) => <DeviceContext.Provider key={conn.identityKey} value={conn.key}>
-      <section className="settings-form">{(connections.length > 1 || conn.status.phase !== "online") && <SourceBadge conn={conn} />}
-        {conn.status.phase !== "online" ? <p>设备未连接</p> : kind === "style" ?
-          <StyleGroups focus={conn.key === focus?.device ? focus.personaId : undefined} expandFirst={!focus && conn === first} reportEmpty={reportEmpty} changed={changed} /> :
-          <CompanyInbox target={kind === "knowledge" ? "wiki_fact" : "skill_sop"} changed={changed} />}
-      </section>
-    </DeviceContext.Provider>)}
-  </section>;
-}
-const noChange = () => {};
-function CompanyInbox({target,changed}: {target: CompanyTarget;changed:Changed}) {
-  const data = useCompanyProposals(target);
-  const props = {target,data:{...data,update:(p:Proposal) => {changed(p);data.update(p);}},onApplied:noChange};
-  return <><BulkButton {...props} /><CompanyQueueBody {...props} /></>;
-}
-function StyleGroups({focus,expandFirst,changed,reportEmpty}: {focus?:string;expandFirst:boolean;changed:Changed;reportEmpty:(id:string,empty:boolean)=>void}) {
-  const data = useStylePending();
-  const device = useDeviceKey();
-  const {agents} = useDeviceAgents();
-  const [expanded,setExpanded] = useState<Record<string,boolean>>({});
-  const identity = useDeviceConn()!.identityKey;
-  const empty = !!data.error || (!!data.items && !data.items.some(p => p.status === "open" && proposalKind(p.target) === "style"));
-  useEffect(() => reportEmpty(identity,empty),[identity,empty,reportEmpty]);
-  if (data.error) return <p role="alert">{data.error} <button className="btn-ghost" onClick={data.load}>重试</button></p>;
-  if (!data.items) return <Spinner />;
-  const groups = new Map<string,Proposal[]>();
-  for (const p of data.items) if (p.status === "open" && proposalKind(p.target) === "style") {
-    const group = groups.get(p.persona_id) ?? [];
-    group.push(p); groups.set(p.persona_id,group);
-  }
-  return <>{data.truncated && <p>仅加载最近 500 条</p>}{!groups.size && <p className="text-muted">没有待审阅的提议</p>}
-    {[...groups].sort(([a],[b]) => Number(focus===b)-Number(focus===a)).map(([pid,items],i) => {
-      const agent = resolveHistoryAgent(agents ?? [],pid), name = agent?.name ?? pid;
-      const open = expanded[pid] ?? (focus === pid || (expandFirst && i === 0));
-      return <section key={pid} className="settings-form"><header className="flex items-center gap-3">
-        <button className="flex min-h-11 items-center gap-2" aria-expanded={open} onClick={() => setExpanded({...expanded,[pid]:!open})}>
-          <Avatar name={name} size={24} />{name}<span className="text-muted">{items.length}</span><ChevronDown size={14} /></button>
-        {agent && <a className="ml-auto text-primary" href={href("agents",agentPath(agent.id,{tab:"learn"}),device)}>打开员工</a>}</header>
-        {open && (["feedback","example"] as const).map(category => {
-          const rows = items.filter(p => p.category === category);
-          return !!rows.length && <ProposalColumn key={category} category={category} headingLevel={3} pendingOnly loaded
-            title={category === "feedback" ? "规则与流程" : "黄金对比例子"} items={rows} activeVersion={agent ? onlineVersion(agent) : ""}
-            truncated={!agent || data.truncated} reload={data.load} onUpdate={p => {changed(p);data.update(p);}} onTextChanged={noChange} />;
-        })}</section>;
-    })}
-  </>;
 }

@@ -7,11 +7,11 @@ import {
   BookOpen, Drama, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles,
 } from "lucide-react";
 import {
-  activeVersion, customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  activeVersion, customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ReviewFilter, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
   type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
-import { ProposalInbox } from "./Proposals";
+import { ProposalInbox } from "./ProposalInbox";
 import { SourceBadge, Avatar, cx, DeviceBadge, DeviceIcon, go, href, Popover, relTime, TitlebarStrip, toast, useMedia, useMinuteTick } from "../ui";
 
 const WINDOW_SEC = 48 * 3600;
@@ -291,7 +291,7 @@ export default function Boss({ routeId }: { routeId?: string; agents?: AgentSumm
   let body: ReactNode;
   if (!wide) {
     body = view === "assistant" ? <div className="flex h-full min-h-0 flex-col bg-panel"><BossChat key={scopeKey} g={g} alerts={alerts} back /></div>
-      : route.view === "proposals" ? <div className="flex h-full flex-col"><PhoneHead title="提议待审" back={href("home")} /><nav aria-label="提议类型" className="flex gap-5 border-b border-line px-4">{proposalKinds.map(k => <a key={k} aria-current={route.kind === k ? "page" : undefined} className={cx("flex h-11 items-center border-b-2", k === route.kind ? "border-fg" : "border-transparent text-muted")} href={href("home",homePath(k))}>{kindLabel[k]}</a>)}</nav>{detail}</div>
+      : route.view === "proposals" ? <div className="flex h-full flex-col"><PhoneHead title="提议待审" back={href("home")} />{detail}</div>
       : routeId === "todo" || filter ? <PhoneList g={g} filter={filter} />
       : <PhoneHome g={g} alerts={alerts} />;
   } else {
@@ -482,7 +482,7 @@ function SetupRows({ conn, className }: { conn: DeviceConn; className?: string }
 const NAV = "flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg";
 const NAV_ON = "bg-select font-medium text-fg hover:bg-select";
 
-function BossNav({ selected, view, filter, g, alerts }: { selected?: ProposalKind; view: string; filter: Kind | null; g: Groups; alerts: number }) {
+function BossNav({ selected, view, filter, g, alerts }: { selected?: ReviewFilter; view: string; filter: Kind | null; g: Groups; alerts: number }) {
   const {sources,ready,partial,enabled} = useContext(BossCtx);
   const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
   const customersReady = g.loaded && enabled.every(c => c.convs.convs !== null && !c.convs.error);
@@ -733,28 +733,33 @@ function FeedErrors() {
   })}</>;
 }
 
-function ProposalRows({phone,nav,selected}: {phone?: boolean; nav?: boolean; selected?: ProposalKind}) {
+function ProposalRows({phone,nav,selected}: {phone?: boolean; nav?: boolean; selected?: ReviewFilter}) {
   const {sources,ready,partial} = useContext(BossCtx);
   const counts = sources.flatMap(s => s.data?.counts ?? []);
   const total = counts.reduce((n,c) => n+c.open,0);
   const limited = sources.some(s => s.truncated || s.alertsTruncated);
   const display = (n: number, truncated = false) => !ready && !partial ? "—" : n > 999 ? "999+" : truncated || partial ? n + "+" : n;
   if (phone && ready && !total) return <FeedErrors />;
+  const row = (k:ReviewFilter) => {
+    const group = k === "reviews" ? counts : counts.filter(c => c.kind === k), n = group.reduce((v,c) => v+c.open,0);
+    const urgent = group.reduce((v,c) => v+c.urgent,0), Icon = k === "reviews" ? ListChecks : kindIcon[k];
+    return <a key={k} href={href("home",homePath(k))} aria-current={selected === k ? "page" : undefined}
+      className={nav ? cx(NAV,selected === k && NAV_ON) : cx("flex min-h-11 items-center gap-2.5 px-3.5 text-[13px] hover:bg-hover",phone && "min-h-[52px] text-[15px]")}>
+      <Icon aria-hidden className="h-4 w-4" />{k === "reviews" ? "全部提议" : kindLabel[k]}{!nav && urgent > 0 && <span className="pill pill-red">高风险 {urgent}</span>}
+      <span aria-label={ready || partial ? (partial || limited ? "至少 " : "")+n+" 条待审" : "加载中"} className={cx("ml-auto tabular-nums",group.some(c => c.unacked) ? "font-semibold text-warn" : "text-faint")}>{display(n,limited)}</span>
+      {!nav && <ChevronRight className="h-4 w-4 text-faint" aria-hidden />}</a>;
+  };
   return <>
     {phone ? <PhoneSection title="提议待审" /> : <div className="flex px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">提议待审
       {nav && <span className="ml-auto" aria-label={ready || partial ? (partial || limited ? "至少 " : "")+total+" 条待审" : "加载中"}>{display(total,limited)}</span>}</div>}
     {!nav && <FeedErrors />}
     {!nav && ready && !total ? <p className="p-3 text-[13px] text-faint">没有待审提议</p> :
       <div className={nav ? "flex flex-col" : phone ? GROUP : "divide-y divide-line rounded-[10px] border border-line bg-panel"}>
-        {proposalKinds.map(k => {
-          const group = counts.filter(c => c.kind === k), n = group.reduce((v,c) => v+c.open,0);
-          const urgent = group.reduce((v,c) => v+c.urgent,0), Icon = kindIcon[k];
-          return <a key={k} href={href("home",homePath(k))} aria-current={selected === k ? "page" : undefined}
-            className={nav ? cx(NAV,selected === k && NAV_ON) : cx("flex min-h-11 items-center gap-2.5 px-3.5 text-[13px] hover:bg-hover",phone && "min-h-[52px] text-[15px]")}>
-            <Icon aria-hidden className="h-4 w-4" />{kindLabel[k]}{!nav && urgent > 0 && <span className="pill pill-red">高风险 {urgent}</span>}
-            <span aria-label={ready || partial ? (partial || limited ? "至少 " : "")+n+" 条待审" : "加载中"} className={cx("ml-auto tabular-nums",group.some(c => c.unacked) ? "font-semibold text-warn" : "text-faint")}>{display(n,limited)}</span>
-            {!nav && <ChevronRight className="h-4 w-4 text-faint" aria-hidden />}</a>;
-        })}
+        {row("reviews")}
+        <details className="ml-3 border-l border-line pl-2" open={selected && selected !== "reviews" ? true : undefined}>
+          <summary className="cursor-pointer px-2 py-2 text-2xs text-muted hover:text-fg">按类型查看</summary>
+          <div className="flex flex-col">{proposalKinds.map(row)}</div>
+        </details>
       </div>}
   </>;
 }

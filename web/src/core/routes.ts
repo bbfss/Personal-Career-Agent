@@ -69,15 +69,16 @@ export function editKey(route: Route) {
   return [route.device, route.page, route.page === "agents" ? route.id?.split("/")[0] : route.id].join("/");
 }
 
+export type ReviewFilter = "reviews" | ProposalKind;
 type HomeRoute = { view: "todo"; filter?: "take" | "approve" | "human" | "settled" | "todo" }
-  | { view: "assistant" } | { view: "proposals"; kind: ProposalKind; personaId?: string };
+  | { view: "assistant" } | { view: "proposals"; kind: ReviewFilter; personaId?: string };
 export function parseHomeRoute(id?: string): HomeRoute {
   if (id === "assistant") return { view: "assistant" };
-  if (id === "knowledge" || id === "skill" || id === "style") return { view: "proposals", kind: id };
+  if (id === "reviews" || id === "knowledge" || id === "skill" || id === "style") return { view: "proposals", kind: id };
   if (id?.startsWith("style/") && id.length > 6) return { view: "proposals", kind: "style", personaId: id.slice(6) };
   if (id === "take" || id === "approve" || id === "human" || id === "settled" || id === "todo") return { view: "todo", filter: id };
   return { view: "todo" };
 }
-export function homePath(kind?: ProposalKind | "assistant" | "todo" | "take" | "approve" | "human" | "settled", personaId?: string | null) {
+export function homePath(kind?: ReviewFilter | "assistant" | "todo" | "take" | "approve" | "human" | "settled", personaId?: string | null) {
   return kind === "style" && personaId ? kind + "/" + personaId : kind;
 }
