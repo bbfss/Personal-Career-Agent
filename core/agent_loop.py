@@ -1059,7 +1059,9 @@ def _prepare_turn(
                         examples_file, customer, embeddings=embeddings_of(ctx), embedding_id=embed_id,
                         context_messages=hist, top_k=5, contrastive_only=True,
                     ))
-                return research_surface.rewrite(items, customer, cache, generate=lambda m: llm.chat(
+                from .prompt.research_style_choice import choose
+                compose = choose if ctx.config.get("research_prompt_strategy") == "style_choice" else research_surface.rewrite
+                return compose(items, customer, cache, generate=lambda m: llm.chat(
                     m, tools=None, target=style_target, temperature=0, timeout=6, max_tokens=256))
             except Exception:
                 # No remote retries or sensitive input in logs on retrieval/adapter failure.

@@ -11,7 +11,7 @@ import json
 
 
 def enabled(config):
-    return (config or {}).get("research_prompt_strategy") == "two_stage"
+    return (config or {}).get("research_prompt_strategy") in ("two_stage", "style_choice")
 
 
 BRAIN = """任务：核实事实并推进当前客户的下一步。不模仿员工笔调。
