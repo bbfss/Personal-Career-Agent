@@ -18,6 +18,7 @@ from typing import Any, Sequence
 from plugins.messaging.send_message import INTERNAL_MESSAGE_STATE, markdown_issue, rider_message_bubbles
 
 from . import llm
+from .prompt import research_surface
 from .contrastive_examples import file_has_contrastive_examples
 from .embeddings import Embeddings
 from .prompt import (
@@ -211,6 +212,7 @@ def system_prompt(
         playbook=staff.get("playbook") or "",
         skills_catalog=skills_prompt(ctx, staff),
         has_contrastive_examples=has_contrastive,
+        neutral_task=research_surface.enabled(ctx.config),
     )
 
 
@@ -234,7 +236,7 @@ def turn_context(
         retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx),
                                  embedding_id=staff.get("active_model", staff["model"]).get("embedding"),
                                  context_messages=context_messages)
-        if (examples_file and query.strip())
+        if (not research_surface.enabled(ctx.config) and examples_file and query.strip())
         else ""
     )
     return render_turn_context(
@@ -243,7 +245,7 @@ def turn_context(
         current_time=current_time or time.strftime("%Y-%m-%d %H:%M"),
         contact_profile_update=contact_profile_update,
         golden_examples=examples,
-        reply_rhythm=reply_rhythm,
+        reply_rhythm="" if research_surface.enabled(ctx.config) else reply_rhythm,
         turn_instruction=turn_instruction,
     )
 
@@ -396,6 +398,18 @@ def _defer_handoff(deferred: list[dict], current_contact: str, args: dict[str, A
     return {"ok": True, "result": {"deferred": True, "message": message}}
 
 
+def _edit_for_send(ctx, contact_id, args, items, *, max_bubbles):
+    """Touch text only, and only when addressed to the contact for this turn."""
+    editor = ctx.config.get("_research_editor")
+    if (not callable(editor) or not items
+            or str(args.get("contact_id") or contact_id).strip() != contact_id):
+        return args, items
+    styled = editor(items)
+    if styled == items or _reject_bubbles_reason(styled, max_bubbles=max_bubbles):
+        return args, items
+    return {**{k: v for k, v in args.items() if k != "text"}, "messages": styled}, styled
+
+
 def _exec_tool_calls(
     ctx: ToolContext,
     contact_id: str,
@@ -489,6 +503,9 @@ def _exec_tool_calls(
                     staged = True
                     if name == "send_message":
                         assert bubble_items is not None
+                        args, bubble_items = _edit_for_send(ctx, contact_id, args, bubble_items, max_bubbles=max_bubbles)
+                        if not ctx.turn_current():
+                            continue
                         msg_text = join_bubble_messages(bubble_items)
                         if args.get("messages") is None and auto_split_enabled(ctx.config):
                             msg_text = humanize_ai_bubbles(msg_text, max_bubbles=max_bubbles)
@@ -520,6 +537,10 @@ def _exec_tool_calls(
                             delivery_state["other_sender_sent"] = True
                         result = {"ok": True, "result": {"done": True, "tool": name}}
             else:
+                if name == "send_message":
+                    args, bubble_items = _edit_for_send(ctx, contact_id, args, bubble_items, max_bubbles=max_bubbles)
+                    if not ctx.turn_current():
+                        continue
                 send_attempted = name in _SENDERS
                 result = call_tool(ctx, name, args)
                 if key and result.get("ok"):
@@ -1017,11 +1038,38 @@ def _prepare_turn(
         context_messages=hist,
     )
     messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
+    editor = None
+    if research_surface.enabled(ctx.config) and examples_file:
+        # Freeze the last individual customer message from this turn's snapshot,
+        # not a later message or the user-role message containing internal context.
+        customer = next((m.get("text", "") for m in reversed(snapshot_rows)
+                         if m.get("role") == "customer"), "")
+        embed_id = staff.get("active_model", staff["model"]).get("embedding")
+        # Optional cheaper model alias, on the SAME configured provider only.
+        alias = str(ctx.config.get("research_style_model") or "").strip()
+        style_target = (replace(target, model=alias, base_model=alias, lora=None)
+                        if alias else target)
+        cache = None
+
+        def editor(items):
+            nonlocal cache
+            try:
+                if cache is None:
+                    cache = research_surface.style_pairs(retrieve_golden_examples(
+                        examples_file, customer, embeddings=embeddings_of(ctx), embedding_id=embed_id,
+                        context_messages=hist, top_k=5, contrastive_only=True,
+                    ))
+                return research_surface.rewrite(items, customer, cache, generate=lambda m: llm.chat(
+                    m, tools=None, target=style_target, temperature=0, timeout=6, max_tokens=256))
+            except Exception:
+                # No remote retries or sensitive input in logs on retrieval/adapter failure.
+                return items
     return {
         "tools": tools,
         "allowed_skills": allowed_skills,
         "messages": messages,
         "prompt_sha": _prompt_sha(messages),
+        "_research_editor": editor,
         "raw_context": raw_context,
         "last_customer_id": last_msg_id,
     }
@@ -1095,7 +1143,8 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
             "prompt_sha": prepared["prompt_sha"],
             **target.meta(),
         }
-        ctx = replace(ctx, config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id})
+        ctx = replace(ctx, config={**ctx.config, "allowed_skills": prepared["allowed_skills"],
+                "_research_editor": prepared.get("_research_editor"), "turn_id": turn_id})
         ctx = _with_meta(ctx, turn_meta)
         if effective_mode == "draft":
             text, n_calls, tool_trace, pending_actions, trajectory = _loop(
@@ -1186,7 +1235,8 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
         actor="agent",
         turn_version=None,
         control_version=cv,
-        config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id},
+        config={**ctx.config, "allowed_skills": prepared["allowed_skills"],
+                "_research_editor": prepared.get("_research_editor"), "turn_id": turn_id},
     )
     text, n_calls, tool_trace, pending_actions, trajectory = _loop(
         ctx,
@@ -1303,7 +1353,8 @@ def draft_retry_with_meta(
         actor="agent",
         turn_version=None,
         control_version=cv,
-        config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id},
+        config={**ctx.config, "allowed_skills": prepared["allowed_skills"],
+                "_research_editor": prepared.get("_research_editor"), "turn_id": turn_id},
     )
     text, n_calls, tool_trace, pending_actions, trajectory = _loop(
         ctx,
