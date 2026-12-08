@@ -39,6 +39,6 @@
 
 ## 后续对接
 
-- 微信渠道优先接原生定位发送，旧项目 `SendMapLocationTool` 的 GeWe 出站流程可作为参考。渠道入口为 `send_location(contact_id, *, title, address, longitude, latitude)`。控制台可用 `kind=location` 和消息元数据渲染位置卡片，核心层可将 `send_map_location` 纳入当前回合的出站去重集合 `_SENDERS`。
+- 微信默认发送可点击的高德文字链接；已绑定稳定微信 ID 的 MimicWX 账号可单独配置 GeWe，投递高德链接卡片或微信原生定位。详见[微信地图卡片](wechat-map-cards.md)。`delivery` 标记本地/外发，`location_format` 区分微信实际载荷；不能仅凭控制台 `kind=location` 就声称发出了原生卡片。
 - 站点招聘日历可提供可用时段、改约、取消及通知回执。当前档案字段可作为对接的数据输入。
 - 招聘平台或站点后台提供授权接口时，再接报名入口、注册和审核进度查询。个体发薪、结算及身份证核验由对应的财务或实名系统提供。

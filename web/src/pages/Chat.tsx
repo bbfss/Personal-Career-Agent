@@ -1136,12 +1136,16 @@ const MessageRow = memo(function MessageRow({
 function LocationCard({ m }: { m: Message }) {
   const title = typeof m.meta.title === "string" ? m.meta.title : m.text.split("\n")[0] || "地点";
   const address = typeof m.meta.address === "string" ? m.meta.address : "";
+  const format = m.meta.location_format;
+  const formatLabel = format === "text_link" ? "微信 · 文字链接"
+    : format === "amap_link_card" ? "微信 · 高德链接卡片" : format === "wechat_location" ? "微信 · 原生定位" : "";
   const url = typeof m.meta.map_url === "string" && /^https?:\/\//i.test(m.meta.map_url) ? m.meta.map_url : undefined;
   return <div className="flex w-72 max-w-full gap-3 rounded-[14px] border border-line bg-panel p-3 text-[13.5px]">
     <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-hover text-muted"><MapPin className="h-4 w-4" aria-hidden /></span>
     <div className="min-w-0 flex-1">
       <p className="break-words font-medium">{title}</p>
       {address && <p className="mt-0.5 break-words text-[13px] text-muted">{address}</p>}
+      {formatLabel && <p className="mt-1 text-xs text-muted">{formatLabel}</p>}
       {url && <a href={url} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex text-[13px] font-medium text-primary hover:underline" aria-label={`在地图中打开 ${title}（新窗口）`}>在地图中打开</a>}
     </div>
   </div>;

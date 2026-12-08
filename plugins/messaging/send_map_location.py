@@ -16,8 +16,8 @@ from ..riders.check_job_available import _parse_loc
     description=(
         "向骑手推荐在招站点或骑手问站点位置时，按岗位编号发送结构化地图定位。"
         "先通过 check_job_available 或 search_wiki 核实岗位。查地址或路线用 amap_query，询问骑手位置用 send_message。"
-        "有支持定位的渠道时发送原生位置消息，自带的控制台将地址和地图链接写入本地会话。"
-        "按返回的 delivery 区分本地记录和渠道发送。"
+        "按 delivery 区分本地记录和渠道发送；微信的 location_format 为 text_link 时仅发送了文字链接，"
+        "amap_link_card 是可打开高德的链接卡片，wechat_location 是微信原生定位。不要把文字链接称为卡片。"
     ),
     parameters={
         "type": "object",
@@ -72,7 +72,9 @@ def send_map_location(ctx: ToolContext, job_id: str, contact_id: str | None = No
         sent_msg = send_location(cid, **location)
         if sent_msg == {} or sent_msg is False:
             raise ToolError("会话负责人或轮次已变更，定位未发送")
-        return {**result, "delivery": "channel"}
+        meta = (sent_msg.get("meta") or {}) if isinstance(sent_msg, dict) else {}
+        return {**result, "delivery": "channel",
+                **({"location_format": meta["location_format"]} if "location_format" in meta else {})}
 
     ctx.store.ensure_conversation(cid, channel=channel_name)
     text = "\n".join(part for part in (title, address, map_url) if part)
