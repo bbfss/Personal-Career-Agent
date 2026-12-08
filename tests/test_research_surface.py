@@ -128,3 +128,32 @@ def test_tool_receipts_and_skill_body_never_reach_editor(tmp_path, monkeypatch):
         "read_skill", "search_wiki", "send_message"]
     assert result["text"] == SAFE and not result["pending_actions"]
     assert [m["role"] for m in store.messages(cid)] == ["customer"]
+
+
+@pytest.mark.parametrize("interrupt", ["human","customer"])
+def test_live_turn_rechecks_control_after_slow_editor(tmp_path, monkeypatch, interrupt):
+    from core.channels_adapter import WebChannel
+
+    root = tmp_path / "workspace"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "examples/workspace", root)
+    store, cid = Store(":memory:"), "offline-cancellation"
+    ws = Workspace(root)
+    channel = WebChannel(store, ws, config={"bubble_delay": 0})
+    store.add_message(cid, "customer", "时间呢？")
+    ctx = ToolContext(ws, store, {"web": channel}, contact_id=cid, config={"research_prompt_strategy":"two_stage"})
+    monkeypatch.setattr(type(ws.staff_registry(store)), "examples_path", lambda *a: root / "approved.jsonl")
+    monkeypatch.setattr(agent_loop, "retrieve_golden_examples",
+                        lambda *a, **k: "\n".join(json.dumps(p) for p in PAIRS))
+    def chat(messages, tools, target, **kwargs):
+        if tools is None:
+            if interrupt == "human":
+                store.create_handoff(cid, "人工接手")
+            else:
+                store.add_message(cid, "customer", "先停一下")
+            return mocked(SAFE)(messages)
+        return {"content":"", "tool_calls":[{"function":{"name":"send_message",
+            "arguments":json.dumps({"messages":[{"text":DRAFT,"pause":"none"}]})}}]}
+    monkeypatch.setattr(llm, "chat", chat)
+    result = agent_loop.run_turn(ctx, cid, force=True)
+    assert not result.get("messages")
+    assert not any(m["role"] == "agent" for m in store.messages(cid))
