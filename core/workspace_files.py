@@ -50,7 +50,7 @@ def local_path(root, relative):
 def recover(root):
     journal = local_path(root, ".migrations/pending.json")
     if journal.exists():
-        for rel, text in json.loads(journal.read_text()):
+        for rel, text in json.loads(journal.read_text(encoding="utf-8")):
             if Path(rel).parts[:1] not in (("wiki",), ("clients",), (".requests",)):
                 raise Problem("无效的迁移目标", "FORBIDDEN_PATH", 403)
             atomic(local_path(root, rel), text)
