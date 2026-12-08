@@ -124,6 +124,13 @@ export interface ActiveDraft {
   updated_at: number;
 }
 
+export type TurnPhase = "context" | "composing" | "knowledge" | "skill" | "tool" | "sending" | "review" | "delivered" | "check_delivery" | "failed";
+export interface TurnProgress {
+  turn_id: string;
+  steps: TurnPhase[];
+  remaining_ms?: number | null;
+}
+
 export interface Contact {
   id: string;
   meta: Record<string, unknown>;
@@ -134,6 +141,7 @@ export interface Contact {
   handoffs: Handoff[];
   active_draft?: ActiveDraft | null;
   ai_pending?: boolean;
+  ai_progress?: TurnProgress | null;
   started_at?: number | null;
   last_ai?: { agent_id?: string; provider?: string; model?: string; lora?: string } | null;
 }
@@ -327,7 +335,8 @@ export type ServerEvent =
   | { type: "message"; message: Message; unread?: number }
   | { type: "draft"; contact_id: string; draft: ActiveDraft | null; cleared_id?: string }
   | { type: "annotation"; contact_id: string; annotation?: Annotation; deleted?: number }
-  | { type: "agent_turn"; contact_id: string; active: boolean }
+  | { type: "agent_turn"; contact_id: string; active: boolean; progress?: TurnProgress | null }
+  | { type: "agent_progress"; contact_id: string; progress: TurnProgress }
   | { type: "conversation"; contact_id: string; status?: ConvStatus; unread?: number; agent_id?: string | null; [k: string]: unknown }
   /** 新建转人工带 handoff；人工切换会话状态后后端关闭全部未处理请求，发 resolved: true */
   | { type: "handoff"; contact_id?: string; handoff?: Handoff & { contact_id: string }; resolved?: boolean; [k: string]: unknown }

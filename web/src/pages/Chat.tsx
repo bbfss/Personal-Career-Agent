@@ -1,6 +1,7 @@
 // 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂客户档案
 import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { TurnProgressStrip } from "../components/TurnProgressStrip";
 import { autoUpdate, computePosition, flip, offset, shift, type Placement } from "@floating-ui/dom";
 import {
   AlertTriangle,
@@ -449,6 +450,10 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
           ownerName={owner?.name}
           readOnly={readOnly}
         />
+        {phase === "online" && !openHandoffs.length && (status === "bot" || status === "draft") && (
+          <TurnProgressStrip key={contact?.ai_progress?.turn_id ?? "legacy"} progress={contact?.ai_progress}
+            active={!!contact?.ai_pending} draft={status === "draft"} />
+        )}
         {readOnly ? (
           <div className="chat-composer shrink-0 px-3 sm:px-6">
             <p role="status" className="mx-auto flex h-10 max-w-[760px] items-center justify-center rounded-2xl border border-line text-2xs text-muted">只读访问</p>
@@ -469,8 +474,6 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
         <Composer
           ref={composer}
           id={id}
-          status={status}
-          aiPending={!!contact?.ai_pending && !openHandoffs.length && (status === "bot" || status === "draft")}
           hidden={showDraftDock}
           onReturnToDraft={hasDraft && manualReply ? returnToDraft : undefined}
         />
@@ -2379,12 +2382,10 @@ const Composer = forwardRef<
   ComposerActions,
   {
     id: string;
-    status: ConvStatus;
-    aiPending: boolean;
     hidden?: boolean;
     onReturnToDraft?: () => void;
   }
->(function Composer({ id, status, aiPending, hidden, onReturnToDraft }, ref) {
+>(function Composer({ id, hidden, onReturnToDraft }, ref) {
   const device = useDeviceKey();
   const conn = useDeviceConn();
   const client = useClient();
@@ -2563,11 +2564,6 @@ const Composer = forwardRef<
         : "block max-h-[200px] min-h-[44px] w-full resize-none bg-transparent px-3.5 pb-1.5 pt-3 text-[13.5px] leading-[21px] outline-none placeholder:text-faint focus-visible:outline-none"}
     />
   );
-  const pendingStatus = (
-    <div className={cx("flex min-w-0 items-center gap-1.5 text-2xs text-muted", mobile ? "px-4 pb-1" : "flex-1 px-2")} role="status">
-      {aiPending && <><Spinner className="h-3 w-3" />{status === "draft" ? "AI 正在生成方案" : "AI 正在回复"}</>}
-    </div>
-  );
   const returnBar = onReturnToDraft && (
     <div className={cx("flex items-center gap-2 text-2xs text-faint", mobile ? "px-4 pb-1.5" : "px-3.5 pt-2")}>
       <span className="min-w-0 truncate">AI 草稿待审批</span>
@@ -2583,7 +2579,6 @@ const Composer = forwardRef<
       <div className={cx("chat-composer mt-0 border-t border-line/70 bg-panel bg-none px-1.5 pt-1.5", hidden && "hidden")}>
         {failureBar && <div className="px-1.5">{failureBar}</div>}
         {returnBar}
-        {aiPending && pendingStatus}
         <div className="flex items-end gap-0.5 pr-1.5">
           <div className="relative shrink-0">
             <button className="icon-btn h-11 w-11 rounded-full text-muted" onClick={openAttach} aria-label="附件和表情" title="附件和表情" aria-expanded={attachOpen} aria-haspopup="menu" disabled={!!busy}>
@@ -2627,7 +2622,7 @@ const Composer = forwardRef<
                 {emojiButtons}
               </Popover>
             </div>
-            {pendingStatus}
+            <div className="flex-1" />
             <span className="mr-2.5 hidden whitespace-nowrap text-[11px] text-faint md:inline" aria-hidden>↵ 发送 · ⇧↵ 换行</span>
             <button
               className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-fg text-panel transition-opacity hover:bg-fg/85 disabled:cursor-not-allowed disabled:opacity-35"

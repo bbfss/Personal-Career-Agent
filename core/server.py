@@ -791,7 +791,7 @@ def create_app() -> FastAPI:
                     "identities": identities,
                     "handoffs": S.store.handoffs("open", cid),
                     "active_draft": annotations.format_public_draft(S.store, draft) if draft else None,
-                    "ai_pending": agent_loop.turn_active(S.store, cid), "started_at": started_at, "last_ai": last_ai}
+                    **agent_loop.turn_snapshot(S.store, cid), "started_at": started_at, "last_ai": last_ai}
 
     def create_contact(name: str, phone: str | None = None, channel: str = "web", city: str | None = None,
                        cid: str | None = None, *, account_id: str = "", fields=None, enforce_required=True,

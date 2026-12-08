@@ -523,3 +523,59 @@ def test_handoff_event_written_atomically_does_not_resurrect_deleted_contact(ctx
     stale_res = call_tool(stale_ctx, "handoff_human", {"reason": REASON})
     assert stale_res["ok"] is False
     assert ctx.store.conversation(ctx.contact_id) is None
+
+
+# Progress is an operator-only allowlist projection, independent of technical records.
+@pytest.mark.parametrize("mode,last,absent", [("bot", "delivered", "review"), ("draft", "review", "sending")])
+def test_turn_progress_replays_only_safe_real_steps(ctx, monkeypatch, mode, last, absent):
+    cid = ctx.contact_id
+    cursor = ctx.store.event_cursor()
+    token = "PRIVATE-MODEL-OR-TOOL-TEXT"
+
+    def model_after_lookup():
+        snap = agent_loop.turn_snapshot(ctx.store, cid)
+        assert snap["ai_pending"] and snap["ai_progress"]["steps"] == ["context", "composing", "knowledge", "composing"]
+        assert not agent_loop.turn_snapshot(ctx.store, "another-contact")["ai_pending"]
+        return batch(call("send_message", messages=[{"text": token, "pause": "none"}]))
+
+    script(monkeypatch, batch(call("search_wiki", query=token)), model_after_lookup)
+    result = agent_loop.run_turn(ctx, cid, force=True, mode=mode)
+    assert result["ok"]
+    snapshots = [e["progress"] for e in ctx.store.events_since(cursor) if e["type"] == "agent_progress"]
+    assert snapshots and all(set(x) == {"turn_id", "steps"} for x in snapshots)
+    assert all(x["turn_id"] == result["turn_id"] and len(x["steps"]) <= 6 for x in snapshots)
+    assert last == snapshots[-1]["steps"][-1]
+    assert absent not in [p for x in snapshots for p in x["steps"]]
+    assert token not in json.dumps(snapshots) and "search_wiki" not in json.dumps(snapshots)
+    end = agent_loop.turn_snapshot(ctx.store, cid)
+    assert end["ai_pending"] is False and 0 < end["ai_progress"]["remaining_ms"] <= 16000
+    assert agent_loop.turn_snapshot(ctx.store, "another-contact")["ai_progress"] is None
+    assert agent_loop.turn_snapshot(Store(":memory:"), cid)["ai_progress"] is None
+    monkeypatch.setattr(agent_loop.time, "monotonic", lambda: 1e15)
+    assert agent_loop.turn_snapshot(ctx.store, cid)["ai_progress"] is None
+
+
+def test_progress_never_claims_delivery_after_interrupted_send(ctx, monkeypatch):
+    def uncertain(*args, **kwargs):
+        raise RuntimeError("PRIVATE-CHANNEL-DETAIL")
+    monkeypatch.setattr(WebChannel, "send_one_text", uncertain)
+    cursor = ctx.store.event_cursor()
+    script(monkeypatch, batch(SEND))
+    agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    end = agent_loop.turn_snapshot(ctx.store, ctx.contact_id)["ai_progress"]
+    assert end["steps"][-1] == "check_delivery" and "delivered" not in end["steps"]
+    events = [e for e in ctx.store.events_since(cursor) if e["type"] in {"agent_turn", "agent_progress"}]
+    assert "PRIVATE-CHANNEL-DETAIL" not in json.dumps(events)
+
+
+def test_progress_failed_turn_has_no_model_error_and_replaces_last_turn(ctx, monkeypatch):
+    script(monkeypatch, batch(SEND))
+    agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    previous = agent_loop.turn_snapshot(ctx.store, ctx.contact_id)["ai_progress"]
+    def fail():
+        raise llm.LLMError("PRIVATE-MODEL-DETAIL")
+    script(monkeypatch, fail)
+    assert not agent_loop.run_turn(ctx, ctx.contact_id, force=True)["ok"]
+    failed = agent_loop.turn_snapshot(ctx.store, ctx.contact_id)["ai_progress"]
+    assert failed["turn_id"] != previous["turn_id"] and failed["steps"] == ["context", "composing", "failed"]
+    assert "PRIVATE" not in json.dumps(failed)
