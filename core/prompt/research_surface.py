@@ -119,4 +119,3 @@ def rewrite(items, last_customer, pairs, *, generate, observe=None):
         return finish("invalid_response", items)
     return finish("changed" if proposed != original else "model_unchanged",
                   [dict(item, text=b) for item, b in zip(items, proposed)])
-

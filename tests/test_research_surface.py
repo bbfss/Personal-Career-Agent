@@ -93,3 +93,38 @@ def test_draft_entry_models_and_boundary(tmp_path, monkeypatch, active):
         assert style.BRAIN in brain and "黄金对比例子" not in brain
         assert result["tool_trace"][0]["arguments"]["messages"][0]["text"] == SAFE
 
+def test_tool_receipts_and_skill_body_never_reach_editor(tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "examples/workspace", root)
+    store, cid = Store(":memory:"), "offline-route"
+    store.add_message(cid, "customer", "到站面试要怎么约？")
+    ctx = ToolContext(Workspace(root), store, {}, contact_id=cid,
+                      config={"research_prompt_strategy": "two_stage"})
+    monkeypatch.setattr(type(ctx.workspace.staff_registry(store)), "examples_path",
+                        lambda *a: root / "approved-test.jsonl")
+    encoded = "\n".join(json.dumps(p, ensure_ascii=False) for p in PAIRS)
+    monkeypatch.setattr(agent_loop, "retrieve_golden_examples", lambda *a, **k: encoded)
+    steps = iter([("read_skill", {"skill_id": "interview-booking"}),
+                  ("search_wiki", {"query": "面试"}),
+                  ("send_message", {"messages": [{"text": DRAFT, "pause":"none"}]})])
+    saw = []
+    def chat(messages, tools, target, **options):
+        if tools is None:
+            payload = json.loads(messages[-1]["content"])
+            assert set(payload) == {"customer", "draft", "examples"}
+            assert "预约站点面试流程" not in str(payload) and "search_wiki" not in str(payload)
+            return mocked(SAFE)(messages)
+        name, args = next(steps)
+        if name == "search_wiki":
+            assert "预约站点面试流程" in json.loads(messages[-1]["content"])["result"]["body"]
+        if name == "send_message":
+            assert json.loads(messages[-1]["content"])["ok"]
+        saw.append(name)
+        return {"content": "", "tool_calls": [{"id": name, "function": {
+            "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]}
+    monkeypatch.setattr(llm, "chat", chat)
+    result = agent_loop.draft_reply_with_meta(ctx, cid)
+    assert [t["name"] for t in result["tool_trace"] if t["ok"]] == saw == [
+        "read_skill", "search_wiki", "send_message"]
+    assert result["text"] == SAFE and not result["pending_actions"]
+    assert [m["role"] for m in store.messages(cid)] == ["customer"]
