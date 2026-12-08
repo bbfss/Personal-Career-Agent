@@ -331,6 +331,35 @@ def test_wiki_lifecycle_and_actor_visibility(root):
         )
 
 
+def test_human_edits_shared_wiki_on_non_utf8_windows(root, monkeypatch):
+    # Enforce a legacy Windows default even on UTF-8 CI. Both the migration
+    # journal and the request receipt store Unicode JSON written by the server.
+    native_read = Path.read_text
+
+    def legacy_read(path, *args, **kwargs):
+        if (not args and not kwargs.get("encoding")
+                and (path.name == "pending.json" or ".requests" in path.parts)):
+            kwargs["encoding"] = "cp950"
+        return native_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", legacy_read)
+    route = "/api/wiki/doc"
+    with server() as c:
+        payload = dict(request_id="wiki-中文", title="面试须知", body="前台签到。")
+        doc = ok(c.post(route, json=payload))
+        assert ok(c.post(route, json=payload)) == doc
+        text = "\n  报到后请到会议室。\n"
+        edited = ok(c.put(route, json=dict(path=doc["path"], revision=doc["revision"], body=text)))
+        assert edited["body"] == text
+        problem(c.put(route, json=dict(path=doc["path"], revision=doc["revision"], body="旧草稿")),
+                409, "REVISION_CONFLICT")
+
+    with server() as c:
+        assert ok(c.get(route, params={"path": doc["path"]})) == edited
+        ctx = ToolContext(c.state.ws, c.state.store, actor="agent", plugins=c.state.plugins)
+        assert c.state.plugins.call(ctx, "read_wiki", {"path": doc["path"]})["result"]["body"] == text
+
+
 def test_wiki_size_paths_and_category_recovery(root, monkeypatch):
     with server() as c:
         docs = "/api/wiki/doc"

@@ -110,7 +110,7 @@ def receipt(ws, operation, body):
         return None, None
     path = local_path(ws.root, Path(".requests") / operation / sha(body.request_id))
     if path.exists():
-        saved = json.loads(path.read_text())
+        saved = json.loads(path.read_text(encoding="utf-8"))
         if saved["request"] != body.model_dump(exclude_unset=True):
             raise Problem("请求编号已用于其他内容", "IDEMPOTENCY_CONFLICT", 409)
         return path, saved["result"]

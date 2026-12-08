@@ -208,7 +208,7 @@ function CategoryGroup({ name, docs, isCurrent, locked, flat }: {
 
 const META_HIDDEN = new Set(["id", "title", "category", "updated", "agent_access"]);
 
-function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, onChanged }: {
+export function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, onChanged }: {
   conn: DeviceConn; path: string; categories: WikiCategory[]; canWrite: boolean; onEditingChange?: (editing: boolean) => void; onBack?: () => void; onChanged: () => void;
 }) {
   const [doc, setDoc] = useState<WikiDoc | null>(null);
@@ -220,6 +220,7 @@ function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, on
   useEffect(() => { onEditingChange?.(editing); }, [editing, onEditingChange]);
   useEffect(() => () => onEditingChange?.(false), [onEditingChange]);
   const reload = useCallback(() => setTick((n) => n + 1), []);
+  const writeCapability = supports(conn, "wiki_write_v1");
   const generation = conn.generation, online = conn.status.phase === "online";
   useEffect(() => {
     if (!online) return;
@@ -227,7 +228,7 @@ function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, on
     const valid = () => alive && generation === conn.generation;
     conn.client.wikiDoc(path).then((d) => {
       if (!valid()) return;
-      setDoc(supports(conn, "wiki_write_v1") ? d : adaptLegacyDoc(d));
+      setDoc(writeCapability ? d : adaptLegacyDoc(d));
       setGone(false);
       setErr(null);
     }, (e) => {
@@ -236,7 +237,7 @@ function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, on
       else setErr(errText(e));
     });
     return () => { alive = false; };
-  }, [conn, generation, online, path, tick]);
+  }, [conn, generation, online, path, tick, writeCapability]);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const soon = () => { clearTimeout(timer); timer = setTimeout(reload, 200); };
@@ -248,8 +249,14 @@ function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, on
   }, [conn, path, reload]);
 
   const editable = canWrite && !!doc && !doc.readonly;
+  const editNotice = !online ? "设备离线，重新连接后可继续。"
+    : writeCapability === null ? "正在确认设备的编辑能力。"
+    : writeCapability === false ? "此设备的知识库仅支持阅读，更新设备后可编辑。"
+    : !canWrite ? "当前连接仅可阅读。请使用有操作权限的连接编辑。"
+    : doc?.readonly ? "此文档由数据源维护，请在原始数据源修改。"
+    : "";
   const stored = drafts.get(draftKey(conn, path));
-  if (editing && (doc || stored)) return <DocEditor conn={conn} base={stored?.base ?? doc} latest={doc} gone={gone} locked={!canWrite} categories={categories} onConflict={reload}
+  if (editing && (doc || stored)) return <DocEditor conn={conn} base={stored?.base ?? doc} latest={doc} gone={gone} locked={!canWrite || !!doc?.readonly} categories={categories} onConflict={reload}
     onCancel={() => setEditing(false)}
     onSaved={(next) => { setDoc(next); setEditing(false); onChanged(); }} />;
 
@@ -268,7 +275,7 @@ function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, on
         </nav>
         <SourceBadge conn={conn} className="max-w-[30%] shrink-0" />
         {editable && !gone && <>
-          <button type="button" className="btn-ghost shrink-0" onClick={() => setEditing(true)}><Pencil className="h-4 w-4" aria-hidden />编辑</button>
+          <button type="button" className="btn-outline shrink-0" onClick={() => setEditing(true)}><Pencil className="h-4 w-4" aria-hidden />编辑文档</button>
           <button type="button" className="icon-btn shrink-0" aria-label="删除文档" title="删除文档" onClick={() => setRemoving(true)}><Trash2 className="h-4 w-4" aria-hidden /></button>
         </>}
       </div>
@@ -282,6 +289,7 @@ function DocPane({ conn, path, categories, canWrite, onEditingChange, onBack, on
                 {doc.updated && <span>更新于 {doc.updated}</span>}
                 {doc.agent_access === false && <span className="quiet-badge">仅内部</span>}
               </p>}
+              {editNotice && <p className="mt-2 text-[12px] text-muted" role="status">{editNotice}</p>}
               {meta.length > 0 && (
                 <details className="mt-2 text-muted">
                   <summary className="cursor-pointer text-[12px] text-faint hover:text-muted">文档属性</summary>
@@ -341,6 +349,21 @@ const fromDoc = (base: WikiDoc | null): Draft => ({
   base, title: base?.title ?? "", category: base?.category ?? "", agent_access: base?.agent_access ?? true, body: base?.body ?? "",
 });
 
+const EDIT_FIELDS = [["title", "标题"], ["category", "分类"], ["agent_access", "AI 可引用"], ["body", "正文"]] as const;
+
+// Rebase only fields the operator actually edited. In particular, never re-enable
+// AI access when someone changed the visibility during a body-only edit.
+function keepEdits(draft: Draft, latest: WikiDoc): Draft {
+  const base = draft.base!;
+  return {
+    base: latest,
+    title: draft.title === base.title ? latest.title : draft.title,
+    category: draft.category === base.category ? latest.category : draft.category,
+    agent_access: draft.agent_access === base.agent_access ? latest.agent_access : draft.agent_access,
+    body: draft.body === base.body ? latest.body : draft.body,
+  };
+}
+
 /** 新建：写入目标在表单打开期间固定，改选时保留已填内容 */
 function NewDoc({ conns, categoriesOf, onCancel, onSaved }: {
   conns: readonly DeviceConn[]; categoriesOf: (device: DeviceKey) => WikiCategory[]; onCancel: () => void; onSaved: (conn: DeviceConn, doc: WikiDoc) => void;
@@ -376,6 +399,8 @@ function DocEditor({ conn, base: initial, target, latest, gone, locked, categori
   const bytes = useMemo(() => utf8Bytes(draft.body), [draft.body]);
   const tooLarge = bytes > WIKI_MAX_BYTES;
   const outdated = !!base && !!latest && latest.revision !== base.revision;
+  const changedOnBoth = base && latest ? EDIT_FIELDS.filter(([key]) =>
+    draft[key] !== base[key] && latest[key] !== base[key] && latest[key] !== draft[key]) : [];
   const load = (doc: WikiDoc | null) => { drafts.delete(key); setDraft(fromDoc(doc)); setErr(""); };
   const release = useLeaveGuard(dirty, () => load(base));
   // 改选写入目标：内容跟着走，旧目标不留草稿，分类换成新设备的同名分类
@@ -397,6 +422,7 @@ function DocEditor({ conn, base: initial, target, latest, gone, locked, categori
   const save = async (e: FormEvent) => {
     e.preventDefault();
     if (busy || gone || locked || (base && !dirty)) return;
+    if (outdated) { setViewing(true); return; }
     const title = draft.title.trim();
     if (!title) return setErr("请填写标题");
     if (tooLarge) return setErr("正文不能超过 200 KB");
@@ -448,6 +474,9 @@ function DocEditor({ conn, base: initial, target, latest, gone, locked, categori
               <button type="button" className="btn-ghost" onClick={copy}><Copy className="h-4 w-4" aria-hidden />复制我的内容</button>
             </div>
           </div>}
+          {base && <p className="text-[12px] text-muted">{draft.agent_access
+            ? "保存到共享知识库后，AI 可引用这份正文。"
+            : "保存到团队知识库后，仅供人工查看，AI 不可引用。"}</p>}
           {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
           {target && <WriteTargetField target={target} onChange={target.pick} disabled={busy} />}
           <Field label="标题" required>
@@ -487,13 +516,19 @@ function DocEditor({ conn, base: initial, target, latest, gone, locked, categori
         </fieldset>
       </div>
       {viewing && latest && <Modal open onClose={() => setViewing(false)} title="最新版本" width={720}>
+        <p className="mb-3 text-[13px] text-muted">{changedOnBoth.length
+          ? `双方都改了${changedOnBoth.map(([, label]) => label).join("、")}。选择保留我的改动，会用草稿覆盖这些字段；其余未改字段采用最新版。`
+          : "你和对方的改动不冲突。保留我的改动会合入最新版，再由你保存。"}</p>
         <h3 className="text-[18px] font-semibold leading-7">{latest.title}</h3>
+        <p className="mt-1 text-[12px] text-muted">
+          {categories.find((c) => c.id === latest.category)?.name || latest.category || UNSORTED} · {latest.agent_access ? "AI 可引用" : "仅内部"}
+        </p>
         {latest.updated && <p className="mt-1 text-[12px] text-faint">更新于 {latest.updated}</p>}
         <div className="mt-4 max-h-[50vh] overflow-y-auto rounded-lg border border-line px-4 py-3"><Markdown text={latest.body} className="text-[14px]" device={conn.key} /></div>
         <div className="mt-4 flex flex-wrap justify-end gap-2">
           <button type="button" className="btn-ghost" onClick={copy}><Copy className="h-4 w-4" aria-hidden />复制我的内容</button>
           <button type="button" className="btn-outline" onClick={() => { load(latest); setViewing(false); }}>放弃修改，载入最新版本</button>
-          <button type="button" className="btn-primary" onClick={() => { set({ base: latest }); setViewing(false); }}>保留我的内容</button>
+          <button type="button" className="btn-primary" onClick={() => { setDraft((d) => keepEdits(d, latest)); setErr(""); setViewing(false); }}>保留我的改动</button>
         </div>
       </Modal>}
     </form>
