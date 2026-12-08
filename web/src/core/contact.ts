@@ -47,7 +47,8 @@ export async function setContactStatus(
 
 export function useContact(id: string, device?: DeviceKey) {
   const conn = useDeviceConn(device);
-  const scope = useMemo(() => ({ revision: 0, statusSeq: 0 }), [conn, id]);
+  type TurnState = Pick<Contact, "ai_pending" | "ai_progress">;
+  const scope = useMemo(() => ({ revision: 0, statusSeq: 0, turnSeq: 0, turn: null as TurnState | null }), [conn, id]);
   type State = { scope: typeof scope; contact: Contact | null; err: string | null };
   const [state, setState] = useState<State>({ scope, contact: null, err: null });
   if (state.scope !== scope) setState({ scope, contact: null, err: null });
@@ -65,11 +66,13 @@ export function useContact(id: string, device?: DeviceKey) {
     if (!conn) return;
     const generation = conn.generation;
     const current = ++scope.revision;
+    const turnSeq = scope.turnSeq;
     try {
       const data = await conn.client.contact(id);
       if (current !== scope.revision || generation !== conn.generation) return;
       conn.workspace.learn(data.schema);
-      setContact(data);
+      // A newer stream event wins over an in-flight HTTP snapshot (including the initial load).
+      setContact(turnSeq !== scope.turnSeq && scope.turn ? { ...data, ...scope.turn } : data);
       setErr(null);
     } catch (e) {
       if (current === scope.revision && generation === conn.generation) setErr(errText(e));
@@ -114,9 +117,13 @@ export function useContact(id: string, device?: DeviceKey) {
         });
         return;
       }
-      if (e.type === "agent_turn") {
-        setContact((c) => c && ({ ...c, ai_pending: e.active }));
-        soon();
+      if (e.type === "agent_turn" || e.type === "agent_progress") {
+        const turn = { ai_pending: e.type === "agent_progress" || e.active, ai_progress: e.progress ?? null };
+        scope.turn = turn;
+        scope.turnSeq++;
+        setContact((c) => c && ({ ...c, ...turn }));
+        // Phase changes carry the entire safe timeline; no request per step.
+        if (e.type === "agent_turn") soon();
         return;
       }
       if (e.type === "conversation") {

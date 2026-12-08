@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from dataclasses import replace
 from typing import Any, Sequence
 
@@ -37,7 +38,8 @@ from .reply_delivery import (
     BUBBLE_SEP,
     auto_split_enabled,
     deliver_bubbles_with_receipt,
-    deliver_text,
+    deliver_text,  # compatibility for callers of agent_loop.deliver_text
+    deliver_with_receipt,
     humanize_ai_bubbles,
     join_bubble_messages,
     normalize_bubble_sep,
@@ -521,6 +523,13 @@ def _exec_tool_calls(
                         result = {"ok": True, "result": {"done": True, "tool": name}}
             else:
                 send_attempted = name in _SENDERS
+                # send_file without a path lists available files rather than dispatching one.
+                if send_attempted and not (name == "send_file" and not args.get("path")):
+                    _progress(ctx, contact_id, "sending")
+                elif name in ("read_wiki", "search_wiki"):
+                    _progress(ctx, contact_id, "knowledge")
+                else:
+                    _progress(ctx, contact_id, "skill" if name == READ_SKILL_TOOL.name else "tool")
                 result = call_tool(ctx, name, args)
                 if key and result.get("ok"):
                     sent.add(key)
@@ -561,6 +570,8 @@ def _exec_tool_calls(
                 result = {"ok": False, "error": "外部发送异常或状态未知，严禁重试发送相同内容"}
             else:
                 result = {"ok": False, "error": "工具执行失败，请重试或联系人工"}
+        if send_attempted and not result.get("ok"):
+            _progress(ctx, contact_id, "check_delivery")
         preview = (("已暂存待确认" if staged else "执行成功") if result.get("ok") else "执行失败") if private else _preview(result)
         if tool_trace is not None:
             trace_item: dict[str, Any] = {
@@ -702,6 +713,7 @@ def _loop(
                 {"text": b, "pause": "none" if i == 0 else "brief"}
                 for i, b in enumerate(split_bubbles(text))
             ]
+            _progress(ctx, contact_id, "sending")
             receipt = deliver_bubbles_with_receipt(ctx.channel_for(contact_id), contact_id, items)
             if receipt["sent"]:
                 delivery_state["delivered_messages"].extend(receipt["sent"])
@@ -713,6 +725,11 @@ def _loop(
             else:
                 delivery_state["final_delivered"] = True
             text = ""
+        if not stage_writes:
+            if delivery_state["delivery_interrupted"]:
+                _progress(ctx, contact_id, "check_delivery")
+            elif delivery_state["final_delivered"]:
+                _progress(ctx, contact_id, "delivered")
         return text, n_calls, trace, pending, trajectory
     except BaseException:
         raised = True
@@ -773,6 +790,7 @@ def _run_tool_rounds(
         if not ctx.turn_current():
             return _finish("")
         offer_tools = tools if (tools and tool_rounds < MAX_TOOL_ROUNDS and (require_send or not retried_empty)) else None
+        _progress(ctx, contact_id, "composing")
         msg = llm.chat(msgs, tools=offer_tools, target=target)
         if not ctx.turn_current():
             return _finish("")
@@ -915,6 +933,66 @@ _started_versions: weakref.WeakKeyDictionary[Any, dict[str, int]] = weakref.Weak
 _pending: dict[tuple, tuple[bool, str | None]] = {}
 _guard = threading.Lock()
 
+# Operator UI receives only fixed labels, never model output, tool IDs, arguments or results.
+_PROGRESS_CODES = frozenset({
+    "context", "composing", "knowledge", "skill", "tool", "sending", "review", "delivered", "check_delivery", "failed",
+})
+_TERMINAL_CODES = {"review", "delivered", "check_delivery", "failed"}
+_live_progress: dict[tuple, dict] = {}
+_recent_progress: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PROGRESS_SECONDS = 16
+
+
+def _snapshot_locked(store, cid):
+    key = (store, cid)
+    progress = _live_progress.get(key)
+    remaining = None
+    if progress is None and key not in _active:
+        recent = _recent_progress.get(store)
+        if recent and cid in recent:
+            finished, progress = recent[cid]
+            remaining = int((_PROGRESS_SECONDS - (time.monotonic() - finished)) * 1000)
+            if remaining <= 0:
+                del recent[cid]
+                progress = None
+    return {"ai_pending": key in _active, "ai_progress": (
+        {**progress, "remaining_ms": remaining} if progress else None
+    )}
+
+
+def turn_snapshot(store, contact_id: str) -> dict:
+    with _guard:
+        return _snapshot_locked(store, contact_id)
+
+
+def _progress(ctx: ToolContext, cid: str, phase: str, turn_id: str | None = None) -> None:
+    key = (ctx.store, cid)
+    tid = turn_id or ctx.config.get("turn_id")
+    if not tid or phase not in _PROGRESS_CODES:
+        return
+    with _guard:
+        if _active_turns.get(key) != tid:
+            return  # previews and retries outside this automatic turn must not update its strip
+        prev = _live_progress.get(key)
+        steps = prev["steps"] if prev and prev["turn_id"] == tid else []
+        if steps and steps[-1] == phase:
+            return
+        progress = {"turn_id": tid, "steps": [*steps[-5:], phase]}
+        _live_progress[key] = progress
+    # Only the owning turn publishes steps for this contact. Never run subscribers under our lock.
+    ctx.store.publish({"type": "agent_progress", "contact_id": cid, "progress": progress})
+
+
+def _close_progress_locked(store, cid):
+    progress = _live_progress.pop((store, cid), None)
+    if progress and progress["steps"][-1] in _TERMINAL_CODES:
+        recent = _recent_progress.setdefault(store, OrderedDict())
+        recent[cid] = (time.monotonic(), progress)
+        recent.move_to_end(cid)
+        if len(recent) > 128:
+            recent.popitem(last=False)
+
+
 
 def active_turn_count(store) -> int:
     with _guard:
@@ -1033,7 +1111,14 @@ def run_turn(ctx: ToolContext, contact_id: str, force: bool = False, *, mode: st
         return {"ok": True, "skipped": "import"}
     key = (ctx.store, contact_id)
     def publish(active: bool):
-        ctx.store.publish({"type": "agent_turn", "contact_id": contact_id, "active": active})
+        if active:
+            recent = _recent_progress.get(ctx.store)
+            if recent is not None:
+                recent.pop(contact_id, None)
+        else:
+            _close_progress_locked(ctx.store, contact_id)
+        ctx.store.publish({"type": "agent_turn", "contact_id": contact_id, "active": active,
+                           "progress": _snapshot_locked(ctx.store, contact_id)["ai_progress"]})
 
     with _guard:
         if key in _active:
@@ -1050,6 +1135,7 @@ def run_turn(ctx: ToolContext, contact_id: str, force: bool = False, *, mode: st
                     _active.remove(key)
                     publish(False)
                     return res
+                _live_progress.pop(key, None)
                 force, mode = _pending.pop(key)
     except BaseException:
         with _guard:
@@ -1085,6 +1171,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
             if ctx.turn_version is not None:
                 versions = _started_versions.setdefault(ctx.store, {})
                 versions[contact_id] = max(versions.get(contact_id, -1), ctx.turn_version)
+        _progress(ctx, contact_id, "context", turn_id)
         target = target_of(ctx, staff)
         prepared = _prepare_turn(ctx, contact_id, staff=staff, target=target, allow_compaction=True)
         turn_meta = {
@@ -1127,6 +1214,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
                     config=ctx.config,
                 )
                 if saved is not None:
+                    _progress(ctx, contact_id, "review")
                     ctx.store.publish({
                         "type": "draft",
                         "contact_id": contact_id,
@@ -1159,12 +1247,19 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
         )
         sent = list(tool_sent)
         if text and ctx.turn_current():
-            sent.extend(deliver_text(ctx.channel_for(contact_id), contact_id, text) or [])
+            _progress(ctx, contact_id, "sending")
+            receipt = deliver_with_receipt(ctx.channel_for(contact_id), contact_id, text)
+            sent.extend(receipt["sent"])
+            if receipt.get("error") or receipt["interrupted"]:
+                _progress(ctx, contact_id, "check_delivery")
+            elif receipt["sent"]:
+                _progress(ctx, contact_id, "delivered")
         return {"ok": True, "mode": "bot", "tool_calls": n_calls, "messages": sent, "agent_id": staff["id"], "turn_id": turn_id}
     except Exception as e:
         error = str(e) if isinstance(e, llm.LLMError) else "AI 回复失败，请重试"
         log.warning("AI 回复失败：%s", type(e).__name__)
         if ctx.turn_current():
+            _progress(ctx, contact_id, "failed", turn_id)
             _event(ctx, contact_id, f"AI 回复出错：{error}", {"event": "error", "error": error})
         return {"ok": False, "error": error}
     finally:

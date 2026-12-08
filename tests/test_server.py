@@ -67,7 +67,7 @@ def test_console_flow(client):
 
     contact = client.patch(f"/api/contacts/{cid}", json={"updates": {"stage": "沟通中"}}).json()
     assert contact["meta"]["stage"] == "沟通中" and "变更记录" in contact["body"]
-    assert set(contact) == {"id", "meta", "body", "schema", "conversation", "identities", "handoffs", "active_draft", "ai_pending", "started_at", "last_ai"}
+    assert set(contact) == {"id", "meta", "body", "schema", "conversation", "identities", "handoffs", "active_draft", "ai_pending", "ai_progress", "started_at", "last_ai"}
     bad = client.patch(f"/api/contacts/{cid}", json={"updates": {"stage": "乱写"}})
     assert bad.status_code == 422 and "stage" in bad.json()["detail"]
 
