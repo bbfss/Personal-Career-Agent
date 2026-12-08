@@ -19,6 +19,7 @@ from plugins.messaging.send_message import INTERNAL_MESSAGE_STATE, markdown_issu
 
 from . import llm
 from .contrastive_examples import file_has_contrastive_examples
+from .single_pass_contrastive import apply_experiment as apply_single_pass_experiment
 from .embeddings import Embeddings
 from .prompt import (
     attach_turn_context,
@@ -200,7 +201,7 @@ def system_prompt(
     if has_contrastive is None:
         examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
         has_contrastive = file_has_contrastive_examples(examples_file)
-    return render_agent_instruction(
+    prompt = render_agent_instruction(
         "external",
         staff.get("name") or staff["id"],
         workspace=workspace_config(ctx.workspace.root),
@@ -212,6 +213,7 @@ def system_prompt(
         skills_catalog=skills_prompt(ctx, staff),
         has_contrastive_examples=has_contrastive,
     )
+    return apply_single_pass_experiment(prompt)
 
 
 def turn_context(
