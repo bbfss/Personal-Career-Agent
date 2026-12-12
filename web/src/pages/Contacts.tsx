@@ -1,16 +1,24 @@
-// 客户档案页：动态字段总表、筛选与右侧详情；通用设置页
-import { lazy, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronRight, ListFilter, Plus, Search, TableProperties, Users, X } from "lucide-react";
+// 客户档案页：像表格一样查看和编辑客户（视图、筛选、排序、列、就地编辑、批量修改）；通用设置页
+import { lazy, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
-  createTargetState, DeviceContext, envApiBase, errText, filterValues, formatValue, isEmptyValue, localBase, matchesFilters, platform, probeHealth,
-  rowFieldCompatible, saveApiBase, setDesktopCloseBehavior, stageField, stageOrder, storedApiBase, toggleFilter, UNFILLED,
-  useConnections, useContact, useDesktopHostState, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs, useScopedAgents,
-  useScopeFields, useWorkspaceRevision,
-  type AgentSummary, type CloseBehavior, type Contact, type DeviceConn, type DeviceKey, type FieldFilters, type FieldSpec, type ScopedAgent, type ScopedConversation,
+  ArrowDown, ArrowDownUp as ArrowUpDown, ArrowLeftToLine, ArrowRightToLine, ArrowUp, Calendar, Check, ChevronDown, ChevronRight, CircleDot, Columns3, Copy,
+  Download, EyeOff, GripVertical, Hash, ListFilter, Pencil, Plus, Search, SquareCheck, SquarePen, Tags, Trash2, Type, Users, X,
+} from "lucide-react";
+import {
+  blankView, createTargetState, DEFAULT_VIEW_ID, DeviceContext, envApiBase, errText, fieldKind, formatValue, isEmptyValue, isSystemField, isUnconfirmed,
+  localBase, matchAll, needsValue, OP_LABEL, OPS, orderColumns, platform, probeHealth, rowFieldCompatible, saveApiBase, setDesktopCloseBehavior, sortRows,
+  storedApiBase, toCsv, useConnections, useContact, useDesktopHostState, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs,
+  useScopedAgents, useScopeFields, useWorkspaceRevision, valueProblem,
+  type AgentSummary, type CloseBehavior, type ColKind, type Cond, type Contact, type DeviceConn, type DeviceKey, type FieldSpec, type Op, type ScopedAgent,
+  type ScopedConversation, type SortRule, type TableView,
 } from "../core";
 import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
-import { Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, go, href, Modal, Optional, relTime, Spinner, Switch, toast, useMedia } from "../ui";
+import {
+  Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, FieldInput, go, href, Modal, MultiSelect, Optional, relTime, Select, Spinner, Switch, toast, useMedia,
+} from "../ui";
 import { NewContactModal } from "./Inbox";
+import { DeleteDialog, FieldEditor } from "./Fields";
 import Profile, { convStatus, optionTone, Pill, resolveAgent, type Tone } from "./Profile";
 import { openPermissionOnboardingModal, platformDisplayName, useDesktopPermissionGuide } from "../components/PermissionOnboarding";
 
@@ -82,7 +90,7 @@ function useBoards(conns: DeviceConn[]) {
   return { slots, update, retry: (key: string) => loaders.current.get(key)?.() };
 }
 
-// ---------------------------------------------------------------- 行与筛选
+// ---------------------------------------------------------------- 行与列
 
 interface Row { c: ScopedConversation; meta: Meta; owner?: ScopedAgent; status: { label: string; tone: Tone } }
 const situation = (c: ScopedConversation): Row["status"] =>
@@ -94,61 +102,16 @@ const NO_META: Meta = {};
 const valueOf = ({ c, meta }: Row, name: string): unknown =>
   name === "stage" ? c.stage || meta.stage : name === "channel" ? c.channel : name === "tags" ? meta.tags ?? c.tags : meta[name];
 
-// 表格自带的筛选项，键名以 @ 开头，不会与字段编号重复
-const STATUS_KEY = "@status", AGENT_KEY = "@agent", CHANNEL_KEY = "@channel";
-function rowValues(row: Row, key: string, fieldByName: Map<string, FieldSpec>, conns: readonly DeviceConn[]): string[] {
-  if (key === STATUS_KEY) return [row.status.label];
-  if (key === AGENT_KEY) return [row.owner?.refKey ?? UNFILLED];
-  if (key === CHANNEL_KEY) return [row.c.channel];
-  const spec = fieldByName.get(key);
-  if (!spec || !rowFieldCompatible(conns, row.c.device, spec)) return [];
-  return filterValues(valueOf(row, key));
-}
-const canFilter = (f: FieldSpec) => f.name !== "channel" && (f.type === "enum" || f.type === "bool" || f.type === "list");
-
-interface FilterGroup { key: string; label: string; options: string[]; text: (v: string) => string }
-function filterGroups(rows: Row[], fields: FieldSpec[], agents: ScopedAgent[], multi: boolean, fieldByName: Map<string, FieldSpec>, conns: readonly DeviceConn[]): FilterGroup[] {
-  const present = (key: string) => {
-    const n = new Map<string, number>();
-    for (const r of rows) for (const v of rowValues(r, key, fieldByName, conns)) n.set(v, (n.get(v) ?? 0) + 1);
-    return [...n].sort((a, b) => b[1] - a[1]).map(([v]) => v).filter((v) => v !== UNFILLED);
-  };
-  const plain = (v: string) => v || "未填写";
-  const agentName = new Map(agents.map((a) => [a.refKey, multi ? `${a.name} · ${a.deviceName}` : a.name]));
-  return [
-    { key: STATUS_KEY, label: "状态", options: STATUS_ORDER, text: plain },
-    ...(agents.length ? [{ key: AGENT_KEY, label: "负责员工", options: agents.map((a) => a.refKey), text: (v: string) => agentName.get(v) ?? "未分配" }] : []),
-    { key: CHANNEL_KEY, label: "渠道", options: present(CHANNEL_KEY), text: channelLabel },
-    ...fields.filter(canFilter).map((f): FilterGroup => ({
-      key: f.name, label: f.label,
-      options: [...(f.type === "bool" ? ["true", "false"] : [...new Set([...(f.options ?? []), ...present(f.name)])]), UNFILLED],
-      text: f.type === "bool" ? (v) => (v === "true" ? "是" : v === "false" ? "否" : plain(v)) : plain,
-    })),
-  ];
-}
-
-function FilterPanel({ groups, filters, onToggle }: { groups: FilterGroup[]; filters: FieldFilters; onToggle: (key: string, value: string) => void }) {
-  return <div className="space-y-5">
-    {groups.map((g) => <fieldset key={g.key}>
-      <legend className="mb-2 text-[13px] font-medium text-muted">{g.label}</legend>
-      <div className="flex flex-wrap gap-2">
-        {g.options.map((v) => {
-          const on = !!filters[g.key]?.includes(v);
-          return <label key={v} className={cx("assign-chip max-w-full pl-2.5 [@media(pointer:coarse)]:min-h-11", on && "assign-chip-on")}>
-            <input type="checkbox" className="sr-only" checked={on} onChange={() => onToggle(g.key, v)} />
-            <span className="min-w-0 truncate">{g.text(v)}</span>
-            {on && <Check className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />}
-          </label>;
-        })}
-      </div>
-    </fieldset>)}
-  </div>;
-}
-
-// ---------------------------------------------------------------- 表格
-
-const COL_WIDTH: Record<FieldSpec["type"], number> = { string: 144, int: 88, number: 96, bool: 88, enum: 120, list: 180, date: 116 };
-const colWidth = (f: FieldSpec) => Math.max(COL_WIDTH[f.type] ?? 144, Math.min(220, f.label.length * 14 + 28));
+// 表格自带的列，键名以 @ 开头，不会与字段编号重复
+const NAME = "@name", STATUS = "@status", AGENT = "@agent", CHANNEL = "@channel", UPDATED = "@updated";
+interface Col { key: string; label: string; kind: ColKind; spec?: FieldSpec; options?: string[] }
+const KIND_OF: Record<string, ColKind> = { string: "text", int: "number", number: "number", enum: "enum", multi: "list", tags: "list", date: "date", bool: "bool" };
+const colKind = (f: FieldSpec): ColKind => KIND_OF[fieldKind(f)] ?? "text";
+const KIND_ICON: Record<ColKind, typeof Type> = { text: Type, number: Hash, date: Calendar, enum: CircleDot, list: Tags, bool: SquareCheck };
+const DEFAULT_WIDTH: Record<ColKind, number> = { text: 144, number: 96, date: 116, enum: 120, list: 180, bool: 80 };
+const colWidth = (col: Col, widths: Record<string, number>) =>
+  widths[col.key] ?? (col.key === NAME ? 200 : col.key === STATUS ? 100 : col.key === UPDATED ? 104 : Math.max(DEFAULT_WIDTH[col.kind], Math.min(220, col.label.length * 14 + 40)));
+const CHECK_W = 40;
 
 function Cell({ spec, value }: { spec: FieldSpec; value: unknown }): ReactNode {
   if (isEmptyValue(value)) return null;
@@ -186,6 +149,263 @@ function useVisibleRows(count: number, rowHeight: number) {
   return { ref, start, end, before: start * rowHeight, after: Math.max(0, count - end) * rowHeight };
 }
 
+// ---------------------------------------------------------------- 视图
+
+/** 视图存在本机：每个设备范围一组，改动立即记入当前视图 */
+function useViews(scopeKey: string) {
+  const storageKey = `contacts-views:v1:${scopeKey}`;
+  const read = () => {
+    try {
+      const saved = JSON.parse(globalThis.localStorage?.getItem(storageKey) ?? "null") as { views: TableView[]; active: string } | null;
+      if (saved?.views?.length) return saved;
+    } catch { /* 读不到就用默认视图 */ }
+    return { views: [blankView()], active: DEFAULT_VIEW_ID };
+  };
+  const [state, setState] = useState(read);
+  useEffect(() => setState(read()), [storageKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const commit = (next: typeof state) => {
+    setState(next);
+    try { globalThis.localStorage?.setItem(storageKey, JSON.stringify(next)); } catch { /* 无法保存时只在本次生效 */ }
+  };
+  const view = state.views.find((v) => v.id === state.active) ?? state.views[0];
+  return {
+    views: state.views, view,
+    pick: (id: string) => commit({ ...state, active: id }),
+    update: (patch: Partial<TableView> | ((v: TableView) => Partial<TableView>)) => commit({
+      ...state, views: state.views.map((v) => (v.id === view.id ? { ...v, ...(typeof patch === "function" ? patch(v) : patch) } : v)),
+    }),
+    create: (name: string) => {
+      const id = `v${Date.now().toString(36)}`;
+      commit({ views: [...state.views, { ...view, id, name }], active: id });
+    },
+    rename: (id: string, name: string) => commit({ ...state, views: state.views.map((v) => (v.id === id ? { ...v, name } : v)) }),
+    remove: (id: string) => {
+      const views = state.views.filter((v) => v.id !== id);
+      commit({ views: views.length ? views : [blankView()], active: state.active === id ? (views[0]?.id ?? DEFAULT_VIEW_ID) : state.active });
+    },
+  };
+}
+
+// ---------------------------------------------------------------- 浮层
+
+/** 贴着触发按钮的浮层；点外面或按 Esc 关闭。下拉菜单、对话框都在页面别处渲染，点它们不算点外面 */
+function Floating({ anchor, onClose, children, width = 320, label }: { anchor: HTMLElement | null; onClose: () => void; children: ReactNode; width?: number; label: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!anchor) return;
+    const place = () => {
+      const r = anchor.getBoundingClientRect();
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8));
+      setPos({ top: Math.min(r.bottom + 4, window.innerHeight - 120), left });
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [anchor, width]);
+  useEffect(() => {
+    const down = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (!t || ref.current?.contains(t) || anchor?.contains(t) || t.closest(".select-menu, [role=dialog], [role=listbox], [role=menu]")) return;
+      close.current();
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".select-menu")) { e.preventDefault(); close.current(); anchor?.focus(); }
+    };
+    document.addEventListener("pointerdown", down);
+    document.addEventListener("keydown", key);
+    return () => { document.removeEventListener("pointerdown", down); document.removeEventListener("keydown", key); };
+  }, [anchor]);
+  if (!pos) return null;
+  return createPortal(<div ref={ref} role="dialog" aria-label={label} style={{ top: pos.top, left: pos.left, width }}
+    className="glass-pop fixed z-50 max-h-[min(480px,calc(100vh-24px))] overflow-y-auto rounded-xl border border-line p-2 shadow-[0_10px_30px_rgb(0_0_0/0.12)]">
+    {children}
+  </div>, document.body);
+}
+
+const MenuItem = ({ icon: Icon, children, onClick, danger, disabled }: { icon: typeof Type; children: ReactNode; onClick: () => void; danger?: boolean; disabled?: boolean }) =>
+  <button type="button" role="menuitem" className={cx("popover-action w-full", danger && "text-danger")} disabled={disabled} onClick={onClick}>
+    <Icon className={cx("h-4 w-4", danger ? "text-danger" : "text-muted")} aria-hidden />{children}</button>;
+const MenuSep = () => <div role="separator" className="-mx-2 my-1 h-px bg-line" />;
+
+// ---------------------------------------------------------------- 筛选、排序、字段面板
+
+const newCondId = () => Math.random().toString(36).slice(2, 9);
+function ValueInput({ col, cond, options, onChange }: { col: Col; cond: Cond; options: string[]; onChange: (v: Cond["value"]) => void }) {
+  if (!needsValue(cond.op)) return <span className="flex-1" />;
+  if (col.kind === "enum" || col.kind === "list") {
+    const list = Array.isArray(cond.value) ? cond.value : cond.value ? [cond.value] : [];
+    return <div className="min-w-0 flex-1">
+      <MultiSelect label={`${col.label}的值`} value={list} options={options} onChange={onChange} className="select-input h-8 w-full">
+        <span className={cx("block truncate text-left", !list.length && "text-faint")}>{list.join("、") || "选择值"}</span>
+      </MultiSelect>
+    </div>;
+  }
+  const text = Array.isArray(cond.value) ? cond.value[0] ?? "" : cond.value;
+  return <input className="input h-8 min-w-0 flex-1" aria-label={`${col.label}的值`} type={col.kind === "date" ? "date" : col.kind === "number" ? "number" : "text"}
+    value={text} onChange={(e) => onChange(e.target.value)} placeholder="值" />;
+}
+
+function FilterPanel({ cols, view, optionsOf, update }: { cols: Col[]; view: TableView; optionsOf: (col: Col) => string[]; update: (p: Partial<TableView>) => void }) {
+  const byKey = new Map(cols.map((c) => [c.key, c]));
+  const setCond = (id: string, patch: Partial<Cond>) => update({ conds: view.conds.map((c) => (c.id === id ? { ...c, ...patch } : c)) });
+  const add = () => {
+    const col = cols.find((c) => c.key !== NAME) ?? cols[0];
+    update({ conds: [...view.conds, { id: newCondId(), key: col.key, op: OPS[col.kind][0], value: "" }] });
+  };
+  return <div className="flex flex-col gap-2 p-1">
+    {view.conds.length > 1 && <Select aria-label="条件关系" className="h-8" wrapperClassName="!w-40" value={view.match} onChange={(v) => update({ match: v as TableView["match"] })}
+      options={[{ value: "and", label: "满足全部条件" }, { value: "or", label: "满足任一条件" }]} />}
+    {view.conds.map((cond) => {
+      const col = byKey.get(cond.key);
+      if (!col) return null;
+      return <div key={cond.id} className="flex items-center gap-1.5">
+        <Select aria-label="筛选的列" className="h-8" wrapperClassName="!w-28 shrink-0" value={cond.key} onChange={(key) => {
+          const next = byKey.get(key)!;
+          setCond(cond.id, { key, op: OPS[next.kind][0], value: "" });
+        }} options={cols.map((c) => ({ value: c.key, label: c.label }))} />
+        <Select aria-label="条件" className="h-8" wrapperClassName="!w-20 shrink-0" value={cond.op} onChange={(op) => setCond(cond.id, { op: op as Op })}
+          options={OPS[col.kind].map((op) => ({ value: op, label: OP_LABEL[op] }))} />
+        <ValueInput col={col} cond={cond} options={optionsOf(col)} onChange={(value) => setCond(cond.id, { value })} />
+        <button type="button" className="icon-btn h-7 w-7 shrink-0" aria-label="删除条件" onClick={() => update({ conds: view.conds.filter((c) => c.id !== cond.id) })}><X className="h-3.5 w-3.5" /></button>
+      </div>;
+    })}
+    <div className="flex items-center gap-2">
+      <button type="button" className="btn-ghost h-8 px-2" onClick={add}><Plus className="h-4 w-4" aria-hidden />添加条件</button>
+      {view.conds.length > 0 && <button type="button" className="btn-ghost ml-auto h-8 px-2 text-muted" onClick={() => update({ conds: [] })}>清除全部</button>}
+    </div>
+  </div>;
+}
+
+function SortPanel({ cols, view, update }: { cols: Col[]; view: TableView; update: (p: Partial<TableView>) => void }) {
+  const set = (i: number, patch: Partial<SortRule>) => update({ sorts: view.sorts.map((s, j) => (j === i ? { ...s, ...patch } : s)) });
+  const unused = cols.filter((c) => !view.sorts.some((s) => s.key === c.key));
+  return <div className="flex flex-col gap-2 p-1">
+    {view.sorts.map((s, i) => <div key={s.key} className="flex items-center gap-1.5">
+      <span className="w-8 shrink-0 text-2xs text-faint">{i === 0 ? "按" : "再按"}</span>
+      <Select aria-label="排序的列" className="h-8" wrapperClassName="min-w-0 flex-1" value={s.key} onChange={(key) => set(i, { key })}
+        options={cols.filter((c) => c.key === s.key || !view.sorts.some((x) => x.key === c.key)).map((c) => ({ value: c.key, label: c.label }))} />
+      <Select aria-label="方向" className="h-8" wrapperClassName="!w-20 shrink-0" value={s.dir} onChange={(dir) => set(i, { dir: dir as SortRule["dir"] })}
+        options={[{ value: "asc", label: "升序" }, { value: "desc", label: "降序" }]} />
+      <button type="button" className="icon-btn h-7 w-7 shrink-0" aria-label="删除排序" onClick={() => update({ sorts: view.sorts.filter((_, j) => j !== i) })}><X className="h-3.5 w-3.5" /></button>
+    </div>)}
+    <div className="flex items-center gap-2">
+      <button type="button" className="btn-ghost h-8 px-2" disabled={!unused.length} onClick={() => update({ sorts: [...view.sorts, { key: unused[0].key, dir: "asc" }] })}>
+        <Plus className="h-4 w-4" aria-hidden />添加排序</button>
+      {view.sorts.length > 0 && <button type="button" className="btn-ghost ml-auto h-8 px-2 text-muted" onClick={() => update({ sorts: [] })}>清除全部</button>}
+    </div>
+  </div>;
+}
+
+function ColumnsPanel({ cols, view, update, onCreate }: { cols: Col[]; view: TableView; update: (p: Partial<TableView>) => void; onCreate?: () => void }) {
+  const [drag, setDrag] = useState<string | null>(null);
+  const hidden = new Set(view.hidden);
+  const move = (from: string, to: string) => {
+    if (from === to) return;
+    const keys = cols.map((c) => c.key).filter((k) => k !== from);
+    keys.splice(keys.indexOf(to), 0, from);
+    update({ order: keys });
+  };
+  return <div className="flex flex-col p-1">
+    <div className="mb-1 flex items-center gap-2 px-1">
+      <span className="flex-1 text-2xs text-faint">{cols.length - hidden.size} / {cols.length} 列显示</span>
+      <button type="button" className="text-action text-2xs" onClick={() => update({ hidden: [] })}>全部显示</button>
+      <button type="button" className="text-action text-2xs" onClick={() => update({ hidden: cols.filter((c) => c.key !== NAME).map((c) => c.key) })}>全部隐藏</button>
+    </div>
+    <ul aria-label="列">
+      {cols.map((c) => {
+        const Icon = KIND_ICON[c.kind];
+        return <li key={c.key} draggable={c.key !== NAME} onDragStart={() => setDrag(c.key)} onDragEnd={() => setDrag(null)}
+          onDragOver={(e) => { if (drag && c.key !== NAME) e.preventDefault(); }} onDrop={() => { if (drag) move(drag, c.key); setDrag(null); }}
+          className={cx("flex h-9 items-center gap-2 rounded-md px-1.5 hover:bg-hover", drag === c.key && "opacity-50")}>
+          <GripVertical className={cx("h-3.5 w-3.5 shrink-0 text-faint", c.key === NAME ? "invisible" : "cursor-grab")} aria-hidden />
+          <Icon className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+          <span className="min-w-0 flex-1 truncate">{c.label}</span>
+          <Switch label={`显示 ${c.label}`} checked={!hidden.has(c.key)} disabled={c.key === NAME}
+            onChange={(on) => update({ hidden: on ? view.hidden.filter((k) => k !== c.key) : [...view.hidden, c.key] })} />
+        </li>;
+      })}
+    </ul>
+    {onCreate && <><MenuSep /><MenuItem icon={Plus} onClick={onCreate}>新建字段</MenuItem></>}
+  </div>;
+}
+
+// ---------------------------------------------------------------- 单元格编辑
+
+/** 单元格就地编辑：Enter 或离开保存，Esc 取消；选项类改完即存 */
+function EditCell({ spec, value, onSave, onCancel }: { spec: FieldSpec; value: unknown; onSave: (v: unknown) => void; onCancel: () => void }) {
+  const [draft, setDraft] = useState(value);
+  const box = useRef<HTMLDivElement>(null);
+  const kind = fieldKind(spec);
+  const instant = kind === "enum" || kind === "bool";
+  const problem = valueProblem(spec, draft);
+  const commit = (v = draft) => { if (!valueProblem(spec, v)) onSave(v); };
+  return <div ref={box} className="relative -mx-2 flex h-[37px] items-center bg-panel px-1 ring-2 ring-inset ring-primary"
+    onKeyDown={(e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onCancel(); }
+      if (e.key === "Enter" && !instant && !e.nativeEvent.isComposing && kind !== "tags" && kind !== "multi") { e.preventDefault(); commit(); }
+    }}
+    onBlur={(e) => {
+      const next = e.relatedTarget as Element | null;
+      if (next && (box.current?.contains(next) || next.closest(".select-menu, [role=menu], [role=listbox]"))) return;
+      if (!instant) commit();
+    }}>
+    <div className="min-w-0 flex-1 [&_.input]:h-8 [&_.input]:border-0 [&_.input]:bg-transparent [&_.input]:shadow-none">
+      <FieldInput spec={spec} value={draft} autoFocus invalid={!!problem} onChange={(v) => { setDraft(v); if (instant) onSave(v); }} />
+    </div>
+    {problem && <span role="alert" className="absolute left-0 top-full z-20 mt-1 whitespace-nowrap rounded-md bg-danger px-2 py-1 text-2xs text-danger-fg">{problem}</span>}
+  </div>;
+}
+
+function BulkEdit({ cols, rows, connOf, onDone, onClose }: {
+  cols: Col[]; rows: Row[]; connOf: (row: Row) => DeviceConn | undefined; onDone: (failed: Row[]) => void; onClose: () => void;
+}) {
+  const editable = cols.filter((c) => c.spec);
+  const [key, setKey] = useState(editable[0]?.key ?? "");
+  const [value, setValue] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const spec = editable.find((c) => c.key === key)?.spec;
+  const problem = spec ? valueProblem(spec, value) : null;
+  const apply = async () => {
+    if (!spec || problem) return;
+    setBusy(true);
+    setError("");
+    const failed: Row[] = [];
+    for (const row of rows) {
+      const conn = connOf(row);
+      try {
+        if (!conn?.canOperate) throw new Error("只读");
+        const contact = await conn.client.patchContact(row.c.contact_id, { [spec.name]: value });
+        conn.events.emit({ type: "contact", contact_id: contact.id });
+      } catch { failed.push(row); }
+    }
+    setBusy(false);
+    if (failed.length) setError(`${rows.length - failed.length} 位已更新，${failed.length} 位失败：${failed.slice(0, 5).map((r) => r.c.name).join("、")}${failed.length > 5 ? " 等" : ""}`);
+    else toast(`已更新 ${rows.length} 位客户`, "ok");
+    onDone(failed);
+    if (!failed.length) onClose();
+  };
+  return <Modal open title={`批量修改 ${rows.length} 位客户`} onClose={() => !busy && onClose()} width={440}>
+    <div className="flex flex-col gap-3">
+      <Select aria-label="要修改的字段" value={key} onChange={(k) => { setKey(k); setValue(null); }} options={editable.map((c) => ({ value: c.key, label: c.label }))} />
+      {spec && <FieldInput key={spec.name} spec={spec} value={value} onChange={setValue} invalid={!!problem} />}
+      {problem && <p className="text-[13px] text-danger">{problem}</p>}
+      {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
+      <div className="flex justify-end gap-2">
+        <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
+        <button type="button" className="btn-primary" disabled={busy || !spec || !!problem} onClick={apply}>{busy && <Spinner className="h-3.5 w-3.5" />}{error ? "重试失败的" : "应用"}</button>
+      </div>
+    </div>
+  </Modal>;
+}
+
+// ---------------------------------------------------------------- 页面
+
+type FieldDialog = { mode: "edit"; name: string } | { mode: "create"; anchor?: { key: string; side: "left" | "right" } } | { mode: "delete"; spec: FieldSpec };
+
 export default function Contacts({ routeId }: { routeId?: string; agents?: AgentSummary[] }) {
   useWorkspaceRevision();
   const { scoped: convs, scope, device: scopeDevice, error } = useMergedConvs();
@@ -196,36 +416,67 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
   const conns = useMemo(() => connections.filter((c) => c.enabled && (scope === "all" || c.key === scope)), [connections, scope]);
   const boards = useBoards(conns);
   const canCreate = createTargetState(connections, scope, routeDevice).canCreate;
-  const canEditFields = !!connections.find((c) => c.key === scopeDevice)?.canOperate;
-  const fieldByName = useMemo(() => new Map(fields.map((f) => [f.name, f])), [fields]);
+  const fieldConn = connections.find((c) => c.key === scopeDevice);
+  const canEditFields = !!fieldConn?.canOperate && !!fieldConn.workspace.state.schema.data;
   const multi = conns.filter((c) => c.status.phase === "online").length > 1;
   const [q, setQ] = useState("");
   const keyword = useDeferredValue(q.trim().toLowerCase());
-  const [chosen, setFilters] = useState<FieldFilters>({});
-  const [filterOpen, setFilterOpen] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [panel, setPanel] = useState<{ kind: "filter" | "sort" | "columns" | "view" | "header"; anchor: HTMLElement; key?: string } | null>(null);
+  const [dialog, setDialog] = useState<FieldDialog | null>(null);
+  const [editing, setEditing] = useState<{ ref: string; key: string } | null>(null);
+  const [pending, setPending] = useState<Record<string, unknown>>({});
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [bulk, setBulk] = useState(false);
+  const [naming, setNaming] = useState<{ id: string | null; name: string } | null>(null);
+  const [resizing, setResizing] = useState<{ key: string; x: number; w: number } | null>(null);
+  const [dragCol, setDragCol] = useState<string | null>(null);
   const docked = useMedia("(min-width: 768px)");
-  const wide = useMedia("(min-width: 1280px)");
+  const scopeKey = scope === "all" ? "all" : (conns[0]?.identityKey ?? String(scope));
+  const views = useViews(scopeKey);
+  const { view } = views;
 
-  const stage = stageField(fields);
-  // 换范围或停用字段后，已不存在的条件不再生效
-  const filters = useMemo(() => {
-    const names = new Set(fields.filter(canFilter).map((f) => f.name));
-    return Object.fromEntries(Object.entries(chosen).filter(([key]) => key.startsWith("@") || (key === "stage" ? !!stage : names.has(key))));
-  }, [chosen, fields, stage]);
-  const columns = useMemo(() => fields.filter((f) => f.in_table && !["id", "name", "channel"].includes(f.name)), [fields]);
+  const connOf = (row: Row) => connections.find((c) => c.key === row.c.device);
+  const cols = useMemo((): Col[] => [
+    { key: NAME, label: "姓名", kind: "text" },
+    { key: STATUS, label: "状态", kind: "enum", options: STATUS_ORDER },
+    ...fields.filter((f) => !["id", "name", "channel"].includes(f.name)).map((f): Col => ({ key: f.name, label: f.label, kind: colKind(f), spec: f, options: f.options })),
+    ...(agents.length ? [{ key: AGENT, label: "负责员工", kind: "enum" as const }] : []),
+    { key: CHANNEL, label: "渠道", kind: "enum" },
+    { key: UPDATED, label: "更新时间", kind: "date" },
+  ], [fields, agents.length]);
+  const colByKey = useMemo(() => new Map(cols.map((c) => [c.key, c])), [cols]);
+  // 第一次打开时沿用字段设置里「在表格显示」的选择
+  const hidden = useMemo(() => new Set(view.hidden.length || view.order.length ? view.hidden : fields.filter((f) => !f.in_table).map((f) => f.name)), [view, fields]);
+  const shownCols = useMemo(() => [colByKey.get(NAME)!, ...orderColumns(cols.filter((c) => c.key !== NAME), view.order).filter((c) => !hidden.has(c.key))], [cols, colByKey, view.order, hidden]);
+  const update = (patch: Partial<TableView>) => views.update((v) => ({
+    ...patch,
+    // 第一次改列时把默认隐藏的列写进视图，之后以视图为准
+    ...(patch.hidden === undefined && !v.hidden.length && !v.order.length && patch.order ? { hidden: [...hidden] } : {}),
+  }));
 
   const rows = useMemo(() => {
-    const byDevice = new Map(conns.map((c) => [c.key, {
-      metas: boards.slots[c.identityKey]?.metas,
-      agents: agents.filter((a) => a.device === c.key),
-    }]));
+    const byDevice = new Map(conns.map((c) => [c.key, { metas: boards.slots[c.identityKey]?.metas, agents: agents.filter((a) => a.device === c.key) }]));
     return (convs ?? []).map((c): Row => {
       const d = byDevice.get(c.device);
       return { c, meta: d?.metas?.get(c.contact_id) ?? NO_META, status: situation(c), owner: resolveAgent(d?.agents, c.agent_id) as ScopedAgent | undefined };
     });
   }, [convs, conns, boards.slots, agents]);
-  // 搜索文本按档案对象缓存；停用字段的值不参与搜索
+  const cell = useCallback((row: Row, key: string): { raw: unknown; kind: ColKind; options?: string[] } | null => {
+    const col = colByKey.get(key);
+    if (!col) return null;
+    const pendingKey = `${row.c.refKey}\0${key}`;
+    if (pendingKey in pending) return { raw: pending[pendingKey], kind: col.kind, options: col.options };
+    switch (key) {
+      case NAME: return { raw: row.c.name, kind: "text" };
+      case STATUS: return { raw: row.status.label, kind: "enum", options: STATUS_ORDER };
+      case AGENT: return { raw: row.owner?.name ?? "", kind: "enum" };
+      case CHANNEL: return { raw: channelLabel(row.c.channel), kind: "enum" };
+      case UPDATED: return { raw: row.c.updated_at * 1000, kind: "date" };
+    }
+    return { raw: rowFieldCompatible(conns, row.c.device, col.spec!) ? valueOf(row, key) : undefined, kind: col.kind, options: col.options };
+  }, [colByKey, conns, pending]);
+  // 搜索文本按档案对象缓存
   const searchText = useMemo(() => {
     const cache = new WeakMap<Meta, string>();
     const specs = new Map(connections.map((c) => [c.key, c.workspace.state.schema.data?.effective_fields ?? []]));
@@ -238,82 +489,166 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
       return `${c.name}\n${c.contact_id}\n${c.stage}\n`.toLowerCase() + text;
     };
   }, [connections, fields]); // eslint-disable-line react-hooks/exhaustive-deps
+  const shown = useMemo(() => sortRows(
+    rows.filter((r) => (!keyword || searchText(r).includes(keyword)) && matchAll(view.conds, view.match, (key) => cell(r, key))),
+    view.sorts, cell,
+  ), [rows, keyword, searchText, view.conds, view.match, view.sorts, cell]);
+  const optionsOf = useCallback((col: Col) => {
+    const seen = new Set(col.options ?? []);
+    for (const r of rows) {
+      const raw = cell(r, col.key)?.raw;
+      for (const v of Array.isArray(raw) ? raw : isEmptyValue(raw) ? [] : [raw]) seen.add(String(v));
+    }
+    return [...seen];
+  }, [rows, cell]);
 
-  // 阶段标签的数量按其余条件统计
-  const { base, shown } = useMemo(() => {
-    const { stage: stages, ...rest } = filters;
-    const base = rows.filter((r) => matchesFilters(rest, (key) => rowValues(r, key, fieldByName, conns)) && (!keyword || searchText(r).includes(keyword)));
-    return { base, shown: stages ? base.filter((r) => matchesFilters({ stage: stages }, (key) => rowValues(r, key, fieldByName, conns))) : base };
-  }, [rows, filters, keyword, searchText, fieldByName, conns]);
-  const stageTabs = useMemo(() => {
-    if (!stage) return [];
-    const n = new Map<string, number>();
-    for (const r of base) for (const v of rowValues(r, "stage", fieldByName, conns)) n.set(v, (n.get(v) ?? 0) + 1);
-    return stageOrder(stage, n.keys()).map((s) => [s, n.get(s) ?? 0] as const);
-  }, [base, stage, fieldByName, conns]);
-  const picked = filters.stage ?? [];
-  const pickStage = (s: string) => setFilters(({ stage: _, ...rest }) => (s ? { ...rest, stage: [s] } : rest));
-
-  const hasConditions = Object.keys(filters).length > 0;
-  const groups = useMemo(
-    () => (filterOpen || hasConditions ? filterGroups(rows, fields, agents, multi, fieldByName, conns) : []),
-    [filterOpen, hasConditions, rows, fields, agents, multi, fieldByName, conns],
-  );
-  // 阶段标签已表达单个阶段，不再重复成条件
-  const conditions = groups.filter((g) => filters[g.key] && !(g.key === "stage" && picked.length === 1 && picked[0] !== UNFILLED));
   const failed = conns.filter((c) => boards.slots[c.identityKey]?.error);
   const reachable = conns.some((c) => c.status.phase === "online" || c.status.phase === "connecting");
   const list = useVisibleRows(shown.length, docked ? ROW_H : CARD_H);
   const visible = shown.slice(list.start, list.end);
   const isSelected = (c: ScopedConversation) => routeId === c.contact_id && routeDevice === c.device;
-  const clearAll = () => { setFilters({}); setQ(""); };
+  const clearAll = () => { update({ conds: [] }); setQ(""); };
   const routeConn = useDeviceConn(routeDevice);
   const detail = routeId && <ContactDetail key={`${routeConn?.identityKey ?? routeDevice}:${routeId}`} id={routeId} device={routeDevice}
     onLoad={(contact) => { if (routeConn) boards.update(routeConn.identityKey, contact); }} onClose={docked ? () => go("contacts") : undefined} />;
 
+  const editableCell = (row: Row, col: Col) => !!col.spec && !!connOf(row)?.canOperate && rowFieldCompatible(conns, row.c.device, col.spec);
+  const save = async (row: Row, col: Col, value: unknown) => {
+    setEditing(null);
+    const conn = connOf(row), spec = col.spec!;
+    const pendingKey = `${row.c.refKey}\0${col.key}`;
+    const before = valueOf(row, col.key);
+    if (!conn || JSON.stringify(before ?? null) === JSON.stringify(value ?? null)) return;
+    setPending((p) => ({ ...p, [pendingKey]: value }));
+    try {
+      const contact = await conn.client.patchContact(row.c.contact_id, { [spec.name]: value });
+      boards.update(conn.identityKey, contact);
+      conn.events.emit({ type: "contact", contact_id: contact.id });
+    } catch (e) {
+      if (isUnconfirmed(e)) conn.events.emit({ type: "contact", contact_id: row.c.contact_id });
+      toast(`「${row.c.name}」的${spec.label}没有保存：${errText(e)}`, "error");
+    } finally {
+      setPending(({ [pendingKey]: _, ...rest }) => rest);
+    }
+  };
+  const selectedRows = shown.filter((r) => selected.has(r.c.refKey));
+  const allChecked = shown.length > 0 && selectedRows.length === shown.length;
+  const toggleRow = (ref: string) => setSelected((s) => { const n = new Set(s); if (n.has(ref)) n.delete(ref); else n.add(ref); return n; });
+  const exportCsv = () => {
+    const out = (selectedRows.length ? selectedRows : shown);
+    const text = (row: Row, col: Col) => {
+      const raw = cell(row, col.key)?.raw;
+      if (col.key === UPDATED) return new Date(raw as number).toLocaleString("zh-CN");
+      return col.spec ? formatValue(col.spec, raw) : isEmptyValue(raw) ? "" : String(raw);
+    };
+    const csv = toCsv([shownCols.map((c) => c.label), ...out.map((r) => shownCols.map((c) => text(r, c)))]);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    a.download = `客户档案-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const sortBy = (key: string, dir: SortRule["dir"]) => update({ sorts: [{ key, dir }, ...view.sorts.filter((s) => s.key !== key)] });
+  const filterBy = (col: Col, anchor: HTMLElement) => {
+    update({ conds: [...view.conds, { id: newCondId(), key: col.key, op: OPS[col.kind][0], value: "" }] });
+    setPanel({ kind: "filter", anchor });
+  };
+  const moveCol = (from: string, to: string) => {
+    if (from === to || from === NAME || to === NAME) return;
+    const keys = orderColumns(cols.filter((c) => c.key !== NAME), view.order).map((c) => c.key).filter((k) => k !== from);
+    keys.splice(keys.indexOf(to), 0, from);
+    update({ order: keys });
+  };
+  const onCreated = (name: string) => {
+    if (dialog?.mode === "create" && dialog.anchor) {
+      const keys = orderColumns(cols.filter((c) => c.key !== NAME), view.order).map((c) => c.key).filter((k) => k !== name);
+      const at = keys.indexOf(dialog.anchor.key);
+      keys.splice(at < 0 ? keys.length : at + (dialog.anchor.side === "right" ? 1 : 0), 0, name);
+      update({ order: keys, hidden: [...hidden].filter((k) => k !== name) });
+    } else if (hidden.has(name)) update({ hidden: [...hidden].filter((k) => k !== name) });
+    setDialog(null);
+  };
+  useEffect(() => {
+    if (!resizing) return;
+    const move = (e: PointerEvent) => update({ widths: { ...view.widths, [resizing.key]: Math.max(64, Math.min(480, resizing.w + e.clientX - resizing.x)) } });
+    const up = () => setResizing(null);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up, { once: true });
+    return () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+  }, [resizing]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const headerCol = panel?.kind === "header" ? colByKey.get(panel.key!) : undefined;
+  const tableWidth = CHECK_W + shownCols.reduce((n, c) => n + colWidth(c, view.widths), 0) + (canEditFields ? 44 : 0);
+  const chip = "user-chip max-w-full rounded-md pl-2.5 pr-1.5 [@media(pointer:coarse)]:min-h-11";
+  const condText = (cond: Cond) => {
+    const col = colByKey.get(cond.key);
+    if (!col) return "";
+    const v = Array.isArray(cond.value) ? cond.value.join("、") : cond.value;
+    return `${OP_LABEL[cond.op]}${needsValue(cond.op) && v ? ` ${v}` : ""}`;
+  };
+  const toggle = (kind: "filter" | "sort" | "columns", e: React.MouseEvent<HTMLElement>) => {
+    const anchor = e.currentTarget; // 事件派发完 currentTarget 会被清空，先取出来
+    setPanel((p) => (p?.kind === kind ? null : { kind, anchor }));
+  };
+
   return (
     <div className="flex h-full min-h-0">
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
-        <header className={cx("app-drag flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-4 py-2.5 md:min-h-12 md:flex-nowrap md:px-5 md:py-0", !(detail && docked) && "titlebar-end")}>
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
+        <header className={cx("app-drag flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-4 py-2.5 md:min-h-12 md:flex-nowrap md:px-5 md:py-0", !(detail && docked) && "titlebar-end")}>
           <h1 className="shrink-0 text-[15px] font-semibold">客户档案</h1>
-          <span className="shrink-0 text-[13px] tabular-nums text-faint">{shown.length === rows.length ? rows.length : `${shown.length} / ${rows.length}`}</span>
+          <span className="shrink-0 text-[13px] tabular-nums text-faint">{shown.length === rows.length ? `${rows.length} 位` : `${shown.length} / ${rows.length} 位`}</span>
           <span className="flex-1" />
-          <label className="relative order-last block w-full md:order-none md:w-56">
+          <label className="relative order-last block w-full md:order-none md:w-48">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" aria-hidden />
-            <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索" aria-label="搜索客户" name="contact-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索客户" aria-label="搜索客户" name="contact-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} />
           </label>
-          <button type="button" className={cx("btn-ghost h-8 shrink-0", hasConditions && "text-primary")} aria-haspopup="dialog" onClick={() => setFilterOpen(true)}>
-            <ListFilter className="h-4 w-4" aria-hidden />筛选
+          <button type="button" className={cx("btn-ghost h-8 shrink-0 px-2", view.conds.length > 0 && "text-primary")} aria-expanded={panel?.kind === "filter"} onClick={(e) => toggle("filter", e)}>
+            <ListFilter className="h-4 w-4" aria-hidden />筛选{view.conds.length > 0 && ` ${view.conds.length}`}
           </button>
-          {canEditFields && <a className="btn-ghost h-8 shrink-0" href={href("fields")}><TableProperties className="h-4 w-4" aria-hidden />字段</a>}
+          <button type="button" className={cx("btn-ghost h-8 shrink-0 px-2", view.sorts.length > 0 && "text-primary")} aria-expanded={panel?.kind === "sort"} onClick={(e) => toggle("sort", e)}>
+            <ArrowUpDown className="h-4 w-4" aria-hidden />排序{view.sorts.length > 0 && ` ${view.sorts.length}`}
+          </button>
+          {docked && <button type="button" className="btn-ghost h-8 shrink-0 px-2" aria-expanded={panel?.kind === "columns"} onClick={(e) => toggle("columns", e)}>
+            <Columns3 className="h-4 w-4" aria-hidden />字段
+          </button>}
           {canCreate && <button type="button" className="btn-outline h-8 shrink-0" onClick={() => setCreating(true)}>
-            <Plus className="h-4 w-4" aria-hidden />新建
+            <Plus className="h-4 w-4" aria-hidden />新建客户
           </button>}
         </header>
-        {stageTabs.length > 0 && <div role="group" aria-label={stage!.label}
-          className="flex shrink-0 gap-0.5 overflow-x-auto border-b border-line px-3 py-2 [scrollbar-width:none] md:px-4 [&::-webkit-scrollbar]:hidden">
-          {[["", base.length] as const, ...stageTabs].map(([key, n]) => (
-            <button key={key || "all"} type="button" aria-pressed={key ? picked.length === 1 && picked[0] === key : !picked.length} onClick={() => pickStage(key)}
-              className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg aria-pressed:bg-select aria-pressed:font-medium aria-pressed:text-fg [@media(pointer:coarse)]:min-h-11">
-              {key || "全部"}
-              {n > 0 && <span className="text-[12px] font-normal tabular-nums text-faint">{n}</span>}
-            </button>
-          ))}
-        </div>}
-        {conditions.length > 0 && <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-4 py-2 md:px-5">
-          {conditions.map((g) => {
-            const text = filters[g.key].map(g.text).join("、");
-            return <button key={g.key} type="button" aria-label={`清除条件 ${g.label}：${text}`} onClick={() => setFilters(({ [g.key]: _, ...rest }) => rest)}
-              className="user-chip max-w-full rounded-md pl-2.5 pr-1.5 [@media(pointer:coarse)]:min-h-11">
-              <span className="min-w-0 truncate"><span className="text-faint">{g.label}</span> {text}</span><X className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+        <div role="tablist" aria-label="视图" className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-3 py-1.5 [scrollbar-width:none] md:px-4 [&::-webkit-scrollbar]:hidden">
+          {views.views.map((v) => naming?.id === v.id
+            ? <ViewNameInput key={v.id} initial={v.name} onDone={(name) => { if (name) views.rename(v.id, name); setNaming(null); }} />
+            : <button key={v.id} type="button" role="tab" aria-selected={v.id === view.id}
+              onClick={(e) => (v.id === view.id ? setPanel({ kind: "view", anchor: e.currentTarget }) : views.pick(v.id))}
+              className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg aria-selected:bg-select aria-selected:font-medium aria-selected:text-fg">
+              {v.name}{v.id === view.id && <ChevronDown className="h-3 w-3 text-faint" aria-hidden />}
+            </button>)}
+          {naming?.id === null
+            ? <ViewNameInput initial="" onDone={(name) => { if (name) views.create(name); setNaming(null); }} />
+            : <button type="button" className="icon-btn h-7 w-7 shrink-0" title="新建视图" aria-label="新建视图" onClick={() => setNaming({ id: null, name: "" })}><Plus className="h-3.5 w-3.5" /></button>}
+        </div>
+        {(view.conds.length > 0 || view.sorts.length > 0) && <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-4 py-2 md:px-5">
+          {view.conds.map((cond) => {
+            const col = colByKey.get(cond.key);
+            if (!col) return null;
+            return <button key={cond.id} type="button" className={chip} aria-label={`删除条件 ${col.label}${condText(cond)}`} onClick={() => update({ conds: view.conds.filter((c) => c.id !== cond.id) })}>
+              <span className="min-w-0 truncate"><span className="text-faint">{col.label}</span> {condText(cond)}</span><X className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
             </button>;
           })}
+          {view.sorts.map((s) => {
+            const col = colByKey.get(s.key);
+            if (!col) return null;
+            return <button key={s.key} type="button" className={chip} aria-label={`取消按${col.label}排序`} onClick={() => update({ sorts: view.sorts.filter((x) => x.key !== s.key) })}>
+              <span className="min-w-0 truncate"><span className="text-faint">排序</span> {col.label} {s.dir === "asc" ? "↑" : "↓"}</span><X className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
+            </button>;
+          })}
+          <button type="button" className="btn-ghost h-7 px-2 text-[12px] text-muted" onClick={() => update({ conds: [], sorts: [] })}>重置</button>
         </div>}
         {failed.map((c) => <p key={c.key} role="alert" className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-1.5 text-2xs text-danger md:px-5">
           <span className="min-w-0 truncate">{multi && `${c.name}：`}档案字段加载失败：{boards.slots[c.identityKey].error}</span>
           <button type="button" className="btn-ghost h-6 px-2 text-2xs" onClick={() => boards.retry(c.identityKey)}>重试</button>
         </p>)}
-        <div ref={list.ref} className="min-h-0 flex-1 overflow-auto">
+        <div ref={list.ref} className="relative min-h-0 flex-1 overflow-auto">
           {convs === null ? (
             reachable ? <div className="flex h-40 items-center justify-center text-muted"><Spinner /></div>
               : <Empty icon={<Users className="h-6 w-6" />} title="设备未连接" />
@@ -326,51 +661,89 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
             </Empty>
           ) : !shown.length ? (
             <Empty icon={<Users className="h-6 w-6" />} title="没有符合条件的客户">
-              <button type="button" className="btn-outline mt-1" onClick={clearAll}>清除条件</button>
+              <button type="button" className="btn-outline mt-1" onClick={clearAll}>清除筛选</button>
             </Empty>
           ) : docked ? (
-            <table className="db-table" aria-rowcount={shown.length + 1}
-              style={{ minWidth: "100%", width: 200 + 100 + (agents.length ? 136 : 0) + (wide ? 88 : 0) + 104 + columns.reduce((n, f) => n + colWidth(f), 0) }}>
+            <table className="db-table" aria-rowcount={shown.length + 1} style={{ minWidth: "100%", width: tableWidth }}>
               <colgroup>
-                <col style={{ width: 200 }} /><col style={{ width: 100 }} />
-                {columns.map((f) => <col key={f.name} style={{ width: colWidth(f) }} />)}
-                {agents.length > 0 && <col style={{ width: 136 }} />}
-                {wide && <col style={{ width: 88 }} />}
-                <col style={{ width: 104 }} />
+                <col style={{ width: CHECK_W }} />
+                {shownCols.map((c) => <col key={c.key} style={{ width: colWidth(c, view.widths) }} />)}
+                {canEditFields && <col style={{ width: 44 }} />}
               </colgroup>
               <thead><tr aria-rowindex={1}>
-                <th scope="col" className="sticky left-0 z-20 !pl-5">姓名</th>
-                <th scope="col">状态</th>
-                {columns.map((f) => <th scope="col" key={f.name} className="truncate" title={f.label}>{f.label}</th>)}
-                {agents.length > 0 && <th scope="col">负责员工</th>}
-                {wide && <th scope="col">渠道</th>}
-                <th scope="col">更新时间</th>
+                <th scope="col" className="sticky left-0 z-20 !px-0 !text-center">
+                  <input type="checkbox" className="align-middle" aria-label="全选" checked={allChecked}
+                    ref={(el) => { if (el) el.indeterminate = selectedRows.length > 0 && !allChecked; }}
+                    onChange={() => setSelected(allChecked ? new Set() : new Set(shown.map((r) => r.c.refKey)))} />
+                </th>
+                {shownCols.map((col) => {
+                  const Icon = KIND_ICON[col.kind];
+                  const sort = view.sorts.find((s) => s.key === col.key);
+                  return <th key={col.key} scope="col" style={col.key === NAME ? { left: CHECK_W } : undefined}
+                    className={cx("group/th relative !p-0", col.key === NAME && "sticky z-20", dragCol && dragCol !== col.key && "data-[over=true]:bg-hover")}
+                    aria-sort={sort ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}
+                    onDragOver={(e) => { if (dragCol && col.key !== NAME) { e.preventDefault(); e.currentTarget.dataset.over = "true"; } }}
+                    onDragLeave={(e) => { delete e.currentTarget.dataset.over; }}
+                    onDrop={(e) => { delete e.currentTarget.dataset.over; if (dragCol) moveCol(dragCol, col.key); setDragCol(null); }}>
+                    <button type="button" aria-haspopup="menu" aria-expanded={panel?.kind === "header" && panel.key === col.key}
+                      draggable={col.key !== NAME} onDragStart={() => setDragCol(col.key)} onDragEnd={() => setDragCol(null)}
+                      onClick={(e) => {
+                        const anchor = e.currentTarget;
+                        setPanel((p) => (p?.kind === "header" && p.key === col.key ? null : { kind: "header", anchor, key: col.key }));
+                      }}
+                      className={cx("flex h-9 w-full min-w-0 items-center gap-1.5 px-2 text-left transition-colors hover:bg-hover hover:text-fg", col.key === NAME && "pl-3")}>
+                      {col.key !== NAME && <Icon className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden />}
+                      <span className="min-w-0 truncate" title={col.label}>{col.label}</span>
+                      {sort && (sort.dir === "asc" ? <ArrowUp className="h-3 w-3 shrink-0 text-primary" aria-hidden /> : <ArrowDown className="h-3 w-3 shrink-0 text-primary" aria-hidden />)}
+                    </button>
+                    <span role="separator" aria-orientation="vertical" aria-label={`调整 ${col.label} 列宽`}
+                      onPointerDown={(e) => { e.preventDefault(); setResizing({ key: col.key, x: e.clientX, w: colWidth(col, view.widths) }); }}
+                      className={cx("absolute -right-1 top-0 z-10 h-full w-2 cursor-col-resize after:absolute after:inset-y-1.5 after:left-[3px] after:w-0.5 after:rounded after:bg-primary after:opacity-0 hover:after:opacity-70", resizing?.key === col.key && "after:opacity-100")} />
+                  </th>;
+                })}
+                {canEditFields && <th scope="col" className="!p-0">
+                  <button type="button" className="flex h-9 w-full items-center justify-center hover:bg-hover hover:text-fg" title="新建字段" aria-label="新建字段" onClick={() => setDialog({ mode: "create" })}>
+                    <Plus className="h-4 w-4" aria-hidden /></button>
+                </th>}
               </tr></thead>
               <tbody>
                 {list.before > 0 && <tr aria-hidden style={{ height: list.before }} />}
                 {visible.map((row, i) => {
                   const { c, status, owner } = row;
                   const link = href("contacts", c.contact_id, c.device);
-                  return <tr key={c.refKey} aria-rowindex={list.start + i + 2} onClick={() => { location.hash = link; }}
-                    className={cx(isSelected(c) && "db-tr-on", c.status === "resolved" && "db-tr-done")}>
-                    <td className="sticky left-0 z-10 !pl-5">
-                      <span className="flex items-center gap-2">
-                        <Avatar name={c.name} size={22} />
-                        <a href={link} aria-current={isSelected(c) ? "page" : undefined} onClick={(e) => e.stopPropagation()} className="min-w-0 truncate rounded font-medium">{c.name}</a>
-                        {multi && <DeviceBadge compact name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} />}
-                      </span>
+                  const checked = selected.has(c.refKey);
+                  return <tr key={c.refKey} aria-rowindex={list.start + i + 2} aria-selected={checked} onClick={() => { location.hash = link; }}
+                    className={cx(isSelected(c) && "db-tr-on", c.status === "resolved" && "db-tr-done", checked && "[&>td]:!bg-primary-soft/40")}>
+                    <td className="sticky left-0 z-[5] !px-0 text-center" onClick={(e) => e.stopPropagation()}>
+                      <input type="checkbox" className="align-middle" aria-label={`选择 ${c.name}`} checked={checked} onChange={() => toggleRow(c.refKey)} />
                     </td>
-                    <td><Pill tone={status.tone}>{status.label}</Pill></td>
-                    {columns.map((f) => {
-                      const compat = rowFieldCompatible(conns, c.device, f);
-                      const value = compat ? valueOf(row, f.name) : null;
-                      return <td key={f.name} title={!compat || f.type === "bool" ? undefined : formatValue(f, value)}>{compat ? <Cell spec={f} value={value} /> : null}</td>;
+                    {shownCols.map((col) => {
+                      if (col.key === NAME) return <td key={col.key} className="sticky z-[5] !pl-3" style={{ left: CHECK_W }}>
+                        <span className="flex items-center gap-2">
+                          <Avatar name={c.name} size={22} />
+                          <a href={link} aria-current={isSelected(c) ? "page" : undefined} onClick={(e) => e.stopPropagation()} className="min-w-0 truncate rounded font-medium">{c.name}</a>
+                          {multi && <DeviceBadge compact name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} />}
+                        </span>
+                      </td>;
+                      if (col.key === STATUS) return <td key={col.key}><Pill tone={status.tone}>{status.label}</Pill></td>;
+                      if (col.key === AGENT) return <td key={col.key}>{owner ? <span className="flex min-w-0 items-center gap-1.5">
+                        <Avatar name={owner.name} image={owner.avatar} size={18} device={c.device} /><span className="truncate">{owner.name}</span>
+                      </span> : <span className="text-faint">未分配</span>}</td>;
+                      if (col.key === CHANNEL) return <td key={col.key}><ChannelTag channel={c.channel} /></td>;
+                      if (col.key === UPDATED) return <td key={col.key} className="tabular-nums text-faint">{relTime(c.updated_at)}</td>;
+                      const spec = col.spec!;
+                      const value = cell(row, col.key)?.raw;
+                      const canEdit = editableCell(row, col);
+                      const isEditing = editing?.ref === c.refKey && editing.key === col.key;
+                      return <td key={col.key} className={cx(isEditing && "!overflow-visible", canEdit && "cursor-text")}
+                        title={value === undefined || spec.type === "bool" ? undefined : formatValue(spec, value)}
+                        onClick={(e) => { if (!canEdit) return; e.stopPropagation(); setEditing({ ref: c.refKey, key: col.key }); }}>
+                        {isEditing
+                          ? <EditCell spec={spec} value={value} onCancel={() => setEditing(null)} onSave={(v) => void save(row, col, v)} />
+                          : value === undefined ? null : <Cell spec={spec} value={value} />}
+                      </td>;
                     })}
-                    {agents.length > 0 && <td>{owner ? <span className="flex min-w-0 items-center gap-1.5">
-                      <Avatar name={owner.name} image={owner.avatar} size={18} device={c.device} /><span className="truncate">{owner.name}</span>
-                    </span> : <span className="text-faint">未分配</span>}</td>}
-                    {wide && <td><ChannelTag channel={c.channel} /></td>}
-                    <td className="tabular-nums text-faint">{relTime(c.updated_at)}</td>
+                    {canEditFields && <td />}
                   </tr>;
                 })}
                 {list.after > 0 && <tr aria-hidden style={{ height: list.after }} />}
@@ -388,7 +761,7 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
                       <span className="shrink-0 text-[12px] tabular-nums text-faint">{relTime(c.updated_at)}</span>
                     </span>
                     <span className="flex min-w-0 items-center gap-1.5 text-[13px] text-muted">
-                      {stage && c.stage && <><span className="min-w-0 truncate">{c.stage}</span><span aria-hidden className="text-faint">·</span></>}
+                      {c.stage && <><span className="min-w-0 truncate">{c.stage}</span><span aria-hidden className="text-faint">·</span></>}
                       <span className={cx("shrink-0", status.tone === "danger" ? "text-danger" : status.tone === "warn" && "text-warn")}>{status.label}</span>
                       {multi && <DeviceBadge name={c.deviceName} platform={c.devicePlatform} offline={!c.deviceOnline} className="ml-auto min-w-0" />}
                     </span>
@@ -398,24 +771,83 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
             </ul>
           )}
         </div>
+        {selectedRows.length > 0 && docked && <div role="toolbar" aria-label="已选客户的操作"
+          className="pointer-events-auto absolute bottom-5 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-xl border border-line bg-panel py-1.5 pl-3.5 pr-1.5 shadow-[0_8px_24px_rgb(0_0_0/0.12)]">
+          <span className="whitespace-nowrap text-[13px] font-medium">已选 {selectedRows.length} 位</span>
+          <span className="mx-1.5 h-4 w-px bg-line" aria-hidden />
+          <button type="button" className="btn-ghost h-8 px-2" disabled={!cols.some((c) => c.spec)} onClick={() => setBulk(true)}><SquarePen className="h-4 w-4" aria-hidden />批量修改</button>
+          <button type="button" className="btn-ghost h-8 px-2" onClick={exportCsv}><Download className="h-4 w-4" aria-hidden />导出 CSV</button>
+          <button type="button" className="icon-btn h-8 w-8" aria-label="取消选择" title="取消选择" onClick={() => setSelected(new Set())}><X className="h-4 w-4" /></button>
+        </div>}
       </div>
       {detail && <DeviceContext.Provider value={routeDevice}>
         {docked
           ? <aside aria-label="客户详情" className="flex min-h-0 w-[min(360px,50%)] shrink-0 flex-col border-l border-line bg-panel">{detail}</aside>
           : <Modal open fullScreen title="客户档案" onClose={() => go("contacts")}>{detail}</Modal>}
       </DeviceContext.Provider>}
-      <Modal open={filterOpen} onClose={() => setFilterOpen(false)} title="筛选" width={520} fullScreen={!docked}>
-        <div className={cx("flex flex-col gap-5", !docked && "min-h-0 flex-1 overflow-y-auto p-4")}>
-          <FilterPanel groups={groups} filters={filters} onToggle={(key, value) => setFilters((f) => toggleFilter(f, key, value))} />
-        </div>
-        <div className={cx("flex items-center justify-end gap-2 pt-4", !docked && "shrink-0 border-t border-line p-4 pb-[max(1rem,env(safe-area-inset-bottom))]")}>
-          <button type="button" className="btn-ghost mr-auto" disabled={!hasConditions} onClick={() => setFilters({})}>清除全部</button>
-          <button type="button" className="btn-primary" onClick={() => setFilterOpen(false)}>显示 {shown.length} 位</button>
-        </div>
-      </Modal>
+
+      {panel?.kind === "filter" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={460} label="筛选">
+        <FilterPanel cols={cols} view={view} optionsOf={optionsOf} update={update} />
+      </Floating>}
+      {panel?.kind === "sort" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={340} label="排序">
+        <SortPanel cols={cols} view={view} update={update} />
+      </Floating>}
+      {panel?.kind === "columns" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={280} label="字段">
+        <ColumnsPanel cols={[colByKey.get(NAME)!, ...orderColumns(cols.filter((c) => c.key !== NAME), view.order)]} view={{ ...view, hidden: [...hidden] }} update={update}
+          onCreate={canEditFields ? () => { setPanel(null); setDialog({ mode: "create" }); } : undefined} />
+      </Floating>}
+      {panel?.kind === "view" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={200} label="视图操作">
+        <MenuItem icon={Pencil} onClick={() => { setPanel(null); setNaming({ id: view.id, name: view.name }); }}>重命名</MenuItem>
+        <MenuItem icon={Copy} onClick={() => { setPanel(null); views.create(`${view.name} 副本`); }}>复制视图</MenuItem>
+        <MenuSep />
+        <MenuItem icon={Trash2} danger disabled={views.views.length < 2} onClick={() => { setPanel(null); views.remove(view.id); }}>删除视图</MenuItem>
+      </Floating>}
+      {panel?.kind === "header" && headerCol && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={200} label={`${headerCol.label} 列操作`}>
+        <MenuItem icon={ArrowUp} onClick={() => { setPanel(null); sortBy(headerCol.key, "asc"); }}>升序</MenuItem>
+        <MenuItem icon={ArrowDown} onClick={() => { setPanel(null); sortBy(headerCol.key, "desc"); }}>降序</MenuItem>
+        <MenuItem icon={ListFilter} onClick={() => filterBy(headerCol, panel.anchor)}>筛选</MenuItem>
+        {headerCol.key !== NAME && <MenuItem icon={EyeOff} onClick={() => { setPanel(null); update({ hidden: [...hidden, headerCol.key] }); }}>隐藏此列</MenuItem>}
+        {canEditFields && headerCol.key !== NAME && <>
+          <MenuSep />
+          {headerCol.spec && <MenuItem icon={Pencil} onClick={() => { setPanel(null); setDialog({ mode: "edit", name: headerCol.key }); }}>编辑字段</MenuItem>}
+          <MenuItem icon={ArrowLeftToLine} onClick={() => { setPanel(null); setDialog({ mode: "create", anchor: { key: headerCol.key, side: "left" } }); }}>在左侧新建字段</MenuItem>
+          <MenuItem icon={ArrowRightToLine} onClick={() => { setPanel(null); setDialog({ mode: "create", anchor: { key: headerCol.key, side: "right" } }); }}>在右侧新建字段</MenuItem>
+          {headerCol.spec && !isSystemField(headerCol.spec) && <><MenuSep />
+            <MenuItem icon={Trash2} danger onClick={() => { setPanel(null); setDialog({ mode: "delete", spec: headerCol.spec! }); }}>删除字段</MenuItem></>}
+        </>}
+      </Floating>}
+
+      {fieldConn && (dialog?.mode === "edit" || dialog?.mode === "create") && fieldConn.workspace.state.schema.data && (
+        <Modal open width={480} title={dialog.mode === "create" ? "新建字段" : `编辑字段「${colByKey.get(dialog.name)?.label ?? ""}」`} onClose={() => setDialog(null)}>
+          <FieldEditor conn={fieldConn} fields={fieldsForEditor(fieldConn)} revision={fieldConn.workspace.state.schema.data.revision}
+            name={dialog.mode === "edit" ? dialog.name : null} readOnly={!fieldConn.canOperate} onCreated={onCreated} onClose={() => setDialog(null)} />
+        </Modal>
+      )}
+      {fieldConn && dialog?.mode === "delete" && <DeleteDialog conn={fieldConn} spec={dialog.spec} onClose={() => {
+        update({ hidden: [...hidden].filter((k) => k !== dialog.spec.name), sorts: view.sorts.filter((s) => s.key !== dialog.spec.name), conds: view.conds.filter((c) => c.key !== dialog.spec.name) });
+        setDialog(null);
+      }} />}
+      {bulk && <BulkEdit cols={cols.filter((c) => c.spec && selectedRows.some((r) => editableCell(r, c)))} rows={selectedRows} connOf={connOf}
+        onDone={(failedRows) => setSelected(new Set(failedRows.map((r) => r.c.refKey)))} onClose={() => setBulk(false)} />}
       {canCreate && <NewContactModal open={creating} onClose={() => setCreating(false)} />}
     </div>
   );
+}
+
+/** 字段编辑器要的是服务端合并后的完整字段 */
+function fieldsForEditor(conn: DeviceConn): FieldSpec[] {
+  const payload = conn.workspace.state.schema.data;
+  const effective = new Map(payload?.effective_fields.map((f) => [f.name, f]));
+  return (payload?.fields ?? []).map((f): FieldSpec => ({ ...effective.get(f.name), ...f }));
+}
+
+function ViewNameInput({ initial, onDone }: { initial: string; onDone: (name: string) => void }) {
+  const [name, setName] = useState(initial);
+  const done = useRef(false);
+  const finish = (v: string) => { if (done.current) return; done.current = true; onDone(v.trim().slice(0, 20)); };
+  return <input autoFocus className="input h-7 w-28 shrink-0 px-2 text-[13px]" aria-label="视图名称" placeholder="视图名称" maxLength={20} value={name}
+    onChange={(e) => setName(e.target.value)} onBlur={() => finish(name)}
+    onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) finish(name); if (e.key === "Escape") finish(""); }} />;
 }
 
 function ContactDetail({ id, device, onLoad, onClose }: { id: string; device: DeviceKey; onLoad: (contact: Contact) => void; onClose?: () => void }) {

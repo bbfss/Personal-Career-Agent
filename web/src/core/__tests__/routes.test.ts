@@ -41,13 +41,12 @@ describe("canonical routes", () => {
       expect(parseHash(prefix + "tools/abc")).toMatchObject({ page: "plugins" });
     }
   });
-  it("treats workspace and fields as device pages", () => {
-    for (const page of ["workspace", "fields"] as const) {
-      expect(PAGES).toContain(page);
-      expect(GLOBAL_PAGES.has(page)).toBe(false);
-      expect(formatHref(page, undefined, "dev-b")).toBe(`#/d/dev-b/${page}`);
-      expect(parseHash(`#/d/dev-b/${page}`)).toEqual({ device: "dev-b", page, id: undefined });
-    }
+  it("sends the removed workspace and fields pages to settings and contacts", () => {
+    for (const page of ["workspace", "fields"]) expect(PAGES).not.toContain(page);
+    expect(canonicalHash("#/d/dev-b/fields")).toBe("#/d/dev-b/contacts");
+    expect(canonicalHash("#/fields")).toBe("#/contacts");
+    expect(canonicalHash("#/d/dev-b/workspace")).toBe("#/settings");
+    expect(parseHash("#/d/dev-b/fields")).toEqual({ device: "dev-b", page: "contacts", id: undefined });
     expect(PAGES).not.toContain("boss");
   });
   it("round trips wiki paths and the new-document page", () => {
