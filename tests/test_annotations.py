@@ -831,7 +831,8 @@ def test_realtime_draft_mode_unified_pipeline_staging_and_send(client, monkeypat
         assert cid in triggered
         # 1) 全量工具 Schema（含读写工具）已传给模型，且无 DRAFT_TURN_INSTRUCTION 污染
         tool_names = {t["function"]["name"] for t in seen_calls[0]["tools"]}
-        assert {"get_rider_profile", "update_rider_profile", "send_message", "read_skill"} <= tool_names
+        assert {"get_rider_profile", "update_rider_profile", "send_message"} <= tool_names
+        assert "read_skill" not in tool_names
         assert "<turn-instruction>" not in seen_calls[0]["messages"][-1]["content"]
 
         # 2) 未提前发给骑手，写工具未修改档案，草稿已落库并推送 SSE

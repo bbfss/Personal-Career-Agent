@@ -446,6 +446,10 @@ def test_bundled_v0_examples_and_persona_playbook_alignment():
 
     assert "纯打招呼" in PLAYBOOK_HEADER
     assert "禁止机械复读" in TALK_EXTERNAL_PROMPT
+    external = render_agent_instruction("external", "客服")
+    assert TALK_EXTERNAL_PROMPT in external and "1～3 句" in external
+    assert "答清就停" in external and "简短如实回答" in external
+    assert TALK_EXTERNAL_PROMPT not in render_agent_instruction("internal", "助理")
 
     xiaoqi_dir = ROOT / "examples" / "workspace" / "agents" / "xiaoqi" / "versions" / "v0"
     laozhan_dir = ROOT / "examples" / "workspace" / "agents" / "laozhan" / "versions" / "v0"

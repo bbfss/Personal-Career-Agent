@@ -9,5 +9,5 @@ model:
   provider: env
   temperature: 0.2
 tools: [search_wiki, search_chat_history, handoff_human, request_assistance]
-skills: [complaint-handoff]
+skills: []
 channels: [qq]

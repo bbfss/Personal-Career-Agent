@@ -251,32 +251,7 @@ const tools: ToolDef[] = [
   { type: "function", writes: false, function: { name: "mcp_mcp-roster__query_shifts", description: "查询合作站点未来 7 天排班空缺。", parameters: params({ station: { type: "string", description: "站点名称" } }, ["station"]) } },
 ];
 
-const skills: Skill[] = [
-  {
-    id: "interview-booking",
-    name: "预约站点面试",
-    description: "骑手确认岗位意向、询问怎么去站点或希望预约到站面试时使用",
-    enabled: true,
-    tools: ["check_job_available", "send_map_location", "schedule_interview", "update_rider_profile"],
-    body: "# 预约站点面试流程\n\n1. **核对基本条件**：确认骑手所在城市、常驻区县与意向班次，若有新增信息先调用 `update_rider_profile` 写入档案。\n2. **核实岗位名额**：调用 `check_job_available` 确认目标站点仍在招且有剩余名额。\n3. **发送站点定位**：确定具体岗位后，调用 `send_map_location` 发送站点地图卡片。\n4. **确认到站时间并登记**：商定具体日期与时段后，调用 `schedule_interview` 登记并将阶段更新为 `待面试`。\n5. **行前提醒**：提醒携带身份证原件，说明全程不收押金或报名费。\n",
-  },
-  {
-    id: "vehicle-deposit",
-    name: "电动车与押金解答",
-    description: "骑手询问自备车要求、站点租车费用、押金退还规则或遇到收费质疑时使用",
-    enabled: true,
-    tools: ["search_wiki", "update_rider_profile", "handoff_human"],
-    body: "# 电动车与押金解答流程\n\n1. **先给明确定心丸**：直接说明正式入职不收报名费、保证金或培训费，装备由站点免费配发。\n2. **查询政策细则**：调用 `search_wiki`（关键词 `押金` 或 `电动车`）核对最新 FAQ。\n3. **区分自备车与租车**：自备车无车辆押金（记 `has_ebike=true`）；站点租车按政策说明月租与可退车辆押金（记 `has_ebike=false`）。\n4. **收费异常升级**：遇到疑似私下收费或要求转账，提醒切勿转账并调用 `handoff_human`（`urgency=\"high\"`）。\n",
-  },
-  {
-    id: "complaint-handoff",
-    name: "薪资争议与投诉转接",
-    description: "骑手反映工资少发漏算、扣款异议、预支工资、工伤事故或情绪激动投诉时使用",
-    enabled: true,
-    tools: ["search_chat_history", "search_wiki", "handoff_human"],
-    body: "# 薪资争议与投诉转接流程\n\n1. **调取上下文**：先调用 `search_chat_history` 查看该骑手近期反映过的情况。\n2. **核实标准政策**：涉及结算发薪日或保险规则时调用 `search_wiki` 核对。\n3. **严守承诺红线**：不对扣款、补发金额或预支工资作口头承诺，简短口语表达理解。\n4. **高优转接人工**：调用 `handoff_human`（`urgency=\"high\"`）写清争议类型与诉求，告知已转交专员跟进。\n",
-  },
-];
+const skills: Skill[] = [];
 
 const plugin = (fields: Partial<Plugin> & Pick<Plugin, "id" | "name" | "category" | "description">): Plugin => ({
   icon: "", version: "1.0", kind: "builtin", auth: "none", status: "enabled", config_schema: [], config: {}, tools: [], ...fields,
@@ -411,8 +386,8 @@ const embeddings: EmbeddingService[] = [
   { ...embeddingBase, id: "openai", label: "OpenAI text-embedding-3-small", kind: "remote", backend: "openai", base_url: "https://api.openai.com/v1", model: "text-embedding-3-small", dimensions: null, usable: true, available: true, enabled: false },
 ];
 const agents: Agent[] = [
-  { id: "recruiter", name: "招聘接待", persona_id: "recruiter", persona_version: "v0", persona_name: "招聘接待", avatar: "招", enabled: true, default: true, description: "解答入职问题，推荐附近在招岗位。", channels: ["web"], model: { provider: "local", model: "Qwen3-8B", lora: "rider-v1", temperature: 0.4, embedding: null }, tools: tools.map((t) => t.function.name), skills: ["interview-booking", "vehicle-deposit"], conversations: 0, persona: "你是骑手招聘顾问。先询问常驻区县，再推荐合适的岗位。", playbook: "## 转人工\n\n- 合同、预支工资等问题交给站点负责人。\n- 确认骑手同意后，再提供面试安排。" },
-  { id: "followup", name: "面试跟进", persona_id: "followup", persona_version: "v0", persona_name: "面试跟进", avatar: "面", enabled: true, default: false, description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["get_rider_profile", "update_rider_profile", "send_message"], skills: ["interview-booking"], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
+  { id: "recruiter", name: "招聘接待", persona_id: "recruiter", persona_version: "v0", persona_name: "招聘接待", avatar: "招", enabled: true, default: true, description: "解答入职问题，推荐附近在招岗位。", channels: ["web"], model: { provider: "local", model: "Qwen3-8B", lora: "rider-v1", temperature: 0.4, embedding: null }, tools: tools.map((t) => t.function.name), skills: [], conversations: 0, persona: "你是骑手招聘顾问。先询问常驻区县，再推荐合适的岗位。", playbook: "## 转人工\n\n- 合同、预支工资等问题交给站点负责人。\n- 确认骑手同意后，再提供面试安排。" },
+  { id: "followup", name: "面试跟进", persona_id: "followup", persona_version: "v0", persona_name: "面试跟进", avatar: "面", enabled: true, default: false, description: "协助确认面试时间和地点。", channels: [], model: { provider: "cloud", model: "qwen-plus", lora: null, temperature: 0.4 }, tools: ["get_rider_profile", "update_rider_profile", "send_message"], skills: [], conversations: 0, persona: "协助已经预约面试的骑手。", playbook: "" },
   { id: "trial", name: "岗前答疑", persona_id: "trial", persona_version: "v0", persona_name: "岗前答疑", avatar: "岗", enabled: false, default: false, description: "回答健康证和装备相关问题。", channels: [], model: { provider: "local", model: "Qwen3-8B", lora: null, temperature: 0.4 }, tools: ["search_wiki"], skills: null, conversations: 0, persona: "", playbook: "" },
 ];
 type MockPersona = { name: string; description: string; versions: Record<string, { persona: string; playbook: string; model?: Agent["model"] }> };
@@ -581,8 +556,8 @@ function seed提议() {
   const styleLine = "- 每次回复不超过 3 句，先答骑手的问题，再追问一项信息。";
   v0.persona = `${v0.persona}\n\n${styleLine}`;
   const run: ProposalRun = {
-    id: proposalRunId++, persona_id: pid, base_version: "v0", status: "done", trigger: "manual", annotation_ids: [101, 102, 103, 104, 105, 106],
-    counts: { total: 6, attributed: 4, unattributable: 1, covered: 1, clues: 0, expired: 0, proposals: 6, feedback_proposals: 4, example_proposals: 2, boss_alerts: 2 },
+    id: proposalRunId++, persona_id: pid, base_version: "v0", status: "done", trigger: "manual", annotation_ids: [101, 102, 103, 105, 106],
+    counts: { total: 5, attributed: 3, unattributable: 1, covered: 1, clues: 0, expired: 0, proposals: 5, feedback_proposals: 3, example_proposals: 2, boss_alerts: 2 },
     provider: "cloud", model: "qwen-plus", error: null, started_at: T - 3600 * 5, finished_at: T - 3600 * 5 + 42,
   };
   proposalRuns.push(run);
@@ -595,12 +570,6 @@ function seed提议() {
     category: "feedback", target: "playbook_rule", target_ref: "v0/playbook.md", title: "推荐岗位前先查名额",
     rationale: "AI 直接推荐了已满员的滨江站点，改写先调用 check_job_available 再推荐。",
     after_text: "- 遇到「骑手询问某站点是否在招」：先调用 check_job_available 核实剩余名额，再推荐。", source_annotation_ids: [103], created_at: run.finished_at!,
-  });
-  const skill = addProposal(run.id, pid, {
-    category: "feedback", target: "skill_sop", target_ref: "skills/interview-booking/SKILL.md", title: "预约面试时提醒带身份证原件",
-    rationale: "改写在确认到站时间后补了一句携带证件提醒。",
-    before_text: "5. **行前提醒**：提醒携带身份证原件，说明全程不收押金或报名费。",
-    after_text: "5. **行前提醒**：提醒携带身份证原件与健康证，说明全程不收押金或报名费。", source_annotation_ids: [104], created_at: run.finished_at!,
   });
   const dataIssue = addProposal(run.id, pid, {
     category: "feedback", target: "wiki_fact", target_ref: "tool:check_job_available", title: "滨江长河站名额与工具返回不一致",
@@ -634,8 +603,6 @@ function seed提议() {
       attribution: attr({ target: "persona_style", confidence: 0.74, observed_error: "没有回应骑手已有车的前提。", evidence: [{ from: "chosen", quote: "自己的车可以直接用" }] }), proposal_ids: [style.id, ex1.id] },
     { annotation_id: 103, contact_id: "h-9c13", contact_hash: "h-9c13", source: "message", rejected: "滨江长河站正在招人，您可以直接过去面试。", chosen: "我先帮您查一下滨江的名额。", comment: "没查名额就推荐", edit_ratio: 0.8, proposal_status: "proposed",
       attribution: attr({ target: "playbook_rule", confidence: 0.91, observed_error: "推荐站点前未核实剩余名额。", evidence: [{ from: "comment", quote: "没查名额就推荐" }], explicit: true, payload: { situation: "骑手询问某站点是否在招", action: "先查名额再推荐" } }), proposal_ids: [rule.id] },
-    { annotation_id: 104, contact_id: "h-2e77", contact_hash: "h-2e77", source: "selection", rejected: "好的，周六下午 2 点见。", chosen: "好的，周六下午 2 点见，记得带身份证和健康证。", comment: "", edit_ratio: 0.35, proposal_status: "proposed",
-      attribution: attr({ target: "skill_sop", confidence: 0.68, observed_error: "确认面试后缺少证件提醒。", evidence: [{ from: "chosen", quote: "记得带身份证和健康证" }], payload: { skill_id: "interview-booking" } }), proposal_ids: [skill.id] },
     { annotation_id: 105, contact_id: "h-5d08", contact_hash: "h-5d08", source: "message", rejected: "滨江站点还剩 2 个名额，可以报名。", chosen: null, comment: "这个站已经暂停招聘了，工具数据不对", edit_ratio: 0, proposal_status: "proposed",
       attribution: attr({ target: "wiki_fact", confidence: 0.83, observed_error: "工具返回的名额与站点实际不符。", evidence: [{ from: "comment", quote: "工具数据不对" }], data_source_issue: true, gate_note: "G8：疑似数据源异常，转人工排查", payload: { tool_name: "check_job_available" } }), proposal_ids: [dataIssue.id] },
     { annotation_id: 106, contact_id: "h-6f21", contact_hash: "h-6f21", source: "selection", rejected: "租车押金 300 元，退车全额退还。", chosen: "租车押金 500 元，退车全额退还。", comment: "押金涨了", edit_ratio: 0.12, proposal_status: "proposed",
@@ -679,14 +646,6 @@ function seedCompanyProposals() {
     after_text: "出险后 24 小时内联系站长报案，保留医院票据与事故照片，理赔款 15 个工作日内到账。",
     payload: { action: "create_doc", wiki_path: "general/insurance-claim.md" }, flags: ["historical"], source_persona_ids: ["recruiter"],
     evidence: [ev("c001", "recruiter", "出了事先给站长打电话报案，票据都留着", 86400 * 70), ev("c007", "recruiter", "理赔大概半个多月到账", 86400 * 75)],
-  });
-  company({
-    target: "skill_sop", target_ref: "skills/interview-booking/SKILL.md", title: "预约面试后发送到站路线",
-    rationale: "人工在登记面试后都会补发站点定位和到站路线。",
-    before_text: "3. **发送站点定位**：确定具体岗位后，调用 `send_map_location` 发送站点地图卡片。",
-    after_text: "3. **发送站点定位**：登记面试后调用 `send_map_location` 发送站点地图卡片，并说明最近的公交或地铁站。",
-    payload: { action: "update", skill_id: "interview-booking", tools: ["schedule_interview", "send_map_location"] }, source_persona_ids: ["recruiter"],
-    evidence: [ev("c002", "recruiter", "定位发你了，坐 4 号线到近江站出来走 5 分钟", 86400 * 2)],
   });
   company({
     target: "skill_sop", target_ref: "skills/night-shift-faq/SKILL.md", title: "新建技能：晚班兼职答疑",
