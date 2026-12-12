@@ -1,4 +1,4 @@
-"""handoff_human：转人工客服。"""
+"""请求同事协助与正式移交会话。"""
 
 from __future__ import annotations
 
@@ -7,31 +7,50 @@ from core.tools import ToolContext, ToolError, tool
 from .._common import resolve_cid
 
 
+_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "reason": {"type": "string", "description": "给同事看的请求原因和已了解的情况，一两句话"},
+        "urgency": {"type": "string", "enum": ["low", "normal", "high"], "default": "normal",
+                    "description": "high：投诉、事故、紧急情况；low：不急的咨询"},
+        "contact_id": {"type": "string", "description": "客户编号，省略则为当前对话客户"},
+    },
+    "required": ["reason"],
+}
+
+
+@tool(
+    name="request_assistance",
+    description=(
+        "请同事核实具体事项，创建待办，AI 继续接待。仅需同事协助时用它，不要同时移交会话。"
+        "先等成功回执再告知客户已请同事核实；不代表同事已经接手、确认或联系了第三方。"
+        "同一事项已提交时不重复请求。"
+    ),
+    parameters=_PARAMETERS,
+    writes=True,
+)
+def request_assistance(ctx: ToolContext, reason: str, urgency: str = "normal", contact_id: str | None = None) -> dict:
+    return _submit(ctx, reason, urgency, contact_id, assistance=True)
+
+
 @tool(
     name="handoff_human",
     description=(
-        "把当前骑手转给人工招聘专员，会话状态变为人工接待，AI 之后不再自动回复。"
-        "以下情况使用：骑手明确要找真人；投诉、纠纷、工伤或事故；要求破例处理（特殊薪资、借支、押金减免等）；"
-        "需要人工协调且你无法处理的面试或入职安排；对话情绪激动。已确认并成功写入档案的面试不用因此转人工。"
-        "常规岗位、薪资和流程咨询不用转人工。转人工时与 send_message(..., continuing=false) 同轮调用，或先调用 handoff_human 再调用 send_message(..., continuing=false) 告知骑手稍后会有专员联系；不要先单独发送 continuing=false 的 send_message（发完本轮会立刻结束，导致漏转）。"
-        "投诉有人要求转账时，提醒先不要付款，交由人工核实。"
+        "将当前会话交给人工接待，生效后 AI 不再自动回复。仅在需要真人接管对话时使用，核实信息不移交。"
+        "需转交时，先调用本工具或与 send_message(..., continuing=false) 同轮调用，单独发最终消息会结束本轮。"
+        "转交记录不保证后续联系或时间。"
     ),
-    parameters={
-        "type": "object",
-        "properties": {
-            "reason": {"type": "string", "description": "给人工看的转接原因和已了解的情况，一两句话"},
-            "urgency": {"type": "string", "enum": ["low", "normal", "high"], "default": "normal",
-                        "description": "high：投诉、事故、马上要到岗；low：不急的咨询"},
-            "contact_id": {"type": "string", "description": "骑手编号，省略则为当前对话骑手"},
-        },
-        "required": ["reason"],
-    },
+    parameters=_PARAMETERS,
     writes=True,
 )
 def handoff_human(ctx: ToolContext, reason: str, urgency: str = "normal", contact_id: str | None = None) -> dict:
+    return _submit(ctx, reason, urgency, contact_id, assistance=False)
+
+
+def _submit(ctx: ToolContext, reason: str, urgency: str, contact_id: str | None, *, assistance: bool) -> dict:
     reason = (reason or "").strip()
     if not reason:
-        raise ToolError("请写明转人工原因")
+        raise ToolError("请写明协助原因" if assistance else "请写明转人工原因")
     if urgency not in ("low", "normal", "high"):
         raise ToolError("urgency 只能是 low / normal / high")
     cid = resolve_cid(ctx, contact_id)
@@ -42,8 +61,11 @@ def handoff_human(ctx: ToolContext, reason: str, urgency: str = "normal", contac
         turn_version=ctx.turn_version,
         control_version=ctx.control_version,
         event_actor=ctx.actor,
+        assistance=assistance,
     )
     if not handoff:
         raise ToolError("会话负责人已变更")
+    if assistance:
+        return {"assistance_id": handoff["id"], "contact_id": cid, "status": handoff["status"]}
     return {"handoff_id": handoff["id"], "contact_id": cid, "urgency": urgency,
             "status": (ctx.store.conversation(cid) or {}).get("status")}

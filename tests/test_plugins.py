@@ -67,7 +67,8 @@ def test_example_plugins_and_visibility(client, workspace):
     assert {p: catalog[p]["status"] for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")} == {
         p: "needs_auth" for p in ("google-calendar", "gmail", "outlook", "feishu", "dingtalk", "wechat-channel", "wecom")
     }
-    assert len(tool_names(client)) == 11
+    assert len(tool_names(client)) == 12
+    assert {t["name"] for t in catalog["handoff"]["tools"]} == {"request_assistance", "handoff_human"}
     assert catalog["knowledge"]["tools"][0].keys() == {"name", "description", "writes", "parameters", "available"}
     for pid, count in (("google-calendar", 3), ("outlook", 4), ("gmail", 2)):
         declared = catalog[pid]["tools"]
@@ -92,7 +93,10 @@ def test_example_plugins_and_visibility(client, workspace):
         "client_id", "client_secret", "robot_code", "connection_mode",
     }
     assert set(f["name"] for f in catalog["wechat-channel"]["config_schema"]) == {
-        "base_url", "api_token", "novnc_url", "allow_groups", "history_overlap_sec", "poll_interval_sec",
+        "connection_mode", "bridge_token", "bound_bridge_id", "bound_bridge_host", "bridge_public_url",
+        "min_reply_delay_sec", "max_reply_delay_sec", "min_same_chat_gap_sec", "max_msgs_per_minute",
+        "max_msgs_per_hour", "quiet_hours", "default_reply_mode", "base_url", "api_token", "novnc_url",
+        "allow_groups", "history_overlap_sec", "poll_interval_sec",
     }
     assert set(f["name"] for f in catalog["wecom"]["config_schema"]) == {"corp_id", "secret", "agent_id"}
     web = client.post("/api/plugins/web-channel/disable")
@@ -102,15 +106,15 @@ def test_example_plugins_and_visibility(client, workspace):
 
     before = {"tools": ["search_wiki", "search_chat_history"]}
     ctx = ToolContext(client.state.ws, client.state.store, plugins=client.state.plugins)
-    assert {t["function"]["name"] for t in tools_for(ctx, before)} == set(before["tools"]) | {"read_skill"}
+    assert {t["function"]["name"] for t in tools_for(ctx, before)} == set(before["tools"])
     events = []
     client.state.store.subscribe(events.append)
     assert client.post("/api/plugins/knowledge/disable").json() == {"ok": True}
     assert plugins(client)["knowledge"]["tools"] == []
     assert "search_wiki" not in tool_names(client)
     assert not run_tool(client, "search_wiki", query="骑手")["ok"]
-    assert {t["function"]["name"] for t in tools_for(ctx, before)} == {"search_chat_history", "read_skill"}
-    assert {t["function"]["name"] for t in tools_for(ctx, {})} == tool_names(client) | {"read_skill"}
+    assert {t["function"]["name"] for t in tools_for(ctx, before)} == {"search_chat_history"}
+    assert {t["function"]["name"] for t in tools_for(ctx, {})} == tool_names(client)
 
     with TestClient(create_app(), client=("127.0.0.1", 50000)) as restarted:
         assert "search_wiki" not in tool_names(restarted)

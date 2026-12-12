@@ -135,7 +135,7 @@ def tool(name: str, description: str, parameters: dict[str, Any], writes: bool =
     {
         "type": "object",
         "properties": {
-            "skill_id": {"type": "string", "description": "技能目录中的技能 ID，如 interview-booking"},
+            "skill_id": {"type": "string", "description": "当前技能目录中的技能 ID"},
         },
         "required": ["skill_id"],
     },
@@ -166,9 +166,7 @@ def general_tool(t: Tool) -> Tool:
     descriptions = {
         "search_wiki": "按关键词检索公司知识库，返回相关文档小节，必要时用 read_wiki 核实上下文。",
         "search_chat_history": "按关键词查找客户聊天记录，AI 只可查询当前会话。",
-        "send_message": "所有给客户看的话必须通过 send_message 的 messages 数组按顺序发送；直接输出的纯文本客户看不到。只发纯文本，禁止 Markdown。首条 pause 为 none，后续可选 none、brief 或 natural。continuing=false（默认）发完即结束本轮，若还需调用 handoff_human 等工具，必须先调用或与本工具同轮调用，不要先单独发 continuing=false；常规查知识库查完直接发最终回复，不要先发“我帮你看看/查一下”等过场消息（仅耗时较长时才偶用 continuing=true）。",
         "send_file": "列出可发送的文件，或向当前客户发送指定文件。",
-        "handoff_human": "仅在客户明确要求人工、投诉或纠纷、越权或破例、确需人工协调时使用。常规咨询缺细节先问清。转人工时必须与 send_message(..., continuing=false) 同轮调用，或先调用 handoff_human 再调用 send_message(..., continuing=false) 简短告知客户（如“我让同事跟进下”）；不要先单独发送 continuing=false 的 send_message（发完本轮会立刻结束，导致漏掉转人工）。",
         "amap_query": "查询地址、周边设施、距离与出行路线。",
     }
     if t.name not in descriptions:

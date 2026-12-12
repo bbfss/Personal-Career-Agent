@@ -40,7 +40,8 @@ export function startAttention(open: (target: Ref) => void): () => void {
         } else if (e.type === "handoff" && !e.resolved) {
           id = handoffContact(e);
           body = e.handoff?.reason || "AI 请求人工接手";
-          suffix = e.handoff?.urgency === "high" ? " · 待人工（紧急）" : " · 待人工";
+          suffix = e.handoff?.kind === "assistance" ? " · 待协助" : " · 待人工";
+          if (e.handoff?.urgency === "high") suffix += "（紧急）";
         } else return;
         if (!id || isMuted(id, c.key)) return;
         const name = c.convs.convs?.find(row => row.contact_id === id)?.name || id;

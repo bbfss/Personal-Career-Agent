@@ -35,17 +35,14 @@ def _ctx(client, cid="demo-r001"):
     return ToolContext(S.ws, S.store, build_channels(S.store, S.ws, S.config), cid, "agent", S.config, S.plugins)
 
 
-def test_builtin_example_skills_and_crud(client):
-    items = client.get("/api/skills").json()
-    by_id = {s["id"]: s for s in items}
-    assert set(by_id) == {"interview-booking", "vehicle-deposit", "complaint-handoff"}
-    assert all(set(s) == {"id", "name", "description", "enabled", "tools"} for s in items)
-    assert by_id["interview-booking"]["enabled"] is True
-    assert "schedule_interview" in by_id["interview-booking"]["tools"]
-
-    detail = client.get("/api/skills/interview-booking").json()
-    assert set(detail) == {"id", "name", "description", "enabled", "tools", "body"}
-    assert "schedule_interview" in detail["body"]
+def test_empty_workspace_skills_and_crud(client):
+    assert client.get("/api/skills").json() == []
+    ctx = _ctx(client)
+    for agent_id in ("xiaoqi", "laozhan"):
+        staff = client.state.staff.resolve(agent_id)
+        assert staff["skills"] == []
+        assert "<skills>" not in agent_loop.system_prompt(ctx, ctx.contact_id, staff)
+        assert "read_skill" not in {t["function"]["name"] for t in agent_loop.tools_for(ctx, staff)}
 
     events = []
     unsub = client.state.store.subscribe(events.append)
@@ -60,6 +57,9 @@ def test_builtin_example_skills_and_crud(client):
     assert created.status_code == 200
     data = created.json()
     assert data["id"] == "night-subsidy" and data["name"] == "夜班补贴说明"
+    items = client.get("/api/skills").json()
+    assert len(items) == 1 and set(items[0]) == {"id", "name", "description", "enabled", "tools"}
+    assert client.get("/api/skills/night-subsidy").json() == data
     skill_md = client.state.ws.skills_dir / "night-subsidy" / "SKILL.md"
     assert skill_md.is_file()
     parsed = parse_doc(skill_md)
@@ -118,6 +118,7 @@ def test_skills_reject_invalid_ids_and_path_traversal(client, tmp_path, bad_id):
     outside_md = outside_dir / "SKILL.md"
     outside_md.write_text("---\nname: 外部机密\n---\n机密内容", encoding="utf-8")
 
+    client.state.ws.skills_dir.mkdir(exist_ok=True)
     link_dir = client.state.ws.skills_dir / "linked-dir"
     if not link_dir.exists():
         link_dir.symlink_to(outside_dir, target_is_directory=True)
@@ -140,9 +141,12 @@ def test_skills_reject_invalid_ids_and_path_traversal(client, tmp_path, bad_id):
 
 
 def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monkeypatch):
-    # xiaoqi 默认绑定 interview-booking 与 vehicle-deposit，不包含 complaint-handoff
-    xiaoqi = client.get("/api/agents/xiaoqi").json()
-    assert xiaoqi["skills"] == ["interview-booking", "vehicle-deposit"]
+    for sid, name in (("test-visit", "到访"), ("test-fee", "费用"), ("test-other", "其他")):
+        client.state.ws.create_skill(sid, {
+            "name": name, "tools": ["schedule_interview"], "body": "# 测试到访流程",
+        })
+    assigned = client.patch("/api/agents/xiaoqi", json={"skills": ["test-visit", "test-fee"]})
+    assert assigned.status_code == 200
     assert client.patch("/api/agents/xiaoqi", json={"skills": ["no-such-skill"]}).status_code == 422
 
     seen_turns = []
@@ -151,7 +155,7 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
             "role": "assistant",
             "content": "",
             "tool_calls": [
-                {"id": "call-skill", "function": {"name": "read_skill", "arguments": '{"skill_id": "interview-booking"}'}},
+                {"id": "call-skill", "function": {"name": "read_skill", "arguments": '{"skill_id": "test-visit"}'}},
             ],
         },
         {
@@ -159,7 +163,7 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
             "content": "",
             "tool_calls": [
                 # 越权读取未分配给 xiaoqi 的技能应被拦截
-                {"id": "call-denied", "function": {"name": "read_skill", "arguments": '{"skill_id": "complaint-handoff"}'}},
+                {"id": "call-denied", "function": {"name": "read_skill", "arguments": '{"skill_id": "test-other"}'}},
             ],
         },
         {
@@ -199,16 +203,16 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
     # 1) 系统提示注入可用技能摘要（不含完整 SOP 正文），且不含未分配技能
     sys_prompt = seen_turns[0]["messages"][0]["content"]
     assert "可用业务技能目录" in sys_prompt
-    assert "interview-booking（预约站点面试）" in sys_prompt
-    assert "vehicle-deposit（电动车与押金解答）" in sys_prompt
-    assert "complaint-handoff" not in sys_prompt
-    assert "# 预约站点面试流程" not in sys_prompt  # 按需加载：正文不在常驻提示词中
+    assert "test-visit（到访）" in sys_prompt
+    assert "test-fee（费用）" in sys_prompt
+    assert "test-other" not in sys_prompt
+    assert "# 测试到访流程" not in sys_prompt  # 按需加载：正文不在常驻提示词中
     assert "read_skill" in {t["function"]["name"] for t in seen_turns[0]["tools"]}
 
     # 2) 第一轮调用 read_skill 后，模型拿到完整 SOP 正文
     tool_msg_ok = json.loads(seen_turns[1]["messages"][-1]["content"])
     assert tool_msg_ok["ok"] is True
-    assert "# 预约站点面试流程" in tool_msg_ok["result"]["body"]
+    assert "# 测试到访流程" in tool_msg_ok["result"]["body"]
     assert "schedule_interview" in tool_msg_ok["result"]["tools"]
 
     # 3) 越权读取未授权给该员工的技能被拒绝
@@ -216,10 +220,10 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
     assert tool_msg_denied["ok"] is False and "未启用技能" in tool_msg_denied["error"]
 
     # 4) 停用技能或将员工 skills 设为空列表后，不再注入目录或暴露 read_skill
-    client.put("/api/skills/interview-booking", json={"enabled": False})
+    client.put("/api/skills/test-visit", json={"enabled": False})
     prompt_after_disable = agent_loop.system_prompt(_ctx(client, "demo-r001"), "demo-r001")
-    assert "interview-booking" not in prompt_after_disable
-    assert "vehicle-deposit" in prompt_after_disable
+    assert "test-visit" not in prompt_after_disable
+    assert "test-fee" in prompt_after_disable
 
     client.patch("/api/agents/xiaoqi", json={"skills": []})
     staff_empty = client.state.staff.resolve("xiaoqi")

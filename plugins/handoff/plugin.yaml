@@ -2,7 +2,7 @@ id: handoff
 name: 转人工
 icon: 🤝
 category: workflow
-description: 将骑手会话和交接原因提交给人工客服。
+description: 请求同事协助核实，或将会话交给人工接待。
 version: '1.0'
 kind: builtin
 auth: none

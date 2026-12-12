@@ -74,14 +74,13 @@ def test_render_agent_instruction_is_pure_static_and_scope_isolated():
         assert dynamic_param not in sig.parameters
     assert {"has_fact_verification_policy", "has_wiki_search_tool", "contact_profile", "boss_memory"} <= set(sig.parameters)
 
-    # external：绝不泄漏 boss_memory；结构化标签清晰且 contact_profile 置底于 persona/playbook/skills 之后
+    # external：绝不泄漏 boss_memory；结构化标签清晰且 contact_profile 置底于 playbook/skills 之后
     ext_prompt = render_agent_instruction(
         "external",
         "小骑",
         boss_name="张总",
         boss_memory="内部机密底线：押金绝不松口",
         contact_profile="当前骑手档案（编号 r001）：\n- 城市（city）：杭州",
-        configured_instructions="人设正文",
         playbook="接待规则",
         skills_catalog="技能目录",
     )
@@ -90,20 +89,19 @@ def test_render_agent_instruction_is_pure_static_and_scope_isolated():
     assert "<boss-memory>" not in ext_prompt
     assert "张总" not in ext_prompt
     assert "<fact-verification-policy>" in ext_prompt and "<wiki-search-policy>" in ext_prompt
-    assert "<persona>" in ext_prompt and "人设正文" in ext_prompt
+    assert "<persona>" not in ext_prompt
     assert "<playbook>" in ext_prompt and "接待规则" in ext_prompt
     assert "<skills>" in ext_prompt and "技能目录" in ext_prompt
     assert "<contact-profile>" in ext_prompt and "杭州" in ext_prompt
     assert UNTRUSTED_DATA_NOTICE in ext_prompt
-    # 跨骑手 KV Cache 顺序：persona -> playbook -> skills -> contact-profile（置底）
-    assert ext_prompt.index("<persona>") < ext_prompt.index("<playbook>") < ext_prompt.index("<skills>") < ext_prompt.index("<contact-profile>")
+    # 跨骑手 KV Cache 顺序：playbook -> skills -> contact-profile（置底）
+    assert ext_prompt.index("<playbook>") < ext_prompt.index("<skills>") < ext_prompt.index("<contact-profile>")
 
     ext_minimal = render_agent_instruction(
         "external",
         "小骑",
-        configured_instructions="人设正文",
     )
-    assert "<persona>" in ext_minimal
+    assert "<persona>" not in ext_minimal
     assert "<playbook>" not in ext_minimal and "<skills>" not in ext_minimal
     assert "<contact-profile>" not in ext_minimal
 
@@ -448,6 +446,10 @@ def test_bundled_v0_examples_and_persona_playbook_alignment():
 
     assert "纯打招呼" in PLAYBOOK_HEADER
     assert "禁止机械复读" in TALK_EXTERNAL_PROMPT
+    external = render_agent_instruction("external", "客服")
+    assert TALK_EXTERNAL_PROMPT in external and "1～3 句" in external
+    assert "答清就停" in external and "简短如实回答" in external
+    assert TALK_EXTERNAL_PROMPT not in render_agent_instruction("internal", "助理")
 
     xiaoqi_dir = ROOT / "examples" / "workspace" / "agents" / "xiaoqi" / "versions" / "v0"
     laozhan_dir = ROOT / "examples" / "workspace" / "agents" / "laozhan" / "versions" / "v0"
@@ -1341,3 +1343,40 @@ def test_golden_retrieval_filters_chitchat_and_distant_tail(tmp_path):
     assert json.loads(retrieve())["action"] == "介绍配车安排"
     _write_jsonl(examples, rows[:1])
     assert retrieve() == ""
+
+
+def test_one_playbook_and_shared_base_across_industries():
+    def render(preset, name, rules):
+        return render_agent_instruction(
+            "external", "客服", workspace={"preset": preset, "name": name},
+            playbook=rules, skills_catalog="操作流程", contact_profile="客户资料",
+        )
+
+    recruit = render("rider", "骑手招聘", "面试先问方便的时段。一次问一句。")
+    retail = render("general", "零售", "退货先问订单号。称呼顾客为您。")
+    assert recruit.split("业务背景")[0] == retail.split("业务背景")[0]
+    for text, rule, style in [(recruit, "面试", "一次问一句"), (retail, "退货", "称呼顾客为您")]:
+        assert text.count("<playbook>") == text.count("</playbook>") == 1
+        prefix, tail = text.split("<playbook>")
+        book, rest = tail.split("</playbook>")
+        assert rule in book and style in book
+        assert rule not in prefix and style not in prefix
+        assert rest.index("<skills>") < rest.index("<contact-profile>")
+    assert "退货" not in recruit and "面试" not in retail
+    for scope in ("external", "internal"):
+        for preset in ("rider", "general"):
+            base = render_agent_instruction(scope, "客服", workspace={"preset": preset})
+            assert not any(w in base for w in ("面试", "骑手", "招聘", "站点", "押金", "专员联系"))
+            assert "<playbook>" not in base
+
+
+def test_shared_tool_schemas_do_not_prescribe_recruitment_or_callback():
+    from core.tools import _read_skill, general_tool
+    from plugins.handoff.handoff_human import handoff_human, request_assistance
+    from plugins.messaging.send_message import send_message
+
+    for fn in (_read_skill, handoff_human, request_assistance, send_message):
+        tool = fn.__tool__
+        for schema in (tool.schema(), general_tool(tool).schema()):
+            text = json.dumps(schema, ensure_ascii=False)
+            assert not any(w in text for w in ("骑手", "面试", "interview-booking", "专员联系"))

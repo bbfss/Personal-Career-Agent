@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact_id, id);
 CREATE TABLE IF NOT EXISTS handoffs (
+  kind        TEXT NOT NULL DEFAULT 'transfer', -- transfer / assistance
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id  TEXT NOT NULL,
   reason      TEXT NOT NULL,
@@ -313,6 +314,8 @@ class Store:
         """旧库补列、事务化版本迁移（保持 PRAGMA user_version = 4）与启动自愈。"""
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            if not any(r["name"] == "kind" for r in self._db.execute("PRAGMA table_info(handoffs)")):
+                self._db.execute("ALTER TABLE handoffs ADD COLUMN kind TEXT NOT NULL DEFAULT 'transfer'")
             cols = {r["name"] for r in self._db.execute("PRAGMA table_info(conversations)")}
             if "channel_account_id" not in cols:
                 self._db.execute("ALTER TABLE conversations ADD COLUMN channel_account_id TEXT NOT NULL DEFAULT ''")
@@ -1206,7 +1209,7 @@ class Store:
     def create_handoff(self, contact_id: str, reason: str, urgency: str = "normal", *,
                        turn_version: int | None = None,
                        control_version: int | None = None,
-                       event_actor: str | None = None) -> dict:
+                       event_actor: str | None = None, assistance: bool = False) -> dict:
         with self._lock:
             if turn_version is not None and self.turn_version(contact_id) != turn_version:
                 return {}
@@ -1214,20 +1217,24 @@ class Store:
                 return {}
             self.ensure_conversation(contact_id)
             now = time.time()
+            kind = "assistance" if assistance else "transfer"
             cur = self._db.execute(
-                "INSERT INTO handoffs(contact_id, reason, urgency, created_at) VALUES (?,?,?,?)",
-                (contact_id, reason, urgency, now))
-            self._db.execute("UPDATE conversations SET status='human' WHERE contact_id=?", (contact_id,))
+                "INSERT INTO handoffs(contact_id, reason, urgency, created_at, kind) VALUES (?,?,?,?,?)",
+                (contact_id, reason, urgency, now, kind))
+            if not assistance:
+                self._db.execute("UPDATE conversations SET status='human' WHERE contact_id=?", (contact_id,))
             event_msg = None
             if event_actor is not None:
-                meta = {"event": "handoff", "reason": reason, "urgency": urgency, "actor": event_actor}
+                label = "已请求协助" if assistance else "已转人工"
+                meta = {"event": "handoff", "kind": kind, "reason": reason, "urgency": urgency, "actor": event_actor}
                 ecur = self._db.execute(
                     "INSERT INTO messages(contact_id, role, kind, text, meta, created_at) VALUES (?,?,?,?,?,?)",
-                    (contact_id, "system", "event", f"已转人工：{reason}", json.dumps(meta, ensure_ascii=False), now),
+                    (contact_id, "system", "event", f"{label}：{reason}", json.dumps(meta, ensure_ascii=False), now),
                 )
                 event_msg = self._row(self._db.execute("SELECT * FROM messages WHERE id=?", (ecur.lastrowid,)).fetchone())
             self._db.commit()
-            self._invalidate_turn(contact_id)
+            if not assistance:
+                self._invalidate_turn(contact_id)
             row = dict(self._db.execute("SELECT * FROM handoffs WHERE id=?", (cur.lastrowid,)).fetchone())
             self.publish({"type": "handoff", "contact_id": contact_id, "handoff": row})
             if event_msg is not None:

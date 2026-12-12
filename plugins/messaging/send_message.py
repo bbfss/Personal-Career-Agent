@@ -1,4 +1,4 @@
-"""send_message：给骑手发纯文本消息。"""
+"""send_message：给客户发纯文本消息。"""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ _MARKDOWN = [
 ]
 
 
-# 限定为消息流转状态，保留“预支要走审批”等面向骑手的业务说明。
+# 限定为消息流转状态，保留“预支要走审批”等面向客户的业务说明。
 INTERNAL_MESSAGE_STATE = re.compile(
     r"(?:等待?|待)人工确认|人工(?:核实|处理)?请求|已暂存|待确认发送|(?:回复|请求)[^。！？\n]{0,8}(?:均|都)?待确认|"
     r"(?:回复|消息|草稿|话术)[^。！？\n]{0,16}(?:审批|审核|暂存|确认发送)|"
@@ -60,13 +60,13 @@ def markdown_issue(text: str) -> str | None:
 @tool(
     name="send_message",
     description=(
-        "向当前骑手发送微信聊天回复（所有给骑手看的话都必须通过本工具发出，直接输出的纯文本骑手看不到）。"
+        "向当前客户发送聊天回复（所有给客户看的话都必须通过本工具发出，直接输出的纯文本客户看不到）。"
         "把回复按完整语义单元放进 messages 数组（通常 1 到 3 条气泡，最多 4 条，每条内部可正常用 \\n 排版换行）。"
         "第 1 条气泡 pause 必须是 none（立刻发出）；后续气泡按聊天节奏选 none、brief（约 1 秒）或 natural（约 1.5 秒）。"
         "continuing=false（默认）表示本轮最终回复，发完即结束；"
-        "continuing=true 表示先应声安抚（例如查岗位前先接一句），发完后继续调用其他工具并再发最终回复。"
+        "常规查询先查完再回复。需要先提醒或安抚时才用 continuing=true，随后继续处理并发最终回复。"
         "必须是纯文本：微信、QQ 不渲染 Markdown，不要用 **、#、```、表格或 [文字](链接)。"
-        "薪资只说政策里写明的区间和构成，不承诺具体收入。发文件用 send_file。"
+        "发文件用 send_file。"
     ),
     parameters={
         "type": "object",
@@ -96,7 +96,7 @@ def markdown_issue(text: str) -> str | None:
                 "type": "boolean",
                 "description": "为 true 表示这只是过程应声，本轮还需继续查工具并再发最终回复；最终回复请填 false 或省略",
             },
-            "contact_id": {"type": "string", "description": "骑手编号，省略则为当前对话骑手"},
+            "contact_id": {"type": "string", "description": "客户编号，省略则为当前对话客户"},
         },
         "required": ["messages"],
     },

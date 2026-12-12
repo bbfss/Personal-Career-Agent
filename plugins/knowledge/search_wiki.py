@@ -1,11 +1,13 @@
-"""search_wiki：在 workspace/wiki 里做中文友好的 BM25 检索（纯 Python，无外部依赖）。"""
+"""中文 BM25 检索。骑手工作区可使用本地向量模型补充语义命中。"""
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections import Counter
 
+from core.embeddings import EmbeddingError, Embeddings, backend_available, cosine_similarity, embed_texts
 from core.tools import ToolContext, ToolError, tool
 from core.workspace import Doc
 
@@ -24,6 +26,8 @@ _WORD = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
 _META_KEYS = ("company", "city", "district", "address", "salary", "tags", "requirements", "shift", "category")
 _W_TITLE, _W_META, _W_HEAD, _W_BODY = 3.0, 2.0, 1.0, 1.0  # 正文小标题在正文基础上再加 1 倍
 _K1, _B = 1.5, 0.75
+_MIN_SIMILARITY = 0.50
+log = logging.getLogger(__name__)
 
 
 def tokenize(text: str) -> list[str]:
@@ -54,25 +58,66 @@ def _meta_text(doc: Doc) -> str:
     return " ".join(parts)
 
 
-def _snippet(body: str, qtokens: list[str], width: int = 120) -> str:
-    flat = re.sub(r"\s+", " ", body).strip()
-    low = flat.lower()
-    hits = [low.find(t) for t in sorted(set(qtokens), key=len, reverse=True)]
-    hits = [h for h in hits if h >= 0]
-    if not hits:
-        return flat[:width]
-    start = max(0, min(hits) - width // 3)
-    piece = flat[start:start + width]
-    return ("…" if start > 0 else "") + piece + ("…" if start + width < len(flat) else "")
+def _passages(doc: Doc, actor: str):
+    """分节向量用于匹配，返回给客服的仍是整篇文档。"""
+    title = _title(doc)
+    for part in re.split(r"(?m)(?=^#{1,6}\s)", _visible_body(doc, actor)):
+        part = part.strip()
+        if not part or part.lstrip("# ").strip() == title:
+            continue
+        for start in range(0, len(part), 350):
+            yield title + "\n" + part[start:start + 350]
+
+
+def _semantic_ranking(ctx: ToolContext, query: str, docs):
+    ws = ctx.workspace
+    services = Embeddings(ws.root, ctx.plugins.secrets_file if ctx.plugins else None)
+    target = services.target(services.active_id())
+    # 仅在本地编码整库，避免把正文发给远端服务。
+    if target.backend != "fastembed" or not target.usable or not backend_available(target.backend):
+        return []
+    passages = [(doc.path, text) for doc, *_ in docs for text in _passages(doc, ctx.actor)]
+    if not passages:
+        return []
+    cache = ws.wiki_vectors
+    keys = list(dict.fromkeys((target.model, text) for _, text in passages))
+    vectors = {k: cache[k] for k in keys if k in cache}
+    missing = [k for k in keys if k not in vectors]
+    for i in range(0, len(missing), 32):
+        batch = missing[i:i + 32]
+        vectors.update(zip(batch, embed_texts([text for _, text in batch], target), strict=True))
+    query_vector = embed_texts([query], target)[0]
+    best = {}
+    for path, text in passages:
+        score = cosine_similarity(query_vector, vectors[target.model, text])
+        if score >= _MIN_SIMILARITY and score > best.get(path, 0):
+            best[path] = score
+    ws.wiki_vectors = vectors
+    return sorted(best, key=best.get, reverse=True)
+
+
+def _hybrid(ctx, query, docs, scored):
+    try:
+        semantic = _semantic_ranking(ctx, query, docs)
+    except (EmbeddingError, ValueError, OSError):
+        log.warning("本地知识库向量检索不可用，使用 BM25")
+        return scored
+    if not semantic:
+        return scored
+    # 倒数排名融合，避免直接相加不同量纲的 BM25 与余弦分值。
+    ranks = Counter()
+    for ranking in (semantic, [doc.path for _, doc, _ in scored]):
+        for rank, path in enumerate(ranking, 1):
+            ranks[path] += 1 / (1 + rank)
+    by_path = {doc.path: (doc, job) for doc, job, *_ in docs}
+    return [(score, *by_path[path]) for path, score in ranks.most_common()]
 
 
 @tool(
     name="search_wiki",
     description=(
-        "检索招聘知识库（岗位详情、招聘 FAQ、入职流程、话术与红线）。"
-        "骑手问到薪资构成、押金、装备、保险、结算、健康证、面试流程、某个站点情况等政策或岗位细节时，先用它查原文再回答，不要凭印象编。"
-        "只想知道哪些岗位还有名额、离骑手多远时用 check_job_available；查以前聊过什么用 search_chat_history。"
-        "返回按相关度排序的文档片段，岗位文档会附带头部字段 meta。"
+        "检索知识库中的岗位文档和通用资料，不提供实时名额或位置查询。"
+        "按相关度排序，snippet 包含每篇命中文档的完整可见正文，岗位文档另附头部字段 meta。"
     ),
     parameters={
         "type": "object",
@@ -125,6 +170,8 @@ def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | No
         if score > 0:
             scored.append((score, doc, is_job))
     scored.sort(key=lambda x: x[0], reverse=True)
+    if rider:
+        scored = _hybrid(ctx, query, docs, scored)
 
     out = []
     for score, doc, is_job in scored[:max(1, int(top_k))]:
@@ -132,7 +179,7 @@ def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | No
         item = {
             "path": doc.path.relative_to(wiki).as_posix(),
             "title": _title(doc),
-            "snippet": _snippet(body, qtokens) if rider else section(body, qtokens),
+            "snippet": body if rider else section(body, qtokens),
             "score": round(score, 3),
         }
         if is_job:

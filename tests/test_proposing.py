@@ -323,6 +323,7 @@ def test_proposal_state_machine_no_change_failed_busy_and_async(client, monkeypa
 
 def test_proposal_readonly_never_modifies_live_files_or_versions(client):
     S = client.state
+    S.ws.create_skill("test-visit", {"name": "测试到访", "body": "口头提醒携带身份证原件"})
     pid = S.staff.get("xiaoqi")["persona_id"]
     personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
@@ -334,7 +335,7 @@ def test_proposal_readonly_never_modifies_live_files_or_versions(client):
         "persona": (vdir / "persona.md").read_text(encoding="utf-8"),
         "playbook": (vdir / "playbook.md").read_text(encoding="utf-8"),
         "examples_exists": (vdir / "examples.jsonl").exists(),
-        "skill": (S.ws.skills_dir / "interview-booking" / "SKILL.md").read_text(encoding="utf-8"),
+        "skill": (S.ws.skills_dir / "test-visit" / "SKILL.md").read_text(encoding="utf-8"),
         "wiki": (S.ws.wiki_dir / "入职流程.md").read_text(encoding="utf-8"),
         "versions": list(personas.get(pid)["versions"]),
     }
@@ -388,7 +389,7 @@ def test_proposal_readonly_never_modifies_live_files_or_versions(client):
     assert (vdir / "persona.md").read_text(encoding="utf-8") == watched["persona"]
     assert (vdir / "playbook.md").read_text(encoding="utf-8") == watched["playbook"]
     assert (vdir / "examples.jsonl").exists() == watched["examples_exists"]
-    assert (S.ws.skills_dir / "interview-booking" / "SKILL.md").read_text(encoding="utf-8") == watched["skill"]
+    assert (S.ws.skills_dir / "test-visit" / "SKILL.md").read_text(encoding="utf-8") == watched["skill"]
     assert (S.ws.wiki_dir / "入职流程.md").read_text(encoding="utf-8") == watched["wiki"]
     assert personas.get(pid)["versions"] == watched["versions"]
 
@@ -786,8 +787,9 @@ def test_example_proposals_accept_and_git_revert(client):
 
 def test_skill_sop_base_sha_stale_accept_create_and_revert(client):
     S = client.state
+    S.ws.create_skill("test-visit", {"name": "测试到访", "body": "口头提醒携带身份证原件"})
     pid = S.staff.get("xiaoqi")["persona_id"]
-    skill_path = S.ws.skills_dir / "interview-booking" / "SKILL.md"
+    skill_path = S.ws.skills_dir / "test-visit" / "SKILL.md"
     orig_skill_text = skill_path.read_text(encoding="utf-8")
 
     # 9a) 修改已有技能 + 正常接受与撤回
@@ -807,7 +809,7 @@ def test_skill_sop_base_sha_stale_accept_create_and_revert(client):
                 "evidence": [{"from": "comment", "quote": "面试提醒加上提前10分钟"}],
                 "target": "skill_sop", "explicit": False,
                 "payload": {
-                    "skill_id": "interview-booking",
+                    "skill_id": "test-visit",
                     "action": "update",
                     "before_text": "口头提醒携带身份证原件",
                     "after_text": "口头提醒提前10分钟到站并携带身份证原件",
@@ -840,7 +842,7 @@ def test_skill_sop_base_sha_stale_accept_create_and_revert(client):
                 "evidence": [{"from": "comment", "quote": "补充确认到站时间"}],
                 "target": "skill_sop", "explicit": False,
                 "payload": {
-                    "skill_id": "interview-booking",
+                    "skill_id": "test-visit",
                     "action": "update",
                     "before_text": "口头提醒携带身份证原件",
                     "after_text": "口头提醒提前确认到站时间并携带身份证原件",
@@ -1082,6 +1084,7 @@ def test_run_detail_api_and_cli_proposal(client, monkeypatch, capsys):
 
 def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
     S = client.state
+    S.ws.create_skill("test-fee", {"name": "测试费用", "body": "查询费用"})
     pid = S.staff.get("xiaoqi")["persona_id"]
     personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
@@ -1166,7 +1169,7 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
     assert S.store.list_proposals(persona_id=pid, category="example", run_id=run_ratio["id"]) == []
 
     # 12d) accept-all 遇到部分 stale 时记录到 failed 且不中断其余条目
-    skill_path = S.ws.skills_dir / "vehicle-deposit" / "SKILL.md"
+    skill_path = S.ws.skills_dir / "test-fee" / "SKILL.md"
     orig_skill = skill_path.read_text(encoding="utf-8")
     sk_ann = _seed_annotation(
         S.store, S.ws, contact_id="stale-sk", persona_id=pid,
@@ -1186,7 +1189,7 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
                     "annotation_id": sk_ann["id"], "verdict": "attributed", "confidence": 0.9,
                     "observed_error": "补充租车说明", "evidence": [{"from": "comment", "quote": "更新租车技能"}],
                     "target": "skill_sop", "explicit": False,
-                    "payload": {"skill_id": "vehicle-deposit", "action": "update", "after_text": "# 租车押金说明\n\n已更新。\n"},
+                    "payload": {"skill_id": "test-fee", "action": "update", "after_text": "# 租车押金说明\n\n已更新。\n"},
                 },
                 {
                     "annotation_id": ok_ann["id"], "verdict": "attributed", "confidence": 0.9,
@@ -1214,6 +1217,7 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
 
 def test_one_annotation_yields_several_single_item_proposals(client):
     S = client.state
+    S.ws.create_skill("test-fee", {"name": "测试费用", "body": "查询费用"})
     pid = S.staff.get("xiaoqi")["persona_id"]
     personas = Staff(S.ws.root)
     ver = personas.get(pid)["versions"][-1]
@@ -1234,7 +1238,7 @@ def test_one_annotation_yields_several_single_item_proposals(client):
                 {**base, "observed_error": "没查名额就推荐", "target": "playbook_rule",
                  "payload": {"situation": "骑手询问某站点是否在招", "action": "先查名额再推荐"}},
                 {**base, "observed_error": "需要更新租车技能", "target": "skill_sop",
-                 "payload": {"skill_id": "vehicle-deposit", "action": "update", "after_text": "先确认是否自备车再说明押金"}},
+                 "payload": {"skill_id": "test-fee", "action": "update", "after_text": "先确认是否自备车再说明押金"}},
                 {**base, "observed_error": "重复", "target": "playbook_rule",
                  "payload": {"situation": "骑手询问某站点是否在招", "action": "先查名额再推荐"}},
             ]

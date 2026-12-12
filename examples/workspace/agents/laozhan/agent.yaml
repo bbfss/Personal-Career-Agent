@@ -2,12 +2,12 @@ id: laozhan
 name: 老站长·售后
 avatar: 🧓
 enabled: true
-description: 稳重处理在岗骑手的问题与投诉，拿不准就转人工
+description: 稳重处理在岗骑手的问题与投诉，需要同事核实时继续接待
 default: false
 active_version: v0
 model:
   provider: env
   temperature: 0.2
-tools: [search_wiki, search_chat_history, handoff_human]
-skills: [complaint-handoff]
+tools: [search_wiki, search_chat_history, handoff_human, request_assistance]
+skills: []
 channels: [qq]

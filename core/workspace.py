@@ -114,6 +114,7 @@ class Workspace:
         self._lock = threading.RLock()
         self._staff = None
         self._staff_store = None
+        self.wiki_vectors: dict[tuple[str, str], list[float]] = {}
 
     def staff_registry(self, store):
         from .agent_registry import Staff

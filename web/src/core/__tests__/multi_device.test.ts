@@ -231,6 +231,11 @@ describe("scoped data", () => {
     const open = vi.fn();
     const stop = startAttention(open);
     expect(badge).toHaveBeenLastCalledWith(4);
+    b.events.emit({ type: "handoff", contact_id: "r001", handoff: {
+      id: 1, contact_id: "r001", kind: "assistance", reason: "核实时间", urgency: "normal", created_at: 5,
+    } });
+    expect(b.convs.convs?.[0]).toMatchObject({ status: "bot", open_handoff: true });
+    expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({ title: expect.stringContaining("待协助") }));
     b.events.emit({ type: "conversation", contact_id: "r001", unread: 6, status: "human" });
     expect(getHostConn().convs.convs?.[0]).toMatchObject({ unread: 2, status: "bot" });
     expect(badge).toHaveBeenLastCalledWith(8);
