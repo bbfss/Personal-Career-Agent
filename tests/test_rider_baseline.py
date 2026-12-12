@@ -15,6 +15,8 @@ GOLDEN = Path(__file__).parent / "fixtures/rider_baseline.json"
 
 def capture(root):
     shutil.copytree(EXAMPLE, root)
+    # 固定纯关键词基线，避免依赖本地是否有向量模型。
+    (root / "embeddings.yaml").write_text("embeddings: []\n")
     (root / "plugins.yaml").write_text("plugins: {}\n")
     registry = PluginRegistry(root)
     registry.start()
