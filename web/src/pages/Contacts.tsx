@@ -18,7 +18,7 @@ import {
   Avatar, channelLabel, ChannelTag, cx, DeviceBadge, Empty, FieldInput, go, href, Modal, MultiSelect, Optional, relTime, Select, Spinner, Switch, toast, useMedia,
 } from "../ui";
 import { NewContactModal } from "./Inbox";
-import { DeleteDialog, FieldEditor } from "./Fields";
+import { BusinessSettings, DeleteDialog, FieldEditor } from "./Fields";
 import Profile, { convStatus, optionTone, Pill, resolveAgent, type Tone } from "./Profile";
 import { openPermissionOnboardingModal, platformDisplayName, useDesktopPermissionGuide } from "../components/PermissionOnboarding";
 
@@ -335,13 +335,15 @@ function ColumnsPanel({ cols, view, update, onCreate }: { cols: Col[]; view: Tab
 // ---------------------------------------------------------------- 单元格编辑
 
 /** 单元格就地编辑：Enter 或离开保存，Esc 取消；选项类改完即存 */
-function EditCell({ spec, value, onSave, onCancel }: { spec: FieldSpec; value: unknown; onSave: (v: unknown) => void; onCancel: () => void }) {
+function EditCell({ spec, value, onSave, onCancel }: { spec: FieldSpec; value: unknown; onSave: (v: unknown, original: unknown) => void; onCancel: () => void }) {
+  // 开始编辑时的值：保存时据此判断有没有改动、别人是否已经改过
+  const [original] = useState(value);
   const [draft, setDraft] = useState(value);
   const box = useRef<HTMLDivElement>(null);
   const kind = fieldKind(spec);
   const instant = kind === "enum" || kind === "bool";
   const problem = valueProblem(spec, draft);
-  const commit = (v = draft) => { if (!valueProblem(spec, v)) onSave(v); };
+  const commit = (v = draft) => { if (!valueProblem(spec, v)) onSave(v, original); };
   return <div ref={box} className="relative -mx-2 flex h-[37px] items-center bg-panel px-1 ring-2 ring-inset ring-primary"
     onKeyDown={(e) => {
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onCancel(); }
@@ -353,7 +355,7 @@ function EditCell({ spec, value, onSave, onCancel }: { spec: FieldSpec; value: u
       if (!instant) commit();
     }}>
     <div className="min-w-0 flex-1 [&_.input]:h-8 [&_.input]:border-0 [&_.input]:bg-transparent [&_.input]:shadow-none">
-      <FieldInput spec={spec} value={draft} autoFocus invalid={!!problem} onChange={(v) => { setDraft(v); if (instant) onSave(v); }} />
+      <FieldInput spec={spec} value={draft} autoFocus invalid={!!problem} onChange={(v) => { setDraft(v); if (instant) onSave(v, original); }} />
     </div>
     {problem && <span role="alert" className="absolute left-0 top-full z-20 mt-1 whitespace-nowrap rounded-md bg-danger px-2 py-1 text-2xs text-danger-fg">{problem}</span>}
   </div>;
@@ -365,12 +367,17 @@ function BulkEdit({ cols, rows, connOf, onDone, onClose }: {
   const editable = cols.filter((c) => c.spec);
   const [key, setKey] = useState(editable[0]?.key ?? "");
   const [value, setValue] = useState<unknown>(null);
+  // 清空要明确选择：没填内容时不能应用，避免误把已有内容覆盖成空
+  const [clearing, setClearing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const spec = editable.find((c) => c.key === key)?.spec;
-  const problem = spec ? valueProblem(spec, value) : null;
+  const empty = isEmptyValue(value) || (Array.isArray(value) && !value.length);
+  const problem = spec && !clearing ? valueProblem(spec, value) : null;
+  const ready = !!spec && !problem && (clearing || !empty);
   const apply = async () => {
-    if (!spec || problem) return;
+    if (!spec || !ready) return;
+    const next = clearing ? null : value;
     setBusy(true);
     setError("");
     const failed: Row[] = [];
@@ -378,7 +385,7 @@ function BulkEdit({ cols, rows, connOf, onDone, onClose }: {
       const conn = connOf(row);
       try {
         if (!conn?.canOperate) throw new Error("只读");
-        const contact = await conn.client.patchContact(row.c.contact_id, { [spec.name]: value });
+        const contact = await conn.client.patchContact(row.c.contact_id, { [spec.name]: next });
         conn.events.emit({ type: "contact", contact_id: contact.id });
       } catch { failed.push(row); }
     }
@@ -390,13 +397,18 @@ function BulkEdit({ cols, rows, connOf, onDone, onClose }: {
   };
   return <Modal open title={`批量修改 ${rows.length} 位客户`} onClose={() => !busy && onClose()} width={440}>
     <div className="flex flex-col gap-3">
-      <Select aria-label="要修改的字段" value={key} onChange={(k) => { setKey(k); setValue(null); }} options={editable.map((c) => ({ value: c.key, label: c.label }))} />
-      {spec && <FieldInput key={spec.name} spec={spec} value={value} onChange={setValue} invalid={!!problem} />}
-      {problem && <p className="text-[13px] text-danger">{problem}</p>}
+      <Select aria-label="要修改的字段" value={key} onChange={(k) => { setKey(k); setValue(null); setClearing(false); }} options={editable.map((c) => ({ value: c.key, label: c.label }))} />
+      {spec && !clearing && <FieldInput key={spec.name} spec={spec} value={value} onChange={setValue} invalid={!!problem && !empty} />}
+      {spec && !spec.required && <label className="flex items-center gap-2 text-[13px]">
+        <input type="checkbox" checked={clearing} onChange={(e) => setClearing(e.target.checked)} />改为清空
+      </label>}
+      {clearing && spec && <p className="text-[13px] text-danger">{rows.length} 位客户的{spec.label}会被清空。</p>}
+      {problem && !empty && <p className="text-[13px] text-danger">{problem}</p>}
       {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
       <div className="flex justify-end gap-2">
         <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
-        <button type="button" className="btn-primary" disabled={busy || !spec || !!problem} onClick={apply}>{busy && <Spinner className="h-3.5 w-3.5" />}{error ? "重试失败的" : "应用"}</button>
+        <button type="button" className={clearing ? "btn-danger" : "btn-primary"} disabled={busy || !ready} onClick={apply}>
+          {busy && <Spinner className="h-3.5 w-3.5" />}{error ? "重试失败的" : clearing ? `清空 ${rows.length} 位` : "应用"}</button>
       </div>
     </div>
   </Modal>;
@@ -417,7 +429,8 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
   const boards = useBoards(conns);
   const canCreate = createTargetState(connections, scope, routeDevice).canCreate;
   const fieldConn = connections.find((c) => c.key === scopeDevice);
-  const canEditFields = !!fieldConn?.canOperate && !!fieldConn.workspace.state.schema.data;
+  // 字段属于某一台设备：汇总多台设备时不在表格里改字段，免得改到用户没意识到的那台
+  const canEditFields = !!fieldConn?.canOperate && !!fieldConn.workspace.state.schema.data && (scope !== "all" || conns.length === 1);
   const multi = conns.filter((c) => c.status.phase === "online").length > 1;
   const [q, setQ] = useState("");
   const keyword = useDeferredValue(q.trim().toLowerCase());
@@ -451,8 +464,9 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
   const shownCols = useMemo(() => [colByKey.get(NAME)!, ...orderColumns(cols.filter((c) => c.key !== NAME), view.order).filter((c) => !hidden.has(c.key))], [cols, colByKey, view.order, hidden]);
   const update = (patch: Partial<TableView>) => views.update((v) => ({
     ...patch,
-    // 第一次改列时把默认隐藏的列写进视图，之后以视图为准
+    // 第一次改列时把默认隐藏的列和当前顺序写进视图，之后以视图为准（「全部显示」后不会又回到默认隐藏）
     ...(patch.hidden === undefined && !v.hidden.length && !v.order.length && patch.order ? { hidden: [...hidden] } : {}),
+    ...(patch.hidden !== undefined && !v.order.length && !patch.order ? { order: orderColumns(cols.filter((c) => c.key !== NAME), []).map((c) => c.key) } : {}),
   }));
 
   const rows = useMemo(() => {
@@ -512,13 +526,18 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
   const detail = routeId && <ContactDetail key={`${routeConn?.identityKey ?? routeDevice}:${routeId}`} id={routeId} device={routeDevice}
     onLoad={(contact) => { if (routeConn) boards.update(routeConn.identityKey, contact); }} onClose={docked ? () => go("contacts") : undefined} />;
 
-  const editableCell = (row: Row, col: Col) => !!col.spec && !!connOf(row)?.canOperate && rowFieldCompatible(conns, row.c.device, col.spec);
-  const save = async (row: Row, col: Col, value: unknown) => {
+  const editableCell = (row: Row, col: Col) => !!col.spec?.editable && !!connOf(row)?.canOperate && rowFieldCompatible(conns, row.c.device, col.spec);
+  const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  const save = async (row: Row, col: Col, value: unknown, original: unknown) => {
     setEditing(null);
     const conn = connOf(row), spec = col.spec!;
     const pendingKey = `${row.c.refKey}\0${col.key}`;
-    const before = valueOf(row, col.key);
-    if (!conn || JSON.stringify(before ?? null) === JSON.stringify(value ?? null)) return;
+    if (!conn || same(value, original)) return;
+    // 编辑期间别人已经改了这一格：不覆盖，显示最新值让用户重新决定
+    if (!same(valueOf(row, col.key), original)) {
+      toast(`「${row.c.name}」的${spec.label}刚被更新，已显示最新内容，请重新编辑`, "error");
+      return;
+    }
     setPending((p) => ({ ...p, [pendingKey]: value }));
     try {
       const contact = await conn.client.patchContact(row.c.contact_id, { [spec.name]: value });
@@ -739,7 +758,7 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
                         title={value === undefined || spec.type === "bool" ? undefined : formatValue(spec, value)}
                         onClick={(e) => { if (!canEdit) return; e.stopPropagation(); setEditing({ ref: c.refKey, key: col.key }); }}>
                         {isEditing
-                          ? <EditCell spec={spec} value={value} onCancel={() => setEditing(null)} onSave={(v) => void save(row, col, v)} />
+                          ? <EditCell spec={spec} value={value} onCancel={() => setEditing(null)} onSave={(v, original) => void save(row, col, v, original)} />
                           : value === undefined ? null : <Cell spec={spec} value={value} />}
                       </td>;
                     })}
@@ -823,8 +842,8 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
             name={dialog.mode === "edit" ? dialog.name : null} readOnly={!fieldConn.canOperate} onCreated={onCreated} onClose={() => setDialog(null)} />
         </Modal>
       )}
-      {fieldConn && dialog?.mode === "delete" && <DeleteDialog conn={fieldConn} spec={dialog.spec} onClose={() => {
-        update({ hidden: [...hidden].filter((k) => k !== dialog.spec.name), sorts: view.sorts.filter((s) => s.key !== dialog.spec.name), conds: view.conds.filter((c) => c.key !== dialog.spec.name) });
+      {fieldConn && dialog?.mode === "delete" && <DeleteDialog conn={fieldConn} spec={dialog.spec} onClose={(deleted) => {
+        if (deleted) update({ hidden: [...hidden].filter((k) => k !== dialog.spec.name), sorts: view.sorts.filter((s) => s.key !== dialog.spec.name), conds: view.conds.filter((c) => c.key !== dialog.spec.name) });
         setDialog(null);
       }} />}
       {bulk && <BulkEdit cols={cols.filter((c) => c.spec && selectedRows.some((r) => editableCell(r, c)))} rows={selectedRows} connOf={connOf}
@@ -1092,6 +1111,7 @@ export function Settings() {
     <div className="h-full overflow-y-auto bg-panel">
       <div className="page-content settings-form">
         <header className="page-heading mb-0"><h1>通用</h1></header>
+        <BusinessSettings />
         {!platform().managedHost && <ServerAddress />}
         <CloseBehaviorSettings />
         <DesktopPermissionSettings />

@@ -91,8 +91,11 @@ export function matchCond(cond: Cond, raw: unknown, kind: ColKind): boolean {
   }
 }
 
+/** 值还没填的条件不参与筛选（否则「满足任一」时会让所有客户通过） */
+export const isComplete = (c: Cond) => !needsValue(c.op) || (Array.isArray(c.value) ? c.value.length > 0 : !!String(c.value).trim());
+
 export function matchAll(conds: readonly Cond[], match: "and" | "or", valueOf: (key: string) => { raw: unknown; kind: ColKind } | null): boolean {
-  const live = conds.flatMap((c) => {
+  const live = conds.filter(isComplete).flatMap((c) => {
     const cell = valueOf(c.key);
     return cell ? [matchCond(c, cell.raw, cell.kind)] : [];
   });
@@ -137,7 +140,7 @@ export function sortRows<T>(rows: readonly T[], sorts: readonly SortRule[], cell
 export function toCsv(rows: readonly (readonly string[])[]): string {
   const cell = (v: string) => (/[",\r\n]/.test(v) || /^\s|\s$/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
   // 以 = + - @ 开头的内容在表格软件里会被当成公式，前面加单引号按文本显示
-  const safe = (v: string) => (/^[=+\-@\t\r]/.test(v) ? `'${v}` : v);
+  const safe = (v: string) => (/^[\s]*[=+\-@]/.test(v) || /^[\t\r\n]/.test(v) ? `'${v}` : v);
   return "﻿" + rows.map((r) => r.map((v) => cell(safe(v))).join(",")).join("\r\n") + "\r\n";
 }
 

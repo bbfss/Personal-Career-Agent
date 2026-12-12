@@ -64,3 +64,13 @@ describe("导出 CSV", () => {
       .toBe('﻿姓名,备注\r\n"王, 先生","说""好"""\r\n\'=1+1,\'-5\r\n');
   });
 });
+
+describe("筛选与导出的边界", () => {
+  it("刚添加、还没填值的条件不让「满足任一」变成全部通过", () => {
+    const cell = () => ({ raw: 5, kind: "number" as const });
+    expect(matchAll([{ id: "1", key: "b", op: "gt", value: "9" }, { id: "2", key: "b", op: "eq", value: "" }], "or", cell)).toBe(false);
+  });
+  it("前导空白、换行后再接公式符号同样按文本导出", () => {
+    expect(toCsv([["  =cmd", "\n@SUM(A1)", "\t1"]])).toBe("\uFEFF'  =cmd,\"'\n@SUM(A1)\",'\t1\r\n");
+  });
+});

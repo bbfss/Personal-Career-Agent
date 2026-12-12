@@ -1,13 +1,13 @@
-// 客户字段的编辑与删除对话框，在客户档案的表格里使用
+// 工作区设置：通用设置里的业务信息（名称、业务说明），以及客户档案表格里用的字段编辑与删除对话框
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Network, Plus, X } from "lucide-react";
 import {
   AI_ACCESS_LABEL, ApiError, errCode, errText, FIELD_KIND_LABEL, fieldKind, isEmptyValue, isSystemField, isUnconfirmed,
-  optionChanges, optionsProblem, placementOf, requestIds, valueProblem,
+  optionChanges, optionsProblem, placementOf, requestIds, useDeviceConn, useScopedOnlineConns, useWorkspace, valueProblem,
   type DeviceConn, type FieldAiAccess, type FieldCreate, type FieldKind, type FieldPlacement, type FieldSpec, type FieldUsage,
-  type OptionRow, type OptionTone,
+  type OptionRow, type OptionTone, type WorkspaceInfo,
 } from "../core";
-import { cx, FieldInput, Modal, Select, Spinner, Switch, toast, useLeaveGuard } from "../ui";
+import { cx, DeviceBadge, Empty, FieldInput, Modal, ReadOnlyBadge, Select, Spinner, Switch, toast, useLeaveGuard } from "../ui";
 import { Field, FormRow } from "./Inbox";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -24,11 +24,128 @@ function StaleNotice({ text, onLoad, onKeep, children }: { text: string; onLoad:
   </div>;
 }
 
-// ---------------------------------------------------------------- 客户字段
 
-const GROUPS: [FieldPlacement, string][] = [["key", "关键信息"], ["more", "更多信息"]];
+// ---------------------------------------------------------------- 业务信息
+
+function LoadState({ status, error, what, onRetry }: { status: string; error: string | null; what: string; onRetry: () => void }) {
+  if (status === "loading") return <div className="flex h-40 items-center justify-center text-muted"><Spinner /></div>;
+  if (status === "error") return <p role="alert" className="text-danger">{what}加载失败：{error} <button type="button" className="btn-outline" onClick={onRetry}>重试</button></p>;
+  return <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />;
+}
+
+const PRESET_LABEL: Record<WorkspaceInfo["preset"], string> = { general: "通用", rider: "岗位与面试" };
+const MODULE_LABEL: Record<string, string> = { jobs: "岗位", interview: "面试" };
+const NAME_MAX = 80, DESCRIPTION_MAX = 200;
+
+/** 通用设置里的「业务信息」：每台设备一份名称和业务说明 */
+export function BusinessSettings() {
+  const routeConn = useDeviceConn();
+  const scopedConns = useScopedOnlineConns();
+  const targets = scopedConns.length ? scopedConns : routeConn ? [routeConn] : [];
+  const isMulti = targets.length > 1;
+  return (
+    <section>
+      <h2>业务信息</h2>
+      {!targets.length ? (
+        <LoadState status="offline" error={null} what="业务信息" onRetry={() => {}} />
+      ) : (
+        <div className={cx("flex flex-col", isMulti && "gap-4")}>
+          {targets.map((c) => (
+            <WorkspaceServerSection key={`${c.key}:${c.identityKey}`} conn={c} showDevice={isMulti} />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function WorkspaceServerSection({ conn, showDevice }: { conn: DeviceConn; showDevice: boolean }) {
+  const view = useWorkspace(conn.key);
+  const readOnly = !conn.canOperate;
+  return (
+    <div className={cx("flex flex-col gap-5", showDevice && "rounded-xl border border-line bg-panel p-5")}>
+      {(showDevice || (view.info && (view.legacy || readOnly))) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {showDevice ? <DeviceBadge name={conn.name} platform={conn.platform} /> : <span />}
+          {view.info && (view.legacy ? <span className="quiet-badge">需更新此设备</span> : readOnly && <ReadOnlyBadge />)}
+        </div>
+      )}
+      {view.info ? <>
+        {view.error && <LoadState status="error" error={view.error} what="业务信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
+        {!view.legacy && <WorkspaceForm conn={conn} info={view.info} readOnly={readOnly} />}
+        <dl className="divide-y divide-line text-[13px]">
+            {[["预设", PRESET_LABEL[view.info.preset]], ["已启用模块", view.modules.map((m) => MODULE_LABEL[m] ?? m).join("、") || "无"]].map(([k, v]) => (
+              <div key={k} className="flex items-center justify-between gap-3 py-2.5"><dt>{k}</dt><dd className="text-muted">{v}</dd></div>
+            ))}
+        </dl>
+      </> : <LoadState status={view.status} error={view.error} what="业务信息" onRetry={() => void conn.workspace.loadWorkspace()} />}
+    </div>
+  );
+}
+
+function WorkspaceForm({ conn, info, readOnly }: { conn: DeviceConn; info: WorkspaceInfo; readOnly: boolean }) {
+  const pick = ({ name, description }: WorkspaceInfo) => ({ name, description });
+  const [base, setBase] = useState(info);
+  const [draft, setDraft] = useState(() => pick(info));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const dirty = !same(draft, pick(base));
+  const changed = !same(pick(info), pick(base));
+  const load = (next: WorkspaceInfo) => { setBase(next); setDraft(pick(next)); setErr(""); };
+  useLeaveGuard(dirty, () => setDraft(pick(base)));
+  useEffect(() => {
+    if (info.revision === base.revision) return;
+    if (!dirty) load(info);
+    else if (!changed) setBase(info); // 名称和说明没变，只是版本号前进
+  }, [info, base, dirty, changed]);
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || !dirty) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const next = await conn.client.patchWorkspace({
+        revision: base.revision,
+        ...(draft.name !== base.name ? { name: draft.name.trim() } : {}),
+        ...(draft.description !== base.description ? { description: draft.description.trim() } : {}),
+      });
+      load(next);
+      conn.workspace.applyWorkspace(next);
+      toast("业务信息已保存", "ok");
+    } catch (error) {
+      const conflict = errCode(error) === "REVISION_CONFLICT";
+      if (conflict || isUnconfirmed(error)) await conn.workspace.loadWorkspace();
+      setErr(conflict ? "保存前已有新版本，你的修改已保留" : errText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const counter = (n: number, max: number) => <span className={cx(n >= max && "text-warn")}>{n}/{max}</span>;
+  return (
+    <form onSubmit={save} className="flex flex-col gap-4">
+      <fieldset disabled={readOnly || busy} className="contents">
+        {dirty && changed && <StaleNotice text="有新版本" onLoad={() => load(info)} onKeep={() => { setBase(info); setErr(""); }}>
+          <p className="mt-1 break-words">{info.name || "未命名"}</p>
+          {info.description && <p className="mt-0.5 break-words text-muted">{info.description}</p>}
+        </StaleNotice>}
+        <FormRow label="名称" hint={counter(draft.name.length, NAME_MAX)}>
+          <input className="input" name="workspace-name" aria-label="名称" autoComplete="off" maxLength={NAME_MAX} value={draft.name}
+            onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+        </FormRow>
+        <FormRow label="业务说明" hint={counter(draft.description.length, DESCRIPTION_MAX)}>
+          <textarea className="input h-24 resize-none py-2" name="workspace-description" aria-label="业务说明" maxLength={DESCRIPTION_MAX} value={draft.description}
+            onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
+        </FormRow>
+        {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
+        {!readOnly && <button className="btn-primary self-start" disabled={!dirty || busy}>{busy && <Spinner className="h-3.5 w-3.5" />}保存</button>}
+      </fieldset>
+    </form>
+  );
+}
 
 // ---------------------------------------------------------------- 字段编辑
+
+const GROUPS: [FieldPlacement, string][] = [["key", "关键信息"], ["more", "更多信息"]];
 
 const KINDS: FieldKind[] = ["string", "number", "enum", "multi", "date", "bool", "tags"];
 const TONES: [OptionTone, string, string][] = [
@@ -353,7 +470,7 @@ function ReplaceDialog({ affected, options, required, busy, onClose, onConfirm }
   </Modal>;
 }
 
-export function DeleteDialog({ conn, spec, onClose }: { conn: DeviceConn; spec: FieldSpec; onClose: () => void }) {
+export function DeleteDialog({ conn, spec, onClose }: { conn: DeviceConn; spec: FieldSpec; onClose: (deleted?: boolean) => void }) {
   const [usage, setUsage] = useState<FieldUsage | null>(null);
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
@@ -367,11 +484,23 @@ export function DeleteDialog({ conn, spec, onClose }: { conn: DeviceConn; spec: 
     if (!usage || !revision || busy) return;
     setBusy(true);
     setErr("");
+    let hid = false;
     try {
-      conn.workspace.applySchema(await conn.client.deleteField(spec.name, revision, filled > 0 ? typed : undefined));
+      // 服务端要求先停用再删除；表格里没有单独的停用步骤，这里一并完成，删除失败再恢复
+      let rev = revision;
+      if (!spec.hidden) {
+        const hidden = await conn.client.patchField(spec.name, { revision: rev, changes: { hidden: true } });
+        hid = true;
+        rev = hidden.revision;
+      }
+      conn.workspace.applySchema(await conn.client.deleteField(spec.name, rev, filled > 0 ? typed : undefined));
       toast(`已删除「${spec.label}」`, "ok");
-      onClose();
+      onClose(true);
     } catch (error) {
+      if (hid) {
+        const latest = await conn.client.clientSchema().catch(() => null);
+        if (latest) await conn.client.patchField(spec.name, { revision: latest.revision, changes: { hidden: false } }).catch(() => {});
+      }
       // 人数或版本已变化：重新读取，由用户核对后再决定
       setErr(errCode(error) === "REVISION_CONFLICT" ? "字段已在别处更新，请核对后再次删除" : errText(error));
       setBusy(false);
@@ -386,7 +515,7 @@ export function DeleteDialog({ conn, spec, onClose }: { conn: DeviceConn; spec: 
       </Field>}
       {err && <p className="text-[13px] text-danger" role="alert">{err}{!usage && <> <button type="button" className="underline underline-offset-2" onClick={() => { setErr(""); void load(); }}>重试</button></>}</p>}
       <div className="flex justify-end gap-2">
-        <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
+        <button type="button" className="btn-ghost" disabled={busy} onClick={() => onClose()}>取消</button>
         <button className="btn-danger" disabled={!usage || busy || (filled > 0 && typed !== spec.label)}>{busy && <Spinner className="h-3.5 w-3.5" />}删除</button>
       </div>
     </form>
