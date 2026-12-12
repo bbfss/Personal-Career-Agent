@@ -2,7 +2,7 @@ id: messaging
 name: 会话助手
 icon: 💬
 category: communication
-description: 查询聊天历史，发送消息、资料和站点定位。
+description: 查询聊天历史，发送消息、资料和定位。
 version: '1.0'
 kind: builtin
 auth: none

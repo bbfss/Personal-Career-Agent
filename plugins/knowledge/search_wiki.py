@@ -116,9 +116,7 @@ def _hybrid(ctx, query, docs, scored):
 @tool(
     name="search_wiki",
     description=(
-        "检索招聘知识库（岗位详情、招聘 FAQ、入职流程、话术与红线）。"
-        "骑手问到薪资构成、押金、装备、保险、结算、健康证、面试流程、某个站点情况等政策或岗位细节时，先用它查原文再回答，不要凭印象编。"
-        "只想知道哪些岗位还有名额、离骑手多远时用 check_job_available；查以前聊过什么用 search_chat_history。"
+        "检索知识库中的岗位文档和通用资料，不提供实时名额或位置查询。"
         "按相关度排序，snippet 包含每篇命中文档的完整可见正文，岗位文档另附头部字段 meta。"
     ),
     parameters={

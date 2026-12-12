@@ -23,7 +23,7 @@ flowchart TD
     W --> A["Agent 推理与提案生成<br/>常驻读取 playbook.md + 按需加载 skills/*/SKILL.md"]
     A --> I["Inbox 人工拍板<br/>批准 / 改 Diff / 打回 / 直接下指令"]
 
-    I -->|"显式直说 (当场生效)"| D["实时直通更新<br/>通用 → playbook.md ｜ 单个SOP → skills/*/SKILL.md"]
+    I -->|"显式直说 (当场生效)"| D["实时直通更新<br/>员工接待规则 → playbook.md ｜ 单个SOP → skills/*/SKILL.md"]
     I -->|"隐式行为 (改Diff / 普通打回)"| N["记入 clues.json → 夜间统一整理<br/>同类满 ≥2 次才修改 playbook.md 或 skills/*/SKILL.md"]
     I -->|"批准轨迹 & 修改前后对比"| L3["Layer 3 · 模型权重训练 (周/月级)<br/>trajectories/{sft,dpo}.jsonl → LoRA 微调"]
 
@@ -37,7 +37,7 @@ flowchart TD
 
 将 **存储边界（去哪）** 与 **触发时机（何时生效）** 彻底正交统一，共用同一套底层状态机，既保证白天交互零延迟，又防止单次偶发特例污染全局规则或改坏 SOP：
 
-| 信号强度 \ 作用范围 | **全局通用约束 → `Rule` (`playbook.md`)**<br/>*每次对话常驻加载（语气、红线、通用偏好）* | **单个业务流程 → `Skill` (`skills/*/SKILL.md`)**<br/>*仅命中 60 字目录时按需加载（多步 SOP 与专属避坑）* |
+| 信号强度 \ 作用范围 | **员工接待规则 → `Rule` (`playbook.md`)**<br/>*每次对话常驻加载（行业规则、员工语气与行为）* | **单个业务流程 → `Skill` (`skills/*/SKILL.md`)**<br/>*仅命中 60 字目录时按需加载（多步 SOP 与专属避坑）* |
 | :--- | :--- | :--- |
 | **显式直说**<br/>*(明确指出“记住以后…”、“存成/修改某SOP”)* | **实时直通**：跳过观察池，当场写入或覆写 `playbook.md` | **实时直通**：当场新建或原地修补对应的 `skills/<name>/SKILL.md` |
 | **隐式行为**<br/>*(未明说规则，仅改了 Diff、普通打回或默默跑通流程)* | **夜间整理（满 ≥2 次晋升）**：白天先记入 `clues.json`，晚上批处理归纳；同类出现 ≥2 次才正式写入 `playbook.md` | **夜间整理（满 ≥2 次晋升）**：白天先记入 `clues.json`，晚上批处理归纳；同一流程跑通或同类修补出现 ≥2 次才新建/修改 `skills/<name>/SKILL.md` |
@@ -144,11 +144,11 @@ MCP 插件启用后复用同一个连接，通过 `tools/list` 发现工具，�
 | `POST /api/plugins/mcp`、`DELETE /api/plugins/{id}` | 创建或删除 MCP 插件 |
 | `GET /api/tools`、`POST /api/tools/{name}` | 列出当前可用工具或执行指定工具 |
 
-### 2. Agent 人格
+### 2. 通用提示词与员工接待规则
 
-- `persona.md` 常驻 system prompt：身份、语气、红线、不知道时如何回答、何时转人工。
-- 与 `playbook.md` 分离：人格基本不变，规则持续进化。
-- 同一人格按渠道用 Patch 做语气差异（QQ 口语、邮件正式）。
+- `core/prompt/system_prompt/` 定义各行业共用的身份、权限、事实核查和消息发送规则。
+- 每个员工版本只加载一份 `workspace/agents/<id>/versions/<版本>/playbook.md`，一起写入行业规则、个人语气和场景决策。例如招聘客服如何区分咨询面试时间与正式预约。新增行业时，沿用通用提示词，为员工配置这份文件和相应的工具、知识库。
+- 具体流程通过技能目录按需读取。黄金对比例子按对话检索，用于参考表达和接话方式。当前事实与执行结果以本次查询和操作回执为准。
 
 ### 3. Wiki 知识库
 
@@ -199,7 +199,7 @@ scripts/dev.sh --dev      # 前端热更新（:5173）+ 后端 --reload
 | 接口与渠道 | `core/server.py` · `core/channels_adapter.py` | REST + SSE；`ChannelAdapter` 多账号隔离，支持网页、飞书、钉钉、微信与 `POST /api/inbound` 统一入站 |
 | 控制台 | `web/`（React + TS + Vite + Tailwind） | Chatwoot 式三栏 + Linear 式侧栏；岗位、知识库、骑手档案、插件调试、设置（可配服务器地址） |
 | 多端 | `web/src/core/`（平台无关）· `desktop/`（Electron） | 桌面端 Electron（Win / macOS / Linux），移动端后续用 React Native 复用 `web/src/core/` |
-| AI 员工 | `core/agents.py` · `workspace/agents/<id>/` | 每个员工一个目录：`agent.yaml`（头像、模型/LoRA、工具白名单、认领渠道、是否默认）+ `persona.md` + `playbook.md` |
+| AI 员工 | `core/agent_registry.py` · `workspace/agents/<id>/` | 每个员工一个目录：`agent.yaml`（头像、模型/LoRA、工具白名单、认领渠道、是否默认）+ `versions/<版本>/playbook.md` |
 | 模型服务 | `core/llm.py` · `workspace/models.yaml` | OpenAI 兼容服务列表；API key 依次取 `data/secrets.json`（0600，Git 忽略）、`api_key_env` 指定的变量、`LLM_API_KEY` |
 
 新会话按渠道分给认领该渠道的员工，未匹配时分给默认员工。控制台可通过 `POST /api/contacts/{id}/assign` 改派。
@@ -272,8 +272,8 @@ python3 -m data.cli --input data/raw/<员工> --out data/out/<员工> --intents 
 ```text
 .
 ├── workspace/                    # 全透明业务状态与无参数记忆
-│   ├── persona.md                # Agent 人格（常驻加载，基本不变）
-│   ├── playbook.md               # 生效中的全局通用业务规则（常驻加载，持续进化）
+│   ├── agents/<id>/agent.yaml    # 员工配置与启用版本
+│   ├── agents/<id>/versions/<版本>/playbook.md  # 行业规则与员工行为
 │   ├── skills/*/SKILL.md         # 单个业务流程的多步 SOP 技能（目录按需加载）
 │   ├── plugins.yaml              # 启停、公开配置与连接的账号
 │   ├── wiki/*.md                 # 知识库：产品 / 价格 / 流程 / FAQ

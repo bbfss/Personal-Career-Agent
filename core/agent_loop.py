@@ -207,7 +207,6 @@ def system_prompt(
         agent_description=staff.get("description") or "",
         contact_profile=contact_profile,
         has_wiki_search_tool="search_wiki" in tool_names,
-        configured_instructions="",
         playbook=staff.get("playbook") or "",
         skills_catalog=skills_prompt(ctx, staff),
         has_contrastive_examples=has_contrastive,

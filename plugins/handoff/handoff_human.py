@@ -10,19 +10,17 @@ from .._common import resolve_cid
 @tool(
     name="handoff_human",
     description=(
-        "把当前骑手转给人工招聘专员，会话状态变为人工接待，AI 之后不再自动回复。"
-        "以下情况使用：骑手明确要找真人；投诉、纠纷、工伤或事故；要求破例处理（特殊薪资、借支、押金减免等）；"
-        "需要人工协调且你无法处理的面试或入职安排；对话情绪激动。已确认并成功写入档案的面试不用因此转人工。"
-        "常规岗位、薪资和流程咨询不用转人工。转人工时与 send_message(..., continuing=false) 同轮调用，或先调用 handoff_human 再调用 send_message(..., continuing=false) 告知骑手稍后会有专员联系；不要先单独发送 continuing=false 的 send_message（发完本轮会立刻结束，导致漏转）。"
-        "投诉有人要求转账时，提醒先不要付款，交由人工核实。"
+        "将当前会话交给人工接待，生效后 AI 不再自动回复。仅请求信息时不要调用。"
+        "需转交时，先调用本工具或与 send_message(..., continuing=false) 同轮调用，单独发最终消息会结束本轮。"
+        "转交记录不保证后续联系或时间。"
     ),
     parameters={
         "type": "object",
         "properties": {
             "reason": {"type": "string", "description": "给人工看的转接原因和已了解的情况，一两句话"},
             "urgency": {"type": "string", "enum": ["low", "normal", "high"], "default": "normal",
-                        "description": "high：投诉、事故、马上要到岗；low：不急的咨询"},
-            "contact_id": {"type": "string", "description": "骑手编号，省略则为当前对话骑手"},
+                        "description": "high：投诉、事故、紧急情况；low：不急的咨询"},
+            "contact_id": {"type": "string", "description": "客户编号，省略则为当前对话客户"},
         },
         "required": ["reason"],
     },
