@@ -81,7 +81,7 @@ export interface ContactCreate {
   fields?: Record<string, unknown>;
 }
 
-export interface Handoff { id: string | number; reason: string; urgency: Urgency; created_at: number }
+export interface Handoff { kind?: "assistance" | "transfer"; id: string | number; reason: string; urgency: Urgency; created_at: number }
 
 export interface DraftToolTrace {
   name: string;

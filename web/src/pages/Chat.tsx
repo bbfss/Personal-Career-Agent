@@ -181,8 +181,9 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   const owner = resolveAgent(agents, contact?.conversation.agent_id);
   const channel = contact?.conversation.channel;
   const openHandoffs = contact?.handoffs ?? [];
-  const isCollab = collabMode && !openHandoffs.length;
-  const statusLabel = openHandoffs.length ? "待人工" : STATUS_LABEL[status];
+  const assisting = openHandoffs.length > 0 && openHandoffs.every(h => h.kind === "assistance");
+  const isCollab = collabMode && (!openHandoffs.length || assisting);
+  const statusLabel = assisting ? STATUS_LABEL[status] + " · 待协助" : openHandoffs.length ? "待人工" : STATUS_LABEL[status];
   const [learnOpen, setLearnOpen] = useState(false);
   const openProfile = () => {
     if (!profileOpen) setProfileOpen(true);
@@ -470,7 +471,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
           ref={composer}
           id={id}
           status={status}
-          aiPending={!!contact?.ai_pending && !openHandoffs.length && (status === "bot" || status === "draft")}
+          aiPending={!!contact?.ai_pending && (!openHandoffs.length || assisting) && (status === "bot" || status === "draft")}
           hidden={showDraftDock}
           onReturnToDraft={hasDraft && manualReply ? returnToDraft : undefined}
         />
@@ -513,7 +514,7 @@ function HandoffBanner({ list: raw, onTake, busy, mobile }: { list: Handoff[]; o
       <AlertTriangle className={cx("mt-0.5 h-4 w-4 shrink-0", high ? "text-danger" : "text-warn")} aria-hidden />
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline gap-1.5">
-          <span className={cx("font-semibold", high ? "text-danger" : "text-warn")}>待人工{high ? " · 紧急" : ""}</span>
+          <span className={cx("font-semibold", high ? "text-danger" : "text-warn")}>{h.kind === "assistance" ? "待协助" : "待人工"}{high ? " · 紧急" : ""}</span>
           {list.length > 1 && <span className="text-2xs text-muted">另有 {list.length - 1} 条</span>}
         </div>
         {h.reason && <p ref={reasonRef} id={reasonId} className={cx("mt-0.5 whitespace-pre-wrap break-words leading-5 text-fg", !expanded && "line-clamp-2")}>{h.reason}</p>}
@@ -1193,7 +1194,7 @@ function SystemRow({ m }: { m: Message }) {
       <div className="my-3 flex justify-center">
         <div className="flex max-w-[90%] items-center gap-2 rounded-full bg-hover px-3 py-1 text-2xs text-muted">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden />
-          <span className="shrink-0 whitespace-nowrap font-semibold">已转人工</span>
+          <span className="shrink-0 whitespace-nowrap font-semibold">{m.meta.kind === "assistance" ? "已请求协助" : "已转人工"}</span>
           {m.meta.reason && <span className="min-w-0 truncate text-fg/80" title={String(m.meta.reason)}>{String(m.meta.reason)}</span>}
           <span className="shrink-0 text-faint">{clock(m.created_at)}</span>
         </div>

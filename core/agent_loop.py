@@ -54,7 +54,7 @@ log = logging.getLogger(__name__)
 FEEDBACK_TAG_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
 INTERNAL_REPLY = re.compile(
     r"<\s*/?\s*think\b|<\s*/?\s*human-review-feedback\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
-    r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|get_rider_profile|update_rider_profile|get_customer_profile|update_customer_profile|read_wiki|contact_profile|search_wiki|"
+    r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|request_assistance|get_rider_profile|update_rider_profile|get_customer_profile|update_customer_profile|read_wiki|contact_profile|search_wiki|"
     r"send_message|send_map_location|check_job_available|read_skill)\b", re.I | re.M)
 EMPTY_REPLY_REMINDER = "你还没有输出给骑手的回复文字。请直接给出简短口语的回复内容，不要只调用工具不说话。"
 MISSING_SEND_MESSAGE_EMPTY_REMINDER = (
@@ -261,7 +261,10 @@ def _rows_to_history(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             meta = m["meta"]
             if meta.get("event") != "handoff":
                 continue
-            status = "已转人工" if m["text"].startswith("已转人工：") else m["text"]
+            if meta.get("kind") == "assistance":
+                status = "已请求同事协助，继续接待，不代表已有核实结果"
+            else:
+                status = "已转人工" if m["text"].startswith("已转人工：") else m["text"]
             role, content = "system", f"（系统记录：{status}）"
         else:
             role = "user" if m["role"] == "customer" else "assistant"
@@ -548,6 +551,8 @@ def _exec_tool_calls(
                         }
                 elif result.get("ok") and name in _SENDERS and key is not None and delivery_state is not None:
                     delivery_state["other_sender_sent"] = True
+                    if name == "send_file":
+                        delivery_state["file_sent"] = True
         except ValueError as e:  # 含 JSONDecodeError
             args, result = {"_raw": raw}, {"ok": False, "error": f"参数不合法：{e}"}
         except Exception:  # 工具内部的意外错误也不让循环崩
@@ -791,7 +796,7 @@ def _run_tool_rounds(
         text = (msg.get("content") or "").strip()
         if not calls:
             if delivery_state["final_delivered"] or (
-                delivery_state["other_sender_sent"] and not delivery_state["had_continuing_send"]
+                delivery_state["other_sender_sent"] and not deferred_handoffs and not delivery_state["had_continuing_send"]
             ):
                 return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
             if not text:
@@ -902,7 +907,7 @@ def _run_tool_rounds(
             deferred_handoffs=deferred_handoffs,
         ))
         if delivery_state.get("delivery_interrupted") or delivery_state["final_delivered"] or (
-            deferred_handoffs and delivery_state["other_sender_sent"] and not delivery_state["had_continuing_send"]
+            deferred_handoffs and delivery_state.get("file_sent") and not delivery_state["had_continuing_send"]
         ):
             return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
     draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""

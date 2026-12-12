@@ -62,7 +62,7 @@ def test_agents_crud_and_single_default(client):
 
     one = client.get("/api/agents/laozhan").json()
     assert set(one) == AGENT_KEYS | {"version_revision", "settings_revision", "persona", "playbook", "active_model", "version"} and "老站长" in one["persona"]
-    assert one["tools"] == ["search_wiki", "search_chat_history", "handoff_human"]
+    assert one["tools"] == ["search_wiki", "search_chat_history", "handoff_human", "request_assistance"]
     assert client.get("/api/agents/nope").status_code == 404
 
     new = client.post("/api/agents", json={"name": "夜班小助手", "copy_from": "laozhan", "channels": []}).json()
@@ -145,14 +145,14 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     assert res["ok"] and res["agent_id"] == "laozhan"
     call = seen[-1]
     assert {t["function"]["name"] for t in call["tools"]} == {
-        "search_wiki", "search_chat_history", "handoff_human", "read_skill",
+        "search_wiki", "search_chat_history", "handoff_human", "request_assistance", "read_skill",
     }
     assert call["target"].model == "rider-aftersales-v1" and call["target"].base_model == "Qwen/Qwen2.5-7B-Instruct"
     assert call["target"].base_url == "http://127.0.0.1:8000/v1"
     laozhan_info = client.get("/api/agents/laozhan").json()
     sys_prompt = call["messages"][0]["content"]
     assert "<persona>" not in sys_prompt
-    assert laozhan_info["description"] in sys_prompt and "投诉一律转人工" in sys_prompt
+    assert laozhan_info["description"] in sys_prompt and "投诉交由 handoff_human 接管" in sys_prompt
     assert "<contact-profile>" in sys_prompt and "demo-r003" in sys_prompt
     assert call["messages"][-1]["role"] == "user"
     assert "<contact-profile-update>" not in call["messages"][-1]["content"]
@@ -179,7 +179,7 @@ def test_tool_whitelist_lora_and_persona(client, monkeypatch):
     # 草稿模式与自动回复共用完整工具 Schema（含写工具），但写工具被暂存而不直接执行
     agent_loop.draft_reply(ctx_of(client, "demo-r003"), "demo-r003")
     assert {t["function"]["name"] for t in seen[-1]["tools"]} == {
-        "search_wiki", "search_chat_history", "handoff_human", "read_skill",
+        "search_wiki", "search_chat_history", "handoff_human", "request_assistance", "read_skill",
     }
 
     # 员工停用：不自动回复

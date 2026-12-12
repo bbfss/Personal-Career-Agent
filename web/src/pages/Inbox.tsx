@@ -375,7 +375,7 @@ const ConvList = memo(function ConvList({
  * 手机在第二行开头显示文字；电脑用头像角标，AI 接待是默认状态不加角标。
  */
 function statusMark(c: ScopedConversation): { label: string; text: string; dot: string } {
-  if (c.open_handoff) return { label: "待人工", text: "font-medium text-warn", dot: "bg-warn" };
+  if (c.open_handoff) return { label: c.status === "human" ? "待人工" : "待协助", text: "font-medium text-warn", dot: "bg-warn" };
   switch (c.status) {
     case "human": return { label: "人工接管", text: "text-warn", dot: "bg-warn" };
     case "draft": return { label: "人机交互", text: "text-primary", dot: "bg-primary" };

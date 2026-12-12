@@ -15,7 +15,7 @@ const STATUS = { bot: "AI 接待", draft: "人机交互", human: "人工接管",
 const STATUS_TONE: Record<ConvStatus, Tone> = { bot: "blue", draft: "blue", human: "warn", resolved: "ok" };
 /** 会话状态显示规则：有未处理的转人工请求才是「待人工」（醒目）；已有人接手是「人工接管」（较安静） */
 export function convStatus(status: ConvStatus, openHandoff: boolean): { label: string; tone: Tone } {
-  return openHandoff ? { label: "待人工", tone: "danger" } : { label: STATUS[status], tone: STATUS_TONE[status] };
+  return openHandoff ? { label: status === "human" ? "待人工" : "待协助", tone: "danger" } : { label: STATUS[status], tone: STATUS_TONE[status] };
 }
 const APPOINTMENT_FIELDS = new Set(["interview_at", "interview_location"]);
 // 字段主编辑入口：只匹配输入框、下拉、日期触发器，绝不误选标签移除按钮或字段清除按钮

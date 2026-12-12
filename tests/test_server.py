@@ -730,3 +730,18 @@ def test_status_bot_triggers_immediate_ai_reply_and_respects_guards(tmp_path, mo
             c.state.debouncer._deferred.clear()
     finally:
         c.__exit__(None, None, None)
+
+
+def test_assistance_is_visible_without_changing_owner(client):
+    cid = "demo-r001"
+    path = f"/api/contacts/{cid}"
+    result = client.post("/api/tools/request_assistance", json={
+        "contact_id": cid, "arguments": {"reason": "请核实站点接待时间"},
+    }).json()
+    assert result["ok"]
+    contact = client.get(path).json()
+    assert contact["conversation"]["status"] == "bot"
+    ticket, = contact["handoffs"]
+    assert ticket["kind"] == "assistance" and ticket["id"] == result["result"]["assistance_id"]
+    taken = client.post(path + "/status", json={"status": "human"}).json()
+    assert taken["conversation"]["status"] == "human" and not taken["handoffs"]

@@ -142,7 +142,7 @@ export function createDeviceConvStore(api: ApiClient, events: EventBus, getGener
     if (e.type === "handoff") {
       const id = handoffContact(e);
       if (!id) return;
-      patch(id, (c) => ({ ...c, open_handoff: !e.resolved, status: e.resolved ? c.status : "human" }));
+      patch(id, (c) => ({ ...c, open_handoff: !e.resolved, status: e.resolved || e.handoff?.kind === "assistance" ? c.status : "human" }));
       return;
     }
     if (!state.convs) {
@@ -208,7 +208,8 @@ export interface DeviceConvStore extends ReturnType<typeof createDeviceConvStore
 export function countConvs(convs: ConversationItem[] | null) {
   const n: Record<Tab, number> = { bot: 0, draft: 0, human: 0, resolved: 0, all: 0 };
   for (const c of convs ?? []) {
-    if (c.status !== "human" || c.open_handoff) n[c.status]++;
+    if (c.status !== "human") n[c.status]++;
+    if (c.open_handoff) n.human++;
     n.all++;
   }
   return n;

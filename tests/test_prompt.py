@@ -1368,10 +1368,10 @@ def test_one_playbook_and_shared_base_across_industries():
 
 def test_shared_tool_schemas_do_not_prescribe_recruitment_or_callback():
     from core.tools import _read_skill, general_tool
-    from plugins.handoff.handoff_human import handoff_human
+    from plugins.handoff.handoff_human import handoff_human, request_assistance
     from plugins.messaging.send_message import send_message
 
-    for fn in (_read_skill, handoff_human, send_message):
+    for fn in (_read_skill, handoff_human, request_assistance, send_message):
         tool = fn.__tool__
         for schema in (tool.schema(), general_tool(tool).schema()):
             text = json.dumps(schema, ensure_ascii=False)

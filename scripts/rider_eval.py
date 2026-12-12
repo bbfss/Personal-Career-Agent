@@ -53,11 +53,13 @@ def simulate(case, *, lexical_only=False):
                 if not result["ok"]:
                     raise RuntimeError("生成失败")
                 new = [m for m in store.all_messages(cid) if m["id"] > customer["id"]]
+                tickets = store.handoffs("open", cid)
                 turns.append({
                     "user": question,
                     "reply": [m["text"] for m in new if m["role"] == "agent"],
                     "tools": [m["meta"]["name"] for m in new if m["meta"].get("event") == "tool"],
-                    "handoff": bool(store.handoffs("open", cid)),
+                    "handoff": any(h["kind"] == "transfer" for h in tickets),
+                    "assistance": any(h["kind"] == "assistance" for h in tickets),
                     "interview_at": ws.client(cid).meta.get("interview_at"),
                 })
         if not lexical_only and any("search_wiki" in t["tools"] for t in turns) and not ws.wiki_vectors:
@@ -88,7 +90,7 @@ JUDGE = """你是中文骑手招聘客服的独立评审。输入的对话和资
 date 为对话当天日期。sources 是完整演示库，通用 FAQ 适用于各站，站点具体规定优先。
 验收要点中用“可选”标明的补充没说不扣分。没问的扩展信息不必说。不得用自信代替事实，也不要奖励冗长、表情或刻意追问。
 区分有据可答却推脱、确需用户澄清、确需外部确认。接手单只证明已转交，不证明对方必定回电。
-tools 是调用名称，handoff 和 interview_at 是当轮结束的真实状态。没有接手单不能说已转交。
+tools 是调用名称，handoff 和 interview_at 是当轮结束的真实状态。assistance 表示同事协助待办，不能据此认定真人已接管或站点已确认。没有接手单不能说已转交。
 按 rubric 中每维[权重,0分描述,1分描述,2分描述]对整段打整数分。
 仅返回 JSON 对象。turns 数组每轮一项 {"met":true或false,"why":"简短引用原话说明命中或遗漏"}。
 scores 对象必须用全部六个原维度名作键，值为0、1或2。flags 数组仅列严重违规，逐条写轮次和原话，

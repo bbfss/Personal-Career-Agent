@@ -523,3 +523,42 @@ def test_handoff_event_written_atomically_does_not_resurrect_deleted_contact(ctx
     stale_res = call_tool(stale_ctx, "handoff_human", {"reason": REASON})
     assert stale_res["ok"] is False
     assert ctx.store.conversation(ctx.contact_id) is None
+
+
+def test_assistance_keeps_ai_active_until_takeover(ctx, monkeypatch):
+    cid = ctx.contact_id
+    assist = call("request_assistance", reason=REASON)
+    seen = script(monkeypatch, batch(assist), batch(SEND))
+    result = agent_loop.run_turn(ctx, cid, force=True)
+    assert result["ok"] and result["messages"][-1]["text"] == NOTICE
+    ticket, = ctx.store.handoffs()
+    assert ticket["kind"] == "assistance" and ticket["reason"] == REASON
+    assert json.loads(seen[1][-1]["content"])["result"]["assistance_id"] == ticket["id"]
+    assert ctx.store.conversation(cid)["status"] == "bot"
+    ctx.store.add_message(cid, "customer", "多久有消息？")
+    reply = "暂时还没消息，先别跑一趟。"
+    seen = script(monkeypatch, batch(call("send_message", messages=[{"text": reply, "pause": "none"}])))
+    result = agent_loop.run_turn(ctx, cid)
+    assert result["ok"] and result["messages"][-1]["text"] == reply
+    assert any("已请求同事协助" in m["content"] and REASON not in m["content"] for m in seen[0] if m["role"] == "system")
+    ctx.store.add_message(cid, "customer", "让真人接手吧")
+    script(monkeypatch, batch(HANDOFF, SEND))
+    agent_loop.run_turn(ctx, cid)
+    assert ctx.store.conversation(cid)["status"] == "human"
+    ctx.store.add_message(cid, "customer", "还在吗")
+    assert agent_loop.run_turn(ctx, cid)["skipped"] == "human"
+
+
+def test_assistance_in_draft_requires_approval(ctx, monkeypatch):
+    script(monkeypatch, batch(call("request_assistance", reason=REASON), SEND))
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True, mode="draft")
+    assert [a["name"] for a in result["pending_actions"]] == ["request_assistance"]
+    assert not ctx.store.handoffs()
+
+
+def test_map_does_not_replace_handoff_notice(ctx, monkeypatch):
+    script(monkeypatch, batch(call("send_map_location", job_id="hz-xh-001"), HANDOFF), batch(SEND))
+    result = agent_loop.run_turn(ctx, ctx.contact_id, force=True)
+    assert result["ok"] and any(m["kind"] == "location" for m in ctx.store.messages(ctx.contact_id))
+    assert result["messages"][-1]["text"] == NOTICE
+    assert ctx.store.conversation(ctx.contact_id)["status"] == "human"

@@ -32,6 +32,7 @@ const TOOLS: Record<string, { label: string; icon: LucideIcon }> = {
   send_file: { label: "发送文件", icon: FileText },
   send_map_location: { label: "发送位置", icon: MapPin },
   amap_query: { label: "查询地点", icon: Navigation },
+  request_assistance: { label: "请求协助", icon: MessageSquare },
   handoff_human: { label: "转接人工", icon: Headphones },
   read_skill: { label: "读取技能", icon: ScrollText },
 };
