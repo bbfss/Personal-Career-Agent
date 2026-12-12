@@ -600,8 +600,10 @@ def _exec_tool_calls(
                 "content": traj_content,
                 "staged": staged,
             })
-        msgs.append({"role": "tool", "tool_call_id": call_id,
-                     "content": content if len(content) <= 6000 else content[:6000] + "…（已截断）"})
+        # 骑手只通过 search_wiki 读取正文，截断会丢失末尾条款并破坏 JSON。
+        if len(content) > 6000 and not (name == "search_wiki" and ctx.workspace.preset == "rider"):
+            content = content[:6000] + "…（已截断）"
+        msgs.append({"role": "tool", "tool_call_id": call_id, "content": content})
     return msgs
 
 
