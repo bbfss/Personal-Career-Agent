@@ -4,10 +4,10 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEve
 import { ArrowUp, BookOpen, ChevronRight, Maximize2, MessagesSquare, PanelRightClose, SquarePen, User, X } from "lucide-react";
 import logo from "../assets/assistant.png";
 import {
-  upcoming, useAssistant, useAssistantConn, useConnections, useMergedConvs,
+  errText, upcoming, useAssistant, useAssistantConn, useConnections, useMergedConvs,
   type AssistantContext, type AssistantMessage, type AssistantRef, type DeviceConn, type Route,
 } from "../core";
-import { cx, href, Markdown, Modal, relTime, Spinner, useMedia } from "../ui";
+import { cx, href, Markdown, Modal, relTime, Spinner, toast, useMedia } from "../ui";
 
 // ---------------------------------------------------------------- 头像与飞行
 
@@ -100,7 +100,7 @@ export interface AssistantSession {
   label: string;
 }
 export function useAssistantSession(route: Route): AssistantSession {
-  const { conn, reason } = useAssistantConn();
+  const { conn, reason } = useAssistantConn(route);
   const assistant = useAssistant(conn);
   const { context, label } = useRouteContext(route);
   return { conn, reason, assistant, context, label };
@@ -144,7 +144,7 @@ function Message({ m, conn, markSize }: { m: AssistantMessage; conn: DeviceConn;
     <AssistantMark size={markSize} className="mt-0.5" />
     <div className="min-w-0 flex-1 text-[13.5px] leading-[22px]">
       <Steps steps={m.steps} />
-      <Markdown text={m.text} device={conn.key} />
+      <Markdown text={m.text} device={conn.key} untrusted />
       {m.refs.length > 0 && <Refs refs={m.refs} conn={conn} />}
     </div>
   </li>;
@@ -220,19 +220,24 @@ export function AssistantComposer({ session, page, className }: { session: Assis
   </div>;
 }
 
+/** 确认框记住打开时的设备：设备变了就关掉，不会清空另一台设备的对话 */
 export function NewConversation({ session, children }: { session: AssistantSession; children: (open: () => void) => ReactNode }) {
-  const [open, setOpen] = useState(false);
+  const [target, setTarget] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const empty = !session.assistant.state.items.length;
+  const { items, pending } = session.assistant.state;
+  const key = session.conn?.identityKey ?? null;
+  const open = target !== null && target === key;
+  useEffect(() => { if (target !== null && target !== key && !busy) setTarget(null); }, [target, key, busy]);
+  const setOpen = (on: boolean) => setTarget(on ? key : null);
   return <>
-    {children(() => { if (!empty) setOpen(true); })}
+    {children(() => { if (key && items.length && !pending) setOpen(true); })}
     <Modal open={open} title="开始新对话？" onClose={() => !busy && setOpen(false)}>
       <p className="text-muted">当前对话会被清空，无法恢复。</p>
       <div className="mt-4 flex justify-end gap-2">
         <button type="button" className="btn-ghost" disabled={busy} onClick={() => setOpen(false)}>取消</button>
         <button type="button" className="btn-primary" disabled={busy} onClick={async () => {
           setBusy(true);
-          try { await session.assistant.clear(); setOpen(false); } finally { setBusy(false); }
+          try { await session.assistant.clear(target!); setOpen(false); } catch (e) { toast(`没有清空：${errText(e)}`, "error"); } finally { setBusy(false); }
         }}>{busy && <Spinner className="h-3.5 w-3.5" />}开始新对话</button>
       </div>
     </Modal>
@@ -298,8 +303,12 @@ function DockBody({ session, route, onCollapse, titlebar }: { session: Assistant
   </>;
 }
 
+/** 页面至少要留这么宽，否则助理栏自动收成窄条、点开时用浮层：打开了条目的页面（会话、客户详情）要多留 */
+const roomFor = (route: Route) => (route.id && !isAssistantRoute(route) ? 960 : 640);
+
 /**
- * 右侧助理栏。≥1280px 常驻（可收起成一列窄条），768–1279px 用右下角按钮打开浮层，手机不显示。
+ * 右侧助理栏。≥1280px 且页面放得下时常驻（可收起成一列窄条），放不下时自动收成窄条、点开用浮层；
+ * 768–1279px 用右下角按钮打开浮层，手机不显示。
  * 外层宽度做动画，内层固定宽度贴右边：头像位置始终是展开后的最终位置，飞行动画可以直接量。
  */
 export function AssistantDock({ route }: { route: Route }) {
@@ -310,24 +319,58 @@ export function AssistantDock({ route }: { route: Route }) {
   const [collapsed, setCollapsed] = useState(() => readFlag(COLLAPSE_KEY));
   const [drawer, setDrawer] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
+  const wrap = useRef<HTMLDivElement>(null);
   const prevOnPage = useRef<boolean | null>(null);
+  /** 最近一次能看见的助理头像位置：进入助理页时窄条已经卸载，起飞点要提前记下 */
+  const lastMark = useRef<DOMRect | null>(null);
+  const [room, setRoom] = useState(Infinity);
   const collapse = (v: boolean) => { setCollapsed(v); writeFlag(COLLAPSE_KEY, v); };
+  const squeezed = room - 360 < roomFor(route);
+  const open = wide && !onPage && !collapsed && !squeezed;
+  const rail = wide && !onPage && !open;
+  const visibleMark = () => document.querySelector<HTMLElement>(
+    open ? '[data-assistant-mark="dock"]' : rail ? '[data-assistant-mark="rail"]' : "[data-assistant-launcher] img");
+
+  useLayoutEffect(() => {
+    const el = wrap.current?.parentElement;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => setRoom(el.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [wide]);
+  useLayoutEffect(() => {
+    if (onPage || !docked) return;
+    const r = visibleMark()?.getBoundingClientRect();
+    if (visible(r)) lastMark.current = r;
+  });
+  // 告诉页面顶栏：Windows 无边框窗口右上角的安全区由谁让出
+  useEffect(() => {
+    const root = document.documentElement;
+    if (open) root.dataset.assistantDock = "open";
+    else if (rail) root.dataset.assistantDock = "rail";
+    else delete root.dataset.assistantDock;
+    return () => { delete root.dataset.assistantDock; };
+  }, [open, rail]);
 
   useEffect(() => setDrawer(false), [route.page, route.id]);
+  useEffect(() => { if (open) setDrawer(false); }, [open]);
   useLayoutEffect(() => {
     const was = prevOnPage.current;
     prevOnPage.current = onPage;
     if (was === null || was === onPage) return;
-    const mark = panel.current?.querySelector<HTMLElement>('[data-assistant-mark="dock"]');
     if (onPage) {
-      // 进入助理页：从助理栏的头像起飞；收起时从窄条上的头像起飞
-      const from = mark?.getBoundingClientRect() ?? document.querySelector('[data-assistant-mark="rail"]')?.getBoundingClientRect();
+      // 进入助理页：从离开前看得见的那个头像（助理栏、窄条或右下角按钮）起飞
+      const from = lastMark.current;
       if (!visible(from)) return;
       flight.from = from;
       flight.at = performance.now();
       tryFly();
-    } else if (mark && flight.back && performance.now() - flight.backAt < 1500 && !collapsed) {
-      flyMark(flight.back, mark);
+    } else if (flight.back && performance.now() - flight.backAt < 1500) {
+      // 离开助理页：飞回此刻看得见的头像
+      const mark = visibleMark();
+      if (mark) flyMark(flight.back, mark);
       flight.back = null;
     }
   }, [onPage]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -336,25 +379,30 @@ export function AssistantDock({ route }: { route: Route }) {
   if (!wide) {
     if (onPage) return null;
     return <>
-      {!drawer && <button type="button" onClick={() => setDrawer(true)} aria-label="打开助理" title="助理"
+      {!drawer && <button type="button" data-assistant-launcher onClick={() => setDrawer(true)} aria-label="打开助理" title="助理"
         className="fixed bottom-5 right-5 z-30 rounded-[14px] shadow-[0_6px_20px_rgb(0_0_0/0.18)] transition-transform hover:scale-105">
         <AssistantMark size={44} />
       </button>}
-      {drawer && <aside aria-label="助理" className="fixed inset-y-2 right-2 z-40 flex w-[360px] flex-col overflow-hidden rounded-xl border border-line bg-panel shadow-[0_12px_40px_rgb(0_0_0/0.18)]">
-        <DockBody session={session} route={route} onCollapse={() => setDrawer(false)} />
-      </aside>}
+      {drawer && <Drawer session={session} route={route} onClose={() => setDrawer(false)} />}
     </>;
   }
-  const open = !onPage && !collapsed;
-  return <div className={cx("relative shrink-0 overflow-hidden transition-[width] duration-300 ease-out", open ? "w-[360px]" : !onPage ? "w-11" : "w-0")}>
+  return <div ref={wrap} className={cx("relative shrink-0 overflow-hidden transition-[width] duration-300 ease-out", open ? "w-[360px]" : rail ? "w-11" : "w-0")}>
     <aside ref={panel} aria-label="助理" aria-hidden={!open} {...(open ? {} : { inert: "" })}
       className={cx("absolute inset-y-0 right-0 flex w-[360px] flex-col border-l border-line bg-panel transition-opacity duration-200", !open && "opacity-0")}>
       <DockBody session={session} route={route} onCollapse={() => collapse(true)} titlebar />
     </aside>
-    {!onPage && collapsed && <div className="absolute inset-y-0 right-0 flex w-11 flex-col items-center border-l border-line bg-panel pt-2.5">
-      <button type="button" onClick={() => collapse(false)} aria-label="展开助理栏" title="展开助理栏" className="rounded-lg transition-transform hover:scale-105">
+    {rail && <div className="assistant-rail absolute inset-y-0 right-0 flex w-11 flex-col items-center border-l border-line bg-panel pt-2.5">
+      <button type="button" onClick={() => (squeezed ? setDrawer(true) : collapse(false))} aria-label={squeezed ? "打开助理" : "展开助理栏"} title={squeezed ? "打开助理" : "展开助理栏"}
+        className="rounded-lg transition-transform hover:scale-105">
         <AssistantMark size={26} mark="rail" />
       </button>
     </div>}
+    {drawer && !onPage && <Drawer session={session} route={route} onClose={() => setDrawer(false)} />}
   </div>;
+}
+
+function Drawer({ session, route, onClose }: { session: AssistantSession; route: Route; onClose: () => void }) {
+  return <aside aria-label="助理" className="fixed inset-y-2 right-2 z-40 flex w-[360px] flex-col overflow-hidden rounded-xl border border-line bg-panel shadow-[0_12px_40px_rgb(0_0_0/0.18)]">
+    <DockBody session={session} route={route} onCollapse={onClose} titlebar />
+  </aside>;
 }

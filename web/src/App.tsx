@@ -941,7 +941,7 @@ export default function App() {
           <ApprovalBanner />
           {isMock() && <div className="demo-indicator md:hidden" title="当前使用演示数据">演示</div>}
           <div className="flex min-h-0 flex-1">
-          <div className="min-h-0 min-w-0 flex-1">
+          <div data-pages className="min-h-0 min-w-0 flex-1">
             {controlGate ?? (unknownDevice ? (
               hostPending && !routeConn ? (
                 <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>

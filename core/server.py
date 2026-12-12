@@ -2372,9 +2372,8 @@ def create_app() -> FastAPI:
             raise HTTPException(409, str(e)) from None
 
     @app.get("/api/assistant/messages")
-    def assistant_history(request: Request, limit: int = Query(50, ge=1, le=200), before: int | None = None):
-        if request.state.level != "operate":
-            raise HTTPException(403, "需要 operate 权限")
+    def assistant_history(limit: int = Query(50, ge=1, le=200), before: int | None = None):
+        # 读取也要 operate 权限，由 access.operate_only 统一拦截
         rows = S.store.assistant_messages(limit + 1, before)
         return {"items": rows[-limit:], "has_more": len(rows) > limit}
 
@@ -2385,12 +2384,15 @@ def create_app() -> FastAPI:
             return JSONResponse({"code": "ASSISTANT_NO_MODEL", "detail": "请先配置模型服务"}, status_code=409)
         try:
             return assistant.answer(ctx(), target, body, board, S.staff.list)
+        except assistant.Busy:
+            return JSONResponse({"code": "ASSISTANT_BUSY", "detail": "助理正在回答另一个问题，请稍后再问"}, status_code=409)
         except llm.LLMError as exc:
             raise HTTPException(502, str(exc)) from exc
 
     @app.delete("/api/assistant/messages", status_code=204)
     def assistant_clear():
-        S.store.clear_assistant_messages()
+        if not S.store.clear_assistant_messages():
+            return JSONResponse({"code": "ASSISTANT_BUSY", "detail": "助理正在回答问题，请稍后再清空"}, status_code=409)
         return Response(status_code=204)
 
     @app.get("/api/boss/feed")

@@ -8,27 +8,32 @@ import { AssistantComposer, AssistantDock, AssistantMessages, flyMark, useAssist
 const msg = (id: number, role: AssistantMessage["role"], text: string): AssistantMessage =>
   ({ id, role, text, refs: [], steps: [], created_at: 1 });
 
-function fakeConn() {
+function fakeConn(over: Partial<{ key: string; identityKey: string; isLocal: boolean; phase: string }> = {}) {
   const client = {
     assistantMessages: vi.fn().mockResolvedValue({ items: [], has_more: false }),
     sendAssistant: vi.fn(),
     clearAssistant: vi.fn().mockResolvedValue(undefined),
   };
   return {
-    key: "local", identityKey: "host-1", name: "本机", isLocal: true, enabled: true, canOperate: true,
-    status: { phase: "online" }, info: { capabilities: ["assistant_v1"] }, events: createEventBus(), client,
+    key: over.key ?? "local", identityKey: over.identityKey ?? "host-1", name: "本机", isLocal: over.isLocal ?? true, enabled: true, canOperate: true,
+    status: { phase: over.phase ?? "online" }, info: { capabilities: ["assistant_v1"] }, events: createEventBus(), client,
   } as unknown as DeviceConn & { client: typeof client };
 }
 
 let conn = fakeConn();
+let conns: DeviceConn[] = [conn];
+let scope = "local";
 vi.mock("../index", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../index")>();
-  return { ...actual, useConnections: () => [conn], useMergedConvs: () => ({ scoped: [], scope: "local" }) };
+  return { ...actual, useConnections: () => conns, useMergedConvs: () => ({ scoped: [], scope }) };
 });
-
 vi.mock("../devices", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../devices")>();
-  return { ...actual, useConnections: () => [conn] };
+  return { ...actual, useConnections: () => conns };
+});
+vi.mock("../store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../store")>();
+  return { ...actual, useMergedConvs: () => ({ scoped: [], scope }) };
 });
 
 let reduced = false;
@@ -43,6 +48,8 @@ beforeEach(() => {
   reduced = false;
   resetAssistantState();
   conn = fakeConn();
+  conns = [conn];
+  scope = "local";
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });
@@ -55,8 +62,8 @@ afterEach(async () => {
 const flush = () => act(async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); });
 const route: Route = { page: "contacts", device: "local" };
 
-function Chat({ label }: { label: string }) {
-  const session = useAssistantSession(route);
+function Chat({ label, at = route }: { label: string; at?: Route }) {
+  const session = useAssistantSession(at);
   return <section aria-label={label}><AssistantMessages session={session} /><AssistantComposer session={session} /></section>;
 }
 
@@ -107,6 +114,38 @@ describe("assistant dock", () => {
     expect(host.querySelector('[aria-label="与助理的对话"]')!.textContent).not.toContain("你好");
   });
 
+  it("asks the device that owns the open customer and never falls back to another device", async () => {
+    scope = "all";
+    const remote = fakeConn({ key: "vps", identityKey: "vps-1", isLocal: false });
+    remote.client.sendAssistant.mockResolvedValue({ user: msg(1, "user", "他怎么样"), assistant: msg(2, "assistant", "好") });
+    conns = [conn, remote];
+    const at: Route = { page: "contacts", id: "c9", device: "vps" };
+    await act(async () => root.render(<Chat label="dock" at={at} />));
+    await flush();
+    await type(box(), "他怎么样");
+    await press(box(), {});
+    await flush();
+    expect(remote.client.sendAssistant).toHaveBeenCalledWith(expect.objectContaining({ context: { page: "contacts", id: "c9" } }));
+    expect(conn.client.sendAssistant).not.toHaveBeenCalled();
+    // 那台设备离线后输入框停用，不改发到本机
+    conns = [conn, fakeConn({ key: "vps", identityKey: "vps-1", isLocal: false, phase: "offline" })];
+    await act(async () => root.render(<Chat label="dock" at={{ ...at }} />));
+    expect(box().disabled).toBe(true);
+  });
+
+  it("does not duplicate messages when the first load overlaps a send", async () => {
+    let finish!: (v: unknown) => void;
+    conn.client.assistantMessages.mockReturnValue(new Promise((r) => { finish = r; }));
+    conn.client.sendAssistant.mockResolvedValue({ user: msg(10, "user", "问"), assistant: msg(11, "assistant", "答") });
+    await act(async () => root.render(<Chat label="dock" />));
+    await type(box(), "问");
+    await press(box(), {});
+    await flush();
+    await act(async () => finish({ items: [msg(10, "user", "问")], has_more: false }));
+    await flush();
+    expect(host.querySelectorAll('[aria-label="与助理的对话"] > li')).toHaveLength(2);
+  });
+
   it("hides the dock on the assistant page and shows it elsewhere", async () => {
     await act(async () => root.render(<AssistantDock route={{ page: "home", id: "assistant", device: "local" }} />));
     expect(host.querySelector('aside[aria-label="助理"]')!.getAttribute("aria-hidden")).toBe("true");
@@ -127,5 +166,15 @@ describe("assistant dock", () => {
     expect(animate).toHaveBeenCalledTimes(1);
     delete (HTMLElement.prototype as { animate?: unknown }).animate;
     expect(to.style.visibility).toBe("hidden");
+  });
+});
+
+describe("untrusted markdown", () => {
+  it("drops images and inline styles so nothing loads from outside", async () => {
+    const { default: MarkdownView } = await import("../../components/MarkdownView");
+    await act(async () => root.render(<MarkdownView untrusted text={'看这里 ![x](https://evil.example/a.png?d=13800000000) <span style="background:url(https://evil.example/b)">字</span> [链接](https://ok.example)'} />));
+    expect(host.querySelector("img")).toBeNull();
+    expect(host.innerHTML).not.toContain("evil.example");
+    expect(host.querySelector("a")!.getAttribute("href")).toBe("https://ok.example");
   });
 });

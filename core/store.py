@@ -1151,8 +1151,15 @@ class Store:
             self._db.execute("DELETE FROM assistant_messages WHERE id=?", (mid,))
 
     def clear_assistant_messages(self):
-        with self.assistant_lock, self._lock, self._db:
-            self._db.execute("DELETE FROM assistant_messages")
+        """正在回答时不清空，返回 False；回答完再清"""
+        if not self.assistant_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._lock, self._db:
+                self._db.execute("DELETE FROM assistant_messages")
+            return True
+        finally:
+            self.assistant_lock.release()
 
     def conversation_starts(self):
         with self._lock:

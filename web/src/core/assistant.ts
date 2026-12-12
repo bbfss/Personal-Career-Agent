@@ -2,7 +2,8 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { errCode, errText } from "./api";
 import { useConnections, type DeviceConn } from "./devices";
-import type { ScopedConversation } from "./store";
+import type { Route } from "./routes";
+import { useMergedConvs, type ScopedConversation } from "./store";
 import type { AssistantMessage } from "./types";
 import { supports } from "./workspace";
 
@@ -21,7 +22,12 @@ const EMPTY: AssistantState = { items: [], loaded: false, hasMore: false, pendin
 const states = new Map<string, AssistantState>();
 const listeners = new Set<() => void>();
 const loading = new Set<string>();
-const listening = new Map<string, () => void>();
+/** 每台设备当前订阅的连接实例；连接重建后换新订阅并重新读取 */
+const attached = new Map<string, { conn: DeviceConn; off: () => void }>();
+/** 清空对话或换连接时加一，之前发出的读取和提问结果作废 */
+const epochs = new Map<string, number>();
+const epoch = (key: string) => epochs.get(key) ?? 0;
+const bump = (key: string) => epochs.set(key, epoch(key) + 1);
 
 const get = (key: string) => states.get(key) ?? EMPTY;
 function set(key: string, patch: Partial<AssistantState>) {
@@ -33,26 +39,55 @@ const subscribe = (fn: () => void) => {
   return () => void listeners.delete(fn);
 };
 
-function listen(conn: DeviceConn) {
+/** 按服务端编号合并去重；还没保存的提问（负编号）留在最后 */
+function merge(items: AssistantMessage[], incoming: AssistantMessage[]) {
+  const byId = new Map<number, AssistantMessage>();
+  for (const m of [...items, ...incoming]) if (m.id > 0) byId.set(m.id, m);
+  return [...[...byId.values()].sort((a, b) => a.id - b.id), ...items.filter((m) => m.id < 0)];
+}
+
+function attach(conn: DeviceConn) {
   const key = conn.identityKey;
-  listening.get(key)?.();
-  listening.set(key, conn.events.onEvent((e) => {
-    if (e.type !== "assistant.step") return;
-    const { pending } = get(key);
-    if (pending?.requestId === e.request_id) set(key, { pending: { ...pending, steps: [...pending.steps, e.text] } });
-  }));
+  const current = attached.get(key);
+  if (current?.conn === conn) return;
+  current?.off();
+  const offs = [
+    conn.events.onEvent((e) => {
+      if (e.type !== "assistant.step") return;
+      const { pending } = get(key);
+      if (pending?.requestId === e.request_id) set(key, { pending: { ...pending, steps: [...pending.steps, e.text] } });
+    }),
+    // 断线期间可能错过别处的提问，重连后补读
+    conn.events.onReconnect(() => void load(conn)),
+  ];
+  attached.set(key, { conn, off: () => offs.forEach((off) => off()) });
+  if (current) {
+    bump(key);
+    set(key, { pending: null });
+    void load(conn);
+  }
+}
+
+function detachMissing(conns: readonly DeviceConn[]) {
+  for (const [key, { conn, off }] of attached) {
+    if (conns.includes(conn)) continue;
+    off();
+    attached.delete(key);
+  }
 }
 
 async function load(conn: DeviceConn, before?: number) {
   const key = conn.identityKey;
   if (loading.has(key)) return;
   loading.add(key);
+  const at = epoch(key);
   try {
     const page = await conn.client.assistantMessages({ limit: 50, before });
-    const { items } = get(key);
-    set(key, { items: before ? [...page.items, ...items] : page.items, hasMore: page.has_more, loaded: true });
+    if (at !== epoch(key)) return;
+    const { items, hasMore } = get(key);
+    set(key, { items: merge(items, page.items), hasMore: before || !get(key).loaded ? page.has_more : hasMore, loaded: true });
   } catch (e) {
-    set(key, { loaded: true, error: { text: errText(e), code: errCode(e), draft: "" } });
+    if (at === epoch(key)) set(key, { loaded: true, error: { text: errText(e), code: errCode(e), draft: "" } });
   } finally {
     loading.delete(key);
   }
@@ -65,45 +100,57 @@ async function send(conn: DeviceConn, text: string, context?: AssistantContext) 
   const body = text.trim();
   if (!body || get(key).pending) return;
   const requestId = newId();
+  const at = epoch(key);
   // 先显示提问；成功后换成服务端保存的那条，失败则撤回并把原文放回输入框
   const draft: AssistantMessage = { id: -Date.now(), role: "user", text: body, refs: [], steps: [], created_at: Date.now() / 1000 };
   set(key, { items: [...get(key).items, draft], pending: { requestId, steps: [] }, error: null });
   try {
     const r = await conn.client.sendAssistant({ text: body, context, request_id: requestId });
-    set(key, { items: [...get(key).items.filter((m) => m !== draft), r.user, r.assistant], pending: null });
+    if (at === epoch(key)) set(key, { items: merge(get(key).items.filter((m) => m !== draft), [r.user, r.assistant]), pending: null });
   } catch (e) {
-    set(key, { items: get(key).items.filter((m) => m !== draft), pending: null, error: { text: errText(e), code: errCode(e), draft: body } });
+    if (at === epoch(key)) set(key, { items: get(key).items.filter((m) => m !== draft), pending: null, error: { text: errText(e), code: errCode(e), draft: body } });
   }
 }
 
 async function clear(conn: DeviceConn) {
+  const key = conn.identityKey;
+  bump(key);
   await conn.client.clearAssistant();
-  set(conn.identityKey, { items: [], hasMore: false, error: null });
+  bump(key);
+  set(key, { items: [], hasMore: false, pending: null, error: null });
 }
 
-/** 助理所在设备：本机优先，其次范围内第一台在线、可操作且支持助理的设备 */
-export function useAssistantConn(): { conn: DeviceConn | null; reason: "" | "offline" | "outdated" } {
+/**
+ * 助理所在设备。打开了某台设备的条目（客户、会话、文档）时就是那台设备；范围选定一台设备时是那台；
+ * 汇总所有设备时本机优先。目标设备不可用时不换到别的设备，避免提问和清空落到用户没在看的设备上。
+ */
+export function useAssistantConn(route?: Pick<Route, "device" | "page" | "id">): { conn: DeviceConn | null; reason: "" | "offline" | "outdated" } {
   const conns = useConnections();
+  const { scope } = useMergedConvs();
+  const fixed = route?.id && route.page !== "home" ? route.device : scope !== "all" ? scope : null;
   return useMemo(() => {
-    const usable = conns.filter((c) => c.enabled && c.canOperate && c.status.phase === "online");
+    const usable = conns.filter((c) => c.enabled && c.canOperate && c.status.phase === "online" && (fixed === null || c.key === fixed));
     const ok = usable.filter((c) => supports(c, "assistant_v1"));
     const conn = ok.find((c) => c.isLocal) ?? ok[0] ?? null;
     return { conn, reason: conn ? "" : usable.length ? "outdated" : "offline" };
-  }, [conns]);
+  }, [conns, fixed]);
 }
 
 export function useAssistant(conn: DeviceConn | null) {
   const key = conn?.identityKey ?? "";
   const state = useSyncExternalStore(subscribe, () => (key ? get(key) : EMPTY));
+  const conns = useConnections();
+  useEffect(() => detachMissing(conns), [conns]);
   useEffect(() => {
     if (!conn) return;
-    if (!listening.has(conn.identityKey)) listen(conn);
+    attach(conn);
     if (!get(conn.identityKey).loaded) void load(conn);
   }, [conn]);
   return useMemo(() => ({
     state,
     send: (text: string, context?: AssistantContext) => conn ? send(conn, text, context) : Promise.resolve(),
-    clear: () => conn ? clear(conn) : Promise.resolve(),
+    /** 只清空打开确认框时的那台设备；设备已变就不执行 */
+    clear: (expected: string) => conn && conn.identityKey === expected ? clear(conn) : Promise.reject(new Error("设备已变化，请重新确认")),
     loadMore: () => conn && state.items[0] ? load(conn, state.items[0].id) : Promise.resolve(),
     dismissError: () => key && set(key, { error: null }),
   }), [conn, key, state]);
@@ -113,8 +160,9 @@ export function useAssistant(conn: DeviceConn | null) {
 export function resetAssistantState() {
   states.clear();
   loading.clear();
-  listening.forEach((off) => off());
-  listening.clear();
+  epochs.clear();
+  attached.forEach(({ off }) => off());
+  attached.clear();
   listeners.forEach((fn) => fn());
 }
 
