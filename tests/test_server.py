@@ -817,3 +817,5 @@ def test_assistant_round_limit(client, monkeypatch):
     res = client.post("/api/assistant/messages", json={"text": "删除客户"})
     assert res.status_code == 502
     assert offered == [True] * 5 + [False]
+    # 没得到答复的提问不留在历史里，重试不会重复
+    assert client.get("/api/assistant/messages").json()["items"] == []

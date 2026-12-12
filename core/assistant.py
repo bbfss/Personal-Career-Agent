@@ -152,35 +152,44 @@ def answer(ctx, target, body, board, staff):
         user = ctx.store.add_assistant_message("user", body.text.strip())
         messages = [{"role": "system", "content": prompt}]
         messages.extend({"role": m["role"], "content": m["text"]} for m in ctx.store.assistant_messages(20))
-        for i in range(MAX_ROUNDS):
-            msg = llm.chat(messages, tools=TOOLS if i < MAX_ROUNDS - 1 else None, target=target)
-            calls = msg.get("tool_calls")
-            if not calls:
-                text = (msg.get("content") or "").strip()
-                if not text:
-                    raise llm.LLMError("助理未返回回答")
-                reply = ctx.store.add_assistant_message("assistant", text, list(lookup.refs.values()), lookup.steps)
-                return {"user": user, "assistant": reply}
-            if i == MAX_ROUNDS - 1:
-                break
-            messages.append(msg)
-            for index, call in enumerate(calls):
-                fn = call["function"]
-                if not call.get("id"):
-                    call["id"] = f"call_{i}_{index}"
-                n = len(lookup.steps)
-                try:
-                    raw = fn.get("arguments") or {}
-                    args = json.loads(raw) if isinstance(raw, str) else raw
-                    if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
-                        raise ValueError
-                    result = lookup.run(fn["name"], args)
-                except (KeyError, TypeError, ValueError):
-                    result = {"error": "查询参数无效"}
-                if len(lookup.steps) > n:
-                    # SSE 也会发送给只读会话，只广播动作，不带客户姓名或检索词。
-                    ctx.store.publish({"type": "assistant.step", "request_id": body.request_id,
-                                       "text": lookup.steps[-1].split("「")[0]})
-                messages.append({"role": "tool", "tool_call_id": call["id"], "name": fn["name"],
-                                 "content": json.dumps(result, ensure_ascii=False, default=str)})
-        raise llm.LLMError("助理检索次数已达上限")
+        try:
+            return _loop(ctx, target, body, lookup, messages, user)
+        except BaseException:
+            # 没有答复就不留下这条提问，重试时不会出现重复问题
+            ctx.store.delete_assistant_message(user["id"])
+            raise
+
+
+def _loop(ctx, target, body, lookup, messages, user):
+    for i in range(MAX_ROUNDS):
+        msg = llm.chat(messages, tools=TOOLS if i < MAX_ROUNDS - 1 else None, target=target)
+        calls = msg.get("tool_calls")
+        if not calls:
+            text = (msg.get("content") or "").strip()
+            if not text:
+                raise llm.LLMError("助理未返回回答")
+            reply = ctx.store.add_assistant_message("assistant", text, list(lookup.refs.values()), lookup.steps)
+            return {"user": user, "assistant": reply}
+        if i == MAX_ROUNDS - 1:
+            break
+        messages.append(msg)
+        for index, call in enumerate(calls):
+            fn = call["function"]
+            if not call.get("id"):
+                call["id"] = f"call_{i}_{index}"
+            n = len(lookup.steps)
+            try:
+                raw = fn.get("arguments") or {}
+                args = json.loads(raw) if isinstance(raw, str) else raw
+                if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
+                    raise ValueError
+                result = lookup.run(fn["name"], args)
+            except (KeyError, TypeError, ValueError):
+                result = {"error": "查询参数无效"}
+            if len(lookup.steps) > n:
+                # SSE 也会发送给只读会话，只广播动作，不带客户姓名或检索词。
+                ctx.store.publish({"type": "assistant.step", "request_id": body.request_id,
+                                   "text": lookup.steps[-1].split("「")[0]})
+            messages.append({"role": "tool", "tool_call_id": call["id"], "name": fn["name"],
+                             "content": json.dumps(result, ensure_ascii=False, default=str)})
+    raise llm.LLMError("助理检索次数已达上限")

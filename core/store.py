@@ -1146,6 +1146,10 @@ class Store:
                 (role, text, json.dumps(refs or []), json.dumps(steps or []), now))
         return dict(id=cur.lastrowid, role=role, text=text, refs=refs or [], steps=steps or [], created_at=now)
 
+    def delete_assistant_message(self, mid):
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM assistant_messages WHERE id=?", (mid,))
+
     def clear_assistant_messages(self):
         with self.assistant_lock, self._lock, self._db:
             self._db.execute("DELETE FROM assistant_messages")
