@@ -57,26 +57,28 @@ function attach(conn: DeviceConn) {
       const { pending } = get(key);
       if (pending?.requestId === e.request_id) set(key, { pending: { ...pending, steps: [...pending.steps, e.text] } });
     }),
-    // 断线期间可能错过别处的提问，重连后补读
-    conn.events.onReconnect(() => void load(conn)),
+    // 断线期间别处可能提问或清空了对话，重连后重新读取最新一页
+    conn.events.onReconnect(() => void load(conn, undefined, true)),
   ];
   attached.set(key, { conn, off: () => offs.forEach((off) => off()) });
   if (current) {
     bump(key);
     set(key, { pending: null });
-    void load(conn);
+    void load(conn, undefined, true);
   }
 }
 
 function detachMissing(conns: readonly DeviceConn[]) {
   for (const [key, { conn, off }] of attached) {
-    if (conns.includes(conn)) continue;
+    if (conns.includes(conn) || !attached.get(key)) continue;
     off();
-    attached.delete(key);
+    // 留下记录：同一设备换了新连接时 attach 据此重新读取
+    attached.set(key, { conn, off: () => {} });
   }
 }
 
-async function load(conn: DeviceConn, before?: number) {
+/** fresh：丢掉本地已有的消息，以服务端最新一页为准 */
+async function load(conn: DeviceConn, before?: number, fresh = false) {
   const key = conn.identityKey;
   if (loading.has(key)) return;
   loading.add(key);
@@ -85,7 +87,8 @@ async function load(conn: DeviceConn, before?: number) {
     const page = await conn.client.assistantMessages({ limit: 50, before });
     if (at !== epoch(key)) return;
     const { items, hasMore } = get(key);
-    set(key, { items: merge(items, page.items), hasMore: before || !get(key).loaded ? page.has_more : hasMore, loaded: true });
+    if (fresh) set(key, { items: merge(items.filter((m) => m.id < 0), page.items), hasMore: page.has_more, loaded: true });
+    else set(key, { items: merge(items, page.items), hasMore: before || !get(key).loaded ? page.has_more : hasMore, loaded: true });
   } catch (e) {
     if (at === epoch(key)) set(key, { loaded: true, error: { text: errText(e), code: errCode(e), draft: "" } });
   } finally {
@@ -128,12 +131,14 @@ export function useAssistantConn(route?: Pick<Route, "device" | "page" | "id">):
   const conns = useConnections();
   const { scope } = useMergedConvs();
   const fixed = route?.id && route.page !== "home" ? route.device : scope !== "all" ? scope : null;
+  // 助理页地址带着设备（从助理栏「在主界面打开」进入时），汇总范围下优先用它
+  const preferred = route?.page === "home" && route.id === "assistant" ? route.device : null;
   return useMemo(() => {
     const usable = conns.filter((c) => c.enabled && c.canOperate && c.status.phase === "online" && (fixed === null || c.key === fixed));
     const ok = usable.filter((c) => supports(c, "assistant_v1"));
-    const conn = ok.find((c) => c.isLocal) ?? ok[0] ?? null;
+    const conn = ok.find((c) => c.key === preferred) ?? ok.find((c) => c.isLocal) ?? ok[0] ?? null;
     return { conn, reason: conn ? "" : usable.length ? "outdated" : "offline" };
-  }, [conns, fixed]);
+  }, [conns, fixed, preferred]);
 }
 
 export function useAssistant(conn: DeviceConn | null) {

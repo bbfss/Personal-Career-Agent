@@ -133,6 +133,26 @@ describe("assistant dock", () => {
     expect(box().disabled).toBe(true);
   });
 
+  it("keeps unsent drafts with their own device", async () => {
+    scope = "all";
+    const other = fakeConn({ key: "vps", identityKey: "vps-1", isLocal: false });
+    conns = [conn, other];
+    await act(async () => root.render(<Chat label="dock" />));
+    await flush();
+    await type(box(), "A 公司的底价");
+    // 本机离线，助理换到另一台设备：草稿不跟过去
+    conns = [fakeConn({ phase: "offline" }), other];
+    await act(async () => root.render(<Chat label="dock" at={{ ...route }} />));
+    expect(box().value).toBe("");
+    await press(box(), {});
+    await flush();
+    expect(other.client.sendAssistant).not.toHaveBeenCalled();
+    // 回到本机，草稿还在
+    conns = [conn, other];
+    await act(async () => root.render(<Chat label="dock" at={{ ...route }} />));
+    expect(box().value).toBe("A 公司的底价");
+  });
+
   it("does not duplicate messages when the first load overlaps a send", async () => {
     let finish!: (v: unknown) => void;
     conn.client.assistantMessages.mockReturnValue(new Promise((r) => { finish = r; }));

@@ -176,9 +176,22 @@ export function AssistantMessages({ session, markSize = 24, className }: { sessi
 }
 
 /** 输入框：Enter 发送，Shift+Enter 换行，输入法选字时的 Enter 不发送 */
+// 没发出去的草稿按设备分开保存：设备切换后不会把给 A 的内容发给 B
+const drafts = new Map<string, string>();
+
 export function AssistantComposer({ session, page, className }: { session: AssistantSession; page?: boolean; className?: string }) {
   const { conn, reason, assistant: { state, send }, context, label } = session;
-  const [text, setText] = useState("");
+  const key = conn?.identityKey ?? "";
+  const [draft, setDraft] = useState(() => ({ key, text: drafts.get(key) ?? "" }));
+  // 设备变了就换成那台设备自己的草稿（在渲染中切换，按键不会落到旧草稿上）
+  const current = draft.key === key ? draft : { key, text: drafts.get(key) ?? "" };
+  if (current !== draft) setDraft(current);
+  const text = current.text;
+  const setText = (next: string | ((t: string) => string)) => setDraft((d) => {
+    const t = typeof next === "function" ? next(d.key === key ? d.text : drafts.get(key) ?? "") : next;
+    if (key) drafts.set(key, t);
+    return { key, text: t };
+  });
   const box = useRef<HTMLTextAreaElement>(null);
   // 发送失败时把原文放回输入框
   useEffect(() => { if (state.error?.draft) setText((t) => t || state.error!.draft); }, [state.error]);
@@ -191,7 +204,7 @@ export function AssistantComposer({ session, page, className }: { session: Assis
   const disabled = !conn;
   const busy = !!state.pending;
   const submit = () => {
-    if (disabled || busy || !text.trim()) return;
+    if (disabled || busy || !text.trim() || current.key !== conn?.identityKey) return;
     void send(text, context);
     setText("");
   };
@@ -293,7 +306,7 @@ function DockBody({ session, route, onCollapse, titlebar }: { session: Assistant
       <NewConversation session={session}>{(open) =>
         <button type="button" className="icon-btn h-7 w-7" title="新对话" aria-label="新对话" disabled={!items.length} onClick={open}><SquarePen className="h-4 w-4" /></button>}
       </NewConversation>
-      <a className="icon-btn h-7 w-7" title="在主界面打开" aria-label="在主界面打开" href={href("home", "assistant")}><Maximize2 className="h-4 w-4" /></a>
+      <a className="icon-btn h-7 w-7" title="在主界面打开" aria-label="在主界面打开" href={href("home", "assistant", session.conn?.key)}><Maximize2 className="h-4 w-4" /></a>
       <button type="button" className="icon-btn h-7 w-7" title="收起助理栏" aria-label="收起助理栏" onClick={onCollapse}><PanelRightClose className="h-4 w-4" /></button>
     </header>
     <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-4 py-4">

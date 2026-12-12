@@ -11,7 +11,7 @@ from plugins.knowledge.search_wiki import read_wiki, search_wiki
 
 from . import llm
 from .tools import ToolContext, ToolError
-from .workspace import ai_readable, parse_wiki
+from .workspace import ai_readable, parse_wiki, private_wiki_docs
 
 
 class Page(BaseModel):
@@ -52,8 +52,12 @@ class Lookup:
         self.steps = []
 
     @cached_property
+    def board_data(self):
+        return self.board()
+
+    @cached_property
     def customers(self):
-        board = self.board()
+        board = self.board_data
         readable = {f["name"] for f in board["schema"] if ai_readable(f)}
         # 渠道也是档案字段，设为 AI 不可见后查询和统计都不再返回
         self.channel_readable = "channel" in readable
@@ -158,11 +162,12 @@ def answer(ctx, target, body, board, staff):
         raise Busy
     try:
         user = ctx.store.add_assistant_message("user", body.text.strip())
-        messages = [{"role": "system", "content": prompt}]
-        messages.extend({"role": m["role"], "content": m["text"] if _refs_readable(ctx, m["refs"]) else WITHHELD}
-                        for m in ctx.store.assistant_messages(20))
         try:
-            return _loop(ctx, target, body, lookup, messages, user)
+            basis = _basis(ctx, lookup)
+            messages = [{"role": "system", "content": prompt}]
+            messages.extend({"role": m["role"], "content": m["text"] if m["role"] == "user" or _still_allowed(ctx, m, basis) else WITHHELD}
+                            for m in ctx.store.assistant_messages(20, with_basis=True))
+            return _loop(ctx, target, body, lookup, messages, user, json.dumps(basis, ensure_ascii=False))
         except BaseException:
             # 没有答复就不留下这条提问，重试时不会出现重复问题
             ctx.store.delete_assistant_message(user["id"])
@@ -171,14 +176,37 @@ def answer(ctx, target, body, board, staff):
         ctx.store.assistant_lock.release()
 
 
-WITHHELD = "（这条回答引用的知识库文档已删除或设为仅内部，内容不再提供）"
+WITHHELD = "（此后 AI 可读的资料范围收窄了，这条回答不再提供）"
+
+
+def _basis(ctx, lookup):
+    """此刻 AI 读不到的档案字段和知识库文档，以及知识库工具是否可用"""
+    wiki = ctx.workspace.wiki_dir
+    return {
+        "fields": sorted(f["name"] for f in lookup.board_data["schema"] if not ai_readable(f)),
+        "wiki": sorted(d.path.relative_to(wiki).as_posix() for d in private_wiki_docs(ctx.workspace)),
+        "kb": "search_wiki" in ctx.registry().available(),
+    }
+
+
+def _still_allowed(ctx, m, now):
+    """
+    历史回答只在权限没有收紧时交给模型：回答之后新设为 AI 不可读的字段、仅内部的文档、停用的知识库，
+    都可能被这条回答（或复述它的回答）带出来，所以整条不再提供。引用的文档被删除时同样不提供。
+    """
+    try:
+        old = json.loads(m.get("basis") or "")
+    except ValueError:
+        return False
+    if not isinstance(old, dict) or not set(now["fields"]) <= set(old.get("fields", [])):
+        return False
+    if not set(now["wiki"]) <= set(old.get("wiki", [])) or (old.get("kb") and not now["kb"]):
+        return False
+    return _refs_readable(ctx, m["refs"])
 
 
 def _refs_readable(ctx, refs):
-    """历史回答引用的知识库文档要按当前权限重新核对，撤回权限后旧回答也不再交给模型。"""
     wiki = [r["id"] for r in refs if r.get("kind") == "wiki"]
-    if wiki and "search_wiki" not in ctx.registry().available():
-        return False
     for path in wiki:
         try:
             dest = ctx.workspace.wiki_path(path)
@@ -189,7 +217,7 @@ def _refs_readable(ctx, refs):
     return True
 
 
-def _loop(ctx, target, body, lookup, messages, user):
+def _loop(ctx, target, body, lookup, messages, user, basis):
     for i in range(MAX_ROUNDS):
         msg = llm.chat(messages, tools=TOOLS if i < MAX_ROUNDS - 1 else None, target=target)
         calls = msg.get("tool_calls")
@@ -197,7 +225,7 @@ def _loop(ctx, target, body, lookup, messages, user):
             text = (msg.get("content") or "").strip()
             if not text:
                 raise llm.LLMError("助理未返回回答")
-            reply = ctx.store.add_assistant_message("assistant", text, list(lookup.refs.values()), lookup.steps)
+            reply = ctx.store.add_assistant_message("assistant", text, list(lookup.refs.values()), lookup.steps, basis)
             return {"user": user, "assistant": reply}
         if i == MAX_ROUNDS - 1:
             break

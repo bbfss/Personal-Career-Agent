@@ -818,37 +818,53 @@ def test_assistant_business_queries(client, monkeypatch):
 
 def test_assistant_respects_current_permissions(client, monkeypatch):
     client.post("/api/inbound", json={"name": "小周", "text": "你好", "channel": "wechat"})
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    doc = client.state.ws.wiki_path("报价.md")
+    doc.write_text("# 报价\n底价 8617 元", encoding="utf-8")
+    sent, script = [], []
+
+    def chat(messages, **kwargs):
+        sent.append(json.dumps(messages, ensure_ascii=False))
+        step = script.pop(0)
+        return step(messages) if callable(step) else step
+
+    def call(name, args="{}"):
+        return {"role": "assistant", "tool_calls": [{"id": name, "function": {"name": name, "arguments": args}}]}
+
+    def ask(text, *steps):
+        script[:] = list(steps)
+        sent.clear()
+        assert client.post("/api/assistant/messages", json={"text": text}).status_code == 200
+        return sent[0]
+
+    monkeypatch.setattr(llm, "chat", chat)
+    ask("底价多少", call("read_wiki", '{"path":"报价.md"}'), {"role": "assistant", "content": "底价 8617 元"})
+    # 复述的回答没有引用，但内容来自文档
+    assert "8617" in ask("简短复述", {"role": "assistant", "content": "8617 元"})
+    ask("按渠道统计", call("stats"), {"role": "assistant", "content": "渠道：wechat 1 位"})
+    assert "wechat" in ask("还有吗", {"role": "assistant", "content": "没有了"})
+
+    # 渠道设为 AI 不可见：新查询不返回渠道，此前提到渠道的回答也不再交给模型
     revision = client.get("/api/client-schema").json()["revision"]
     res = client.patch("/api/client-schema/fields/channel", json=dict(revision=revision, changes={"ai_access": "none"}))
     assert res.status_code == 200, res.text
-    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
-    monkeypatch.setenv("LLM_MODEL", "fake")
-    store = client.state.store
-    doc = client.state.ws.wiki_path("报价.md")
-    doc.write_text("# 报价\n底价 88 元", encoding="utf-8")
-    store.add_assistant_message("user", "底价多少")
-    store.add_assistant_message("assistant", "底价 88 元", [{"kind": "wiki", "id": "报价.md", "title": "报价"}])
-    seen = []
 
-    def chat(messages, **kwargs):
-        seen.append(messages)
-        if messages[-1]["role"] == "user":
-            return {"role": "assistant", "tool_calls": [
-                {"id": "1", "function": {"name": "search_customers", "arguments": "{}"}},
-                {"id": "2", "function": {"name": "stats", "arguments": "{}"}}]}
+    def check(messages):
         rows, stats = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
         assert rows["items"][0]["channel"] is None and "channel" not in rows["items"][0]["fields"]
         assert "channel" not in stats
         return {"role": "assistant", "content": "好的"}
 
-    monkeypatch.setattr(llm, "chat", chat)
-    assert client.post("/api/assistant/messages", json={"text": "第一次"}).status_code == 200
-    assert "底价 88 元" in json.dumps(seen[0], ensure_ascii=False)
-    # 文档改成仅内部后，引用过它的旧回答不再交给模型
-    doc.write_text("---\nagent_access: false\n---\n# 报价\n底价 88 元", encoding="utf-8")
-    seen.clear()
-    assert client.post("/api/assistant/messages", json={"text": "第二次"}).status_code == 200
-    assert "88" not in json.dumps(seen[0], ensure_ascii=False)
+    first = ask("再看看", {"role": "assistant", "tool_calls": [
+        {"id": "1", "function": {"name": "search_customers", "arguments": "{}"}},
+        {"id": "2", "function": {"name": "stats", "arguments": "{}"}}]}, check)
+    assert "wechat" not in first and "8617" not in first  # 权限收紧前的回答一律不再提供
+
+    # 之后的回答按新权限记录，可以继续作为上下文；文档设为仅内部后再次收紧
+    assert "好的" in ask("继续", {"role": "assistant", "content": "嗯"})
+    doc.write_text("---\nagent_access: false\n---\n# 报价\n底价 8617 元", encoding="utf-8")
+    assert "好的" not in ask("最后", {"role": "assistant", "content": "完"})
 
 
 def test_assistant_round_limit(client, monkeypatch):
