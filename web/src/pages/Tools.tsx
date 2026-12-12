@@ -602,6 +602,86 @@ function PluginAction({
   );
 }
 
+function PluginDeviceChanges({ name, devices, reload, onClose }: {
+  name: string;
+  devices: { conn: DeviceConn; plugin: Plugin }[];
+  reload: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const [draft, setDraft] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState(false);
+  const [errors, setErrors] = useState<string[]>([]);
+  const rows = devices.map(({ conn, plugin }) => {
+    const key = `${conn.key}:${conn.generation}`;
+    const enabled = plugin.status === "enabled" || plugin.status === "error";
+    const needsConfig = plugin.auth !== "none" && plugin.config_schema.some(f =>
+      f.required && (plugin.config[f.name] == null || plugin.config[f.name] === ""));
+    const reason = !conn.canOperate ? "只读"
+      : plugin.id === "web-channel" ? "内置常驻"
+      : !enabled && plugin.kind === "connector" && plugin.auth === "none" ? "开发中"
+      : !enabled && plugin.auth === "oauth2" && !plugin.account ? "需先授权"
+      : !enabled && needsConfig ? "需先配置" : "";
+    return { conn, plugin, key, enabled, reason, checked: reason ? enabled : draft[key] ?? enabled };
+  });
+  const changes = rows.filter(row => row.checked !== row.enabled);
+  const setAll = (on: boolean) => {
+    setErrors([]);
+    setDraft(Object.fromEntries(rows.filter(row => !row.reason).map(row => [row.key, on])));
+  };
+  const submit = async () => {
+    setBusy(true);
+    setErrors([]);
+    const failures: string[] = [];
+    const retry: Record<string, boolean> = {};
+    await Promise.all(changes.map(async ({ conn, plugin, checked, key }) => {
+      try {
+        if (checked) await conn.client.enablePlugin(plugin.id);
+        else await conn.client.disablePlugin(plugin.id);
+      } catch (error) {
+        retry[key] = checked;
+        failures.push(`${conn.name}：${errText(error)}`);
+      }
+    }));
+    setDraft(retry);
+    try {
+      await reload();
+    } catch (error) {
+      failures.push(`刷新失败：${errText(error)}`);
+    }
+    setBusy(false);
+    if (failures.length) setErrors(failures);
+    else {
+      toast(`已更新 ${changes.length} 台设备`, "ok");
+      onClose();
+    }
+  };
+  return <Modal open title={`${name} · 全部设备`} onClose={() => !busy && onClose()} width={480}>
+    <div className="flex gap-2">
+      {[true, false].map(on => <button type="button" key={String(on)} className="btn-outline"
+        disabled={busy || !rows.some(row => !row.reason && row.checked !== on)}
+        onClick={() => setAll(on)}>{on ? "全部启用" : "全部停用"}</button>)}
+    </div>
+    <div className="my-3 divide-y divide-line">
+      {rows.map(({ key, conn, plugin, enabled, checked, reason }) => (
+        <div key={key} className="flex items-center gap-2 py-3">
+          <DeviceIcon platform={conn.platform} className="h-4 w-4 shrink-0" />
+          <span className="min-w-0 flex-1 break-all">{conn.name}</span>
+          <span className="shrink-0 text-2xs text-muted">{reason || (checked === enabled ? STATUS[plugin.status] : checked ? "待启用" : "待停用")}</span>
+          <Switch label={`启用 ${conn.name}`} checked={checked} disabled={busy || !!reason}
+            onChange={on => { setErrors([]); setDraft(prev => ({ ...prev, [key]: on })); }} />
+        </div>
+      ))}
+    </div>
+    {errors.length > 0 && <p role="alert" className="whitespace-pre-line text-danger">{errors.join("\n")}</p>}
+    <div className="mt-4 flex justify-end gap-2">
+      <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
+      <button type="button" className="btn-primary" disabled={busy || !changes.length} onClick={submit}>
+        {busy && <Spinner />}提交更改（{changes.length}）
+      </button>
+    </div>
+  </Modal>;
+}
+
 function PluginDetail({
   plugin,
   section,
@@ -637,6 +717,7 @@ function PluginDetail({
   }, [reload, onlineConns.length, reloadSiblings, currentConn]);
   const [remove, setRemove] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [batch, setBatch] = useState(false);
   const sectionTitle = SECTION_META[section].title;
 
   return (
@@ -647,31 +728,38 @@ function PluginDetail({
           {sectionTitle}
         </a>
         {siblings.length > 1 && (
-          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="切换设备配置">
-            {siblings.map((s) => {
-              const active = s.conn.key === device;
-              const on = s.plugin.status === "enabled";
-              return (
-                <a
-                  key={s.conn.key}
-                  role="tab"
-                  aria-selected={active}
-                  href={href(section, s.plugin.id, s.conn.key)}
-                  className={cx(
-                    "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors",
-                    active
-                      ? "border-primary/50 bg-primary-soft/50 text-fg"
-                      : "border-line bg-panel text-muted hover:bg-hover hover:text-fg",
-                  )}
-                >
-                  <DeviceIcon platform={s.conn.platform} className={cx("h-3.5 w-3.5", on ? "text-ok" : "text-faint")} />
-                  <span className="max-w-[160px] truncate">{s.conn.name}</span>
-                  <span className={cx("h-1.5 w-1.5 rounded-full", on ? "bg-ok" : "bg-faint")} />
-                </a>
-              );
-            })}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {section === "plugins" && <button type="button" className="btn-outline h-8" onClick={() => setBatch(true)}>
+              <Laptop className="h-3.5 w-3.5" />全部设备
+            </button>}
+            <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="切换设备配置">
+              {siblings.map((s) => {
+                const active = s.conn.key === device;
+                const on = s.plugin.status === "enabled";
+                return (
+                  <a
+                    key={s.conn.key}
+                    role="tab"
+                    aria-selected={active}
+                    href={href(section, s.plugin.id, s.conn.key)}
+                    className={cx(
+                      "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors",
+                      active
+                        ? "border-primary/50 bg-primary-soft/50 text-fg"
+                        : "border-line bg-panel text-muted hover:bg-hover hover:text-fg",
+                    )}
+                  >
+                    <DeviceIcon platform={s.conn.platform} className={cx("h-3.5 w-3.5", on ? "text-ok" : "text-faint")} />
+                    <span className="max-w-[160px] truncate">{s.conn.name}</span>
+                    <span className={cx("h-1.5 w-1.5 rounded-full", on ? "bg-ok" : "bg-faint")} />
+                  </a>
+                );
+              })}
+            </div>
           </div>
         )}
+        {batch && <PluginDeviceChanges name={plugin.name} devices={siblings} onClose={() => setBatch(false)}
+          reload={async () => { await Promise.all([reload(), reloadSiblings()]); }} />}
         <header className="flex flex-wrap items-start gap-3">
           <PluginIcon plugin={plugin} />
           <div className="min-w-0 flex-1">
