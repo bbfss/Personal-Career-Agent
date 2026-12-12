@@ -497,10 +497,12 @@ export function DeleteDialog({ conn, spec, onClose }: { conn: DeviceConn; spec: 
       toast(`已删除「${spec.label}」`, "ok");
       onClose(true);
     } catch (error) {
+      let stuck = false;
       if (hid) {
         const latest = await conn.client.clientSchema().catch(() => null);
-        if (latest) await conn.client.patchField(spec.name, { revision: latest.revision, changes: { hidden: false } }).catch(() => {});
+        stuck = !latest || !(await conn.client.patchField(spec.name, { revision: latest.revision, changes: { hidden: false } }).then(() => true, () => false));
       }
+      if (stuck) toast(`「${spec.label}」已停用但没有删除，表格里暂时看不到这一列`, "error");
       // 人数或版本已变化：重新读取，由用户核对后再决定
       setErr(errCode(error) === "REVISION_CONFLICT" ? "字段已在别处更新，请核对后再次删除" : errText(error));
       setBusy(false);

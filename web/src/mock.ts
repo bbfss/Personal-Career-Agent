@@ -1906,7 +1906,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
 
   if (p === "/api/update" || p === "/api/update/check") return updateSnapshot(p.endsWith("/check"));
   if (p === "/api/update/apply") return { job: applyUpdate(body as unknown as UpdateApplyRequest) };
-  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "wiki_write_v1", "boss_feed_v1", "agent_versions_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
+  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "contact_expect_v1", "wiki_write_v1", "boss_feed_v1", "agent_versions_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
   if (p === "/api/auth/session") return { session_id: null, scopes: ["read", "operate"] };
   if (p === "/api/health") return { llm: models.length > 0, amap: false, workspace: "examples/workspace" };
   if (p === "/api/conversations") {

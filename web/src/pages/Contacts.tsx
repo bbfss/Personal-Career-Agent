@@ -6,7 +6,7 @@ import {
   Download, EyeOff, GripVertical, Hash, ListFilter, Pencil, Plus, Search, SquareCheck, SquarePen, Tags, Trash2, Type, Users, X,
 } from "lucide-react";
 import {
-  blankView, createTargetState, DEFAULT_VIEW_ID, DeviceContext, envApiBase, errText, fieldKind, formatValue, isEmptyValue, isSystemField, isUnconfirmed,
+  ApiError, blankView, createTargetState, DEFAULT_VIEW_ID, DeviceContext, envApiBase, errCode, errText, fieldKind, formatValue, isEmptyValue, isSystemField, isUnconfirmed,
   localBase, matchAll, needsValue, OP_LABEL, OPS, orderColumns, platform, probeHealth, rowFieldCompatible, saveApiBase, setDesktopCloseBehavior, sortRows,
   storedApiBase, toCsv, useConnections, useContact, useDesktopHostState, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs,
   useScopedAgents, useScopeFields, useWorkspaceRevision, valueProblem,
@@ -372,7 +372,7 @@ function BulkEdit({ cols, rows, connOf, onDone, onClose }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const spec = editable.find((c) => c.key === key)?.spec;
-  const empty = isEmptyValue(value) || (Array.isArray(value) && !value.length);
+  const empty = isEmptyValue(value) || (typeof value === "string" && !value.trim()) || (Array.isArray(value) && !value.length);
   const problem = spec && !clearing ? valueProblem(spec, value) : null;
   const ready = !!spec && !problem && (clearing || !empty);
   const apply = async () => {
@@ -540,10 +540,16 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
     }
     setPending((p) => ({ ...p, [pendingKey]: value }));
     try {
-      const contact = await conn.client.patchContact(row.c.contact_id, { [spec.name]: value });
+      const contact = await conn.client.patchContact(row.c.contact_id, { [spec.name]: value }, { [spec.name]: original ?? null });
       boards.update(conn.identityKey, contact);
       conn.events.emit({ type: "contact", contact_id: contact.id });
     } catch (e) {
+      const latest = errCode(e) === "CONTACT_CONFLICT" ? (e as ApiError).data?.contact as Contact | undefined : undefined;
+      if (latest) {
+        boards.update(conn.identityKey, latest);
+        toast(`「${row.c.name}」的${spec.label}刚被别人修改过，已显示最新内容，请重新编辑`, "error");
+        return;
+      }
       if (isUnconfirmed(e)) conn.events.emit({ type: "contact", contact_id: row.c.contact_id });
       toast(`「${row.c.name}」的${spec.label}没有保存：${errText(e)}`, "error");
     } finally {

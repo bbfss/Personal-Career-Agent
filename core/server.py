@@ -331,6 +331,15 @@ logging.getLogger("uvicorn.access").addFilter(redact_oauth_access)
 # ---- 请求体 ----
 class ContactPatch(BaseModel):
     updates: dict[str, Any]
+    # 编辑开始时看到的值：与当前值不同说明别人已经改过，拒绝覆盖
+    expected: dict[str, Any] | None = None
+
+
+def _same_value(a, b) -> bool:
+    empty = lambda v: v is None or v == "" or v == []  # noqa: E731
+    if empty(a) and empty(b):
+        return True
+    return json.dumps(a, ensure_ascii=False, sort_keys=True, default=str) == json.dumps(b, ensure_ascii=False, sort_keys=True, default=str)
 
 
 class ContactCreate(BaseModel):
@@ -1131,11 +1140,15 @@ def create_app() -> FastAPI:
 
     @app.patch("/api/contacts/{cid}")
     def patch_contact(cid: str, body: ContactPatch):
-        get_doc(cid)
-        try:
-            S.ws.update_client(cid, body.updates, actor="human")
-        except (ValueError, KeyError) as e:
-            raise management.Problem(str(e)) from None
+        with S.ws.transaction():
+            doc = get_doc(cid)
+            if body.expected and any(not _same_value(doc.meta.get(k), v) for k, v in body.expected.items()):
+                return JSONResponse({"code": "CONTACT_CONFLICT", "detail": "这项内容刚被别人修改过", "data": {"contact": contact_payload(cid)}},
+                                    status_code=409)
+            try:
+                S.ws.update_client(cid, body.updates, actor="human")
+            except (ValueError, KeyError) as e:
+                raise management.Problem(str(e)) from None
         S.store.publish({"type": "contact", "contact_id": cid})
         return contact_payload(cid)
 
