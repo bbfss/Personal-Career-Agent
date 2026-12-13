@@ -1,5 +1,5 @@
 // 演示数据：仅 dev 模式可用。?mock=general（默认）通用客服，?mock=rider 岗位与面试，?mock=empty 冷启动
-import {
+import { type AssistantMessage,
   ApiError, proposalFeed, proposalKind, type BossFeed, type BossAckResult,
   getHostConn,
   installMock,
@@ -1470,6 +1470,32 @@ if (VARIANT === "general") {
   personas.get(a.id)!.versions.v1 = { persona: a.persona, playbook: "先了解客户的需求，再给出下一步。", model: { ...a.model, temperature: 0.5 } };
 }
 
+// ---------------------------------------------------------------- 助理（演示：按问题挑几位客户作答）
+const assistantLog: AssistantMessage[] = [];
+let assistantId = 1;
+async function handleAssistant(method: string, q: URLSearchParams, body: any): Promise<unknown> {
+  if (method === "GET") {
+    const before = Number(q.get("before") ?? Infinity), limit = Number(q.get("limit") ?? 50);
+    const rows = assistantLog.filter((m) => m.id < before);
+    return { items: structuredClone(rows.slice(-limit)), has_more: rows.length > limit };
+  }
+  if (method === "DELETE") { assistantLog.length = 0; return null; }
+  const text = String(body?.text ?? "").trim();
+  if (!text) throw new ApiError(422, "问题不能为空");
+  const add = (m: Omit<AssistantMessage, "id" | "created_at">) => { const r = { ...m, id: assistantId++, created_at: now() }; assistantLog.push(r); return r; };
+  const user = add({ role: "user", text, refs: [], steps: [] });
+  const steps = ["查找客户", "读取客户档案"];
+  for (const step of steps) { await wait(500); emit({ type: "assistant.step", request_id: body.request_id, text: step }); }
+  const quiet = [...contacts.entries()].filter(([, c]) => c.status !== "resolved").sort((a, b) => a[1].updated_at - b[1].updated_at).slice(0, 4);
+  const names = quiet.map(([id, c]) => ({ id, name: String(c.meta.name ?? id) }));
+  const answer = names.length
+    ? `有 **${names.length} 位**客户需要留意：\n\n${names.map((n) => `- ${n.name}`).join("\n")}\n\n建议先跟进 ${names[0].name}。（演示数据）`
+    : "目前没有需要留意的客户。（演示数据）";
+  const assistant = add({ role: "assistant", text: answer, steps: ["查找客户「待跟进」", `读取客户「${names[0]?.name ?? ""}」`],
+    refs: names.map((n) => ({ kind: "contact" as const, id: n.id, title: n.name })) });
+  return { user, assistant };
+}
+
 async function handle(method: string, url: string, body: any): Promise<unknown> {
   await wait(120);
   const u = new URL(url, location.origin);
@@ -1483,6 +1509,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if (proposalRes !== undefined) return proposalRes;
   const managed = handleSchema(method, p, q, body) ?? handleWiki(method, p, q, body);
   if (managed !== undefined) return managed;
+  if (p === "/api/assistant/messages") return handleAssistant(method, q, body);
 
   if (p === "/api/skills") {
     if (method === "GET") return skills.map(({ body: _b, ...s }) => structuredClone(s));
@@ -1906,7 +1933,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
 
   if (p === "/api/update" || p === "/api/update/check") return updateSnapshot(p.endsWith("/check"));
   if (p === "/api/update/apply") return { job: applyUpdate(body as unknown as UpdateApplyRequest) };
-  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "contact_expect_v1", "wiki_write_v1", "boss_feed_v1", "agent_versions_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
+  if (p === "/api/env/info") return { device_id: "mock-host", name: "演示设备", public_key: "", version: updateState.current.version, capabilities: ["workspace_v1", "client_schema_v1", "contact_expect_v1", "wiki_write_v1", "boss_feed_v1", "assistant_v1", "agent_versions_v1", "update_v1", "status_auto_reply_v1"], epoch: updateState.current.epoch, platform: "mac", workspace_name: workspaceState.name || null };
   if (p === "/api/auth/session") return { session_id: null, scopes: ["read", "operate"] };
   if (p === "/api/health") return { llm: models.length > 0, amap: false, workspace: "examples/workspace" };
   if (p === "/api/conversations") {

@@ -549,6 +549,10 @@ html[data-chrome="frameless"] :is(.dialog-overlay, [role="dialog"], [role="menu"
 
 /* Windows：贴窗口右上角的顶栏为最小化 / 最大化 / 关闭让出安全区（+12px 呼吸间距） */
 html[data-desktop="win32"][data-chrome="frameless"] .titlebar-end { padding-right: calc(var(--win-controls-inset) + 12px); }
+/* 右侧助理栏展开时由它让出安全区，页面顶栏不重复让；收起成 44px 窄条时页面只让窄条以外的部分，窄条上的按钮放到标题栏下方 */
+html[data-desktop="win32"][data-chrome="frameless"][data-assistant-dock="open"] [data-pages] .titlebar-end { padding-right: revert-layer; }
+html[data-desktop="win32"][data-chrome="frameless"][data-assistant-dock="rail"] [data-pages] .titlebar-end { padding-right: max(12px, calc(var(--win-controls-inset) + 12px - 44px)); }
+html[data-desktop="win32"][data-chrome="frameless"] .assistant-rail { padding-top: calc(var(--titlebar-h) + 8px); }
 
 /* 顶部拖拽占位：Gate 引导页（.titlebar-spacer）与无标题栏滚动页（.titlebar-strip，吸顶并与正文上边距重叠）；浏览器端不占位 */
 .titlebar-spacer, .titlebar-strip { display: none; }

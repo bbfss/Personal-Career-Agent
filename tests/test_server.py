@@ -714,3 +714,178 @@ def test_status_bot_triggers_immediate_ai_reply_and_respects_guards(tmp_path, mo
             c.state.debouncer._deferred.clear()
     finally:
         c.__exit__(None, None, None)
+
+
+def test_assistant_history(client):
+    from core.store import Store
+
+    store = client.state.store
+    path = "/api/assistant/messages"
+    first = store.add_assistant_message("user", "你好")
+    second = store.add_assistant_message("assistant", "你好", [], ["查看待处理客户"])
+    third = store.add_assistant_message("user", "还有呢")
+    assert Store(store.path).assistant_messages() == [first, second, third]
+    assert client.get(path, params={"limit": 2}).json() == {"items": [second, third], "has_more": True}
+    assert client.get(path, params={"before": second["id"]}).json() == {"items": [first], "has_more": False}
+    # 正在回答时提问和清空都立即告知，不排队等待
+    with store.assistant_lock:
+        busy = client.delete(path)
+        assert busy.status_code == 409 and busy.json()["code"] == "ASSISTANT_BUSY"
+    assert client.delete(path).status_code == 204
+    assert client.get(path).json() == {"items": [], "has_more": False}
+
+
+def test_assistant_no_model(client):
+    result = client.post("/api/assistant/messages", json={"text": "你好"})
+    assert result.status_code == 409
+    assert result.json()["code"] == "ASSISTANT_NO_MODEL"
+
+
+def test_assistant_busy(client, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    with client.state.store.assistant_lock:
+        result = client.post("/api/assistant/messages", json={"text": "你好"})
+    assert result.status_code == 409 and result.json()["code"] == "ASSISTANT_BUSY"
+    assert client.get("/api/assistant/messages").json()["items"] == []
+
+
+def test_assistant_read_only(client, monkeypatch):
+    cid = client.post("/api/inbound", json={"name": "测试小王", "text": "你好"}).json()["contact_id"]
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    store = client.state.store
+    cursor = store.event_cursor()
+
+    def chat(messages, tools, target):
+        assert target.model == "fake"
+        assert cid in messages[0]["content"]
+        assert "send_message" not in [t["function"]["name"] for t in tools]
+        if messages[-1]["role"] == "user":
+            return {"role": "assistant", "tool_calls": [
+                {"id": "1", "function": {"name": "search_customers", "arguments": '{"query":"小王"}'}},
+                {"id": "2", "function": {"name": "send_message", "arguments": '{"text":"禁止发送"}'}},
+            ]}
+        assert json.loads(messages[-2]["content"])["items"][0]["id"] == cid
+        assert "只读" in json.loads(messages[-1]["content"])["error"]
+        return {"role": "assistant", "content": "找到测试小王。"}
+
+    monkeypatch.setattr(llm, "chat", chat)
+    path = "/api/assistant/messages"
+    res = client.post(path, json={"text": "查小王", "request_id": "r1", "context": {"page": "contacts", "id": cid}}).json()
+    assert res["assistant"]["refs"] == [{"kind": "contact", "id": cid, "title": "测试小王"}]
+    assert res["assistant"]["steps"] == ["查找客户「小王」"]
+    assert client.get(path).json()["items"] == [res["user"], res["assistant"]]
+    assert len(store.messages(cid)) == 1
+    steps = [e for e in store.events_since(cursor) if e["type"] == "assistant.step"]
+    assert [(e["request_id"], e["text"]) for e in steps] == [("r1", "查找客户")]
+
+
+def test_assistant_business_queries(client, monkeypatch):
+    cid = client.post("/api/inbound", json={"name": "小林", "text": "请联系我"}).json()["contact_id"]
+    store = client.state.store
+    store.create_handoff(cid, "需要确认")
+    store.create_proposal(dict(run_id=1, persona_id="a", persona_version="v1", category="feedback",
+                               target="wiki_fact", title="更新流程", rationale="说明", signature="p1"))
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    client.state.ws.wiki_path("内部.md").write_text("---\nagent_access: false\n---\n仅内部", encoding="utf-8")
+    queries = [
+        ("get_customer", {"id": cid}), ("list_attention", {}), ("stats", {}),
+        ("list_proposals", {"kind": "knowledge"}), ("search_wiki", {"query": "入职流程"}),
+        ("read_wiki", {"path": "入职流程.md"}), ("read_wiki", {"path": "内部.md"}),
+    ]
+
+    def chat(messages, **kwargs):
+        if messages[-1]["role"] == "user":
+            return {"role": "assistant", "tool_calls": [
+                {"id": name, "function": {"name": name, "arguments": json.dumps(args)}} for name, args in queries]}
+        profile, attention, stats, proposals, hits, docs, private = [
+            json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        assert private == {"error": "文档不存在"}
+        assert profile["items"][0]["messages"][-1]["text"] == "请联系我"
+        assert any(row["id"] == cid and "需要确认" in row["reasons"] for row in attention["items"])
+        assert stats["new_today"] == stats["new_this_week"] == 1
+        for group in ("status", "agent", "channel", "stage"):
+            assert sum(stats[group].values()) == stats["total"]
+        assert proposals["items"][0]["title"] == "更新流程"
+        assert isinstance(docs, list), docs
+        assert any(hit["path"] == docs[0]["path"] for hit in hits)
+        assert "入职流程" in docs[0]["body"]
+        return {"role": "assistant", "content": "查询完成"}
+
+    monkeypatch.setattr(llm, "chat", chat)
+    res = client.post("/api/assistant/messages", json={"text": "查询今日情况"}).json()["assistant"]
+    assert len(res["steps"]) == 6
+    assert not any(ref["id"] == "内部.md" for ref in res["refs"])
+    assert [ref["id"] for ref in res["refs"]].count("入职流程.md") == 1
+    assert store.conversation(cid)["unread"] == 1
+
+
+def test_assistant_respects_current_permissions(client, monkeypatch):
+    client.post("/api/inbound", json={"name": "小周", "text": "你好", "channel": "wechat"})
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    doc = client.state.ws.wiki_path("报价.md")
+    doc.write_text("# 报价\n底价 8617 元", encoding="utf-8")
+    sent, script = [], []
+
+    def chat(messages, **kwargs):
+        sent.append(json.dumps(messages, ensure_ascii=False))
+        step = script.pop(0)
+        return step(messages) if callable(step) else step
+
+    def call(name, args="{}"):
+        return {"role": "assistant", "tool_calls": [{"id": name, "function": {"name": name, "arguments": args}}]}
+
+    def ask(text, *steps):
+        script[:] = list(steps)
+        sent.clear()
+        assert client.post("/api/assistant/messages", json={"text": text}).status_code == 200
+        return sent[0]
+
+    monkeypatch.setattr(llm, "chat", chat)
+    ask("底价多少", call("read_wiki", '{"path":"报价.md"}'), {"role": "assistant", "content": "底价 8617 元"})
+    # 复述的回答没有引用，但内容来自文档
+    assert "8617" in ask("简短复述", {"role": "assistant", "content": "8617 元"})
+    ask("按渠道统计", call("stats"), {"role": "assistant", "content": "渠道：wechat 1 位"})
+    assert "wechat" in ask("还有吗", {"role": "assistant", "content": "没有了"})
+
+    # 渠道设为 AI 不可见：新查询不返回渠道，此前提到渠道的回答也不再交给模型
+    revision = client.get("/api/client-schema").json()["revision"]
+    res = client.patch("/api/client-schema/fields/channel", json=dict(revision=revision, changes={"ai_access": "none"}))
+    assert res.status_code == 200, res.text
+
+    def check(messages):
+        rows, stats = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        assert rows["items"][0]["channel"] is None and "channel" not in rows["items"][0]["fields"]
+        assert "channel" not in stats
+        return {"role": "assistant", "content": "好的"}
+
+    first = ask("再看看", {"role": "assistant", "tool_calls": [
+        {"id": "1", "function": {"name": "search_customers", "arguments": "{}"}},
+        {"id": "2", "function": {"name": "stats", "arguments": "{}"}}]}, check)
+    assert "wechat" not in first and "8617" not in first  # 权限收紧前的回答一律不再提供
+
+    # 之后的回答按新权限记录，可以继续作为上下文；文档设为仅内部后再次收紧
+    assert "好的" in ask("继续", {"role": "assistant", "content": "嗯"})
+    doc.write_text("---\nagent_access: false\n---\n# 报价\n底价 8617 元", encoding="utf-8")
+    assert "好的" not in ask("最后", {"role": "assistant", "content": "完"})
+
+
+def test_assistant_round_limit(client, monkeypatch):
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    offered = []
+
+    def chat(messages, tools, target):
+        offered.append(bool(tools))
+        return {"role": "assistant", "tool_calls": [
+            {"id": str(len(offered)), "function": {"name": "delete_contact", "arguments": "{}"}}]}
+
+    monkeypatch.setattr(llm, "chat", chat)
+    res = client.post("/api/assistant/messages", json={"text": "删除客户"})
+    assert res.status_code == 502
+    assert offered == [True] * 5 + [False]
+    # 没得到答复的提问不留在历史里，重试不会重复
+    assert client.get("/api/assistant/messages").json()["items"] == []

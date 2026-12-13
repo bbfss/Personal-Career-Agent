@@ -11,6 +11,7 @@ import {
 import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Optional, Popover, Spinner, toast, useMedia } from "./ui";
 import Inbox from "./pages/Inbox";
 import ApprovalBanner from "./components/ApprovalBanner";
+import { AssistantDock } from "./components/Assistant";
 import { useEnrollState } from "./components/EnrollWait";
 import { PermissionOnboardingModal, permissionAutoOpenReady } from "./components/PermissionOnboarding";
 // 静态引入：旧页面的懒加载资源失效后，更新入口仍然可用
@@ -933,7 +934,8 @@ export default function App() {
           <DeviceBanner route={route} />
           <ApprovalBanner />
           {isMock() && <div className="demo-indicator md:hidden" title="当前使用演示数据">演示</div>}
-          <div className="min-h-0 flex-1">
+          <div className="flex min-h-0 flex-1">
+          <div data-pages className="min-h-0 min-w-0 flex-1">
             {controlGate ?? (unknownDevice ? (
               hostPending && !routeConn ? (
                 <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>
@@ -976,6 +978,8 @@ export default function App() {
                 </Suspense>
               </Boundary>
             ))}
+          </div>
+          {!controlGate && !unknownDevice && <AssistantDock route={route} />}
           </div>
           <MobileNav route={route} onUpdates={openUpdates} />
         </main>

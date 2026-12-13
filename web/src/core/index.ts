@@ -17,3 +17,4 @@ export * from "./updates";
 export * from "./agents";
 export * from "./boss";
 export * from "./table";
+export * from "./assistant";

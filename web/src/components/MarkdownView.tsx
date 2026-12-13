@@ -26,7 +26,13 @@ function ensureHook() {
   });
 }
 
-const MarkdownView = memo(function MarkdownView({ text, className, device }: { text: string; className?: string; device?: DeviceKey }) {
+// 不可信内容里会自动加载资源的标签和属性：图片地址可被用来把数据带到外部
+const UNTRUSTED = {
+  FORBID_TAGS: ["img", "picture", "source", "video", "audio", "track", "iframe", "object", "embed", "svg", "math", "link", "style", "form", "input"],
+  FORBID_ATTR: ["style", "srcset", "background", "poster", "src"],
+};
+
+const MarkdownView = memo(function MarkdownView({ text, className, device, untrusted }: { text: string; className?: string; device?: DeviceKey; untrusted?: boolean }) {
   ensureHook();
   const conn = useDeviceConn(device);
   const client = useClient(device);
@@ -35,11 +41,11 @@ const MarkdownView = memo(function MarkdownView({ text, className, device }: { t
   const html = useMemo(() => {
     activeAbsUrl = (u) => client.absUrl(u);
     try {
-      return DOMPurify.sanitize(marked.parse(text || "", { async: false }) as string);
+      return DOMPurify.sanitize(marked.parse(text || "", { async: false }) as string, untrusted ? UNTRUSTED : {});
     } finally {
       activeAbsUrl = null;
     }
-  }, [text, client, base, media]);
+  }, [text, client, base, media, untrusted]);
   return <div className={className ? `md ${className}` : "md"} dangerouslySetInnerHTML={{ __html: html }} />;
 });
 

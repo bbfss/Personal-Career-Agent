@@ -4,7 +4,7 @@ import { UnconfirmedMutation } from "./tunnel/mux";
 import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
-  ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
+  ActiveDraft, AssistantMessage, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
   Agent, AgentCreate, AgentExample, AgentExamplesResponse, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, CreateAgentExampleInput, WeChatBridgeLauncher, WeChatBridgeTestResult,
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
@@ -481,6 +481,11 @@ export function createApiClient(options: ClientOptions) {
     revertProposal: (id: number, note?: string) => req<Proposal>("POST", `/api/proposals/${id}/revert`, note ? { note } : {}),
     acceptAllProposals: (body: { persona_id?: string; scope?: ProposalScope; target?: ProposalTarget; category: ProposalCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
       req<ProposalAcceptAll>("POST", "/api/proposals/accept-all", body),
+    assistantMessages: (params: { limit?: number; before?: number } = {}) =>
+      req<{ items: AssistantMessage[]; has_more: boolean }>("GET", `/api/assistant/messages${qs(params)}`),
+    sendAssistant: (body: { text: string; context?: { page: string; id?: string }; request_id?: string }) =>
+      req<{ user: AssistantMessage; assistant: AssistantMessage }>("POST", "/api/assistant/messages", body),
+    clearAssistant: async (): Promise<void> => { await req<void>("DELETE", "/api/assistant/messages"); },
     bossFeed: (hours = 48) => req<BossFeed>("GET", `/api/boss/feed${qs({ hours })}`),
     setBossAcks: (proposal_ids: number[], acked: boolean) => req<BossAckResult>("POST", "/api/boss/acks", { proposal_ids, acked }),
     bossAlerts: (p: { status?: "open" | "all"; include_acked?: boolean; limit?: number } = {}) =>
