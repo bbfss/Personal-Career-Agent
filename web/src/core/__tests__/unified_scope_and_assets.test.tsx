@@ -360,6 +360,36 @@ describe("unified top-left multi-server views and target server selection on cre
     expect(winConn.client.enablePlugin).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the dialog open when a partial batch is followed by new edits", async () => {
+    winConn.client.enablePlugin.mockRejectedValueOnce(new Error("连接中断"));
+    await openDevices();
+    await click("全部启用");
+    await click("提交更改");
+    await click("全部停用");
+    await flush();
+    expect(document.querySelector('[role=dialog]')).not.toBeNull();
+    expect(button("提交更改").textContent).toContain("1");
+    await click("提交更改");
+    expect(vpsConn.client.disablePlugin).toHaveBeenCalledWith("amap");
+    expect(document.querySelector('[role=dialog]')).toBeNull();
+  });
+
+  it("never counts a pending device as confirmed after it goes offline", async () => {
+    await openDevices();
+    winConn.client.plugins.mockRejectedValue(new Error("读取超时"));
+    await click("全部启用");
+    await click("提交更改");
+    Object.assign(winConn, { status: { phase: "offline" } });
+    mockConns = [winConn, vpsConn];
+    await act(async () => { root.render(<Tools section="plugins" routeId="amap" />); });
+    await flush();
+    expect(document.querySelector('[role=dialog]')).not.toBeNull();
+    await click("重新读取");
+    await flush();
+    expect(document.querySelector('[role=dialog]')).not.toBeNull();
+    expect(winConn.client.enablePlugin).toHaveBeenCalledTimes(1);
+  });
+
   it("disables devices whose plugin is enabled but still needs auth", async () => {
     await openDevices("needs_auth");
     await click("全部停用");
@@ -372,7 +402,7 @@ describe("unified top-left multi-server views and target server selection on cre
     Object.assign(mac, { canOperate: false, scopes: ["read"] });
     mac.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "disabled")]);
     const linux = fakeConn("linux", "Linux", "linux", false);
-    linux.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "needs_auth", {
+    linux.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "disabled", {
       auth: "api_key", config_schema: [{ name: "key", label: "Key", type: "string", required: true }],
     })]);
     mockConns.push(mac, linux);
