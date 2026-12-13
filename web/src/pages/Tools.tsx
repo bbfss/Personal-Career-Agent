@@ -611,49 +611,84 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
   const [draft, setDraft] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
+  // 已写入、还没从设备读回确认的更改。自带连接，设备离线或重连也不会被当成已确认
+  const [pending, setPending] = useState<Record<string, { conn: DeviceConn; id: string; target: boolean }>>({});
+  const updated = useRef(new Set<string>());
   const rows = devices.map(({ conn, plugin }) => {
     const key = `${conn.key}:${conn.generation}`;
-    const enabled = plugin.status === "enabled" || plugin.status === "error";
+    // needs_auth 也是已启用（只是缺授权或配置），必须能停用
+    const enabled = plugin.status !== "disabled";
+    const sent = pending[conn.identityKey];
     const needsConfig = plugin.auth !== "none" && plugin.config_schema.some(f =>
       f.required && (plugin.config[f.name] == null || plugin.config[f.name] === ""));
     const reason = !conn.canOperate ? "只读"
+      : sent ? "已提交，待确认"
       : plugin.id === "web-channel" ? "内置常驻"
       : !enabled && plugin.kind === "connector" && plugin.auth === "none" ? "开发中"
       : !enabled && plugin.auth === "oauth2" && !plugin.account ? "需先授权"
       : !enabled && needsConfig ? "需先配置" : "";
-    return { conn, plugin, key, enabled, reason, checked: reason ? enabled : draft[key] ?? enabled };
+    return { conn, plugin, key, enabled, reason, checked: sent ? sent.target : reason ? enabled : draft[key] ?? enabled };
   });
-  const changes = rows.filter(row => row.checked !== row.enabled);
+  const changes = rows.filter(row => !row.reason && row.checked !== row.enabled);
+  const waiting = Object.keys(pending).length;
   const setAll = (on: boolean) => {
     setErrors([]);
     setDraft(Object.fromEntries(rows.filter(row => !row.reason).map(row => [row.key, on])));
+  };
+  // 逐台从设备读回；读不到的留在待确认里
+  const confirm = async (sent: Record<string, { conn: DeviceConn; id: string; target: boolean }>, failures: string[]) => {
+    const left: typeof sent = {};
+    await Promise.all(Object.entries(sent).map(async ([identity, item]) => {
+      try {
+        if (item.conn.identityKey !== identity) throw new Error("设备已更换");
+        const now = (await item.conn.client.plugins()).find(p => p.id === item.id);
+        if (!now) throw new Error("没读到这个插件");
+        if ((now.status !== "disabled") === item.target) updated.current.add(identity);
+        else failures.push(`${item.conn.name}：提交后读到的是「${STATUS[now.status]}」`);
+      } catch {
+        left[identity] = item;
+      }
+    }));
+    setPending(left);
+    try {
+      await reload();
+    } catch (error) {
+      failures.push(`刷新失败：${errText(error)}`);
+    }
+    return left;
+  };
+  // unsent：还有没提交成功的草稿（重新读取时可能存在），这时不能关窗
+  const finish = (left: Record<string, unknown>, failures: string[], unsent = false) => {
+    setErrors(failures);
+    setBusy(false);
+    if (unsent || failures.length || Object.keys(left).length) return;
+    toast(`已更新 ${updated.current.size} 台设备`, "ok");
+    onClose();
   };
   const submit = async () => {
     setBusy(true);
     setErrors([]);
     const failures: string[] = [];
     const retry: Record<string, boolean> = {};
+    const sent = { ...pending };
     await Promise.all(changes.map(async ({ conn, plugin, checked, key }) => {
       try {
         if (checked) await conn.client.enablePlugin(plugin.id);
         else await conn.client.disablePlugin(plugin.id);
+        sent[conn.identityKey] = { conn, id: plugin.id, target: checked };
       } catch (error) {
         retry[key] = checked;
         failures.push(`${conn.name}：${errText(error)}`);
       }
     }));
     setDraft(retry);
-    try {
-      await reload();
-    } catch (error) {
-      failures.push(`刷新失败：${errText(error)}`);
-    }
-    setBusy(false);
-    if (failures.length) setErrors(failures);
-    else {
-      toast(`已更新 ${changes.length} 台设备`, "ok");
-      onClose();
-    }
+    finish(await confirm(sent, failures), failures);
+  };
+  const recheck = async () => {
+    setBusy(true);
+    setErrors([]);
+    const failures: string[] = [];
+    finish(await confirm(pending, failures), failures, changes.length > 0);
   };
   return <Modal open title={`${name} · 全部设备`} onClose={() => !busy && onClose()} width={480}>
     <div className="flex gap-2">
@@ -673,6 +708,10 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
       ))}
     </div>
     {errors.length > 0 && <p role="alert" className="whitespace-pre-line text-danger">{errors.join("\n")}</p>}
+    {waiting > 0 && !busy && <div className="mt-2 flex items-center gap-2 text-muted">
+      <span className="flex-1">{waiting} 台设备已提交，还没读到最新状态</span>
+      <button type="button" className="btn-outline" onClick={recheck}>重新读取</button>
+    </div>}
     <div className="mt-4 flex justify-end gap-2">
       <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
       <button type="button" className="btn-primary" disabled={busy || !changes.length} onClick={submit}>
