@@ -351,8 +351,9 @@ export function createApiClient(options: ClientOptions) {
       req<ClientSchemaPayload>("DELETE", `/api/client-schema/fields/${enc(name)}${qs({ rev, confirm_name: confirmName })}`),
     board: () => req<Board>("GET", "/api/board"),
     contact: (id: string) => req<Contact>("GET", `/api/contacts/${enc(id)}`),
-    patchContact: (id: string, updates: Record<string, unknown>) =>
-      req<Contact>("PATCH", `/api/contacts/${enc(id)}`, { updates }),
+    /** expected：编辑开始时看到的值，服务端发现已被别人改过会返回 409 CONTACT_CONFLICT（data.contact 是最新档案）。旧服务端不认识，只发给声明了 contact_expect_v1 的设备 */
+    patchContact: (id: string, updates: Record<string, unknown>, expected?: Record<string, unknown>) =>
+      req<Contact>("PATCH", `/api/contacts/${enc(id)}`, expected && options.supports?.("contact_expect_v1") ? { updates, expected } : { updates }),
     /** 旧服务端会静默丢弃 fields，因此只允许发给声明了 client_schema_v1 的设备 */
     createContact: async (b: ContactCreate) => {
       if (b.fields && !options.supports?.("client_schema_v1")) throw new ApiError(0, "需更新此设备后才能填写自定义字段");

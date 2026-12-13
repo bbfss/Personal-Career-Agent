@@ -70,6 +70,12 @@ def test_console_flow(client):
     assert set(contact) == {"id", "meta", "body", "schema", "conversation", "identities", "handoffs", "active_draft", "ai_pending", "started_at", "last_ai"}
     bad = client.patch(f"/api/contacts/{cid}", json={"updates": {"stage": "乱写"}})
     assert bad.status_code == 422 and "stage" in bad.json()["detail"]
+    # 编辑期间别人已经改过：带上开始时看到的值，不一致就拒绝覆盖
+    stale = client.patch(f"/api/contacts/{cid}", json={"updates": {"stage": "已入职"}, "expected": {"stage": "新线索"}})
+    assert stale.status_code == 409 and stale.json()["code"] == "CONTACT_CONFLICT"
+    assert stale.json()["data"]["contact"]["meta"]["stage"] == "沟通中"
+    ok = client.patch(f"/api/contacts/{cid}", json={"updates": {"stage": "已入职"}, "expected": {"stage": "沟通中"}})
+    assert ok.status_code == 200 and ok.json()["meta"]["stage"] == "已入职"
 
     # 转人工
     client.state.store.create_handoff(cid, "要谈特殊待遇", "high")

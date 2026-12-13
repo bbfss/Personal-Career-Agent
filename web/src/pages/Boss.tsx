@@ -449,7 +449,7 @@ function SetupRows({ conn, className }: { conn: DeviceConn; className?: string }
   if ((!info && !error) || !models || !wiki || !channels) return null;
   const name: SetupState = info ? { done: !!info.name.trim(), text: info.name.trim() ? "已设置" : "未设置" } : FAILED;
   const rows: [string, string, SetupState][] = [
-    ["工作区名称", "workspace", name], ["模型服务", "models", models], ["知识库", "wiki", wiki],
+    ["业务名称", "settings", name], ["模型服务", "models", models], ["知识库", "wiki", wiki],
     ["渠道", "channels", skipped && !channels.done ? { done: true, text: "暂不设置" } : channels],
   ];
   if (rows.every(([, , s]) => s.done)) return null;
