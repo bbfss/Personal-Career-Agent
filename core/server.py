@@ -28,7 +28,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Literal
 from urllib.parse import quote
 
-from fastapi import Depends, Body, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import Headers, UploadFile
@@ -42,7 +42,7 @@ from data.ingest import clean_bubble_text, join_bubbles, split_bubbles
 from .agent_registry import RevisionConflict, prepare_release_persona_merge
 from . import updater
 from . import management
-from . import agent_loop, annotations, history_import, llm, proposing
+from . import agent_loop, annotations, assistant, history_import, llm, proposing
 from .connector import Connector, ManagedFleet, router as connector_router
 from .access import DeviceAccess, OAUTH_CALLBACK, authorize, router as access_router
 from .channels_adapter import (
@@ -735,7 +735,7 @@ def create_app() -> FastAPI:
             logging.getLogger(__name__).error("Update request failed (%s)", type(exc).__name__)
             response = JSONResponse(dict(detail="更新服务暂不可用", code="REQUEST_FAILED", data={}), status_code=500)
         if (
-            request.url.path.startswith(("/api/update", "/api/auth/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
+            request.url.path.startswith(("/api/update", "/api/auth/", "/api/assistant/", "/api/workspace", "/api/client-schema", "/api/contacts", "/api/board", "/api/wiki"))
             or re.fullmatch(r"/api/channels/[^/]+/(?:login-(?:challenge|action)|bridge/(?:inbound|poll|result|script|launcher|test))", request.url.path)
             or response.status_code in {401, 403}
         ):
@@ -2370,6 +2370,30 @@ def create_app() -> FastAPI:
             raise HTTPException(404, str(e)) from None
         except proposing.ProposalConflictError as e:
             raise HTTPException(409, str(e)) from None
+
+    @app.get("/api/assistant/messages")
+    def assistant_history(limit: int = Query(50, ge=1, le=200), before: int | None = None):
+        # 读取也要 operate 权限，由 access.operate_only 统一拦截
+        rows = S.store.assistant_messages(limit + 1, before)
+        return {"items": rows[-limit:], "has_more": len(rows) > limit}
+
+    @app.post("/api/assistant/messages")
+    def assistant_send(body: assistant.Question):
+        target = S.models.target()
+        if not target.usable:
+            return JSONResponse({"code": "ASSISTANT_NO_MODEL", "detail": "请先配置模型服务"}, status_code=409)
+        try:
+            return assistant.answer(ctx(), target, body, board, S.staff.list)
+        except assistant.Busy:
+            return JSONResponse({"code": "ASSISTANT_BUSY", "detail": "助理正在回答另一个问题，请稍后再问"}, status_code=409)
+        except llm.LLMError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
+    @app.delete("/api/assistant/messages", status_code=204)
+    def assistant_clear():
+        if not S.store.clear_assistant_messages():
+            return JSONResponse({"code": "ASSISTANT_BUSY", "detail": "助理正在回答问题，请稍后再清空"}, status_code=409)
+        return Response(status_code=204)
 
     @app.get("/api/boss/feed")
     def get_boss_feed(hours: int = Query(48, ge=1, le=168)):

@@ -449,6 +449,12 @@ def tunnel_forbidden(path):
             or re.fullmatch(r"/api/channels/[^/]+/webhook", path) is not None)
 
 
+def operate_only(path):
+    """读取也要 operate 权限的接口：助理对话里汇总了客户资料，只读访客不能看。直连、隧道、宿主代理三条路径同一判断。"""
+    path = path.rstrip("/")
+    return path == "/api/assistant" or path.startswith("/api/assistant/")
+
+
 def authorize(request: Request):
     path = get_route_path(request.scope)
     method = request.method
@@ -471,7 +477,7 @@ def authorize(request: Request):
                 or state.fleet.metadata().get("account_id") != ctx.account_id
                 or state.fleet.member_scope_for_device(ctx.client_public_key, access.device_id) != ctx.level):
             raise unauthorized()
-        if ctx.level != "operate" and method not in {"GET", "HEAD"}:
+        if ctx.level != "operate" and (method not in {"GET", "HEAD"} or operate_only(path)):
             raise HTTPException(403, "需要 operate 权限")
         request.state.session_id, request.state.level = ctx.session_id, ctx.level
         return
@@ -524,7 +530,7 @@ def authorize(request: Request):
         if tunnel_forbidden(sub_path):
             raise HTTPException(403, "Local management route")
         peer_ticket_route = method == "POST" and sub_path in {"/api/auth/ticket", "/api/auth/media"}
-        if method not in {"GET", "HEAD"} and not peer_ticket_route and level != "operate":
+        if ((method not in {"GET", "HEAD"} and not peer_ticket_route) or operate_only(sub_path)) and level != "operate":
             raise HTTPException(403, "需要 operate 权限")
         request.state.session_id, request.state.level = sid, level
         return
@@ -567,7 +573,7 @@ def authorize(request: Request):
     lan_readonly_fleet = method == "GET" and path in {"/api/fleet/directory", "/api/fleet/endpoints"}
     if path.startswith(("/api/account/", "/api/fleet/")) and level != "operate" and not lan_readonly_fleet:
         raise HTTPException(403, "需要 operate 权限")
-    if mutating and not ticket_route and level != "operate":
+    if (mutating or operate_only(path)) and not ticket_route and level != "operate":
         raise HTTPException(403, "需要 operate 权限")
 
 
@@ -591,7 +597,7 @@ def info(request: Request, response: Response):
     caps = (
         ["remote_only", "scoped_sessions", "sse_resume"]
         if remote_only
-        else ["pairing", "scoped_sessions", "sse_ticket", "sse_resume", "workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1", "status_auto_reply_v1", "agent_versions_v1", "boss_feed_v1"]
+        else ["pairing", "scoped_sessions", "sse_ticket", "sse_resume", "workspace_v1", "client_schema_v1", "wiki_write_v1", "update_v1", "status_auto_reply_v1", "agent_versions_v1", "boss_feed_v1", "assistant_v1"]
     )
     return {"device_id": state.access.device_id, "name": state.access.name, "public_key": state.access.public_key,
             "platform": detect_platform(),

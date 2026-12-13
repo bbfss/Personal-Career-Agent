@@ -409,10 +409,11 @@ export function Empty({ icon, title, children }: { icon?: ReactNode; title: stri
 // ---------------------------------------------------------------- Markdown
 
 const LazyMarkdown = lazy(() => import("./components/MarkdownView"));
-export const Markdown = memo(function Markdown({ text, className, device }: { text: string; className?: string; device?: DeviceKey }) {
+/** untrusted：模型生成等不可信内容，不渲染图片、音视频和内联样式，打开页面时不会自动请求任何外部地址 */
+export const Markdown = memo(function Markdown({ text, className, device, untrusted }: { text: string; className?: string; device?: DeviceKey; untrusted?: boolean }) {
   return (
     <Suspense fallback={<div className={cx("md whitespace-pre-wrap text-muted", className)}>{text}</div>}>
-      <LazyMarkdown text={text} className={className} device={device} />
+      <LazyMarkdown text={text} className={className} device={device} untrusted={untrusted} />
     </Suspense>
   );
 });

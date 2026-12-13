@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS import_batches (
   created_at         REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_import_batches_persona ON import_batches(persona_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS assistant_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+  text TEXT NOT NULL,
+  refs TEXT NOT NULL,
+  steps TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  basis TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   contact_id  TEXT NOT NULL,
@@ -243,6 +252,7 @@ class Store:
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
+        self.assistant_lock = threading.Lock()
         self._importing = False
         self.epoch = str(uuid.uuid4())
         self._seq = 0
@@ -313,6 +323,8 @@ class Store:
         """旧库补列、事务化版本迁移（保持 PRAGMA user_version = 4）与启动自愈。"""
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            if "basis" not in {r["name"] for r in self._db.execute("PRAGMA table_info(assistant_messages)")}:
+                self._db.execute("ALTER TABLE assistant_messages ADD COLUMN basis TEXT NOT NULL DEFAULT ''")
             cols = {r["name"] for r in self._db.execute("PRAGMA table_info(conversations)")}
             if "channel_account_id" not in cols:
                 self._db.execute("ALTER TABLE conversations ADD COLUMN channel_account_id TEXT NOT NULL DEFAULT ''")
@@ -1118,6 +1130,46 @@ class Store:
             if publish:
                 self.publish({"type": "message", "message": msg, "unread": self.conversation(contact_id)["unread"]})
         return msg
+
+    def assistant_messages(self, limit=50, before=None, with_basis=False):
+        sql = "SELECT * FROM assistant_messages"
+        args = []
+        if before is not None:
+            sql += " WHERE id < ?"
+            args.append(before)
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+        return [{**{k: r[k] for k in ("id", "role", "text", "created_at")}, "refs": json.loads(r["refs"]),
+                 "steps": json.loads(r["steps"]), **({"basis": r["basis"]} if with_basis else {})} for r in reversed(rows)]
+
+    def add_assistant_message(self, role, text, refs=None, steps=None, basis=""):
+        """basis：回答时 AI 不可读的字段和文档，权限收紧后据此不再把这条回答交给模型"""
+        now = time.time()
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO assistant_messages(role,text,refs,steps,created_at,basis) VALUES (?,?,?,?,?,?)",
+                (role, text, json.dumps(refs or []), json.dumps(steps or []), now, basis))
+        return dict(id=cur.lastrowid, role=role, text=text, refs=refs or [], steps=steps or [], created_at=now)
+
+    def delete_assistant_message(self, mid):
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM assistant_messages WHERE id=?", (mid,))
+
+    def clear_assistant_messages(self):
+        """正在回答时不清空，返回 False；回答完再清"""
+        if not self.assistant_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._lock, self._db:
+                self._db.execute("DELETE FROM assistant_messages")
+            return True
+        finally:
+            self.assistant_lock.release()
+
+    def conversation_starts(self):
+        with self._lock:
+            return dict(self._db.execute(
+                "SELECT contact_id, MIN(created_at) FROM messages GROUP BY contact_id"))
 
     def messages(self, contact_id: str, limit: int = 200, before_id: int | None = None,
                  after_id: int | None = None) -> list[dict]:
@@ -2164,6 +2216,12 @@ class Store:
             sql += " AND (persona_id=? OR EXISTS (SELECT 1 FROM json_each(source_persona_ids) WHERE value=?))"
             args.extend((persona_id, persona_id))
         return sql, args
+
+    def open_proposal_titles(self, kind=None):
+        sql = f"SELECT id, title, kind FROM (SELECT id, title, {_FEED_GROUP} FROM proposals WHERE status='open')"
+        with self._lock:
+            rows = self._db.execute(sql + " WHERE (? IS NULL OR kind=?) ORDER BY id DESC", (kind, kind))
+            return [dict(r) for r in rows]
 
     def list_proposals(
         self,

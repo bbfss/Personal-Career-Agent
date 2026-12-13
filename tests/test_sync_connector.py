@@ -1005,6 +1005,14 @@ def test_verified_removal_proof_stops_channels_and_lan_guest_proxy_with_global_k
                     )
                 ).status_code == 403
 
+                # 助理对话汇总了客户资料：只读访客经宿主代理也读不到（宿主对 VPS 有 operate 也不行）
+                assert (
+                    await lan_http.get(
+                        prefix + "/api/assistant/messages",
+                        headers={**guest_headers, "X-Target-Device-Id": vps.access.device_id},
+                    )
+                ).status_code == 403
+
                 # Remote kick via AccountRoom fleet.lan_guest_revoked immediately revokes LAN guest
                 await host.message(
                     json.dumps(
