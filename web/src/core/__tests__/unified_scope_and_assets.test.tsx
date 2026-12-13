@@ -289,10 +289,18 @@ describe("unified top-left multi-server views and target server selection on cre
   const button = (label: string) => [...document.querySelectorAll("button")].find(b => b.textContent?.startsWith(label))!;
   const click = async (label: string) => { await act(async () => { button(label).click(); }); };
 
+  // 设备端真实状态：启停成功后再读插件列表能读到新状态
+  function live(conn: ReturnType<typeof fakeConn>, status: Plugin["status"]) {
+    let now = status;
+    conn.client.plugins.mockImplementation(async () => [makePlugin("amap", "高德地图", now)]);
+    conn.client.enablePlugin.mockImplementation(async () => { now = "enabled"; return {}; });
+    conn.client.disablePlugin.mockImplementation(async () => { now = "disabled"; return {}; });
+  }
+
   async function openDevices(winStatus: Plugin["status"] = "disabled") {
     detailPlugins = [makePlugin("amap", "高德地图", "disabled")];
-    vpsConn.client.plugins.mockResolvedValue(detailPlugins);
-    winConn.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", winStatus)]);
+    live(vpsConn, "disabled");
+    live(winConn, winStatus);
     await act(async () => { root.render(<Tools section="plugins" routeId="amap" />); });
     await flush();
     await click("全部设备");
@@ -334,6 +342,29 @@ describe("unified top-left multi-server views and target server selection on cre
     await click("提交更改");
     expect(vpsConn.client.enablePlugin).toHaveBeenCalledTimes(1);
     expect(winConn.client.enablePlugin).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps written devices pending confirmation when the refresh cannot read them", async () => {
+    await openDevices();
+    winConn.client.plugins.mockRejectedValue(new Error("读取超时"));
+    await click("全部启用");
+    await click("提交更改");
+    expect(winConn.client.enablePlugin).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role=dialog]')).not.toBeNull();
+    expect(document.body.textContent).toContain("已提交，待确认");
+    expect(button("提交更改").disabled).toBe(true);
+    live(winConn, "enabled");
+    await click("重新读取");
+    await flush();
+    expect(document.querySelector('[role=dialog]')).toBeNull();
+    expect(winConn.client.enablePlugin).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables devices whose plugin is enabled but still needs auth", async () => {
+    await openDevices("needs_auth");
+    await click("全部停用");
+    await click("提交更改");
+    expect(winConn.client.disablePlugin).toHaveBeenCalledWith("amap");
   });
 
   it("excludes read-only and unconfigured devices from bulk enable", async () => {

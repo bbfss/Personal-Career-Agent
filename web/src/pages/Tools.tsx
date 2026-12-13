@@ -611,19 +611,41 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
   const [draft, setDraft] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
+  // 已写入成功的目标状态；刷新读到一致之前不能当成没改过
+  const [sent, setSent] = useState<Record<string, boolean>>({});
   const rows = devices.map(({ conn, plugin }) => {
     const key = `${conn.key}:${conn.generation}`;
-    const enabled = plugin.status === "enabled" || plugin.status === "error";
+    // needs_auth 也是已启用（只是缺授权或配置），必须能停用
+    const enabled = plugin.status !== "disabled";
+    const unconfirmed = key in sent && sent[key] !== enabled;
     const needsConfig = plugin.auth !== "none" && plugin.config_schema.some(f =>
       f.required && (plugin.config[f.name] == null || plugin.config[f.name] === ""));
     const reason = !conn.canOperate ? "只读"
+      : unconfirmed ? "已提交，待确认"
       : plugin.id === "web-channel" ? "内置常驻"
       : !enabled && plugin.kind === "connector" && plugin.auth === "none" ? "开发中"
       : !enabled && plugin.auth === "oauth2" && !plugin.account ? "需先授权"
       : !enabled && needsConfig ? "需先配置" : "";
-    return { conn, plugin, key, enabled, reason, checked: reason ? enabled : draft[key] ?? enabled };
+    return { conn, plugin, key, enabled, reason, unconfirmed, checked: unconfirmed ? sent[key] : reason ? enabled : draft[key] ?? enabled };
   });
-  const changes = rows.filter(row => row.checked !== row.enabled);
+  const changes = rows.filter(row => !row.reason && row.checked !== row.enabled);
+  const unconfirmed = rows.filter(row => row.unconfirmed).length;
+  const sentCount = Object.keys(sent).length;
+  useEffect(() => {
+    if (busy || !sentCount || errors.length || unconfirmed) return;
+    toast(`已更新 ${sentCount} 台设备`, "ok");
+    onClose();
+  }, [busy, sentCount, errors.length, unconfirmed, onClose]);
+  const refresh = async () => {
+    setBusy(true);
+    setErrors([]);
+    try {
+      await reload();
+    } catch (error) {
+      setErrors([`刷新失败：${errText(error)}`]);
+    }
+    setBusy(false);
+  };
   const setAll = (on: boolean) => {
     setErrors([]);
     setDraft(Object.fromEntries(rows.filter(row => !row.reason).map(row => [row.key, on])));
@@ -633,27 +655,26 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
     setErrors([]);
     const failures: string[] = [];
     const retry: Record<string, boolean> = {};
+    const done: Record<string, boolean> = {};
     await Promise.all(changes.map(async ({ conn, plugin, checked, key }) => {
       try {
         if (checked) await conn.client.enablePlugin(plugin.id);
         else await conn.client.disablePlugin(plugin.id);
+        done[key] = checked;
       } catch (error) {
         retry[key] = checked;
         failures.push(`${conn.name}：${errText(error)}`);
       }
     }));
     setDraft(retry);
+    setSent(prev => ({ ...prev, ...done }));
     try {
       await reload();
     } catch (error) {
       failures.push(`刷新失败：${errText(error)}`);
     }
+    setErrors(failures);
     setBusy(false);
-    if (failures.length) setErrors(failures);
-    else {
-      toast(`已更新 ${changes.length} 台设备`, "ok");
-      onClose();
-    }
   };
   return <Modal open title={`${name} · 全部设备`} onClose={() => !busy && onClose()} width={480}>
     <div className="flex gap-2">
@@ -673,6 +694,10 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
       ))}
     </div>
     {errors.length > 0 && <p role="alert" className="whitespace-pre-line text-danger">{errors.join("\n")}</p>}
+    {unconfirmed > 0 && !busy && <div className="mt-2 flex items-center gap-2 text-muted">
+      <span className="flex-1">{unconfirmed} 台设备已提交，还没读到最新状态</span>
+      <button type="button" className="btn-outline" onClick={refresh}>重新读取</button>
+    </div>}
     <div className="mt-4 flex justify-end gap-2">
       <button type="button" className="btn-ghost" disabled={busy} onClick={onClose}>取消</button>
       <button type="button" className="btn-primary" disabled={busy || !changes.length} onClick={submit}>
