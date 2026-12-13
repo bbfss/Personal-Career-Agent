@@ -364,7 +364,7 @@ describe("landing and banner", () => {
   it("uses the offline banner only for a page that belongs to that one device", async () => {
     await bootTwoOffline();
     const all = getConnections(), vps = [conn("vps")];
-    for (const page of ["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills", "channels", "models", "embeddings", "proposals", "mcp", "plugins", "workspace", "fields"]) {
+    for (const page of ["home", "inbox", "contacts", "agents", "wiki", "jobs", "skills", "channels", "models", "embeddings", "proposals", "mcp", "plugins"]) {
       expect(bannerDevice(route(`#/d/laptop/${page}`), all)).toBeNull();
       // 范围只有在线设备时，地址里残留的离线设备不再触发告警
       expect(bannerDevice(route(`#/d/laptop/${page}`), vps)).not.toBe("laptop");

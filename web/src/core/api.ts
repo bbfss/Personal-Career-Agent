@@ -4,7 +4,7 @@ import { UnconfirmedMutation } from "./tunnel/mux";
 import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
-  ActiveDraft, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
+  ActiveDraft, AssistantMessage, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
   Agent, AgentCreate, AgentExample, AgentExamplesResponse, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, CreateAgentExampleInput, WeChatBridgeLauncher, WeChatBridgeTestResult,
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
@@ -351,8 +351,9 @@ export function createApiClient(options: ClientOptions) {
       req<ClientSchemaPayload>("DELETE", `/api/client-schema/fields/${enc(name)}${qs({ rev, confirm_name: confirmName })}`),
     board: () => req<Board>("GET", "/api/board"),
     contact: (id: string) => req<Contact>("GET", `/api/contacts/${enc(id)}`),
-    patchContact: (id: string, updates: Record<string, unknown>) =>
-      req<Contact>("PATCH", `/api/contacts/${enc(id)}`, { updates }),
+    /** expected：编辑开始时看到的值，服务端发现已被别人改过会返回 409 CONTACT_CONFLICT（data.contact 是最新档案）。旧服务端不认识，只发给声明了 contact_expect_v1 的设备 */
+    patchContact: (id: string, updates: Record<string, unknown>, expected?: Record<string, unknown>) =>
+      req<Contact>("PATCH", `/api/contacts/${enc(id)}`, expected && options.supports?.("contact_expect_v1") ? { updates, expected } : { updates }),
     /** 旧服务端会静默丢弃 fields，因此只允许发给声明了 client_schema_v1 的设备 */
     createContact: async (b: ContactCreate) => {
       if (b.fields && !options.supports?.("client_schema_v1")) throw new ApiError(0, "需更新此设备后才能填写自定义字段");
@@ -480,6 +481,11 @@ export function createApiClient(options: ClientOptions) {
     revertProposal: (id: number, note?: string) => req<Proposal>("POST", `/api/proposals/${id}/revert`, note ? { note } : {}),
     acceptAllProposals: (body: { persona_id?: string; scope?: ProposalScope; target?: ProposalTarget; category: ProposalCategory; run_id?: number; include_sensitive?: boolean; note?: string }) =>
       req<ProposalAcceptAll>("POST", "/api/proposals/accept-all", body),
+    assistantMessages: (params: { limit?: number; before?: number } = {}) =>
+      req<{ items: AssistantMessage[]; has_more: boolean }>("GET", `/api/assistant/messages${qs(params)}`),
+    sendAssistant: (body: { text: string; context?: { page: string; id?: string }; request_id?: string }) =>
+      req<{ user: AssistantMessage; assistant: AssistantMessage }>("POST", "/api/assistant/messages", body),
+    clearAssistant: async (): Promise<void> => { await req<void>("DELETE", "/api/assistant/messages"); },
     bossFeed: (hours = 48) => req<BossFeed>("GET", `/api/boss/feed${qs({ hours })}`),
     setBossAcks: (proposal_ids: number[], acked: boolean) => req<BossAckResult>("POST", "/api/boss/acks", { proposal_ids, acked }),
     bossAlerts: (p: { status?: "open" | "all"; include_acked?: boolean; limit?: number } = {}) =>

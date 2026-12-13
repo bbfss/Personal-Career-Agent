@@ -91,6 +91,7 @@ def test_api_coverage_and_direct_peer(app):
         assert set(info) == {"device_id", "name", "public_key", "version", "capabilities", "epoch", "platform",
                              "access", "lan_pairing", "workspace_name"}
         assert "boss_feed_v1" in info["capabilities"]
+        assert "assistant_v1" in info["capabilities"]
         assert info["name"] == "测试设备" and info["epoch"] == app.state.pca.store.epoch
         assert local.get("/api/health").status_code == 200
         assert TestClient(app, client=("::1", 1234)).get("/api/health").status_code == 200
@@ -209,6 +210,8 @@ def test_narrowing_sessions_and_read_only_messages(clients):
     assert pair(remote, code).status_code == 401
     assert pair(remote, pairing(local, "operate"), ["read"]).json()["scopes"] == ["read"]
     assert remote.get("/api/boss/feed", headers=auth).status_code == 200
+    for method in ("GET", "POST", "DELETE"):
+        assert remote.request(method, "/api/assistant/messages", headers=auth, json={"text": "问"}).status_code == 403
     for path in ("/api/auth/pairings", "/api/inbound", "/api/boss/acks"):
         assert remote.post(path, headers=auth).status_code == 403
     assert remote.get("/api/plugins/oauth/callback", headers=auth).status_code == 403

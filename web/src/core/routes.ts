@@ -1,14 +1,14 @@
 import type { ProposalKind } from "./types";
 import type { DeviceKey } from "./devices";
 
-export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "workspace", "fields", "settings", "environments", "agents", "models", "embeddings", "proposals", "progress", "account"] as const;
+export const PAGES = ["home", "inbox", "contacts", "jobs", "wiki", "skills", "channels", "mcp", "plugins", "settings", "environments", "agents", "models", "embeddings", "proposals", "progress", "account"] as const;
 export type Page = (typeof PAGES)[number];
-/** 与设备无关的页面，地址不带 /d/:device。workspace、fields 属于设备，不能放进来 */
+/** 与设备无关的页面，地址不带 /d/:device */
 export const GLOBAL_PAGES = new Set<Page>(["settings", "environments", "progress", "account"]);
 /** 汇总当前范围内各设备数据的页面（统一由左上角设备范围调控，打开具体条目才按条目所属设备加载） */
 export const AGGREGATE_PAGES = new Set<Page>([
   "home", "inbox", "contacts", "agents", "wiki", "jobs", "skills",
-  "channels", "models", "embeddings", "proposals", "mcp", "plugins", "workspace", "fields",
+  "channels", "models", "embeddings", "proposals", "mcp", "plugins",
 ]);
 /** 资料汇总页：自动范围不因离线设备缓存而挡住在线设备的资料 */
 export const RESOURCE_PAGES = new Set<Page>(["wiki", "jobs", "skills"]);
@@ -25,6 +25,9 @@ const split = (hash: string) => hash.replace(/^#?\/?/, "").split("/");
 /** 旧地址 #/boss… 的新写法（不含设备前缀）；不是旧地址时返回 null */
 function aliasOf(parts: string[]): string[] | null {
   if (parts[0] === "personas") return ["agents", ...parts.slice(1).filter(Boolean)];
+  // 「客户字段」并入客户档案的表格；「工作区」设置页已取消
+  if (parts[0] === "fields") return ["contacts"];
+  if (parts[0] === "workspace") return ["settings"];
   if (parts[0] !== "boss") return null;
   return parts[1] === "board" ? ["contacts"] : ["home", ...parts.slice(1).filter(Boolean)];
 }
@@ -33,7 +36,7 @@ export function canonicalHash(hash: string): string | null {
   const parts = split(hash);
   const prefix = parts[0] === "d" ? parts.splice(0, 2) : [];
   const next = aliasOf(parts);
-  return next && "#/" + [...prefix, ...next].join("/");
+  return next && "#/" + [...(next[0] && GLOBAL_PAGES.has(next[0] as Page) ? [] : prefix), ...next].join("/");
 }
 export function parseHash(hash: string, normalizeDevice = defaultDevice): Route {
   let parts = split(hash);

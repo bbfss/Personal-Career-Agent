@@ -1,20 +1,19 @@
-// 工作台：左栏分类导航（待办 / 助理 + 按类型），中间待办队列或助理对话，右侧状态。
+// 工作台：左栏分类导航（待办 / 助理 + 按类型），中间待办队列或助理对话；右侧是全局助理栏。
 // 手机：大标题 + 一句话摘要 + 「需要你」分组列表 + 阶段。
 // 当前范围内各设备的会话和告警合并展示；写操作走各条记录所属设备。
-// 助理的后端尚未接入：对话区先用现有数据生成简报，输入框缩成一行提示。
+// 助理页：上面是待办简报，下面是与助理的对话；右侧助理栏在这一页收起，头像飞到输入框。
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  BookOpen, Drama, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles,
+  BookOpen, Drama, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles, SquarePen,
 } from "lucide-react";
 import {
-  activeVersion, customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
   type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
 import { ProposalInbox } from "./Proposals";
-import { SourceBadge, Avatar, cx, DeviceBadge, DeviceIcon, go, href, Popover, relTime, TitlebarStrip, toast, useMedia, useMinuteTick } from "../ui";
-
-const WINDOW_SEC = 48 * 3600;
+import { AssistantComposer, AssistantMark, AssistantMessages, NewConversation, useAssistantSession } from "../components/Assistant";
+import { SourceBadge, Avatar, cx, DeviceBadge, go, href, Popover, relTime, TitlebarStrip, toast, useMedia, useMinuteTick } from "../ui";
 
 type Conv = ScopedConversation;
 // ---------------------------------------------------------------- 待办类型
@@ -302,7 +301,6 @@ export default function Boss({ routeId }: { routeId?: string; agents?: AgentSumm
           {view === "assistant" ? <BossChat key={scopeKey} g={g} alerts={alerts} />
             : detail || <Todo g={g} filter={filter} />}
         </section>
-        {view !== "proposals" && <StatusPanel all={g.all} />}
       </div>
     );
   }
@@ -347,14 +345,6 @@ function Preview({ c }: { c: Conv }) {
   return <>{who}{c.last_text || " "}</>;
 }
 
-/** 助理：未接入时缩成一行提示 */
-function AssistantHint({ className }: { className?: string }) {
-  return <label className={cx("flex h-10 items-center gap-2 rounded-[10px] border border-line px-3 text-[13px] text-faint", className)}>
-    <Sparkles className="h-[15px] w-[15px] shrink-0" aria-hidden />
-    <input disabled className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-faint" placeholder="交代一件事，或问问今天的情况" aria-label="给助理发消息" />
-    <span className="shrink-0 text-2xs">助理接入后可用</span>
-  </label>;
-}
 
 /** 待办行的写操作：接管、交给 AI（改派 + 交还 AI 接待）、标记解决；全部走记录所属设备 */
 function useTodoActions(c: Conv, kind: Kind) {
@@ -459,7 +449,7 @@ function SetupRows({ conn, className }: { conn: DeviceConn; className?: string }
   if ((!info && !error) || !models || !wiki || !channels) return null;
   const name: SetupState = info ? { done: !!info.name.trim(), text: info.name.trim() ? "已设置" : "未设置" } : FAILED;
   const rows: [string, string, SetupState][] = [
-    ["工作区名称", "workspace", name], ["模型服务", "models", models], ["知识库", "wiki", wiki],
+    ["业务名称", "settings", name], ["模型服务", "models", models], ["知识库", "wiki", wiki],
     ["渠道", "channels", skipped && !channels.done ? { done: true, text: "暂不设置" } : channels],
   ];
   if (rows.every(([, , s]) => s.done)) return null;
@@ -496,7 +486,7 @@ function BossNav({ selected, view, filter, g, alerts }: { selected?: ProposalKin
         <a href={href("home")} aria-current={todoOn ? "page" : undefined} className={cx(NAV, todoOn && NAV_ON)}>
           <ListChecks className="h-4 w-4 shrink-0" aria-hidden />待办<Count n={customersReady ? g.need.length : null} hot /></a>
         <a href={href("home", "assistant")} aria-current={view === "assistant" ? "page" : undefined} className={cx(NAV, view === "assistant" && NAV_ON)}>
-          <MessageSquare className="h-4 w-4 shrink-0" aria-hidden />助理<Count n={ready || partial ? alerts : null} lowerBound={alertsLowerBound} hot /></a>
+          <AssistantMark size={16} className="rounded-[4px]" />助理<Count n={ready || partial ? alerts : null} lowerBound={alertsLowerBound} hot /></a>
         <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">客户接待</div>
         {KINDS.map((k) => <a key={k} href={href("home", k)} aria-current={filter === k ? "page" : undefined} className={cx(NAV, filter === k && NAV_ON)}>
           <span className="flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden><span className={cx("h-[7px] w-[7px] rounded-full", KIND[k].dot)} /></span>
@@ -531,7 +521,6 @@ function Todo({ g, filter }: { g: Groups; filter: Kind | null }) {
             {filter ? `没有${KIND[filter].label}的客户` : "暂无"}</p>}
         {filter === "settled" && items.length > SETTLED_CAP && <p className="mt-2 px-1 text-2xs text-faint">显示最近 {SETTLED_CAP} 位，其余在客户档案</p>}
         {!filter && <ProposalRows />}
-        {!filter && <AssistantHint className="mt-4" />}
       </div>
     </div>
   </>;
@@ -626,7 +615,7 @@ function PhoneHome({ g, alerts }: { g: Groups; alerts: number }) {
     {(alerts > 0 || g.need.length > 0 || sources.some(s => s.data && (s.data.customers.length || s.data.digests.length || s.data.alerts.length))) && <>
       <PhoneSection title="助理" />
       <a href={href("home", "assistant")} className={cx(GROUP, "flex min-h-[52px] items-center gap-3 px-4 text-[15px]")}>
-        <Sparkles className="h-[18px] w-[18px] shrink-0 text-muted" aria-hidden />
+        <AssistantMark size={22} />
         <span className="flex-1">{alerts ? "未完成的提醒" : "查看助理"}</span>{alerts > 0 && <span className="font-medium tabular-nums text-warn" aria-label={(alertsLowerBound ? "至少 " : "") + alerts + " 条未完成提醒"}>{alerts > 999 ? "999+" : alertsLowerBound ? alerts + "+" : alerts}</span>}
       </a>
     </>}
@@ -765,6 +754,28 @@ type AssistantTask = ProposalTask | CustomerTask;
 
 function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boolean }) {
   const {sources,enabled,partial} = useContext(BossCtx);
+  const session = useAssistantSession({ page: "home", id: "assistant", device: useDeviceKey() });
+  const scroller = useRef<HTMLDivElement>(null);
+  const { items: talk, pending } = session.assistant.state;
+  // 有对话时停在最新一条（从助理栏过来接着聊）；没有对话时停在顶部看待办。
+  // 待办卡片晚于对话加载，内容变高时继续贴底，直到用户自己滚动
+  const stick = useRef(false);
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || !(talk.length || pending)) return;
+    stick.current = true;
+    el.scrollTop = el.scrollHeight;
+  }, [talk.length, pending?.steps.length, !!pending]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const el = scroller.current, inner = el?.firstElementChild;
+    if (!el || !inner || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => { if (stick.current) el.scrollTop = el.scrollHeight; });
+    ro.observe(inner);
+    const release = () => { stick.current = false; };
+    el.addEventListener("wheel", release, { passive: true });
+    el.addEventListener("touchmove", release, { passive: true });
+    return () => { ro.disconnect(); el.removeEventListener("wheel", release); el.removeEventListener("touchmove", release); };
+  }, []);
   const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
   const previous = useRef<string[]>([]), seenOpen = useRef(new Set<string>());
   const [expanded,setExpanded] = useState(false);
@@ -807,8 +818,12 @@ function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boole
   useEffect(() => () => sourceRef.current.forEach(s => s.resetLegacy()),[]);
   const {visible,more} = visibleTasks(tasks,seenOpen.current,expanded);
   return <>
-    {back ? <PhoneHead title="助理" back={href("home")} /> : <header className="app-drag titlebar-end flex h-12 shrink-0 items-center border-b border-line px-6"><h1>助理</h1></header>}
-    <div className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-4 py-6">
+    <NewConversation session={session}>{(clear) => {
+      return back ? <PhoneHead title="助理" back={href("home")} right={talk.length > 0 && <button type="button" className="icon-btn h-11 w-11" aria-label="新对话" onClick={clear}><SquarePen className="h-5 w-5" /></button>} />
+        : <header className="app-drag titlebar-end flex h-12 shrink-0 items-center gap-2.5 border-b border-line px-6"><h1>助理</h1><span className="flex-1" />
+          <button type="button" className="btn-ghost h-8" disabled={!talk.length} onClick={clear}><SquarePen className="h-4 w-4" aria-hidden />新对话</button></header>;
+    }}</NewConversation>
+    <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-4 py-6">
       <FeedErrors />
       <Bubble><Summary g={g} />{alerts > 0 && (alertsLowerBound ? ` 另有至少 ${alerts} 条未完成的提醒。` : ` 另有 ${alerts} 条未完成的提醒。`)}</Bubble>
       <ul className="flex flex-col gap-2 pl-10 max-md:pl-0" aria-label="助理任务">
@@ -823,8 +838,12 @@ function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boole
       {g.need.length > 5 && <a href={href("home","todo")} className="text-primary">客户 · 其余 {g.need.length-5} 条</a>}
       {more > 0 && <button aria-expanded={expanded} className="btn-ghost" onClick={() => setExpanded(!expanded)}>{expanded ? "收起" : "更多已处理 "+more}</button>}
       <span className="sr-only" aria-live="polite">{announcement}</span>
+      {(talk.length > 0 || pending || session.assistant.state.error) && <>
+        <div role="separator" className="my-2 flex items-center gap-3 text-2xs text-faint before:h-px before:flex-1 before:bg-line after:h-px after:flex-1 after:bg-line">对话</div>
+        <AssistantMessages session={session} markSize={28} />
+      </>}
     </div></div>
-    <AssistantHint className="mx-auto mb-4 w-full max-w-[672px]" />
+    <AssistantComposer session={session} page className="mx-auto mb-4 w-[calc(100%-2rem)] max-w-[688px]" />
   </>;
 }
 
@@ -875,7 +894,7 @@ function ProposalTaskRow({task:t,announce}: {task: ProposalTask; announce: (text
 
 function Bubble({ children }: { children: ReactNode }) {
   return <div className="flex gap-3">
-    <span className="boss-mark mt-0.5"><Sparkles className="h-3.5 w-3.5" aria-hidden /></span>
+    <AssistantMark size={28} className="mt-px" />
     <div className="min-w-0 flex-1 text-[14px] leading-[22px]">{children}</div>
   </div>;
 }
@@ -888,77 +907,4 @@ function alertKind(a: BossAlert): { label: string; pill: string } {
   if (a.target === "wiki_fact") return { label: "业务口径待审", pill: "pill-red" };
   if (a.target === "skill_sop") return { label: "SOP 待审", pill: "pill-blue" };
   return { label: "提议待审", pill: "pill-gray" };
-}
-// ---------------------------------------------------------------- 右栏
-
-function StatusPanel({ all }: { all: Conv[] }) {
-  const { agents, staff, multi, stage } = useContext(BossCtx);
-  const [tab, setTab] = useState<"status" | "follow" | "memory">("status");
-  const stages = useStageCounts(all);
-  const max = Math.max(1, ...stages.map(([, count]) => count));
-  const now = Date.now() / 1000;
-  const upcoming = all.filter((c) => c.status !== "resolved").flatMap((c) => {
-    const age = now - c.updated_at;
-    if (c.last_role === "customer" && c.channel.startsWith("wechat") && WINDOW_SEC - age < 12 * 3600 && age < WINDOW_SEC)
-      return [{ c, when: `${Math.max(1, Math.round((WINDOW_SEC - age) / 3600))} 小时`, text: "微信回复窗口到期", urgent: true }];
-    if (c.last_role === "customer" && age > 600) return [{ c, when: relTime(c.updated_at), text: "客户在等回复", urgent: age > 3600 }];
-    if (c.last_role !== "customer" && age > 86400) return [{ c, when: `${Math.floor(age / 86400)} 天`, text: "客户没回复", urgent: false }];
-    return [];
-  }).sort((a, b) => Number(b.urgent) - Number(a.urgent)).slice(0, 8);
-  const needsBoss = (c: Conv) => c.status === "human" || c.open_handoff || !!c.has_draft;
-  const per = (a: ScopedAgent, f: (c: Conv) => boolean) => all.filter((c) => c.device === a.device && staff.keyOf(c) === a.refKey && c.status !== "resolved" && f(c)).length;
-  const tabs = [["status", "状态"], ["follow", "跟进"], ["memory", "记忆"]] as const;
-  return (
-    <aside className="hidden w-[280px] shrink-0 flex-col border-l border-line xl:flex">
-      <nav className="app-drag flex h-12 shrink-0 items-end gap-5 border-b border-line px-4" role="tablist">
-        {tabs.map(([k, label]) => <button key={k} type="button" role="tab" aria-selected={tab === k} onClick={() => setTab(k)}
-          className={cx("border-b-2 pb-3.5 text-[13px]", tab === k ? "border-fg font-medium text-fg" : "border-transparent text-faint hover:text-fg")}>{label}</button>)}
-      </nav>
-      {tab !== "status" ? <p className="p-5 text-[13px] text-faint">{tab === "follow" ? "跟进事项" : "记忆"}在助理接入后显示</p> :
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <Panel title="AI 员工" link={href("agents")}>
-          {agents.filter(a => a.enabled || per(a, () => true) > 0).map((a) => {
-            const human = per(a, needsBoss);
-            const sub = activeVersion(a);
-            return <a key={a.refKey} href={href("agents", a.id, a.device)} className="flex items-center gap-2.5 rounded-md px-1 py-1.5 hover:bg-hover">
-              <Avatar name={a.name} image={a.avatar} device={a.device} size={26} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[13px]">{a.name}</span>
-                {(sub || multi) && <span className="flex min-w-0 items-center gap-1.5 text-2xs text-faint">
-                  {sub && <span className="truncate">{sub}</span>}
-                  {multi && <DeviceBadge name={a.deviceName} platform={a.devicePlatform} />}
-                </span>}
-              </span>
-              {a.enabled ? <span className="text-right text-2xs tabular-nums text-muted">{human > 0 ? <span className="text-warn">需要你 {human}</span>
-                : `接待 ${per(a, (c) => c.status === "bot" || c.status === "draft")}`}</span>
-                : <span className="text-2xs text-faint">已停用</span>}
-            </a>;
-          })}
-        </Panel>
-        {stages.length > 0 && <Panel title={stage!.label} link={href("contacts")}>
-          <div className="flex flex-col gap-2 px-1">
-            {stages.map(([s, count]) => <div key={s} className="grid grid-cols-[76px_1fr_24px] items-center gap-2 text-[13px] text-muted">
-              <span className="truncate" title={s}>{s}</span><span className="h-1.5 overflow-hidden rounded-full bg-hover"><span className="block h-full rounded-full bg-primary/70" style={{ width: `${(count / max) * 100}%` }} /></span>
-              <span className="text-right tabular-nums">{count}</span></div>)}
-          </div>
-        </Panel>}
-        <Panel title="接下来">
-          {upcoming.length ? upcoming.map(({ c, when, text, urgent }) => <a key={c.refKey} href={href("inbox", c.contact_id, c.device)} className="flex items-center gap-3 rounded-md px-1 py-1.5 text-[13px] hover:bg-hover">
-            <span className={cx("w-14 shrink-0 text-2xs leading-5", urgent ? "font-medium text-danger" : "text-faint")}>{when}</span>
-            <span className="min-w-0 flex-1 truncate">{c.name} · <span className="text-muted">{text}</span></span>
-            {multi && <span title={c.deviceName} className="text-faint"><DeviceIcon platform={c.devicePlatform} /></span>}
-          </a>) : <p className="px-1 text-[13px] text-faint">暂无</p>}
-        </Panel>
-        <Panel title="后台任务" last><p className="px-1 text-[13px] text-faint">暂无</p></Panel>
-      </div>}
-    </aside>
-  );
-}
-
-function Panel({ title, link, last, children }: { title: string; link?: string; last?: boolean; children: ReactNode }) {
-  return <section className={cx("px-4 py-4", !last && "border-b border-line")}>
-    <h2 className="mb-2 flex items-center px-1 text-2xs font-medium text-faint">{title}
-      {link && <a href={link} className="ml-auto text-primary hover:underline">查看</a>}</h2>
-    {children}
-  </section>;
 }

@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { BookMarked, BookOpen, Bot, Briefcase, Building2, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, TableProperties, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookMarked, BookOpen, Bot, Briefcase, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
   agentPath, editKey, makeRef, parseAgentRoute, refKey, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
@@ -11,6 +11,7 @@ import {
 import { Avatar, cx, DeviceBadge, Empty, go, guardLeave, hasUnsaved, href, LeaveDialog, Modal, Optional, Popover, Spinner, toast, useMedia } from "./ui";
 import Inbox from "./pages/Inbox";
 import ApprovalBanner from "./components/ApprovalBanner";
+import { AssistantDock } from "./components/Assistant";
 import { useEnrollState } from "./components/EnrollWait";
 import { PermissionOnboardingModal, permissionAutoOpenReady } from "./components/PermissionOnboarding";
 // 静态引入：旧页面的懒加载资源失效后，更新入口仍然可用
@@ -33,8 +34,6 @@ const Skills = lazy(() => import("./pages/Skills"));
 const Boss = lazy(() => import("./pages/Boss"));
 const Tools = lazy(() => import("./pages/Tools"));
 const Contacts = lazy(() => import("./pages/Contacts"));
-const Fields = lazy(() => import("./pages/Fields"));
-const WorkspaceSettings = lazy(() => import("./pages/Fields").then((m) => ({ default: m.WorkspaceSettings })));
 const Settings = lazy(() => import("./pages/Contacts").then((m) => ({ default: m.Settings })));
 const Environments = lazy(() => import("./pages/Environments"));
 const Account = lazy(() => import("./pages/Account"));
@@ -196,8 +195,6 @@ function NavLink({
 }
 
 const SETTINGS_LINKS = [
-  { page: "workspace", label: "工作区", icon: Building2 },
-  { page: "fields", label: "客户字段", icon: TableProperties },
   { page: "settings", label: "通用", icon: SettingsIcon },
   { page: "models", label: "模型服务", icon: Server },
   { page: "channels", label: "渠道", icon: Globe },
@@ -644,8 +641,6 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "模型服务", run: () => go("models") },
     { label: "提议模型", run: () => go("proposals") },
     { label: "设置", run: () => go("settings") },
-    { label: "工作区", run: () => go("workspace") },
-    { label: "客户字段", run: () => go("fields") },
     { label: "账号与访问", run: () => go("account") },
     { label: "环境", run: () => go("environments") },
     { label: "开发进度", run: () => go("progress") },
@@ -939,7 +934,8 @@ export default function App() {
           <DeviceBanner route={route} />
           <ApprovalBanner />
           {isMock() && <div className="demo-indicator md:hidden" title="当前使用演示数据">演示</div>}
-          <div className="min-h-0 flex-1">
+          <div className="flex min-h-0 flex-1">
+          <div data-pages className="min-h-0 min-w-0 flex-1">
             {controlGate ?? (unknownDevice ? (
               hostPending && !routeConn ? (
                 <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>
@@ -968,8 +964,6 @@ export default function App() {
                   {route.page === "agents" && <Agents key={route.id ? scopeKey : "list"} routeId={route.id} onSavedRoute={onSavedRoute} />}
                   {isSettingsPage(route.page) && (
                     <SettingsLayout page={route.page}>
-                      {route.page === "workspace" && <WorkspaceSettings key="workspace" />}
-                      {route.page === "fields" && <Fields key="fields" />}
                       {(route.page === "channels" || route.page === "mcp" || route.page === "plugins") && (
                         <Tools key={route.id ? scopeKey : route.page} section={route.page} routeId={route.id} agents={scopedAgents ?? []} />
                       )}
@@ -984,6 +978,8 @@ export default function App() {
                 </Suspense>
               </Boundary>
             ))}
+          </div>
+          {!controlGate && !unknownDevice && <AssistantDock route={route} />}
           </div>
           <MobileNav route={route} onUpdates={openUpdates} />
         </main>

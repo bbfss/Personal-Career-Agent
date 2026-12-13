@@ -313,9 +313,25 @@ export interface Annotation {
   deleted_at: number | null;
 }
 
+export interface AssistantRef {
+  kind: "contact" | "wiki" | "conversation";
+  id: string;
+  title: string;
+}
+
+export interface AssistantMessage {
+  id: number;
+  role: "user" | "assistant";
+  text: string;
+  refs: AssistantRef[];
+  steps: string[];
+  created_at: number;
+}
+
 export type ServerEvent =
   | { type: "account.changed" | "account.revoked" | "fleet.changed"; contact_id?: never }
   | { type: "enroll.pin_rejected"; request_id: string; attempts_left: number; contact_id?: never }
+  | { type: "assistant.step"; request_id: string; text: string; contact_id?: never }
   | { type: "agent"; agent_id: string; deleted?: boolean; contact_id?: never }
   | { type: "persona"; persona_id: string; deleted?: boolean; contact_id?: never }
   | { type: "plugin"; id: string; contact_id?: never }
