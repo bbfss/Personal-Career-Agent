@@ -166,9 +166,11 @@ vi.mock("../index", async (importOriginal) => {
   };
 });
 
+let detailPlugins: Plugin[] = [];
+
 vi.mock("../../management", () => ({
   useChannels: () => ({ accounts: [], drivers: [], error: "", reload: vi.fn() }),
-  usePlugins: () => ({ plugins: [], error: "", reload: vi.fn() }),
+  usePlugins: () => ({ plugins: detailPlugins, error: "", reload: vi.fn() }),
   useSkills: () => ({ skills: skillList, error: "", reload: vi.fn() }),
 }));
 
@@ -185,6 +187,7 @@ beforeEach(() => {
   vpsConn = fakeConn("vps", "greencloud.vps.bbfss.net", "linux", false);
   mockConns = [winConn, vpsConn];
   skillList = [];
+  detailPlugins = [];
 });
 
 afterEach(async () => {
@@ -281,6 +284,74 @@ describe("unified top-left multi-server views and target server selection on cre
 
     expect(winConn.client.createModel).toHaveBeenCalledTimes(1);
     expect(vpsConn.client.createModel).not.toHaveBeenCalled();
+  });
+
+  const button = (label: string) => [...document.querySelectorAll("button")].find(b => b.textContent?.startsWith(label))!;
+  const click = async (label: string) => { await act(async () => { button(label).click(); }); };
+
+  async function openDevices(winStatus: Plugin["status"] = "disabled") {
+    detailPlugins = [makePlugin("amap", "高德地图", "disabled")];
+    vpsConn.client.plugins.mockResolvedValue(detailPlugins);
+    winConn.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", winStatus)]);
+    await act(async () => { root.render(<Tools section="plugins" routeId="amap" />); });
+    await flush();
+    await click("全部设备");
+  }
+
+  it("stages detail changes, discards cancelled edits and submits only changed devices", async () => {
+    await openDevices();
+    await click("全部启用");
+    expect(button("提交更改").textContent).toContain("2");
+    await click("取消");
+    await click("全部设备");
+    expect(button("提交更改").disabled).toBe(true);
+    await click("全部启用");
+    await act(async () => { document.querySelector<HTMLButtonElement>(`[role=switch][aria-label="启用 ${vpsConn.name}"]`)!.click(); });
+    expect(winConn.client.enablePlugin).not.toHaveBeenCalled();
+    await click("提交更改");
+    expect(winConn.client.enablePlugin).toHaveBeenCalledWith("amap");
+    expect(vpsConn.client.enablePlugin).not.toHaveBeenCalled();
+    expect(document.querySelector('[role=dialog]')).toBeNull();
+  });
+
+  it("stages all-off for mixed devices and skips the already disabled one", async () => {
+    await openDevices("enabled");
+    await click("全部停用");
+    expect(winConn.client.disablePlugin).not.toHaveBeenCalled();
+    expect(button("提交更改").textContent).toContain("1");
+    await click("提交更改");
+    expect(winConn.client.disablePlugin).toHaveBeenCalledWith("amap");
+    expect(vpsConn.client.disablePlugin).not.toHaveBeenCalled();
+  });
+
+  it("keeps only failed devices pending after a partial batch", async () => {
+    winConn.client.enablePlugin.mockRejectedValueOnce(new Error("连接中断"));
+    await openDevices();
+    await click("全部启用");
+    await click("提交更改");
+    expect(document.querySelector('[role=alert]')?.textContent).toContain(winConn.name);
+    expect(button("提交更改").textContent).toContain("1");
+    await click("提交更改");
+    expect(vpsConn.client.enablePlugin).toHaveBeenCalledTimes(1);
+    expect(winConn.client.enablePlugin).toHaveBeenCalledTimes(2);
+  });
+
+  it("excludes read-only and unconfigured devices from bulk enable", async () => {
+    const mac = fakeConn("mac", "Mac", "mac", false);
+    Object.assign(mac, { canOperate: false, scopes: ["read"] });
+    mac.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "disabled")]);
+    const linux = fakeConn("linux", "Linux", "linux", false);
+    linux.client.plugins.mockResolvedValue([makePlugin("amap", "高德地图", "needs_auth", {
+      auth: "api_key", config_schema: [{ name: "key", label: "Key", type: "string", required: true }],
+    })]);
+    mockConns.push(mac, linux);
+    await openDevices();
+    await click("全部启用");
+    await click("提交更改");
+    expect(mac.client.enablePlugin).not.toHaveBeenCalled();
+    expect(linux.client.enablePlugin).not.toHaveBeenCalled();
+    expect(winConn.client.enablePlugin).toHaveBeenCalledTimes(1);
+    expect(vpsConn.client.enablePlugin).toHaveBeenCalledTimes(1);
   });
 
   it("deduplicates identical plugins across devices into one card with per-device green/gray logo toggles", async () => {
