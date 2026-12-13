@@ -613,7 +613,7 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
   const [errors, setErrors] = useState<string[]>([]);
   // 已写入、还没从设备读回确认的更改。自带连接，设备离线或重连也不会被当成已确认
   const [pending, setPending] = useState<Record<string, { conn: DeviceConn; id: string; target: boolean }>>({});
-  const updated = useRef(0);
+  const updated = useRef(new Set<string>());
   const rows = devices.map(({ conn, plugin }) => {
     const key = `${conn.key}:${conn.generation}`;
     // needs_auth 也是已启用（只是缺授权或配置），必须能停用
@@ -643,7 +643,7 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
         if (item.conn.identityKey !== identity) throw new Error("设备已更换");
         const now = (await item.conn.client.plugins()).find(p => p.id === item.id);
         if (!now) throw new Error("没读到这个插件");
-        if ((now.status !== "disabled") === item.target) updated.current += 1;
+        if ((now.status !== "disabled") === item.target) updated.current.add(identity);
         else failures.push(`${item.conn.name}：提交后读到的是「${STATUS[now.status]}」`);
       } catch {
         left[identity] = item;
@@ -657,11 +657,12 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
     }
     return left;
   };
-  const finish = (left: Record<string, unknown>, failures: string[]) => {
+  // unsent：还有没提交成功的草稿（重新读取时可能存在），这时不能关窗
+  const finish = (left: Record<string, unknown>, failures: string[], unsent = false) => {
     setErrors(failures);
     setBusy(false);
-    if (failures.length || Object.keys(left).length) return;
-    toast(`已更新 ${updated.current} 台设备`, "ok");
+    if (unsent || failures.length || Object.keys(left).length) return;
+    toast(`已更新 ${updated.current.size} 台设备`, "ok");
     onClose();
   };
   const submit = async () => {
@@ -687,7 +688,7 @@ function PluginDeviceChanges({ name, devices, reload, onClose }: {
     setBusy(true);
     setErrors([]);
     const failures: string[] = [];
-    finish(await confirm(pending, failures), failures);
+    finish(await confirm(pending, failures), failures, changes.length > 0);
   };
   return <Modal open title={`${name} · 全部设备`} onClose={() => !busy && onClose()} width={480}>
     <div className="flex gap-2">

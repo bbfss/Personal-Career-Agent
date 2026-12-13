@@ -390,6 +390,22 @@ describe("unified top-left multi-server views and target server selection on cre
     expect(winConn.client.enablePlugin).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps unsent drafts after re-reading a pending device", async () => {
+    await openDevices();
+    winConn.client.plugins.mockRejectedValue(new Error("读取超时"));
+    vpsConn.client.enablePlugin.mockRejectedValueOnce(new Error("连接中断"));
+    await click("全部启用");
+    await click("提交更改");
+    live(winConn, "enabled");
+    await click("重新读取");
+    await flush();
+    expect(document.querySelector('[role=dialog]')).not.toBeNull();
+    expect(button("提交更改").textContent).toContain("1");
+    await click("提交更改");
+    expect(vpsConn.client.enablePlugin).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[role=dialog]')).toBeNull();
+  });
+
   it("disables devices whose plugin is enabled but still needs auth", async () => {
     await openDevices("needs_auth");
     await click("全部停用");
