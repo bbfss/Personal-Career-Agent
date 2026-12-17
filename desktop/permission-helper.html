@@ -9,39 +9,34 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ServiceAgent 授权</title>
     <style>
+      /* 底部置顶浮条：左侧圆形返回，右侧上行「↑ 拖到上方列表」，下行细描边横条只放应用图标与名称，整行可拖。 */
       :root {
-        --bg: rgba(246, 246, 248, 0.8);
-        --seg: rgba(0, 0, 0, 0.055);
-        --seg-on: #ffffff;
-        --tile: rgba(255, 255, 255, 0.92);
-        --tile-line: rgba(0, 0, 0, 0.07);
+        --bg: rgba(238, 238, 241, 0.72);
+        --row: rgba(255, 255, 255, 0.55);
+        --row-hover: rgba(255, 255, 255, 0.8);
+        --line: rgba(0, 0, 0, 0.1);
+        --circle: rgba(0, 0, 0, 0.06);
+        --circle-hover: rgba(0, 0, 0, 0.1);
         --fg: #1d1d1f;
-        --muted: #63636e;
-        --faint: #8e8e96;
-        --primary: #1b4ed8;
-        --primary-hover: #1743ba;
-        --ok: #1f9d55;
-        --ok-soft: rgba(31, 157, 85, 0.12);
-        --shadow-tile: 0 1px 1px rgba(0, 0, 0, 0.04), 0 8px 24px -6px rgba(0, 0, 0, 0.14);
-        --shadow-seg: 0 1px 2px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+        --muted: #6e6e73;
+        --accent: #0a7aff;
+        --accent-hover: #0068e0;
+        --ok: #28a745;
         color-scheme: light;
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --bg: rgba(30, 30, 32, 0.74);
-          --seg: rgba(255, 255, 255, 0.07);
-          --seg-on: rgba(255, 255, 255, 0.14);
-          --tile: rgba(255, 255, 255, 0.07);
-          --tile-line: rgba(255, 255, 255, 0.09);
+          --bg: rgba(44, 44, 48, 0.68);
+          --row: rgba(255, 255, 255, 0.06);
+          --row-hover: rgba(255, 255, 255, 0.11);
+          --line: rgba(255, 255, 255, 0.14);
+          --circle: rgba(255, 255, 255, 0.09);
+          --circle-hover: rgba(255, 255, 255, 0.15);
           --fg: #f5f5f7;
-          --muted: #a6a6ab;
-          --faint: #7c7c84;
-          --primary: #346bf1;
-          --primary-hover: #4a7cf4;
-          --ok: #34c77b;
-          --ok-soft: rgba(52, 199, 123, 0.16);
-          --shadow-tile: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 10px 28px -8px rgba(0, 0, 0, 0.6);
-          --shadow-seg: 0 1px 2px rgba(0, 0, 0, 0.35);
+          --muted: #a1a1a6;
+          --accent: #3b93ff;
+          --accent-hover: #5aa4ff;
+          --ok: #34c759;
           color-scheme: dark;
         }
       }
@@ -55,306 +50,268 @@
         overflow: hidden;
         background: var(--bg);
         color: var(--fg);
-        font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+        font: 13px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
         -webkit-font-smoothing: antialiased;
         user-select: none;
         cursor: default;
+        /* 空白处即可移动浮条 */
+        -webkit-app-region: drag;
+      }
+      button,
+      [tabindex] {
+        -webkit-app-region: no-drag;
       }
       button {
         font: inherit;
         color: inherit;
-        -webkit-app-region: no-drag;
-      }
-      .shell {
-        display: flex;
-        flex-direction: column;
-        height: 100%;
-      }
-      /* 隐形标题栏：留给红绿灯与窗口拖动 */
-      .titlebar {
-        flex: none;
-        height: 38px;
-        -webkit-app-region: drag;
-      }
-
-      /* 两步切换条 */
-      .seg {
-        flex: none;
-        margin: 0 16px;
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 2px;
-        padding: 2px;
-        border-radius: 8px;
-        background: var(--seg);
-      }
-      .seg button {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        height: 26px;
         border: 0;
-        border-radius: 6px;
-        background: transparent;
-        color: var(--muted);
-        font-size: 12px;
-        font-weight: 500;
+        background: none;
+        padding: 0;
         cursor: pointer;
-        transition: background-color 160ms ease, color 160ms ease, box-shadow 160ms ease;
       }
-      .seg button:hover {
-        color: var(--fg);
-      }
-      .seg button.on {
-        background: var(--seg-on);
-        color: var(--fg);
-        box-shadow: var(--shadow-seg);
-      }
-      .seg .n {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        width: 15px;
-        height: 15px;
-        border-radius: 999px;
-        border: 1px solid currentColor;
-        font-size: 9.5px;
-        font-weight: 600;
-        opacity: 0.75;
-      }
-      .seg button.ok .n {
-        border-color: transparent;
-        background: var(--ok);
-        color: #fff;
-        opacity: 1;
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
       }
 
-      /* 主舞台 */
-      .stage {
-        flex: 1;
-        min-height: 0;
+      .bar {
         display: flex;
-        flex-direction: column;
+        align-items: center;
+        gap: 16px;
+        height: 100%;
+        padding: 12px 18px 12px 16px;
+      }
+      .back {
+        flex: none;
+        width: 32px;
+        height: 32px;
+        border-radius: 999px;
+        display: flex;
         align-items: center;
         justify-content: center;
-        gap: 14px;
-        padding: 0 16px;
+        background: var(--circle);
+        color: var(--fg);
+        transition: background-color 120ms ease;
       }
-      .tile {
+      .back:hover {
+        background: var(--circle-hover);
+      }
+      .main {
+        flex: 1;
+        min-width: 0;
         display: flex;
         flex-direction: column;
+        gap: 8px;
+      }
+
+      /* 上行：引导 + 权限切换 + 访达 */
+      .top {
+        display: flex;
         align-items: center;
         gap: 10px;
-        width: 148px;
-        padding: 18px 10px 14px;
-        border-radius: 18px;
-        border: 0.5px solid var(--tile-line);
-        background: var(--tile);
-        box-shadow: var(--shadow-tile);
+        height: 22px;
+      }
+      .hint {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 500;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .hint .arrow {
+        flex: none;
+        color: var(--accent);
+        animation: nudge 1.4s ease-in-out infinite;
+      }
+      .hint.static .arrow {
+        animation: none;
+      }
+      .hint.off .arrow {
+        display: none;
+      }
+      .hint.ok .arrow {
+        color: var(--ok);
+      }
+      @keyframes nudge {
+        0%,
+        100% {
+          transform: translateY(0);
+        }
+        50% {
+          transform: translateY(-3px);
+        }
+      }
+      .tabs {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 2px;
+      }
+      .tab {
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 6px;
+        color: var(--muted);
+        font-size: 12px;
+        transition: background-color 120ms ease, color 120ms ease;
+      }
+      .tab:hover {
+        color: var(--fg);
+      }
+      .tab[aria-selected="true"] {
+        background: var(--circle);
+        color: var(--fg);
+        font-weight: 500;
+      }
+      .tab .tick {
+        color: var(--ok);
+        margin-right: 3px;
+      }
+      .icon-btn {
+        flex: none;
+        width: 22px;
+        height: 22px;
+        border-radius: 6px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--muted);
+      }
+      .icon-btn:hover {
+        color: var(--fg);
+        background: var(--circle);
+      }
+      .icon-btn:disabled {
+        opacity: 0.35;
+        cursor: default;
+        background: none;
+      }
+
+      /* 下行：整行可拖的应用条 */
+      .app {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        height: 44px;
+        padding: 0 12px;
+        border-radius: 10px;
+        border: 0.5px solid var(--line);
+        background: var(--row);
         cursor: grab;
-        -webkit-app-region: no-drag;
-        transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 180ms ease;
+        transition: background-color 120ms ease, transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
       }
-      .tile:hover {
-        transform: translateY(-2px);
+      .app:hover {
+        background: var(--row-hover);
       }
-      .tile:active,
-      .tile.dragging {
+      .app.dragging,
+      .app:active {
         cursor: grabbing;
-        transform: scale(0.97);
+        transform: scale(0.985);
       }
-      .tile:focus-visible {
-        outline: 2px solid var(--primary);
-        outline-offset: 3px;
-      }
-      .tile.disabled {
+      .app.disabled {
         cursor: default;
         opacity: 0.55;
-      }
-      .tile.disabled:hover {
         transform: none;
       }
-      .icon {
-        width: 64px;
-        height: 64px;
-        border-radius: 14px;
+      .app img,
+      .app .fallback {
+        flex: none;
+        width: 28px;
+        height: 28px;
+        border-radius: 7px;
         pointer-events: none;
         -webkit-user-drag: none;
       }
-      .icon-fallback {
-        width: 64px;
-        height: 64px;
-        border-radius: 14px;
+      .app .fallback {
         display: flex;
         align-items: center;
         justify-content: center;
         background: linear-gradient(160deg, #3b6cf0, #1b4ed8);
         color: #fff;
-        font-size: 28px;
+        font-size: 14px;
         font-weight: 650;
       }
-      .name {
-        font-size: 12.5px;
-        font-weight: 600;
+      .app .name {
+        font-weight: 500;
         letter-spacing: -0.01em;
       }
-      .hint {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        font-size: 12.5px;
-        font-weight: 500;
-        color: var(--primary);
-      }
-      .hint .arrow {
-        display: inline-block;
-        animation: nudge 1.4s ease-in-out infinite;
-      }
-      @keyframes nudge {
-        0%,
-        100% {
-          transform: translateX(0);
-        }
-        50% {
-          transform: translateX(-5px);
-        }
-      }
 
-      /* 完成态 */
-      .done {
+      /* 完成态：同一横条位置换成主按钮 */
+      .finish {
         display: none;
-        flex-direction: column;
         align-items: center;
-        gap: 10px;
-        text-align: center;
-        animation: rise 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+        justify-content: space-between;
+        gap: 12px;
+        height: 44px;
       }
-      .done.visible {
-        display: flex;
-      }
-      .check {
-        width: 52px;
-        height: 52px;
-        border-radius: 999px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        background: var(--ok-soft);
-        color: var(--ok);
-      }
-      .done-title {
-        font-size: 14px;
-        font-weight: 600;
-      }
-      .done-sub {
-        font-size: 12px;
+      .finish .sub {
         color: var(--muted);
+        font-size: 12px;
       }
-      @keyframes rise {
-        from {
-          opacity: 0;
-          transform: translateY(6px);
-        }
-        to {
-          opacity: 1;
-          transform: none;
-        }
-      }
-      .btn {
-        margin-top: 6px;
-        min-width: 168px;
-        height: 32px;
-        padding: 0 16px;
-        border: 0;
-        border-radius: 8px;
-        background: var(--primary);
+      .primary {
+        height: 28px;
+        padding: 0 14px;
+        border-radius: 7px;
+        background: var(--accent);
         color: #fff;
-        font-size: 13px;
         font-weight: 600;
-        cursor: pointer;
         transition: background-color 120ms ease;
       }
-      .btn:hover {
-        background: var(--primary-hover);
+      .primary:hover {
+        background: var(--accent-hover);
       }
-      .btn:focus-visible {
-        outline: 2px solid var(--primary);
-        outline-offset: 2px;
+      body.ready .app,
+      body.ready .tabs,
+      body.ready .icon-btn {
+        display: none;
+      }
+      body.ready .finish {
+        display: flex;
       }
 
-      /* 底部：一行轻操作 + 一行小灰字 */
-      .foot {
-        flex: none;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 4px;
-        padding: 0 16px 14px;
-      }
-      .links {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        font-size: 12px;
-        color: var(--faint);
-      }
-      .link {
-        padding: 2px 4px;
-        border: 0;
-        border-radius: 4px;
-        background: none;
-        color: var(--muted);
-        cursor: pointer;
-      }
-      .link:hover {
-        color: var(--fg);
-      }
-      .link:disabled {
-        opacity: 0.4;
-        cursor: default;
-      }
       @media (prefers-reduced-motion: reduce) {
-        .hint .arrow,
-        .done {
+        .hint .arrow {
           animation: none;
         }
-        .tile,
-        .seg button {
+        .app,
+        .back,
+        .tab {
           transition: none;
         }
       }
     </style>
   </head>
   <body>
-    <div class="shell">
-      <div class="titlebar"></div>
+    <div class="bar">
+      <button id="back" type="button" class="back" aria-label="返回 ServiceAgent" title="返回（Esc）">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6" /></svg>
+      </button>
 
-      <div class="seg" id="seg" role="tablist" aria-label="授权步骤"></div>
-
-      <div class="stage">
-        <div id="tile" class="tile" draggable="true" role="button" tabindex="0" aria-label="拖拽 ServiceAgent.app 到系统设置列表">
-          <img id="icon" class="icon" alt="" style="display: none" />
-          <div id="iconFallback" class="icon-fallback" aria-hidden="true">S</div>
-          <div class="name">ServiceAgent.app</div>
-        </div>
-        <div id="hint" class="hint"><span class="arrow" aria-hidden="true">←</span><span id="hintText">拖进左侧列表</span></div>
-
-        <div id="done" class="done" role="status">
-          <div class="check" aria-hidden="true">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>
+      <div class="main">
+        <div class="top">
+          <div id="hint" class="hint" role="status">
+            <svg class="arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path id="arrowPath" d="M12 19V5M6 11l6-6 6 6" /></svg>
+            <span id="hintText">打开上方开关</span>
           </div>
-          <div class="done-title" id="doneTitle">已全部开启</div>
-          <div class="done-sub" id="doneSub"></div>
-          <button id="primary" type="button" class="btn"></button>
+          <div id="tabs" class="tabs" role="tablist" aria-label="权限"></div>
+          <button id="reveal" type="button" class="icon-btn" aria-label="在访达中显示" title="在访达中显示">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+          </button>
         </div>
-      </div>
 
-      <div class="foot" id="foot">
-        <div class="links">
-          <button id="reveal" type="button" class="link">在访达显示</button>
-          <span aria-hidden="true">·</span>
-          <button id="refresh" type="button" class="link">刷新</button>
+        <div id="app" class="app" draggable="true" role="button" tabindex="0" aria-label="ServiceAgent，可直接拖到系统设置列表兜底；按回车在访达中显示">
+          <img id="icon" alt="" style="display: none" />
+          <div id="iconFallback" class="fallback" aria-hidden="true">S</div>
+          <span class="name">ServiceAgent</span>
+        </div>
+
+        <div class="finish">
+          <span id="finishSub" class="sub"></span>
+          <button id="primary" type="button" class="primary"></button>
         </div>
       </div>
     </div>
@@ -365,19 +322,19 @@
         if (!api) return;
 
         const $ = (id) => document.getElementById(id);
-        const seg = $("seg");
-        const tile = $("tile");
+        const back = $("back");
         const hint = $("hint");
         const hintText = $("hintText");
-        const done = $("done");
-        const doneTitle = $("doneTitle");
-        const doneSub = $("doneSub");
-        const primary = $("primary");
+        const arrowPath = $("arrowPath");
+        const tabs = $("tabs");
         const reveal = $("reveal");
-        const refresh = $("refresh");
-        const foot = $("foot");
+        const app = $("app");
+        const finishSub = $("finishSub");
+        const primary = $("primary");
 
-        const SHORT = { accessibility: "辅助功能", screen_recording: "录屏" };
+        const UP = "M12 19V5M6 11l6-6 6 6";
+        const CHECK = "M5 12.5l4.5 4.5L19 7.5";
+        const SHORT = { accessibility: "辅助功能", screen_recording: "录屏", automation: "自动化" };
         let guide = null;
         let active = new URLSearchParams(window.location.search).get("target") || null;
 
@@ -389,6 +346,11 @@
         }).catch(() => {});
 
         const short = (item) => SHORT[item.key] || item.title;
+        const refresh = () => void api.getGuide(true).then(render).catch(() => {});
+        const leave = () => {
+          void api.focusMainWindow();
+          void api.closeHelper();
+        };
 
         function go(target) {
           active = target;
@@ -406,76 +368,91 @@
             active = missing ? missing.settingsTarget : items[0] && items[0].settingsTarget;
           }
 
-          // 切换条
-          seg.textContent = "";
-          items.forEach((item, idx) => {
+          // 权限切换：保留焦点位置，避免轮询重绘打断键盘操作
+          const focusedTarget = document.activeElement && document.activeElement.dataset
+            ? document.activeElement.dataset.target
+            : null;
+          tabs.textContent = "";
+          items.forEach((item) => {
             const ok = item.status === "granted";
+            const on = item.settingsTarget === active;
             const b = document.createElement("button");
             b.type = "button";
+            b.className = "tab";
+            b.dataset.target = item.settingsTarget;
             b.setAttribute("role", "tab");
-            b.setAttribute("aria-selected", String(item.settingsTarget === active));
-            b.className = (item.settingsTarget === active && !next.ready ? "on" : "") + (ok ? " ok" : "");
-            const n = document.createElement("span");
-            n.className = "n";
-            n.textContent = ok ? "✓" : String(idx + 1);
-            const t = document.createElement("span");
-            t.textContent = short(item);
-            b.append(n, t);
+            b.setAttribute("aria-selected", String(on));
+            b.setAttribute("aria-label", short(item) + (ok ? "，已开启" : "，未开启"));
+            if (ok) {
+              const t = document.createElement("span");
+              t.className = "tick";
+              t.setAttribute("aria-hidden", "true");
+              t.textContent = "✓";
+              b.appendChild(t);
+            }
+            b.appendChild(document.createTextNode(short(item)));
             b.addEventListener("click", () => go(item.settingsTarget));
-            seg.appendChild(b);
+            tabs.appendChild(b);
+            if (focusedTarget === item.settingsTarget) b.focus();
           });
 
           reveal.disabled = !next.appPath;
+          document.body.classList.toggle("ready", Boolean(next.ready));
 
           if (next.ready) {
-            tile.style.display = "none";
-            hint.style.display = "none";
-            foot.style.visibility = "hidden";
-            done.classList.add("visible");
+            hint.className = "hint ok static";
+            arrowPath.setAttribute("d", CHECK);
+            hintText.textContent = "已全部开启";
             if (next.needsRestart) {
-              doneTitle.textContent = "已全部开启";
-              doneSub.textContent = "重启一次即可生效";
+              finishSub.textContent = "重启一次即可生效";
               primary.textContent = "重启使权限生效";
               primary.onclick = () => void api.relaunchApp();
             } else {
-              doneTitle.textContent = "已全部开启";
-              doneSub.textContent = "";
+              finishSub.textContent = "";
               primary.textContent = "完成";
-              primary.onclick = () => {
-                void api.focusMainWindow();
-                void api.closeHelper();
-              };
+              primary.onclick = leave;
             }
             return;
           }
 
-          done.classList.remove("visible");
-          tile.style.display = "flex";
-          hint.style.display = "inline-flex";
-          foot.style.visibility = "visible";
+          arrowPath.setAttribute("d", UP);
           if (next.canDragApp) {
-            tile.classList.remove("disabled");
-            tile.setAttribute("draggable", "true");
-            hintText.textContent = "拖进左侧列表";
-            hint.querySelector(".arrow").style.display = "";
+            hint.className = "hint";
+            hintText.textContent = "打开上方开关";
+            app.classList.remove("disabled");
+            app.setAttribute("draggable", "true");
           } else {
-            tile.classList.add("disabled");
-            tile.setAttribute("draggable", "false");
+            hint.className = "hint off";
             hintText.textContent = "开发模式无法拖拽";
-            hint.querySelector(".arrow").style.display = "none";
+            app.classList.add("disabled");
+            app.setAttribute("draggable", "false");
           }
         }
 
-        tile.addEventListener("dragstart", (e) => {
+        app.addEventListener("dragstart", (e) => {
           e.preventDefault();
           if (!guide || !guide.canDragApp) return;
-          tile.classList.add("dragging");
+          app.classList.add("dragging");
           api.startDragApp();
-          setTimeout(() => tile.classList.remove("dragging"), 400);
+          setTimeout(() => app.classList.remove("dragging"), 400);
+        });
+        app.addEventListener("keydown", (e) => {
+          if (e.key !== "Enter" && e.key !== " ") return;
+          e.preventDefault();
+          if (guide && guide.appPath) void api.revealApp();
         });
 
+        back.addEventListener("click", leave);
         reveal.addEventListener("click", () => void api.revealApp());
-        refresh.addEventListener("click", () => void api.getGuide(true).then(render).catch(() => {}));
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            leave();
+          } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "r") {
+            e.preventDefault();
+            refresh();
+          }
+        });
 
         api.onGuideUpdate(render);
         if (typeof api.onTargetChange === "function") {
@@ -484,10 +461,10 @@
             if (guide) render(guide);
           });
         }
-        void api.getGuide(true).then(render).catch(() => {});
+        refresh();
 
         const timer = setInterval(() => void api.getGuide(false).then(render).catch(() => {}), 1200);
-        window.addEventListener("focus", () => void api.getGuide(true).then(render).catch(() => {}));
+        window.addEventListener("focus", refresh);
         window.addEventListener("beforeunload", () => clearInterval(timer));
       })();
     </script>

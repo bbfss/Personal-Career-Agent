@@ -1174,10 +1174,11 @@ describe("wechat home_bridge", () => {
       expect(main.textContent).toContain("开启系统权限");
       expect(main.textContent).toContain("控制微信收发");
       const helperBtn = [...main.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-        b.textContent?.includes("辅助功能") && b.textContent?.includes("前往设置"),
+        b.textContent?.includes("辅助功能") && b.textContent?.includes("授权"),
       )!;
       expect(helperBtn).toBeTruthy();
       await click(helperBtn);
+      // 该用例的平台桩没有 requestDesktopPermission：退化为底部浮条兜底
       expect(openDesktopPermissionHelper).toHaveBeenCalledWith("accessibility");
     } finally {
       setPlatform(origPlatform);

@@ -26,6 +26,7 @@ export type DesktopWeChatBridgeTargetKind = "local" | "peer" | "direct";
 export type DesktopPermissionKey =
   | "accessibility"
   | "screen_recording"
+  | "automation"
   | "uia_automation"
   | "wechat_installed"
   | "display_session"
@@ -35,6 +36,7 @@ export type DesktopPermissionStatus = "granted" | "missing" | "attention" | "uns
 export type DesktopPermissionTarget =
   | "accessibility"
   | "screen_recording"
+  | "automation"
   | "windows_accessibility"
   | "windows_apps"
   | "linux_accessibility";
@@ -59,6 +61,12 @@ export interface DesktopPermissionGuide {
   helperOpen: boolean;
   items: DesktopPermissionItem[];
   summary: string;
+}
+export interface DesktopPermissionRequestResult {
+  nativePrompted: boolean;
+  openedSettings: boolean;
+  granted: boolean;
+  guide: DesktopPermissionGuide;
 }
 export interface DesktopWeChatBridgeStartRequest {
   accountId: string;
@@ -175,6 +183,8 @@ export interface Platform {
   getDesktopPermissionGuide?(refresh?: boolean): Promise<DesktopPermissionGuide>;
   openDesktopPermissionSettings?(target: DesktopPermissionTarget): Promise<{ opened: boolean; message?: string }>;
   openDesktopPermissionHelper?(target?: DesktopPermissionTarget): Promise<DesktopPermissionGuide>;
+  /** 「授权」：macOS 先触发可弹窗的系统提示 / 完成首次登记，必要时再打开设置，返回结果回写状态 */
+  requestDesktopPermission?(target: DesktopPermissionTarget): Promise<DesktopPermissionRequestResult>;
   closeDesktopPermissionHelper?(): Promise<void>;
   revealDesktopApp?(): Promise<{ ok: boolean }>;
   startDesktopAppDrag?(): void;

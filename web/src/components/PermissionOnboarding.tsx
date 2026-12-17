@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowUpRight, Check, Copy, RefreshCw } from "lucide-react";
 import {
   platform,
@@ -161,6 +161,29 @@ export function useDesktopPermissionGuide(opts?: { poll?: boolean }) {
     }
   }, []);
 
+  /**
+   * 点「授权」：
+   * - 新桌面端：先请求系统（macOS 辅助功能弹系统提示、录屏完成首次登记），再把返回的 guide 回写；
+   * - 旧桌面端：退化为直达系统设置 + 底部浮条。
+   */
+  const requestPermission = useCallback(async (target: DesktopPermissionTarget) => {
+    const cur = platform();
+    if (cur.requestDesktopPermission) {
+      setBusyAction(target);
+      try {
+        const res = await cur.requestDesktopPermission(target);
+        if (res.guide) setGuide(res.guide);
+        return res.guide;
+      } catch {
+        toast("无法触发系统授权，请手动前往设置", "error");
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    }
+    return openHelper(target);
+  }, [openHelper]);
+
   const revealApp = useCallback(async () => {
     const cur = platform();
     if (!cur.revealDesktopApp) return;
@@ -196,6 +219,7 @@ export function useDesktopPermissionGuide(opts?: { poll?: boolean }) {
     refresh,
     openHelper,
     openSettings,
+    requestPermission,
     revealApp,
     startDragApp,
     relaunchApp,
@@ -209,6 +233,7 @@ export function useDesktopPermissionGuide(opts?: { poll?: boolean }) {
 const ITEM_COPY: Record<DesktopPermissionKey, { name: string; use: string }> = {
   accessibility: { name: "辅助功能", use: "控制微信收发" },
   screen_recording: { name: "录屏与系统录音", use: "校验当前会话" },
+  automation: { name: "自动化", use: "控制微信与系统界面" },
   uia_automation: { name: "UI 自动化", use: "读取微信界面" },
   wechat_installed: { name: "桌面微信", use: "本机收发消息" },
   display_session: { name: "图形会话", use: "X11 · XWayland" },
@@ -234,7 +259,7 @@ export function permissionTitle(guide: DesktopPermissionGuide) {
 export function permissionLead(guide: DesktopPermissionGuide) {
   if (guide.needsRestart) return "已开启，重启一次即可生效";
   if (guide.ready) return "";
-  if (guide.platform === "darwin") return "点击直达系统设置，拖入应用即可";
+  if (guide.platform === "darwin") return "点「授权」后按系统提示允许，或在设置里打开开关";
   if (guide.platform === "win32") return "";
   return "安装缺少的组件后重新检测";
 }
@@ -246,7 +271,7 @@ export const firstMissingTarget = (guide: DesktopPermissionGuide) =>
 
 /**
  * 权限 / 依赖清单。完整弹窗与渠道页共用：
- * - 未授权项整行可点，macOS 直达对应系统设置并弹出右侧置顶拖拽浮框；
+ * - 未授权项整行可点：macOS 走「授权」——可弹窗的项直接触发系统提示，其余打开设置（并保留底部浮条兜底）；
  * - compact 时额外带一行标题（渠道页不另起弹窗标题）。
  */
 export function DesktopPermissionPanel({
@@ -255,6 +280,7 @@ export function DesktopPermissionPanel({
   busyAction = null,
   onRefresh,
   onOpenHelper,
+  onRequest,
   onOpenSettings,
   onRelaunch,
   onOpenFullModal,
@@ -264,6 +290,8 @@ export function DesktopPermissionPanel({
   busyAction?: string | null;
   onRefresh: (force?: boolean) => Promise<unknown> | void;
   onOpenHelper: (target?: DesktopPermissionTarget) => Promise<unknown> | void;
+  /** 点「授权」：触发系统提示，必要时再打开设置 */
+  onRequest?: (target: DesktopPermissionTarget) => Promise<unknown> | void;
   onOpenSettings: (target: DesktopPermissionTarget) => Promise<unknown> | void;
   /** 兼容旧调用：拖拽与访达定位已移入置顶浮框 */
   onRevealApp?: () => Promise<unknown> | void;
@@ -300,9 +328,13 @@ export function DesktopPermissionPanel({
     }
   };
 
+  // macOS：点一次就触发系统授权（可弹窗的项直接弹系统提示），浮条作为兜底保留
   const go = (target: DesktopPermissionTarget) => {
-    if (guide.supportsFloatingHelper) void onOpenHelper(target);
-    else void onOpenSettings(target);
+    if (!guide.supportsFloatingHelper) {
+      void onOpenSettings(target);
+      return;
+    }
+    void (onRequest ?? onOpenHelper)(target);
   };
 
   const grantedCount = guide.items.filter((i) => i.status === "granted").length;
@@ -405,7 +437,7 @@ function PermissionRow({
     </span>
   );
 
-  // macOS 未授权：整行直达系统设置 + 浮框；Windows / Linux：右侧直达系统设置
+  // macOS 未授权：整行「授权」，先触发系统提示、必要时再打开设置；Windows / Linux：右侧直达系统设置
   const target = item.settingsTarget;
   const rowClickable = platformKind === "mac" && !done && !!target;
   if (rowClickable) {
@@ -421,7 +453,7 @@ function PermissionRow({
           {text}
           <span className="flex shrink-0 items-center gap-1 text-2xs font-medium text-primary-ink">
             {busy ? <Spinner /> : null}
-            前往设置
+            授权
             <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" aria-hidden />
           </span>
         </button>
@@ -467,6 +499,9 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
   const [autoChecked, setAutoChecked] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const perm = useDesktopPermissionGuide({ poll: open });
+  // 正在等待用户处理系统提示（如自动化的「允许/不允许」）的一项：授权后只向前推进一次，避免同一项反复弹提示
+  const [awaitingTarget, setAwaitingTarget] = useState<DesktopPermissionTarget | null>(null);
+  const advancing = useRef(false);
 
   // 就绪后再「上膛」；就绪前离开（如退出登录）会取消计时
   useEffect(() => {
@@ -513,6 +548,22 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
     if (armed && perm.guide?.needsRestart && !sessionDismissed) setOpen(true);
   }, [armed, perm.guide?.needsRestart, sessionDismissed]);
 
+  // 等待系统提示的那一项刚变为已授权：直接推进到下一项未授权目标，带着它的系统提示继续，不靠浮条拖动
+  useEffect(() => {
+    if (!awaitingTarget || advancing.current) return;
+    const cur = perm.guide?.items.find((i) => i.settingsTarget === awaitingTarget);
+    if (!cur || cur.status !== "granted") return;
+    advancing.current = true;
+    setAwaitingTarget(null);
+    const next = perm.guide!.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
+    if (next?.settingsTarget) void requestTarget(next.settingsTarget);
+  }, [perm.guide, awaitingTarget]);
+
+  const requestTarget = useCallback(async (target: DesktopPermissionTarget) => {
+    setAwaitingTarget(target);
+    return perm.requestPermission(target);
+  }, [perm.requestPermission]);
+
   if (!perm.available || !perm.guide) return null;
 
   const guide = perm.guide;
@@ -557,7 +608,7 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
   let primary: { label: string; onClick: () => void; busy?: boolean } | null = null;
   if (guide.needsRestart) primary = { label: "重启生效", onClick: () => void relaunch(), busy: perm.busyAction === "relaunch" };
   else if (guide.ready) primary = { label: "完成", onClick: finish };
-  else if (isMac && target) primary = { label: "打开系统设置", onClick: () => void perm.openHelper(target), busy: perm.busyAction !== null && perm.busyAction !== "relaunch" };
+  else if (isMac && target) primary = { label: "授权", onClick: () => void requestTarget(target), busy: perm.busyAction !== null && perm.busyAction !== "relaunch" };
   else if (!isMac) primary = { label: "重新检测", onClick: () => void recheck(), busy: rechecking };
 
   return (
@@ -568,6 +619,7 @@ export function PermissionOnboardingModal({ ready = true, autoOpenDelayMs = 0 }:
           busyAction={perm.busyAction}
           onRefresh={perm.refresh}
           onOpenHelper={perm.openHelper}
+          onRequest={requestTarget}
           onOpenSettings={perm.openSettings}
           onRelaunch={relaunch}
         />

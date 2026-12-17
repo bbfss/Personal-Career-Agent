@@ -247,6 +247,13 @@ describe("PermissionOnboardingModal", () => {
       emitGuide(next);
       return next;
     });
+    const requestDesktopPermission = vi.fn(async (target: DesktopPermissionTarget) => ({
+      nativePrompted: true,
+      openedSettings: false,
+      granted: false,
+      guide: currentGuide,
+      requested: target,
+    }));
     const closeDesktopPermissionHelper = vi.fn(async () => {});
     const relaunchDesktopApp = vi.fn(async () => {});
 
@@ -254,6 +261,7 @@ describe("PermissionOnboardingModal", () => {
       isDesktop: true,
       getDesktopPermissionGuide: vi.fn(async () => currentGuide),
       openDesktopPermissionHelper,
+      requestDesktopPermission,
       closeDesktopPermissionHelper,
       relaunchDesktopApp,
       onDesktopPermissionGuide: (cb) => {
@@ -271,7 +279,7 @@ describe("PermissionOnboardingModal", () => {
     expect(dlg).not.toBeNull();
     const text = dlg.textContent ?? "";
     expect(text).toContain("开启系统权限");
-    expect(text).toContain("点击直达系统设置，拖入应用即可");
+    expect(text).toContain("点「授权」后按系统提示允许，或在设置里打开开关");
     expect(text).toContain("辅助功能");
     expect(text).toContain("控制微信收发");
     expect(text).toContain("录屏与系统录音");
@@ -283,15 +291,15 @@ describe("PermissionOnboardingModal", () => {
     expect(dlg.querySelector(".bg-warn-soft, [class*='bg-warn-soft']")).toBeNull();
     expect(dlg.querySelector('[draggable="true"]')).toBeNull();
 
-    // 点击任一未授权整行：直达对应系统设置 + 弹出右侧置顶拖拽浮框
+    // 点击任一未授权整行：先触发系统授权（可弹窗的项直接弹系统提示），浮条保留为兜底。
+    // 旧版桌面端带回的长标签（如「前往设置」）在行内一律显示统一的「授权」
     const screenRow = buttons(dlg).find((b) => b.textContent?.includes("录屏与系统录音"))!;
-    expect(screenRow.textContent).toContain("前往设置");
+    expect(screenRow.textContent).not.toContain("前往设置");
     await click(screenRow);
-    expect(openDesktopPermissionHelper).toHaveBeenLastCalledWith("screen_recording");
-
-    // 底部单一主按钮：打开系统设置（首个未授权项）
-    await click(btn(dlg, "打开系统设置")!);
-    expect(openDesktopPermissionHelper).toHaveBeenLastCalledWith("accessibility");
+    expect(requestDesktopPermission).toHaveBeenLastCalledWith("screen_recording");
+    // 底部单一主按钮：授权首个未授权项
+    await click(btn(dlg, "授权")!);
+    expect(requestDesktopPermission).toHaveBeenLastCalledWith("accessibility");
 
     // 不再提示：持久化并关闭，同时收起浮框
     await click(btn(dlg, "不再提示")!);
@@ -383,6 +391,92 @@ describe("PermissionOnboardingModal", () => {
     expect(getDesktopPermissionGuide).toHaveBeenCalledWith(true);
     expect(dlg.querySelectorAll("code").length).toBe(0);
     expect(btn(dlg, "完成")).toBeTruthy();
+  });
+});
+
+describe("PermissionOnboardingModal · macOS 顺序授权", () => {
+  // 真实桌面端返回的 actionLabel 就是「授权」
+  const withLabels = (g: DesktopPermissionGuide): DesktopPermissionGuide => ({
+    ...g,
+    items: g.items.map((i) => ({ ...i, actionLabel: "授权" })),
+  });
+
+  it("授权成功后自动推进到下一项，不再靠浮条拖动；全部完成即就绪", async () => {
+    const guideListeners = new Set<(g: DesktopPermissionGuide) => void>();
+    let currentGuide = withLabels(
+      macGuide({
+        items: macGuide().items.map((i) =>
+          i.key === "accessibility" ? { ...i, status: "missing" as const } : { ...i, status: "granted" as const },
+        ),
+      }),
+    );
+    const emitGuide = (next: DesktopPermissionGuide) => {
+      currentGuide = next;
+      for (const fn of guideListeners) fn(next);
+    };
+    const requestDesktopPermission = vi.fn(async (target: DesktopPermissionTarget) => {
+      // 模拟用户在系统「允许/不允许」弹窗里点了允许：当前项随即变为已授权，其余保持原状
+      emitGuide(
+        withLabels({
+          ...currentGuide,
+          ready: true,
+          items: currentGuide.items.map((i) => (i.settingsTarget === target ? { ...i, status: "granted" as const } : i)),
+        }),
+      );
+      return { nativePrompted: true, openedSettings: false, granted: true, guide: currentGuide, requested: target };
+    });
+    setPlatform(
+      makePlatform({
+        isDesktop: true,
+        getDesktopPermissionGuide: vi.fn(async () => currentGuide),
+        requestDesktopPermission,
+        onDesktopPermissionGuide: (cb) => {
+          guideListeners.add(cb);
+          return () => { guideListeners.delete(cb); };
+        },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<PermissionOnboardingModal />);
+    });
+    const dlg = dialog()!;
+    expect(dlg.textContent).toContain("辅助功能");
+    await click(btn(dlg, "授权")!);
+    expect(requestDesktopPermission).toHaveBeenCalledTimes(1);
+    expect(requestDesktopPermission).toHaveBeenLastCalledWith("accessibility");
+    // 全部就绪：主按钮变成完成，不再请求任何权限
+    await act(async () => {});
+    expect(btn(dialog()!, "完成")).toBeTruthy();
+    expect(requestDesktopPermission).toHaveBeenCalledTimes(1);
+  });
+
+  it("被拒绝（status 仍为 missing）不自动跳转，避免反复弹系统提示", async () => {
+    const requestDesktopPermission = vi.fn(async (target: DesktopPermissionTarget) => ({
+      nativePrompted: true,
+      openedSettings: true,
+      granted: false,
+      guide: macGuide({ items: macGuide().items.map((i) => ({ ...i, actionLabel: "授权" })) }),
+      requested: target,
+    }));
+    setPlatform(makePlatform({ isDesktop: true, getDesktopPermissionGuide: vi.fn(async () => macGuide({ items: macGuide().items.map((i) => ({ ...i, actionLabel: "授权" })) })), requestDesktopPermission }));
+    await act(async () => {
+      root.render(<PermissionOnboardingModal />);
+    });
+    await click(btn(dialog()!, "授权")!);
+    await act(async () => {});
+    expect(requestDesktopPermission).toHaveBeenCalledTimes(1);
+    expect(requestDesktopPermission).toHaveBeenLastCalledWith("accessibility");
+  });
+
+  it("旧桌面端没有 requestDesktopPermission：整行退化为浮条兜底", async () => {
+    const openDesktopPermissionHelper = vi.fn(async () => macGuide({ helperOpen: true }));
+    setPlatform(makePlatform({ isDesktop: true, getDesktopPermissionGuide: vi.fn(async () => macGuide()), openDesktopPermissionHelper }));
+    await act(async () => {
+      root.render(<PermissionOnboardingModal />);
+    });
+    await click(buttons(dialog()!).find((b) => b.textContent?.includes("辅助功能"))!);
+    expect(openDesktopPermissionHelper).toHaveBeenCalledWith("accessibility");
   });
 });
 

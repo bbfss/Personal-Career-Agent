@@ -5,7 +5,7 @@ import { Component, lazy, Suspense, useEffect, useRef, useState, type ReactNode 
 import {
   approveDeviceCode, consumePairingHash, DeviceError, envInfo, getAccountState, isControlOnly, isMock, loadProviders, localBase, logout,
   lookupDeviceCode, normalizeUserCode, parsePairing, platform, refreshDirectory, retryDevice, sendEmailOtp, setDesktopRole, startDevices, startOAuthLogin,
-  useAccount, useConn, useDesktopHostState, verifyEmailOtp, type DesktopRole, type DevicePhase, type EnvInfo, type SessionStatus,
+  useAccount, useConn, useDesktopHostState, verifyEmailOtp, type DesktopPermissionTarget, type DesktopRole, type DevicePhase, type EnvInfo, type SessionStatus,
 } from "./core";
 import type { DeviceCodeLookup, ProviderId } from "./core/cp-types";
 import { cx, Spinner, toast, Toaster } from "./ui";
@@ -657,6 +657,23 @@ function DesktopPermissionsStep({
   const isMac = guide.platform === "darwin";
   const target = firstMissingTarget(guide);
   const lead = permissionLead(guide);
+  // 等待系统提示的那一项刚变为已授权：直接推进到下一项（只前进一次，避免同一目标反复弹提示）
+  const [awaitingTarget, setAwaitingTarget] = useState<DesktopPermissionTarget | null>(null);
+  const advancing = useRef(false);
+  useEffect(() => {
+    if (!awaitingTarget || advancing.current) return;
+    const cur = guide.items.find((i) => i.settingsTarget === awaitingTarget);
+    if (!cur || cur.status !== "granted") return;
+    advancing.current = true;
+    setAwaitingTarget(null);
+    const next = guide.items.find((i) => i.required && i.status !== "granted" && i.settingsTarget);
+    if (next?.settingsTarget) void perm.requestPermission(next.settingsTarget);
+  }, [guide, awaitingTarget, perm.requestPermission]);
+
+  const requestTarget = (t: DesktopPermissionTarget) => {
+    setAwaitingTarget(t);
+    return perm.requestPermission(t);
+  };
 
   const recheck = async () => {
     setRechecking(true);
@@ -690,8 +707,8 @@ function DesktopPermissionsStep({
     primary = { label: needsRoleSetup ? "下一步：选择模式" : "进入工作台", onClick: handleContinue };
   } else if (isMac && target) {
     primary = {
-      label: "打开系统设置",
-      onClick: () => void perm.openHelper(target),
+      label: "授权",
+      onClick: () => void requestTarget(target),
       busy: perm.busyAction !== null && perm.busyAction !== "relaunch",
     };
   } else if (!isMac) {
@@ -716,6 +733,7 @@ function DesktopPermissionsStep({
         busyAction={perm.busyAction}
         onRefresh={perm.refresh}
         onOpenHelper={perm.openHelper}
+        onRequest={requestTarget}
         onOpenSettings={perm.openSettings}
         onRelaunch={handleRelaunch}
       />

@@ -9,6 +9,7 @@ export type DesktopWeChatBridgeTargetKind = "local" | "peer" | "direct";
 export type DesktopPermissionKey =
   | "accessibility"
   | "screen_recording"
+  | "automation"
   | "uia_automation"
   | "wechat_installed"
   | "display_session"
@@ -20,6 +21,7 @@ export type DesktopPermissionStatus = "granted" | "missing" | "attention" | "uns
 export type DesktopPermissionTarget =
   | "accessibility"
   | "screen_recording"
+  | "automation"
   | "windows_accessibility"
   | "windows_apps"
   | "linux_accessibility";
@@ -46,6 +48,17 @@ export interface DesktopPermissionGuide {
   helperOpen: boolean;
   items: DesktopPermissionItem[];
   summary: string;
+}
+
+export interface DesktopPermissionRequestResult {
+  /** 已触发系统原生提示（用户可能需要在系统弹窗里点允许） */
+  nativePrompted: boolean;
+  /** 已自动打开对应系统设置面板 */
+  openedSettings: boolean;
+  /** 请求后立即探测到的授权状态 */
+  granted: boolean;
+  /** 请求后的最新引导状态，前端直接回写 */
+  guide: DesktopPermissionGuide;
 }
 
 export interface DesktopWeChatBridgeStartRequest {
@@ -204,6 +217,8 @@ contextBridge.exposeInMainWorld("pcaDesktop", {
     ipcRenderer.invoke("pca:perm-open-settings", String(target)) as Promise<{ opened: boolean; message?: string }>,
   openPermissionHelper: (target?: DesktopPermissionTarget) =>
     ipcRenderer.invoke("pca:perm-open-helper", target ? String(target) : undefined) as Promise<DesktopPermissionGuide>,
+  requestPermission: (target: DesktopPermissionTarget) =>
+    ipcRenderer.invoke("pca:perm-request", String(target)) as Promise<DesktopPermissionRequestResult>,
   closePermissionHelper: () =>
     ipcRenderer.invoke("pca:perm-close-helper") as Promise<void>,
   revealAppInFinder: () =>

@@ -3,6 +3,7 @@ import type {
   CloseBehavior,
   DesktopHostState,
   DesktopPermissionGuide,
+  DesktopPermissionRequestResult,
   DesktopPermissionTarget,
   DesktopRole,
   DesktopWeChatBridgeStartRequest,
@@ -44,6 +45,7 @@ export interface PcaDesktop {
   getPermissionGuide?(refresh?: boolean): Promise<DesktopPermissionGuide>;
   openPermissionSettings?(target: DesktopPermissionTarget): Promise<{ opened: boolean; message?: string }>;
   openPermissionHelper?(target?: DesktopPermissionTarget): Promise<DesktopPermissionGuide>;
+  requestPermission?(target: DesktopPermissionTarget): Promise<DesktopPermissionRequestResult>;
   closePermissionHelper?(): Promise<void>;
   revealAppInFinder?(): Promise<{ ok: boolean }>;
   startDragApp?(): void;
@@ -102,6 +104,7 @@ export function withDesktop(base: Platform, d: PcaDesktop | undefined = desktop)
     getDesktopPermissionGuide: d.getPermissionGuide ? (refresh) => d.getPermissionGuide!(refresh) : undefined,
     openDesktopPermissionSettings: d.openPermissionSettings ? (target) => d.openPermissionSettings!(target) : undefined,
     openDesktopPermissionHelper: d.openPermissionHelper ? (target) => d.openPermissionHelper!(target) : undefined,
+    requestDesktopPermission: d.requestPermission ? (target) => d.requestPermission!(target) : undefined,
     closeDesktopPermissionHelper: d.closePermissionHelper ? () => d.closePermissionHelper!() : undefined,
     revealDesktopApp: d.revealAppInFinder ? () => d.revealAppInFinder!() : undefined,
     startDesktopAppDrag: d.startDragApp ? () => d.startDragApp!() : undefined,
