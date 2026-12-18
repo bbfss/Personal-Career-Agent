@@ -1,4 +1,4 @@
-// 员工历史导入：导入的对话仅用于整理提议。
+// 员工历史导入：导入的对话仅用于整理学习。
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { Check, FileText, Plus, Upload, X } from "lucide-react";
 import {
@@ -26,11 +26,11 @@ function useImportScope() {
 
 function StatusPill({ b }: { b: ImportBatch }) {
   if (b.running && (b.pending_count > 0 || b.reply_count > b.proposed_count + b.processed_count))
-    return <span className="pill pill-blue">提议中</span>;
-  if (b.pending_count > 0) return <span className="pill pill-blue">待提议 {b.pending_count}</span>;
+    return <span className="pill pill-blue">学习中</span>;
+  if (b.pending_count > 0) return <span className="pill pill-blue">待学习 {b.pending_count}</span>;
   if (b.reply_count === 0) return <span className="pill pill-gray">无回复样本</span>;
   if (b.proposed_count > 0)
-    return <span className="pill pill-ok" title={b.processed_count ? `已提议 ${b.proposed_count} · 已筛查 ${b.processed_count}` : undefined}>已提议 {b.proposed_count}</span>;
+    return <span className="pill pill-ok" title={b.processed_count ? `已处理 ${b.proposed_count} · 已筛查 ${b.processed_count}` : undefined}>已处理 {b.proposed_count}</span>;
   return <span className="pill pill-gray">已筛查 {b.processed_count}</span>;
 }
 
@@ -47,7 +47,7 @@ export function HistoryImports({ agent }: { agent: Pick<Agent, "id" | "persona_i
   const [dragging, setDragging] = useState(false);
   const [detailTick, setDetailTick] = useState(0);
   const input = useRef<HTMLInputElement>(null);
-  // 没有批次时展开（露出拖放区），有批次在提议中时展开，其余默认收起：批次详情里的对话流很长
+  // 没有批次时展开（露出拖放区），有批次在学习中时展开，其余默认收起：批次详情里的对话流很长
   const busyBatches = batches?.filter((b) => b.running || b.pending_count > 0).length ?? 0;
   const fold = useFold(batches === undefined ? undefined : !batches.length || busyBatches > 0);
 
@@ -129,7 +129,7 @@ export function HistoryImports({ agent }: { agent: Pick<Agent, "id" | "persona_i
       : !batches ? <span className="text-faint">加载中…</span>
       : !batches.length ? <CountPill active={false}>未导入</CountPill>
       : <>
-        <CountPill active={busyBatches > 0}>{busyBatches > 0 ? `${busyBatches} 个批次提议中` : `${batches.length} 个导入批次`}</CountPill>
+        <CountPill active={busyBatches > 0}>{busyBatches > 0 ? `${busyBatches} 个批次学习中` : `${batches.length} 个导入批次`}</CountPill>
         <span className="tabular-nums text-faint">{busyBatches > 0 ? `共 ${batches.length} 个批次` : `${replies} 条人工回复`}</span>
       </>}
     actions={<>
@@ -221,7 +221,7 @@ function BatchViewer({ agent, batch, tick, onDeleted }: { agent: Pick<Agent, "id
     try {
       const r = await client.deleteImport(agent, batch.id);
       setConfirm(false);
-      toast(r.kept_annotations ? `已删除批次，保留 ${r.kept_annotations} 条已提议样本` : "已删除批次", "ok");
+      toast(r.kept_annotations ? `已删除批次，保留 ${r.kept_annotations} 条已处理样本` : "已删除批次", "ok");
       onDeleted(batch.id);
     } catch (e) {
       toast(errText(e), "error");
@@ -253,7 +253,7 @@ function BatchViewer({ agent, batch, tick, onDeleted }: { agent: Pick<Agent, "id
         <MessageStream key={conv.contact_id} messages={conv.messages} label={conv.display_name} />
       </>}
     <Modal open={confirm} onClose={() => !busy && setConfirm(false)} title={`删除「${batch.label}」？`}>
-      <p className="text-muted">将删除导入的 {batch.conversation_count} 段对话和尚未提议的样本。已经生成的提议和已提议的样本会保留。</p>
+      <p className="text-muted">将删除导入的 {batch.conversation_count} 段对话和尚未学习的样本。已生成的记录和已处理的样本会保留。</p>
       <div className="mt-4 flex justify-end gap-2">
         <button type="button" className="btn-ghost" onClick={() => setConfirm(false)} disabled={busy}>取消</button>
         <button type="button" className="btn-danger" disabled={busy} onClick={remove}>{busy && <Spinner />}确认删除</button>

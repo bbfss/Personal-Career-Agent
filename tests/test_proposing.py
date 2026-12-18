@@ -741,7 +741,7 @@ def test_example_proposals_accept_and_git_revert(client):
     assert run["status"] == "done"
     ex_props = S.store.list_proposals(persona_id=pid, category="example", run_id=run["id"], order="asc")
     assert not ex_props
-    # Existing pending examples from older versions remain reviewable.
+    # Imported legacy examples must never reach the static voice archive.
     for ann in (e1, e2):
         row = {"id": f"legacy-{ann['id']}", "sample_sha": ann["sample_sha"],
                "messages": [{"role": "assistant", "content": ann["sample"]["chosen"]}]}
@@ -752,25 +752,11 @@ def test_example_proposals_accept_and_git_revert(client):
             "payload": {"example": row}, "rationale": "旧版示范",
         }))
 
-    acc1 = client.post(f"/api/proposals/{ex_props[0]['id']}/accept").json()
-    acc2 = client.post(f"/api/proposals/{ex_props[1]['id']}/accept").json()
-    assert acc1["status"] == "accepted"
-    assert acc2["status"] == "accepted"
-    assert not cache_file.exists()  # 向量缓存已失效
-
-    rows = personas.read_examples(pid, ver)
-    assert len(rows) == len(before_ids) + 2
-    assert rows[-2]["id"] == acc1["applied_patch"]["example_id"]
-    assert rows[-1]["id"] == acc2["applied_patch"]["example_id"]
-
-    # 单条撤回第 1 条 → 保留既有示范与第 2 条不受影响
-    rev1 = client.post(f"/api/proposals/{ex_props[0]['id']}/revert")
-    assert rev1.status_code == 200
-    rows_after = personas.read_examples(pid, ver)
-    assert [r["id"] for r in rows_after] == before_ids + [acc2["applied_patch"]["example_id"]]
+    for prop in ex_props:
+        assert client.post(f"/api/proposals/{prop['id']}/accept").status_code == 409
+    assert [r["id"] for r in personas.read_examples(pid, ver)] == before_ids
 
 
-# ---- 9. skill_sop：base_sha 校验（并发修改 409 stale）、修改与新建、单条精准撤回 ----
 
 def test_skill_sop_base_sha_stale_accept_create_and_revert(client):
     S = client.state
@@ -1527,21 +1513,17 @@ def test_boss_feed_window_counts_and_groups(client, monkeypatch):
     feed = client.get("/api/boss/feed?hours=1").json()
     assert (feed["generated_at"], feed["window_start"]) == (now, since)
     counts = {(r["kind"], r["persona_id"]): (r["open"], r["unacked"], r["urgent"]) for r in feed["counts"]}
-    assert counts == {("knowledge", None): (504, 503, 3), ("skill", None): (1, 0, 0),
-                      ("style", "one"): (3, 0, 0), ("style", "two"): (1, 0, 0)}
+    assert counts == {("knowledge", None): (504, 503, 3), ("skill", None): (1, 0, 0)}
     legacy = {a["id"]: a for a in client.get("/api/boss/alerts?status=all").json()}
     assert {a["id"]: a.pop("handled_at") for a in feed["alerts"]} == {pending: None, acked: since, reverted: since}
     assert all(alert == legacy[alert["id"]] for alert in feed["alerts"])
     groups = {(g["kind"], g["persona_id"]): g for g in feed["digests"]}
-    assert set(groups) == {("knowledge", None), ("style", "one"), ("style", "two")}
+    assert set(groups) == {("knowledge", None)}
     assert groups["knowledge", None] == {
         "kind": "knowledge", "persona_id": None, "open": 502, "unacked": 502, "accepted": 0,
         "rejected": 0, "other": 0, "titles": ["501", "500", "499"], "open_ids": ids[::-1],
         "latest_at": since+501, "handled_at": None,
     }
-    group = groups["style", "one"]
-    assert (group["accepted"], group["rejected"], group["other"], group["handled_at"]) == (1, 1, 2, since)
-    assert groups["style", "two"]["handled_at"] == since
     for hours in (0, 169, "bad"):
         assert client.get(f"/api/boss/feed?hours={hours}").status_code == 422
     assert client.get("/api/boss/feed").json()["window_start"] == now - 48*3600
@@ -1621,3 +1603,28 @@ def test_boss_feed_reads_one_snapshot(tmp_path):
         assert feed["counts"][0]["unacked"] == 1 and feed["alerts"][0]["handled_at"] is None
         refreshed = store.boss_feed(48)
         assert refreshed["counts"][0]["unacked"] == 0 and refreshed["alerts"][0]["handled_at"] is not None
+
+
+def test_archive_legacy_learning_once(tmp_path):
+    from core.store import Store
+
+    path = tmp_path / "legacy.db"
+    store = Store(path)
+    old = [_feed_proposal(store, target, payload={"source": "history"})
+           for target in ("example", "persona_style", "playbook_rule")]
+    keep = [_feed_proposal(store, target) for target in ("wiki_fact", "skill_sop")]
+    accepted = _feed_proposal(store, "playbook_rule", status="accepted")
+    with store._db:
+        store._db.execute("DELETE FROM schema_migrations WHERE name='retire_legacy_learning_v1'")
+    store.close()
+    store = Store(path)
+    for pid in old:
+        row = store.get_proposal(pid)
+        assert row["status"] == "stale" and row["payload"] == {"source": "history"}
+    assert store.get_proposal(accepted)["status"] == "accepted"
+    pending = _feed_proposal(store, "playbook_rule")
+    store.close()
+    store = Store(path)
+    assert store.get_proposal(pending)["status"] == "open"
+    assert {p["id"] for p in store.list_proposals(status="open")} == set(keep)
+    store.close()

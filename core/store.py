@@ -31,8 +31,7 @@ _NEEDS_FOLLOWUP = """(c.status='human'
                AND d.status='open' AND d.consumed_at IS NULL))"""
 
 _FEED_GROUP = """CASE target WHEN 'wiki_fact' THEN 'knowledge' WHEN 'skill_sop' THEN 'skill'
-                    ELSE 'style' END AS kind,
-                 CASE WHEN target NOT IN ('wiki_fact','skill_sop') THEN persona_id END AS group_pid"""
+                 END AS kind, NULL AS group_pid"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at REAL NOT NULL);
@@ -273,6 +272,25 @@ class Store:
             self._rename_legacy_proposal_schema()
             self._db.executescript(SCHEMA)
             self._migrate()
+            self._archive_legacy_learning()
+
+    def _archive_legacy_learning(self):
+        # One startup migration, never a recurring sweep of in-flight auto-applies.
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            if self._db.execute(
+                "INSERT OR IGNORE INTO schema_migrations(name, applied_at) VALUES (?, ?)",
+                ("retire_legacy_learning_v1", now),
+            ).rowcount:
+                self._db.execute("""
+                    UPDATE proposals SET status='stale', decided_at=?, decision_note='旧学习待审已归档'
+                    WHERE status='open' AND target IN ('example','persona_style','playbook_rule')
+                """, (now,))
+                self._db.execute("""
+                    UPDATE annotations SET proposal_status='expired'
+                    WHERE proposal_status IN ('pending','leased') AND source IN ('message','selection')
+                """)
 
     def backup_persona_history(self, update_started_at=None):
         if self.path == ":memory:" or self._persona_backup_ready:
@@ -2218,7 +2236,7 @@ class Store:
         return sql, args
 
     def open_proposal_titles(self, kind=None):
-        sql = f"SELECT id, title, kind FROM (SELECT id, title, {_FEED_GROUP} FROM proposals WHERE status='open')"
+        sql = f"SELECT id, title, kind FROM (SELECT id, title, {_FEED_GROUP} FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND status='open')"
         with self._lock:
             rows = self._db.execute(sql + " WHERE (? IS NULL OR kind=?) ORDER BY id DESC", (kind, kind))
             return [dict(r) for r in rows]
@@ -2247,6 +2265,8 @@ class Store:
         if status:
             sql += " AND status=?"
             args.append(status)
+            if status == "open":
+                sql += " AND target IN ('wiki_fact','skill_sop')"
         if run_id is not None:
             sql += " AND run_id=?"
             args.append(int(run_id))
@@ -2310,7 +2330,7 @@ class Store:
             counts = self._db.execute(f"""
                 WITH pending AS (
                     SELECT {_FEED_GROUP}, boss_ack_at, sensitive, payload, flags
-                    FROM proposals WHERE status='open'
+                    FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND status='open'
                 )
                 SELECT kind, group_pid AS persona_id, COUNT(*) AS open, SUM(boss_ack_at IS NULL) AS unacked,
                        SUM(CASE WHEN sensitive=1 OR json_extract(payload,'$.data_source_issue')=1
@@ -2328,11 +2348,11 @@ class Store:
                        CASE WHEN status='open' THEN boss_ack_at
                             ELSE COALESCE(reverted_at, decided_at) END AS handled_at
                 FROM proposals WHERE id IN (
-                    SELECT id FROM proposals WHERE boss_notified=1 AND status='open' AND boss_ack_at IS NULL
+                    SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=1 AND status='open' AND boss_ack_at IS NULL
                     UNION ALL
-                    SELECT id FROM proposals WHERE boss_notified=1 AND status='open' AND boss_ack_at>=?
+                    SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=1 AND status='open' AND boss_ack_at>=?
                     UNION ALL
-                    SELECT id FROM proposals WHERE boss_notified=1 AND status!='open'
+                    SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=1 AND status!='open'
                         AND COALESCE(reverted_at, decided_at)>=?
                 )
                 ORDER BY created_at DESC, id DESC
@@ -2344,9 +2364,9 @@ class Store:
                            CASE WHEN status='open' THEN boss_ack_at
                                 ELSE COALESCE(reverted_at, decided_at) END AS handled
                     FROM proposals WHERE id IN (
-                        SELECT id FROM proposals WHERE boss_notified=0 AND status='open'
+                        SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=0 AND status='open'
                         UNION ALL
-                        SELECT id FROM proposals WHERE boss_notified=0 AND status!='open'
+                        SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=0 AND status!='open'
                             AND COALESCE(reverted_at, decided_at)>=?
                     )
                 ), ranked AS (
@@ -2391,7 +2411,7 @@ class Store:
             self._db.execute("BEGIN IMMEDIATE")
             rows = {r["id"]: r for r in self._db.execute("""
                 SELECT id, persona_id, status, boss_ack_at FROM proposals
-                WHERE id IN (SELECT value FROM json_each(?))
+                WHERE target IN ('wiki_fact','skill_sop') AND id IN (SELECT value FROM json_each(?))
             """, (json.dumps(ids),))}
             updated = []
             skipped = []
@@ -2419,7 +2439,7 @@ class Store:
         status: str | None = None,
         limit: int = 100,
     ) -> list[dict]:
-        sql = "SELECT * FROM proposals WHERE boss_notified=1"
+        sql = "SELECT * FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=1"
         if status == "all":
             pass
         elif status == "open":

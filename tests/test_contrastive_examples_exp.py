@@ -191,13 +191,7 @@ def test_fold_retriever_swap_judge_and_summary(tmp_path: Path):
 def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
     from core import agent_loop, contrastive_examples as ce
     from core.agent_registry import Staff
-    from core.prompt.pre_turn_context.agent_turn_context_builder import (
-        CONTRASTIVE_EXAMPLES_HEADER,
-        is_trivial_query,
-        render_turn_context,
-        retrieve_golden_examples,
-    )
-    from core.prompt.system_prompt.general_agent_instruction import TALK_EXTERNAL_CONTRASTIVE_PROMPT
+    from core.prompt.pre_turn_context import is_trivial_query
     from core.store import Store
     from core.tools import ToolContext
     from core.workspace import Workspace
@@ -266,26 +260,11 @@ def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
     ex_path = staff_reg.examples_path("contrast", "v0")
     assert ce.file_has_contrastive_examples(ex_path) is True
 
-    rendered = retrieve_golden_examples(
-        ex_path,
-        "雨衣怎么弄呀",
-        embed_fn=lambda texts: [[1.0, 0.0] for _ in texts],
-    )
-    assert '"comparison":' in rendered
-    assert "[金额]" in rendered  # 金额双侧脱敏
-    assert "30块钱" not in rendered
-    # staff 永远排在 comparison 之后
-    assert rendered.index('"comparison":') < rendered.index('"staff":')
-
-    turn_ctx = render_turn_context("external", current_time="2026-12-01 14:30", golden_examples=rendered)
-    assert CONTRASTIVE_EXAMPLES_HEADER in turn_ctx
-    assert "严禁把示例中的历史金额/日期/站点或对话阶段/时态带入当前回复" in turn_ctx
-
     ctx = ToolContext(store=store, workspace=ws)
     staff_reg.save_version("contrast", "v0", {"persona": "旧人设不应被注入"})
     staff_obj = staff_reg.get("contrast", full=True)
     sys_prompt = agent_loop.system_prompt(ctx, "c1", staff_obj, tools=[{"function": {"name": "search_wiki"}}])
-    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT not in sys_prompt
+    assert "<golden-examples>" not in sys_prompt
     assert "<persona>" not in sys_prompt
     assert "旧人设不应被注入" not in sys_prompt
     assert "你是一位经验丰富的" not in sys_prompt  # 不注入任何 persona 或 DEFAULT_PERSONA

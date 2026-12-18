@@ -13,11 +13,9 @@ from core.prompt import (
     POST_TOOL_VOICE_REMINDER,
     compile_voice_profile,
     render_agent_instruction,
-    retrieve_golden_examples,
 )
 from core.prompt.system_prompt.general_agent_instruction import (
     ENVIRONMENT_EXTERNAL_PROMPT,
-    TALK_EXTERNAL_CONTRASTIVE_PROMPT,
 )
 from core.prompt.system_prompt.voice_profile import split_spoken_bubbles
 from core.store import Store
@@ -179,41 +177,16 @@ def test_split_spoken_bubbles_and_compile_voice_profile(tmp_path: Path):
             assert set(fav_part.split("、")).isdisjoint(set(ban_part.split("、")))
 
 
-def test_dynamic_retrieval_splits_bubbles_filters_templates_and_nin_outliers(tmp_path: Path):
-    ex_path = tmp_path / "examples.jsonl"
-    rows = _make_contrastive_rows()
-    ex_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
-
-    # allow_nin=False 仅过滤 staff 含“您”的异常样本，不误杀 comparison 含“您”的正常样本
-    res = retrieve_golden_examples(
-        ex_path,
-        "面试要带什么材料费用怎么算",
-        embed_fn=lambda texts: [[1.0, 0.0] for _ in texts],
-        top_k=5,
-        allow_nin=False,
-    )
-    items = [json.loads(line) for line in res.splitlines() if line.strip()]
-    assert items
-    for it in items:
-        assert all("您" not in b for b in it["staff"])
-        assert all("1、底薪" not in b for b in it["staff"])
-    # r2 的 comparison 含“您”但 staff 不含“您”，应保留且 staff 已拆成 2 条气泡
-    r2_hit = next((it for it in items if "不需要的" in it["staff"]), None)
-    assert r2_hit is not None
-    assert r2_hit["staff"] == ["不需要的", "带身份证过来办入职就可以了"]
-    assert any("您" in b for b in r2_hit["comparison"])
-
-
 def test_system_prompt_static_voice_profile_scope_isolation_and_no_filler_contract():
     vp = "<voice-profile>\n测试声纹\n</voice-profile>"
-    ext = render_agent_instruction("external", "测试员工", voice_profile=vp, has_contrastive_examples=True, playbook="规则")
+    ext = render_agent_instruction("external", "测试员工", voice_profile=vp, playbook="规则")
     assert vp in ext
-    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT in ext
+    assert "<golden-examples>" not in ext
     assert ext.index("<voice-profile>\n") < ext.index("<playbook>\n")
     assert "<persona>" not in ext
 
     # general 预设同样支持静态声纹块
-    gen = render_agent_instruction("external", "测试客服", workspace={"preset": "general"}, voice_profile=vp, has_contrastive_examples=True)
+    gen = render_agent_instruction("external", "测试客服", workspace={"preset": "general"}, voice_profile=vp)
     assert vp in gen
 
     # internal 老板看板绝不注入外部说话声纹
@@ -244,7 +217,6 @@ def test_agent_loop_post_tool_voice_refresh_and_kv_cache_stability(tmp_path: Pat
     store.ensure_conversation(cid)
     store.assign(cid, "voice-emp")
     store.add_message(cid, "customer", "入职要交押金吗")
-    monkeypatch.setattr(agent_loop, "retrieve_golden_examples", lambda *a, **kw: "")
 
     seen: list[list[dict]] = []
     step = {"i": 0}

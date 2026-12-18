@@ -4,8 +4,8 @@ import { UnconfirmedMutation } from "./tunnel/mux";
 import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
-  ActiveDraft, AssistantMessage, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
-  Agent, AgentCreate, AgentExample, AgentExamplesResponse, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, CreateAgentExampleInput, WeChatBridgeLauncher, WeChatBridgeTestResult,
+  ActiveDraft, AssistantMessage, Annotation, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace,
+  Agent, AgentCreate, AgentExamplesResponse, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, WeChatBridgeLauncher, WeChatBridgeTestResult,
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
@@ -318,10 +318,6 @@ export function createApiClient(options: ClientOptions) {
       req<Agent>("POST", `/api/agents/${enc(id)}/versions`, body),
     agentExamples: (id: string, version?: string) =>
       req<AgentExamplesResponse>("GET", `/api/agents/${enc(id)}/examples${qs({ version })}`),
-    createAgentExample: (id: string, body: CreateAgentExampleInput) =>
-      req<{ version: string; total: number; item: AgentExample }>("POST", `/api/agents/${enc(id)}/examples`, body),
-    deleteAgentExample: (id: string, exampleId: string, version?: string) =>
-      req<{ ok: boolean; version: string; total: number }>("DELETE", `/api/agents/${enc(id)}/examples/${enc(exampleId)}${qs({ version })}`),
     imports: async (agent: LearningAgent) => req<ImportBatch[]>("GET", `${learningBase(agent)}/imports`),
     importDetail: async (agent: LearningAgent, batchId: string) => req<ImportBatchDetail>("GET", `${learningBase(agent)}/imports/${enc(batchId)}`),
     uploadImports: async (agent: LearningAgent, files: Upload[], opts: { staff_name?: string; label?: string } = {}) => {
@@ -385,16 +381,6 @@ export function createApiClient(options: ClientOptions) {
       req<Correction>("POST", `/api/contacts/${enc(cid)}/messages/${mid}/corrections`, body),
     replayReply: (cid: string, mid: number) =>
       req<{status: string; reason: string; reply: string}>("POST", `/api/contacts/${enc(cid)}/messages/${mid}/replay`, {}),
-    saveAnnotation: (
-      cid: string,
-      mid: number,
-      body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number },
-    ) => req<Annotation>("PUT", `/api/contacts/${enc(cid)}/messages/${mid}/annotation`, body),
-    patchAnnotation: (
-      id: number,
-      body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number },
-    ) => req<Annotation>("PATCH", `/api/annotations/${id}`, body),
-    deleteAnnotation: (id: number) => req<void>("DELETE", `/api/annotations/${id}`),
     uploadFile: (id: string, file: Upload, caption?: string) => {
       const fd = new FormData();
       fd.append("file", file as Blob);

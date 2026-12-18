@@ -2449,6 +2449,10 @@ def accept_proposal(
             raise ProposalNotFoundError(f"提议不存在：{proposal_id}")
         if prop["status"] != "open":
             raise ProposalConflictError(f"提议当前状态为 {prop['status']}，仅待审阅（open）提议可接受")
+        if prop["target"] not in ("wiki_fact", "skill_sop") and not (
+            _automatic and prop["target"] == "playbook_rule"
+        ):
+            raise ProposalConflictError("仅知识库和 SOP 支持人工审核")
 
         from .workspace import private_wiki_docs, text_references_private_wiki
         private_docs = private_wiki_docs(ws)
@@ -2501,48 +2505,7 @@ def accept_proposal(
         extra_updates: dict[str, Any] = {}
         sse_events: list[dict[str, Any]] = []
 
-        if target == "persona_style":
-            persona = personas.get(pid, version=ver, full=True)
-            if persona is None:
-                raise ProposalNotFoundError(f"人格不存在：{pid}")
-            cur_md = str(persona.get("persona") or "")
-            cur_sha = _text_sha(cur_md)
-            before_section = extract_persona_speaking_section(cur_md)
-            habit = str(payload.get("habit") or "").strip()
-            replace_old = str(payload.get("replace_old") or "").strip() or None
-            cur_bullets = extract_persona_speaking_bullets(cur_md)
-            # 每条提议只增/换一条规律，基于接受时的最新 persona.md 应用，同批多条可依次接受；
-            # 仅当这条规律已在文件里（人工或其他提议已写入）时判为过期，避免重复写入。
-            if habit in cur_bullets:
-                store.update_proposal(proposal_id, status="stale", decided_at=now)
-                store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                raise ProposalConflictError("persona.md 已包含这条说话规律，该提议已过期（stale）")
-            if replace_old and replace_old in cur_bullets:
-                added_bullets: list[str] = []
-                replaced_bullets = [{"old": replace_old, "new": habit}]
-            else:
-                added_bullets = [habit]
-                replaced_bullets = []
-            new_md = update_persona_speaking_section(cur_md, added_bullets, replace_bullets=replaced_bullets)
-            _save_proposal_version(personas, pid, ver, {"persona": new_md}, persona.get("version_revision"))
-            after_sha = _text_sha(new_md)
-            after_section = extract_persona_speaking_section(new_md)
-            applied_ref = f"{ver}/persona.md"
-            applied_patch = {
-                "ver": ver,
-                "before_sha": cur_sha,
-                "after_sha": after_sha,
-                "added_bullets": added_bullets,
-                "replaced_bullets": replaced_bullets,
-                "before_section": before_section,
-                "after_section": after_section,
-                "had_section": bool(before_section),
-                "before_md_prefix_created": not bool(before_section),
-            }
-            sse_events.append({"type": "persona", "persona_id": pid})
-            sse_events.append({"type": "agent", "agent_id": pid})
-
-        elif target == "playbook_rule":
+        if target == "playbook_rule":
             persona = personas.get(pid, version=ver, full=True)
             if persona is None:
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
@@ -2616,57 +2579,6 @@ def accept_proposal(
                 "rule_id": rule_id,
                 "prev_rule": prev_rule,
                 "rule": new_rule,
-            }
-            sse_events.append({"type": "persona", "persona_id": pid})
-            sse_events.append({"type": "agent", "agent_id": pid})
-
-        elif target == "example":
-            persona = personas.get(pid, version=ver, full=True)
-            if persona is None:
-                raise ProposalNotFoundError(f"人格不存在：{pid}")
-            examples = personas.read_examples(pid, ver)
-            row = dict(payload.get("example") or {})
-            ann_ids: list[int] = []
-            for raw_aid in [*(prop.get("source_annotation_ids") or []), row.get("annotation_id")]:
-                if raw_aid is None:
-                    continue
-                try:
-                    aid_int = int(raw_aid)
-                except (TypeError, ValueError):
-                    continue
-                if aid_int not in ann_ids:
-                    ann_ids.append(aid_int)
-            sample_sha = str(row.get("sample_sha") or payload.get("sample_sha") or "")
-            source_anns = [a for aid in ann_ids if (a := store.annotation(aid, include_deleted=True)) is not None]
-            if source_anns:
-                eligible_anns = [
-                    a for a in source_anns
-                    if _is_human_authored_chosen(a) and (not sample_sha or str(a.get("sample_sha") or "") == sample_sha)
-                ]
-                if not eligible_anns:
-                    store.update_proposal(proposal_id, status="stale", decided_at=now)
-                    store.publish({
-                        "type": "proposal",
-                        "persona_id": pid,
-                        "run_id": prop["run_id"],
-                        "proposal_id": proposal_id,
-                        "status": "stale",
-                    })
-                    raise ProposalConflictError("该示范提议源自非真人改写回复或快照已过期，不符合准入要求，已标记为过期（stale）")
-            if sample_sha and any(str(r.get("sample_sha") or "") == sample_sha for r in examples):
-                raise ProposalConflictError("该示范样本已存在于 examples.jsonl 中")
-            example_id = str(row.get("id") or payload.get("example_id") or f"ex-{uuid.uuid4().hex[:10]}")
-            row["id"] = example_id
-            row["proposal_id"] = proposal_id
-            if sample_sha:
-                row["sample_sha"] = sample_sha
-            examples.append(row)
-            personas.write_examples(pid, ver, examples)
-            applied_ref = f"{ver}/examples.jsonl#{example_id}"
-            applied_patch = {
-                "ver": ver,
-                "example_id": example_id,
-                "sample_sha": sample_sha,
             }
             sse_events.append({"type": "persona", "persona_id": pid})
             sse_events.append({"type": "agent", "agent_id": pid})

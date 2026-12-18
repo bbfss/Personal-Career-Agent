@@ -364,14 +364,13 @@ def test_learning_routes_auto_trigger_proposals(app, monkeypatch):
         S.store.add_message(CID, "customer", "需要带车吗")
         reply = S.store.add_message(CID, "agent", "自己带车", meta={**staff_meta, "turn_id": "auto-comment-turn"})
         comment = client.put(f"/api/contacts/{CID}/messages/{reply['id']}/annotation", json={"comment": "先问是否有车"})
-        assert comment.status_code == 200, comment.text
-        assert_auto_runs(3)
-        aid = comment.json()["id"]
-        client.patch(f"/api/annotations/{aid}", json={"comment": "可以先问有没有自己的电动车"}).raise_for_status()
-        assert_auto_runs(4)
+        assert comment.status_code in (404, 405)
+        assert client.patch("/api/annotations/1", json={"comment": "旧标注"}).status_code in (404, 405)
+        assert client.delete("/api/annotations/1").status_code in (404, 405)
+        assert not S.store.has_pending_annotations(PID)
 
         _upload(client)
-        assert_auto_runs(5)
+        assert_auto_runs(3)
         assert not S.store.has_pending_annotations(PID)
 
 

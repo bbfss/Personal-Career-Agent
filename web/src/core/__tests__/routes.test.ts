@@ -88,10 +88,10 @@ describe("agent editor routes", () => {
 
 describe("home routes", () => {
   it("retains device and encoded employee identity for proposal pages", () => {
-    for (const kind of ["knowledge","skill","style"] as const) for (const pid of [undefined,"员工 #1/%2F"]) {
+    for (const kind of ["knowledge","skill"] as const) for (const pid of [undefined,"员工 #1/%2F"]) {
       const route = parseHash(formatHref("home",homePath(kind,pid),"d /1"));
       expect(route.device).toBe("d /1");
-      expect(parseHomeRoute(route.id)).toEqual({view:"proposals",kind,...(kind === "style" && pid ? {personaId:pid} : {})});
+      expect(parseHomeRoute(route.id)).toEqual({view:"proposals",kind,});
     }
   });
   it("preserves customer filters, assistant and unknown-home fallback", () => {

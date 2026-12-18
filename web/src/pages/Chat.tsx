@@ -11,14 +11,12 @@ import {
   BellOff,
   Bot,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
   Download,
   FileText,
-  Flag,
   Hand,
   MapPin,
   MessageSquare,
@@ -55,7 +53,6 @@ import {
   useSchema,
   type ActiveDraft,
   type AgentSummary,
-  type Annotation,
   type ConvStatus,
   type DeviceConn,
   type DevicePhase,
@@ -63,7 +60,6 @@ import {
   type Handoff,
   type Message,
   type ThreadItem,
-  type ToolFeedbackItem,
 } from "../core";
 import {
   Avatar,
@@ -79,17 +75,6 @@ import {
   toast,
   useMedia,
 } from "../ui";
-import {
-  AnnotationPopover,
-  clearHighlights,
-  isCritiqueOnly,
-  paintHighlights,
-  supportsHighlightApi,
-  useAnnotations,
-  useBubbleSelection,
-  type AnnotationAnchor,
-  type AnnotationEntry,
-} from "./Annotate";
 import Profile, { resolveAgent, useAssignAgent } from "./Profile";
 import { toolArgsBrief, toolLabel, toolMeta } from "../toolMeta";
 
@@ -98,8 +83,6 @@ const PAGE = 50;
 type ReplyStatus = "approved" | "rejected" | "edited";
 // 审批台回传给消息流的回复处理结果：草稿气泡据此如实显示原稿 / 改写稿 / 已拒绝
 type ReplyView = { draftId: string; status: ReplyStatus; bubbles: string[] };
-type ToolBind = { anchorMid: number; stepIndex: number; toolName: string };
-type ToolFeedbackHandler = (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => Promise<void>;
 
 const STATUS_LABEL = { bot: "AI 接待", draft: "人机交互", human: "人工接管", resolved: "已解决" } as const;
 const DEVICE_ALERT: Partial<Record<DevicePhase, string>> = {
@@ -413,15 +396,15 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
               <p className="text-[13px] font-medium text-fg">这些内容会被 Agent 学习</p>
               <dl className="mt-2 flex flex-col gap-2 text-[12.5px]">
                 <div>
-                  <dt className="flex items-center gap-1 font-medium text-fg"><PenLine aria-hidden className="h-3.5 w-3.5 text-primary" />代替回答</dt>
-                  <dd className="mt-0.5 text-muted">手写回复、改写草稿、历史改写<span className="block text-faint">学习说话方式与规则</span></dd>
+                  <dt className="font-medium text-fg">人工回复与改稿</dt>
+                  <dd className="mt-0.5 text-muted">从真人回复中学习，Playbook 规则自动生效。</dd>
                 </div>
                 <div>
-                  <dt className="flex items-center gap-1 font-medium text-fg"><Flag aria-hidden className="h-3.5 w-3.5 text-muted" />指出错误</dt>
-                  <dd className="mt-0.5 text-muted">打回理由、纠错批注、工具标错<span className="block text-faint">仅用于纠错与提议规则</span></dd>
+                  <dt className="font-medium text-fg">纠正回复</dt>
+                  <dd className="mt-0.5 text-muted">填写回复思路和正确回复，可撤销或按需回放。</dd>
                 </div>
               </dl>
-              <p className="mt-2.5 border-t border-line/60 pt-2 text-2xs text-faint">AI 原稿直接发出不加入学习 · 整理出的提议批准后才生效</p>
+              <p className="mt-2.5 border-t border-line/60 pt-2 text-2xs text-faint">知识库和 SOP 更新需审核。</p>
             </Popover>
           </div>}
           <button ref={profileToggle} className={cx("icon-btn shrink-0", mobile ? "h-11 w-11 text-fg" : "h-7 w-7")} onClick={() => setProfileOpen(!profileOpen)}
@@ -443,7 +426,6 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
           name={name}
           showRecords={showRecords}
           collabMode={collabMode}
-          aiPending={!!contact?.ai_pending}
           draft={contact?.active_draft ?? null}
           draftView={replyView}
           ownerName={owner?.name}
@@ -560,7 +542,6 @@ function Thread({
   name,
   showRecords,
   collabMode,
-  aiPending,
   draft,
   draftView,
   ownerName,
@@ -570,7 +551,6 @@ function Thread({
   name: string;
   showRecords: boolean;
   collabMode: boolean;
-  aiPending: boolean;
   draft: ActiveDraft | null;
   draftView: ReplyView | null;
   ownerName?: string;
@@ -583,7 +563,6 @@ function Thread({
   const [more, setMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [unseen, setUnseen] = useState(0);
-  const [anchor, setAnchor] = useState<AnnotationAnchor | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
   const pendingScroll = useRef<"bottom" | { prevHeight: number } | null>("bottom");
@@ -591,8 +570,6 @@ function Thread({
   // 使用上次 HTTP 同步的游标，避免重连时较新的 SSE 消息掩盖断线期间的记录。
   const syncedThrough = useRef<number | null>(null);
   const mobile = useMedia("(max-width: 639px)");
-  const { list: annotations, byMessageId, reload: reloadAnnotations, save: saveAnnotation, patch: patchAnnotation, remove: removeAnnotation } = useAnnotations(id);
-  const fallbackHighlight = !supportsHighlightApi();
   const displayTools = showRecords || collabMode;
 
   const load = useCallback(async () => {
@@ -726,156 +703,6 @@ function Thread({
     return out;
   }, [items]);
 
-  // 将历史工具事件映射到对应 AI 轮次及步骤序号：带 turn_id 时仅精确匹配，无 turn_id 的历史事件按后端边界绑定
-  const toolTurnMap = useMemo(() => {
-    const map = new Map<number, ToolBind>();
-    const all = msgs ?? [];
-    const anchorByTurn = new Map<string, number>();
-    for (const m of all) {
-      if (m.kind !== "text") continue;
-      const tid = typeof m.meta?.turn_id === "string" ? m.meta.turn_id.trim() : "";
-      if (tid && m.role === "agent" && !anchorByTurn.has(tid)) {
-        anchorByTurn.set(tid, m.id);
-      }
-      if (m.role === "human" && m.meta?.draft_id) {
-        const ann = byMessageId.get(m.id);
-        if (ann?.source === "draft_edit") {
-          if (tid && !anchorByTurn.has(tid)) anchorByTurn.set(tid, m.id);
-          const did = typeof m.meta.draft_id === "string" ? m.meta.draft_id.trim() : "";
-          if (did && !anchorByTurn.has(`draft:${did}`)) anchorByTurn.set(`draft:${did}`, m.id);
-        }
-      }
-    }
-    const isLegacyBoundary = (x: Message) => {
-      if (x.role === "customer" || x.role === "human") return true;
-      if (x.role === "system" && x.kind === "event" && x.meta?.event === "handoff") return true;
-      if (x.role === "agent" && typeof x.meta?.turn_id === "string" && x.meta.turn_id.trim()) return true;
-      return false;
-    };
-    const firstLegacyAnchorFrom = (idx: number) => {
-      let anchor = all[idx].id;
-      for (let k = idx - 1; k >= 0; k--) {
-        if (isLegacyBoundary(all[k])) break;
-        if (all[k].kind === "text" && all[k].role === "agent") anchor = all[k].id;
-      }
-      return anchor;
-    };
-    const stepByTurn = new Map<string, number>();
-    for (let i = 0; i < all.length; i++) {
-      const m = all[i];
-      if (m.kind !== "event" || m.meta?.event !== "tool") continue;
-      const toolName = String(m.meta?.name || "").trim();
-      if (!toolName) continue;
-      const tid = typeof m.meta?.turn_id === "string" ? m.meta.turn_id.trim() : "";
-      let anchorMid: number | undefined;
-      if (tid) {
-        anchorMid = anchorByTurn.get(tid);
-      } else {
-        for (let j = i + 1; j < all.length; j++) {
-          if (isLegacyBoundary(all[j])) break;
-          if (all[j].kind === "text" && all[j].role === "agent") {
-            anchorMid = firstLegacyAnchorFrom(j);
-            break;
-          }
-        }
-        if (anchorMid === undefined) {
-          for (let j = i - 1; j >= 0; j--) {
-            if (isLegacyBoundary(all[j])) break;
-            if (all[j].kind === "text" && all[j].role === "agent") {
-              anchorMid = firstLegacyAnchorFrom(j);
-              break;
-            }
-          }
-        }
-      }
-      if (anchorMid === undefined) continue;
-      const key = tid || `mid:${anchorMid}`;
-      const stepIndex = stepByTurn.get(key) ?? 0;
-      stepByTurn.set(key, stepIndex + 1);
-      map.set(m.id, { anchorMid, stepIndex, toolName });
-    }
-    return map;
-  }, [msgs, byMessageId]);
-
-  const handleToolFeedback = useCallback(
-    async (anchorMid: number, stepIndex: number, toolName: string, reason: string | null) => {
-      const existing = byMessageId.get(anchorMid);
-      const prevList: ToolFeedbackItem[] = existing?.tool_feedback ?? [];
-      const filtered = prevList.filter((it) => !(it.step_index === stepIndex && it.tool_name === toolName));
-      const trimmed = (reason ?? "").trim();
-      const nextList: ToolFeedbackItem[] = trimmed
-        ? [...filtered, { step_index: stepIndex, tool_name: toolName, verdict: "issue", reason: trimmed }]
-        : filtered;
-
-      try {
-        if (existing?.source === "draft_edit") {
-          if (!nextList.length && !existing.has_rewrite && !existing.comment.trim()) {
-            await removeAnnotation(existing.id);
-          } else {
-            await patchAnnotation(existing.id, {
-              tool_feedback: nextList,
-              revision: existing.revision,
-            });
-          }
-        } else if (!nextList.length) {
-          if (!existing) return;
-          if (existing.edits.length > 0 || existing.comment.trim()) {
-            await saveAnnotation(anchorMid, {
-              edits: existing.edits,
-              comment: existing.comment,
-              tool_feedback: [],
-              revision: existing.revision,
-            });
-          } else {
-            await removeAnnotation(existing.id);
-          }
-        } else {
-          await saveAnnotation(anchorMid, {
-            edits: existing?.edits ?? [],
-            comment: existing?.comment ?? "",
-            tool_feedback: nextList,
-            revision: existing ? existing.revision : 0,
-          });
-        }
-      } catch (e) {
-        toast(`保存工具标错失败：${errText(e)}`, "error");
-        void reloadAnnotations();
-        throw e;
-      }
-    },
-    [byMessageId, patchAnnotation, reloadAnnotations, removeAnnotation, saveAnnotation],
-  );
-
-  // 只读会话只能查看已有标注，选中未标注的文字不弹出编辑浮层
-  const onAnchor = useCallback(
-    (next: AnnotationAnchor) => { if (!readOnly || byMessageId.has(next.mid)) setAnchor(next); },
-    [readOnly, byMessageId],
-  );
-  const { mobilePending, clearMobilePending } = useBubbleSelection(box, {
-    msgs: msgs ?? [],
-    byMessageId,
-    open: anchor !== null,
-    mobile,
-    onAnchor,
-  });
-
-  useEffect(() => {
-    paintHighlights(
-      box.current,
-      annotations,
-      anchor?.mode === "span" ? { mid: anchor.mid, start: anchor.start, end: anchor.end } : null,
-    );
-  }, [items, annotations, anchor]);
-
-  useEffect(() => () => clearHighlights(), []);
-
-  const openTurnAnnot = useCallback((mid: number, initialMode?: AnnotationEntry) => {
-    setAnchor({ mode: "turn", mid, initialMode });
-  }, []);
-  const openDraftAnnot = useCallback((mid: number, annotationId: number, initialMode?: AnnotationEntry) => {
-    setAnchor({ mode: "draft_edit", mid, annotationId, initialMode });
-  }, []);
-
   return (
     <div className="relative min-h-0 flex-1">
       <div ref={box} onScroll={onScroll} className="h-full overflow-y-auto px-3.5 pb-10 pt-4 sm:px-7 sm:pt-5" role="log" aria-live="polite" aria-label="消息">
@@ -917,9 +744,6 @@ function Thread({
                 <HistoryTools
                   key={it.key}
                   msgs={it.msgs}
-                  toolTurnMap={toolTurnMap}
-                  byMessageId={byMessageId}
-                  onToolFeedback={readOnly ? undefined : handleToolFeedback}
                 />
               ) : (
                 <MessageRow
@@ -928,11 +752,6 @@ function Thread({
                   first={it.first}
                   last={it.last}
                   name={name}
-                  collabMode={collabMode}
-                  annotation={byMessageId.get(it.m.id)}
-                  fallbackHighlight={fallbackHighlight}
-                  onAnnotate={openTurnAnnot}
-                  onOpenDraftAnnot={openDraftAnnot}
                   readOnly={readOnly}
                   mobile={mobile}
                 />
@@ -942,21 +761,6 @@ function Thread({
           </div>
         )}
       </div>
-      {mobile && mobilePending && !anchor && (!readOnly || byMessageId.has(mobilePending.mid)) && (
-        <button
-          type="button"
-          className="anim-in absolute bottom-3 right-4 flex items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
-          onClick={() => {
-            const next = mobilePending;
-            clearMobilePending();
-            window.getSelection()?.removeAllRanges();
-            setAnchor(next);
-          }}
-        >
-          <PenLine className="h-3.5 w-3.5" />
-          标注
-        </button>
-      )}
       {unseen > 0 && (
         <button
           className="anim-in absolute inset-x-0 bottom-3 mx-auto flex w-fit items-center gap-1 rounded-full bg-primary px-3 py-1.5 text-2xs font-medium text-primary-fg shadow-pop"
@@ -970,20 +774,6 @@ function Thread({
           {unseen} 条新消息
         </button>
       )}
-      <AnnotationPopover
-        anchor={anchor}
-        threadRef={box}
-        msgs={msgs ?? []}
-        annotation={anchor ? (anchor.mode === "draft_edit" ? annotations.find((a) => a.id === anchor.annotationId) ?? byMessageId.get(anchor.mid) : byMessageId.get(anchor.mid)) : undefined}
-        aiPending={aiPending}
-        mobile={mobile}
-        onSave={saveAnnotation}
-        onPatch={patchAnnotation}
-        onDelete={removeAnnotation}
-        onReload={reloadAnnotations}
-        onClose={() => setAnchor(null)}
-        readOnly={readOnly}
-      />
     </div>
   );
 }
@@ -992,11 +782,6 @@ const MessageRow = memo(function MessageRow({
   m,
   first,
   name,
-  collabMode,
-  annotation,
-  fallbackHighlight,
-  onAnnotate,
-  onOpenDraftAnnot,
   readOnly,
   mobile,
 }: {
@@ -1004,11 +789,6 @@ const MessageRow = memo(function MessageRow({
   first: boolean;
   last: boolean;
   name: string;
-  collabMode?: boolean;
-  annotation?: Annotation;
-  fallbackHighlight?: boolean;
-  onAnnotate?: (mid: number, initialMode?: AnnotationEntry) => void;
-  onOpenDraftAnnot?: (mid: number, annotationId: number, initialMode?: AnnotationEntry) => void;
   readOnly?: boolean;
   mobile?: boolean;
 }) {
@@ -1016,25 +796,11 @@ const MessageRow = memo(function MessageRow({
   if (s === "c") return <SystemRow m={m} />;
   const left = s === "l";
   const isAiText = m.role === "agent" && m.kind === "text";
-  const isDraftAnnot = annotation?.source === "draft_edit";
   const tone = left ? "bg-bubble" : "bg-primary-soft";
   // 桌面：发言组首个气泡靠头像一侧收成小圆角，其余 14px；手机（iOS 式）：18px 圆角，组内后续气泡靠发言一侧上角收小，连成一组
   const radius = mobile
     ? cx("rounded-[18px]", !first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"))
     : cx("rounded-[14px]", first && (left ? "rounded-tl-[6px]" : "rounded-tr-[6px]"));
-  const isHumanLearn = annotation?.source === "human_reply";
-  const showAnnotMark = !!annotation && (isHumanLearn || (isDraftAnnot && m.kind === "text" && !!onOpenDraftAnnot) || (isAiText && !!onAnnotate));
-  const critiqueOnly = !!annotation && isCritiqueOnly(annotation);
-  const openAnnot = (mode?: AnnotationEntry) =>
-    isDraftAnnot && annotation && onOpenDraftAnnot ? onOpenDraftAnnot(m.id, annotation.id, mode) : onAnnotate?.(m.id, mode);
-  const triggerCls = cx(
-    "icon-btn h-6 w-6 shrink-0 text-faint transition-opacity focus-visible:opacity-100",
-    annotation
-      ? "opacity-60 group-hover:opacity-100"
-      : collabMode
-        ? "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-50"
-        : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-35",
-  );
   return (
     <div className={cx("group flex gap-2.5", left ? "justify-start" : "justify-end", first ? (mobile ? "mt-3" : "mt-4") : (mobile ? "mt-1" : "mt-[3px]"))}>
       {left && !mobile && <div className="w-7 shrink-0">{first && <Avatar name={name} size={28} />}</div>}
@@ -1053,42 +819,6 @@ const MessageRow = memo(function MessageRow({
           <LocationCard m={m} />
         ) : (
           <div className="flex max-w-full items-center gap-1">
-            {isAiText && onAnnotate && readOnly && annotation && (
-              <button
-                type="button"
-                data-annot-trigger={m.id}
-                aria-label="查看标注"
-                title="查看标注"
-                onClick={() => openAnnot()}
-                className={cx(triggerCls, "hover:text-primary")}
-              >
-                <PenLine className="h-3.5 w-3.5" />
-              </button>
-            )}
-            {isAiText && onAnnotate && !readOnly && (
-              <div className="flex shrink-0 items-center" role="group" aria-label="参与学习">
-                <button
-                  type="button"
-                  data-annot-trigger={m.id}
-                  aria-label="代替回答"
-                  title="代替回答"
-                  onClick={() => openAnnot("rewrite")}
-                  className={cx(triggerCls, "hover:text-primary")}
-                >
-                  <PenLine className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  data-annot-trigger={m.id}
-                  aria-label="指出错误"
-                  title="指出错误"
-                  onClick={() => openAnnot("critique")}
-                  className={cx(triggerCls, "hover:text-warn")}
-                >
-                  <Flag className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
             <div
               data-mid={m.id}
               data-role={m.role}
@@ -1097,7 +827,6 @@ const MessageRow = memo(function MessageRow({
                 mobile ? "text-[16px] leading-[22px]" : "text-[15px] leading-[22px] sm:text-[13.5px] sm:leading-[21px]",
                 tone,
                 radius,
-                isAiText && annotation && fallbackHighlight && "annot-fallback",
               )}
             >
               {m.text}
@@ -1106,30 +835,6 @@ const MessageRow = memo(function MessageRow({
         )}
         {!readOnly && m.kind === "text" && (isAiText || m.role === "customer") &&
           <LearningControls key={m.id} m={m} />}
-        {showAnnotMark && annotation && (
-          <div className="mt-0.5 flex items-center px-1 text-[11px] leading-4 text-faint">
-            {isHumanLearn ? (
-              <span className="inline-flex items-center gap-0.5 px-0.5 text-ok" title="已加入学习">
-                <CheckCircle2 aria-hidden className="h-3 w-3" />已加入学习
-              </span>
-            ) : (
-              <button
-                type="button"
-                data-annot-trigger={m.id}
-                onClick={() => openAnnot()}
-                aria-label={critiqueOnly ? "已纠错，查看或编辑" : "已代替回答，查看或编辑"}
-                title={critiqueOnly ? "已纠错" : "已代替回答"}
-                className={cx(
-                  "inline-flex items-center gap-0.5 rounded px-0.5 transition-colors hover:text-fg",
-                  critiqueOnly ? "text-muted" : "text-primary",
-                )}
-              >
-                {critiqueOnly ? <Flag aria-hidden className="h-3 w-3" /> : <PenLine aria-hidden className="h-3 w-3" />}
-                {critiqueOnly ? "已纠错" : "已代替回答"}
-              </button>
-            )}
-          </div>
-        )}
       </div>
     </div>
   );
@@ -1364,83 +1069,6 @@ function FloatingCard({
 }
 
 // 浮层内的单字段表单：Enter 保存并关闭，Shift+Enter 换行，Esc 关闭
-function NoteForm({
-  title,
-  value,
-  placeholder,
-  required,
-  onSubmit,
-  onRemove,
-  onCancel,
-}: {
-  title: string;
-  value: string;
-  placeholder: string;
-  required?: boolean;
-  onSubmit: (v: string) => void | Promise<void>;
-  onRemove?: () => void | Promise<void>;
-  onCancel: () => void;
-}) {
-  const [text, setText] = useState(value);
-  const [saving, setSaving] = useState(false);
-  const run = async (fn: () => void | Promise<void>) => {
-    if (saving) return;
-    setSaving(true);
-    try {
-      await fn();
-    } catch {
-      /* 调用方已提示错误，浮层保持打开以便重试 */
-    } finally {
-      setSaving(false);
-    }
-  };
-  const canSubmit = !saving && (!required || !!text.trim());
-  const submit = () => {
-    if (canSubmit) void run(() => onSubmit(text.trim()));
-  };
-  return (
-    <div className="space-y-2.5">
-      <p className="text-2xs text-faint">{title}</p>
-      <textarea
-        autoFocus
-        rows={2}
-        data-reason-input="true"
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return;
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            e.stopPropagation();
-            submit();
-          }
-        }}
-        placeholder={placeholder}
-        aria-label={title}
-        className="note-input"
-      />
-      <div className="flex items-center gap-1">
-        {onRemove && (
-          <button type="button" className="text-action hover:text-danger" disabled={saving} onClick={() => void run(onRemove)}>
-            移除
-          </button>
-        )}
-        <div className="ml-auto flex items-center gap-1">
-          <button type="button" className="btn-ghost h-7 px-2 text-2xs" disabled={saving} onClick={onCancel}>
-            取消
-          </button>
-          <button type="button" className="btn-primary h-7 px-2.5 text-2xs" disabled={!canSubmit} onClick={submit}>
-            {saving && <Spinner className="h-3 w-3" />}
-            保存
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------- 工具调用：工作步骤组
-
 type ToolStep = {
   key: string | number;
   name: string;
@@ -1448,57 +1076,9 @@ type ToolStep = {
   ok: boolean;
   result?: unknown;
   error?: unknown;
-  flag?: { reason?: string; save?: (reason: string | null) => Promise<void> };
 };
 
 const rawText = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
-
-function ToolFlag({ label, flag }: { label: string; flag: NonNullable<ToolStep["flag"]> }) {
-  const ref = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  const flagged = !!flag.reason;
-  const save = flag.save;
-  if (!save) return flagged ? <span className="flag-trigger bg-warn-soft text-warn" title={flag.reason}>已标错</span> : null;
-  return (
-    <>
-      <button
-        ref={ref}
-        type="button"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-label={flagged ? `编辑「${label}」的标错` : `标记「${label}」有误`}
-        title={flagged ? flag.reason : undefined}
-        onClick={() => setOpen((v) => !v)}
-        className={cx(
-          "flag-trigger",
-          flagged
-            ? "bg-warn-soft text-warn"
-            : "text-faint opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/step:opacity-100 group-focus-within/step:opacity-100 [@media(hover:none)]:opacity-100",
-          open && "opacity-100",
-        )}
-      >
-        {flagged ? "已标错" : "标错"}
-      </button>
-      <FloatingCard anchorRef={ref} open={open} onClose={() => setOpen(false)} label={`标错：${label}`}>
-        <NoteForm
-          title={`标错 · ${label}`}
-          value={flag.reason ?? ""}
-          placeholder="哪里有误？例如：名额数据已过期"
-          required
-          onSubmit={async (v) => {
-            await save(v);
-            setOpen(false);
-          }}
-          onRemove={flagged ? async () => {
-            await save(null);
-            setOpen(false);
-          } : undefined}
-          onCancel={() => setOpen(false)}
-        />
-      </FloatingCard>
-    </>
-  );
-}
 
 function ToolStepRow({ step, rail }: { step: ToolStep; rail?: "mid" | "last" }) {
   const [open, setOpen] = useState(false);
@@ -1525,7 +1105,6 @@ function ToolStepRow({ step, rail }: { step: ToolStep; rail?: "mid" | "last" }) 
             aria-hidden
           />
         </button>
-        {step.flag && <ToolFlag label={label} flag={step.flag} />}
       </div>
       {open && (
         <div className="anim-in mb-1.5 ml-8 space-y-1.5 text-2xs">
@@ -1557,7 +1136,6 @@ function ToolWorkGroup({ steps, verb, className }: { steps: ToolStep[]; verb: st
   }
   const names = [...new Set(steps.map((s) => toolLabel(s.name)))].join("、");
   const failed = steps.filter((s) => !s.ok).length;
-  const flagged = steps.filter((s) => s.flag?.reason).length;
   return (
     <div className={cx("tool-group", className)}>
       <button
@@ -1570,7 +1148,6 @@ function ToolWorkGroup({ steps, verb, className }: { steps: ToolStep[]; verb: st
         <span className="shrink-0 font-medium">已{verb} <span className="tabular-nums">{steps.length}</span> 项工具</span>
         <span className="min-w-0 truncate text-faint">· {names}</span>
         {failed > 0 && <span className="ml-auto shrink-0 text-danger">{failed} 项失败</span>}
-        {flagged > 0 && <span className={cx("shrink-0 text-warn", !failed && "ml-auto")}>已标错 {flagged}</span>}
       </button>
       {open && (
         <div className="anim-in border-t border-line/60 px-2 py-1">
@@ -1585,22 +1162,10 @@ function ToolWorkGroup({ steps, verb, className }: { steps: ToolStep[]; verb: st
 
 function HistoryTools({
   msgs,
-  toolTurnMap,
-  byMessageId,
-  onToolFeedback,
 }: {
   msgs: Message[];
-  toolTurnMap: Map<number, ToolBind>;
-  byMessageId: Map<number, Annotation>;
-  onToolFeedback?: ToolFeedbackHandler;
 }) {
   const steps = msgs.map((m): ToolStep => {
-    const bind = toolTurnMap.get(m.id);
-    const fb: ToolFeedbackItem | undefined = bind
-      ? (byMessageId.get(bind.anchorMid)?.tool_feedback ?? []).find(
-          (tf) => tf.step_index === bind.stepIndex && tf.tool_name === bind.toolName,
-        )
-      : undefined;
     const args = m.meta?.arguments && typeof m.meta.arguments === "object" ? (m.meta.arguments as Record<string, unknown>) : {};
     return {
       key: m.id,
@@ -1609,9 +1174,6 @@ function HistoryTools({
       ok: m.meta?.ok !== false,
       result: m.meta?.result,
       error: m.meta?.error,
-      flag: bind
-        ? { reason: fb?.reason, save: onToolFeedback && ((reason: string | null) => onToolFeedback(bind.anchorMid, bind.stepIndex, bind.toolName, reason)) }
-        : undefined,
     };
   });
   return (
@@ -2056,7 +1618,7 @@ function CollabApprovalCard({
   const setReason = (aid: string, v: string) => setActionReasons((prev) => ({ ...prev, [aid]: v }));
   const closePop = (key: string) => setOpenPop((p) => (p === key ? null : p));
 
-  // 回复行三个入口：同意 = 采用 AI 原稿（不学）；代替回答 = 改写回复；指出错误 = 写理由打回
+  // 回复行三个入口：同意 = 采用 AI 原稿（不学）；编辑草稿 = 改写回复；打回重写 = 写理由打回
   const finishReply = () => {
     closePop("reply");
     (replyTab === "edit" ? replyRewriteRef : replyRejectRef).current?.focus({ preventScroll: true });
@@ -2155,7 +1717,7 @@ function CollabApprovalCard({
                 >
                   {shownReply.join(" ")}
                 </span>
-                <div ref={replyControlsRef} className="seg ml-auto" role="group" aria-label="拟发回复：同意、代替回答或指出错误">
+                <div ref={replyControlsRef} className="seg ml-auto" role="group" aria-label="拟发回复：同意、编辑草稿或打回重写">
                   <button
                     type="button"
                     disabled={!!busy}
@@ -2172,11 +1734,11 @@ function CollabApprovalCard({
                     aria-pressed={replyStatus === "edited"}
                     aria-haspopup="dialog"
                     aria-expanded={openPop === "reply" && replyTab === "edit"}
-                    title={replyStatus === "edited" ? "已代替回答，点击继续修改" : undefined}
+                    title={replyStatus === "edited" ? "已编辑草稿，点击继续修改" : undefined}
                     onClick={rewriteReply}
                     className={cx("seg-item", replyStatus === "edited" && "seg-on text-primary hover:text-primary")}
                   >
-                    代替回答
+                    编辑草稿
                   </button>
                   <button
                     ref={replyRejectRef}
@@ -2189,7 +1751,7 @@ function CollabApprovalCard({
                     onClick={rejectReply}
                     className={cx("seg-item", replyStatus === "rejected" && "seg-on text-danger hover:text-danger")}
                   >
-                    指出错误
+                    打回重写
                     {replyStatus === "rejected" && replyReason.trim() && <span aria-hidden className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-primary" />}
                   </button>
                 </div>
@@ -2206,7 +1768,7 @@ function CollabApprovalCard({
                     <div className="flex items-center gap-2">
                       <p className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">处理拟发回复</p>
                       <div className="seg" role="tablist" aria-label="处理方式">
-                        {([["reason", "指出错误"], ["edit", "代替回答"]] as const).map(([key, text]) => (
+                        {([["reason", "打回重写"], ["edit", "编辑草稿"]] as const).map(([key, text]) => (
                           <button
                             key={key}
                             type="button"
@@ -2237,7 +1799,7 @@ function CollabApprovalCard({
                             }
                           }}
                           placeholder="指出哪里错了，或希望怎么调整…"
-                          aria-label="指出错误"
+                          aria-label="打回重写"
                           className="note-input"
                         />
                         <div className="flex items-center gap-1">
@@ -2270,7 +1832,7 @@ function CollabApprovalCard({
                                 autoFocus={idx === 0}
                                 value={text}
                                 onChange={(v) => setBubbles((prev) => prev.map((x, i) => (i === idx ? v : x)))}
-                                label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "代替回答内容"}
+                                label={bubbles.length > 1 ? `第 ${idx + 1} 条回复气泡` : "编辑草稿内容"}
                               />
                               {bubbles.length > 1 && (
                                 <button

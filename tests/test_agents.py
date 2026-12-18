@@ -700,11 +700,8 @@ def test_agent_version_packages_and_legacy_routes(client, monkeypatch):
         selected = agent_loop.staff_of(ctx_of(client, "demo-r003"), "demo-r003")
         assert selected["model"] == expected["model"]
         assert agent_loop.target_of(ctx_of(client, "demo-r003"), selected).provider == expected["model"]["provider"]
-        retrieval = []
-        monkeypatch.setattr(agent_loop, "retrieve_golden_examples",
-                            lambda path, query, **kw: retrieval.append((path, kw["embedding_id"])) or "")
-        agent_loop.turn_context(ctx_of(client, "demo-r003"), "demo-r003", selected, query="晚班")
-        assert retrieval == []
+        turn = agent_loop.turn_context(ctx_of(client, "demo-r003"), "demo-r003", selected, query="晚班")
+        assert "<golden-examples>" not in turn
         assert json.loads(staff.examples_path("laozhan", ver).read_text())["id"] == example
 
     copied = client.post("/api/agents", json={"name": "夜班", "copy_from": "laozhan",
@@ -1018,34 +1015,19 @@ def test_create_replay_preserves_rollback(client):
     assert (replay["version"], replay["active_version"], replay["versions"]) == ("v1", "v0", ["v0", "v1"])
 
 
-def test_agent_examples_crud(client):
+def test_agent_examples_read_only(client):
     base = "/api/agents/laozhan/examples"
     initial = client.get(base).json()
     assert initial["version"] == "v0"
     before_total = initial["total"]
     assert before_total == len(initial["items"])
 
-    created = client.post(base, json={
-        "situation": "询问薪资",
-        "customer": "一个月大概多少钱？",
-        "comparison": "你好，我们的薪资非常有竞争力。",
-        "staff": "看你每天跑多少单\n一般熟手六七千很稳",
-    })
-    assert created.status_code == 201
-    item = created.json()["item"]
-    assert item["situation"] == "询问薪资"
-    assert item["is_contrastive"] is True
-    assert item["comparison"] == ["你好，我们的薪资非常有竞争力。"]
-    assert item["staff"] == ["看你每天跑多少单", "一般熟手六七千很稳"]
+    assert client.post(base, json={"customer": "问", "staff": "答"}).status_code == 405
+    assert client.delete(base + "/legacy").status_code in (404, 405)
+    assert client.get(base).json() == initial
 
-    listed = client.get(base).json()
-    assert listed["total"] == before_total + 1
-    assert listed["items"][0]["id"] == item["id"]
 
-    deleted = client.delete(f"{base}/{item['id']}")
-    assert deleted.status_code == 200
-    assert deleted.json()["total"] == before_total
-    assert client.get(base).json()["total"] == before_total
+
 def test_playbook_rule_identity_survives_edits_and_copy(tmp_path):
     from core.agent_registry import Staff
 

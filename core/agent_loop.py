@@ -32,7 +32,6 @@ from .prompt import (
     render_compacted_history_message,
     render_profile_snapshot,
     render_turn_context,
-    retrieve_golden_examples,
 )
 from .reply_delivery import (
     BUBBLE_SEP,
@@ -195,7 +194,6 @@ def system_prompt(
     tools: list[dict[str, Any]] | None = None,
     read_only: bool = False,
     contact_profile: str | None = None,
-    has_contrastive: bool | None = None,
     voice_profile: str | None = None,
 ) -> str:
     """只拼会话级静态 System Prompt（messages[0]），含冻结骑手基线，不含任何单轮动态字段。"""
@@ -218,7 +216,6 @@ def system_prompt(
         configured_instructions="",
         playbook=staff.get("playbook") or "",
         skills_catalog=skills_prompt(ctx, staff),
-        has_contrastive_examples=False,
         voice_profile=voice_profile,
     )
 

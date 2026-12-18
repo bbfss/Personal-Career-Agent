@@ -73,13 +73,13 @@ describe("workbench tasks", () => {
     expect(old.digests).toEqual([]);
     expect(old.counts[0].open).toBe(1);
   });
-  it("isolates employees on different devices; a new unseen ID remains unread", () => {
+  it("filters legacy learning from older devices", () => {
     const f = feed([
       proposal(2, { target: "example", persona_id: "p" }),
       proposal(3, { target: "persona_style", persona_id: "p" }),
     ]);
-    expect(proposalTasks(f, "a")[1].key).not.toBe(proposalTasks(f, "b")[1].key);
-    expect(mergeAck(f, { ids: [2], acked: true }).digests[0].unacked).toBe(1);
+    expect(f.counts).toEqual([]);
+    expect(f.digests).toEqual([]);
   });
   it("uses live conversation state before an outcome, including a newly pending draft", () => {
     expect(customerOutcome(undefined, "approved")).toBeUndefined();

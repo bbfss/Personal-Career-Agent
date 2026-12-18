@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, Bot, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CopyPlus, Plus } from "lucide-react";
 import {
   activeModel, activeVersion, agentPath, agentVersions, ApiError, changedFields, isUnconfirmed, majorChanges, modelSummary,
@@ -10,7 +10,6 @@ import {
 import { useChannels, usePlugins, useSkills } from "../management";
 import { Avatar, cx, DeviceBadge, Empty, errText, go, href, Markdown, Modal, NoWriteTarget, ReadOnlyBadge, Select,
   SourceBadge, Spinner, Switch, TitlebarStrip, toast, useLeaveGuard, type SelectOption } from "../ui";
-import { DpoExportControl } from "./Annotate";
 import { ProposalSections } from "./Proposals";
 import { HistoryImports } from "./HistoryImports";
 import AgentExamples from "../components/AgentExamples";
@@ -335,7 +334,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         <button form="agent-version-form" className="btn-primary" disabled={versionLocked || !versionDirty}>保存</button></>}
       {tab === "setup" && !readOnly && <button form="agent-settings-form" className="btn-primary" disabled={locked || !settingsDirty || !!settings.conflicts.length}>保存</button>}
     </header>
-    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "接待规则"], ["examples", "黄金例子"], ["skills", "技能 SOP"], ["learn", "学习与提议"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
+    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "接待规则"], ["examples", "口吻素材"], ["skills", "技能 SOP"], ["learn", "学习记录"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
       <a key={key} href={href("agents", agentPath(id, { version, tab: key }), device)} aria-current={tab === key ? "page" : undefined}>{name}
         {(key === "prompt" && versionDirty || key === "setup" && settingsDirty) && <><span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-warn" /><span className="sr-only">未保存</span></>}</a>)}</nav>
     {deleted && <p role="alert" className="px-5 py-2 text-danger">该员工已删除</p>}
@@ -469,53 +468,10 @@ export function Learning({ agent, onTextChanged }: { agent: Agent; onTextChanged
     </div>
     {agent.persona_id ? <><ProposalSections agent={agent} activeVersion={activeVersion(agent)} onTextChanged={onTextChanged} />
       <HistoryImports agent={learningAgent} /></> : <span className="quiet-badge">需更新此设备</span>}
-    <LearningFold title="DPO 偏好数据" summary="按来源与格式导出偏好对 · JSONL"><DpoExportControl agentId={agent.id} /></LearningFold>
   </div>;
 }
 
 /** DPO 等低频栏目：默认收起；与 Proposals.tsx 的 FoldSection 同一套视觉与交互。不从 Proposals 引入：测试里该模块只模拟了 ProposalSections。 */
-function LearningFold({ title, summary, children }: { title: string; summary: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const [touched, setTouched] = useState(false);
-  const [settledAt, setSettledAt] = useState(open);
-  const settled = !touched || settledAt === open;
-  const id = useId();
-  const section = useRef<HTMLElement>(null);
-  const body = useRef<HTMLDivElement>(null);
-  const toggle = useCallback((next: boolean) => { setTouched(true); setOpen(next); }, []);
-  useEffect(() => {
-    if (settledAt === open) return;
-    const timer = setTimeout(() => setSettledAt(open), 240);
-    return () => clearTimeout(timer);
-  }, [open, settledAt]);
-  useEffect(() => { body.current?.toggleAttribute("inert", !open); }, [open]);
-  useEffect(() => {
-    const scope = section.current?.closest("[data-fold-scope]");
-    const onAll = (e: Event) => toggle(!!(e as CustomEvent<boolean>).detail);
-    scope?.addEventListener("fold-all", onAll);
-    return () => scope?.removeEventListener("fold-all", onAll);
-  }, [toggle]);
-  return <section ref={section} aria-labelledby={`${id}-h`} className="gap-0">
-    <div onClick={() => toggle(!open)}
-      className="group/fold -mx-2 flex min-h-10 cursor-pointer flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg px-2 py-1 transition-colors duration-100 hover:bg-hover/60">
-      <h2 id={`${id}-h`} className="min-w-0">
-        <button type="button" aria-expanded={open} aria-controls={`${id}-b`} className="-ml-0.5 flex min-w-0 items-center gap-1.5 rounded-md text-left">
-          <ChevronRight aria-hidden strokeWidth={2.25}
-            className={cx("h-4 w-4 shrink-0 text-faint transition-transform duration-200 ease-out group-hover/fold:text-muted motion-reduce:transition-none", open && "rotate-90")} />
-          <span className="truncate">{title}</span>
-        </button>
-      </h2>
-      <span className="min-w-0 truncate text-2xs text-faint">{summary}</span>
-    </div>
-    <div id={`${id}-b`} ref={body}
-      className={cx("grid", touched && "transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none", open ? "grid-rows-[1fr]" : "grid-rows-[0fr]")}>
-      <div className={cx("min-h-0", !(open && settled) && "overflow-hidden", !open && settled && "invisible")}>
-        <div className="flex flex-col gap-4 pt-4">{children}</div>
-      </div>
-    </div>
-  </section>;
-}
-
 function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState; locked: boolean;
   update: <K extends typeof setupKeys[number]>(key: K, value: Agent[K]) => void; onSubmit: (e: FormEvent) => void; remove: () => void }) {
   const { draft, base: saved } = state;

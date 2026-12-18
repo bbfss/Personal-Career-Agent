@@ -9,8 +9,8 @@ import type {
   ProposalTarget,
 } from "./types";
 
-export const proposalKinds = ["knowledge", "skill", "style"] as const;
-export const kindLabel = { knowledge: "知识库", skill: "技能", style: "说话与规则" };
+export const proposalKinds: readonly ProposalKind[] = ["knowledge", "skill"];
+export const kindLabel = { knowledge: "知识库", skill: "技能", style: "学习记录" };
 export const proposalKind = (target: ProposalTarget): ProposalKind =>
   target === "wiki_fact" ? "knowledge" : target === "skill_sop" ? "skill" : "style";
 
@@ -18,10 +18,12 @@ export function proposalFeed(items: Proposal[], alerts: BossFeed["alerts"], now:
   const window_start = now - hours * 3600;
   const counts = new Map<string, BossCount>(),
     digests = new Map<string, BossDigest>();
+  alerts = alerts.filter(a => proposalKind(a.target) !== "style");
   const notified = new Set(alerts.map((a) => a.proposal_id));
   for (const p of [...items].sort((a, b) => b.created_at - a.created_at || b.id - a.id)) {
-    const kind = proposalKind(p.target),
-      persona_id = kind === "style" ? p.persona_id : null;
+    const kind = proposalKind(p.target);
+    if (kind === "style") continue;
+    const persona_id = null;
     const key = JSON.stringify([kind, persona_id]);
     const open = p.status === "open",
       unacked = open && p.boss_ack_at == null;
@@ -169,14 +171,14 @@ export function customerOutcome(
 export type Task = { key: string; group: "alert" | "customer" | "digest"; done: boolean; time: number };
 export function proposalTasks(feed: BossFeed, identity: string) {
   return [
-    ...feed.alerts.map((alert) => ({
+    ...feed.alerts.filter(a => proposalKind(a.target) !== "style").map((alert) => ({
       group: "alert" as const,
       alert,
       done: alert.handled_at !== null || alert.status !== "open",
       key: JSON.stringify([identity, "alert", alert.proposal_id]),
       time: alert.handled_at ?? alert.created_at,
     })),
-    ...feed.digests.map((digest) => ({
+    ...feed.digests.filter(d => d.kind !== "style").map((digest) => ({
       group: "digest" as const,
       digest,
       done: !digest.unacked,
