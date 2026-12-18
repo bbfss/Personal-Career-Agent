@@ -68,7 +68,7 @@
 - **本地风格统计**（`style_stats`）：统计回合与气泡字数分位、多条连发比例、气泡内多行比例、句末标点、语气词、表情比例、称呼、开场/收尾、跨会话复现的 2–6 字惯用语（会话数 ≥6 时至少出现在 3 个会话，否则至少 2 个，排除数字与占位符），并自动从 AI 腔禁用表中剔除员工本人使用 ≥2 次的说法。
 - **风格规则**（`llm_style_rules`）：按 `style * 2 + quality` 降序取前 25 条样本，交由 LLM 归纳 5–8 条可执行语言习惯写入 `persona.md`；未启用 LLM 或失败时使用本地统计规则（`stats_rules`）。
 - **处理规则**（`llm_handling_rules`）：筛选 `quality >= 4` 且 `situation`、`action` 非空的样本（随机打乱后最多取 300 条），合并同类「意图 → 做法」，仅保留支持记录 `>= 2` 次的规则写入 `playbook_draft.md`。
-- **示范库**（`pick_examples`）：保留回复（`messages[-1]`）去空白字数 `<= p90 * 1.2`（无 p90 时默认 `200 * 1.2`）的样本；已打分时额外要求 `quality >= 4` 且 `style >= 3`，按 `quality + style` 降序取最多 300 条，且每种 `situation` 最多占 10%（`max(3, limit // 10)`），输出与 `samples.jsonl` 相同的结构。
+- **口吻素材**（`pick_examples`）：保留回复（`messages[-1]`）去空白字数 `<= p90 * 1.2`（无 p90 时默认 `200 * 1.2`）的样本；已打分时额外要求 `quality >= 4` 且 `style >= 3`，按 `quality + style` 降序取最多 300 条，且每种 `situation` 最多占 10%（`max(3, limit // 10)`），输出与 `samples.jsonl` 相同的结构。
 - **SFT 可用计数**（`data/cli.py`）：不再单独写 `sft_candidates.jsonl`；启用 LLM 打分时，在 `report.json` 记录 `sft_ready`（满足 `quality >= --sft-min-quality` 且 `has_facts == 0` 且无 `error` 的条数）。
 
 ## 训练主文件：`samples.jsonl`
@@ -109,7 +109,7 @@ with Path("data/out/<名称>/samples.jsonl").open(encoding="utf-8") as f:
 | `samples.jsonl` | **唯一训练主文件**：OpenAI `messages` 格式对话 + 同行打分字段 |
 | `persona.md` | 说话方式与硬性约束（身份部分待人工填写） |
 | `style_stats.json` | 本地风格统计数据，兼作风格评测基准 |
-| `examples.jsonl` | 动态示范库（与 `samples.jsonl` 相同结构；打分后只收 quality≥4、style≥3 的样本；含事实的样本也保留，运行时提示模型事实可能过时需核实） |
+| `examples.jsonl` | 口吻素材（与 `samples.jsonl` 相同结构；打分后只收 quality≥4、style≥3 的样本），只用于生成静态 Voice Profile，在线回复不检索 |
 | `playbook_draft.md` | 同类出现 ≥2 次的处理规则草稿（启用 LLM 且有规则时生成，人工审核后并入 `playbook.md`） |
 | `new_intents.json` | `add_more_intention == 1` 的新增意图及出现次数汇总（启用 LLM 时生成） |
 | `report.json` | 消息数、会话数、会话层近似去重统计（`duplicate_conversations`：字符 5-gram + MinHash 128，默认阈值 `0.8`，保留消息更多者）、样本数、样本层回复近似重复统计（`near_duplicate_replies`，暂只统计不删除）、脱敏统计、打分分布、`sft_ready` 计数、新意图汇总及模型用量 |

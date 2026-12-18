@@ -1,18 +1,17 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { BookMarked, Plus, Search, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { BookMarked, Search } from "lucide-react";
 import {
   useClient,
   useDeviceConn,
   type Agent,
-  type AgentExample,
   type AgentExamplesResponse,
 } from "../core";
-import { cx, errText, Spinner, toast } from "../ui";
+import { cx, errText, Spinner } from "../ui";
 
 const SOURCE_LABEL: Record<string, { label: string; pill: string }> = {
-  proposals: { label: "提议沉淀", pill: "pill-blue" },
+  proposals: { label: "旧版学习", pill: "pill-gray" },
   history_import: { label: "历史导入", pill: "pill-gray" },
-  manual: { label: "手动添加", pill: "pill-ok" },
+  manual: { label: "旧版手动", pill: "pill-gray" },
 };
 
 function formatTime(raw: string) {
@@ -23,18 +22,9 @@ function formatTime(raw: string) {
 export default function AgentExamples({ agent, version }: { agent: Agent; version: string }) {
   const client = useClient();
   const conn = useDeviceConn();
-  const readOnly = !conn?.canOperate;
   const [data, setData] = useState<AgentExamplesResponse>();
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [situation, setSituation] = useState("");
-  const [customer, setCustomer] = useState("");
-  const [staff, setStaff] = useState("");
-  const [comparison, setComparison] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-
   const load = useCallback(() => {
     const gen = conn?.generation;
     return client
@@ -98,53 +88,12 @@ export default function AgentExamples({ agent, version }: { agent: Agent; versio
     });
   }, [items, query]);
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (readOnly || saving || !customer.trim() || !staff.trim()) return;
-    setSaving(true);
-    try {
-      await client.createAgentExample(agent.id, {
-        version,
-        situation: situation.trim() || undefined,
-        customer: customer.trim(),
-        staff: staff.trim(),
-        comparison: comparison.trim() || undefined,
-      });
-      setSituation("");
-      setCustomer("");
-      setStaff("");
-      setComparison("");
-      setAdding(false);
-      toast("已添加到黄金例子库", "ok");
-      await load();
-    } catch (err) {
-      toast(errText(err), "error");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const remove = async (item: AgentExample) => {
-    if (readOnly || deletingId) return;
-    if (!window.confirm("确定从该版本的黄金例子库中删除这条示范？删除后不可恢复。")) return;
-    setDeletingId(item.id);
-    try {
-      await client.deleteAgentExample(agent.id, item.id, version);
-      toast("已删除", "ok");
-      await load();
-    } catch (err) {
-      toast(errText(err), "error");
-    } finally {
-      setDeletingId(null);
-    }
-  };
-
   return (
     <div className="page-content settings-form">
       <section aria-labelledby="examples-heading">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 id="examples-heading">黄金例子</h2>
+            <h2 id="examples-heading">口吻素材</h2>
             <span className="pill pill-gray font-mono tabular-nums">{version}</span>
             {data && <span className="pill pill-gray tabular-nums">{data.total} 条</span>}
           </div>
@@ -156,79 +105,17 @@ export default function AgentExamples({ agent, version }: { agent: Agent; versio
                   type="search"
                   className="input h-8 w-44 pl-8 text-[12px] sm:w-56"
                   placeholder="搜索情境或对话…"
-                  aria-label="搜索黄金例子"
+                  aria-label="搜索口吻素材"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                 />
               </label>
             )}
-            {!readOnly && (
-              <button
-                type="button"
-                className={adding ? "btn-ghost" : "btn-outline"}
-                onClick={() => setAdding((v) => !v)}
-              >
-                {adding ? "收起表单" : <><Plus className="h-3.5 w-3.5" aria-hidden />添加例子</>}
-              </button>
-            )}
           </div>
         </div>
         <p className="text-[13px] text-muted">
-          该员工 <span className="font-mono">{version}</span> 版本的专属示范库（<code className="font-mono text-2xs">examples.jsonl</code>），回复时自动按语义检索参考。
+          历史真人回复仅用于统计表达风格。
         </p>
-
-        {adding && !readOnly && (
-          <form onSubmit={submit} className="space-y-3 rounded-lg border border-line bg-sunken/40 p-4">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1 text-[12px] text-muted">
-                <span>适用情境（选填）</span>
-                <input
-                  className="input"
-                  value={situation}
-                  onChange={(e) => setSituation(e.target.value)}
-                  placeholder="例如：询问薪资待遇、催促回复…"
-                />
-              </label>
-            </div>
-            <label className="flex flex-col gap-1 text-[12px] text-muted">
-              <span>客户消息 <span className="text-danger">*</span></span>
-              <textarea
-                className="input min-h-[68px] py-2"
-                required
-                value={customer}
-                onChange={(e) => setCustomer(e.target.value)}
-                placeholder="客户发来的原话或核心问题…"
-              />
-            </label>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1 text-[12px] text-muted">
-                <span>普通 AI 回复（选填，用于构成黄金对比）</span>
-                <textarea
-                  className="input min-h-[84px] py-2"
-                  value={comparison}
-                  onChange={(e) => setComparison(e.target.value)}
-                  placeholder="普通 AI 容易说错或不够自然的版本，换行分气泡…"
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-[12px] text-muted">
-                <span>理想人工回复 <span className="text-danger">*</span></span>
-                <textarea
-                  className="input min-h-[84px] py-2"
-                  required
-                  value={staff}
-                  onChange={(e) => setStaff(e.target.value)}
-                  placeholder="希望 AI 学习的真实回复，换行分气泡…"
-                />
-              </label>
-            </div>
-            <div className="flex justify-end gap-2 pt-1">
-              <button type="button" className="btn-ghost" disabled={saving} onClick={() => setAdding(false)}>取消</button>
-              <button type="submit" className="btn-primary" disabled={saving || !customer.trim() || !staff.trim()}>
-                {saving && <Spinner />}保存例子
-              </button>
-            </div>
-          </form>
-        )}
 
         {error && !data ? (
           <p role="alert" className="flex flex-wrap items-center gap-3 text-[13px] text-danger">
@@ -240,14 +127,11 @@ export default function AgentExamples({ agent, version }: { agent: Agent; versio
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center gap-2 rounded-lg border border-dashed border-line bg-sunken/30 px-4 py-8 text-center">
             <BookMarked className="h-5 w-5 text-faint" aria-hidden />
-            <p className="text-[13px] font-medium text-fg">当前版本还没有黄金例子</p>
-            <p className="max-w-md text-2xs text-muted">
-              可手动添加历史对话，用于统计说话习惯。
-            </p>
+            <p className="text-[13px] font-medium text-fg">当前版本还没有口吻素材</p>
           </div>
         ) : filtered.length === 0 ? (
           <div className="rounded-lg border border-dashed border-line bg-sunken/30 px-4 py-6 text-center text-[13px] text-muted">
-            没有匹配「{query.trim()}」的黄金例子
+            没有匹配「{query.trim()}」的口吻素材
           </div>
         ) : (
           <ul className="space-y-3">
@@ -262,21 +146,8 @@ export default function AgentExamples({ agent, version }: { agent: Agent; versio
                     <span className="min-w-0 font-medium text-[13px] text-fg">
                       {item.situation || item.action || `示范 #${item.index + 1}`}
                     </span>
-                    {item.is_contrastive && <span className="pill pill-ok">黄金对比</span>}
                     {src && <span className={cx("pill", src.pill)}>{src.label}</span>}
                     {item.time && <span className="text-2xs tabular-nums text-faint">{formatTime(item.time)}</span>}
-                    {!readOnly && (
-                      <button
-                        type="button"
-                        className="icon-btn ml-auto text-faint hover:text-danger"
-                        aria-label={`删除例子 ${item.situation || item.id}`}
-                        title="删除例子"
-                        disabled={deletingId === item.id}
-                        onClick={() => void remove(item)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                      </button>
-                    )}
                   </div>
 
                   {item.context.length > 0 && (

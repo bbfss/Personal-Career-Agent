@@ -1,263 +1,109 @@
 // @vitest-environment jsdom
-// 学习入口拆分：「代替回答」只在真人改字后提交改写；「指出错误」绝不提交改写文本
-import { act, createRef } from "react";
+// 发送前：改稿、回复思路、写工具拒绝理由一次提交；发送后：纠正、撤销与回放只走 corrections/replay，不重发给客户
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AnnotationPopover, isCritiqueOnly, type AnnotationAnchor } from "../../pages/Annotate";
-import type { Annotation, Message } from "../types";
+import { readFileSync } from "node:fs";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ActiveDraft, Message } from "../types";
 
+const client = {
+  sendDraft: vi.fn(async (..._args: unknown[]) => ({ messages: [], action_results: [], draft: null, annotation: null })),
+  corrections: vi.fn(async (..._args: unknown[]) => [{ id: "c1", time: 1, rule_ids: ["r1"], note: "先问城市", reply: "你在哪个城市？", undo: "" }]),
+  correct: vi.fn(async (_cid: string, _mid: number, body: { undo?: string; strategy?: string; reply?: string }) =>
+    body.undo ? { id: "c2", time: 2, rule_ids: [], note: "", reply: "", undo: body.undo } : { id: "c3", time: 3, rule_ids: ["r2"], note: body.strategy, reply: body.reply, undo: "" }),
+  replayReply: vi.fn(async (..._args: unknown[]) => ({ reply: "你在哪个城市？", status: "pass", reason: "先确认城市" })),
+};
 vi.mock("../index", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../index")>()),
   useDeviceConn: () => null,
-  useClient: () => ({}),
+  useClient: () => client,
 }));
+const { CollabApprovalCard, LearningControls } = await import("../../pages/Chat");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-const msg = (id: number, text: string, role: Message["role"] = "agent"): Message => ({
-  id,
-  contact_id: "c1",
-  role,
-  kind: "text",
-  text,
-  meta: {},
-  created_at: id,
-});
-const msgs = [msg(1, "你好", "customer"), msg(2, "第一条回复"), msg(3, "第二条回复")];
-
-const annotation = (over: Partial<Annotation> = {}, sample: Partial<Annotation["sample"]> = {}): Annotation =>
-  ({
-    id: 9,
-    contact_id: "c1",
-    turn_key: "legacy:2",
-    message_ids: [2, 3],
-    source: "message",
-    edits: [],
-    comment: "",
-    tool_feedback: [],
-    has_rewrite: false,
-    dpo_eligible: false,
-    ineligible_reason: null,
-    revision: 4,
-    sample: { v: 1, context: [], rejected: "第一条回复<sep>第二条回复", chosen: null, edit_ratio: 0, tool_trace: [], redaction: {}, ...sample },
-    ...over,
-  }) as Annotation;
-
 let host: HTMLDivElement;
 let root: Root;
-const onSave = vi.fn(async (_mid: number, _body: object) => annotation());
-const onPatch = vi.fn(async (_aid: number, _body: object) => annotation());
-
 beforeEach(() => {
-  host = document.createElement("div");
-  document.body.appendChild(host);
+  host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  onSave.mockClear();
-  onPatch.mockClear();
+  Object.values(client).forEach((fn) => fn.mockClear());
 });
 afterEach(() => {
   act(() => root.unmount());
-  host.remove();
   document.body.innerHTML = "";
 });
 
-function render(anchor: AnnotationAnchor, ann?: Annotation) {
-  const threadRef = createRef<HTMLElement>();
-  act(() =>
-    root.render(
-      <AnnotationPopover
-        anchor={anchor}
-        threadRef={threadRef}
-        msgs={msgs}
-        annotation={ann}
-        aiPending={false}
-        mobile
-        onSave={onSave}
-        onPatch={onPatch}
-        onDelete={async () => {}}
-        onReload={async () => {}}
-        onClose={() => {}}
-      />,
-    ),
-  );
-}
-
-const q = (sel: string) => document.body.querySelector<HTMLElement>(sel);
-const field = (label: string) => q(`[aria-label="${label}"]`) as HTMLTextAreaElement | null;
-const tab = (name: string) => [...document.body.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.textContent === name)!;
-const saveBtn = () => [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === "保存")!;
-
-function type(el: HTMLTextAreaElement, value: string) {
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+const button = (name: string) => {
+  const hit = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === name);
+  if (!hit) throw new Error(`missing button ${name}`);
+  return hit;
+};
+const field = (label: string) => {
+  const el = document.body.querySelector<HTMLTextAreaElement | HTMLInputElement>(`[aria-label="${label}"]`);
+  if (!el) throw new Error(`missing field ${label}`);
+  return el;
+};
+const labelled = (label: string) => {
+  const el = [...document.body.querySelectorAll("label")].find((l) => l.textContent?.startsWith(label))?.querySelector("textarea");
+  if (!el) throw new Error(`missing ${label}`);
+  return el;
+};
+function type(el: HTMLTextAreaElement | HTMLInputElement, value: string) {
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   act(() => {
-    setter.call(el, value);
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
   });
 }
-async function save() {
-  await act(async () => {
-    saveBtn().click();
-  });
-}
+const click = async (el: HTMLElement) => act(async () => { el.click(); });
 
-describe("AnnotationPopover · turn", () => {
-  it("指出错误 hides the reply editor and submits edits: []", async () => {
-    render({ mode: "turn", mid: 2, initialMode: "critique" });
-    expect(tab("指出错误").getAttribute("aria-selected")).toBe("true");
-    expect(field("第 1 条气泡")).toBeNull();
-    expect(saveBtn().disabled).toBe(true);
-    type(field("指出错误")!, "  语气太生硬  ");
-    await save();
-    expect(onSave).toHaveBeenCalledWith(2, { edits: [], comment: "语气太生硬", tool_feedback: [], revision: 0 });
-  });
+it("keeps retired annotation entry points out of the chat", () => {
+  const chat = readFileSync("src/pages/Chat.tsx", "utf8");
+  expect(chat).not.toMatch(/AnnotationPopover|useBubbleSelection|代替回答|指出错误|saveAnnotation/);
+});
 
-  it("代替回答 needs a real text change and submits the rewritten bubbles", async () => {
-    render({ mode: "turn", mid: 2, initialMode: "rewrite" });
-    expect(field("指出错误")).toBeNull();
-    type(field("说明（选填）")!, "更口语");
-    expect(saveBtn().disabled).toBe(true);
-    type(field("第 1 条气泡")!, "改过的第一条");
-    expect(saveBtn().disabled).toBe(false);
-    await save();
-    expect(onSave).toHaveBeenCalledWith(2, {
-      edits: [{ message_id: null, bubbles: ["改过的第一条", "第二条回复"], comment: null }],
-      comment: "更口语",
-      tool_feedback: [],
-      revision: 0,
-    });
-  });
-
-  it("switching to 指出错误 drops rewritten text from the payload", async () => {
-    render({ mode: "turn", mid: 2 });
-    expect(tab("代替回答").getAttribute("aria-selected")).toBe("true");
-    type(field("第 1 条气泡")!, "顺手改了字");
-    act(() => tab("指出错误").click());
-    expect(field("第 1 条气泡")).toBeNull();
-    type(field("指出错误")!, "报价错了");
-    await save();
-    expect(onSave.mock.calls[0][1]).toMatchObject({ edits: [], comment: "报价错了" });
-  });
-
-  it("opens an existing critique-only annotation in 指出错误", () => {
-    const ann = annotation({ comment: "漏了地址" }, { entry_mode: "critique_only", chosen_human_written: false });
-    expect(isCritiqueOnly(ann)).toBe(true);
-    render({ mode: "turn", mid: 2 }, ann);
-    expect(tab("指出错误").getAttribute("aria-selected")).toBe("true");
-    expect(field("指出错误")!.value).toBe("漏了地址");
-  });
-
-  it("allows saving tool feedback alone in 指出错误", () => {
-    const ann = annotation({ tool_feedback: [{ step_index: 0, tool_name: "read_wiki", verdict: "issue", reason: "查错条目" }] });
-    render({ mode: "turn", mid: 2, initialMode: "critique" }, ann);
-    expect(saveBtn().disabled).toBe(false);
-  });
-
-  it("指出错误 preserves existing span comments and commentless highlight spans instead of wiping edits", async () => {
-    const spanNote = { message_id: 2, start: 0, end: 2, quote: "第一", replacement: null, comment: "这里说错" };
-    const spanHighlightOnly = { message_id: 2, start: 2, end: 4, quote: "段话", replacement: null, comment: null };
-    const spanRewrite = { message_id: 3, start: 0, end: 2, quote: "第二", replacement: "二段", comment: "语气太硬" };
-    render(
-      { mode: "turn", mid: 2, initialMode: "critique" },
-      annotation({ edits: [spanNote, spanHighlightOnly, spanRewrite], has_rewrite: true }),
-    );
-    expect(document.body.textContent).toContain("保存后将移除已代替的回答");
-    type(field("指出错误")!, "整体顺序也不对");
-    await save();
-    expect(onSave).toHaveBeenCalledWith(2, {
-      edits: [
-        spanNote,
-        spanHighlightOnly,
-        { message_id: 3, start: 0, end: 2, quote: "第二", replacement: null, comment: "语气太硬" },
-      ],
-      comment: "整体顺序也不对",
-      tool_feedback: [],
-      revision: 4,
-    });
-  });
-
-  it("指出错误 does not warn about dropping rewrites when only span comments exist", () => {
-    const spanNote = { message_id: 2, start: 0, end: 2, quote: "第一", replacement: null, comment: "这里说错" };
-    render({ mode: "turn", mid: 2, initialMode: "critique" }, annotation({ edits: [spanNote], has_rewrite: false }));
-    expect(document.body.textContent).not.toContain("保存后将移除已代替的回答");
+it("sends the edited draft with reply reasoning and a rejected write tool's reason in one request", async () => {
+  const draft = {
+    id: "d1", contact_id: "c1", text: "原稿", bubbles: ["原稿"], tool_trace: [], status: "pending", meta: {}, created_at: 1, updated_at: 1,
+    pending_actions: [{ id: "a1", name: "update_rider_profile", arguments: { city: "杭州" }, writes: true }],
+  } as ActiveDraft;
+  act(() => root.render(
+    <CollabApprovalCard id="c1" draft={draft} onManualReply={() => {}} onReplyView={() => {}} onCleared={() => {}} onRegenerated={() => {}} />,
+  ));
+  await click(button("编辑草稿"));
+  type(field("编辑草稿内容"), "改后的回复");
+  type(field("回复思路"), "先确认城市再推荐");
+  await click(button("保存"));
+  const group = document.body.querySelector('[aria-label$="：同意或拒绝"]')!;
+  await click([...group.querySelectorAll("button")].find((b) => b.textContent?.trim() === "拒绝")!);
+  type(document.body.querySelector<HTMLTextAreaElement>('[aria-label^="拒绝「"]')!, "城市还没确认");
+  await click(button("发送改稿"));
+  expect(client.sendDraft).toHaveBeenCalledTimes(1);
+  expect(client.sendDraft).toHaveBeenCalledWith("c1", "d1", {
+    bubbles: ["改后的回复"],
+    comment: "先确认城市再推荐",
+    approved_action_ids: [],
+    rejected_action_reasons: { a1: "城市还没确认" },
   });
 });
 
-describe("AnnotationPopover · span", () => {
-  const anchor = (initialMode?: "rewrite" | "critique"): AnnotationAnchor => ({ mode: "span", mid: 2, start: 0, end: 2, quote: "第一", initialMode });
+it("learns, undoes and replays a sent reply without sending anything to the customer", async () => {
+  const m = { id: 7, contact_id: "c1", role: "agent", kind: "text", text: "直接来面试吧", meta: {}, created_at: 1 } as Message;
+  act(() => root.render(<LearningControls m={m} />));
+  await click(button("纠正回复"));
+  expect(client.corrections).toHaveBeenCalledWith("c1", 7);
+  expect(document.body.textContent).toContain("先问城市");
 
-  it("指出错误 quotes the span read-only and submits replacement: null, keeping other spans", async () => {
-    const other = { message_id: 3, start: 0, end: 1, quote: "第", replacement: "首", comment: null };
-    render(anchor("critique"), annotation({ edits: [other], has_rewrite: true }));
-    expect(field("改成")).toBeNull();
-    expect(document.body.textContent).toContain("第一");
-    type(field("指出错误")!, "用词不对");
-    await save();
-    expect(onSave).toHaveBeenCalledWith(2, {
-      edits: [other, { message_id: 2, start: 0, end: 2, quote: "第一", replacement: null, comment: "用词不对" }],
-      comment: "",
-      tool_feedback: [],
-      revision: 4,
-    });
-  });
+  await click(button("撤销纠正"));
+  expect(client.correct).toHaveBeenLastCalledWith("c1", 7, { undo: "c1" });
 
-  it("代替回答 requires a changed replacement", async () => {
-    render(anchor());
-    expect(saveBtn().disabled).toBe(true);
-    type(field("改成")!, "首先");
-    await save();
-    expect(onSave.mock.calls[0][1]).toMatchObject({
-      edits: [{ message_id: 2, start: 0, end: 2, quote: "第一", replacement: "首先", comment: null }],
-    });
-  });
-});
+  type(labelled("回复思路"), "先问城市");
+  type(labelled("正确回复"), "你在哪个城市呀？");
+  await click(button("保存并学习"));
+  expect(client.correct).toHaveBeenLastCalledWith("c1", 7, { strategy: "先问城市", reply: "你在哪个城市呀？" });
 
-describe("AnnotationPopover · draft_edit", () => {
-  // AI 重试生成的 d2 落在 chosen，但不是真人改写
-  const retried = () =>
-    annotation(
-      { source: "draft_edit", has_rewrite: true, comment: "" },
-      { rejected: "AI 初稿", chosen: "AI 重试稿", entry_mode: "critique_only", chosen_human_written: false },
-    );
-
-  it("指出错误 patches only the comment, never chosen_bubbles", async () => {
-    render({ mode: "draft_edit", mid: 2, annotationId: 9 }, retried());
-    expect(tab("指出错误").getAttribute("aria-selected")).toBe("true");
-    expect(document.body.textContent).toContain("AI 初稿");
-    expect(field("第 1 条气泡")).toBeNull();
-    type(field("指出错误")!, "不该承诺退款");
-    await save();
-    expect(onPatch).toHaveBeenCalledWith(9, { comment: "不该承诺退款", revision: 4 });
-  });
-
-  it("代替回答 does not treat the AI retry as a human rewrite until edited", async () => {
-    render({ mode: "draft_edit", mid: 2, annotationId: 9, initialMode: "rewrite" }, retried());
-    expect(field("第 1 条气泡")!.value).toBe("AI 重试稿");
-    expect(saveBtn().disabled).toBe(true);
-    // 仅插入内部空格不构成实质改写
-    type(field("第 1 条气泡")!, "AI  重试 稿");
-    expect(saveBtn().disabled).toBe(true);
-    type(field("第 1 条气泡")!, "人工定稿");
-    await save();
-    expect(onPatch).toHaveBeenCalledWith(9, { chosen_bubbles: ["人工定稿"], comment: "", revision: 4 });
-  });
-
-  it("treats legacy retry draft_edit without provenance fields as critique-only", () => {
-    const legacyRetry = annotation(
-      { source: "draft_edit", has_rewrite: true },
-      { rejected: "AI 初稿", chosen: "AI 重试稿", retry_count: 1 },
-    );
-    expect(isCritiqueOnly(legacyRetry)).toBe(true);
-  });
-
-  it("代替回答 on an existing human rewrite allows a note-only update", async () => {
-    const human = annotation(
-      { source: "draft_edit", has_rewrite: true },
-      { rejected: "AI 初稿", chosen: "人工定稿", entry_mode: "human_rewrite", chosen_human_written: true },
-    );
-    render({ mode: "draft_edit", mid: 2, annotationId: 9 }, human);
-    expect(tab("代替回答").getAttribute("aria-selected")).toBe("true");
-    type(field("说明（选填）")!, "补充说明");
-    await save();
-    expect(onPatch).toHaveBeenCalledWith(9, { comment: "补充说明", revision: 4 });
-  });
+  await click(button("试回复并评判"));
+  expect(client.replayReply).toHaveBeenCalledWith("c1", 7);
+  expect(document.body.textContent).toContain("pass · 先确认城市");
+  expect(client.sendDraft).not.toHaveBeenCalled();
 });

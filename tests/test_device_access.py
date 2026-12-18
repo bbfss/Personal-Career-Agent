@@ -193,8 +193,8 @@ def test_auth_session_endpoint(clients):
     assert local.get(path, headers={"X-Target-Device-Id": real_id}).status_code == 200
     assert local.get(path, headers={"X-Target-Device-Id": "other-device"}).status_code == 421
     assert local.post("/api/inbound", headers={"X-Target-Device-Id": "other-device"}, json={"name": "x", "text": "hi"}).status_code == 421
-    assert local.get("/api/annotations/export.jsonl", params={"target_device": real_id}).status_code == 200
-    assert local.get("/api/annotations/export.jsonl", params={"target_device": "other-device"}).status_code == 421
+    assert local.get("/api/contacts/demo-r001/export", params={"target_device": real_id}).status_code == 200
+    assert local.get("/api/contacts/demo-r001/export", params={"target_device": "other-device"}).status_code == 421
     assert local.get("/api/events", params={"target_device": "other-device"}).status_code == 421
     preflight = remote.options(path, headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization, x-target-device-id"})
     assert preflight.status_code == 200 and preflight.headers["access-control-allow-origin"] == "https://evil.example"
@@ -365,7 +365,9 @@ def test_media_ticket(clients, monkeypatch):
     session = pair(remote, pairing(local, "operate")).json()
     assert local.post("/api/auth/media").status_code == 401  # 本机无会话，不签媒体票据
     media = remote.post("/api/auth/media", headers=bearer(session)).json()["media"]
-    allowed = ("/api/files/岗位一览.txt", "/api/contacts/demo-r001/export", "/api/annotations/export.jsonl")
+    allowed = ("/api/files/岗位一览.txt", "/api/contacts/demo-r001/export")
+    # The retired DPO download is CLI-only now; media tickets must not reopen it.
+    assert remote.get("/api/annotations/export.jsonl", params={"media": media}).status_code in (401, 403, 404)
     for path in allowed:
         for _ in range(2):
             assert remote.get(path, params={"media": media}).status_code == 200, path

@@ -10,7 +10,6 @@ import { type AssistantMessage,
   WIKI_MAX_BYTES,
   type ActiveDraft,
   type Annotation,
-  type AnnotationEdit,
   type Contact,
   type Agent,
   type ChannelAccount,
@@ -154,7 +153,7 @@ addContact({ id: "c007", name: "孙大伟", phone: "13600004444", channel: "wech
 msg("c001", "customer", "你好，请问上城区还招骑手吗？", 3600 * 3);
 msg("c001", "agent", "您好王师傅！上城区目前有 2 个专送岗位在招，近江、望江附近都有站点。方便说下您平时住在哪一带吗？", 3600 * 3 - 30);
 msg("c001", "customer", "我住近江家园", 3600 * 3 - 120);
-// 第 1 轮：同一 turn_id 连续调用两个只读工具，再给出回复（演示多工具归组与标错）
+// 第 1 轮：同一 turn_id 连续调用两个只读工具，再给出回复（演示多工具归组）
 msg("c001", "system", "check_job_available：2 个在招岗位", 3600 * 3 - 112, "event", { event: "tool", name: "check_job_available", arguments: { near: "杭州市上城区近江家园", city: "杭州" }, ok: true, result: "2 个在招岗位：上城望江站 专送全职（1.2 km）、近江 早班专送（2.0 km）", turn_id: "turn-c001-1" });
 msg("c001", "system", "search_wiki：押金与薪资说明", 3600 * 3 - 108, "event", { event: "tool", name: "search_wiki", arguments: { query: "押金 薪资", category: "general" }, ok: true, result: [{ path: "general/faq.md", title: "常见问题", snippet: "合作站点均不收押金；每月 15 日发放上月工资。" }], turn_id: "turn-c001-1" });
 msg("c001", "agent", "离您最近的是「上城望江站 专送全职」，约 1.2 km，月薪 8000–12000，还剩 3 个名额。另一个是「近江 早班专送」，约 2.0 km。需要我把详细介绍发您吗？", 3600 * 3 - 100, "text", { turn_id: "turn-c001-1" });
@@ -542,7 +541,7 @@ const proposalSettingsOut = () => {
   const target = models.find((m) => m.id === proposalSettings.provider) ?? models.find((m) => m.enabled !== false);
   return { ...proposalSettings, effective: { provider: target?.id ?? null, model: proposalSettings.model || target?.model || null, usable: !!target } };
 };
-const zeroCounts = () => ({ total: 0, attributed: 0, unattributable: 0, covered: 0, clues: 0, expired: 0, proposals: 0, feedback_proposals: 0, example_proposals: 0, boss_alerts: 0 });
+const zeroCounts = () => ({ total: 0, attributed: 0, unattributable: 0, covered: 0, clues: 0, expired: 0, proposals: 0, feedback_proposals: 0, boss_alerts: 0 });
 const proposalRuns: ProposalRun[] = [];
 const proposalItems = new Map<number, ProposalRunItem[]>();
 const proposalProposals: Proposal[] = [];
@@ -567,6 +566,10 @@ function addProposal(runId: number, personaId: string, seed: PropSeed): Proposal
     revert_note: null, boss_notified: false, boss_ack_at: null, created_at: now(), ...seed,
   };
   prop.scope = proposalKind(prop.target) === "style" ? "persona" : "company";
+  if (prop.scope === "persona" && prop.status === "open") {
+    prop.status = prop.target === "playbook_rule" ? "accepted" : "stale";
+    prop.decided_at = now();
+  }
   proposalProposals.push(prop);
   return prop;
 }
@@ -578,18 +581,18 @@ const attr = (fields: Partial<NonNullable<ProposalRunItem["attribution"]>>): Non
 function seed提议() {
   const pid = "recruiter";
   const v0 = personas.get(pid)!.versions.v0;
-  const styleLine = "- 每次回复不超过 3 句，先答骑手的问题，再追问一项信息。";
-  v0.persona = `${v0.persona}\n\n${styleLine}`;
+  const styleLine = "- 遇到「骑手一次问多件事」：每次回复不超过 3 句，先答骑手的问题，再追问一项信息。";
+  v0.playbook = `${v0.playbook}\n${styleLine}`;
   const run: ProposalRun = {
     id: proposalRunId++, persona_id: pid, base_version: "v0", status: "done", trigger: "manual", annotation_ids: [101, 102, 103, 104, 105, 106],
-    counts: { total: 6, attributed: 4, unattributable: 1, covered: 1, clues: 0, expired: 0, proposals: 6, feedback_proposals: 4, example_proposals: 2, boss_alerts: 2 },
+    counts: { total: 6, attributed: 4, unattributable: 1, covered: 1, clues: 0, expired: 0, proposals: 5, feedback_proposals: 5, boss_alerts: 2 },
     provider: "cloud", model: "qwen-plus", error: null, started_at: T - 3600 * 5, finished_at: T - 3600 * 5 + 42,
   };
   proposalRuns.push(run);
   const style = addProposal(run.id, pid, {
-    category: "feedback", target: "persona_style", target_ref: "v0/persona.md", title: "回复控制在 3 句以内",
-    rationale: "多条标注都把一大段介绍改成了先回答、再追问一项的短回复。", after_text: styleLine, source_annotation_ids: [101, 102],
-    status: "accepted", decided_at: T - 3600 * 4, applied_ref: "v0/persona.md", applied_patch: { field: "persona", inserted: styleLine }, created_at: run.finished_at!,
+    category: "feedback", target: "playbook_rule", target_ref: "v0/playbook.md", title: "回复控制在 3 句以内",
+    rationale: "多次改稿都把一大段介绍改成了先回答、再追问一项的短回复。", after_text: styleLine, source_annotation_ids: [101, 102],
+    status: "accepted", decided_at: T - 3600 * 4, applied_ref: "v0/playbook.md", applied_patch: { field: "playbook", inserted: styleLine }, created_at: run.finished_at!,
   });
   const rule = addProposal(run.id, pid, {
     category: "feedback", target: "playbook_rule", target_ref: "v0/playbook.md", title: "推荐岗位前先查名额",
@@ -614,35 +617,22 @@ function seed提议() {
     before_text: "租车押金 300 元，退车时全额退还。", after_text: "租车押金 500 元，退车时全额退还。", sensitive: true,
     payload: { wiki_path: "general/faq.md" }, source_annotation_ids: [106], boss_notified: true, created_at: run.finished_at!,
   });
-  const ex1 = addProposal(run.id, pid, {
-    category: "example", target: "example", target_ref: "examples.jsonl", title: "新增示范样本：有车还用租吗",
-    rationale: "优质人工改写示范（情境：骑手自带电动车）", before_text: "您好！我们站点提供电动车租赁服务，每月 300 元，押金另计，欢迎您来咨询～",
-    after_text: "自己的车可以直接用，不用租。<sep>记得带上行驶证，到站登记一下就行。",
-    payload: { situation: "骑手自带电动车", example: { messages: [{ role: "user", content: "我自己有电动车，还要租吗" }] } }, source_annotation_ids: [102], created_at: run.finished_at!,
-  });
-  const ex2 = addProposal(run.id, pid, {
-    category: "example", target: "example", target_ref: "examples.jsonl", title: "新增示范样本：学生能跑晚班吗",
-    rationale: "优质人工改写示范（情境：学生兼职晚班）", before_text: "可以的，我们有很多兼职岗位，您可以看看哪个适合您。",
-    after_text: "可以，西湖区有 18:00–22:00 的兼职晚班，按单结算。<sep>您平时住哪一带？我帮您找最近的站点。",
-    payload: { situation: "学生兼职晚班", example: { messages: [{ role: "user", content: "我是学生，晚上能跑吗" }] } }, source_annotation_ids: [101],
-    status: "accepted", decided_at: T - 3600 * 4, applied_ref: "v0/examples.jsonl#ex-3f9a1c", created_at: run.finished_at!,
-  });
   proposalItems.set(run.id, [
-    { annotation_id: 101, contact_id: "h-7a1c", contact_hash: "h-7a1c", source: "selection", rejected: "可以的，我们有很多兼职岗位，您可以看看哪个适合您。西湖区、拱墅区都有，时间也比较灵活，具体可以到站点了解。", chosen: "可以，西湖区有 18:00–22:00 的兼职晚班，按单结算。<sep>您平时住哪一带？", comment: "太长，先答再问", edit_ratio: 0.62, proposal_status: "proposed",
-      attribution: attr({ target: "persona_style", confidence: 0.86, observed_error: "一次回复堆叠多条信息，没有先直接回答。", evidence: [{ from: "rejected", quote: "具体可以到站点了解" }, { from: "comment", quote: "太长，先答再问" }], payload: { habit: "先答再问，控制在 3 句以内" } }), proposal_ids: [style.id, ex2.id] },
+    { annotation_id: 101, contact_id: "h-7a1c", contact_hash: "h-7a1c", source: "draft_edit", rejected: "可以的，我们有很多兼职岗位，您可以看看哪个适合您。西湖区、拱墅区都有，时间也比较灵活，具体可以到站点了解。", chosen: "可以，西湖区有 18:00–22:00 的兼职晚班，按单结算。<sep>您平时住哪一带？", comment: "太长，先答再问", edit_ratio: 0.62, proposal_status: "proposed",
+      attribution: attr({ target: "playbook_rule", confidence: 0.86, observed_error: "一次回复堆叠多条信息，没有先直接回答。", evidence: [{ from: "rejected", quote: "具体可以到站点了解" }, { from: "comment", quote: "太长，先答再问" }], payload: { habit: "先答再问，控制在 3 句以内" } }), proposal_ids: [style.id] },
     { annotation_id: 102, contact_id: "h-0b42", contact_hash: "h-0b42", source: "draft_edit", rejected: "您好！我们站点提供电动车租赁服务，每月 300 元，押金另计，欢迎您来咨询～", chosen: "自己的车可以直接用，不用租。<sep>记得带上行驶证。", comment: "", edit_ratio: 0.71, proposal_status: "proposed",
-      attribution: attr({ target: "persona_style", confidence: 0.74, observed_error: "没有回应骑手已有车的前提。", evidence: [{ from: "chosen", quote: "自己的车可以直接用" }] }), proposal_ids: [style.id, ex1.id] },
-    { annotation_id: 103, contact_id: "h-9c13", contact_hash: "h-9c13", source: "message", rejected: "滨江长河站正在招人，您可以直接过去面试。", chosen: "我先帮您查一下滨江的名额。", comment: "没查名额就推荐", edit_ratio: 0.8, proposal_status: "proposed",
+      attribution: attr({ target: "playbook_rule", confidence: 0.74, observed_error: "没有回应骑手已有车的前提。", evidence: [{ from: "chosen", quote: "自己的车可以直接用" }] }), proposal_ids: [style.id] },
+    { annotation_id: 103, contact_id: "h-9c13", contact_hash: "h-9c13", source: "human_reply", rejected: "滨江长河站正在招人，您可以直接过去面试。", chosen: "我先帮您查一下滨江的名额。", comment: "没查名额就推荐", edit_ratio: 0.8, proposal_status: "proposed",
       attribution: attr({ target: "playbook_rule", confidence: 0.91, observed_error: "推荐站点前未核实剩余名额。", evidence: [{ from: "comment", quote: "没查名额就推荐" }], explicit: true, payload: { situation: "骑手询问某站点是否在招", action: "先查名额再推荐" } }), proposal_ids: [rule.id] },
-    { annotation_id: 104, contact_id: "h-2e77", contact_hash: "h-2e77", source: "selection", rejected: "好的，周六下午 2 点见。", chosen: "好的，周六下午 2 点见，记得带身份证和健康证。", comment: "", edit_ratio: 0.35, proposal_status: "proposed",
+    { annotation_id: 104, contact_id: "h-2e77", contact_hash: "h-2e77", source: "draft_edit", rejected: "好的，周六下午 2 点见。", chosen: "好的，周六下午 2 点见，记得带身份证和健康证。", comment: "", edit_ratio: 0.35, proposal_status: "proposed",
       attribution: attr({ target: "skill_sop", confidence: 0.68, observed_error: "确认面试后缺少证件提醒。", evidence: [{ from: "chosen", quote: "记得带身份证和健康证" }], payload: { skill_id: "interview-booking" } }), proposal_ids: [skill.id] },
-    { annotation_id: 105, contact_id: "h-5d08", contact_hash: "h-5d08", source: "message", rejected: "滨江站点还剩 2 个名额，可以报名。", chosen: null, comment: "这个站已经暂停招聘了，工具数据不对", edit_ratio: 0, proposal_status: "proposed",
+    { annotation_id: 105, contact_id: "h-5d08", contact_hash: "h-5d08", source: "human_reply", rejected: "滨江站点还剩 2 个名额，可以报名。", chosen: null, comment: "这个站已经暂停招聘了，工具数据不对", edit_ratio: 0, proposal_status: "proposed",
       attribution: attr({ target: "wiki_fact", confidence: 0.83, observed_error: "工具返回的名额与站点实际不符。", evidence: [{ from: "comment", quote: "工具数据不对" }], data_source_issue: true, gate_note: "G8：疑似数据源异常，转人工排查", payload: { tool_name: "check_job_available" } }), proposal_ids: [dataIssue.id] },
-    { annotation_id: 106, contact_id: "h-6f21", contact_hash: "h-6f21", source: "selection", rejected: "租车押金 300 元，退车全额退还。", chosen: "租车押金 500 元，退车全额退还。", comment: "押金涨了", edit_ratio: 0.12, proposal_status: "proposed",
+    { annotation_id: 106, contact_id: "h-6f21", contact_hash: "h-6f21", source: "draft_edit", rejected: "租车押金 300 元，退车全额退还。", chosen: "租车押金 500 元，退车全额退还。", comment: "押金涨了", edit_ratio: 0.12, proposal_status: "proposed",
       attribution: attr({ target: "wiki_fact", confidence: 0.77, observed_error: "引用的押金金额已过期。", evidence: [{ from: "rejected", quote: "300 元" }, { from: "chosen", quote: "500 元" }], sensitive: true, payload: { wiki_path: "general/faq.md" } }), proposal_ids: [fact.id] },
-    { annotation_id: 107, contact_id: "h-1a90", contact_hash: "h-1a90", source: "selection", rejected: "您好呀～", chosen: "您好～", comment: "", edit_ratio: 0.05, proposal_status: "unattributable",
+    { annotation_id: 107, contact_id: "h-1a90", contact_hash: "h-1a90", source: "draft_edit", rejected: "您好呀～", chosen: "您好～", comment: "", edit_ratio: 0.05, proposal_status: "unattributable",
       attribution: attr({ verdict: "unattributable", reason_code: "style_nuance", confidence: null, observed_error: "" }), proposal_ids: [] },
-    { annotation_id: 108, contact_id: "h-3b55", contact_hash: "h-3b55", source: "message", rejected: "这个岗位不收押金。", chosen: "这个岗位不收押金，装备站点免费配发。", comment: "", edit_ratio: 0.3, proposal_status: "covered",
+    { annotation_id: 108, contact_id: "h-3b55", contact_hash: "h-3b55", source: "human_reply", rejected: "这个岗位不收押金。", chosen: "这个岗位不收押金，装备站点免费配发。", comment: "", edit_ratio: 0.3, proposal_status: "covered",
       attribution: attr({ target: "playbook_rule", confidence: 0.7, observed_error: "未说明装备配发。", gate_note: "已有同情境规则", evidence: [{ from: "chosen", quote: "装备站点免费配发" }] }), proposal_ids: [] },
   ]);
 }
@@ -739,12 +729,6 @@ function startMockProposals(pid: string, version: string) {
         rationale: "AI 试图解释预支规则，改写直接安抚并转交站长。", after_text: "- 遇到「骑手询问预支工资」：不作承诺，安抚后调用 handoff_human（urgency=high）。",
         source_annotation_ids: [id],
       }));
-      created.push(addProposal(run.id, pid, {
-        category: "example", target: "example", target_ref: "examples.jsonl", persona_version: version, title: "新增示范样本：工资什么时候发",
-        rationale: "优质人工改写示范（情境：询问发薪日）", before_text: "工资按照公司规定时间发放，具体请咨询站点。",
-        after_text: "每月 15 日发上月工资，直接打到银行卡。<sep>之前被拖欠过很正常会担心，我们合作站点都是按时结算的。",
-        payload: { situation: "询问发薪日", example: { messages: [{ role: "user", content: "工资什么时候发？" }] } }, source_annotation_ids: [id],
-      }));
       items.push({ annotation_id: id, contact_id: "h-c003", contact_hash: "h-c003", source: "draft_edit", rejected: "工资按照公司规定时间发放，具体请咨询站点。",
         chosen: "每月 15 日发上月工资，直接打到银行卡。<sep>之前被拖欠过很正常会担心。", comment: "", edit_ratio: 0.74, proposal_status: "proposed",
         attribution: attr({ target: "playbook_rule", confidence: 0.82, observed_error: "回答空泛，没有给出发薪日。", evidence: [{ from: "rejected", quote: "具体请咨询站点" }, { from: "chosen", quote: "每月 15 日发上月工资" }], payload: { situation: "骑手询问预支工资", action: "安抚并转人工" } }),
@@ -754,7 +738,7 @@ function startMockProposals(pid: string, version: string) {
     run.annotation_ids = items.map((i) => i.annotation_id);
     run.counts = { ...zeroCounts(), total: items.length, attributed: items.filter((i) => i.attribution?.verdict === "attributed").length,
       unattributable: items.filter((i) => i.proposal_status === "unattributable").length, proposals: created.length,
-      feedback_proposals: created.filter((p) => p.category === "feedback").length, example_proposals: created.filter((p) => p.category === "example").length };
+      feedback_proposals: created.filter((p) => p.category === "feedback").length };
   });
   return run;
 }
@@ -1465,7 +1449,6 @@ if (VARIANT === "general") {
     before_text:"7 天",after_text:"14 天",payload:{action:"conflict",wiki_path:"docs/returns.md",stale_quote:"7 天"}});
   addProposal(1,"service",{target:"skill_sop",category:"feedback",title:"退货前确认订单号",rationale:"方便查询退货进度。",
     payload:{action:"create",skill_id:"return-progress",name:"查询退货进度"},after_text:"先确认订单号，再查询退货进度。"});
-  addProposal(1,"service",{target:"persona_style",category:"feedback",title:"先回答客户的问题",rationale:"客户希望先了解处理结果。",after_text:"先用一句话回答，再解释处理步骤。"});
   const a = agents[0];
   personas.get(a.id)!.versions.v1 = { persona: a.persona, playbook: "先了解客户的需求，再给出下一步。", model: { ...a.model, temperature: 0.5 } };
 }
@@ -1821,24 +1804,6 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     if (!agent) throw new ApiError(404, "员工不存在");
     const ver = u.searchParams.get("version") || body?.version || agent.persona_version || "v0";
     if (method === "GET") return { version: ver, total: 0, items: [] };
-    if (method === "POST") {
-      const item = {
-        id: `ex-${crypto.randomUUID().slice(0, 8)}`,
-        index: 0,
-        source: "manual",
-        situation: String(body?.situation || ""),
-        action: "",
-        time: new Date().toISOString().slice(0, 19),
-        comparison_source: body?.comparison ? "manual" : "",
-        proposal_id: null,
-        context: [{ role: "user" as const, text: String(body?.customer || "") }],
-        comparison: body?.comparison ? [String(body.comparison)] : [],
-        staff: [String(body?.staff || "")],
-        is_contrastive: Boolean(body?.comparison),
-      };
-      return { version: ver, total: 1, item };
-    }
-    if (method === "DELETE") return { ok: true, version: ver, total: 0 };
   }
   if ((m = p.match(/^\/api\/agents\/([^/]+)\/versions(?:\/([^/]+))?$/))) {
     const agent = agents.find(a => a.id === decodeURIComponent(m![1]));
@@ -2097,111 +2062,6 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/annotations$/)) && method === "GET") {
     const id = decodeURIComponent(m[1]);
     return structuredClone(mockAnnotations.filter((a) => a.contact_id === id && !a.deleted_at));
-  }
-  if ((m = p.match(/^\/api\/contacts\/([^/]+)\/messages\/(\d+)\/annotation$/)) && method === "PUT") {
-    const cid = decodeURIComponent(m[1]);
-    const targetId = Number(m[2]);
-    const msgObj = messages.find((x) => x.id === targetId && x.contact_id === cid);
-    if (!msgObj) throw new ApiError(404, "消息不存在");
-    if (msgObj.role !== "agent" || msgObj.kind !== "text") throw new ApiError(422, "只能标注 AI 的文字回复");
-    const turnKey = String(msgObj.meta?.turn_id || `legacy:${msgObj.id}`);
-    const edits: AnnotationEdit[] = Array.isArray(body.edits) ? body.edits : [];
-    const comment = String(body.comment || "").trim();
-    const toolFeedback = Array.isArray(body.tool_feedback) ? body.tool_feedback : [];
-    const hasRewrite = edits.some((e) => e.message_id === null || e.replacement !== null);
-    const ts = now();
-    const idx = mockAnnotations.findIndex((a) => a.contact_id === cid && a.turn_key === turnKey && !a.deleted_at);
-    if (idx >= 0) {
-      const cur = mockAnnotations[idx];
-      if (body.revision !== undefined && body.revision !== null && cur.revision !== body.revision) {
-        throw new ApiError(409, "标注已被更新，请刷新后重试");
-      }
-      const updated: Annotation = {
-        ...cur,
-        source: edits.some((e) => e.message_id !== null) ? "selection" : "message",
-        edits,
-        comment,
-        tool_feedback: toolFeedback,
-        has_rewrite: hasRewrite,
-        dpo_eligible: hasRewrite,
-        ineligible_reason: hasRewrite ? null : "no_rewrite",
-        sample: { ...cur.sample, comment, tool_feedback: toolFeedback },
-        revision: cur.revision + 1,
-        updated_at: ts,
-      };
-      mockAnnotations[idx] = updated;
-      emit({ type: "annotation", contact_id: cid, annotation: structuredClone(updated) });
-      return structuredClone(updated);
-    }
-    const created: Annotation = {
-      id: annId++,
-      contact_id: cid,
-      turn_key: turnKey,
-      message_ids: [msgObj.id],
-      source: edits.some((e) => e.message_id !== null) ? "selection" : "message",
-      edits,
-      comment,
-      tool_feedback: toolFeedback,
-      has_rewrite: hasRewrite,
-      dpo_eligible: hasRewrite,
-      ineligible_reason: hasRewrite ? null : "no_rewrite",
-      sample: { v: 1, context: [], rejected: msgObj.text, chosen: hasRewrite ? msgObj.text : null, comment, edit_ratio: hasRewrite ? 0.2 : 0, tool_trace: [], tool_feedback: toolFeedback, redaction: {} },
-      sample_sha: `mock-${turnKey}`,
-      agent_id: assigned(cid),
-      persona_id: assigned(cid),
-      persona_version: "v0",
-      provider: "local",
-      model: "Qwen3-8B",
-      base_model: "Qwen3-8B",
-      lora: null,
-      prompt_sha: "mock00000000",
-      proposal_status: "pending",
-      proposal_run_id: null,
-      attribution: null,
-      revision: 1,
-      created_at: ts,
-      updated_at: ts,
-      deleted_at: null,
-    };
-    mockAnnotations.push(created);
-    emit({ type: "annotation", contact_id: cid, annotation: structuredClone(created) });
-    return structuredClone(created);
-  }
-  if ((m = p.match(/^\/api\/annotations\/(\d+)$/)) && method === "PATCH") {
-    const aid = Number(m[1]);
-    const item = mockAnnotations.find((a) => a.id === aid && !a.deleted_at);
-    if (!item) throw new ApiError(404, "标注不存在");
-    if (body.revision !== undefined && body.revision !== null && item.revision !== body.revision) {
-      throw new ApiError(409, "标注已被更新，请刷新后重试");
-    }
-    if (body.comment !== undefined) {
-      item.comment = String(body.comment || "").trim();
-      item.sample.comment = item.comment;
-    }
-    if (Array.isArray(body.tool_feedback)) {
-      item.tool_feedback = body.tool_feedback;
-      item.sample.tool_feedback = body.tool_feedback;
-    }
-    if (Array.isArray(body.chosen_bubbles)) {
-      const cleaned = body.chosen_bubbles.map((s: unknown) => String(s || "").trim()).filter(Boolean);
-      item.edits = cleaned.length ? [{ message_id: null, bubbles: cleaned, comment: null }] : [];
-      item.sample.chosen = cleaned.length ? cleaned.join("<sep>") : null;
-      item.has_rewrite = cleaned.length > 0;
-      item.dpo_eligible = item.has_rewrite;
-    }
-    item.revision++;
-    item.proposal_status = "pending";
-    item.updated_at = now();
-    emit({ type: "annotation", contact_id: item.contact_id, annotation: structuredClone(item) });
-    return structuredClone(item);
-  }
-  if ((m = p.match(/^\/api\/annotations\/(\d+)$/)) && method === "DELETE") {
-    const aid = Number(m[1]);
-    const item = mockAnnotations.find((a) => a.id === aid && !a.deleted_at);
-    if (!item) throw new ApiError(404, "标注不存在");
-    item.deleted_at = now();
-    emit({ type: "annotation", contact_id: item.contact_id, deleted: aid });
-    return null;
   }
   if ((m = p.match(/^\/api\/contacts\/([^/]+)\/draft$/)) && method === "GET") {
     const cid = decodeURIComponent(m[1]);

@@ -303,8 +303,8 @@ def _spoken_len(reply: str) -> int:
 def pick_examples(samples: list[dict], st: dict, limit: int = 300) -> list[dict]:
     """示范库：处理质量和风格都好的样本；未打分时退化为按长度过滤。每种情境最多占 10%。
 
-    含事实（has_facts=1）的样本也保留：真人直接作答的示范同样要学。示范里的事实可能已过时，
-    运行时由 golden-examples 头部提示模型说具体事实前先核实。"""
+    含事实（has_facts=1）的样本也保留：只用于静态口吻统计，不在回复时注入，
+    过时事实不会被带入回复。"""
     max_len = st.get("turn_length", {}).get("p90", 200) * 1.2
     scored = any("quality" in s for s in samples)
     pool = [s for s in samples if _spoken_len(s["messages"][-1]["content"]) <= max_len and

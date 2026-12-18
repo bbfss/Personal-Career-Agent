@@ -2,7 +2,7 @@
 
 核心原则：
 1. 历史学习直接写入 Playbook，保留已接受的变更记录；人工纠正优先。
-2. Wiki 和 SOP 继续审核；旧示范样本仅支持历史记录的接受和撤回。
+2. Wiki 和 SOP 继续审核；旧版示范和口吻提议只保留历史记录与撤回，不能再接受。
 3. 接受即刻生效 + Git 式单条精准撤回（applied_patch）+ 墓碑去重（removed_rules.json + DB 签名）。
 4. 涉钱敏感项（G6）与工具数据源异常（G8）绝不自动改涉钱数字或 .py 源码；wiki_fact / 工具异常自动通过 Boss Bot 向老板汇报。
 """
@@ -32,20 +32,16 @@ from data.persona import (
     MAX_CLUES,
     MAX_PLAYBOOK_RULES,
     MAX_RULES_PER_PROPOSAL_RUN,
-    STYLE_PROPOSAL_MIN_CONTACTS,
-    STYLE_PROPOSAL_WINDOW_DAYS,
     apply_playbook_managed_block,
     extract_managed_rule_situations,
     extract_persona_speaking_bullets,
-    extract_persona_speaking_section,
     normalize_rule_signature,
     revert_persona_speaking_bullets,
-    update_persona_speaking_section,
 )
 
 from . import llm
 from .agent_registry import RevisionConflict, Staff
-from .store import Store
+from .store import REVIEW_TARGETS, Store
 from .workspace_files import sha
 from .workspace import DOMAIN_SENSITIVE_KEYWORDS, Workspace, parse_doc, parse_wiki
 
@@ -54,6 +50,8 @@ log = logging.getLogger(__name__)
 VALID_CATEGORIES = ("feedback", "example")
 VALID_FEEDBACK_TARGETS = ("playbook_rule", "skill_sop", "wiki_fact")
 VALID_TARGETS = (*VALID_FEEDBACK_TARGETS, "example")
+# REVIEW_TARGETS (from store): the only targets a person may still accept by hand.
+RETIRED_TARGETS = ("example", "persona_style")
 VALID_PROPOSAL_STATUSES = ("open", "accepted", "reverted", "rejected", "stale")
 VALID_REASON_CODES = (
     "style_nuance",
@@ -353,7 +351,7 @@ def _annotation_seen_at(ann: dict[str, Any], *, now_ts: float, now_override: boo
 
 ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（提议机制第一阶段）。
 请逐条分析经过脱敏的客服标注快照，并输出严格 JSON。
-说明：`source="draft_edit"` 为人机交互模式发前实时审批/改稿/拒稿重试沉淀，`source="selection"` 或 `"message"` 为人机交互模式历史消息复盘标注，两者均为同等效力的人工监督信号；均附带 `tool_trace`（含只读查询结果与暂存写操作）以及人工对工具调用的拒绝/标错明细 `tool_feedback`（原因同时已汇总至 `comment` 供逐字引用）。
+说明：`source="draft_edit"` 为人机交互模式发前实时审批/改稿/拒稿重试沉淀，是人工监督信号；附带 `tool_trace`（含只读查询结果与暂存写操作）以及人工对工具调用的拒绝/标错明细 `tool_feedback`（原因同时已汇总至 `comment` 供逐字引用）。
 
 核心铁律：
 1. **默认答案是 `unattributable`**！只有当你能从 `rejected / chosen / comment` 中逐字引用证据，指出一个可观察、可复现、与具体{customer_label}无关的 AI 错误行为时，才判为 `attributed`。
@@ -440,8 +438,8 @@ def _build_attribution_messages(
 
 
 HUMAN_REPLY_LABEL_SYSTEM_PROMPT = """下面是{staff_label}**亲自打字发出**的回复，每条附带发出前的对话上下文。
-逐条判断是否值得收进示范库：有代表性、答到点上、语气自然、像真人{staff_label}说话的才收；
-单纯寒暄、只有“好的/收到”、内容空泛或和已有示范重复的不收。
+逐条判断是否值得作为学习样本：有代表性、答到点上、语气自然、像真人{staff_label}说话的才收；
+单纯寒暄、只有“好的/收到”、内容空泛或和已收样本重复的不收。
 收的话再标两项：
 - situation：只看最后一条{customer_label}发言，概括他的意图（一句话）；
 - action：一句话概括这条回复针对这句发言的回应动作（如“先要定位再答”“确认需求后约定下一步”），不复述具体数字和政策内容。
@@ -449,27 +447,11 @@ HUMAN_REPLY_LABEL_SYSTEM_PROMPT = """下面是{staff_label}**亲自打字发出*
 
 
 def _is_human_reply(ann: dict[str, Any]) -> bool:
-    """人工亲自发出的回复：没有 AI 草稿可比，不做错误归因，直接作为示范候选。"""
+    """人工亲自发出的回复：没有 AI 草稿可比，不做错误归因，直接作为学习样本候选。"""
     sample = ann.get("sample") or {}
     if sample.get("entry_mode") == "critique_only":
         return False
     return ann.get("source") == "human_reply" or bool(sample.get("human_written"))
-
-
-def _is_human_authored_chosen(ann: dict[str, Any]) -> bool:
-    """判断最终回复能否用作人工示范；DPO 偏好对可以保留 AI 重试稿。"""
-    sample = ann.get("sample") or {}
-    has_chosen = bool(str(sample.get("chosen") or "").strip())
-    if "chosen_human_written" in sample:
-        return bool(sample["chosen_human_written"]) and has_chosen
-    mode = sample.get("entry_mode")
-    if mode == "critique_only":
-        return False
-    if mode in ("human_reply", "human_rewrite"):
-        return has_chosen
-    if ann.get("source") == "draft_edit" and int(sample.get("retry_count") or 0) > 0:
-        return False
-    return bool(ann.get("has_rewrite") or _is_human_reply(ann)) and has_chosen
 
 
 def _label_human_replies(
@@ -477,7 +459,7 @@ def _label_human_replies(
     invoke: Callable[[list[dict[str, str]]], Any] | None,
     domain: dict[str, Any] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """让模型挑出值得收进示范库的人工回复，并标注 situation / action；模型失败时跳过该批样本。"""
+    """让模型挑出值得学习的人工回复，并标注 situation / action；模型失败时跳过该批样本。"""
     out: dict[int, dict[str, Any]] = {}
     for ann in anns:
         ctx = (ann.get("sample") or {}).get("context") or []
@@ -1259,7 +1241,6 @@ def execute_proposal_run(
     map_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     cluster_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     synth_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
-    contrastive_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     available_tools: list[str] | None = None,
     target: llm.Target | None = None,
     now: float | None = None,
@@ -1476,28 +1457,11 @@ def execute_proposal_run(
         raw_clues = [c for c in raw_clues if isinstance(c, dict)] if isinstance(raw_clues, list) else []
 
         # 按类型拆出未过期线索
-        style_clues: dict[str, dict[str, Any]] = {}
         playbook_clues: dict[str, dict[str, Any]] = {}
         skill_create_clues: dict[str, dict[str, Any]] = {}
         for c in raw_clues:
             ctarget = str(c.get("target") or ("playbook_rule" if c.get("situation") else "")).strip()
-            if ctarget == "persona_style":
-                habit = str(c.get("habit") or "").strip()
-                if not habit:
-                    continue
-                contacts = _clue_contacts(c, STYLE_PROPOSAL_WINDOW_DAYS, now_ts)
-                if not contacts:
-                    continue
-                sig = str(c.get("signature") or normalize_rule_signature(habit, target="persona_style"))
-                style_clues[sig] = {
-                    "target": "persona_style",
-                    "signature": sig,
-                    "habit": habit,
-                    "replace_old": c.get("replace_old"),
-                    "contacts": contacts,
-                    "last_seen": date.fromtimestamp(max(x["seen_at"] for x in contacts)).isoformat(),
-                }
-            elif ctarget == "playbook_rule":
+            if ctarget == "playbook_rule":
                 sit = str(c.get("situation") or "").strip()
                 act = str(c.get("action") or "").strip()
                 if not (sit and act):
@@ -1992,7 +1956,7 @@ def execute_proposal_run(
 
         # 持久化未满门槛的观察线索池
         merged_clues: list[dict[str, Any]] = []
-        for bucket_clues in (playbook_clues, style_clues, skill_create_clues):
+        for bucket_clues in (playbook_clues, skill_create_clues):
             ranked = sorted(
                 bucket_clues.values(),
                 key=lambda c: (-len({x["contact_id"] for x in c["contacts"]}), str(c.get("last_seen") or "")),
@@ -2041,7 +2005,6 @@ def execute_proposal_run(
             "expired": sum(1 for v in ann_final_status.values() if v == "expired"),
             "proposals": len(created_proposals),
             "feedback_proposals": sum(1 for p in created_proposals if p["category"] == "feedback"),
-            "example_proposals": sum(1 for p in created_proposals if p["category"] == "example"),
             "boss_alerts": sum(1 for p in created_proposals if p["boss_notified"]),
         }
         final_status = "done" if created_proposals else "no_change"
@@ -2086,7 +2049,6 @@ def run_proposals(
     map_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     cluster_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     synth_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
-    contrastive_fn: Callable[[list[dict[str, Any]]], Any] | None = None,
     available_tools: list[str] | None = None,
     target: llm.Target | None = None,
     config: dict[str, Any] | None = None,
@@ -2106,7 +2068,7 @@ def run_proposals(
     return execute_proposal_run(
         store, ws, run["id"], llm_fn=llm_fn, merge_fn=merge_fn, label_fn=label_fn,
         map_fn=map_fn, cluster_fn=cluster_fn, synth_fn=synth_fn,
-        contrastive_fn=contrastive_fn, available_tools=available_tools,
+        available_tools=available_tools,
         target=resolved_target, now=now,
     )
 
@@ -2449,6 +2411,14 @@ def accept_proposal(
             raise ProposalNotFoundError(f"提议不存在：{proposal_id}")
         if prop["status"] != "open":
             raise ProposalConflictError(f"提议当前状态为 {prop['status']}，仅待审阅（open）提议可接受")
+        if prop["target"] in RETIRED_TARGETS:
+            # Pre-upgrade examples and style edits are history only; never write them now.
+            store.update_proposal(proposal_id, status="stale", decided_at=time.time(), decision_note="旧学习待审已归档")
+            store.publish({"type": "proposal", "persona_id": prop["persona_id"], "run_id": prop["run_id"],
+                           "proposal_id": proposal_id, "status": "stale"})
+            raise ProposalConflictError("旧版示范和口吻提议已归档，不能再接受")
+        if prop["target"] not in REVIEW_TARGETS and not (_automatic and prop["target"] == "playbook_rule"):
+            raise ProposalConflictError("仅知识库和 SOP 支持人工审核")
 
         from .workspace import private_wiki_docs, text_references_private_wiki
         private_docs = private_wiki_docs(ws)
@@ -2501,48 +2471,7 @@ def accept_proposal(
         extra_updates: dict[str, Any] = {}
         sse_events: list[dict[str, Any]] = []
 
-        if target == "persona_style":
-            persona = personas.get(pid, version=ver, full=True)
-            if persona is None:
-                raise ProposalNotFoundError(f"人格不存在：{pid}")
-            cur_md = str(persona.get("persona") or "")
-            cur_sha = _text_sha(cur_md)
-            before_section = extract_persona_speaking_section(cur_md)
-            habit = str(payload.get("habit") or "").strip()
-            replace_old = str(payload.get("replace_old") or "").strip() or None
-            cur_bullets = extract_persona_speaking_bullets(cur_md)
-            # 每条提议只增/换一条规律，基于接受时的最新 persona.md 应用，同批多条可依次接受；
-            # 仅当这条规律已在文件里（人工或其他提议已写入）时判为过期，避免重复写入。
-            if habit in cur_bullets:
-                store.update_proposal(proposal_id, status="stale", decided_at=now)
-                store.publish({"type": "proposal", "persona_id": pid, "run_id": prop["run_id"], "proposal_id": proposal_id, "status": "stale"})
-                raise ProposalConflictError("persona.md 已包含这条说话规律，该提议已过期（stale）")
-            if replace_old and replace_old in cur_bullets:
-                added_bullets: list[str] = []
-                replaced_bullets = [{"old": replace_old, "new": habit}]
-            else:
-                added_bullets = [habit]
-                replaced_bullets = []
-            new_md = update_persona_speaking_section(cur_md, added_bullets, replace_bullets=replaced_bullets)
-            _save_proposal_version(personas, pid, ver, {"persona": new_md}, persona.get("version_revision"))
-            after_sha = _text_sha(new_md)
-            after_section = extract_persona_speaking_section(new_md)
-            applied_ref = f"{ver}/persona.md"
-            applied_patch = {
-                "ver": ver,
-                "before_sha": cur_sha,
-                "after_sha": after_sha,
-                "added_bullets": added_bullets,
-                "replaced_bullets": replaced_bullets,
-                "before_section": before_section,
-                "after_section": after_section,
-                "had_section": bool(before_section),
-                "before_md_prefix_created": not bool(before_section),
-            }
-            sse_events.append({"type": "persona", "persona_id": pid})
-            sse_events.append({"type": "agent", "agent_id": pid})
-
-        elif target == "playbook_rule":
+        if target == "playbook_rule":
             persona = personas.get(pid, version=ver, full=True)
             if persona is None:
                 raise ProposalNotFoundError(f"人格不存在：{pid}")
@@ -2616,57 +2545,6 @@ def accept_proposal(
                 "rule_id": rule_id,
                 "prev_rule": prev_rule,
                 "rule": new_rule,
-            }
-            sse_events.append({"type": "persona", "persona_id": pid})
-            sse_events.append({"type": "agent", "agent_id": pid})
-
-        elif target == "example":
-            persona = personas.get(pid, version=ver, full=True)
-            if persona is None:
-                raise ProposalNotFoundError(f"人格不存在：{pid}")
-            examples = personas.read_examples(pid, ver)
-            row = dict(payload.get("example") or {})
-            ann_ids: list[int] = []
-            for raw_aid in [*(prop.get("source_annotation_ids") or []), row.get("annotation_id")]:
-                if raw_aid is None:
-                    continue
-                try:
-                    aid_int = int(raw_aid)
-                except (TypeError, ValueError):
-                    continue
-                if aid_int not in ann_ids:
-                    ann_ids.append(aid_int)
-            sample_sha = str(row.get("sample_sha") or payload.get("sample_sha") or "")
-            source_anns = [a for aid in ann_ids if (a := store.annotation(aid, include_deleted=True)) is not None]
-            if source_anns:
-                eligible_anns = [
-                    a for a in source_anns
-                    if _is_human_authored_chosen(a) and (not sample_sha or str(a.get("sample_sha") or "") == sample_sha)
-                ]
-                if not eligible_anns:
-                    store.update_proposal(proposal_id, status="stale", decided_at=now)
-                    store.publish({
-                        "type": "proposal",
-                        "persona_id": pid,
-                        "run_id": prop["run_id"],
-                        "proposal_id": proposal_id,
-                        "status": "stale",
-                    })
-                    raise ProposalConflictError("该示范提议源自非真人改写回复或快照已过期，不符合准入要求，已标记为过期（stale）")
-            if sample_sha and any(str(r.get("sample_sha") or "") == sample_sha for r in examples):
-                raise ProposalConflictError("该示范样本已存在于 examples.jsonl 中")
-            example_id = str(row.get("id") or payload.get("example_id") or f"ex-{uuid.uuid4().hex[:10]}")
-            row["id"] = example_id
-            row["proposal_id"] = proposal_id
-            if sample_sha:
-                row["sample_sha"] = sample_sha
-            examples.append(row)
-            personas.write_examples(pid, ver, examples)
-            applied_ref = f"{ver}/examples.jsonl#{example_id}"
-            applied_patch = {
-                "ver": ver,
-                "example_id": example_id,
-                "sample_sha": sample_sha,
             }
             sse_events.append({"type": "persona", "persona_id": pid})
             sse_events.append({"type": "agent", "agent_id": pid})
@@ -3110,6 +2988,7 @@ def accept_all_proposals(
         run_id=run_id,
         limit=500,
         order="asc",
+        reviewable=True,
     )
     accepted: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []

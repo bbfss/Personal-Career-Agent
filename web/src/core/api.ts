@@ -4,8 +4,8 @@ import { UnconfirmedMutation } from "./tunnel/mux";
 import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
-  ActiveDraft, AssistantMessage, Annotation, AnnotationEdit, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace, ToolFeedbackItem,
-  Agent, AgentCreate, AgentExample, AgentExamplesResponse, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, CreateAgentExampleInput, WeChatBridgeLauncher, WeChatBridgeTestResult,
+  ActiveDraft, AssistantMessage, Annotation, Board, DraftPendingAction, DraftToolTrace,
+  Agent, AgentCreate, AgentExamplesResponse, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, WeChatBridgeLauncher, WeChatBridgeTestResult,
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
   McpSettings, Message, ModelCreate, ModelPatch, ModelService, ModelTest,
@@ -148,20 +148,6 @@ export type Upload = Blob | { uri: string; name: string; type?: string };
 export interface NetworkAccess { lan: boolean; listening: boolean; port: number; addresses: string[] }
 export interface PairingCode { code: string; scopes: string[]; expires_at: number }
 export interface AuthSession { id: string; client_label: string; scopes: string[]; created_at: number; last_used_at: number }
-
-export interface DpoExportParams {
-  format?: DpoFormat;
-  agent_id?: string;
-  persona_id?: string;
-  persona_version?: string;
-  model?: string;
-  lora?: string;
-  source?: DpoSourceFilter;
-  split?: "all" | "train" | "eval";
-  system?: "sft" | "none";
-  meta?: 0 | 1;
-  include_tools?: 0 | 1;
-}
 
 export const errText = (e: unknown) =>
   isUnconfirmed(e) ? "连接中断，结果待确认，请核对后再操作" : e instanceof Error ? e.message : String(e);
@@ -318,10 +304,6 @@ export function createApiClient(options: ClientOptions) {
       req<Agent>("POST", `/api/agents/${enc(id)}/versions`, body),
     agentExamples: (id: string, version?: string) =>
       req<AgentExamplesResponse>("GET", `/api/agents/${enc(id)}/examples${qs({ version })}`),
-    createAgentExample: (id: string, body: CreateAgentExampleInput) =>
-      req<{ version: string; total: number; item: AgentExample }>("POST", `/api/agents/${enc(id)}/examples`, body),
-    deleteAgentExample: (id: string, exampleId: string, version?: string) =>
-      req<{ ok: boolean; version: string; total: number }>("DELETE", `/api/agents/${enc(id)}/examples/${enc(exampleId)}${qs({ version })}`),
     imports: async (agent: LearningAgent) => req<ImportBatch[]>("GET", `${learningBase(agent)}/imports`),
     importDetail: async (agent: LearningAgent, batchId: string) => req<ImportBatchDetail>("GET", `${learningBase(agent)}/imports/${enc(batchId)}`),
     uploadImports: async (agent: LearningAgent, files: Upload[], opts: { staff_name?: string; label?: string } = {}) => {
@@ -385,16 +367,6 @@ export function createApiClient(options: ClientOptions) {
       req<Correction>("POST", `/api/contacts/${enc(cid)}/messages/${mid}/corrections`, body),
     replayReply: (cid: string, mid: number) =>
       req<{status: string; reason: string; reply: string}>("POST", `/api/contacts/${enc(cid)}/messages/${mid}/replay`, {}),
-    saveAnnotation: (
-      cid: string,
-      mid: number,
-      body: { edits: AnnotationEdit[]; comment: string; tool_feedback?: ToolFeedbackItem[]; revision?: number },
-    ) => req<Annotation>("PUT", `/api/contacts/${enc(cid)}/messages/${mid}/annotation`, body),
-    patchAnnotation: (
-      id: number,
-      body: { comment?: string; chosen_bubbles?: string[]; tool_feedback?: ToolFeedbackItem[]; revision?: number },
-    ) => req<Annotation>("PATCH", `/api/annotations/${id}`, body),
-    deleteAnnotation: (id: number) => req<void>("DELETE", `/api/annotations/${id}`),
     uploadFile: (id: string, file: Upload, caption?: string) => {
       const fd = new FormData();
       fd.append("file", file as Blob);
@@ -536,7 +508,6 @@ export function createApiClient(options: ClientOptions) {
     clearToolsCache: () => { toolsCache = null; },
     fileUrl: (path: string) => absUrl("/api/files/" + path.split("/").map(enc).join("/")),
     exportUrl: (id: string) => absUrl(`/api/contacts/${enc(id)}/export`),
-    dpoExportUrl: (params: DpoExportParams = {}) => absUrl("/api/annotations/export.jsonl" + qs({ ...params })),
   };
 }
 

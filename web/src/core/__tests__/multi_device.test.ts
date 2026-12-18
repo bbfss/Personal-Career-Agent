@@ -263,7 +263,7 @@ describe("scoped data", () => {
   it("attaches media only to the owning device's files and exports", async () => {
     await boot(saved("b"), saved("c"));
     const b = getConn("b")!.client;
-    for (const url of [b.absUrl("/api/files/a"), b.fileUrl("a b"), b.exportUrl("a/b"), b.dpoExportUrl({ agent_id: "a" })]) {
+    for (const url of [b.absUrl("/api/files/a"), b.fileUrl("a b"), b.exportUrl("a/b")]) {
       expect(new URL(url).searchParams.get("media")).toBe("media-b");
     }
     expect(getConn("c")!.client.fileUrl("a")).toContain("media-c");

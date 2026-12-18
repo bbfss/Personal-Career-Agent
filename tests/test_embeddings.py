@@ -536,18 +536,3 @@ def test_agent_embedding_choice_validated_used_and_protected(client, monkeypatch
     assert resp.status_code == 409 and "在用" in resp.json()["detail"]
     client.patch(f"/api/agents/{aid}", json={"model": {"embedding": None}})
     assert client.delete("/api/embeddings/emb-b").status_code == 200
-
-
-def test_retrieve_golden_examples_uses_given_embedding_id(tmp_path):
-    from core.embeddings import Embeddings
-    from core.prompt.pre_turn_context.agent_turn_context_builder import retrieve_golden_examples
-    reg = Embeddings(tmp_path, secrets=tmp_path / "secrets.json")
-    reg.create({"id": "emb-a", "kind": "remote", "base_url": "http://127.0.0.1:9/v1", "model": "a"})
-    reg.create({"id": "emb-b", "kind": "remote", "base_url": "http://127.0.0.1:9/v1", "model": "b"})
-    calls: list[str | None] = []
-    reg.embed = lambda texts, eid=None: calls.append(eid) or [[1.0, 0.0] for _ in texts]  # type: ignore[method-assign]
-    ex = tmp_path / "examples.jsonl"
-    row = {"id": "e1", "messages": [{"role": "user", "content": "租车押金多少钱"}, {"role": "assistant", "content": "两百"}]}
-    ex.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
-    retrieve_golden_examples(ex, "租车押金多少钱", embeddings=reg, embedding_id="emb-b")
-    assert calls and set(calls) == {"emb-b"}

@@ -76,8 +76,7 @@ type HomeRoute = { view: "todo"; filter?: "take" | "approve" | "human" | "settle
   | { view: "assistant" } | { view: "proposals"; kind: ProposalKind; personaId?: string };
 export function parseHomeRoute(id?: string): HomeRoute {
   if (id === "assistant") return { view: "assistant" };
-  if (id === "knowledge" || id === "skill" || id === "style") return { view: "proposals", kind: id };
-  if (id?.startsWith("style/") && id.length > 6) return { view: "proposals", kind: "style", personaId: id.slice(6) };
+  if (id === "knowledge" || id === "skill") return { view: "proposals", kind: id };
   if (id === "take" || id === "approve" || id === "human" || id === "settled" || id === "todo") return { view: "todo", filter: id };
   return { view: "todo" };
 }

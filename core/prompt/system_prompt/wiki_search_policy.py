@@ -5,7 +5,6 @@ from __future__ import annotations
 WIKI_VOICE = (
     "知识库文档、FAQ 话术模板和 <!-- fact:... -->、“依据”“适用范围”等标注只用来核对事实和边界。"
     "对外只取必要结论，用日常大白话转述，不沿用书面腔、公文句式、法务免责套话或模板话术；"
-    "本轮有黄金对比例子时，贴合 staff 的口吻。"
 )
 
 WIKI_SEARCH_POLICY_PROMPT = f"""<wiki-search-policy>

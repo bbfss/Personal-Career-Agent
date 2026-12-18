@@ -188,16 +188,10 @@ def test_fold_retriever_swap_judge_and_summary(tmp_path: Path):
 
 # ---- Phase 2 生产模块单测（core/contrastive_examples + proposing + prompt + agent_loop） ----
 
-def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
-    from core import agent_loop, contrastive_examples as ce
+def test_prod_history_examples_stay_out_of_online_prompt(tmp_path: Path):
+    from core import agent_loop
     from core.agent_registry import Staff
-    from core.prompt.pre_turn_context.agent_turn_context_builder import (
-        CONTRASTIVE_EXAMPLES_HEADER,
-        is_trivial_query,
-        render_turn_context,
-        retrieve_golden_examples,
-    )
-    from core.prompt.system_prompt.general_agent_instruction import TALK_EXTERNAL_CONTRASTIVE_PROMPT
+    from core.prompt.pre_turn_context import is_trivial_query
     from core.store import Store
     from core.tools import ToolContext
     from core.workspace import Workspace
@@ -207,85 +201,30 @@ def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
     assert is_trivial_query("谢了哈") is True
     assert is_trivial_query("工资怎么算") is False
 
-    # 2. 离线构造：白名单隔离 + 数字质检 + 槽位对称脱敏
-    seen_inputs: list[str] = []
-
-    def stub_llm(messages: list[dict]) -> dict:
-        seen_inputs.append(messages[-1]["content"])
-        if "动作卡" in messages[0]["content"]:
-            return {
-                "role": "assistant",
-                "content": json.dumps({
-                    "actions": [{"verb": "告知", "object": "装备报销", "basis": "communicative"}],
-                    "reference_facts": [{"subject": "雨衣", "predicate": "报销", "value": "30块钱左右，满10天报销", "qualifier": None}],
-                    "is_substantive": True,
-                }, ensure_ascii=False),
-            }
-        return {
-            "role": "assistant",
-            "content": json.dumps({"bubbles": ["您好，雨衣约30块钱左右，满10天可以为您报销。"]}, ensure_ascii=False),
-        }
-
-    res = ce.enrich_human_example(
-        [{"role": "user", "content": "雨衣怎么弄呀"}],
-        "雨衣点外卖30块钱左右<sep>跑满10天给你报销哈",
-        stub_llm,
-        domain={"customer_label": "客户", "staff_label": "员工"},
-    )
-    assert res["skip"] is False
-    assert res["comparison_source"] == "synthetic_on_policy"
-    assert res["comparison"] == ["您好，雨衣约30块钱左右，满10天可以为您报销。"]
-    assert res["staff"] == ["雨衣点外卖30块钱左右", "跑满10天给你报销哈"]
-    assert "给你报销哈" not in seen_inputs[1]  # 白名单隔离：生成器看不到 human_reply
-    # 消息 dict 纯文本降级也能正确解包 content
-    assert ce._parse_bubbles({"role": "assistant", "content": "您好，可以的<sep>请发位置"}) == ["您好，可以的", "请发位置"]
-
-    # 纯确认词自动跳过
-    assert ce.enrich_human_example([{"role": "user", "content": "好的"}], "好", stub_llm)["skip"] is True
-
-    # 3. 检索投影 + 槽位脱敏 + 精简 System Prompt + 空 persona.md 不回退 DEFAULT_PERSONA
+    # 2. 历史口吻素材只读保留，不再按轮检索注入；空 persona.md 不回退 DEFAULT_PERSONA
     ws = Workspace(tmp_path / "workspace")
     ws.wiki_dir.mkdir(parents=True)
     store = Store(tmp_path / "test.db")
     staff_reg = Staff(ws.root)
-    staff_reg.create({"id": "contrast", "name": "黄金对比例子人格", "persona": ""})
-    v2_row = {
-        "id": "ex-c1",
-        "schema_version": 2,
-        "source": "human",
-        "action": "告知装备报销",
-        "comparison": res["comparison"],
-        "staff": res["staff"],
+    staff_reg.create({"id": "contrast", "name": "口吻素材员工", "persona": ""})
+    row = {
+        "id": "ex-c1", "schema_version": 2, "source": "human", "action": "告知装备报销",
+        "comparison": ["您好，雨衣约30块钱左右，满10天可以为您报销。"],
+        "staff": ["雨衣点外卖30块钱左右", "跑满10天给你报销哈"],
         "comparison_source": "synthetic_on_policy",
         "messages": [
             {"role": "user", "content": "雨衣怎么弄呀"},
             {"role": "assistant", "content": "雨衣点外卖30块钱左右<sep>跑满10天给你报销哈"},
         ],
     }
-    staff_reg.write_examples("contrast", "v0", [v2_row])
-    ex_path = staff_reg.examples_path("contrast", "v0")
-    assert ce.file_has_contrastive_examples(ex_path) is True
-
-    rendered = retrieve_golden_examples(
-        ex_path,
-        "雨衣怎么弄呀",
-        embed_fn=lambda texts: [[1.0, 0.0] for _ in texts],
-    )
-    assert '"comparison":' in rendered
-    assert "[金额]" in rendered  # 金额双侧脱敏
-    assert "30块钱" not in rendered
-    # staff 永远排在 comparison 之后
-    assert rendered.index('"comparison":') < rendered.index('"staff":')
-
-    turn_ctx = render_turn_context("external", current_time="2026-12-01 14:30", golden_examples=rendered)
-    assert CONTRASTIVE_EXAMPLES_HEADER in turn_ctx
-    assert "严禁把示例中的历史金额/日期/站点或对话阶段/时态带入当前回复" in turn_ctx
+    staff_reg.write_examples("contrast", "v0", [row])
+    assert staff_reg.read_examples("contrast", "v0") == [row]
 
     ctx = ToolContext(store=store, workspace=ws)
     staff_reg.save_version("contrast", "v0", {"persona": "旧人设不应被注入"})
     staff_obj = staff_reg.get("contrast", full=True)
     sys_prompt = agent_loop.system_prompt(ctx, "c1", staff_obj, tools=[{"function": {"name": "search_wiki"}}])
-    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT not in sys_prompt
+    assert "<golden-examples>" not in sys_prompt and "黄金" not in sys_prompt
     assert "<persona>" not in sys_prompt
     assert "旧人设不应被注入" not in sys_prompt
     assert "你是一位经验丰富的" not in sys_prompt  # 不注入任何 persona 或 DEFAULT_PERSONA
@@ -341,20 +280,10 @@ def test_prod_proposing_skips_style_and_standalone_examples(tmp_path: Path):
             return {"situation": "客户询问住宿", "action": "直接确认是否提供宿舍并介绍环境"}
         return {}
 
-    def contrastive_fn(messages):
-        if "动作卡" in messages[0]["content"]:
-            return json.dumps({
-                "actions": [{"verb": "告知", "object": "住宿情况", "basis": "communicative"}],
-                "reference_facts": [{"subject": "宿舍", "predicate": "提供", "value": "提供宿舍", "qualifier": None}],
-                "is_substantive": True,
-            }, ensure_ascii=False)
-        return json.dumps({"bubbles": ["您好，我们这边是有提供住宿的，欢迎您过来。"]}, ensure_ascii=False)
-
     run = p.run_proposals(
         store, ws, "c_agent",
         llm_fn=lambda _: {}, merge_fn=lambda _: {"same": []},
-        map_fn=map_fn, cluster_fn=cluster_fn, synth_fn=synth_fn,
-        contrastive_fn=contrastive_fn, now=now,
+        map_fn=map_fn, cluster_fn=cluster_fn, synth_fn=synth_fn, now=now,
     )
     assert run["status"] == "done", run
     props = store.list_proposals(run_id=run["id"], order="asc")
@@ -366,32 +295,13 @@ def test_prod_proposing_skips_style_and_standalone_examples(tmp_path: Path):
     assert all(pr["status"] == "accepted" for pr in props if pr["target"] == "playbook_rule")
 
 
-def test_online_projection_removes_only_standalone_voice_durations():
-    from core.contrastive_examples import render_contrastive_projection
-
-    row = {
-        "comparison": ["标准回复"],
-        "staff": """6"<sep>第一行
- 14"
-他说“等一下”
-屏幕尺寸是 6″<sep>3''<sep>第二条
-6″
-4”""",
-    }
-    assert render_contrastive_projection(row)["staff"] == [
-        "第一行\n他说“等一下”\n屏幕尺寸是 6″", "第二条",
-    ]
-    row["staff"] = ['4"', '14"']
-    assert render_contrastive_projection(row)["staff"] == []
-
-
-def test_online_projection_masks_pay_periods_on_both_sides():
-    from core.contrastive_examples import render_contrastive_projection
+def test_voice_anchor_slots_mask_pay_periods_on_both_sides():
+    from core.contrastive_examples import mask_pair_slots
 
     amounts = [
         "7000-10000/月", "7000-10000元/月", "6000~8000/月", "300左右/天", "5至7/单", "1500/周",
         "2,500元/月", "1,200-2,500/月", "HK$300", "HK$300-500", "¥299", "￥1,200/月", "$50",
         "1,200至HK$2,500", "USD 1,200–2,500",
     ]
-    record = render_contrastive_projection({"comparison": amounts, "staff": amounts})
-    assert record["staff"] == record["comparison"] == ["[金额]"] * len(amounts)
+    comparison, staff, _ = mask_pair_slots(amounts, amounts)
+    assert staff == comparison == ["[金额]"] * len(amounts)

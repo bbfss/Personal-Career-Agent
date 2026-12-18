@@ -80,7 +80,7 @@ function ModelsPage({ tab, readOnly: readOnlyProp, targetDevice, children }: {
       <nav className="section-tabs" aria-label="模型类型">
         <a href={href("models", undefined, scope.device)} aria-current={tab === "chat" ? "page" : undefined}>对话模型</a>
         <a href={href("embeddings", undefined, scope.device)} aria-current={tab === "embeddings" ? "page" : undefined}>向量模型</a>
-        <a href={href("proposals", undefined, scope.device)} aria-current={tab === "proposals" ? "page" : undefined}>提议模型</a>
+        <a href={href("proposals", undefined, scope.device)} aria-current={tab === "proposals" ? "page" : undefined}>学习模型</a>
       </nav>
       {children}
     </div>
@@ -461,7 +461,7 @@ function KeyField({ source, value, onChange, clear, onClear, optional }: {
   </>;
 }
 
-// ---------------------------------------------------------------- 提议模型
+// ---------------------------------------------------------------- 学习模型
 
 type ProposalDraft = { provider: string; model: string; temperature: string };
 const proposalDraft = (s: ProposalSettings): ProposalDraft => ({ provider: s.provider ?? "", model: s.model ?? "", temperature: String(s.temperature) });
@@ -520,7 +520,7 @@ function ProposalServerCard({ conn, showDevice }: { conn: DeviceConn; showDevice
       const res = await client.putProposalSettings({ provider: draft.provider || null, model: draft.model.trim() || null, temperature: temp });
       setSaved(res);
       setDraft(proposalDraft(res));
-      toast("提议模型已保存", "ok");
+      toast("学习模型已保存", "ok");
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -545,9 +545,9 @@ function ProposalServerCard({ conn, showDevice }: { conn: DeviceConn; showDevice
       </div>
     )}
     <LoadState error={loadError} retry={load} loading={!saved || !models}>
-      <form className="settings-form" onSubmit={save} aria-label={showDevice ? `提议模型（${conn.name}）` : "提议模型"}>
+      <form className="settings-form" onSubmit={save} aria-label={showDevice ? `学习模型（${conn.name}）` : "学习模型"}>
         <section>
-          <p className="text-[13px] text-muted">生成提议时使用，复用已启用的对话模型服务。</p>
+          <p className="text-[13px] text-muted">学习和回放时使用，复用已启用的对话模型服务。</p>
           <div className="grid gap-4 sm:grid-cols-[1fr_1fr_120px]">
             <Field label="模型服务">
               <Select
@@ -572,7 +572,7 @@ function ProposalServerCard({ conn, showDevice }: { conn: DeviceConn; showDevice
             </Field>
           </div>
           {tempInvalid && <p role="alert" className="text-2xs text-danger">采样温度需在 0–2 之间</p>}
-          {saved && !saved.effective.usable && <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">没有可用的对话模型，无法生成提议。先在「对话模型」中启用一个服务。</p>}
+          {saved && !saved.effective.usable && <p role="alert" className="rounded-md bg-warn-soft px-3 py-2 text-[13px] text-warn">没有可用的对话模型，无法学习和回放。先在「对话模型」中启用一个服务。</p>}
           {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
           <div className="flex flex-wrap items-center gap-3">
             <button type="submit" className="btn-primary" disabled={readOnly || busy || !dirty || tempInvalid}>{busy && <Spinner />}保存</button>
@@ -704,10 +704,10 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
         : <>
           <p className="mb-4 text-[13px] text-muted">
             {isMulti
-              ? "每台服务端各自维护一个默认向量模型；切换后，对应服务端的示范库会在下一次检索时重建索引。"
+              ? "每台服务端各自维护一个默认向量模型。"
               : active
-                ? <>未单独指定向量模型的员工使用 <span className="font-medium text-fg">{active.label}</span>。切换后，示范库会在下一次检索时按新模型重建索引。</>
-                : "选择一个默认向量模型用于示范检索。"}
+                ? <>未单独指定向量模型的员工使用 <span className="font-medium text-fg">{active.label}</span>。</>
+                : "选择一个默认向量模型。"}
           </p>
           <div role="radiogroup" aria-label="默认向量模型">
             {(["local", "remote"] as const).map((k) => {

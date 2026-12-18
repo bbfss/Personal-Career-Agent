@@ -24,7 +24,6 @@ from .pre_turn_context import (
     render_reply_rhythm_directive,
     render_turn_context,
     resolve_reply_rhythm_settings,
-    retrieve_golden_examples,
     should_activate_reply_rhythm,
 )
 from .prompt_data import UNTRUSTED_DATA_NOTICE, escape_prompt_text, serialize_prompt_data
@@ -61,7 +60,6 @@ __all__ = [
     "render_reply_rhythm_directive",
     "render_turn_context",
     "resolve_reply_rhythm_settings",
-    "retrieve_golden_examples",
     "serialize_prompt_data",
     "should_activate_reply_rhythm",
 ]

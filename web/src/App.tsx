@@ -342,9 +342,9 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
   const agents = useScopedAgents().filter(a => a.enabled || isCurrentAgent(a));
   const agentAssets: { tab: AgentTab; label: string; icon: LucideIcon }[] = [
     { tab: "prompt", label: "接待规则", icon: FileText },
-    { tab: "examples", label: "黄金例子", icon: BookMarked },
+    { tab: "examples", label: "口吻素材", icon: BookMarked },
     { tab: "skills", label: "技能 SOP", icon: Sparkles },
-    { tab: "learn", label: "学习与提议", icon: ListChecks },
+    { tab: "learn", label: "学习记录", icon: ListChecks },
     { tab: "setup", label: "渠道与能力", icon: SlidersHorizontal },
   ];
   const onlineConns = useOnlineConns();
@@ -639,7 +639,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "MCP", run: () => go("mcp") },
     { label: "插件", run: () => go("plugins") },
     { label: "模型服务", run: () => go("models") },
-    { label: "提议模型", run: () => go("proposals") },
+    { label: "学习模型", run: () => go("proposals") },
     { label: "设置", run: () => go("settings") },
     { label: "账号与访问", run: () => go("account") },
     { label: "环境", run: () => go("environments") },

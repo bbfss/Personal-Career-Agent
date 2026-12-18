@@ -298,7 +298,7 @@ class Staff:
             return rows
 
     def write_examples(self, pid: str, ver: str, rows: list[dict[str, Any]]) -> Path:
-        """原子重写指定版本的 examples.jsonl，并清理旧向量缓存以便下次检索重建。"""
+        """原子重写指定版本的 examples.jsonl，并删除旧版在线检索留下的向量缓存。"""
         with _lock:
             vdir = self.version_dir(pid, ver)
             vdir.mkdir(parents=True, exist_ok=True)

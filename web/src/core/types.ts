@@ -236,9 +236,7 @@ export interface ToolDef {
 
 export interface ToolResult { ok: boolean; result?: unknown; error?: string }
 
-export type DpoFormat = "trl" | "llamafactory" | "mlx";
 export type AnnotationSource = "selection" | "message" | "draft_edit" | "human_reply";
-export type DpoSourceFilter = AnnotationSource | "review";
 
 export interface AnnotationSpanEdit {
   message_id: number;
@@ -412,7 +410,7 @@ export interface ImportBatchDeleteResult {
 export type ProposalRunStatus = "queued" | "attributing" | "merging" | "done" | "no_change" | "failed";
 export interface ProposalRunCounts {
   total: number; attributed: number; unattributable: number; covered: number; clues: number; expired: number;
-  proposals: number; feedback_proposals: number; example_proposals: number; boss_alerts: number;
+  proposals: number; feedback_proposals: number; boss_alerts: number;
 }
 export interface ProposalRun {
   id: number;
@@ -621,14 +619,6 @@ export interface AgentExamplesResponse {
   version: string;
   total: number;
   items: AgentExample[];
-}
-
-export interface CreateAgentExampleInput {
-  version?: string;
-  situation?: string;
-  customer: string;
-  staff: string;
-  comparison?: string;
 }
 
 export interface ModelLora { name: string; label: string; base?: string }
