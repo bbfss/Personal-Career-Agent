@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, ExternalLink, Search, Sparkles } from "lucide-react";
+import { ChevronRight, Search } from "lucide-react";
 import { agentPath, useClient, useDeviceConn, useDeviceKey, type Agent, type Skill, type SkillSummary } from "../core";
 import { useSkills } from "../management";
 import { cx, errText, href, Markdown, Spinner } from "../ui";
 
-function SkillSopCard({
+function SkillSopRow({
   summary,
   detail,
   loading,
@@ -21,66 +21,49 @@ function SkillSopCard({
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <article className="overflow-hidden rounded-xl border border-line bg-panel">
-      <div className="flex flex-wrap items-center gap-2.5 px-4 py-3">
+    <li className="py-1">
+      <div className="flex items-start gap-2">
         <button
           type="button"
           aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          className="-mx-2 flex min-h-11 min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-2.5 text-left hover:bg-hover"
         >
           <ChevronRight
             aria-hidden
-            className={cx("h-4 w-4 shrink-0 text-faint transition-transform duration-150", open && "rotate-90")}
+            className={cx("mt-0.5 h-4 w-4 shrink-0 text-faint transition-transform duration-150 motion-reduce:transition-none", open && "rotate-90")}
           />
           <span className="min-w-0 flex-1">
             <span className="flex flex-wrap items-center gap-2">
-              <span className="truncate font-medium text-fg">{summary.name}</span>
-              <span className="font-mono text-2xs text-faint" translate="no">{summary.id}</span>
-              <span className={cx("pill", summary.enabled ? "pill-ok" : "pill-gray")}>
-                {summary.enabled ? "已启用" : "已停用"}
-              </span>
+              <span className="font-medium text-fg">{summary.name}</span>
+              {!summary.enabled && <span className="quiet-badge">已停用</span>}
             </span>
-            {summary.description && (
-              <span className="mt-0.5 block truncate text-2xs text-muted">{summary.description}</span>
-            )}
+            {summary.description && <span className="mt-0.5 block text-[13px] text-muted">{summary.description}</span>}
           </span>
         </button>
-        <a
-          className="btn-ghost h-7 shrink-0 px-2 text-2xs"
-          href={href("skills", summary.id, device)}
-        >
-          编辑 SOP
-          <ExternalLink className="h-3 w-3" aria-hidden />
-        </a>
+        <a className="text-action mt-2.5" href={href("skills", summary.id, device)}>编辑</a>
       </div>
       {open && (
-        <div className="border-t border-line bg-sunken/40 px-4 py-3.5">
+        <div className="pb-4 pl-6 pt-1">
           {summary.tools.length > 0 && (
-            <div className="mb-3 flex flex-wrap items-center gap-1.5 text-2xs text-muted">
-              <span className="text-faint">关联工具：</span>
-              {summary.tools.map((t) => (
-                <span key={t} className="quiet-badge font-mono" translate="no">{t}</span>
-              ))}
-            </div>
+            <p className="mb-3 text-2xs text-muted">
+              使用工具 <span className="font-mono" translate="no">{summary.tools.join("、")}</span>
+            </p>
           )}
           {loading && !detail ? (
-            <div className="flex items-center gap-2 py-4 text-2xs text-muted">
-              <Spinner className="h-3.5 w-3.5" />
-              正在加载技能 SOP 内容…
-            </div>
+            <div className="flex items-center gap-2 py-3 text-2xs text-muted"><Spinner className="h-3.5 w-3.5" />加载中</div>
           ) : error ? (
             <p role="alert" className="text-2xs text-danger">{error}</p>
           ) : detail?.body?.trim() ? (
-            <div className="prose-sm max-w-none text-[13px] leading-6 text-fg">
+            <div className="max-w-none text-[14px] leading-[22px] text-fg">
               <Markdown text={detail.body} />
             </div>
           ) : (
-            <p className="text-2xs text-faint">暂无 SOP 正文，可点击右上角「编辑 SOP」补充步骤说明。</p>
+            <p className="text-[13px] text-muted">还没有步骤正文。</p>
           )}
         </div>
       )}
-    </article>
+    </li>
   );
 }
 
@@ -177,40 +160,46 @@ export default function AgentSkills({ agent, version }: { agent: Agent; version:
     return <div className="page-content flex justify-center py-10 text-muted"><Spinner /></div>;
   }
 
+  const setupHref = href("agents", agentPath(agent.id, { version, tab: "setup" }), device);
+  const rows = (list: SkillSummary[], open: boolean) => (
+    <ul className="divide-y divide-line">
+      {list.map((s) => (
+        <SkillSopRow
+          key={s.id}
+          summary={s}
+          detail={details[s.id]}
+          loading={!!loadingIds[s.id]}
+          error={errors[s.id]}
+          device={device}
+          defaultOpen={open}
+        />
+      ))}
+    </ul>
+  );
+
   return (
-    <div className="page-content flex flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-sunken/50 px-4 py-3 text-[13px]">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 font-medium text-fg">
-            <Sparkles className="h-4 w-4 text-primary" aria-hidden />
-            <span>
-              {followAll
-                ? `使用工作区全部已启用技能 SOP（当前 ${activeSkills.length} 个）`
-                : `已指定 ${activeSkills.length} 个技能 SOP`}
-            </span>
-          </div>
-          <p className="mt-0.5 text-2xs text-muted">
-            技能 SOP 归属当前工作区（多个员工可共用），在此可直接展开查阅完整步骤内容。
-          </p>
+    <div className="page-content flex flex-col gap-4">
+      <header className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 border-b border-line pb-4">
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5">
+          <h2 className="text-[16px] font-semibold">技能 SOP</h2>
+          <span className="text-[13px] tabular-nums text-muted">
+            {followAll ? `使用全部已启用技能，共 ${activeSkills.length} 个` : `已指定 ${activeSkills.length} 个`}
+          </span>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <a className="btn-outline" href={href("agents", agentPath(agent.id, { version, tab: "setup" }), device)}>
-            配置可用技能
-          </a>
-          <a className="btn-ghost" href={href("skills", undefined, device)}>
-            管理全部技能
-          </a>
+        <div className="flex items-center gap-1">
+          <a className="text-action" href={setupHref}>选择技能</a>
+          <a className="text-action" href={href("skills", undefined, device)}>管理技能</a>
         </div>
-      </div>
+      </header>
 
       {skills.length > 2 && (
-        <label className="relative block max-w-xs">
+        <label className="relative block sm:max-w-xs">
           <Search className="search-icon" />
           <input
             type="search"
             className="input pl-8"
             aria-label="搜索技能 SOP"
-            placeholder="搜索技能名称或 SOP 正文…"
+            placeholder="搜索名称或步骤"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -218,58 +207,28 @@ export default function AgentSkills({ agent, version }: { agent: Agent; version:
       )}
 
       {!activeSkills.length ? (
-        <div className="rounded-xl border border-dashed border-line px-6 py-10 text-center">
-          <p className="font-medium text-fg">当前没有为「{agent.name}」启用的技能 SOP</p>
-          <p className="mt-1 text-2xs text-muted">可前往「技能」新建 SOP，或在「渠道与能力」勾选要分配给该员工的技能。</p>
-          <div className="mt-4 flex flex-wrap justify-center gap-2">
-            <a className="btn-outline" href={href("skills", "new", device)}>新建技能 SOP</a>
-            <a className="btn-ghost" href={href("agents", agentPath(agent.id, { version, tab: "setup" }), device)}>前往配置</a>
-          </div>
+        <div className="flex flex-wrap items-center gap-3 py-6">
+          <p className="text-[13px] text-muted">{agent.name}还没有可用的技能。</p>
+          <a className="btn-outline" href={href("skills", "new", device)}>新建技能</a>
         </div>
       ) : !filteredActive.length ? (
-        <p className="text-muted">没有匹配「{query.trim()}」的生效技能 SOP。</p>
+        <p className="py-6 text-[13px] text-muted">没有匹配「{query.trim()}」的技能。</p>
       ) : (
-        <div className="flex flex-col gap-3">
-          {filteredActive.map((s) => (
-            <SkillSopCard
-              key={s.id}
-              summary={s}
-              detail={details[s.id]}
-              loading={!!loadingIds[s.id]}
-              error={errors[s.id]}
-              device={device}
-              defaultOpen={filteredActive.length <= 4}
-            />
-          ))}
-        </div>
+        rows(filteredActive, filteredActive.length <= 4)
       )}
 
       {otherSkills.length > 0 && (
-        <div className="pt-2">
+        <div>
           <button
             type="button"
-            className="text-action inline-flex items-center gap-1 text-2xs text-muted"
+            className="text-action"
             aria-expanded={showOther}
             onClick={() => setShowOther((v) => !v)}
           >
-            <ChevronRight aria-hidden className={cx("h-3.5 w-3.5 transition-transform", showOther && "rotate-90")} />
-            未分配或已停用的其他工作区技能（{otherSkills.length}）
+            <ChevronRight aria-hidden className={cx("h-3.5 w-3.5 transition-transform motion-reduce:transition-none", showOther && "rotate-90")} />
+            其他技能 <span className="tabular-nums">{otherSkills.length}</span>
           </button>
-          {showOther && (
-            <div className="mt-3 flex flex-col gap-3 opacity-85">
-              {filteredOther.map((s) => (
-                <SkillSopCard
-                  key={s.id}
-                  summary={s}
-                  detail={details[s.id]}
-                  loading={!!loadingIds[s.id]}
-                  error={errors[s.id]}
-                  device={device}
-                  defaultOpen={false}
-                />
-              ))}
-            </div>
-          )}
+          {showOther && <div className="mt-2 text-muted">{rows(filteredOther, false)}</div>}
         </div>
       )}
     </div>
