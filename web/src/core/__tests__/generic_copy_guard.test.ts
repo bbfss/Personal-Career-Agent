@@ -1,8 +1,8 @@
-// 通用页面和核心模块不得写死招聘业务词；业务词只能来自工作区数据或岗位模块
+// 通用页面和核心模块不得写死招聘或客服业务词；业务词只能来自工作区数据或岗位模块
 import { describe, expect, it } from "vitest";
 
 const sources = import.meta.glob("../../**/*.{ts,tsx,css}", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
-const WORDS = /骑手|招聘|入职|美团|饿了么|老板/;
+const WORDS = /骑手|招聘|入职|美团|饿了么|老板|客服|站长/;
 /** 允许出现业务词的文件；值为 true 表示整个文件，正则表示只允许匹配到的片段 */
 const ALLOWED: Record<string, true | RegExp> = {
   "pages/Progress.tsx": true, // 历史开发记录，不改写

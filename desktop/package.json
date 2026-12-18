@@ -3,7 +3,7 @@
   "productName": "ServiceAgent",
   "version": "0.3.16",
   "private": true,
-  "description": "ServiceAgent 通用客服控制台桌面端（Electron）",
+  "description": "ServiceAgent AI 员工控制台桌面端（Electron）",
   "author": {
     "name": "PCA",
     "email": "noreply@pca.local"
@@ -119,7 +119,7 @@
       ],
       "category": "Office",
       "maintainer": "PCA <noreply@pca.local>",
-      "synopsis": "ServiceAgent 通用客服控制台"
+      "synopsis": "ServiceAgent AI 员工控制台"
     }
   }
 }

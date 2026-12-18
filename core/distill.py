@@ -24,7 +24,7 @@ DISTILL_MAP_SYSTEM_PROMPT = """从对话提取{staff_label}明确说过或做过
 输出 JSON 对象：
 - facts: [{"claim","topic","scope_hint","kind":"policy|price|requirement|process|logistics|commitment","quotes":[{"turn":"T12","text":"逐字原文"}]}]
 - flow: [{"stage":"高层阶段名","turn":"T1"}]
-- examples: [{"turn":"T4","keep":true,"situation":"上条客户发言的意图","action":"回应动作，省略数字"}]
+- examples: [{"turn":"T4","keep":true,"situation":"上条{customer_label}发言的意图","action":"回应动作，省略数字"}]
 """
 
 DISTILL_CLUSTER_SYSTEM_PROMPT = """将 observations 分配到已有 clusters 或本批新簇。只合并同一事实、流程或做法。
@@ -32,14 +32,14 @@ same 是同义，supplements 是可共同成立的补充，conflicts 是同一�
 输出 {"items":[{"obs_id":1,"relation":"same|supplements|conflicts|distinct","cluster_id":"已有 ID 或本批新簇标签","reason":"..."}]}。
 同批条目可复用之前 distinct 条目的新簇标签。"""
 
-PLAYBOOK_CLUSTER_SYSTEM_PROMPT = """为审阅人按大场景整理线索，每个场景下再分条件。第一层 scene 取共同的业务环节或外部处境，第二层 condition 区分客户的进度、具体问题和前文。先寻找本批线索之间可以共享的大场景，再分配已有或新 cluster_id。
-同一处境下，客户意图、所处步骤、所缺物品、是否求助、员工回答方式不同都只影响条件。不要把具体步骤或员工动作写进大场景名称。比如客户询问包裹何时到和已到但找不到取件点，都属于包裹收取。不同业务没有共同处境则分开。
+PLAYBOOK_CLUSTER_SYSTEM_PROMPT = """为审阅人按大场景整理线索，每个场景下再分条件。第一层 scene 取共同的业务环节或外部处境，第二层 condition 区分对方的进度、具体问题和前文。先寻找本批线索之间可以共享的大场景，再分配已有或新 cluster_id。
+同一处境下，{customer_label}意图、所处步骤、所缺物品、是否求助、{staff_label}回答方式不同都只影响条件。不要把具体步骤或{staff_label}动作写进大场景名称。比如问报销多久到账和报销被退回不知道缺什么，都属于费用报销。不同业务没有共同处境则分开。
 每条 condition 只依据该条的 context 和 dialogue。独立新场景首条用 distinct，同场景的不同条件用 supplements 且复用同一 cluster_id 和 scene，相同条件用 same。
 输出 {"items":[{"obs_id":1,"scene":"大场景","condition":"具体前提","relation":"same|supplements|distinct","cluster_id":"已有 ID 或本批新簇标签"}]}。"""
 
 PLAYBOOK_SYNTHESIS_SYSTEM_PROMPT = """只根据本条脱敏线索归纳一条直接生效的 Playbook 分支。单条证据即可学习。禁止覆盖 source=human_correction 的人工纠正。
 moves 中只有一条目标回复。context 是此前的对话，dialogue 是当时的{customer_label}消息和{staff_label}回复。只有目标回复可作为做法的证据。
-scene 和 condition 是分组提示，需根据原话核对。situation 为可复用的大场景。condition 写明选择此回答的具体前提，包括客户意图、已知状态、前一句问的是什么。区分主动告知、求助、否定短答和主动回访。相同场景下条件不同应单独提案。不得从员工的提问反推客户状态。
+scene 和 condition 是分组提示，需根据原话核对。situation 为可复用的大场景。condition 写明选择此回答的具体前提，包括{customer_label}意图、已知状态、前一句问的是什么。区分主动告知、求助、否定短答和主动回访。相同场景下条件不同应单独提案。不得从{staff_label}的提问反推{customer_label}状态。
 strategy 只写本条件下如何接话和何时停。不要拼接其他分支。业务事实归 Wiki，不固化政策、库存或已完成动作。仅在有依据时引用可用工具或通过 {"type":"sop","sop_id":"已有编号"} 加载可用经验包。
 若前提不明、只有寒暄或无可复用做法，返回 {"skip":true}。同条件同做法已有规则则跳过。条件不同用 add。仅同一条件下明确修正旧规则时用 update 并提供 rule_id。
 输出下述规则对象，顶层另加 operation、scene（大场景）、rule_id（新增为 null）。\n""" + FORMAT

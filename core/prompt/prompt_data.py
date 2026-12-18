@@ -32,3 +32,13 @@ def escape_prompt_text(text: str, *, keep_sep: bool = False) -> str:
     if not keep_sep or "<sep>" not in raw:
         return raw.replace("<", "&lt;").replace(">", "&gt;")
     return "<sep>".join(part.replace("<", "&lt;").replace(">", "&gt;") for part in raw.split("<sep>"))
+
+
+def counterpart(preset: str | None) -> str:
+    """对话里怎么称呼对方：骑手预设沿用“骑手”；通用预设不假设对方身份，统一说“对方”。"""
+    return "对方" if preset == "general" else "骑手"
+
+
+def contact_noun(preset: str | None) -> str:
+    """档案、编号这类记录里怎么称呼对方：骑手预设为“骑手”，通用预设为“联系人”。"""
+    return "联系人" if preset == "general" else "骑手"

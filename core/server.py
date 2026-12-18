@@ -1,4 +1,4 @@
-"""招聘客服控制台后端（FastAPI）。启动：.venv/bin/uvicorn core.server:app --port 8787
+"""AI 员工控制台后端（FastAPI）。启动：.venv/bin/uvicorn core.server:app --port 8787
 
 环境变量：PCA_WORKSPACE（默认 workspace/，不存在时用 examples/workspace 初始化）、PCA_DB（默认 data/console.db）、
 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
@@ -98,7 +98,7 @@ class DeviceCORS(CORSMiddleware):
 
 
 class InboundDebouncer:
-    """按 contact_id 合并连续入站骑手消息：窗口内重置计时器，达 max_wait 上限准时触发。"""
+    """按 contact_id 合并连续入站客户消息：窗口内重置计时器，达 max_wait 上限准时触发。"""
 
     def __init__(
         self,
@@ -359,9 +359,9 @@ class TextBody(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def reject_private_message(cls, body: Any) -> Any:
-        # 拒绝旧版私密请求，防止旧客户端带 private:true 时误发给骑手
+        # 拒绝旧版私密请求，防止旧客户端带 private:true 时误发给客户
         if isinstance(body, dict) and body.get("private", False) is not False:
-            raise ValueError("此接口仅用于发送给骑手的消息")
+            raise ValueError("此接口仅用于发送给客户的消息")
         return body
 
 
@@ -770,7 +770,7 @@ def create_app() -> FastAPI:
         except ValueError as e:
             raise HTTPException(404, str(e))
         if doc is None:
-            raise HTTPException(404, f"骑手不存在：{cid}")
+            raise HTTPException(404, f"客户不存在：{cid}")
         return doc
 
     def effective_client_schema() -> list[dict]:
@@ -827,7 +827,7 @@ def create_app() -> FastAPI:
             raise management.Problem(str(exc)) from None
         meta["id"] = cid
         if not S.ws.create_client(cid, meta, f"# {name}\n\n"):
-            raise HTTPException(409, f"骑手已存在：{cid}")
+            raise HTTPException(409, f"客户已存在：{cid}")
         S.store.ensure_conversation(cid, channel=channel, channel_account_id=account_id, status=initial_status)
         S.store.publish({"type": "contact", "contact_id": cid})
         return cid
@@ -839,7 +839,7 @@ def create_app() -> FastAPI:
 
     @message_activity(incoming=True)
     def ingest_channel_event(event: InboundEvent) -> dict[str, Any]:
-        """统一处理任意外部渠道账号的入站事件：幂等去重 + 同骑手跨渠道共享会话 + 切换活跃回复账号 + 入站防抖。"""
+        """统一处理任意外部渠道账号的入站事件：幂等去重 + 同客户跨渠道共享会话 + 切换活跃回复账号 + 入站防抖。"""
         text = str(event.text or "").strip()
         if not text:
             return {"ok": True, "skipped": "empty"}
@@ -1100,7 +1100,7 @@ def create_app() -> FastAPI:
 
     @app.get("/api/board")
     def board():
-        """老板台总表：每位骑手一行，带会话状态、档案字段与最新未处理的转人工。"""
+        """老板台总表：每位客户一行，带会话状态、档案字段与最新未处理的转人工。"""
         with S.ws.transaction():
             docs = {d.id: d.meta for d in S.ws.clients()}
             handoffs: dict[str, dict] = {}
@@ -1115,7 +1115,7 @@ def create_app() -> FastAPI:
                              "handoff": {k: h[k] for k in ("reason", "urgency", "created_at")} if h else None})
             return {"schema": effective_client_schema(), "rows": rows}
 
-    # ---- 骑手档案 ----
+    # ---- 客户档案 ----
     @app.get("/api/contacts/{cid}")
     def get_contact(cid: str, request: Request):
         return contact_payload(cid, can_create=request.state.level == "operate")
@@ -1126,7 +1126,7 @@ def create_app() -> FastAPI:
             get_doc(cid)
             cancel_debounce(cid)
             if not S.ws.delete_client(cid, S.store.delete_contact):
-                raise HTTPException(404, "骑手档案不存在")
+                raise HTTPException(404, "客户档案不存在")
         if S.updater is not None:
             S.updater.acknowledge_catchup(cid)
         S.store.publish({"type": "contact", "contact_id": cid, "deleted": True})
@@ -1162,7 +1162,7 @@ def create_app() -> FastAPI:
     def get_messages(cid: str, request: Request, limit: int = Query(200, ge=1, le=1000), before_id: int | None = None,
                      after_id: int | None = None):
         if is_imported(cid):
-            raise HTTPException(404, f"骑手不存在：{cid}")
+            raise HTTPException(404, f"客户不存在：{cid}")
         if before_id is not None and after_id is not None:
             raise HTTPException(422, "只能指定一个消息游标")
         msgs = S.store.messages(cid, limit=limit, before_id=before_id, after_id=after_id)
@@ -1173,7 +1173,7 @@ def create_app() -> FastAPI:
     @app.post("/api/contacts/{cid}/read", status_code=204)
     def mark_read(cid: str, body: ReadBody):
         if is_imported(cid):
-            raise HTTPException(404, f"骑手不存在：{cid}")
+            raise HTTPException(404, f"客户不存在：{cid}")
         S.store.mark_read(cid, body.through_id)
 
     @app.post("/api/contacts/{cid}/messages")
@@ -1279,7 +1279,7 @@ def create_app() -> FastAPI:
     @app.get("/api/contacts/{cid}/export")
     def export_messages(cid: str):
         get_doc(cid)
-        labels = {"human": "人工", "agent": "AI", "customer": "骑手", "system": "系统"}
+        labels = {"human": "人工", "agent": "AI", "customer": "骑手" if S.ws.preset == "rider" else "客户", "system": "系统"}
 
         def stream():
             cursor = 0
@@ -1382,7 +1382,7 @@ def create_app() -> FastAPI:
         if body.awaiting_handoff:
             if body.status != "human":
                 raise HTTPException(422, "待人工需要人工接待状态")
-            S.store.create_handoff(cid, "客服将会话放回待人工")
+            S.store.create_handoff(cid, "同事将会话放回待人工")
             if clear_drafts:
                 for cleared_id in S.store.supersede_open_drafts(cid):
                     S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": cleared_id})
@@ -1405,7 +1405,7 @@ def create_app() -> FastAPI:
             )
         return contact_payload(cid)
 
-    # ---- 入口：骑手消息 ----
+    # ---- 入口：客户消息 ----
     @app.post("/api/inbound")
     @message_activity(incoming=True)
     def inbound(body: InboundBody):
@@ -2495,7 +2495,7 @@ def create_app() -> FastAPI:
     def run_tool(name: str, body: ToolCallBody):
         target_cid = (body.arguments or {}).get("contact_id") or body.contact_id
         if isinstance(target_cid, str) and is_imported(target_cid):
-            raise HTTPException(404, f"骑手不存在：{target_cid}")
+            raise HTTPException(404, f"客户不存在：{target_cid}")
         snap_ver = S.store.turn_version(str(target_cid)) if target_cid else None
         snap_msg_id = S.store.latest_customer_message_id(str(target_cid)) if target_cid else None
         try:
@@ -2750,7 +2750,7 @@ def create_app() -> FastAPI:
             body = result if result is not None else {"ok": True}
         return JSONResponse(content=body, status_code=status_code, headers={"Cache-Control": "no-store"})
 
-    # ---- 跨渠道共享骑手身份绑定与合并 ----
+    # ---- 跨渠道共享客户身份绑定与合并 ----
     @app.get("/api/contacts/{cid}/identities")
     def list_contact_identities(cid: str):
         get_doc(cid)
@@ -2787,7 +2787,7 @@ def create_app() -> FastAPI:
     def merge_contact(cid: str, body: ContactMergeBody):
         src = str(body.source_contact_id or "").strip()
         if not src or src == cid:
-            raise HTTPException(422, "source_contact_id 不能与目标骑手相同")
+            raise HTTPException(422, "source_contact_id 不能与目标客户相同")
         get_doc(cid)
         get_doc(src)
         cancel_debounce(src)

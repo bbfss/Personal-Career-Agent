@@ -145,7 +145,7 @@ export default function AgentExamples({ agent, version }: { agent: Agent; versio
                   <dl className="mt-3 grid grid-cols-[3rem_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-[13px] leading-[22px]">
                     {item.context.map((msg, i) => (
                       <div key={i} className="contents">
-                        <dt className="text-faint">{msg.role === "user" ? "客户" : "客服"}</dt>
+                        <dt className="text-faint">{msg.role === "user" ? "客户" : "员工"}</dt>
                         <dd className="whitespace-pre-wrap break-words text-muted">{msg.text}</dd>
                       </div>
                     ))}

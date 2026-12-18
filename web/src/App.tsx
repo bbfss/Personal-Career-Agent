@@ -221,7 +221,7 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
   const noLocalAgent = controlOnly || remoteOnly;
   let text: string, dot: string;
   if (noLocalAgent) {
-    // 网页控制端或桌面遥控模式没有本机客服服务端：仅统计已连接在线设备
+    // 网页控制端或桌面遥控模式没有本机 AI 服务端：仅统计已连接在线设备
     if (restarting.length) {
       text = "正在更新";
       dot = "bg-primary";
@@ -257,7 +257,7 @@ function ConnectionStatus({ collapsed }: { collapsed: boolean }) {
     dot = "bg-ok";
   }
   const link = enabled.length > 1 || noLocalAgent || !!platform().isDesktop;
-  const name = controlOnly ? "网页控制端" : remoteOnly ? "遥控端" : "本机客服服务端";
+  const name = controlOnly ? "网页控制端" : remoteOnly ? "遥控端" : "本机 AI 服务端";
   const label = `${name} · ${text}`;
   const body = collapsed
     ? <span className={cx("h-[7px] w-[7px] rounded-full", dot, dot === "bg-ok" && "ring-[3px] ring-ok/20")} aria-hidden />
@@ -341,7 +341,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
   const isCurrentAgent = (a: { id: string; device: DeviceKey }) => route.device === a.device && a.id === currentAgentId;
   const agents = useScopedAgents().filter(a => a.enabled || isCurrentAgent(a));
   const agentAssets: { tab: AgentTab; label: string; icon: LucideIcon }[] = [
-    { tab: "prompt", label: "接待规则", icon: FileText },
+    { tab: "prompt", label: "工作规则", icon: FileText },
     { tab: "examples", label: "口吻素材", icon: BookMarked },
     { tab: "skills", label: "技能 SOP", icon: Sparkles },
     { tab: "learn", label: "学习记录", icon: ListChecks },
@@ -489,7 +489,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
           <div className="nav-group mt-3">资料</div>
         </>}
         <div className="space-y-px">
-          <NavLink page="contacts" label="客户档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
+          <NavLink page="contacts" label="联系人档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
           <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
           {jobs && <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />}
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
@@ -510,7 +510,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
 });
 
 
-// 手机底部一级导航：工作台、会话、客户、知识库，其余入口收进「更多」
+// 手机底部一级导航：工作台、会话、联系人、知识库，其余入口收进「更多」
 const MORE_LINKS = [
   { page: "agents", label: "AI 员工", icon: Bot },
   { page: "channels", label: "渠道接入", icon: Globe },
@@ -529,7 +529,7 @@ function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }
   const items = [
     { page: "home", label: "工作台", icon: LayoutDashboard, active: route.page === "home" },
     { page: "inbox", label: "会话", icon: MessagesSquare, active: route.page === "inbox", count: human },
-    { page: "contacts", label: "客户", icon: Users, active: route.page === "contacts" },
+    { page: "contacts", label: "联系人", icon: Users, active: route.page === "contacts" },
     { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" },
   ] as const;
   const moreActive = isSettingsPage(route.page) || route.page === "progress" || MORE_LINKS.some((x) => x.page === route.page);
@@ -631,7 +631,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "工作台", run: () => go("home") },
     { label: "会话", run: () => go("inbox") },
     { label: "AI 员工", run: () => go("agents") },
-    { label: "客户档案", run: () => go("contacts") },
+    { label: "联系人档案", run: () => go("contacts") },
     { label: "知识库", run: () => go("wiki") },
     ...(jobs ? [{ label: "岗位", run: () => go("jobs") }] : []),
     { label: "技能", run: () => go("skills") },
@@ -666,7 +666,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
       <input
         data-autofocus
         className="input h-9"
-        placeholder="客户姓名、编号或页面"
+        placeholder="联系人姓名、编号或页面"
         aria-label="快速跳转"
         value={q}
         onChange={(e) => {
@@ -766,7 +766,7 @@ function JobsGate({ routeId }: { routeId?: string }) {
   </Empty>;
 }
 
-/** 桌面端客服服务端模式关闭窗口时的应用内确认弹窗 */
+/** 桌面端 AI 服务端模式关闭窗口时的应用内确认弹窗 */
 function CloseConfirmModal() {
   const [open, setOpen] = useState(false);
   const [remember, setRemember] = useState(false);
@@ -802,7 +802,7 @@ function CloseConfirmModal() {
   return (
     <Modal open={open} onClose={() => reply("cancel")} title="ServiceAgent 会在后台保持运行" width={400}>
       <div className="space-y-4">
-        <p className="text-sm text-muted">最小化到托盘后将继续自动回复消息；完全退出会停止本机客服服务端。</p>
+        <p className="text-sm text-muted">最小化到托盘后将继续自动回复消息；完全退出会停止本机 AI 服务端。</p>
         <label className="flex cursor-pointer items-center gap-2 text-xs text-muted select-none">
           <input type="checkbox" className="h-3.5 w-3.5 accent-primary" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
           下次不再提示
@@ -885,7 +885,7 @@ export default function App() {
   const unknownDevice = route.device !== "local" && !routeConn?.enabled;
   const device = route.device;
   const scopeKey = routeConn?.identityKey ?? device;
-  // 汇总页按范围重建：换公司后不沿用上一家的筛选和缓存；同一范围内打开不同设备的客户不重建
+  // 汇总页按范围重建：换公司后不沿用上一家的筛选和缓存；同一范围内打开不同设备的联系人不重建
   const range = useConvStore((s) => s.scope);
   const rangeKey = useConn(range)?.identityKey ?? range;
   const spinner = <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
@@ -893,20 +893,20 @@ export default function App() {
     setEnablingLocal(true);
     try {
       await setDesktopRole("agent");
-      toast("已开启本机客服服务端", "ok");
+      toast("已开启本机 AI 服务端", "ok");
     } catch (e) {
       toast(errText(e), "error");
     } finally {
       setEnablingLocal(false);
     }
   };
-  // 网页控制端或桌面遥控模式没有本机客服服务端：设备页等待跳转到远端设备
+  // 网页控制端或桌面遥控模式没有本机 AI 服务端：设备页等待跳转到远端设备
   const controlGate = !noLocalAgent || !hostScoped ? null : remotes.length ? spinner : (
-    <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的客服服务端">
+    <Empty icon={<Network className="h-6 w-6" />} title="还没有可连接的 AI 服务端">
       <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
         {platform().isDesktop && platform().setRole && host.isRemoteOnly && (
           <button type="button" className="btn-primary" disabled={enablingLocal} onClick={() => void enableLocalAgent()}>
-            {enablingLocal ? <Spinner /> : "在本机开启客服服务端"}
+            {enablingLocal ? <Spinner /> : "在本机开启 AI 服务端"}
           </button>
         )}
         <a className="btn-outline" href={href("environments", "add")}>添加环境</a>

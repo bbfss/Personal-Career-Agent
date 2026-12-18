@@ -589,16 +589,16 @@ export class GateErrorBoundary extends Component<{ children: ReactNode; onReload
 const ROLE_OPTIONS: { id: DesktopRole; title: string; summary: string; hint: string; icon: typeof Server }[] = [
   {
     id: "agent",
-    title: "运行客服服务端",
-    summary: "在本机运行客服 Agent，连接并回复外部渠道消息",
-    hint: "开启后会在本机运行客服 Agent，数据保存在当前电脑。",
+    title: "运行 AI 服务端",
+    summary: "在本机运行 AI 员工，连接并回复外部渠道消息",
+    hint: "开启后会在本机运行 AI 员工，数据保存在当前电脑。",
     icon: Server,
   },
   {
     id: "remote",
     title: "仅远程遥控",
-    summary: "远程遥控同账号其他设备上的客服服务端",
-    hint: "本机不运行客服 Agent，可随时在「设置 › 环境与账号」开启。",
+    summary: "远程遥控同账号其他设备上的 AI 服务端",
+    hint: "本机不运行 AI 员工，可随时在「设置 › 环境与账号」开启。",
     icon: Monitor,
   },
 ];

@@ -1,4 +1,4 @@
-// 客户档案与会话操作
+// 联系人档案与会话操作
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Calendar, CalendarDays, Check, ChevronRight, Copy, Ellipsis, ExternalLink, Info, Pencil, Send, Sparkles, Trash2, X } from "lucide-react";
 import {
@@ -336,7 +336,7 @@ export default function Profile({ contact, onChange, onClose, agents = [], onAss
       </>}
     </div>
     <Modal open={remove && !readOnly} onClose={() => !removing && setRemove(false)} title={`删除 ${name} 的档案？`}
-      description="该客户的档案和所有会话记录将被永久删除。">
+      description="该联系人的档案和所有会话记录将被永久删除。">
       {deleteError && <p className="mt-2 text-danger" role="alert">{deleteError}</p>}
       <div className="mt-4 flex justify-end gap-2">
         <button className="btn-ghost" disabled={removing} onClick={() => setRemove(false)}>取消</button>

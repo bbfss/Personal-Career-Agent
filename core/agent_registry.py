@@ -28,7 +28,6 @@ DEFAULT_PERSONA = """你是骑手招聘站点的招聘客服，正在微信上�
 - 对方情绪激动、投诉、要谈特殊待遇，或明确要找负责人时，转人工。
 - 不要在发给骑手的话里描述自己做了什么（如“已经发过去了”“已记录”）。"""
 
-GENERAL_PERSONA = "你是企业客服。用简短自然的语言提供帮助，依据公司知识库与客户档案答复。"
 
 FIELDS = ("id", "name", "avatar", "enabled", "description", "default", "active_version",
           "model", "tools", "skills", "channels")
@@ -330,7 +329,7 @@ class Staff:
                 return
             general = config(self.root)["preset"] == "general"
             texts = _default_texts(self.root)
-            a = _normalize("default", {"name": "AI 客服" if general else "AI 招聘客服",
+            a = _normalize("default", {"name": "AI 助理" if general else "AI 招聘客服",
                                        "default": True, "description": "默认接待所有渠道的新会话"})
             with _new_package(self._path("default")) as stage:
                 _save_fields(stage / "versions/v0", texts, a["model"])
@@ -582,7 +581,7 @@ def _legacy_plan(root):
         while aid in occupied:
             aid += "-default"
         general = config(root)["preset"] == "general"
-        jobs[aid] = ({"name": "AI 客服" if general else "AI 招聘客服", "default": True}, None)
+        jobs[aid] = ({"name": "AI 助理" if general else "AI 招聘客服", "default": True}, None)
     elif sources and not any(meta.get("default") for meta in originals.values()):
         # Preserve the default that the previous registry inferred from directory order.
         first = min(originals)

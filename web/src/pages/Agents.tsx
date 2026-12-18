@@ -317,7 +317,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
   };
   const closeDialog = () => { if (!busy) { clientRequestId.current = null; setDialog(null); setMutationError(""); } };
   const changedNames = [...modelDifferences(data.model, draft.model).map(k => modelLabels[k]),
-    ...(draft.playbook !== data.playbook ? ["接待规则"] : [])];
+    ...(draft.playbook !== data.playbook ? ["工作规则"] : [])];
   const versionHref = (ver: string) => href("agents", agentPath(id, { version: ver === active ? undefined : ver }), device);
   const label = versionDirty ? "存为新版本" : "新建版本";
   const conflict = tab === "prompt" ? versionState : settings;
@@ -342,7 +342,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
     <div className="flex min-h-0 flex-1">
     <EmployeeProfile agent={data} saved={saved} device={device} />
     <div className="flex min-w-0 flex-1 flex-col">
-    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "接待规则"], ["examples", "口吻素材"], ["skills", "技能 SOP"], ["learn", "学习记录"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
+    <nav className="page-tabs" aria-label="员工设置">{([["prompt", "工作规则"], ["examples", "口吻素材"], ["skills", "技能 SOP"], ["learn", "学习记录"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
       <a key={key} href={href("agents", agentPath(id, { version, tab: key }), device)} aria-current={tab === key ? "page" : undefined}>{name}
         {(key === "prompt" && versionDirty || key === "setup" && settingsDirty) && <><span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-warn" /><span className="sr-only">未保存</span></>}</a>)}</nav>
     {deleted && <p role="alert" className="px-5 py-2 text-danger">该员工已删除</p>}
@@ -363,7 +363,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         {capable && viewing !== active && !readOnly && <div className="ml-auto">{versionDirty ? <span role="status" className="text-2xs text-warn">有未保存的修改</span>
           : <button type="button" className="btn-outline" disabled={versionLocked} onClick={() => open("activate")}>{older ? "回滚到此版" : "设为线上"}</button>}</div>}
       </nav></section>
-      <section><PromptEditor label="接待规则" readOnly={locked || !capable} text={draft.playbook} onChange={value => updateVersion({ playbook: value })} /></section>
+      <section><PromptEditor label="工作规则" readOnly={locked || !capable} text={draft.playbook} onChange={value => updateVersion({ playbook: value })} /></section>
       <section><h2>模型</h2>
         {modelError && <p role="alert">{modelError} <button type="button" className="btn-outline" onClick={loadModels}>重试</button></p>}
         <fieldset className="flex min-w-0 flex-col gap-4" disabled={locked || !capable}>
@@ -494,7 +494,7 @@ function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState;
               <Field label="名字" required><input className="input" name="name" required autoComplete="off" value={draft.name} onChange={(e) => update("name", e.target.value)} /></Field>
               <Field label="头像"><input className="input" name="avatar" autoComplete="off" value={draft.avatar} placeholder="文字、表情或网址…" onChange={(e) => update("avatar", e.target.value)} /></Field>
             </div>
-            <Field label="一句话描述"><input className="input" name="description" autoComplete="off" value={draft.description} onChange={(e) => update("description", e.target.value)} /></Field>
+            <Field label="职责"><input className="input" name="description" autoComplete="off" value={draft.description} onChange={(e) => update("description", e.target.value)} /></Field>
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
               <div className="flex items-center gap-2"><Switch label="启用员工" checked={draft.enabled} onChange={(v) => update("enabled", v)} /><span>启用员工</span></div>
               {saved?.default ? <span className="quiet-badge">默认员工</span>

@@ -520,7 +520,7 @@ class Connector:
         return True
 
     async def _ensure_genesis(self):
-        """账号尚无信任组时，由已登录的客服服务端自动初始化创世条目（409 表示并发已被他端初始化）。"""
+        """账号尚无信任组时，由已登录的 AI 服务端自动初始化创世条目（409 表示并发已被他端初始化）。"""
         if self.remote_only:
             return
         seq, _ = self.fleet.head()

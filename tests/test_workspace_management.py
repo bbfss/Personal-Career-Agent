@@ -104,7 +104,7 @@ def test_clean_workspace_restart_and_isolation(root, monkeypatch):
             assert ok(c.get("/api/" + url)) == []
         assert ok(c.get("/api/board"))["rows"] == []
         assert not (root / "boss_memory.md").exists()
-        assert [a["name"] for a in c.state.staff.list()] == ["AI 客服"]
+        assert [a["name"] for a in c.state.staff.list()] == ["AI 助理"]
         assert Path(c.state.config["secrets_path"]) == root / ".data/secrets.json"
         c.state.store.add_message("same", "customer", "workspace A")
         with monkeypatch.context() as m:
@@ -143,9 +143,9 @@ def test_workspace_conflict_scope_prompt_and_events(root):
         compaction = build_compaction_messages(
             "已有摘要", [{"role": "customer", "text": "你好"}], preset="general"
         )
-        assert "客户需求与事项" in compaction[0]["content"] and "[客户]" in compaction[1]["content"]
+        assert "## 需求与背景" in compaction[0]["content"] and "[对方] 你好" in compaction[1]["content"]
         text = json.dumps([rendered, boss, compaction, agent_loop.tools_for(ctx, {})], ensure_ascii=False)
-        assert not re.search("骑手|招聘|站点|面试|押金|美团|饿了么", text)
+        assert not re.search("骑手|招聘|站点|面试|押金|美团|饿了么|客服|站长", text)
         tools = agent_loop.tools_for(ctx, {"tools": ["get_rider_profile", "update_rider_profile"]}, read_only=True)
         assert [t["function"]["name"] for t in tools] == ["get_customer_profile"]
         assert agent_loop._tool_is_write(ctx, "update_rider_profile")

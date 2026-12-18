@@ -1,5 +1,5 @@
-// Electron 主进程：内置 Python 宿主托管（agent 客服服务端 / remote 纯遥控端）、
-// 角色切换、客服服务端关窗确认弹窗、优雅停服（stdin + 进程组兜底）、托盘、通知、下载与单实例。
+// Electron 主进程：内置 Python 宿主托管（agent AI 服务端 / remote 纯遥控端）、
+// 角色切换、AI 服务端关窗确认弹窗、优雅停服（stdin + 进程组兜底）、托盘、通知、下载与单实例。
 import {
   app,
   BrowserWindow,
@@ -73,7 +73,7 @@ interface SavedWeChatBridge {
 
 interface DesktopConfig {
   role: DesktopRole | null; // null = 首次启动，等待在登录界面明确选择角色
-  closeBehavior: CloseBehavior; // 仅在 agent（客服服务端）模式下生效
+  closeBehavior: CloseBehavior; // 仅在 agent（AI 服务端）模式下生效
   port: number;
   legacyDataDir?: string | null;
   wechatBridges?: SavedWeChatBridge[];
@@ -1864,7 +1864,7 @@ async function showNativeCloseDialog() {
     type: "question",
     title: APP_NAME,
     message: "ServiceAgent 会在后台保持运行",
-    detail: "最小化到托盘后将继续自动回复消息；完全退出会停止本机客服服务端。",
+    detail: "最小化到托盘后将继续自动回复消息；完全退出会停止本机 AI 服务端。",
     checkboxLabel: "下次不再提示",
     checkboxChecked: false,
     buttons: ["最小化到托盘", "完全退出", "取消"],
@@ -1906,7 +1906,7 @@ function handleWindowClose(e: Electron.Event) {
     }
     return;
   }
-  // 客服服务端模式：按用户偏好执行或弹出确认窗
+  // AI 服务端模式：按用户偏好执行或弹出确认窗
   e.preventDefault();
   if (config.closeBehavior === "minimize") {
     win?.hide();
@@ -2167,8 +2167,8 @@ function refreshTrayMenu() {
   const roleTitle =
     config.role === "agent"
       ? hostStatus === "ready"
-        ? "客服服务端运行中"
-        : "客服服务端启动中…"
+        ? "AI 服务端运行中"
+        : "AI 服务端启动中…"
       : "远程遥控模式";
   const bridgeItems: Electron.MenuItemConstructorOptions[] = [];
   for (const item of wechatBridges.values()) {
@@ -2459,7 +2459,7 @@ async function start() {
   setupDownloads();
   setupTray();
 
-  // 首次启动未选角色时先以轻量 remote 模式启动登录通道，绝不提前启动本地客服 Agent
+  // 首次启动未选角色时先以轻量 remote 模式启动登录通道，绝不提前启动本地 AI 员工
   const bootMode: DesktopRole = config.role ?? "remote";
   try {
     await startHost(bootMode);

@@ -1,4 +1,4 @@
-"""handoff_human：转人工客服。"""
+"""handoff_human：转人工。"""
 
 from __future__ import annotations
 

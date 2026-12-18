@@ -1,4 +1,4 @@
-// 会话页：会话列表 + 聊天区 + 客户档案。列表合并当前范围内各设备的会话
+// 会话页：会话列表 + 聊天区 + 联系人档案。列表合并当前范围内各设备的会话
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowDownUp, Check, Inbox as InboxIcon, ListFilter, MessageSquarePlus, PanelLeftClose, Plus, Search, SlidersHorizontal, SquarePen } from "lucide-react";
 import {
@@ -198,8 +198,8 @@ export default function Inbox({ routeId, desktopFilters }: { routeId?: string; a
                 <SquarePen className={md ? "h-4 w-4" : "h-[22px] w-[22px]"} strokeWidth={md ? 2 : 1.75} />
               </button>
               <Popover open={actions} onClose={() => setActions(false)} className="right-0 top-full w-44">
-                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setNewOpen(true); }}><Plus className="h-4 w-4" />新建客户</button>
-                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setSimOpen(true); }}><MessageSquarePlus className="h-4 w-4" />模拟客户消息</button>
+                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setNewOpen(true); }}><Plus className="h-4 w-4" />新建联系人</button>
+                <button className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setActions(false); setSimOpen(true); }}><MessageSquarePlus className="h-4 w-4" />模拟收到消息</button>
               </Popover>
             </div>}
           </div>
@@ -466,7 +466,7 @@ const ConvRow = memo(function ConvRow({
 });
 
 export function NewContactModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  return <Modal open={open} onClose={onClose} title="新建客户">
+  return <Modal open={open} onClose={onClose} title="新建联系人">
     {open && <NewContactForm onClose={onClose} />}
   </Modal>;
 }
@@ -532,7 +532,7 @@ function NewContactForm({ onClose }: { onClose: () => void }) {
           <FieldInput spec={f} value={valueOf(f)} onChange={(v) => setValues((s) => ({ ...s, [f.name]: v }))} autoFocus={i === 0} />
         </FormRow>
       )) : schema.status === "error"
-        ? <p className="text-[13px] text-danger" role="alert">客户字段加载失败：{schema.error} <button type="button" className="btn-outline" onClick={() => void conn?.workspace.loadSchema()}>重试</button></p>
+        ? <p className="text-[13px] text-danger" role="alert">联系人字段加载失败：{schema.error} <button type="button" className="btn-outline" onClick={() => void conn?.workspace.loadSchema()}>重试</button></p>
         : <Spinner />)}
       {err && <p className="text-2xs text-danger" role="alert">{err}</p>}
       <div className="flex justify-end gap-2 pt-1">
@@ -665,14 +665,14 @@ function SimulateModal({
     }
   };
   return (
-    <Modal open={open} onClose={onClose} title="模拟客户消息">
+    <Modal open={open} onClose={onClose} title="模拟收到消息">
       <form onSubmit={submit} className="space-y-3">
         <Field label="发送人">
           <Select
             value={target}
             onChange={setTarget}
             options={[
-              { value: "", label: "新客户" },
+              { value: "", label: "新联系人" },
               ...convs.map((c) => {
                 const cc = getConn(c.device);
                 return {
@@ -698,7 +698,7 @@ function SimulateModal({
         )}
         {!picked && (
           <Field label="称呼" required>
-            <input required className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="新客户" />
+            <input required className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="新联系人" />
           </Field>
         )}
         <Field label="消息" required>

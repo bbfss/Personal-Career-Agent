@@ -1,4 +1,4 @@
-// 演示数据：仅 dev 模式可用。?mock=general（默认）通用客服，?mock=rider 岗位与面试，?mock=empty 冷启动
+// 演示数据：仅 dev 模式可用。?mock=general（默认）通用工作区，?mock=rider 岗位与面试，?mock=empty 冷启动
 import { type AssistantMessage,
   ApiError, proposalFeed, proposalKind, type BossFeed, type BossAckResult,
   getHostConn,
@@ -288,7 +288,7 @@ const plugins: Plugin[] = [
   plugin({ id: "knowledge", name: "招聘知识库", category: "knowledge", description: "检索通用文档和附近在招岗位。", tools: pluginTools("search_wiki") }),
   plugin({ id: "riders", name: "骑手管理", category: "rider", description: "维护骑手档案、查看岗位名额并登记面试。", tools: pluginTools("get_rider_profile", "update_rider_profile", "check_job_available", "schedule_interview") }),
   plugin({ id: "messaging", name: "会话助手", category: "communication", description: "发送消息、定位卡片与检索历史沟通记录。", tools: pluginTools("send_message", "search_chat_history", "send_map_location") }),
-  plugin({ id: "handoff", name: "转人工", category: "workflow", description: "提交会话和交接原因给人工客服。", tools: pluginTools("handoff_human") }),
+  plugin({ id: "handoff", name: "转人工", category: "workflow", description: "把会话和交接原因转给人工同事跟进。", tools: pluginTools("handoff_human") }),
   plugin({ id: "amap", name: "高德地图", category: "map", description: "查询地址与骑手到站点的距离。", status: "needs_auth", auth: "api_key", tools: pluginTools("amap_query"),
     config_schema: [{ name: "api_key", label: "API Key", type: "password", secret: true, required: true }] }),
   connector("google-calendar", "Google Calendar", "calendar", "查看日程空档与安排面试。"),
@@ -1369,7 +1369,7 @@ function clearDemo() {
     plugin({ id: "customers", name: "客户管理", category: "communication", description: "读取和更新客户档案。", tools: pluginTools("get_customer_profile", "update_customer_profile") }),
     plugin({ id: "knowledge", name: "知识库", category: "knowledge", description: "检索和阅读公司文档。", tools: pluginTools("search_wiki", "read_wiki") }),
     plugin({ id: "messaging", name: "会话助手", category: "communication", description: "发送消息与检索历史沟通记录。", tools: pluginTools("send_message", "search_chat_history") }),
-    plugin({ id: "handoff", name: "转人工", category: "workflow", description: "提交会话和交接原因给人工客服。", tools: pluginTools("handoff_human") }),
+    plugin({ id: "handoff", name: "转人工", category: "workflow", description: "把会话和交接原因转给人工同事跟进。", tools: pluginTools("handoff_human") }),
     ...plugins.filter((x) => keep.has(x.id)).map((x) => ({ ...x, description: x.description.replace("与安排面试", "").replace("的骑手会话", "的会话") })));
   Object.assign(workspaceState, { name: "", description: "", preset: "general" });
   categories = [];
@@ -1383,9 +1383,9 @@ function clearDemo() {
     { name: "channel", label: "来源渠道", type: "enum", options: ["web", "wechat", "feishu", "qq"], editable: false, system: true, placement: "more", ai_access: "read" },
   ];
   const agent: Agent = {
-    id: "service", name: "客服小助手", persona_id: "service", persona_version: "v0", persona_name: "客服小助手", avatar: "客", enabled: true, default: true,
+    id: "service", name: "AI 助理", persona_id: "service", persona_version: "v0", persona_name: "AI 助理", avatar: "AI", enabled: true, default: true,
     description: "解答常见问题，必要时转人工。", channels: ["web"], model: { provider: null, model: null, lora: null, temperature: 0.4, embedding: null },
-    tools: tools.map((t) => t.function.name), skills: null, conversations: 0, persona: "你是公司的客服。", playbook: "",
+    tools: tools.map((t) => t.function.name), skills: null, conversations: 0, persona: "", playbook: "",
   };
   agents.push(agent);
   personas.set(agent.id, { name: agent.name, description: "", versions: { v0: { persona: agent.persona, playbook: agent.playbook } } });
@@ -2034,7 +2034,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
     const needed = needsAttention(id);
     c.status = body.status;
     if (body.awaiting_handoff) {
-      const handoff = { id: mid++, contact_id: id, reason: "客服将会话放回待人工", urgency: "normal" as const, created_at: now() };
+      const handoff = { id: mid++, contact_id: id, reason: "同事将会话放回待人工", urgency: "normal" as const, created_at: now() };
       c.handoffs.push(handoff);
       emit({ type: "handoff", contact_id: id, handoff });
       return contactOut(id);

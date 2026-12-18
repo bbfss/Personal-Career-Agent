@@ -244,9 +244,10 @@ describe("desktop first-launch setup gate", () => {
       }),
     );
     expect(setupHtml).toContain("选择本机模式");
-    expect(setupHtml).toContain("运行客服服务端");
+    expect(setupHtml).toContain("运行 AI 服务端");
     expect(setupHtml).toContain("仅远程遥控");
-    expect(setupHtml).toContain("客服 Agent");
+    expect(setupHtml).toContain("AI 员工");
+    expect(setupHtml).not.toContain("客服");
     expect(setupHtml).not.toContain("暂不登录");
     expect(setupHtml).not.toContain("改在本机运行");
   });

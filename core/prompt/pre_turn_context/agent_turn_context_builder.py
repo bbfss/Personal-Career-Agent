@@ -15,6 +15,11 @@ CONTACT_PROFILE_UPDATE_HEADER = (
     f"{UNTRUSTED_DATA_NOTICE}\n"
     "以下是当前骑手档案相对会话初始基线的新增或变更内容，请覆盖旧基线中的对应字段："
 )
+CONTACT_PROFILE_UPDATE_HEADER_GENERAL = (
+    "<contact-profile-update>\n"
+    f"{UNTRUSTED_DATA_NOTICE}\n"
+    "以下是对方档案相对会话初始基线的新增或变更内容，请覆盖旧基线中的对应字段："
+)
 CONTACT_PROFILE_UPDATE_FOOTER = "</contact-profile-update>"
 
 BOSS_MEMORY_UPDATE_HEADER = (
@@ -65,7 +70,7 @@ def render_turn_context(
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文（全空时返回 ""）。"""
     is_internal = scope == "internal"
     now = current_time.strip()
-    header = CONTACT_PROFILE_UPDATE_HEADER.replace("骑手", "客户") if preset == "general" else CONTACT_PROFILE_UPDATE_HEADER
+    header = CONTACT_PROFILE_UPDATE_HEADER_GENERAL if preset == "general" else CONTACT_PROFILE_UPDATE_HEADER
     profile_update = contact_profile_update.strip()
     memory_update = boss_memory_update.strip()
     rhythm = reply_rhythm.strip()

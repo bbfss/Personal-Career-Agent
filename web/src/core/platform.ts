@@ -154,9 +154,9 @@ export interface Platform {
   managedHost?: boolean;
   /** 读取桌面端宿主模式、端口与关闭窗口偏好 */
   getDesktopState?(): Promise<DesktopHostState>;
-  /** 切换桌面端角色（agent 客服服务端 / remote 仅远程遥控） */
+  /** 切换桌面端角色（agent AI 服务端 / remote 仅远程遥控） */
   setRole?(role: DesktopRole): Promise<DesktopHostState>;
-  /** 设置客服服务端模式下的关闭窗口行为 */
+  /** 设置 AI 服务端模式下的关闭窗口行为 */
   setCloseBehavior?(behavior: CloseBehavior): Promise<DesktopHostState>;
   /** 回复主进程的关闭窗口确认请求 */
   respondClosePrompt?(action: "minimize" | "quit" | "cancel", remember: boolean): void;

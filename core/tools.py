@@ -161,14 +161,15 @@ READ_SKILL_TOOL: Tool = _read_skill.__tool__
 
 
 def general_tool(t: Tool) -> Tool:
+    """通用预设下改写内置工具说明：不假设对方是骑手、客户或求职者，业务细节交给知识库与员工配置。"""
     from copy import deepcopy
 
     descriptions = {
-        "search_wiki": "按关键词检索公司知识库，返回相关文档小节，必要时用 read_wiki 核实上下文。",
-        "search_chat_history": "按关键词查找客户聊天记录，AI 只可查询当前会话。",
-        "send_message": "所有给客户看的话必须通过 send_message 的 messages 数组按顺序发送；直接输出的纯文本客户看不到。只发纯文本，禁止 Markdown。首条 pause 为 none，后续可选 none、brief 或 natural。continuing=false（默认）发完即结束本轮，若还需调用 handoff_human 等工具，必须先调用或与本工具同轮调用，不要先单独发 continuing=false；常规查知识库查完直接发最终回复，不要先发“我帮你看看/查一下”等过场消息（仅耗时较长时才偶用 continuing=true）。",
-        "send_file": "列出可发送的文件，或向当前客户发送指定文件。",
-        "handoff_human": "仅在客户明确要求人工、投诉或纠纷、越权或破例、确需人工协调时使用。常规咨询缺细节先问清。转人工时必须与 send_message(..., continuing=false) 同轮调用，或先调用 handoff_human 再调用 send_message(..., continuing=false) 简短告知客户（如“我让同事跟进下”）；不要先单独发送 continuing=false 的 send_message（发完本轮会立刻结束，导致漏掉转人工）。",
+        "search_wiki": "按关键词检索公司知识库，返回相关文档小节；需要上下文时用 read_wiki 读取完整文档。涉及业务事实、价格、政策或流程时先查再答。",
+        "search_chat_history": "按关键词查找聊天记录。对方提到“之前说过”或需要核对以前聊过的信息时用；AI 只可查询当前会话。",
+        "send_message": "所有给对方看的话必须通过 send_message 的 messages 数组按顺序发送；直接输出的纯文本对方看不到。只发纯文本，禁止 Markdown。首条 pause 为 none，后续可选 none、brief 或 natural。continuing=false（默认）发完即结束本轮，若还需调用 handoff_human 等工具，必须先调用或与本工具同轮调用，不要先单独发 continuing=false；查知识库查完直接发最终回复，不要先发“我帮你看看/查一下”等过场消息（仅耗时较长时才偶用 continuing=true）。",
+        "send_file": "列出可发送的文件，或向当前对方发送指定文件。对方要资料、或文字说明太长时用；简单问题直接用 send_message 回答。",
+        "handoff_human": "把当前会话转给人工同事，之后 AI 不再自动回复。仅在对方明确要求人工、投诉或纠纷、要求破例或特殊安排、超出职责或确需人工协调时使用；常规问题缺细节先问清。转人工时必须与 send_message(..., continuing=false) 同轮调用，或先调用 handoff_human 再调用 send_message(..., continuing=false) 简短告知对方（如“我让同事跟进下”）；不要先单独发送 continuing=false 的 send_message（发完本轮会立刻结束，导致漏掉转人工）。",
         "amap_query": "查询地址、周边设施、距离与出行路线。",
     }
     if t.name not in descriptions:
@@ -177,10 +178,14 @@ def general_tool(t: Tool) -> Tool:
     props = params["properties"]
     for prop in props.values():
         if "description" in prop:
-            prop["description"] = prop["description"].replace("骑手", "客户").replace("入职须知", "服务说明")
+            prop["description"] = prop["description"].replace("骑手", "联系人").replace("入职须知", "使用说明")
     if t.name == "search_wiki":
         props["category"] = {"type": ["string", "null"], "description": "按分类编号筛选"}
         props["query"]["description"] = "业务关键词或问题"
+    if t.name == "search_chat_history" and "query" in props:
+        props["query"]["description"] = "关键词，空格分隔"
+    if t.name == "handoff_human" and "urgency" in props:
+        props["urgency"]["description"] = "high：投诉、事故或需要马上处理；low：不急的咨询"
     return replace(t, description=descriptions[t.name], parameters=params)
 
 

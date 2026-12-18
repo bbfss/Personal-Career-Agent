@@ -35,7 +35,7 @@ export function platformDisplayName(raw: string): string {
 export function permissionAutoOpenReady(i: {
   remoteOnly: boolean;
   signedIn: boolean;
-  /** 遥控模式设备页仍在显示加载或「还没有可连接的客服服务端」 */
+  /** 遥控模式设备页仍在显示加载或「还没有可连接的 AI 服务端」 */
   placeholder: boolean;
   unknownDevice: boolean;
   hostPhase: string;
