@@ -2,7 +2,7 @@
 // 手机：大标题 + 一句话摘要 + 「需要你」分组列表 + 阶段。
 // 当前范围内各设备的会话合并展示；写操作走各条记录所属设备。
 // 助理页以对话为主体：开头一段简报（等你处理的客户），之后是对话；右侧助理栏在这一页收起，头像飞到输入框。
-// 学习结果自动生效，工作台和助理不再列出待审提议和勾选提醒；旧的 #/home/knowledge|skill 链接仍能打开原审阅页。
+// Playbook 自动学习，知识库与 SOP 单独审核。
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, SquarePen,
@@ -271,7 +271,6 @@ export default function Boss({ routeId }: { routeId?: string; agents?: AgentSumm
   const agents = useScopedAgents();
   const staff = useStaff(agents);
   const g = useGroups();
-  // 工作台简报只用它带回的「已处理客户」结果；提议计数不再展示
   const sources = useBossFeed(enabled);
   const device = useDeviceKey();
   const route = parseHomeRoute(routeId);
@@ -293,7 +292,7 @@ export default function Boss({ routeId }: { routeId?: string; agents?: AgentSumm
   } else {
     body = (
       <div className="flex h-full min-h-0 bg-panel">
-        <BossNav view={view} filter={filter} g={g} />
+        <BossNav selected={route.view === "proposals" ? route.kind : undefined} view={view} filter={filter} g={g} />
         <section className="flex min-w-0 flex-1 flex-col">
           {view === "assistant" ? <BossChat key={scopeKey} g={g} />
             : detail || <Todo g={g} filter={filter} />}
@@ -469,7 +468,25 @@ function SetupRows({ conn, className }: { conn: DeviceConn; className?: string }
 const NAV = "flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg";
 const NAV_ON = "bg-select font-medium text-fg hover:bg-select";
 
-function BossNav({ view, filter, g }: { view: string; filter: Kind | null; g: Groups }) {
+function ReviewLinks({ phone, selected }: { phone?: boolean; selected?: string }) {
+  const { sources, enabled } = useContext(BossCtx);
+  const counts = sources.flatMap(s => s.data?.counts ?? []);
+  const incomplete = sources.length < enabled.length || sources.some(s => !s.data || s.truncated);
+  return <>
+    {phone ? <PhoneSection title="业务待审" /> : <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">业务待审</div>}
+    <div className={phone ? GROUP : undefined}>
+      {proposalKinds.map(k => {
+        const n = counts.reduce((sum, c) => c.kind === k ? sum + c.open : sum, 0);
+        return <a key={k} href={href("home", homePath(k))} aria-current={selected === k ? "page" : undefined}
+          className={phone ? "flex min-h-[52px] items-center px-4 text-[15px]" : cx(NAV, selected === k && NAV_ON)}>
+          {kindLabel[k]}<span className="ml-auto tabular-nums text-muted">{incomplete ? (n ? n + "+" : "—") : n}</span>
+        </a>;
+      })}
+    </div>
+  </>;
+}
+
+function BossNav({ selected, view, filter, g }: { selected?: string; view: string; filter: Kind | null; g: Groups }) {
   const { enabled } = useContext(BossCtx);
   const customersReady = g.loaded && enabled.every(c => c.convs.convs !== null && !c.convs.error);
   const todoOn = view === "todo" && !filter;
@@ -487,6 +504,7 @@ function BossNav({ view, filter, g }: { view: string; filter: Kind | null; g: Gr
         {KINDS.map((k) => <a key={k} href={href("home", k)} aria-current={filter === k ? "page" : undefined} className={cx(NAV, filter === k && NAV_ON)}>
           <span className="flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden><span className={cx("h-[7px] w-[7px] rounded-full", KIND[k].dot)} /></span>
           {KIND[k].label}<Count n={customersReady ? g.count[k] : null} /></a>)}
+        <ReviewLinks selected={selected} />
       </nav>
     </aside>
   );
@@ -616,6 +634,7 @@ function PhoneHome({ g }: { g: Groups }) {
       <span className="flex-1">问问助理</span>
       <ChevronRight className="h-4 w-4 text-faint" aria-hidden />
     </a>
+    <ReviewLinks phone />
     {stages.length > 0 && <>
       <PhoneSection title={stage!.label} link={{ href: href("contacts"), text: "客户档案" }} />
       <ul className={GROUP}>
