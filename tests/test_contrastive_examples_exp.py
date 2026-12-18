@@ -285,7 +285,7 @@ def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
     staff_reg.save_version("contrast", "v0", {"persona": "旧人设不应被注入"})
     staff_obj = staff_reg.get("contrast", full=True)
     sys_prompt = agent_loop.system_prompt(ctx, "c1", staff_obj, tools=[{"function": {"name": "search_wiki"}}])
-    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT in sys_prompt
+    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT not in sys_prompt
     assert "<persona>" not in sys_prompt
     assert "旧人设不应被注入" not in sys_prompt
     assert "你是一位经验丰富的" not in sys_prompt  # 不注入任何 persona 或 DEFAULT_PERSONA

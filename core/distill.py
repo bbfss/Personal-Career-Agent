@@ -9,21 +9,20 @@ import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
-from data.persona import MAX_PLAYBOOK_RULES, MAX_RULES_PER_PROPOSAL_RUN, normalize_rule_signature
+from data.persona import MAX_PLAYBOOK_RULES, normalize_rule_signature
 from data.redact import Redactor
 
 from . import agent_loop, annotations, proposing as p
+from .experience import Decision, FORMAT
 from .tools import load_tools
 
 DISTILL_MAP_SYSTEM_PROMPT = """从对话提取{staff_label}明确说过或做过的事。customer 是{customer_label}，staff 是{staff_label}。
 只引用真实轮次和逐字原文，禁止猜测或添加数字。overlap 轮次仅作为上下文，输出必须由新轮次支持。
 - facts：仅提取可复用的公司/业务事实、政策、价格、条件、流程或例外承诺；用简洁客观的业务陈述句写 claim（如「办理无需缴费」），完整保留原话中的所有关键数字、金额上限与前提条件，严禁写「{staff_label}表示…」「依据：…」「沟通记录中…」「{staff_label}原话：…」等自指或转述套话。跳过单次寒暄、发定位/发图/发资料、临时约时间、「离你很近」等一次性沟通细节。仅对超出常规政策、涉及费用/优惠/特殊照顾的个人承诺（如「满10天我给你报销」「免费送你…」）标为 commitment；答应发位置或发资料不算 commitment。
-- moves：可复用的业务回应打法，跳过纯寒暄或单次确认。
 - flow：仅当本段体现清晰可复用的多步业务阶段（3–6 个高层阶段，如「了解需求→介绍方案→确认安排→后续跟进」）时输出，不要逐条复述每句聊天。
 - examples：只收有明确问题、回应有代表性的对话，跳过寒暄和确认。
 输出 JSON 对象：
 - facts: [{"claim","topic","scope_hint","kind":"policy|price|requirement|process|logistics|commitment","quotes":[{"turn":"T12","text":"逐字原文"}]}]
-- moves: [{"situation":"意图，省略数字","action":"回应步骤","turns":["T3"]}]
 - flow: [{"stage":"高层阶段名","turn":"T1"}]
 - examples: [{"turn":"T4","keep":true,"situation":"上条客户发言的意图","action":"回应动作，省略数字"}]
 """
@@ -33,12 +32,22 @@ same 是同义，supplements 是可共同成立的补充，conflicts 是同一�
 输出 {"items":[{"obs_id":1,"relation":"same|supplements|conflicts|distinct","cluster_id":"已有 ID 或本批新簇标签","reason":"..."}]}。
 同批条目可复用之前 distinct 条目的新簇标签。"""
 
-PLAYBOOK_SYNTHESIS_SYSTEM_PROMPT = """把同一回应策略概括成可复用规则。描述{customer_label}意图和{staff_label}具体动作，
-省略并严禁包含任何阿拉伯数字、个人信息和具体业务数字。输出 {"situation":"...","action":"..."}。"""
+PLAYBOOK_CLUSTER_SYSTEM_PROMPT = """为审阅人按大场景整理线索，每个场景下再分条件。第一层 scene 取共同的业务环节或外部处境，第二层 condition 区分客户的进度、具体问题和前文。先寻找本批线索之间可以共享的大场景，再分配已有或新 cluster_id。
+同一处境下，客户意图、所处步骤、所缺物品、是否求助、员工回答方式不同都只影响条件。不要把具体步骤或员工动作写进大场景名称。比如客户询问包裹何时到和已到但找不到取件点，都属于包裹收取。不同业务没有共同处境则分开。
+每条 condition 只依据该条的 context 和 dialogue。独立新场景首条用 distinct，同场景的不同条件用 supplements 且复用同一 cluster_id 和 scene，相同条件用 same。
+输出 {"items":[{"obs_id":1,"scene":"大场景","condition":"具体前提","relation":"same|supplements|distinct","cluster_id":"已有 ID 或本批新簇标签"}]}。"""
 
-SOP_SYNTHESIS_SYSTEM_PROMPT = """判断流程是否真的需要可复用的多步 SOP。简单问答或零散聊天片段返回 skip。
-仅使用 available_tools 中的工具。更新时给出完整新正文，或给出文档里逐字存在的 before_text 和替换内容。
-输出 {"action":"create|update|skip","skill_id":"...","name":"...","description":"...","tools":[],"body":"...","before_text":""}。"""
+PLAYBOOK_SYNTHESIS_SYSTEM_PROMPT = """只根据本条脱敏线索提出一条待审核的 Playbook 分支。单条证据即可提议。
+moves 中只有一条目标回复。context 是此前的对话，dialogue 是当时的{customer_label}消息和{staff_label}回复。只有目标回复可作为做法的证据。
+scene 和 condition 是分组提示，需根据原话核对。situation 为可复用的大场景。condition 写明选择此回答的具体前提，包括客户意图、已知状态、前一句问的是什么。区分主动告知、求助、否定短答和主动回访。相同场景下条件不同应单独提案。不得从员工的提问反推客户状态。
+strategy 只写本条件下如何接话和何时停。不要拼接其他分支。业务事实归 Wiki，不固化政策、库存或已完成动作。仅在有依据时引用可用工具或通过 {"type":"sop","sop_id":"已有编号"} 加载可用经验包。
+若前提不明、只有寒暄或无可复用做法，返回 {"skip":true}。同条件同做法已有规则则跳过。条件不同用 add。仅同一条件下明确修正旧规则时用 update 并提供 rule_id。
+输出下述规则对象，顶层另加 operation、scene（大场景）、rule_id（新增为 null）。\n""" + FORMAT
+
+SOP_SYNTHESIS_SYSTEM_PROMPT = """归纳专项场景经验包或长任务流程。没有可复用经验返回 {"action":"skip"}。
+如有 deep_rules，将五层及以上工具路径的共同策略归纳为一个 SOP，保留不同条件、完整案例及工具分支，不合并不同业务目的。
+仅使用 available_tools。包内任何层级都禁止 sop 或 read_skill。更新时保留未涉及的规则。
+输出 {"action":"create|update","skill_id":"...","name":"...","description":"...","strategy":"整体思路","rules":[规则对象]}。\n""" + FORMAT
 
 WIKI_SYNTHESIS_SYSTEM_PROMPT = """比较{staff_label}明确说出的事实和 Wiki 片段。若不属于可复用公司业务事实（如一次性沟通约定）选 skip；已准确覆盖时选 confirm。
 需要另建文档时选 create_doc，给出 wiki/learned/ 下的路径；同一文档可以 append 或 replace。
@@ -91,7 +100,7 @@ def _request(invoke, prompt, payload, domain):
 
 
 def _dialog(store, contact_id, anns, redact):
-    """Group consecutive bubbles from the same speaker."""
+    """Keep each staff reply as an independent clue."""
     turns = []
     previous_role = None
     messages = store.all_messages(contact_id)
@@ -102,7 +111,7 @@ def _dialog(store, contact_id, anns, redact):
             if not role or not content:
                 previous_role = None
                 continue
-            if role != previous_role:
+            if role == "staff" or role != previous_role:
                 turns.append({"role": role, "text": "", "message_ids": [], "created_at": msg["created_at"]})
             turn = turns[-1]
             turn["text"] += ("\n" if turn["text"] else "") + content
@@ -174,12 +183,14 @@ def _extract(parsed, turns, fresh, annotations_by_message):
                 record("fact", {"claim": claim, "topic": topic, "scope_hint": _string(fact, "scope_hint"), "kind": kind},
                        sorted(cited, key=lambda t: by_id[t["turn"]]), quotes)
 
-    for row in _items(parsed, "moves"):
-        payload = {field: _string(row, field) for field in ("situation", "action")}
-        cited = refs(row.get("turns"))
-        staff = [turn for turn in cited if turn["role"] == "staff"]
-        if all(payload.values()) and not p._has_long_digits(*payload.values()) and staff:
-            record("move", payload, staff, [quote(turn) for turn in staff])
+    for index, turn in enumerate(turns):
+        if turn["role"] != "staff" or turn["turn"] not in fresh:
+            continue
+        prior = turns[max(0, index - 3):index]
+        customer = prior.pop()["text"] if prior and prior[-1]["role"] == "customer" else ""
+        context = [{"role": msg["role"], "text": msg["text"]} for msg in prior]
+        pair = {"customer": customer, "staff": turn["text"]}
+        record("move", {"context": context, "dialogue": [pair]}, [turn], [quote(turn)])
 
     flow = parsed.get("flow")
     if isinstance(flow, list) and flow and all(isinstance(row, dict) for row in flow):
@@ -291,7 +302,8 @@ def _cluster(store, persona_id, invoke, domain, *, batch_size=CLUSTER_BATCH_SIZE
         updates = []
         for start in range(0, len(pending), batch_size):
             batch = pending[start : start + batch_size]
-            output = _request(invoke, DISTILL_CLUSTER_SYSTEM_PROMPT, {
+            prompt = PLAYBOOK_CLUSTER_SYSTEM_PROMPT if kind == "move" else DISTILL_CLUSTER_SYSTEM_PROMPT
+            output = _request(invoke, prompt, {
                 "scope": scope, "kind": kind,
                 "clusters": {cid: _cluster_summary(observations) for cid, observations in groups.items()},
                 "observations": [{"obs_id": r["id"], "payload": r["payload"]} for r in batch],
@@ -307,6 +319,9 @@ def _cluster(store, persona_id, invoke, domain, *, batch_size=CLUSTER_BATCH_SIZE
                     relation, cid = "distinct", f"c-{kind}-{uuid.uuid4().hex[:8]}"
                     if requested and requested not in groups:
                         aliases[requested] = cid
+                if kind == "move":
+                    row["scene"] = _string(answer, "scene")
+                    row["condition"] = _string(answer, "condition")
                 row["cluster_id"] = cid
                 row["payload"]["relation"] = relation
                 updates.append((row["id"], cid, relation))
@@ -423,16 +438,44 @@ def _wiki_candidate(ws, rows, invoke, domain, conflict):
     }
 
 
-def _sop_candidate(ws, rows, related_moves, invoke, domain, tools):
+def _decision(raw, moves, tools, sops, domain, general):
+    evidence = {(pair.get("customer", ""), pair["staff"])
+                for move in moves for pair in move.get("dialogue", []) if pair.get("staff")}
+    decision = Decision.model_validate(raw)
+    depth = decision.check(tools, sops, evidence)
+    text = decision.model_dump_json()
+    if not _safe(text) or p._check_sensitive(text, domain=domain, general=general):
+        raise ValueError("不允许将敏感信息写入经验")
+    return decision, depth
+
+
+def _sop_candidate(ws, rows, related_moves, invoke, domain, tools, *, deep_rules=None):
     result = _request(invoke, SOP_SYNTHESIS_SYSTEM_PROMPT, {
         "target": "skill_sop", "flows": [r["payload"] for r in rows],
         "moves": [r["payload"] for r in related_moves], "skills": ws.skills(full=True),
+        **({"deep_rules": deep_rules} if deep_rules else {}),
         "available_tools": sorted(tools),
     }, domain)
     action, sid = _string(result, "action"), _string(result, "skill_id")
     body = _string(result, "body") or _string(result, "after_text")
     name, description = _string(result, "name"), _string(result, "description")
     tool_names = result.get("tools", [])
+    if deep_rules and "rules" not in result:
+        return None
+    if "rules" in result:
+        rules = result["rules"]
+        strategy = _string(result, "strategy")
+        if not strategy or not isinstance(rules, list) or not rules:
+            return None
+        moves = [r["payload"] for r in related_moves]
+        try:
+            decisions = [_decision(r, moves, tools, set(), domain, ws.preset == "general")[0] for r in rules]
+        except ValueError:
+            return None
+        tool_names = sorted({name for decision in decisions for name in decision.tool_names()})
+        body = json.dumps({"strategy": strategy, "rules": [d.model_dump() for d in decisions]},
+                          ensure_ascii=False, indent=2)
+        result.pop("before_text", None)
     if (action not in ("create", "update") or not body or not _safe(body, name, description)
             or not isinstance(tool_names, list)
             or any(not isinstance(tool, str) or tool not in tools for tool in tool_names)):
@@ -478,6 +521,9 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
         for prop in store.list_proposals(scope="company", limit=2000, order="asc")
         if prop["status"] in ("open", "accepted", "rejected", "reverted") and prop["payload"].get("cluster_id")
     }
+    scene_names = {prop["payload"]["cluster_id"]: prop["payload"]["scene"]
+                   for prop in [*open_props, *past] if prop["target"] == "playbook_rule"
+                   and prop["payload"].get("scene") and prop["payload"].get("cluster_id")}
     all_moves = store.list_observations(kind="move") if clusters["flow"] else []
 
     tasks = []
@@ -486,7 +532,8 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
         for cid, group in clusters[kind].items():
             if not any(row["contact_id"] in touched for row in group):
                 continue
-            groups = [group]
+            # A cluster groups reviews, never the evidence for an individual reply.
+            groups = ([[r] for r in group if r["run_id"] == run["id"]] if kind == "move" else [group])
             if kind == "fact":
                 groups = [[row for row in group if (row["payload"]["kind"] == "commitment") == is_commitment]
                           for is_commitment in (False, True)]
@@ -523,8 +570,8 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
                         tasks.append(("sop", target, cluster_key, rows, moves))
                 else:
                     cluster_key = cid
-                    if len(keys) < 2:
-                        continue
+                    if rows[0].get("scene"):
+                        scene_names.setdefault(cid, rows[0]["scene"])
                     tasks.append(("playbook", target, cluster_key, rows, len(keys)))
 
     def _exec_task(task):
@@ -546,14 +593,58 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
         elif mode == "sop":
             candidate = _sop_candidate(ws, rows, extra, synth, domain, tools)
         else:
+            clue = rows[0]["payload"]
             response = _request(synth, PLAYBOOK_SYNTHESIS_SYSTEM_PROMPT, {
-                "target": target, "moves": [r["payload"] for r in rows], "existing_rules": rules,
+                "target": target, "moves": [clue], "existing_rules": rules,
+                "scene": scene_names.get(cluster_key, ""), "condition": rows[0].get("condition", ""),
+                "available_tools": sorted(tools), "available_sops": ws.skills(enabled_only=True),
             }, domain)
-            situation, action = _string(response, "situation"), _string(response, "action")
-            if not situation or not action or not _safe(situation, action) or re.search(r"\d", situation + action):
+            if response.get("skip") is True:
                 return []
-            candidate = {"title": situation, "target_ref": "playbook.md", "after_text": action,
-                         "payload": {"situation": situation, "action": action, "count": extra}}
+            operation = _string(response, "operation") or "add"
+            scene = _string(response, "scene") or _string(response, "situation")
+            condition = _string(response, "condition") or rows[0].get("condition", "")
+            if condition:
+                scene = scene_names.get(cluster_key) or scene
+            action = _string(response, "strategy") or _string(response, "action")
+            structured = "actions" in response or "strategy" in response
+            if structured:
+                try:
+                    decision, depth = _decision(
+                        {k: response[k] for k in Decision.model_fields if k in response},
+                        [clue], tools, {s["id"] for s in ws.skills(enabled_only=True)}, domain,
+                        ws.preset == "general",
+                    )
+                except ValueError:
+                    return []
+            situation = f"{scene}（{condition}）" if condition else scene
+            if operation != "add":
+                rid = _string(response, "rule_id")
+                previous = next((r for r in rules if rid and r.get("id") == rid), None)
+                if not previous or operation != "update":
+                    return []
+                situation = previous["situation"]
+                scene = previous.get("scene") or situation
+                condition = previous.get("condition", "")
+                if operation == "retire":
+                    action = _string(response, "reason")
+                elif not structured and action == previous["action"]:
+                    return []
+            if not scene or not action or not _safe(situation, action) or re.search(r"\d", action):
+                return []
+            if operation == "add" and re.search(r"\d", situation):
+                return []
+            payload = {"scene": scene, "condition": condition, "situation": situation,
+                       "action": action, "operation": operation, "count": extra}
+            summary, reply = _string(response, "context_summary"), _string(response, "reply")
+            if (operation != "retire" and summary and reply and reply in clue["dialogue"][0]["staff"]
+                    and _safe(summary, reply) and not re.search(r"\d|https?://|[<>]", summary + reply)
+                    and not p._check_sensitive(reply, domain=domain, general=ws.preset == "general")):
+                payload.update(context_summary=summary, reply=reply)
+            if structured:
+                payload.update(actions=decision.model_dump()["actions"], examples=decision.model_dump()["examples"],
+                               tool_depth=depth)
+            candidate = {"title": situation, "target_ref": "playbook.md", "after_text": action, "payload": payload}
         if not candidate:
             return []
         candidate["target"] = target
@@ -562,15 +653,29 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
 
     candidates = [item for batch in _run_parallel(_exec_task, tasks, max_workers) for item in batch]
 
+    # One synthesis per scene. Don't reference an unpublished skill.
+    deep = defaultdict(list)
+    for data, rows in candidates:
+        if data["target"] == "playbook_rule" and data["payload"].get("tool_depth", 0) >= 5:
+            deep[data["payload"]["scene"]].append((data["payload"], rows[0]))
+    for group in deep.values():
+        moves = [row for _, row in group]
+        package = _sop_candidate(ws, [], moves, synth, domain, tools,
+                                 deep_rules=[rule for rule, _ in group])
+        if package:
+            package["target"] = "skill_sop"
+            package["payload"]["cluster_id"] = "deep:" + package["target_ref"]
+            candidates.append((package, moves))
+
     p._semantic_merge(
-        [({}, data) for data, _ in candidates], speaking_bullets=[], rules=rules,
+        [({}, data) for data, _ in candidates if data["target"] != "playbook_rule"], speaking_bullets=[], rules=rules,
         open_proposals=open_props, rejected_proposals=past, clues=[], invoke=merge,
     )
     for data, rows in candidates:
         target, payload = data["target"], data["payload"]
         if target == "playbook_rule":
             if str(data.get("merged_with", "")).startswith("R") or any(
-                rule.get("situation") == payload["situation"] and rule.get("action") == payload["action"] for rule in rules
+                rule.get("situation") == payload["situation"] and _same_decision(rule, payload) for rule in rules
             ):
                 continue
             data["title"], data["after_text"] = payload["situation"], payload["action"]
@@ -594,6 +699,10 @@ def _unique_evidence(rows):
     return list({(r["contact_id"], r.get("message_id"), r["quote"], r["persona_id"]): r for r in rows}.values())
 
 
+def _same_decision(left, right):
+    return all(left.get(k) == right.get(k) for k in ("action", "actions", "examples"))
+
+
 def _persist_candidate(store, run, data, rows, now, domain, tombstones):
     pid = run["persona_id"]
     target = data.pop("target")
@@ -609,6 +718,8 @@ def _persist_candidate(store, run, data, rows, now, domain, tombstones):
     source_ids = set(data.pop("source_annotation_ids", [])) | {r["annotation_id"] for r in rows if r["annotation_id"]}
     sources = {r["persona_id"] for r in rows} or {pid}
     flags = set(data.get("flags", []))
+    if target == "playbook_rule" and len(keys) == 1:
+        flags.add("single_source")
     if target == "wiki_fact":
         if len(keys) == 1:
             flags.add("single_source")
@@ -620,6 +731,8 @@ def _persist_candidate(store, run, data, rows, now, domain, tombstones):
         existing = store.find_proposal_by_signature(pid, signature, scope=scope, statuses=["open"])
         if existing:
             current = existing["payload"]
+            if target == "playbook_rule" and not _same_decision(current, payload):
+                return None, False
             merged_keys = _customer_history(store, existing) | keys
             merged_flags = flags | set(existing["flags"])
             if len(merged_keys) > 1:
@@ -631,7 +744,8 @@ def _persist_candidate(store, run, data, rows, now, domain, tombstones):
                 "source_annotation_ids": sorted(set(existing["source_annotation_ids"]) | source_ids),
                 "evidence": _unique_evidence([*existing["evidence"], *evidence]),
                 "flags": sorted(merged_flags),
-                "payload": {**current, "customer_keys": sorted(merged_keys), "distinct_customers": len(merged_keys)},
+                "payload": {**current, "customer_keys": sorted(merged_keys), "distinct_customers": len(merged_keys),
+                            **({"count": len(merged_keys)} if target == "playbook_rule" else {})},
             }
             if "conflict" in flags and payload.get("action") == "conflict":
                 updates.update({key: data[key] for key in ("title", "before_text", "after_text", "sensitive", "boss_notified")
@@ -643,7 +757,7 @@ def _persist_candidate(store, run, data, rows, now, domain, tombstones):
             rejected = [store.get_proposal(proposal_id) for proposal_id in data.pop("previously_rejected", [])]
             same = store.find_proposal_by_signature(pid, signature, scope=scope, statuses=["accepted", "rejected", "reverted"])
             # A flow cluster keeps its identity even when a synopsis is worded differently.
-            if not same and payload.get("cluster_id"):
+            if target != "playbook_rule" and not same and payload.get("cluster_id"):
                 same = next((prop for prop in store.list_proposals(persona_id=pid, scope=scope, target=target, limit=1000)
                              if prop["payload"].get("cluster_id") == payload["cluster_id"]
                              and prop["status"] in ("accepted", "rejected", "reverted")), None)
@@ -702,20 +816,17 @@ def distill(store, ws, run, anns, *, map_invoke, cluster_invoke, synth_invoke, m
             # Prefer the most independently corroborated rule when approaching the limits.
             candidates.sort(key=lambda item: -len({_customer(row) for row in item[1]}))
             props = {}
-            rule_count = 0
             total_rules = len(rules) + sum(prop["target"] == "playbook_rule" and not prop["payload"].get("prev_rule")
                                            for prop in open_props)
             for data, rows in candidates:
                 target = data["target"]
                 new_rule = not data["payload"].get("prev_rule")
-                if target == "playbook_rule" and (rule_count >= MAX_RULES_PER_PROPOSAL_RUN
-                                                 or new_rule and total_rules >= MAX_PLAYBOOK_RULES):
+                if target == "playbook_rule" and new_rule and total_rules >= MAX_PLAYBOOK_RULES:
                     continue
                 prop, created = _persist_candidate(store, run, data, rows, now, domain, tombstones)
                 if prop:
                     props[prop["id"]] = prop
                     if created and target == "playbook_rule":
-                        rule_count += 1
                         total_rules += int(new_rule)
             staff_moves = defaultdict(list)
             for rows in clusters["move"].values():

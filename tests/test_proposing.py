@@ -604,7 +604,7 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
     handwritten_top = "# 站点人工铁律\n- 严禁夸大薪资\n"
     personas.save_version(pid, ver, {"playbook": handwritten_top})
 
-    # 1) 非 explicit 单骑手 → 留线索
+    # 1) 非 explicit 单骑手 → 待审提案
     p1 = _seed_annotation(S.store, S.ws, contact_id="pb-r1", persona_id=pid, rejected="有车就行", chosen="先问有没有电动车和健康证", comment="了解骑手条件")
     # 2) explicit 单骑手 → 直接出提议
     p2 = _seed_annotation(S.store, S.ws, contact_id="pb-r2", persona_id=pid, rejected="还剩5个名额", chosen="先查名额再报", comment="明确规则：推荐岗位前先查名额")
@@ -631,29 +631,11 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
 
     run1 = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_pb_llm_1)
     assert run1["status"] == "done"
-    assert S.store.annotation(p1["id"])["proposal_status"] == "clue"
+    assert S.store.annotation(p1["id"])["proposal_status"] == "proposed"
     props1 = S.store.list_proposals(persona_id=pid, category="feedback", run_id=run1["id"])
-    assert len(props1) == 1
-    prop_a = props1[0]
-    assert prop_a["payload"]["situation"] == "推荐岗位"
-
-    # 3) 第 2 位不同骑手命中「新骑手初次咨询」→ 合并线索满足 >=2 出提议 B
-    p3 = _seed_annotation(S.store, S.ws, contact_id="pb-r3", persona_id=pid, rejected="直接来", chosen="先问在哪一块以及有没有电动车", comment="了解骑手条件")
-    run2 = proposing.run_proposals(
-        S.store,
-        S.ws,
-        pid,
-        llm_fn=lambda m: {
-            "items": [{
-                "annotation_id": p3["id"], "verdict": "attributed", "confidence": 0.9,
-                "observed_error": "漏问条件", "evidence": [{"from": "comment", "quote": "了解骑手条件"}],
-                "target": "playbook_rule", "explicit": False,
-                "payload": {"situation": "新骑手初次咨询", "action": "先询问意向区县与是否有车"},
-            }]
-        },
-    )
-    assert run2["status"] == "done"
-    prop_b = S.store.list_proposals(persona_id=pid, category="feedback", run_id=run2["id"])[0]
+    assert len(props1) == 2
+    prop_a, prop_b = sorted(props1, key=lambda row: row["payload"]["situation"] != "推荐岗位")
+    assert prop_b["payload"]["situation"] == "新骑手初次咨询"
 
     # 连续接受 A 和 B → 托管块包含 A、B，块外手写铁律一字不改
     assert client.post(f"/api/proposals/{prop_a['id']}/accept").status_code == 200

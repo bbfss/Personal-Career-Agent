@@ -517,10 +517,10 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
     sys_prompt = seen[0][0]["content"]
     last_user_msg = seen[0][-1]["content"]
     assert "<golden-examples>" not in sys_prompt and "自备车不用押金哈" not in sys_prompt
-    assert "<golden-examples>" in last_user_msg
-    assert '"bubbles": ["自备车不用押金哈", "站里租车押金按政策退"]' in last_user_msg
+    assert "<golden-examples>" not in last_user_msg
+    assert "自备车不用押金哈" not in last_user_msg
     assert "<sep>" not in last_user_msg
-    assert (ws / "agents" / "xiaoqi" / "versions" / "v1" / "examples_vectors.json").is_file()
+    assert not (ws / "agents" / "xiaoqi" / "versions" / "v1" / "examples_vectors.json").is_file()
     bubbles = [m["text"] for m in client.get(f"/api/contacts/{cid}/messages").json() if m["role"] == "agent"]
     assert bubbles == ["自备车免押金哈", "站点租车清单：\n车架押金可退\n头盔免费发"]
 
@@ -539,7 +539,7 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
          "quality": 5, "style": 5, "situation": "无健康证处理", "action": "告知可先面试入职再协助补办"},
     ]
     r1 = build_persona(batch1, llm=None)
-    assert "遇到「询问住宿」：说明提供四人间空调宿舍" in r1["playbook_md"]
+    assert "场景：询问住宿\n怎么做：说明提供四人间空调宿舍" in r1["playbook_md"]
     assert "无健康证处理" not in r1["playbook_md"]
     assert [c["situation"] for c in r1["clues"]] == ["无健康证处理"]
 
@@ -549,8 +549,8 @@ def test_versioned_persona_cli_publish_and_dynamic_examples(client, tmp_path, mo
          "quality": 5, "style": 4, "situation": "无健康证处理", "action": "告知可先面试入职再协助补办"},
     ]
     r2 = build_persona(batch2, llm=None, prev_clues=r1["clues"], prev_rules=r1["playbook_rules"])
-    assert "遇到「无健康证处理」：告知可先面试入职再协助补办" in r2["playbook_md"]
-    assert "遇到「询问住宿」：说明提供四人间空调宿舍" in r2["playbook_md"]
+    assert "场景：无健康证处理\n怎么做：告知可先面试入职再协助补办" in r2["playbook_md"]
+    assert "场景：询问住宿\n怎么做：说明提供四人间空调宿舍" in r2["playbook_md"]
     assert r2["clues"] == []
 
 
@@ -704,8 +704,8 @@ def test_agent_version_packages_and_legacy_routes(client, monkeypatch):
         monkeypatch.setattr(agent_loop, "retrieve_golden_examples",
                             lambda path, query, **kw: retrieval.append((path, kw["embedding_id"])) or "")
         agent_loop.turn_context(ctx_of(client, "demo-r003"), "demo-r003", selected, query="晚班")
-        assert retrieval == [(staff.examples_path("laozhan", ver), expected["model"]["embedding"])]
-        assert json.loads(retrieval[0][0].read_text())["id"] == example
+        assert retrieval == []
+        assert json.loads(staff.examples_path("laozhan", ver).read_text())["id"] == example
 
     copied = client.post("/api/agents", json={"name": "夜班", "copy_from": "laozhan",
                                              "copy_from_version": "v1"}).json()
@@ -1046,3 +1046,18 @@ def test_agent_examples_crud(client):
     assert deleted.status_code == 200
     assert deleted.json()["total"] == before_total
     assert client.get(base).json()["total"] == before_total
+def test_playbook_rule_identity_survives_edits_and_copy(tmp_path):
+    from core.agent_registry import Staff
+
+    staff = Staff(tmp_path)
+    staff.create({"id": "demo", "name": "demo", "playbook": "场景：已到站\n怎么做：进来"})
+    original = staff.get("demo", full=True)["playbook"]
+    marker = original.splitlines()[0]
+    assert marker.startswith("[rule-")
+    edited = original.replace("进来", "直接进来就行")
+    duplicate = original.replace("已到站", "在路上")
+    staff.save_version("demo", "v0", {"playbook": edited + "\n\n" + duplicate})
+    saved = staff.get("demo", full=True)["playbook"]
+    assert saved.startswith(edited) and saved.count(marker) == 1
+    assert saved.count("[rule-") == 2
+    assert staff.new_version("demo", from_version="v0")["playbook"] == saved

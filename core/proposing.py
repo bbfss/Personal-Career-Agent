@@ -366,7 +366,7 @@ ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（提议机�
 1. **默认答案是 `unattributable`**！只有当你能从 `rejected / chosen / comment` 中逐字引用证据，指出一个可观察、可复现、与具体{customer_label}无关的 AI 错误行为时，才判为 `attributed`。
 2. 仅涉及语感、语气词、措辞润色、分段节奏或口语化改写的，一律判为 `unattributable`（`reason_code="style_nuance"`）；这类表达改进由「黄金对比例子」沉淀，绝不强行编造规则。
 3. 严禁输出 `persona_style`、`tool_policy` 或任何规定以外的 target！唯一允许的 3 个目标桶为：
-   - `playbook_rule`：业务处理打法与场景级工具用法（例如“查询库存后再确认交付”）（归入 playbook.md 托管块）。payload: `{"situation": "客户情境", "action": "具体处理步骤或工具用法"}`
+   - `playbook_rule`：场景写触发条件，怎么做写直接回复、工具调用或执行已有 SOP。把有依据的信息取舍和措辞归在对应场景中（归入 playbook.md 托管块）。payload: `{"situation": "客户情境", "action": "具体处理步骤或工具用法"}`
    - `skill_sop`：多步业务 SOP 修改或新建（归入 workspace/skills/<id>/SKILL.md）。payload: `{"skill_id": "...", "action": "update|create", "before_text": "可选待替换原文片段", "after_text": "修改后的片段或正文", "name": "新建时必填", "description": "新建时选填", "tools": []}`
    - `wiki_fact`：知识库过时事实修订，或工具返回错误数据告警（归入 workspace/wiki/*.md 或工具数据源告警，绝不修改源码）。
      - 若是 Wiki 过时事实：payload: `{"wiki_path": "相对 wiki/ 的 .md 路径", "stale_quote": "文档中原文片段", "correction": "修订后表述", "data_source_issue": false}`
@@ -1142,7 +1142,8 @@ def _sync_manual_playbook_deletions(
         sit = str(r["situation"]).strip()
         sig = str(r.get("signature") or normalize_rule_signature(sit, target="playbook_rule"))
         should_check = has_managed_block or r.get("source") == "proposals"
-        if should_check and sig not in managed_sigs:
+        # 旧表达规则的签名包含分类，统一格式的正文只保留场景。
+        if should_check and sig not in managed_sigs and normalize_rule_signature(sit, target="playbook_rule") not in managed_sigs:
             newly_tombstoned.add(sig)
             _append_tombstone(
                 personas,
@@ -1665,21 +1666,7 @@ def execute_proposal_run(
             latest_ts = max((c["seen_at"] for c in grp["contacts"]), default=now_ts)
             chosen_action = grp["actions"].most_common(1)[0][0] if grp["actions"] else grp["latest_action"]
             grp["chosen_action"] = chosen_action
-            if distinct_cnt >= 2 or grp["explicit"]:
-                eligible_playbook.append((distinct_cnt, 1 if grp["explicit"] else 0, latest_ts, grp))
-            else:
-                if grp["contacts"]:
-                    playbook_clues[sig] = {
-                        "target": "playbook_rule",
-                        "signature": sig,
-                        "situation": grp["situation"],
-                        "action": chosen_action,
-                        "contacts": grp["contacts"],
-                        "seen": distinct_cnt,
-                        "last_seen": date.fromtimestamp(latest_ts).isoformat(),
-                    }
-                for a in grp["anns"]:
-                    _mark(int(a["id"]), "clue")
+            eligible_playbook.append((distinct_cnt, 1 if grp["explicit"] else 0, latest_ts, grp))
 
         eligible_playbook.sort(key=lambda x: (-x[0], -x[1], -x[2]))
         pb_proposed_count = sum(prop["target"] == "playbook_rule" and prop["run_id"] == run_id
@@ -1707,8 +1694,8 @@ def execute_proposal_run(
             sit = grp["situation"]
             act = grp["chosen_action"]
             prev_rule = grp["prev_rule"]
-            before_line = f"- 遇到「{prev_rule['situation']}」：{prev_rule['action']}" if prev_rule else ""
-            after_line = f"- 遇到「{sit}」：{act}"
+            before_line = f"场景：{prev_rule['situation']}\n怎么做：{prev_rule['action']}" if prev_rule else ""
+            after_line = f"场景：{sit}\n怎么做：{act}"
             source_ids = sorted({
                 int(x["annotation_id"]) for x in grp["contacts"] if x.get("annotation_id") is not None
             } | {int(a["id"]) for a in grp["anns"]})
@@ -1724,7 +1711,7 @@ def execute_proposal_run(
                 "category": "feedback",
                 "target": "playbook_rule",
                 "target_ref": "playbook.md",
-                "title": f"{'更新' if is_update else '新增'}接待规则：{sit[:32]}",
+                "title": f"{'更新' if is_update else '新增'}场景：{sit[:32]}",
                 "rationale": f"{rationale}{reason_suffix}",
                 "base_sha": pb_base_sha,
                 "before_text": before_line,
@@ -1732,7 +1719,7 @@ def execute_proposal_run(
                 "payload": {
                     "situation": sit,
                     "action": act,
-                    "count": max(distinct_cnt, 2 if grp["explicit"] else distinct_cnt),
+                    "count": distinct_cnt,
                     "explicit": grp["explicit"],
                     "prev_rule": prev_rule,
                 },
@@ -2863,6 +2850,11 @@ def accept_proposal(
                 }
                 rules.append(new_rule)
 
+            if new_rule is not None:
+                for field in ("scene", "condition", "context_summary", "reply", "examples", "actions", "tool_depth"):
+                    new_rule.pop(field, None)
+                    if payload.get(field):
+                        new_rule[field] = payload[field]
             new_pb = apply_playbook_managed_block(cur_pb, rules)
             _save_proposal_version(personas, pid, ver, {"playbook": new_pb}, persona.get("version_revision"))
             personas.write_json(pid, ver, "playbook_rules.json", rules)

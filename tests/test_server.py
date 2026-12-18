@@ -309,6 +309,28 @@ def _send_reply(*bubbles: str, pause: str = "brief", continuing: bool = False, c
     }
 
 
+def test_rider_search_delivers_complete_policy_to_model(client, monkeypatch):
+    body = "# 云岬旅舍\n\n" + "站点介绍。" * 1400 + "\n\n## 费用\n4 人间每月 600 元。\n仅限甲站。\n"
+    (client.state.ws.wiki_dir / "住宿.md").write_text(body, encoding="utf-8")
+    cid = client.post("/api/inbound", json={"name": "小张", "text": "云岬旅舍怎么收费？"}).json()["contact_id"]
+    replies = iter([
+        {"tool_calls": [{"id": "lookup", "function": {
+            "name": "search_wiki", "arguments": '{"query": "云岬旅舍", "top_k": 1}',
+        }}]},
+        _send_reply("甲站的四人间每月600元", call_id="reply"),
+    ])
+    requests = []
+
+    def chat(messages, tools=None, **kwargs):
+        requests.append(list(messages))
+        return next(replies)
+
+    monkeypatch.setattr(llm, "chat", chat)
+    assert agent_loop.run_turn(_ctx(client, cid), cid)["ok"]
+    result = json.loads(requests[1][-1]["content"])
+    assert result["result"][0]["snippet"] == body
+
+
 def test_run_turn_with_fake_llm(client, monkeypatch):
     @tool("fake_lookup", "测试用", {"type": "object", "properties": {"q": {"type": "string"}}})
     def fake_lookup(ctx, q=""):
