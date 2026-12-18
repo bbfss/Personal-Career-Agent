@@ -281,11 +281,8 @@ def test_import_proposals_and_delete_preserves_history(client, app):
     run = proposing.run_proposals(S.store, S.ws, PID, llm_fn=_no_attribution, label_fn=label)
     assert run["status"] == "done", run
     prop, = S.store.list_proposals(run_id=run["id"])
-    assert prop["category"] == "example"
-    assert prop["payload"]["example"]["messages"][-1]["content"] == "招的<sep>你住哪一片呀"
-    assert client.post(f"/api/proposals/{prop['id']}/accept").status_code == 200
-    examples = Staff(S.ws.root).read_examples(PID, prop["persona_version"])
-    assert any(row.get("action") == "确认在招后询问大致住址" for row in examples)
+    assert prop["target"] == "playbook_rule" and prop["status"] == "accepted"
+    assert "确认在招后询问大致住址" in Staff(S.ws.root).get(PID, full=True)["playbook"]
     finalized, = client.get(IMPORTS).json()
     assert (finalized["pending_count"], finalized["proposed_count"], finalized["processed_count"],
             finalized["reply_count"], finalized["running"]) == (0, 1, 1, 2, False)

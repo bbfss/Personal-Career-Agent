@@ -137,6 +137,64 @@ def test_migration_deletes_legacy_notes_and_sets_user_version(tmp_path):
         reopened._db.close()
 
 
+def test_correction_live_snapshot_replay_undo(client, monkeypatch):
+    s = client.state
+    cid = "demo-r001"
+    ctx = _ctx(client, cid)
+    aid = agent_loop.staff_of(ctx, cid)["id"]
+    original = s.staff.save_version(aid, "v0", {"playbook": "场景：已到站\n怎么做：联系我"})["playbook"]
+    rid = original.splitlines()[0][1:-1]
+    question = s.store.add_message(cid, "customer", "我到门口了")
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("到了联系我"))
+    assert agent_loop.run_turn(ctx, cid, force=True)["ok"]
+    msg = s.store.latest_agent_text_message(cid)
+    assert msg["meta"]["playbook_sha"]
+    url = f"/api/contacts/{cid}/messages/{msg['id']}/corrections"
+    body = {"strategy": "直接引导进入", "reply": "直接进来就行"}
+    change = {"operation": "update", "rule_id": rid, "scene": "到站", "condition": "已到门口",
+              "strategy": body["strategy"], "actions": [{"type": "reply", "instruction": "引导进入"}],
+              "examples": [{"context_summary": "确认到站", "customer": question["text"], "reply": body["reply"]}]}
+    responses = iter([{"changes": [change]}, {"reply": body["reply"]}, {"status": "通过", "reason": "符合"}])
+    def chat(messages, **kw):
+        assert not kw.get("tools")
+        return {"content": json.dumps(next(responses), ensure_ascii=False)}
+    monkeypatch.setattr(llm, "chat", chat)
+    result = client.post(url, json=body)
+    assert result.status_code == 200, result.text
+    assert client.post(url, json=body).json() == result.json()
+    assert client.get(url).json() == [result.json()]
+    assert body["reply"] in agent_loop.system_prompt(ctx, cid)
+    assert client.post(url.replace("corrections", "replay")).json()["status"] == "通过"
+    assert s.store.latest_agent_text_message(cid)["id"] == msg["id"]
+    assert client.post(url, json={"undo": result.json()["id"]}).status_code == 200
+    assert "联系我" in agent_loop.system_prompt(ctx, cid)
+    assert body["reply"] not in s.staff.get(aid, full=True)["playbook"]
+
+
+def test_correction_rejects_stale_model_result(client, monkeypatch):
+    s = client.state
+    cid = "demo-r001"
+    ctx = _ctx(client, cid)
+    aid = agent_loop.staff_of(ctx, cid)["id"]
+    s.store.add_message(cid, "customer", "我到了")
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("打电话吧"))
+    assert agent_loop.run_turn(ctx, cid, force=True)["ok"]
+    msg = s.store.latest_agent_text_message(cid)
+    url = f"/api/contacts/{cid}/messages/{msg['id']}/corrections"
+
+    def concurrent(*args, **kwargs):
+        s.staff.save_version(aid, "v0", {"playbook": "另一个员工刚刚保存"})
+        return {"changes": [{"operation": "add", "scene": "到访", "condition": "已经到达",
+                             "strategy": "引导进入", "examples": [{"context_summary": "到站",
+                             "customer": "我到了", "reply": "进来吧"}],
+                             "actions": [{"type": "reply", "instruction": "请进"}]}]}
+
+    monkeypatch.setattr(llm, "chat", concurrent)
+    assert client.post(url, json={"strategy": "引导进入", "reply": "进来吧"}).status_code == 409
+    assert client.get(url).json() == []
+    assert s.staff.get(aid, full=True)["playbook"] == "另一个员工刚刚保存"
+
+
 def test_turn_metadata_tool_trace_and_legacy_turn_inference(client, monkeypatch):
     @tool("fake_quota", "查名额", {"type": "object", "properties": {"site": {"type": "string"}}})
     def fake_quota(ctx, site=""):
@@ -1305,7 +1363,7 @@ def test_draft_edit_authorship_inference_and_legacy_feedback(client, retry, role
 
 
 @pytest.mark.parametrize(("hand_edited", "style_only"), [(False, False), (False, True), (True, False)])
-def test_retry_example_requires_human_text_edit(client, monkeypatch, hand_edited, style_only):
+def test_retry_learns_only_playbook_without_examples(client, monkeypatch, hand_edited, style_only):
     S = client.state
     cid = "demo-r001"
     S.store.add_message(cid, "customer", "面试需要准备什么？")
@@ -1348,7 +1406,8 @@ def test_retry_example_requires_human_text_edit(client, monkeypatch, hand_edited
     proposals = S.store.list_proposals(run_id=run["id"])
     assert [p["target"] for p in proposals if p["category"] == "feedback"] == ([] if style_only else ["playbook_rule"])
     examples = [p["payload"] for p in proposals if p["category"] == "example"]
-    assert [p["comparison_source"] for p in examples] == (["real_draft"] if hand_edited else [])
+    assert not examples
+    assert all(p["status"] == "accepted" for p in proposals)
 
 
 def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_approve_stale(client, monkeypatch):
@@ -2062,6 +2121,7 @@ def test_p1_11_proposaling_g8_rejects_hallucinated_tool_and_lease_protects_concu
 
     run2 = proposing.run_proposals(S.store, S.ws, "xiaoqi", llm_fn=llm_with_concurrent_patch)
     # 并发 PATCH 的最新版本仍保持 pending，未被旧 提议覆盖
+    assert not S.store.list_proposals(run_id=run2["id"], status="accepted")
     latest_ann = S.store.annotation(ann_race["id"])
     assert latest_ann["revision"] == ann_race["revision"] + 1
     assert latest_ann["proposal_status"] == "pending"

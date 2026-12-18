@@ -605,7 +605,7 @@ def _exec_tool_calls(
                 "staged": staged,
             })
         # 骑手只通过 search_wiki 读取正文，截断会丢失末尾条款并破坏 JSON。
-        if len(content) > 6000 and not (name == "search_wiki" and ctx.workspace.preset == "rider"):
+        if len(content) > 6000 and name != "read_skill" and not (name == "search_wiki" and ctx.workspace.preset == "rider"):
             content = content[:6000] + "…（已截断）"
         msgs.append({"role": "tool", "tool_call_id": call_id, "content": content})
     return msgs
@@ -784,6 +784,8 @@ def _run_tool_rounds(
         if not ctx.turn_current():
             return _finish("")
         offer_tools = tools if (tools and tool_rounds < MAX_TOOL_ROUNDS and (require_send or not retried_empty)) else None
+        if offer_tools and "read_skill" not in allowed:
+            offer_tools = [t for t in offer_tools if t["function"]["name"] in allowed] or None
         msg = llm.chat(msgs, tools=offer_tools, target=target)
         if not ctx.turn_current():
             return _finish("")
@@ -1041,8 +1043,11 @@ def _prepare_turn(
         allow_nin=bool(voice_meta.get("staff_uses_nin", True)),
     )
     messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
+    from .learning import snapshot
+    book_sha = snapshot(ctx.workspace, staff.get("playbook") or "")
     return {
         "tools": tools,
+        "playbook_sha": book_sha,
         "allowed_skills": allowed_skills,
         "messages": messages,
         "prompt_sha": _prompt_sha(messages),
@@ -1118,6 +1123,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
             "persona_id": staff["id"],
             "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
+            "playbook_sha": prepared["playbook_sha"],
             **target.meta(),
         }
         ctx = replace(ctx, config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id})
@@ -1245,6 +1251,7 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
             "persona_id": staff["id"],
             "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
+            "playbook_sha": prepared["playbook_sha"],
             **target.meta(),
         },
     }
@@ -1363,6 +1370,7 @@ def draft_retry_with_meta(
             "persona_id": staff["id"],
             "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
+            "playbook_sha": prepared["playbook_sha"],
             **target.meta(),
         },
     }

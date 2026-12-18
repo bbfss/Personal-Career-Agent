@@ -201,7 +201,6 @@ export function ProposalSections({ agent, activeVersion, onTextChanged }: { agen
   const run = runs?.find((r) => r.id === runId) ?? runs?.[0];
   const active = runs?.find((r) => ACTIVE.has(r.status));
   const feedback = useMemo(() => proposals?.filter((p) => p.category === "feedback") ?? [], [proposals]);
-  const examples = useMemo(() => proposals?.filter((p) => p.category === "example") ?? [], [proposals]);
 
   const start = async () => {
     setStarting(true);
@@ -218,7 +217,7 @@ export function ProposalSections({ agent, activeVersion, onTextChanged }: { agen
   };
   const common = { activeVersion, reload: load, onUpdate: updateProposal, onTextChanged };
   const overview = useFold(true);
-  const pendingTotal = proposals?.filter((p) => p.status === "open").length ?? 0;
+  const pendingTotal = feedback.filter((p) => p.status === "open").length;
   const runState = run && (RUN_STATUS[run.status] ?? { label: run.status, pill: "pill-gray" });
   const modelMissing = modelError || (!!model && !model.usable);
 
@@ -251,8 +250,7 @@ export function ProposalSections({ agent, activeVersion, onTextChanged }: { agen
           {detail && <RunDetail run={run} />}
         </>}
     </FoldSection>
-    <ProposalColumn collapsible title="规则与流程" category="feedback" items={feedback} loaded={!!proposals} {...common} />
-    <ProposalColumn collapsible title="黄金对比例子" category="example" items={examples} loaded={!!proposals} {...common} />
+    <ProposalColumn collapsible title="学习历史与旧提议" category="feedback" items={feedback} loaded={!!proposals} {...common} />
   </>;
 }
 
@@ -1053,10 +1051,10 @@ function StyleGroups({focus,expandFirst,changed,reportEmpty}: {focus?:string;exp
         <button className="flex min-h-11 items-center gap-2" aria-expanded={open} onClick={() => setExpanded({...expanded,[pid]:!open})}>
           <Avatar name={name} size={24} />{name}<span className="text-muted">{items.length}</span><ChevronDown size={14} /></button>
         {agent && <a className="ml-auto text-primary" href={href("agents",agentPath(agent.id,{tab:"learn"}),device)}>打开员工</a>}</header>
-        {open && (["feedback","example"] as const).map(category => {
+        {open && (["feedback"] as const).map(category => {
           const rows = items.filter(p => p.category === category);
           return !!rows.length && <ProposalColumn key={category} category={category} headingLevel={3} pendingOnly loaded
-            title={category === "feedback" ? "规则与流程" : "黄金对比例子"} items={rows} activeVersion={agent ? onlineVersion(agent) : ""}
+            title="旧提议" items={rows} activeVersion={agent ? onlineVersion(agent) : ""}
             truncated={!agent || data.truncated} reload={data.load} onUpdate={p => {changed(p);data.update(p);}} onTextChanged={noChange} />;
         })}</section>;
     })}

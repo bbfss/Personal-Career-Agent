@@ -37,7 +37,7 @@ PLAYBOOK_CLUSTER_SYSTEM_PROMPT = """为审阅人按大场景整理线索，每�
 每条 condition 只依据该条的 context 和 dialogue。独立新场景首条用 distinct，同场景的不同条件用 supplements 且复用同一 cluster_id 和 scene，相同条件用 same。
 输出 {"items":[{"obs_id":1,"scene":"大场景","condition":"具体前提","relation":"same|supplements|distinct","cluster_id":"已有 ID 或本批新簇标签"}]}。"""
 
-PLAYBOOK_SYNTHESIS_SYSTEM_PROMPT = """只根据本条脱敏线索提出一条待审核的 Playbook 分支。单条证据即可提议。
+PLAYBOOK_SYNTHESIS_SYSTEM_PROMPT = """只根据本条脱敏线索归纳一条直接生效的 Playbook 分支。单条证据即可学习。禁止覆盖 source=human_correction 的人工纠正。
 moves 中只有一条目标回复。context 是此前的对话，dialogue 是当时的{customer_label}消息和{staff_label}回复。只有目标回复可作为做法的证据。
 scene 和 condition 是分组提示，需根据原话核对。situation 为可复用的大场景。condition 写明选择此回答的具体前提，包括客户意图、已知状态、前一句问的是什么。区分主动告知、求助、否定短答和主动回访。相同场景下条件不同应单独提案。不得从员工的提问反推客户状态。
 strategy 只写本条件下如何接话和何时停。不要拼接其他分支。业务事实归 Wiki，不固化政策、库存或已完成动作。仅在有依据时引用可用工具或通过 {"type":"sop","sop_id":"已有编号"} 加载可用经验包。
@@ -190,7 +190,10 @@ def _extract(parsed, turns, fresh, annotations_by_message):
         customer = prior.pop()["text"] if prior and prior[-1]["role"] == "customer" else ""
         context = [{"role": msg["role"], "text": msg["text"]} for msg in prior]
         pair = {"customer": customer, "staff": turn["text"]}
-        record("move", {"context": context, "dialogue": [pair]}, [turn], [quote(turn)])
+        payload = {"context": context, "dialogue": [pair]}
+        if turn.get("tool_trace"):
+            payload["tool_trace"] = turn["tool_trace"]
+        record("move", payload, [turn], [quote(turn)])
 
     flow = parsed.get("flow")
     if isinstance(flow, list) and flow and all(isinstance(row, dict) for row in flow):
@@ -249,6 +252,11 @@ def _map(store, ws, run, anns, invoke, domain, *, max_workers=1):
         names.extend(str((ann.get("sample") or {}).get("staff_name") or "") for ann in group)
         redact = Redactor(names=names, allow=allow)
         turns = _dialog(store, cid, group, redact)
+        traces = {mid: ann["sample"]["tool_trace"] for ann in group
+                  if (ann.get("sample") or {}).get("tool_trace") for mid in ann.get("message_ids", [])}
+        for turn in turns:
+            if turn["role"] == "staff" and turn["message_ids"] and turn["message_ids"][-1] in traces:
+                turn["tool_trace"] = annotations._redact_value(redact, traces[turn["message_ids"][-1]])
         source_key = conversation.get("source_conv_key") or ""
         since = conversation.get("distilled_until_id") or 0
         by_message = {mid: ann["id"] for ann in group for mid in ann.get("message_ids") or []}
@@ -472,9 +480,16 @@ def _sop_candidate(ws, rows, related_moves, invoke, domain, tools, *, deep_rules
             decisions = [_decision(r, moves, tools, set(), domain, ws.preset == "general")[0] for r in rules]
         except ValueError:
             return None
+        package = {"strategy": strategy}
+        if deep_rules:
+            # The model names and summarizes the package. Only the original, validated
+            # trees may replace a live rule; never rely on a lossy LLM transcription.
+            decisions = [_live_decision(rule) for rule in deep_rules]
+            package["origins"] = [{key: rule[key] for key in ("id", "source", "proposal_id") if key in rule}
+                                  for rule in deep_rules]
         tool_names = sorted({name for decision in decisions for name in decision.tool_names()})
-        body = json.dumps({"strategy": strategy, "rules": [d.model_dump() for d in decisions]},
-                          ensure_ascii=False, indent=2)
+        package["rules"] = [d.model_dump() for d in decisions]
+        body = json.dumps(package, ensure_ascii=False, indent=2)
         result.pop("before_text", None)
     if (action not in ("create", "update") or not body or not _safe(body, name, description)
             or not isinstance(tool_names, list)
@@ -495,6 +510,29 @@ def _sop_candidate(ws, rows, related_moves, invoke, domain, tools, *, deep_rules
         base_sha = p._text_sha(raw)
         mode = "snippet" if before else "full"
         before = before or p.parse_doc(path).body
+        if deep_rules:
+            # Append only to a compatible structured package. Never overwrite its
+            # earlier branches, examples or attribution with generated content.
+            skill = ws.skill(sid)
+            if not skill or not skill["enabled"] or not set(tool_names) <= set(skill["tools"]):
+                return None
+            try:
+                old = json.loads(before)
+                previous = [Decision.model_validate(r) for r in old["rules"]]
+                p._reject_nested_sop(before)
+            except (ValueError, KeyError, TypeError):
+                return None
+            if not previous or not any(_structure(r) == _structure(decisions[0]) for r in previous):
+                return None
+            if {r.condition for r in previous} & {r.condition for r in decisions}:
+                return None
+            old["rules"].extend(package["rules"])
+            origins = old.setdefault("origins", [{} for _ in previous])
+            if not isinstance(origins, list) or len(origins) != len(previous):
+                return None
+            origins.extend(package["origins"])
+            body = json.dumps(old, ensure_ascii=False, indent=2)
+            tool_names = skill["tools"]
         if before == body:
             return None
     elif path.exists() or not name:
@@ -506,6 +544,87 @@ def _sop_candidate(ws, rows, related_moves, invoke, domain, tools, *, deep_rules
             "sensitive": p._check_sensitive(body, domain=domain, general=ws.preset == "general"),
             "payload": {"action": action, "skill_id": sid, "body": body, "name": name,
                         "description": description, "tools": tool_names, "mode": mode}}
+
+
+def _live_decision(rule):
+    return Decision.model_validate({
+        "condition": rule.get("condition") or rule.get("situation"),
+        "strategy": rule.get("strategy") or rule.get("action"),
+        "examples": rule.get("examples", []), "actions": rule.get("actions"),
+    })
+
+
+def _dialogue(decision):
+    for example in decision.examples:
+        yield {"customer": example.customer, "staff": example.reply}
+    for action in decision.actions:
+        for branch in getattr(action, "branches", ()):
+            yield from _dialogue(branch)
+
+
+def _structure(decision):
+    # Conditions and examples differ by case. Repeated sibling shapes are shared.
+    return decision.strategy, tuple(
+        (action.type, getattr(action, "name", ""), frozenset(_structure(b) for b in getattr(action, "branches", ())))
+        for action in decision.actions
+    )
+
+
+def propose_deep_sops(store, ws, run, synth, domain, available_tools, now):
+    pid, ver = run["persona_id"], run["base_version"]
+    personas = ws.staff_registry(store)
+    with p._apply_lock:
+        persona = personas.get(pid, version=ver, full=True)
+        rules, _ = p._sync_manual_playbook_deletions(
+            personas, pid, ver, persona["playbook"], personas.read_json(pid, ver, "playbook_rules.json", default=[]) or [], now,
+        )
+    groups = defaultdict(list)
+    tools = available_tools
+    for rule in rules:
+        if not rule.get("id") or not rule.get("actions"):
+            continue
+        if tools is None:
+            tools = load_tools()
+        try:
+            decision = _live_decision(rule)
+            evidence = {(pair["customer"], pair["staff"]) for pair in _dialogue(decision)}
+            depth = decision.check(tools, set(), evidence)
+        except ValueError:
+            continue  # Includes any SOP call, even in a sibling branch.
+        if depth >= 5:
+            key = (rule.get("scene") or rule["situation"], _structure(decision))
+            groups[key].append({**rule, "tool_depth": depth})
+    for group in groups.values():
+        digest = p._text_sha(json.dumps([pid, ver, group], sort_keys=True))
+        signature = normalize_rule_signature("deep:" + digest, target="skill_sop")
+        if store.find_proposal_by_signature(pid, signature, scope="company",
+                                            statuses=["open", "accepted", "rejected", "reverted"]):
+            continue
+        moves = [{"payload": {"dialogue": list(_dialogue(_live_decision(rule)))}} for rule in group]
+        package = _sop_candidate(ws, [], moves, synth, domain, tools, deep_rules=group)
+        if not package:
+            continue
+        ids = {r["id"] for r in group}
+        originals = [rule for rule in rules if rule.get("id") in ids]
+        sources = [store.get_proposal(rule["proposal_id"]) for rule in originals if rule.get("proposal_id")]
+        sources = [source for source in sources if source and source["persona_id"] == pid]
+        package["payload"].update(cluster_id="deep:" + digest, playbook_rules=originals)
+        package.update(target="skill_sop", signature=signature,
+                       customer_keys={key for source in sources for key in _customer_history(store, source)},
+                       evidence=[e for source in sources for e in source["evidence"]],
+                       source_annotation_ids=[aid for source in sources for aid in source["source_annotation_ids"]])
+        prop, created = _persist_candidate(store, run, package, [], now, domain, set())
+        if created:
+            store.link_proposal_evidence(prop["id"], [e["observation_id"] for source in sources
+                                                     for e in store.get_proposal_evidence(source["id"])])
+            # A later batch can expand the same group before anyone reviews it.
+            with p._apply_lock:
+                for old in store.list_proposals(scope="company", target="skill_sop", status="open", limit=1000):
+                    if old["id"] == prop["id"] or old["persona_id"] != pid or old["persona_version"] != ver:
+                        continue
+                    if ids.intersection(r["id"] for r in old["payload"].get("playbook_rules", [])):
+                        store.update_proposal(old["id"], status="stale", decided_at=now)
+            yield prop
 
 
 def _obs_identity(row):
@@ -621,15 +740,17 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
             if operation != "add":
                 rid = _string(response, "rule_id")
                 previous = next((r for r in rules if rid and r.get("id") == rid), None)
-                if not previous or operation != "update":
+                if not previous or operation != "update" or previous.get("source") == "human_correction":
                     return []
                 situation = previous["situation"]
                 scene = previous.get("scene") or situation
                 condition = previous.get("condition", "")
-                if operation == "retire":
-                    action = _string(response, "reason")
-                elif not structured and action == previous["action"]:
+                if not structured and action == previous["action"]:
                     return []
+            if re.search(r"[\r\n<>]", situation + action):
+                return []
+            if p._check_sensitive(situation, action, domain=domain, general=ws.preset == "general"):
+                return []
             if not scene or not action or not _safe(situation, action) or re.search(r"\d", action):
                 return []
             if operation == "add" and re.search(r"\d", situation):
@@ -637,11 +758,13 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
             payload = {"scene": scene, "condition": condition, "situation": situation,
                        "action": action, "operation": operation, "count": extra}
             summary, reply = _string(response, "context_summary"), _string(response, "reply")
-            if (operation != "retire" and summary and reply and reply in clue["dialogue"][0]["staff"]
+            if (not structured and summary and reply and reply == clue["dialogue"][0]["staff"]
                     and _safe(summary, reply) and not re.search(r"\d|https?://|[<>]", summary + reply)
                     and not p._check_sensitive(reply, domain=domain, general=ws.preset == "general")):
                 payload.update(context_summary=summary, reply=reply)
             if structured:
+                if re.search(r"[<>]|https?://|\d{7}", decision.model_dump_json().replace("<sep>", "")):
+                    return []
                 payload.update(actions=decision.model_dump()["actions"], examples=decision.model_dump()["examples"],
                                tool_depth=depth)
             candidate = {"title": situation, "target_ref": "playbook.md", "after_text": action, "payload": payload}
@@ -653,19 +776,6 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
 
     candidates = [item for batch in _run_parallel(_exec_task, tasks, max_workers) for item in batch]
 
-    # One synthesis per scene. Don't reference an unpublished skill.
-    deep = defaultdict(list)
-    for data, rows in candidates:
-        if data["target"] == "playbook_rule" and data["payload"].get("tool_depth", 0) >= 5:
-            deep[data["payload"]["scene"]].append((data["payload"], rows[0]))
-    for group in deep.values():
-        moves = [row for _, row in group]
-        package = _sop_candidate(ws, [], moves, synth, domain, tools,
-                                 deep_rules=[rule for rule, _ in group])
-        if package:
-            package["target"] = "skill_sop"
-            package["payload"]["cluster_id"] = "deep:" + package["target_ref"]
-            candidates.append((package, moves))
 
     p._semantic_merge(
         [({}, data) for data, _ in candidates if data["target"] != "playbook_rule"], speaking_bullets=[], rules=rules,
@@ -680,7 +790,13 @@ def _candidates(store, ws, run, clusters, open_props, past, touched, synth, merg
                 continue
             data["title"], data["after_text"] = payload["situation"], payload["action"]
             data["signature"] = normalize_rule_signature(payload["situation"], target=target)
-            previous = next((r for r in rules if r.get("situation") == payload["situation"]), None)
+            previous = next((r for r in rules if r.get("situation") == payload["situation"]
+                             or r.get("signature") == data["signature"]), None)
+            if any(r.get("source") == "human_correction" and r.get("scene") == payload["scene"]
+                   and r.get("condition") == payload["condition"] for r in rules):
+                continue
+            if previous and (previous.get("source") == "human_correction" or previous.get("sop_proposal_id")):
+                continue
             if previous:
                 payload["prev_rule"] = previous
                 data["before_text"] = previous.get("action", "")
@@ -703,7 +819,7 @@ def _same_decision(left, right):
     return all(left.get(k) == right.get(k) for k in ("action", "actions", "examples"))
 
 
-def _persist_candidate(store, run, data, rows, now, domain, tombstones):
+def _persist_candidate(store, run, data, rows, now, domain, tombstones, *, ws=None):
     pid = run["persona_id"]
     target = data.pop("target")
     signature = data["signature"]
@@ -729,10 +845,10 @@ def _persist_candidate(store, run, data, rows, now, domain, tombstones):
 
     with p._apply_lock:
         existing = store.find_proposal_by_signature(pid, signature, scope=scope, statuses=["open"])
+        if existing and target == "playbook_rule":
+            return None, False  # Legacy reviews remain explicit.
         if existing:
             current = existing["payload"]
-            if target == "playbook_rule" and not _same_decision(current, payload):
-                return None, False
             merged_keys = _customer_history(store, existing) | keys
             merged_flags = flags | set(existing["flags"])
             if len(merged_keys) > 1:
@@ -762,7 +878,7 @@ def _persist_candidate(store, run, data, rows, now, domain, tombstones):
                              if prop["payload"].get("cluster_id") == payload["cluster_id"]
                              and prop["status"] in ("accepted", "rejected", "reverted")), None)
             if same:
-                if same["status"] == "accepted" and "conflict" not in flags:
+                if same["status"] == "accepted" and target != "playbook_rule" and "conflict" not in flags:
                     return None, False
                 if same["status"] in ("rejected", "reverted"):
                     rejected.append(same)
@@ -782,6 +898,10 @@ def _persist_candidate(store, run, data, rows, now, domain, tombstones):
                 "evidence": _unique_evidence(evidence),
             })
         store.link_proposal_evidence(result["id"], [row["id"] for row in rows])
+        if target == "playbook_rule":
+            result = p._auto_apply(store, ws, result)
+            if not result:
+                return None, False
     if result["boss_notified"] and (not existing or result.get("boss_ack_at") is None):
         store.publish({"type": "boss_alert", "proposal_id": result["id"], "persona_id": result["persona_id"]})
     return result, existing is None
@@ -813,6 +933,20 @@ def distill(store, ws, run, anns, *, map_invoke, cluster_invoke, synth_invoke, m
                                           synth_invoke, merge_invoke, bullets, rules, domain,
                                           available_tools if available_tools is not None else load_tools(),
                                           max_workers=synth_workers))
+            # One write per condition, with all corroborating observations linked.
+            by_signature = {}
+            unique = []
+            for data, rows in candidates:
+                if data["target"] == "playbook_rule":
+                    if data["signature"] in by_signature:
+                        first, linked = by_signature[data["signature"]]
+                        if _same_decision(first["payload"], data["payload"]):
+                            linked.extend(rows)
+                            first["payload"]["count"] = len({_customer(row) for row in linked})
+                        continue
+                    by_signature[data["signature"]] = data, rows
+                unique.append((data, rows))
+            candidates = unique
             # Prefer the most independently corroborated rule when approaching the limits.
             candidates.sort(key=lambda item: -len({_customer(row) for row in item[1]}))
             props = {}
@@ -823,7 +957,7 @@ def distill(store, ws, run, anns, *, map_invoke, cluster_invoke, synth_invoke, m
                 new_rule = not data["payload"].get("prev_rule")
                 if target == "playbook_rule" and new_rule and total_rules >= MAX_PLAYBOOK_RULES:
                     continue
-                prop, created = _persist_candidate(store, run, data, rows, now, domain, tombstones)
+                prop, created = _persist_candidate(store, run, data, rows, now, domain, tombstones, ws=ws)
                 if prop:
                     props[prop["id"]] = prop
                     if created and target == "playbook_rule":

@@ -1104,6 +1104,8 @@ const MessageRow = memo(function MessageRow({
             </div>
           </div>
         )}
+        {!readOnly && m.kind === "text" && (isAiText || m.role === "customer") &&
+          <LearningControls key={m.id} m={m} />}
         {showAnnotMark && annotation && (
           <div className="mt-0.5 flex items-center px-1 text-[11px] leading-4 text-faint">
             {isHumanLearn ? (
@@ -1184,6 +1186,80 @@ function FileCard({ m, right }: { m: Message; right: boolean }) {
       <Download className="h-4 w-4 shrink-0 text-faint group-hover:text-fg" aria-label="下载" />
     </a>
   );
+}
+
+function LearningControls({m}: {m: Message}) {
+  const [open, setOpen] = useState(false);
+  const title = m.role === "agent" ? "纠正回复" : "回放";
+  return <>
+    <button type="button" className="px-1 py-1 text-2xs text-muted hover:text-primary md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+      onClick={() => setOpen(true)}>{title}</button>
+    {open && <LearningDialog m={m} title={title} close={() => setOpen(false)} />}
+  </>;
+}
+
+function LearningDialog({m, title, close}: {m: Message; title: string; close: () => void}) {
+  const client = useClient();
+  const ai = m.role === "agent";
+  const [strategy, setStrategy] = useState("");
+  const [reply, setReply] = useState("");
+  const [history, setHistory] = useState<Awaited<ReturnType<typeof client.corrections>>>([]);
+  const [result, setResult] = useState<Awaited<ReturnType<typeof client.replayReply>>>();
+  const [busy, setBusy] = useState(ai);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!ai) return;
+    let live = true;
+    client.corrections(m.contact_id, m.id).then(rows => {
+      if (live) setHistory(rows);
+    }, e => { if (live) setError(errText(e)); }).finally(() => { if (live) setBusy(false); });
+    return () => { live = false; };
+  }, [client, ai, m.contact_id, m.id]);
+
+  async function run(mode: "learn" | "undo" | "replay", id = "") {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setResult(undefined);
+    try {
+      if (mode === "replay") setResult(await client.replayReply(m.contact_id, m.id));
+      else {
+        const row = await client.correct(m.contact_id, m.id, mode === "undo" ? {undo: id} : {strategy, reply});
+        setHistory(rows => rows.some(item => item.id === row.id) ? rows : [...rows, row]);
+        setReply("");
+        setStrategy("");
+        toast(row.undo ? "已撤销纠正" : "已学习，下轮生效", "ok");
+      }
+    } catch (e) { setError(errText(e)); }
+    finally { setBusy(false); }
+  }
+  return <Modal open title={title} onClose={close}>
+    <div className="flex max-h-[70vh] flex-col gap-3 overflow-auto text-sm">
+      <p className="whitespace-pre-wrap break-words text-muted">{m.text}</p>
+      {ai && <>
+        <label>回复思路<textarea className="input mt-1 min-h-16 w-full" disabled={busy} value={strategy}
+          onChange={e => setStrategy(e.target.value)} maxLength={1500} /></label>
+        <label>正确回复<textarea className="input mt-1 min-h-16 w-full" disabled={busy} value={reply}
+          onChange={e => setReply(e.target.value)} maxLength={1500} /></label>
+      </>}
+      <div className="flex items-center justify-end gap-2">
+        {busy && <span role="status">处理中…</span>}
+        <button className="btn-outline" disabled={busy} onClick={() => void run("replay")}>试回复并评判</button>
+        {ai && <button className="btn-primary" disabled={busy || !strategy.trim() || !reply.trim()}
+          onClick={() => void run("learn")}>保存并学习</button>}
+      </div>
+      {error && <p role="alert" className="text-danger">{error}</p>}
+      {result && <div role="status" className="whitespace-pre-wrap break-words"><p>{result.reply}</p>
+        <p className="text-muted">{result.status} · {result.reason}</p></div>}
+      {!!history.length && <details><summary className="cursor-pointer">纠正历史</summary>
+        {[...history].reverse().map(row => <div key={row.id} className="border-t border-line py-2">
+          <p className="text-2xs text-muted">{new Date(row.time * 1000).toLocaleString()} · {row.rule_ids.join("、")}</p>
+          <p>{row.note}</p><p className="whitespace-pre-wrap break-words">{row.reply}</p>
+          {!row.undo && !history.some(x => x.undo === row.id) &&
+            <button className="btn-ghost" disabled={busy} onClick={() => void run("undo", row.id)}>撤销纠正</button>}
+        </div>)}</details>}
+    </div>
+  </Modal>;
 }
 
 function SystemRow({ m }: { m: Message }) {

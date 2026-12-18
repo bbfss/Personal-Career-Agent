@@ -56,6 +56,10 @@ export function saveApiBase(u: string) {
     /* 存储不可用 */
   }
 }
+export type Correction = {
+  id: string; undo: string | null; rule_ids: string[]; note: string; reply: string; time: number;
+};
+
 export class ApiError extends Error {
   /** code / data 来自新版错误信封 { detail, code, data }；旧服务端只返回 detail */
   constructor(public status: number, public detail: string, public code?: string, public data?: Record<string, unknown>) {
@@ -375,6 +379,12 @@ export function createApiClient(options: ClientOptions) {
       ),
     deleteContact: (id: string) => req<void>("DELETE", `/api/contacts/${enc(id)}`),
     annotations: (id: string) => req<Annotation[]>("GET", `/api/contacts/${enc(id)}/annotations`),
+    corrections: (cid: string, mid: number) =>
+      req<Correction[]>("GET", `/api/contacts/${enc(cid)}/messages/${mid}/corrections`),
+    correct: (cid: string, mid: number, body: {strategy: string; reply: string} | {undo: string}) =>
+      req<Correction>("POST", `/api/contacts/${enc(cid)}/messages/${mid}/corrections`, body),
+    replayReply: (cid: string, mid: number) =>
+      req<{status: string; reason: string; reply: string}>("POST", `/api/contacts/${enc(cid)}/messages/${mid}/replay`, {}),
     saveAnnotation: (
       cid: string,
       mid: number,
