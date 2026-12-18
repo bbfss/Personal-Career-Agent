@@ -76,6 +76,17 @@ export function proposalFeed(items: Proposal[], alerts: BossFeed["alerts"], now:
   };
 }
 
+/** 旧版设备的工作台仍会带回已停用的学习待审，只保留知识库和技能。 */
+export function onlyReview(feed: BossFeed): BossFeed {
+  const keep = (kind: ProposalKind) => proposalKinds.includes(kind);
+  return {
+    ...feed,
+    counts: feed.counts.filter((c) => keep(c.kind)),
+    digests: feed.digests.filter((d) => keep(d.kind)),
+    alerts: feed.alerts.filter((a) => keep(proposalKind(a.target))),
+  };
+}
+
 export function legacyFeed(alerts: BossAlert[], items: Proposal[], now: number) {
   const combined: BossFeed["alerts"] = alerts.map((a) => ({ ...a, handled_at: a.boss_ack_at }));
   const seen = new Set(combined.map((a) => a.proposal_id));

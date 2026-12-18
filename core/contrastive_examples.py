@@ -1,7 +1,6 @@
-"""黄金对比例子（Contrastive Golden Examples）核心构造、脱敏与投影模块。
+"""历史口吻素材的对照工具：离线实验脚本生成同条件普通 AI 回复，静态 Voice Profile 复用双侧槽位脱敏。
 
-将离线清洗（提炼简洁动作 + 客观参考事实 → 白名单隔离生成同条件普通 AI 回复 → 质检配对）
-与在线消费（检测对比库、双侧一致槽位脱敏投影）统一收口在单文件内，供 proposing 与 prompt 共用。
+在线回复不再检索或注入这些例子。
 """
 
 from __future__ import annotations
@@ -9,20 +8,12 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from data.ingest import split_bubbles
 
-SCHEMA_VERSION = 2
-
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?(?:\s*[-–~至到]\s*\d+(?:\.\d+)?)?")
 _VOICE_DURATION_RE = re.compile(r"""\d{1,3}\s*(?:"|''|″|”)""")
-_ACK_ONLY_RE = re.compile(
-    r"^(?:好|好的|好呀|好啊|好嘞|好滴|嗯|嗯嗯|行|行吧|可以|收到|ok|okay|okk|哈|哈哈|谢谢|嗯呐|噢|哦)+[。！!~～哈呗呀啊啦吧吗？?]*$",
-    re.I,
-)
-_MEDIA_ONLY_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+$")
 _PUNCT_WS_RE = re.compile(r"[\s,，.。!！?？~～…、·;；:：'\"“”‘’()（）\[\]【】<>《》\-—_]+")
 
 _AMT_NUM = r"\d+(?:,\d{3})*(?:\.\d+)?"
@@ -142,16 +133,6 @@ def _parse_bubbles(raw: Any) -> list[str]:
     return []
 
 
-def is_trivial_staff_reply(reply: str | Sequence[str]) -> bool:
-    """判断员工回复是否为无对比价值的纯单字确认或纯媒体占位。"""
-    text = " ".join(reply).strip() if not isinstance(reply, str) else reply.replace("<sep>", " ").strip()
-    if not text:
-        return True
-    if _MEDIA_ONLY_RE.match(text):
-        return True
-    return bool(_ACK_ONLY_RE.match(text))
-
-
 def mask_pair_slots(comparison: Sequence[str], staff: Sequence[str]) -> tuple[list[str], list[str], dict[str, str]]:
     """对同一对的 comparison 与 staff 做双侧一致的有类型槽位替换（防历史金额/日期/时间串用）。"""
     mapping: dict[str, str] = {}
@@ -180,94 +161,12 @@ def is_contrastive_row(row: dict[str, Any]) -> bool:
     return isinstance(comp, list) and any(str(b).strip() for b in comp)
 
 
-def file_has_contrastive_examples(path: str | Path | None) -> bool:
-    """轻量检查员工激活版本的 examples.jsonl 是否包含黄金对比例子。"""
-    if not path:
-        return False
-    p = Path(path)
-    if not p.is_file():
-        return False
-    try:
-        raw = p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    if '"comparison"' not in raw and '"ai_reply"' not in raw:
-        return False
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if is_contrastive_row(row):
-            return True
-    return False
-
-
 def _row_bubbles(value: Any) -> list[str]:
     if isinstance(value, list):
         return [str(b).strip() for b in value if str(b).strip()]
     if isinstance(value, str) and value.strip():
         return split_bubbles(value)
     return []
-
-
-def render_contrastive_projection(
-    row: dict[str, Any],
-    *,
-    rider_bubbles: Sequence[str] | None = None,
-    slot_mask: bool = True,
-) -> dict[str, Any]:
-    """将单条黄金对比例子投影为在线 Prompt 紧凑 JSON（comparison 在前，staff 永远置底）。"""
-    comp_raw = _row_bubbles(row.get("comparison") or row.get("ai_reply"))
-    staff_raw = _row_bubbles(row.get("staff") or row.get("human_reply"))
-    if not staff_raw:
-        msgs = [m for m in (row.get("messages") or []) if m.get("role") == "assistant"]
-        if msgs:
-            staff_raw = _row_bubbles(msgs[-1].get("content"))
-
-    cleaned_staff = []
-    for bubble in staff_raw:
-        text = "\n".join(line for line in bubble.splitlines() if not _VOICE_DURATION_RE.fullmatch(line.strip())).strip()
-        if text:
-            cleaned_staff.append(text)
-    staff_raw = cleaned_staff
-
-    if slot_mask and comp_raw and staff_raw:
-        comp_proj, staff_proj, _ = mask_pair_slots(comp_raw, staff_raw)
-    else:
-        comp_proj, staff_proj = comp_raw, staff_raw
-
-    rider = [str(b).strip() for b in (rider_bubbles or []) if str(b).strip()]
-    if not rider:
-        msgs = [m for m in (row.get("messages") or []) if m.get("role") in ("user", "assistant")]
-        idx = len(msgs) - 1
-        while idx >= 0 and msgs[idx].get("role") == "assistant":
-            idx -= 1
-        chunks: list[str] = []
-        while idx >= 0 and msgs[idx].get("role") == "user":
-            chunks = _row_bubbles(msgs[idx].get("content")) + chunks
-            idx -= 1
-        rider = chunks or ([str(row.get("query") or "").strip()] if row.get("query") else [])
-
-    action = str(row.get("action") or "").strip()
-    if not action and isinstance(row.get("actions"), list):
-        action = "；".join(
-            f"{a.get('verb', '')}{a.get('object', '')}"
-            for a in row["actions"]
-            if isinstance(a, dict) and a.get("verb") and a.get("object")
-        )
-    if not action:
-        action = str(row.get("situation") or "").strip()
-
-    item: dict[str, Any] = {"rider": rider}
-    if action:
-        item["action"] = action
-    if comp_proj:
-        item["comparison"] = comp_proj
-    item["staff"] = staff_proj
-    return item
 
 
 def _context_for_llm(ctx_msgs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -421,63 +320,3 @@ def generate_ai_comparison(
     if sim >= 0.88 and len(ai_bubbles) == len(human_bubbles):
         return [], {"status": "minimal_style_gap", "similarity": round(sim, 4)}
     return ai_bubbles, {"status": "pair", "similarity": round(sim, 4)}
-
-
-def enrich_human_example(
-    ctx_msgs: Sequence[dict[str, Any]],
-    human_reply: str | Sequence[str],
-    invoke: Callable[[list[dict[str, Any]]], Any],
-    *,
-    domain: dict[str, Any] | None = None,
-    action_hint: str = "",
-    tool_results: Sequence[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """从单轮真实人工回复构造黄金对比例子字段（失败或桩返回空时优雅降级为正例）。"""
-    staff_bubbles = _row_bubbles(human_reply)
-    if is_trivial_staff_reply(staff_bubbles):
-        return {"skip": True, "skip_reason": "trivial_reply", "staff": staff_bubbles}
-
-    ext = extract_action_facts(ctx_msgs, staff_bubbles, invoke, domain=domain, tool_results=tool_results)
-    if ext["parsed"] and not ext["is_substantive"]:
-        return {"skip": True, "skip_reason": "extractor_non_substantive", "staff": staff_bubbles}
-
-    actions = ext["actions"]
-    facts = ext["reference_facts"]
-    action_str = "；".join(f"{a['verb']}{a['object']}" for a in actions) or str(action_hint or "").strip()
-
-    ai_bubbles: list[str] = []
-    meta: dict[str, Any] = {"status": "skipped"}
-    if actions or facts:
-        ai_bubbles, meta = generate_ai_comparison(
-            ctx_msgs, actions, facts, staff_bubbles, invoke, domain=domain,
-        )
-
-    return {
-        "skip": False,
-        "schema_version": SCHEMA_VERSION,
-        "action": action_str,
-        "actions": actions,
-        "reference_facts": facts,
-        "comparison": ai_bubbles,
-        "staff": staff_bubbles,
-        "comparison_source": "synthetic_on_policy" if ai_bubbles else "",
-        "contrastive_meta": meta,
-    }
-
-
-def build_real_draft_contrastive_fields(
-    rejected: str,
-    chosen: str,
-    *,
-    action: str = "",
-) -> dict[str, Any]:
-    """从人工改写的真实 AI 草稿直接构造黄金对比例子字段（零额外 LLM 调用）。"""
-    comp = _row_bubbles(rejected)
-    staff = _row_bubbles(chosen)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "action": str(action or "").strip(),
-        "comparison": comp,
-        "staff": staff,
-        "comparison_source": "real_draft" if comp else "",
-    }

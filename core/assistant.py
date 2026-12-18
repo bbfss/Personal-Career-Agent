@@ -40,7 +40,7 @@ TOOLS = [
     schema("list_attention", "列出需老板处理的客户及原因"),
     schema("search_wiki", "按关键词搜索知识库", "query", ["query"]),
     schema("read_wiki", "按搜索返回的 path 读取知识库", "path", ["path"]),
-    schema("list_proposals", "待审提议，可按 knowledge、skill、style 筛选", "kind"),
+    schema("list_proposals", "待审的知识库和 SOP 变更，可按 knowledge、skill 筛选", "kind"),
     schema("stats", "按状态、阶段、员工、渠道统计客户，含今日及本周新增"),
 ]
 

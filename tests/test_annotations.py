@@ -14,13 +14,14 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from core import agent_loop, annotations, distill, llm, proposing
+from core import agent_loop, annotations, distill, learning, llm, proposing
 from core.channels_adapter import build_channels
 from core.server import create_app
 from core.store import Store
 from core.tools import ToolContext, tool
 from data import cli as data_cli
 from data.ingest import SFT_SYSTEM
+from tests.legacy_annotations import export, record_turn
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -65,6 +66,14 @@ def _send_msg(*bubbles: str, pause: str = "brief", continuing: bool = False, cal
 def _ctx(client, cid: str) -> ToolContext:
     S = client.state
     return ToolContext(S.ws, S.store, build_channels(S.store, S.ws, S.config), cid, "agent", S.config, S.plugins)
+
+
+def _export_rows(client, **params):
+    """Offline DPO export (same records as `python -m data.cli export-dpo`)."""
+    names = {"format": "fmt", "meta": "include_meta"}
+    flags = {"include_meta", "include_tools"}
+    args = {names.get(k, k): v for k, v in params.items()}
+    return export(client.state.store, **{k: bool(v) if k in flags else v for k, v in args.items()})
 
 
 def _find_contact_id(*, want_eval: bool, prefix: str = "r-split-") -> str:
@@ -250,23 +259,9 @@ def test_turn_metadata_tool_trace_and_legacy_turn_inference(client, monkeypatch)
     dialog = distill._dialog(S.store, cid, [], str)
     assert [t["text"] for t in dialog if t["role"] == "staff"] == ["我来帮您确认名额"]
 
-    # 现代轮次标注应关联 tool_trace
-    ann = client.put(
-        f"/api/contacts/{cid}/messages/{bubbles[1]['id']}/annotation",
-        json={
-            "edits": [
-                {
-                    "message_id": bubbles[0]["id"],
-                    "start": 3,
-                    "end": 9,
-                    "quote": "还剩5个名额",
-                    "replacement": "还剩3个名额",
-                    "comment": "与工具返回一致",
-                }
-            ],
-            "comment": "",
-        },
-    ).json()
+    # 纠正与回放冻结的轮次快照应关联 tool_trace
+    ann = record_turn(S.store, S.ws, cid, bubbles[1]["id"],
+                      bubbles=["上城站还剩3个名额", "明天可直接来面试"], comment="与工具返回一致")
     assert ann["turn_key"] == turn_id
     assert ann["message_ids"] == [bubbles[0]["id"], bubbles[1]["id"]]
     assert ann["sample"]["chosen"] == "上城站还剩3个名额<sep>明天可直接来面试"
@@ -282,29 +277,21 @@ def test_turn_metadata_tool_trace_and_legacy_turn_inference(client, monkeypatch)
     S.store.add_message(cid, "customer", "好的")
     l3 = S.store.add_message(cid, "agent", "随时联系我")
 
-    legacy_ann = client.put(
-        f"/api/contacts/{cid}/messages/{l2['id']}/annotation",
-        json={
-            "edits": [
-                {"message_id": l1["id"], "start": 0, "end": 7, "quote": "需要自带电动车", "replacement": "自带或租车都可以"}
-            ],
-            "comment": "",
-        },
-    ).json()
+    legacy_ann = record_turn(S.store, S.ws, cid, l2["id"], bubbles=["自带或租车都可以", "没有也可以租"])
     assert legacy_ann["turn_key"] == f"legacy:{l1['id']}"
     assert legacy_ann["message_ids"] == [l1["id"], l2["id"]]
     assert legacy_ann["sample"]["chosen"] == "自带或租车都可以<sep>没有也可以租"
     assert l3["id"] not in legacy_ann["message_ids"]
 
-    # 不可标注骑手消息 / 人工消息 / 文件消息
+    # 只能纠正 AI 文字回复：骑手消息 / 人工消息 / 文件消息都不是纠正对象
     cust_msg = next(m for m in msgs if m["role"] == "customer")
     human_msg = S.store.add_message(cid, "human", "人工回复")
     file_msg = S.store.add_message(cid, "agent", "资料.txt", kind="file", meta={"name": "资料.txt"})
     for bad_msg in (cust_msg, human_msg, file_msg):
-        assert client.put(
-            f"/api/contacts/{cid}/messages/{bad_msg['id']}/annotation",
-            json={"edits": [], "comment": "测一下"},
-        ).status_code == 422
+        with pytest.raises(annotations.AnnotationValidationError):
+            annotations.resolve_turn(S.store, cid, bad_msg["id"])
+        assert client.post(f"/api/contacts/{cid}/messages/{bad_msg['id']}/corrections",
+                           json={"strategy": "测一下", "reply": "测一下"}).status_code == 404
 
     # 通过 send_message 工具发出的消息同样携带 turn_id / persona / prompt_sha
     S.store.add_message(cid, "customer", "帮我发个提醒")
@@ -351,22 +338,9 @@ def test_context_boundary_redaction_and_whitelist(client):
     S.store.add_message(cid, "customer", "这是之后的新问题")
     S.store.add_message(cid, "agent", "这是之后的新回复", meta={"turn_id": "turn-after"})
 
-    ann = client.put(
-        f"/api/contacts/{cid}/messages/{ai_msg['id']}/annotation",
-        json={
-            "edits": [
-                {
-                    "message_id": ai_msg["id"],
-                    "start": 0,
-                    "end": len(ai_msg["text"]),
-                    "quote": ai_msg["text"],
-                    "replacement": "张小明您好，电话13911112222已登记，联系站点请拨0571-88886666",
-                    "comment": "记住张小明电话13911112222",
-                }
-            ],
-            "comment": "",
-        },
-    ).json()
+    ann = record_turn(S.store, S.ws, cid, ai_msg["id"],
+                      bubbles=["张小明您好，电话13911112222已登记，联系站点请拨0571-88886666"],
+                      comment="记住张小明电话13911112222", config=S.config)
 
     sample = ann["sample"]
     assert "这是之后的新问题" not in json.dumps(sample["context"], ensure_ascii=False)
@@ -383,86 +357,50 @@ def test_context_boundary_redaction_and_whitelist(client):
     assert "0571-88886666" in sample["chosen"]
     assert sample["redaction"].get("<手机号>", 0) >= 3
     assert sample["redaction"].get("<姓名>", 0) >= 3
-    # edits 保留原文供界面二次编辑
-    assert "张小明" in ann["edits"][0]["replacement"]
+    assert "<手机号>" in sample["comment"] and "13911112222" not in sample["comment"]
 
 
-def test_multi_span_merge_overlap_validation_and_comment_only_gate(client):
+def test_dpo_gates_comment_only_unsafe_text_and_context(client):
+    """历史复盘记录仍按门禁进入离线 DPO：仅批注、不安全文本和非客户结尾上下文一律排除。"""
     S = client.state
     cid = "demo-r001"
     S.store.add_message(cid, "customer", "请问押金和宿舍怎么算")
     b1 = S.store.add_message(cid, "agent", "押金500元，宿舍免费住", meta={"turn_id": "t-multi"})
-    b2 = S.store.add_message(cid, "agent", "明天直接来就行", meta={"turn_id": "t-multi"})
+    S.store.add_message(cid, "agent", "明天直接来就行", meta={"turn_id": "t-multi"})
 
-    # 1) 同气泡重叠区间 → 422
-    overlap_resp = client.put(
-        f"/api/contacts/{cid}/messages/{b1['id']}/annotation",
-        json={
-            "edits": [
-                {"message_id": b1["id"], "start": 0, "end": 5, "quote": "押金500", "replacement": "免押金"},
-                {"message_id": b1["id"], "start": 4, "end": 7, "quote": "0元，", "replacement": "，"},
-            ],
-            "comment": "",
-        },
-    )
-    assert overlap_resp.status_code == 422
-
-    # 2) 仅批注（无改写）→ 落库成功但绝不进 DPO
-    note_only = client.put(
-        f"/api/contacts/{cid}/messages/{b1['id']}/annotation",
-        json={"edits": [], "comment": "押金政策说错了，应该免押金"},
-    ).json()
+    # 1) 仅批注（无改写）→ 保留记录但绝不进 DPO
+    note_only = record_turn(S.store, S.ws, cid, b1["id"], comment="押金政策说错了，应该免押金")
     assert note_only["has_rewrite"] is False
     assert note_only["sample"]["entry_mode"] == "critique_only"
     assert note_only["sample"]["chosen_human_written"] is False
     assert note_only["dpo_eligible"] is False
     assert note_only["ineligible_reason"] == "no_rewrite"
     assert note_only["sample"]["chosen"] is None
-    assert client.get("/api/annotations/export.jsonl").text == ""
+    assert _export_rows(client) == []
 
-    # 3) 多处划词合并（同气泡两处 + 另一气泡一处）→ 唯一 chosen，进入 DPO
-    merged = client.put(
-        f"/api/contacts/{cid}/messages/{b1['id']}/annotation",
-        json={
-            "edits": [
-                {"message_id": b1["id"], "start": 0, "end": 6, "quote": "押金500元", "replacement": "不收押金"},
-                {"message_id": b1["id"], "start": 7, "end": 12, "quote": "宿舍免费住", "replacement": "宿舍4人间补贴住"},
-                {"message_id": b2["id"], "start": 0, "end": 2, "quote": "明天", "replacement": "约好时间后"},
-            ],
-            "comment": "口径纠偏",
-            "revision": note_only["revision"],
-        },
-    ).json()
+    # 2) 整轮改写 → 唯一 chosen，进入 DPO
+    merged = record_turn(S.store, S.ws, cid, b1["id"],
+                         bubbles=["不收押金，宿舍4人间补贴住", "约好时间后直接来就行"], comment="口径纠偏")
     assert merged["id"] == note_only["id"]
     assert merged["revision"] == 2
     assert merged["has_rewrite"] is True
     assert merged["sample"]["entry_mode"] == "human_rewrite"
-    assert merged["sample"]["chosen_human_written"] is True
     assert merged["dpo_eligible"] is True
     assert merged["ineligible_reason"] is None
     assert merged["sample"]["chosen"] == "不收押金，宿舍4人间补贴住<sep>约好时间后直接来就行"
     assert 0 < merged["sample"]["edit_ratio"] < 1
+    assert [r["meta"]["annotation_id"] for r in _export_rows(client, meta=1)] == [merged["id"]]
 
-    # 4) 触发 _unsafe_text（含 Markdown 粗体）→ 拒绝进 DPO
-    unsafe = client.put(
-        f"/api/contacts/{cid}/messages/{b1['id']}/annotation",
-        json={
-            "edits": [{"message_id": None, "bubbles": ["**不收押金**"], "comment": None}],
-            "comment": "",
-            "revision": merged["revision"],
-        },
-    ).json()
+    # 3) 触发 _unsafe_text（含 Markdown 粗体）→ 拒绝进 DPO
+    unsafe = record_turn(S.store, S.ws, cid, b1["id"], bubbles=["**不收押金**"])
     assert unsafe["has_rewrite"] is True
     assert unsafe["dpo_eligible"] is False
     assert unsafe["ineligible_reason"] == "unsafe_text"
 
-    # 5) 上下文最后不是 user → context_not_user_last
+    # 4) 上下文最后不是 user → context_not_user_last
     cid2 = "demo-r002"
     proactive = S.store.add_message(cid2, "agent", "主动打个招呼", meta={"turn_id": "t-proactive"})
-    no_user = client.put(
-        f"/api/contacts/{cid2}/messages/{proactive['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["您好，需要了解附近岗位吗"], "comment": None}], "comment": ""},
-    ).json()
+    no_user = record_turn(S.store, S.ws, cid2, proactive["id"], bubbles=["您好，需要了解附近岗位吗"])
     assert no_user["has_rewrite"] is True
     assert no_user["dpo_eligible"] is False
     assert no_user["ineligible_reason"] == "context_not_user_last"
@@ -474,10 +412,7 @@ def test_delete_contact_preserves_annotations_and_cleans_unused_drafts(client, m
     S.store.add_message(cid, "customer", "请问几点面试？")
     m = S.store.add_message(cid, "agent", "明天下午两点来", meta={"turn_id": "t-keep", "agent_id": "xiaoqi"})
 
-    ann = client.put(
-        f"/api/contacts/{cid}/messages/{m['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["明天下午两点，带身份证原件来站里就行"], "comment": None}], "comment": ""},
-    ).json()
+    ann = record_turn(S.store, S.ws, cid, m["id"], bubbles=["明天下午两点，带身份证原件来站里就行"])
     assert ann["dpo_eligible"] is True
 
     # 造一条未使用草稿
@@ -493,7 +428,7 @@ def test_delete_contact_preserves_annotations_and_cleans_unused_drafts(client, m
     # 已脱敏冻结的 annotation 仍保留且可正常导出 DPO
     kept = S.store.annotation(ann["id"])
     assert kept is not None and kept["dpo_eligible"] is True
-    exported = [json.loads(line) for line in client.get("/api/annotations/export.jsonl").text.splitlines() if line]
+    exported = _export_rows(client)
     assert len(exported) == 1
     assert exported[0]["chosen"][0]["content"] == "明天下午两点，带身份证原件来站里就行"
 
@@ -581,10 +516,7 @@ def test_dpo_export_formats_split_dedupe_filters_and_cli(client, tmp_path):
         eval_cid, "agent", "月结",
         meta={"turn_id": "t-e1", "agent_id": "xiaoqi", "persona_id": "p1", "persona_version": "v1", "model": "m1", "lora": "l1"},
     )
-    ann_eval = client.put(
-        f"/api/contacts/{eval_cid}/messages/{me['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["每月15号发上月工资"], "comment": None}], "comment": ""},
-    ).json()
+    ann_eval = record_turn(S.store, S.ws, eval_cid, me["id"], bubbles=["每月15号发上月工资"])
 
     assert ann_eval["persona_id"] == ann_eval["agent_id"] == "xiaoqi"
 
@@ -595,13 +527,10 @@ def test_dpo_export_formats_split_dedupe_filters_and_cli(client, tmp_path):
             cid, "agent", "随便",
             meta={"turn_id": tid, "agent_id": "laozhan", "persona_id": "p2", "persona_version": "v0", "model": "m2", "lora": None},
         )
-        client.put(
-            f"/api/contacts/{cid}/messages/{mt['id']}/annotation",
-            json={"edits": [{"message_id": None, "bubbles": ["入职前办好健康证就行"], "comment": None}], "comment": ""},
-        ).raise_for_status()
+        record_turn(S.store, S.ws, cid, mt["id"], bubbles=["入职前办好健康证就行"])
 
     # 1) 默认格式 = TRL，去重后共 2 条
-    trl_rows = [json.loads(l) for l in client.get("/api/annotations/export.jsonl").text.splitlines() if l]
+    trl_rows = _export_rows(client)
     assert len(trl_rows) == 2
     assert trl_rows[0]["prompt"][0] == {"role": "system", "content": SFT_SYSTEM}
     assert trl_rows[0]["chosen"] == [{"role": "assistant", "content": "每月15号发上月工资"}]
@@ -609,11 +538,7 @@ def test_dpo_export_formats_split_dedupe_filters_and_cli(client, tmp_path):
     assert "meta" not in trl_rows[0]
 
     # 2) LLaMA-Factory 格式 + system=none + meta=1
-    lf_rows = [
-        json.loads(l)
-        for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "system": "none", "meta": 1}).text.splitlines()
-        if l
-    ]
+    lf_rows = _export_rows(client, **{"format": "llamafactory", "system": "none", "meta": 1})
     assert len(lf_rows) == 2
     assert "system" not in lf_rows[0]
     assert lf_rows[0]["conversations"] == [{"from": "human", "value": "工资怎么发"}]
@@ -624,11 +549,11 @@ def test_dpo_export_formats_split_dedupe_filters_and_cli(client, tmp_path):
     assert "contact_id" not in lf_rows[0]["meta"]
 
     # LLaMA-Factory system=sft 应带 system 字段
-    lf_sft = [json.loads(l) for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "system": "sft"}).text.splitlines() if l]
+    lf_sft = _export_rows(client, **{"format": "llamafactory", "system": "sft"})
     assert lf_sft[0]["system"] == SFT_SYSTEM
 
     # 3) MLX 格式
-    mlx_rows = [json.loads(l) for l in client.get("/api/annotations/export.jsonl", params={"format": "mlx"}).text.splitlines() if l]
+    mlx_rows = _export_rows(client, **{"format": "mlx"})
     assert len(mlx_rows) == 2
     assert mlx_rows[0]["prompt"] == "工资怎么发"
     assert mlx_rows[0]["chosen"]["messages"][0] == {"role": "system", "content": SFT_SYSTEM}
@@ -636,66 +561,41 @@ def test_dpo_export_formats_split_dedupe_filters_and_cli(client, tmp_path):
     assert mlx_rows[0]["rejected"]["messages"][-1] == {"role": "assistant", "content": "月结"}
 
     # 4) split=eval / split=train 严格隔离
-    eval_only = [json.loads(l) for l in client.get("/api/annotations/export.jsonl", params={"split": "eval"}).text.splitlines() if l]
-    train_only = [json.loads(l) for l in client.get("/api/annotations/export.jsonl", params={"split": "train"}).text.splitlines() if l]
+    eval_only = _export_rows(client, **{"split": "eval"})
+    train_only = _export_rows(client, **{"split": "train"})
     assert len(eval_only) == 1 and eval_only[0]["chosen"][0]["content"] == "每月15号发上月工资"
     assert len(train_only) == 1 and train_only[0]["chosen"][0]["content"] == "入职前办好健康证就行"
 
     # 5) 维度筛选与非法参数 422
-    by_lora = [json.loads(l) for l in client.get("/api/annotations/export.jsonl", params={"lora": "l1", "persona_version": "v1"}).text.splitlines() if l]
+    by_lora = _export_rows(client, **{"lora": "l1", "persona_version": "v1"})
     assert len(by_lora) == 1
-    by_agent = [json.loads(l) for l in client.get("/api/annotations/export.jsonl", params={"agent_id": "laozhan"}).text.splitlines() if l]
+    by_agent = _export_rows(client, **{"agent_id": "laozhan"})
     assert len(by_agent) == 1
-    assert client.get("/api/annotations/export.jsonl", params={"format": "bad"}).status_code == 422
-    assert client.get("/api/annotations/export.jsonl", params={"split": "test"}).status_code == 422
+    for bad in ({"format": "bad"}, {"split": "test"}):
+        with pytest.raises(annotations.AnnotationValidationError):
+            _export_rows(client, **bad)
 
-    # 6) CLI export-dpo 与 API 产出一致
+    # 6) CLI export-dpo 是唯一的导出入口，产出与离线导出一致；旧 HTTP 下载入口已移除
     cli_out = tmp_path / "out.jsonl"
     rc = data_cli.main(["export-dpo", "--db", str(S.store.path), "--format", "mlx", "--out", str(cli_out)])
     assert rc == 0
     cli_rows = [json.loads(l) for l in cli_out.read_text(encoding="utf-8").splitlines() if l]
     assert cli_rows == mlx_rows
-
-    # 7) 软删除（204）后从列表和导出消失，但数据库记录保留 deleted_at
-    assert client.delete(f"/api/annotations/{ann_eval['id']}").status_code == 204
-    assert client.delete(f"/api/annotations/{ann_eval['id']}").status_code == 404
-    assert client.get(f"/api/contacts/{eval_cid}/annotations").json() == []
-    deleted_row = S.store.annotation(ann_eval["id"], include_deleted=True)
-    assert deleted_row is not None and deleted_row["deleted_at"] is not None
-    after_del = [json.loads(l) for l in client.get("/api/annotations/export.jsonl").text.splitlines() if l]
-    assert len(after_del) == 1
+    assert client.get("/api/annotations/export.jsonl").status_code == 404
+    assert client.delete(f"/api/annotations/{ann_eval['id']}").status_code in (404, 405)
+    assert S.store.annotation(ann_eval["id"])["deleted_at"] is None
 
 
-def test_revision_optimistic_lock_and_inflight_turn_409(client, monkeypatch):
+def test_correction_blocked_while_turn_inflight(client, monkeypatch):
+    """回复仍在投递时不能纠正这一轮；更早的完整轮次不受影响，投递完成后恢复。"""
     S = client.state
     cid = "demo-r001"
     S.store.add_message(cid, "customer", "请问有宿舍吗")
-    old_bubble = S.store.add_message(cid, "agent", "有宿舍", meta={"turn_id": "t-done"})
-
-    # 乐观锁：创建 revision=1，用过期 revision=0 / revision=1 并发更新均应返回 409
-    r1 = client.put(
-        f"/api/contacts/{cid}/messages/{old_bubble['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["有四人间空调宿舍"], "comment": None}], "comment": "", "revision": 0},
-    )
-    assert r1.status_code == 200 and r1.json()["revision"] == 1
-
-    r_conflict_create = client.put(
-        f"/api/contacts/{cid}/messages/{old_bubble['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["另一人新建"], "comment": None}], "comment": "", "revision": 0},
-    )
-    assert r_conflict_create.status_code == 409
-
-    r2 = client.put(
-        f"/api/contacts/{cid}/messages/{old_bubble['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["有四人间宿舍，带空调"], "comment": None}], "comment": "", "revision": 1},
-    )
-    assert r2.status_code == 200 and r2.json()["revision"] == 2
-
-    r_stale = client.put(
-        f"/api/contacts/{cid}/messages/{old_bubble['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["过期修改"], "comment": None}], "comment": "", "revision": 1},
-    )
-    assert r_stale.status_code == 409
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("有宿舍"))
+    assert agent_loop.run_turn(_ctx(client, cid), cid, force=True)["ok"] is True
+    old_bubble = S.store.latest_agent_text_message(cid)
+    corrections = lambda mid: f"/api/contacts/{cid}/messages/{mid}/corrections"
+    assert client.get(corrections(old_bubble["id"])).json() == []
 
     # 进行中轮次 409：模拟两气泡投递中途停顿
     S.store.add_message(cid, "customer", "押金要多少")
@@ -714,6 +614,7 @@ def test_revision_optimistic_lock_and_inflight_turn_409(client, monkeypatch):
 
     monkeypatch.setattr("core.channels_adapter.WebChannel.send_one_text", gated_send_one)
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("不收押金", "带身份证就能面试"))
+    monkeypatch.setattr(learning, "ask", lambda *a, **kw: pytest.fail("in-flight turns must not reach the model"))
 
     worker = threading.Thread(target=agent_loop.run_turn, args=(_ctx(client, cid), cid, True))
     worker.start()
@@ -721,33 +622,17 @@ def test_revision_optimistic_lock_and_inflight_turn_409(client, monkeypatch):
         assert first_sent.wait(5)
         inflight_bubble = S.store.latest_agent_text_message(cid)
         assert inflight_bubble is not None and inflight_bubble["text"] == "不收押金"
-
-        # 正在投递中的轮次 → 409
-        blocked = client.put(
-            f"/api/contacts/{cid}/messages/{inflight_bubble['id']}/annotation",
-            json={"edits": [{"message_id": None, "bubbles": ["全程不收押金"], "comment": None}], "comment": ""},
-        )
+        assert client.get(corrections(inflight_bubble["id"])).status_code == 409
+        blocked = client.post(corrections(inflight_bubble["id"]), json={"strategy": "先说明押金", "reply": "全程不收押金"})
         assert blocked.status_code == 409
-
-        # 已完成的更早轮次不受影响 → 200
-        old_ok = client.put(
-            f"/api/contacts/{cid}/messages/{old_bubble['id']}/annotation",
-            json={"edits": [{"message_id": None, "bubbles": ["有四人间空调宿舍哈"], "comment": None}], "comment": "", "revision": 2},
-        )
-        assert old_ok.status_code == 200
+        assert client.get(corrections(old_bubble["id"])).status_code == 200
     finally:
         allow_second.set()
         worker.join(5)
     assert not worker.is_alive()
-
-    # 投递完成后恢复可标注 → 200，且拿到完整两气泡
-    done_resp = client.put(
-        f"/api/contacts/{cid}/messages/{inflight_bubble['id']}/annotation",
-        json={"edits": [{"message_id": inflight_bubble["id"], "start": 0, "end": 4, "quote": "不收押金", "replacement": "全程不收押金"}], "comment": ""},
-    )
-    assert done_resp.status_code == 200
-    assert len(done_resp.json()["message_ids"]) == 2
-    assert done_resp.json()["sample"]["chosen"] == "全程不收押金<sep>带身份证就能面试"
+    assert client.get(corrections(inflight_bubble["id"])).json() == []
+    turn = annotations.resolve_turn(S.store, cid, inflight_bubble["id"])
+    assert [m["text"] for m in turn.bubbles] == ["不收押金", "带身份证就能面试"]
 
 
 def test_store_migration_v3_to_v4_ai_drafts(tmp_path):
@@ -943,34 +828,26 @@ def test_realtime_draft_mode_unified_pipeline_staging_and_send(client, monkeypat
         assert ann["sample"]["tool_trace"][0]["name"] == "get_rider_profile"
 
         # 4) DPO 导出按来源过滤（draft_edit vs review）并在 meta=1 中保留 tool_trace 与 stage
-        dpo_draft = [
-            json.loads(l)
-            for l in client.get("/api/annotations/export.jsonl", params={"source": "draft_edit", "meta": 1}).text.splitlines()
-            if l
-        ]
+        dpo_draft = _export_rows(client, **{"source": "draft_edit", "meta": 1})
         assert len(dpo_draft) == 1
         assert dpo_draft[0]["meta"]["stage"] == "realtime_draft"
         assert len(dpo_draft[0]["meta"]["tool_trace"]) == 3
         assert dpo_draft[0]["meta"]["comment"] == "明确强调全程无押金，并确认具体面试时段"
 
-        dpo_review = [
-            json.loads(l)
-            for l in client.get("/api/annotations/export.jsonl", params={"source": "review"}).text.splitlines()
-            if l
-        ]
+        dpo_review = _export_rows(client, **{"source": "review"})
         assert dpo_review == []
     finally:
         unsub()
 
 
-def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patch(client, monkeypatch):
+def test_realtime_draft_approve_unchanged_reject_action_discard_and_correction(client, monkeypatch):
     S = client.state
     cid = "demo-r001"
     monkeypatch.setenv("LLM_BASE_URL", "http://mock/v1")
     monkeypatch.setenv("LLM_MODEL", "demo-model")
     S.store.add_message(cid, "customer", "请问地址在哪")
 
-    # 1) 无修改直接发送：以 role=agent 发出并保留 AI 元数据，后续仍可复盘标注
+    # 1) 无修改直接发送：以 role=agent 发出并保留 AI 元数据，发送后仍可纠正
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("在上城区望江东路 128 号"))
     d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
     res1 = client.post(
@@ -985,12 +862,7 @@ def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patc
     run = proposing.run_proposals(S.store, S.ws, "xiaoqi", llm_fn=lambda _: pytest.fail("unexpected attribution"))
     assert run["status"] == "no_change"
     assert S.store.list_proposals(run_id=run["id"]) == []
-    posthoc = client.put(
-        f"/api/contacts/{cid}/messages/{res1['messages'][0]['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["在上城区望江东路 128 号，地铁口步行 5 分钟"], "comment": None}], "comment": "补充交通指引"},
-    )
-    assert posthoc.status_code == 200
-    assert posthoc.json()["source"] == "message"
+    assert client.get(f"/api/contacts/{cid}/messages/{res1['messages'][0]['id']}/corrections").json() == []
 
     # 2) 文案未改但取消暂存写操作：不执行写操作，并生成仅批注 draft_edit 记录供 提议学习
     S.store.add_message(cid, "customer", "我再考虑一下")
@@ -1020,26 +892,10 @@ def test_realtime_draft_approve_unchanged_reject_action_discard_and_posthoc_patc
     assert any(tf["tool_name"] == "update_rider_profile" for tf in res2["annotation"]["tool_feedback"])
     assert "update_rider_profile" in res2["annotation"]["sample"]["comment"]
 
-    # 3) 复盘编辑已有 draft_edit 标注（PATCH /api/annotations/{aid} + 乐观锁 409）
+    # 3) 旧的发送后复盘入口已移除，改走「纠正回复」
     aid = res2["annotation"]["id"]
-    patched = client.patch(
-        f"/api/annotations/{aid}",
-        json={"comment": "骑手只是说再考虑，不要直接标记不合适", "chosen_bubbles": ["没问题，您慢慢考虑，有需要随时找我"], "revision": 1},
-    )
-    assert patched.status_code == 200
-    pbody = patched.json()
-    assert pbody["revision"] == 2
-    assert pbody["sample"]["entry_mode"] == "human_rewrite"
-    assert pbody["sample"]["chosen_human_written"] is True
-    assert pbody["has_rewrite"] is True and pbody["dpo_eligible"] is True
-    assert pbody["sample"]["chosen"] == "没问题，您慢慢考虑，有需要随时找我"
-    assert pbody["comment"] == "骑手只是说再考虑，不要直接标记不合适"
-    assert client.patch(f"/api/annotations/{aid}", json={"comment": "过期更新", "revision": 1}).status_code == 409
-
-    cleared = client.patch(f"/api/annotations/{aid}", json={"chosen_bubbles": [], "revision": 2})
-    cleared.raise_for_status()
-    assert cleared.json()["sample"]["entry_mode"] == "critique_only"
-    assert cleared.json()["sample"]["chosen_human_written"] is False
+    assert client.patch(f"/api/annotations/{aid}", json={"comment": "复盘", "revision": 1}).status_code in (404, 405)
+    assert S.store.annotation(aid)["revision"] == 1
 
     # 4) 丢弃草稿并填写批注 → 生成仅批注 draft_edit 供 提议归因
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("直接来入职就行"))
@@ -1262,11 +1118,7 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
     assert "不要转人工" not in ctx_blob
 
     # 5) 工具型 DPO 导出（include_tools=1）覆盖 trl / llamafactory / mlx，且仅 1 条去重主样本
-    trl_tools = [
-        json.loads(l)
-        for l in client.get("/api/annotations/export.jsonl", params={"format": "trl", "include_tools": 1, "meta": 1}).text.splitlines()
-        if l
-    ]
+    trl_tools = _export_rows(client, **{"format": "trl", "include_tools": 1, "meta": 1})
     assert len(trl_tools) == 1
     assert trl_tools[0]["meta"]["divergence"] == "tool_path"
     assert trl_tools[0]["meta"]["retry_count"] == 2
@@ -1279,18 +1131,10 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
     assert trl_tools[0].get("tools")
 
     # LLaMA-Factory ShareGPT pairwise 要求 chosen/rejected 为单对象，多步 tool_path 分歧应跳过（绝不输出列表）
-    lf_tools = [
-        json.loads(l)
-        for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "include_tools": 1}).text.splitlines()
-        if l
-    ]
+    lf_tools = _export_rows(client, **{"format": "llamafactory", "include_tools": 1})
     assert lf_tools == []
 
-    mlx_tools = [
-        json.loads(l)
-        for l in client.get("/api/annotations/export.jsonl", params={"format": "mlx", "include_tools": 1}).text.splitlines()
-        if l
-    ]
+    mlx_tools = _export_rows(client, **{"format": "mlx", "include_tools": 1})
     assert len(mlx_tools) == 1
     assert any(m.get("role") == "tool" for m in mlx_tools[0]["chosen"]["messages"])
 
@@ -1312,22 +1156,14 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
     ann_s = send_s["annotation"]
     assert ann_s["sample"]["divergence"] == "shared_readonly_prefix"
 
-    trl_all = [
-        json.loads(l)
-        for l in client.get("/api/annotations/export.jsonl", params={"format": "trl", "include_tools": 1, "meta": 1}).text.splitlines()
-        if l
-    ]
+    trl_all = _export_rows(client, **{"format": "trl", "include_tools": 1, "meta": 1})
     assert len(trl_all) == 2
     shared_rec = next(r for r in trl_all if r["meta"]["annotation_id"] == ann_s["id"])
     # 只读工具调用与结果作为共享前缀放进 prompt，chosen/rejected 为单条最终回复
     assert any(m.get("role") == "tool" and m.get("name") == "get_rider_profile" for m in shared_rec["prompt"])
     assert len(shared_rec["chosen"]) == 1 and len(shared_rec["rejected"]) == 1
 
-    lf_shared = [
-        json.loads(l)
-        for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "include_tools": 1}).text.splitlines()
-        if l
-    ]
+    lf_shared = _export_rows(client, **{"format": "llamafactory", "include_tools": 1})
     assert len(lf_shared) == 1
     assert isinstance(lf_shared[0]["chosen"], dict) and lf_shared[0]["chosen"]["from"] == "gpt"
     assert isinstance(lf_shared[0]["rejected"], dict) and lf_shared[0]["rejected"]["from"] == "gpt"
@@ -1337,7 +1173,7 @@ def test_collab_retry_lineage_preserves_rejected_and_dpo_guardrails(client, monk
 @pytest.mark.parametrize(("retry", "role", "written"), [
     (False, None, True), (True, None, False), (False, "agent", False), (True, "human", True),
 ])
-def test_draft_edit_authorship_inference_and_legacy_feedback(client, retry, role, written):
+def test_draft_edit_authorship_inference(client, retry, role, written):
     store, ws = client.state.store, client.state.ws
     cid = "demo-r001"
     customer = store.add_message(cid, "customer", "需要哪些资料？")
@@ -1353,13 +1189,7 @@ def test_draft_edit_authorship_inference_and_legacy_feedback(client, retry, role
     assert ann["sample"]["chosen_human_written"] is written
     assert ann["sample"]["entry_mode"] == ("human_rewrite" if written else "critique_only")
 
-    # 无来源字段的历史记录仅能从首稿/重试谱系推断。
-    del ann["sample"]["chosen_human_written"], ann["sample"]["entry_mode"]
-    assert proposing._is_human_authored_chosen(ann) is (not retry)
-    store.upsert_annotation(ann)
-    updated = annotations.update_annotation_feedback(store, ws, ann["id"], comment="补充说明")
-    assert updated["sample"]["chosen_human_written"] is (not retry)
-    assert updated["sample"]["entry_mode"] == ("critique_only" if retry else "human_rewrite")
+    assert proposing._is_human_reply(ann) is False
 
 
 @pytest.mark.parametrize(("hand_edited", "style_only"), [(False, False), (False, True), (True, False)])
@@ -1384,10 +1214,7 @@ def test_retry_learns_only_playbook_without_examples(client, monkeypatch, hand_e
     mode = "human_rewrite" if hand_edited else "critique_only"
     assert ann["sample"]["entry_mode"] == mode
     assert ann["sample"]["chosen_human_written"] is hand_edited
-    patched = client.patch(f"/api/annotations/{ann['id']}", json={"comment": "复盘确认：" + reason})
-    patched.raise_for_status()
-    assert patched.json()["sample"]["entry_mode"] == mode
-    assert patched.json()["sample"]["chosen_human_written"] is hand_edited
+    assert reason in ann["sample"]["comment"]
 
     def attribute(messages):
         item, = json.loads(messages[1]["content"])["annotations"]
@@ -1410,8 +1237,8 @@ def test_retry_learns_only_playbook_without_examples(client, monkeypatch, hand_e
     assert all(p["status"] == "accepted" for p in proposals)
 
 
-def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_approve_stale(client, monkeypatch):
-    """回归守卫：封堵复盘空格升级、post_message 原文绕过、旧版 open example 落盘与旧 human_reply 补注降级。"""
+def test_review_guards_post_message_legacy_human_reply_and_retired_examples(client, monkeypatch):
+    """回归守卫：重试原稿不算真人改写、post_message 原文绕过、旧版 open example 绝不落盘、旧 human_reply 仍算真人回复。"""
     S = client.state
     cid = "demo-r001"
     S.store.add_message(cid, "customer", "面试需要准备什么？")
@@ -1423,7 +1250,7 @@ def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_appr
     ])
     monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(drafts))
 
-    # 1) 拒稿重试原样发出 d2 后，PATCH 提交完全相同 d2 或仅加内部空格，绝不能升级为真人改写
+    # 1) 拒稿重试原样发出 d2，绝不能算作真人改写
     d1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
     d2 = client.post(f"/api/contacts/{cid}/drafts/{d1['draft_id']}/retry", json={"reason": "说明所需材料"}).json()["draft"]
     sent = client.post(f"/api/contacts/{cid}/drafts/{d2['id']}/send", json={"bubbles": d2["bubbles"]}).json()
@@ -1431,18 +1258,9 @@ def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_appr
     assert ann["sample"]["chosen_human_written"] is False
     assert ann["sample"]["entry_mode"] == "critique_only"
 
-    for attempt_bubbles in (d2["bubbles"], ["请携带 身份证和健康证， 提前约好面试时间。"]):
-        patched = client.patch(
-            f"/api/annotations/{ann['id']}",
-            json={"chosen_bubbles": attempt_bubbles, "comment": "确认说明"},
-        )
-        assert patched.status_code == 200
-        body = patched.json()
-        assert body["dpo_eligible"] is True
-        assert body["sample"]["chosen_human_written"] is False
-        assert body["sample"]["entry_mode"] == "critique_only"
+    assert ann["dpo_eligible"] is True
 
-    # 2) 旧版升级前已生成的 open example 提议若源自非真人改写标注，批准时必须拦截并标为 stale，不写 examples.jsonl
+    # 2) 旧版升级前遗留的 open example 提议（升级后才写入的也一样）批准时必须拦截并标为 stale，不写 examples.jsonl
     run = S.store.create_proposal_run(persona_id=ann["persona_id"], base_version=ann["persona_version"] or "v0")
     stale_prop = S.store.create_proposal({
         "run_id": run["id"],
@@ -1463,9 +1281,10 @@ def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_appr
         "signature": f"example:{ann['sample_sha']}",
         "source_annotation_ids": [ann["id"]],
     })
+    assert client.post(f"/api/proposals/{stale_prop['id']}/accept").status_code == 409
+    assert S.store.get_proposal(stale_prop["id"])["status"] == "stale"
     with pytest.raises(proposing.ProposalConflictError):
         proposing.accept_proposal(S.store, S.ws, stale_prop["id"])
-    assert S.store.get_proposal(stale_prop["id"])["status"] == "stale"
     assert all(r.get("id") != "ex-legacy-retry" for r in S.ws.staff_registry(S.store).read_examples(ann["persona_id"], ann["persona_version"] or "v0"))
 
     # 3) POST /api/contacts/{cid}/messages 带 draft_id 提交无修改的 d2 原文，必须同样判为 critique_only
@@ -1481,7 +1300,7 @@ def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_appr
     assert d4_ann["sample"]["chosen_human_written"] is False
     assert d4_ann["sample"]["entry_mode"] == "critique_only"
 
-    # 4) 缺少新字段的旧版 source=human_reply 标注补写 comment，必须保留 human_reply 资格，不得降级为 critique_only
+    # 4) 缺少新字段的旧版 source=human_reply 标注仍算真人回复
     S.store.add_message(cid, "customer", "那我明天过去行吗？")
     m_human = S.store.add_message(cid, "human", "带着身份证原件直接过来找我就行。")
     legacy_hr = annotations.record_human_reply(
@@ -1490,70 +1309,23 @@ def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_appr
     assert legacy_hr is not None
     del legacy_hr["sample"]["entry_mode"], legacy_hr["sample"]["chosen_human_written"]
     S.store.upsert_annotation(legacy_hr)
-    patched_hr = client.patch(f"/api/annotations/{legacy_hr['id']}", json={"comment": "口语自然，可做示范"})
-    assert patched_hr.status_code == 200
-    hr_body = patched_hr.json()
-    assert hr_body["sample"]["entry_mode"] == "human_reply"
-    assert hr_body["sample"]["chosen_human_written"] is True
-    assert proposing._is_human_reply(hr_body) is True
-    assert proposing._is_human_authored_chosen(hr_body) is True
+    assert proposing._is_human_reply(S.store.annotation(legacy_hr["id"])) is True
 
-    # 5) 含地址等脱敏词的 d2 仅插入内部空格（打断脱敏匹配）仍不得升级为真人改写；
-    #    且旧提议在原标注后续被真人改写为 d3 后，因 sample_sha 不匹配仍须判为 stale
-    S.store.add_message(cid, "customer", "站点具体在哪里？")
-    addr_drafts = iter([
-        _send_msg("在望京这边"),
-        _send_msg("面试地点在北京市朝阳区望京路18号，直接过来就行。"),
-        _send_msg("明天上午十点直接来门店找店长就行"),
-    ])
-    monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(addr_drafts))
-    da1 = client.post(f"/api/contacts/{cid}/agent/draft").json()
-    da2 = client.post(f"/api/contacts/{cid}/drafts/{da1['draft_id']}/retry", json={"reason": "写清地址"}).json()["draft"]
-    da_ann = client.post(f"/api/contacts/{cid}/drafts/{da2['id']}/send", json={"bubbles": da2["bubbles"]}).json()["annotation"]
-    assert da_ann["sample"]["chosen_human_written"] is False
-    addr_space_patch = client.patch(
-        f"/api/annotations/{da_ann['id']}",
-        json={"chosen_bubbles": ["面试地点在北京市朝 阳区望京路18号，直接过来就行。"], "comment": "核对地址"},
-    )
-    assert addr_space_patch.status_code == 200
-    assert addr_space_patch.json()["sample"]["chosen_human_written"] is False
-    assert addr_space_patch.json()["sample"]["entry_mode"] == "critique_only"
-
-    old_sha = addr_space_patch.json()["sample_sha"]
-    old_d2_prop = S.store.create_proposal({
-        "run_id": run["id"],
-        "persona_id": da_ann["persona_id"],
-        "persona_version": da_ann["persona_version"] or "v0",
-        "category": "example",
-        "target": "example",
-        "target_ref": "examples.jsonl",
-        "title": "旧版冻结 d2 示范",
-        "rationale": "pre-upgrade",
-        "before_text": da_ann["sample"]["rejected"],
-        "after_text": da_ann["sample"]["chosen"],
-        "payload": {
-            "example_id": "ex-frozen-d2",
-            "sample_sha": old_sha,
-            "example": {"id": "ex-frozen-d2", "annotation_id": da_ann["id"], "sample_sha": old_sha},
-        },
-        "signature": f"example:{old_sha}",
-        "source_annotation_ids": [da_ann["id"]],
+    # 5) 旧版 persona_style 提议同样只保留历史，人工接受时归档
+    style_prop = S.store.create_proposal({
+        "run_id": run["id"], "persona_id": ann["persona_id"], "persona_version": ann["persona_version"] or "v0",
+        "category": "feedback", "target": "persona_style", "target_ref": "persona.md", "title": "旧版口吻",
+        "rationale": "pre-upgrade", "payload": {"habit": "回复简洁"}, "signature": "style:legacy",
     })
-    # 后续真正人工改写成 d3
-    d3_patch = client.patch(
-        f"/api/annotations/{da_ann['id']}",
-        json={"chosen_bubbles": ["地铁望京站B口出来走两百米就到，到了给我打电话。"]},
-    )
-    assert d3_patch.status_code == 200
-    assert d3_patch.json()["sample"]["chosen_human_written"] is True
-    assert d3_patch.json()["sample_sha"] != old_sha
-    # 批准冻结的旧 d2 提议仍必须被拦截并标 stale
+    persona_before = S.ws.staff_registry(S.store).get(ann["persona_id"], full=True)["persona"]
     with pytest.raises(proposing.ProposalConflictError):
-        proposing.accept_proposal(S.store, S.ws, old_d2_prop["id"])
-    assert S.store.get_proposal(old_d2_prop["id"])["status"] == "stale"
+        proposing.accept_proposal(S.store, S.ws, style_prop["id"])
+    assert S.store.get_proposal(style_prop["id"])["status"] == "stale"
+    assert S.ws.staff_registry(S.store).get(ann["persona_id"], full=True)["persona"] == persona_before
 
     # 6) POST /messages 带 draft_id 原样发出普通 AI 草稿后，紧接手发补充消息不得把前一条 AI 草稿并入 human_reply
     S.store.add_message(cid, "customer", "明天几点过去合适？")
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: _send_msg("明天上午十点直接来门店找店长就行"))
     dp = client.post(f"/api/contacts/{cid}/agent/draft").json()
     res_plain = client.post(f"/api/contacts/{cid}/messages", json={"text": dp["draft"], "draft_id": dp["draft_id"]})
     assert res_plain.status_code == 200
@@ -1567,82 +1339,62 @@ def test_review_guards_patch_whitespace_post_message_legacy_human_reply_and_appr
     )
 
 
-def test_historical_tool_feedback_annotation_and_proposaling(client):
-    """验证人机交互模式下对历史工具调用单独标错，持久化 tool_feedback 并馈入 提议。"""
+def test_rejected_write_reason_learns_playbook_and_history_flag_entry_is_gone(client, monkeypatch):
+    """写工具审批：打回暂存写操作并写明原因，原因随草稿记录进入学习并自动生效为 Playbook；旧的历史工具标错入口已移除。"""
     S = client.state
     cid = "demo-r001"
-    S.store.add_message(cid, "customer", "上城区还有岗位吗")
-    S.store.add_message(
-        cid,
-        "system",
-        "check_job_available：找到 3 个名额",
-        kind="event",
-        meta={"event": "tool", "name": "check_job_available", "arguments": {"city": "杭州"}, "ok": True, "result": "找到 3 个名额", "turn_id": "turn-hist-1"},
-    )
-    ai_msg = S.store.add_message(
-        cid,
-        "agent",
-        "上城区还有 3 个名额，明天可以来面试",
-        meta={"turn_id": "turn-hist-1", "agent_id": "xiaoqi", "persona_id": "xiaoqi", "persona_version": "v0"},
-    )
+    S.store.add_message(cid, "customer", "我再考虑一下")
+    replies = iter([
+        {"role": "assistant", "tool_calls": [
+            {"id": "w1", "function": {"name": "update_rider_profile", "arguments": '{"updates": {"stage": "不合适"}}'}},
+        ]},
+        _send_msg("好的，想好了随时联系我", call_id="w1_send"),
+    ])
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: next(replies))
+    before_stage = S.ws.client(cid).meta.get("stage")
+    draft = client.post(f"/api/contacts/{cid}/agent/draft").json()
+    action_id = draft["pending_actions"][0]["id"]
+    reason = "骑手只是在考虑，不能标记为不合适"
+    sent = client.post(f"/api/contacts/{cid}/drafts/{draft['draft_id']}/send", json={
+        "bubbles": ["好的，想好了随时联系我"], "approved_action_ids": [],
+        "rejected_action_reasons": {action_id: reason},
+    })
+    sent.raise_for_status()
+    assert S.ws.client(cid).meta.get("stage") == before_stage
+    ann = sent.json()["annotation"]
+    assert ann["source"] == "draft_edit" and ann["proposal_status"] == "pending"
+    assert any(tf["tool_name"] == "update_rider_profile" and tf["reason"] == reason for tf in ann["tool_feedback"])
+    assert reason in ann["sample"]["comment"]
 
-    # 1) 仅提交 tool_feedback（edits 与 comment 均为空）也允许保存，供 提议学习
-    put_res = client.put(
-        f"/api/contacts/{cid}/messages/{ai_msg['id']}/annotation",
-        json={
-            "edits": [],
-            "comment": "",
-            "tool_feedback": [
-                {"step_index": 0, "tool_name": "check_job_available", "verdict": "issue", "reason": "没传区县参数导致查出满员站点"},
-            ],
-        },
-    )
-    assert put_res.status_code == 200
-    ann = put_res.json()
-    assert len(ann["tool_feedback"]) == 1
-    assert ann["sample"]["entry_mode"] == "critique_only"
-    assert ann["sample"]["chosen_human_written"] is False
-    assert ann["tool_feedback"][0]["tool_name"] == "check_job_available"
-    assert "[工具 check_job_available] 没传区县参数导致查出满员站点" in ann["sample"]["comment"]
-    assert ann["sample"]["tool_feedback"][0]["reason"] == "没传区县参数导致查出满员站点"
+    seen: list[dict] = []
 
-    # 2) 提议收到 tool_feedback 并在归因明细中报告 tool_feedback_count
-    seen_payloads: list[dict] = []
+    def attribute(messages):
+        seen.append(json.loads(messages[1]["content"]))
+        return {"items": [{
+            "annotation_id": ann["id"], "verdict": "attributed", "confidence": 0.9, "explicit": True,
+            "observed_error": "犹豫时直接标记不合适", "evidence": [{"from": "comment", "quote": reason}],
+            "target": "playbook_rule",
+            "payload": {"situation": "骑手表示还在考虑", "action": "保持跟进，不修改阶段"},
+        }]}
 
-    def fake_proposal_llm(messages):
-        seen_payloads.append(json.loads(messages[1]["content"]))
-        return {
-            "role": "assistant",
-            "content": json.dumps(
-                {
-                    "items": [
-                        {
-                            "annotation_id": ann["id"],
-                            "verdict": "attributed",
-                            "reason_code": None,
-                            "confidence": 0.9,
-                            "observed_error": "调用 check_job_available 时未传区县参数",
-                            "evidence": [{"from": "comment", "quote": "没传区县参数导致查出满员站点"}],
-                            "target": "playbook_rule",
-                            "explicit": True,
-                            "payload": {
-                                "situation": "骑手询问特定区县在招岗位",
-                                "action": "调用 check_job_available 时必须传入具体区县参数，避免返回其他区满员站点",
-                            },
-                        }
-                    ]
-                },
-                ensure_ascii=False,
-            ),
-        }
-
-    run = proposing.run_proposals(S.store, S.ws, "xiaoqi", llm_fn=fake_proposal_llm)
-    assert run["status"] == "done"
-    assert seen_payloads[0]["annotations"][0]["tool_feedback"][0]["tool_name"] == "check_job_available"
+    run = proposing.run_proposals(S.store, S.ws, ann["persona_id"], llm_fn=attribute)
+    assert run["status"] == "done", run
+    assert seen[0]["annotations"][0]["tool_feedback"][0]["tool_name"] == "update_rider_profile"
     detail = proposing.get_run_detail(S.store, run["id"])
-    assert S.store.list_proposals(category="example", run_id=run["id"]) == []
     assert detail["items"][0]["tool_feedback_count"] == 1
-    assert detail["items"][0]["attribution"]["target"] == "playbook_rule"
+    props = S.store.list_proposals(run_id=run["id"])
+    assert [(p["target"], p["status"]) for p in props] == [("playbook_rule", "accepted")]
+    assert S.store.list_proposals(status="open", reviewable=True) == []
+    # One edit, one learning write: the same draft record is not leased again.
+    assert proposing.run_proposals(S.store, S.ws, ann["persona_id"],
+                                   llm_fn=lambda _: pytest.fail("learned twice"))["status"] == "no_change"
+
+    # 旧的「历史工具标错」入口：PUT 标注接口已移除
+    ai_msg = S.store.latest_agent_text_message(cid) or S.store.add_message(cid, "agent", "占位", meta={"turn_id": "t-x"})
+    gone = client.put(f"/api/contacts/{cid}/messages/{ai_msg['id']}/annotation", json={
+        "edits": [], "comment": "", "tool_feedback": [{"step_index": 0, "tool_name": "x", "verdict": "issue", "reason": "r"}],
+    })
+    assert gone.status_code in (404, 405)
 
 
 # ---- 回归测试：P0 / P1 安全边界、原子性、stale 门禁、防泄漏、工具型 DPO 与 提议并发 ----
@@ -1801,8 +1553,8 @@ def test_p0_2_and_p0_7_send_draft_failure_reopens_dedupes_and_masks_private_tool
         S.plugins._plugins.pop("mock-ext", None)
 
 
-def test_p0_3_and_p0_4_inflight_inbound_marks_stale_and_patch_cannot_bypass(client, monkeypatch):
-    """P0-3 + P0-4：推理期间新来骑手消息时草稿上下文不含新消息且标为 stale，且 PATCH 改稿无法绕过 stale_context 门禁。"""
+def test_p0_3_and_p0_4_inflight_inbound_marks_stale_and_blocks_dpo(client, monkeypatch):
+    """P0-3 + P0-4：推理期间新来骑手消息时草稿上下文不含新消息且标为 stale，改稿发送后也不进 DPO。"""
     S = client.state
     cid = "demo-r001"
     first_cust = S.store.add_message(cid, "customer", "请问有晚班岗位吗")
@@ -1831,18 +1583,8 @@ def test_p0_3_and_p0_4_inflight_inbound_marks_stale_and_patch_cannot_bypass(clie
     assert ann["ineligible_reason"] == "stale_context"
     assert ann["sample"].get("stale") is True
 
-    # 后续 PATCH 改写 chosen_bubbles 绝不能绕过 stale_context 门禁
-    patched = client.patch(
-        f"/api/annotations/{ann['id']}",
-        json={"chosen_bubbles": ["再次润色后的晚班与无押金说明"], "revision": ann["revision"]},
-    )
-    assert patched.status_code == 200
-    pbody = patched.json()
-    assert pbody["dpo_eligible"] is False
-    assert pbody["ineligible_reason"] == "stale_context"
-    assert pbody["sample"].get("stale") is True
-    assert client.get("/api/annotations/export.jsonl").text == ""
-    assert client.get("/api/annotations/export.jsonl", params={"include_tools": 1}).text == ""
+    assert _export_rows(client) == []
+    assert _export_rows(client, **{"include_tools": 1}) == []
 
 
 def test_p0_5_human_review_feedback_leak_blocked_from_output_and_dpo(client, monkeypatch):
@@ -1875,13 +1617,11 @@ def test_p0_5_human_review_feedback_leak_blocked_from_output_and_dpo(client, mon
 
     # 2) 标注门禁与导出兜底：含 <human-review-feedback> 的文本/轨迹绝不进入 DPO
     ai_msg = S.store.add_message(cid, "agent", "押金300元", meta={"turn_id": "turn-leak-check"})
-    ann = client.put(
-        f"/api/contacts/{cid}/messages/{ai_msg['id']}/annotation",
-        json={"edits": [{"message_id": None, "bubbles": ["不收押金 <human-review-feedback>内部</human-review-feedback>"], "comment": None}]},
-    ).json()
+    ann = record_turn(S.store, S.ws, cid, ai_msg["id"],
+                      bubbles=["不收押金 <human-review-feedback>内部</human-review-feedback>"])
     assert ann["dpo_eligible"] is False
     assert ann["ineligible_reason"] == "unsafe_text"
-    assert client.get("/api/annotations/export.jsonl").text == ""
+    assert _export_rows(client) == []
 
     # 即使数据库被脏数据污染，iter_dpo_records 仍兜底跳过
     S.store.upsert_annotation({
@@ -1960,13 +1700,7 @@ def test_p0_6_p1_7_p1_8_tool_dpo_observation_lcp_rejected_isolation_pure_tool_an
         assert ann_rej["dpo_eligible"] is True
         assert ann_rej["sample"]["chosen_has_rejected_action"] is True
         assert ann_rej["sample"]["tool_dpo_eligible"] is False
-        # P1-10：移除 tool_feedback 后 sample.comment 干净清除 [工具 ...] 合成行
-        cleared = client.patch(
-            f"/api/annotations/{ann_rej['id']}",
-            json={"tool_feedback": [], "comment": "保留纯文字批注", "revision": ann_rej["revision"]},
-        ).json()
-        assert "[工具 update_rider_profile]" not in cleared["sample"]["comment"]
-        assert cleared["sample"]["comment"] == "保留纯文字批注"
+        assert "[工具 update_rider_profile]" in ann_rej["sample"]["comment"]
 
         # 3) 纯工具首稿（d1 无文本仅调 handoff_human）-> 重试生成纯文本 d2 -> 不进纯文本 DPO，但可导出工具型 DPO（含 TRL dict/tools 与 LF 单对象）
         S.store.add_message(cid, "customer", "请问押金要交吗")
@@ -1993,20 +1727,12 @@ def test_p0_6_p1_7_p1_8_tool_dpo_observation_lcp_rejected_isolation_pure_tool_an
         assert ann_pt["sample"]["tool_dpo_eligible"] is True
 
         # 验证纯文本导出不含纯工具首稿、包含文本改写样本 ann_rej
-        plain_ids = {
-            json.loads(l)["meta"]["annotation_id"]
-            for l in client.get("/api/annotations/export.jsonl", params={"format": "trl", "meta": 1}).text.splitlines()
-            if l
-        }
+        plain_ids = {r["meta"]["annotation_id"] for r in _export_rows(client, **{"format": "trl", "meta": 1})}
         assert ann_rej["id"] in plain_ids
         assert ann_pt["id"] not in plain_ids
 
         # 验证工具型导出（include_tools=1）：包含 ann_obs 与 ann_pt，严格排除拒批样本 ann_rej
-        trl_tool_rows = [
-            json.loads(l)
-            for l in client.get("/api/annotations/export.jsonl", params={"format": "trl", "include_tools": 1, "meta": 1}).text.splitlines()
-            if l
-        ]
+        trl_tool_rows = _export_rows(client, **{"format": "trl", "include_tools": 1, "meta": 1})
         trl_tool_ids = {r["meta"]["annotation_id"] for r in trl_tool_rows}
         assert {ann_obs["id"], ann_pt["id"]} == trl_tool_ids
         assert ann_rej["id"] not in trl_tool_ids
@@ -2016,11 +1742,7 @@ def test_p0_6_p1_7_p1_8_tool_dpo_observation_lcp_rejected_isolation_pure_tool_an
         assert all("staged" not in step for step in pt_rec["rejected"] + pt_rec["chosen"])
 
         # LLaMA-Factory include_tools=1：跳过多步 ann_obs，单步纯工具分歧 ann_pt 输出单对象（绝非列表）
-        lf_rows = [
-            json.loads(l)
-            for l in client.get("/api/annotations/export.jsonl", params={"format": "llamafactory", "include_tools": 1, "meta": 1}).text.splitlines()
-            if l
-        ]
+        lf_rows = _export_rows(client, **{"format": "llamafactory", "include_tools": 1, "meta": 1})
         assert [r["meta"]["annotation_id"] for r in lf_rows] == [ann_pt["id"]]
         assert isinstance(lf_rows[0]["chosen"], dict) and lf_rows[0]["chosen"]["from"] == "gpt"
         assert isinstance(lf_rows[0]["rejected"], dict) and lf_rows[0]["rejected"]["from"] == "function_call"
@@ -2028,8 +1750,8 @@ def test_p0_6_p1_7_p1_8_tool_dpo_observation_lcp_rejected_isolation_pure_tool_an
         S.plugins._tools.get("riders", {}).pop("mock_obs_quota", None)
 
 
-def test_p1_11_proposaling_g8_rejects_hallucinated_tool_and_lease_protects_concurrent_patch(client):
-    """P1-11：提议 G8 拒绝未出现的幻觉工具名，且并发 PATCH 不会被旧 set_annotation_proposal 覆盖，运行详情保留冻结快照。"""
+def test_p1_11_proposaling_g8_rejects_hallucinated_tool_and_lease_protects_concurrent_write(client):
+    """P1-11：学习 G8 拒绝未出现的幻觉工具名，且学习期间同一轮记录被并发重写时不被旧结果覆盖，运行详情保留冻结快照。"""
     S = client.state
     cid = "demo-r001"
     S.store.add_message(cid, "customer", "上城站还剩名额吗")
@@ -2046,13 +1768,8 @@ def test_p1_11_proposaling_g8_rejects_hallucinated_tool_and_lease_protects_concu
         "上城站还剩5个名额",
         meta={"turn_id": "t-g8-h", "agent_id": "xiaoqi", "persona_id": "xiaoqi", "persona_version": "v0"},
     )
-    ann_halluc = client.put(
-        f"/api/contacts/{cid}/messages/{m1['id']}/annotation",
-        json={
-            "edits": [{"message_id": None, "bubbles": ["我帮您再确认下上城站名额"], "comment": None}],
-            "comment": "名额不对",
-        },
-    ).json()
+    ann_halluc = record_turn(S.store, S.ws, cid, m1["id"], bubbles=["我帮您再确认下上城站名额"],
+                             comment="名额不对", source="draft_edit")
 
     # 1) LLM 编造未在 tool_trace/tool_feedback 出现的工具名 -> G8 拦截降级，不发 Boss 告警
     run1 = proposing.run_proposals(
@@ -2082,7 +1799,7 @@ def test_p1_11_proposaling_g8_rejects_hallucinated_tool_and_lease_protects_concu
     assert detail1["items"][0]["attribution"]["gate_failed"] == "G8:tool_not_in_trace"
     assert proposing.list_boss_alerts(S.store, S.ws) == []
 
-    # 2) 提议运行期间并发 PATCH 重置标注为 pending -> set_annotation_proposal 带租约+revision 保护不覆盖，且历史运行保留 items_snapshot
+    # 2) 学习运行期间同一轮记录被重写并重置为 pending -> set_annotation_proposal 带租约+revision 保护不覆盖，且历史运行保留 items_snapshot
     S.store.add_message(cid, "customer", "需要带什么证件")
     m2 = S.store.add_message(
         cid,
@@ -2090,22 +1807,14 @@ def test_p1_11_proposaling_g8_rejects_hallucinated_tool_and_lease_protects_concu
         "带身份证就行",
         meta={"turn_id": "t-race", "agent_id": "xiaoqi", "persona_id": "xiaoqi", "persona_version": "v0"},
     )
-    ann_race = client.put(
-        f"/api/contacts/{cid}/messages/{m2['id']}/annotation",
-        json={
-            "edits": [{"message_id": None, "bubbles": ["带身份证原件和健康证就行"], "comment": None}],
-            "comment": "明确规则：面试需提醒带身份证原件",
-        },
-    ).json()
+    ann_race = record_turn(S.store, S.ws, cid, m2["id"], bubbles=["带身份证原件和健康证就行"],
+                           comment="明确规则：面试需提醒带身份证原件", source="draft_edit")
 
     def llm_with_concurrent_patch(messages):
-        # 此时 ann_race 处于 leased 状态；模拟人工并发 PATCH 修改批注
+        # 此时 ann_race 处于 leased 状态；模拟同一轮记录被并发重写
         assert S.store.annotation(ann_race["id"])["proposal_status"] == "leased"
-        patch_resp = client.patch(
-            f"/api/annotations/{ann_race['id']}",
-            json={"comment": "人工并发补充：还要提醒提前10分钟到站", "revision": ann_race["revision"]},
-        )
-        assert patch_resp.status_code == 200
+        record_turn(S.store, S.ws, cid, m2["id"], bubbles=["带身份证原件和健康证就行"],
+                    comment="人工并发补充：还要提醒提前10分钟到站", source="draft_edit")
         return {
             "items": [{
                 "annotation_id": ann_race["id"],

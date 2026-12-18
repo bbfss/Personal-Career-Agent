@@ -30,6 +30,10 @@ _NEEDS_FOLLOWUP = """(c.status='human'
     OR EXISTS (SELECT 1 FROM ai_drafts d WHERE d.contact_id=c.contact_id
                AND d.status='open' AND d.consumed_at IS NULL))"""
 
+# Only knowledge and SOP changes still wait for a human; Playbook learning applies itself.
+REVIEW_TARGETS = ("wiki_fact", "skill_sop")
+REVIEW_TARGETS_SQL = "('wiki_fact','skill_sop')"
+
 _FEED_GROUP = """CASE target WHEN 'wiki_fact' THEN 'knowledge' WHEN 'skill_sop' THEN 'skill'
                  END AS kind, NULL AS group_pid"""
 
@@ -1439,23 +1443,6 @@ class Store:
             row = self._db.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
             return self._annotation_row(row)
 
-    def delete_annotation(self, annotation_id: int) -> dict | None:
-        now = time.time()
-        with self._lock:
-            row = self._db.execute(
-                "SELECT * FROM annotations WHERE id=? AND deleted_at IS NULL",
-                (int(annotation_id),),
-            ).fetchone()
-            if row is None:
-                return None
-            self._db.execute(
-                "UPDATE annotations SET deleted_at=?, updated_at=? WHERE id=?",
-                (now, now, int(annotation_id)),
-            )
-            self._db.commit()
-            updated = self._db.execute("SELECT * FROM annotations WHERE id=?", (int(annotation_id),)).fetchone()
-            return self._annotation_row(updated)
-
     def query_dpo_annotations(
         self,
         *,
@@ -2236,7 +2223,7 @@ class Store:
         return sql, args
 
     def open_proposal_titles(self, kind=None):
-        sql = f"SELECT id, title, kind FROM (SELECT id, title, {_FEED_GROUP} FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND status='open')"
+        sql = f"SELECT id, title, kind FROM (SELECT id, title, {_FEED_GROUP} FROM proposals WHERE target IN {REVIEW_TARGETS_SQL} AND status='open')"
         with self._lock:
             rows = self._db.execute(sql + " WHERE (? IS NULL OR kind=?) ORDER BY id DESC", (kind, kind))
             return [dict(r) for r in rows]
@@ -2252,9 +2239,14 @@ class Store:
         order: str = "desc",
         scope: str | None = None,
         target: str | None = None,
+        reviewable: bool = False,
     ) -> list[dict]:
+        # reviewable: the human review queue only ever shows open Wiki/SOP items; internal
+        # dedupe/auto-apply callers must still see in-flight open playbook_rule rows.
         sql = "SELECT * FROM proposals WHERE 1=1"
         args: list[Any] = []
+        if reviewable:
+            sql += f" AND (status!='open' OR target IN {REVIEW_TARGETS_SQL})"
         sql, args = self._filter_proposal_scope(sql, args, persona_id, scope)
         if target:
             sql += " AND target=?"
@@ -2265,8 +2257,6 @@ class Store:
         if status:
             sql += " AND status=?"
             args.append(status)
-            if status == "open":
-                sql += " AND target IN ('wiki_fact','skill_sop')"
         if run_id is not None:
             sql += " AND run_id=?"
             args.append(int(run_id))
@@ -2330,7 +2320,7 @@ class Store:
             counts = self._db.execute(f"""
                 WITH pending AS (
                     SELECT {_FEED_GROUP}, boss_ack_at, sensitive, payload, flags
-                    FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND status='open'
+                    FROM proposals WHERE target IN {REVIEW_TARGETS_SQL} AND status='open'
                 )
                 SELECT kind, group_pid AS persona_id, COUNT(*) AS open, SUM(boss_ack_at IS NULL) AS unacked,
                        SUM(CASE WHEN sensitive=1 OR json_extract(payload,'$.data_source_issue')=1
@@ -2341,18 +2331,18 @@ class Store:
                 FROM pending GROUP BY kind, group_pid
             """).fetchall()
 
-            alerts = self._db.execute("""
+            alerts = self._db.execute(f"""
                 SELECT id, run_id, persona_id, persona_version, scope, target, target_ref, title,
                        rationale, sensitive, flags, payload, before_text, after_text, status,
                        boss_ack_at, source_annotation_ids, created_at,
                        CASE WHEN status='open' THEN boss_ack_at
                             ELSE COALESCE(reverted_at, decided_at) END AS handled_at
                 FROM proposals WHERE id IN (
-                    SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=1 AND status='open' AND boss_ack_at IS NULL
+                    SELECT id FROM proposals WHERE target IN {REVIEW_TARGETS_SQL} AND boss_notified=1 AND status='open' AND boss_ack_at IS NULL
                     UNION ALL
-                    SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=1 AND status='open' AND boss_ack_at>=?
+                    SELECT id FROM proposals WHERE target IN {REVIEW_TARGETS_SQL} AND boss_notified=1 AND status='open' AND boss_ack_at>=?
                     UNION ALL
-                    SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=1 AND status!='open'
+                    SELECT id FROM proposals WHERE target IN {REVIEW_TARGETS_SQL} AND boss_notified=1 AND status!='open'
                         AND COALESCE(reverted_at, decided_at)>=?
                 )
                 ORDER BY created_at DESC, id DESC
@@ -2364,9 +2354,9 @@ class Store:
                            CASE WHEN status='open' THEN boss_ack_at
                                 ELSE COALESCE(reverted_at, decided_at) END AS handled
                     FROM proposals WHERE id IN (
-                        SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=0 AND status='open'
+                        SELECT id FROM proposals WHERE target IN {REVIEW_TARGETS_SQL} AND boss_notified=0 AND status='open'
                         UNION ALL
-                        SELECT id FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=0 AND status!='open'
+                        SELECT id FROM proposals WHERE target IN {REVIEW_TARGETS_SQL} AND boss_notified=0 AND status!='open'
                             AND COALESCE(reverted_at, decided_at)>=?
                     )
                 ), ranked AS (
@@ -2409,9 +2399,9 @@ class Store:
         ids = list(dict.fromkeys(proposal_ids))
         with self._lock, self._db:
             self._db.execute("BEGIN IMMEDIATE")
-            rows = {r["id"]: r for r in self._db.execute("""
+            rows = {r["id"]: r for r in self._db.execute(f"""
                 SELECT id, persona_id, status, boss_ack_at FROM proposals
-                WHERE target IN ('wiki_fact','skill_sop') AND id IN (SELECT value FROM json_each(?))
+                WHERE target IN {REVIEW_TARGETS_SQL} AND id IN (SELECT value FROM json_each(?))
             """, (json.dumps(ids),))}
             updated = []
             skipped = []
@@ -2439,7 +2429,7 @@ class Store:
         status: str | None = None,
         limit: int = 100,
     ) -> list[dict]:
-        sql = "SELECT * FROM proposals WHERE target IN ('wiki_fact','skill_sop') AND boss_notified=1"
+        sql = f"SELECT * FROM proposals WHERE target IN {REVIEW_TARGETS_SQL} AND boss_notified=1"
         if status == "all":
             pass
         elif status == "open":

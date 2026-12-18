@@ -1826,7 +1826,7 @@ def create_app() -> FastAPI:
         S.store.publish({"type": "draft", "contact_id": cid, "draft": None, "cleared_id": draft_id})
         return {"ok": True, "annotation": ann}
 
-    # ---- 划词批注与 DPO 导出 ----
+    # ---- 草稿审批记录、纠正与回放 ----
     @app.get("/api/contacts/{cid}/annotations")
     def list_annotations(cid: str):
         get_doc(cid)
@@ -1859,59 +1859,6 @@ def create_app() -> FastAPI:
             return learning.replay(ctx(contact_id=cid), mid, proposal_settings_store().resolve(S.models)[1])
         except (annotations.AnnotationNotFoundError, annotations.AnnotationValidationError):
             raise HTTPException(404, "未找到可回放消息") from None
-
-    @app.get("/api/annotations/export.jsonl")
-    def export_annotations(
-        format: str = Query("trl"),
-        agent_id: str | None = None,
-        persona_id: str | None = None,
-        persona_version: str | None = None,
-        model: str | None = None,
-        lora: str | None = None,
-        source: str | None = None,
-        since: str | None = None,
-        until: str | None = None,
-        split: str = Query("all"),
-        system: str = Query("sft"),
-        meta: bool = Query(False),
-        include_tools: bool = Query(False),
-    ):
-        try:
-            fmt_norm, split_norm, _, _, _, _ = annotations.validate_export_params(
-                fmt=format, split=split, system=system, source=source, since=since, until=until,
-            )
-            records = list(annotations.iter_dpo_records(
-                S.store,
-                fmt=format,
-                agent_id=agent_id,
-                persona_id=persona_id,
-                persona_version=persona_version,
-                model=model,
-                lora=lora,
-                source=source,
-                since=since,
-                until=until,
-                split=split,
-                system=system,
-                include_meta=meta,
-                include_tools=include_tools,
-            ))
-        except annotations.AnnotationValidationError as e:
-            raise HTTPException(422, str(e)) from None
-
-        def stream():
-            for rec in records:
-                yield json.dumps(rec, ensure_ascii=False) + "\n"
-
-        filename = f"dpo-{fmt_norm}-{split_norm}.jsonl"
-        return StreamingResponse(
-            stream(),
-            media_type="application/x-ndjson",
-            headers={
-                "Content-Disposition": f"attachment; filename=\"{filename}\"",
-                "Cache-Control": "no-store",
-            },
-        )
 
     @app.post("/api/contacts/{cid}/assign")
     def assign(cid: str, body: AssignBody):
@@ -2229,6 +2176,7 @@ def create_app() -> FastAPI:
             scope=scope,
             target=target,
             limit=limit,
+            reviewable=True,
         )
 
     @app.post("/api/proposals/accept-all")

@@ -437,7 +437,6 @@ def is_media_path(path: str) -> bool:
     return (
         (path.startswith("/api/files/") and len(path) > len("/api/files/"))
         or re.fullmatch(r"/api/contacts/[^/]+/export", path) is not None
-        or path == "/api/annotations/export.jsonl"
     )
 
 

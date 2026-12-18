@@ -471,7 +471,6 @@ export function Learning({ agent, onTextChanged }: { agent: Agent; onTextChanged
   </div>;
 }
 
-/** DPO 等低频栏目：默认收起；与 Proposals.tsx 的 FoldSection 同一套视觉与交互。不从 Proposals 引入：测试里该模块只模拟了 ProposalSections。 */
 function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState; locked: boolean;
   update: <K extends typeof setupKeys[number]>(key: K, value: Agent[K]) => void; onSubmit: (e: FormEvent) => void; remove: () => void }) {
   const { draft, base: saved } = state;

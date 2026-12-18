@@ -7,7 +7,7 @@ import {
   BookOpen, Drama, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles, SquarePen,
 } from "lucide-react";
 import {
-  customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, onlyReview, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
   type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
@@ -105,7 +105,7 @@ export function bossFeedSource(conn: DeviceConn, changed: () => void) {
     const confirmed = [...pending].filter(([, op]) => !op.writing);
     try {
       let feed: BossFeed, problem = "", limited = false, alertsLimited = false, ready = true;
-      if (modern) feed = await conn.client.bossFeed();
+      if (modern) feed = onlyReview(await conn.client.bossFeed());
       else {
         const [alerts, proposals] = await Promise.allSettled([conn.client.bossAlerts({ limit: 500 }), conn.client.proposalProposals({status: "open", limit: 500})]);
         const legacy = legacyFeed(alerts.status === "fulfilled" ? alerts.value : [], proposals.status === "fulfilled" ? proposals.value : [], Date.now()/1000);

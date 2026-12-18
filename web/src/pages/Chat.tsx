@@ -893,7 +893,7 @@ function FileCard({ m, right }: { m: Message; right: boolean }) {
   );
 }
 
-function LearningControls({m}: {m: Message}) {
+export function LearningControls({m}: {m: Message}) {
   const [open, setOpen] = useState(false);
   const title = m.role === "agent" ? "纠正回复" : "回放";
   return <>
@@ -989,7 +989,7 @@ function SystemRow({ m }: { m: Message }) {
   );
 }
 
-// ---------------------------------------------------------------- 锚定浮层：标错、拒绝原因、改稿备注
+// ---------------------------------------------------------------- 锚定浮层：拒绝原因、回复思路
 
 function FloatingCard({
   anchorRef,
@@ -1394,7 +1394,7 @@ function ActionDecisionRow({
   );
 }
 
-function CollabApprovalCard({
+export function CollabApprovalCard({
   id,
   draft,
   cardRef,
@@ -1869,8 +1869,8 @@ function CollabApprovalCard({
                               e.stopPropagation();
                               saveRewrite();
                             }}
-                            placeholder="说明（选填）"
-                            aria-label="改写说明"
+                            placeholder="回复思路（选填）"
+                            aria-label="回复思路"
                             className="dock-input"
                           />
                         </div>

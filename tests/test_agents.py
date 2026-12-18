@@ -860,24 +860,24 @@ def test_blank_create_delete_no_revive_and_active_version_proposing(client, monk
     ).fetchall()
     assert rows and all(r["persona_version"] == "v0" for r in rows)
 
-    # B4：接受与撤回员工提议同时广播 agent 与 persona SSE 事件
+    # B4：学习自动生效与撤回 Playbook 变更同时广播 agent 与 persona SSE 事件
     prop = client.state.store.create_proposal({
         "run_id": run["id"],
         "persona_id": aid,
         "persona_version": "v0",
         "category": "feedback",
-        "target": "persona_style",
+        "target": "playbook_rule",
         "title": "说话简短直接",
         "rationale": "测试事件",
         "signature": f"style-test-{aid}",
         "after_text": "说话简短直接",
-        "payload": {"habit": "说话简短直接"},
+        "payload": {"situation": "骑手问入职", "action": "说话简短直接"},
     })
     events: list[dict] = []
     orig_publish = client.state.store.publish
     monkeypatch.setattr(client.state.store, "publish", lambda ev: (events.append(ev), orig_publish(ev))[1])
 
-    proposing.accept_proposal(client.state.store, client.state.ws, prop["id"])
+    proposing.accept_proposal(client.state.store, client.state.ws, prop["id"], _automatic=True)
     assert any(e.get("type") == "agent" and e.get("agent_id") == aid for e in events)
     assert any(e.get("type") == "persona" and e.get("persona_id") == aid for e in events)
 
@@ -930,7 +930,7 @@ def test_persona_history_migrates_each_database(tmp_path):
 
 
 def test_legacy_persona_routes_removed_and_annotation_and_proposal_guards(tmp_path, monkeypatch):
-    from core import annotations, proposing
+    from core import proposing
 
     for aid, pid in (("alpha", "collision"), ("collision", "shared"), ("beta", "shared")):
         d = tmp_path / "workspace/agents" / aid
@@ -943,7 +943,7 @@ def test_legacy_persona_routes_removed_and_annotation_and_proposal_guards(tmp_pa
         assert c.put("/api/personas/collision/versions/v0", json={"playbook": "rule"}).status_code in (404, 405)
         assert "legacy_persona_ids" not in c.get("/api/agents/alpha").json()
 
-        # Re-editing a migrated historical annotation keeps its migrated persona_id instead of reverting to departed agent C.
+        # Migrated historical annotations keep their migrated persona_id; the old re-edit route is gone.
         store = c.state.store
         store.ensure_conversation("c-hist", "web")
         msg = store.add_message("c-hist", "agent", "原回复", "text", {
@@ -956,18 +956,17 @@ def test_legacy_persona_routes_removed_and_annotation_and_proposal_guards(tmp_pa
             "sample": {"messages": [], "chosen": "", "rejected": "原回复"}, "sample_sha": "sha-1",
             "agent_id": "departed", "persona_id": "beta", "persona_version": "v0",
         })
-        updated = annotations.save_annotation(
-            store, c.state.ws, "c-hist", msg["id"], edits=[], comment="补充批注",
-        )
-        assert updated["persona_id"] == "beta"
+        assert store.annotations("c-hist")[0]["persona_id"] == "beta"
+        assert c.put(f"/api/contacts/c-hist/messages/{msg['id']}/annotation",
+                     json={"edits": [], "comment": "补充批注"}).status_code in (404, 405)
 
-        # Proposal accept / revert passes expected_revision so concurrent manual save is never overwritten.
+        # Learning auto-apply passes expected_revision so a concurrent manual save is never overwritten.
         run = store.create_proposal_run("alpha", "v0")
         prop = store.create_proposal({
             "run_id": run["id"], "persona_id": "alpha", "persona_version": "v0",
-            "category": "feedback", "target": "persona_style", "title": "精简语气",
+            "category": "feedback", "target": "playbook_rule", "title": "精简语气",
             "rationale": "多次标注建议精简",
-            "signature": "sig-style-rev", "payload": {"habit": "回复简洁直接"},
+            "signature": "sig-style-rev", "payload": {"situation": "客户追问", "action": "回复简洁直接"},
             "source_annotation_ids": [], "source_contact_ids": [], "evidence": [],
         })
         real_save = Staff.save_version
@@ -981,7 +980,7 @@ def test_legacy_persona_routes_removed_and_annotation_and_proposal_guards(tmp_pa
 
         monkeypatch.setattr(Staff, "save_version", save_with_concurrent_edit)
         with pytest.raises(proposing.ProposalConflictError):
-            proposing.accept_proposal(store, c.state.ws, prop["id"])
+            proposing.accept_proposal(store, c.state.ws, prop["id"], _automatic=True)
         assert c.get("/api/agents/alpha").json()["persona"] == "并发人工保存内容"
     finally:
         c.__exit__(None, None, None)

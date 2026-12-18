@@ -9,9 +9,9 @@ import {
 import { cx, errText, Spinner } from "../ui";
 
 const SOURCE_LABEL: Record<string, { label: string; pill: string }> = {
-  proposals: { label: "提议沉淀", pill: "pill-blue" },
+  proposals: { label: "旧版学习", pill: "pill-gray" },
   history_import: { label: "历史导入", pill: "pill-gray" },
-  manual: { label: "手动添加", pill: "pill-ok" },
+  manual: { label: "旧版手动", pill: "pill-gray" },
 };
 
 function formatTime(raw: string) {
@@ -146,7 +146,6 @@ export default function AgentExamples({ agent, version }: { agent: Agent; versio
                     <span className="min-w-0 font-medium text-[13px] text-fg">
                       {item.situation || item.action || `示范 #${item.index + 1}`}
                     </span>
-                    {item.is_contrastive && <span className="pill pill-ok">黄金对比</span>}
                     {src && <span className={cx("pill", src.pill)}>{src.label}</span>}
                     {item.time && <span className="text-2xs tabular-nums text-faint">{formatTime(item.time)}</span>}
                   </div>

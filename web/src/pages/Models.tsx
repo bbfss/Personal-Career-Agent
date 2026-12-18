@@ -707,7 +707,7 @@ function EmbeddingModels({ routeId }: { routeId?: string }) {
               ? "每台服务端各自维护一个默认向量模型。"
               : active
                 ? <>未单独指定向量模型的员工使用 <span className="font-medium text-fg">{active.label}</span>。</>
-                : "选择一个默认向量模型用于知识库检索。"}
+                : "选择一个默认向量模型。"}
           </p>
           <div role="radiogroup" aria-label="默认向量模型">
             {(["local", "remote"] as const).map((k) => {

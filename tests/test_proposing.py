@@ -19,6 +19,7 @@ from core.agent_registry import Staff
 from core.server import create_app
 from core.store import Store
 from data import cli as data_cli
+from tests.legacy_annotations import record_turn
 from data.persona import (
     PROPOSAL_BEGIN,
     PROPOSAL_END,
@@ -99,24 +100,8 @@ def _seed_annotation(
             "model": "demo-model",
         },
     )
-    edits = [{"message_id": None, "bubbles": [chosen], "comment": None}] if chosen is not None else []
-    ann = annotations.save_annotation(
-        store,
-        ws,
-        contact_id,
-        msg["id"],
-        edits=edits,
-        comment=comment,
-    )
-    if created_at is not None:
-        with store._lock:
-            store._db.execute(
-                "UPDATE annotations SET created_at=?, updated_at=? WHERE id=?",
-                (created_at, created_at, ann["id"]),
-            )
-            store._db.commit()
-        ann = store.annotation(ann["id"])
-    return ann
+    return record_turn(store, ws, contact_id, msg["id"], bubbles=[chosen] if chosen is not None else None,
+                       comment=comment, created_at=created_at)
 
 
 def _mock_llm_response(items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -172,7 +157,8 @@ def test_store_migration_v2_to_v3_and_crud(tmp_path):
                 contact_id, turn_key, message_ids, source, edits, comment,
                 has_rewrite, dpo_eligible, sample, sample_sha, persona_id, persona_version,
                 proposal_status, revision, created_at, updated_at
-            ) VALUES ('c1', 't1', '[1]', 'message', '[]', '批注', 0, 0, '{}', 'sha1', 'xiaoqi', 'v0', 'pending', 1, 100, 100)"""
+            ) VALUES ('c1', 't1', '[1]', 'draft_edit', '[]', '批注', 0, 0, '{}', 'sha1', 'xiaoqi', 'v0', 'pending', 1, 100, 100),
+                     ('c1', 't0', '[0]', 'message', '[]', '旧复盘', 0, 0, '{}', 'sha0', 'xiaoqi', 'v0', 'pending', 1, 90, 90)"""
         )
 
     store = Store(db_path)
@@ -185,8 +171,11 @@ def test_store_migration_v2_to_v3_and_crud(tmp_path):
         assert run["status"] == "queued"
         assert store.has_active_proposal_run("xiaoqi") is True
 
+        # The retired chat review queue is archived on upgrade; draft approvals still learn.
+        legacy = store._db.execute("SELECT proposal_status FROM annotations WHERE turn_key='t0'").fetchone()[0]
+        assert legacy == "expired"
         leased = store.lease_pending_annotations("xiaoqi", run["id"])
-        assert len(leased) == 1
+        assert len(leased) == 1 and leased[0]["turn_key"] == "t1"
         assert leased[0]["proposal_status"] == "leased"
         assert leased[0]["proposal_run_id"] == run["id"]
 
@@ -1531,9 +1520,11 @@ def test_boss_feed_window_counts_and_groups(client, monkeypatch):
 
 def test_boss_batch_acks(client):
     store = client.state.store
-    first = _feed_proposal(store, "example", persona_id="first")
+    first = _feed_proposal(store, "skill_sop", persona_id="first")
     second = _feed_proposal(store, boss_notified=True)
     closed = _feed_proposal(store, status="accepted")
+    # Self-applying Playbook rules and retired examples never enter the boss review queue.
+    hidden = [_feed_proposal(store, target) for target in ("playbook_rule", "example", "persona_style")]
     events = []
     unsubscribe = store.subscribe(events.append)
 
@@ -1560,6 +1551,8 @@ def test_boss_batch_acks(client):
         assert len(events) == 2 and not events[1]["acked"]
         assert store.get_proposal(first)["status"] == "open" and store.get_proposal(first)["boss_ack_at"] is None
         assert client.get("/api/boss/feed").json()["digests"][0]["unacked"] == 1
+        assert ack(hidden, True).json() == {"updated_ids": [], "skipped": [{"id": i, "reason": "not_found"} for i in hidden]}
+        assert all(store.get_proposal(i)["boss_ack_at"] is None for i in hidden)
     finally:
         unsubscribe()
 
@@ -1606,8 +1599,6 @@ def test_boss_feed_reads_one_snapshot(tmp_path):
 
 
 def test_archive_legacy_learning_once(tmp_path):
-    from core.store import Store
-
     path = tmp_path / "legacy.db"
     store = Store(path)
     old = [_feed_proposal(store, target, payload={"source": "history"})
@@ -1616,15 +1607,24 @@ def test_archive_legacy_learning_once(tmp_path):
     accepted = _feed_proposal(store, "playbook_rule", status="accepted")
     with store._db:
         store._db.execute("DELETE FROM schema_migrations WHERE name='retire_legacy_learning_v1'")
-    store.close()
+    store._db.close()
     store = Store(path)
     for pid in old:
         row = store.get_proposal(pid)
         assert row["status"] == "stale" and row["payload"] == {"source": "history"}
+        assert row["decision_note"] == "旧学习待审已归档"
     assert store.get_proposal(accepted)["status"] == "accepted"
+    # A rule created by learning after the upgrade is mid auto-apply, not legacy: restarts keep it.
     pending = _feed_proposal(store, "playbook_rule")
-    store.close()
+    store._db.close()
     store = Store(path)
-    assert store.get_proposal(pending)["status"] == "open"
-    assert {p["id"] for p in store.list_proposals(status="open")} == set(keep)
-    store.close()
+    try:
+        assert store.get_proposal(pending)["status"] == "open"
+        # Internal dedupe and rule-limit checks still see the in-flight rule ...
+        assert {p["id"] for p in store.list_proposals(status="open")} == {*keep, pending}
+        # ... while the human review queue and the assistant only list knowledge and SOP changes.
+        assert {p["id"] for p in store.list_proposals(status="open", reviewable=True)} == set(keep)
+        assert {p["id"] for p in store.list_proposals(reviewable=True)} == {*old, *keep, accepted}
+        assert {row["id"] for row in store.open_proposal_titles()} == set(keep)
+    finally:
+        store._db.close()

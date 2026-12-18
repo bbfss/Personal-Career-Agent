@@ -4,7 +4,7 @@ import { UnconfirmedMutation } from "./tunnel/mux";
 import { platform } from "./platform";
 import type { DeviceKey, DeviceScope, EnvInfo } from "./devices";
 import type {
-  ActiveDraft, AssistantMessage, Annotation, Board, DpoFormat, DpoSourceFilter, DraftPendingAction, DraftToolTrace,
+  ActiveDraft, AssistantMessage, Annotation, Board, DraftPendingAction, DraftToolTrace,
   Agent, AgentCreate, AgentExamplesResponse, AgentPatch, AgentSummary, ChannelAccount, ChannelAccountCreate, ChannelAccountPatch, ChannelDriver, ChannelIdentity, ChannelLoginAction, ChannelLoginChallenge, WeChatBridgeLauncher, WeChatBridgeTestResult,
   ClientSchemaPayload, Contact, ContactCreate, ConversationItem, ConvStatus, FieldCreate, FieldOrderItem, FieldPatch, FieldSpec, FieldUsage,
   FileEntry, Health, Job,
@@ -148,20 +148,6 @@ export type Upload = Blob | { uri: string; name: string; type?: string };
 export interface NetworkAccess { lan: boolean; listening: boolean; port: number; addresses: string[] }
 export interface PairingCode { code: string; scopes: string[]; expires_at: number }
 export interface AuthSession { id: string; client_label: string; scopes: string[]; created_at: number; last_used_at: number }
-
-export interface DpoExportParams {
-  format?: DpoFormat;
-  agent_id?: string;
-  persona_id?: string;
-  persona_version?: string;
-  model?: string;
-  lora?: string;
-  source?: DpoSourceFilter;
-  split?: "all" | "train" | "eval";
-  system?: "sft" | "none";
-  meta?: 0 | 1;
-  include_tools?: 0 | 1;
-}
 
 export const errText = (e: unknown) =>
   isUnconfirmed(e) ? "连接中断，结果待确认，请核对后再操作" : e instanceof Error ? e.message : String(e);
@@ -522,7 +508,6 @@ export function createApiClient(options: ClientOptions) {
     clearToolsCache: () => { toolsCache = null; },
     fileUrl: (path: string) => absUrl("/api/files/" + path.split("/").map(enc).join("/")),
     exportUrl: (id: string) => absUrl(`/api/contacts/${enc(id)}/export`),
-    dpoExportUrl: (params: DpoExportParams = {}) => absUrl("/api/annotations/export.jsonl" + qs({ ...params })),
   };
 }
 

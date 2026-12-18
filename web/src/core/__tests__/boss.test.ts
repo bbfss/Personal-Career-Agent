@@ -4,6 +4,7 @@ import {
   legacyFeed,
   mergeAck,
   nextWindowExpiryMs,
+  onlyReview,
   proposalFeed,
   proposalKind,
   proposalTasks,
@@ -80,6 +81,21 @@ describe("workbench tasks", () => {
     ]);
     expect(f.counts).toEqual([]);
     expect(f.digests).toEqual([]);
+  });
+  it("drops learning counts an older device's server feed still reports", () => {
+    const base = feed([proposal(4, { target: "wiki_fact" })]);
+    const style = { kind: "style" as const, persona_id: "p", open: 3, unacked: 3, urgent: 1 };
+    const old = {
+      ...base,
+      counts: [...base.counts, style],
+      digests: [...base.digests, { ...base.digests[0], kind: "style" as const, persona_id: "p" }],
+      alerts: [...base.alerts, { ...alert, proposal_id: 9, target: "persona_style" as const }],
+    };
+    const f = onlyReview(old);
+    expect(f.counts.map((c) => c.kind)).toEqual(["knowledge"]);
+    expect(f.digests.every((d) => d.kind !== "style")).toBe(true);
+    expect(f.alerts.map((a) => a.target)).toEqual(["wiki_fact"]);
+    expect(proposalTasks(f, "a")).toHaveLength(proposalTasks(base, "a").length);
   });
   it("uses live conversation state before an outcome, including a newly pending draft", () => {
     expect(customerOutcome(undefined, "approved")).toBeUndefined();

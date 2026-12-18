@@ -315,7 +315,7 @@ function AttributionItem({ item }: { item: ProposalRunItem }) {
       {attributed ? targetPill(a.target!, isDataIssue(a.target!, a.payload, a.data_source_issue)) : <span className="pill pill-gray">无法归因</span>}
       {srcBadge && <span className={cx("pill", srcBadge.pill)}>{srcBadge.label}</span>}
       {(item.tool_trace_count ?? 0) > 0 && <span className="pill pill-gray">工具 {item.tool_trace_count}</span>}
-      {(item.tool_feedback_count ?? 0) > 0 && <span className="pill pill-warn">工具标错 {item.tool_feedback_count}</span>}
+      {(item.tool_feedback_count ?? 0) > 0 && <span className="pill pill-warn">工具反馈 {item.tool_feedback_count}</span>}
       {statusLabel && (attributed || statusLabel !== "无法归因") && <span className="pill pill-gray">{statusLabel}</span>}
       {a?.confidence != null && <span className="text-2xs tabular-nums text-faint">置信 {a.confidence.toFixed(2)}</span>}
       {!attributed && a?.reason_code && <span className="text-2xs text-faint">{REASON[a.reason_code] ?? a.reason_code}</span>}
@@ -516,7 +516,7 @@ function SettledRow({ p, ...rowProps }: { p: Proposal } & RowProps) {
     </div>
     {open && <div className="anim-in flex flex-col gap-2.5 px-3 pb-3 pl-8">
       {p.rationale && <p className="text-[13px] text-muted">{p.rationale}</p>}
-      {p.category === "example" ? <ExampleView p={p} /> : <Diff before={p.before_text} after={p.after_text} labels={diffLabels(p)} />}
+      <Diff before={p.before_text} after={p.after_text} labels={diffLabels(p)} />
       <p className="text-2xs text-muted">
         {p.status === "accepted" ? (p.applied_ref === "manual" ? "已转人工处理" : <>已写入 <code className="font-mono">{p.applied_ref}</code></>)
           : p.status === "stale" ? "已失效或归档" : st.label}
@@ -546,7 +546,7 @@ function ProposalCard({ p, activeVersion, ...rowProps }: { p: Proposal; activeVe
       <p className="font-medium leading-6">{p.target === "playbook_rule" && p.payload.condition ? "条件：" + String(p.payload.condition) : p.title}</p>
       {p.rationale && <p className="mt-0.5 text-[13px] leading-5 text-muted">{p.rationale}</p>}
     </div>
-    {p.category === "example" ? <ExampleView p={p} /> : p.target === "playbook_rule" ?
+    {p.target === "playbook_rule" ?
       <div><b>{p.payload.operation === "retire" ? "废弃依据" : "怎么做"}</b>
         <Diff before={String((p.payload.prev_rule as {action?: string} | undefined)?.action ?? p.before_text ?? "")} after={String(p.payload.action ?? p.after_text ?? "")} />
         {!!p.payload.reply && <div className="mt-2 rounded-md bg-hover p-3 text-[13px]">
@@ -591,42 +591,6 @@ function DiffLine({ kind, label, children }: { kind: "del" | "add"; label?: stri
       <p className="whitespace-pre-wrap break-words">{children}</p>
     </div>
   </div>;
-}
-
-type ExampleFact = { subject?: string; predicate?: string; value?: string; qualifier?: string | null };
-type ExamplePayload = {
-  source?: string;
-  comparison_source?: string;
-  messages?: { role: string; content: string }[];
-  reference_facts?: ExampleFact[];
-};
-
-function ExampleView({ p }: { p: Proposal }) {
-  const situation = typeof p.payload.situation === "string" ? p.payload.situation : "";
-  const action = typeof p.payload.action === "string" ? p.payload.action : "";
-  const example = p.payload.example as ExamplePayload | undefined;
-  const factsRaw = Array.isArray(p.payload.reference_facts) ? (p.payload.reference_facts as ExampleFact[]) : (example?.reference_facts ?? []);
-  const facts = factsRaw
-    .map((f) => [f.subject, f.predicate, f.value].filter(Boolean).join("：") + (f.qualifier ? `（${f.qualifier}）` : ""))
-    .filter(Boolean);
-  const question = [...(example?.messages ?? [])].reverse().find((m) => m.role === "user")?.content;
-  const compSrc = typeof p.payload.comparison_source === "string" ? p.payload.comparison_source : (example?.comparison_source ?? "");
-  const labels: [string, string] = compSrc === "synthetic_on_policy"
-    ? ["普通 AI 写法", "员工原话"]
-    : compSrc === "real_draft"
-      ? ["原 AI 草稿", "员工改写"]
-      : ["原回复", example?.source === "human" ? "人工回复" : "优质改写"];
-  return <>
-    {question && <p className="text-[13px] text-muted">客户：{showText(question)}</p>}
-    {(action || (situation && situation !== action)) && <div className="flex flex-wrap items-center gap-1.5 text-[13px]">
-      {action && <span className="pill pill-gray">动作 · {action}</span>}
-      {situation && situation !== action && <span className="pill pill-gray">意图 · {situation}</span>}
-    </div>}
-    {facts.length > 0 && <ul className="flex flex-wrap gap-1 text-2xs text-muted" aria-label="参考事实">
-      {facts.map((text, i) => <li key={i} className="rounded bg-hover px-1.5 py-0.5">{text}</li>)}
-    </ul>}
-    <Diff before={p.before_text} after={p.after_text} labels={labels} />
-  </>;
 }
 
 // ---------------------------------------------------------------- 证据

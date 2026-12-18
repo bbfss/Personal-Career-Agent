@@ -288,7 +288,7 @@ Skill 采用 Anthropic Agent Skills 的 `SKILL.md` 格式，记录调用次数�
 员工记录**先整理知识，再拿来训练**——直接全量 SFT 会学进错误、过时价格与情绪化回复。用法优先级：抽知识进 wiki → 挑典型对话做评测集 → 筛少量高质量对话做 SFT。
 
 - **选择性 SFT 流程**：解析并按会话切分 → 脱敏（Microsoft Presidio + 中文手机号 / 身份证 / 地址规则）→ 质量打分（是否解决、客户情绪变化、LLM 评审、与当前 wiki 是否一致）→ 去重 → 按场景配比只留高分 → 用当前 wiki 事实改写过时信息。借鉴 Hermes 轨迹压缩与 LIMA “少而精”。
-- **日常 DPO**：控制台 `(Agent 原稿, 人工定稿)` 偏好对；也可让 AI 出两个候选由人工二选一。
+- **日常 DPO**：控制台 `(Agent 原稿, 人工定稿)` 偏好对，用 `python -m data.cli export-dpo` 离线导出；也可让 AI 出两个候选由人工二选一。
 - **工具**：LLaMA-Factory（中文友好，SFT / DPO 均支持）、TRL / Unsloth（GPU）、MLX-LM（Mac 本地）。
 - **上线**：新权重作为新的模型插件，通过评测门后灰度切换。
 - **前提**：若推理只用云端 API，权重训练需服务商提供微调接口，或另行部署可训练的开源模型。
@@ -308,7 +308,7 @@ python3 -m data.cli --input data/raw/<员工> --out data/out/<员工> --intents 
 | 读取与切分 | `data/ingest.py` | 支持通用 JSONL / CSV 与微信导出 CSV（WeClone 通用 CSV 同款列，`is_sender=1` 为员工）；会话层采用字符 5-gram + 128 维 MinHash 近似去重（默认阈值 `0.8`，保留消息更多者；样本层同步做回复近似重复统计，暂只统计不删除）；非文字消息保留为 `[图片]` 等占位符（加 `--text-only` 整条丢弃），纯媒体回合不成样本；采用**双符号分离**：气泡内保留普通 `\n`，同一人 2 分钟内连发用 `<sep>` 合并为一个回合；不按时间切对话（同一 `conversation_id` 即同一段对话），每个员工回合取最近 6 个回合上下文并直接产出 OpenAI `messages`（`system` + 以 `user` 开头的上下文 + 末尾待评价的 `assistant` 回复）并去重；`--max-per-conversation`（默认 1000）限制单个联系人的样本数 |
 | 脱敏 | `data/redact.py` | 按气泡独立脱敏（避免跨 `<sep>` 粘连，仅处理 `messages[1:-1]` 和 `messages[-1]`）：手机、座机、身份证、银行卡、邮箱、链接、微信 / QQ 号、地址、长编号替换为占位符；已知姓名用 `--names` 传入；`--blocked` 命中的回复整条丢弃 |
 | 打分 | `data/score.py` · `data/intents.txt` | 一次请求输出 `quality`（1–5）、`style`（1–5）、`situation`（按 `data/intents.txt` 做客户意图识别）、`add_more_intention`（0/1，清单无合适项时新增意图）、`action`、`has_facts`（0/1，标记是否含事实性信息）、`reason`；新增意图汇总到 `new_intents.json` 供人工审核，不自动改写 `data/intents.txt` |
-| 人设 | `data/persona.py` | 本地统计（句长、`<sep>` 拆条比例、气泡内多行比例、句末标点、语气词、跨会话复现的惯用语、称呼、表情）+ LLM 风格规则 + 处理规则草稿 + 动态示范库；AI 腔禁用表自动剔除员工本人常用的说法 |
+| 人设 | `data/persona.py` | 本地统计（句长、`<sep>` 拆条比例、气泡内多行比例、句末标点、语气词、跨会话复现的惯用语、称呼、表情）+ LLM 风格规则 + 处理规则草稿 + 口吻素材（只用于静态 Voice Profile）；AI 腔禁用表自动剔除员工本人常用的说法 |
 
 产物（`data/out/<员工>/`）：**`samples.jsonl` 是唯一的训练主文件**（不再单独产出 `sft_candidates.jsonl`），每行含 `id`、`conversation_id`、`time`、`messages`（OpenAI 格式），启用 LLM 打分后同行追加 `quality`、`style`、`situation`、`add_more_intention`、`action`、`has_facts`、`reason`（失败时含 `error`）；其余产物为 `persona.md`、`style_stats.json`、`examples.jsonl`、`playbook_draft.md`、`new_intents.json`、`report.json` 及 `llm_cache/`。模型请求按内容缓存，重跑不重复计费。
 
