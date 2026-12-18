@@ -19,7 +19,7 @@ const RUN_STATUS: Record<ProposalRunStatus, { label: string; pill: string }> = {
   failed: { label: "失败", pill: "pill-red" },
 };
 const TARGET_LABEL: Record<ProposalTarget, string> = {
-  persona_style: "言语风格", playbook_rule: "接待规则", skill_sop: "业务技能", wiki_fact: "知识核对", example: "黄金对比例子",
+  persona_style: "言语风格", playbook_rule: "工作规则", skill_sop: "业务技能", wiki_fact: "知识核对", example: "黄金对比例子",
 };
 const PROPOSAL_STATUS: Record<ProposalStatus, { label: string; pill: string }> = {
   open: { label: "待审阅", pill: "pill-blue" },

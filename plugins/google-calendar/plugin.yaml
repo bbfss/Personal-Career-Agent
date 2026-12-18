@@ -2,7 +2,7 @@ id: google-calendar
 name: Google Calendar
 icon: 📅
 category: calendar
-description: 查看日程空档并安排面试。
+description: 查看日程空档并安排会议或预约。
 version: '1.0'
 kind: connector
 auth: oauth2

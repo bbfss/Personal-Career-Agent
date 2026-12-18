@@ -9,6 +9,8 @@ from typing import Any, Sequence
 
 from core.workspace import ai_readable, ai_writable
 
+from .prompt_data import contact_noun
+
 _H2_RE = re.compile(r"^##\s+.+")
 
 
@@ -86,7 +88,7 @@ def render_profile_snapshot(snapshot: dict[str, Any] | None) -> str:
     if not snapshot:
         return ""
     cid = str(snapshot.get("contact_id") or "")
-    subject = "客户" if snapshot.get("preset") == "general" else "骑手"
+    subject = contact_noun(snapshot.get("preset"))
     if not snapshot.get("exists"):
         return f"当前{subject}：{cid}（还没有档案）"
 
@@ -112,7 +114,7 @@ def diff_profile_snapshot(
     if baseline is None:
         return render_profile_snapshot(current)
 
-    subject = "客户" if current.get("preset") == "general" else "骑手"
+    subject = contact_noun(current.get("preset"))
     base_exists = bool(baseline.get("exists"))
     curr_exists = bool(current.get("exists"))
     if not base_exists and not curr_exists:

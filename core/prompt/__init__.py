@@ -26,11 +26,12 @@ from .pre_turn_context import (
     resolve_reply_rhythm_settings,
     should_activate_reply_rhythm,
 )
-from .prompt_data import UNTRUSTED_DATA_NOTICE, escape_prompt_text, serialize_prompt_data
+from .prompt_data import UNTRUSTED_DATA_NOTICE, contact_noun, counterpart, escape_prompt_text, serialize_prompt_data
 from .system_prompt import (
     ConversationScope,
     POST_TOOL_VOICE_REMINDER,
     compile_voice_profile,
+    post_tool_voice_reminder,
     render_agent_instruction,
 )
 
@@ -47,6 +48,8 @@ __all__ = [
     "build_compaction_messages",
     "build_profile_snapshot",
     "build_reply_rhythm",
+    "contact_noun",
+    "counterpart",
     "compile_voice_profile",
     "diff_markdown_memory",
     "diff_profile_snapshot",
@@ -54,6 +57,7 @@ __all__ = [
     "format_messages_for_compaction",
     "is_dialog_message",
     "maybe_compact_conversation",
+    "post_tool_voice_reminder",
     "render_agent_instruction",
     "render_compacted_history_message",
     "render_profile_snapshot",

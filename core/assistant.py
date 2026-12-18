@@ -1,4 +1,4 @@
-"""老板助理。只向模型开放业务查询，独立于客服的发送和审批流程。"""
+"""老板助理。只向模型开放业务查询，独立于对外回复的发送和审批流程。"""
 import json
 from collections import Counter
 from datetime import datetime, timedelta
@@ -113,7 +113,7 @@ class Lookup:
             return self.results([{**c, "messages": [
                 {k: m[k] for k in ("role", "text", "created_at")} for m in messages if m["kind"] != "event"]}])
         if name in ("search_wiki", "read_wiki"):
-            # 部分客服预设只注册搜索。助理复用内置读取函数，仍按 agent 权限过滤文档。
+            # 部分预设只注册搜索。助理复用内置读取函数，仍按 agent 权限过滤文档。
             if "search_wiki" not in self.ctx.registry().available():
                 return {"error": "知识库工具不可用"}
             try:

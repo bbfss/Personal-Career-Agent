@@ -191,7 +191,7 @@ export interface DeviceConn {
   readonly status: DeviceStatus;
   readonly connState: ConnState;
   readonly enabled: boolean;
-  /** 桌面端处于仅远程遥控模式：本机后端只做账号代理，不作为客服服务端目标 */
+  /** 桌面端处于仅远程遥控模式：本机后端只做账号代理，不作为 AI 服务端目标 */
   readonly isRemoteOnly: boolean;
   /** 经本机后端的 /api/peers 代理连接（断线重试期间按首选线路判断）：本机重启时会一起断开 */
   readonly isProxyRoute: boolean;

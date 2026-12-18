@@ -5,12 +5,13 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
+from core.prompt.prompt_data import contact_noun
 from core.tools import ToolContext, ToolError
 
 
 def resolve_cid(ctx: ToolContext, contact_id: str | None) -> str:
     cid = contact_id or ctx.contact_id
-    subject = "客户" if ctx.workspace.preset == "general" else "骑手"
+    subject = contact_noun(ctx.workspace.preset)
     if not cid:
         raise ToolError(f"缺少 contact_id：当前没有对话对象，请指定{subject}编号")
     if (ctx.actor == "agent" or ctx.config.get("enforce_contact_scope")) and ctx.contact_id and cid != ctx.contact_id:

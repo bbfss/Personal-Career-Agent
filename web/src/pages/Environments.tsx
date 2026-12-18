@@ -1,5 +1,5 @@
 // 设置 › 环境与账号：把原「环境」与「账号与访问」融合为一页（`#/environments` 与 `#/account` 均渲染本页）。
-// 自上而下：账号与本机角色 → 全网多端连接拓扑（左列全部客户端、右列全部客服服务端，支持双向选择高亮）→ 访问与安全（折叠收纳）。
+// 自上而下：账号与本机角色 → 全网多端连接拓扑（左列全部客户端、右列全部 AI 服务端，支持双向选择高亮）→ 访问与安全（折叠收纳）。
 // 布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、EnvironmentsMap：分组卡片 + 设备行 + 连线地图；
 // 账号目录里的设备（云端）与离线配对的设备（Phase 2）合并显示；添加环境按电脑 / 服务器 / 手机分别引导。
 import {
@@ -241,7 +241,7 @@ async function kickEndpoint(ep: CloudEndpoint) {
     }
     return;
   }
-  const roleHint = ep.role === "server" ? "\n它是客服服务端，移出后将自动停止对外回复。" : "";
+  const roleHint = ep.role === "server" ? "\n它是 AI 服务端，移出后将自动停止对外回复。" : "";
   const identityLine = `平台：${ep.platform || "unknown"} · 指纹：${ep.key_fp.slice(0, 8)}`;
   if (!window.confirm(`把「${ep.name}」踢出账号？\n${identityLine}\n它将立即断开连接，需重新批准才能再连。${roleHint}`)) return;
   try {
@@ -702,7 +702,7 @@ function deviceSubtitle(device: SavedDevice, status?: DeviceStatus) {
 }
 
 // ---------------------------------------------------------------- 拓扑模型（纯函数，地图、列表与单测共用）
-// 左列全部客户端（当前客户端置顶 + 其他遥控端 + 局域网访客），右列全部客服服务端（含待批准请求）。
+// 左列全部客户端（当前客户端置顶 + 其他遥控端 + 局域网访客），右列全部 AI 服务端（含待批准请求）。
 // 连线 = 客户端 ↔ 服务端的真实连接关系：当前客户端用实时路线与延迟；其他遥控端按信任组 targets 连向服务端、按双方在线态决定线型；
 // 局域网访客只连向它实际归属的宿主服务端（host_device_id）。
 
@@ -982,7 +982,7 @@ function TopologyMap({ topo, focus, onSelect, onAdd }: {
           客户端<span className="tabular-nums text-faint">{clients.length}</span>
         </p>
         <p className="absolute flex items-baseline gap-1.5 text-2xs font-medium text-muted" style={{ left: x2 + 2, top: PAD_Y }}>
-          客服服务端<span className="tabular-nums text-faint">{servers.length - pendingCount}</span>
+          AI 服务端<span className="tabular-nums text-faint">{servers.length - pendingCount}</span>
           {pendingCount > 0 && <span className="text-warn">· {pendingCount} 个待批准</span>}
         </p>
         <svg className="pointer-events-none absolute left-0 top-0 overflow-visible" width={content} height={height} aria-hidden>
@@ -1056,7 +1056,7 @@ function TopologyMap({ topo, focus, onSelect, onAdd }: {
             className="absolute flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-line bg-panel/70 text-2xs text-muted transition-colors hover:bg-hover hover:text-fg"
             style={{ left: x2, top: sTop, width: NODE_W, height: NODE_H }}
           >
-            <Plus className="h-3.5 w-3.5" />添加客服服务端
+            <Plus className="h-3.5 w-3.5" />添加 AI 服务端
           </button>
         )}
       </div>
@@ -1105,7 +1105,7 @@ const VIEW_KEY = "environments-view";
 
 // ---------------------------------------------------------------- 账号与本机角色
 
-/** 桌面端本机角色：在这台电脑运行客服服务端 / 仅远程遥控 */
+/** 桌面端本机角色：在这台电脑运行 AI 服务端 / 仅远程遥控 */
 function DesktopRoleRow({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolean }) {
   const { state } = useDesktopHostState();
   const [busy, setBusy] = useState(false);
@@ -1116,14 +1116,14 @@ function DesktopRoleRow({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolea
   const toggle = async (nextAgent: boolean) => {
     if (switching || nextAgent === isAgent) return;
     if (nextAgent && hasOtherOnlineServer) {
-      if (!window.confirm("账号下已有其他在线客服服务端。\n开启后本机将独立运行客服 Agent（数据与远端分开），请避免在两台设备上同时登录同一外部渠道账号。确认开启？")) return;
+      if (!window.confirm("账号下已有其他在线 AI 服务端。\n开启后本机将独立运行 AI 员工（数据与远端分开），请避免在两台设备上同时登录同一外部渠道账号。确认开启？")) return;
     } else if (!nextAgent) {
-      if (!window.confirm("关闭后将停止本机客服服务端，本地资料与配置会保留在磁盘上，可随时重新开启。确认切换为仅远程遥控？")) return;
+      if (!window.confirm("关闭后将停止本机 AI 服务端，本地资料与配置会保留在磁盘上，可随时重新开启。确认切换为仅远程遥控？")) return;
     }
     setBusy(true);
     try {
       await setDesktopRole(nextAgent ? "agent" : "remote");
-      toast(nextAgent ? "已开启本机客服服务端" : "已切换为仅远程遥控", "ok");
+      toast(nextAgent ? "已开启本机 AI 服务端" : "已切换为仅远程遥控", "ok");
       void refreshDirectory().catch(() => {});
     } catch (e) {
       toast(errText(e), "error");
@@ -1137,9 +1137,9 @@ function DesktopRoleRow({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolea
   ) : state?.hostStatus === "error" && state.error ? (
     <span className="text-danger">{state.error}</span>
   ) : isAgent ? (
-    "客服 Agent 正在这台电脑运行，同账号其他设备可远程遥控它"
+    "AI 员工正在这台电脑运行，同账号其他设备可远程遥控它"
   ) : (
-    "这台电脑只作为客户端，远程遥控同账号其他设备上的客服服务端"
+    "这台电脑只作为客户端，远程遥控同账号其他设备上的 AI 服务端"
   );
   return (
     <SettingsRow
@@ -1157,11 +1157,11 @@ function DesktopRoleRow({ hasOtherOnlineServer }: { hasOtherOnlineServer: boolea
                 aria-checked={isAgent === agent}
                 disabled={switching}
                 className={cx("seg-item gap-1.5", isAgent === agent && "seg-on")}
-                title={agent ? "在这台电脑运行客服服务端" : "仅远程遥控"}
+                title={agent ? "在这台电脑运行 AI 服务端" : "仅远程遥控"}
                 onClick={() => void toggle(agent)}
               >
                 {agent ? <Server className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
-                {agent ? "运行客服服务端" : "仅远程遥控"}
+                {agent ? "运行 AI 服务端" : "仅远程遥控"}
               </button>
             ))}
           </div>
@@ -1394,7 +1394,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
       }
       subtitle={localErr
         ? <span className="text-danger">{PHASE_TEXT[localStatus.phase]}</span>
-        : info ? `本机 · 客服服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
+        : info ? `本机 · AI 服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
       {(anyRemote || isTroubled(localStatus)) && <DeviceActions id="local" enabled status={localStatus} />}
     </EnvironmentRow>
   );
@@ -1405,7 +1405,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
       online: localStatus?.phase === "online" || !!localEndpoint?.online,
       selfWire: wireState(true, localStatus), selfLabel: selfRouteLabel("本机", true, localStatus),
       icon: <Laptop />, dot: statusDotOf(true, localStatus), bad: localErr,
-      sub: localStatus?.phase === "online" ? "客服服务端 · 正在运行" : PHASE_TEXT[localStatus?.phase ?? "connecting"],
+      sub: localStatus?.phase === "online" ? "AI 服务端 · 正在运行" : PHASE_TEXT[localStatus?.phase ?? "connecting"],
     } satisfies TopoServer]),
     ...others.map((d): TopoServer => {
       const s = statusOf(d);
@@ -1473,14 +1473,14 @@ export default function Environments({ routeId }: { routeId?: string }) {
           </>
         ) : (
           <>
-            {groupLabel("客服服务端", serverCount + pending.length)}
+            {groupLabel("AI 服务端", serverCount + pending.length)}
             {localRow}
             {others.map(row)}
             <PendingRows requests={pending} />
             {others.length === 0 && pending.length === 0 && (
               <SettingsRow
-                title={localIsServer ? "还没有其他设备" : "还没有可连接的客服服务端"}
-                description={localIsServer ? "添加一台设备后，可以在这里查看和操作它的会话。" : "可在上方开启本机客服服务端，或添加其他设备。"}
+                title={localIsServer ? "还没有其他设备" : "还没有可连接的 AI 服务端"}
+                description={localIsServer ? "添加一台设备后，可以在这里查看和操作它的会话。" : "可在上方开启本机 AI 服务端，或添加其他设备。"}
                 control={<button className="btn-outline" onClick={() => setAdding(true)}><Plus className="h-4 w-4" />添加环境</button>}
               />
             )}
@@ -1550,7 +1550,7 @@ function PairingPanel({ client, network, base, readOnly }: { client: ApiClient; 
   );
 }
 
-/** 临时局域网共享与配对区：自动选择可用客服服务端，多台服务端时可切换；inline 时嵌入折叠块，不再自带分区标题 */
+/** 临时局域网共享与配对区：自动选择可用 AI 服务端，多台服务端时可切换；inline 时嵌入折叠块，不再自带分区标题 */
 export function LanSharingSection({ inline = false }: { inline?: boolean } = {}) {
   const st = useEnrollState();
   const { connections } = useDevices();

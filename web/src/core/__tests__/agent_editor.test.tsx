@@ -51,7 +51,7 @@ async function edit(selector: string, value: string) {
 it("blocks parallel field splicing on 409 conflict and lets user save intact draft as a new version", async () => {
   await render("one");
   expect(document.querySelector('[aria-label="人设"]')).toBeNull();
-  await edit('[aria-label="接待规则"]', "mine");
+  await edit('[aria-label="工作规则"]', "mine");
   const latest = { ...base, version_revision: "latest", model: { ...base.model, model: "remote-m" }, playbook: base.playbook };
   client.agent.mockResolvedValue(latest);
   client.saveAgentVersion.mockRejectedValueOnce(new ApiError(409, "changed", "REVISION_CONFLICT"));
@@ -61,7 +61,7 @@ it("blocks parallel field splicing on 409 conflict and lets user save intact dra
   expect(client.agent).toHaveBeenCalledTimes(2);
   // Remote model MUST NOT be spliced into the local version draft
   expect(document.querySelector<HTMLInputElement>('input[name="model"]')!.value).toBe("");
-  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="接待规则"]')!.value).toBe("mine");
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="工作规则"]')!.value).toBe("mine");
   expect(button("保存").disabled).toBe(true);
   // Clicking「存为新版本」in the conflict banner creates a clean new version with the complete intact draft
   const bannerCreate = [...document.querySelectorAll('[role="status"] button')].find(b => b.textContent === "存为新版本")!;
@@ -74,7 +74,7 @@ it("blocks parallel field splicing on 409 conflict and lets user save intact dra
 
 it("allows explicit overwrite with intact local draft after choosing 保留我的 on conflict", async () => {
   await render("one");
-  await edit('[aria-label="接待规则"]', "mine");
+  await edit('[aria-label="工作规则"]', "mine");
   const latest = { ...base, version_revision: "latest", playbook: "theirs", persona: "remote" };
   client.agent.mockResolvedValue(latest);
   client.saveAgentVersion.mockRejectedValueOnce(new ApiError(409, "changed", "REVISION_CONFLICT")).mockResolvedValue(latest);

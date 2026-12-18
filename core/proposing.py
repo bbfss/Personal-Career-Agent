@@ -349,15 +349,15 @@ def _annotation_seen_at(ann: dict[str, Any], *, now_ts: float, now_override: boo
 
 # ---- Stage 1：逐条归因 Prompt 与 G1–G8 确定性门禁 ----
 
-ATTRIBUTION_SYSTEM_PROMPT = """你是客服标注归因分析专家（提议机制第一阶段）。
-请逐条分析经过脱敏的客服标注快照，并输出严格 JSON。
+ATTRIBUTION_SYSTEM_PROMPT = """你是对话标注归因分析专家（提议机制第一阶段）。
+请逐条分析经过脱敏的人工标注快照，并输出严格 JSON。
 说明：`source="draft_edit"` 为人机交互模式发前实时审批/改稿/拒稿重试沉淀，是人工监督信号；附带 `tool_trace`（含只读查询结果与暂存写操作）以及人工对工具调用的拒绝/标错明细 `tool_feedback`（原因同时已汇总至 `comment` 供逐字引用）。
 
 核心铁律：
 1. **默认答案是 `unattributable`**！只有当你能从 `rejected / chosen / comment` 中逐字引用证据，指出一个可观察、可复现、与具体{customer_label}无关的 AI 错误行为时，才判为 `attributed`。
 2. 仅涉及语感、语气词、措辞润色、分段节奏或口语化改写的，一律判为 `unattributable`（`reason_code="style_nuance"`），不强行编造规则。
 3. 严禁输出 `persona_style`、`tool_policy` 或任何规定以外的 target！唯一允许的 3 个目标桶为：
-   - `playbook_rule`：场景写触发条件，怎么做写直接回复、工具调用或执行已有 SOP。把有依据的信息取舍和措辞归在对应场景中（归入 playbook.md 托管块）。payload: `{"situation": "客户情境", "action": "具体处理步骤或工具用法"}`
+   - `playbook_rule`：场景写触发条件，怎么做写直接回复、工具调用或执行已有 SOP。把有依据的信息取舍和措辞归在对应场景中（归入 playbook.md 托管块）。payload: `{"situation": "{customer_label}情境", "action": "具体处理步骤或工具用法"}`
    - `skill_sop`：多步业务 SOP 修改或新建（归入 workspace/skills/<id>/SKILL.md）。payload: `{"skill_id": "...", "action": "update|create", "before_text": "可选待替换原文片段", "after_text": "修改后的片段或正文", "name": "新建时必填", "description": "新建时选填", "tools": []}`
    - `wiki_fact`：知识库过时事实修订，或工具返回错误数据告警（归入 workspace/wiki/*.md 或工具数据源告警，绝不修改源码）。
      - 若是 Wiki 过时事实：payload: `{"wiki_path": "相对 wiki/ 的 .md 路径", "stale_quote": "文档中原文片段", "correction": "修订后表述", "data_source_issue": false}`
@@ -432,7 +432,7 @@ def _build_attribution_messages(
         indent=2,
     )
     return [
-        {"role": "system", "content": (_domain_prompt(ATTRIBUTION_SYSTEM_PROMPT, domain).replace("推荐岗位前先查名额", "说明服务前先核实政策") if general else _domain_prompt(ATTRIBUTION_SYSTEM_PROMPT, domain))},
+        {"role": "system", "content": _domain_prompt(ATTRIBUTION_SYSTEM_PROMPT, domain)},
         {"role": "user", "content": user_content},
     ]
 

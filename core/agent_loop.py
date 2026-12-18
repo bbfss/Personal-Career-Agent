@@ -20,14 +20,16 @@ from plugins.messaging.send_message import INTERNAL_MESSAGE_STATE, markdown_issu
 from . import llm
 from .embeddings import Embeddings
 from .prompt import (
-    POST_TOOL_VOICE_REMINDER,
     attach_turn_context,
+    contact_noun,
+    counterpart,
     build_profile_snapshot,
     build_reply_rhythm,
     compile_voice_profile,
     diff_profile_snapshot,
     is_dialog_message,
     maybe_compact_conversation,
+    post_tool_voice_reminder,
     render_agent_instruction,
     render_compacted_history_message,
     render_profile_snapshot,
@@ -481,8 +483,7 @@ def _exec_tool_calls(
             elif stage_writes and _tool_is_write(ctx, name):
                 target_cid = str(args.get("contact_id") or "").strip()
                 if target_cid and target_cid != contact_id:
-                    subject = "客户" if ctx.workspace.preset == "general" else "骑手"
-                    result = {"ok": False, "error": f"当前只能操作本会话{subject}，不能跨会话修改或发送"}
+                    result = {"ok": False, "error": f"当前只能操作本会话的{contact_noun(ctx.workspace.preset)}，不能跨会话修改或发送"}
                 else:
                     staged = True
                     if name == "send_message":
@@ -807,17 +808,17 @@ def _run_tool_rounds(
                 if retried_empty:
                     if require_send and delivery_state["had_continuing_send"]:
                         raise llm.LLMError(
-                            "模型未返回可发送的客服回复：仅发送了过程应声（continuing=true），未调用 send_message(continuing=false) 发送最终回复"
+                            "模型未返回可发送的回复：仅发送了过程应声（continuing=true），未调用 send_message(continuing=false) 发送最终回复"
                         )
                     return _finish("")
                 retried_empty = True
                 reminder = MISSING_SEND_MESSAGE_EMPTY_REMINDER if require_send else EMPTY_REPLY_REMINDER
-                if ctx.workspace.preset == "general":
-                    reminder = reminder.replace("骑手", "客户")
+                # 提醒文案以“骑手”起草，通用预设下逐句换成“对方”读起来同样通顺
+                reminder = reminder.replace("骑手", counterpart(ctx.workspace.preset))
                 msgs = [*msgs, {"role": "system", "content": reminder}]
                 continue
             if require_send and tool_rounds < MAX_TOOL_ROUNDS:
-                subject = "客户" if ctx.workspace.preset == "general" else "骑手"
+                subject = counterpart(ctx.workspace.preset)
                 reasons = [
                     "上一轮只发了过程应声（continuing=true），尚未调用 send_message(continuing=false) 发送最终回复"
                     if delivery_state["had_continuing_send"]
@@ -828,7 +829,7 @@ def _run_tool_rounds(
                     reasons.append(text_err)
                 err = "；".join(reasons)
                 if retried_text:
-                    raise llm.LLMError(f"模型未返回可发送的客服回复：{err}")
+                    raise llm.LLMError(f"模型未返回可发送的回复：{err}")
                 retried_text = True
                 msgs = [
                     *msgs,
@@ -851,7 +852,7 @@ def _run_tool_rounds(
                     text = humanize_ai_bubbles(text, max_bubbles=max_bubbles)
                 return _finish(text)
             if retried_text:
-                raise llm.LLMError(f"模型未返回可发送的客服回复：{err}")
+                raise llm.LLMError(f"模型未返回可发送的回复：{err}")
             retried_text = True
             msgs = [
                 *msgs,
@@ -917,7 +918,7 @@ def _run_tool_rounds(
         called_names = {c["function"]["name"] for c in normalized_calls}
         if has_voice_profile and not voice_refreshed and (called_names & _VOICE_REFRESH_TOOLS):
             voice_refreshed = True
-            msgs.append({"role": "system", "content": POST_TOOL_VOICE_REMINDER})
+            msgs.append({"role": "system", "content": post_tool_voice_reminder(ctx.workspace.preset)})
         if (
             MAX_TOOL_ROUNDS >= 3
             and tool_rounds == MAX_TOOL_ROUNDS - 1
@@ -1275,8 +1276,7 @@ def draft_retry_with_meta(
         "重要约束：你上一版待审批的拟发送回复与暂存写操作均未发给骑手、也未实际执行，骑手完全不知道上一版的存在。",
         "严禁向骑手道歉或提及“抱歉刚才说错了 / 上一版 / 重新说明”等字样；直接按下面的人工审批反馈，生成面向骑手的新一版完整方案（如需补查工具或修正写操作，直接重新调用）。",
     ]
-    if ctx.workspace.preset == "general":
-        lines = [line.replace("骑手", "客户") for line in lines]
+    lines = [line.replace("骑手", counterpart(ctx.workspace.preset)) for line in lines]
     from .workspace import private_wiki_docs, text_references_private_wiki
     private_docs = private_wiki_docs(ctx.workspace)
     parent_sample = parent_draft.get("sample") if isinstance(parent_draft.get("sample"), dict) else {}

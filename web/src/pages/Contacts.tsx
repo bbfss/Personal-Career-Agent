@@ -1031,7 +1031,7 @@ function CloseBehaviorSettings() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <span id="close-behavior-label" className="text-[13px]">点击关闭按钮时</span>
-          <p className="mt-0.5 text-2xs text-muted">仅本机作为客服服务端运行时生效</p>
+          <p className="mt-0.5 text-2xs text-muted">仅本机作为 AI 服务端运行时生效</p>
         </div>
         <div role="radiogroup" aria-labelledby="close-behavior-label" className="seg">
           {CLOSE_BEHAVIORS.map(({ k, label }) => (

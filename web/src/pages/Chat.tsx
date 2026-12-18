@@ -139,7 +139,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
   const [muted, setMuted] = useState(() => isMuted(id, device));
   const composer = useRef<ComposerActions>(null);
   const draftCardRef = useRef<HTMLDivElement>(null);
-  // 底部只保留一个工作区：有待审批草稿时显示草稿，客服可临时切到手写回复（两者保持挂载以保留输入）
+  // 底部只保留一个工作区：有待审批草稿时显示草稿，人工可临时切到手写回复（两者保持挂载以保留输入）
   const [manualReply, setManualReply] = useState(false);
   const [replyView, setReplyView] = useState<ReplyView | null>(null);
   const activeDraftId = contact?.active_draft?.id ?? null;
