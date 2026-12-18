@@ -1,19 +1,20 @@
 // 工作台：左栏分类导航（待办 / 助理 + 按类型），中间待办队列或助理对话；右侧是全局助理栏。
 // 手机：大标题 + 一句话摘要 + 「需要你」分组列表 + 阶段。
-// 当前范围内各设备的会话和告警合并展示；写操作走各条记录所属设备。
-// 助理页：上面是待办简报，下面是与助理的对话；右侧助理栏在这一页收起，头像飞到输入框。
+// 当前范围内各设备的会话合并展示；写操作走各条记录所属设备。
+// 助理页以对话为主体：开头一段简报（等你处理的客户），之后是对话；右侧助理栏在这一页收起，头像飞到输入框。
+// Playbook 自动学习，知识库与 SOP 单独审核。
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  BookOpen, Drama, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, Sparkles, SquarePen,
+  Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck, Ellipsis, ListChecks, Loader2, MessageSquare, MessagesSquare, SquarePen,
 } from "lucide-react";
 import {
-  customerKind, customerOutcome, taskCounts, retryDevice, resolveHistoryAgent, homePath, parseHomeRoute, useDeviceKey, proposalKind, proposalKinds, kindLabel, proposalTasks, stableOrder, visibleTasks, mergeAck, legacyFeed, onlyReview, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, type ProposalKind, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
+  customerKind, customerOutcome, retryDevice, homePath, parseHomeRoute, useDeviceKey, proposalKinds, kindLabel, stableOrder, visibleTasks, mergeAck, legacyFeed, onlyReview, nextWindowExpiryMs, isUnconfirmed, type BossFeed, type FeedAck, errText, handoffContact, makeRef, platform, refKey, setContactStatus, stageField, stageOrder, supports, useConn, useConnections, useLegacySchema, useMergedConvs, useScopedAgents,
   useScopeFields, useWorkspace,
-  type AgentSummary, type BossAlert, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent, type ScopedConversation,
+  type AgentSummary, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent, type ScopedConversation,
 } from "../core";
 import { ProposalInbox } from "./Proposals";
-import { AssistantComposer, AssistantMark, AssistantMessages, NewConversation, useAssistantSession } from "../components/Assistant";
-import { SourceBadge, Avatar, cx, DeviceBadge, go, href, Popover, relTime, TitlebarStrip, toast, useMedia, useMinuteTick } from "../ui";
+import { AssistantComposer, AssistantMark, AssistantMessages, AssistantSuggestions, NewConversation, useAssistantSession } from "../components/Assistant";
+import { Avatar, cx, DeviceBadge, go, href, Popover, relTime, TitlebarStrip, toast, useMedia, useMinuteTick } from "../ui";
 
 type Conv = ScopedConversation;
 // ---------------------------------------------------------------- 待办类型
@@ -259,7 +260,7 @@ function useHandoffReasons(items: Item[]) {
 
 // ---------------------------------------------------------------- 共享上下文
 
-type Ctx = { sources: FeedSource[]; ready: boolean; partial: boolean; enabled: DeviceConn[]; staff: Staff; agents: ScopedAgent[]; multi: boolean; stage?: FieldSpec; reasonOf: (c: Conv) => Reason | undefined };
+type Ctx = { sources: FeedSource[]; enabled: DeviceConn[]; staff: Staff; agents: ScopedAgent[]; multi: boolean; stage?: FieldSpec; reasonOf: (c: Conv) => Reason | undefined };
 const BossCtx = createContext<Ctx>(null as unknown as Ctx);
 
 export default function Boss({ routeId }: { routeId?: string; agents?: AgentSummary[] }) {
@@ -271,34 +272,29 @@ export default function Boss({ routeId }: { routeId?: string; agents?: AgentSumm
   const staff = useStaff(agents);
   const g = useGroups();
   const sources = useBossFeed(enabled);
-  const ready = enabled.length > 0 && enabled.length === sources.length && sources.every(s => s.countsReady);
-  const partial = !ready && sources.some(s => s.countsReady) && sources.length === enabled.length &&
-    sources.every(s => s.countsReady || !!s.error || s.conn.status.phase !== "online" && s.conn.status.phase !== "connecting");
   const device = useDeviceKey();
   const route = parseHomeRoute(routeId);
   const {view} = route;
   const filter = route.view === "todo" && route.filter !== "todo" ? route.filter ?? null : null;
-  const counts = taskCounts(g.need.length, sources.flatMap(s => s.data ? proposalTasks(s.data,s.identity) : []));
-  const alerts = counts.assistant;
   const scopeKey = JSON.stringify(enabled.map(c => c.identityKey));
   const detail = route.view === "proposals" && <div className="min-h-0 flex-1 overflow-auto">{wide && <TitlebarStrip overlap={20} />}<ProposalInbox key={routeId + device} kind={route.kind} connections={enabled}
     focus={route.personaId ? {device, personaId:route.personaId} : undefined} /></div>;
   const reasonOf = useHandoffReasons(g.need);
   const stage = stageField(useScopeFields());
   useLegacySchema(enabled);
-  const ctx: Ctx = { staff, agents, multi, stage, reasonOf, sources, ready, partial, enabled };
+  const ctx: Ctx = { staff, agents, multi, stage, reasonOf, sources, enabled };
   let body: ReactNode;
   if (!wide) {
-    body = view === "assistant" ? <div className="flex h-full min-h-0 flex-col bg-panel"><BossChat key={scopeKey} g={g} alerts={alerts} back /></div>
+    body = view === "assistant" ? <div className="flex h-full min-h-0 flex-col bg-panel"><BossChat key={scopeKey} g={g} back /></div>
       : route.view === "proposals" ? <div className="flex h-full flex-col"><PhoneHead title="提议待审" back={href("home")} /><nav aria-label="提议类型" className="flex gap-5 border-b border-line px-4">{proposalKinds.map(k => <a key={k} aria-current={route.kind === k ? "page" : undefined} className={cx("flex h-11 items-center border-b-2", k === route.kind ? "border-fg" : "border-transparent text-muted")} href={href("home",homePath(k))}>{kindLabel[k]}</a>)}</nav>{detail}</div>
       : routeId === "todo" || filter ? <PhoneList g={g} filter={filter} />
-      : <PhoneHome g={g} alerts={alerts} />;
+      : <PhoneHome g={g} />;
   } else {
     body = (
       <div className="flex h-full min-h-0 bg-panel">
-        <BossNav selected={route.view === "proposals" ? route.kind : undefined} view={view} filter={filter} g={g} alerts={alerts} />
+        <BossNav selected={route.view === "proposals" ? route.kind : undefined} view={view} filter={filter} g={g} />
         <section className="flex min-w-0 flex-1 flex-col">
-          {view === "assistant" ? <BossChat key={scopeKey} g={g} alerts={alerts} />
+          {view === "assistant" ? <BossChat key={scopeKey} g={g} />
             : detail || <Todo g={g} filter={filter} />}
         </section>
       </div>
@@ -472,13 +468,30 @@ function SetupRows({ conn, className }: { conn: DeviceConn; className?: string }
 const NAV = "flex h-8 items-center gap-2.5 rounded-md px-2.5 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg";
 const NAV_ON = "bg-select font-medium text-fg hover:bg-select";
 
-function BossNav({ selected, view, filter, g, alerts }: { selected?: ProposalKind; view: string; filter: Kind | null; g: Groups; alerts: number }) {
-  const {sources,ready,partial,enabled} = useContext(BossCtx);
-  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
+function ReviewLinks({ phone, selected }: { phone?: boolean; selected?: string }) {
+  const { sources, enabled } = useContext(BossCtx);
+  const counts = sources.flatMap(s => s.data?.counts ?? []);
+  const incomplete = sources.length < enabled.length || sources.some(s => !s.data || s.truncated);
+  return <>
+    {phone ? <PhoneSection title="业务待审" /> : <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">业务待审</div>}
+    <div className={phone ? GROUP : undefined}>
+      {proposalKinds.map(k => {
+        const n = counts.reduce((sum, c) => c.kind === k ? sum + c.open : sum, 0);
+        return <a key={k} href={href("home", homePath(k))} aria-current={selected === k ? "page" : undefined}
+          className={phone ? "flex min-h-[52px] items-center px-4 text-[15px]" : cx(NAV, selected === k && NAV_ON)}>
+          {kindLabel[k]}<span className="ml-auto tabular-nums text-muted">{incomplete ? (n ? n + "+" : "—") : n}</span>
+        </a>;
+      })}
+    </div>
+  </>;
+}
+
+function BossNav({ selected, view, filter, g }: { selected?: string; view: string; filter: Kind | null; g: Groups }) {
+  const { enabled } = useContext(BossCtx);
   const customersReady = g.loaded && enabled.every(c => c.convs.convs !== null && !c.convs.error);
   const todoOn = view === "todo" && !filter;
-  const Count = ({ n, hot, lowerBound }: { n: number | null; hot?: boolean; lowerBound?: boolean }) =>
-    <span className={cx("ml-auto text-2xs tabular-nums", hot && !!n ? "font-semibold text-warn" : "text-faint")} aria-label={n === null ? "加载中" : (lowerBound ? "至少 " : "")+n}>{n === null ? "—" : n > 999 ? "999+" : lowerBound ? n+"+" : n}</span>;
+  const Count = ({ n, hot }: { n: number | null; hot?: boolean }) =>
+    <span className={cx("ml-auto text-2xs tabular-nums", hot && !!n ? "font-semibold text-warn" : "text-faint")} aria-label={n === null ? "加载中" : String(n)}>{n === null ? "—" : n > 999 ? "999+" : n}</span>;
   return (
     <aside className="flex w-[220px] shrink-0 flex-col border-r border-line xl:w-[240px]">
       <div className="app-drag flex h-12 shrink-0 items-center border-b border-line px-4 text-[14px] font-semibold">工作台</div>
@@ -486,12 +499,12 @@ function BossNav({ selected, view, filter, g, alerts }: { selected?: ProposalKin
         <a href={href("home")} aria-current={todoOn ? "page" : undefined} className={cx(NAV, todoOn && NAV_ON)}>
           <ListChecks className="h-4 w-4 shrink-0" aria-hidden />待办<Count n={customersReady ? g.need.length : null} hot /></a>
         <a href={href("home", "assistant")} aria-current={view === "assistant" ? "page" : undefined} className={cx(NAV, view === "assistant" && NAV_ON)}>
-          <AssistantMark size={16} className="rounded-[4px]" />助理<Count n={ready || partial ? alerts : null} lowerBound={alertsLowerBound} hot /></a>
+          <AssistantMark size={16} className="rounded-[4px]" />助理</a>
         <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">客户接待</div>
         {KINDS.map((k) => <a key={k} href={href("home", k)} aria-current={filter === k ? "page" : undefined} className={cx(NAV, filter === k && NAV_ON)}>
           <span className="flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden><span className={cx("h-[7px] w-[7px] rounded-full", KIND[k].dot)} /></span>
           {KIND[k].label}<Count n={customersReady ? g.count[k] : null} /></a>)}
-        <ProposalRows nav selected={selected} />
+        <ReviewLinks selected={selected} />
       </nav>
     </aside>
   );
@@ -520,7 +533,6 @@ function Todo({ g, filter }: { g: Groups; filter: Kind | null }) {
           : <p className="rounded-[10px] border border-dashed border-line px-4 py-6 text-center text-[13px] text-faint">
             {filter ? `没有${KIND[filter].label}的客户` : "暂无"}</p>}
         {filter === "settled" && items.length > SETTLED_CAP && <p className="mt-2 px-1 text-2xs text-faint">显示最近 {SETTLED_CAP} 位，其余在客户档案</p>}
-        {!filter && <ProposalRows />}
       </div>
     </div>
   </>;
@@ -532,12 +544,13 @@ function Queue({ items }: { items: Item[] }) {
   </ul>;
 }
 
-function QueueRow({ c, kind, card }: Item & {card?: boolean}) {
+/** compact：助理简报里只留主操作，「交给 AI」和「标记解决」收进「更多」 */
+function QueueRow({ c, kind, compact }: Item & { compact?: boolean }) {
   const { multi } = useContext(BossCtx);
   const a = useTodoActions(c, kind);
   const [menu, setMenu] = useState<"ai" | "more" | null>(null);
   const k = KIND[kind];
-  return <li className={card ? "task-card" : "flex items-center gap-3 px-3.5 py-2.5 transition-colors first:rounded-t-[10px] last:rounded-b-[10px] hover:bg-hover"}>
+  return <li className="flex items-center gap-3 px-3.5 py-2.5 transition-colors first:rounded-t-[10px] last:rounded-b-[10px] hover:bg-hover">
     <Avatar name={c.name} size={32} />
     <div className="min-w-0 flex-1">
       <div className="flex min-w-0 items-center gap-2">
@@ -552,7 +565,7 @@ function QueueRow({ c, kind, card }: Item & {card?: boolean}) {
     <div className="flex shrink-0 items-center gap-1">
       <button type="button" className="btn-primary h-7 px-3 text-[12px]" disabled={a.busy} onClick={a.primary}>
         {a.busy && kind === "take" ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}{a.primaryLabel}</button>
-      {a.can && kind !== "settled" && <div className="relative">
+      {!compact && a.can && kind !== "settled" && <div className="relative">
         <button type="button" className="btn-outline h-7 gap-1 px-2.5 text-[12px]" aria-haspopup="menu" aria-expanded={menu === "ai"} disabled={a.busy}
           onClick={() => setMenu((m) => (m === "ai" ? null : "ai"))}>交给 AI<ChevronDown className="h-3.5 w-3.5 text-faint" aria-hidden /></button>
         <Popover open={menu === "ai"} onClose={() => setMenu(null)} className="right-0 top-full mt-1 w-60">
@@ -563,9 +576,14 @@ function QueueRow({ c, kind, card }: Item & {card?: boolean}) {
       <div className="relative">
         <button type="button" className="icon-btn h-7 w-7" aria-label={`${c.name} 的更多操作`} aria-haspopup="menu" aria-expanded={menu === "more"}
           onClick={() => setMenu((m) => (m === "more" ? null : "more"))}><Ellipsis className="h-4 w-4" aria-hidden /></button>
-        <Popover open={menu === "more"} onClose={() => setMenu(null)} className="right-0 top-full mt-1 w-44">
+        <Popover open={menu === "more"} onClose={() => setMenu(null)} className={cx("right-0 top-full mt-1", compact ? "w-60" : "w-44")}>
           <button type="button" className="popover-action" role="menuitem" tabIndex={-1} onClick={() => { setMenu(null); a.open(); }}>
             <MessagesSquare className="h-4 w-4" aria-hidden />打开会话</button>
+          {compact && a.can && kind !== "settled" && <>
+            <MenuSep /><MenuLabel>交给 AI · 选中的员工接手并恢复 AI 接待</MenuLabel>
+            <AgentOptions c={c} onPick={(ag) => { setMenu(null); a.handTo(ag); }} />
+            <MenuSep />
+          </>}
           {a.can && kind !== "settled" && <button type="button" className="popover-action" role="menuitem" tabIndex={-1} disabled={a.busy}
             onClick={() => { setMenu(null); a.resolve(); }}><CircleCheck className="h-4 w-4" aria-hidden />标记解决</button>}
         </Popover>
@@ -597,9 +615,8 @@ function PhoneSection({ title, link }: { title: string; link?: { href: string; t
 
 const PHONE_HOME_MAX = 5;
 
-function PhoneHome({ g, alerts }: { g: Groups; alerts: number }) {
-  const { stage, sources, partial } = useContext(BossCtx);
-  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
+function PhoneHome({ g }: { g: Groups }) {
+  const { stage } = useContext(BossCtx);
   const stages = useStageCounts(g.all);
   const max = Math.max(1, ...stages.map(([, count]) => count));
   const n = g.need.length;
@@ -611,14 +628,13 @@ function PhoneHome({ g, alerts }: { g: Groups; alerts: number }) {
     {!g.loaded ? <div className="px-4 py-3"><Loader2 className="h-4 w-4 animate-spin text-faint" aria-label="加载中" /></div>
       : n ? <ul className={GROUP}>{g.need.slice(0, PHONE_HOME_MAX).map((it) => <PhoneRow key={it.c.refKey} {...it} />)}</ul>
       : <p className={cx(GROUP, "px-4 py-4 text-[14px] text-faint")}>暂无</p>}
-    <ProposalRows phone />
-    {(alerts > 0 || g.need.length > 0 || sources.some(s => s.data && (s.data.customers.length || s.data.digests.length || s.data.alerts.length))) && <>
-      <PhoneSection title="助理" />
-      <a href={href("home", "assistant")} className={cx(GROUP, "flex min-h-[52px] items-center gap-3 px-4 text-[15px]")}>
-        <AssistantMark size={22} />
-        <span className="flex-1">{alerts ? "未完成的提醒" : "查看助理"}</span>{alerts > 0 && <span className="font-medium tabular-nums text-warn" aria-label={(alertsLowerBound ? "至少 " : "") + alerts + " 条未完成提醒"}>{alerts > 999 ? "999+" : alertsLowerBound ? alerts + "+" : alerts}</span>}
-      </a>
-    </>}
+    <PhoneSection title="助理" />
+    <a href={href("home", "assistant")} className={cx(GROUP, "flex min-h-[52px] items-center gap-3 px-4 text-[15px]")}>
+      <AssistantMark size={22} />
+      <span className="flex-1">问问助理</span>
+      <ChevronRight className="h-4 w-4 text-faint" aria-hidden />
+    </a>
+    <ReviewLinks phone />
     {stages.length > 0 && <>
       <PhoneSection title={stage!.label} link={{ href: href("contacts"), text: "客户档案" }} />
       <ul className={GROUP}>
@@ -662,12 +678,12 @@ function Tile({ name }: { name: string }) {
     {digits ? digits.slice(-2) : Array.from(name.trim())[0] ?? "?"}</span>;
 }
 
-function PhoneRow({ c, kind, card }: Item & {card?: boolean}) {
+function PhoneRow({ c, kind }: Item) {
   const { multi } = useContext(BossCtx);
   const a = useTodoActions(c, kind);
   const [menu, setMenu] = useState(false);
   const k = KIND[kind];
-  return <li className={card ? "task-card group relative" : "group relative flex items-center gap-3 pl-3"}>
+  return <li className="group relative flex items-center gap-3 pl-3">
     <Tile name={c.name} />
     <div className="flex min-h-[68px] min-w-0 flex-1 items-center gap-1 border-b border-line py-2.5 pr-1 group-last:border-b-0">
       <div className="min-w-0 flex-1">
@@ -707,7 +723,6 @@ function PhoneRow({ c, kind, card }: Item & {card?: boolean}) {
 
 // ---------------------------------------------------------------- 中间：助理
 
-const kindIcon = {knowledge: BookOpen, skill: Sparkles, style: Drama};
 function FeedErrors() {
   const {sources,enabled} = useContext(BossCtx);
   const anyOnline = enabled.some(c => c.status.phase === "online");
@@ -717,48 +732,62 @@ function FeedErrors() {
     const authErr = c.status.phase === "unauthorized" || c.status.phase === "mismatch";
     if (offline && !authErr && anyOnline) return null;
     const error = offline ? "设备未连接" : source?.error;
-    return error && <p role="alert" key={c.key} className="px-3 py-2 text-[13px] text-muted">{c.name} · {error}
-      <button className="btn-ghost" onClick={() => void (offline ? retryDevice(c.key) : source?.reload())}>重试</button></p>;
+    return error && <p role="alert" key={c.key} className="mb-4 flex flex-wrap items-center gap-x-2 text-[13px] text-muted">{c.name} · {error}
+      <button type="button" className="btn-ghost h-7" onClick={() => void (offline ? retryDevice(c.key) : source?.reload())}>重试</button></p>;
   })}</>;
 }
 
-function ProposalRows({phone,nav,selected}: {phone?: boolean; nav?: boolean; selected?: ProposalKind}) {
-  const {sources,ready,partial} = useContext(BossCtx);
-  const counts = sources.flatMap(s => s.data?.counts ?? []);
-  const total = counts.reduce((n,c) => n+c.open,0);
-  const limited = sources.some(s => s.truncated || s.alertsTruncated);
-  const display = (n: number, truncated = false) => !ready && !partial ? "—" : n > 999 ? "999+" : truncated || partial ? n + "+" : n;
-  if (phone && ready && !total) return <FeedErrors />;
-  return <>
-    {phone ? <PhoneSection title="提议待审" /> : <div className="flex px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">提议待审
-      {nav && <span className="ml-auto" aria-label={ready || partial ? (partial || limited ? "至少 " : "")+total+" 条待审" : "加载中"}>{display(total,limited)}</span>}</div>}
-    {!nav && <FeedErrors />}
-    {!nav && ready && !total ? <p className="p-3 text-[13px] text-faint">没有待审提议</p> :
-      <div className={nav ? "flex flex-col" : phone ? GROUP : "divide-y divide-line rounded-[10px] border border-line bg-panel"}>
-        {proposalKinds.map(k => {
-          const group = counts.filter(c => c.kind === k), n = group.reduce((v,c) => v+c.open,0);
-          const urgent = group.reduce((v,c) => v+c.urgent,0), Icon = kindIcon[k];
-          return <a key={k} href={href("home",homePath(k))} aria-current={selected === k ? "page" : undefined}
-            className={nav ? cx(NAV,selected === k && NAV_ON) : cx("flex min-h-11 items-center gap-2.5 px-3.5 text-[13px] hover:bg-hover",phone && "min-h-[52px] text-[15px]")}>
-            <Icon aria-hidden className="h-4 w-4" />{kindLabel[k]}{!nav && urgent > 0 && <span className="pill pill-red">高风险 {urgent}</span>}
-            <span aria-label={ready || partial ? (partial || limited ? "至少 " : "")+n+" 条待审" : "加载中"} className={cx("ml-auto tabular-nums",group.some(c => c.unacked) ? "font-semibold text-warn" : "text-faint")}>{display(n,limited)}</span>
-            {!nav && <ChevronRight className="h-4 w-4 text-faint" aria-hidden />}</a>;
-        })}
-      </div>}
-  </>;
-}
-
-type ProposalTask = ReturnType<typeof proposalTasks>[number] & {source: FeedSource};
 type CustomerTask = {key: string; group: "customer"; done: boolean; time: number; c: Conv; outcome?: BossFeed["customers"][number]["outcome"]};
-type AssistantTask = ProposalTask | CustomerTask;
+const BRIEF_MAX = 5;
+const OUTCOME_TEXT = { approved: "已审批", resolved: "已解决", ai: "已交回 AI" } as const;
 
-function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boolean }) {
-  const {sources,enabled,partial} = useContext(BossCtx);
+/**
+ * 简报里的客户：等你处理的最多 5 位，处理完的（设备最近 48 小时的结果，或本次打开期间处理掉的）灰显并保留原位，
+ * 首次进入最多展开 5 位已处理。
+ */
+function useBriefing(g: Groups) {
+  const {sources,enabled} = useContext(BossCtx);
+  const previous = useRef<string[]>([]), seenOpen = useRef(new Set<string>());
+  const temporary = useRef(new Map<string,{time:number; revision?: number}>());
+  const [expanded,setExpanded] = useState(false);
+  const keyOf = (c: Conv) => JSON.stringify([enabled.find(d => d.key === c.device)?.identityKey,"customer",c.contact_id]);
+  const customers: CustomerTask[] = g.need.slice(0,BRIEF_MAX).map(({c}) => ({key:keyOf(c),group:"customer",c,done:false,time:c.updated_at}));
+  const byDevice = new Map(sources.map(s => [s.conn.key,{data:s.data,revision:s.revision}]));
+  for (const c of g.all) {
+    const current = kindOf(c), key = keyOf(c);
+    if (current && current !== "settled") { temporary.current.delete(key); continue; }
+    const source = byDevice.get(c.device);
+    const outcome = source?.data?.customers.find(o => o.contact_id === c.contact_id);
+    if (outcome) {
+      temporary.current.delete(key);
+      customers.push({key,group:"customer",c,done:true,time:outcome.handled_at,outcome:customerOutcome(c,outcome.outcome)});
+    } else if (seenOpen.current.has(key) && (current === "settled" || c.status === "bot" || c.status === "draft")) {
+      const cached = temporary.current.get(key) ?? {time:Date.now()/1000,revision:source?.revision};
+      temporary.current.set(key,cached);
+      if (cached.revision === source?.revision) customers.push({key,group:"customer",c,done:true,time:cached.time,outcome:customerOutcome(c,undefined,true)});
+    }
+  }
+  const tasks = stableOrder<CustomerTask>(previous.current,customers);
+  useEffect(() => {
+    previous.current = tasks.map(t => t.key);
+    tasks.forEach(t => { if (!t.done) seenOpen.current.add(t.key); });
+  },[tasks]);
+  const {visible,more} = visibleTasks(tasks,seenOpen.current,expanded);
+  return {visible, more, expanded, setExpanded, rest: Math.max(0, g.need.length - BRIEF_MAX)};
+}
+type Briefing = ReturnType<typeof useBriefing>;
+
+function BossChat({ g, back }: { g: Groups; back?: boolean }) {
+  const { multi } = useContext(BossCtx);
   const session = useAssistantSession({ page: "home", id: "assistant", device: useDeviceKey() });
   const scroller = useRef<HTMLDivElement>(null);
-  const { items: talk, pending } = session.assistant.state;
-  // 有对话时停在最新一条（从助理栏过来接着聊）；没有对话时停在顶部看待办。
-  // 待办卡片晚于对话加载，内容变高时继续贴底，直到用户自己滚动
+  const { items: talk, pending, error, loaded } = session.assistant.state;
+  const chatting = talk.length > 0 || !!pending || !!error;
+  // 打开时已有对话：简报只留一句话，客户列表收起，对话是主体；全新对话时简报展开
+  const [history, setHistory] = useState<boolean | null>(null);
+  useEffect(() => { if (history === null && loaded) setHistory(talk.length > 0); }, [loaded]); // eslint-disable-line react-hooks/exhaustive-deps
+  // 有对话时停在最新一条（从助理栏过来接着聊）；没有对话时停在顶部看简报。
+  // 简报晚于对话加载，内容变高时继续贴底，直到用户自己滚动
   const stick = useRef(false);
   useEffect(() => {
     const el = scroller.current;
@@ -774,137 +803,69 @@ function BossChat({ g, alerts, back }: { g: Groups; alerts: number; back?: boole
     const release = () => { stick.current = false; };
     el.addEventListener("wheel", release, { passive: true });
     el.addEventListener("touchmove", release, { passive: true });
-    return () => { ro.disconnect(); el.removeEventListener("wheel", release); el.removeEventListener("touchmove", release); };
+    el.addEventListener("keydown", release);
+    return () => { ro.disconnect(); el.removeEventListener("wheel", release); el.removeEventListener("touchmove", release); el.removeEventListener("keydown", release); };
   }, []);
-  const alertsLowerBound = partial || sources.some(s => s.alertsTruncated || s.truncated);
-  const previous = useRef<string[]>([]), seenOpen = useRef(new Set<string>());
-  const [expanded,setExpanded] = useState(false);
-  const [announcement,announce] = useState("");
-  const proposal = sources.flatMap(source => source.data ? proposalTasks(source.data,source.identity).map(t => ({...t,source})) : []);
-  const alertTasks = proposal.filter(t => t.group === "alert").sort((a,b) => b.time-a.time);
-  const hiddenAlerts = new Set(alertTasks.filter(t => !t.done).slice(5));
-  const overflow = new Map<string,{label: string; count: number}>();
-  for (const t of hiddenAlerts) {
-    const kind = proposalKind(t.alert.target), url = href("home",homePath(kind,t.alert.persona_id),t.source.conn.key);
-    overflow.set(url,{label:kindLabel[kind],count:(overflow.get(url)?.count ?? 0)+1});
-  }
-  const digests = proposal.filter(t => t.group === "digest").sort((a,b) => proposalKinds.indexOf(a.digest.kind)-proposalKinds.indexOf(b.digest.kind));
-  const keyOf = (c: Conv) => JSON.stringify([enabled.find(d => d.key === c.device)?.identityKey,"customer",c.contact_id]);
-  const customers: CustomerTask[] = g.need.slice(0,5).map(({c}) => ({key:keyOf(c),group:"customer",c,done:false,time:c.updated_at}));
-  const byDevice = new Map(sources.map(s => [s.conn.key,{data:s.data,revision:s.revision}]));
-  const temporary = useRef(new Map<string,{time:number; revision?: number}>());
-  for (const c of g.all) {
-    const current = kindOf(c), key = keyOf(c);
-    if (current && current !== "settled") { temporary.current.delete(key); continue; }
-    const source = byDevice.get(c.device);
-    const data = source?.data;
-    const outcome = data?.customers.find(o => o.contact_id === c.contact_id);
-    if (outcome) {
-      temporary.current.delete(key);
-      customers.push({key,group:"customer",c,done:true,time:outcome.handled_at,outcome:customerOutcome(c,outcome.outcome)});
-    } else if (seenOpen.current.has(key) && (current === "settled" || c.status === "bot" || c.status === "draft")) {
-      const cached = temporary.current.get(key) ?? {time:Date.now()/1000,revision:source?.revision};
-      temporary.current.set(key,cached);
-      if (cached.revision === source?.revision) customers.push({key,group:"customer",c,done:true,time:cached.time,outcome:customerOutcome(c,undefined,true)});
-    }
-  }
-  const tasks = stableOrder<AssistantTask>(previous.current,[...alertTasks.filter(t => !hiddenAlerts.has(t)),...customers,...digests]);
-  useEffect(() => {
-    previous.current = tasks.map(t => t.key);
-    tasks.forEach(t => { if (!t.done) seenOpen.current.add(t.key); });
-  },[tasks]);
-  const sourceRef = useRef(sources);
-  sourceRef.current = sources;
-  useEffect(() => () => sourceRef.current.forEach(s => s.resetLegacy()),[]);
-  const {visible,more} = visibleTasks(tasks,seenOpen.current,expanded);
+  const briefing = useBriefing(g);
   return <>
     <NewConversation session={session}>{(clear) => {
       return back ? <PhoneHead title="助理" back={href("home")} right={talk.length > 0 && <button type="button" className="icon-btn h-11 w-11" aria-label="新对话" onClick={clear}><SquarePen className="h-5 w-5" /></button>} />
-        : <header className="app-drag titlebar-end flex h-12 shrink-0 items-center gap-2.5 border-b border-line px-6"><h1>助理</h1><span className="flex-1" />
+        : <header className="app-drag titlebar-end flex h-12 shrink-0 items-center gap-2.5 border-b border-line px-6">
+          <h1 className="text-[14px] font-semibold">助理</h1>
+          {multi && session.conn && <span className="min-w-0 truncate text-2xs text-faint" title="助理查询这台设备上的数据">{session.conn.name}</span>}
+          <span className="flex-1" />
           <button type="button" className="btn-ghost h-8" disabled={!talk.length} onClick={clear}><SquarePen className="h-4 w-4" aria-hidden />新对话</button></header>;
     }}</NewConversation>
-    <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex max-w-[720px] flex-col gap-4 px-4 py-6">
+    <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto"><div className="mx-auto flex w-full max-w-[720px] flex-col px-4 py-6 md:px-6">
       <FeedErrors />
-      <Bubble><Summary g={g} />{alerts > 0 && (alertsLowerBound ? ` 另有至少 ${alerts} 条未完成的提醒。` : ` 另有 ${alerts} 条未完成的提醒。`)}</Bubble>
-      <ul className="flex flex-col gap-2 pl-10 max-md:pl-0" aria-label="助理任务">
-        {visible.map(t => {
-          if (t.group !== "customer") return <ProposalTaskRow key={t.key} task={t} announce={announce} />;
-          if (t.done) return <DoneTaskRow key={t.key} title={t.c.name} link={href("inbox",t.c.contact_id,t.c.device)} status={t.outcome === "approved" ? "已审批" : t.outcome === "resolved" ? "已解决" : "已交回 AI"} time={t.time} />;
-          const Row = back ? PhoneRow : QueueRow;
-          return <Row key={t.key} card c={t.c} kind={kindOf(t.c)!} />;
-        })}
-      </ul>
-      {[...overflow].map(([url,o]) => <a key={url} href={url} className="text-primary">{o.label} · 其余 {o.count} 条</a>)}
-      {g.need.length > 5 && <a href={href("home","todo")} className="text-primary">客户 · 其余 {g.need.length-5} 条</a>}
-      {more > 0 && <button aria-expanded={expanded} className="btn-ghost" onClick={() => setExpanded(!expanded)}>{expanded ? "收起" : "更多已处理 "+more}</button>}
-      <span className="sr-only" aria-live="polite">{announcement}</span>
-      {(talk.length > 0 || pending || session.assistant.state.error) && <>
-        <div role="separator" className="my-2 flex items-center gap-3 text-2xs text-faint before:h-px before:flex-1 before:bg-line after:h-px after:flex-1 after:bg-line">对话</div>
-        <AssistantMessages session={session} markSize={28} />
-      </>}
+      <Brief g={g} b={briefing} folded={history === true} phone={!!back} />
+      {chatting ? <AssistantMessages session={session} markSize={28} className="mt-8" />
+        : <AssistantSuggestions session={session} className="mt-5 pl-10" />}
     </div></div>
-    <AssistantComposer session={session} page className="mx-auto mb-4 w-[calc(100%-2rem)] max-w-[688px]" />
+    <AssistantComposer session={session} page className="mx-auto mb-4 w-[calc(100%-2rem)] max-w-[688px] md:w-[calc(100%-3rem)]" />
   </>;
 }
 
-function Checked() {
-  return <span role="img" aria-label="已处理" className="task-check task-check-on"><Check size={14} /></span>;
-}
-function DoneTaskRow({title,link,status,time}: {title:string;link:string;status:string;time:number}) {
-  return <li className="task-card task-card-done"><Checked /><a href={link} className="min-w-0 flex-1 truncate text-[13px]">{title}</a>
-    <span className="pill">{status}</span><span className="text-2xs">{relTime(time)}</span></li>;
-}
-const alertStatus = {open:"已阅",accepted:"已接受",rejected:"已忽略",stale:"已过期",reverted:"已撤回"};
-function ProposalTaskRow({task:t,announce}: {task: ProposalTask; announce: (text:string) => void}) {
-  const {multi} = useContext(BossCtx);
-  const [expanded,setExpanded] = useState(false);
-  const a = t.group === "alert" ? t.alert : undefined, d = t.group === "digest" ? t.digest : undefined;
-  const kind = a ? proposalKind(a.target) : d!.kind, persona = a?.persona_id ?? d?.persona_id;
-  const conn = t.source.conn;
-  const link = href("home", homePath(kind,persona),conn.key);
-  const title = a?.title ?? (persona ? (resolveHistoryAgent(conn.agents.agents ?? [],persona)?.name ?? persona)+" · " : "")+kindLabel[kind]+"提醒";
-  const ids = a ? (a.status === "open" ? [a.proposal_id] : []) : d!.open_ids;
-  const canAck = conn.canOperate && ids.length > 0 && (supports(conn,"boss_feed_v1") || (!!a && !t.done));
-  const status = a ? (t.done ? alertStatus[a.status] : alertKind(a).label) :
-    d!.open ? (t.done ? "已阅 · " : "")+"待审 "+d!.open : "已处理 "+(d!.accepted+d!.rejected+d!.other);
-  const details = d ? [d.open && "待审 "+d.open, d.accepted && "已接受 "+d.accepted, d.rejected && "已忽略 "+d.rejected].filter(Boolean).join(" · ") : undefined;
-  async function toggle() {
-    if (t.source.busy(t.key)) return;
-    try {
-      await t.source.ack(t.key,ids,!t.done);
-      announce(title+(t.done ? "未阅" : "已阅")+(d?.open ? "，还有 "+d.open+" 条待审" : ""));
-    } catch (e) { toast(errText(e),"error"); announce(errText(e)); }
-  }
-  return <li className={cx("task-card",t.done && "task-card-done")}>
-    {canAck ? <button type="button" role="checkbox" aria-label={"已阅："+title} aria-checked={t.done} aria-disabled={t.source.busy(t.key)} className={cx("task-check",t.done && "task-check-on")} onClick={toggle}><Check size={14} /></button> : t.done && <Checked />}
-    <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2">
-      {t.done ? a ? <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)} className="min-w-0 flex-1 truncate text-left text-[13px]">{title}</button> : <a href={link} title={details} aria-description={details} className="min-w-0 flex-1 truncate text-[13px]">{title}</a> :
-        <span className="text-[14px] font-medium">{title}</span>}
-      {multi && <SourceBadge conn={conn} />}
-      <span className={cx("pill",!t.done && (a ? alertKind(a).pill : "pill-gray"))}>{status}</span>
-      <span className={cx("text-2xs",t.done ? "text-muted" : "text-faint")}>{relTime(t.time)}</span></div>
-      {(!t.done || (a && expanded)) && <>
-        {a?.rationale && <p className="text-[13px] text-muted">{a.rationale}</p>}
-        {(a?.before_text || a?.after_text) && <p className="boss-quote line-clamp-3">{[a.before_text,a.after_text].filter(Boolean).join(" → ").replace(/<sep>/g," ")}</p>}
-        {d && <><p className="text-[13px] text-muted">{d.titles.join(" · ")}</p><p className="text-2xs text-muted">{details}</p></>}
-        <a href={link} className={t.done ? "text-primary" : "btn-primary mt-2 h-7"}>查看提议</a>
-      </>}
-    </div></li>;
+/** 开头的简报：一句话说明现在的情况，下面是等你处理的客户（操作与待办页一致） */
+function Brief({ g, b, folded, phone }: { g: Groups; b: Briefing; folded: boolean; phone: boolean }) {
+  const [open, setOpen] = useState<boolean | null>(null);
+  const show = open ?? !folded;
+  const list = b.visible.length > 0;
+  const waiting = b.visible.filter(t => !t.done).length + b.rest;
+  return <section aria-label="简报">
+    <div className="flex gap-3">
+      <AssistantMark size={28} className="mt-px" />
+      <div className="min-w-0 flex-1 text-[14px] leading-[22px]">
+        <p><Summary g={g} /></p>
+        {list && folded && <button type="button" aria-expanded={show} onClick={() => setOpen(!show)}
+          className="-ml-1 mt-1 inline-flex h-7 items-center gap-1 rounded-md px-1 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg">
+          <ChevronRight className={cx("h-3.5 w-3.5 transition-transform", show && "rotate-90")} aria-hidden />
+          {show ? "收起" : waiting ? `查看 ${waiting} 位客户` : "查看已处理"}</button>}
+      </div>
+    </div>
+    {list && show && <div className={phone ? "-mx-4 mt-3" : "mt-3 pl-10"}>
+      <ul aria-label="需要你处理的客户" className={phone ? GROUP : "divide-y divide-line rounded-[10px] border border-line bg-panel"}>
+        {b.visible.map(t => t.done ? <DoneRow key={t.key} t={t} phone={phone} />
+          : phone ? <PhoneRow key={t.key} c={t.c} kind={kindOf(t.c)!} /> : <QueueRow key={t.key} c={t.c} kind={kindOf(t.c)!} compact />)}
+      </ul>
+      {(b.rest > 0 || b.more > 0) && <div className={cx("mt-2 flex flex-wrap items-center gap-x-4 text-[13px]", phone && "px-4")}>
+        {b.rest > 0 && <a href={href("home", "todo")} className="inline-flex min-h-8 items-center text-primary hover:underline">其余 {b.rest} 位在待办</a>}
+        {b.more > 0 && <button type="button" aria-expanded={b.expanded} className="inline-flex min-h-8 items-center text-muted hover:text-fg" onClick={() => b.setExpanded(!b.expanded)}>
+          {b.expanded ? "收起已处理" : `更多已处理 ${b.more}`}</button>}
+      </div>}
+    </div>}
+  </section>;
 }
 
-function Bubble({ children }: { children: ReactNode }) {
-  return <div className="flex gap-3">
-    <AssistantMark size={28} className="mt-px" />
-    <div className="min-w-0 flex-1 text-[14px] leading-[22px]">{children}</div>
-  </div>;
-}
-
-const alertFlag = (a: BossAlert, f: string) => !!a.flags?.includes(f) || a.payload?.action === f;
-function alertKind(a: BossAlert): { label: string; pill: string } {
-  if (alertFlag(a, "conflict")) return { label: "口径冲突", pill: "pill-red" };
-  if (alertFlag(a, "commitment")) return { label: "个人例外承诺", pill: "pill-warn" };
-  if (a.data_source_issue) return { label: `工具数据源异常 · ${a.tool_name ?? "未知工具"}`, pill: "pill-warn" };
-  if (a.target === "wiki_fact") return { label: "业务口径待审", pill: "pill-red" };
-  if (a.target === "skill_sop") return { label: "SOP 待审", pill: "pill-blue" };
-  return { label: "提议待审", pill: "pill-gray" };
+/** 已处理的客户：灰底、勾和结果文字，保留原位 */
+function DoneRow({ t, phone }: { t: CustomerTask; phone: boolean }) {
+  const status = OUTCOME_TEXT[t.outcome ?? "ai"];
+  return <li className={phone ? "group flex items-center gap-3 pl-3" : "flex items-center gap-3 bg-hover px-3.5 py-2 text-[13px] text-muted first:rounded-t-[10px] last:rounded-b-[10px]"}>
+    <span className={cx("flex shrink-0 items-center justify-center", phone ? "h-10 w-10" : "w-8")}><CircleCheck className="h-4 w-4 text-ok" aria-hidden /></span>
+    <span className={cx("flex min-w-0 flex-1 items-center gap-3", phone && "min-h-[52px] border-b border-line pr-4 text-[15px] text-muted group-last:border-b-0")}>
+      <a href={href("inbox", t.c.contact_id, t.c.device)} className="min-w-0 flex-1 truncate hover:text-fg hover:underline">{t.c.name}</a>
+      <span className="shrink-0">{status}</span>
+      <span className="shrink-0 text-2xs tabular-nums text-faint">{relTime(t.time)}</span>
+    </span>
+  </li>;
 }

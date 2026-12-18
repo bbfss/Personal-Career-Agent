@@ -15,3 +15,13 @@ it("uses semantic states for completed tasks", () => {
   expect(rules!.join(" ")).not.toMatch(/opacity|line-through/);
   expect(rules![0]).toMatch(/bg-hover/);
 });
+it("keeps business review accessible outside assistant reminders", async () => {
+  expect(boss).toContain("<ReviewLinks phone />");
+  expect(boss).toContain("<ReviewLinks selected=");
+  const { default: assistant } = await import("../../components/Assistant.tsx?raw");
+  for (const src of [boss, assistant]) {
+    expect(src).not.toMatch(/\b(?:proposalTasks|taskCounts)\s*\(/);
+    expect(src).not.toMatch(/已阅|查看提议|未完成的提醒|ProposalRows/);
+  }
+  expect(boss).not.toMatch(/\.ack\(/);
+});
