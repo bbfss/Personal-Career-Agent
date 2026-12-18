@@ -19,32 +19,48 @@ export function AssistantMark({ size = 28, className, mark }: { size?: number; c
 const reduceMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 const visible = (r: DOMRect | null | undefined): r is DOMRect => !!r && r.width > 0 && r.height > 0;
 
-/** 克隆一个头像从 from 飞到 to，落地前隐藏真正的目标头像 */
+/**
+ * 克隆一个头像从 from 飞到 to，落地前隐藏真正的目标头像。
+ * 每一帧重新量目标位置：进入助理页时右侧助理栏正在收起、页面懒加载，输入框会在飞行途中移动，
+ * 只在起飞时量一次会落到旧位置再跳一下（Windows 上窗口常更宽、更容易看到）。
+ */
 export function flyMark(from: DOMRect, to: HTMLElement) {
-  const end = to.getBoundingClientRect();
-  if (reduceMotion() || !visible(from) || !visible(end) || typeof document.body.animate !== "function") return false;
+  if (reduceMotion() || !visible(from) || !visible(to.getBoundingClientRect()) || typeof requestAnimationFrame !== "function") return false;
   const ghost = document.createElement("img");
   ghost.src = logo;
   ghost.alt = "";
   ghost.setAttribute("aria-hidden", "true");
   Object.assign(ghost.style, {
     position: "fixed", left: `${from.left}px`, top: `${from.top}px`, width: `${from.width}px`, height: `${from.height}px`,
-    borderRadius: `${Math.round(from.width * 0.24)}px`, zIndex: "100", pointerEvents: "none", transformOrigin: "0 0",
-    boxShadow: "0 6px 18px rgb(0 0 0 / .18)",
+    borderRadius: `${Math.round(from.width * 0.24)}px`, zIndex: "100", pointerEvents: "none", transformOrigin: "50% 50%",
+    boxShadow: "0 6px 18px rgb(0 0 0 / .18)", willChange: "transform",
   });
   document.body.appendChild(ghost);
   to.style.visibility = "hidden";
-  const dx = end.left - from.left, dy = end.top - from.top, scale = end.width / from.width;
-  // 先向上抬一点再落下，走一条弧线
-  const lift = Math.min(120, Math.abs(dy) * 0.25 + 40);
-  const anim = ghost.animate([
-    { transform: "translate(0, 0) scale(1)" },
-    { transform: `translate(${dx * 0.45}px, ${dy * 0.3 - lift}px) scale(${1.25 * Math.max(1, scale)})`, offset: 0.45 },
-    { transform: `translate(${dx}px, ${dy}px) scale(${scale})` },
-  ], { duration: 520, easing: "cubic-bezier(.25,.8,.3,1)" });
-  const done = () => { ghost.remove(); to.style.visibility = ""; };
-  anim.onfinish = done;
-  anim.oncancel = done;
+  const fx = from.left + from.width / 2, fy = from.top + from.height / 2;
+  const start = performance.now(), duration = 520;
+  let frame = 0, finished = false;
+  const done = () => {
+    if (finished) return;
+    finished = true;
+    cancelAnimationFrame(frame);
+    ghost.remove();
+    to.style.visibility = "";
+  };
+  const step = (now: number) => {
+    const end = to.isConnected ? to.getBoundingClientRect() : null;
+    if (!visible(end)) return done();
+    const t = Math.min(1, Math.max(0, (now - start) / duration));
+    const e = 1 - (1 - t) ** 3;
+    const dx = end.left + end.width / 2 - fx, dy = end.top + end.height / 2 - fy;
+    // 先向上抬一点再落下，走一条弧线；中途略放大
+    const lift = Math.min(120, Math.abs(dy) * 0.25 + 40) * Math.sin(Math.PI * e);
+    const scale = (1 + (end.width / from.width - 1) * e) * (1 + 0.2 * Math.sin(Math.PI * e));
+    ghost.style.transform = `translate(${dx * e}px, ${dy * e - lift}px) scale(${scale})`;
+    if (t < 1) frame = requestAnimationFrame(step);
+    else done();
+  };
+  step(start);
   return true;
 }
 
@@ -138,11 +154,11 @@ function Steps({ steps }: { steps: string[] }) {
 
 function Message({ m, conn, markSize }: { m: AssistantMessage; conn: DeviceConn; markSize: number }) {
   if (m.role === "user") return <li className="flex justify-end">
-    <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-[14px] rounded-br-md bg-hover px-3 py-2 text-[13.5px] leading-[21px]">{m.text}</div>
+    <div className="max-w-[85%] whitespace-pre-wrap rounded-[14px] rounded-br-md bg-hover px-3 py-2 text-[13.5px] leading-[21px] [overflow-wrap:anywhere]">{m.text}</div>
   </li>;
   return <li className="flex gap-2.5">
     <AssistantMark size={markSize} className="mt-0.5" />
-    <div className="min-w-0 flex-1 text-[13.5px] leading-[22px]">
+    <div className="min-w-0 flex-1 text-[13.5px] leading-[22px] [overflow-wrap:anywhere]">
       <Steps steps={m.steps} />
       <Markdown text={m.text} device={conn.key} untrusted />
       {m.refs.length > 0 && <Refs refs={m.refs} conn={conn} />}
@@ -219,7 +235,7 @@ export function AssistantComposer({ session, page, className }: { session: Assis
     <div className="min-w-0 flex-1">
       <textarea ref={box} rows={1} value={text} disabled={disabled} onChange={(e) => setText(e.target.value)} onKeyDown={onKey}
         aria-label="给助理发消息" placeholder={placeholder}
-        className="block max-h-40 min-h-[24px] w-full resize-none bg-transparent py-0.5 text-[13.5px] leading-[21px] text-fg outline-none placeholder:text-faint disabled:cursor-not-allowed" />
+        className="block max-h-40 min-h-[24px] w-full resize-none bg-transparent py-0.5 text-[13.5px] leading-[21px] text-fg max-md:text-[16px] max-md:leading-[24px] outline-none placeholder:text-faint disabled:cursor-not-allowed" />
       <div className="mt-1.5 flex items-center gap-2">
         {!page && conn && <span className="inline-flex h-[22px] min-w-0 items-center rounded-md bg-hover px-2 text-[12px] text-muted" title="助理会参考你正在看的页面">
           <span className="truncate">{label}</span>
@@ -260,6 +276,16 @@ export function NewConversation({ session, children }: { session: AssistantSessi
 // ---------------------------------------------------------------- 右侧助理栏
 
 const SUGGESTIONS = ["今天有哪些客户需要我处理？", "最近哪些客户没回复？", "这周新增了多少客户？"];
+
+/** 空对话时的示例问题：点一下直接发出 */
+export function AssistantSuggestions({ session, className }: { session: AssistantSession; className?: string }) {
+  if (!session.conn) return null;
+  const busy = !!session.assistant.state.pending;
+  return <ul className={cx("flex flex-wrap items-start gap-1.5", className)} aria-label="可以这样问">
+    {SUGGESTIONS.map((q) => <li key={q}><button type="button" onClick={() => void session.assistant.send(q, session.context)} disabled={busy}
+      className="inline-flex min-h-8 items-center rounded-full border border-line bg-panel px-3 text-left text-[13px] text-fg transition-colors hover:bg-hover disabled:opacity-60">{q}</button></li>)}
+  </ul>;
+}
 const COLLAPSE_KEY = "assistant-dock-collapsed";
 const readFlag = (key: string) => { try { return globalThis.localStorage?.getItem(key) === "1"; } catch { return false; } };
 const writeFlag = (key: string, on: boolean) => { try { globalThis.localStorage?.setItem(key, on ? "1" : "0"); } catch { /* 隐私模式等无法保存，只在本次生效 */ } };
@@ -268,7 +294,6 @@ export const isAssistantRoute = (route: Route) => route.page === "home" && route
 function EmptyDock({ session, onHome }: { session: AssistantSession; onHome: boolean }) {
   const all = useMergedConvs().scoped;
   const next = useMemo(() => (onHome ? [] : upcoming(all ?? [], Date.now() / 1000, relTime).slice(0, 3)), [all, onHome]);
-  const ask = (q: string) => void session.assistant.send(q, session.context);
   return <div className="flex flex-col gap-4">
     {next.length > 0 && <section aria-label="接下来">
       <h3 className="mb-1.5 text-2xs font-medium text-faint">接下来</h3>
@@ -281,14 +306,11 @@ function EmptyDock({ session, onHome }: { session: AssistantSession; onHome: boo
         </li>)}
       </ul>
     </section>}
-    {session.conn && <ul className="flex flex-col items-start gap-1.5" aria-label="可以这样问">
-      {SUGGESTIONS.map((q) => <li key={q}><button type="button" onClick={() => ask(q)} disabled={!!session.assistant.state.pending}
-        className="inline-flex h-8 items-center rounded-full border border-line bg-panel px-3 text-[13px] text-fg transition-colors hover:bg-hover">{q}</button></li>)}
-    </ul>}
+    <AssistantSuggestions session={session} className="flex-col" />
   </div>;
 }
 
-function DockBody({ session, route, onCollapse, titlebar }: { session: AssistantSession; route: Route; onCollapse: () => void; titlebar?: boolean }) {
+function DockBody({ session, route, onCollapse, titlebar, floating }: { session: AssistantSession; route: Route; onCollapse: () => void; titlebar?: boolean; floating?: boolean }) {
   const scroller = useRef<HTMLDivElement>(null);
   const { items, pending } = session.assistant.state;
   const multi = useConnections().filter((c) => c.enabled && c.status.phase === "online").length > 1;
@@ -307,7 +329,9 @@ function DockBody({ session, route, onCollapse, titlebar }: { session: Assistant
         <button type="button" className="icon-btn h-7 w-7" title="新对话" aria-label="新对话" disabled={!items.length} onClick={open}><SquarePen className="h-4 w-4" /></button>}
       </NewConversation>
       <a className="icon-btn h-7 w-7" title="在主界面打开" aria-label="在主界面打开" href={href("home", "assistant", session.conn?.key)}><Maximize2 className="h-4 w-4" /></a>
-      <button type="button" className="icon-btn h-7 w-7" title="收起助理栏" aria-label="收起助理栏" onClick={onCollapse}><PanelRightClose className="h-4 w-4" /></button>
+      {floating
+        ? <button type="button" className="icon-btn h-7 w-7" title="关闭助理（Esc）" aria-label="关闭助理" onClick={onCollapse}><X className="h-4 w-4" /></button>
+        : <button type="button" className="icon-btn h-7 w-7" title="收起助理栏" aria-label="收起助理栏" onClick={onCollapse}><PanelRightClose className="h-4 w-4" /></button>}
     </header>
     <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
       {empty ? <EmptyDock session={session} onHome={route.page === "home"} /> : <AssistantMessages session={session} />}
@@ -414,8 +438,30 @@ export function AssistantDock({ route }: { route: Route }) {
   </div>;
 }
 
+/**
+ * 浮层助理栏。Windows 无边框窗口右上角是系统的最小化 / 最大化 / 关闭按钮（标题栏覆盖层），
+ * 浮层整体放到标题栏下方，不再被窗口按钮压住、也不用给顶栏留 138px 空白；其他平台贴顶 8px。
+ */
+const WIN_BELOW_TITLEBAR = "[html[data-desktop=win32][data-chrome=frameless]_&]:top-[calc(var(--titlebar-h)+8px)]";
 function Drawer({ session, route, onClose }: { session: AssistantSession; route: Route; onClose: () => void }) {
-  return <aside aria-label="助理" className="fixed inset-y-2 right-2 z-40 flex w-[360px] flex-col overflow-hidden rounded-xl border border-line bg-panel shadow-[0_12px_40px_rgb(0_0_0/0.18)]">
-    <DockBody session={session} route={route} onCollapse={onClose} titlebar />
+  const ref = useRef<HTMLElement>(null);
+  // 打开后直接可以输入；Esc 关闭并把焦点还给打开它的按钮
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    ref.current?.querySelector<HTMLTextAreaElement>("textarea:not(:disabled)")?.focus();
+    return () => {
+      // 焦点已经去了别处（点了页面里的链接等）就不抢回来
+      if (document.activeElement && document.activeElement !== document.body) return;
+      const back = opener?.isConnected ? opener : document.querySelector<HTMLElement>("[data-assistant-launcher], .assistant-rail button");
+      back?.focus();
+    };
+  }, []);
+  const onKey = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+    e.preventDefault();
+    onClose();
+  };
+  return <aside ref={ref} aria-label="助理" onKeyDown={onKey} className={cx("fixed inset-y-2 right-2 z-40 flex w-[360px] max-w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-xl border border-line bg-panel shadow-[0_12px_40px_rgb(0_0_0/0.18)]", WIN_BELOW_TITLEBAR)}>
+    <DockBody session={session} route={route} onCollapse={onClose} floating />
   </aside>;
 }

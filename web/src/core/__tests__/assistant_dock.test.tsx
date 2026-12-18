@@ -176,16 +176,38 @@ describe("assistant dock", () => {
   it("skips the flight under reduced motion", () => {
     const to = document.body.appendChild(document.createElement("img"));
     to.getBoundingClientRect = () => new DOMRect(10, 10, 28, 28);
-    const animate = vi.fn(() => ({}) as Animation);
-    vi.stubGlobal("HTMLElement", HTMLElement);
-    Object.assign(HTMLElement.prototype, { animate });
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
     reduced = true;
     expect(flyMark(new DOMRect(500, 10, 26, 26), to)).toBe(false);
+    expect(to.style.visibility).toBe("");
     reduced = false;
     expect(flyMark(new DOMRect(500, 10, 26, 26), to)).toBe(true);
-    expect(animate).toHaveBeenCalledTimes(1);
-    delete (HTMLElement.prototype as { animate?: unknown }).animate;
     expect(to.style.visibility).toBe("hidden");
+    to.remove();
+    document.querySelectorAll("img[aria-hidden]").forEach((n) => n.remove());
+  });
+
+  it("lands on the target's current position when the layout moves mid-flight", () => {
+    // 进入助理页时右侧助理栏正在收起，输入框旁的头像会在飞行途中右移：落点跟着走，落地后不再跳
+    const to = document.body.appendChild(document.createElement("img"));
+    let target = new DOMRect(300, 600, 28, 28);
+    to.getBoundingClientRect = () => target;
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => frames.push(cb));
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const t0 = performance.now();
+    expect(flyMark(new DOMRect(1200, 12, 26, 26), to)).toBe(true);
+    const ghost = [...document.body.querySelectorAll<HTMLImageElement>("img[aria-hidden]")].find((n) => n.style.position === "fixed")!;
+    target = new DOMRect(480, 600, 28, 28);
+    frames.shift()!(t0 + 600);
+    // 幽灵中心 = 起点中心 + 位移：(1213 + dx) 应等于新落点中心 494
+    const m = /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec(ghost.style.transform)!;
+    expect(1213 + Number(m[1])).toBeCloseTo(494, 0);
+    expect(25 + Number(m[2])).toBeCloseTo(614, 0);
+    expect(ghost.isConnected).toBe(false);
+    expect(to.style.visibility).toBe("");
+    to.remove();
   });
 });
 
