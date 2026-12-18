@@ -213,7 +213,7 @@ def test_agent_skills_catalog_injection_and_progressive_read_skill(client, monke
 
     # 3) 越权读取未授权给该员工的技能被拒绝
     tool_msg_denied = json.loads(seen_turns[2]["messages"][-1]["content"])
-    assert tool_msg_denied["ok"] is False and "未启用技能" in tool_msg_denied["error"]
+    assert tool_msg_denied["ok"] is False and "当前不能使用工具：read_skill" in tool_msg_denied["error"]
 
     # 4) 停用技能或将员工 skills 设为空列表后，不再注入目录或暴露 read_skill
     client.put("/api/skills/interview-booking", json={"enabled": False})

@@ -321,7 +321,7 @@ def test_proposal_state_machine_no_change_failed_busy_and_async(client, monkeypa
 
 # ---- 4. 只读保证：运行 提议绝不改动磁盘实时资产文件或新建版本 ----
 
-def test_proposal_readonly_never_modifies_live_files_or_versions(client):
+def test_only_playbook_changes_automatically(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
     personas = Staff(S.ws.root)
@@ -384,9 +384,10 @@ def test_proposal_readonly_never_modifies_live_files_or_versions(client):
     assert run["status"] == "done"
     assert run["counts"]["proposals"] >= 2
 
-    # 确认磁盘上任何生效文件均原封不动，且未自动新建版本
+    # 只有 Playbook 自动生效，保留手写内容及当前版本。
     assert (vdir / "persona.md").read_text(encoding="utf-8") == watched["persona"]
-    assert (vdir / "playbook.md").read_text(encoding="utf-8") == watched["playbook"]
+    book = (vdir / "playbook.md").read_text(encoding="utf-8")
+    assert book.startswith(watched["playbook"]) and "骑手询问岗位名额" in book
     assert (vdir / "examples.jsonl").exists() == watched["examples_exists"]
     assert (S.ws.skills_dir / "interview-booking" / "SKILL.md").read_text(encoding="utf-8") == watched["skill"]
     assert (S.ws.wiki_dir / "入职流程.md").read_text(encoding="utf-8") == watched["wiki"]
@@ -543,9 +544,9 @@ def test_deterministic_gates_g1_to_g8(client):
     assert any(ev.get("type") == "boss_alert" and ev.get("proposal_id") == g8_prop["id"] for ev in sse_events)
 
 
-# ---- 6. persona_style 已彻底禁用；纯风格大改稿沉淀为 real_draft 黄金对比例子 ----
+# ---- 6. 纯风格改稿不再生成单独示范 ----
 
-def test_persona_style_threshold_accept_revert_and_stale(client):
+def test_persona_style_does_not_generate_examples(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
     t0 = 1_760_000_000.0
@@ -574,7 +575,6 @@ def test_persona_style_threshold_accept_revert_and_stale(client):
                     "target": "persona_style", "explicit": False, "payload": {"habit": "称呼骑手用你不用您。"},
                 })
             else:
-                # 正常归为 style_nuance，但因 edit_ratio >= 0.25，Stage 3a 自动提议为 real_draft 黄金对比例子
                 items.append({
                     "annotation_id": a["annotation_id"], "verdict": "unattributable", "reason_code": "style_nuance",
                     "confidence": 0.85, "observed_error": "语气改为口语直问", "evidence": [],
@@ -586,12 +586,9 @@ def test_persona_style_threshold_accept_revert_and_stale(client):
     assert r1["counts"]["feedback_proposals"] == 0
     assert S.store.list_proposals(persona_id=pid, category="feedback", run_id=r1["id"]) == []
     ex_props = S.store.list_proposals(persona_id=pid, category="example", run_id=r1["id"])
-    assert len(ex_props) == 1
-    assert ex_props[0]["payload"]["comparison_source"] == "real_draft"
-    assert ex_props[0]["before_text"].startswith("您好，欢迎咨询")
-    assert ex_props[0]["after_text"] == "你在哪个区呀，发位置就近安排"
+    assert not ex_props
     assert S.store.annotation(s1["id"])["attribution"]["gate_failed"] == "G1:invalid_target:persona_style"
-    assert S.store.annotation(s2["id"])["proposal_status"] == "proposed"
+    assert S.store.annotation(s2["id"])["proposal_status"] == "unattributable"
 
 
 # ---- 7. playbook_rule：跨骑手/explicit 门槛、托管块保留手写、连续接受 A/B 单条撤回 A、墓碑与人工删除检测 ----
@@ -604,7 +601,7 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
     handwritten_top = "# 站点人工铁律\n- 严禁夸大薪资\n"
     personas.save_version(pid, ver, {"playbook": handwritten_top})
 
-    # 1) 非 explicit 单骑手 → 留线索
+    # 1) 非 explicit 单骑手 → 待审提案
     p1 = _seed_annotation(S.store, S.ws, contact_id="pb-r1", persona_id=pid, rejected="有车就行", chosen="先问有没有电动车和健康证", comment="了解骑手条件")
     # 2) explicit 单骑手 → 直接出提议
     p2 = _seed_annotation(S.store, S.ws, contact_id="pb-r2", persona_id=pid, rejected="还剩5个名额", chosen="先查名额再报", comment="明确规则：推荐岗位前先查名额")
@@ -631,33 +628,14 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
 
     run1 = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_pb_llm_1)
     assert run1["status"] == "done"
-    assert S.store.annotation(p1["id"])["proposal_status"] == "clue"
+    assert S.store.annotation(p1["id"])["proposal_status"] == "proposed"
     props1 = S.store.list_proposals(persona_id=pid, category="feedback", run_id=run1["id"])
-    assert len(props1) == 1
-    prop_a = props1[0]
-    assert prop_a["payload"]["situation"] == "推荐岗位"
+    assert len(props1) == 2
+    prop_a, prop_b = sorted(props1, key=lambda row: row["payload"]["situation"] != "推荐岗位")
+    assert prop_b["payload"]["situation"] == "新骑手初次咨询"
 
-    # 3) 第 2 位不同骑手命中「新骑手初次咨询」→ 合并线索满足 >=2 出提议 B
-    p3 = _seed_annotation(S.store, S.ws, contact_id="pb-r3", persona_id=pid, rejected="直接来", chosen="先问在哪一块以及有没有电动车", comment="了解骑手条件")
-    run2 = proposing.run_proposals(
-        S.store,
-        S.ws,
-        pid,
-        llm_fn=lambda m: {
-            "items": [{
-                "annotation_id": p3["id"], "verdict": "attributed", "confidence": 0.9,
-                "observed_error": "漏问条件", "evidence": [{"from": "comment", "quote": "了解骑手条件"}],
-                "target": "playbook_rule", "explicit": False,
-                "payload": {"situation": "新骑手初次咨询", "action": "先询问意向区县与是否有车"},
-            }]
-        },
-    )
-    assert run2["status"] == "done"
-    prop_b = S.store.list_proposals(persona_id=pid, category="feedback", run_id=run2["id"])[0]
-
-    # 连续接受 A 和 B → 托管块包含 A、B，块外手写铁律一字不改
-    assert client.post(f"/api/proposals/{prop_a['id']}/accept").status_code == 200
-    assert client.post(f"/api/proposals/{prop_b['id']}/accept").status_code == 200
+    assert prop_a["status"] == prop_b["status"] == "accepted"
+    assert not S.store.list_proposals(run_id=run1["id"], status="open")
     pb_ab = personas.get(pid, full=True, version=ver)["playbook"]
     assert pb_ab.startswith(handwritten_top)
     assert PROPOSAL_BEGIN in pb_ab and PROPOSAL_END in pb_ab
@@ -691,7 +669,7 @@ def test_playbook_rule_managed_block_git_revert_and_tombstones(client):
     assert len(re_props) == 1
     assert re_props[0]["payload"]["previously_rejected"] == [prop_a["id"]]
     assert S.store.annotation(p4["id"])["proposal_status"] == "proposed"
-    assert client.post(f"/api/proposals/{re_props[0]['id']}/reject").status_code == 200
+    assert client.post(f"/api/proposals/{re_props[0]['id']}/revert").status_code == 200
 
     # 人工从托管块手工删除 B，再运行 提议→ 识别为手动删除并记墓碑；B 再次出现时照常再提并注明
     pb_manual = apply_playbook_managed_block(pb_after_rev_a, [])
@@ -762,7 +740,17 @@ def test_example_proposals_accept_and_git_revert(client):
     run = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_ex_llm)
     assert run["status"] == "done"
     ex_props = S.store.list_proposals(persona_id=pid, category="example", run_id=run["id"], order="asc")
-    assert len(ex_props) == 2
+    assert not ex_props
+    # Existing pending examples from older versions remain reviewable.
+    for ann in (e1, e2):
+        row = {"id": f"legacy-{ann['id']}", "sample_sha": ann["sample_sha"],
+               "messages": [{"role": "assistant", "content": ann["sample"]["chosen"]}]}
+        ex_props.append(S.store.create_proposal({
+            "run_id": run["id"], "persona_id": pid, "persona_version": ver,
+            "category": "example", "target": "example", "target_ref": "examples.jsonl",
+            "title": row["id"], "signature": row["id"], "source_annotation_ids": [ann["id"]],
+            "payload": {"example": row}, "rationale": "旧版示范",
+        }))
 
     acc1 = client.post(f"/api/proposals/{ex_props[0]['id']}/accept").json()
     acc2 = client.post(f"/api/proposals/{ex_props[1]['id']}/accept").json()
@@ -969,14 +957,14 @@ def test_wiki_boss_alerts_and_accept_all_skipping(client):
     assert len(client.get("/api/boss/alerts?status=all").json()) == 3
     assert len(client.get("/api/boss/alerts?include_acked=true").json()) == 3
 
-    # 一键全部接受 feedback：接受 playbook_rule + 非敏感 wiki_fact；跳过涉钱（sensitive）与 G8（manual_required）
+    # Playbook 已生效，批量审核仅处理 Wiki。
     res_all = client.post(
         "/api/proposals/accept-all",
         json={"persona_id": pid, "category": "feedback", "run_id": run["id"]},
     )
     assert res_all.status_code == 200
     body = res_all.json()
-    assert len(body["accepted"]) == 2
+    assert [p["target"] for p in body["accepted"]] == ["wiki_fact"]
     assert len(body["skipped"]) == 2
     assert body["failed"] == []
     skip_reasons = {s["proposal_id"]: s["reason"] for s in body["skipped"]}
@@ -1003,14 +991,7 @@ def test_wiki_boss_alerts_and_accept_all_skipping(client):
     assert acc_g8["status"] == "accepted"
     assert acc_g8["applied_ref"] == "manual"
     assert client.post(f"/api/proposals/{g8_alert['proposal_id']}/revert").json()["status"] == "reverted"
-
-    # 一键全部接受 example 栏目：自动跳过涉钱示范样本
-    ex_all = client.post(
-        "/api/proposals/accept-all",
-        json={"persona_id": pid, "category": "example", "run_id": run["id"]},
-    ).json()
-    assert len(ex_all["accepted"]) >= 2
-    assert any(s["reason"] == "sensitive" for s in ex_all["skipped"])
+    assert not S.store.list_proposals(run_id=run["id"], category="example")
 
 
 # ---- 11. 逐条归因明细 GET /api/proposals/runs/{id} 与 CLI `python -m data.cli propose` ----
@@ -1059,7 +1040,7 @@ def test_run_detail_api_and_cli_proposal(client, monkeypatch, capsys):
     run_id = out["run"]["id"]
     assert out["run"]["status"] == "done"
     assert out["items_count"] == 2
-    assert len(out["proposals"]) == 2  # 1 feedback + 1 example
+    assert len(out["proposals"]) == 1
 
     # 验证 GET /api/proposals/runs 与 GET /api/proposals/runs/{id} 全透明明细
     runs = client.get(f"/api/proposals/runs?persona_id={pid}").json()
@@ -1072,7 +1053,7 @@ def test_run_detail_api_and_cli_proposal(client, monkeypatch, capsys):
     assert it1["contact_id"] != "cli-1"  # 脱敏哈希，不裸露原始骑手 ID
     assert it1["proposal_status"] == "proposed"
     assert it1["attribution"]["target"] == "playbook_rule"
-    assert len(it1["proposal_ids"]) == 2  # 同时关联到 feedback 提议和 example 提议
+    assert len(it1["proposal_ids"]) == 1
     assert it2["proposal_status"] == "unattributable"
     assert it2["attribution"]["reason_code"] == "style_nuance"
     assert it2["proposal_ids"] == []
@@ -1129,14 +1110,14 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
     fb_props = S.store.list_proposals(persona_id=pid, category="feedback", run_id=run_cap["id"], order="asc")
     assert len(fb_props) == 5
 
-    # reject 第 1 条 → 写入墓碑且不能再次 reject/accept/revert (409)
-    rej = client.post(f"/api/proposals/{fb_props[0]['id']}/reject", json={"note": "不需要"})
+    # revert 第 1 条 → 写入墓碑且不能再次 reject/accept/revert (409)
+    rej = client.post(f"/api/proposals/{fb_props[0]['id']}/revert", json={"note": "不需要"})
     assert rej.status_code == 200
-    assert rej.json()["status"] == "rejected"
+    assert rej.json()["status"] == "reverted"
     assert client.post(f"/api/proposals/{fb_props[0]['id']}/accept").status_code == 409
     assert client.post(f"/api/proposals/{fb_props[0]['id']}/revert").status_code == 409
     tombstones = personas.read_json(pid, ver, "removed_rules.json", default=[])
-    assert any(t["signature"] == fb_props[0]["signature"] and t["reason"] == "rejected" for t in tombstones)
+    assert any(t["signature"] == fb_props[0]["signature"] and t["reason"] == "reverted" for t in tombstones)
 
     # 12c) example 同情境 <= 10% 占比与 sample_sha 去重
     seed_examples = [
@@ -1203,8 +1184,7 @@ def test_caps_reject_tombstone_example_ratio_and_partial_accept_all(client):
         "/api/proposals/accept-all",
         json={"persona_id": pid, "category": "feedback", "run_id": run_part["id"]},
     ).json()
-    assert len(res_part["accepted"]) == 1
-    assert res_part["accepted"][0]["target"] == "playbook_rule"
+    assert not res_part["accepted"]
     assert len(res_part["failed"]) == 1
     assert res_part["failed"][0]["target"] == "skill_sop"
 
@@ -1347,7 +1327,7 @@ def test_semantic_merge_failure_falls_back_to_exact_dedupe(client):
 
 # ---- 人工亲自发出的回复：不归因，由模型挑出值得收的作为示范提议（带意图与回应动作）；AI 原样发出的不学 ----
 
-def test_human_replies_become_labelled_example_proposals(client):
+def test_legacy_labels_learn_playbook_without_examples(client):
     S = client.state
     pid = S.staff.get("xiaoqi")["persona_id"]
     cid = "demo-r001"
@@ -1378,17 +1358,12 @@ def test_human_replies_become_labelled_example_proposals(client):
         ]}
 
     run = proposing.run_proposals(S.store, S.ws, pid, llm_fn=_attr, label_fn=_label)
-    props = S.store.list_proposals(persona_id=pid, category="example", run_id=run["id"])
-    assert len(props) == 1
-    ex = props[0]["payload"]
-    assert ex["situation"] == "询问站点是否在招" and ex["action"] == "先肯定再问住址"
-    assert ex["example"]["source"] == "human"
-    assert ex["example"]["messages"][-1] == {"role": "assistant", "content": "招的<sep>你住哪一片呀，我看下离你近不近"}
+    prop, = S.store.list_proposals(persona_id=pid, run_id=run["id"])
+    assert prop["target"] == "playbook_rule" and prop["status"] == "accepted"
+    assert prop["payload"]["action"] == "先肯定再问住址"
     assert S.store.annotation(good["id"])["proposal_status"] == "proposed"
     assert S.store.annotation(hello["id"])["proposal_status"] == "unattributable"
-    ver = props[0]["persona_version"]
-    assert client.post(f"/api/proposals/{props[0]['id']}/accept").status_code == 200
-    assert any(r.get("action") == "先肯定再问住址" for r in Staff(S.ws.root).read_examples(pid, ver))
+    assert "先肯定再问住址" in Staff(S.ws.root).get(pid, full=True)["playbook"]
 
 
 # ---- 改名兼容：旧 Dreaming 表名 / 列名 / 配置文件 / playbook 标记自动迁移，数据不丢 ----

@@ -51,7 +51,10 @@ def recover(root):
     journal = local_path(root, ".migrations/pending.json")
     if journal.exists():
         for rel, text in json.loads(journal.read_text()):
-            if Path(rel).parts[:1] not in (("wiki",), ("clients",), (".requests",)):
+            parts = Path(rel).parts
+            book = (len(parts) == 5 and parts[0] == "agents" and parts[2] == "versions"
+                    and parts[4] in {"playbook.md", "playbook_rules.json"})
+            if not book and parts[:1] not in (("wiki",), ("clients",), (".requests",)):
                 raise Problem("无效的迁移目标", "FORBIDDEN_PATH", 403)
             atomic(local_path(root, rel), text)
         journal.unlink()

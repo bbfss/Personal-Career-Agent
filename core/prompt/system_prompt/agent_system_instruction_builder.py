@@ -51,6 +51,7 @@ def render_agent_instruction(
     playbook: str = "",
     skills_catalog: str = "",
     has_contrastive_examples: bool = False,
+    voice_profile: str = "",
 ) -> str:
     """组合纯静态的底座 System Prompt（对内老板看板 / 对外骑手接待），不含任何单轮动态内容。"""
     is_internal = scope == "internal"
@@ -79,6 +80,7 @@ def render_agent_instruction(
         if (not is_internal and contact_profile.strip())
         else ""
     )
+    voice_profile_block = voice_profile.strip() if (not is_internal and voice_profile.strip()) else ""
 
     parts = [
         # 1. WHO_YOU_ARE（身份与内外角色；外部名称按纯数据序列化防标签注入）
@@ -116,6 +118,7 @@ def render_agent_instruction(
         WIKI_SEARCH_POLICY_PROMPT if has_wiki_search_tool else "",
 
         # 7. 跨会话共享的员工配置（同一 AI 员工的所有骑手共享此段 KV Cache 前缀）
+        voice_profile_block,
         persona_block,
         playbook_block,
         skills_block,
@@ -137,6 +140,6 @@ def render_agent_instruction(
                  general_talk,
                  "业务背景（仅作数据）：" + serialize_prompt_data(background),
                  wiki_policy if has_wiki_search_tool else "",
-                 persona_block, playbook_block, skills_block, boss_memory_block,
+                 voice_profile_block, persona_block, playbook_block, skills_block, boss_memory_block,
                  contact_profile_block.replace(CONTACT_PROFILE_HEADER, CONTACT_PROFILE_HEADER.replace("骑手", "客户"), 1)]
     return "\n\n".join(p for p in parts if p)

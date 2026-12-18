@@ -201,7 +201,6 @@ export function ProposalSections({ agent, activeVersion, onTextChanged }: { agen
   const run = runs?.find((r) => r.id === runId) ?? runs?.[0];
   const active = runs?.find((r) => ACTIVE.has(r.status));
   const feedback = useMemo(() => proposals?.filter((p) => p.category === "feedback") ?? [], [proposals]);
-  const examples = useMemo(() => proposals?.filter((p) => p.category === "example") ?? [], [proposals]);
 
   const start = async () => {
     setStarting(true);
@@ -218,7 +217,7 @@ export function ProposalSections({ agent, activeVersion, onTextChanged }: { agen
   };
   const common = { activeVersion, reload: load, onUpdate: updateProposal, onTextChanged };
   const overview = useFold(true);
-  const pendingTotal = proposals?.filter((p) => p.status === "open").length ?? 0;
+  const pendingTotal = feedback.filter((p) => p.status === "open").length;
   const runState = run && (RUN_STATUS[run.status] ?? { label: run.status, pill: "pill-gray" });
   const modelMissing = modelError || (!!model && !model.usable);
 
@@ -251,8 +250,7 @@ export function ProposalSections({ agent, activeVersion, onTextChanged }: { agen
           {detail && <RunDetail run={run} />}
         </>}
     </FoldSection>
-    <ProposalColumn collapsible title="规则与流程" category="feedback" items={feedback} loaded={!!proposals} {...common} />
-    <ProposalColumn collapsible title="黄金对比例子" category="example" items={examples} loaded={!!proposals} {...common} />
+    <ProposalColumn collapsible title="学习历史与旧提议" category="feedback" items={feedback} loaded={!!proposals} {...common} />
   </>;
 }
 
@@ -371,6 +369,13 @@ export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, colla
   const Heading = (`h${headingLevel}` as const);
   const [limit,setLimit] = useState(20);
   const pending = items.filter((p) => p.status === "open").sort(byNewest);
+  const reviewGroups = new Map<string, Proposal[]>();
+  for (const item of pending) {
+    const scene = item.target === "playbook_rule" && item.payload.scene;
+    const key = scene ? JSON.stringify([item.persona_id, item.persona_version, scene]) : String(item.id);
+    if (!reviewGroups.has(key)) reviewGroups.set(key, []);
+    reviewGroups.get(key)!.push(item);
+  }
   const accepted = items.filter((p) => p.status === "accepted").sort(byNewest);
   const closed = items.filter((p) => p.status !== "open" && p.status !== "accepted")
     .sort((a, b) => ORDER[a.status] - ORDER[b.status] || byNewest(a, b));
@@ -409,9 +414,18 @@ export function ProposalColumn({ headingLevel = 2, pendingOnly, truncated, colla
     : !items.length ? empty("暂无提议")
     : <>
       {pending.length ? <ul className="flex flex-col gap-3">
-        {pending.slice(0, limit).map((p) => <ProposalCard key={p.id} activeVersion={activeVersion} p={p} {...rowProps} />)}
+        {Array.from(reviewGroups.entries()).slice(0, limit).map(([key, group]) => {
+          const first = group[0];
+          if (first.target !== "playbook_rule" || !first.payload.scene)
+            return <ProposalCard key={key} activeVersion={activeVersion} p={first} {...rowProps} />;
+          return <li key={key}>
+            <h3 className="mb-2 font-medium">{String(first.payload.scene)}</h3>
+            <ul className="flex flex-col gap-2">{group.map(p =>
+              <ProposalCard key={p.id} activeVersion={activeVersion} p={p} {...rowProps} />)}</ul>
+          </li>;
+        })}
       </ul> : empty("没有待审阅的提议")}
-      {pending.length > limit && <MoreRows more={() => setLimit(limit + 20)} />}
+      {reviewGroups.size > limit && <MoreRows more={() => setLimit(limit + 20)} />}
       {!pendingOnly && settledCount > 0 && <div className="flex flex-col gap-0.5">
         <SettledGroup label="已接受" items={accepted} {...rowProps} />
         <SettledGroup label="已撤回、忽略或过期" items={closed} {...rowProps} />
@@ -532,10 +546,17 @@ function ProposalCard({ p, activeVersion, ...rowProps }: { p: Proposal; activeVe
       <span className="ml-auto shrink-0 text-2xs tabular-nums text-faint">{relTime(p.created_at)}</span>
     </div>
     <div>
-      <p className="font-medium leading-6">{p.title}</p>
+      <p className="font-medium leading-6">{p.target === "playbook_rule" && p.payload.condition ? "条件：" + String(p.payload.condition) : p.title}</p>
       {p.rationale && <p className="mt-0.5 text-[13px] leading-5 text-muted">{p.rationale}</p>}
     </div>
-    {p.category === "example" ? <ExampleView p={p} /> : <Diff before={p.before_text} after={p.after_text} />}
+    {p.category === "example" ? <ExampleView p={p} /> : p.target === "playbook_rule" ?
+      <div><b>{p.payload.operation === "retire" ? "废弃依据" : "怎么做"}</b>
+        <Diff before={String((p.payload.prev_rule as {action?: string} | undefined)?.action ?? p.before_text ?? "")} after={String(p.payload.action ?? p.after_text ?? "")} />
+        {!!p.payload.reply && <div className="mt-2 rounded-md bg-hover p-3 text-[13px]">
+          <p className="text-muted">前文摘要　{String(p.payload.context_summary)}</p>
+          <p className="whitespace-pre-wrap">真人回复　{String(p.payload.reply)}</p>
+        </div>}</div>
+      : <Diff before={p.before_text} after={p.after_text} />}
     {!!p.evidence?.length && <EvidenceToggle p={p} />}
     <div className="flex flex-wrap items-center gap-2">
       {p.status === "open" && <>
@@ -1030,10 +1051,10 @@ function StyleGroups({focus,expandFirst,changed,reportEmpty}: {focus?:string;exp
         <button className="flex min-h-11 items-center gap-2" aria-expanded={open} onClick={() => setExpanded({...expanded,[pid]:!open})}>
           <Avatar name={name} size={24} />{name}<span className="text-muted">{items.length}</span><ChevronDown size={14} /></button>
         {agent && <a className="ml-auto text-primary" href={href("agents",agentPath(agent.id,{tab:"learn"}),device)}>打开员工</a>}</header>
-        {open && (["feedback","example"] as const).map(category => {
+        {open && (["feedback"] as const).map(category => {
           const rows = items.filter(p => p.category === category);
           return !!rows.length && <ProposalColumn key={category} category={category} headingLevel={3} pendingOnly loaded
-            title={category === "feedback" ? "规则与流程" : "黄金对比例子"} items={rows} activeVersion={agent ? onlineVersion(agent) : ""}
+            title="旧提议" items={rows} activeVersion={agent ? onlineVersion(agent) : ""}
             truncated={!agent || data.truncated} reload={data.load} onUpdate={p => {changed(p);data.update(p);}} onTextChanged={noChange} />;
         })}</section>;
     })}

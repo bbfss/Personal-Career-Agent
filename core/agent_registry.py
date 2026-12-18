@@ -146,11 +146,33 @@ def _new_package(destination):
                 time.sleep(0.05 * (attempt + 1))
 
 
+def _number_playbook(text, directory):
+    """Persist IDs beside structured rules, including legacy handwritten entries."""
+    path = directory / "playbook_rules.json"
+    rules = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    known = {r["situation"]: r["id"] for r in rules if r.get("id") and r.get("situation")}
+    seen = set()
+
+    def number(match):
+        rid, scene = match.groups()
+        rid = rid or known.get(scene.strip())
+        if not rid or rid in seen:
+            rid = "rule-" + secrets.token_hex(5)
+        seen.add(rid)
+        return f"[{rid}]\n场景：{scene}"
+
+    return re.sub(r"^(?:\[(rule-[a-zA-Z0-9_-]+)\]\n)?场景：([^\n]+)(?=\n怎么做：)",
+                  number, text, flags=re.M)
+
+
 def _save_fields(directory, fields, base_model):
     model = _model(fields.get("model", base_model))
     for key in ("persona", "playbook"):
         if fields.get(key) is not None:
-            atomic(directory / (key + ".md"), str(fields[key]))
+            text = str(fields[key])
+            if key == "playbook" and "场景：" in text:
+                text = _number_playbook(text, directory)
+            atomic(directory / (key + ".md"), text)
     if "model" in fields or not (directory / "model.yaml").exists():
         _write_yaml(directory / "model.yaml", model)
         if model["embedding"] != base_model.get("embedding"):

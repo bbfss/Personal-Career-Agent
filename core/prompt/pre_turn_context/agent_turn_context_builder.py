@@ -14,7 +14,7 @@ from core.contrastive_examples import is_contrastive_row, render_contrastive_pro
 from core.embeddings import EmbeddingError, Embeddings, cosine_similarity
 
 from ..prompt_data import UNTRUSTED_DATA_NOTICE, escape_prompt_text
-from ..system_prompt import ConversationScope
+from ..system_prompt import ConversationScope, is_numbered_template, split_spoken_bubbles
 
 log = logging.getLogger(__name__)
 
@@ -92,7 +92,21 @@ _is_trivial_query = is_trivial_query
 
 
 EXAMPLE_CONTEXT_MESSAGES = 6
-EXAMPLE_RENDER_VERSION = 6  # 渲染格式变了就加一，让向量缓存重建
+EXAMPLE_RENDER_VERSION = 7  # 渲染格式变了就加一，让向量缓存重建
+
+
+def _rendered_staff_has_nin(rendered: str) -> bool:
+    """仅检查示范中的员工回复（staff）是否含“您”，不误伤 comparison 中的 AI 对照。"""
+    if "您" not in rendered:
+        return False
+    try:
+        obj = json.loads(rendered)
+    except ValueError:
+        return False
+    staff = obj.get("staff")
+    if isinstance(staff, list):
+        return any("您" in str(b) for b in staff)
+    return isinstance(staff, str) and "您" in staff
 
 
 def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
@@ -124,8 +138,14 @@ def _extract_example(row: dict[str, Any]) -> tuple[str, str]:
 
     if is_contrastive_row(row):
         record = render_contrastive_projection(row, rider_bubbles=rider_bubbles or [question], slot_mask=True)
-        if not record.get("staff"):
+        staff_bubbles = record.get("staff") or []
+        if not staff_bubbles or is_numbered_template(staff_bubbles):
             return "", ""
+        # 导入的聊天多气泡若被换行合在单条气泡中，拆成真实多气泡数组以供学习拆泡节奏
+        if len(staff_bubbles) == 1 and "\n" in staff_bubbles[0]:
+            record["staff"] = split_spoken_bubbles(staff_bubbles)
+            if not record["staff"]:
+                return "", ""
         return question, json.dumps(record, ensure_ascii=False)
 
     if not msgs or msgs[-1].get("role") != "assistant":
@@ -338,6 +358,7 @@ def retrieve_golden_examples(
     cache_meta: dict[str, Any] | None = None,
     embedding_id: str | None = None,
     context_messages: Sequence[dict[str, Any]] | None = None,
+    allow_nin: bool = True,
 ) -> str:
     """从员工版本目录的 examples.jsonl 中按骑手问题纯向量检索高分示范。
 
@@ -418,6 +439,8 @@ def retrieve_golden_examples(
     )
     scored: list[tuple[float, str]] = []
     for item in items:
+        if not allow_nin and _rendered_staff_has_nin(item["rendered"]):
+            continue
         action = item["action"]
         if location_reply and (
             _LATER_STAGE.search(action) or not _LOCATION_ACTION.search(action)

@@ -28,7 +28,12 @@ from .pre_turn_context import (
     should_activate_reply_rhythm,
 )
 from .prompt_data import UNTRUSTED_DATA_NOTICE, escape_prompt_text, serialize_prompt_data
-from .system_prompt import ConversationScope, render_agent_instruction
+from .system_prompt import (
+    ConversationScope,
+    POST_TOOL_VOICE_REMINDER,
+    compile_voice_profile,
+    render_agent_instruction,
+)
 
 __all__ = [
     "COMPACTION_SECTIONS",
@@ -36,12 +41,14 @@ __all__ = [
     "COMPACT_KEEP_RECENT",
     "COMPACT_TRIGGER_COUNT",
     "ConversationScope",
+    "POST_TOOL_VOICE_REMINDER",
     "ReplyRhythmSettings",
     "UNTRUSTED_DATA_NOTICE",
     "attach_turn_context",
     "build_compaction_messages",
     "build_profile_snapshot",
     "build_reply_rhythm",
+    "compile_voice_profile",
     "diff_markdown_memory",
     "diff_profile_snapshot",
     "escape_prompt_text",

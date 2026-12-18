@@ -18,12 +18,13 @@ from typing import Any, Sequence
 from plugins.messaging.send_message import INTERNAL_MESSAGE_STATE, markdown_issue, rider_message_bubbles
 
 from . import llm
-from .contrastive_examples import file_has_contrastive_examples
 from .embeddings import Embeddings
 from .prompt import (
+    POST_TOOL_VOICE_REMINDER,
     attach_turn_context,
     build_profile_snapshot,
     build_reply_rhythm,
+    compile_voice_profile,
     diff_profile_snapshot,
     is_dialog_message,
     maybe_compact_conversation,
@@ -47,13 +48,18 @@ from .workspace_config import config as workspace_config
 from .tools import READ_SKILL_TOOL, ToolContext, call_tool
 
 HISTORY_LIMIT = 30
-MAX_TOOL_ROUNDS = 6
+MAX_TOOL_ROUNDS = 8
 DEFAULT_MAX_BUBBLES = 4
+_VOICE_REFRESH_TOOLS = frozenset({"search_wiki", "read_wiki", "read_skill", "check_job_available"})
+_FINAL_ROUND_SEND_REMINDER = (
+    "本轮工具调用次数即将达上限。请停止继续查询，如有未落盘的关键写操作一并完成，并立即调用 "
+    "send_message(messages=[...], continuing=false) 向对方给出最终口语回复。"
+)
 REQUIRE_SEND_MESSAGE_ENV = "PCA_REQUIRE_SEND_MESSAGE"
 log = logging.getLogger(__name__)
 FEEDBACK_TAG_RE = re.compile(r"<\s*/?\s*human-review-feedback\b", re.I)
 INTERNAL_REPLY = re.compile(
-    r"<\s*/?\s*think\b|<\s*/?\s*human-review-feedback\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
+    r"<\s*/?\s*think\b|<\s*/?\s*human-review-feedback\b|<\s*/?\s*voice-(?:profile|check)\b|[｜|]DSML[｜|]|^\s*#{1,6}\s|"
     r"\b(?:let me|i should|i'll|tool_calls?|schedule_interview|handoff_human|get_rider_profile|update_rider_profile|get_customer_profile|update_customer_profile|read_wiki|contact_profile|search_wiki|"
     r"send_message|send_map_location|check_job_available|read_skill)\b", re.I | re.M)
 EMPTY_REPLY_REMINDER = "你还没有输出给骑手的回复文字。请直接给出简短口语的回复内容，不要只调用工具不说话。"
@@ -190,6 +196,7 @@ def system_prompt(
     read_only: bool = False,
     contact_profile: str | None = None,
     has_contrastive: bool | None = None,
+    voice_profile: str | None = None,
 ) -> str:
     """只拼会话级静态 System Prompt（messages[0]），含冻结骑手基线，不含任何单轮动态字段。"""
     staff = staff or staff_of(ctx, contact_id)
@@ -197,9 +204,10 @@ def system_prompt(
     tool_names = {t["function"]["name"] for t in tool_list}
     if contact_profile is None:
         contact_profile, _ = _resolve_profile_prompt_parts(ctx, contact_id)
-    if has_contrastive is None:
+    examples_file = None
+    if voice_profile is None:
         examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
-        has_contrastive = file_has_contrastive_examples(examples_file)
+        voice_profile, _ = compile_voice_profile(examples_file, preset=ctx.workspace.preset)
     return render_agent_instruction(
         "external",
         staff.get("name") or staff["id"],
@@ -210,7 +218,8 @@ def system_prompt(
         configured_instructions="",
         playbook=staff.get("playbook") or "",
         skills_catalog=skills_prompt(ctx, staff),
-        has_contrastive_examples=has_contrastive,
+        has_contrastive_examples=False,
+        voice_profile=voice_profile,
     )
 
 
@@ -225,24 +234,16 @@ def turn_context(
     reply_rhythm: str = "",
     turn_instruction: str = "",
     context_messages: Sequence[dict[str, Any]] | None = None,
+    allow_nin: bool = True,
 ) -> str:
     """拼装贴在最后一条 user 尾部的单轮临时动态上下文，绝不入库。"""
     if contact_profile_update is None:
         _, contact_profile_update = _resolve_profile_prompt_parts(ctx, contact_id)
-    examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
-    examples = (
-        retrieve_golden_examples(examples_file, query, embeddings=embeddings_of(ctx),
-                                 embedding_id=staff.get("active_model", staff["model"]).get("embedding"),
-                                 context_messages=context_messages)
-        if (examples_file and query.strip())
-        else ""
-    )
     return render_turn_context(
         "external",
         preset=ctx.workspace.preset,
         current_time=current_time or time.strftime("%Y-%m-%d %H:%M"),
         contact_profile_update=contact_profile_update,
-        golden_examples=examples,
         reply_rhythm=reply_rhythm,
         turn_instruction=turn_instruction,
     )
@@ -522,6 +523,9 @@ def _exec_tool_calls(
             else:
                 send_attempted = name in _SENDERS
                 result = call_tool(ctx, name, args)
+                if name == "read_skill" and result.get("ok"):
+                    # The loaded package owns the rest of this turn, including sibling calls.
+                    allowed.discard("read_skill")
                 if key and result.get("ok"):
                     sent.add(key)
                 if result.get("ok") and name == "send_message":
@@ -600,8 +604,10 @@ def _exec_tool_calls(
                 "content": traj_content,
                 "staged": staged,
             })
-        msgs.append({"role": "tool", "tool_call_id": call_id,
-                     "content": content if len(content) <= 6000 else content[:6000] + "…（已截断）"})
+        # 骑手只通过 search_wiki 读取正文，截断会丢失末尾条款并破坏 JSON。
+        if len(content) > 6000 and name != "read_skill" and not (name == "search_wiki" and ctx.workspace.preset == "rider"):
+            content = content[:6000] + "…（已截断）"
+        msgs.append({"role": "tool", "tool_call_id": call_id, "content": content})
     return msgs
 
 
@@ -677,6 +683,7 @@ def _loop(
     stage_writes: bool = False,
     max_bubbles: int | None = None,
     delivered_messages_out: list[dict[str, Any]] | None = None,
+    has_voice_profile: bool = False,
 ) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     if ctx.control_version is None and ctx.store is not None and hasattr(ctx.store, "control_version"):
         ctx = replace(ctx, control_version=ctx.store.control_version(contact_id))
@@ -695,6 +702,7 @@ def _loop(
             ctx, contact_id, messages, tools, log, target, stage_writes=stage_writes,
             max_bubbles=max_bubbles, delivered_messages_out=delivered_messages_out,
             deferred_handoffs=deferred_handoffs, delivery_state=delivery_state,
+            has_voice_profile=has_voice_profile,
         )
         # 兼容纯文本回退：转人工会使当前轮次失效，须先完成渠道投递。
         if deferred_handoffs and text and ctx.turn_current():
@@ -747,6 +755,7 @@ def _run_tool_rounds(
     stage_writes: bool = False,
     max_bubbles: int | None = None,
     delivered_messages_out: list[dict[str, Any]] | None = None,
+    has_voice_profile: bool = False,
 ) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """返回 (最终文本, 工具调用次数, 工具轨迹, 待确认写操作, 完整消息轨迹)。超过 MAX_TOOL_ROUNDS 后不再给工具，逼模型直接作答。"""
     n_calls = 0
@@ -760,6 +769,8 @@ def _run_tool_rounds(
     trajectory: list[dict[str, Any]] = []
     retried_empty = False
     retried_text = False
+    voice_refreshed = False
+    final_round_nudged = False
     msgs = list(messages)
 
     def _finish(final_text: str) -> tuple[str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -773,6 +784,8 @@ def _run_tool_rounds(
         if not ctx.turn_current():
             return _finish("")
         offer_tools = tools if (tools and tool_rounds < MAX_TOOL_ROUNDS and (require_send or not retried_empty)) else None
+        if offer_tools and "read_skill" not in allowed:
+            offer_tools = [t for t in offer_tools if t["function"]["name"] in allowed] or None
         msg = llm.chat(msgs, tools=offer_tools, target=target)
         if not ctx.turn_current():
             return _finish("")
@@ -904,6 +917,18 @@ def _run_tool_rounds(
             deferred_handoffs and delivery_state["other_sender_sent"] and not delivery_state["had_continuing_send"]
         ):
             return _finish(BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else "")
+        called_names = {c["function"]["name"] for c in normalized_calls}
+        if has_voice_profile and not voice_refreshed and (called_names & _VOICE_REFRESH_TOOLS):
+            voice_refreshed = True
+            msgs.append({"role": "system", "content": POST_TOOL_VOICE_REMINDER})
+        if (
+            MAX_TOOL_ROUNDS >= 3
+            and tool_rounds == MAX_TOOL_ROUNDS - 1
+            and require_send
+            and not final_round_nudged
+        ):
+            final_round_nudged = True
+            msgs.append({"role": "system", "content": _FINAL_ROUND_SEND_REMINDER})
     draft_text = BUBBLE_SEP.join(staged_messages) if (stage_writes and staged_messages) else ""
     return _finish(draft_text)
 
@@ -998,15 +1023,15 @@ def _prepare_turn(
     last_user = next((m["content"] for m in reversed(hist) if m["role"] == "user"), "")
     turn_key = str(last_msg_id) if last_msg_id is not None else ""
     examples_file = ctx.workspace.staff_registry(ctx.store).examples_path(staff["id"], staff["active_version"])
-    has_contrastive = file_has_contrastive_examples(examples_file)
-    rhythm = "" if has_contrastive else build_reply_rhythm(
+    voice_profile, voice_meta = compile_voice_profile(examples_file, preset=ctx.workspace.preset)
+    rhythm = build_reply_rhythm(
         agent_id=staff["id"],
         contact_id=contact_id,
         turn_key=turn_key,
         query=last_user,
     )
     prompt = system_prompt(ctx, contact_id, staff, tools=tools, contact_profile=baseline_profile,
-                           has_contrastive=has_contrastive)
+                           voice_profile=voice_profile)
     dynamic_ctx = turn_context(
         ctx,
         contact_id,
@@ -1015,15 +1040,20 @@ def _prepare_turn(
         contact_profile_update=profile_update,
         reply_rhythm=rhythm,
         context_messages=hist,
+        allow_nin=bool(voice_meta.get("staff_uses_nin", True)),
     )
     messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
+    from .learning import snapshot
+    book_sha = snapshot(ctx.workspace, staff.get("playbook") or "")
     return {
         "tools": tools,
+        "playbook_sha": book_sha,
         "allowed_skills": allowed_skills,
         "messages": messages,
         "prompt_sha": _prompt_sha(messages),
         "raw_context": raw_context,
         "last_customer_id": last_msg_id,
+        "has_voice_profile": bool(voice_meta.get("active")),
     }
 
 
@@ -1093,6 +1123,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
             "persona_id": staff["id"],
             "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
+            "playbook_sha": prepared["playbook_sha"],
             **target.meta(),
         }
         ctx = replace(ctx, config={**ctx.config, "allowed_skills": prepared["allowed_skills"], "turn_id": turn_id})
@@ -1107,6 +1138,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
                 target=target,
                 stage_writes=True,
                 max_bubbles=_max_bubbles_of(ctx),
+                has_voice_profile=bool(prepared.get("has_voice_profile")),
             )
             saved = None
             if (text.strip() or pending_actions) and ctx.turn_current():
@@ -1156,6 +1188,7 @@ def _run_once(ctx: ToolContext, contact_id: str, force: bool, *, mode: str | Non
             stage_writes=False,
             max_bubbles=_max_bubbles_of(ctx),
             delivered_messages_out=tool_sent,
+            has_voice_profile=bool(prepared.get("has_voice_profile")),
         )
         sent = list(tool_sent)
         if text and ctx.turn_current():
@@ -1197,6 +1230,7 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
         target=target,
         stage_writes=True,
         max_bubbles=_max_bubbles_of(ctx),
+        has_voice_profile=bool(prepared.get("has_voice_profile")),
     )
     superseded = not ctx.turn_current()
     return {
@@ -1217,6 +1251,7 @@ def draft_reply_with_meta(ctx: ToolContext, contact_id: str) -> dict[str, Any]:
             "persona_id": staff["id"],
             "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
+            "playbook_sha": prepared["playbook_sha"],
             **target.meta(),
         },
     }
@@ -1314,6 +1349,7 @@ def draft_retry_with_meta(
         target=target,
         stage_writes=True,
         max_bubbles=_max_bubbles_of(ctx),
+        has_voice_profile=bool(prepared.get("has_voice_profile")),
     )
     superseded = not ctx.turn_current()
     return {
@@ -1334,6 +1370,7 @@ def draft_retry_with_meta(
             "persona_id": staff["id"],
             "persona_version": staff["active_version"],
             "prompt_sha": prepared["prompt_sha"],
+            "playbook_sha": prepared["playbook_sha"],
             **target.meta(),
         },
     }

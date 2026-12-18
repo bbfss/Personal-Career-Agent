@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { BookMarked, Plus, Search, Trash2 } from "lucide-react";
 import {
-  agentPath,
   useClient,
   useDeviceConn,
-  useDeviceKey,
   type Agent,
   type AgentExample,
   type AgentExamplesResponse,
 } from "../core";
-import { cx, errText, href, Spinner, toast } from "../ui";
+import { cx, errText, Spinner, toast } from "../ui";
 
 const SOURCE_LABEL: Record<string, { label: string; pill: string }> = {
   proposals: { label: "提议沉淀", pill: "pill-blue" },
@@ -25,7 +23,6 @@ function formatTime(raw: string) {
 export default function AgentExamples({ agent, version }: { agent: Agent; version: string }) {
   const client = useClient();
   const conn = useDeviceConn();
-  const device = useDeviceKey();
   const readOnly = !conn?.canOperate;
   const [data, setData] = useState<AgentExamplesResponse>();
   const [error, setError] = useState("");
@@ -245,7 +242,7 @@ export default function AgentExamples({ agent, version }: { agent: Agent; versio
             <BookMarked className="h-5 w-5 text-faint" aria-hidden />
             <p className="text-[13px] font-medium text-fg">当前版本还没有黄金例子</p>
             <p className="max-w-md text-2xs text-muted">
-              在「<a className="text-primary underline-offset-2 hover:underline" href={href("agents", agentPath(agent.id, { version, tab: "learn" }), device)}>学习与提议</a>」中接受黄金对比例子，或手动添加优质对话示范后，都会沉淀在这里。
+              可手动添加历史对话，用于统计说话习惯。
             </p>
           </div>
         ) : filtered.length === 0 ? (

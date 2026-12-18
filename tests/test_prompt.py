@@ -732,7 +732,7 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
         # 2) 首轮无档案变动：动态尾绝不重复塞任何 profile；只含时间与黄金示范
         assert turn1_msgs[-1]["role"] == "user"
         assert "2026-11-23 09:00" in turn1_msgs[-1]["content"]
-        assert "自备车免押金哈" in turn1_msgs[-1]["content"]
+        assert "自备车免押金哈" not in turn1_msgs[-1]["content"]
         assert "<contact-profile>" not in turn1_msgs[-1]["content"]
         assert "<contact-profile-update>" not in turn1_msgs[-1]["content"]
         assert "缓存测试骑手" not in turn1_msgs[-1]["content"] and "杭州" not in turn1_msgs[-1]["content"]
@@ -746,7 +746,7 @@ def test_kv_cache_static_header_across_turns_and_no_sqlite_pollution(tmp_path, m
         assert "<contact-profile-update>" in turn2_msgs[-1]["content"]
         assert "杭州 → 上海" in turn2_msgs[-1]["content"] and "has_ebike" in turn2_msgs[-1]["content"]
         assert "缓存测试骑手" not in turn2_msgs[-1]["content"]
-        assert "晚高峰五点到九点就行" in turn2_msgs[-1]["content"]
+        assert "晚高峰五点到九点就行" not in turn2_msgs[-1]["content"]
         assert "自备车免押金哈" not in turn2_msgs[-1]["content"]
 
         # 4) 第 3 轮无状态重放 SQLite 历史，动态尾依然保留相对基线的增量，绝不回退旧档案
@@ -1181,7 +1181,7 @@ def test_context_compaction_lifecycle_rolling_degradation_and_draft_reply(tmp_pa
         assert turn30_msgs[-1]["role"] == "user"
         assert turn30_msgs[-1]["content"].startswith("对话30：请问明天去站点有没有住宿宿舍\n\n")
         assert "<contact-profile-update>" not in turn30_msgs[-1]["content"]
-        assert "有四人间空调宿舍哈" in turn30_msgs[-1]["content"]  # 证明 golden_examples 按真实骑手消息检索
+        assert "有四人间空调宿舍哈" not in turn30_msgs[-1]["content"]
 
         # 关键护栏：last_user / turn_key 始终指向真实骑手消息 msg30，而非 messages[1] 摘要
         assert rhythm_inputs[-1] == (str(msg30["id"]), "对话30：请问明天去站点有没有住宿宿舍")

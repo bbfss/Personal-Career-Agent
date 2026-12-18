@@ -407,6 +407,12 @@ class HistoryImportBody(BaseModel):
     files: list[HistoryFileBody]
 
 
+class CorrectionBody(BaseModel):
+    strategy: str = Field(default="", max_length=1500)
+    reply: str = Field(default="", max_length=1500)
+    undo: str | None = None
+
+
 class ProposalSettingsBody(BaseModel):
     provider: str | None = None
     model: str | None = None
@@ -641,6 +647,7 @@ def create_app() -> FastAPI:
         S.auto_proposer = proposing.AutoProposer(
             S.store, S.ws, config=S.config, available_tools=lambda: list(S.plugins.available()),
         )
+        S.auto_proposer.schedule_maintenance()
         S.updater = updater.Updater(ROOT, device_dir, S.store, S.debouncer, agent_loop.active_turn_count, workspace=S.ws.root)
         S.fleet = ManagedFleet(device_dir / "fleet.sqlite3")
         S.connector = Connector(app, S)
@@ -1838,6 +1845,34 @@ def create_app() -> FastAPI:
     def list_annotations(cid: str):
         get_doc(cid)
         return S.store.annotations(cid)
+
+    from . import learning
+
+    @app.get("/api/contacts/{cid}/messages/{mid}/corrections")
+    def correction_history(cid: str, mid: int):
+        get_doc(cid)
+        try:
+            return learning.history(ctx(contact_id=cid), mid)
+        except (annotations.AnnotationNotFoundError, annotations.AnnotationValidationError):
+            raise HTTPException(404, "未找到 AI 回复") from None
+
+    @app.post("/api/contacts/{cid}/messages/{mid}/corrections")
+    def correct_reply(cid: str, mid: int, body: CorrectionBody):
+        get_doc(cid)
+        target = None if body.undo else proposal_settings_store().resolve(S.models)[1]
+        try:
+            return learning.learn(ctx(contact_id=cid), mid, target, **body.model_dump())
+        except (annotations.AnnotationNotFoundError, annotations.AnnotationValidationError):
+            raise HTTPException(404, "未找到 AI 回复") from None
+
+    @app.post("/api/contacts/{cid}/messages/{mid}/replay")
+    def replay_reply(cid: str, mid: int):
+        if not is_imported(cid):
+            get_doc(cid)
+        try:
+            return learning.replay(ctx(contact_id=cid), mid, proposal_settings_store().resolve(S.models)[1])
+        except (annotations.AnnotationNotFoundError, annotations.AnnotationValidationError):
+            raise HTTPException(404, "未找到可回放消息") from None
 
     @app.put("/api/contacts/{cid}/messages/{mid}/annotation")
     def put_annotation(cid: str, mid: int, body: AnnotationPutBody):

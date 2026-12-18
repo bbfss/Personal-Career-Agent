@@ -11,6 +11,7 @@ import hashlib
 import json
 import random
 import re
+import secrets
 from collections import Counter, defaultdict
 from datetime import date
 from statistics import quantiles
@@ -241,6 +242,10 @@ def _split_rules_and_clues(
         if sit and act and sit not in seen_situations:
             promoted.append({"situation": sit, "action": act, "count": max(2, int(old.get("count", 2) or 2))})
             seen_situations.add(sit)
+    previous_ids = {r["situation"].strip(): r["id"] for r in prev_rules or ()
+                    if r.get("situation") and r.get("id")}
+    for rule in promoted:
+        rule["id"] = previous_ids.get(rule["situation"]) or "rule-" + secrets.token_hex(5)
     return promoted, clues
 
 
@@ -349,13 +354,21 @@ def render_persona(st: dict, style_rules: list[str], base_rules: list[str]) -> s
 def render_playbook(rules: list[dict]) -> str:
     if not rules:
         return ""
-    lines = ["## 接待处理规则", ""]
+    lines = []
     for r in rules[:MAX_PLAYBOOK_RULES]:
         sit = str(r.get("situation") or "").strip()
         act = str(r.get("action") or "").strip()
         if sit and act:
-            lines.append(f"- 遇到「{sit}」：{act}")
-    return ("\n".join(lines) + "\n") if len(lines) > 2 else ""
+            entry = f"场景：{sit}\n怎么做：{act}"
+            if r.get("id"):
+                entry = f"[{r['id']}]\n{entry}"
+            if r.get("context_summary") and r.get("reply"):
+                entry += f"\n前文摘要：{r['context_summary']}\n真人回复：{r['reply']}"
+            for key in ("examples", "actions"):
+                if r.get(key):
+                    entry += f"\n{key}：" + json.dumps(r[key], ensure_ascii=False, separators=(",", ":"))
+            lines.append(entry)
+    return ("\n\n".join(lines) + "\n") if lines else ""
 
 
 def _clean_bullet_text(text: str) -> str:
@@ -373,15 +386,9 @@ def normalize_rule_signature(text: str, *, target: str = "playbook_rule") -> str
 
 def render_playbook_managed_block(rules: list[dict]) -> str:
     """渲染 playbook.md 的 提议托管块（无有效规则时返回空字符串）。"""
-    items: list[str] = []
-    for r in (rules or [])[:MAX_PLAYBOOK_RULES]:
-        sit = str(r.get("situation") or "").strip()
-        act = str(r.get("action") or "").strip()
-        if sit and act:
-            items.append(f"- 遇到「{sit}」：{act}")
-    if not items:
+    body = render_playbook(rules or []).rstrip()
+    if not body:
         return ""
-    body = "\n".join(["## 接待处理规则", "", *items])
     return f"{PROPOSAL_BEGIN}\n{body}\n{PROPOSAL_END}"
 
 
@@ -430,6 +437,9 @@ def extract_managed_rule_situations(playbook_md: str) -> list[str]:
     block = text[begin_idx + len(PROPOSAL_BEGIN) : end_idx]
     out: list[str] = []
     for line in block.splitlines():
+        if line.startswith("场景："):
+            out.append(line.removeprefix("场景：").strip())
+            continue
         m = _MANAGED_RULE_RE.match(line)
         if m:
             sit = m.group(1).strip()

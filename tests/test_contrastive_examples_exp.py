@@ -285,13 +285,13 @@ def test_prod_contrastive_enrichment_projection_and_prompt(tmp_path: Path):
     staff_reg.save_version("contrast", "v0", {"persona": "旧人设不应被注入"})
     staff_obj = staff_reg.get("contrast", full=True)
     sys_prompt = agent_loop.system_prompt(ctx, "c1", staff_obj, tools=[{"function": {"name": "search_wiki"}}])
-    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT in sys_prompt
+    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT not in sys_prompt
     assert "<persona>" not in sys_prompt
     assert "旧人设不应被注入" not in sys_prompt
     assert "你是一位经验丰富的" not in sys_prompt  # 不注入任何 persona 或 DEFAULT_PERSONA
 
 
-def test_prod_proposing_contrastive_skips_persona_style_and_accepts_v2(tmp_path: Path):
+def test_prod_proposing_skips_style_and_standalone_examples(tmp_path: Path):
     from core import proposing as p
     from core.agent_registry import Staff
     from core.store import Store
@@ -361,21 +361,9 @@ def test_prod_proposing_contrastive_skips_persona_style_and_accepts_v2(tmp_path:
     targets = [pr["target"] for pr in props]
     assert "persona_style" not in targets
     assert "playbook_rule" in targets
-    ex_props = [pr for pr in props if pr["target"] == "example"]
-    assert len(ex_props) == 2  # c3 的 "好" 自动跳过
-    for ep in ex_props:
-        assert ep["title"].startswith("黄金对比例子：")
-        assert ep["before_text"] == "您好，我们这边是有提供住宿的，欢迎您过来。"
-        assert ep["payload"]["comparison_source"] == "synthetic_on_policy"
-        assert ep["payload"]["example"]["schema_version"] == 2
-        assert ep["sensitive"] is False
-
-    # 一键全部接受写入 examples.jsonl，且保留完整 v2 字段
-    bulk = p.accept_all_proposals(store, ws, persona_id="c_agent", category="example", run_id=run["id"])
-    assert len(bulk["accepted"]) == 2
-    saved_examples = staff_reg.read_examples("c_agent", "v0")
-    assert len(saved_examples) == 2
-    assert all(row.get("schema_version") == 2 and row.get("comparison") for row in saved_examples)
+    assert "example" not in targets
+    assert not staff_reg.read_examples("c_agent", "v0")
+    assert all(pr["status"] == "accepted" for pr in props if pr["target"] == "playbook_rule")
 
 
 def test_online_projection_removes_only_standalone_voice_durations():

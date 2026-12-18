@@ -146,21 +146,18 @@ def test_model_history_hides_handoff_reason():
         "（系统记录：已转人工）", "（系统记录：已转人工）", "（系统记录：班长接手）"]
 
 
-def test_contrastive_persona_skips_reply_rhythm(ctx, monkeypatch):
+def test_archived_examples_do_not_override_reply_rhythm(ctx, monkeypatch):
     monkeypatch.setenv("PCA_REPLY_RHYTHM_RATE", "1.0")
     reg = ctx.workspace.staff_registry(ctx.store)
     staff = agent_loop.staff_of(ctx, ctx.contact_id)
     path = reg.examples_path(staff["id"], staff["active_version"])
     path.write_text(json.dumps({"comparison": ["您好"], "staff": ["在呀"]}), encoding="utf-8")
 
-    def unexpected(**kwargs):
-        pytest.fail("不应为黄金对比例子构建 reply-rhythm")
-
-    monkeypatch.setattr(agent_loop, "build_reply_rhythm", unexpected)
+    monkeypatch.setattr(agent_loop, "build_reply_rhythm", lambda **kw: "采用日常节奏")
     prepared = agent_loop._prepare_turn(ctx, ctx.contact_id, staff=staff, target=agent_loop.target_of(ctx, staff),
                                         allow_compaction=False)
-    assert all("<reply-rhythm>" not in m["content"] for m in prepared["messages"])
-    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT in prepared["messages"][0]["content"]
+    assert "采用日常节奏" in prepared["messages"][-1]["content"]
+    assert TALK_EXTERNAL_CONTRASTIVE_PROMPT not in prepared["messages"][0]["content"]
 
 
 @pytest.mark.parametrize("preset", ["general", "rider"])
@@ -224,7 +221,7 @@ def test_defer_handoff_accepts_empty_contact_id_and_rejects_unknown_field():
     assert ok["ok"] is True and deferred == [{"reason": "核实", "urgency": "normal", "contact_id": "c1"}]
 
 
-def test_prepare_turn_passes_history_context_to_golden_retrieval(ctx, monkeypatch):
+def test_prepare_turn_skips_golden_retrieval(ctx, monkeypatch):
     ctx.store.add_message(ctx.contact_id, "agent", "你在哪个市哪个区啊？发个定位我帮你看看")
     ctx.store.add_message(ctx.contact_id, "customer", "厚街")
     captured: dict = {}
@@ -250,9 +247,7 @@ def test_prepare_turn_passes_history_context_to_golden_retrieval(ctx, monkeypatc
         target=llm.Target("m", "http://127.0.0.1/v1", "stub"),
         allow_compaction=False,
     )
-    assert captured["query"] == "厚街"
-    assert isinstance(captured["context_messages"], list) and len(captured["context_messages"]) >= 2
-    assert any("哪个区" in m["content"] for m in captured["context_messages"] if m["role"] == "assistant")
+    assert not captured
 
 
 @pytest.mark.parametrize("order", ["handoff_first", "send_first"])

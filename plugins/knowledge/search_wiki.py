@@ -54,25 +54,13 @@ def _meta_text(doc: Doc) -> str:
     return " ".join(parts)
 
 
-def _snippet(body: str, qtokens: list[str], width: int = 120) -> str:
-    flat = re.sub(r"\s+", " ", body).strip()
-    low = flat.lower()
-    hits = [low.find(t) for t in sorted(set(qtokens), key=len, reverse=True)]
-    hits = [h for h in hits if h >= 0]
-    if not hits:
-        return flat[:width]
-    start = max(0, min(hits) - width // 3)
-    piece = flat[start:start + width]
-    return ("…" if start > 0 else "") + piece + ("…" if start + width < len(flat) else "")
-
-
 @tool(
     name="search_wiki",
     description=(
         "检索招聘知识库（岗位详情、招聘 FAQ、入职流程、话术与红线）。"
         "骑手问到薪资构成、押金、装备、保险、结算、健康证、面试流程、某个站点情况等政策或岗位细节时，先用它查原文再回答，不要凭印象编。"
         "只想知道哪些岗位还有名额、离骑手多远时用 check_job_available；查以前聊过什么用 search_chat_history。"
-        "返回按相关度排序的文档片段，岗位文档会附带头部字段 meta。"
+        "按相关度排序，snippet 包含每篇命中文档的完整可见正文，岗位文档另附头部字段 meta。"
     ),
     parameters={
         "type": "object",
@@ -132,7 +120,7 @@ def search_wiki(ctx: ToolContext, query: str, top_k: int = 5, category: str | No
         item = {
             "path": doc.path.relative_to(wiki).as_posix(),
             "title": _title(doc),
-            "snippet": _snippet(body, qtokens) if rider else section(body, qtokens),
+            "snippet": body if rider else section(body, qtokens),
             "score": round(score, 3),
         }
         if is_job:

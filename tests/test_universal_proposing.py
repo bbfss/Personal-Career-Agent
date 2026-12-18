@@ -82,6 +82,151 @@ def _proposal(store, *, action, after="新事实", before="", wiki_path="rules.m
     })
 
 
+def test_deep_actions_generate_package_and_reach_playbook(backend):
+    store, ws = backend
+    _human(store, "rain", "one", ["路上慢点哦"])
+
+    def synth(messages):
+        req = _request(messages)
+        if req["target"] == "skill_sop":
+            rule, = req["deep_rules"]
+            assert rule["tool_depth"] == 5
+            return {"action": "create", "skill_id": "rain", "name": "雨天配送",
+                    "strategy": "按情况提醒", "rules": [
+                        {"condition": rule["condition"], "strategy": rule["action"], "actions": rule["actions"]}
+                    ]}
+        pair = req["moves"][0]["dialogue"][0]
+        node = {"condition": "已确认下雨", "strategy": "提醒慢行",
+                "examples": [{"context_summary": "准备出发", "customer": pair["customer"], "reply": pair["staff"]}],
+                "actions": [{"type": "reply", "instruction": "提醒慢行"}]}
+        for _ in range(5):
+            node = {"condition": "需查资料", "strategy": "查询后判断", "actions": [
+                {"type": "tool", "name": "search_wiki", "instruction": "查站点资料", "branches": [node]}]}
+        return {"operation": "add", "scene": "雨天配送", **node}
+
+    run = _run(store, ws, "one", map_fn=lambda _: {}, synth_fn=synth, available_tools=["search_wiki"])
+    props = {item["target"]: item for item in store.list_proposals(run_id=run["id"])}
+    assert props["skill_sop"]["payload"]["tools"] == ["search_wiki"]
+    assert props["playbook_rule"]["status"] == "accepted"
+    sop = props["skill_sop"]
+    assert sop["status"] == "open"
+    staff = Staff(ws.root)
+    book = staff.get("one", full=True)["playbook"]
+    assert book.count("search_wiki") == 5 and "路上慢点哦" in book
+    p.accept_proposal(store, ws, sop["id"])
+    entry, = staff.read_json("one", "v0", "playbook_rules.json")
+    assert entry["actions"] == [{"type": "sop", "sop_id": "rain"}]
+    assert entry["id"] == props["playbook_rule"]["applied_patch"]["rule_id"]
+    assert "search_wiki" not in staff.get("one", full=True)["playbook"]
+    assert "路上慢点哦" in ws.skill_path("rain").read_text()
+    # Later maintenance can append a compatible rule without replacing the first.
+    second = {**sop["payload"]["playbook_rules"][0], "id": "rule-new-condition",
+              "signature": p.normalize_rule_signature("雨天配送（尚未出发）"),
+              "condition": "尚未出发", "situation": "雨天配送（尚未出发）"}
+    staff.write_json("one", "v0", "playbook_rules.json", [entry, second])
+    staff.save_version("one", "v0", {"playbook": p.apply_playbook_managed_block("", [entry, second])})
+    run = _run(store, ws, "one", available_tools=["search_wiki"],
+               synth_fn=lambda m: {**synth(m), "action": "update"})
+    update, = store.list_proposals(run_id=run["id"])
+    assert update["payload"]["playbook_rules"] == [second]
+    current_book = staff.get("one", full=True)["playbook"]
+    assert p.apply_playbook_managed_block(current_book, staff.read_json("one", "v0", "playbook_rules.json")) == current_book
+    p.accept_proposal(store, ws, update["id"])
+    assert len(json.loads(ws.skill("rain")["body"])["rules"]) == 2
+    p.revert_proposal(store, ws, update["id"])
+    assert staff.read_json("one", "v0", "playbook_rules.json") == [entry, second]
+    p.revert_proposal(store, ws, sop["id"])
+    assert staff.read_json("one", "v0", "playbook_rules.json") == [sop["payload"]["playbook_rules"][0], second]
+    assert not ws.skill_path("rain").exists()
+
+
+def test_existing_rules_group_across_batches_and_guard_stale_sop(backend):
+    store, ws = backend
+    staff = Staff(ws.root)
+
+    def chain(depth):
+        actions = [{"type": "reply", "instruction": "提醒"}]
+        for _ in range(depth):
+            actions = [{"type": "tool", "name": "search_wiki", "instruction": "确认",
+                        "branches": [{"condition": "已确认", "strategy": "提醒", "actions": actions}]}]
+        return actions
+
+    def rule(rid):
+        return {"id": "rule-" + p.normalize_rule_signature(rid), "scene": "出行",
+                "condition": rid, "situation": f"出行（{rid}）",
+                "action": "提醒", "actions": chain(5), "source": "human_correction"}
+
+    def save(rules):
+        staff.write_json("one", "v0", "playbook_rules.json", rules)
+        staff.save_version("one", "v0", {"playbook": p.apply_playbook_managed_block("", rules)})
+
+    rules = [rule("雨天"), rule("雪天"), rule("晴天"), rule("已有入口")]
+    rules[2]["actions"] = chain(1)
+    rules[2]["actions"][0]["branches"] *= 5
+    rules[2]["tool_depth"] = 5  # Do not trust a cached counter.
+    rules[3]["actions"][0]["branches"].append({
+        "condition": "其他", "strategy": "咨询", "actions": [{"type": "sop", "sop_id": "other"}],
+    })
+    save(rules)
+
+    def synth(messages):
+        group = _request(messages)["deep_rules"]
+        assert [r["condition"] for r in group] == ["雨天", "雪天"]
+        return {"action": "create", "skill_id": "travel", "name": "出行", "strategy": "提醒",
+                "rules": [{"condition": "出行", "strategy": "提醒", "actions": chain(5)}]}
+
+    run = _run(store, ws, "one", synth_fn=synth, available_tools=["search_wiki"])
+    sop, = store.list_proposals(run_id=run["id"])
+    assert sop["status"] == "open"
+    assert [r["condition"] for r in json.loads(sop["after_text"])["rules"]] == ["雨天", "雪天"]
+    assert _run(store, ws, "one", synth_fn=pytest.fail, available_tools=["search_wiki"])["status"] == "no_change"
+    rules[0]["actions"][0]["instruction"] = "人工修改"
+    save(rules)
+    with pytest.raises(p.ProposalConflictError):
+        p.accept_proposal(store, ws, sop["id"])
+    assert not ws.skill_path("travel").exists()
+    assert store.get_proposal(sop["id"])["status"] == "stale"
+    assert staff.read_json("one", "v0", "playbook_rules.json") == rules
+
+
+@pytest.mark.parametrize("action", [{"type": "sop", "sop_id": "rain"}, {"type": "tool", "name": "read_skill"}])
+def test_reject_nested_calls_in_legacy_structured_skill_body(backend, action):
+    store, ws = backend
+    run = store.create_proposal_run("one", "v0")
+    body = json.dumps({"rules": [{"actions": [{"type": "tool", "branches": [{"actions": [action]}]}]}]})
+    prop = store.create_proposal({
+        "run_id": run["id"], "persona_id": "one", "persona_version": "v0",
+        "category": "feedback", "target": "skill_sop", "title": "rain", "rationale": "test",
+        "signature": "rain", "payload": {"action": "create", "skill_id": "rain", "body": body},
+    })
+    with pytest.raises(p.ProposalValidationError):
+        p.accept_proposal(store, ws, prop["id"])
+    assert not ws.skill_path("rain").exists()
+
+
+def test_history_update_preserves_id_and_respects_human_correction(backend):
+    store, ws = backend
+    staff = Staff(ws.root)
+
+    def learn(cid, action):
+        _human(store, cid, "one", [action])
+        return _run(store, ws, "one", map_fn=lambda _: {}, synth_fn=lambda _: {
+            "situation": "问路", "action": action,
+        })
+
+    learn("first", "先问目的地")
+    original, = staff.read_json("one", "v0", "playbook_rules.json")
+    learn("second", "先确认出发地")
+    updated, = staff.read_json("one", "v0", "playbook_rules.json")
+    assert updated["id"] == original["id"] and updated["action"] == "先确认出发地"
+    updated["source"] = "human_correction"
+    staff.write_json("one", "v0", "playbook_rules.json", [updated])
+    assert learn("third", "改问交通方式")["status"] == "no_change"
+    assert staff.read_json("one", "v0", "playbook_rules.json") == [updated]
+    with pytest.raises(p.ProposalConflictError):
+        p.revert_proposal(store, ws, updated["proposal_id"])
+
+
 def test_domain_defaults_custom_and_explicit_commitments(backend):
     _, ws = backend
     assert ws.domain()["industry"] == ""
@@ -137,7 +282,8 @@ def test_map_gates_redaction_proactive_and_chunk_overlap(backend):
 
     run = _run(store, ws, "one", map_fn=map_fn)
     assert run["status"] == "done", run
-    obs, = store.list_observations()
+    obs, = store.list_observations(kind="fact")
+    assert len(store.list_observations(kind="move")) == 15
     assert obs["payload"]["claim"] == "配送需等 3 天"
     prop, = store.list_proposals(run_id=run["id"])
     assert set(prop["flags"]) == {"historical", "single_source"}
@@ -213,6 +359,8 @@ def test_four_way_clustering_is_stable_and_conflicts_override_confirm(backend):
 
     def cluster(messages):
         req = _request(messages)
+        if req["kind"] == "move":
+            return _cluster(messages)
         assert req["scope"] == "company" and req["kind"] == "fact"
         return {"items": [
             {"obs_id": row["obs_id"], "cluster_id": group, "relation": relation}
@@ -224,7 +372,7 @@ def test_four_way_clustering_is_stable_and_conflicts_override_confirm(backend):
 
     run = _run(store, ws, "one", cluster_fn=cluster, synth_fn=lambda _: {"action": "confirm"})
     assert run["status"] == "done", run
-    rows = store.list_observations()
+    rows = store.list_observations(kind="fact")
     assert [row["payload"]["relation"] for row in rows] == ["distinct", "supplements", "conflicts", "distinct"]
     assert rows[0]["cluster_id"] == rows[1]["cluster_id"] == rows[2]["cluster_id"] != rows[3]["cluster_id"]
     prop, = store.list_proposals()
@@ -255,7 +403,7 @@ def test_wiki_stale_decision_time(backend):
     assert digest["other"] == 1 and digest["handled_at"] == saved["decided_at"]
 
 
-def test_all_induction_targets_and_move_example_cap(backend):
+def test_induction_reviews_only_wiki_and_sop(backend):
     store, ws = backend
     replies = ["可以呀，先确认需求", "可以呀，再登记", "可以呀，接着预约", "可以呀，完成后会通知"]
     for cid in ("a", "b", "c"):
@@ -287,8 +435,8 @@ def test_all_induction_targets_and_move_example_cap(backend):
     run = _run(store, ws, "one", map_fn=map_fn, synth_fn=synth_fn)
     assert run["status"] == "done", run
     props = store.list_proposals(run_id=run["id"])
-    assert {prop["target"] for prop in props} == {"wiki_fact", "skill_sop", "example", "playbook_rule"}
-    assert sum(prop["target"] == "example" for prop in props) == 2
+    assert {prop["target"] for prop in props} == {"wiki_fact", "skill_sop", "playbook_rule"}
+    assert {prop["target"] for prop in props if prop["status"] == "open"} == {"wiki_fact", "skill_sop"}
     assert sum(prop["target"] == "persona_style" for prop in props) == 0
     assert {prop["target"] for prop in store.list_proposals(scope="company")} == {"wiki_fact", "skill_sop"}
 
@@ -419,7 +567,7 @@ def test_wiki_synthesis_requires_unique_stale_quote_and_sop_requires_tools(backe
     run = _run(store, ws, "one", map_fn=map_fn, synth_fn=synth_fn, available_tools=["lookup"])
     assert run["status"] == "no_change", run
     assert not store.list_proposals()
-    assert {row["kind"] for row in store.list_observations()} == {"fact", "flow"}
+    assert {row["kind"] for row in store.list_observations()} == {"fact", "flow", "move"}
 
 
 def test_proposal_review_endpoints(tmp_path, monkeypatch):
@@ -492,3 +640,49 @@ def test_cluster_batches_large_pending_sets_and_bounds_summaries(backend):
     assert len(clusters["fact"]) == 1
     assert len(next(iter(clusters["fact"].values()))) == 45
     assert all(row["cluster_id"] for row in store.list_observations(kind="fact"))
+
+
+def test_one_clue_per_condition_with_verbatim_example(backend):
+    store, ws = backend
+    cid = "rain"
+    def add(question, answer):
+        store.add_message(cid, "customer", question)
+        msg = store.add_message(cid, "human", answer)
+        store.upsert_annotation({
+            "contact_id": cid, "turn_key": f"human:{msg['id']}", "message_ids": [msg["id"]],
+            "source": "human_reply", "persona_id": "one", "persona_version": "v0",
+            "sample": {"context": [{"role": "user", "content": question}], "chosen": answer,
+                       "human_written": True}, "sample_sha": question + answer,
+        })
+
+    def synth(messages):
+        body = _request(messages)
+        assert len(body["moves"]) == 1
+        clue, = body["moves"]
+        pair, = clue["dialogue"]
+        if pair["customer"] == "站长叫我上线了":
+            condition, action = "准备上线", "简短提醒慢行"
+        elif pair["customer"] == "没有":
+            assert clue["context"][-1]["text"] == "你有雨衣吗"
+            condition, action = "明确缺少雨衣", "说明雨具获取方式"
+        else:
+            return {"skip": True}
+        return {"situation": "雨天配送", "condition": condition, "action": action,
+                "context_summary": condition, "reply": pair["staff"]}
+
+    def learn():
+        run = _run(store, ws, "one", map_fn=lambda _: {}, synth_fn=synth)
+        assert run["status"] == "done", run
+        prop, = store.list_proposals(run_id=run["id"])
+        assert prop["status"] == "accepted" and len(store.get_proposal_evidence(prop["id"])) == 1
+        return prop["payload"]
+
+    add("站长叫我上线了", "雨天路滑记得开车要慢点哦")
+    first = learn()
+    add("嗯", "你有雨衣吗")
+    add("没有", "可以去站点问问")
+    second = learn()
+    assert first["cluster_id"] == second["cluster_id"]
+    book = Staff(ws.root).get("one", full=True)["playbook"]
+    assert "场景：雨天配送（准备上线）\n怎么做：简短提醒慢行\n前文摘要：准备上线\n真人回复：雨天路滑记得开车要慢点哦" in book
+    assert "场景：雨天配送（明确缺少雨衣）\n怎么做：说明雨具获取方式\n前文摘要：明确缺少雨衣\n真人回复：可以去站点问问" in book
