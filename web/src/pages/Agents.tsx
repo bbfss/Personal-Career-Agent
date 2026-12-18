@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, Bot, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, CopyPlus, Plus } from "lucide-react";
 import {
   activeModel, activeVersion, agentPath, agentVersions, ApiError, changedFields, isUnconfirmed, majorChanges, modelSummary,
@@ -33,21 +33,25 @@ function AgentList() {
   const failed = scope.filter((c) => c.agents.error && !c.agents.agents);
   const loading = scope.some((c) => !c.agents.agents && !c.agents.error && (c.status.phase === "online" || c.status.phase === "connecting"));
   const disabled = agents.filter(a => !a.enabled);
-  const rows = (group: typeof agents, disabled: boolean) => <ul aria-labelledby={disabled ? "disabled-agents" : undefined} className="divide-y divide-line border-t border-line">{group.map((a) => (
+  // 一行一位员工：身份（名字、描述）在左，工作量在右；线上版本与模型作为次要信息收在第三行。
+  const rows = (group: typeof agents, disabled: boolean) => <ul aria-labelledby={disabled ? "disabled-agents" : undefined} className="divide-y divide-line border-y border-line">{group.map((a) => (
             <li key={a.refKey}>
-              <a href={href("agents", a.id, a.device)} className="data-row">
-                <Avatar name={a.name} image={a.avatar} device={a.device} />
+              <a href={href("agents", a.id, a.device)} className={cx("data-row -mx-3 items-start py-3.5", disabled && "text-muted")}>
+                <Avatar name={a.name} image={a.avatar} device={a.device} shape="rounded" />
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-baseline gap-x-2">
-                    <span className="font-semibold">{a.name}</span>
-                    <span className="version-chip">{activeVersion(a)}</span>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                    <span className={cx("font-semibold", !disabled && "text-fg")}>{a.name}</span>
                     {a.default && <span className="quiet-badge">默认员工</span>}
+                    {multi && <DeviceBadge name={a.deviceName} platform={a.devicePlatform} />}
                   </div>
-                  <p className="mt-0.5 truncate text-[13px] text-muted">{[modelSummary(a.model), a.description].filter(Boolean).join(" · ")}</p>
-                  {multi && <DeviceBadge name={a.deviceName} platform={a.devicePlatform} className="mt-0.5" />}
+                  {a.description && <p className="mt-0.5 line-clamp-2 text-[13px] leading-5 text-muted">{a.description}</p>}
+                  <p className="mt-1.5 flex min-w-0 items-center gap-1.5 text-2xs text-faint">
+                    <span className="shrink-0">线上</span><span className="version-chip">{activeVersion(a)}</span>
+                    <span className="min-w-0 truncate">{modelSummary(a.model)}</span>
+                  </p>
                 </div>
-                <span className={cx("shrink-0 text-2xs", disabled && a.conversations ? "text-warn" : "text-muted")}>{a.conversations} 个会话</span>
-                <ChevronRight className="h-4 w-4 shrink-0 text-faint" />
+                <span className={cx("mt-0.5 shrink-0 text-[13px] tabular-nums", disabled && a.conversations ? "text-warn" : "text-muted")}>{a.conversations} 个会话</span>
+                <ChevronRight aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-faint" />
               </a>
             </li>
           ))}</ul>;
@@ -64,7 +68,7 @@ function AgentList() {
         {failed.map((c) => <p key={c.key} role="alert" className="mb-3 text-danger">{multi && `${c.name}：`}{c.agents.error} <button className="btn-outline" onClick={() => void c.agents.refresh()}>重试</button></p>)}
         {!agents.length ? (loading ? <Spinner /> : !failed.length && <Empty icon={<Bot />} title="暂无 AI 员工" />)
           : <>{rows(agents.filter(a => a.enabled), false)}
-          {disabled.length > 0 && <><h2 id="disabled-agents" className="mt-6 mb-2 text-muted">已停用 {disabled.length}</h2>{rows(disabled, true)}</>}</>}
+          {disabled.length > 0 && <><h2 id="disabled-agents" className="mb-2 mt-8 text-[13px] font-medium text-muted">已停用 <span className="tabular-nums">{disabled.length}</span></h2>{rows(disabled, true)}</>}</>}
       </div>
     </div>
   );
@@ -321,10 +325,11 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
   return <div className="flex h-full min-h-0 flex-col bg-panel">
     <header className="editor-bar app-drag titlebar-end">
       <a href={href("agents", undefined, device)} className="icon-btn" aria-label="返回 AI 员工"><ArrowLeft className="h-4 w-4" /></a>
-      <Avatar name={saved.name} image={saved.avatar} device={device} size={28} />
+      <span className="contents xl:hidden"><Avatar name={saved.name} image={saved.avatar} device={device} size={28} shape="rounded" /></span>
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5"><h1 className="truncate">{saved.name}</h1>{saved.default && <span className="quiet-badge">默认员工</span>}{!saved.enabled && <span className="quiet-badge">已停用</span>}</div>
-        <div className="flex min-w-0 items-center gap-1.5 truncate text-2xs text-muted">线上 <span className="version-chip">{active}</span><span className="truncate">{modelSummary(activeModel(data))}</span></div>
+        <div className="flex items-center gap-1.5"><h1 className="truncate">{saved.name}</h1>
+          <span className="contents xl:hidden">{saved.default && <span className="quiet-badge">默认员工</span>}{!saved.enabled && <span className="quiet-badge">已停用</span>}</span></div>
+        <div className="flex min-w-0 items-center gap-1.5 truncate text-2xs text-muted xl:hidden">线上 <span className="version-chip">{active}</span><span className="truncate">{modelSummary(activeModel(data))}</span></div>
       </div>
       {multi && conn && <SourceBadge conn={conn} />}{readOnly && <ReadOnlyBadge />}
       {tab === "prompt" && !capable && <span className="quiet-badge">需更新此设备</span>}
@@ -334,6 +339,9 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         <button form="agent-version-form" className="btn-primary" disabled={versionLocked || !versionDirty}>保存</button></>}
       {tab === "setup" && !readOnly && <button form="agent-settings-form" className="btn-primary" disabled={locked || !settingsDirty || !!settings.conflicts.length}>保存</button>}
     </header>
+    <div className="flex min-h-0 flex-1">
+    <EmployeeProfile agent={data} saved={saved} device={device} />
+    <div className="flex min-w-0 flex-1 flex-col">
     <nav className="page-tabs" aria-label="员工设置">{([["prompt", "接待规则"], ["examples", "口吻素材"], ["skills", "技能 SOP"], ["learn", "学习记录"], ["setup", "渠道与能力"]] as const).map(([key, name]) =>
       <a key={key} href={href("agents", agentPath(id, { version, tab: key }), device)} aria-current={tab === key ? "page" : undefined}>{name}
         {(key === "prompt" && versionDirty || key === "setup" && settingsDirty) && <><span className="ml-1.5 h-1.5 w-1.5 rounded-full bg-warn" /><span className="sr-only">未保存</span></>}</a>)}</nav>
@@ -355,6 +363,7 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
         {capable && viewing !== active && !readOnly && <div className="ml-auto">{versionDirty ? <span role="status" className="text-2xs text-warn">有未保存的修改</span>
           : <button type="button" className="btn-outline" disabled={versionLocked} onClick={() => open("activate")}>{older ? "回滚到此版" : "设为线上"}</button>}</div>}
       </nav></section>
+      <section><PromptEditor label="接待规则" readOnly={locked || !capable} text={draft.playbook} onChange={value => updateVersion({ playbook: value })} /></section>
       <section><h2>模型</h2>
         {modelError && <p role="alert">{modelError} <button type="button" className="btn-outline" onClick={loadModels}>重试</button></p>}
         <fieldset className="flex min-w-0 flex-col gap-4" disabled={locked || !capable}>
@@ -409,13 +418,14 @@ function AgentEditor({ id, version, tab, onSavedRoute }: { id: string; version?:
 
         </fieldset>
       </section>
-      <section><PromptEditor label="接待规则" readOnly={locked || !capable} text={draft.playbook} onChange={value => updateVersion({ playbook: value })} /></section>
     </form>}
     {tab === "examples" && <AgentExamples agent={data} version={viewing} />}
     {tab === "skills" && <AgentSkills agent={data} version={viewing} />}
     {tab === "learn" && <Learning agent={data} onTextChanged={scheduleRefresh} />}
     {tab === "setup" && <Setup state={settings} locked={locked} onSubmit={e => { e.preventDefault(); if (settingsDirty) void save("setup"); }}
       update={(key, value) => setSettings(prev => prev && { ...prev, draft: { ...prev.draft, [key]: value } })} remove={() => open("delete")} />}
+    </div>
+    </div>
     </div>
     <SaveVersionDialog open={dialog === "create" || dialog === "major"} major={dialog === "major"} viewing={viewing}
       changes={changedNames} activate={activate} setActivate={value => { clientRequestId.current = null; setActivate(value); }} busy={busy} disabled={dialog === "create" ? !canCreateVersion : versionLocked} error={mutationError}
@@ -504,7 +514,6 @@ function Setup({ state, locked, update, onSubmit, remove }: { state: DraftState;
                 return <p className="text-muted">暂无渠道账号，<a className="text-primary underline" href={href("channels", undefined, device)}>去渠道接入添加</a>。</p>;
               }
               return <div role="group" aria-label="指定账号" className="flex flex-col gap-2">
-                <span className="text-2xs text-faint">选择由该员工自动接待的渠道账号</span>
                 <ul className="channel-card-grid">
                   {accounts.map((acc) => {
                     const explicit = draft.channels.includes(acc.id);
@@ -669,12 +678,36 @@ export function ModelFeedback({ result }: { result?: ModelTest }) {
 function PromptEditor({ label, text, readOnly, onChange }: { label: string; text: string; readOnly?: boolean; onChange: (text: string) => void }) {
   const device = useDeviceKey();
   const [preview, setPreview] = useState(false);
-  return <div className="rounded-lg border border-line">
-    <div className="flex items-center justify-between border-b border-line px-3 py-1">
-      <span className="font-medium">{label}</span>
-      <button type="button" className="btn-ghost" aria-label={`${preview ? "编辑" : "预览"}${label}`} onClick={() => setPreview((v) => !v)}>{preview ? "编辑" : "预览"}</button>
+  return <div className="overflow-hidden rounded-lg border border-line focus-within:border-primary">
+    <div className="flex min-h-10 items-center gap-1 border-b border-line bg-sunken/60 py-1 pl-3 pr-1">
+      <h2 className="min-w-0 flex-1 truncate text-[14px]">{label}</h2>
+      <button type="button" className="text-action" aria-pressed={preview} aria-label={`${preview ? "编辑" : "预览"}${label}`} onClick={() => setPreview((v) => !v)}>{preview ? "编辑" : "预览"}</button>
     </div>
-    {preview ? <div className="min-h-32 p-3">{text.trim() ? <Markdown text={text} device={device} /> : <p className="text-muted">暂无内容</p>}</div>
-      : <textarea className="block min-h-40 w-full resize-y bg-transparent p-3 text-[13px] leading-relaxed" aria-label={label} readOnly={readOnly} value={text} onChange={(e) => onChange(e.target.value)} />}
+    {preview ? <div className="min-h-[16rem] px-4 py-3">{text.trim() ? <Markdown text={text} device={device} /> : <p className="text-muted">暂无内容</p>}</div>
+      : <textarea className="block min-h-[16rem] w-full resize-y bg-transparent px-4 py-3 text-[14px] leading-[22px] focus:outline-none sm:min-h-[22rem]" aria-label={label} spellCheck={false} readOnly={readOnly} value={text} onChange={(e) => onChange(e.target.value)} />}
   </div>;
+}
+
+/** 员工概况：宽屏常驻左侧，只放身份、状态和线上配置；取已保存的内容，不跟随未保存的草稿。 */
+function EmployeeProfile({ agent, saved, device }: { agent: Agent; saved: Agent; device: ReturnType<typeof useDeviceKey> }) {
+  const row = (term: string, value: ReactNode) => <div className="contents"><dt className="text-muted">{term}</dt><dd className="min-w-0 break-words">{value}</dd></div>;
+  return <aside aria-label="员工概况" className="hidden w-64 shrink-0 flex-col overflow-y-auto border-r border-line xl:flex">
+    <div className="px-6 pb-6 pt-8">
+      <Avatar name={saved.name} image={saved.avatar} device={device} size={56} shape="rounded" />
+      <p className="mt-4 break-words text-[18px] font-semibold leading-6">{saved.name}</p>
+      {saved.description && <p className="mt-1.5 text-[13px] leading-5 text-muted">{saved.description}</p>}
+      <p className="mt-3 flex flex-wrap items-center gap-2 text-[13px]">
+        <span className="inline-flex items-center gap-1.5">
+          <span aria-hidden className={cx("h-1.5 w-1.5 rounded-full", saved.enabled ? "bg-ok" : "bg-faint")} />
+          {saved.enabled ? "已启用" : "已停用"}
+        </span>
+        {saved.default && <span className="quiet-badge">默认员工</span>}
+      </p>
+    </div>
+    <dl className="mx-6 grid grid-cols-[4rem_minmax(0,1fr)] gap-x-3 gap-y-2.5 border-t border-line py-5 text-[13px] leading-5">
+      {row("线上版本", <span className="version-chip">{activeVersion(agent)}</span>)}
+      {row("模型", modelSummary(activeModel(agent)))}
+      {row("会话", <span className={cx("tabular-nums", !saved.enabled && agent.conversations > 0 && "text-warn")}>{agent.conversations} 个</span>)}
+    </dl>
+  </aside>;
 }

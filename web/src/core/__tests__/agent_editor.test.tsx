@@ -9,7 +9,7 @@ import { hasUnsaved } from "../../ui";
 import Agents from "../../pages/Agents";
 
 const client = {
-  agent: vi.fn(), createAgent: vi.fn(), createAgentVersion: vi.fn(), patchAgent: vi.fn(), saveAgentVersion: vi.fn(),
+  agent: vi.fn(), agentExamples: vi.fn(), createAgent: vi.fn(), createAgentVersion: vi.fn(), patchAgent: vi.fn(), saveAgentVersion: vi.fn(),
   models: async () => [], embeddings: async () => [],
 };
 const conn = { client, canOperate: true, enabled: true, identityKey: "device", scopes: ["operate"], status: { phase: "online" },
@@ -29,7 +29,7 @@ vi.mock("../../management", async importOriginal => ({
 
 const base = { id: "one", name: "One", avatar: "", description: "", enabled: true, default: false,
   persona_id: "one", version: "v0", active_version: "v0", versions: ["v0", "v1"], version_revision: "start",
-  settings_revision: "settings", channels: [], tools: [], skills: [], model: {}, persona: "original", playbook: "base" };
+  settings_revision: "settings", channels: [], tools: [], skills: [], model: {}, persona: "original", playbook: "base", conversations: 3 };
 let root: Root;
 beforeEach(() => {
   channelAccounts = [];
@@ -151,4 +151,31 @@ it("assigns specific channel accounts directly without platform-level rules and 
     channels: ["wx-main"],
     expected_settings_revision: "settings",
   });
+});
+
+it("summarises the employee from saved data, not from the unsaved draft", async () => {
+  await render("one/setup");
+  const profile = () => document.querySelector('aside[aria-label="员工概况"]')!;
+  expect(profile().textContent).toContain("已启用");
+  expect(profile().textContent).toContain("v0");
+  expect(profile().textContent).toContain("3 个");
+  await edit('input[name="name"]', "Renamed");
+  expect(profile().textContent).toContain("One");
+  expect(profile().textContent).not.toContain("Renamed");
+});
+
+it("shows voice samples read-only with the real reply and its context", async () => {
+  conn.events.onEvent.mockReturnValue(() => {}); conn.events.onReconnect.mockReturnValue(() => {});
+  client.agentExamples.mockResolvedValue({ version: "v0", total: 1, items: [{
+    id: "e1", index: 0, source: "history_import", situation: "询问价格", action: "", time: "2026-12-01T10:00:00",
+    comparison_source: "", context: [{ role: "user", text: "多少钱" }], comparison: [], staff: ["您好，99 元"], is_contrastive: false,
+  }] });
+  await render("one/examples");
+  const section = document.querySelector('[aria-labelledby="examples-heading"]')!;
+  expect(client.agentExamples).toHaveBeenCalledWith("one", "v0");
+  expect(section.textContent).toContain("询问价格");
+  expect(section.textContent).toContain("多少钱");
+  expect(section.textContent).toContain("您好，99 元");
+  expect(section.textContent).toContain("历史导入");
+  expect(section.querySelectorAll("textarea, button")).toHaveLength(0);
 });
