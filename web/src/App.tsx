@@ -489,7 +489,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
           <div className="nav-group mt-3">资料</div>
         </>}
         <div className="space-y-px">
-          <NavLink page="contacts" label="客户档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
+          <NavLink page="contacts" label="联系人档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
           <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
           {jobs && <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />}
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
@@ -510,7 +510,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
 });
 
 
-// 手机底部一级导航：工作台、会话、客户、知识库，其余入口收进「更多」
+// 手机底部一级导航：工作台、会话、联系人、知识库，其余入口收进「更多」
 const MORE_LINKS = [
   { page: "agents", label: "AI 员工", icon: Bot },
   { page: "channels", label: "渠道接入", icon: Globe },
@@ -529,7 +529,7 @@ function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }
   const items = [
     { page: "home", label: "工作台", icon: LayoutDashboard, active: route.page === "home" },
     { page: "inbox", label: "会话", icon: MessagesSquare, active: route.page === "inbox", count: human },
-    { page: "contacts", label: "客户", icon: Users, active: route.page === "contacts" },
+    { page: "contacts", label: "联系人", icon: Users, active: route.page === "contacts" },
     { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" },
   ] as const;
   const moreActive = isSettingsPage(route.page) || route.page === "progress" || MORE_LINKS.some((x) => x.page === route.page);
@@ -631,7 +631,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
     { label: "工作台", run: () => go("home") },
     { label: "会话", run: () => go("inbox") },
     { label: "AI 员工", run: () => go("agents") },
-    { label: "客户档案", run: () => go("contacts") },
+    { label: "联系人档案", run: () => go("contacts") },
     { label: "知识库", run: () => go("wiki") },
     ...(jobs ? [{ label: "岗位", run: () => go("jobs") }] : []),
     { label: "技能", run: () => go("skills") },
@@ -666,7 +666,7 @@ function QuickJump({ open, onClose }: { open: boolean; onClose: () => void }) {
       <input
         data-autofocus
         className="input h-9"
-        placeholder="客户姓名、编号或页面"
+        placeholder="联系人姓名、编号或页面"
         aria-label="快速跳转"
         value={q}
         onChange={(e) => {
@@ -885,7 +885,7 @@ export default function App() {
   const unknownDevice = route.device !== "local" && !routeConn?.enabled;
   const device = route.device;
   const scopeKey = routeConn?.identityKey ?? device;
-  // 汇总页按范围重建：换公司后不沿用上一家的筛选和缓存；同一范围内打开不同设备的客户不重建
+  // 汇总页按范围重建：换公司后不沿用上一家的筛选和缓存；同一范围内打开不同设备的联系人不重建
   const range = useConvStore((s) => s.scope);
   const rangeKey = useConn(range)?.identityKey ?? range;
   const spinner = <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;

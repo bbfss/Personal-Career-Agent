@@ -1,4 +1,4 @@
-// 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂客户档案
+// 聊天区：顶栏、转人工横幅、消息流、输入框；右侧挂联系人档案
 import { forwardRef, memo, useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { autoUpdate, computePosition, flip, offset, shift, type Placement } from "@floating-ui/dom";
@@ -408,7 +408,7 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
             </Popover>
           </div>}
           <button ref={profileToggle} className={cx("icon-btn shrink-0", mobile ? "h-11 w-11 text-fg" : "h-7 w-7")} onClick={() => setProfileOpen(!profileOpen)}
-            aria-label={profileOpen ? "收起客户档案" : "展开客户档案"} aria-expanded={profileOpen} title="客户档案"
+            aria-label={profileOpen ? "收起联系人档案" : "展开联系人档案"} aria-expanded={profileOpen} title="联系人档案"
             aria-controls={docked && profileOpen ? profileId : undefined} aria-haspopup={docked ? undefined : "dialog"}>
             {mobile ? <UserRound className="h-[22px] w-[22px]" strokeWidth={1.6} /> : profileOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
           </button>
@@ -460,11 +460,11 @@ function DeviceContactPane({ id, fallbackName, agents: fallbackAgents = NO_AGENT
       </section>
 
       {profileOpen && (docked
-        ? <aside id={profileId} ref={profileDock} tabIndex={-1} aria-label="客户档案"
+        ? <aside id={profileId} ref={profileDock} tabIndex={-1} aria-label="联系人档案"
             className="flex min-h-0 w-64 shrink-0 flex-col border-l border-line bg-panel xl:w-[320px]">
             <Profile {...profileProps} onClose={closeDock} />
           </aside>
-        : <Modal open fullScreen title="客户档案" onClose={() => setProfileOpen(false)}>
+        : <Modal open fullScreen title="联系人档案" onClose={() => setProfileOpen(false)}>
             <Profile {...profileProps} />
           </Modal>)}
     </div>
@@ -2194,7 +2194,7 @@ const Composer = forwardRef<
           send();
         }
       }}
-      placeholder="回复客户…"
+      placeholder="输入回复…"
       aria-label="消息内容"
       className={mobile
         ? "block max-h-[160px] min-w-0 flex-1 resize-none bg-transparent py-[9px] text-[16px] leading-[22px] outline-none placeholder:text-faint focus-visible:outline-none"

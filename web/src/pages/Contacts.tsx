@@ -1,4 +1,4 @@
-// 客户档案页：像表格一样查看和编辑客户（视图、筛选、排序、列、就地编辑、批量修改）；通用设置页
+// 联系人档案页：像表格一样查看和编辑联系人（视图、筛选、排序、列、就地编辑、批量修改）；通用设置页
 import { lazy, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -32,7 +32,7 @@ interface BoardSlot { metas: Map<string, Meta> | null; error: string | null }
 const BOARD_INTERVAL = 5000;
 
 /**
- * 各设备的档案字段（/api/board）。只在客户页打开期间加载；姓名、状态等实时信息来自会话列表，
+ * 各设备的档案字段（/api/board）。只在联系人页打开期间加载；姓名、状态等实时信息来自会话列表，
  * 因此新消息不会触发重拉。档案或字段变化时合并请求，同一设备最短间隔 5 秒。
  */
 function useBoards(conns: DeviceConn[]) {
@@ -127,7 +127,7 @@ function Cell({ spec, value }: { spec: FieldSpec; value: unknown }): ReactNode {
 }
 
 const ROW_H = 38, CARD_H = 64, OVERSCAN = 12;
-/** 只渲染可见行，几千位客户时筛选和滚动仍然流畅 */
+/** 只渲染可见行，几千位联系人时筛选和滚动仍然流畅 */
 function useVisibleRows(count: number, rowHeight: number) {
   const ref = useRef<HTMLDivElement>(null);
   const [range, setRange] = useState({ start: 0, end: 60 });
@@ -391,18 +391,18 @@ function BulkEdit({ cols, rows, connOf, onDone, onClose }: {
     }
     setBusy(false);
     if (failed.length) setError(`${rows.length - failed.length} 位已更新，${failed.length} 位失败：${failed.slice(0, 5).map((r) => r.c.name).join("、")}${failed.length > 5 ? " 等" : ""}`);
-    else toast(`已更新 ${rows.length} 位客户`, "ok");
+    else toast(`已更新 ${rows.length} 位联系人`, "ok");
     onDone(failed);
     if (!failed.length) onClose();
   };
-  return <Modal open title={`批量修改 ${rows.length} 位客户`} onClose={() => !busy && onClose()} width={440}>
+  return <Modal open title={`批量修改 ${rows.length} 位联系人`} onClose={() => !busy && onClose()} width={440}>
     <div className="flex flex-col gap-3">
       <Select aria-label="要修改的字段" value={key} onChange={(k) => { setKey(k); setValue(null); setClearing(false); }} options={editable.map((c) => ({ value: c.key, label: c.label }))} />
       {spec && !clearing && <FieldInput key={spec.name} spec={spec} value={value} onChange={setValue} invalid={!!problem && !empty} />}
       {spec && !spec.required && <label className="flex items-center gap-2 text-[13px]">
         <input type="checkbox" checked={clearing} onChange={(e) => setClearing(e.target.checked)} />改为清空
       </label>}
-      {clearing && spec && <p className="text-[13px] text-danger">{rows.length} 位客户的{spec.label}会被清空。</p>}
+      {clearing && spec && <p className="text-[13px] text-danger">{rows.length} 位联系人的{spec.label}会被清空。</p>}
       {problem && !empty && <p className="text-[13px] text-danger">{problem}</p>}
       {error && <p role="alert" className="text-[13px] text-danger">{error}</p>}
       <div className="flex justify-end gap-2">
@@ -569,7 +569,7 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
     const csv = toCsv([shownCols.map((c) => c.label), ...out.map((r) => shownCols.map((c) => text(r, c)))]);
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    a.download = `客户档案-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `联系人档案-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
@@ -620,12 +620,12 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
     <div className="flex h-full min-h-0">
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-panel">
         <header className={cx("app-drag flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line px-4 py-2.5 md:min-h-12 md:flex-nowrap md:px-5 md:py-0", !(detail && docked) && "titlebar-end")}>
-          <h1 className="shrink-0 text-[15px] font-semibold">客户档案</h1>
+          <h1 className="shrink-0 text-[15px] font-semibold">联系人档案</h1>
           <span className="shrink-0 text-[13px] tabular-nums text-faint">{shown.length === rows.length ? `${rows.length} 位` : `${shown.length} / ${rows.length} 位`}</span>
           <span className="flex-1" />
           <label className="relative order-last block w-full md:order-none md:w-48">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" aria-hidden />
-            <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索客户" aria-label="搜索客户" name="contact-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className="input h-8 border-transparent bg-hover pl-8 focus:bg-panel" placeholder="搜索联系人" aria-label="搜索联系人" name="contact-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} />
           </label>
           <button type="button" className={cx("btn-ghost h-8 shrink-0 px-2", view.conds.length > 0 && "text-primary")} aria-expanded={panel?.kind === "filter"} onClick={(e) => toggle("filter", e)}>
             <ListFilter className="h-4 w-4" aria-hidden />筛选{view.conds.length > 0 && ` ${view.conds.length}`}
@@ -637,7 +637,7 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
             <Columns3 className="h-4 w-4" aria-hidden />字段
           </button>}
           {canCreate && <button type="button" className="btn-outline h-8 shrink-0" onClick={() => setCreating(true)}>
-            <Plus className="h-4 w-4" aria-hidden />新建客户
+            <Plus className="h-4 w-4" aria-hidden />新建联系人
           </button>}
         </header>
         <div role="tablist" aria-label="视图" className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-3 py-1.5 [scrollbar-width:none] md:px-4 [&::-webkit-scrollbar]:hidden">
@@ -678,14 +678,14 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
             reachable ? <div className="flex h-40 items-center justify-center text-muted"><Spinner /></div>
               : <Empty icon={<Users className="h-6 w-6" />} title="设备未连接" />
           ) : !rows.length ? (
-            error ? <Empty icon={<Users className="h-6 w-6" />} title="客户加载失败">
+            error ? <Empty icon={<Users className="h-6 w-6" />} title="联系人加载失败">
               <div className="text-2xs text-faint">{error}</div>
               <button type="button" className="btn-outline mt-1" onClick={() => conns.forEach((c) => void c.convs.load())}>重试</button>
-            </Empty> : <Empty icon={<Users className="h-6 w-6" />} title="还没有客户">
-              {canCreate && <button type="button" className="btn-outline mt-1" onClick={() => setCreating(true)}>新建客户</button>}
+            </Empty> : <Empty icon={<Users className="h-6 w-6" />} title="还没有联系人">
+              {canCreate && <button type="button" className="btn-outline mt-1" onClick={() => setCreating(true)}>新建联系人</button>}
             </Empty>
           ) : !shown.length ? (
-            <Empty icon={<Users className="h-6 w-6" />} title="没有符合条件的客户">
+            <Empty icon={<Users className="h-6 w-6" />} title="没有符合条件的联系人">
               <button type="button" className="btn-outline mt-1" onClick={clearAll}>清除筛选</button>
             </Empty>
           ) : docked ? (
@@ -796,7 +796,7 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
             </ul>
           )}
         </div>
-        {selectedRows.length > 0 && docked && <div role="toolbar" aria-label="已选客户的操作"
+        {selectedRows.length > 0 && docked && <div role="toolbar" aria-label="已选联系人的操作"
           className="pointer-events-auto absolute bottom-5 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-xl border border-line bg-panel py-1.5 pl-3.5 pr-1.5 shadow-[0_8px_24px_rgb(0_0_0/0.12)]">
           <span className="whitespace-nowrap text-[13px] font-medium">已选 {selectedRows.length} 位</span>
           <span className="mx-1.5 h-4 w-px bg-line" aria-hidden />
@@ -807,8 +807,8 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
       </div>
       {detail && <DeviceContext.Provider value={routeDevice}>
         {docked
-          ? <aside aria-label="客户详情" className="flex min-h-0 w-[min(360px,50%)] shrink-0 flex-col border-l border-line bg-panel">{detail}</aside>
-          : <Modal open fullScreen title="客户档案" onClose={() => go("contacts")}>{detail}</Modal>}
+          ? <aside aria-label="联系人详情" className="flex min-h-0 w-[min(360px,50%)] shrink-0 flex-col border-l border-line bg-panel">{detail}</aside>
+          : <Modal open fullScreen title="联系人档案" onClose={() => go("contacts")}>{detail}</Modal>}
       </DeviceContext.Provider>}
 
       {panel?.kind === "filter" && <Floating anchor={panel.anchor} onClose={() => setPanel(null)} width={460} label="筛选">

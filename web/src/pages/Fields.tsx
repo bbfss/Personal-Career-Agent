@@ -1,4 +1,4 @@
-// 工作区设置：通用设置里的业务信息（名称、业务说明），以及客户档案表格里用的字段编辑与删除对话框
+// 工作区设置：通用设置里的业务信息（名称、业务说明），以及联系人档案表格里用的字段编辑与删除对话框
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Network, Plus, X } from "lucide-react";
 import {
@@ -356,7 +356,7 @@ export function FieldEditor({ conn, fields, revision, name, readOnly, onCreated,
           </Field>
           {!isNew && !readOnly && !system && (usageError
             ? <p className="-mt-2 text-2xs text-danger" role="alert">{usageError} <button type="button" className="underline underline-offset-2" onClick={() => void loadUsage().catch(() => {})}>重试</button></p>
-            : usage && usage.filled > 0 && <p className="-mt-2 text-2xs text-faint">{usage.filled} 位客户已填写{kinds.length < 2 ? "，不能更改类型" : ""}</p>)}
+            : usage && usage.filled > 0 && <p className="-mt-2 text-2xs text-faint">{usage.filled} 位联系人已填写{kinds.length < 2 ? "，不能更改类型" : ""}</p>)}
           {hasOptions(draft.kind) && !isChannel && <FormRow label="选项" required>
             <ul className="flex flex-col gap-1.5">
               {draft.options.map((o, i) => <li key={o.id} className="flex items-center gap-1">
@@ -448,7 +448,7 @@ function ReplaceDialog({ affected, options, required, busy, onClose, onConfirm }
   const ready = affected.every((a) => picks[a.option]);
   return <Modal open onClose={() => !busy && onClose()} title="选项正在使用">
     <div className="space-y-3">
-      {affected.map((a) => <Field key={a.option} label={`${a.option}（${a.count} 位客户）`}>
+      {affected.map((a) => <Field key={a.option} label={`${a.option}（${a.count} 位联系人）`}>
         <Select
           value={picks[a.option]}
           placeholder="请选择"
@@ -511,7 +511,7 @@ export function DeleteDialog({ conn, spec, onClose }: { conn: DeviceConn; spec: 
   };
   return <Modal open onClose={() => !busy && onClose()} title={`删除字段「${spec.label}」？`}>
     <form onSubmit={remove} className="space-y-3">
-      {usage ? <p>{filled > 0 ? `${filled} 位客户的此项内容会一并删除。` : "没有客户填写此字段。"}</p> : !err && <Spinner />}
+      {usage ? <p>{filled > 0 ? `${filled} 位联系人的此项内容会一并删除。` : "没有联系人填写此字段。"}</p> : !err && <Spinner />}
       {filled > 0 && <Field label={`输入「${spec.label}」确认`} required>
         <input className="input" data-autofocus autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} />
       </Field>}

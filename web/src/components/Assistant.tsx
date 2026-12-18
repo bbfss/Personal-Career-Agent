@@ -93,10 +93,10 @@ function PageMark() {
 // ---------------------------------------------------------------- 会话
 
 const PAGE_LABEL: Record<string, string> = {
-  home: "工作台", inbox: "会话", contacts: "客户档案", wiki: "知识库", jobs: "岗位", skills: "技能", agents: "AI 员工", progress: "进度",
+  home: "工作台", inbox: "会话", contacts: "联系人档案", wiki: "知识库", jobs: "岗位", skills: "技能", agents: "AI 员工", progress: "进度",
 };
 
-/** 当前页面作为提问的上下文，客户页带上客户名 */
+/** 当前页面作为提问的上下文，联系人页带上联系人名 */
 function useRouteContext(route: Route): { context: AssistantContext; label: string } {
   const convs = useMergedConvs().scoped;
   return useMemo(() => {
@@ -229,7 +229,7 @@ export function AssistantComposer({ session, page, className }: { session: Assis
     e.preventDefault();
     submit();
   };
-  const placeholder = reason === "outdated" ? "需更新设备后可用" : reason === "offline" ? "设备未连接" : "问问客户、会话或知识库";
+  const placeholder = reason === "outdated" ? "需更新设备后可用" : reason === "offline" ? "设备未连接" : "问问联系人、会话或知识库";
   return <div className={cx("dock flex items-start gap-2.5 px-3 py-2.5", className)}>
     {page && <PageMark />}
     <div className="min-w-0 flex-1">
@@ -275,7 +275,7 @@ export function NewConversation({ session, children }: { session: AssistantSessi
 
 // ---------------------------------------------------------------- 右侧助理栏
 
-const SUGGESTIONS = ["今天有哪些客户需要我处理？", "最近哪些客户没回复？", "这周新增了多少客户？"];
+const SUGGESTIONS = ["今天有哪些会话需要我处理？", "最近哪些联系人没回复？", "这周新增了多少位联系人？"];
 
 /** 空对话时的示例问题：点一下直接发出 */
 export function AssistantSuggestions({ session, className }: { session: AssistantSession; className?: string }) {
@@ -340,7 +340,7 @@ function DockBody({ session, route, onCollapse, titlebar, floating }: { session:
   </>;
 }
 
-/** 页面至少要留这么宽，否则助理栏自动收成窄条、点开时用浮层：打开了条目的页面（会话、客户详情）要多留 */
+/** 页面至少要留这么宽，否则助理栏自动收成窄条、点开时用浮层：打开了条目的页面（会话、联系人详情）要多留 */
 const roomFor = (route: Route) => (route.id && !isAssistantRoute(route) ? 960 : 640);
 
 /**

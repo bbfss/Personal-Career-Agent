@@ -1,7 +1,7 @@
 // 工作台：左栏分类导航（待办 / 助理 + 按类型），中间待办队列或助理对话；右侧是全局助理栏。
 // 手机：大标题 + 一句话摘要 + 「需要你」分组列表 + 阶段。
 // 当前范围内各设备的会话合并展示；写操作走各条记录所属设备。
-// 助理页以对话为主体：开头一段简报（等你处理的客户），之后是对话；右侧助理栏在这一页收起，头像飞到输入框。
+// 助理页以对话为主体：开头一段简报（等你处理的联系人），之后是对话；右侧助理栏在这一页收起，头像飞到输入框。
 // Playbook 自动学习，知识库与 SOP 单独审核。
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
@@ -217,7 +217,7 @@ export function useBossFeed(enabled: DeviceConn[]) {
   return enabled.flatMap(c => slots.current.get(key(c)) ?? []);
 }
 
-/** 转人工原因：会话列表里没有，按需读取这几位客户的档案；收到新的转人工事件后重新读取 */
+/** 转人工原因：会话列表里没有，按需读取这几位联系人的档案；收到新的转人工事件后重新读取 */
 type Reason = { reason: string; urgency: string };
 const REASON_MAX = 20;
 function useHandoffReasons(items: Item[]) {
@@ -319,11 +319,11 @@ function Summary({ g }: { g: Groups }) {
   const { stage } = useContext(BossCtx);
   const n = g.need.length;
   if (!g.loaded) return <>正在加载…</>;
-  if (!n) return <>目前没有需要你跟进的客户{g.working ? `，AI 正在接待 ${g.working} 位` : ""}。</>;
+  if (!n) return <>目前没有需要你跟进的联系人{g.working ? `，AI 正在接待 ${g.working} 位` : ""}。</>;
   const stages = new Set(g.need.map((it) => it.c.stage));
   const [only] = stages;
   const take = g.count.take;
-  return <>现在有 <b className="font-semibold text-warn">{n} 位客户</b>等你跟进
+  return <>现在有 <b className="font-semibold text-warn">{n} 位联系人</b>等你跟进
     {take > 0 && (take === n ? "，都在等你接管" : `，其中 ${take} 位在等你接管`)}
     {stage && stages.size === 1 && only && `，${n > 1 ? "全部" : ""}在「${only}」`}。</>;
 }
@@ -412,7 +412,7 @@ type SetupState = { done: boolean; text: string };
 const FAILED: SetupState = { done: false, text: "读取失败" };
 const skipKey = (c: DeviceConn) => `setup-skip-channel:${c.info?.device_id ?? c.key}`;
 
-/** 还没有客户的工作区：四项设置的完成情况，全部完成后不再显示。旧服务端和只读访问不显示 */
+/** 还没有联系人的工作区：四项设置的完成情况，全部完成后不再显示。旧服务端和只读访问不显示 */
 function SetupList({ empty, className }: { empty: boolean; className?: string }) {
   const { scope, device } = useMergedConvs();
   const conn = useConn(device);
@@ -500,7 +500,7 @@ function BossNav({ selected, view, filter, g }: { selected?: string; view: strin
           <ListChecks className="h-4 w-4 shrink-0" aria-hidden />待办<Count n={customersReady ? g.need.length : null} hot /></a>
         <a href={href("home", "assistant")} aria-current={view === "assistant" ? "page" : undefined} className={cx(NAV, view === "assistant" && NAV_ON)}>
           <AssistantMark size={16} className="rounded-[4px]" />助理</a>
-        <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">客户接待</div>
+        <div className="px-2.5 pb-1 pt-4 text-2xs font-medium text-faint">会话状态</div>
         {KINDS.map((k) => <a key={k} href={href("home", k)} aria-current={filter === k ? "page" : undefined} className={cx(NAV, filter === k && NAV_ON)}>
           <span className="flex h-4 w-4 shrink-0 items-center justify-center" aria-hidden><span className={cx("h-[7px] w-[7px] rounded-full", KIND[k].dot)} /></span>
           {KIND[k].label}<Count n={customersReady ? g.count[k] : null} /></a>)}
@@ -531,8 +531,8 @@ function Todo({ g, filter }: { g: Groups; filter: Kind | null }) {
         {!g.loaded ? <div className="py-6"><Loader2 className="h-4 w-4 animate-spin text-faint" aria-label="加载中" /></div>
           : shown.length ? <Queue items={shown} />
           : <p className="rounded-[10px] border border-dashed border-line px-4 py-6 text-center text-[13px] text-faint">
-            {filter ? `没有${KIND[filter].label}的客户` : "暂无"}</p>}
-        {filter === "settled" && items.length > SETTLED_CAP && <p className="mt-2 px-1 text-2xs text-faint">显示最近 {SETTLED_CAP} 位，其余在客户档案</p>}
+            {filter ? `没有${KIND[filter].label}的联系人` : "暂无"}</p>}
+        {filter === "settled" && items.length > SETTLED_CAP && <p className="mt-2 px-1 text-2xs text-faint">显示最近 {SETTLED_CAP} 位，其余在联系人档案</p>}
       </div>
     </div>
   </>;
@@ -636,7 +636,7 @@ function PhoneHome({ g }: { g: Groups }) {
     </a>
     <ReviewLinks phone />
     {stages.length > 0 && <>
-      <PhoneSection title={stage!.label} link={{ href: href("contacts"), text: "客户档案" }} />
+      <PhoneSection title={stage!.label} link={{ href: href("contacts"), text: "联系人档案" }} />
       <ul className={GROUP}>
         {stages.map(([s, count]) => <li key={s} className="group flex h-[52px] items-center pl-4">
           <span className="flex h-full min-w-0 flex-1 items-center border-b border-line pr-4 text-[15px] group-last:border-b-0"><span className="min-w-0 truncate">{s}</span>
@@ -665,8 +665,8 @@ function PhoneList({ g, filter }: { g: Groups; filter: Kind | null }) {
     <div className="min-h-0 flex-1 overflow-y-auto py-3">
       {!g.loaded ? <div className="px-4 py-3"><Loader2 className="h-4 w-4 animate-spin text-faint" aria-label="加载中" /></div>
         : shown.length ? <ul className={GROUP}>{shown.map((it) => <PhoneRow key={it.c.refKey} {...it} />)}</ul>
-        : <p className="px-4 py-10 text-center text-[14px] text-faint">{filter ? `没有${KIND[filter].label}的客户` : "没有需要你跟进的客户"}</p>}
-      {filter === "settled" && items.length > SETTLED_CAP && <p className="mt-2 px-5 text-2xs text-faint">显示最近 {SETTLED_CAP} 位，其余在客户档案</p>}
+        : <p className="px-4 py-10 text-center text-[14px] text-faint">{filter ? `没有${KIND[filter].label}的联系人` : "没有需要你跟进的联系人"}</p>}
+      {filter === "settled" && items.length > SETTLED_CAP && <p className="mt-2 px-5 text-2xs text-faint">显示最近 {SETTLED_CAP} 位，其余在联系人档案</p>}
     </div>
   </div>;
 }
@@ -742,7 +742,7 @@ const BRIEF_MAX = 5;
 const OUTCOME_TEXT = { approved: "已审批", resolved: "已解决", ai: "已交回 AI" } as const;
 
 /**
- * 简报里的客户：等你处理的最多 5 位，处理完的（设备最近 48 小时的结果，或本次打开期间处理掉的）灰显并保留原位，
+ * 简报里的联系人：等你处理的最多 5 位，处理完的（设备最近 48 小时的结果，或本次打开期间处理掉的）灰显并保留原位，
  * 首次进入最多展开 5 位已处理。
  */
 function useBriefing(g: Groups) {
@@ -783,7 +783,7 @@ function BossChat({ g, back }: { g: Groups; back?: boolean }) {
   const scroller = useRef<HTMLDivElement>(null);
   const { items: talk, pending, error, loaded } = session.assistant.state;
   const chatting = talk.length > 0 || !!pending || !!error;
-  // 打开时已有对话：简报只留一句话，客户列表收起，对话是主体；全新对话时简报展开
+  // 打开时已有对话：简报只留一句话，联系人列表收起，对话是主体；全新对话时简报展开
   const [history, setHistory] = useState<boolean | null>(null);
   useEffect(() => { if (history === null && loaded) setHistory(talk.length > 0); }, [loaded]); // eslint-disable-line react-hooks/exhaustive-deps
   // 有对话时停在最新一条（从助理栏过来接着聊）；没有对话时停在顶部看简报。
@@ -826,7 +826,7 @@ function BossChat({ g, back }: { g: Groups; back?: boolean }) {
   </>;
 }
 
-/** 开头的简报：一句话说明现在的情况，下面是等你处理的客户（操作与待办页一致） */
+/** 开头的简报：一句话说明现在的情况，下面是等你处理的联系人（操作与待办页一致） */
 function Brief({ g, b, folded, phone }: { g: Groups; b: Briefing; folded: boolean; phone: boolean }) {
   const [open, setOpen] = useState<boolean | null>(null);
   const show = open ?? !folded;
@@ -840,11 +840,11 @@ function Brief({ g, b, folded, phone }: { g: Groups; b: Briefing; folded: boolea
         {list && folded && <button type="button" aria-expanded={show} onClick={() => setOpen(!show)}
           className="-ml-1 mt-1 inline-flex h-7 items-center gap-1 rounded-md px-1 text-[13px] text-muted transition-colors hover:bg-hover hover:text-fg">
           <ChevronRight className={cx("h-3.5 w-3.5 transition-transform", show && "rotate-90")} aria-hidden />
-          {show ? "收起" : waiting ? `查看 ${waiting} 位客户` : "查看已处理"}</button>}
+          {show ? "收起" : waiting ? `查看 ${waiting} 位联系人` : "查看已处理"}</button>}
       </div>
     </div>
     {list && show && <div className={phone ? "-mx-4 mt-3" : "mt-3 pl-10"}>
-      <ul aria-label="需要你处理的客户" className={phone ? GROUP : "divide-y divide-line rounded-[10px] border border-line bg-panel"}>
+      <ul aria-label="需要你处理的联系人" className={phone ? GROUP : "divide-y divide-line rounded-[10px] border border-line bg-panel"}>
         {b.visible.map(t => t.done ? <DoneRow key={t.key} t={t} phone={phone} />
           : phone ? <PhoneRow key={t.key} c={t.c} kind={kindOf(t.c)!} /> : <QueueRow key={t.key} c={t.c} kind={kindOf(t.c)!} compact />)}
       </ul>
@@ -857,7 +857,7 @@ function Brief({ g, b, folded, phone }: { g: Groups; b: Briefing; folded: boolea
   </section>;
 }
 
-/** 已处理的客户：灰底、勾和结果文字，保留原位 */
+/** 已处理的联系人：灰底、勾和结果文字，保留原位 */
 function DoneRow({ t, phone }: { t: CustomerTask; phone: boolean }) {
   const status = OUTCOME_TEXT[t.outcome ?? "ai"];
   return <li className={phone ? "group flex items-center gap-3 pl-3" : "flex items-center gap-3 bg-hover px-3.5 py-2 text-[13px] text-muted first:rounded-t-[10px] last:rounded-b-[10px]"}>
