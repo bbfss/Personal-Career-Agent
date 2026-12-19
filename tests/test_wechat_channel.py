@@ -870,8 +870,10 @@ def test_ws_inbound_filtering_employee_binding_and_outbound(client, mock_mimicwx
     assert len(mock_mimicwx.sent_texts) == before_send_cnt + 1
     loc_text = mock_mimicwx.sent_texts[-1]["body"]["text"]
     assert "https://uri.amap.com/marker?" in loc_text
+    assert loc["result"]["location_format"] == "text_link"
     stored_loc = [m for m in client.get(f"/api/contacts/{cid}/messages").json() if m["kind"] == "location"]
     assert len(stored_loc) == 1 and stored_loc[0]["meta"]["account_id"] == "wx-main"
+    assert stored_loc[0]["meta"]["location_format"] == "text_link"
 
     # 7) 发送超时绝不盲目重试
     before_timeout_cnt = len(mock_mimicwx.sent_texts)

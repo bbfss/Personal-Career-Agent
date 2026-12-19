@@ -1466,6 +1466,11 @@ const OPTION_LABELS: Record<string, Record<string, string>> = {
     bot: "AI 全自动回复（按防风控节奏自动发回微信）",
     human: "仅同步消息，不自动回复（纯手动回）",
   },
+  map_delivery_mode: {
+    text_link: "仅发送高德文字链接（默认）",
+    amap_link_card: "高德地图链接卡片（GeWe，打开高德）",
+    wechat_location: "微信原生定位（GeWe，打开微信地图）",
+  },
   domain: { feishu: "飞书（国内版）", lark: "Lark（国际版）" },
 };
 
@@ -2012,7 +2017,8 @@ const FEISHU_DOMAIN_FIELD: PluginField = { name: "domain", label: "服务区域"
 
 type WeChatCreateMode = "home_bridge" | "managed" | "instance" | "manual_mimicwx";
 
-const WECHAT_MIMIC_ONLY = new Set(["base_url", "api_token", "novnc_url", "history_overlap_sec", "poll_interval_sec"]);
+const WECHAT_MIMIC_ONLY = new Set(["base_url", "api_token", "novnc_url", "history_overlap_sec", "poll_interval_sec",
+  "map_delivery_mode", "gewe_api_origin", "gewe_app_id", "gewe_token"]);
 const WECHAT_BRIDGE_ONLY = new Set([
   "bridge_token",
   "bound_bridge_id",

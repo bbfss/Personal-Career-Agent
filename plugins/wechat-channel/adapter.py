@@ -17,7 +17,7 @@
 4. 全功能出站与健康探活：
    - 文本发送（`POST /messages/send`，超时不盲目重试以防重复发信）；
    - 文件发送（`POST /messages/send-file`，强制校验 <= 1,500,000 字节以适配 MimicWX 2 MiB JSON 请求体限制）；
-   - 位置发送（格式化 `title\\naddress\\nmap_url` 走 `/messages/send`，由底座记录 `kind="location"`）；
+   - 定位默认作为高德文字链接投递；可为有稳定会话 ID 的账号显式配置 GeWe 卡片投递；
    - `GET /status` 实时探活（免鉴权），按实际登录态与 `db_available` 上报 `connected` / `qr_pending` / `connecting` / `error`。
 """
 
@@ -49,6 +49,8 @@ from typing import Any
 
 import httpx
 import websockets
+
+from . import _map_cards
 
 from core.channels_adapter import (
     ChannelAdapter,
@@ -1179,6 +1181,7 @@ class WeChatChannelAdapter(ChannelAdapter):
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         cfg = dict(config or {})
         _validate_bridge_config(cfg)
+        _map_cards.validate(cfg, accounts, account_id)
         mode = str(cfg.get("connection_mode") or "mimicwx").strip().lower()
         if mode == "home_bridge":
             cfg["connection_mode"] = "home_bridge"
@@ -1202,6 +1205,11 @@ class WeChatChannelAdapter(ChannelAdapter):
             else:
                 merged[k] = v
         _validate_bridge_config(merged)
+        if (current_config.get("gewe_token") and "gewe_api_origin" in updates
+                and merged.get("gewe_api_origin") != current_config.get("gewe_api_origin")
+                and updates.get("gewe_token") in (None, "***")):
+            raise ChannelError("更改 GeWe 服务地址时需重新输入或清除 Token")
+        _map_cards.validate(merged, accounts, account_id)
 
     @property
     def base_url(self) -> str:
@@ -3253,5 +3261,13 @@ class WeChatChannelAdapter(ChannelAdapter):
         latitude: float,
         map_url: str,
     ) -> DeliveryReceipt:
+        if _map_cards.mode(self.config) != _map_cards.TEXT:
+            receipt = _map_cards.send(self.config, target, title=title, address=address,
+                                      longitude=longitude, latitude=latitude)
+            if receipt.external_msg_id:
+                self._remember_message_id(receipt.external_msg_id, persist=True)
+            return receipt
         lines = [part for part in (title, address, map_url) if part]
-        return self.deliver_text(target, "\n".join(lines))
+        receipt = self.deliver_text(target, "\n".join(lines))
+        receipt.meta["location_format"] = _map_cards.TEXT
+        return receipt

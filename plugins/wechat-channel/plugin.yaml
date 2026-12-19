@@ -68,6 +68,27 @@ config_schema:
   label: noVNC 扫码地址（留空不展示）
   type: string
   required: false
+- name: map_delivery_mode
+  label: 地图发送形式（默认文字链接）
+  type: string
+  required: false
+  options:
+  - text_link
+  - amap_link_card
+  - wechat_location
+- name: gewe_api_origin
+  label: 卡片专用 GeWe 服务根地址（HTTPS；仅填信任的服务）
+  type: string
+  required: false
+- name: gewe_app_id
+  label: 此微信账号已登录的 GeWe App ID
+  type: string
+  required: false
+- name: gewe_token
+  label: 卡片专用 GeWe Token
+  type: password
+  required: false
+  secret: true
 - name: allow_groups
   label: 接收微信群聊消息
   type: boolean
