@@ -165,7 +165,7 @@ def general_tool(t: Tool) -> Tool:
     from copy import deepcopy
 
     descriptions = {
-        "search_wiki": "按关键词检索公司知识库，返回相关文档小节；需要上下文时用 read_wiki 读取完整文档。涉及业务事实、价格、政策或流程时先查再答。",
+        "search_wiki": "按关键词检索公司知识库，返回相关文档小节；需要上下文时用 read_wiki 读取完整文档。对方一次问多个主题时，可在单次调用中用 queries 数组合并检索，不必拆成多轮。涉及业务事实、价格、政策或流程时先查再答。",
         "search_chat_history": "按关键词查找聊天记录。对方提到“之前说过”或需要核对以前聊过的信息时用；AI 只可查询当前会话。",
         "send_message": "所有给对方看的话必须通过 send_message 的 messages 数组按顺序发送；直接输出的纯文本对方看不到。只发纯文本，禁止 Markdown。continuing=false（默认）发完即结束本轮，若还需调用 handoff_human 等工具，必须先调用或与本工具同轮调用，不要先单独发 continuing=false；查知识库查完直接发最终回复，不要先发“我帮你看看/查一下”等过场消息（仅耗时较长时才偶用 continuing=true）。",
         "send_file": "列出可发送的文件，或向当前对方发送指定文件。对方要资料、或文字说明太长时用；简单问题直接用 send_message 回答。",
@@ -199,7 +199,9 @@ def general_tool(t: Tool) -> Tool:
             prop["description"] = prop["description"].replace("骑手", "联系人").replace("入职须知", "使用说明")
     if t.name == "search_wiki":
         props["category"] = {"type": ["string", "null"], "description": "按分类编号筛选"}
-        props["query"]["description"] = "业务关键词或问题"
+        props["query"]["description"] = "单主题业务关键词或问题（与 queries 二选一）"
+        if "queries" in props:
+            props["queries"]["description"] = "多主题批量检索词列表（最多 4 组），一次调用合并去重返回"
     if t.name == "search_chat_history" and "query" in props:
         props["query"]["description"] = "关键词，空格分隔"
     if t.name == "handoff_human" and "urgency" in props:

@@ -78,6 +78,28 @@ def test_search_wiki_category_general(ctx):
 
 def test_search_wiki_empty_query(ctx):
     assert "为空" in err(call_tool(ctx, "search_wiki", {"query": "  "}))
+    assert "为空" in err(call_tool(ctx, "search_wiki", {"queries": ["  ", ""]}))
+
+
+def test_search_wiki_batch_queries_dedup_and_general_sections(ctx):
+    res = ok(call_tool(ctx, "search_wiki", {
+        "queries": ["健康证 办理", "杭州东站 晚班", "文三路 全职"],
+    }))
+    paths = [r["path"] for r in res]
+    assert len(paths) == len(set(paths))
+    assert "jobs/hz-sc-002.md" in paths
+    assert "jobs/hz-xh-001.md" in paths
+    assert any(not p.startswith("jobs/") for p in paths)
+    assert all(r.get("matched_queries") for r in res)
+
+    # 通用预设下同一文档命中多组子查询时合并不同小节
+    (ctx.workspace.root / "workspace.yaml").write_text("preset: general\n", encoding="utf-8")
+    res_gen = ok(call_tool(ctx, "search_wiki", {
+        "queries": ["押金 费用", "健康证 办理"],
+    }))
+    assert res_gen and all(r["snippet"] for r in res_gen)
+    faq = next((r for r in res_gen if "faq" in r["path"].lower()), None)
+    assert faq is not None and "押金" in faq["snippet"] and "健康证" in faq["snippet"]
 
 
 # ---- search_chat_history ----
@@ -108,6 +130,11 @@ def test_check_job_filters_full_and_paused(ctx):
     full_kw = ok(call_tool(ctx, "check_job_available", {"city": "杭州", "keyword": "星光大道"}))
     assert full_kw["total"] == 0 and full_kw["unavailable"][0]["id"] == "hz-bj-003"
     assert "招满" in full_kw["note"]
+    assert "底薪" in full_kw["unavailable"][0]["details"]
+    xh = next(j for j in res["jobs"] if j["id"] == "hz-xh-001")
+    assert xh["requirements"] and "300" in xh["details"]
+    full_by_id = ok(call_tool(ctx, "check_job_available", {"job_id": "hz-bj-003"}))
+    assert full_by_id["unavailable"][0]["id"] == "hz-bj-003" and "details" in full_by_id["unavailable"][0]
 
 
 def test_check_job_empty_catalog_signal(ctx):

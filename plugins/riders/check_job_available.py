@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from core.tools import ToolContext, tool
@@ -10,6 +11,11 @@ from core.workspace import Doc
 
 from ..amap import amap_query
 from .._common import jsonable
+
+_FACT_COMMENT = re.compile(r"<!--\s*/?fact:[^>]*?-->")
+_MAX_DETAIL_CHARS = 800
+_DETAIL_ITEM_CAP = 5
+_UNAVAILABLE_DETAIL_CAP = 3
 
 
 def haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -69,23 +75,38 @@ def _match(job: Doc, city, district, keyword, shift) -> bool:
     return True
 
 
-def _summary(job: Doc) -> dict:
+def _job_details(job: Doc, actor: str = "agent") -> str:
+    body = _FACT_COMMENT.sub("", job.body) if actor == "agent" else job.body
+    body = body.strip()
+    if len(body) > _MAX_DETAIL_CHARS:
+        return body[:_MAX_DETAIL_CHARS].rstrip() + "…"
+    return body
+
+
+def _summary(job: Doc, *, actor: str = "agent", include_details: bool = False) -> dict:
     m = job.meta
-    return jsonable({
+    data = {
         "id": job.id, "title": m.get("title"), "company": m.get("company"), "city": m.get("city"),
         "district": m.get("district"), "address": m.get("address"), "salary": m.get("salary"),
-        "shift": m.get("shift"), "tags": m.get("tags"), "remaining": _remaining(m),
+        "shift": m.get("shift"), "requirements": m.get("requirements"), "tags": m.get("tags"),
+        "remaining": _remaining(m),
         "quota": "名额待确认，推荐前需和站点核实" if _remaining(m) is None else None,
         "path": job.path.relative_to(job.path.parents[1]).as_posix(),
-    })
+    }
+    if include_details:
+        details = _job_details(job, actor)
+        if details:
+            data["details"] = details
+    return jsonable(data)
 
 
 @tool(
     name="check_job_available",
     description=(
-        "查当前还在招、且仍有名额的岗位，返回剩余名额；给了骑手位置 near 时按直线距离从近到远排序。"
-        "骑手问“附近有没有活”“还招不招人”“XX 站还有名额吗”，或你准备给他推荐岗位前，用它确认名额，不要推荐已招满或暂停的岗位。"
-        "要看某岗位的薪资构成、福利、面试流程等正文细节，再用 search_wiki 查该岗位。"
+        "查当前还在招、且仍有名额的岗位，一次返回剩余名额、基本要求与岗位正文详情（details，含薪资构成、租车/宿舍福利、面试流程等）；给了骑手位置 near 时按直线距离从近到远排序。"
+        "若命中已招满或暂停的岗位，也会在 unavailable 里直接返回状态与原因，不必再重复检索确认。"
+        "骑手问“附近有没有活”“还招不招人”“XX 站还有名额吗”，或你准备给他推荐岗位前，用它一次拿齐名额、地址与核心细节，不要推荐已招满或暂停的岗位。"
+        "返回结果已包含该岗位的 details 正文时，不要为同一岗位重复调用 search_wiki；只有 details 被截断或需查非岗位类通用政策时再调用 search_wiki。"
         "距离是直线距离，不是通勤距离；需要通勤时长用 amap_query 的 route。"
     ),
     parameters={
@@ -121,16 +142,30 @@ def check_job_available(ctx: ToolContext, job_id: str | None = None, city: str |
             return {"jobs": [], "total": 0, "note": f"没有编号为 {job_id} 的岗位"}
         reason = _unavailable_reason(jobs[0].meta)
         if reason:
-            return {"jobs": [], "total": 0, "note": f"{job_id}：{reason}"}
+            return {
+                "jobs": [],
+                "total": 0,
+                "unavailable": [{
+                    **_summary(jobs[0], actor=ctx.actor, include_details=True),
+                    "status": str(jobs[0].meta.get("status", "open")),
+                    "reason": reason,
+                }],
+                "note": f"{job_id}：{reason}",
+            }
 
     matched = [j for j in jobs if _match(j, city, district, keyword, shift)]
     hits = [j for j in matched if _unavailable_reason(j.meta) is None]
+    unavailable_docs = [j for j in matched if _unavailable_reason(j.meta) is not None]
     unavailable = [
-        {**_summary(j), "status": str(j.meta.get("status", "open")), "reason": _unavailable_reason(j.meta)}
-        for j in matched
-        if _unavailable_reason(j.meta) is not None
+        {
+            **_summary(j, actor=ctx.actor, include_details=(idx < _UNAVAILABLE_DETAIL_CAP)),
+            "status": str(j.meta.get("status", "open")),
+            "reason": _unavailable_reason(j.meta),
+        }
+        for idx, j in enumerate(unavailable_docs[:5])
     ]
-    items = [_summary(j) for j in hits]
+    doc_by_id = {j.id: j for j in hits}
+    items = [_summary(j, actor=ctx.actor) for j in hits]
 
     if near:
         origin = None
@@ -160,9 +195,16 @@ def check_job_available(ctx: ToolContext, job_id: str | None = None, city: str |
         notes.append("max_km 需要同时提供 near，已忽略")
 
     total = len(items)
-    out: dict[str, Any] = {"jobs": items[:max(1, int(limit))], "total": total}
+    returned = items[:max(1, int(limit))]
+    for item in returned[:_DETAIL_ITEM_CAP]:
+        doc = doc_by_id.get(item["id"])
+        if doc is not None:
+            details = _job_details(doc, ctx.actor)
+            if details:
+                item["details"] = details
+    out: dict[str, Any] = {"jobs": returned, "total": total}
     if unavailable:
-        out["unavailable"] = unavailable[:5]
+        out["unavailable"] = unavailable
     if total == 0:
         if unavailable:
             reasons = "；".join(f"{u['title'] or u['id']}（{u['reason']}）" for u in unavailable[:3])
