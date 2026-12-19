@@ -1055,6 +1055,91 @@ export async function setDesktopCloseBehavior(behavior: CloseBehavior): Promise<
   applyDesktopState(next);
   return next;
 }
+export function completePairApproval(
+  url: string,
+  info: EnvInfo,
+  auth: { token: string; scopes: DeviceScope[] },
+  opts: { kind?: RouteKind; extraRoutes?: { kind: RouteKind; url: string }[] } = {},
+): SavedDevice {
+  const base = norm(url);
+  const existing = list().find((d) => d.id === info.device_id);
+  const addedAt = existing?.addedAt ?? Date.now();
+  const nextRoute: DeviceRoute = { ...inferRoute(base), ...(opts.kind ? { kind: opts.kind } : {}) };
+  const extras: DeviceRoute[] = (opts.extraRoutes ?? [])
+    .map((r) => ({ ...inferRoute(norm(r.url)), kind: r.kind }))
+    .filter((r) => norm(r.url) !== base);
+  const seenUrls = new Set([base]);
+  const deduped: DeviceRoute[] = [nextRoute];
+  for (const r of [...extras, ...(existing?.routes ?? (existing ? [inferRoute(existing.url)] : []))]) {
+    const u = norm(r.url);
+    if (seenUrls.has(u)) continue;
+    seenUrls.add(u);
+    deduped.push(r);
+  }
+  const device: SavedDevice = {
+    id: info.device_id,
+    name: info.name,
+    platform: info.platform,
+    scopes: auth.scopes,
+    url: base,
+    routes: deduped,
+    token: auth.token,
+    enabled: true,
+    addedAt,
+  };
+  save([...list().filter((d) => d.id !== device.id), device]);
+  registry.get(device.id)?.destroy();
+  registry.delete(device.id);
+  reconcile();
+  return device;
+}
+
+/** 附近设备免密弹窗请求：向目标设备发起连接请求，目标端自动弹出「是否允许」确认卡 */
+export async function requestPairApproval(
+  url: string,
+  opts: { localId?: string; label: string; platform?: string; persistent?: boolean },
+): Promise<{ request_id: string; poll_secret: string; verify_code: string; expires_at: number; info: EnvInfo }> {
+  if (isMock()) throw new DeviceError(0, "演示模式无法配对设备");
+  const base = norm(url);
+  const info = await envInfo(base);
+  if (info.device_id === opts.localId || info.device_id === getHostConn().info?.device_id) {
+    throw new DeviceError(0, "这是本机，无需添加");
+  }
+  const res = await call<{ request_id: string; poll_secret: string; verify_code: string; expires_at: number }>(
+    base,
+    "/api/auth/pair-requests",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        client_label: opts.label,
+        platform: opts.platform || "unknown",
+        persistent: Boolean(opts.persistent),
+      }),
+    },
+  );
+  return { ...res, info };
+}
+
+/** 轮询附近设备免密连接请求的审批状态，批准后自动单次领取会话令牌 */
+export async function pollPairApproval(
+  url: string,
+  requestId: string,
+  pollSecret: string,
+): Promise<{
+  status: "pending" | "denied" | "expired" | "approved";
+  expires_at?: number | null;
+  session_id?: string;
+  token?: string;
+  scopes?: DeviceScope[];
+  temporary?: boolean;
+}> {
+  const base = norm(url);
+  return call(base, `/api/auth/pair-requests/${encodeURIComponent(requestId)}/poll`, {
+    method: "POST",
+    body: JSON.stringify({ poll_secret: pollSecret }),
+  });
+}
+
 export async function addDevice(
   url: string,
   code: string,
@@ -1075,26 +1160,7 @@ export async function addDevice(
     deviceCode: opts.deviceCode,
     persistent: opts.persistent,
   });
-  const existing = list().find(d => d.id === info.device_id);
-  const addedAt = existing?.addedAt ?? Date.now();
-  const nextRoute: DeviceRoute = { ...inferRoute(base), ...(opts.kind ? { kind: opts.kind } : {}) };
-  const extras: DeviceRoute[] = (opts.extraRoutes ?? [])
-    .map((r) => ({ ...inferRoute(norm(r.url)), kind: r.kind }))
-    .filter((r) => norm(r.url) !== base);
-  const seenUrls = new Set([base]);
-  const deduped: DeviceRoute[] = [nextRoute];
-  for (const r of [...extras, ...(existing?.routes ?? (existing ? [inferRoute(existing.url)] : []))]) {
-    const u = norm(r.url);
-    if (seenUrls.has(u)) continue;
-    seenUrls.add(u);
-    deduped.push(r);
-  }
-  const device: SavedDevice = { id: info.device_id, name: info.name, platform: info.platform, scopes, url: base, routes: deduped, token, enabled: true, addedAt };
-  save([...list().filter(d => d.id !== device.id), device]);
-  registry.get(device.id)?.destroy();
-  registry.delete(device.id);
-  reconcile();
-  return device;
+  return completePairApproval(base, info, { token, scopes }, { kind: opts.kind, extraRoutes: opts.extraRoutes });
 }
 
 /** 通过 UU 远程风格「9 位设备码 + 6 位访问密码」自动定位并连接目标设备（先查云端目录，离线兜底局域网/Tailscale 自动发现） */

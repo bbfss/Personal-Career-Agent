@@ -100,7 +100,12 @@ def test_api_coverage_and_direct_peer(app):
                 assert local.get("/api/health", headers={header: value}).status_code == 401
         for path, methods in app.openapi()["paths"].items():
             for method in methods:
-                if (method, path) in {("get", "/api/env/info"), ("post", "/api/auth/pair")}:
+                if (method, path) in {
+                    ("get", "/api/env/info"),
+                    ("post", "/api/auth/pair"),
+                    ("post", "/api/auth/pair-requests"),
+                    ("post", "/api/auth/pair-requests/{request_id}/poll"),
+                }:
                     continue
                 if path == "/api/channels/{account_id}/webhook":
                     continue

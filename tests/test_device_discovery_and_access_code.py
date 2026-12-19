@@ -150,3 +150,65 @@ def test_list_tailscale_peers_parses_online_nodes(monkeypatch: pytest.MonkeyPatc
     assert peers[0]["dns_name"] == "vps-prod.tail.ts.net"
     assert peers[0]["ips"] == ["100.64.0.2"]
     assert peers[0]["os"] == "linux"
+
+
+def test_nearby_pair_request_popup_approval_and_single_claim(tmp_path: Path):
+    acc = access.DeviceAccess(tmp_path)
+
+    # 1. 附近设备发起免密弹窗请求
+    created = acc.create_pair_request(
+        access.PairRequestCreate(client_label="黄十七的MacBook", platform="mac", persistent=False),
+        source_ip="192.168.1.42",
+    )
+    req_id = created["request_id"]
+    poll_secret = created["poll_secret"]
+    assert len(created["verify_code"]) == 4 and created["verify_code"].isdigit()
+
+    # 宿主机列表可见（且绝不暴露 poll_secret / poll_hash）
+    pending = acc.list_pair_requests()
+    assert len(pending) == 1
+    assert pending[0]["id"] == req_id
+    assert pending[0]["client_label"] == "黄十七的MacBook"
+    assert pending[0]["source_ip"] == "192.168.1.42"
+    assert pending[0]["verify_code"] == created["verify_code"]
+    assert "poll_secret" not in pending[0] and "poll_hash" not in pending[0]
+
+    # 错误 poll_secret 被 401 拒绝
+    with pytest.raises(HTTPException) as bad_poll:
+        acc.poll_pair_request(req_id, "wrong-secret-00000000000000000")
+    assert bad_poll.value.status_code == 401
+
+    # 审批前轮询返回 pending
+    assert acc.poll_pair_request(req_id, poll_secret)["status"] == "pending"
+
+    # 2. 宿主机一键批准（默认 24 小时临时权限）
+    decided = acc.decide_pair_request(req_id, access.PairRequestDecision(action="approve", scopes=["read", "operate"]))
+    assert decided["status"] == "approved"
+    assert decided["temporary"] is True
+    assert acc.list_pair_requests() == []
+
+    # 3. 请求端单次领取会话令牌成功，且二次领取无法重复拿回 token
+    claimed = acc.poll_pair_request(req_id, poll_secret)
+    assert claimed["status"] == "approved"
+    assert claimed["token"]
+    assert claimed["temporary"] is True
+    sid, level = acc.authenticate(claimed["token"])
+    assert sid == claimed["session_id"] and level == "operate"
+
+    second_poll = acc.poll_pair_request(req_id, poll_secret)
+    assert second_poll["status"] == "expired"
+    assert "token" not in second_poll
+
+    # 4. 宿主机拒绝流程
+    req2 = acc.create_pair_request(
+        access.PairRequestCreate(client_label="陌生设备", platform="windows"),
+        source_ip="192.168.1.88",
+    )
+    acc.decide_pair_request(req2["request_id"], access.PairRequestDecision(action="deny"))
+    assert acc.poll_pair_request(req2["request_id"], req2["poll_secret"])["status"] == "denied"
+
+    # 5. 关闭设备码连接后禁止外部发起弹窗请求（防骚扰）
+    acc.update_access_code(access.AccessCodeUpdate(enabled=False))
+    with pytest.raises(HTTPException) as disabled:
+        acc.create_pair_request(access.PairRequestCreate(client_label="被拒设备"), source_ip="192.168.1.99")
+    assert disabled.value.status_code == 403

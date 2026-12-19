@@ -15,6 +15,15 @@ type Preview = { id: string; tag: string; stage: string; title: string; status: 
 
 const UPDATES: Update[] = [
   {
+    id: "nearby-popup-one-click-approval", area: "跨设备", title: "附近设备免密弹窗一键批准（与 6 位密码双模式）",
+    points: [
+      "在「添加环境 › 附近设备」点击发现的局域网或 Tailscale 设备后，默认一键「请求对方批准」，无需查找或抄写密码",
+      "被连设备收到请求后立即通过实时事件在窗口右上角弹出「附近设备请求连接」确认卡（后台时同步触发系统通知），展示设备名、来源 IP、双方一致的 4 位核对码与权限选择，点「允许连接」即刻单次签发令牌自动连上",
+      "同时保留「输入 6 位密码」快捷切换，兼顾手边有人一键批准与无人值守远程接入两种场景",
+    ],
+    commits: [],
+  },
+  {
     id: "zero-config-device-discovery-and-code-pair", area: "跨设备", title: "附近设备自动发现、UU 远程风格设备码连接与极简添加环境",
     points: [
       "新增「附近设备」自动发现：打开添加环境自动并发扫描同局域网（UDP 广播/组播）与本机 Tailscale 在线 Peer，直接呈现可点击设备卡片与实测延迟，点击卡片输 6 位访问密码即连，无需手填 IP、端口或域名",

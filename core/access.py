@@ -63,11 +63,32 @@ class AccessCodeUpdate(BaseModel):
     allow_persistent: bool | None = None
 
 
+class PairRequestCreate(BaseModel):
+    client_label: str = Field(min_length=1, max_length=200)
+    platform: str = Field(default="unknown", max_length=32)
+    scopes: list[Scope] | None = Field(default=None, min_length=1)
+    persistent: bool = False
+
+
+class PairRequestPoll(BaseModel):
+    poll_secret: str = Field(min_length=16, max_length=256)
+
+
+class PairRequestDecision(BaseModel):
+    action: Literal["approve", "deny"]
+    scopes: list[Scope] | None = Field(default=None, min_length=1)
+    persistent: bool | None = None
+
+
 _CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 ACCESS_CODE_TEMP_TTL = 86400  # 设备码临时会话默认 24 小时
+PAIR_REQUEST_TTL = 120.0      # 附近设备弹窗审批默认 120 秒过期
 _PAIR_FAIL_WINDOW = 300.0
 _PAIR_FAIL_IP_LIMIT = 5
 _PAIR_FAIL_GLOBAL_LIMIT = 12
+_PAIR_REQ_IP_LIMIT = 10
+_PAIR_REQ_MAX_PENDING_IP = 3
+_PAIR_REQ_MAX_PENDING_TOTAL = 6
 
 
 def normalize_device_code(raw: str | None) -> str:
@@ -240,6 +261,24 @@ class DeviceAccess:
                 "allow_persistent INTEGER NOT NULL DEFAULT 1, "
                 "updated_at REAL NOT NULL)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS pair_requests ("
+                "id TEXT PRIMARY KEY, "
+                "poll_hash TEXT NOT NULL, "
+                "verify_code TEXT NOT NULL, "
+                "client_label TEXT NOT NULL, "
+                "platform TEXT NOT NULL, "
+                "source_ip TEXT NOT NULL, "
+                "scopes TEXT NOT NULL, "
+                "persistent INTEGER NOT NULL DEFAULT 0, "
+                "status TEXT NOT NULL DEFAULT 'pending', "
+                "issued_session_id TEXT, "
+                "issued_token TEXT, "
+                "issued_scopes TEXT, "
+                "issued_expires REAL, "
+                "created_at REAL NOT NULL, "
+                "expires_at REAL NOT NULL)"
+            )
             if db.execute("SELECT 1 FROM remote_access WHERE id=1").fetchone() is None:
                 db.execute(
                     "INSERT INTO remote_access(id, device_code, password, enabled, scopes, allow_persistent, updated_at) "
@@ -252,6 +291,7 @@ class DeviceAccess:
             self._pair_lock = threading.Lock()
             self._pair_failures: dict[str, list[float]] = {}
             self._pair_global_failures: list[float] = []
+            self._pair_req_hits: dict[str, list[float]] = {}
 
     def sign_protocol(self, message: bytes) -> bytes:
         return self._identity.sign(message)
@@ -383,6 +423,8 @@ class DeviceAccess:
                 "VALUES (1, ?, ?, ?, ?, ?, ?)",
                 (code, pwd, 1 if enabled else 0, level, 1 if allow_persistent else 0, now),
             )
+            if not enabled:
+                db.execute("UPDATE pair_requests SET status='denied', issued_token=NULL WHERE status='pending'")
         if body.refresh_password:
             with self._pair_lock:
                 self._pair_failures.clear()
@@ -475,6 +517,162 @@ class DeviceAccess:
             "temporary": session_expires is not None,
             "expires_at": session_expires,
         }
+
+    # ---------------------------------------------------------------- 附近设备弹窗一键批准
+
+    def _prune_pair_requests(self, db: sqlite3.Connection, now: float) -> None:
+        db.execute("UPDATE pair_requests SET status='expired', issued_token=NULL WHERE status IN ('pending','approved') AND expires_at<=?", (now,))
+        db.execute("DELETE FROM pair_requests WHERE expires_at<=?", (now - 600.0,))
+
+    def create_pair_request(self, body: PairRequestCreate, *, source_ip: str = "") -> dict:
+        ip_key = source_ip or "unknown"
+        mono = monotonic()
+        cutoff = mono - _PAIR_FAIL_WINDOW
+        with self._pair_lock:
+            hits = [t for t in self._pair_req_hits.get(ip_key, []) if t > cutoff]
+            if len(hits) >= _PAIR_REQ_IP_LIMIT:
+                raise HTTPException(429, "连接请求过于频繁，请稍后再试")
+            hits.append(mono)
+            self._pair_req_hits[ip_key] = hits
+
+        now = time()
+        with self.transaction() as db:
+            self._prune_pair_requests(db, now)
+            ra = db.execute("SELECT enabled, scopes, allow_persistent FROM remote_access WHERE id=1").fetchone()
+            if ra is None or not ra["enabled"]:
+                raise HTTPException(403, "对方已暂停接受新设备连接")
+            ip_pending = db.execute(
+                "SELECT COUNT(*) FROM pair_requests WHERE status='pending' AND source_ip=? AND expires_at>?",
+                (ip_key, now),
+            ).fetchone()[0]
+            if ip_pending >= _PAIR_REQ_MAX_PENDING_IP:
+                raise HTTPException(429, "已有待处理的连接请求，请先等待对方回应")
+            total_pending = db.execute(
+                "SELECT COUNT(*) FROM pair_requests WHERE status='pending' AND expires_at>?",
+                (now,),
+            ).fetchone()[0]
+            if total_pending >= _PAIR_REQ_MAX_PENDING_TOTAL:
+                raise HTTPException(429, "对方当前待审批请求较多，请稍后再试")
+
+            granted = scopes(ra["scopes"])
+            requested = body.scopes or granted
+            level = "operate" if ("operate" in requested and "operate" in granted) else "read"
+            req_id = str(uuid.uuid4())
+            poll_secret = secrets.token_urlsafe(32)
+            verify_code = f"{secrets.randbelow(9000) + 1000:04d}"
+            expires_at = now + PAIR_REQUEST_TTL
+            clean_label = sanitize_device_name(body.client_label) or "附近设备"
+            clean_plat = sanitize_device_name(body.platform, max_len=32).lower() or "unknown"
+            want_persistent = 1 if (body.persistent and ra["allow_persistent"]) else 0
+            db.execute(
+                "INSERT INTO pair_requests(id, poll_hash, verify_code, client_label, platform, source_ip, scopes, persistent, status, created_at, expires_at) "
+                "VALUES (?,?,?,?,?,?,?,?,'pending',?,?)",
+                (req_id, digest(poll_secret), verify_code, clean_label, clean_plat, ip_key, level, want_persistent, now, expires_at),
+            )
+        return {
+            "request_id": req_id,
+            "poll_secret": poll_secret,
+            "verify_code": verify_code,
+            "expires_at": expires_at,
+        }
+
+    def list_pair_requests(self) -> list[dict]:
+        now = time()
+        with self.transaction() as db:
+            self._prune_pair_requests(db, now)
+            rows = db.execute(
+                "SELECT id, verify_code, client_label, platform, source_ip, scopes, persistent, created_at, expires_at "
+                "FROM pair_requests WHERE status='pending' AND expires_at>? ORDER BY created_at ASC",
+                (now,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "verify_code": r["verify_code"],
+                "client_label": r["client_label"],
+                "platform": r["platform"],
+                "source_ip": r["source_ip"],
+                "scopes": scopes(r["scopes"]),
+                "persistent": bool(r["persistent"]),
+                "created_at": float(r["created_at"]),
+                "expires_at": float(r["expires_at"]),
+            }
+            for r in rows
+        ]
+
+    def decide_pair_request(self, request_id: str, body: PairRequestDecision) -> dict:
+        now = time()
+        with self.transaction() as db:
+            self._prune_pair_requests(db, now)
+            row = db.execute(
+                "SELECT id, client_label, scopes, persistent, status, expires_at FROM pair_requests WHERE id=?",
+                (request_id,),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "连接请求不存在或已过期")
+            if row["status"] != "pending" or float(row["expires_at"]) <= now:
+                raise HTTPException(409, "连接请求已处理或已过期")
+            if body.action == "deny":
+                db.execute("UPDATE pair_requests SET status='denied', issued_token=NULL WHERE id=?", (request_id,))
+                return {"id": request_id, "status": "denied"}
+
+            ra = db.execute("SELECT allow_persistent FROM remote_access WHERE id=1").fetchone()
+            allow_persistent = bool(ra["allow_persistent"]) if ra else True
+            requested = body.scopes or scopes(row["scopes"])
+            level = "operate" if "operate" in requested else "read"
+            want_persistent = row["persistent"] if body.persistent is None else (1 if body.persistent else 0)
+            is_persistent = bool(want_persistent and allow_persistent)
+            token, session_id = secrets.token_urlsafe(32), str(uuid.uuid4())
+            session_expires = None if is_persistent else (now + ACCESS_CODE_TEMP_TTL)
+            db.execute(
+                "INSERT INTO sessions(id, hash, label, level, created, used, expires) VALUES (?,?,?,?,?,?,?)",
+                (session_id, digest(token), row["client_label"], level, now, now, session_expires),
+            )
+            # 批准后保留 45 秒供请求端单次领取；领取即刻清空 issued_token
+            claim_deadline = max(float(row["expires_at"]), now + 45.0)
+            db.execute(
+                "UPDATE pair_requests SET status='approved', issued_session_id=?, issued_token=?, issued_scopes=?, issued_expires=?, expires_at=? WHERE id=?",
+                (session_id, token, level, session_expires, claim_deadline, request_id),
+            )
+        return {
+            "id": request_id,
+            "status": "approved",
+            "session_id": session_id,
+            "scopes": scopes(level),
+            "temporary": session_expires is not None,
+        }
+
+    def poll_pair_request(self, request_id: str, poll_secret: str) -> dict:
+        now = time()
+        with self.transaction() as db:
+            self._prune_pair_requests(db, now)
+            row = db.execute(
+                "SELECT id, poll_hash, status, issued_session_id, issued_token, issued_scopes, issued_expires, expires_at "
+                "FROM pair_requests WHERE id=?",
+                (request_id,),
+            ).fetchone()
+            if row is None or not hmac.compare_digest(digest(poll_secret), row["poll_hash"]):
+                raise unauthorized()
+            st = row["status"]
+            if st == "pending":
+                return {"status": "pending", "expires_at": float(row["expires_at"])}
+            if st == "denied":
+                return {"status": "denied"}
+            if st == "approved" and row["issued_token"]:
+                token = row["issued_token"]
+                session_id = row["issued_session_id"]
+                level = row["issued_scopes"] or "operate"
+                exp = row["issued_expires"]
+                db.execute("UPDATE pair_requests SET status='claimed', issued_token=NULL WHERE id=?", (request_id,))
+                return {
+                    "status": "approved",
+                    "session_id": session_id,
+                    "token": token,
+                    "scopes": scopes(level),
+                    "temporary": exp is not None,
+                    "expires_at": float(exp) if exp is not None else None,
+                }
+            return {"status": "expired"}
 
     def authenticate(self, credential: str, *, ticket=False):
         with self.transaction() as db:
@@ -646,12 +844,14 @@ def tunnel_forbidden(path):
 
 
 def operate_only(path):
-    """读取也要 operate 权限的接口：助理对话、本机设备码与多设备 Wiki 同步账本仅限可操作端访问。直连、隧道、宿主代理三条路径同一判断。"""
+    """读取也要 operate 权限的接口：助理对话、本机设备码、待批连接请求与多设备 Wiki 同步账本仅限可操作端访问。直连、隧道、宿主代理三条路径同一判断。"""
     path = path.rstrip("/")
     return (
         path == "/api/assistant"
         or path.startswith("/api/assistant/")
         or path == "/api/env/access-code"
+        or path == "/api/env/pair-requests"
+        or path.startswith("/api/env/pair-requests/")
         or path == "/api/wiki/sync"
         or path.startswith("/api/wiki/sync/")
     )
@@ -742,7 +942,9 @@ def authorize(request: Request):
         return
     if not (path == "/api" or path.startswith("/api/")):
         return
-    if (method, path) in {("GET", "/api/env/info"), ("POST", "/api/auth/pair")}:
+    if (method, path) in {("GET", "/api/env/info"), ("POST", "/api/auth/pair"), ("POST", "/api/auth/pair-requests")}:
+        return
+    if method == "POST" and re.fullmatch(r"/api/auth/pair-requests/[^/]+/poll", path):
         return
     # 渠道平台回调带不了我们的 Bearer，靠平台签名鉴权，由渠道驱动在 handle_webhook 里验签。
     if re.fullmatch(r"/api/channels/[^/]+/webhook", path):
@@ -1224,6 +1426,56 @@ def exchange(body: Exchange, request: Request):
     return res
 
 
+def _publish_pair_request_event(request: Request, action: str, request_id: str) -> None:
+    store = getattr(request.app.state.pca, "store", None)
+    if store is not None and hasattr(store, "publish"):
+        try:
+            store.publish({"type": "pair_request", "action": action, "request_id": request_id})
+        except Exception:
+            pass
+
+
+@router.post("/api/auth/pair-requests")
+def create_pair_request(body: PairRequestCreate, request: Request):
+    """附近设备发起免密连接请求：宿主机界面立即弹窗供一键批准。"""
+    state = request.app.state.pca
+    if getattr(state, "remote_only", False):
+        raise HTTPException(400, "遥控端不接受新设备连接")
+    source_ip = request.client.host if request.client else ""
+    res = state.access.create_pair_request(body, source_ip=source_ip)
+    _publish_pair_request_event(request, "created", res["request_id"])
+    return res
+
+
+@router.post("/api/auth/pair-requests/{request_id}/poll")
+def poll_pair_request(request_id: str, body: PairRequestPoll, request: Request):
+    """请求端凭单次 poll_secret 轮询审批结果，批准后仅可领取一次会话令牌。"""
+    return request.app.state.pca.access.poll_pair_request(request_id, body.poll_secret)
+
+
+@router.get("/api/env/pair-requests")
+def list_pair_requests(request: Request, response: Response):
+    """宿主机可操作端读取当前待审批的附近设备连接请求。"""
+    state = request.app.state.pca
+    if getattr(state, "remote_only", False):
+        return {"requests": []}
+    response.headers["Cache-Control"] = "no-store"
+    return {"requests": state.access.list_pair_requests()}
+
+
+@router.post("/api/env/pair-requests/{request_id}/decision")
+def decide_pair_request(request_id: str, body: PairRequestDecision, request: Request):
+    """宿主机一键批准或拒绝附近设备连接请求，并实时推送消除所有窗口弹窗。"""
+    state = request.app.state.pca
+    res = state.access.decide_pair_request(request_id, body)
+    _publish_pair_request_event(request, "resolved", request_id)
+    if body.action == "approve":
+        connector = getattr(state, "connector", None)
+        if connector is not None:
+            connector.schedule_lan_guest_sync()
+    return res
+
+
 @router.get("/api/env/access-code")
 def get_access_code(request: Request, response: Response):
     """读取本机 9 位设备码与 6 位动态访问密码（供 UU 远程风格连接使用）。"""
@@ -1258,6 +1510,8 @@ def update_access_code(body: AccessCodeUpdate, request: Request, response: Respo
     if getattr(state, "remote_only", False):
         raise HTTPException(400, "遥控端不提供本机设备码连接")
     state.access.update_access_code(body)
+    if body.enabled is False:
+        _publish_pair_request_event(request, "resolved", "*")
     connector = getattr(state, "connector", None)
     if connector is not None and hasattr(connector, "schedule_access_code_sync"):
         connector.schedule_access_code_sync()

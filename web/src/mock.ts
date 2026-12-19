@@ -1924,6 +1924,7 @@ async function handle(method: string, url: string, body: any): Promise<unknown> 
       listening: true,
     };
   }
+  if (p === "/api/env/pair-requests") return { requests: [] };
   if (p === "/api/env/discover") {
     return {
       peers: [
