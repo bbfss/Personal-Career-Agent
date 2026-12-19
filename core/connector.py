@@ -1922,6 +1922,7 @@ async def pin_challenge(request: Request, rid: str, body: dict):
     c.cloud.setdefault("pin_challenges", {})[rid] = dict(row, challenge_nonce=nonce, pin=pin,
                                                          scopes=scopes, targets="*")
     c.save()
+    c.event("fleet.changed")
     return {"pin": pin, "scopes": scopes, "expires_at": row["expires_at"]}
 
 

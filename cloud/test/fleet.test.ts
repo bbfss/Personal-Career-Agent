@@ -1430,3 +1430,17 @@ it('sanitizes device route_hints for lan, tailscale, and direct endpoints', asyn
     { kind: 'direct', url: 'https://agent.example.com' },
   ])
 })
+
+it('expires previous pending enroll requests for the same public_key when a new request is submitted', async () => {
+  const f = await fixture()
+  await f.call('fleet/log', v.genesis_entry)
+  const first = await (
+    await f.call('fleet/requests', { ...f.request, kind: 'client', device_id: null, supports_pin6: true })
+  ).json<{ id: string }>()
+  const second = await (
+    await f.call('fleet/requests', { ...f.request, kind: 'client', device_id: null, supports_pin6: true })
+  ).json<{ id: string }>()
+  expect(second.id).not.toBe(first.id)
+  const list = await (await f.call('fleet/requests')).json<{ requests: { id: string }[] }>()
+  expect(list.requests.map((r) => r.id)).toEqual([second.id])
+})
