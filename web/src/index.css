@@ -421,8 +421,19 @@ code, pre, .font-mono { font-family: var(--font-mono); }
 
 @keyframes fade-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .anim-in { animation: fade-in .16s ease-out; }
+/* 右上角浮层（新设备审批）：落在标题栏与 48px 页面顶栏之下，不压顶栏按钮与 Windows 窗口按钮；对话框遮罩 z-50 盖过它 */
+.corner-pop {
+  position: fixed;
+  z-index: 45;
+  top: calc(max(var(--titlebar-h), 48px) + env(safe-area-inset-top, 0px) + 8px);
+  right: 12px;
+}
+@keyframes corner-pop-in { from { opacity: 0; transform: translateY(-6px) scale(.98); } }
+@keyframes corner-pop-out { to { opacity: 0; transform: translateY(-6px) scale(.98); } }
+.corner-pop-in { animation: corner-pop-in .18s cubic-bezier(.2, .8, .2, 1); }
+.corner-pop-out { animation: corner-pop-out .14s ease-in forwards; }
 @media (prefers-reduced-motion: reduce) {
-  .anim-in, .animate-pulse { animation: none; }
+  .anim-in, .animate-pulse, .corner-pop-in, .corner-pop-out { animation: none; }
   .transition-colors, .transition-shadow, .transition-transform, .flag-trigger { transition-duration: 0ms; }
 }
 
