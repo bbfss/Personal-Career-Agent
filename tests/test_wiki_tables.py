@@ -326,3 +326,106 @@ def test_boss_assistant_creates_and_maintains_wiki_table(general_client, monkeyp
     assert len(tables) == 1 and tables[0]["title"] == "会员约课表"
     full = c.get(f"/api/wiki/tables/{tables[0]['id']}").json()
     assert [f["label"] for f in full["fields"]] == ["会员姓名", "课程", "约课日期"]
+
+
+def test_wiki_table_plugins_views_formats_body_and_assistant_embed(general_client, monkeypatch):
+    c = general_client
+    manifest = c.get("/api/wiki/table-plugins").json()
+    assert set(["table", "board", "gallery", "calendar"]).issubset(set(manifest["layouts"]))
+    assert "currency" in manifest["field_formats"] and "progress" in manifest["field_formats"]
+
+    # 1) 建表时自带富格式字段 + 多视图插件（表格/看板/日历）
+    created = c.post("/api/wiki/tables", json={
+        "id": "projects",
+        "title": "项目台账",
+        "fields": [
+            {"name": "name", "label": "项目", "type": "string", "required": True},
+            {"name": "stage", "label": "阶段", "type": "enum", "options": ["待启动", "进行中", "已完成"], "default": "待启动"},
+            {"name": "budget", "label": "预算", "type": "number", "format": "currency", "unit": "¥"},
+            {"name": "progress", "label": "进度", "type": "int", "format": "progress"},
+            {"name": "due", "label": "截止日", "type": "date"},
+            {"name": "site", "label": "链接", "type": "string", "format": "url"},
+        ],
+        "views": [
+            {"id": "default", "name": "总表", "layout": "table", "aggregations": {"budget": "sum"}},
+            {"id": "kanban", "name": "阶段看板", "layout": "board", "group_by": "stage", "card_fields": ["budget", "progress"]},
+            {"id": "cal", "name": "排期日历", "layout": "calendar", "date_field": "due"},
+        ],
+    })
+    assert created.status_code == 200, created.text
+    tbl = created.json()
+    assert [v["layout"] for v in tbl["views"]] == ["table", "board", "calendar"]
+    assert tbl["fields"][2]["format"] == "currency" and tbl["fields"][2]["unit"] == "¥"
+
+    # 错误格式类型匹配拒绝
+    bad_fmt = c.post("/api/wiki/tables/projects/fields", json={
+        "revision": tbl["revision"],
+        "field": {"label": "错误格式", "type": "string", "format": "currency"},
+    })
+    assert bad_fmt.status_code == 422
+
+    # 2) 新增/更新/删除视图 + 带正文备注 body 的记录
+    added_v = c.post("/api/wiki/tables/projects/views", json={
+        "view": {"id": "cards", "name": "项目画廊", "layout": "gallery", "card_fields": ["stage", "budget"]},
+    })
+    assert added_v.status_code == 200, added_v.text
+    assert len(added_v.json()["views"]) == 4
+
+    patched_v = c.patch("/api/wiki/tables/projects/views/cards", json={
+        "view": {"name": "精选画廊", "density": "tall"},
+    })
+    assert patched_v.status_code == 200
+    assert patched_v.json()["view"]["name"] == "精选画廊"
+
+    del_v = c.delete("/api/wiki/tables/projects/views/cards")
+    assert del_v.status_code == 200
+    assert len(del_v.json()["views"]) == 3
+
+    row_res = c.post("/api/wiki/tables/projects/rows", json={
+        "values": {"name": "官网改版", "budget": 12000, "progress": 60, "due": "2026-12-25"},
+        "body": "## 方案要点\n- 极简 Notion 风格\n",
+    })
+    assert row_res.status_code == 200, row_res.text
+    row = row_res.json()["row"]
+    assert "极简 Notion 风格" in row["body"]
+
+    up_body = c.patch(f"/api/wiki/tables/projects/rows/{row['id']}", json={"values": {}, "body": "已验收上线"})
+    assert up_body.status_code == 200
+    assert up_body.json()["row"]["body"] == "已验收上线"
+
+    # 3) 老板助理组合视图并嵌入到 Wiki 文档（含自定义表与联系人数据源）
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid")
+    monkeypatch.setenv("LLM_MODEL", "fake")
+    script = [
+        {"role": "assistant", "tool_calls": [{
+            "id": "a1",
+            "function": {
+                "name": "upsert_table_view",
+                "arguments": json.dumps({
+                    "table_id": "projects",
+                    "view_json": json.dumps({"id": "gal", "name": "卡片墙", "layout": "gallery"}, ensure_ascii=False),
+                }, ensure_ascii=False),
+            },
+        }]},
+        {"role": "assistant", "tool_calls": [{
+            "id": "a2",
+            "function": {
+                "name": "embed_table_in_wiki",
+                "arguments": json.dumps({
+                    "source": "projects",
+                    "doc_title": "Q4 项目总览",
+                    "view_id": "kanban",
+                    "intro_markdown": "以下是实时同步的项目进度看板：",
+                }, ensure_ascii=False),
+            },
+        }]},
+        {"role": "assistant", "content": "已配置卡片墙视图，并在知识库新建《Q4 项目总览》嵌入实时看板。"},
+    ]
+    monkeypatch.setattr(llm, "chat", lambda messages, **kwargs: script.pop(0))
+    res = c.post("/api/assistant/messages", json={"text": "给项目台账加一个卡片墙视图，再建一篇Q4项目总览文档把阶段看板嵌进去"})
+    assert res.status_code == 200, res.text
+    docs = c.get("/api/wiki").json()
+    overview = next(d for d in docs if d["title"] == "Q4 项目总览")
+    doc_body = c.get("/api/wiki/doc", params={"path": overview["path"]}).json()["body"]
+    assert "```table-view" in doc_body and "wiki_table:projects" in doc_body and '"kanban"' in doc_body
+

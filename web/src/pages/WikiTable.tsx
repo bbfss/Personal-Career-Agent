@@ -1,12 +1,13 @@
-// 知识库共享数据表视图：复用通用多维表格引擎，支持视图/筛选/排序/调宽/行内编辑/批量操作与字段管理
+// 知识库共享数据表视图：复用通用多维表格引擎，支持多视图插件（表格/看板/画廊/日历）、侧滑详情页与字段格式配置
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ChevronLeft, Download, Network, Plus, Settings2, Table2, Trash2, X } from "lucide-react";
 import {
   AI_ACCESS_LABEL, ApiError, errCode, errText, formatValue, isEmptyValue, isUnconfirmed,
-  type ColKind, type DeviceConn, type FieldAiAccess, type FieldSpec, type WikiCategory, type WikiTable, type WikiTableRow,
+  type DeviceConn, type FieldAiAccess, type FieldFormat, type FieldSpec, type TableView, type WikiCategory, type WikiTable, type WikiTableRow,
 } from "../core";
-import { Empty, FieldInput, Modal, Select, SourceBadge, Spinner, Switch, toast } from "../ui";
-import DataTable, { Cell, colKind, type DataCol, type DataTableViewHandle } from "../components/DataTable";
+import { Empty, FieldInput, Modal, Select, SourceBadge, Switch, toast } from "../ui";
+import DataTable, { colKind, type DataCol, type DataTableViewHandle } from "../components/DataTable";
+import { FIELD_FORMAT_OPTIONS, SidePeekDrawer } from "../components/TablePlugins";
 import { Field } from "./Inbox";
 
 const FIELD_TYPE_OPTIONS: { value: FieldSpec["type"]; label: string }[] = [
@@ -44,8 +45,8 @@ export function WikiTablePane({
   const [gone, setGone] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
-  const [addingRow, setAddingRow] = useState(false);
-  const [editingRow, setEditingRow] = useState<WikiTableRow | null>(null);
+  const [addingRow, setAddingRow] = useState<Record<string, unknown> | null>(null);
+  const [peekRowId, setPeekRowId] = useState<string | null>(null);
   const [fieldDialog, setFieldDialog] = useState<TableFieldDialog | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [removingTable, setRemovingTable] = useState(false);
@@ -88,21 +89,17 @@ export function WikiTablePane({
   const cols = useMemo((): DataCol[] => fields.map((f) => ({
     key: f.name, label: f.label, kind: colKind(f), spec: f, options: f.options,
   })), [fields]);
-  const colByKey = useMemo(() => new Map(cols.map((c) => [c.key, c])), [cols]);
   const defaultHidden = useMemo(() => fields.filter((f) => !f.in_table).map((f) => f.name), [fields]);
   const primaryKey = fields[0]?.name;
 
-  const cellValue = useCallback((row: WikiTableRow, key: string): { raw: unknown; kind: ColKind; options?: string[] } | null => {
-    const col = colByKey.get(key);
-    if (!col) return null;
-    return { raw: row.values?.[key], kind: col.kind, options: col.options };
-  }, [colByKey]);
-
-  const searchText = useCallback((row: WikiTableRow) => fields.map((f) => {
-    const v = row.values?.[f.name];
-    if (isEmptyValue(v)) return "";
-    return Array.isArray(v) ? v.join(" ") : formatValue(f, v);
-  }).join("\n").toLowerCase(), [fields]);
+  const searchText = useCallback((row: WikiTableRow) => [
+    ...fields.map((f) => {
+      const v = row.values?.[f.name];
+      if (isEmptyValue(v)) return "";
+      return Array.isArray(v) ? v.join(" ") : formatValue(f, v);
+    }),
+    row.body ?? "",
+  ].join("\n").toLowerCase(), [fields]);
 
   const rowLabel = useCallback((row: WikiTableRow) => {
     const primary = fields[0];
@@ -110,7 +107,7 @@ export function WikiTablePane({
       const v = row.values?.[primary.name];
       if (!isEmptyValue(v)) return Array.isArray(v) ? v.join("、") : formatValue(primary, v);
     }
-    return row.id;
+    return "未命名";
   }, [fields]);
 
   const editableCell = useCallback((_row: WikiTableRow, col: DataCol) => canWrite && col.spec?.editable !== false, [canWrite]);
@@ -132,12 +129,35 @@ export function WikiTablePane({
       if (errCode(e) === "ROW_CONFLICT") {
         reload();
         toast("这条记录刚被更新，已刷新最新内容", "error");
-      } else {
-        if (isUnconfirmed(e)) reload();
-        toast(errText(e), "error");
+        return;
       }
+      if (isUnconfirmed(e)) reload();
+      throw e;
     }
   }, [conn, table, onChanged, reload]);
+
+  const onSaveBody = useCallback(async (row: WikiTableRow, nextBody: string) => {
+    if (!table) return;
+    const res = await conn.client.patchWikiTableRow(table.id, row.id, { values: {}, body: nextBody });
+    setTable((cur) => cur ? {
+      ...cur,
+      revision: res.revision,
+      rows: cur.rows.map((r) => (r.id === row.id ? res.row : r)),
+    } : cur);
+    onChanged();
+  }, [conn, table, onChanged]);
+
+  const onUpsertView = useCallback(async (v: TableView) => {
+    if (!table) return;
+    const next = await conn.client.upsertWikiTableView(table.id, { view: v as unknown as Record<string, unknown> });
+    setTable(next);
+  }, [conn, table]);
+
+  const onDeleteView = useCallback(async (viewId: string) => {
+    if (!table) return;
+    const next = await conn.client.deleteWikiTableView(table.id, viewId);
+    setTable(next);
+  }, [conn, table]);
 
   const onBulkPatchRow = useCallback(async (row: WikiTableRow, spec: FieldSpec, nextValue: unknown) => {
     if (!table) throw new Error("数据表未加载");
@@ -151,8 +171,8 @@ export function WikiTablePane({
   }, [conn, table, onChanged]);
 
   const onBulkDeleteRows = useCallback(async (targets: WikiTableRow[]) => {
-    if (!table) return targets;
-    const failed: WikiTableRow[] = [];
+    if (!table) return;
+    const failed: string[] = [];
     const deletedIds = new Set<string>();
     let latestRev = table.revision;
     for (const row of targets) {
@@ -161,21 +181,25 @@ export function WikiTablePane({
         deletedIds.add(row.id);
         latestRev = res.revision;
       } catch {
-        failed.push(row);
+        failed.push(rowLabel(row));
       }
     }
     if (deletedIds.size) {
       setTable((cur) => cur ? { ...cur, revision: latestRev, rows: cur.rows.filter((r) => !deletedIds.has(r.id)) } : cur);
+      if (peekRowId && deletedIds.has(peekRowId)) setPeekRowId(null);
       onChanged();
     }
-    return failed;
-  }, [conn, table, onChanged]);
+    if (failed.length) {
+      throw new Error(`${failed.length} 条没有删除：${failed.slice(0, 5).join("、")}`);
+    }
+  }, [conn, table, onChanged, rowLabel, peekRowId]);
 
   const removeRow = async (rowId: string) => {
     if (!table) return;
     try {
       const res = await conn.client.deleteWikiTableRow(table.id, rowId);
       setTable((cur) => cur ? { ...cur, revision: res.revision, rows: cur.rows.filter((r) => r.id !== rowId) } : cur);
+      if (peekRowId === rowId) setPeekRowId(null);
       setRemovingRow(null);
       onChanged();
       toast("已删除记录", "ok");
@@ -183,6 +207,8 @@ export function WikiTablePane({
       toast(errText(e), "error");
     }
   };
+
+  const peekRow = peekRowId && table ? table.rows.find((r) => r.id === peekRowId) ?? null : null;
 
   if (gone) {
     return (
@@ -212,7 +238,13 @@ export function WikiTablePane({
         unitLabel="条"
         itemNoun="记录"
         headerClassName="titlebar-end"
-        renderHeaderLeft={({ shown, total }) => (
+        externalViews={table?.views}
+        onUpsertView={canWrite && table?.views ? onUpsertView : undefined}
+        onDeleteView={canWrite && table?.views ? onDeleteView : undefined}
+        getRowBody={(r) => r.body ?? ""}
+        onOpenPeek={(row) => setPeekRowId(row.id)}
+        onQuickAdd={canWrite ? (prefill) => setAddingRow(prefill ?? {}) : undefined}
+        renderHeaderLeft={({ countText }) => (
           <nav aria-label="位置" className="flex min-w-0 items-center gap-1.5">
             {onBack && (
               <button type="button" className="btn-ghost shrink-0 px-1.5" onClick={onBack}>
@@ -223,7 +255,7 @@ export function WikiTablePane({
             <span aria-current="page" className="min-w-0 truncate text-[14px] font-semibold" title={table?.description || table?.title}>
               {table?.title ?? tableId}
             </span>
-            {table && <span className="shrink-0 text-[12px] tabular-nums text-faint">{shown === total ? `${total} 条` : `${shown} / ${total} 条`}</span>}
+            {table && <span className="shrink-0 text-[12px] tabular-nums text-faint">{countText}</span>}
             {table?.agent_access === false && <span className="quiet-badge shrink-0">仅内部</span>}
           </nav>
         )}
@@ -235,7 +267,7 @@ export function WikiTablePane({
             </button>
           )}
           {table && canWrite && <>
-            <button type="button" className="btn-primary h-8 shrink-0" onClick={() => setAddingRow(true)}>
+            <button type="button" className="btn-primary h-8 shrink-0" onClick={() => setAddingRow({})}>
               <Plus className="h-3.5 w-3.5" aria-hidden />新增记录
             </button>
             <button type="button" className="icon-btn shrink-0" aria-label="表格设置" title="表格设置" onClick={() => setSettingsOpen(true)}>
@@ -252,15 +284,15 @@ export function WikiTablePane({
             <button type="button" className="btn-ghost h-6 px-2 text-2xs" onClick={reload}>重试</button>
           </p>
         ) : undefined}
-        loading={online || conn.status.phase === "connecting"
-          ? <div className="flex justify-center py-12 text-muted"><Spinner /></div>
-          : <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />}
-        emptyRows={
+        loading={!table && (online || conn.status.phase === "connecting")}
+        emptyRows={!table ? (
+          <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />
+        ) : (
           <Empty icon={<Table2 className="h-7 w-7" />} title="暂无记录">
-            {table?.description && <div className="text-2xs text-faint">{table.description}</div>}
+            {table.description && <div className="text-2xs text-faint">{table.description}</div>}
             {canWrite && (
               <div className="mt-1 flex items-center gap-2">
-                <button type="button" className="btn-primary" onClick={() => setAddingRow(true)}>
+                <button type="button" className="btn-primary" onClick={() => setAddingRow({})}>
                   <Plus className="h-3.5 w-3.5" aria-hidden />新增记录
                 </button>
                 <button type="button" className="btn-outline" onClick={() => setFieldDialog({ mode: "create" })}>
@@ -269,13 +301,13 @@ export function WikiTablePane({
               </div>
             )}
           </Empty>
-        }
+        )}
         emptyFiltered={(clear) => (
           <Empty icon={<Table2 className="h-7 w-7" />} title="没有符合条件的记录">
             <button type="button" className="btn-outline mt-1" onClick={clear}>清除筛选</button>
           </Empty>
         )}
-        cellValue={cellValue}
+        cellValue={(row, col) => row.values?.[col.key]}
         canEditCell={editableCell}
         onSaveCell={onSaveCell}
         csvFilename={table ? `${table.title}-${new Date().toISOString().slice(0, 10)}.csv` : undefined}
@@ -290,64 +322,47 @@ export function WikiTablePane({
         onRowDelete={canWrite ? (row) => setRemovingRow(row) : undefined}
         viewActionsRef={viewActionsRef}
         exportRef={exportRef}
-        renderMobileCard={(row) => (
-          <div
-            role={canWrite ? "button" : undefined}
-            tabIndex={canWrite ? 0 : undefined}
-            onClick={() => canWrite && setEditingRow(row)}
-            onKeyDown={(e) => { if (canWrite && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setEditingRow(row); } }}
-            className="flex min-h-16 flex-col justify-center gap-1 border-b border-line px-4 py-2.5 transition-colors active:bg-hover"
-          >
-            <div className="flex items-center gap-2">
-              <span className="min-w-0 flex-1 truncate text-[14px] font-medium">{rowLabel(row)}</span>
-              {canWrite && (
-                <button type="button" className="icon-btn h-7 w-7 text-faint hover:text-danger" aria-label={`删除 ${rowLabel(row)}`}
-                  onClick={(e) => { e.stopPropagation(); setRemovingRow(row); }}>
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                </button>
-              )}
-            </div>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
-              {fields.slice(1, 4).map((spec) => {
-                const v = row.values?.[spec.name];
-                if (isEmptyValue(v)) return null;
-                return (
-                  <span key={spec.name} className="inline-flex items-center gap-1 truncate">
-                    <span className="text-faint">{spec.label}:</span>
-                    <Cell spec={spec} value={v} />
-                  </span>
-                );
-              })}
-            </div>
-          </div>
-        )}
       />
+
+      {peekRow && table && (
+        <SidePeekDrawer
+          tableTitle={table.title}
+          fields={fields}
+          values={peekRow.values ?? {}}
+          body={peekRow.body ?? ""}
+          canWrite={canWrite}
+          device={conn.key}
+          onClose={() => setPeekRowId(null)}
+          onPatchField={async (spec, nextValue, originalValue) => {
+            try {
+              await onSaveCell(peekRow, { key: spec.name, label: spec.label, kind: colKind(spec), spec, options: spec.options }, nextValue, originalValue);
+            } catch (e) {
+              toast(`${spec.label}没有保存：${errText(e)}`, "error");
+              throw e;
+            }
+          }}
+          onSaveBody={async (nextBody) => {
+            try {
+              await onSaveBody(peekRow, nextBody);
+            } catch (e) {
+              toast(`备注没有保存：${errText(e)}`, "error");
+              throw e;
+            }
+          }}
+          onDelete={canWrite ? () => setRemovingRow(peekRow) : undefined}
+        />
+      )}
 
       {addingRow && table && (
         <RowFormModal
           conn={conn}
           table={table}
           fields={fields}
-          row={null}
-          onClose={() => setAddingRow(false)}
+          prefill={addingRow}
+          onClose={() => setAddingRow(null)}
           onSaved={(row, rev) => {
             setTable((cur) => cur ? { ...cur, revision: rev, rows: [...cur.rows, row] } : cur);
-            setAddingRow(false);
-            onChanged();
-          }}
-        />
-      )}
-
-      {editingRow && table && (
-        <RowFormModal
-          conn={conn}
-          table={table}
-          fields={fields}
-          row={editingRow}
-          onClose={() => setEditingRow(null)}
-          onSaved={(row, rev) => {
-            setTable((cur) => cur ? { ...cur, revision: rev, rows: cur.rows.map((r) => (r.id === row.id ? row : r)) } : cur);
-            setEditingRow(null);
+            setAddingRow(null);
             onChanged();
           }}
         />
@@ -433,15 +448,15 @@ export function WikiTablePane({
   );
 }
 
-function RowFormModal({ conn, table, fields, row, onClose, onSaved }: {
-  conn: DeviceConn; table: WikiTable; fields: FieldSpec[]; row: WikiTableRow | null;
+function RowFormModal({ conn, table, fields, prefill, onClose, onSaved }: {
+  conn: DeviceConn; table: WikiTable; fields: FieldSpec[]; prefill: Record<string, unknown>;
   onClose: () => void; onSaved: (row: WikiTableRow, rev: string) => void;
 }) {
-  const [values, setValues] = useState<Record<string, unknown>>(() =>
-    row
-      ? { ...(row.values ?? {}) }
-      : Object.fromEntries(fields.filter((f) => f.default !== undefined && f.default !== null).map((f) => [f.name, f.default])),
-  );
+  const [values, setValues] = useState<Record<string, unknown>>(() => ({
+    ...Object.fromEntries(fields.filter((f) => f.default !== undefined && f.default !== null).map((f) => [f.name, f.default])),
+    ...prefill,
+  }));
+  const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
@@ -450,10 +465,8 @@ function RowFormModal({ conn, table, fields, row, onClose, onSaved }: {
     setBusy(true);
     setErr("");
     try {
-      const res = row
-        ? await conn.client.patchWikiTableRow(table.id, row.id, { values })
-        : await conn.client.createWikiTableRow(table.id, { values });
-      toast(row ? "记录已更新" : "已新增记录", "ok");
+      const res = await conn.client.createWikiTableRow(table.id, { values, ...(body.trim() ? { body } : {}) });
+      toast("已新增记录", "ok");
       onSaved(res.row, res.revision);
     } catch (ex) {
       setErr(errText(ex));
@@ -462,7 +475,7 @@ function RowFormModal({ conn, table, fields, row, onClose, onSaved }: {
   };
 
   return (
-    <Modal open onClose={() => !busy && onClose()} title={row ? `编辑记录 · ${table.title}` : `新增记录 · ${table.title}`}>
+    <Modal open onClose={() => !busy && onClose()} title={`新增记录 · ${table.title}`}>
       <form className="space-y-3" onSubmit={submit}>
         {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
         {fields.filter((f) => f.editable !== false).map((spec) => (
@@ -475,6 +488,15 @@ function RowFormModal({ conn, table, fields, row, onClose, onSaved }: {
             />
           </Field>
         ))}
+        <Field label="正文备注（可选）">
+          <textarea
+            className="input min-h-[72px] py-2 text-[13px]"
+            placeholder="支持 Markdown"
+            value={body}
+            disabled={busy}
+            onChange={(e) => setBody(e.target.value)}
+          />
+        </Field>
         <div className="flex justify-end gap-2 pt-2">
           <button type="button" className="btn-outline" disabled={busy} onClick={onClose}>取消</button>
           <button type="submit" className="btn-primary" disabled={busy}>保存</button>
@@ -491,6 +513,8 @@ function TableFieldModal({ conn, table, spec, onClose, onSaved, onDeleted, onSta
 }) {
   const [label, setLabel] = useState(spec?.label ?? "");
   const [type, setType] = useState<FieldSpec["type"]>(spec?.type ?? "string");
+  const [format, setFormat] = useState<FieldFormat>(spec?.format ?? "plain");
+  const [unit, setUnit] = useState(spec?.unit ?? "");
   const [optionsText, setOptionsText] = useState((spec?.options ?? []).join("\n"));
   const [required, setRequired] = useState(Boolean(spec?.required));
   const [aiAccess, setAiAccess] = useState<FieldAiAccess>(spec?.ai_access ?? "read");
@@ -499,6 +523,12 @@ function TableFieldModal({ conn, table, spec, onClose, onSaved, onDeleted, onSta
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const typeLocked = Boolean(spec && table.rows.some((r) => !isEmptyValue(r.values?.[spec.name])));
+
+  const formatOptions = type === "number" || type === "int"
+    ? FIELD_FORMAT_OPTIONS.number
+    : type === "string"
+      ? FIELD_FORMAT_OPTIONS.string
+      : null;
 
   const parsedOptions = useMemo(
     () => [...new Set(optionsText.split(/\n|[,，]/).map((s) => s.trim()).filter(Boolean))],
@@ -518,6 +548,8 @@ function TableFieldModal({ conn, table, spec, onClose, onSaved, onDeleted, onSta
         type,
         required,
         ai_access: aiAccess,
+        ...(formatOptions ? { format } : {}),
+        ...((type === "number" || type === "int") && unit.trim() ? { unit: unit.trim() } : {}),
         ...(type === "enum" || type === "list" ? { options: parsedOptions } : {}),
       };
       if (spec) {
@@ -575,8 +607,24 @@ function TableFieldModal({ conn, table, spec, onClose, onSaved, onDeleted, onSta
           <input className="input" value={label} onChange={(e) => setLabel(e.target.value)} maxLength={40} autoFocus disabled={busy} />
         </Field>
         <Field label={typeLocked ? "类型（已有数据，不可更改）" : "类型"}>
-          <Select value={type} onChange={(v) => setType(v as FieldSpec["type"])} options={FIELD_TYPE_OPTIONS} disabled={busy || typeLocked} />
+          <Select value={type} onChange={(v) => { setType(v as FieldSpec["type"]); setFormat("plain"); }} options={FIELD_TYPE_OPTIONS} disabled={busy || typeLocked} />
         </Field>
+        {formatOptions && (
+          <div className="flex gap-2">
+            <div className="flex-1">
+              <Field label="展示样式">
+                <Select value={format} onChange={(v) => setFormat(v as FieldFormat)} options={formatOptions} disabled={busy} />
+              </Field>
+            </div>
+            {(type === "number" || type === "int") && (format === "plain" || format === "currency") && (
+              <div className="w-24 shrink-0">
+                <Field label={format === "currency" ? "货币符号" : "单位"}>
+                  <input className="input" value={unit} onChange={(e) => setUnit(e.target.value)} placeholder={format === "currency" ? "¥" : "如：次"} maxLength={12} disabled={busy} />
+                </Field>
+              </div>
+            )}
+          </div>
+        )}
         {(type === "enum" || type === "list") && (
           <Field label="选项（每行或逗号分隔）">
             <textarea className="input min-h-[76px] py-2" value={optionsText} onChange={(e) => { setOptionsText(e.target.value); setUsage(null); }} disabled={busy} />

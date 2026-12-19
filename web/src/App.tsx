@@ -1,5 +1,5 @@
 import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { BookMarked, BookOpen, Bot, Briefcase, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, Users, WifiOff, Workflow, type LucideIcon } from "lucide-react";
+import { BookMarked, BookOpen, Bot, Briefcase, Check, CheckCircle2, ChevronDown, ChevronRight, Ellipsis, FileText, Globe, Hand, Handshake, LayoutDashboard, ListChecks, MessagesSquare, Network, PanelLeftClose, PanelLeftOpen, Plus, Plug, Search, Server, Settings as SettingsIcon, SlidersHorizontal, Sparkles, WifiOff, Workflow, type LucideIcon } from "lucide-react";
 // 工作台：只在认证门（Gate）判定为 ready 后懒加载挂载
 import {
   agentPath, editKey, makeRef, parseAgentRoute, refKey, bannerDevice, canonicalHash, companyName, countConvs, DeviceContext, errText, followDevice, formatHref, getHostConn, GLOBAL_PAGES, isAggregateList,
@@ -490,8 +490,7 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
           <div className="nav-group mt-3">资料</div>
         </>}
         <div className="space-y-px">
-          <NavLink page="contacts" label="联系人档案" icon={Users} collapsed={collapsed} active={route.page === "contacts"} />
-          <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki"} />
+          <NavLink page="wiki" label="知识库" icon={BookOpen} collapsed={collapsed} active={route.page === "wiki" || route.page === "contacts"} />
           {jobs && <NavLink page="jobs" label="岗位" icon={Briefcase} collapsed={collapsed} active={route.page === "jobs"} />}
           <NavLink page="skills" label="技能" icon={Sparkles} collapsed={collapsed} active={route.page === "skills"} />
           <NavLink page="channels" label="渠道接入" icon={Globe} collapsed={collapsed} active={route.page === "channels"} />
@@ -511,9 +510,8 @@ const Sidebar = memo(function Sidebar({ route, collapsed, toggle, onSearch, onUp
 });
 
 
-// 手机底部一级导航：工作台、会话、联系人、知识库，其余入口收进「更多」
+// 手机底部一级导航：工作台、会话、知识库、AI 员工，其余入口收进「更多」
 const MORE_LINKS = [
-  { page: "agents", label: "AI 员工", icon: Bot },
   { page: "channels", label: "渠道接入", icon: Globe },
   { page: "jobs", label: "岗位", icon: Briefcase },
   { page: "skills", label: "技能", icon: Sparkles },
@@ -530,8 +528,8 @@ function MobileNav({ route, onUpdates }: { route: Route; onUpdates: () => void }
   const items = [
     { page: "home", label: "工作台", icon: LayoutDashboard, active: route.page === "home" },
     { page: "inbox", label: "会话", icon: MessagesSquare, active: route.page === "inbox", count: human },
-    { page: "contacts", label: "联系人", icon: Users, active: route.page === "contacts" },
-    { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" },
+    { page: "wiki", label: "知识库", icon: BookOpen, active: route.page === "wiki" || route.page === "contacts" },
+    { page: "agents", label: "AI 员工", icon: Bot, active: route.page === "agents" },
   ] as const;
   const moreActive = isSettingsPage(route.page) || route.page === "progress" || MORE_LINKS.some((x) => x.page === route.page);
   const tabCls = (active: boolean) => cx("relative flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-[3px] px-0.5 text-[11px] transition-colors", active ? "font-medium text-primary" : "text-faint");

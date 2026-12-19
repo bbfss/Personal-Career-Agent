@@ -775,6 +775,7 @@ class WikiTableCreate(Body):
     category: str = ""
     agent_access: bool = True
     fields: list[dict[str, Any]] = Field(default_factory=list)
+    views: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class WikiTableMetaPatch(Revision):
@@ -784,15 +785,27 @@ class WikiTableMetaPatch(Revision):
     agent_access: bool | None = None
 
 
+class WikiTableViewBody(Body):
+    revision: str | None = None
+    view: dict[str, Any] = Field(default_factory=dict)
+
+
 class WikiTableRowCreate(Body):
     values: dict[str, Any] = Field(default_factory=dict)
     contact_id: str | None = None
+    body: str | None = None
 
 
 class WikiTableRowPatch(Body):
     values: dict[str, Any] = Field(default_factory=dict)
     contact_id: str | None = None
+    body: str | None = None
     expected: dict[str, Any] | None = None
+
+
+@router.get("/wiki/table-plugins")
+def get_wiki_table_plugins():
+    return wiki_tables.TABLE_PLUGINS_MANIFEST
 
 
 @router.get("/wiki/tables")
@@ -811,6 +824,7 @@ def create_wiki_table(request: Request, body: WikiTableCreate):
         category=body.category,
         agent_access=body.agent_access,
         fields=body.fields,
+        views=body.views,
         table_id=body.id,
     )
     wiki_sync.publish_table_mutation(
@@ -878,6 +892,63 @@ def delete_wiki_table(table_id: str, rev: str, request: Request):
     return {"ok": True, "id": table_id}
 
 
+@router.post("/wiki/tables/{table_id}/views")
+def upsert_wiki_table_view(table_id: str, request: Request, body: WikiTableViewBody):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.upsert_view(s.ws, table_id, body.view, revision_str=body.revision)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return updated
+
+
+@router.patch("/wiki/tables/{table_id}/views/{view_id}")
+def patch_wiki_table_view(table_id: str, view_id: str, request: Request, body: WikiTableViewBody):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.upsert_view(s.ws, table_id, body.view, view_id=view_id, revision_str=body.revision)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return updated
+
+
+@router.delete("/wiki/tables/{table_id}/views/{view_id}")
+def delete_wiki_table_view(table_id: str, view_id: str, request: Request, rev: str | None = None):
+    s = state(request)
+    actor = _wiki_actor_label(request, s)
+    updated = wiki_tables.delete_view(s.ws, table_id, view_id, revision_str=rev)
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return updated
+
+
 @router.post("/wiki/tables/{table_id}/fields")
 def add_wiki_table_field(table_id: str, request: Request, body: CreateField):
     s = state(request)
@@ -943,7 +1014,7 @@ def delete_wiki_table_field(table_id: str, field_name: str, rev: str, request: R
 def add_wiki_table_row(table_id: str, request: Request, body: WikiTableRowCreate):
     s = state(request)
     actor = _wiki_actor_label(request, s)
-    res = wiki_tables.add_row(s.ws, table_id, body.values, actor="human", contact_id=body.contact_id)
+    res = wiki_tables.add_row(s.ws, table_id, body.values, actor="human", contact_id=body.contact_id, body=body.body)
     wiki_sync.publish_table_mutation(
         s.ws,
         s.store,
@@ -970,6 +1041,8 @@ def patch_wiki_table_row(table_id: str, row_id: str, request: Request, body: Wik
         actor="human",
         contact_id=body.contact_id,
         update_contact_id="contact_id" in body.model_fields_set,
+        body=body.body,
+        update_body="body" in body.model_fields_set,
         expected=body.expected,
     )
     wiki_sync.publish_table_mutation(

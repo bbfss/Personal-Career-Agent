@@ -47,6 +47,8 @@ export interface FieldSpec {
   /** 已停用：界面不显示，磁盘上的值保留 */
   hidden?: boolean;
   ai_access?: FieldAiAccess;
+  format?: "plain" | "currency" | "percent" | "progress" | "rating" | "url" | "phone" | "email";
+  unit?: string;
 }
 
 export interface WorkspaceInfo {
@@ -215,6 +217,7 @@ export interface WikiTableRow {
   id: string;
   contact_id?: string | null;
   values: Record<string, unknown>;
+  body?: string;
   created_at?: number;
   updated_at?: number;
 }
@@ -227,6 +230,7 @@ export interface WikiTable {
   updated: string;
   revision: string;
   fields: FieldSpec[];
+  views?: import("./table").TableView[];
   rows: WikiTableRow[];
 }
 export interface WikiTableCreate {
@@ -236,6 +240,7 @@ export interface WikiTableCreate {
   category?: string;
   agent_access?: boolean;
   fields?: Partial<FieldSpec>[];
+  views?: Partial<import("./table").TableView>[];
 }
 export interface WikiTableMetaPatch {
   revision: string;

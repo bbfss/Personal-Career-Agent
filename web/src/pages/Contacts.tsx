@@ -1,12 +1,12 @@
 // 联系人档案页：复用通用多维表格引擎查看和编辑联系人；通用设置页
 import { lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronRight, Plus, Users } from "lucide-react";
+import { ChevronLeft, ChevronRight, Plus, Users } from "lucide-react";
 import {
   ApiError, createTargetState, DeviceContext, envApiBase, errCode, errText, formatValue, isEmptyValue, isSystemField, isUnconfirmed,
   localBase, platform, probeHealth, rowFieldCompatible, saveApiBase, setDesktopCloseBehavior, storedApiBase, useConnections, useContact,
   useDesktopHostState, useDeviceAgents, useDeviceConn, useDeviceHealth, useDeviceKey, useMergedConvs, useScopedAgents, useScopeFields,
   useWorkspaceRevision,
-  type AgentSummary, type CloseBehavior, type ColKind, type Contact, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent,
+  type AgentSummary, type CloseBehavior, type Contact, type DeviceConn, type DeviceKey, type FieldSpec, type ScopedAgent,
   type ScopedConversation,
 } from "../core";
 import { isMacOS, PALETTES, resolveTokens, setAppearance, setFontSmoothing, setPalette, toHex, useThemeState, type Appearance, type RoleSpec } from "../theme";
@@ -107,7 +107,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stri
 
 type FieldDialog = { mode: "edit"; name: string } | { mode: "create"; anchor?: { key: string; side: "left" | "right" } } | { mode: "delete"; spec: FieldSpec };
 
-export default function Contacts({ routeId }: { routeId?: string; agents?: AgentSummary[] }) {
+export default function Contacts({ routeId, embeddedInWiki, onBack }: { routeId?: string; agents?: AgentSummary[]; embeddedInWiki?: boolean; onBack?: () => void }) {
   useWorkspaceRevision();
   const { scoped: convs, scope, device: scopeDevice, error } = useMergedConvs();
   const agents = useScopedAgents();
@@ -148,18 +148,16 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
     });
   }, [convs, conns, boards.slots, agents]);
 
-  const cellValue = useCallback((row: Row, key: string): { raw: unknown; kind: ColKind; options?: string[] } | null => {
-    const col = colByKey.get(key);
-    if (!col) return null;
-    switch (key) {
-      case NAME: return { raw: row.c.name, kind: "text" };
-      case STATUS: return { raw: row.status.label, kind: "enum", options: STATUS_ORDER };
-      case AGENT: return { raw: row.owner?.name ?? "", kind: "enum" };
-      case CHANNEL: return { raw: channelLabel(row.c.channel), kind: "enum" };
-      case UPDATED: return { raw: row.c.updated_at * 1000, kind: "date" };
+  const cellValue = useCallback((row: Row, col: DataCol): unknown => {
+    switch (col.key) {
+      case NAME: return row.c.name;
+      case STATUS: return row.status.label;
+      case AGENT: return row.owner?.name ?? "";
+      case CHANNEL: return channelLabel(row.c.channel);
+      case UPDATED: return row.c.updated_at * 1000;
     }
-    return { raw: rowFieldCompatible(conns, row.c.device, col.spec!) ? valueOf(row, key) : undefined, kind: col.kind, options: col.options };
-  }, [colByKey, conns]);
+    return rowFieldCompatible(conns, row.c.device, col.spec!) ? valueOf(row, col.key) : undefined;
+  }, [conns]);
 
   // 搜索文本按档案对象缓存
   const searchText = useMemo(() => {
@@ -240,9 +238,15 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
         itemNoun="联系人"
         docked={docked}
         headerClassName={cx(!(detail && docked) && "titlebar-end")}
-        renderHeaderLeft={({ shown, total }) => <>
+        onOpenPeek={(r) => { location.hash = href("contacts", r.c.contact_id, r.c.device); }}
+        renderHeaderLeft={({ countText }) => <>
+          {embeddedInWiki && onBack && (
+            <button type="button" className="btn-ghost shrink-0 px-1.5" onClick={onBack}>
+              <ChevronLeft className="h-4 w-4" aria-hidden />目录
+            </button>
+          )}
           <h1 className="shrink-0 text-[15px] font-semibold">联系人档案</h1>
-          <span className="shrink-0 text-[13px] tabular-nums text-faint">{shown === total ? `${total} 位` : `${shown} / ${total} 位`}</span>
+          <span className="shrink-0 text-[13px] tabular-nums text-faint">{countText}</span>
         </>}
         headerRight={canCreate ? (
           <button type="button" className="btn-outline h-8 shrink-0" onClick={() => setCreating(true)}>
@@ -255,8 +259,10 @@ export default function Contacts({ routeId }: { routeId?: string; agents?: Agent
             <button type="button" className="btn-ghost h-6 px-2 text-2xs" onClick={() => boards.retry(c.identityKey)}>重试</button>
           </p>
         ))}
-        loading={reachable ? <div className="flex h-40 items-center justify-center text-muted"><Spinner /></div> : <Empty icon={<Users className="h-6 w-6" />} title="设备未连接" />}
-        emptyRows={error ? (
+        loading={reachable}
+        emptyRows={rows === null ? (
+          <Empty icon={<Users className="h-6 w-6" />} title="设备未连接" />
+        ) : error ? (
           <Empty icon={<Users className="h-6 w-6" />} title="联系人加载失败">
             <div className="text-2xs text-faint">{error}</div>
             <button type="button" className="btn-outline mt-1" onClick={() => conns.forEach((c) => void c.convs.load())}>重试</button>

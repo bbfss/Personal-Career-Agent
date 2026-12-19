@@ -2,6 +2,10 @@
 import { isEmptyValue } from "./workspace";
 
 export type ColKind = "text" | "number" | "date" | "enum" | "list" | "bool";
+export type TableLayoutId = "table" | "board" | "gallery" | "calendar";
+export type TableDensity = "compact" | "normal" | "tall";
+export type AggregationId = "count" | "filled" | "empty" | "sum" | "avg" | "min" | "max";
+export type FieldFormat = "plain" | "currency" | "percent" | "progress" | "rating" | "url" | "phone" | "email";
 export type Op =
   | "contains" | "not_contains" | "eq" | "neq" | "gt" | "gte" | "lt" | "lte"
   | "before" | "after" | "any" | "none" | "empty" | "not_empty" | "yes" | "no";
@@ -25,6 +29,12 @@ export interface SortRule { key: string; dir: "asc" | "desc" }
 export interface TableView {
   id: string;
   name: string;
+  layout?: TableLayoutId;
+  group_by?: string | null;
+  date_field?: string | null;
+  card_fields?: string[];
+  density?: TableDensity;
+  aggregations?: Record<string, AggregationId>;
   conds: Cond[];
   match: "and" | "or";
   sorts: SortRule[];

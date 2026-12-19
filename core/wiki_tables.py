@@ -1,14 +1,15 @@
-"""知识库多维数据表（Wiki Tables / Bases）：跨行业通用结构化台账引擎。
+"""知识库多维数据表（Wiki Tables / Bases）：跨行业通用结构化台账与多视图插件引擎。
 
 设计原则：
 - 存储于 workspace/wiki/_tables/<table_id>.json（保留目录，避免与文档路径冲突），
   不进入 search_wiki 全文检索；所有数据表均为工作区共享表，通过表级 agent_access 与字段级
   ai_access（默认 read，显式开启 write 才允许 AI 写）控制访问边界。
-- 复用与客户档案一致的字段类型与校验体系（string / number / int / date / bool / enum / list）。
-- 写操作在 ws.transaction() 内原子落盘，结构变更做乐观 revision 校验，行修改支持 expected 冲突校验；
-  元数据查询带 (mtime_ns, size) 缓存，避免每轮对话重复解析整表。
-- 支持多设备去中心化同步：带行级软删除墓碑（deleted_row_ids）、字段级时间戳（field_ts）与确定性
-  逐行逐字段合并（merge_table_data），多设备并发编辑不丢行。
+- 复用与客户档案一致的基础字段类型（string / number / int / date / bool / enum / list），
+  并支持可选的展示格式插件（currency / percent / progress / rating / url / phone / email）与单位。
+- 支持服务端持久化的多视图插件声明（table / board / gallery / calendar，含分组、日期列、卡片字段、
+  密度、底栏统计汇总、筛选与排序），以及行级 Markdown 正文备注（body），供前端 Notion 级视图引擎与
+  助理 Agent 组合编排。
+- 写操作在 ws.transaction() 内原子落盘，带 (mtime_ns, size) 元数据缓存与确定性多设备逐行/逐字段/逐视图合并。
 """
 
 from __future__ import annotations
@@ -29,13 +30,32 @@ TABLES_DIR_NAME = "_tables"
 MAX_TABLES = 100
 MAX_FIELDS = 50
 MAX_ROWS = 5000
+MAX_VIEWS = 24
+MAX_ROW_BODY_BYTES = 32 * 1024
 MAX_TOMBSTONES = 2000
 
 _TABLE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+_VIEW_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$")
 _VALID_TYPES = ("string", "number", "int", "date", "bool", "enum", "list")
+_VALID_FORMATS = ("plain", "currency", "percent", "progress", "rating", "url", "phone", "email")
 _VALID_TONES = ("gray", "blue", "ok", "warn", "danger")
 _VALID_AI_ACCESS = ("write", "read", "none")
+_VALID_LAYOUTS = ("table", "board", "gallery", "calendar")
+_VALID_DENSITIES = ("compact", "normal", "tall")
+_VALID_AGGREGATIONS = ("count", "filled", "empty", "sum", "avg", "min", "max")
+_VALID_OPS = (
+    "contains", "not_contains", "eq", "neq", "gt", "gte", "lt", "lte",
+    "before", "after", "any", "none", "empty", "not_empty", "yes", "no",
+)
+
+TABLE_PLUGINS_MANIFEST: dict[str, Any] = {
+    "layouts": list(_VALID_LAYOUTS),
+    "field_types": list(_VALID_TYPES),
+    "field_formats": list(_VALID_FORMATS),
+    "densities": list(_VALID_DENSITIES),
+    "aggregations": list(_VALID_AGGREGATIONS),
+}
 
 # 元数据缓存：path -> (mtime_ns, size, raw_summary_dict)，避免每轮对话解析海量行
 _META_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
@@ -179,6 +199,20 @@ def normalize_field(
         "ai_access": ai_access,
     }
 
+    raw_fmt = str(raw.get("format") or "").strip().lower()
+    if raw_fmt and raw_fmt != "plain":
+        if raw_fmt not in _VALID_FORMATS:
+            raise Problem(f"不支持的字段格式：{raw_fmt}")
+        if raw_fmt in ("currency", "percent", "progress", "rating") and ftype not in ("number", "int"):
+            raise Problem(f"格式「{raw_fmt}」仅适用于数字或整数字段")
+        if raw_fmt in ("url", "phone", "email") and ftype != "string":
+            raise Problem(f"格式「{raw_fmt}」仅适用于文本字段")
+        spec["format"] = raw_fmt
+
+    raw_unit = str(raw.get("unit") or "").strip()[:12]
+    if raw_unit:
+        spec["unit"] = raw_unit
+
     options_raw = raw.get("options")
     if ftype in ("enum", "list"):
         options = [str(x).strip() for x in (options_raw or []) if str(x or "").strip()]
@@ -211,11 +245,164 @@ def normalize_field(
     return spec
 
 
+def _default_view(now_f: float = 0.0) -> dict[str, Any]:
+    return {
+        "id": "default",
+        "name": "默认视图",
+        "layout": "table",
+        "conds": [],
+        "match": "and",
+        "sorts": [],
+        "hidden": [],
+        "order": [],
+        "widths": {},
+        "density": "normal",
+        "aggregations": {},
+        "updated_at": round(now_f, 3),
+    }
+
+
+def _resolve_field_key(raw_key: Any, fields: list[dict[str, Any]]) -> str | None:
+    key = str(raw_key or "").strip()
+    if not key:
+        return None
+    by_name = {str(f["name"]) for f in fields}
+    if key in by_name:
+        return key
+    by_label = {str(f.get("label") or ""): str(f["name"]) for f in fields}
+    return by_label.get(key)
+
+
+def normalize_view(raw: dict[str, Any], fields: list[dict[str, Any]]) -> dict[str, Any]:
+    """校验并规范化服务端存储的多视图插件配置（table / board / gallery / calendar）。"""
+    if not isinstance(raw, dict):
+        raise Problem("视图配置必须为对象")
+    vid = str(raw.get("id") or "").strip()
+    if vid:
+        if not _VIEW_ID_RE.fullmatch(vid):
+            raise Problem("视图编号仅支持字母、数字、下划线或连字符（最长 40 位）")
+    else:
+        vid = f"v_{uuid4().hex[:8]}"
+
+    name = str(raw.get("name") or "未命名视图").strip()[:24] or "未命名视图"
+    layout = str(raw.get("layout") or "table").strip().lower()
+    if layout not in _VALID_LAYOUTS:
+        raise Problem(f"不支持的视图布局：{layout}（支持 {', '.join(_VALID_LAYOUTS)}）")
+
+    density = str(raw.get("density") or "normal").strip().lower()
+    if density not in _VALID_DENSITIES:
+        density = "normal"
+
+    match_mode = str(raw.get("match") or "and").strip().lower()
+    if match_mode not in ("and", "or"):
+        match_mode = "and"
+
+    conds: list[dict[str, Any]] = []
+    for c in (raw.get("conds") or [])[:30]:
+        if not isinstance(c, dict):
+            continue
+        ckey = _resolve_field_key(c.get("key"), fields)
+        op = str(c.get("op") or "").strip()
+        if not ckey or op not in _VALID_OPS:
+            continue
+        val = c.get("value", "")
+        if isinstance(val, list):
+            clean_val: Any = [str(x) for x in val[:50]]
+        else:
+            clean_val = "" if val is None else str(val)[:200]
+        conds.append({
+            "id": str(c.get("id") or uuid4().hex[:7])[:24],
+            "key": ckey,
+            "op": op,
+            "value": clean_val,
+        })
+
+    sorts: list[dict[str, Any]] = []
+    seen_sort: set[str] = set()
+    for s in (raw.get("sorts") or [])[:10]:
+        if not isinstance(s, dict):
+            continue
+        skey = _resolve_field_key(s.get("key"), fields)
+        sdir = str(s.get("dir") or "asc").strip().lower()
+        if skey and skey not in seen_sort and sdir in ("asc", "desc"):
+            seen_sort.add(skey)
+            sorts.append({"key": skey, "dir": sdir})
+
+    hidden: list[str] = []
+    for h in (raw.get("hidden") or []):
+        hkey = _resolve_field_key(h, fields)
+        if hkey and hkey not in hidden:
+            hidden.append(hkey)
+
+    order: list[str] = []
+    for o in (raw.get("order") or []):
+        okey = _resolve_field_key(o, fields)
+        if okey and okey not in order:
+            order.append(okey)
+
+    widths: dict[str, int] = {}
+    if isinstance(raw.get("widths"), dict):
+        for wk, wv in raw["widths"].items():
+            wkey = _resolve_field_key(wk, fields)
+            if not wkey:
+                continue
+            try:
+                widths[wkey] = max(64, min(480, int(wv)))
+            except (TypeError, ValueError):
+                pass
+
+    aggregations: dict[str, str] = {}
+    if isinstance(raw.get("aggregations"), dict):
+        for ak, av in raw["aggregations"].items():
+            akey = _resolve_field_key(ak, fields)
+            aval = str(av or "").strip().lower()
+            if akey and aval in _VALID_AGGREGATIONS:
+                aggregations[akey] = aval
+
+    group_by = _resolve_field_key(raw.get("group_by"), fields)
+    date_field = _resolve_field_key(raw.get("date_field"), fields)
+    card_fields: list[str] = []
+    for cf in (raw.get("card_fields") or [])[:12]:
+        cfkey = _resolve_field_key(cf, fields)
+        if cfkey and cfkey not in card_fields:
+            card_fields.append(cfkey)
+
+    out: dict[str, Any] = {
+        "id": vid,
+        "name": name,
+        "layout": layout,
+        "conds": conds,
+        "match": match_mode,
+        "sorts": sorts,
+        "hidden": hidden,
+        "order": order,
+        "widths": widths,
+        "density": density,
+        "aggregations": aggregations,
+    }
+    if group_by:
+        out["group_by"] = group_by
+    if date_field:
+        out["date_field"] = date_field
+    if card_fields:
+        out["card_fields"] = card_fields
+    if "updated_at" in raw:
+        try:
+            out["updated_at"] = round(float(raw["updated_at"]), 3)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def _public_field(f: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in f.items() if k != "updated_at"}
 
 
-def _public_row(r: dict[str, Any], *, allowed_keys: set[str] | None = None) -> dict[str, Any]:
+def _public_view(v: dict[str, Any]) -> dict[str, Any]:
+    return {k: val for k, val in v.items() if k != "updated_at"}
+
+
+def _public_row(r: dict[str, Any], *, allowed_keys: set[str] | None = None, include_body: bool = True) -> dict[str, Any]:
     vals = r.get("values") or {}
     if allowed_keys is not None:
         vals = {k: v for k, v in vals.items() if k in allowed_keys}
@@ -225,6 +412,8 @@ def _public_row(r: dict[str, Any], *, allowed_keys: set[str] | None = None) -> d
     }
     if r.get("contact_id"):
         out["contact_id"] = r["contact_id"]
+    if include_body and r.get("body"):
+        out["body"] = str(r["body"])
     if r.get("created_at") is not None:
         out["created_at"] = r["created_at"]
     if r.get("updated_at") is not None:
@@ -243,6 +432,9 @@ def _read_raw(path: Path) -> dict[str, Any]:
     data.setdefault("agent_access", True)
     data.setdefault("deleted_row_ids", {})
     data.setdefault("deleted_field_names", {})
+    data.setdefault("deleted_view_ids", {})
+    if not isinstance(data.get("views"), list) or not data["views"]:
+        data["views"] = [_default_view(float(data.get("meta_updated_at") or 0.0))]
     data.pop("scope", None)
     return data
 
@@ -278,6 +470,7 @@ def _cached_meta(path: Path) -> dict[str, Any] | None:
         "updated": str(data.get("updated") or ""),
         "revision": rev,
         "fields": [_public_field(f) for f in (data.get("fields") or [])],
+        "views": [_public_view(v) for v in (data.get("views") or [])],
     }
     if len(_META_CACHE) > 256:
         _META_CACHE.clear()
@@ -306,13 +499,24 @@ def _summary_from_meta(meta: dict[str, Any], *, actor: str = "human") -> dict[st
         "agent_access": meta["agent_access"],
         "row_count": meta["row_count"],
         "field_count": len(visible_fields),
+        "view_count": len(meta.get("views") or []),
         "updated": meta["updated"],
         "revision": meta["revision"],
     }
     if actor != "human":
         out["fields"] = [
-            {"name": f["name"], "label": f.get("label", f["name"]), "type": f.get("type", "string"), "writable": ai_writable(f)}
+            {
+                "name": f["name"],
+                "label": f.get("label", f["name"]),
+                "type": f.get("type", "string"),
+                **({"format": f["format"]} if f.get("format") else {}),
+                "writable": ai_writable(f),
+            }
             for f in visible_fields
+        ]
+        out["views"] = [
+            {"id": v["id"], "name": v["name"], "layout": v.get("layout", "table")}
+            for v in (meta.get("views") or [])
         ]
     return out
 
@@ -320,13 +524,14 @@ def _summary_from_meta(meta: dict[str, Any], *, actor: str = "human") -> dict[st
 def _table_payload(path: Path, data: dict[str, Any], *, actor: str = "human") -> dict[str, Any]:
     raw_fields = [_public_field(f) for f in (data.get("fields") or [])]
     raw_rows = list(data.get("rows") or [])
+    raw_views = [_public_view(v) for v in (data.get("views") or [])]
     if actor != "human":
         fields = [f for f in raw_fields if not f.get("hidden") and ai_readable(f)]
         allowed = {f["name"] for f in fields}
-        rows = [_public_row(r, allowed_keys=allowed) for r in raw_rows]
+        rows = [_public_row(r, allowed_keys=allowed, include_body=True) for r in raw_rows]
     else:
         fields = raw_fields
-        rows = [_public_row(r) for r in raw_rows]
+        rows = [_public_row(r, include_body=True) for r in raw_rows]
     return {
         "id": str(data.get("id") or path.stem),
         "title": str(data.get("title") or path.stem),
@@ -336,6 +541,7 @@ def _table_payload(path: Path, data: dict[str, Any], *, actor: str = "human") ->
         "updated": str(data.get("updated") or ""),
         "revision": revision(path),
         "fields": fields,
+        "views": raw_views or [_public_view(_default_view())],
         "rows": rows,
     }
 
@@ -501,6 +707,7 @@ def create_table(
     category: str = "",
     agent_access: bool = True,
     fields: list[dict[str, Any]] | None = None,
+    views: list[dict[str, Any]] | None = None,
     table_id: str | None = None,
 ) -> dict[str, Any]:
     clean_title = (title or "").strip()
@@ -544,6 +751,19 @@ def create_table(
             seen_names.add(spec["name"])
             seen_labels.add(spec["label"])
             norm_fields.append(spec)
+
+        norm_views: list[dict[str, Any]] = []
+        seen_vids: set[str] = set()
+        for raw_v in (views or [])[:MAX_VIEWS]:
+            v = normalize_view(raw_v, norm_fields)
+            if v["id"] in seen_vids:
+                v["id"] = f"v_{uuid4().hex[:8]}"
+            seen_vids.add(v["id"])
+            v["updated_at"] = now_f
+            norm_views.append(v)
+        if not norm_views:
+            norm_views = [_default_view(now_f)]
+
         today = _today()
         data = {
             "id": tid,
@@ -556,6 +776,8 @@ def create_table(
             "meta_updated_at": now_f,
             "fields": norm_fields,
             "deleted_field_names": {},
+            "views": norm_views,
+            "deleted_view_ids": {},
             "rows": [],
             "deleted_row_ids": {},
         }
@@ -636,6 +858,76 @@ def delete_table(ws: Workspace, table_id: str, *, revision_str: str) -> dict[str
         return {"ok": True, "id": table_id, "title": title, "is_private": is_private}
 
 
+def upsert_view(
+    ws: Workspace,
+    table_id: str,
+    raw_view: dict[str, Any],
+    *,
+    view_id: str | None = None,
+    revision_str: str | None = None,
+) -> dict[str, Any]:
+    """创建或更新数据表的声明式多视图插件配置（同步落盘，供前后端及助理共享）。"""
+    path = table_path(ws, table_id)
+    with ws.transaction():
+        if not path.is_file():
+            raise Problem("数据表不存在", "NOT_FOUND", 404)
+        _check_rev(revision_str, path)
+        data = _read_raw(path)
+        fields = list(data.get("fields") or [])
+        views = list(data.get("views") or [])
+        target_id = (view_id or str(raw_view.get("id") or "")).strip()
+        existing_idx = next((i for i, v in enumerate(views) if v.get("id") == target_id), None) if target_id else None
+        if existing_idx is None and len(views) >= MAX_VIEWS:
+            raise Problem(f"单表视图数已达上限（{MAX_VIEWS} 个）")
+        merged_raw = {**(views[existing_idx] if existing_idx is not None else {}), **raw_view}
+        if target_id:
+            merged_raw["id"] = target_id
+        norm = normalize_view(merged_raw, fields)
+        del_views = _prune_tombstones(data.get("deleted_view_ids") or {}, limit=500)
+        prev_ts = max(
+            float((views[existing_idx] if existing_idx is not None else {}).get("updated_at") or 0.0),
+            float(del_views.pop(norm["id"], 0.0)),
+        )
+        norm["updated_at"] = _now_ts(prev_ts)
+        if existing_idx is not None:
+            views[existing_idx] = norm
+        else:
+            views.append(norm)
+        data["views"] = views
+        data["deleted_view_ids"] = del_views
+        data["updated"] = _today()
+        _write_raw(path, data)
+        return {**_table_payload(path, data, actor="human"), "view": _public_view(norm)}
+
+
+def delete_view(
+    ws: Workspace,
+    table_id: str,
+    view_id: str,
+    *,
+    revision_str: str | None = None,
+) -> dict[str, Any]:
+    path = table_path(ws, table_id)
+    with ws.transaction():
+        if not path.is_file():
+            raise Problem("数据表不存在", "NOT_FOUND", 404)
+        _check_rev(revision_str, path)
+        data = _read_raw(path)
+        views = list(data.get("views") or [])
+        if len(views) <= 1:
+            raise Problem("数据表至少需要保留一个视图")
+        target = next((v for v in views if v.get("id") == view_id), None)
+        if target is None:
+            raise Problem("视图不存在", "NOT_FOUND", 404)
+        del_views = _prune_tombstones(data.get("deleted_view_ids") or {}, limit=500)
+        del_views[view_id] = _now_ts(float(target.get("updated_at") or 0.0))
+        data["views"] = [v for v in views if v.get("id") != view_id]
+        data["deleted_view_ids"] = del_views
+        data["updated"] = _today()
+        _write_raw(path, data)
+        return _table_payload(path, data, actor="human")
+
+
 def add_field(
     ws: Workspace,
     table_id: str,
@@ -703,8 +995,9 @@ def update_field(
                 merged.pop("options", None)
             if merged.get("type") != "enum" and "option_tones" not in changes:
                 merged.pop("option_tones", None)
+            if "format" not in changes:
+                merged.pop("format", None)
 
-        # 检查被删除的选项是否仍在行数据中使用，未提供替换映射时拒绝（409 OPTIONS_IN_USE）
         old_opts = set(old.get("options") or [])
         new_opts = set(merged.get("options") or []) if merged.get("type") in ("enum", "list") else set()
         removed = old_opts - new_opts
@@ -804,6 +1097,24 @@ def delete_field(ws: Workspace, table_id: str, field_name: str, *, revision_str:
             (row.get("values") or {}).pop(field_name, None)
             if isinstance(row.get("field_ts"), dict):
                 row["field_ts"].pop(field_name, None)
+        # 同步清理各视图里对已删字段的引用
+        for v in data.get("views") or []:
+            if not isinstance(v, dict):
+                continue
+            v["hidden"] = [k for k in (v.get("hidden") or []) if k != field_name]
+            v["order"] = [k for k in (v.get("order") or []) if k != field_name]
+            v["sorts"] = [s for s in (v.get("sorts") or []) if s.get("key") != field_name]
+            v["conds"] = [c for c in (v.get("conds") or []) if c.get("key") != field_name]
+            if isinstance(v.get("widths"), dict):
+                v["widths"].pop(field_name, None)
+            if isinstance(v.get("aggregations"), dict):
+                v["aggregations"].pop(field_name, None)
+            if v.get("group_by") == field_name:
+                v.pop("group_by", None)
+            if v.get("date_field") == field_name:
+                v.pop("date_field", None)
+            if isinstance(v.get("card_fields"), list):
+                v["card_fields"] = [k for k in v["card_fields"] if k != field_name]
         del_fields = _prune_tombstones(data.get("deleted_field_names") or {}, limit=500)
         del_fields[field_name] = _now_ts(float(target.get("updated_at") or 0.0))
         data["fields"] = next_fields
@@ -811,6 +1122,13 @@ def delete_field(ws: Workspace, table_id: str, field_name: str, *, revision_str:
         data["updated"] = _today()
         _write_raw(path, data)
         return _table_payload(path, data, actor="human")
+
+
+def _validate_row_body(body: str | None) -> str:
+    text = "" if body is None else str(body)
+    if len(text.encode("utf-8")) > MAX_ROW_BODY_BYTES:
+        raise Problem("记录正文备注超过 32 KiB 限制")
+    return text
 
 
 def _validate_row_values(
@@ -866,6 +1184,7 @@ def add_row(
     *,
     actor: str = "human",
     contact_id: str | None = None,
+    body: str | None = None,
 ) -> dict[str, Any]:
     path = table_path(ws, table_id)
     with ws.transaction():
@@ -883,17 +1202,23 @@ def add_row(
         clean_vals, touched = _validate_row_values(
             data.get("fields") or [], values, actor=actor, existing=None, enforce_required=True,
         )
+        clean_body = _validate_row_body(body)
         now_f = _now_ts()
         now_ts = int(now_f)
-        row = {
+        fts = {k: now_f for k in touched}
+        if clean_body:
+            fts["__body__"] = now_f
+        row: dict[str, Any] = {
             "id": f"row-{uuid4().hex[:10]}",
             "contact_id": (contact_id or "").strip() or None,
             "values": clean_vals,
             "created_at": now_ts,
             "updated_at": now_ts,
             "updated_ts": now_f,
-            "field_ts": {k: now_f for k in touched},
+            "field_ts": fts,
         }
+        if clean_body:
+            row["body"] = clean_body
         rows.append(row)
         data["rows"] = rows
         data["updated"] = _today()
@@ -916,6 +1241,8 @@ def update_row(
     actor: str = "human",
     contact_id: str | None = None,
     update_contact_id: bool = False,
+    body: str | None = None,
+    update_body: bool = False,
     expected: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     path = table_path(ws, table_id)
@@ -964,6 +1291,13 @@ def update_row(
             "updated_ts": now_f,
             "field_ts": prev_fts,
         }
+        if update_body:
+            clean_body = _validate_row_body(body)
+            if clean_body:
+                updated_row["body"] = clean_body
+            else:
+                updated_row.pop("body", None)
+            prev_fts["__body__"] = now_f
         if update_contact_id and actor == "human":
             updated_row["contact_id"] = (contact_id or "").strip() or None
         rows[idx] = updated_row
@@ -1056,9 +1390,14 @@ def query_rows(
                 continue
         if needle:
             hay = " ".join(
-                " ".join(map(str, v)) if isinstance(v, list) else str(v)
-                for v in vals.values()
-                if v not in (None, "", [])
+                [
+                    *(
+                        " ".join(map(str, v)) if isinstance(v, list) else str(v)
+                        for v in vals.values()
+                        if v not in (None, "", [])
+                    ),
+                    str(row.get("body") or ""),
+                ]
             ).casefold()
             if needle not in hay:
                 continue
@@ -1074,12 +1413,14 @@ def query_rows(
                 "name": f["name"],
                 "label": f.get("label", f["name"]),
                 "type": f.get("type", "string"),
+                **({"format": f["format"]} if f.get("format") else {}),
                 **({"options": f["options"]} if f.get("options") else {}),
                 "required": bool(f.get("required")),
                 "writable": ai_writable(f) if actor != "human" else bool(f.get("editable", True)),
             }
             for f in fields
         ],
+        "views": [{"id": v["id"], "name": v["name"], "layout": v.get("layout", "table")} for v in table.get("views") or []],
         "total": len(matched),
         "rows": matched[:cap],
     }
@@ -1094,6 +1435,7 @@ def upsert_row(
     row_id: str | None = None,
     match: dict[str, Any] | None = None,
     contact_id: str | None = None,
+    body: str | None = None,
 ) -> dict[str, Any]:
     with ws.transaction():
         table = resolve_table(ws, table_ref, actor=actor)
@@ -1107,7 +1449,9 @@ def upsert_row(
                 raise Problem("该数据表当前为只读表，不允许 AI 写入", "FORBIDDEN", 403)
 
         if row_id and row_id.strip():
-            res = update_row(ws, tid, row_id.strip(), values, actor=actor)
+            res = update_row(
+                ws, tid, row_id.strip(), values, actor=actor, body=body, update_body=(body is not None),
+            )
             return {"action": "updated", **res}
 
         target_row_id: str | None = None
@@ -1117,13 +1461,15 @@ def upsert_row(
                 target_row_id = hit["rows"][0]["id"]
 
         if target_row_id:
-            res = update_row(ws, tid, target_row_id, values, actor=actor)
+            res = update_row(
+                ws, tid, target_row_id, values, actor=actor, body=body, update_body=(body is not None),
+            )
             return {"action": "updated", **res}
-        res = add_row(ws, tid, values, actor=actor, contact_id=cid)
+        res = add_row(ws, tid, values, actor=actor, contact_id=cid, body=body)
         return {"action": "created", **res}
 
 
-# ==================== 多设备去中心化同步校验与逐行逐字段合并 ====================
+# ==================== 多设备去中心化同步校验与逐行/逐字段/逐视图合并 ====================
 
 
 def parse_sync_table(raw_text: str, *, expected_id: str) -> dict[str, Any]:
@@ -1146,6 +1492,27 @@ def parse_sync_table(raw_text: str, *, expected_id: str) -> dict[str, Any]:
         seen_names.add(spec["name"])
         seen_labels.add(spec["label"])
         norm_fields.append(spec)
+
+    try:
+        meta_ts = round(float(parsed.get("meta_updated_at") or 0.0), 3)
+    except (TypeError, ValueError):
+        meta_ts = 0.0
+
+    norm_views: list[dict[str, Any]] = []
+    seen_vids: set[str] = set()
+    raw_views = parsed.get("views")
+    if isinstance(raw_views, list):
+        for raw_v in raw_views[:MAX_VIEWS]:
+            try:
+                v = normalize_view(raw_v, norm_fields)
+            except Problem:
+                continue
+            if v["id"] in seen_vids:
+                continue
+            seen_vids.add(v["id"])
+            norm_views.append(v)
+    if not norm_views:
+        norm_views = [_default_view(meta_ts)]
 
     raw_rows = parsed.get("rows")
     if raw_rows is None:
@@ -1170,9 +1537,10 @@ def parse_sync_table(raw_text: str, *, expected_id: str) -> dict[str, Any]:
         fts: dict[str, float] = {}
         if isinstance(raw_fts, dict):
             for k, v in raw_fts.items():
-                if str(k) in seen_names:
+                ks = str(k)
+                if ks in seen_names or ks == "__body__":
                     try:
-                        fts[str(k)] = round(float(v), 3)
+                        fts[ks] = round(float(v), 3)
                     except (TypeError, ValueError):
                         pass
         clean_row: dict[str, Any] = {
@@ -1184,12 +1552,9 @@ def parse_sync_table(raw_text: str, *, expected_id: str) -> dict[str, Any]:
             "updated_ts": updated_ts,
             "field_ts": fts,
         }
+        if raw_r.get("body"):
+            clean_row["body"] = _validate_row_body(str(raw_r["body"]))
         clean_rows.append(clean_row)
-
-    try:
-        meta_ts = round(float(parsed.get("meta_updated_at") or 0.0), 3)
-    except (TypeError, ValueError):
-        meta_ts = 0.0
 
     return {
         "id": expected_id,
@@ -1202,6 +1567,8 @@ def parse_sync_table(raw_text: str, *, expected_id: str) -> dict[str, Any]:
         "meta_updated_at": meta_ts,
         "fields": norm_fields,
         "deleted_field_names": _prune_tombstones(parsed.get("deleted_field_names") or {}, limit=500),
+        "views": norm_views,
+        "deleted_view_ids": _prune_tombstones(parsed.get("deleted_view_ids") or {}, limit=500),
         "rows": clean_rows,
         "deleted_row_ids": _prune_tombstones(parsed.get("deleted_row_ids") or {}),
     }
@@ -1246,12 +1613,26 @@ def _merge_row(local_row: dict[str, Any], remote_row: dict[str, Any], valid_fiel
         if win_ts > 0:
             merged_fts[k] = round(win_ts, 3)
 
+    # 合并行级 Markdown 备注正文（__body__）
+    l_body = str(local_row.get("body") or "")
+    r_body = str(remote_row.get("body") or "")
+    l_bts = float(l_fts.get("__body__", l_def if l_body else 0.0))
+    r_bts = float(r_fts.get("__body__", r_def if r_body else 0.0))
+    if r_bts > l_bts:
+        merged_body = r_body
+    elif l_bts > r_bts:
+        merged_body = l_body
+    else:
+        merged_body = r_body if r_body > l_body else l_body
+    if max(l_bts, r_bts) > 0:
+        merged_fts["__body__"] = round(max(l_bts, r_bts), 3)
+
     l_c = int(local_row.get("created_at") or 0)
     r_c = int(remote_row.get("created_at") or 0)
     created_at = min(c for c in (l_c, r_c) if c > 0) if (l_c > 0 or r_c > 0) else 0
     updated_ts = round(max([l_def, r_def, *merged_fts.values()]), 3)
     contact_id = remote_row.get("contact_id") if r_def > l_def else (local_row.get("contact_id") or remote_row.get("contact_id"))
-    return {
+    out: dict[str, Any] = {
         "id": local_row["id"],
         "contact_id": contact_id or None,
         "values": merged_vals,
@@ -1260,6 +1641,9 @@ def _merge_row(local_row: dict[str, Any], remote_row: dict[str, Any], valid_fiel
         "updated_ts": updated_ts,
         "field_ts": merged_fts,
     }
+    if merged_body:
+        out["body"] = merged_body
+    return out
 
 
 def merge_table_data(
@@ -1269,7 +1653,7 @@ def merge_table_data(
     local_ts: float = 0.0,
     remote_ts: float = 0.0,
 ) -> dict[str, Any]:
-    """确定性、可交换的逐行逐字段合并算法（CRDT 风格 LWW + 软删除墓碑），确保多设备最终一致且不丢行。"""
+    """确定性、可交换的逐行/逐字段/逐视图合并算法（LWW + 软删除墓碑），确保多设备最终一致且不丢行。"""
     l_meta_ts = float(local_data.get("meta_updated_at") or local_ts or 0.0)
     r_meta_ts = float(remote_data.get("meta_updated_at") or remote_ts or 0.0)
     if r_meta_ts > l_meta_ts:
@@ -1335,7 +1719,6 @@ def merge_table_data(
             merged_fields = [dict(fallback[0])]
     merged_fields = merged_fields[:MAX_FIELDS]
 
-    # 处理并发新增同名字段的标签冲突（按 updated_at, name 确定性消歧）
     seen_labels: set[str] = set()
     for f in sorted(merged_fields, key=lambda x: (float(x.get("updated_at") or 0.0), str(x.get("name") or ""))):
         lbl = str(f.get("label") or f["name"]).strip()
@@ -1346,7 +1729,58 @@ def merge_table_data(
 
     valid_fields = {str(f["name"]) for f in merged_fields}
 
-    # 2) 合并行软删除墓碑
+    # 2) 合并多视图插件配置与视图软删除墓碑
+    del_views: dict[str, float] = {}
+    for src in (local_data.get("deleted_view_ids") or {}, remote_data.get("deleted_view_ids") or {}):
+        for k, v in src.items():
+            try:
+                ts_v = round(float(v), 3)
+            except (TypeError, ValueError):
+                continue
+            if ts_v > del_views.get(str(k), 0.0):
+                del_views[str(k)] = ts_v
+    del_views = _prune_tombstones(del_views, limit=500)
+
+    l_vmap = {str(v["id"]): dict(v) for v in (local_data.get("views") or []) if isinstance(v, dict) and v.get("id")}
+    r_vmap = {str(v["id"]): dict(v) for v in (remote_data.get("views") or []) if isinstance(v, dict) and v.get("id")}
+    view_order: list[str] = []
+    for v in (local_data.get("views") or []):
+        if isinstance(v, dict) and v.get("id") and v["id"] not in view_order:
+            view_order.append(v["id"])
+    for v in (remote_data.get("views") or []):
+        if isinstance(v, dict) and v.get("id") and v["id"] not in view_order:
+            view_order.append(v["id"])
+
+    merged_views: list[dict[str, Any]] = []
+    for vid in view_order:
+        lv = l_vmap.get(vid)
+        rv = r_vmap.get(vid)
+        if lv is not None and rv is not None:
+            l_vts = float(lv.get("updated_at") or l_meta_ts)
+            r_vts = float(rv.get("updated_at") or r_meta_ts)
+            if r_vts > l_vts:
+                chosen_v = dict(rv)
+            elif l_vts > r_vts:
+                chosen_v = dict(lv)
+            else:
+                chosen_v = dict(rv) if _canon(_public_view(rv)) > _canon(_public_view(lv)) else dict(lv)
+            chosen_ts = max(l_vts, r_vts)
+            if del_views.get(vid, 0.0) >= chosen_ts and chosen_ts > 0:
+                continue
+            chosen_v["updated_at"] = round(chosen_ts, 3)
+            merged_views.append(chosen_v)
+        else:
+            only_v = dict(lv if lv is not None else rv)  # type: ignore[arg-type]
+            vts = float(only_v.get("updated_at") or (l_meta_ts if lv is not None else r_meta_ts))
+            if del_views.get(vid, 0.0) >= vts and del_views.get(vid, 0.0) > 0:
+                continue
+            only_v["updated_at"] = round(vts, 3)
+            merged_views.append(only_v)
+    if not merged_views:
+        merged_views = [_default_view(max(l_meta_ts, r_meta_ts))]
+    merged_views = merged_views[:MAX_VIEWS]
+
+    # 3) 合并行软删除墓碑与逐行逐字段数据
     del_rows: dict[str, float] = {}
     for src in (local_data.get("deleted_row_ids") or {}, remote_data.get("deleted_row_ids") or {}):
         for k, v in src.items():
@@ -1358,7 +1792,6 @@ def merge_table_data(
                 del_rows[str(k)] = ts_v
     del_rows = _prune_tombstones(del_rows)
 
-    # 3) 逐行逐字段合并
     l_rmap = {str(r["id"]): r for r in (local_data.get("rows") or []) if isinstance(r, dict) and r.get("id")}
     r_rmap = {str(r["id"]): r for r in (remote_data.get("rows") or []) if isinstance(r, dict) and r.get("id")}
     all_row_ids = sorted(
@@ -1388,8 +1821,10 @@ def merge_table_data(
                 "created_at": int(src_row.get("created_at") or 0),
                 "updated_at": int(src_row.get("updated_at") or src_row.get("created_at") or 0),
                 "updated_ts": round(float(src_row.get("updated_ts") or src_row.get("updated_at") or 0.0), 3),
-                "field_ts": {k: round(float(v), 3) for k, v in (src_row.get("field_ts") or {}).items() if k in valid_fields},
+                "field_ts": {k: round(float(v), 3) for k, v in (src_row.get("field_ts") or {}).items() if k in valid_fields or k == "__body__"},
             }
+            if src_row.get("body"):
+                row["body"] = str(src_row["body"])
         del_ts = del_rows.get(rid, 0.0)
         if del_ts > 0 and del_ts >= _row_latest_ts(row):
             continue
@@ -1411,6 +1846,8 @@ def merge_table_data(
         "meta_updated_at": round(max(l_meta_ts, r_meta_ts), 3),
         "fields": merged_fields,
         "deleted_field_names": del_fields,
+        "views": merged_views,
+        "deleted_view_ids": del_views,
         "rows": merged_rows,
         "deleted_row_ids": del_rows,
     }

@@ -1,10 +1,10 @@
 // 知识库：左侧分类与文档目录，右侧阅读或编辑；手机为「目录 → 阅读 → 编辑」
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, BookOpen, ChevronLeft, ChevronRight, Copy, Network, Pencil, Plus, Search, Table2, Tags, Trash2, Undo2, X } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { ArrowDown, ArrowUp, BookOpen, ChevronLeft, ChevronRight, Copy, Network, Pencil, Plus, Search, Table2, Tags, Trash2, Undo2, Users, X } from "lucide-react";
 import {
   adaptLegacyDoc, adaptLegacyWiki, ApiError, carryCategory, createTargetState, DeviceContext, errCode, errText, fmtSize, groupByCategory, isUnconfirmed,
   legacyWikiCategories, makeRef, mergeCategories, mergeSources, platform, refKey, requestIds, resolveListSelection, routeWriteScope, supports, useConnections,
-  useConvStore, useDeviceConn, useDeviceKey, useDeviceResources, useResourceScope, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
+  useConvStore, useDeviceConn, useDeviceKey, useDeviceResources, useMergedConvs, useResourceScope, useScopedConns, useWriteTarget, utf8Bytes, WIKI_MAX_BYTES, workspaceView,
   type DeviceConn, type DeviceKey, type HeldSelection, type ResourceSource, type ResourceSpec, type Sourced, type WikiCategoriesPayload, type WikiCategory,
   type WikiDoc, type WikiEntry, type WikiHit, type WikiTableSummary, type WriteTarget,
 } from "../core";
@@ -15,6 +15,9 @@ import {
 import { Field, WriteTargetField } from "./Inbox";
 import { CompanyQueue, QueueEntry, useCompanyProposals } from "./Proposals";
 import { NewTableModal, WikiTablePane } from "./WikiTable";
+
+const ContactsView = lazy(() => import("./Contacts"));
+const CONTACTS_TABLE_ROUTE = "table:__contacts__";
 
 const NEW_DOC = "new";
 const TABLE_PREFIX = "table:";
@@ -88,6 +91,9 @@ export default function Wiki({ routeId }: { routeId?: string }) {
     (e) => e.path,
   ), [sources]);
   const tables = useMemo(() => mergeSources(sources, (library) => library.tables, (t) => `${TABLE_PREFIX}${t.id}`), [sources]);
+  const { scoped: scopedConvs } = useMergedConvs();
+  const contactsCount = scopedConvs?.length ?? 0;
+  const contactsMatched = useMemo(() => !!dq && "联系人档案 contacts 客户".includes(dq.toLowerCase()), [dq]);
   const tableHits = useMemo(() => {
     if (!dq) return [];
     const kw = dq.toLowerCase();
@@ -155,8 +161,19 @@ export default function Wiki({ routeId }: { routeId?: string }) {
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
             {dq ? <>
               <SourceErrors sources={search.sources} onRetry={(c) => void search.reload(c)} />
-              {tableHits.length > 0 && (
+              {(tableHits.length > 0 || contactsMatched) && (
                 <ul className="mb-2 space-y-0.5">
+                  {contactsMatched && (
+                    <li>
+                      <a href={href("wiki", CONTACTS_TABLE_ROUTE, device)} aria-current={current === CONTACTS_TABLE_ROUTE ? "page" : undefined}
+                        className={cx("block w-full rounded-lg px-3 py-2 text-left transition-colors", current === CONTACTS_TABLE_ROUTE ? "bg-select" : "hover:bg-hover")}>
+                        <span className="flex items-center gap-1.5 text-[13px] font-medium leading-5">
+                          <Users className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                          <span className="min-w-0 flex-1 truncate">联系人档案</span>
+                        </span>
+                      </a>
+                    </li>
+                  )}
                   {tableHits.map((t) => {
                     const tid = `${TABLE_PREFIX}${t.id}`;
                     const active = t.device === device && current === tid;
@@ -175,7 +192,7 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                   })}
                 </ul>
               )}
-              {!hits.length && !tableHits.length ? <SourceEmpty sources={search.sources} icon={<Search className="h-6 w-6" />} title="没有结果" />
+              {!hits.length && !tableHits.length && !contactsMatched ? <SourceEmpty sources={search.sources} icon={<Search className="h-6 w-6" />} title="没有结果" />
                 : <ul className="space-y-0.5">
                   {hits.map((h) => (
                     <li key={h.refKey}>
@@ -191,32 +208,40 @@ export default function Wiki({ routeId }: { routeId?: string }) {
                 </ul>}
             </> : <>
               <SourceErrors sources={sources} onRetry={(c) => void reload(c)} />
-              {tables.length > 0 && (
-                <section aria-label="数据表" className="mb-1">
-                  <div className="mt-2 flex items-center gap-1 px-2 py-1.5 text-[12px] font-medium text-faint">
-                    <Table2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
-                    <span>数据表</span>
-                    <span className="ml-auto font-normal tabular-nums">{tables.length}</span>
+              <section aria-label="数据表" className="mb-1">
+                <div className="mt-2 flex items-center gap-1 px-2 py-1.5 text-[12px] font-medium text-faint">
+                  <Table2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  <span>数据表</span>
+                  <span className="ml-auto font-normal tabular-nums">{tables.length + 1}</span>
+                </div>
+                <a href={href("wiki", CONTACTS_TABLE_ROUTE, device)} aria-current={current === CONTACTS_TABLE_ROUTE ? "page" : undefined}
+                  onClick={(e) => { if (current === CONTACTS_TABLE_ROUTE && editing) e.preventDefault(); }}
+                  className={cx("block w-full rounded-lg py-2 pl-3 pr-3 text-left text-[13px] leading-5 text-fg transition-colors [@media(pointer:coarse)]:min-h-11",
+                    current === CONTACTS_TABLE_ROUTE ? "bg-select font-medium" : "hover:bg-hover")}>
+                  <div className="flex items-center gap-2">
+                    <Users className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                    <span className="min-w-0 flex-1 truncate">联系人档案</span>
+                    <span className="shrink-0 text-[11px] font-normal text-faint tabular-nums">{contactsCount}</span>
                   </div>
-                  {tables.map((t) => {
-                    const tid = `${TABLE_PREFIX}${t.id}`;
-                    const active = t.device === device && current === tid;
-                    return (
-                      <a key={t.refKey} href={href("wiki", tid, t.device)} aria-current={active ? "page" : undefined}
-                        onClick={(e) => { if (active && editing) e.preventDefault(); }}
-                        className={cx("block w-full rounded-lg py-2 pl-3 pr-3 text-left text-[13px] leading-5 text-fg transition-colors [@media(pointer:coarse)]:min-h-11",
-                          active ? "bg-select font-medium" : "hover:bg-hover")}>
-                        <div className="flex items-center gap-2">
-                          <Table2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
-                          <span className="min-w-0 flex-1 truncate">{t.title}</span>
-                          <span className="shrink-0 text-[11px] font-normal text-faint tabular-nums">{t.row_count}</span>
-                        </div>
-                        <SourceBadge conn={t.conn} className="mt-0.5 max-w-full font-normal" />
-                      </a>
-                    );
-                  })}
-                </section>
-              )}
+                </a>
+                {tables.map((t) => {
+                  const tid = `${TABLE_PREFIX}${t.id}`;
+                  const active = t.device === device && current === tid;
+                  return (
+                    <a key={t.refKey} href={href("wiki", tid, t.device)} aria-current={active ? "page" : undefined}
+                      onClick={(e) => { if (active && editing) e.preventDefault(); }}
+                      className={cx("block w-full rounded-lg py-2 pl-3 pr-3 text-left text-[13px] leading-5 text-fg transition-colors [@media(pointer:coarse)]:min-h-11",
+                        active ? "bg-select font-medium" : "hover:bg-hover")}>
+                      <div className="flex items-center gap-2">
+                        <Table2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+                        <span className="min-w-0 flex-1 truncate">{t.title}</span>
+                        <span className="shrink-0 text-[11px] font-normal text-faint tabular-nums">{t.row_count}</span>
+                      </div>
+                      <SourceBadge conn={t.conn} className="mt-0.5 max-w-full font-normal" />
+                    </a>
+                  );
+                })}
+              </section>
               {!entries.length && !tables.length
                 ? <SourceEmpty sources={sources} icon={<BookOpen className="h-6 w-6" />} title="还没有文档">
                   {create.canCreate && <a className="btn-outline mt-1" href={newHref}>新建文档</a>}
@@ -231,6 +256,9 @@ export default function Wiki({ routeId }: { routeId?: string }) {
           {pending ? <DeviceContext.Provider value={routeDevice}>
             <CompanyQueue target="wiki_fact" data={queue} onApplied={() => void reload()} onBack={back} />
           </DeviceContext.Provider>
+            : current === CONTACTS_TABLE_ROUTE ? <Suspense fallback={<div className="flex h-full items-center justify-center text-muted"><Spinner /></div>}>
+              <ContactsView embeddedInWiki onBack={back} />
+            </Suspense>
             : current === NEW_DOC ? <NewDoc key={routeDevice} conns={conns} categoriesOf={(target) => libraryOf(target)?.categories.items ?? NO_CATEGORIES}
             onCancel={() => go("wiki", undefined, routeDevice)} onSaved={(target, doc) => { void reload(target); go("wiki", doc.path, target.key); }} />
             : !conn || !current ? <Empty icon={<BookOpen className="h-8 w-8" />} title="选择一篇文档或数据表" />
