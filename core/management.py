@@ -749,7 +749,18 @@ def update_categories(request: Request, body: Categories):
         writes.append((categories_path(ws), dump(dict(categories=items))))
         commit(ws.root, writes)
         if tables_in_removed:
-            wiki_tables.migrate_table_categories(ws, body.moves)
+            actor = _wiki_actor_label(request, s)
+            for item in wiki_tables.migrate_table_categories(ws, body.moves):
+                wiki_sync.publish_table_mutation(
+                    ws,
+                    s.store,
+                    item["id"],
+                    action="update",
+                    title=item["title"],
+                    is_private=not item["agent_access"],
+                    actor=actor,
+                    state=s,
+                )
         s.store.publish(dict(type="wiki", categories=True))
         return get_categories(request)
 
@@ -762,7 +773,6 @@ class WikiTableCreate(Body):
     title: str = Field(min_length=1, max_length=60)
     description: str = Field(default="", max_length=300)
     category: str = ""
-    scope: Literal["per_contact", "shared"] = "per_contact"
     agent_access: bool = True
     fields: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -771,7 +781,6 @@ class WikiTableMetaPatch(Revision):
     title: str | None = Field(default=None, min_length=1, max_length=60)
     description: str | None = Field(default=None, max_length=300)
     category: str | None = None
-    scope: Literal["per_contact", "shared"] | None = None
     agent_access: bool | None = None
 
 
@@ -794,17 +803,26 @@ def list_wiki_tables(request: Request):
 @router.post("/wiki/tables")
 def create_wiki_table(request: Request, body: WikiTableCreate):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     created = wiki_tables.create_table(
         s.ws,
         title=body.title,
         description=body.description,
         category=body.category,
-        scope=body.scope,
         agent_access=body.agent_access,
         fields=body.fields,
         table_id=body.id,
     )
-    s.store.publish({"type": "wiki", "table_id": created["id"], "action": "create"})
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        created["id"],
+        action="create",
+        title=created["title"],
+        is_private=not created["agent_access"],
+        actor=actor,
+        state=s,
+    )
     return created
 
 
@@ -819,6 +837,7 @@ def get_wiki_table(table_id: str, request: Request):
 @router.patch("/wiki/tables/{table_id}")
 def patch_wiki_table(table_id: str, request: Request, body: WikiTableMetaPatch):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     updated = wiki_tables.update_table_meta(
         s.ws,
         table_id,
@@ -826,32 +845,61 @@ def patch_wiki_table(table_id: str, request: Request, body: WikiTableMetaPatch):
         title=body.title,
         description=body.description,
         category=body.category,
-        scope=body.scope,
         agent_access=body.agent_access,
     )
-    s.store.publish({"type": "wiki", "table_id": table_id, "action": "update"})
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        state=s,
+    )
     return updated
 
 
 @router.delete("/wiki/tables/{table_id}")
 def delete_wiki_table(table_id: str, rev: str, request: Request):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     res = wiki_tables.delete_table(s.ws, table_id, revision_str=rev)
-    s.store.publish({"type": "wiki", "table_id": table_id, "action": "delete"})
-    return res
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="delete",
+        title=res.get("title", table_id),
+        is_private=bool(res.get("is_private")),
+        actor=actor,
+        state=s,
+    )
+    return {"ok": True, "id": table_id}
 
 
 @router.post("/wiki/tables/{table_id}/fields")
 def add_wiki_table_field(table_id: str, request: Request, body: CreateField):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     updated = wiki_tables.add_field(s.ws, table_id, body.field, revision_str=body.revision)
-    s.store.publish({"type": "wiki", "table_id": table_id, "action": "update"})
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        state=s,
+    )
     return updated
 
 
 @router.patch("/wiki/tables/{table_id}/fields/{field_name}")
 def patch_wiki_table_field(table_id: str, field_name: str, request: Request, body: ChangeField):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     updated = wiki_tables.update_field(
         s.ws,
         table_id,
@@ -860,29 +908,60 @@ def patch_wiki_table_field(table_id: str, field_name: str, request: Request, bod
         revision_str=body.revision,
         replacements=body.replacements,
     )
-    s.store.publish({"type": "wiki", "table_id": table_id, "action": "update"})
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        state=s,
+    )
     return updated
 
 
 @router.delete("/wiki/tables/{table_id}/fields/{field_name}")
 def delete_wiki_table_field(table_id: str, field_name: str, rev: str, request: Request):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     updated = wiki_tables.delete_field(s.ws, table_id, field_name, revision_str=rev)
-    s.store.publish({"type": "wiki", "table_id": table_id, "action": "update"})
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=updated["title"],
+        is_private=not updated["agent_access"],
+        actor=actor,
+        state=s,
+    )
     return updated
 
 
 @router.post("/wiki/tables/{table_id}/rows")
 def add_wiki_table_row(table_id: str, request: Request, body: WikiTableRowCreate):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     res = wiki_tables.add_row(s.ws, table_id, body.values, actor="human", contact_id=body.contact_id)
-    s.store.publish({"type": "wiki", "table_id": table_id, "table_row": True, "action": "update"})
-    return res
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=res.get("title", table_id),
+        is_private=bool(res.get("is_private")),
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return {"row": res["row"], "revision": res["revision"], "table_id": res["table_id"]}
 
 
 @router.patch("/wiki/tables/{table_id}/rows/{row_id}")
 def patch_wiki_table_row(table_id: str, row_id: str, request: Request, body: WikiTableRowPatch):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     res = wiki_tables.update_row(
         s.ws,
         table_id,
@@ -893,13 +972,34 @@ def patch_wiki_table_row(table_id: str, row_id: str, request: Request, body: Wik
         update_contact_id="contact_id" in body.model_fields_set,
         expected=body.expected,
     )
-    s.store.publish({"type": "wiki", "table_id": table_id, "table_row": True, "action": "update"})
-    return res
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=res.get("title", table_id),
+        is_private=bool(res.get("is_private")),
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return {"row": res["row"], "revision": res["revision"], "table_id": res["table_id"]}
 
 
 @router.delete("/wiki/tables/{table_id}/rows/{row_id}")
 def delete_wiki_table_row(table_id: str, row_id: str, request: Request):
     s = state(request)
+    actor = _wiki_actor_label(request, s)
     res = wiki_tables.delete_row(s.ws, table_id, row_id)
-    s.store.publish({"type": "wiki", "table_id": table_id, "table_row": True, "action": "update"})
-    return res
+    wiki_sync.publish_table_mutation(
+        s.ws,
+        s.store,
+        table_id,
+        action="update",
+        title=res.get("title", table_id),
+        is_private=bool(res.get("is_private")),
+        actor=actor,
+        table_row=True,
+        state=s,
+    )
+    return {"ok": True, "id": row_id, "revision": res["revision"]}

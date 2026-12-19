@@ -1,23 +1,14 @@
-// 知识库数据表视图：像表格一样查看、筛选、排序、行内编辑记录，并手动添加/编辑/删除字段
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+// 知识库共享数据表视图：复用通用多维表格引擎，支持视图/筛选/排序/调宽/行内编辑/批量操作与字段管理
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { ChevronLeft, Download, Network, Plus, Settings2, Table2, Trash2, X } from "lucide-react";
 import {
-  ArrowDown, ArrowUp, Calendar, Check, ChevronLeft, CircleDot, Download, Hash, Network, Pencil, Plus, Search, Settings2,
-  SquareCheck, Table2, Tags, Trash2, Type, X,
-} from "lucide-react";
-import {
-  AI_ACCESS_LABEL, ApiError, errCode, errText, fieldKind, formatValue, isEmptyValue, isUnconfirmed, toCsv,
-  type ColKind, type DeviceConn, type FieldAiAccess, type FieldSpec, type WikiCategory, type WikiTable, type WikiTableRow, type WikiTableScope,
+  AI_ACCESS_LABEL, ApiError, errCode, errText, formatValue, isEmptyValue, isUnconfirmed,
+  type ColKind, type DeviceConn, type FieldAiAccess, type FieldSpec, type WikiCategory, type WikiTable, type WikiTableRow,
 } from "../core";
-import { cx, Empty, FieldInput, Modal, Select, SourceBadge, Spinner, Switch, toast } from "../ui";
+import { Empty, FieldInput, Modal, Select, SourceBadge, Spinner, Switch, toast } from "../ui";
+import DataTable, { Cell, colKind, type DataCol, type DataTableViewHandle } from "../components/DataTable";
 import { Field } from "./Inbox";
-import { optionTone, Pill } from "./Profile";
 
-const KIND_OF: Record<string, ColKind> = {
-  string: "text", int: "number", number: "number", enum: "enum", multi: "list", tags: "list", date: "date", bool: "bool",
-};
-const KIND_ICON: Record<ColKind, typeof Type> = {
-  text: Type, number: Hash, date: Calendar, enum: CircleDot, list: Tags, bool: SquareCheck,
-};
 const FIELD_TYPE_OPTIONS: { value: FieldSpec["type"]; label: string }[] = [
   { value: "string", label: "单行文本" },
   { value: "number", label: "数字" },
@@ -32,29 +23,11 @@ const AI_OPTIONS: { value: FieldAiAccess; label: string }[] = [
   { value: "read", label: AI_ACCESS_LABEL.read },
   { value: "none", label: AI_ACCESS_LABEL.none },
 ];
-const SCOPE_OPTIONS: { value: WikiTableScope; label: string }[] = [
-  { value: "per_contact", label: "按联系人隔离（登记 / 预约 / 跟进流水）" },
-  { value: "shared", label: "全员共享参考（价目 / 目录 / 公开台账）" },
-];
 
-function CellView({ spec, value }: { spec: FieldSpec; value: unknown }): ReactNode {
-  if (isEmptyValue(value)) return <span className="text-faint">—</span>;
-  if (spec.type === "bool" && typeof value === "boolean") {
-    return (
-      <span className={cx("tick align-middle", value && "tick-on")} role="img" aria-label={value ? "是" : "否"}>
-        {value && <Check className="h-3 w-3" strokeWidth={3} aria-hidden />}
-      </span>
-    );
-  }
-  if (spec.type === "enum") {
-    const tone = optionTone(spec, String(value));
-    return tone ? <Pill tone={tone}>{formatValue(spec, value)}</Pill> : formatValue(spec, value);
-  }
-  if (spec.type === "list" && Array.isArray(value)) {
-    return <span className="flex flex-wrap gap-1">{value.map((v, i) => <span key={i} className="pill pill-gray">{formatValue(spec, v)}</span>)}</span>;
-  }
-  return <span className="truncate">{formatValue(spec, value)}</span>;
-}
+type TableFieldDialog =
+  | { mode: "create"; anchor?: { key: string; side: "left" | "right" } }
+  | { mode: "edit"; spec: FieldSpec }
+  | { mode: "delete"; spec: FieldSpec };
 
 export function WikiTablePane({
   conn, tableId, categories, canWrite, onBack, onChanged, onDeleted,
@@ -71,15 +44,14 @@ export function WikiTablePane({
   const [gone, setGone] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
-  const [q, setQ] = useState("");
-  const [sort, setSort] = useState<{ key: string; dir: "asc" | "desc" } | null>(null);
-  const [editingCell, setEditingCell] = useState<{ rowId: string; field: string; value: unknown } | null>(null);
-  const [savingCell, setSavingCell] = useState(false);
   const [addingRow, setAddingRow] = useState(false);
-  const [fieldDialog, setFieldDialog] = useState<{ mode: "create" } | { mode: "edit"; spec: FieldSpec } | null>(null);
+  const [editingRow, setEditingRow] = useState<WikiTableRow | null>(null);
+  const [fieldDialog, setFieldDialog] = useState<TableFieldDialog | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [removingTable, setRemovingTable] = useState(false);
   const [removingRow, setRemovingRow] = useState<WikiTableRow | null>(null);
+  const viewActionsRef = useRef<DataTableViewHandle | null>(null);
+  const exportRef = useRef<(() => void) | null>(null);
 
   const reload = useCallback(() => setTick((n) => n + 1), []);
   const generation = conn.generation;
@@ -113,65 +85,91 @@ export function WikiTablePane({
   }, [conn, tableId, reload]);
 
   const fields = useMemo(() => (table?.fields ?? []).filter((f) => !f.hidden), [table?.fields]);
+  const cols = useMemo((): DataCol[] => fields.map((f) => ({
+    key: f.name, label: f.label, kind: colKind(f), spec: f, options: f.options,
+  })), [fields]);
+  const colByKey = useMemo(() => new Map(cols.map((c) => [c.key, c])), [cols]);
+  const defaultHidden = useMemo(() => fields.filter((f) => !f.in_table).map((f) => f.name), [fields]);
+  const primaryKey = fields[0]?.name;
 
-  const rows = useMemo(() => {
-    const list = table?.rows ?? [];
-    const needle = q.trim().toLowerCase();
-    const filtered = !needle ? list : list.filter((r) =>
-      fields.some((f) => {
-        const v = r.values?.[f.name];
-        if (isEmptyValue(v)) return false;
-        const txt = Array.isArray(v) ? v.join(" ") : formatValue(f, v);
-        return txt.toLowerCase().includes(needle);
-      }),
-    );
-    if (!sort) return filtered;
-    const spec = fields.find((f) => f.name === sort.key);
-    const dir = sort.dir === "asc" ? 1 : -1;
-    return [...filtered].sort((a, b) => {
-      const va = a.values?.[sort.key];
-      const vb = b.values?.[sort.key];
-      if (isEmptyValue(va) && isEmptyValue(vb)) return 0;
-      if (isEmptyValue(va)) return 1;
-      if (isEmptyValue(vb)) return -1;
-      if (spec && (spec.type === "int" || spec.type === "number")) {
-        return (Number(va) - Number(vb)) * dir;
-      }
-      return String(va).localeCompare(String(vb), "zh-Hans-CN") * dir;
-    });
-  }, [table?.rows, fields, q, sort]);
+  const cellValue = useCallback((row: WikiTableRow, key: string): { raw: unknown; kind: ColKind; options?: string[] } | null => {
+    const col = colByKey.get(key);
+    if (!col) return null;
+    return { raw: row.values?.[key], kind: col.kind, options: col.options };
+  }, [colByKey]);
 
-  const toggleSort = (key: string) =>
-    setSort((cur) => cur?.key === key ? (cur.dir === "asc" ? { key, dir: "desc" } : null) : { key, dir: "asc" });
+  const searchText = useCallback((row: WikiTableRow) => fields.map((f) => {
+    const v = row.values?.[f.name];
+    if (isEmptyValue(v)) return "";
+    return Array.isArray(v) ? v.join(" ") : formatValue(f, v);
+  }).join("\n").toLowerCase(), [fields]);
 
-  const commitCell = async (row: WikiTableRow, spec: FieldSpec, nextVal: unknown) => {
-    if (!table || savingCell) return;
-    setSavingCell(true);
+  const rowLabel = useCallback((row: WikiTableRow) => {
+    const primary = fields[0];
+    if (primary) {
+      const v = row.values?.[primary.name];
+      if (!isEmptyValue(v)) return Array.isArray(v) ? v.join("、") : formatValue(primary, v);
+    }
+    return row.id;
+  }, [fields]);
+
+  const editableCell = useCallback((_row: WikiTableRow, col: DataCol) => canWrite && col.spec?.editable !== false, [canWrite]);
+
+  const onSaveCell = useCallback(async (row: WikiTableRow, col: DataCol, nextValue: unknown, original: unknown) => {
+    if (!table || !col.spec) return;
     try {
-      const original = row.values?.[spec.name] ?? null;
       const res = await conn.client.patchWikiTableRow(table.id, row.id, {
-        values: { [spec.name]: nextVal },
-        expected: { [spec.name]: original },
+        values: { [col.spec.name]: nextValue },
+        expected: { [col.spec.name]: original ?? null },
       });
       setTable((cur) => cur ? {
         ...cur,
         revision: res.revision,
         rows: cur.rows.map((r) => (r.id === row.id ? res.row : r)),
       } : cur);
-      setEditingCell(null);
       onChanged();
     } catch (e) {
       if (errCode(e) === "ROW_CONFLICT") {
         reload();
-        setEditingCell(null);
         toast("这条记录刚被更新，已刷新最新内容", "error");
       } else {
+        if (isUnconfirmed(e)) reload();
         toast(errText(e), "error");
       }
-    } finally {
-      setSavingCell(false);
     }
-  };
+  }, [conn, table, onChanged, reload]);
+
+  const onBulkPatchRow = useCallback(async (row: WikiTableRow, spec: FieldSpec, nextValue: unknown) => {
+    if (!table) throw new Error("数据表未加载");
+    const res = await conn.client.patchWikiTableRow(table.id, row.id, { values: { [spec.name]: nextValue } });
+    setTable((cur) => cur ? {
+      ...cur,
+      revision: res.revision,
+      rows: cur.rows.map((r) => (r.id === row.id ? res.row : r)),
+    } : cur);
+    onChanged();
+  }, [conn, table, onChanged]);
+
+  const onBulkDeleteRows = useCallback(async (targets: WikiTableRow[]) => {
+    if (!table) return targets;
+    const failed: WikiTableRow[] = [];
+    const deletedIds = new Set<string>();
+    let latestRev = table.revision;
+    for (const row of targets) {
+      try {
+        const res = await conn.client.deleteWikiTableRow(table.id, row.id);
+        deletedIds.add(row.id);
+        latestRev = res.revision;
+      } catch {
+        failed.push(row);
+      }
+    }
+    if (deletedIds.size) {
+      setTable((cur) => cur ? { ...cur, revision: latestRev, rows: cur.rows.filter((r) => !deletedIds.has(r.id)) } : cur);
+      onChanged();
+    }
+    return failed;
+  }, [conn, table, onChanged]);
 
   const removeRow = async (rowId: string) => {
     if (!table) return;
@@ -186,48 +184,58 @@ export function WikiTablePane({
     }
   };
 
-  const exportCsv = () => {
-    if (!table) return;
-    const header = fields.map((f) => f.label);
-    const body = rows.map((r) => fields.map((f) => {
-      const v = r.values?.[f.name];
-      return isEmptyValue(v) ? "" : Array.isArray(v) ? v.join("、") : formatValue(f, v);
-    }));
-    const csv = toCsv([header, ...body]);
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${table.title}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+  if (gone) {
+    return (
+      <div className="flex h-full min-h-0 flex-col bg-panel">
+        <header className="app-drag titlebar-end flex h-12 shrink-0 items-center gap-1.5 border-b border-line px-4 md:px-5">
+          {onBack && <button type="button" className="btn-ghost shrink-0 px-1.5" onClick={onBack}><ChevronLeft className="h-4 w-4" aria-hidden />目录</button>}
+          <Table2 className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+          <span className="truncate font-semibold">{tableId}</span>
+        </header>
+        <div className="flex flex-1 items-center justify-center"><Empty icon={<Table2 className="h-8 w-8" />} title="数据表不存在或已删除" /></div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="app-drag titlebar-end flex h-12 shrink-0 items-center gap-1.5 border-b border-line px-3 text-[13px] md:px-5">
-        <nav aria-label="位置" className="flex min-w-0 flex-1 items-center gap-1.5">
-          {onBack && (
-            <button type="button" className="btn-ghost shrink-0 px-1.5" onClick={onBack}>
-              <ChevronLeft className="h-4 w-4" aria-hidden />目录
+      <DataTable
+        storageKey={`wiki-table-views:v1:${conn.identityKey}:${tableId}`}
+        rows={table ? table.rows : null}
+        cols={cols}
+        primaryKey={primaryKey}
+        defaultHidden={defaultHidden}
+        rowKey={(r) => r.id}
+        rowLabel={rowLabel}
+        searchPlaceholder="搜索记录"
+        searchText={searchText}
+        unitLabel="条"
+        itemNoun="记录"
+        headerClassName="titlebar-end"
+        renderHeaderLeft={({ shown, total }) => (
+          <nav aria-label="位置" className="flex min-w-0 items-center gap-1.5">
+            {onBack && (
+              <button type="button" className="btn-ghost shrink-0 px-1.5" onClick={onBack}>
+                <ChevronLeft className="h-4 w-4" aria-hidden />目录
+              </button>
+            )}
+            <Table2 className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+            <span aria-current="page" className="min-w-0 truncate text-[14px] font-semibold" title={table?.description || table?.title}>
+              {table?.title ?? tableId}
+            </span>
+            {table && <span className="shrink-0 text-[12px] tabular-nums text-faint">{shown === total ? `${total} 条` : `${shown} / ${total} 条`}</span>}
+            {table?.agent_access === false && <span className="quiet-badge shrink-0">仅内部</span>}
+          </nav>
+        )}
+        headerRight={<>
+          <SourceBadge conn={conn} className="hidden max-w-[18%] shrink-0 lg:inline-flex" />
+          {table && (
+            <button type="button" className="icon-btn shrink-0" aria-label="导出 CSV" title="导出 CSV" onClick={() => exportRef.current?.()}>
+              <Download className="h-4 w-4" aria-hidden />
             </button>
           )}
-          <Table2 className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-          <span aria-current="page" className="min-w-0 truncate font-semibold">{table?.title ?? tableId}</span>
-          {table && <span className="shrink-0 text-[12px] text-faint tabular-nums">{rows.length} 条</span>}
-          {table && <span className="quiet-badge shrink-0">{table.scope === "shared" ? "共享参考" : "按联系人"}</span>}
-          {table?.agent_access === false && <span className="quiet-badge shrink-0">仅内部</span>}
-        </nav>
-        <SourceBadge conn={conn} className="max-w-[24%] shrink-0" />
-        {table && !gone && <>
-          <button type="button" className="icon-btn shrink-0" aria-label="导出 CSV" title="导出 CSV" onClick={exportCsv}>
-            <Download className="h-4 w-4" aria-hidden />
-          </button>
-          {canWrite && <>
-            <button type="button" className="btn-outline shrink-0" onClick={() => setFieldDialog({ mode: "create" })}>
-              <Plus className="h-3.5 w-3.5" aria-hidden />添加字段
-            </button>
-            <button type="button" className="btn-primary shrink-0" onClick={() => setAddingRow(true)}>
+          {table && canWrite && <>
+            <button type="button" className="btn-primary h-8 shrink-0" onClick={() => setAddingRow(true)}>
               <Plus className="h-3.5 w-3.5" aria-hidden />新增记录
             </button>
             <button type="button" className="icon-btn shrink-0" aria-label="表格设置" title="表格设置" onClick={() => setSettingsOpen(true)}>
@@ -238,193 +246,91 @@ export function WikiTablePane({
             </button>
           </>}
         </>}
-      </div>
-
-      {table && !gone && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2 md:px-5">
-          <label className="relative block w-full max-w-xs">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" aria-hidden />
-            <input
-              type="search"
-              className="input h-8 border-transparent bg-hover pl-8 pr-7 text-[13px] focus:bg-panel"
-              placeholder="筛选记录"
-              aria-label="筛选记录"
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-            />
-            {q && (
-              <button type="button" className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-faint hover:text-fg" onClick={() => setQ("")} aria-label="清除筛选">
-                <X className="h-3.5 w-3.5" aria-hidden />
-              </button>
+        alerts={err ? (
+          <p role="alert" className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-1.5 text-2xs text-danger md:px-5">
+            <span className="min-w-0 truncate">{err}</span>
+            <button type="button" className="btn-ghost h-6 px-2 text-2xs" onClick={reload}>重试</button>
+          </p>
+        ) : undefined}
+        loading={online || conn.status.phase === "connecting"
+          ? <div className="flex justify-center py-12 text-muted"><Spinner /></div>
+          : <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />}
+        emptyRows={
+          <Empty icon={<Table2 className="h-7 w-7" />} title="暂无记录">
+            {table?.description && <div className="text-2xs text-faint">{table.description}</div>}
+            {canWrite && (
+              <div className="mt-1 flex items-center gap-2">
+                <button type="button" className="btn-primary" onClick={() => setAddingRow(true)}>
+                  <Plus className="h-3.5 w-3.5" aria-hidden />新增记录
+                </button>
+                <button type="button" className="btn-outline" onClick={() => setFieldDialog({ mode: "create" })}>
+                  <Plus className="h-3.5 w-3.5" aria-hidden />添加字段
+                </button>
+              </div>
             )}
-          </label>
-          {table.description && <span className="hidden min-w-0 truncate text-[12px] text-muted sm:inline">{table.description}</span>}
-        </div>
-      )}
-
-      <div className="min-h-0 flex-1 overflow-auto">
-        {gone ? <Empty icon={<Table2 className="h-8 w-8" />} title="数据表不存在或已删除" />
-          : err ? <div className="p-6 text-[13px] text-danger" role="alert">{err} <button type="button" className="btn-outline ml-2" onClick={reload}>重试</button></div>
-            : !table ? (online || conn.status.phase === "connecting"
-              ? <div className="flex justify-center py-12 text-muted"><Spinner /></div>
-              : <Empty icon={<Network className="h-6 w-6" />} title="设备未连接" />)
-              : (
-                <table className="w-full border-collapse text-left text-[13px]">
-                  <thead className="sticky top-0 z-10 bg-panel">
-                    <tr className="border-b border-line">
-                      {fields.map((spec) => {
-                        const Icon = KIND_ICON[KIND_OF[fieldKind(spec)] ?? "text"];
-                        const activeSort = sort?.key === spec.name ? sort.dir : null;
-                        return (
-                          <th key={spec.name} scope="col" className="group/th h-9 whitespace-nowrap border-r border-line/60 px-3 font-medium text-muted">
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-fg"
-                                onClick={() => toggleSort(spec.name)}
-                              >
-                                <Icon className="h-3.5 w-3.5 shrink-0 text-faint" aria-hidden />
-                                <span className="truncate">{spec.label}</span>
-                                {spec.required && <span className="text-danger">*</span>}
-                                {activeSort === "asc" && <ArrowUp className="h-3 w-3 shrink-0 text-primary" aria-hidden />}
-                                {activeSort === "desc" && <ArrowDown className="h-3 w-3 shrink-0 text-primary" aria-hidden />}
-                              </button>
-                              {canWrite && (
-                                <button
-                                  type="button"
-                                  className="rounded p-0.5 text-faint opacity-0 transition-opacity hover:bg-hover hover:text-fg group-hover/th:opacity-100 focus:opacity-100"
-                                  aria-label={`编辑字段 ${spec.label}`}
-                                  title="编辑字段"
-                                  onClick={() => setFieldDialog({ mode: "edit", spec })}
-                                >
-                                  <Pencil className="h-3 w-3" aria-hidden />
-                                </button>
-                              )}
-                            </div>
-                          </th>
-                        );
-                      })}
-                      {canWrite && (
-                        <th scope="col" className="h-9 w-10 px-2 text-center font-normal text-faint">
-                          <button
-                            type="button"
-                            className="icon-btn h-6 w-6"
-                            aria-label="添加字段"
-                            title="添加字段"
-                            onClick={() => setFieldDialog({ mode: "create" })}
-                          >
-                            <Plus className="h-3.5 w-3.5" aria-hidden />
-                          </button>
-                        </th>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.length === 0 ? (
-                      <tr>
-                        <td colSpan={fields.length + (canWrite ? 1 : 0)} className="py-12 text-center text-muted">
-                          <div className="flex flex-col items-center gap-2">
-                            <span>{q ? "没有匹配的记录" : "暂无记录"}</span>
-                            {canWrite && !q && (
-                              <button type="button" className="btn-outline" onClick={() => setAddingRow(true)}>
-                                <Plus className="h-3.5 w-3.5" aria-hidden />新增记录
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    ) : rows.map((row) => (
-                      <tr key={row.id} className="group/row border-b border-line/60 hover:bg-hover/50">
-                        {fields.map((spec) => {
-                          const val = row.values?.[spec.name];
-                          const isEditing = editingCell?.rowId === row.id && editingCell.field === spec.name;
-                          const cellEditable = canWrite && spec.editable !== false;
-                          return (
-                            <td key={spec.name} className="h-[38px] max-w-[280px] border-r border-line/40 px-3 align-middle">
-                              {isEditing ? (
-                                <div
-                                  className="flex items-center gap-1"
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Escape") setEditingCell(null);
-                                    if (e.key === "Enter" && spec.type !== "list") {
-                                      e.preventDefault();
-                                      void commitCell(row, spec, editingCell.value);
-                                    }
-                                  }}
-                                >
-                                  <div className="min-w-0 flex-1">
-                                    <FieldInput
-                                      spec={spec}
-                                      value={editingCell.value}
-                                      autoFocus
-                                      disabled={savingCell}
-                                      onChange={(next) => {
-                                        setEditingCell({ rowId: row.id, field: spec.name, value: next });
-                                        if (spec.type === "bool" || spec.type === "enum") {
-                                          void commitCell(row, spec, next);
-                                        }
-                                      }}
-                                    />
-                                  </div>
-                                  <button
-                                    type="button"
-                                    className="icon-btn h-6 w-6 shrink-0 text-primary"
-                                    aria-label="保存"
-                                    disabled={savingCell}
-                                    onClick={() => void commitCell(row, spec, editingCell.value)}
-                                  >
-                                    <Check className="h-3.5 w-3.5" aria-hidden />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="icon-btn h-6 w-6 shrink-0"
-                                    aria-label="取消"
-                                    disabled={savingCell}
-                                    onClick={() => setEditingCell(null)}
-                                  >
-                                    <X className="h-3.5 w-3.5" aria-hidden />
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={!cellEditable}
-                                  className={cx("flex h-full w-full items-center text-left", cellEditable && "cursor-pointer")}
-                                  onClick={() => cellEditable && setEditingCell({ rowId: row.id, field: spec.name, value: val ?? null })}
-                                >
-                                  <CellView spec={spec} value={val} />
-                                </button>
-                              )}
-                            </td>
-                          );
-                        })}
-                        {canWrite && (
-                          <td className="w-10 px-2 text-center align-middle">
-                            <button
-                              type="button"
-                              className="icon-btn h-6 w-6 text-faint opacity-0 transition-opacity hover:text-danger group-hover/row:opacity-100 focus:opacity-100"
-                              aria-label="删除记录"
-                              title="删除记录"
-                              onClick={() => setRemovingRow(row)}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                            </button>
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+          </Empty>
+        }
+        emptyFiltered={(clear) => (
+          <Empty icon={<Table2 className="h-7 w-7" />} title="没有符合条件的记录">
+            <button type="button" className="btn-outline mt-1" onClick={clear}>清除筛选</button>
+          </Empty>
+        )}
+        cellValue={cellValue}
+        canEditCell={editableCell}
+        onSaveCell={onSaveCell}
+        csvFilename={table ? `${table.title}-${new Date().toISOString().slice(0, 10)}.csv` : undefined}
+        canEditFields={canWrite}
+        canEditPrimaryField={canWrite}
+        canDeleteField={() => fields.length > 1}
+        onFieldCreate={(anchor) => setFieldDialog({ mode: "create", anchor })}
+        onFieldEdit={(col) => col.spec && setFieldDialog({ mode: "edit", spec: col.spec })}
+        onFieldDelete={(col) => col.spec && setFieldDialog({ mode: "delete", spec: col.spec })}
+        onBulkPatchRow={canWrite ? onBulkPatchRow : undefined}
+        onBulkDeleteRows={canWrite ? onBulkDeleteRows : undefined}
+        onRowDelete={canWrite ? (row) => setRemovingRow(row) : undefined}
+        viewActionsRef={viewActionsRef}
+        exportRef={exportRef}
+        renderMobileCard={(row) => (
+          <div
+            role={canWrite ? "button" : undefined}
+            tabIndex={canWrite ? 0 : undefined}
+            onClick={() => canWrite && setEditingRow(row)}
+            onKeyDown={(e) => { if (canWrite && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); setEditingRow(row); } }}
+            className="flex min-h-16 flex-col justify-center gap-1 border-b border-line px-4 py-2.5 transition-colors active:bg-hover"
+          >
+            <div className="flex items-center gap-2">
+              <span className="min-w-0 flex-1 truncate text-[14px] font-medium">{rowLabel(row)}</span>
+              {canWrite && (
+                <button type="button" className="icon-btn h-7 w-7 text-faint hover:text-danger" aria-label={`删除 ${rowLabel(row)}`}
+                  onClick={(e) => { e.stopPropagation(); setRemovingRow(row); }}>
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                </button>
               )}
-      </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted">
+              {fields.slice(1, 4).map((spec) => {
+                const v = row.values?.[spec.name];
+                if (isEmptyValue(v)) return null;
+                return (
+                  <span key={spec.name} className="inline-flex items-center gap-1 truncate">
+                    <span className="text-faint">{spec.label}:</span>
+                    <Cell spec={spec} value={v} />
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      />
 
       {addingRow && table && (
-        <AddRowModal
+        <RowFormModal
           conn={conn}
           table={table}
           fields={fields}
+          row={null}
           onClose={() => setAddingRow(false)}
-          onCreated={(row, rev) => {
+          onSaved={(row, rev) => {
             setTable((cur) => cur ? { ...cur, revision: rev, rows: [...cur.rows, row] } : cur);
             setAddingRow(false);
             onChanged();
@@ -432,14 +338,54 @@ export function WikiTablePane({
         />
       )}
 
-      {fieldDialog && table && (
+      {editingRow && table && (
+        <RowFormModal
+          conn={conn}
+          table={table}
+          fields={fields}
+          row={editingRow}
+          onClose={() => setEditingRow(null)}
+          onSaved={(row, rev) => {
+            setTable((cur) => cur ? { ...cur, revision: rev, rows: cur.rows.map((r) => (r.id === row.id ? row : r)) } : cur);
+            setEditingRow(null);
+            onChanged();
+          }}
+        />
+      )}
+
+      {fieldDialog && (fieldDialog.mode === "create" || fieldDialog.mode === "edit") && table && (
         <TableFieldModal
           conn={conn}
           table={table}
           spec={fieldDialog.mode === "edit" ? fieldDialog.spec : null}
           onClose={() => setFieldDialog(null)}
-          onSaved={(next) => {
+          onSaved={(next, createdName) => {
             setTable(next);
+            if (createdName) {
+              viewActionsRef.current?.revealColumn(createdName, fieldDialog.mode === "create" ? fieldDialog.anchor : undefined);
+            }
+            setFieldDialog(null);
+            onChanged();
+          }}
+          onDeleted={(name, next) => {
+            setTable(next);
+            viewActionsRef.current?.pruneColumn(name);
+            setFieldDialog(null);
+            onChanged();
+          }}
+          onStale={reload}
+        />
+      )}
+
+      {fieldDialog?.mode === "delete" && table && (
+        <DeleteTableFieldModal
+          conn={conn}
+          table={table}
+          spec={fieldDialog.spec}
+          onClose={() => setFieldDialog(null)}
+          onDeleted={(next) => {
+            setTable(next);
+            viewActionsRef.current?.pruneColumn(fieldDialog.spec.name);
             setFieldDialog(null);
             onChanged();
           }}
@@ -487,11 +433,14 @@ export function WikiTablePane({
   );
 }
 
-function AddRowModal({ conn, table, fields, onClose, onCreated }: {
-  conn: DeviceConn; table: WikiTable; fields: FieldSpec[]; onClose: () => void; onCreated: (row: WikiTableRow, rev: string) => void;
+function RowFormModal({ conn, table, fields, row, onClose, onSaved }: {
+  conn: DeviceConn; table: WikiTable; fields: FieldSpec[]; row: WikiTableRow | null;
+  onClose: () => void; onSaved: (row: WikiTableRow, rev: string) => void;
 }) {
   const [values, setValues] = useState<Record<string, unknown>>(() =>
-    Object.fromEntries(fields.filter((f) => f.default !== undefined && f.default !== null).map((f) => [f.name, f.default])),
+    row
+      ? { ...(row.values ?? {}) }
+      : Object.fromEntries(fields.filter((f) => f.default !== undefined && f.default !== null).map((f) => [f.name, f.default])),
   );
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -501,9 +450,11 @@ function AddRowModal({ conn, table, fields, onClose, onCreated }: {
     setBusy(true);
     setErr("");
     try {
-      const res = await conn.client.createWikiTableRow(table.id, { values });
-      toast("已新增记录", "ok");
-      onCreated(res.row, res.revision);
+      const res = row
+        ? await conn.client.patchWikiTableRow(table.id, row.id, { values })
+        : await conn.client.createWikiTableRow(table.id, { values });
+      toast(row ? "记录已更新" : "已新增记录", "ok");
+      onSaved(res.row, res.revision);
     } catch (ex) {
       setErr(errText(ex));
       setBusy(false);
@@ -511,7 +462,7 @@ function AddRowModal({ conn, table, fields, onClose, onCreated }: {
   };
 
   return (
-    <Modal open onClose={() => !busy && onClose()} title={`新增记录 · ${table.title}`}>
+    <Modal open onClose={() => !busy && onClose()} title={row ? `编辑记录 · ${table.title}` : `新增记录 · ${table.title}`}>
       <form className="space-y-3" onSubmit={submit}>
         {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
         {fields.filter((f) => f.editable !== false).map((spec) => (
@@ -533,24 +484,32 @@ function AddRowModal({ conn, table, fields, onClose, onCreated }: {
   );
 }
 
-function TableFieldModal({ conn, table, spec, onClose, onSaved, onStale }: {
-  conn: DeviceConn; table: WikiTable; spec: FieldSpec | null; onClose: () => void; onSaved: (t: WikiTable) => void; onStale: () => void;
+function TableFieldModal({ conn, table, spec, onClose, onSaved, onDeleted, onStale }: {
+  conn: DeviceConn; table: WikiTable; spec: FieldSpec | null;
+  onClose: () => void; onSaved: (t: WikiTable, createdName?: string) => void;
+  onDeleted: (name: string, t: WikiTable) => void; onStale: () => void;
 }) {
   const [label, setLabel] = useState(spec?.label ?? "");
   const [type, setType] = useState<FieldSpec["type"]>(spec?.type ?? "string");
   const [optionsText, setOptionsText] = useState((spec?.options ?? []).join("\n"));
   const [required, setRequired] = useState(Boolean(spec?.required));
-  const [aiAccess, setAiAccess] = useState<FieldAiAccess>(spec?.ai_access ?? (table.scope === "shared" ? "read" : "write"));
+  const [aiAccess, setAiAccess] = useState<FieldAiAccess>(spec?.ai_access ?? "read");
+  const [usage, setUsage] = useState<Record<string, number> | null>(null);
+  const [replacements, setReplacements] = useState<Record<string, string | null>>({});
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const typeLocked = Boolean(spec && table.rows.some((r) => !isEmptyValue(r.values?.[spec.name])));
+
+  const parsedOptions = useMemo(
+    () => [...new Set(optionsText.split(/\n|[,，]/).map((s) => s.trim()).filter(Boolean))],
+    [optionsText],
+  );
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const cleanLabel = label.trim();
     if (!cleanLabel) { setErr("字段名称不能为空"); return; }
-    const options = optionsText.split(/\n|[,，]/).map((s) => s.trim()).filter(Boolean);
-    if (type === "enum" && options.length === 0) { setErr("单选字段至少填写一个选项"); return; }
+    if (type === "enum" && parsedOptions.length === 0) { setErr("单选字段至少填写一个选项"); return; }
     setBusy(true);
     setErr("");
     try {
@@ -559,14 +518,34 @@ function TableFieldModal({ conn, table, spec, onClose, onSaved, onStale }: {
         type,
         required,
         ai_access: aiAccess,
-        ...(type === "enum" || type === "list" ? { options } : {}),
+        ...(type === "enum" || type === "list" ? { options: parsedOptions } : {}),
       };
-      const next = spec
-        ? await conn.client.patchWikiTableField(table.id, spec.name, { revision: table.revision, changes: payload })
-        : await conn.client.createWikiTableField(table.id, { revision: table.revision, field: payload });
-      toast(spec ? "字段已更新" : "字段已添加", "ok");
-      onSaved(next);
+      if (spec) {
+        const next = await conn.client.patchWikiTableField(table.id, spec.name, {
+          revision: table.revision,
+          changes: payload,
+          ...(usage ? { replacements } : {}),
+        });
+        toast("字段已更新", "ok");
+        onSaved(next);
+      } else {
+        const next = await conn.client.createWikiTableField(table.id, { revision: table.revision, field: payload });
+        toast("字段已添加", "ok");
+        onSaved(next, next.created?.name);
+      }
     } catch (ex) {
+      if (errCode(ex) === "OPTIONS_IN_USE" && ex instanceof ApiError) {
+        const used = (ex.data?.usage ?? {}) as Record<string, number>;
+        setUsage(used);
+        setReplacements((cur) => {
+          const nextRep: Record<string, string | null> = {};
+          for (const k of Object.keys(used)) nextRep[k] = cur[k] ?? (parsedOptions[0] ?? null);
+          return nextRep;
+        });
+        setErr("被删除的选项仍在记录中使用，请选择替换项后再保存");
+        setBusy(false);
+        return;
+      }
       if (errCode(ex) === "REVISION_CONFLICT" || isUnconfirmed(ex)) onStale();
       setErr(errText(ex));
       setBusy(false);
@@ -580,7 +559,7 @@ function TableFieldModal({ conn, table, spec, onClose, onSaved, onStale }: {
     try {
       const next = await conn.client.deleteWikiTableField(table.id, spec.name, table.revision);
       toast("字段已删除", "ok");
-      onSaved(next);
+      onDeleted(spec.name, next);
     } catch (ex) {
       if (errCode(ex) === "REVISION_CONFLICT" || isUnconfirmed(ex)) onStale();
       setErr(errText(ex));
@@ -600,8 +579,26 @@ function TableFieldModal({ conn, table, spec, onClose, onSaved, onStale }: {
         </Field>
         {(type === "enum" || type === "list") && (
           <Field label="选项（每行或逗号分隔）">
-            <textarea className="input min-h-[76px] py-2" value={optionsText} onChange={(e) => setOptionsText(e.target.value)} disabled={busy} />
+            <textarea className="input min-h-[76px] py-2" value={optionsText} onChange={(e) => { setOptionsText(e.target.value); setUsage(null); }} disabled={busy} />
           </Field>
+        )}
+        {usage && Object.keys(usage).length > 0 && (
+          <div className="space-y-2 rounded-lg border border-line bg-app p-2.5">
+            <p className="text-[12px] font-medium text-muted">为已使用的旧选项选择替换值</p>
+            {Object.entries(usage).map(([oldOpt, count]) => (
+              <div key={oldOpt} className="flex items-center gap-2 text-[13px]">
+                <span className="min-w-0 flex-1 truncate">{oldOpt} <span className="text-faint">({count} 条)</span></span>
+                <Select
+                  aria-label={`替换 ${oldOpt}`}
+                  wrapperClassName="!w-36 shrink-0"
+                  value={replacements[oldOpt] ?? ""}
+                  onChange={(v) => setReplacements((cur) => ({ ...cur, [oldOpt]: v || null }))}
+                  options={[{ value: "", label: "清空" }, ...parsedOptions.map((o) => ({ value: o, label: o }))]}
+                  disabled={busy}
+                />
+              </div>
+            ))}
+          </div>
         )}
         <Field label="AI 权限">
           <Select value={aiAccess} onChange={(v) => setAiAccess(v as FieldAiAccess)} options={AI_OPTIONS} disabled={busy} />
@@ -626,13 +623,43 @@ function TableFieldModal({ conn, table, spec, onClose, onSaved, onStale }: {
   );
 }
 
+function DeleteTableFieldModal({ conn, table, spec, onClose, onDeleted, onStale }: {
+  conn: DeviceConn; table: WikiTable; spec: FieldSpec;
+  onClose: () => void; onDeleted: (next: WikiTable) => void; onStale: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const remove = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      const next = await conn.client.deleteWikiTableField(table.id, spec.name, table.revision);
+      toast("字段已删除", "ok");
+      onDeleted(next);
+    } catch (ex) {
+      if (errCode(ex) === "REVISION_CONFLICT" || isUnconfirmed(ex)) onStale();
+      setErr(errText(ex));
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal open onClose={() => !busy && onClose()} title={`删除字段「${spec.label}」？`} description="删除后该列在所有记录中的值将一并移除。">
+      {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
+      <div className="flex justify-end gap-2 pt-2">
+        <button type="button" className="btn-outline" disabled={busy} onClick={onClose}>取消</button>
+        <button type="button" className="btn-danger" disabled={busy} onClick={() => void remove()}>删除</button>
+      </div>
+    </Modal>
+  );
+}
+
 function TableSettingsModal({ conn, table, categories, onClose, onSaved, onStale }: {
-  conn: DeviceConn; table: WikiTable; categories: WikiCategory[]; onClose: () => void; onSaved: (t: WikiTable) => void; onStale: () => void;
+  conn: DeviceConn; table: WikiTable; categories: WikiCategory[];
+  onClose: () => void; onSaved: (t: WikiTable) => void; onStale: () => void;
 }) {
   const [title, setTitle] = useState(table.title);
   const [description, setDescription] = useState(table.description);
   const [category, setCategory] = useState(table.category);
-  const [scope, setScope] = useState<WikiTableScope>(table.scope ?? "per_contact");
   const [agentAccess, setAgentAccess] = useState(table.agent_access);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -648,7 +675,6 @@ function TableSettingsModal({ conn, table, categories, onClose, onSaved, onStale
         title: title.trim(),
         description: description.trim(),
         category,
-        scope,
         agent_access: agentAccess,
       });
       toast("表格设置已保存", "ok");
@@ -675,11 +701,8 @@ function TableSettingsModal({ conn, table, categories, onClose, onSaved, onStale
             <Select value={category} onChange={setCategory} options={[{ value: "", label: "未分类" }, ...categories.map((c) => ({ value: c.id, label: c.name }))]} disabled={busy} />
           </Field>
         )}
-        <Field label="数据范围">
-          <Select value={scope} onChange={(v) => setScope(v as WikiTableScope)} options={SCOPE_OPTIONS} disabled={busy} />
-        </Field>
         <label className="flex items-center justify-between py-1 text-[13px]">
-          <span>允许 AI 员工查阅与按权限维护</span>
+          <span>允许 AI 员工访问</span>
           <Switch checked={agentAccess} onChange={setAgentAccess} disabled={busy} label="允许 AI 员工访问" />
         </label>
         <div className="flex justify-end gap-2 pt-2">
@@ -710,7 +733,7 @@ function DeleteTableModal({ conn, table, onClose, onStale, onDeleted }: {
     }
   };
   return (
-    <Modal open onClose={() => !busy && onClose()} title={`删除「${table.title}」？`} description="删除后表结构与记录将一并移除。">
+    <Modal open onClose={() => !busy && onClose()} title={`删除「${table.title}」？`} description="删除后表结构与记录将移入回收站。">
       {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
       <div className="flex justify-end gap-2 pt-2">
         <button type="button" className="btn-outline" disabled={busy} onClick={onClose}>取消</button>
@@ -728,12 +751,12 @@ export function NewTableModal({
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [category, setCategory] = useState("");
-  const [scope, setScope] = useState<WikiTableScope>("per_contact");
   const [agentAccess, setAgentAccess] = useState(true);
+  const [defaultAiAccess, setDefaultAiAccess] = useState<FieldAiAccess>("read");
   const [cols, setCols] = useState<{ label: string; type: FieldSpec["type"] }[]>([
-    { label: "姓名", type: "string" },
-    { label: "手机号", type: "string" },
+    { label: "名称", type: "string" },
     { label: "状态", type: "string" },
+    { label: "备注", type: "string" },
   ]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
@@ -741,9 +764,8 @@ export function NewTableModal({
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!title.trim()) { setErr("表格名称不能为空"); return; }
-    const defaultAccess: FieldAiAccess = scope === "shared" ? "read" : "write";
     const fields = cols
-      .map((c) => ({ label: c.label.trim(), type: c.type, ai_access: defaultAccess }))
+      .map((c) => ({ label: c.label.trim(), type: c.type, ai_access: defaultAiAccess }))
       .filter((c) => c.label);
     if (!fields.length) { setErr("至少保留一个字段"); return; }
     setBusy(true);
@@ -753,7 +775,6 @@ export function NewTableModal({
         title: title.trim(),
         description: description.trim(),
         category,
-        scope,
         agent_access: agentAccess,
         fields,
       });
@@ -770,7 +791,7 @@ export function NewTableModal({
       <form className="space-y-3" onSubmit={submit}>
         {err && <p className="text-[13px] text-danger" role="alert">{err}</p>}
         <Field label="表格名称">
-          <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="如：到访登记表、商品台账" maxLength={60} autoFocus disabled={busy} />
+          <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="如：到访登记表、价目台账" maxLength={60} autoFocus disabled={busy} />
         </Field>
         <Field label="用途说明（可选）">
           <input className="input" value={description} onChange={(e) => setDescription(e.target.value)} maxLength={300} disabled={busy} />
@@ -780,9 +801,6 @@ export function NewTableModal({
             <Select value={category} onChange={setCategory} options={[{ value: "", label: "未分类" }, ...categories.map((c) => ({ value: c.id, label: c.name }))]} disabled={busy} />
           </Field>
         )}
-        <Field label="数据范围">
-          <Select value={scope} onChange={(v) => setScope(v as WikiTableScope)} options={SCOPE_OPTIONS} disabled={busy} />
-        </Field>
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[12px] font-medium text-muted">初始字段</span>
@@ -798,25 +816,26 @@ export function NewTableModal({
           {cols.map((col, idx) => (
             <div key={idx} className="flex items-center gap-1.5">
               <input
-                className="input h-8 flex-1 text-[13px]"
-                placeholder="字段名称"
+                className="input h-8 flex-1"
                 value={col.label}
+                placeholder="字段名称"
+                maxLength={40}
                 disabled={busy}
                 onChange={(e) => setCols((cur) => cur.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)))}
               />
               <div className="w-28 shrink-0">
                 <Select
                   value={col.type}
-                  disabled={busy}
-                  options={FIELD_TYPE_OPTIONS}
                   onChange={(v) => setCols((cur) => cur.map((x, i) => (i === idx ? { ...x, type: v as FieldSpec["type"] } : x)))}
+                  options={FIELD_TYPE_OPTIONS.filter((o) => o.value !== "enum")}
+                  disabled={busy}
                 />
               </div>
               {cols.length > 1 && (
                 <button
                   type="button"
                   className="icon-btn h-7 w-7 shrink-0"
-                  aria-label="移除字段"
+                  aria-label="移除该列"
                   disabled={busy}
                   onClick={() => setCols((cur) => cur.filter((_, i) => i !== idx))}
                 >
@@ -826,8 +845,11 @@ export function NewTableModal({
             </div>
           ))}
         </div>
+        <Field label="字段默认 AI 权限">
+          <Select value={defaultAiAccess} onChange={(v) => setDefaultAiAccess(v as FieldAiAccess)} options={AI_OPTIONS} disabled={busy} />
+        </Field>
         <label className="flex items-center justify-between py-1 text-[13px]">
-          <span>允许 AI 员工查阅与维护</span>
+          <span>允许 AI 员工访问</span>
           <Switch checked={agentAccess} onChange={setAgentAccess} disabled={busy} label="允许 AI 员工访问" />
         </label>
         <div className="flex justify-end gap-2 pt-2">

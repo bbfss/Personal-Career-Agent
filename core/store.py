@@ -1393,6 +1393,28 @@ class Store:
             ).fetchone()
         return self._row_wiki_op(row) if row else None
 
+    def has_unseen_wiki_ops_on_path(self, path: str, parent_op_id: str, exclude_device: str) -> bool:
+        """判断本机在 parent_op_id 之后是否还有来自其他设备的新变更（用于共享表删除分叉保护）。"""
+        with self._lock:
+            parent_row = (
+                self._db.execute(
+                    "SELECT id FROM wiki_ops WHERE path=? AND op_id=?",
+                    (str(path), str(parent_op_id)),
+                ).fetchone()
+                if parent_op_id else None
+            )
+            if parent_row is None:
+                hit = self._db.execute(
+                    "SELECT 1 FROM wiki_ops WHERE path=? AND origin_device<>? LIMIT 1",
+                    (str(path), str(exclude_device)),
+                ).fetchone()
+                return hit is not None
+            hit = self._db.execute(
+                "SELECT 1 FROM wiki_ops WHERE path=? AND id>? AND origin_device<>? LIMIT 1",
+                (str(path), int(parent_row[0]), str(exclude_device)),
+            ).fetchone()
+            return hit is not None
+
     def record_wiki_op(
         self,
         *,

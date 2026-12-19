@@ -359,8 +359,7 @@ def wiki_catalog_summary(ctx: ToolContext, *, max_items: int = 40) -> str:
         t_parts = []
         for t in tables[:15]:
             flabels = "/".join(f["label"] for f in (t.get("fields") or [])[:6])
-            scope_tag = "共享参考" if t.get("scope") == "shared" else "按联系人"
-            t_parts.append(f"{t['title']}（id={t['id']}，{scope_tag}" + (f"，字段：{flabels}" if flabels else "") + "）")
+            t_parts.append(f"{t['title']}（id={t['id']}" + (f"，字段：{flabels}" if flabels else "") + "）")
         extra_t = len(tables) - len(t_parts)
         t_suffix = f"（另有 {extra_t} 张表可用 query_wiki_table 查看）" if extra_t > 0 else ""
         lines.append(f"- 数据表：{'、'.join(t_parts)}{t_suffix}（查表用 query_wiki_table，登记/更新用 upsert_wiki_table_row）")

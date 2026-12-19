@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from plugins.knowledge.search_wiki import read_wiki, search_wiki
 
-from . import llm, wiki_tables
+from . import llm, wiki_sync, wiki_tables
 from .tools import ToolContext, ToolError
 from .workspace import ai_readable, parse_wiki, private_wiki_docs
 from .workspace_config import config as workspace_config
@@ -52,8 +52,8 @@ TOOLS = [
     schema("query_wiki_table", "按表编号或表名查询知识库数据表的结构与记录", "table_id query limit", ["table_id"]),
     schema(
         "create_wiki_table",
-        "仅当老板明确要求新建一张业务数据表时使用：在知识库中创建结构化数据表。scope 可取 per_contact（按联系人隔离，默认，适合登记/预约/跟进流水）或 shared（全员共享参考表，默认只读，适合价目/门店/目录）。fields_json 为 JSON 数组字符串，每项含 label、type（string/number/int/date/bool/enum/list）、可选 options/required/ai_access（write/read/none，默认 read）。",
-        "title description category scope fields_json",
+        "仅当老板明确要求新建一张业务数据表时使用：在知识库中创建共享结构化数据表。fields_json 为 JSON 数组字符串，每项含 label、type（string/number/int/date/bool/enum/list）、可选 options/required/ai_access（write/read/none，默认 read，若希望 AI 员工自动登记请设为 write）。",
+        "title description category fields_json",
         ["title"],
     ),
     schema(
@@ -241,7 +241,6 @@ class Lookup:
                     args["table_id"],
                     actor=self.ctx.actor,
                     query=args.get("query", ""),
-                    enforce_scope=False,
                     limit=limit,
                 )
             except (Problem, ValueError) as exc:
@@ -268,21 +267,26 @@ class Lookup:
                     title=args["title"],
                     description=args.get("description", ""),
                     category=args.get("category", ""),
-                    scope=args.get("scope", "").strip() or "per_contact",
                     agent_access=True,
                     fields=fields_list,
                 )
             except Problem as exc:
                 return {"error": str(exc.payload.get("detail") or exc)}
             self.mutated = True
-            self.ctx.store.publish({"type": "wiki", "table_id": created["id"], "action": "create"})
+            wiki_sync.publish_table_mutation(
+                self.ctx.workspace,
+                self.ctx.store,
+                created["id"],
+                action="create",
+                title=created["title"],
+                is_private=not created["agent_access"],
+            )
             self.steps.append(f"创建知识库数据表「{created['title']}」")
             self.refs["wiki", f"table:{created['id']}"] = dict(kind="wiki", id=f"table:{created['id']}", title=created["title"])
             return {
                 "ok": True,
                 "id": created["id"],
                 "title": created["title"],
-                "scope": created["scope"],
                 "fields": [{"name": f["name"], "label": f["label"], "type": f["type"], "ai_access": f["ai_access"]} for f in created["fields"]],
             }
         if name == "add_wiki_table_field":
@@ -315,7 +319,14 @@ class Lookup:
             except Problem as exc:
                 return {"error": str(exc.payload.get("detail") or exc)}
             self.mutated = True
-            self.ctx.store.publish({"type": "wiki", "table_id": target["id"], "action": "update"})
+            wiki_sync.publish_table_mutation(
+                self.ctx.workspace,
+                self.ctx.store,
+                target["id"],
+                action="update",
+                title=updated["title"],
+                is_private=not updated["agent_access"],
+            )
             self.steps.append(f"为「{updated['title']}」新增字段「{updated['created']['label']}」")
             self.refs["wiki", f"table:{updated['id']}"] = dict(kind="wiki", id=f"table:{updated['id']}", title=updated["title"])
             return {"ok": True, "table_id": updated["id"], "title": updated["title"], "field": updated["created"]}

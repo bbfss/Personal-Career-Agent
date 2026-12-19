@@ -1,5 +1,5 @@
 """知识库多维数据表（Wiki Tables / Bases）端到端测试：
-覆盖 REST CRUD、老板手工增删改字段、AI 工具权限隔离、动态 <wiki-catalog> 注入与老板助理建表。
+覆盖 REST CRUD、手工增删改字段、共享表 AI 权限隔离、动态 <wiki-catalog> 注入与老板助理建表。
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import re
 import pytest
 from fastapi.testclient import TestClient
 
-from core import agent_loop, llm, wiki_tables
+from core import agent_loop, llm
 from core.channels_adapter import build_channels
 from core.server import create_app
 from core.tools import ToolContext
@@ -36,7 +36,7 @@ def test_wiki_table_rest_schema_and_row_crud(general_client):
     assert "wiki_tables_v1" in c.get("/api/env/info").json()["capabilities"]
     assert c.get("/api/wiki/tables").json() == []
 
-    # 1) 创建数据表
+    # 1) 创建数据表（统一为共享表，无 scope 字段）
     created = c.post("/api/wiki/tables", json={
         "title": "到访登记表",
         "description": "登记预约来访信息",
@@ -45,7 +45,7 @@ def test_wiki_table_rest_schema_and_row_crud(general_client):
             {"name": "visitor", "label": "姓名", "type": "string", "required": True, "ai_access": "write"},
             {"name": "status", "label": "状态", "type": "enum", "options": ["待到访", "已到访"], "default": "待到访", "ai_access": "write"},
             {"name": "internal_cost", "label": "内部备注", "type": "string", "ai_access": "none"},
-            {"name": "owner_note", "label": "老板批注", "type": "string", "ai_access": "read"},
+            {"name": "owner_note", "label": "批注", "type": "string", "ai_access": "read"},
         ],
     })
     assert created.status_code == 200, created.text
@@ -53,9 +53,10 @@ def test_wiki_table_rest_schema_and_row_crud(general_client):
     tid = table["id"]
     rev = table["revision"]
     assert table["title"] == "到访登记表"
+    assert "scope" not in table
     assert len(table["fields"]) == 4
 
-    # 2) 老板手动新增字段（中文名自动生成 ASCII 编号）
+    # 2) 手动新增字段（中文名自动生成 ASCII 编号）
     added = c.post(f"/api/wiki/tables/{tid}/fields", json={
         "revision": rev,
         "field": {"label": "来访人数", "type": "int", "ai_access": "write"},
@@ -121,7 +122,7 @@ def test_wiki_table_rest_schema_and_row_crud(general_client):
     dup = c.post("/api/wiki/tables", json={"title": "到访登记表"})
     assert dup.status_code == 409
 
-    # 行内更新 + 删除字段 + 删除行 + 删除表
+    # 行内更新 + 删除字段 + 删除行 + 删除表（软删除进 .trash）
     up_row = c.patch(f"/api/wiki/tables/{tid}/rows/{row['id']}", json={"values": {"状态": "已到访"}})
     assert up_row.status_code == 200
     assert up_row.json()["row"]["values"]["status"] == "已到访"
@@ -138,6 +139,7 @@ def test_wiki_table_rest_schema_and_row_crud(general_client):
     rev = c.get(f"/api/wiki/tables/{tid}").json()["revision"]
     assert c.delete(f"/api/wiki/tables/{tid}", params={"rev": rev}).status_code == 200
     assert c.get(f"/api/wiki/tables/{tid}").status_code == 404
+    assert list((c.app.state.pca.ws.root / ".trash").rglob(f"{tid}.json"))
 
 
 def test_wiki_table_ai_tools_permissions_and_dynamic_catalog(general_client):
@@ -147,7 +149,7 @@ def test_wiki_table_ai_tools_permissions_and_dynamic_catalog(general_client):
     other_cid = c.post("/api/contacts", json={"name": "陈先生"}).json()["id"]
     S.store.add_message(cid, "customer", "帮我登记下明天到访")
 
-    # 公开表（含 write / read / none 三种权限字段）+ 仅内部表
+    # 公开共享表（含 write / read / none 三种权限字段）+ 仅内部表
     pub = c.post("/api/wiki/tables", json={
         "id": "visit_log",
         "title": "到访登记表",
@@ -185,37 +187,27 @@ def test_wiki_table_ai_tools_permissions_and_dynamic_catalog(general_client):
     assert "内部财务账本" not in turn_ctx and "finance_private" not in turn_ctx
     assert not INDUSTRY_RE.findall(turn_ctx)
 
-    # 2) B1 & B2 严格隔离验证：
-    # - 外部 AI 不传 contact_id 查询 per_contact 表，依然强制仅返回当前联系人的记录（绝不泄露陈先生）
-    queried_no_cid = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "到访登记表", "query": "陈先生"})
-    assert queried_no_cid["ok"] is True
-    assert queried_no_cid["result"]["total"] == 0
+    # 2) 共享表查询：返回全部可读行并严格剥离 ai_access=none 字段；仅内部表不可见
+    queried_all = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "到访登记表"})
+    assert queried_all["ok"] is True
+    assert queried_all["result"]["total"] == 2
+    assert "绝密" not in json.dumps(queried_all, ensure_ascii=False)
+    for row in queried_all["result"]["rows"]:
+        assert "secret_memo" not in row["values"]
 
-    queried = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "到访登记表"})
-    assert queried["ok"] is True
-    assert queried["result"]["total"] == 1
-    row_vals = queried["result"]["rows"][0]["values"]
-    assert row_vals["name"] == "林女士" and row_vals["vip_level"] == "金卡"
-    assert "secret_memo" not in row_vals and "绝密" not in json.dumps(queried, ensure_ascii=False)
+    # 支持按 contact_id="current" 筛选当前联系人记录
+    queried_cur = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "visit_log", "contact_id": "current"})
+    assert queried_cur["ok"] is True and queried_cur["result"]["total"] == 1
+    assert queried_cur["result"]["rows"][0]["values"]["name"] == "林女士"
 
-    cross_contact = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "visit_log", "contact_id": other_cid})
-    assert cross_contact["ok"] is False
+    # 仅内部表查询被拒绝
+    priv_query = S.plugins.call(agent_ctx, "query_wiki_table", {"table_id": "finance_private"})
+    assert priv_query["ok"] is False
 
-    # - B2 越权篡改拦截：拿另一个联系人的 row_id 调用 upsert_wiki_table_row 必须拒绝
-    other_rows = c.get(f"/api/wiki/tables/{pub['id']}").json()["rows"]
-    other_row_id = next(r["id"] for r in other_rows if r.get("contact_id") == other_cid)
-    hijack = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
-        "table_id": "visit_log",
-        "row_id": other_row_id,
-        "values": {"visit_at": "被越权篡改"},
-    })
-    assert hijack["ok"] is False
-
-    # - 共享参考表（scope=shared）默认字段 ai_access=read，对外 AI 可查全部行但不能篡改
+    # 3) 只读参考表默认字段 ai_access=read，对外 AI 可查全部行但不能篡改
     shared_tbl = c.post("/api/wiki/tables", json={
         "id": "price_list",
         "title": "价目表",
-        "scope": "shared",
         "agent_access": True,
         "fields": [
             {"name": "item", "label": "项目", "type": "string"},
@@ -233,7 +225,7 @@ def test_wiki_table_ai_tools_permissions_and_dynamic_catalog(general_client):
     })
     assert tamper_shared["ok"] is False
 
-    # - M4 学习数据脱敏守卫：引用已设为私密的表/字段轨迹会被 text_references_private_wiki 捕获
+    # 4) 学习数据脱敏守卫：引用已设为私密的表/字段轨迹会被 text_references_private_wiki 捕获
     from core.workspace import text_references_private_wiki
     tainted_trace = [{
         "name": "query_wiki_table",
@@ -243,7 +235,7 @@ def test_wiki_table_ai_tools_permissions_and_dynamic_catalog(general_client):
     }]
     assert text_references_private_wiki(S.ws, "普通回复", tool_trace=tainted_trace) is True
 
-    # - M10 分类删除联动检查与迁移
+    # 5) 分类删除联动检查与迁移
     cat_rev = c.get("/api/wiki/categories").json()["revision"]
     cats = c.put("/api/wiki/categories", json={"revision": cat_rev, "items": [{"id": "ops", "name": "运营"}]}).json()
     t_rev = c.get("/api/wiki/tables/price_list").json()["revision"]
@@ -253,26 +245,36 @@ def test_wiki_table_ai_tools_permissions_and_dynamic_catalog(general_client):
     assert moved.status_code == 200
     assert c.get("/api/wiki/tables/price_list").json()["category"] == ""
 
-    # - m2 保留目录 _tables 禁止作为普通文档路径写入
+    # 6) 保留目录 _tables 禁止作为普通文档路径写入
     with pytest.raises(ValueError):
         S.ws.wiki_path("_tables/evil.md", write=True)
 
-    # 3) upsert_wiki_table_row：可写字段正常更新当前联系人记录；只读/隐藏字段严格拒绝
+    # 7) upsert_wiki_table_row：按 match 更新可写字段，不传 match 时新增记录；只读/隐藏字段严格拒绝
     up = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
         "table_id": "visit_log",
+        "match": {"姓名": "林女士"},
         "values": {"到访时间": "明天下午3点"},
     })
     assert up["ok"] is True and up["result"]["action"] == "updated"
     assert up["result"]["row"]["values"]["visit_at"] == "明天下午3点"
 
+    added_by_ai = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
+        "table_id": "visit_log",
+        "values": {"姓名": "赵先生", "到访时间": "周五上午"},
+    })
+    assert added_by_ai["ok"] is True and added_by_ai["result"]["action"] == "created"
+    assert added_by_ai["result"]["row"]["values"]["name"] == "赵先生"
+
     bad_read = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
         "table_id": "visit_log",
+        "match": {"姓名": "林女士"},
         "values": {"vip_level": "钻石"},
     })
     assert bad_read["ok"] is False
 
     bad_none = S.plugins.call(agent_ctx, "upsert_wiki_table_row", {
         "table_id": "visit_log",
+        "match": {"姓名": "林女士"},
         "values": {"secret_memo": "篡改"},
     })
     assert bad_none["ok"] is False

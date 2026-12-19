@@ -161,3 +161,107 @@ def test_wiki_sync_security_and_agent_create_event(tmp_path, monkeypatch):
         assert agent_events[0]["name"] == "售后专员"
         assert agent_events[0]["actor"] == "上海主站"
         assert agent_events[0]["agent_id"] == created["id"]
+
+
+def test_wiki_sync_shared_tables_row_merge_and_tombstones(tmp_path, monkeypatch):
+    with make_node(tmp_path, monkeypatch, "tbl_a", "MacBook") as (ca, sa), \
+         make_node(tmp_path, monkeypatch, "tbl_b", "VPS") as (cb, sb):
+        # 1) MacBook 建共享表并写入初始行 r0，同步到 VPS
+        t0 = ok(ca.post("/api/wiki/tables", json={
+            "id": "orders",
+            "title": "订单台账",
+            "agent_access": True,
+            "fields": [
+                {"name": "customer", "label": "客户", "type": "string", "required": True, "ai_access": "write"},
+                {"name": "status", "label": "状态", "type": "enum", "options": ["待确认", "已确认", "已完成"], "default": "待确认", "ai_access": "write"},
+                {"name": "note", "label": "备注", "type": "string", "ai_access": "write"},
+            ],
+        }))
+        r0 = ok(ca.post("/api/wiki/tables/orders/rows", json={"values": {"customer": "初始单", "note": "原备注"}}))["row"]
+        r_del = ok(ca.post("/api/wiki/tables/orders/rows", json={"values": {"customer": "待删单"}}))["row"]
+
+        ops_init = ok(ca.get("/api/wiki/sync/ops"))["ops"]
+        cur_b = sb.store.event_cursor()
+        res_init = ok(cb.post("/api/wiki/sync/apply", json={"ops": ops_init}))
+        assert res_init["applied"] >= 1 and res_init["conflicts"] == 0
+        synced = ok(cb.get("/api/wiki/tables/orders"))
+        assert synced["title"] == "订单台账" and len(synced["rows"]) == 2
+        ev_b = [e for e in sb.store.events_since(cur_b) if e["type"] == "wiki" and e.get("table_id") == "orders"]
+        assert ev_b and ev_b[0]["remote"] is True and ev_b[0]["title"] == "订单台账"
+
+        # 2) 两端离线并发修改同一张表：
+        #    - MacBook 连发 2 个操作（新增 Row A1、新增 Row A2 + 改 r0.status + 删除 r_del）
+        #    - VPS 新增 Row B + 改 r0.note
+        r_a1 = ok(ca.post("/api/wiki/tables/orders/rows", json={"values": {"customer": "A新增1"}}))["row"]
+        r_a2 = ok(ca.post("/api/wiki/tables/orders/rows", json={"values": {"customer": "A新增2"}}))["row"]
+        ok(ca.patch(f"/api/wiki/tables/orders/rows/{r0['id']}", json={"values": {"status": "已确认"}}))
+        ok(ca.delete(f"/api/wiki/tables/orders/rows/{r_del['id']}"))
+
+        r_b = ok(cb.post("/api/wiki/tables/orders/rows", json={"values": {"customer": "B新增"}}))["row"]
+        ok(cb.patch(f"/api/wiki/tables/orders/rows/{r0['id']}", json={"values": {"note": "B新备注"}}))
+
+        # 3) 双向同步（先 A -> B，再 B -> A）：
+        #    验证不产生 .conflict 副本、多 op 批处理不覆盖 B 新增行、同一行不同字段合并保留、删行墓碑不复活
+        ops_a = ok(ca.get("/api/wiki/sync/ops"))["ops"]
+        ops_b = ok(cb.get("/api/wiki/sync/ops"))["ops"]
+        res_ab = ok(cb.post("/api/wiki/sync/apply", json={"ops": ops_a}))
+        assert res_ab["conflicts"] == 0 and res_ab["rejected"] == 0
+        res_ba = ok(ca.post("/api/wiki/sync/apply", json={"ops": ops_b}))
+        assert res_ba["conflicts"] == 0 and res_ba["rejected"] == 0
+
+        final_a = ok(ca.get("/api/wiki/tables/orders"))
+        final_b = ok(cb.get("/api/wiki/tables/orders"))
+        ids_a = {r["id"] for r in final_a["rows"]}
+        ids_b = {r["id"] for r in final_b["rows"]}
+        expected_ids = {r0["id"], r_a1["id"], r_a2["id"], r_b["id"]}
+        assert ids_a == expected_ids
+        assert ids_b == expected_ids
+        assert r_del["id"] not in ids_a and r_del["id"] not in ids_b
+
+        r0_a = next(r for r in final_a["rows"] if r["id"] == r0["id"])
+        r0_b = next(r for r in final_b["rows"] if r["id"] == r0["id"])
+        assert r0_a["values"] == {"customer": "初始单", "status": "已确认", "note": "B新备注"}
+        assert r0_b["values"] == r0_a["values"]
+
+        # 4) 恶意/损坏表同步载荷被严格拦截
+        bad_tbl = ok(cb.post("/api/wiki/sync/apply", json={"ops": [
+            {
+                "op_id": "op-bad-tbl-1",
+                "origin_device": "peer-evil",
+                "origin_name": "Evil",
+                "origin_seq": 1,
+                "action": "create",
+                "path": "_tables/../escape.json",
+                "title": "坏表",
+                "content": "{}",
+                "content_sha": "",
+                "parent_op_id": "",
+            },
+            {
+                "op_id": "op-bad-tbl-2",
+                "origin_device": "peer-evil",
+                "origin_name": "Evil",
+                "origin_seq": 2,
+                "action": "create",
+                "path": "_tables/broken.json",
+                "title": "坏JSON",
+                "content": "{not json",
+                "content_sha": "",
+                "parent_op_id": "",
+            },
+        ]}))
+        assert bad_tbl["applied"] == 0 and bad_tbl["rejected"] == 2
+
+        # 5) 软删除表同步：MacBook 删除表后同步到 VPS，VPS 移入 .trash 并广播删除事件
+        rev_a = ok(ca.get("/api/wiki/tables/orders"))["revision"]
+        ok(ca.delete("/api/wiki/tables/orders", params={"rev": rev_a}))
+        ops_a_del = ok(ca.get("/api/wiki/sync/ops"))["ops"]
+        # 先让 B 对齐 A 最新表状态再收到删除，或直接同步删除（注意 A 在 step3 已收到 ops_b，最新 op 链对齐）
+        cur_del = sb.store.event_cursor()
+        res_del = ok(cb.post("/api/wiki/sync/apply", json={"ops": ops_a_del}))
+        assert res_del["applied"] == 1
+        assert cb.get("/api/wiki/tables/orders").status_code == 404
+        assert list((sb.ws.root / ".trash").rglob("orders.json"))
+        del_evs = [e for e in sb.store.events_since(cur_del) if e["type"] == "wiki" and e.get("table_id") == "orders" and e.get("deleted")]
+        assert len(del_evs) == 1
+

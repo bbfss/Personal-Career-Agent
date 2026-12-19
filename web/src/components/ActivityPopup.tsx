@@ -27,6 +27,11 @@ const WIKI_VERB: Record<"create" | "update" | "delete", string> = {
   update: "更新了文档",
   delete: "删除了文档",
 };
+const TABLE_VERB: Record<"create" | "update" | "delete", string> = {
+  create: "创建了数据表",
+  update: "更新了数据表",
+  delete: "删除了数据表",
+};
 
 function canSyncWiki(conn: DeviceConn): boolean {
   return (
@@ -41,13 +46,16 @@ function canSyncWiki(conn: DeviceConn): boolean {
 /** 将一条可展示的 wiki / agent 服务端事件转为右上角卡片，非目标事件返回 null */
 export function buildActivityNotice(conn: DeviceConn, e: ServerEvent): { key: string; notice: ActivityNotice } | null {
   if (e.type === "wiki" && e.action && (e.action === "create" || e.action === "update" || e.action === "delete")) {
+    if (e.table_row) return null;
+    const isTable = Boolean(e.table_id);
     const deviceLabel = (e.origin_name || e.actor || conn.name || "设备").trim();
-    const docTitle = (e.title || e.path || "未命名文档").replace(/\.md$/i, "");
-    const key = e.op_id ? `wiki:op:${e.op_id}` : `wiki:${e.action}:${e.path ?? docTitle}:${deviceLabel}`;
+    const docTitle = (e.title || e.table_id || e.path || (isTable ? "未命名数据表" : "未命名文档")).replace(/\.md$/i, "");
+    const key = e.op_id ? `wiki:op:${e.op_id}` : `wiki:${e.action}:${e.table_id ?? e.path ?? docTitle}:${deviceLabel}`;
     const isDelete = e.action === "delete" || Boolean(e.deleted);
     const conflict = Boolean(e.conflict);
-    const title = `${deviceLabel} ${WIKI_VERB[e.action]}`;
+    const title = `${deviceLabel} ${(isTable ? TABLE_VERB : WIKI_VERB)[e.action]}`;
     const detail = conflict ? `「${docTitle}」· 检测到冲突，已保留副本` : `「${docTitle}」`;
+    const target = isTable ? `table:${e.table_id}` : e.path;
     return {
       key,
       notice: {
@@ -56,7 +64,7 @@ export function buildActivityNotice(conn: DeviceConn, e: ServerEvent): { key: st
         tone: conflict ? "warn" : isDelete ? "danger" : "info",
         title,
         detail,
-        link: !isDelete && e.path ? href("wiki", e.path, conn.key as DeviceKey) : undefined,
+        link: !isDelete && target ? href("wiki", target, conn.key as DeviceKey) : undefined,
       },
     };
   }

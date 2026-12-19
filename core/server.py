@@ -636,6 +636,7 @@ def create_app() -> FastAPI:
         S.updater = updater.Updater(ROOT, device_dir, S.store, S.debouncer, agent_loop.active_turn_count, workspace=S.ws.root)
         S.fleet = ManagedFleet(device_dir / "fleet.sqlite3")
         S.connector = Connector(app, S)
+        S.store._pca_state = S
         try:
             S.connector.start()
             await run_in_threadpool(S.plugins.start)

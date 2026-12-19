@@ -2,11 +2,13 @@
 
 设计原则：
 - 存储于 workspace/wiki/_tables/<table_id>.json（保留目录，避免与文档路径冲突），
-  不进入 search_wiki 全文检索；支持表级 scope（per_contact 按联系人隔离 / shared 共享参考）、
-  表级 agent_access 与字段级 ai_access（默认 read，显式开启 write 才允许 AI 写）。
+  不进入 search_wiki 全文检索；所有数据表均为工作区共享表，通过表级 agent_access 与字段级
+  ai_access（默认 read，显式开启 write 才允许 AI 写）控制访问边界。
 - 复用与客户档案一致的字段类型与校验体系（string / number / int / date / bool / enum / list）。
 - 写操作在 ws.transaction() 内原子落盘，结构变更做乐观 revision 校验，行修改支持 expected 冲突校验；
   元数据查询带 (mtime_ns, size) 缓存，避免每轮对话重复解析整表。
+- 支持多设备去中心化同步：带行级软删除墓碑（deleted_row_ids）、字段级时间戳（field_ts）与确定性
+  逐行逐字段合并（merge_table_data），多设备并发编辑不丢行。
 """
 
 from __future__ import annotations
@@ -21,19 +23,19 @@ from typing import Any
 from uuid import uuid4
 
 from .workspace import Workspace, ai_readable, ai_writable, coerce
-from .workspace_files import Problem, atomic, revision
+from .workspace_files import Problem, atomic, local_path, revision
 
 TABLES_DIR_NAME = "_tables"
 MAX_TABLES = 100
 MAX_FIELDS = 50
 MAX_ROWS = 5000
+MAX_TOMBSTONES = 2000
 
 _TABLE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _FIELD_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 _VALID_TYPES = ("string", "number", "int", "date", "bool", "enum", "list")
 _VALID_TONES = ("gray", "blue", "ok", "warn", "danger")
 _VALID_AI_ACCESS = ("write", "read", "none")
-_VALID_SCOPES = ("per_contact", "shared")
 
 # 元数据缓存：path -> (mtime_ns, size, raw_summary_dict)，避免每轮对话解析海量行
 _META_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
@@ -43,8 +45,19 @@ def tables_dir(ws: Workspace) -> Path:
     return ws.wiki_dir / TABLES_DIR_NAME
 
 
+def invalidate_cache(path: Path | None = None) -> None:
+    if path is None:
+        _META_CACHE.clear()
+    else:
+        _META_CACHE.pop(path, None)
+
+
 def _today() -> str:
     return date.today().isoformat()
+
+
+def _now_ts(prev: float = 0.0) -> float:
+    return round(max(time.time(), float(prev or 0.0) + 0.001), 3)
 
 
 def _jsonable(value: Any) -> Any:
@@ -63,6 +76,22 @@ def _same_value(left: Any, right: Any) -> bool:
     return _jsonable(left) == _jsonable(right)
 
 
+def _prune_tombstones(raw: dict[str, Any], limit: int = MAX_TOMBSTONES) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for k, v in (raw or {}).items():
+        ks = str(k or "").strip()
+        if not ks:
+            continue
+        try:
+            out[ks] = round(float(v), 3)
+        except (TypeError, ValueError):
+            continue
+    if len(out) <= limit:
+        return out
+    kept = sorted(out.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+    return dict(kept)
+
+
 def table_path(ws: Workspace, table_id: str) -> Path:
     tid = (table_id or "").strip()
     if not _TABLE_ID_RE.fullmatch(tid):
@@ -76,13 +105,6 @@ def table_path(ws: Workspace, table_id: str) -> Path:
     if root.resolve() not in path.resolve().parents:
         raise Problem("非法的数据表路径", "FORBIDDEN_PATH", 403)
     return path
-
-
-def _normalize_scope(raw: str | None) -> str:
-    val = (raw or "per_contact").strip().lower()
-    if val not in _VALID_SCOPES:
-        raise Problem(f"无效的数据表范围：{val}（仅支持 per_contact 或 shared）")
-    return val
 
 
 def _slug_table_id(ws: Workspace, title: str, explicit_id: str | None = None) -> str:
@@ -180,7 +202,34 @@ def normalize_field(
         except ValueError as exc:
             raise Problem(f"字段「{label}」默认值无效：{exc}") from None
 
+    if "updated_at" in raw:
+        try:
+            spec["updated_at"] = round(float(raw["updated_at"]), 3)
+        except (TypeError, ValueError):
+            pass
+
     return spec
+
+
+def _public_field(f: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in f.items() if k != "updated_at"}
+
+
+def _public_row(r: dict[str, Any], *, allowed_keys: set[str] | None = None) -> dict[str, Any]:
+    vals = r.get("values") or {}
+    if allowed_keys is not None:
+        vals = {k: v for k, v in vals.items() if k in allowed_keys}
+    out: dict[str, Any] = {
+        "id": r["id"],
+        "values": vals,
+    }
+    if r.get("contact_id"):
+        out["contact_id"] = r["contact_id"]
+    if r.get("created_at") is not None:
+        out["created_at"] = r["created_at"]
+    if r.get("updated_at") is not None:
+        out["updated_at"] = r["updated_at"]
+    return out
 
 
 def _read_raw(path: Path) -> dict[str, Any]:
@@ -191,14 +240,15 @@ def _read_raw(path: Path) -> dict[str, Any]:
     data.setdefault("rows", [])
     data.setdefault("description", "")
     data.setdefault("category", "")
-    data.setdefault("scope", "per_contact")
-    if data["scope"] not in _VALID_SCOPES:
-        data["scope"] = "per_contact"
     data.setdefault("agent_access", True)
+    data.setdefault("deleted_row_ids", {})
+    data.setdefault("deleted_field_names", {})
+    data.pop("scope", None)
     return data
 
 
 def _write_raw(path: Path, data: dict[str, Any]) -> None:
+    data.pop("scope", None)
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     _META_CACHE.pop(path, None)
@@ -223,12 +273,11 @@ def _cached_meta(path: Path) -> dict[str, Any] | None:
         "title": str(data.get("title") or path.stem),
         "description": str(data.get("description") or ""),
         "category": str(data.get("category") or ""),
-        "scope": str(data.get("scope") or "per_contact"),
         "agent_access": data.get("agent_access") is not False,
         "row_count": len(data.get("rows") or []),
         "updated": str(data.get("updated") or ""),
         "revision": rev,
-        "fields": list(data.get("fields") or []),
+        "fields": [_public_field(f) for f in (data.get("fields") or [])],
     }
     if len(_META_CACHE) > 256:
         _META_CACHE.clear()
@@ -254,7 +303,6 @@ def _summary_from_meta(meta: dict[str, Any], *, actor: str = "human") -> dict[st
         "title": meta["title"],
         "description": meta["description"],
         "category": meta["category"],
-        "scope": meta["scope"],
         "agent_access": meta["agent_access"],
         "row_count": meta["row_count"],
         "field_count": len(visible_fields),
@@ -270,26 +318,20 @@ def _summary_from_meta(meta: dict[str, Any], *, actor: str = "human") -> dict[st
 
 
 def _table_payload(path: Path, data: dict[str, Any], *, actor: str = "human") -> dict[str, Any]:
-    fields = list(data.get("fields") or [])
-    rows = list(data.get("rows") or [])
+    raw_fields = [_public_field(f) for f in (data.get("fields") or [])]
+    raw_rows = list(data.get("rows") or [])
     if actor != "human":
-        fields = [f for f in fields if not f.get("hidden") and ai_readable(f)]
+        fields = [f for f in raw_fields if not f.get("hidden") and ai_readable(f)]
         allowed = {f["name"] for f in fields}
-        rows = [
-            {
-                "id": r["id"],
-                **({"contact_id": r["contact_id"]} if r.get("contact_id") else {}),
-                "values": {k: v for k, v in (r.get("values") or {}).items() if k in allowed},
-                "updated_at": r.get("updated_at"),
-            }
-            for r in rows
-        ]
+        rows = [_public_row(r, allowed_keys=allowed) for r in raw_rows]
+    else:
+        fields = raw_fields
+        rows = [_public_row(r) for r in raw_rows]
     return {
         "id": str(data.get("id") or path.stem),
         "title": str(data.get("title") or path.stem),
         "description": str(data.get("description") or ""),
         "category": str(data.get("category") or ""),
-        "scope": str(data.get("scope") or "per_contact"),
         "agent_access": data.get("agent_access") is not False,
         "updated": str(data.get("updated") or ""),
         "revision": revision(path),
@@ -298,7 +340,7 @@ def _table_payload(path: Path, data: dict[str, Any], *, actor: str = "human") ->
     }
 
 
-def _iter_table_paths(ws: Workspace) -> list[Path]:
+def iter_table_paths(ws: Workspace) -> list[Path]:
     root = tables_dir(ws)
     if not root.is_dir() or root.is_symlink():
         return []
@@ -308,7 +350,7 @@ def _iter_table_paths(ws: Workspace) -> list[Path]:
 def private_table_ids(ws: Workspace) -> list[str]:
     out: list[str] = []
     with ws.transaction():
-        for path in _iter_table_paths(ws):
+        for path in iter_table_paths(ws):
             meta = _cached_meta(path)
             if meta and not meta["agent_access"]:
                 out.append(meta["id"])
@@ -319,7 +361,7 @@ def private_field_keys(ws: Workspace) -> list[str]:
     """返回所有隐藏或 ai_access=none 的「表ID.字段名」列表，供助理历史权限收紧核对。"""
     out: list[str] = []
     with ws.transaction():
-        for path in _iter_table_paths(ws):
+        for path in iter_table_paths(ws):
             meta = _cached_meta(path)
             if not meta:
                 continue
@@ -340,7 +382,7 @@ def trace_references_private_table(ws: Workspace, tool_trace: Any = None, trajec
     priv_titles: set[str] = set()
     if priv_tables:
         with ws.transaction():
-            for path in _iter_table_paths(ws):
+            for path in iter_table_paths(ws):
                 meta = _cached_meta(path)
                 if meta and meta["id"] in priv_tables:
                     priv_titles.add(meta["title"])
@@ -357,12 +399,10 @@ def trace_references_private_table(ws: Workspace, tool_trace: Any = None, trajec
         if tid in priv_tables:
             return True
         if isinstance(res, dict):
-            # 列表查询命中已设为私有的表
             if isinstance(res.get("tables"), list):
                 for item in res["tables"]:
                     if isinstance(item, dict) and str(item.get("id") or "") in priv_tables:
                         return True
-            # 行记录查询里含后来改为不可读的字段
             if tid and isinstance(res.get("rows"), list):
                 for row in res["rows"]:
                     if isinstance(row, dict) and isinstance(row.get("values"), dict):
@@ -380,7 +420,7 @@ def trace_references_private_table(ws: Workspace, tool_trace: Any = None, trajec
                 try:
                     res = json.loads(res)
                 except ValueError:
-                    return True  # 截断/无法解析的轨迹保守视为受污染
+                    return True
             if _inspect(ev.get("arguments"), res):
                 return True
 
@@ -403,7 +443,7 @@ def trace_references_private_table(ws: Workspace, tool_trace: Any = None, trajec
 def list_tables(ws: Workspace, *, actor: str = "human") -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     with ws.transaction():
-        for path in _iter_table_paths(ws):
+        for path in iter_table_paths(ws):
             meta = _cached_meta(path)
             if meta is None:
                 continue
@@ -433,7 +473,7 @@ def resolve_table(ws: Workspace, table_ref: str, *, actor: str = "human") -> dic
         if hit is not None:
             return hit
     with ws.transaction():
-        for path in _iter_table_paths(ws):
+        for path in iter_table_paths(ws):
             meta = _cached_meta(path)
             if meta is None:
                 continue
@@ -447,7 +487,7 @@ def resolve_table(ws: Workspace, table_ref: str, *, actor: str = "human") -> dic
 
 def _check_unique_title(ws: Workspace, title: str, *, exclude_id: str | None = None) -> None:
     needle = title.strip().casefold()
-    for path in _iter_table_paths(ws):
+    for path in iter_table_paths(ws):
         meta = _cached_meta(path)
         if meta and meta["id"] != exclude_id and meta["title"].strip().casefold() == needle:
             raise Problem(f"已存在同名数据表：{title.strip()}", "CONFLICT", 409)
@@ -459,7 +499,6 @@ def create_table(
     title: str,
     description: str = "",
     category: str = "",
-    scope: str = "per_contact",
     agent_access: bool = True,
     fields: list[dict[str, Any]] | None = None,
     table_id: str | None = None,
@@ -469,8 +508,6 @@ def create_table(
         raise Problem("数据表名称不能为空且不超过 60 字")
     clean_desc = (description or "").strip()[:300]
     clean_cat = (category or "").strip()
-    clean_scope = _normalize_scope(scope)
-    default_access = "read"
 
     with ws.transaction():
         existing = list_tables(ws, actor="human")
@@ -487,11 +524,12 @@ def create_table(
                 "type": "string",
                 "required": True,
                 "editable": True,
-                "ai_access": "write" if clean_scope == "per_contact" else "read",
+                "ai_access": "read",
                 "in_table": True,
             }]
         if len(raw_fields) > MAX_FIELDS:
             raise Problem(f"单表字段数不能超过 {MAX_FIELDS} 个")
+        now_f = _now_ts()
         norm_fields: list[dict[str, Any]] = []
         seen_names: set[str] = set()
         seen_labels: set[str] = set()
@@ -500,8 +538,9 @@ def create_table(
                 raw,
                 existing_names=seen_names,
                 existing_labels=seen_labels,
-                default_ai_access=default_access,
+                default_ai_access="read",
             )
+            spec["updated_at"] = now_f
             seen_names.add(spec["name"])
             seen_labels.add(spec["label"])
             norm_fields.append(spec)
@@ -511,12 +550,14 @@ def create_table(
             "title": clean_title,
             "description": clean_desc,
             "category": clean_cat,
-            "scope": clean_scope,
             "agent_access": bool(agent_access),
             "created_at": today,
             "updated": today,
+            "meta_updated_at": now_f,
             "fields": norm_fields,
+            "deleted_field_names": {},
             "rows": [],
+            "deleted_row_ids": {},
         }
         _write_raw(path, data)
         return _table_payload(path, data, actor="human")
@@ -530,7 +571,6 @@ def update_table_meta(
     title: str | None = None,
     description: str | None = None,
     category: str | None = None,
-    scope: str | None = None,
     agent_access: bool | None = None,
 ) -> dict[str, Any]:
     path = table_path(ws, table_id)
@@ -549,29 +589,33 @@ def update_table_meta(
             data["description"] = description.strip()[:300]
         if category is not None:
             data["category"] = category.strip()
-        if scope is not None:
-            data["scope"] = _normalize_scope(scope)
         if agent_access is not None:
             data["agent_access"] = bool(agent_access)
         data["updated"] = _today()
+        data["meta_updated_at"] = _now_ts(float(data.get("meta_updated_at") or 0.0))
         _write_raw(path, data)
         return _table_payload(path, data, actor="human")
 
 
-def migrate_table_categories(ws: Workspace, moves: dict[str, str]) -> int:
-    """在删除知识库分类时同步迁移挂在被删分类下的数据表。"""
+def migrate_table_categories(ws: Workspace, moves: dict[str, str]) -> list[dict[str, Any]]:
+    """在删除知识库分类时同步迁移挂在被删分类下的数据表，返回发生变更的表摘要列表。"""
     if not moves:
-        return 0
-    changed = 0
+        return []
+    changed: list[dict[str, Any]] = []
     with ws.transaction():
-        for path in _iter_table_paths(ws):
+        for path in iter_table_paths(ws):
             data = _read_raw(path)
             cur = str(data.get("category") or "")
             if cur in moves:
                 data["category"] = moves[cur]
                 data["updated"] = _today()
+                data["meta_updated_at"] = _now_ts(float(data.get("meta_updated_at") or 0.0))
                 _write_raw(path, data)
-                changed += 1
+                changed.append({
+                    "id": str(data.get("id") or path.stem),
+                    "title": str(data.get("title") or path.stem),
+                    "agent_access": data.get("agent_access") is not False,
+                })
     return changed
 
 
@@ -581,9 +625,15 @@ def delete_table(ws: Workspace, table_id: str, *, revision_str: str) -> dict[str
         if not path.is_file():
             raise Problem("数据表不存在", "NOT_FOUND", 404)
         _check_rev(revision_str, path)
-        path.unlink()
+        data = _read_raw(path)
+        title = str(data.get("title") or path.stem)
+        is_private = data.get("agent_access") is False
+        rel = f"{TABLES_DIR_NAME}/{path.name}"
+        trash = local_path(ws.root, Path(".trash") / uuid4().hex / rel)
+        trash.parent.mkdir(parents=True, exist_ok=True)
+        path.replace(trash)
         _META_CACHE.pop(path, None)
-        return {"ok": True, "id": table_id}
+        return {"ok": True, "id": table_id, "title": title, "is_private": is_private}
 
 
 def add_field(
@@ -610,11 +660,15 @@ def add_field(
             existing_labels=seen_labels,
             default_ai_access="read",
         )
+        del_fields = _prune_tombstones(data.get("deleted_field_names") or {}, limit=500)
+        prev_del = float(del_fields.pop(spec["name"], 0.0))
+        spec["updated_at"] = _now_ts(prev_del)
         fields.append(spec)
         data["fields"] = fields
+        data["deleted_field_names"] = del_fields
         data["updated"] = _today()
         _write_raw(path, data)
-        return {**_table_payload(path, data, actor="human"), "created": spec}
+        return {**_table_payload(path, data, actor="human"), "created": _public_field(spec)}
 
 
 def update_field(
@@ -691,6 +745,8 @@ def update_field(
         other_names = {f["name"] for i, f in enumerate(fields) if i != idx}
         other_labels = {str(f.get("label") or f["name"]) for i, f in enumerate(fields) if i != idx}
         spec = normalize_field(merged, existing_names=other_names, existing_labels=other_labels, default_ai_access="read")
+        now_f = _now_ts(float(old.get("updated_at") or 0.0))
+        spec["updated_at"] = now_f
 
         if rep and old.get("type") in ("enum", "list"):
             for row in rows:
@@ -698,19 +754,30 @@ def update_field(
                 if field_name not in vals:
                     continue
                 cur = vals[field_name]
+                changed_row = False
                 if old.get("type") == "enum" and isinstance(cur, str) and cur in rep:
                     nxt = rep[cur]
                     if nxt in (None, ""):
                         vals.pop(field_name, None)
                     else:
                         vals[field_name] = nxt
+                    changed_row = True
                 elif old.get("type") == "list" and isinstance(cur, list):
                     nxt_list = []
                     for item in cur:
                         mapped = rep.get(item, item) if isinstance(item, str) else item
                         if mapped not in (None, "") and mapped not in nxt_list:
                             nxt_list.append(mapped)
-                    vals[field_name] = nxt_list
+                    if nxt_list != cur:
+                        vals[field_name] = nxt_list
+                        changed_row = True
+                if changed_row:
+                    fts = dict(row.get("field_ts") or {})
+                    r_now = _now_ts(max(float(fts.get(field_name) or 0.0), float(row.get("updated_ts") or row.get("updated_at") or 0.0)))
+                    fts[field_name] = r_now
+                    row["field_ts"] = fts
+                    row["updated_at"] = int(r_now)
+                    row["updated_ts"] = r_now
 
         fields[idx] = spec
         data["fields"] = fields
@@ -729,12 +796,18 @@ def delete_field(ws: Workspace, table_id: str, field_name: str, *, revision_str:
         fields = list(data.get("fields") or [])
         if len(fields) <= 1:
             raise Problem("数据表至少需要保留一个字段")
-        next_fields = [f for f in fields if f["name"] != field_name]
-        if len(next_fields) == len(fields):
+        target = next((f for f in fields if f["name"] == field_name), None)
+        if target is None:
             raise Problem("字段不存在", "NOT_FOUND", 404)
+        next_fields = [f for f in fields if f["name"] != field_name]
         for row in data.get("rows") or []:
             (row.get("values") or {}).pop(field_name, None)
+            if isinstance(row.get("field_ts"), dict):
+                row["field_ts"].pop(field_name, None)
+        del_fields = _prune_tombstones(data.get("deleted_field_names") or {}, limit=500)
+        del_fields[field_name] = _now_ts(float(target.get("updated_at") or 0.0))
         data["fields"] = next_fields
+        data["deleted_field_names"] = del_fields
         data["updated"] = _today()
         _write_raw(path, data)
         return _table_payload(path, data, actor="human")
@@ -747,16 +820,18 @@ def _validate_row_values(
     actor: str,
     existing: dict[str, Any] | None = None,
     enforce_required: bool = True,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[str]]:
     if not isinstance(values, dict):
         raise Problem("行数据 values 必须为对象")
     by_name = {f["name"]: f for f in fields if not f.get("hidden")}
     by_label = {str(f.get("label") or ""): f["name"] for f in fields if not f.get("hidden")}
     out = dict(existing or {})
+    touched: list[str] = []
     if existing is None:
         for f in fields:
             if not f.get("hidden") and "default" in f and f["default"] not in (None, ""):
                 out.setdefault(f["name"], f["default"])
+                touched.append(f["name"])
     for raw_key, raw_val in values.items():
         key = raw_key if raw_key in by_name else by_label.get(str(raw_key))
         if not key:
@@ -772,6 +847,8 @@ def _validate_row_values(
             out.pop(key, None)
         else:
             out[key] = coerced
+        if key not in touched:
+            touched.append(key)
     if enforce_required:
         for f in fields:
             if not f.get("hidden") and f.get("required"):
@@ -779,7 +856,7 @@ def _validate_row_values(
                     continue
                 if out.get(f["name"]) in (None, "", []):
                     raise Problem(f"{f.get('label', f['name'])}（{f['name']}）为必填字段")
-    return out
+    return out, touched
 
 
 def add_row(
@@ -798,28 +875,36 @@ def add_row(
         if actor != "human" and data.get("agent_access") is False:
             raise Problem("无权访问该数据表", "FORBIDDEN", 403)
         if actor != "human":
-            scope = str(data.get("scope") or "per_contact")
-            if scope == "per_contact" and not (contact_id or "").strip():
-                raise Problem("缺少当前联系人上下文，无法写入按联系人隔离的数据表", "FORBIDDEN", 403)
             if not any(not f.get("hidden") and ai_writable(f) for f in (data.get("fields") or [])):
                 raise Problem("该数据表当前为只读表，不允许 AI 写入", "FORBIDDEN", 403)
         rows = list(data.get("rows") or [])
         if len(rows) >= MAX_ROWS:
             raise Problem(f"该数据表记录数已达上限（{MAX_ROWS} 条），已满请勿重试写入，需提醒管理员清理或分表")
-        clean_vals = _validate_row_values(data.get("fields") or [], values, actor=actor, existing=None, enforce_required=True)
-        now_ts = int(time.time())
+        clean_vals, touched = _validate_row_values(
+            data.get("fields") or [], values, actor=actor, existing=None, enforce_required=True,
+        )
+        now_f = _now_ts()
+        now_ts = int(now_f)
         row = {
             "id": f"row-{uuid4().hex[:10]}",
             "contact_id": (contact_id or "").strip() or None,
             "values": clean_vals,
             "created_at": now_ts,
             "updated_at": now_ts,
+            "updated_ts": now_f,
+            "field_ts": {k: now_f for k in touched},
         }
         rows.append(row)
         data["rows"] = rows
         data["updated"] = _today()
         _write_raw(path, data)
-        return {"row": row, "revision": revision(path), "table_id": str(data.get("id") or path.stem)}
+        return {
+            "row": _public_row(row),
+            "revision": revision(path),
+            "table_id": str(data.get("id") or path.stem),
+            "title": str(data.get("title") or path.stem),
+            "is_private": data.get("agent_access") is False,
+        }
 
 
 def update_row(
@@ -829,7 +914,6 @@ def update_row(
     values: dict[str, Any],
     *,
     actor: str = "human",
-    owner_contact_id: str | None = None,
     contact_id: str | None = None,
     update_contact_id: bool = False,
     expected: dict[str, Any] | None = None,
@@ -841,19 +925,14 @@ def update_row(
         data = _read_raw(path)
         if actor != "human" and data.get("agent_access") is False:
             raise Problem("无权访问该数据表", "FORBIDDEN", 403)
+        if actor != "human":
+            if not any(not f.get("hidden") and ai_writable(f) for f in (data.get("fields") or [])):
+                raise Problem("该数据表当前为只读表，不允许 AI 修改", "FORBIDDEN", 403)
         rows = list(data.get("rows") or [])
         idx = next((i for i, r in enumerate(rows) if r.get("id") == row_id), None)
         if idx is None:
             raise Problem("记录不存在", "NOT_FOUND", 404)
         cur = rows[idx]
-        if actor != "human":
-            scope = str(data.get("scope") or "per_contact")
-            owner = (owner_contact_id or "").strip()
-            if scope == "per_contact":
-                if not owner or (cur.get("contact_id") or "") != owner:
-                    raise Problem("无权修改其他联系人的记录", "FORBIDDEN", 403)
-            elif not any(not f.get("hidden") and ai_writable(f) for f in (data.get("fields") or [])):
-                raise Problem("该共享数据表为只读表，不允许 AI 修改", "FORBIDDEN", 403)
         if expected:
             cur_vals = cur.get("values") or {}
             if any(not _same_value(cur_vals.get(k), v) for k, v in expected.items()):
@@ -861,20 +940,29 @@ def update_row(
                     "这项内容刚被别人修改过",
                     "ROW_CONFLICT",
                     409,
-                    row=cur,
+                    row=_public_row(cur),
                     revision=revision(path),
                 )
-        next_vals = _validate_row_values(
+        next_vals, touched = _validate_row_values(
             data.get("fields") or [],
             values,
             actor=actor,
             existing=cur.get("values") or {},
             enforce_required=False,
         )
+        prev_fts = dict(cur.get("field_ts") or {})
+        prev_max = max(
+            [float(cur.get("updated_ts") or cur.get("updated_at") or 0.0), *(float(t) for t in prev_fts.values())]
+        )
+        now_f = _now_ts(prev_max)
+        for k in touched:
+            prev_fts[k] = now_f
         updated_row = {
             **cur,
             "values": next_vals,
-            "updated_at": int(time.time()),
+            "updated_at": int(now_f),
+            "updated_ts": now_f,
+            "field_ts": prev_fts,
         }
         if update_contact_id and actor == "human":
             updated_row["contact_id"] = (contact_id or "").strip() or None
@@ -882,7 +970,13 @@ def update_row(
         data["rows"] = rows
         data["updated"] = _today()
         _write_raw(path, data)
-        return {"row": updated_row, "revision": revision(path), "table_id": str(data.get("id") or path.stem)}
+        return {
+            "row": _public_row(updated_row),
+            "revision": revision(path),
+            "table_id": str(data.get("id") or path.stem),
+            "title": str(data.get("title") or path.stem),
+            "is_private": data.get("agent_access") is False,
+        }
 
 
 def delete_row(ws: Workspace, table_id: str, row_id: str) -> dict[str, Any]:
@@ -892,13 +986,29 @@ def delete_row(ws: Workspace, table_id: str, row_id: str) -> dict[str, Any]:
             raise Problem("数据表不存在", "NOT_FOUND", 404)
         data = _read_raw(path)
         rows = list(data.get("rows") or [])
-        next_rows = [r for r in rows if r.get("id") != row_id]
-        if len(next_rows) == len(rows):
+        target = next((r for r in rows if r.get("id") == row_id), None)
+        if target is None:
             raise Problem("记录不存在", "NOT_FOUND", 404)
+        next_rows = [r for r in rows if r.get("id") != row_id]
+        row_max = max(
+            [
+                float(target.get("updated_ts") or target.get("updated_at") or 0.0),
+                *(float(t) for t in (target.get("field_ts") or {}).values()),
+            ]
+        )
+        del_rows = _prune_tombstones(data.get("deleted_row_ids") or {})
+        del_rows[row_id] = _now_ts(max(row_max, float(del_rows.get(row_id) or 0.0)))
         data["rows"] = next_rows
+        data["deleted_row_ids"] = _prune_tombstones(del_rows)
         data["updated"] = _today()
         _write_raw(path, data)
-        return {"ok": True, "id": row_id, "revision": revision(path)}
+        return {
+            "ok": True,
+            "id": row_id,
+            "revision": revision(path),
+            "title": str(data.get("title") or path.stem),
+            "is_private": data.get("agent_access") is False,
+        }
 
 
 def query_rows(
@@ -909,39 +1019,15 @@ def query_rows(
     query: str = "",
     filters: dict[str, Any] | None = None,
     contact_id: str | None = None,
-    enforce_scope: bool = True,
     limit: int = 20,
 ) -> dict[str, Any]:
     table = resolve_table(ws, table_ref, actor=actor)
     if table is None:
         raise Problem(f"数据表不存在或无权访问：{table_ref}", "NOT_FOUND", 404)
     fields = table["fields"]
-    scope = str(table.get("scope") or "per_contact")
     by_label = {str(f.get("label") or ""): f["name"] for f in fields}
     needle = (query or "").strip().casefold()
     cid = (contact_id or "").strip()
-
-    # 强制按联系人隔离：外部 AI 查询 per_contact 表时，绝不返回其他联系人的记录（无当前联系人时直接返回空）
-    if actor != "human" and enforce_scope and scope == "per_contact" and not cid:
-        return {
-            "table_id": table["id"],
-            "title": table["title"],
-            "description": table["description"],
-            "scope": scope,
-            "fields": [
-                {
-                    "name": f["name"],
-                    "label": f.get("label", f["name"]),
-                    "type": f.get("type", "string"),
-                    **({"options": f["options"]} if f.get("options") else {}),
-                    "required": bool(f.get("required")),
-                    "writable": ai_writable(f),
-                }
-                for f in fields
-            ],
-            "total": 0,
-            "rows": [],
-        }
 
     norm_filters: dict[str, Any] = {}
     if isinstance(filters, dict):
@@ -983,7 +1069,6 @@ def query_rows(
         "table_id": table["id"],
         "title": table["title"],
         "description": table["description"],
-        "scope": scope,
         "fields": [
             {
                 "name": f["name"],
@@ -1015,46 +1100,317 @@ def upsert_row(
         if table is None:
             raise Problem(f"数据表不存在或无权访问：{table_ref}", "NOT_FOUND", 404)
         tid = table["id"]
-        scope = str(table.get("scope") or "per_contact")
         cid = (contact_id or "").strip() or None
 
         if actor != "human":
-            if scope == "per_contact" and not cid:
-                raise Problem("缺少当前联系人上下文，无法写入按联系人隔离的数据表", "FORBIDDEN", 403)
             if not any(ai_writable(f) for f in table["fields"]):
                 raise Problem("该数据表当前为只读表，不允许 AI 写入", "FORBIDDEN", 403)
 
         if row_id and row_id.strip():
-            res = update_row(
-                ws,
-                tid,
-                row_id.strip(),
-                values,
-                actor=actor,
-                owner_contact_id=cid,
-            )
+            res = update_row(ws, tid, row_id.strip(), values, actor=actor)
             return {"action": "updated", **res}
 
-        search_cid = cid if (scope == "per_contact" or cid) else None
         target_row_id: str | None = None
         if match and isinstance(match, dict):
-            hit = query_rows(ws, tid, actor=actor, filters=match, contact_id=search_cid, limit=1)
-            if hit["rows"]:
-                target_row_id = hit["rows"][0]["id"]
-        elif scope == "per_contact" and cid:
-            hit = query_rows(ws, tid, actor=actor, contact_id=cid, limit=1)
+            hit = query_rows(ws, tid, actor=actor, filters=match, limit=1)
             if hit["rows"]:
                 target_row_id = hit["rows"][0]["id"]
 
         if target_row_id:
-            res = update_row(
-                ws,
-                tid,
-                target_row_id,
-                values,
-                actor=actor,
-                owner_contact_id=cid,
-            )
+            res = update_row(ws, tid, target_row_id, values, actor=actor)
             return {"action": "updated", **res}
-        res = add_row(ws, tid, values, actor=actor, contact_id=cid if scope == "per_contact" else None)
+        res = add_row(ws, tid, values, actor=actor, contact_id=cid)
         return {"action": "created", **res}
+
+
+# ==================== 多设备去中心化同步校验与逐行逐字段合并 ====================
+
+
+def parse_sync_table(raw_text: str, *, expected_id: str) -> dict[str, Any]:
+    """严格校验远端同步过来的数据表 JSON，阻止非法结构落盘。"""
+    parsed = json.loads(raw_text)
+    if not isinstance(parsed, dict):
+        raise ValueError("table payload must be an object")
+    title = str(parsed.get("title") or expected_id).strip()[:60]
+    if not title:
+        raise ValueError("table title required")
+    raw_fields = parsed.get("fields")
+    if not isinstance(raw_fields, list) or not raw_fields or len(raw_fields) > MAX_FIELDS:
+        raise ValueError("invalid fields list")
+
+    norm_fields: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    seen_labels: set[str] = set()
+    for raw_f in raw_fields:
+        spec = normalize_field(raw_f, existing_names=seen_names, existing_labels=seen_labels, default_ai_access="read")
+        seen_names.add(spec["name"])
+        seen_labels.add(spec["label"])
+        norm_fields.append(spec)
+
+    raw_rows = parsed.get("rows")
+    if raw_rows is None:
+        raw_rows = []
+    if not isinstance(raw_rows, list) or len(raw_rows) > MAX_ROWS:
+        raise ValueError("invalid rows list")
+
+    clean_rows: list[dict[str, Any]] = []
+    seen_row_ids: set[str] = set()
+    for raw_r in raw_rows:
+        if not isinstance(raw_r, dict):
+            raise ValueError("row must be an object")
+        rid = str(raw_r.get("id") or "").strip()
+        vals = raw_r.get("values")
+        if not rid or len(rid) > 80 or rid in seen_row_ids or not isinstance(vals, dict):
+            raise ValueError("invalid row entry")
+        seen_row_ids.add(rid)
+        created_at = int(float(raw_r.get("created_at") or 0))
+        updated_at = int(float(raw_r.get("updated_at") or created_at))
+        updated_ts = round(float(raw_r.get("updated_ts") or updated_at), 3)
+        raw_fts = raw_r.get("field_ts")
+        fts: dict[str, float] = {}
+        if isinstance(raw_fts, dict):
+            for k, v in raw_fts.items():
+                if str(k) in seen_names:
+                    try:
+                        fts[str(k)] = round(float(v), 3)
+                    except (TypeError, ValueError):
+                        pass
+        clean_row: dict[str, Any] = {
+            "id": rid,
+            "contact_id": str(raw_r["contact_id"]).strip() if raw_r.get("contact_id") else None,
+            "values": {str(k): _jsonable(v) for k, v in vals.items() if str(k) in seen_names and v not in (None, "", [])},
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "updated_ts": updated_ts,
+            "field_ts": fts,
+        }
+        clean_rows.append(clean_row)
+
+    try:
+        meta_ts = round(float(parsed.get("meta_updated_at") or 0.0), 3)
+    except (TypeError, ValueError):
+        meta_ts = 0.0
+
+    return {
+        "id": expected_id,
+        "title": title,
+        "description": str(parsed.get("description") or "").strip()[:300],
+        "category": str(parsed.get("category") or "").strip(),
+        "agent_access": parsed.get("agent_access") is not False,
+        "created_at": str(parsed.get("created_at") or _today()),
+        "updated": str(parsed.get("updated") or _today()),
+        "meta_updated_at": meta_ts,
+        "fields": norm_fields,
+        "deleted_field_names": _prune_tombstones(parsed.get("deleted_field_names") or {}, limit=500),
+        "rows": clean_rows,
+        "deleted_row_ids": _prune_tombstones(parsed.get("deleted_row_ids") or {}),
+    }
+
+
+def _canon(value: Any) -> str:
+    return json.dumps(_jsonable(value), sort_keys=True, ensure_ascii=False)
+
+
+def _row_latest_ts(row: dict[str, Any]) -> float:
+    fts = row.get("field_ts") or {}
+    return max([float(row.get("updated_ts") or row.get("updated_at") or 0.0), *(float(v) for v in fts.values())])
+
+
+def _merge_row(local_row: dict[str, Any], remote_row: dict[str, Any], valid_fields: set[str]) -> dict[str, Any]:
+    l_vals = local_row.get("values") or {}
+    r_vals = remote_row.get("values") or {}
+    l_fts = local_row.get("field_ts") or {}
+    r_fts = remote_row.get("field_ts") or {}
+    l_def = float(local_row.get("updated_ts") or local_row.get("updated_at") or 0.0)
+    r_def = float(remote_row.get("updated_ts") or remote_row.get("updated_at") or 0.0)
+
+    all_keys = (set(l_vals.keys()) | set(r_vals.keys()) | set(l_fts.keys()) | set(r_fts.keys())) & valid_fields
+    merged_vals: dict[str, Any] = {}
+    merged_fts: dict[str, float] = {}
+    for k in sorted(all_keys):
+        l_has = k in l_vals
+        r_has = k in r_vals
+        l_ts = float(l_fts.get(k, l_def if l_has else 0.0))
+        r_ts = float(r_fts.get(k, r_def if r_has else 0.0))
+        if r_ts > l_ts:
+            pick_remote = True
+        elif l_ts > r_ts:
+            pick_remote = False
+        else:
+            pick_remote = _canon(r_vals.get(k) if r_has else None) > _canon(l_vals.get(k) if l_has else None)
+        win_has = r_has if pick_remote else l_has
+        win_val = r_vals.get(k) if pick_remote else l_vals.get(k)
+        win_ts = max(l_ts, r_ts)
+        if win_has and win_val not in (None, "", []):
+            merged_vals[k] = win_val
+        if win_ts > 0:
+            merged_fts[k] = round(win_ts, 3)
+
+    l_c = int(local_row.get("created_at") or 0)
+    r_c = int(remote_row.get("created_at") or 0)
+    created_at = min(c for c in (l_c, r_c) if c > 0) if (l_c > 0 or r_c > 0) else 0
+    updated_ts = round(max([l_def, r_def, *merged_fts.values()]), 3)
+    contact_id = remote_row.get("contact_id") if r_def > l_def else (local_row.get("contact_id") or remote_row.get("contact_id"))
+    return {
+        "id": local_row["id"],
+        "contact_id": contact_id or None,
+        "values": merged_vals,
+        "created_at": created_at,
+        "updated_at": int(updated_ts),
+        "updated_ts": updated_ts,
+        "field_ts": merged_fts,
+    }
+
+
+def merge_table_data(
+    local_data: dict[str, Any],
+    remote_data: dict[str, Any],
+    *,
+    local_ts: float = 0.0,
+    remote_ts: float = 0.0,
+) -> dict[str, Any]:
+    """确定性、可交换的逐行逐字段合并算法（CRDT 风格 LWW + 软删除墓碑），确保多设备最终一致且不丢行。"""
+    l_meta_ts = float(local_data.get("meta_updated_at") or local_ts or 0.0)
+    r_meta_ts = float(remote_data.get("meta_updated_at") or remote_ts or 0.0)
+    if r_meta_ts > l_meta_ts:
+        meta_src = remote_data
+    elif l_meta_ts > r_meta_ts:
+        meta_src = local_data
+    else:
+        l_tuple = (local_data.get("title", ""), local_data.get("description", ""), local_data.get("category", ""), bool(local_data.get("agent_access", True)))
+        r_tuple = (remote_data.get("title", ""), remote_data.get("description", ""), remote_data.get("category", ""), bool(remote_data.get("agent_access", True)))
+        meta_src = remote_data if _canon(r_tuple) > _canon(l_tuple) else local_data
+
+    # 1) 合并字段墓碑与字段定义
+    del_fields: dict[str, float] = {}
+    for src in (local_data.get("deleted_field_names") or {}, remote_data.get("deleted_field_names") or {}):
+        for k, v in src.items():
+            try:
+                ts_v = round(float(v), 3)
+            except (TypeError, ValueError):
+                continue
+            if ts_v > del_fields.get(str(k), 0.0):
+                del_fields[str(k)] = ts_v
+    del_fields = _prune_tombstones(del_fields, limit=500)
+
+    l_fmap = {str(f["name"]): dict(f) for f in (local_data.get("fields") or []) if isinstance(f, dict) and f.get("name")}
+    r_fmap = {str(f["name"]): dict(f) for f in (remote_data.get("fields") or []) if isinstance(f, dict) and f.get("name")}
+    field_order: list[str] = []
+    for f in (local_data.get("fields") or []):
+        if isinstance(f, dict) and f.get("name") and f["name"] not in field_order:
+            field_order.append(f["name"])
+    for f in (remote_data.get("fields") or []):
+        if isinstance(f, dict) and f.get("name") and f["name"] not in field_order:
+            field_order.append(f["name"])
+
+    merged_fields: list[dict[str, Any]] = []
+    for fname in field_order:
+        lf = l_fmap.get(fname)
+        rf = r_fmap.get(fname)
+        if lf is not None and rf is not None:
+            l_fts = float(lf.get("updated_at") or l_meta_ts)
+            r_fts = float(rf.get("updated_at") or r_meta_ts)
+            if r_fts > l_fts:
+                chosen = dict(rf)
+            elif l_fts > r_fts:
+                chosen = dict(lf)
+            else:
+                chosen = dict(rf) if _canon(_public_field(rf)) > _canon(_public_field(lf)) else dict(lf)
+            chosen_ts = max(l_fts, r_fts)
+            if del_fields.get(fname, 0.0) >= chosen_ts and chosen_ts > 0:
+                continue
+            chosen["updated_at"] = round(chosen_ts, 3)
+            merged_fields.append(chosen)
+        else:
+            only = dict(lf if lf is not None else rf)  # type: ignore[arg-type]
+            fts = float(only.get("updated_at") or (l_meta_ts if lf is not None else r_meta_ts))
+            if del_fields.get(fname, 0.0) >= fts and del_fields.get(fname, 0.0) > 0:
+                continue
+            only["updated_at"] = round(fts, 3)
+            merged_fields.append(only)
+
+    if not merged_fields:
+        fallback = list(local_data.get("fields") or remote_data.get("fields") or [])
+        if fallback:
+            merged_fields = [dict(fallback[0])]
+    merged_fields = merged_fields[:MAX_FIELDS]
+
+    # 处理并发新增同名字段的标签冲突（按 updated_at, name 确定性消歧）
+    seen_labels: set[str] = set()
+    for f in sorted(merged_fields, key=lambda x: (float(x.get("updated_at") or 0.0), str(x.get("name") or ""))):
+        lbl = str(f.get("label") or f["name"]).strip()
+        if lbl in seen_labels:
+            lbl = f"{lbl[:30]} ({str(f['name'])[-4:]})"
+            f["label"] = lbl
+        seen_labels.add(lbl)
+
+    valid_fields = {str(f["name"]) for f in merged_fields}
+
+    # 2) 合并行软删除墓碑
+    del_rows: dict[str, float] = {}
+    for src in (local_data.get("deleted_row_ids") or {}, remote_data.get("deleted_row_ids") or {}):
+        for k, v in src.items():
+            try:
+                ts_v = round(float(v), 3)
+            except (TypeError, ValueError):
+                continue
+            if ts_v > del_rows.get(str(k), 0.0):
+                del_rows[str(k)] = ts_v
+    del_rows = _prune_tombstones(del_rows)
+
+    # 3) 逐行逐字段合并
+    l_rmap = {str(r["id"]): r for r in (local_data.get("rows") or []) if isinstance(r, dict) and r.get("id")}
+    r_rmap = {str(r["id"]): r for r in (remote_data.get("rows") or []) if isinstance(r, dict) and r.get("id")}
+    all_row_ids = sorted(
+        set(l_rmap.keys()) | set(r_rmap.keys()),
+        key=lambda rid: (
+            min(
+                int((l_rmap.get(rid) or {}).get("created_at") or 999999999999),
+                int((r_rmap.get(rid) or {}).get("created_at") or 999999999999),
+            ),
+            rid,
+        ),
+    )
+
+    merged_rows: list[dict[str, Any]] = []
+    for rid in all_row_ids:
+        lr = l_rmap.get(rid)
+        rr = r_rmap.get(rid)
+        if lr is not None and rr is not None:
+            row = _merge_row(lr, rr, valid_fields)
+        else:
+            src_row = lr if lr is not None else rr
+            assert src_row is not None
+            row = {
+                "id": rid,
+                "contact_id": src_row.get("contact_id") or None,
+                "values": {k: v for k, v in (src_row.get("values") or {}).items() if k in valid_fields and v not in (None, "", [])},
+                "created_at": int(src_row.get("created_at") or 0),
+                "updated_at": int(src_row.get("updated_at") or src_row.get("created_at") or 0),
+                "updated_ts": round(float(src_row.get("updated_ts") or src_row.get("updated_at") or 0.0), 3),
+                "field_ts": {k: round(float(v), 3) for k, v in (src_row.get("field_ts") or {}).items() if k in valid_fields},
+            }
+        del_ts = del_rows.get(rid, 0.0)
+        if del_ts > 0 and del_ts >= _row_latest_ts(row):
+            continue
+        merged_rows.append(row)
+
+    if len(merged_rows) > MAX_ROWS:
+        merged_rows = sorted(merged_rows, key=_row_latest_ts, reverse=True)[:MAX_ROWS]
+
+    created_dates = [str(d) for d in (local_data.get("created_at"), remote_data.get("created_at")) if d]
+    updated_dates = [str(d) for d in (local_data.get("updated"), remote_data.get("updated")) if d]
+    return {
+        "id": str(local_data.get("id") or remote_data.get("id")),
+        "title": str(meta_src.get("title") or local_data.get("title") or remote_data.get("title")),
+        "description": str(meta_src.get("description") or ""),
+        "category": str(meta_src.get("category") or ""),
+        "agent_access": meta_src.get("agent_access") is not False,
+        "created_at": min(created_dates) if created_dates else _today(),
+        "updated": max(updated_dates) if updated_dates else _today(),
+        "meta_updated_at": round(max(l_meta_ts, r_meta_ts), 3),
+        "fields": merged_fields,
+        "deleted_field_names": del_fields,
+        "rows": merged_rows,
+        "deleted_row_ids": del_rows,
+    }
