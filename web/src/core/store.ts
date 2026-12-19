@@ -327,10 +327,10 @@ function snapshot() {
   return cache;
 }
 export const getConvState = () => snapshot().state;
-export const useMergedConvs = () => useSyncExternalStore(subscribeConvs, getConvState);
+export const useMergedConvs = () => useSyncExternalStore(subscribeConvs, getConvState, getConvState);
 export function useConvStore<T>(sel: (s: MergedConvState) => T): T { return sel(useMergedConvs()); }
-export const useAllAgents = () => useSyncExternalStore(subscribeConvs, () => snapshot().agents);
-export const useScopedAgents = () => useSyncExternalStore(subscribeConvs, () => snapshot().scopedAgents);
+export const useAllAgents = () => useSyncExternalStore(subscribeConvs, () => snapshot().agents, () => snapshot().agents);
+export const useScopedAgents = () => useSyncExternalStore(subscribeConvs, () => snapshot().scopedAgents, () => snapshot().scopedAgents);
 const emptyAgents = { agents: undefined, error: "", refresh: async () => {} };
 export function useDeviceAgents(device?: DeviceKey) {
   const conn = useDeviceConn(device);

@@ -5,7 +5,8 @@ import mig03 from '../migrations/0003_enroll_location.sql?raw'
 import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
 import mig05 from '../migrations/0005_stage3_kick_and_lan_guests.sql?raw'
 import mig06 from '../migrations/0006_account_avatar.sql?raw'
-const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05 + '\n' + mig06
+import mig07 from '../migrations/0007_push_login_enabled.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05 + '\n' + mig06 + '\n' + mig07
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { CapturingMailer } from '../src/mailer'

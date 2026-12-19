@@ -8,10 +8,10 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  addDevice, addDeviceRoute, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, hostedPairingLink, isControlOnly, pairingLink, parsePairing, platform,
+  addDevice, addDeviceRoute, ApiError, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, parsePairing, platform,
   refreshDirectory, removeDeviceRoute, renameEndpoint, reorderDeviceRoutes, retryDevice, revokeLanGuest, revokeMember, routesOf, setDesktopRole, setDeviceEnabled, setScope,
   unlinkIdentity, updateAccountProfile, useAccount, useDesktopHostState, useDevices, watchDevices,
-  type AccountMember, type ApiClient, type AuthSession, type DeviceKey, type DeviceRoute, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind,
+  type AccountMember, type ApiClient, type DeviceKey, type DeviceRoute, type DeviceStatus, type NetworkAccess, type RouteKind,
   type SavedDevice, type SshTunnelInfo,
 } from "../core";
 import type { CloudDevice, CloudEndpoint, CloudIdentity, EnrollRequest } from "../core/cp-types";
@@ -462,85 +462,128 @@ export function PendingRows({ requests }: { requests: EnrollRequest[] }) {
 }
 
 /** 绑定无界面服务器：输入服务器显示的 8 位设备码（RFC 8628），或生成一条在服务器上粘贴运行的接入命令 */
+const LINUX_INSTALL_SCRIPT_URL =
+  "https://raw.githubusercontent.com/bbfss/Personal-Career-Agent/main/scripts/install-linux.sh";
+
+function buildLinuxInstallCommand(enrollToken: string, rawJoinCmd?: string): string {
+  const cpMatch = rawJoinCmd?.match(/--control-plane\s+(\S+)/);
+  const cpFlag = cpMatch ? ` --control-plane ${cpMatch[1]}` : "";
+  return `curl -fsSL ${LINUX_INSTALL_SCRIPT_URL} | bash -s -- --join '${enrollToken}'${cpFlag}`;
+}
+
 export function VpsBind() {
   const st = useEnrollState();
-  const [userCode, setUserCode] = useState("");
-  const [busy, setBusy] = useState<"" | "code" | "token">("");
-  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
   const [scope, setScope] = useState<"operate" | "read">("operate");
-  const [token, setToken] = useState<{ cmd: string; expires_at: number } | null>(null);
+  const [installMode, setInstallMode] = useState<"fresh" | "existing">("fresh");
+  const [token, setToken] = useState<{ enrollToken: string; joinCmd: string; expires_at: number } | null>(null);
   const countdown = useCountdown(token?.expires_at);
   if (!st.account) {
-    return <SettingsRow title="先登录账号" description="服务器登录同一账号后才能接入"
-      control={<a className="btn-primary" href={href("account")}>登录</a>} />;
+    return (
+      <div className="flex items-center justify-between gap-3 rounded-lg border border-line/70 bg-panel px-3.5 py-3">
+        <div className="min-w-0">
+          <div className="text-[13px] font-medium text-fg">先登录云账号</div>
+          <div className="mt-0.5 text-2xs text-muted">Linux 服务器需接入当前账号后才能在客户端 GUI 中管理</div>
+        </div>
+        <a className="btn-primary shrink-0" href={href("account")}>登录</a>
+      </div>
+    );
   }
-  // 批准设备码只需账号会话；生成接入命令需要本端已入组且可操作
   const blocked = !st.canApprove;
-  const approve = async () => {
-    const c = userCode.toUpperCase().replace(/[^0-9A-Z]/g, "");
-    if (c.length !== 8) return setError("设备码为 8 位");
-    setBusy("code");
-    setError("");
-    try {
-      await approveDeviceCode(c, "approve");
-      setUserCode("");
-      toast("已批准服务器登录", "ok");
-      void refreshDirectory().catch(() => {});
-    } catch (e) {
-      setError(accountError(e));
-    } finally {
-      setBusy("");
-    }
-  };
   const generate = async () => {
-    setBusy("token");
+    setBusy(true);
     try {
       const r = (await createVpsEnrollToken(scope === "operate" ? ["read", "operate"] : ["read"])) as {
         enroll_token: string;
         expires_at: number;
         command?: string;
       };
-      setToken({ cmd: r.command ?? `python -m core.connector join ${r.enroll_token}`, expires_at: r.expires_at });
+      const joinCmd = r.command ?? `.venv/bin/python -m core.connector join ${r.enroll_token}`;
+      setToken({ enrollToken: r.enroll_token, joinCmd, expires_at: r.expires_at });
     } catch (e) {
       toast(accountError(e), "error");
     } finally {
-      setBusy("");
+      setBusy(false);
     }
   };
   const expired = countdown?.left === 0;
+  const activeCmd = token
+    ? installMode === "fresh"
+      ? buildLinuxInstallCommand(token.enrollToken, token.joinCmd)
+      : token.joinCmd
+    : "";
   return (
-    <>
-      <SettingsRow title="输入服务器设备码" description="在服务器运行下方命令后，输入屏幕显示的 8 位设备码">
-        <div className="mt-2 flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
-          <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg">python -m core.connector login</code>
-          <CopyButton text="python -m core.connector login" />
+    <div className="rounded-lg border border-line/70 bg-panel p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-medium text-fg">一键安装并自动登录</div>
+          <p className="mt-0.5 text-2xs text-muted">
+            {token && !expired
+              ? `粘贴到 Linux 终端运行 · ${countdown?.text} 后失效`
+              : isControlOnly()
+                ? "请在已登录桌面端生成一键接入命令"
+                : "在 Linux 终端运行一条命令完成安装、登录与常驻启动，后续全部在客户端 GUI 配置"}
+          </p>
         </div>
-        <form className="mt-2.5 flex gap-2" onSubmit={(e) => { e.preventDefault(); void approve(); }}>
-          <input className="input min-w-0 flex-1 font-mono uppercase tracking-[0.15em]" aria-label="服务器设备码" placeholder="XXXX-XXXX"
-            value={userCode} onChange={(e) => setUserCode(e.target.value.toUpperCase().slice(0, 9))} spellCheck={false} autoCapitalize="characters" autoComplete="off" />
-          <button type="submit" className="btn-primary" disabled={busy === "code"}>{busy === "code" ? <Spinner /> : "批准"}</button>
-        </form>
-        {error && <p role="alert" className="mt-1.5 text-2xs text-danger">{error}</p>}
-      </SettingsRow>
-      {!isControlOnly() && <SettingsRow title="一键接入命令" description={token && !expired ? `在服务器上粘贴运行 · ${countdown?.text} 后失效` : "生成后在服务器上粘贴运行，15 分钟内有效"}
-        control={<>
-          <div className="seg" role="group" aria-label="服务器权限">
-            {(["operate", "read"] as const).map((s) => (
-              <button key={s} type="button" className={cx("seg-item", scope === s && "seg-on")} aria-pressed={scope === s} onClick={() => setScope(s)}>{s === "operate" ? "可操作" : "只读"}</button>
-            ))}
-          </div>
-          <button className="btn-outline" disabled={blocked || busy === "token"} onClick={() => void generate()}>
-            {busy === "token" ? <Spinner /> : <Terminal className="h-4 w-4" />}{token ? "重新生成" : "生成"}
-          </button>
-        </>}>
-        {token && !expired && (
-          <div className="mt-2.5 flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
-            <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg">{token.cmd}</code>
-            <CopyButton text={token.cmd} />
+        {!isControlOnly() && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="seg" role="group" aria-label="服务器权限">
+              {(["operate", "read"] as const).map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className={cx("seg-item", scope === s && "seg-on")}
+                  aria-pressed={scope === s}
+                  onClick={() => setScope(s)}
+                >
+                  {s === "operate" ? "可操作" : "只读"}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={blocked || busy}
+              onClick={() => void generate()}
+            >
+              {busy ? <Spinner /> : <Terminal className="h-3.5 w-3.5" aria-hidden />}
+              {token && !expired ? "重新生成" : "生成命令"}
+            </button>
           </div>
         )}
-      </SettingsRow>}
-    </>
+      </div>
+      {token && !expired && (
+        <div className="mt-3 space-y-2.5 border-t border-line/50 pt-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="seg" role="tablist" aria-label="Linux 接入方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={installMode === "fresh"}
+                className={cx("seg-item text-2xs", installMode === "fresh" && "seg-on")}
+                onClick={() => setInstallMode("fresh")}
+              >
+                全新 Linux（安装 + 登录 + 启动）
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={installMode === "existing"}
+                className={cx("seg-item text-2xs", installMode === "existing" && "seg-on")}
+                onClick={() => setInstallMode("existing")}
+              >
+                已有目录（仅登录接入）
+              </button>
+            </div>
+            <span className="text-2xs tabular-nums text-muted">{countdown?.text} 后失效</span>
+          </div>
+          <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-3 py-2">
+            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-2xs text-fg">{activeCmd}</code>
+            <CopyButton text={activeCmd} />
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -748,9 +791,7 @@ function AddEnvironmentModal({ open, onClose, onLan, localId, localName, localCl
               {!st.account && <a className="btn-primary self-start" href={href("account")} onClick={onClose}>登录账号</a>}
             </div>
           )}
-          {tab === "server" && (
-            <div className="overflow-hidden rounded-xl border border-line/60 [&>*+*]:border-t [&>*+*]:border-line/50"><VpsBind /></div>
-          )}
+          {tab === "server" && <VpsBind />}
           {tab === "phone" && (
             <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
               <div className="w-fit shrink-0 rounded-xl bg-white p-3"><QRCode value={CONTROL_URL} size={144} label="手机端网址二维码" /></div>
@@ -1848,10 +1889,17 @@ function AccountHeader({ hasOtherOnlineServer, onLan }: {
   );
 }
 
-// ---------------------------------------------------------------- 访问与安全（折叠收纳，不抢地图焦点）
+// ---------------------------------------------------------------- 访问与安全（独立折叠卡片，父子层级分明）
 
-function Disclosure({ targetId, disclosureId, icon, title, summary, defaultOpen, children }: {
-  targetId?: string; disclosureId?: string; icon: ReactNode; title: string; summary: ReactNode; defaultOpen?: boolean; children: ReactNode;
+function DisclosureCard({ targetId, disclosureId, icon, title, summary, badge, defaultOpen, children }: {
+  targetId?: string;
+  disclosureId?: string;
+  icon: ReactNode;
+  title: string;
+  summary: ReactNode;
+  badge?: ReactNode;
+  defaultOpen?: boolean;
+  children: ReactNode;
 }) {
   const [open, setOpen] = useState(!!defaultOpen);
   const revealNonce = useSettingsRevealDisclosure(disclosureId);
@@ -1860,36 +1908,62 @@ function Disclosure({ targetId, disclosureId, icon, title, summary, defaultOpen,
   }, [revealNonce]);
   const id = useId();
   return (
-    <div id={targetId} tabIndex={targetId ? -1 : undefined} className="scroll-mt-6 outline-none">
+    <div
+      id={targetId}
+      tabIndex={targetId ? -1 : undefined}
+      className={cx(
+        "scroll-mt-6 overflow-hidden rounded-xl border bg-panel outline-none transition-colors",
+        open ? "border-line shadow-[0_1px_3px_rgb(0_0_0/0.05)] dark:shadow-none" : "border-line/75 hover:border-line",
+      )}
+    >
       <button
         type="button"
         aria-expanded={open}
         aria-controls={id}
         onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-3 px-3 py-3 text-left transition-colors duration-100 hover:bg-hover/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40 sm:px-4"
+        className={cx(
+          "flex w-full items-center gap-3 px-4 py-3.5 text-left transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40",
+          open ? "bg-panel" : "hover:bg-hover/55",
+        )}
       >
-        <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sunken/80 text-muted [&>svg]:h-4 [&>svg]:w-4">{icon}</span>
-        <span className="min-w-0 flex-1">
-          <span className="block text-sm font-medium text-fg">{title}</span>
-          <span className="block truncate text-2xs text-muted">{summary}</span>
+        <span
+          className={cx(
+            "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors [&>svg]:h-4 [&>svg]:w-4",
+            open
+              ? "border-primary/25 bg-primary-soft/65 text-primary"
+              : "border-line/60 bg-sunken/80 text-muted",
+          )}
+        >
+          {icon}
         </span>
-        <ChevronDown className={cx("h-4 w-4 shrink-0 text-faint transition-transform", EASE, open && "rotate-180")} aria-hidden />
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="text-[14px] font-semibold text-fg">{title}</span>
+            {badge}
+          </span>
+          <span className="mt-0.5 block truncate text-2xs text-muted">{summary}</span>
+        </span>
+        <ChevronDown
+          className={cx("h-4 w-4 shrink-0 text-faint transition-transform", EASE, open && "rotate-180 text-fg")}
+          aria-hidden
+        />
       </button>
       {open && (
-        <div id={id} className="border-t border-line/50 bg-sunken/40 [&>*+*]:border-t [&>*+*]:border-line/50">
-          {children}
+        <div id={id} className="border-t border-line/70 bg-sunken/55 p-3 sm:p-4">
+          <div className="flex flex-col gap-3">{children}</div>
         </div>
       )}
     </div>
   );
 }
 
-/** 登录方式：每个方式一行，已绑定可解绑，未绑定可绑定——绑定只是给当前账号加登录途径 */
-function IdentityRows({ approverCount, accountName }: { approverCount: number; accountName: string }) {
+/** 登录方式：每类方式独立子卡片，含「其他设备确认登录」开关（默认开启） */
+function IdentityRows({ approverCount, pushLoginEnabled }: { approverCount: number; pushLoginEnabled: boolean }) {
   const { identities } = useAccount();
   const p = useProviders();
   const [linkEmail, setLinkEmail] = useState(false);
   const [binding, setBinding] = useState<OAuthId | null>(null);
+  const [savingPush, setSavingPush] = useState(false);
   const emailIdentities = identities.filter((i) => i.provider === "email");
   const oauthIdentities = identities.filter((i) => i.provider !== "email");
   const oauthIds = [...new Set<OAuthId>([...p.oauth, ...oauthIdentities.map((i) => i.provider as OAuthId)])];
@@ -1913,10 +1987,22 @@ function IdentityRows({ approverCount, accountName }: { approverCount: number; a
       setBinding(null);
     }
   };
+  const togglePushLogin = async (next: boolean) => {
+    if (savingPush) return;
+    setSavingPush(true);
+    try {
+      await updateAccountProfile({ push_login_enabled: next });
+      toast(next ? "已开启其他设备确认登录" : "已关闭其他设备确认登录", "ok");
+    } catch (e) {
+      toast(accountError(e), "error");
+    } finally {
+      setSavingPush(false);
+    }
+  };
   const unlinkBtn = (i: CloudIdentity) => (
     <button
       type="button"
-      className="shrink-0 text-2xs text-action"
+      className="shrink-0 text-2xs text-action disabled:opacity-40"
       disabled={only}
       title={only ? "至少保留一种登录方式" : undefined}
       onClick={() => void unlink(i)}
@@ -1924,55 +2010,70 @@ function IdentityRows({ approverCount, accountName }: { approverCount: number; a
       解绑
     </button>
   );
-  const list = "mt-2.5 divide-y divide-line/40 rounded-lg border border-line/50 bg-panel";
   return (
     <>
-      <p className="px-4 py-2.5 text-2xs text-muted">绑定后可用它登录「{accountName}」，不会切换或新建账号。</p>
-      <SettingsRow
-        title={<span className="inline-flex items-center gap-2"><Mail className="h-4 w-4 text-muted" aria-hidden />邮箱登录</span>}
-        description={emailIdentities.length ? `已绑定 ${emailIdentities.length} 个` : "未绑定"}
-        control={
-          p.email && !linkEmail ? (
-            <button type="button" className="btn-outline" onClick={() => setLinkEmail(true)}><Plus className="h-4 w-4" aria-hidden />绑定新邮箱</button>
-          ) : undefined
-        }
-      >
+      {/* 子卡片 1：邮箱登录 */}
+      <div className="overflow-hidden rounded-lg border border-line/70 bg-panel">
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <Mail className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+            <span className="text-[13px] font-medium text-fg">邮箱登录</span>
+            <span className="rounded-full bg-sunken px-1.5 py-px text-[10px] font-medium tabular-nums text-muted">
+              {emailIdentities.length}
+            </span>
+          </div>
+          {p.email && !linkEmail && (
+            <button type="button" className="btn-outline h-7 min-h-0 px-2.5 text-2xs" onClick={() => setLinkEmail(true)}>
+              <Plus className="h-3.5 w-3.5" aria-hidden />绑定新邮箱
+            </button>
+          )}
+        </div>
         {emailIdentities.length > 0 && (
-          <ul className={list}>
+          <ul className="divide-y divide-line/50 border-t border-line/60">
             {emailIdentities.map((i) => (
-              <li key={i.id} className="flex items-center gap-3 px-3 py-2 text-xs">
-                <span className="min-w-0 flex-1 truncate text-fg">{i.email ?? i.subject_masked}</span>
+              <li key={i.id} className="flex items-center gap-3 px-3.5 py-2 text-xs">
+                <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">{i.email ?? i.subject_masked}</span>
                 {unlinkBtn(i)}
               </li>
             ))}
           </ul>
         )}
         {linkEmail && (
-          <div className="mt-2.5 max-w-[360px] rounded-lg border border-line/60 bg-panel p-3">
+          <div className="border-t border-line/60 bg-sunken/35 p-3.5">
             <div className="mb-2 flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-fg">绑定新邮箱</span>
-              <button type="button" className="text-action" onClick={() => setLinkEmail(false)}>取消</button>
+              <button type="button" className="text-action text-2xs" onClick={() => setLinkEmail(false)}>取消</button>
             </div>
-            <EmailOtp
-              intent="link"
-              existingEmails={emailIdentities.map((i) => i.email).filter((e): e is string => !!e)}
-              onDone={() => { setLinkEmail(false); toast("已绑定邮箱", "ok"); }}
-            />
+            <div className="max-w-[360px]">
+              <EmailOtp
+                intent="link"
+                existingEmails={emailIdentities.map((i) => i.email).filter((e): e is string => !!e)}
+                onDone={() => { setLinkEmail(false); toast("已绑定邮箱", "ok"); }}
+              />
+            </div>
           </div>
         )}
-      </SettingsRow>
+      </div>
+
+      {/* 子卡片 2：第三方应用登录 */}
       {oauthIds.length > 0 && (
-        <SettingsRow
-          title={<span className="inline-flex items-center gap-2"><Globe className="h-4 w-4 text-muted" aria-hidden />第三方应用登录</span>}
-          description={oauthIdentities.length ? `已绑定 ${oauthIdentities.length} 个` : "未绑定"}
-        >
-          <ul className={list}>
+        <div className="overflow-hidden rounded-lg border border-line/70 bg-panel">
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <Globe className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+              <span className="text-[13px] font-medium text-fg">第三方应用登录</span>
+              <span className="rounded-full bg-sunken px-1.5 py-px text-[10px] font-medium tabular-nums text-muted">
+                {oauthIdentities.length}/{oauthIds.length}
+              </span>
+            </div>
+          </div>
+          <ul className="divide-y divide-line/50 border-t border-line/60">
             {oauthIds.flatMap((id) => {
               const { name, icon: Icon } = PROVIDER[id];
               const bound = oauthIdentities.filter((i) => i.provider === id);
               if (bound.length) {
                 return bound.map((i) => (
-                  <li key={i.id} className="flex items-center gap-2.5 px-3 py-2 text-xs">
+                  <li key={i.id} className="flex items-center gap-2.5 px-3.5 py-2 text-xs">
                     <span className="shrink-0"><Icon /></span>
                     <span className="shrink-0 font-medium text-fg">{name}</span>
                     <span className="min-w-0 flex-1 truncate text-2xs text-muted">{i.email ?? i.subject_masked}</span>
@@ -1982,7 +2083,7 @@ function IdentityRows({ approverCount, accountName }: { approverCount: number; a
               }
               if (!p.oauth.includes(id)) return [];
               return [
-                <li key={id} className="flex items-center gap-2.5 px-3 py-2 text-xs">
+                <li key={id} className="flex items-center gap-2.5 px-3.5 py-2 text-xs">
                   <span className="shrink-0 opacity-60"><Icon /></span>
                   <span className="shrink-0 font-medium text-fg">{name}</span>
                   <span className="min-w-0 flex-1 text-2xs text-faint">未绑定</span>
@@ -1998,19 +2099,38 @@ function IdentityRows({ approverCount, accountName }: { approverCount: number; a
               ];
             })}
           </ul>
-        </SettingsRow>
+        </div>
       )}
-      <EnvironmentRow
-        icon={<Smartphone />}
-        label="其他设备确认登录"
-        subtitle={approverCount > 0 ? `${approverCount} 台可确认设备` : "需至少 1 台可操作设备"}
+
+      {/* 子卡片 3：其他设备确认登录（默认开启 Toggle） */}
+      <div
+        id="setting-push-login"
+        tabIndex={-1}
+        className="flex items-center justify-between gap-3 rounded-lg border border-line/70 bg-panel px-3.5 py-3 scroll-mt-6 outline-none"
       >
-        {approverCount > 0 ? (
-          <span className="rounded-full bg-ok-soft px-2 py-px text-2xs font-medium text-ok">可用</span>
-        ) : (
-          <span className="text-2xs text-muted">未就绪</span>
-        )}
-      </EnvironmentRow>
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Smartphone className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-fg">其他设备确认登录</div>
+            <div className="mt-0.5 text-2xs text-muted">
+              {!pushLoginEnabled
+                ? "已关闭 · 新设备仅可通过邮箱或第三方应用登录"
+                : approverCount > 0
+                  ? `已开启 · ${approverCount} 台可确认设备`
+                  : "已开启 · 需至少 1 台可操作设备在线"}
+            </div>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {savingPush && <Spinner className="h-3.5 w-3.5" />}
+          <Switch
+            checked={pushLoginEnabled}
+            disabled={savingPush}
+            onChange={(v) => void togglePushLogin(v)}
+            label="其他设备确认登录"
+          />
+        </div>
+      </div>
     </>
   );
 }
@@ -2018,6 +2138,7 @@ function IdentityRows({ approverCount, accountName }: { approverCount: number; a
 function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   const st = useEnrollState();
   const signedIn = !!st.account;
+  const pushLoginEnabled = st.account?.push_login_enabled !== false;
   const approverCount = st.members.filter((m) => m.scopes.includes("operate") && m.targets === "*").length;
   const emailCount = st.identities.filter((i) => i.provider === "email").length;
   const oauthNames = st.identities
@@ -2027,33 +2148,49 @@ function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   const methods = [
     ...(emailCount > 0 ? [emailCount > 1 ? `邮箱 (${emailCount})` : "邮箱"] : []),
     ...oauthNames,
-    ...(approverCount > 0 ? ["其他设备确认"] : []),
+    ...(pushLoginEnabled && approverCount > 0 ? ["其他设备确认"] : []),
   ];
   if (!signedIn && !hasLanServer) return null;
   return (
-    <SettingsSection id="setting-access-security" title="访问与安全">
+    <section id="setting-access-security" tabIndex={-1} aria-labelledby="access-security-heading" className="scroll-mt-6 flex flex-col gap-3 outline-none">
+      <div className="flex items-center justify-between gap-3">
+        <h2 id="access-security-heading" className="text-[13px] font-medium text-muted">访问与安全</h2>
+      </div>
       {signedIn && (
-        <Disclosure
+        <DisclosureCard
           targetId="setting-login-methods"
           disclosureId="login-methods"
           icon={<KeyRound />}
           title="登录方式"
-          summary={methods.length ? `已绑定 ${methods.join(" · ")}` : "绑定邮箱或第三方应用"}
+          summary={methods.length ? `已启用：${methods.join(" · ")}` : "管理邮箱、第三方应用与其他设备确认登录"}
         >
-          <IdentityRows approverCount={approverCount} accountName={st.account!.display_name} />
-        </Disclosure>
+          <IdentityRows approverCount={approverCount} pushLoginEnabled={pushLoginEnabled} />
+        </DisclosureCard>
       )}
       {hasLanServer && (
-        <Disclosure targetId="setting-lan-access" disclosureId="lan-access" icon={<Wifi />} title="局域网与直连访问" summary="局域网、Tailscale、自定义直连地址与临时配对" defaultOpen={!signedIn}>
+        <DisclosureCard
+          targetId="setting-lan-access"
+          disclosureId="lan-access"
+          icon={<Globe />}
+          title="直连与隧道"
+          summary="Tailscale HTTPS · 自定义直连地址 · SSH 隧道"
+          defaultOpen={!signedIn}
+        >
           <LanSharingSection inline />
-        </Disclosure>
+        </DisclosureCard>
       )}
       {signedIn && (
-        <Disclosure targetId="setting-vps-bind" disclosureId="vps-bind" icon={<Terminal />} title="绑定无界面服务器（VPS）" summary="输入服务器设备码，或生成一键接入命令">
+        <DisclosureCard
+          targetId="setting-vps-bind"
+          disclosureId="vps-bind"
+          icon={<Terminal />}
+          title="接入 Linux 服务器（VPS）"
+          summary="一键安装并自动登录，后续全部在客户端 GUI 配置"
+        >
           <VpsBind />
-        </Disclosure>
+        </DisclosureCard>
       )}
-    </SettingsSection>
+    </section>
   );
 }
 
@@ -2240,96 +2377,10 @@ export default function Environments({ routeId }: { routeId?: string }) {
   );
 }
 
-// ---------------------------------------------------------------- 临时局域网配对（收纳在「访问与安全」内）
+// ---------------------------------------------------------------- 直连与隧道（收纳在「访问与安全」内）
 
-function PairingPanel({ client, network, base, readOnly }: { client: ApiClient; network: NetworkAccess; base: string; readOnly: boolean }) {
-  const [scope, setScope] = useState<"operate" | "read">("operate");
-  const [pairing, setPairing] = useState<PairingCode | null>(null);
-  const [busy, setBusy] = useState(false);
-  const endpoints = network.endpoints?.length
-    ? network.endpoints
-    : (network.addresses.length ? network.addresses : [base]).map((url) => ({
-        kind: "lan" as const,
-        url,
-        label: routeLabel(url),
-        https: url.startsWith("https://"),
-      }));
-  const [pickedUrl, setPickedUrl] = useState<string>(endpoints[0]?.url ?? base);
-  useEffect(() => {
-    if (!endpoints.some((e) => e.url === pickedUrl)) {
-      setPickedUrl(endpoints[0]?.url ?? base);
-    }
-  }, [endpoints.map((e) => e.url).join("|"), base]);
-  const countdown = useCountdown(pairing?.expires_at);
-  const expired = countdown?.left === 0;
-  const activeUrl = pickedUrl || endpoints[0]?.url || base;
-  const link = pairing ? pairingLink(activeUrl, pairing.code) : "";
-  const hostedLink = pairing ? hostedPairingLink(activeUrl, pairing.code, CONTROL_URL) : null;
-  const create = async () => {
-    setBusy(true);
-    try {
-      setPairing(await client.createPairing([scope]));
-    } catch (e) {
-      toast(errText(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  };
-  if (!pairing || expired) {
-    return (
-      <SettingsRow title="临时配对链接" description={expired ? "配对链接已过期" : "免账号扫码连入，可随时在任意端踢出"}
-        control={<>
-          <div className="seg" role="group" aria-label="临时访客权限">
-            {(["operate", "read"] as const).map((s) => (
-              <button key={s} type="button" className={cx("seg-item", scope === s && "seg-on")} aria-pressed={scope === s} onClick={() => setScope(s)}>
-                {s === "operate" ? "可操作" : "只读"}
-              </button>
-            ))}
-          </div>
-          <button className="btn-outline" onClick={() => void create()} disabled={busy || readOnly}>{busy ? <Spinner /> : <Link2 className="h-4 w-4" />}创建配对链接</button>
-        </>} />
-    );
-  }
-  return (
-    <div className="flex flex-col gap-4 px-3 py-3 sm:flex-row sm:items-start sm:justify-between sm:px-4">
-      <div className="min-w-0 flex-1 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <p className="text-sm font-medium text-fg">临时配对链接</p>
-            <p className="text-2xs text-muted">扫码或复制链接到另一台设备 · {countdown?.text} 后失效</p>
-          </div>
-          {endpoints.length > 1 && (
-            <Select
-              aria-label="配对地址"
-              className="h-7 max-w-[260px] py-0 text-2xs"
-              value={activeUrl}
-              onChange={setPickedUrl}
-              options={endpoints.map((ep) => ({ value: ep.url, label: `${ep.label} · ${ep.url}` }))}
-            />
-          )}
-        </div>
-        <div className="font-mono text-lg tracking-[0.15em] text-fg">{pairing.code}</div>
-        <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
-          <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted">{link}</code>
-          <CopyButton text={link} />
-        </div>
-        {hostedLink && (
-          <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
-            <span className="shrink-0 text-[10px] font-medium text-muted">网页直连</span>
-            <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted">{hostedLink}</code>
-            <CopyButton text={hostedLink} />
-          </div>
-        )}
-        <button className="text-action" onClick={() => void create()} disabled={readOnly}><RefreshCw className="h-3.5 w-3.5" />重新生成</button>
-      </div>
-      <div className="w-fit shrink-0 self-center rounded-xl bg-white p-3 sm:self-start"><QRCode value={hostedLink ?? link} label="配对二维码" /></div>
-    </div>
-  );
-}
-
-/** 局域网与直连共享区：支持局域网、Tailscale HTTPS、自定义直连地址、SSH 隧道与临时配对 */
+/** 直连与隧道配置区：Tailscale HTTPS、自定义直连地址与活跃 SSH 隧道 */
 export function LanSharingSection({ inline = false }: { inline?: boolean } = {}) {
-  const st = useEnrollState();
   const { connections } = useDevices();
   const servers = connections.filter((c) => c.enabled);
   const onlineServers = servers.filter((c) => c.status.phase === "online");
@@ -2345,12 +2396,10 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
   const readOnly = !!conn && online && !conn.scopes.includes("operate");
   const generation = conn?.generation;
   const [network, setNetwork] = useState<NetworkAccess | null>(null);
-  const [sessions, setSessions] = useState<AuthSession[] | null>(null);
   const [sshTunnels, setSshTunnels] = useState<SshTunnelInfo[]>([]);
   const [directInput, setDirectInput] = useState("");
   const [savingDirect, setSavingDirect] = useState(false);
   const [togglingTs, setTogglingTs] = useState(false);
-  const loadSessions = () => client?.authSessions().then(setSessions, () => setSessions([]));
   const loadSsh = () => {
     if (!conn?.isLocal || isControlOnly() || !client) return setSshTunnels([]);
     void client.sshTunnels().then((r) => setSshTunnels(r.tunnels ?? []), () => setSshTunnels([]));
@@ -2358,20 +2407,11 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
   useEffect(() => {
     if (!online || !client) return;
     setNetwork(null);
-    setSessions(null);
     client.network().then(setNetwork, () => setNetwork(null));
     loadSsh();
-    if (!st.account) void loadSessions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, online, generation, !!st.account]);
+  }, [client, online, generation]);
   if (!conn || !client) return null;
-  const toggleLan = async (lan: boolean) => {
-    try {
-      setNetwork(await client.setNetwork({ lan }));
-    } catch (e) {
-      toast(errText(e), "error");
-    }
-  };
   const toggleTailscaleServe = async (enabled: boolean) => {
     setTogglingTs(true);
     try {
@@ -2420,136 +2460,149 @@ export function LanSharingSection({ inline = false }: { inline?: boolean } = {})
       toast(errText(e), "error");
     }
   };
-  const revoke = async (s: AuthSession) => {
-    if (!window.confirm(`撤销「${s.client_label}」的访问？它将立即断开，需重新配对。`)) return;
-    try {
-      await client.revokeSession(s.id);
-      void loadSessions();
-    } catch (e) {
-      toast(errText(e), "error");
-    }
-  };
-  const self = conn.isLocal ? "本机" : conn.name;
-  const header = readOnly || onlineServers.length > 1 ? (
+  const info = conn.info;
+  const headerControls = readOnly || onlineServers.length > 1 ? (
     <div className="flex items-center gap-2">
       {readOnly && <ReadOnlyBadge />}
       {onlineServers.length > 1 && <DeviceScopeSelect page="account" device={conn.key} onChange={setPicked} />}
     </div>
   ) : null;
-  // 普通函数而非组件：避免每次渲染生成新组件类型导致配对面板状态被重置
-  const shell = (title: string, children: ReactNode) =>
-    inline ? <>{children}</> : <SettingsSection title={title} headerAction={header}>{children}</SettingsSection>;
-  const info = conn.info;
-  const hostRow = (
-    <SettingsRow title={info?.name ?? conn.name} description={info ? `设备 ID ${info.device_id}` : undefined} control={inline ? header : undefined} />
+  const serverBar = (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+      <div className="flex min-w-0 items-center gap-2 text-2xs text-muted">
+        <Server className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        <span className="truncate font-medium text-fg">{info?.name ?? conn.name}</span>
+        {info && <span className="hidden truncate font-mono text-faint sm:inline">{info.device_id}</span>}
+      </div>
+      {headerControls}
+    </div>
   );
+  const wrap = (children: ReactNode) =>
+    inline ? <div className="flex flex-col gap-3">{children}</div> : (
+      <SettingsSection title="直连与隧道" headerAction={headerControls}>
+        <div className="flex flex-col gap-3 p-3.5">{children}</div>
+      </SettingsSection>
+    );
   if (!online) {
-    return (
-      shell("局域网与直连访问", <>
-        {phase === "connecting"
-          ? <SettingsRow title={<Spinner />} control={inline ? header : undefined} />
-          : <SettingsRow title={`${conn.name} 未连接`} description={phase ? PHASE_TEXT[phase] : undefined}
-            control={<>{inline && header}<button className="btn-outline" onClick={() => void retryDevice(conn.key)}><RefreshCw className="h-4 w-4" />重试</button></>} />}
-      </>)
+    return wrap(
+      <>
+        {inline && serverBar}
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-line/70 bg-panel px-3.5 py-3">
+          {phase === "connecting" ? (
+            <Spinner />
+          ) : (
+            <>
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-fg">{conn.name} 未连接</div>
+                {phase && <div className="mt-0.5 text-2xs text-muted">{PHASE_TEXT[phase]}</div>}
+              </div>
+              <button type="button" className="btn-outline shrink-0" onClick={() => void retryDevice(conn.key)}>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden />重试
+              </button>
+            </>
+          )}
+        </div>
+      </>,
     );
   }
-  const base = client.base() || (typeof location !== "undefined" ? location.origin : "");
-  const pendingRestart = network && network.lan !== network.listening;
   const ts = network?.tailscale;
-  const canPair = !!network && ((network.lan && network.listening) || (network.endpoints?.length ?? 0) > 0);
-  const sessionRows = sessions === null ? <SettingsRow title={<Spinner />} />
-    : sessions.length === 0 ? <SettingsRow title={`还没有其他设备连接${self}`} />
-    : sessions.map((s) => (
-      <EnvironmentRow key={s.id} icon={<Wifi />} dot="online" label={s.client_label}
-        subtitle={`${s.scopes.includes("operate") ? "可操作" : "只读"} · ${ago(s.last_used_at * 1000)}使用`}>
-        <button className="text-action text-danger" disabled={readOnly} onClick={() => void revoke(s)}>踢出</button>
-      </EnvironmentRow>
-    ));
-  return (
+  return wrap(
     <>
-      {shell("局域网与直连访问", <>
-        {hostRow}
-        <SettingsRow title="局域网访问"
-          description={pendingRestart ? <span className="text-warn">重启服务后生效</span>
-            : network?.listening ? network.addresses.join(" · ") || "已开启" : `允许同一网络的设备连接${self}`}
-          control={<Switch checked={!!network?.lan} disabled={!network || readOnly} onChange={(v) => void toggleLan(v)} label="局域网访问" />} />
-        {ts?.installed && (
-          <SettingsRow
-            id="setting-tailscale"
-            title="Tailscale HTTPS"
-            description={
-              ts.serve_active && ts.serve_url
-                ? ts.serve_url
-                : ts.running
-                  ? [ts.magic_dns, ...ts.ips].filter(Boolean).join(" · ") || "Tailscale 运行中"
-                  : "Tailscale 未运行"
-            }
-            control={
-              <>
-                {togglingTs && <Spinner />}
-                <Switch
-                  checked={ts.serve_active}
-                  disabled={!ts.running || togglingTs || readOnly}
-                  onChange={(v) => void toggleTailscaleServe(v)}
-                  label="Tailscale HTTPS"
-                />
-              </>
-            }
-          />
-        )}
-        <SettingsRow
-          id="setting-direct-urls"
-          title="自定义直连地址"
-          description="反代域名、公网 HTTPS 或 VPN 直连地址；同账号设备将优先直连，失败自动回退云中继"
+      {inline && serverBar}
+      {ts?.installed && (
+        <div
+          id="setting-tailscale"
+          tabIndex={-1}
+          className="flex items-center justify-between gap-3 rounded-lg border border-line/70 bg-panel px-3.5 py-3 scroll-mt-6 outline-none"
         >
-          {(network?.direct_urls?.length ?? 0) > 0 && (
-            <div className="mt-2 flex flex-col gap-1.5">
-              {network!.direct_urls!.map((u) => (
-                <div key={u} className="flex items-center justify-between gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
-                  <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg">{u}</code>
-                  <button type="button" className="text-action text-danger" disabled={savingDirect || readOnly} onClick={() => void removeDirectUrl(u)}>移除</button>
-                </div>
-              ))}
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Shield className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-fg">Tailscale HTTPS</div>
+              <div className="mt-0.5 truncate font-mono text-2xs text-muted">
+                {ts.serve_active && ts.serve_url
+                  ? ts.serve_url
+                  : ts.running
+                    ? [ts.magic_dns, ...ts.ips].filter(Boolean).join(" · ") || "Tailscale 运行中"
+                    : "Tailscale 未运行"}
+              </div>
             </div>
-          )}
-          <form className="mt-2 flex gap-2" onSubmit={(e) => { e.preventDefault(); void addDirectUrl(); }}>
-            <input
-              className="input min-w-0 flex-1 font-mono text-2xs"
-              aria-label="自定义直连地址"
-              placeholder="https://agent.example.com"
-              value={directInput}
-              disabled={savingDirect || readOnly}
-              onChange={(e) => setDirectInput(e.target.value)}
-              spellCheck={false}
-              autoCapitalize="off"
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {togglingTs && <Spinner className="h-3.5 w-3.5" />}
+            <Switch
+              checked={ts.serve_active}
+              disabled={!ts.running || togglingTs || readOnly}
+              onChange={(v) => void toggleTailscaleServe(v)}
+              label="Tailscale HTTPS"
             />
-            <button type="submit" className="btn-outline" disabled={savingDirect || readOnly || !directInput.trim()}>
-              {savingDirect ? <Spinner /> : "添加"}
-            </button>
-          </form>
-        </SettingsRow>
-        {sshTunnels.length > 0 && (
-          <div id="setting-ssh-tunnels" tabIndex={-1} className="scroll-mt-6 outline-none">
-            <div className="bg-sunken/60 px-3 py-1.5 text-2xs font-medium text-muted sm:px-4">SSH 隧道</div>
-            {sshTunnels.map((t) => (
-              <EnvironmentRow key={t.id} icon={<Terminal />} dot={t.status === "running" ? "online" : "offline"}
-                label={t.label} subtitle={`${t.target} → ${t.local_url}`}>
-                <button type="button" className="text-action text-danger" onClick={() => void stopSsh(t)}>断开</button>
-              </EnvironmentRow>
+          </div>
+        </div>
+      )}
+      <div
+        id="setting-direct-urls"
+        tabIndex={-1}
+        className="rounded-lg border border-line/70 bg-panel p-3.5 scroll-mt-6 outline-none"
+      >
+        <div className="flex items-center gap-2">
+          <Link2 className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+          <span className="text-[13px] font-medium text-fg">自定义直连地址</span>
+        </div>
+        <p className="mt-0.5 text-2xs text-muted">反代域名或公网 HTTPS 地址；优先直连，失败自动回退云中继</p>
+        {(network?.direct_urls?.length ?? 0) > 0 && (
+          <div className="mt-2.5 flex flex-col gap-1.5">
+            {network!.direct_urls!.map((u) => (
+              <div key={u} className="flex items-center justify-between gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
+                <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg">{u}</code>
+                <button type="button" className="text-action text-danger text-2xs" disabled={savingDirect || readOnly} onClick={() => void removeDirectUrl(u)}>移除</button>
+              </div>
             ))}
           </div>
         )}
-        {canPair && (
-          <PairingPanel key={conn.key} client={client} network={network!} base={base} readOnly={readOnly} />
-        )}
-        {inline && !st.account && (
-          <>
-            <div className="bg-sunken/60 px-3 py-1.5 text-2xs font-medium text-muted sm:px-4">已配对的局域网设备</div>
-            {sessionRows}
-          </>
-        )}
-      </>)}
-      {!inline && !st.account && <SettingsSection title="已配对的局域网设备">{sessionRows}</SettingsSection>}
-    </>
+        <form className="mt-2.5 flex gap-2" onSubmit={(e) => { e.preventDefault(); void addDirectUrl(); }}>
+          <input
+            className="input min-w-0 flex-1 font-mono text-2xs"
+            aria-label="自定义直连地址"
+            placeholder="https://agent.example.com"
+            value={directInput}
+            disabled={savingDirect || readOnly}
+            onChange={(e) => setDirectInput(e.target.value)}
+            spellCheck={false}
+            autoCapitalize="off"
+          />
+          <button type="submit" className="btn-outline" disabled={savingDirect || readOnly || !directInput.trim()}>
+            {savingDirect ? <Spinner /> : "添加"}
+          </button>
+        </form>
+      </div>
+      {sshTunnels.length > 0 && (
+        <div
+          id="setting-ssh-tunnels"
+          tabIndex={-1}
+          className="overflow-hidden rounded-lg border border-line/70 bg-panel scroll-mt-6 outline-none"
+        >
+          <div className="flex items-center gap-2 border-b border-line/60 px-3.5 py-2.5">
+            <Terminal className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
+            <span className="text-[13px] font-medium text-fg">SSH 隧道</span>
+            <span className="rounded-full bg-sunken px-1.5 py-px text-[10px] font-medium tabular-nums text-muted">
+              {sshTunnels.length}
+            </span>
+          </div>
+          <div className="divide-y divide-line/50">
+            {sshTunnels.map((t) => (
+              <EnvironmentRow
+                key={t.id}
+                icon={<Terminal />}
+                dot={t.status === "running" ? "online" : "offline"}
+                label={t.label}
+                subtitle={`${t.target} → ${t.local_url}`}
+              >
+                <button type="button" className="text-action text-danger text-2xs" onClick={() => void stopSsh(t)}>断开</button>
+              </EnvironmentRow>
+            ))}
+          </div>
+        </div>
+      )}
+    </>,
   );
 }

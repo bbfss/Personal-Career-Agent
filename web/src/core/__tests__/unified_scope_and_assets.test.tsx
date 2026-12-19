@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Tools, { pluginGroupKey } from "../../pages/Tools";
 import Models from "../../pages/Models";
 import AgentSkills from "../../components/AgentSkills";
-import { parseAgentRoute, type Agent, type ChannelAccount, type ChannelDriver, type DeviceConn, type ModelService, type Plugin } from "../index";
+import { prefetchChannels } from "../../management";
+import { parseAgentRoute, type Agent, type ChannelAccount, type ChannelDriver, type DeviceConn, type EmbeddingService, type ModelService, type Plugin } from "../index";
 
 const CAPS = {
   text: true,
@@ -116,6 +117,7 @@ function fakeConn(key: string, name: string, platform: "mac" | "windows" | "linu
     channelDrivers: vi.fn<() => Promise<ChannelDriver[]>>(),
     createChannel: vi.fn(),
     models: vi.fn<() => Promise<ModelService[]>>(),
+    embeddings: vi.fn<() => Promise<EmbeddingService[]>>(),
     agents: vi.fn(async () => []),
     createModel: vi.fn(),
     plugins: vi.fn<() => Promise<Plugin[]>>(),
@@ -563,5 +565,90 @@ describe("unified top-left multi-server views and target server selection on cre
     expect(vpsConn.client.skill).toHaveBeenCalledWith("interview-booking");
     expect(host.textContent).toContain("面试预约 SOP");
     expect(host.textContent).toContain("确认骑手期望站点并提醒携带身份证原件");
+  });
+
+  it("strictly filters chat and embedding models to the selected device scope even when route device differs", async () => {
+    const makeEmbedding = (id: string, label: string): EmbeddingService => ({
+      id,
+      label,
+      kind: "remote",
+      backend: "openai",
+      base_url: "https://api.example.com/v1",
+      model: "BAAI/bge-m3",
+      dimensions: 1024,
+      enabled: true,
+      usable: true,
+      available: true,
+      active: true,
+      key_configured: true,
+      key_source: "secrets",
+      virtual: false,
+    });
+    winConn.client.models.mockResolvedValue([makeModel("m-win", "Mac 专属模型")]);
+    vpsConn.client.models.mockResolvedValue([makeModel("m-vps", "VPS 专属模型")]);
+    winConn.client.embeddings.mockResolvedValue([makeEmbedding("e-win", "Mac 向量模型")]);
+    vpsConn.client.embeddings.mockResolvedValue([makeEmbedding("e-vps", "VPS 向量模型")]);
+
+    // Default scope = all -> shows both devices
+    await act(async () => { root.render(<Models tab="embeddings" />); });
+    await flush();
+    expect(host.textContent).toContain("Mac 向量模型");
+    expect(host.textContent).toContain("VPS 向量模型");
+
+    // Narrow scope to ONLY winConn while useDeviceKey() remains "vps" -> MUST show ONLY winConn's models
+    mockConns = [winConn];
+    await act(async () => { root.render(<Models tab="embeddings" />); });
+    await flush();
+    expect(host.textContent).toContain("Mac 向量模型");
+    expect(host.textContent).not.toContain("VPS 向量模型");
+
+    await act(async () => { root.render(<Models tab="chat" />); });
+    await flush();
+    expect(host.textContent).toContain("Mac 专属模型");
+    expect(host.textContent).not.toContain("VPS 专属模型");
+  });
+
+  it("decouples multi-device channels from slow drivers, shows explicit refreshing state while waiting, and renders instantly after prefetch", async () => {
+    let resolveVpsAccounts!: (v: ChannelAccount[]) => void;
+    const vpsAccountsPending = new Promise<ChannelAccount[]>((r) => { resolveVpsAccounts = r; });
+    const neverDrivers = new Promise<ChannelDriver[]>(() => {});
+
+    // Local device has 0 external accounts (fast); remote VPS has bound account (slow) and slow drivers
+    winConn.client.channels.mockResolvedValue([]);
+    winConn.client.channelDrivers.mockResolvedValue([makeDriver(0)]);
+    vpsConn.client.channels.mockReturnValue(vpsAccountsPending);
+    vpsConn.client.channelDrivers.mockReturnValue(neverDrivers);
+
+    await act(async () => { root.render(<Tools section="channels" />); });
+    await flush();
+
+    // Must NOT hide 「已接入账号」 silently while VPS is still fetching -> shows explicit 刷新中
+    expect(host.textContent).toContain("已接入账号");
+    expect(host.textContent).toContain("刷新中");
+    expect(host.textContent).toContain("greencloud.vps.bbfss.net");
+
+    // Once VPS channels() resolves (even while channelDrivers() is STILL pending), account renders immediately
+    await act(async () => {
+      resolveVpsAccounts([makeAccount("dt-vps", "VPS 飞书客服")]);
+      await Promise.resolve();
+    });
+    await flush();
+    expect(host.textContent).toContain("VPS 飞书客服");
+    expect(host.textContent).not.toContain("正在刷新已接入账号");
+
+    // Prefetch on fresh connections -> synchronous 0ms first-frame render without waiting for effects
+    const win2 = fakeConn("local", "Mac mini", "mac", true);
+    const vps2 = fakeConn("vps", "VPS", "linux", false);
+    win2.client.channels.mockResolvedValue([makeAccount("c1", "秒出本机渠道")]);
+    win2.client.channelDrivers.mockResolvedValue([makeDriver(1)]);
+    vps2.client.channels.mockResolvedValue([makeAccount("c2", "秒出云端渠道")]);
+    vps2.client.channelDrivers.mockResolvedValue([makeDriver(1)]);
+    mockConns = [win2, vps2];
+    prefetchChannels([win2, vps2], { includeDrivers: true });
+    await flush();
+
+    await act(async () => { root.render(<Tools section="channels" />); });
+    expect(host.textContent).toContain("秒出本机渠道");
+    expect(host.textContent).toContain("秒出云端渠道");
   });
 });

@@ -2374,7 +2374,7 @@ async function installAccountDemo(waiting: boolean) {
   const v = vectors;
   const accountId = waiting ? v.identities.account_id : "acc-demo-0001";
   let signedIn = true;
-  const account: CloudAccount = { id: accountId, display_name: "黄师傅", contact_email: "demo@example.com", avatar: null, created_at: t - 86400 * 40 };
+  const account: CloudAccount = { id: accountId, display_name: "黄师傅", contact_email: "demo@example.com", avatar: null, push_login_enabled: true, created_at: t - 86400 * 40 };
   const identities: CloudIdentity[] = [{ id: "idn-email", provider: "email", subject_masked: maskEmail("demo@example.com"), email: "demo@example.com", created_at: t - 86400 * 40 }];
   const entries: FleetEntryBody[] = [];
   let head = { seq: -1, hash: "" };
@@ -2489,6 +2489,7 @@ async function installAccountDemo(waiting: boolean) {
     if (p === "/api/cp/me" && method === "PATCH") {
       if (typeof b.display_name === "string" && b.display_name.trim()) account.display_name = b.display_name.trim().slice(0, 40);
       if ("avatar" in b) account.avatar = typeof b.avatar === "string" && b.avatar ? b.avatar : null;
+      if (typeof b.push_login_enabled === "boolean") account.push_login_enabled = b.push_login_enabled;
       return { account: { ...account } };
     }
     if (p === "/api/cp/me") return { account: { ...account }, identities: [...identities] };

@@ -1933,6 +1933,8 @@ async def update_profile(request: Request):
         payload["display_name"] = body["display_name"]
     if "avatar" in body:
         payload["avatar"] = body["avatar"]
+    if "push_login_enabled" in body:
+        payload["push_login_enabled"] = body["push_login_enabled"]
     result = await c.api("PATCH", "/api/cp/me", payload)
     if isinstance(result, dict) and isinstance(result.get("account"), dict):
         c.cloud["account"] = result["account"]

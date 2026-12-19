@@ -330,5 +330,9 @@ describe("DeviceScopeSelect online-only visibility", () => {
     expect(multiOnlineHtml).not.toContain("黄十七联想拯救者");
     expect(multiOnlineHtml).not.toContain("连接中");
     expect(multiOnlineHtml).not.toContain("离线");
+
+    // In Settings allowAll mode, defaults to 「全部设备」 when multiple devices are online
+    const allowAllHtml = renderToStaticMarkup(createElement(DeviceScopeSelect, { page: "embeddings", allowAll: true }));
+    expect(allowAllHtml).toContain("全部设备");
   });
 });

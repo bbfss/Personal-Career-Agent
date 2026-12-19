@@ -20,6 +20,7 @@ import { isSettingsPage, SettingsModal } from "./components/SettingsModal";
 import { RefreshButton, UpdateButton, UpdateMenuItem, UpdateMoreDot, UpdatesDialog } from "./components/Updates";
 import { prepareMedia } from "./core/tunnel/transport";
 import { PRODUCT_NAME } from "./Gate";
+import { prefetchChannels } from "./management";
 import { setSidebarCollapsedPref, useSidebarCollapsedPref } from "./prefs";
 
 // 开发进度页与入口按需懒加载：云端托管构建下随工作台一起受认证门与私有资源鉴权保护
@@ -844,6 +845,12 @@ export default function App() {
   const noLocalAgent = controlOnly || host.isRemoteOnly;
   const enroll = useEnrollState();
   const remotes = useEnabledConns().filter((c) => !c.isLocal);
+  const onlineConns = useOnlineConns();
+  const onlineSig = onlineConns.map((c) => `${c.identityKey}:${c.generation}`).join("|");
+  useEffect(() => {
+    if (onlineConns.length > 0) prefetchChannels(onlineConns);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onlineSig]);
   const workspace = useScopeTitle();
   const scopeDevice = useConvStore((s) => s.device);
   useEffect(() => {

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 import { createPortal } from "react-dom";
 import { ArrowLeft, BookOpen, Bot, CalendarDays, CheckCircle2, ChevronDown, Copy, Download, Globe, Laptop, LogOut, Mail, MapPin, MessagesSquare, Play, Plug, Plus, QrCode, RefreshCw, RotateCcw, Search, Send, Server, ShieldCheck, Table2, Trash2, Unlink, Users, Workflow, X, type LucideIcon } from "lucide-react";
 import { isMock, platform, useClient, useConnections, useConvStore, useDeviceAgents, useDeviceConn, useDeviceKey, useDeviceResources, useScopedOnlineConns, type AgentSummary, type ChannelAccount, type ChannelAccountCreate, type ChannelAccountStatus, type ChannelDriver, type ChannelLoginAction, type ChannelLoginChallenge, type ChannelLoginStage, type DesktopWeChatBridgeStartRequest, type DesktopWeChatBridgeState, type DeviceConn, type DeviceKey, type JsonSchema, type McpSettings, type Plugin, type PluginField, type PluginTool, type ResourceSpec, type ToolResult, type WeChatBridgeChallenge, type WeChatBridgeLauncher } from "../core";
-import { getCachedChannels, invalidateChannelsCache, isChannelsCacheFresh, setCachedChannels, useChannels, usePlugins } from "../management";
+import { useChannels, useMultiChannels, usePlugins } from "../management";
 import { cx, DeviceBadge, DeviceIcon, Empty, errText, go, href, Modal, ReadOnlyBadge, Select, ServerTargetField, Spinner, Switch, TagInput, toast } from "../ui";
 import { Field } from "./Inbox";
 import { QRCode } from "../components/EnrollWait";
@@ -56,22 +56,6 @@ const NO_CONNS: DeviceConn[] = [];
 const PLUGINS_SPEC: ResourceSpec<Plugin[]> = {
   stale: (e) => e.type === "plugin",
   load: (conn) => conn.client.plugins(),
-};
-const CHANNELS_SPEC: ResourceSpec<{ accounts: ChannelAccount[]; drivers: ChannelDriver[] }> = {
-  stale: (e) => {
-    if (e.type !== "channel") return false;
-    invalidateChannelsCache();
-    return true;
-  },
-  load: async (conn) => {
-    if (isChannelsCacheFresh(conn)) {
-      const cached = getCachedChannels(conn);
-      if (cached?.accounts && cached.drivers) return { accounts: cached.accounts, drivers: cached.drivers };
-    }
-    const [accounts, drivers] = await Promise.all([conn.client.channels(), conn.client.channelDrivers()]);
-    setCachedChannels(conn, { accounts, drivers, generation: conn.generation });
-    return { accounts, drivers };
-  },
 };
 let pendingChannelLogin: { device: DeviceKey; id: string } | null = null;
 
@@ -177,7 +161,12 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
   }
   const scopedConns = useScopedOnlineConns();
   const isMulti = !routeId && scopedConns.length > 1;
-  const single = usePlugins(undefined, !isMulti);
+  const singleConn = !routeId && !isMulti
+    ? (scopedConns.find((c) => c.status.phase === "online") ?? routeConn ?? scopedConns[0])
+    : routeConn;
+  const singleDevice = singleConn?.key ?? device;
+  const singleReadOnly = singleConn ? singleConn.status.phase === "online" && !singleConn.scopes.includes("operate") : routeReadOnly;
+  const single = usePlugins(singleDevice, !isMulti);
   const multi = useDeviceResources(isMulti ? scopedConns : NO_CONNS, PLUGINS_SPEC);
 
   const [filter, setFilter] = useState<string>("all");
@@ -209,7 +198,7 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
     ? (multi.sources.some((s) => s.data !== null) || multi.sources.every((s) => !s.loading)
       ? multi.sources.flatMap((s) => (s.data ?? []).map((plugin) => ({ plugin, conn: s.conn, deviceKey: s.conn.key, directoryOnly: false })))
       : undefined)
-    : singleAll?.map((plugin) => ({ plugin, conn: routeConn, deviceKey: device, directoryOnly: directoryOnly(plugin) }));
+    : singleAll?.map((plugin) => ({ plugin, conn: singleConn, deviceKey: singleDevice, directoryOnly: directoryOnly(plugin) }));
 
   const meta = SECTION_META[section];
   const SectionIcon = meta.icon;
@@ -248,8 +237,8 @@ export default function Tools({ section = "plugins", routeId, agents: agentsProp
 
   const writableTargets = isMulti
     ? scopedConns.filter((c) => c.canOperate)
-    : routeConn && !routeReadOnly ? [routeConn] : [];
-  const readOnly = isMulti ? writableTargets.length === 0 : routeReadOnly;
+    : singleConn && !singleReadOnly ? [singleConn] : [];
+  const readOnly = isMulti ? writableTargets.length === 0 : singleReadOnly;
   const failedSources = isMulti ? multi.sources.filter((s) => s.error) : [];
   const error = isMulti ? "" : single.error;
   const reloadAll = async (targetConn?: DeviceConn) => {
@@ -1580,77 +1569,87 @@ function mergeChannelDrivers(driverLists: readonly (readonly ChannelDriver[])[])
 }
 
 function ChannelsView({ routeId }: { routeId?: string }) {
-  const { device, client, conn } = useScope();
+  const { device: routeDevice, client: routeClient, conn: routeConn } = useScope();
   const scopedConns = useScopedOnlineConns();
   // 多设备状态不随打开卡片详情翻转：避免点击渠道卡片时重建数据源并闪白重拉
   const isMulti = scopedConns.length > 1;
-  const single = useChannels(undefined, !isMulti);
-  const multi = useDeviceResources(isMulti ? scopedConns : NO_CONNS, CHANNELS_SPEC);
+  const singleConn = !isMulti
+    ? (scopedConns.find((c) => c.status.phase === "online") ?? routeConn ?? scopedConns[0])
+    : routeConn;
+  const singleDevice = singleConn?.key ?? routeDevice;
+  const singleClient = singleConn?.client ?? routeClient;
+  const single = useChannels(singleDevice, !isMulti);
+  const multi = useMultiChannels(isMulti ? scopedConns : NO_CONNS);
   const [q, setQ] = useState("");
   const [addDriver, setAddDriver] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [remove, setRemove] = useState<ScopedChannelItem | null>(null);
   const [loginId, setLoginId] = useState<string | null>(() =>
-    pendingChannelLogin && pendingChannelLogin.device === device && pendingChannelLogin.id === routeId
+    pendingChannelLogin && pendingChannelLogin.device === routeDevice && pendingChannelLogin.id === routeId
       ? pendingChannelLogin.id
       : null,
   );
 
   useEffect(() => {
-    if (routeId && pendingChannelLogin && pendingChannelLogin.device === device && pendingChannelLogin.id === routeId) {
+    if (routeId && pendingChannelLogin && pendingChannelLogin.device === routeDevice && pendingChannelLogin.id === routeId) {
       setLoginId(routeId);
       pendingChannelLogin = null;
     }
-  }, [device, routeId]);
+  }, [routeDevice, routeId]);
 
   const singleExternalAccounts = single.accounts?.filter((a) => !a.builtin);
 
-  const multiResolved = isMulti
-    ? multi.sources.map((s) => {
-      const cached = s.data ? undefined : getCachedChannels(s.conn);
-      const data = s.data ?? (cached?.accounts ? { accounts: cached.accounts, drivers: cached.drivers ?? [] } : null);
-      return { ...s, data };
-    })
-    : [];
+  const accountsPendingConns: DeviceConn[] = isMulti
+    ? multi.sources
+      .filter((s) => s.accounts === undefined && s.accountsLoading && !s.error)
+      .map((s) => s.conn)
+    : single.accounts === undefined && Boolean(single.accountsLoading) && !single.error && singleConn
+      ? [singleConn]
+      : [];
+  const accountsPendingNames = accountsPendingConns.map((c) => c.name).join("、");
+  const hasAnyAccounts = isMulti
+    ? multi.sources.some((s) => s.accounts !== undefined)
+    : single.accounts !== undefined;
 
   const scopedItems: ScopedChannelItem[] | undefined = isMulti
-    ? (multiResolved.some((s) => s.data !== null) || multiResolved.every((s) => !s.loading)
-      ? multiResolved.flatMap((s) =>
-        (s.data?.accounts ?? [])
+    ? (hasAnyAccounts || accountsPendingConns.length === 0
+      ? multi.sources.flatMap((s) =>
+        (s.accounts ?? [])
           .filter((a) => !a.builtin)
           .map((account) => ({ account, conn: s.conn, deviceKey: s.conn.key })),
       )
       : undefined)
-    : singleExternalAccounts?.map((account) => ({ account, conn, deviceKey: device }));
+    : singleExternalAccounts?.map((account) => ({ account, conn: singleConn, deviceKey: singleDevice }));
 
   const externalDrivers = isMulti
-    ? mergeChannelDrivers(multiResolved.map((s) => s.data?.drivers ?? []))
+    ? mergeChannelDrivers(multi.sources.map((s) => s.drivers ?? []))
     : (single.drivers ?? []).filter((d) => !d.builtin);
   const creatableDrivers = externalDrivers.filter((d) => d.implemented);
   const pendingDrivers = externalDrivers.filter((d) => !d.implemented);
+  const driversLoading = isMulti
+    ? multi.sources.some((s) => s.drivers === undefined && s.driversLoading && !s.error)
+    : single.drivers === undefined && Boolean(single.driversLoading) && !single.error;
 
   const writableTargets: ChannelTarget[] = isMulti
-    ? multiResolved
-      .filter((s) => s.conn.canOperate && s.data !== null)
+    ? multi.sources
+      .filter((s) => s.conn.canOperate && s.drivers !== undefined)
       .map((s) => ({
         conn: s.conn,
-        drivers: s.data!.drivers.filter((d) => !d.builtin && d.implemented),
-        accounts: s.data!.accounts.filter((a) => !a.builtin),
+        drivers: s.drivers!.filter((d) => !d.builtin && d.implemented),
+        accounts: (s.accounts ?? []).filter((a) => !a.builtin),
       }))
       .filter((t) => t.drivers.length > 0)
-    : conn && conn.canOperate && creatableDrivers.length > 0
-      ? [{ conn, drivers: creatableDrivers, accounts: singleExternalAccounts ?? [] }]
+    : singleConn && singleConn.canOperate && creatableDrivers.length > 0
+      ? [{ conn: singleConn, drivers: creatableDrivers, accounts: singleExternalAccounts ?? [] }]
       : [];
 
   const readOnly = isMulti
     ? !scopedConns.some((c) => c.canOperate)
-    : !conn?.canOperate;
-  const failedSources = isMulti ? multiResolved.filter((s) => s.error) : [];
+    : !singleConn?.canOperate;
+  const failedSources = isMulti ? multi.sources.filter((s) => s.error) : [];
   const error = isMulti ? "" : single.error;
   const reloadTarget = async (targetConn?: DeviceConn) => {
     if (isMulti) {
-      if (targetConn) invalidateChannelsCache(targetConn);
-      else invalidateChannelsCache();
       await multi.reload(targetConn);
     } else {
       await single.reload();
@@ -1659,31 +1658,29 @@ function ChannelsView({ routeId }: { routeId?: string }) {
 
   // 当前选中的渠道卡片（在浮起设置卡片弹窗中编辑，不替换背后列表）
   const activeItem: ScopedChannelItem | undefined = routeId && scopedItems
-    ? (scopedItems.find((item) => item.deviceKey === device && item.account.id === routeId)
+    ? (scopedItems.find((item) => item.deviceKey === routeDevice && item.account.id === routeId)
       ?? scopedItems.find((item) => item.account.id === routeId))
     : undefined;
   const activeDriver = activeItem
     ? (isMulti
-      ? multiResolved.find((s) => s.conn.key === activeItem.deviceKey)?.data?.drivers.find((d) => d.id === activeItem.account.driver)
+      ? multi.sources.find((s) => s.conn.key === activeItem.deviceKey)?.drivers?.find((d) => d.id === activeItem.account.driver)
       : single.drivers?.find((d) => d.id === activeItem.account.driver))
     : undefined;
   const closeDetail = useCallback(() => {
     setLoginId(null);
-    go("channels", undefined, isMulti ? undefined : device);
-  }, [device, isMulti]);
-  const waitingInitial = !isMulti
-    ? single.accounts === undefined || (singleExternalAccounts!.length === 0 && single.drivers === undefined)
-    : !scopedItems;
+    go("channels", undefined, isMulti ? undefined : singleDevice);
+  }, [singleDevice, isMulti]);
+  const waitingInitial = !scopedItems && externalDrivers.length === 0 && accountsPendingConns.length > 0;
 
   const keyword = q.trim().toLowerCase();
-  const filteredAccounts = scopedItems?.filter(({ account: a, conn: itemConn }) => {
+  const filteredAccounts = (scopedItems ?? []).filter(({ account: a, conn: itemConn }) => {
     if (!keyword) return true;
     return [a.name, a.id, a.driver_name, a.channel_type, a.login_state.account_label ?? "", itemConn?.name ?? ""].join(" ").toLowerCase().includes(keyword);
   });
 
   const setEnabled = async (item: ScopedChannelItem) => {
-    const itemConn = item.conn ?? conn;
-    const itemClient = itemConn?.client ?? client;
+    const itemConn = item.conn ?? singleConn;
+    const itemClient = itemConn?.client ?? singleClient;
     if (busyKey || !itemConn?.canOperate) return;
     const key = `${item.deviceKey}:${item.account.id}`;
     setBusyKey(key);
@@ -1699,10 +1696,11 @@ function ChannelsView({ routeId }: { routeId?: string }) {
   };
 
   const defaultTargetKey =
-    writableTargets.find((t) => t.conn.key === device)?.conn.key
+    writableTargets.find((t) => t.conn.key === singleDevice)?.conn.key
     ?? writableTargets.find((t) => t.conn.isLocal)?.conn.key
     ?? writableTargets[0]?.conn.key
-    ?? device;
+    ?? singleDevice;
+  const showAccountsSection = (scopedItems?.length ?? 0) > 0 || accountsPendingConns.length > 0;
 
   return (
     <div className="h-full overflow-y-auto bg-app">
@@ -1710,7 +1708,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
         <header className="page-heading">
           <h1 className="text-[20px] font-semibold tracking-tight">渠道</h1>
           <div className="flex items-center gap-2">
-            {readOnly ? (!isMulti ? conn?.status.phase === "online" && <ReadOnlyBadge /> : <ReadOnlyBadge />) : (
+            {readOnly ? (!isMulti ? singleConn?.status.phase === "online" && <ReadOnlyBadge /> : <ReadOnlyBadge />) : (
               <button
                 type="button"
                 className="btn-primary"
@@ -1741,18 +1739,27 @@ function ChannelsView({ routeId }: { routeId?: string }) {
             <span className="min-w-0 flex-1">{error}</span>
             <button type="button" className="btn-outline" onClick={() => void reloadTarget()}>重试</button>
           </div>
-        ) : waitingInitial || !filteredAccounts || !scopedItems ? (
-          <Spinner />
+        ) : waitingInitial ? (
+          <div className="flex items-center justify-center gap-2.5 py-12 text-[13px] text-muted" role="status">
+            <Spinner className="h-4 w-4" />
+            <span>正在刷新已接入账号{isMulti && accountsPendingNames ? `（${accountsPendingNames}）` : ""}…</span>
+          </div>
         ) : (
           <div className="flex flex-col gap-10">
-            {scopedItems.length > 0 && (
+            {showAccountsSection && (
             <section aria-labelledby="channel-accounts">
               <div className="channel-section-head">
                 <h2 id="channel-accounts">
                   已接入账号
-                  <span className="channel-count">{scopedItems.length}</span>
+                  {(scopedItems?.length ?? 0) > 0 && <span className="channel-count">{scopedItems!.length}</span>}
+                  {accountsPendingConns.length > 0 && (
+                    <span className="ml-1 inline-flex items-center gap-1.5 text-2xs font-normal text-muted" role="status">
+                      <Spinner className="h-3 w-3" />
+                      刷新中{isMulti && accountsPendingNames ? `（${accountsPendingNames}）` : ""}…
+                    </span>
+                  )}
                 </h2>
-                {scopedItems.length > 2 && (
+                {(scopedItems?.length ?? 0) > 2 && (
                   <label className="relative block w-full sm:w-60">
                     <Search className="search-icon" />
                     <input
@@ -1767,7 +1774,12 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                   </label>
                 )}
               </div>
-              {!filteredAccounts.length ? (
+              {(!scopedItems || scopedItems.length === 0) && accountsPendingConns.length > 0 ? (
+                <div className="flex items-center gap-2.5 rounded-xl border border-line bg-panel px-4 py-5 text-[13px] text-muted" role="status">
+                  <Spinner className="h-4 w-4 shrink-0" />
+                  <span>正在刷新已接入账号{isMulti && accountsPendingNames ? `（${accountsPendingNames}）` : ""}…</span>
+                </div>
+              ) : !filteredAccounts.length ? (
                 <div className="channel-empty">
                   <span>没有匹配「{q.trim()}」的账号</span>
                   <button type="button" className="text-action" onClick={() => setQ("")}>清除搜索</button>
@@ -1776,7 +1788,7 @@ function ChannelsView({ routeId }: { routeId?: string }) {
                 <ul className="channel-card-grid">
                   {filteredAccounts.map((item) => {
                     const acc = item.account;
-                    const itemReadOnly = !(item.conn ?? conn)?.canOperate;
+                    const itemReadOnly = !(item.conn ?? singleConn)?.canOperate;
                     const broken = acc.status === "error" || acc.status === "disconnected";
                     const summary = accessSummary(acc);
                     return (
@@ -1815,11 +1827,24 @@ function ChannelsView({ routeId }: { routeId?: string }) {
             </section>
             )}
 
-            {externalDrivers.length > 0 && (
+            {(externalDrivers.length > 0 || driversLoading) && (
               <section aria-labelledby="channel-drivers">
                 <div className="channel-section-head">
-                  <h2 id="channel-drivers">可接入平台</h2>
+                  <h2 id="channel-drivers">
+                    可接入平台
+                    {driversLoading && externalDrivers.length > 0 && (
+                      <span className="ml-1 inline-flex items-center gap-1.5 text-2xs font-normal text-muted">
+                        <Spinner className="h-3 w-3" />检测中…
+                      </span>
+                    )}
+                  </h2>
                 </div>
+                {externalDrivers.length === 0 && driversLoading ? (
+                  <div className="flex items-center gap-2 rounded-xl border border-line bg-panel px-4 py-4 text-2xs text-muted" role="status">
+                    <Spinner className="h-3.5 w-3.5 shrink-0" />
+                    <span>正在加载可接入平台…</span>
+                  </div>
+                ) : null}
                 {creatableDrivers.length > 0 && (
                   <ul className="channel-card-grid">
                     {creatableDrivers.map((drv) => (
@@ -1888,21 +1913,21 @@ function ChannelsView({ routeId }: { routeId?: string }) {
           onClose={closeDetail}
         />
       )}
-      {routeId && !waitingInitial && scopedItems && !activeItem && (
+      {routeId && !waitingInitial && accountsPendingConns.length === 0 && scopedItems && !activeItem && (
         <Modal open onClose={closeDetail} title="未找到渠道账号" width={400}>
           <Empty title="该渠道账号可能已被删除或位于其他设备">
             <button type="button" className="btn-outline mt-1" onClick={closeDetail}>返回渠道</button>
           </Empty>
         </Modal>
       )}
-      {remove && (remove.conn ?? conn)?.canOperate && (
+      {remove && (remove.conn ?? singleConn)?.canOperate && (
         <DeleteChannelModal
           account={remove.account}
-          targetConn={remove.conn ?? conn}
+          targetConn={remove.conn ?? singleConn}
           showDevice={isMulti}
           onClose={() => setRemove(null)}
           onDeleted={async () => {
-            const target = remove.conn ?? conn;
+            const target = remove.conn ?? singleConn;
             setRemove(null);
             await reloadTarget(target);
           }}
