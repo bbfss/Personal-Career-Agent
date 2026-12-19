@@ -992,11 +992,17 @@ function DeviceActions({ id, enabled, status }: { id: DeviceKey; enabled: boolea
 }
 
 function deviceSubtitle(device: SavedDevice, status?: DeviceStatus) {
-  const parts = [`通过 ${routeText(device.url, status)}`];
   const phase = status?.phase ?? "connecting";
-  parts.push(PHASE_TEXT[phase]);
-  if (phase === "online" && status?.latencyMs !== undefined) parts.push(`${status.latencyMs} ms`);
-  if ((phase === "offline" || phase === "disabled") && status?.lastSeen) parts.push(`${ago(status.lastSeen)}在线`);
+  const parts: string[] = [];
+  if (phase === "online") {
+    const host = safeHost(status?.activeUrl || device.url);
+    parts.push(status?.routeKind === "connect" ? "端到端加密" : host || routeText(device.url, status));
+    const total = routesOf(device).length;
+    if (total > 1) parts.push(`${total} 条线路`);
+  } else {
+    parts.push(PHASE_TEXT[phase]);
+    if ((phase === "offline" || phase === "disabled") && status?.lastSeen) parts.push(`${ago(status.lastSeen)}在线`);
+  }
   return parts.join(" · ");
 }
 
@@ -1185,6 +1191,25 @@ function selfRouteLabel(route: string, enabled: boolean, st?: DeviceStatus) {
     case "disabled": return "已关闭";
     default: return "连接中";
   }
+}
+
+/** 与地图连线同款的当前连接方式标签（列表行、本机行与详情条共用） */
+function RoutePill({ wire, label, onClick, title }: {
+  wire: WireState; label: string; onClick?: () => void; title?: string;
+}) {
+  const cls = cx(
+    "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 tabular-nums shadow-[0_1px_2px_rgb(0_0_0/0.04)]",
+    WIRE[wire].pill,
+    onClick && "cursor-pointer transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+  );
+  if (onClick) {
+    return (
+      <button type="button" className={cls} onClick={onClick} title={title ?? "查看或管理连接线路"}>
+        {label}
+      </button>
+    );
+  }
+  return <span className={cls} title={title}>{label}</span>;
 }
 
 const NODE_W = 224, NODE_H = 56, COL_GAP = 216, ROW_GAP = 14, PAD_X = 20, PAD_Y = 14, HEAD = 30;
@@ -1671,11 +1696,14 @@ export default function Environments({ routeId }: { routeId?: string }) {
     const cloud = cloudById.get(d.id);
     const ep = endpointByDevice.get(d.id);
     const cloudOnly = !!cloud && !d.token;
+    const wire = wireState(d.enabled, status);
+    const label = selfRouteLabel(routeText(d.url, status), d.enabled, status);
     return (
       <EnvironmentRow key={d.id} icon={deviceIcon(d)} dot={statusDotOf(d.enabled, status)}
         label={<InlineEndpointName endpoint={ep} fallbackName={d.name} canEdit={canManageAll || ep?.public_key === st.self} />}
         subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{deviceSubtitle(d, status)}</span>}
         dimmed={!d.enabled}>
+        <RoutePill wire={wire} label={label} onClick={() => setRoutesTargetId(d.id)} />
         <DeviceActions id={d.id} enabled={d.enabled} status={status} />
         {!cloudOnly && <Switch checked={d.enabled} onChange={(v) => setDeviceEnabled(d.id, v)} label={`连接 ${d.name}`} />}
         <DeviceMenu device={d} cloud={cloud} canRemove={st.canApprove} onManageRoutes={() => setRoutesTargetId(d.id)} />
@@ -1694,7 +1722,8 @@ export default function Environments({ routeId }: { routeId?: string }) {
       }
       subtitle={localErr
         ? <span className="text-danger">{PHASE_TEXT[localStatus.phase]}</span>
-        : info ? `本机 · AI 服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
+        : info ? `AI 服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
+      <RoutePill wire={wireState(true, localStatus)} label={selfRouteLabel("本机", true, localStatus)} />
       {(anyRemote || isTroubled(localStatus)) && <DeviceActions id="local" enabled status={localStatus} />}
     </EnvironmentRow>
   );
@@ -1705,17 +1734,18 @@ export default function Environments({ routeId }: { routeId?: string }) {
       online: localStatus?.phase === "online" || !!localEndpoint?.online,
       selfWire: wireState(true, localStatus), selfLabel: selfRouteLabel("本机", true, localStatus),
       icon: <Laptop />, dot: statusDotOf(true, localStatus), bad: localErr,
-      sub: localStatus?.phase === "online" ? "AI 服务端 · 正在运行" : PHASE_TEXT[localStatus?.phase ?? "connecting"],
+      sub: localStatus?.phase === "online" ? "本机 · AI 服务端" : PHASE_TEXT[localStatus?.phase ?? "connecting"],
     } satisfies TopoServer]),
     ...others.map((d): TopoServer => {
       const s = statusOf(d);
       const ep = endpointByDevice.get(d.id);
+      const route = selfRouteLabel(routeText(d.url, s), d.enabled, s);
       return {
         id: d.id, deviceId: d.id, name: d.name,
         online: ep?.online ?? cloudById.get(d.id)?.online ?? s?.phase === "online",
-        selfWire: wireState(d.enabled, s), selfLabel: selfRouteLabel(routeText(d.url, s), d.enabled, s),
+        selfWire: wireState(d.enabled, s), selfLabel: route,
         icon: deviceIcon(d), dot: statusDotOf(d.enabled, s), dim: !d.enabled, bad: s?.phase === "unauthorized" || s?.phase === "mismatch",
-        sub: !d.enabled ? PHASE_TEXT.disabled : s?.phase === "online" ? (s.latencyMs !== undefined ? `已连接 · ${s.latencyMs} ms` : "已连接") : PHASE_TEXT[s?.phase ?? "connecting"],
+        sub: route,
       };
     }),
     ...pending.map((r): TopoServer => ({

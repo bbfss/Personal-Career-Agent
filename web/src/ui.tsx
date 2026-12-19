@@ -216,19 +216,28 @@ export function DeviceScopeSelect({
   const activeConn = online.find((c) => c.key === current) ?? connections.find((c) => c.enabled && c.key === current);
   const activeOnline = !!activeConn && activeConn.status.phase === "online";
   if (online.length === 0 || (online.length <= 1 && (activeOnline || current === "local"))) return null;
+  const ROUTE_TEXT: Record<string, string> = { loopback: "本机", lan: "局域网", tailscale: "Tailscale", ssh: "SSH", connect: "云中继", direct: "直连" };
   const options: SelectOption[] = online.map((c) => {
     const readOnly = !c.scopes.includes("operate");
     const suffix = readOnly ? "只读" : "";
     const disabled = c.key !== current && !!operateOnly && !c.canOperate;
     const label = `${c.name}${c.isLocal ? "（本机）" : ""}${suffix ? ` · ${suffix}` : ""}`;
+    const route = c.isLocal ? "本机" : c.status.routeKind ? ROUTE_TEXT[c.status.routeKind] : undefined;
     return {
       value: c.key,
       label,
       disabled,
       content: (
-        <span className="flex min-w-0 items-center gap-1.5">
-          <DeviceIcon platform={c.platform} className="h-3.5 w-3.5 text-muted" />
-          <span className="truncate">{label}</span>
+        <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <DeviceIcon platform={c.platform} className="h-3.5 w-3.5 text-muted" />
+            <span className="truncate">{label}</span>
+          </span>
+          {route && (
+            <span className="shrink-0 rounded-full border border-ok/50 bg-panel px-1.5 py-px text-[10px] leading-3.5 text-muted">
+              {route}
+            </span>
+          )}
         </span>
       ),
     };
