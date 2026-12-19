@@ -8,11 +8,12 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  addDevice, addDeviceRoute, ApiError, createVpsEnrollToken, DeviceError, forgetDevice, isControlOnly, parsePairing, platform,
-  refreshDirectory, removeDeviceRoute, renameEndpoint, reorderDeviceRoutes, retryDevice, revokeLanGuest, revokeMember, routesOf, setDesktopRole, setDeviceEnabled, setScope,
-  unlinkIdentity, updateAccountProfile, useAccount, useDesktopHostState, useDevices, watchDevices,
-  type AccountMember, type ApiClient, type DeviceKey, type DeviceRoute, type DeviceStatus, type NetworkAccess, type RouteKind,
-  type SavedDevice, type SshTunnelInfo,
+  addDevice, addDeviceRoute, ApiError, connectByDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, formatAccessPassword,
+  formatDeviceCode, isControlOnly, parseDeviceCodePaste, parsePairing, platform, refreshDirectory, removeDeviceRoute, renameEndpoint,
+  reorderDeviceRoutes, retryDevice, revokeLanGuest, revokeMember, routesOf, setDesktopRole, setDeviceEnabled, setScope, unlinkIdentity,
+  updateAccountProfile, useAccount, useDesktopHostState, useDevices, watchDevices,
+  type AccountMember, type ApiClient, type DeviceAccessCodeInfo, type DeviceKey, type DeviceRoute, type DeviceStatus, type DiscoveredPeer,
+  type NetworkAccess, type RouteKind, type SavedDevice, type SshTunnelInfo,
 } from "../core";
 import type { CloudDevice, CloudEndpoint, CloudIdentity, EnrollRequest } from "../core/cp-types";
 import { cx, DeviceScopeSelect, go, href, Modal, Popover, ReadOnlyBadge, Select, Spinner, Switch, toast, useMedia } from "../ui";
@@ -587,14 +588,21 @@ export function VpsBind() {
   );
 }
 
-// ---------------------------------------------------------------- 添加环境
+// ---------------------------------------------------------------- 添加环境（同账号 / 附近自动发现 / 设备码连接 + 折叠高级手动直连）
 
-type AddTab = "computer" | "server" | "phone" | "direct";
+type AddTab = "account" | "nearby" | "code";
+type AccountDeviceSubTab = "computer" | "server" | "phone";
+
 const ADD_TABS: { key: AddTab; label: string; icon: ReactNode }[] = [
+  { key: "account", label: "同账号添加", icon: <Laptop className="h-3.5 w-3.5" /> },
+  { key: "nearby", label: "附近设备", icon: <Wifi className="h-3.5 w-3.5" /> },
+  { key: "code", label: "设备码连接", icon: <KeyRound className="h-3.5 w-3.5" /> },
+];
+
+const ACCOUNT_SUB_TABS: { key: AccountDeviceSubTab; label: string; icon: ReactNode }[] = [
   { key: "computer", label: "电脑", icon: <Laptop className="h-3.5 w-3.5" /> },
-  { key: "server", label: "服务器 VPS", icon: <Server className="h-3.5 w-3.5" /> },
+  { key: "server", label: "Linux 服务器", icon: <Server className="h-3.5 w-3.5" /> },
   { key: "phone", label: "手机", icon: <Smartphone className="h-3.5 w-3.5" /> },
-  { key: "direct", label: "直连 / SSH", icon: <Link2 className="h-3.5 w-3.5" /> },
 ];
 
 function Steps({ items }: { items: ReactNode[] }) {
@@ -605,6 +613,308 @@ function Steps({ items }: { items: ReactNode[] }) {
   );
 }
 
+function platformIconSmall(plat: string) {
+  const p = plat.toLowerCase();
+  if (p === "mac") return <Laptop className="h-4 w-4" />;
+  if (p === "linux") return <Server className="h-4 w-4" />;
+  if (p === "ios" || p === "android") return <Smartphone className="h-4 w-4" />;
+  return <Monitor className="h-4 w-4" />;
+}
+
+/** 附近设备自动发现面板：打开自动扫描同局域网 UDP 与本机 Tailscale 在线 Peer，点击卡片输 6 位密码直连 */
+function NearbyDiscoveryPanel({
+  onDone,
+  onSwitchCode,
+  localId,
+  localName,
+  localClient,
+  knownDeviceIds,
+}: {
+  onDone: () => void;
+  onSwitchCode: () => void;
+  localId?: string;
+  localName?: string;
+  localClient?: ApiClient;
+  knownDeviceIds: Set<string>;
+}) {
+  const [scanning, setScanning] = useState(false);
+  const [peers, setPeers] = useState<DiscoveredPeer[]>([]);
+  const [tsRunning, setTsRunning] = useState(false);
+  const [scanErr, setScanErr] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [password, setPassword] = useState("");
+  const [persistent, setPersistent] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [connectErr, setConnectErr] = useState("");
+  const controlOnly = isControlOnly();
+
+  const scan = async () => {
+    if (!localClient || controlOnly) return;
+    setScanning(true);
+    setScanErr("");
+    try {
+      const res = await localClient.discoverNearby();
+      setPeers(res.peers ?? []);
+      setTsRunning(Boolean(res.tailscale_running));
+    } catch (e) {
+      const msg = errText(e);
+      setScanErr(msg.includes("404") || msg.includes("不存在") ? "当前本机服务版本暂不支持附近自动扫描，更新后即可使用" : msg);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  useEffect(() => {
+    if (localClient && !controlOnly) void scan();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [localClient, controlOnly]);
+
+  const connectPeer = async (peer: DiscoveredPeer) => {
+    const clean = password.replace(/[\s-]+/g, "").toUpperCase();
+    if (clean.length < 4) return setConnectErr("请输入对方设备上显示的 6 位访问密码");
+    setConnecting(true);
+    setConnectErr("");
+    try {
+      const d = await addDevice(peer.url, clean, {
+        localId,
+        label: localName ? `${localName}（客户端）` : "客户端",
+        kind: peer.kind,
+        deviceCode: peer.device_code ?? undefined,
+        persistent,
+        extraRoutes: peer.routes,
+      });
+      toast(`已连接 ${d.name}${persistent ? "" : "（24 小时临时权限）"}`, "ok");
+      onDone();
+    } catch (e) {
+      const msg = errText(e);
+      setConnectErr(msg === "需要有效凭据" ? "访问密码不正确，请核对对方设备" : msg);
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  if (controlOnly || !localClient) {
+    return (
+      <div className="flex flex-col items-center gap-3 rounded-xl border border-line/70 bg-sunken/35 px-5 py-7 text-center">
+        <Wifi className="h-5 w-5 text-muted" aria-hidden />
+        <p className="text-[13px] font-medium text-fg">网页端不支持局域网自动扫描</p>
+        <p className="text-2xs text-muted">请使用桌面端自动发现附近设备，或直接用「设备码连接」。</p>
+        <button type="button" className="btn-outline h-7 px-3 text-xs" onClick={onSwitchCode}>前往设备码连接</button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-2 text-2xs text-muted">
+        <span className="truncate">
+          {scanning
+            ? "正在扫描同一 Wi-Fi 与 Tailscale 网络…"
+            : `已扫描局域网${tsRunning ? " · Tailscale 在线" : ""}`}
+        </span>
+        <button type="button" className="btn-ghost h-7 shrink-0 px-2 text-2xs" disabled={scanning} onClick={() => void scan()}>
+          {scanning ? <Spinner className="h-3 w-3" /> : <RefreshCw className="h-3 w-3" aria-hidden />}
+          重新扫描
+        </button>
+      </div>
+
+      {scanErr && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-2xs text-danger">{scanErr}</p>}
+
+      {scanning && peers.length === 0 ? (
+        <div className="flex flex-col items-center gap-2 rounded-xl border border-line/65 bg-sunken/30 py-8 text-2xs text-muted">
+          <Spinner />
+          <span>搜索附近运行中的 ServiceAgent…</span>
+        </div>
+      ) : peers.length === 0 ? (
+        <div className="flex flex-col items-center gap-2.5 rounded-xl border border-line/65 bg-sunken/30 px-5 py-7 text-center">
+          <Wifi className="h-5 w-5 text-faint" aria-hidden />
+          <p className="text-[13px] font-medium text-fg">暂未发现附近设备</p>
+          <p className="text-2xs text-muted">确认两台设备在同一 Wi-Fi 或同一 Tailscale，或改用「设备码连接」。</p>
+          <div className="mt-1 flex items-center gap-2">
+            <button type="button" className="btn-outline h-7 px-2.5 text-xs" onClick={() => void scan()}>重新扫描</button>
+            <button type="button" className="btn-primary h-7 px-2.5 text-xs" onClick={onSwitchCode}>使用设备码连接</button>
+          </div>
+        </div>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {peers.map((peer) => {
+            const active = selectedId === peer.device_id;
+            const added = knownDeviceIds.has(peer.device_id);
+            return (
+              <li key={peer.device_id} className="overflow-hidden rounded-xl border border-line/70 bg-panel">
+                <div className="flex items-center gap-3 px-3.5 py-2.5">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sunken text-muted">
+                    {platformIconSmall(peer.platform)}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13.5px] font-medium text-fg">{peer.name}</span>
+                      {added && <span className="rounded bg-primary-soft px-1.5 py-px text-[10px] font-medium text-primary">已连接</span>}
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-1.5 text-2xs text-muted">
+                      <span>{peer.kind === "tailscale" ? "Tailscale" : "局域网"}</span>
+                      <span className="text-faint">·</span>
+                      <span className="tabular-nums">{peer.latency_ms} ms</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className={cx("h-7 shrink-0 px-2.5 text-xs", active ? "btn-ghost" : "btn-outline")}
+                    onClick={() => {
+                      if (active) {
+                        setSelectedId(null);
+                        setConnectErr("");
+                      } else {
+                        setSelectedId(peer.device_id);
+                        setPassword("");
+                        setPersistent(false);
+                        setConnectErr("");
+                      }
+                    }}
+                  >
+                    {active ? "收起" : added ? "重连" : "连接"}
+                  </button>
+                </div>
+                {active && (
+                  <form
+                    className="flex flex-col gap-2.5 border-t border-line/55 bg-sunken/35 px-3.5 py-3"
+                    onSubmit={(e) => { e.preventDefault(); void connectPeer(peer); }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <input
+                        className="input h-8 flex-1 font-mono uppercase tracking-[0.14em]"
+                        value={password}
+                        onChange={(e) => setPassword(formatAccessPassword(e.target.value))}
+                        placeholder="输入 6 位访问密码（如 K7M 49P）"
+                        autoFocus
+                        spellCheck={false}
+                        autoCapitalize="characters"
+                      />
+                      <button type="submit" className="btn-primary h-8 shrink-0 px-3 text-xs" disabled={connecting}>
+                        {connecting ? <Spinner /> : "确认连接"}
+                      </button>
+                    </div>
+                    <label className="check-row text-2xs text-muted">
+                      <input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} />
+                      长期信任此设备（不勾选则 24 小时后自动失效）
+                    </label>
+                    {connectErr && <p role="alert" className="text-2xs text-danger">{connectErr}</p>}
+                  </form>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** UU 远程风格：9 位本机设备码 + 6 位动态访问密码连接（支持一键粘贴自动拆分两格） */
+function DeviceCodeConnectPanel({
+  onDone,
+  localId,
+  localName,
+  localClient,
+}: {
+  onDone: () => void;
+  localId?: string;
+  localName?: string;
+  localClient?: ApiClient;
+}) {
+  const [deviceCode, setDeviceCode] = useState("");
+  const [password, setPassword] = useState("");
+  const [persistent, setPersistent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleSmartPaste = (raw: string): boolean => {
+    const parsed = parseDeviceCodePaste(raw);
+    if (!parsed) return false;
+    setDeviceCode(formatDeviceCode(parsed.deviceCode));
+    setPassword(formatAccessPassword(parsed.password));
+    setError("");
+    return true;
+  };
+
+  const submit = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const { device, temporary } = await connectByDeviceCode(deviceCode, password, {
+        localId,
+        label: localName ? `${localName}（客户端）` : "客户端",
+        persistent,
+        localClient,
+        controlUrl: CONTROL_URL,
+      });
+      toast(`已连接 ${device.name}${temporary ? "（24 小时临时权限）" : ""}`, "ok");
+      onDone();
+    } catch (e) {
+      setError(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form className="flex flex-col gap-3.5" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+      <p className="text-2xs text-muted">
+        在另一台设备的「设置 › 环境与账号 › 本机设备码」中查看，支持整段复制后直接粘贴自动填充。
+      </p>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <label className="flex flex-col gap-1">
+          <span className="text-2xs font-medium text-fg">设备码</span>
+          <input
+            className="input h-10 font-mono text-[15px] tracking-[0.12em] tabular-nums"
+            inputMode="numeric"
+            value={deviceCode}
+            onChange={(e) => {
+              if (!handleSmartPaste(e.target.value)) setDeviceCode(formatDeviceCode(e.target.value));
+            }}
+            onPaste={(e) => {
+              const text = e.clipboardData.getData("text");
+              if (handleSmartPaste(text)) e.preventDefault();
+            }}
+            placeholder="482 910 356"
+            spellCheck={false}
+            autoComplete="off"
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          <span className="text-2xs font-medium text-fg">访问密码</span>
+          <input
+            className="input h-10 font-mono text-[15px] uppercase tracking-[0.12em]"
+            value={password}
+            onChange={(e) => {
+              if (!handleSmartPaste(e.target.value)) setPassword(formatAccessPassword(e.target.value));
+            }}
+            onPaste={(e) => {
+              const text = e.clipboardData.getData("text");
+              if (handleSmartPaste(text)) e.preventDefault();
+            }}
+            placeholder="K7M 49P"
+            spellCheck={false}
+            autoCapitalize="characters"
+            autoComplete="off"
+          />
+        </label>
+      </div>
+      <label className="check-row text-2xs text-muted">
+        <input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} />
+        长期信任此设备（不勾选则 24 小时后自动失效）
+      </label>
+      {error && <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-2xs leading-relaxed text-danger">{error}</p>}
+      <div className="flex justify-end">
+        <button type="submit" className="btn-primary h-8 px-4 text-xs" disabled={busy || !deviceCode.trim() || !password.trim()}>
+          {busy ? <Spinner /> : "连接设备"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** 面向开发者的手动直连地址 / SSH 隧道面板（折叠收起在弹窗底部，普通用户无需感知） */
 function DirectOrSshPanel({ onDone, localId, localName, localClient }: {
   onDone: () => void; localId?: string; localName?: string; localClient?: ApiClient;
 }) {
@@ -765,113 +1075,253 @@ function DirectOrSshPanel({ onDone, localId, localName, localClient }: {
   );
 }
 
-function AddEnvironmentModal({ open, onClose, onLan, localId, localName, localClient }: {
-  open: boolean; onClose: () => void; onLan: () => void; localId?: string; localName?: string; localClient?: ApiClient;
+function AddEnvironmentModal({
+  open,
+  initialTab = "account",
+  onClose,
+  localId,
+  localName,
+  localClient,
+  knownDeviceIds,
+}: {
+  open: boolean;
+  initialTab?: AddTab;
+  onClose: () => void;
+  localId?: string;
+  localName?: string;
+  localClient?: ApiClient;
+  knownDeviceIds: Set<string>;
 }) {
-  const [tab, setTab] = useState<AddTab>("computer");
+  const [tab, setTab] = useState<AddTab>(initialTab);
+  const [subTab, setSubTab] = useState<AccountDeviceSubTab>("computer");
   const st = useEnrollState();
   useEffect(() => {
-    if (open) setTab("computer");
-  }, [open]);
+    if (open) {
+      setTab(initialTab);
+      setSubTab("computer");
+    }
+  }, [open, initialTab]);
   const who = st.account ? `登录同一账号 ${st.account.contact_email ?? st.account.display_name}` : "登录同一个账号";
   return (
-    <Modal open={open} onClose={onClose} title="添加环境" width={520}>
+    <Modal open={open} onClose={onClose} title="添加环境" width={540}>
       <div className="flex flex-col gap-4">
-        <div className="seg self-start" role="tablist" aria-label="设备类型">
+        <div className="seg self-start" role="tablist" aria-label="添加方式">
           {ADD_TABS.map((t) => (
-            <button key={t.key} type="button" role="tab" aria-selected={tab === t.key} className={cx("seg-item gap-1.5", tab === t.key && "seg-on")} onClick={() => setTab(t.key)}>
+            <button
+              key={t.key}
+              type="button"
+              role="tab"
+              aria-selected={tab === t.key}
+              className={cx("seg-item gap-1.5", tab === t.key && "seg-on")}
+              onClick={() => setTab(t.key)}
+            >
               {t.icon}{t.label}
             </button>
           ))}
         </div>
-        <div role="tabpanel" className="min-h-[188px]">
-          {tab === "computer" && (
+        <div role="tabpanel" className="min-h-[200px]">
+          {tab === "account" && (
             <div className="flex flex-col gap-4">
-              <Steps items={["在另一台 Mac 或 Windows 电脑上打开桌面端", who, "按账号设置完成新设备验证"]} />
-              {!st.account && <a className="btn-primary self-start" href={href("account")} onClick={onClose}>登录账号</a>}
-            </div>
-          )}
-          {tab === "server" && <VpsBind />}
-          {tab === "phone" && (
-            <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
-              <div className="w-fit shrink-0 rounded-xl bg-white p-3"><QRCode value={CONTROL_URL} size={144} label="手机端网址二维码" /></div>
-              <div className="flex min-w-0 flex-1 flex-col gap-3">
-                <Steps items={["用手机相机扫码打开网页版", who, "回到这里批准手机"]} />
-                <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
-                  <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted">{CONTROL_URL.replace("https://", "")}</code>
-                  <CopyButton text={CONTROL_URL} />
-                </div>
+              <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="设备类型">
+                {ACCOUNT_SUB_TABS.map((t) => (
+                  <button
+                    key={t.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={subTab === t.key}
+                    onClick={() => setSubTab(t.key)}
+                    className={cx(
+                      "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors",
+                      subTab === t.key
+                        ? "border-primary/40 bg-primary-soft text-primary"
+                        : "border-line/70 bg-panel text-muted hover:bg-hover hover:text-fg",
+                    )}
+                  >
+                    {t.icon}{t.label}
+                  </button>
+                ))}
               </div>
+              {subTab === "computer" && (
+                <div className="flex flex-col gap-3.5">
+                  <Steps items={["在另一台 Mac 或 Windows 电脑上打开桌面端", who, "自动出现在连接拓扑中，优先局域网 / Tailscale 直连"]} />
+                  {!st.account && <a className="btn-primary self-start" href={href("account")} onClick={onClose}>登录账号</a>}
+                </div>
+              )}
+              {subTab === "server" && <VpsBind />}
+              {subTab === "phone" && (
+                <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-start">
+                  <div className="w-fit shrink-0 rounded-xl bg-white p-3"><QRCode value={CONTROL_URL} size={136} label="手机端网址二维码" /></div>
+                  <div className="flex min-w-0 flex-1 flex-col gap-3">
+                    <Steps items={["用手机相机扫码打开网页版", who, "回到这里批准手机"]} />
+                    <div className="flex items-center gap-2 rounded-lg border border-line/60 bg-sunken px-2.5 py-1.5">
+                      <code className="min-w-0 flex-1 truncate font-mono text-2xs text-muted">{CONTROL_URL.replace("https://", "")}</code>
+                      <CopyButton text={CONTROL_URL} />
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
-          {tab === "direct" && (
-            <DirectOrSshPanel onDone={onClose} localId={localId} localName={localName} localClient={localClient} />
+          {tab === "nearby" && (
+            <NearbyDiscoveryPanel
+              onDone={onClose}
+              onSwitchCode={() => setTab("code")}
+              localId={localId}
+              localName={localName}
+              localClient={localClient}
+              knownDeviceIds={knownDeviceIds}
+            />
+          )}
+          {tab === "code" && (
+            <DeviceCodeConnectPanel onDone={onClose} localId={localId} localName={localName} localClient={localClient} />
           )}
         </div>
-        {tab !== "direct" && (
-          <div className="border-t border-line/50 pt-3">
-            <button type="button" className="text-action" onClick={onLan}><Wifi className="h-3.5 w-3.5" />离线局域网配对（无需账号）</button>
+
+        {/* 开发者高级兜底：默认折叠，普通用户不接触 IP / 端口 / SSH */}
+        <details className="border-t border-line/55 pt-3">
+          <summary className="cursor-pointer select-none text-2xs text-muted transition-colors hover:text-fg">
+            高级：手动填写地址或 SSH 端口转发
+          </summary>
+          <div className="mt-3">
+            <DirectOrSshPanel onDone={onClose} localId={localId} localName={localName} localClient={localClient} />
           </div>
-        )}
+        </details>
       </div>
     </Modal>
   );
 }
 
-/** Phase 2：同一网络内用对方设备生成的配对链接 / 配对码直连，无需账号 */
-function LanPairDialog({ open, onClose, localId, localName }: {
-  open: boolean; onClose: () => void; localId?: string; localName?: string;
-}) {
-  const [address, setAddress] = useState("");
-  const [code, setCode] = useState("");
+/** UU 远程风格「本机设备码」卡片：展示 9 位固定设备码 + 6 位动态访问密码，一键复制/刷新/开关 */
+function DeviceAccessCodeCard() {
+  const { connections } = useDevices();
+  const servers = connections.filter((c) => c.enabled && !c.isRemoteOnly && c.status.phase === "online" && c.scopes.includes("operate"));
+  const [picked, setPicked] = useState<DeviceKey | null>(null);
+  const conn = (picked ? servers.find((c) => c.key === picked) : undefined) ?? servers.find((c) => c.isLocal) ?? servers[0];
+  const [info, setInfo] = useState<DeviceAccessCodeInfo | null>(null);
+  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const linkHasCode = /[#&]pair=/.test(address);
-  useEffect(() => {
-    if (open) {
-      setAddress("");
-      setCode("");
-      setError("");
-    }
-  }, [open]);
-  const submit = async () => {
-    const parsed = parsePairing(address, code);
-    if (!parsed) return setError(address.trim() ? "缺少配对码" : "请填写配对链接或地址");
-    setBusy(true);
-    setError("");
+
+  const load = async (target: typeof conn) => {
+    if (!target) return;
+    setLoading(true);
     try {
-      const d = await addDevice(parsed.url, parsed.code, { localId, label: localName ? `${localName}（客户端）` : "客户端" });
-      toast(`已添加 ${d.name}`, "ok");
-      onClose();
+      setInfo(await target.client.accessCode());
+    } catch {
+      setInfo(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!conn) {
+      setInfo(null);
+      return;
+    }
+    void load(conn);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conn?.key, conn?.generation]);
+
+  if (!conn || (!loading && !info)) return null;
+
+  const update = async (patch: { enabled?: boolean; refresh_password?: boolean }, okMsg: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      setInfo(await conn.client.updateAccessCode(patch));
+      toast(okMsg, "ok");
     } catch (e) {
-      setError(errText(e) === "需要有效凭据" ? "配对码无效或已过期" : errText(e));
+      toast(errText(e), "error");
     } finally {
       setBusy(false);
     }
   };
+
+  const formattedCode = info ? formatDeviceCode(info.device_code) : "—";
+  const formattedPwd = info ? formatAccessPassword(info.password) : "—";
+  const copyBothText = info ? `设备码：${formattedCode}\n访问密码：${formattedPwd}` : "";
+
   return (
-    <Modal open={open} onClose={onClose} title="离线局域网配对" width={440}>
-      <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-        <label className="flex flex-col gap-1.5">
-          <span className="text-2xs font-medium text-fg">配对链接或地址</span>
-          <input className="input" autoFocus value={address} onChange={(e) => setAddress(e.target.value)}
-            placeholder="http://192.168.1.30:8787/#pair=…" spellCheck={false} autoCapitalize="off" />
-        </label>
-        {!linkHasCode && (
-          <label className="flex flex-col gap-1.5">
-            <span className="text-2xs font-medium text-fg">配对码</span>
-            <input className="input font-mono uppercase tracking-wider" value={code} onChange={(e) => setCode(e.target.value)}
-              placeholder="XXXXX-XXXXX" spellCheck={false} autoCapitalize="characters" />
-          </label>
-        )}
-        <p className="text-2xs text-muted">在对方设备的「设置 › 环境与账号 › 临时局域网配对」开启局域网访问并创建配对链接。</p>
-        {error && <p role="alert" className="text-2xs text-danger">{error}</p>}
-        <div className="flex justify-end gap-2">
-          <button type="button" className="btn-ghost" onClick={onClose}>取消</button>
-          <button type="submit" className="btn-primary" disabled={busy}>{busy ? <Spinner /> : "添加"}</button>
-        </div>
-      </form>
-    </Modal>
+    <SettingsSection
+      id="setting-device-access-code"
+      title={conn.isLocal ? "本机设备码" : `设备码 · ${conn.name}`}
+      titleAction={
+        servers.length > 1 ? (
+          <DeviceScopeSelect page="account" device={conn.key} onChange={setPicked} />
+        ) : undefined
+      }
+      headerAction={
+        info ? (
+          <div className="flex items-center gap-2">
+            <span className="text-2xs text-muted">{info.enabled ? "允许连接" : "已暂停"}</span>
+            <Switch
+              checked={info.enabled}
+              disabled={busy}
+              onChange={(v) => void update({ enabled: v }, v ? "已开启设备码连接" : "已关闭设备码连接")}
+              label="允许通过设备码连接"
+            />
+          </div>
+        ) : undefined
+      }
+    >
+      {loading && !info ? (
+        <div className="flex justify-center py-6 text-muted"><Spinner /></div>
+      ) : !info ? null : (
+        <>
+          <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-line/65 bg-sunken/50 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-[11px] text-muted">设备码</div>
+                <div className="mt-0.5 font-mono text-[18px] font-semibold tracking-[0.12em] tabular-nums text-fg">
+                  {formattedCode}
+                </div>
+              </div>
+              <CopyButton text={formattedCode} label="复制" />
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-line/65 bg-sunken/50 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <div className="text-[11px] text-muted">临时访问密码</div>
+                <div className={cx("mt-0.5 font-mono text-[18px] font-semibold tracking-[0.12em] tabular-nums", info.enabled ? "text-fg" : "text-faint")}>
+                  {info.enabled ? formattedPwd : "••• •••"}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  title="刷新临时访问密码"
+                  aria-label="刷新临时访问密码"
+                  disabled={busy || !info.enabled}
+                  onClick={() => void update({ refresh_password: true }, "已刷新访问密码")}
+                  className="icon-btn h-7 w-7"
+                >
+                  {busy ? <Spinner className="h-3.5 w-3.5" /> : <RefreshCw className="h-3.5 w-3.5" aria-hidden />}
+                </button>
+                {info.enabled && <CopyButton text={formattedPwd} label="复制" />}
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-sunken/30 px-4 py-2.5 text-2xs text-muted">
+            <span className="min-w-0 flex-1">
+              在另一台设备点「添加环境 › 设备码连接」输入上方信息即可接入（默认 24 小时临时权限）
+            </span>
+            {info.enabled && (
+              <button
+                type="button"
+                className="btn-outline h-7 shrink-0 px-2.5 text-2xs"
+                onClick={() => {
+                  void platform().clipboard.writeText(copyBothText).then(
+                    () => toast("已复制设备码与访问密码", "ok"),
+                    () => toast("复制失败", "error"),
+                  );
+                }}
+              >
+                <Copy className="h-3 w-3" aria-hidden />复制全部
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </SettingsSection>
   );
 }
 
@@ -2201,12 +2651,16 @@ export default function Environments({ routeId }: { routeId?: string }) {
   const st = useEnrollState();
   const controlOnly = isControlOnly();
   const localIsServer = !controlOnly && !local.isRemoteOnly;
-  const [adding, setAdding] = useState(routeId === "add");
-  const [lan, setLan] = useState(routeId === "lan");
+  const [addInitialTab, setAddInitialTab] = useState<AddTab>(routeId === "lan" ? "nearby" : "account");
+  const [adding, setAdding] = useState(routeId === "add" || routeId === "lan");
   const [routesTargetId, setRoutesTargetId] = useState<string | null>(null);
+  const openAdd = (initial: AddTab = "account") => {
+    setAddInitialTab(initial);
+    setAdding(true);
+  };
   useEffect(() => {
-    if (routeId === "lan") setLan(true);
-    if (routeId === "add") setAdding(true);
+    if (routeId === "lan") openAdd("nearby");
+    else if (routeId === "add") openAdd("account");
   }, [routeId]);
   const leaveRoute = () => { if (routeId === "lan" || routeId === "add") go("environments"); };
   const roomForMap = useMedia("(min-width: 768px)");
@@ -2331,7 +2785,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
 
   return (
     <Page title="环境与账号" wide>
-      <AccountHeader hasOtherOnlineServer={hasOtherOnlineServer} onLan={() => setLan(true)} />
+      <AccountHeader hasOtherOnlineServer={hasOtherOnlineServer} onLan={() => openAdd("nearby")} />
       {st.account && <EnrollWait />}
       <SettingsSection id="setting-topology" title="连接拓扑"
         titleAction={roomForMap ? (
@@ -2339,10 +2793,10 @@ export default function Environments({ routeId }: { routeId?: string }) {
             {(["map", "list"] as const).map((v) => <button key={v} className={cx("seg-item", view === v && "seg-on")} aria-pressed={view === v} onClick={() => pick(v)}>{v === "map" ? "地图" : "列表"}</button>)}
           </div>
         ) : null}
-        headerAction={<button className="text-action" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" />添加环境</button>}>
+        headerAction={<button className="text-action" onClick={() => openAdd("account")}><Plus className="h-3.5 w-3.5" />添加环境</button>}>
         {view === "map" ? (
           <>
-            <TopologyMap topo={topo} focus={focus} onSelect={setSelection} onAdd={() => setAdding(true)} onManageRoutes={(id) => setRoutesTargetId(id)} />
+            <TopologyMap topo={topo} focus={focus} onSelect={setSelection} onAdd={() => openAdd("account")} onManageRoutes={(id) => setRoutesTargetId(id)} />
             <MapFooter topo={topo} focus={focus} onReset={() => setSelection(null)} />
             {detail}
           </>
@@ -2356,7 +2810,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
               <SettingsRow
                 title={localIsServer ? "还没有其他设备" : "还没有可连接的 AI 服务端"}
                 description={localIsServer ? "添加一台设备后，可以在这里查看和操作它的会话。" : "可在上方开启本机 AI 服务端，或添加其他设备。"}
-                control={<button className="btn-outline" onClick={() => setAdding(true)}><Plus className="h-4 w-4" />添加环境</button>}
+                control={<button className="btn-outline" onClick={() => openAdd("account")}><Plus className="h-4 w-4" />添加环境</button>}
               />
             )}
             {groupLabel("客户端", topo.clients.length)}
@@ -2364,10 +2818,17 @@ export default function Environments({ routeId }: { routeId?: string }) {
           </>
         )}
       </SettingsSection>
+      <DeviceAccessCodeCard />
       <AccessSecurity hasLanServer={hasLanServer} />
-      <AddEnvironmentModal open={adding} onClose={() => { setAdding(false); leaveRoute(); }} onLan={() => { setAdding(false); setLan(true); }}
-        localId={info?.device_id} localName={info?.name} localClient={!controlOnly ? local.client : undefined} />
-      <LanPairDialog open={lan} onClose={() => { setLan(false); leaveRoute(); }} localId={info?.device_id} localName={info?.name} />
+      <AddEnvironmentModal
+        open={adding}
+        initialTab={addInitialTab}
+        onClose={() => { setAdding(false); leaveRoute(); }}
+        localId={info?.device_id}
+        localName={info?.name}
+        localClient={!controlOnly ? local.client : undefined}
+        knownDeviceIds={new Set(devices.map((d) => d.id))}
+      />
       <DeviceRoutesModal
         device={routesTargetId ? devices.find((d) => d.id === routesTargetId) ?? null : null}
         status={routesTargetId ? statusOf(devices.find((d) => d.id === routesTargetId)!) : undefined}

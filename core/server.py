@@ -44,7 +44,7 @@ from . import updater
 from . import management
 from . import agent_loop, annotations, assistant, history_import, llm, proposing
 from .connector import Connector, ManagedFleet, router as connector_router
-from .access import DeviceAccess, OAUTH_CALLBACK, authorize, router as access_router
+from .access import DeviceAccess, LanDiscoveryResponder, OAUTH_CALLBACK, authorize, router as access_router
 from .channels_adapter import (
     ChannelConflict,
     ChannelDeliveryError,
@@ -637,7 +637,9 @@ def create_app() -> FastAPI:
         S.fleet = ManagedFleet(device_dir / "fleet.sqlite3")
         S.connector = Connector(app, S)
         S.store._pca_state = S
+        lan_discovery = LanDiscoveryResponder(S, port=int(os.environ.get("PORT", "8787")))
         try:
+            lan_discovery.start()
             S.connector.start()
             await run_in_threadpool(S.plugins.start)
             await run_in_threadpool(S.channels.start, external=not S.connector.is_revoked())
@@ -647,6 +649,7 @@ def create_app() -> FastAPI:
             await run_in_threadpool(S.updater.ready)
             yield
         finally:
+            lan_discovery.stop()
             await S.connector.close()
             S.auto_proposer.close()
             if S.debouncer is not None:

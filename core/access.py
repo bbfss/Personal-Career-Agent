@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -14,19 +15,23 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
+import threading
 import unicodedata
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
-from time import time
+from time import monotonic, time
 from typing import Literal
 from urllib.parse import urlsplit
 
+import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from starlette._utils import get_route_path
+from starlette.concurrency import run_in_threadpool
 
 from . import p3_types as protocol
 
@@ -47,6 +52,45 @@ class Exchange(BaseModel):
     code: str
     client_label: str = Field(min_length=1, max_length=200)
     scopes: list[Scope] | None = Field(default=None, min_length=1)
+    device_code: str | None = Field(default=None, max_length=32)
+    persistent: bool = False
+
+
+class AccessCodeUpdate(BaseModel):
+    enabled: bool | None = None
+    refresh_password: bool = False
+    scopes: list[Scope] | None = Field(default=None, min_length=1)
+    allow_persistent: bool | None = None
+
+
+_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+ACCESS_CODE_TEMP_TTL = 86400  # 设备码临时会话默认 24 小时
+_PAIR_FAIL_WINDOW = 300.0
+_PAIR_FAIL_IP_LIMIT = 5
+_PAIR_FAIL_GLOBAL_LIMIT = 12
+
+
+def normalize_device_code(raw: str | None) -> str:
+    return re.sub(r"[\s-]+", "", str(raw or "")).strip()
+
+
+def normalize_access_password(raw: str | None) -> str:
+    return re.sub(r"[\s-]+", "", str(raw or "")).strip().upper()
+
+
+def generate_device_code() -> str:
+    # 9 位纯数字，首位非 0，便于分组抄写（XXX XXX XXX）
+    return f"{secrets.randbelow(900_000_000) + 100_000_000:09d}"
+
+
+def generate_access_password() -> str:
+    return "".join(secrets.choice(_CODE_ALPHABET) for _ in range(6))
+
+
+def device_code_password_hash(device_code: str, password: str) -> str:
+    code = normalize_device_code(device_code)
+    pwd = normalize_access_password(password)
+    return hashlib.sha256(f"pca-dc-v1:{code}:{pwd}".encode("utf-8")).hexdigest()
 
 
 def digest(value: str) -> str:
@@ -186,9 +230,28 @@ class DeviceAccess:
                 key = Ed25519PrivateKey.from_private_bytes(raw)
             self._identity = key
             db.execute("CREATE TABLE IF NOT EXISTS tunnel_sessions (pub TEXT PRIMARY KEY, sid TEXT UNIQUE REFERENCES sessions(id) ON DELETE CASCADE)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS remote_access ("
+                "id INTEGER PRIMARY KEY CHECK(id=1), "
+                "device_code TEXT NOT NULL, "
+                "password TEXT NOT NULL, "
+                "enabled INTEGER NOT NULL DEFAULT 1, "
+                "scopes TEXT NOT NULL DEFAULT 'operate', "
+                "allow_persistent INTEGER NOT NULL DEFAULT 1, "
+                "updated_at REAL NOT NULL)"
+            )
+            if db.execute("SELECT 1 FROM remote_access WHERE id=1").fetchone() is None:
+                db.execute(
+                    "INSERT INTO remote_access(id, device_code, password, enabled, scopes, allow_persistent, updated_at) "
+                    "VALUES (1, ?, ?, 1, 'operate', 1, ?)",
+                    (generate_device_code(), generate_access_password(), time()),
+                )
             self.public_key = base64.b64encode(key.public_key().public_bytes_raw()).decode()
             # 媒体票据的 HMAC 密钥：由设备私钥派生，重启后不变，私钥本身不外流
             self._media_key = hashlib.sha256(b"pca-media:" + key.private_bytes_raw()).digest()
+            self._pair_lock = threading.Lock()
+            self._pair_failures: dict[str, list[float]] = {}
+            self._pair_global_failures: list[float] = []
 
     def sign_protocol(self, message: bytes) -> bytes:
         return self._identity.sign(message)
@@ -260,26 +323,158 @@ class DeviceAccess:
             )
         return {"code": code, "scopes": scopes(level), "expires_at": now + 600}
 
-    def exchange(self, body: Exchange):
+    def access_code_info(self) -> dict:
+        with self.transaction(write=False) as db:
+            row = db.execute(
+                "SELECT device_code, password, enabled, scopes, allow_persistent, updated_at FROM remote_access WHERE id=1"
+            ).fetchone()
+        if row is None:
+            with self.transaction() as db:
+                now = time()
+                code, pwd = generate_device_code(), generate_access_password()
+                db.execute(
+                    "INSERT OR REPLACE INTO remote_access(id, device_code, password, enabled, scopes, allow_persistent, updated_at) "
+                    "VALUES (1, ?, ?, 1, 'operate', 1, ?)",
+                    (code, pwd, now),
+                )
+            return {
+                "enabled": True,
+                "device_code": code,
+                "password": pwd,
+                "password_hash": device_code_password_hash(code, pwd),
+                "scopes": scopes("operate"),
+                "allow_persistent": True,
+                "session_ttl": ACCESS_CODE_TEMP_TTL,
+                "updated_at": now,
+            }
+        level = "operate" if row["scopes"] == "operate" else "read"
+        return {
+            "enabled": bool(row["enabled"]),
+            "device_code": row["device_code"],
+            "password": row["password"],
+            "password_hash": device_code_password_hash(row["device_code"], row["password"]),
+            "scopes": scopes(level),
+            "allow_persistent": bool(row["allow_persistent"]),
+            "session_ttl": ACCESS_CODE_TEMP_TTL,
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def update_access_code(self, body: AccessCodeUpdate) -> dict:
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT device_code, password, enabled, scopes, allow_persistent FROM remote_access WHERE id=1"
+            ).fetchone()
+            code = row["device_code"] if row else generate_device_code()
+            pwd = row["password"] if row else generate_access_password()
+            enabled = bool(row["enabled"]) if row else True
+            level = row["scopes"] if row else "operate"
+            allow_persistent = bool(row["allow_persistent"]) if row else True
+            if body.enabled is not None:
+                enabled = bool(body.enabled)
+            if body.refresh_password:
+                pwd = generate_access_password()
+            if body.scopes is not None:
+                level = "operate" if "operate" in body.scopes else "read"
+            if body.allow_persistent is not None:
+                allow_persistent = bool(body.allow_persistent)
+            now = time()
+            db.execute(
+                "INSERT OR REPLACE INTO remote_access(id, device_code, password, enabled, scopes, allow_persistent, updated_at) "
+                "VALUES (1, ?, ?, ?, ?, ?, ?)",
+                (code, pwd, 1 if enabled else 0, level, 1 if allow_persistent else 0, now),
+            )
+        if body.refresh_password:
+            with self._pair_lock:
+                self._pair_failures.clear()
+                self._pair_global_failures.clear()
+        return self.access_code_info()
+
+    def _check_pair_rate_limit(self, source_key: str) -> None:
+        now = monotonic()
+        cutoff = now - _PAIR_FAIL_WINDOW
+        with self._pair_lock:
+            self._pair_global_failures = [t for t in self._pair_global_failures if t > cutoff]
+            if len(self._pair_global_failures) >= _PAIR_FAIL_GLOBAL_LIMIT:
+                raise HTTPException(429, "密码尝试次数过多，请 5 分钟后再试")
+            ip_hits = [t for t in self._pair_failures.get(source_key, []) if t > cutoff]
+            if ip_hits:
+                self._pair_failures[source_key] = ip_hits
+            else:
+                self._pair_failures.pop(source_key, None)
+            if len(ip_hits) >= _PAIR_FAIL_IP_LIMIT:
+                raise HTTPException(429, "密码尝试次数过多，请 5 分钟后再试")
+
+    def _record_pair_failure(self, source_key: str) -> None:
+        now = monotonic()
+        with self._pair_lock:
+            self._pair_global_failures.append(now)
+            self._pair_failures.setdefault(source_key, []).append(now)
+
+    def _clear_pair_failures(self, source_key: str) -> None:
+        with self._pair_lock:
+            self._pair_failures.pop(source_key, None)
+
+    def exchange(self, body: Exchange, *, source_key: str = ""):
+        key_id = source_key or "unknown"
+        self._check_pair_rate_limit(key_id)
         with self.transaction() as db:
             now = time()
-            hashed = digest(body.code.strip().upper())
+            raw_code = body.code.strip().upper()
+            hashed = digest(raw_code)
             row = db.execute("SELECT level, session_ttl FROM pairings WHERE hash=? AND expires>?", (hashed, now)).fetchone()
-            if row is None:
+            if row is not None:
+                granted = scopes(row["level"])
+                requested = body.scopes or granted
+                if not set(requested).issubset(granted):
+                    raise HTTPException(403, "超出配对码权限")
+                level = "operate" if "operate" in requested else "read"
+                token, session_id = secrets.token_urlsafe(32), str(uuid.uuid4())
+                session_expires = (now + float(row["session_ttl"])) if row["session_ttl"] else None
+                db.execute("DELETE FROM pairings WHERE hash=?", (hashed,))
+                db.execute(
+                    "INSERT INTO sessions(id, hash, label, level, created, used, expires) VALUES (?,?,?,?,?,?,?)",
+                    (session_id, digest(token), sanitize_device_name(body.client_label) or body.client_label, level, now, now, session_expires),
+                )
+                self._clear_pair_failures(key_id)
+                return {
+                    "session_id": session_id,
+                    "token": token,
+                    "scopes": scopes(level),
+                    "temporary": session_expires is not None,
+                    "expires_at": session_expires,
+                }
+
+            # 兼容 UU 远程风格：6 位动态访问密码（默认签发 24 小时临时会话，可按允许策略勾选长期信任）
+            ra = db.execute(
+                "SELECT device_code, password, enabled, scopes, allow_persistent FROM remote_access WHERE id=1"
+            ).fetchone()
+            norm_pwd = normalize_access_password(raw_code)
+            supplied_dev_code = normalize_device_code(body.device_code)
+            dev_code_ok = (not supplied_dev_code) or (ra is not None and hmac.compare_digest(supplied_dev_code, ra["device_code"]))
+            if ra is None or not ra["enabled"] or not dev_code_ok or not norm_pwd or not hmac.compare_digest(norm_pwd, ra["password"]):
+                self._record_pair_failure(key_id)
                 raise unauthorized()
-            granted = scopes(row["level"])
+
+            granted = scopes(ra["scopes"])
             requested = body.scopes or granted
             if not set(requested).issubset(granted):
-                raise HTTPException(403, "超出配对码权限")
+                raise HTTPException(403, "超出访问密码权限")
             level = "operate" if "operate" in requested else "read"
             token, session_id = secrets.token_urlsafe(32), str(uuid.uuid4())
-            session_expires = (now + float(row["session_ttl"])) if row["session_ttl"] else None
-            db.execute("DELETE FROM pairings WHERE hash=?", (hashed,))
+            is_persistent = bool(body.persistent and ra["allow_persistent"])
+            session_expires = None if is_persistent else (now + ACCESS_CODE_TEMP_TTL)
             db.execute(
                 "INSERT INTO sessions(id, hash, label, level, created, used, expires) VALUES (?,?,?,?,?,?,?)",
                 (session_id, digest(token), sanitize_device_name(body.client_label) or body.client_label, level, now, now, session_expires),
             )
-        return {"session_id": session_id, "token": token, "scopes": scopes(level)}
+        self._clear_pair_failures(key_id)
+        return {
+            "session_id": session_id,
+            "token": token,
+            "scopes": scopes(level),
+            "temporary": session_expires is not None,
+            "expires_at": session_expires,
+        }
 
     def authenticate(self, credential: str, *, ticket=False):
         with self.transaction() as db:
@@ -445,17 +640,18 @@ def is_media_path(path: str) -> bool:
 def tunnel_forbidden(path):
     path = path.rstrip("/")
     return (any(path == prefix or path.startswith(prefix + "/")
-                for prefix in ("/api/peers", "/api/account", "/api/fleet", "/api/tunnel", "/api/ssh-tunnels"))
+                for prefix in ("/api/peers", "/api/account", "/api/fleet", "/api/tunnel", "/api/ssh-tunnels", "/api/env/discover"))
             or path.startswith("/api/auth/pair") or path == OAUTH_CALLBACK
             or re.fullmatch(r"/api/channels/[^/]+/webhook", path) is not None)
 
 
 def operate_only(path):
-    """读取也要 operate 权限的接口：助理对话与多设备 Wiki 同步账本仅限可操作端访问。直连、隧道、宿主代理三条路径同一判断。"""
+    """读取也要 operate 权限的接口：助理对话、本机设备码与多设备 Wiki 同步账本仅限可操作端访问。直连、隧道、宿主代理三条路径同一判断。"""
     path = path.rstrip("/")
     return (
         path == "/api/assistant"
         or path.startswith("/api/assistant/")
+        or path == "/api/env/access-code"
         or path == "/api/wiki/sync"
         or path.startswith("/api/wiki/sync/")
     )
@@ -1020,11 +1216,373 @@ def create_pairing(request: Request, body: Pairing | None = None):
 
 @router.post("/api/auth/pair")
 def exchange(body: Exchange, request: Request):
-    res = request.app.state.pca.access.exchange(body)
+    source_key = request.client.host if request.client else ""
+    res = request.app.state.pca.access.exchange(body, source_key=source_key)
     connector = getattr(request.app.state.pca, "connector", None)
     if connector is not None:
         connector.schedule_lan_guest_sync()
     return res
+
+
+@router.get("/api/env/access-code")
+def get_access_code(request: Request, response: Response):
+    """读取本机 9 位设备码与 6 位动态访问密码（供 UU 远程风格连接使用）。"""
+    state = request.app.state.pca
+    if getattr(state, "remote_only", False):
+        raise HTTPException(400, "遥控端不提供本机设备码连接")
+    response.headers["Cache-Control"] = "no-store"
+    info = state.access.access_code_info()
+    port = request.url.port or int(os.environ.get("PORT", "8787"))
+    host = os.environ.get("PCA_BIND_HOST", "127.0.0.1")
+    listening = host not in {"127.0.0.1", "::1", "localhost", ""}
+    net = build_network_state(state.access.path.parent, port, listening=listening)
+    return {
+        "enabled": info["enabled"],
+        "device_code": info["device_code"],
+        "password": info["password"],
+        "scopes": info["scopes"],
+        "allow_persistent": info["allow_persistent"],
+        "session_ttl": info["session_ttl"],
+        "updated_at": info["updated_at"],
+        "device_id": state.access.device_id,
+        "name": state.access.name,
+        "endpoints": net["endpoints"],
+        "listening": net["listening"],
+    }
+
+
+@router.post("/api/env/access-code")
+def update_access_code(body: AccessCodeUpdate, request: Request, response: Response):
+    """开关设备码连接、一键刷新临时访问密码或调整默认权限策略，并异步同步哈希到云端目录。"""
+    state = request.app.state.pca
+    if getattr(state, "remote_only", False):
+        raise HTTPException(400, "遥控端不提供本机设备码连接")
+    state.access.update_access_code(body)
+    connector = getattr(state, "connector", None)
+    if connector is not None and hasattr(connector, "schedule_access_code_sync"):
+        connector.schedule_access_code_sync()
+    return get_access_code(request, response)
+
+
+# ---------------------------------------------------------------- 局域网与 Tailscale 自动发现
+
+DISCOVERY_PORT = int(os.environ.get("PCA_DISCOVERY_PORT", "41787"))
+DISCOVERY_MCAST = "239.255.73.87"
+
+
+class LanDiscoveryResponder:
+    """零依赖局域网 UDP 发现应答器：监听同网段广播/组播探测，只回传本机可达地址与设备码（绝不回传密码）。"""
+
+    def __init__(self, state, *, port: int = 8787, discovery_port: int = DISCOVERY_PORT):
+        self._state = state
+        self._port = port
+        self._discovery_port = discovery_port
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> bool:
+        if os.environ.get("PCA_DISABLE_LAN_DISCOVERY") == "1":
+            return False
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            sock.bind(("", self._discovery_port))
+            try:
+                mreq = struct.pack("4s4s", socket.inet_aton(DISCOVERY_MCAST), socket.inet_aton("0.0.0.0"))
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            except OSError:
+                pass
+            sock.settimeout(0.5)
+        except OSError:
+            return False
+        self._sock = sock
+        self._thread = threading.Thread(target=self._loop, name="pca-lan-discovery", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        thread, self._thread = self._thread, None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+    def _build_reply(self, nonce: str) -> bytes | None:
+        access = getattr(self._state, "access", None)
+        if access is None or getattr(self._state, "remote_only", False):
+            return None
+        host = os.environ.get("PCA_BIND_HOST", "127.0.0.1")
+        listening = host not in {"127.0.0.1", "::1", "localhost", ""}
+        net = build_network_state(access.path.parent, self._port, listening=listening)
+        urls = [ep["url"] for ep in net["endpoints"] if ep["kind"] in {"lan", "tailscale", "direct"}]
+        ra = access.access_code_info()
+        payload = {
+            "t": "pca-discover-res",
+            "nonce": nonce[:64],
+            "device_id": access.device_id,
+            "name": access.name,
+            "platform": detect_platform(),
+            "port": self._port,
+            "listening": listening,
+            "urls": urls[:6],
+            "device_code": ra["device_code"] if ra["enabled"] else None,
+            "access_code_enabled": bool(ra["enabled"]),
+        }
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def _loop(self) -> None:
+        while not self._stop.is_set() and self._sock is not None:
+            try:
+                data, addr = self._sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = json.loads(data.decode("utf-8", errors="ignore"))
+                if not isinstance(msg, dict) or msg.get("t") != "pca-discover-req":
+                    continue
+                nonce = str(msg.get("nonce") or "").strip()
+                if not nonce:
+                    continue
+                reply = self._build_reply(nonce)
+                if reply and self._sock is not None:
+                    self._sock.sendto(reply, addr)
+            except (ValueError, OSError):
+                continue
+
+
+def discover_lan_peers(
+    self_device_id: str,
+    *,
+    timeout_s: float = 0.65,
+    discovery_port: int = DISCOVERY_PORT,
+) -> list[dict]:
+    """向本机局域网发送一次 UDP 组播 + 广播探测，收集同网段 ServiceAgent 设备。"""
+    if os.environ.get("PCA_DISABLE_LAN_DISCOVERY") == "1":
+        return []
+    nonce = secrets.token_hex(8)
+    probe = json.dumps({"t": "pca-discover-req", "nonce": nonce}).encode("utf-8")
+    found: dict[str, dict] = {}
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        except OSError:
+            pass
+        sock.bind(("", 0))
+        sock.settimeout(0.12)
+        started = monotonic()
+        for target in ((DISCOVERY_MCAST, discovery_port), ("255.255.255.255", discovery_port)):
+            try:
+                sock.sendto(probe, target)
+            except OSError:
+                pass
+        deadline = started + max(0.15, timeout_s)
+        while monotonic() < deadline:
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            latency_ms = max(1, int((monotonic() - started) * 1000))
+            try:
+                msg = json.loads(data.decode("utf-8", errors="ignore"))
+            except ValueError:
+                continue
+            if not isinstance(msg, dict) or msg.get("t") != "pca-discover-res" or msg.get("nonce") != nonce:
+                continue
+            dev_id = str(msg.get("device_id") or "").strip()
+            if not dev_id or dev_id == self_device_id:
+                continue
+            sender_ip = addr[0]
+            port = int(msg.get("port") or 8787)
+            raw_urls = [str(u).strip() for u in (msg.get("urls") or []) if isinstance(u, str) and u.strip()]
+            listening = bool(msg.get("listening", False))
+            chosen_url = ""
+            if listening and sender_ip and not ipaddress.ip_address(sender_ip).is_loopback:
+                chosen_url = f"http://{sender_ip}:{port}"
+            if not chosen_url:
+                for u in raw_urls:
+                    if u.startswith(("http://", "https://")):
+                        chosen_url = u
+                        break
+            if not chosen_url:
+                continue
+            routes = [{"kind": "lan", "url": chosen_url}]
+            for u in raw_urls:
+                if u != chosen_url and u.startswith(("http://", "https://")):
+                    kind = "tailscale" if ".ts.net" in u else "lan"
+                    routes.append({"kind": kind, "url": u})
+            found[dev_id] = {
+                "device_id": dev_id,
+                "name": sanitize_device_name(msg.get("name")) or sender_ip,
+                "platform": str(msg.get("platform") or "unknown"),
+                "kind": "lan",
+                "url": chosen_url,
+                "host": urlsplit(chosen_url).netloc or sender_ip,
+                "latency_ms": latency_ms,
+                "routes": routes,
+                "device_code": msg.get("device_code") if msg.get("access_code_enabled") else None,
+            }
+    except OSError:
+        return []
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    return list(found.values())
+
+
+def list_tailscale_peers() -> tuple[bool, list[dict]]:
+    """读取本机 `tailscale status --json` 中的在线 Peer 列表（不依赖任何额外服务）。"""
+    exe = _tailscale_executable()
+    if not exe:
+        return False, []
+    try:
+        res = subprocess.run([exe, "status", "--json"], capture_output=True, text=True, timeout=2.0, check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            return False, []
+        parsed = json.loads(res.stdout)
+        if not isinstance(parsed, dict) or parsed.get("BackendState") != "Running":
+            return False, []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False, []
+
+    raw_peers = parsed.get("Peer")
+    if not isinstance(raw_peers, dict):
+        return True, []
+    peers: list[dict] = []
+    for node in raw_peers.values():
+        if not isinstance(node, dict) or not node.get("Online"):
+            continue
+        dns = str(node.get("DNSName") or "").strip().rstrip(".")
+        raw_ips = node.get("TailscaleIPs")
+        ips = [str(ip) for ip in raw_ips if isinstance(ip, str) and is_tailscale_ipv4(ip)] if isinstance(raw_ips, list) else []
+        if not dns and not ips:
+            continue
+        peers.append({
+            "dns_name": dns or None,
+            "ips": ips,
+            "host_name": sanitize_device_name(node.get("HostName") or (dns.split(".")[0] if dns else "")),
+            "os": str(node.get("OS") or "").lower(),
+        })
+        if len(peers) >= 32:
+            break
+    return True, peers
+
+
+async def discover_tailscale_peers(
+    self_device_id: str,
+    *,
+    default_port: int = 8787,
+    timeout_s: float = 0.85,
+) -> tuple[bool, list[dict]]:
+    """并发轻探测本机 Tailnet 中在线 Peer 是否运行着 ServiceAgent。"""
+    running, raw_peers = await run_in_threadpool(list_tailscale_peers)
+    if not running or not raw_peers:
+        return running, []
+
+    sem = asyncio.Semaphore(12)
+
+    async def probe_one(client: httpx.AsyncClient, peer: dict) -> dict | None:
+        candidates: list[str] = []
+        if peer.get("dns_name"):
+            candidates.append(f"https://{peer['dns_name']}")
+        if peer.get("ips"):
+            candidates.append(f"http://{peer['ips'][0]}:{default_port}")
+        async with sem:
+            for base in candidates:
+                t0 = monotonic()
+                try:
+                    resp = await client.get(f"{base}/api/env/info")
+                    if resp.status_code != 200:
+                        continue
+                    data = resp.json()
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                dev_id = str(data.get("device_id") or "").strip()
+                caps = data.get("capabilities") or []
+                if not dev_id or dev_id == self_device_id or "remote_only" in caps or not data.get("lan_pairing", True):
+                    continue
+                latency_ms = max(1, int((monotonic() - t0) * 1000))
+                return {
+                    "device_id": dev_id,
+                    "name": sanitize_device_name(data.get("name")) or peer.get("host_name") or base,
+                    "platform": str(data.get("platform") or peer.get("os") or "unknown"),
+                    "kind": "tailscale",
+                    "url": base,
+                    "host": urlsplit(base).netloc or peer.get("dns_name") or (peer.get("ips") or [""])[0],
+                    "latency_ms": latency_ms,
+                    "routes": [{"kind": "tailscale", "url": base}],
+                    "device_code": None,
+                }
+        return None
+
+    async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=False) as client:
+        results = await asyncio.gather(*(probe_one(client, p) for p in raw_peers), return_exceptions=True)
+
+    discovered: list[dict] = []
+    seen: set[str] = set()
+    for item in results:
+        if isinstance(item, dict) and item["device_id"] not in seen:
+            seen.add(item["device_id"])
+            discovered.append(item)
+    return True, discovered
+
+
+@router.get("/api/env/discover")
+async def discover_nearby(request: Request, response: Response):
+    """自动发现同局域网与同 Tailscale 网络内正在运行的 ServiceAgent（仅限本机回环调用）。"""
+    if not direct_loopback(request):
+        raise HTTPException(403, "仅允许本机触发附近设备扫描")
+    response.headers["Cache-Control"] = "no-store"
+    state = request.app.state.pca
+    self_id = state.access.device_id
+    default_port = request.url.port or int(os.environ.get("PORT", "8787"))
+
+    lan_task = run_in_threadpool(discover_lan_peers, self_id)
+    ts_task = discover_tailscale_peers(self_id, default_port=default_port)
+    lan_peers, (ts_running, ts_peers) = await asyncio.gather(lan_task, ts_task)
+
+    merged: dict[str, dict] = {}
+    for p in lan_peers:
+        merged[p["device_id"]] = p
+    for p in ts_peers:
+        existing = merged.get(p["device_id"])
+        if existing is None:
+            merged[p["device_id"]] = p
+        else:
+            seen_urls = {r["url"] for r in existing.get("routes", [])}
+            for r in p.get("routes", []):
+                if r["url"] not in seen_urls:
+                    existing.setdefault("routes", []).append(r)
+                    seen_urls.add(r["url"])
+
+    peers = sorted(merged.values(), key=lambda x: (0 if x["kind"] == "lan" else 1, x.get("latency_ms", 9999), x["name"]))
+    return {
+        "peers": peers,
+        "tailscale_running": ts_running,
+        "lan_scanned": True,
+    }
 
 
 @router.post("/api/auth/ticket")

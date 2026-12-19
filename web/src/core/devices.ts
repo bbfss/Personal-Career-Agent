@@ -146,11 +146,53 @@ export function parsePairing(address: string, code = ""): { url: string; code: s
   }
 }
 
-async function exchange(base: string, code: string, label: string) {
-  return call<{ session_id: string; token: string; scopes: DeviceScope[] }>(base, "/api/auth/pair", {
-    method: "POST",
-    body: JSON.stringify({ code, client_label: label }),
-  });
+/** 将 9 位设备码格式化为易读三段：482 910 356 */
+export function formatDeviceCode(raw: string): string {
+  const digits = raw.replace(/\D/g, "").slice(0, 9);
+  return digits.replace(/(\d{3})(?=\d)/g, "$1 ").trim();
+}
+
+/** 将 6 位访问密码格式化为易读两段：K7M 49P */
+export function formatAccessPassword(raw: string): string {
+  const clean = raw.replace(/[^0-9a-zA-Z]/g, "").toUpperCase().slice(0, 6);
+  return clean.length > 3 ? `${clean.slice(0, 3)} ${clean.slice(3)}` : clean;
+}
+
+/** 智能解析剪贴板粘贴的「设备码 + 访问密码」组合文本（例如：设备码：482 910 356\n访问密码：K7M 49P） */
+export function parseDeviceCodePaste(raw: string): { deviceCode: string; password: string } | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const codeMatch = text.match(/(?:设备码[^0-9]*)?([1-9]\d{2}[\s-]?\d{3}[\s-]?\d{3})/);
+  if (!codeMatch) return null;
+  const deviceCode = codeMatch[1].replace(/[\s-]+/g, "");
+  const rest = text.slice(text.indexOf(codeMatch[0]) + codeMatch[0].length);
+  const pwdMatch =
+    rest.match(/(?:密码|口令|password)[^0-9a-zA-Z]*([2-9A-HJ-NP-Za-hj-np-z]{3}[\s-]?[2-9A-HJ-NP-Za-hj-np-z]{3})/i) ??
+    rest.match(/\b([2-9A-HJ-NP-Za-hj-np-z]{3}[\s-]?[2-9A-HJ-NP-Za-hj-np-z]{3})\b/i);
+  if (!pwdMatch) return null;
+  const password = pwdMatch[1].replace(/[\s-]+/g, "").toUpperCase();
+  return { deviceCode, password };
+}
+
+async function exchange(
+  base: string,
+  code: string,
+  label: string,
+  opts?: { deviceCode?: string; persistent?: boolean },
+) {
+  return call<{ session_id: string; token: string; scopes: DeviceScope[]; temporary?: boolean; expires_at?: number | null }>(
+    base,
+    "/api/auth/pair",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        code,
+        client_label: label,
+        ...(opts?.deviceCode ? { device_code: opts.deviceCode } : {}),
+        ...(opts?.persistent ? { persistent: true } : {}),
+      }),
+    },
+  );
 }
 
 function isLoopbackHost(rawHost: string): boolean {
@@ -1013,24 +1055,206 @@ export async function setDesktopCloseBehavior(behavior: CloseBehavior): Promise<
   applyDesktopState(next);
   return next;
 }
-export async function addDevice(url: string, code: string, opts: { localId?: string; label: string; kind?: RouteKind }) {
+export async function addDevice(
+  url: string,
+  code: string,
+  opts: {
+    localId?: string;
+    label: string;
+    kind?: RouteKind;
+    deviceCode?: string;
+    persistent?: boolean;
+    extraRoutes?: { kind: RouteKind; url: string }[];
+  },
+) {
   if (isMock()) throw new DeviceError(0, "演示模式无法配对设备");
   const base = norm(url);
   const info = await envInfo(base);
   if (info.device_id === opts.localId || info.device_id === getHostConn().info?.device_id) throw new DeviceError(0, "这是本机，无需添加");
-  const { token, scopes } = await exchange(base, code, opts.label);
+  const { token, scopes } = await exchange(base, code, opts.label, {
+    deviceCode: opts.deviceCode,
+    persistent: opts.persistent,
+  });
   const existing = list().find(d => d.id === info.device_id);
   const addedAt = existing?.addedAt ?? Date.now();
   const nextRoute: DeviceRoute = { ...inferRoute(base), ...(opts.kind ? { kind: opts.kind } : {}) };
-  const mergedRoutes = existing
-    ? [nextRoute, ...(existing.routes ?? [inferRoute(existing.url)]).filter(r => norm(r.url) !== base)]
-    : [nextRoute];
-  const device: SavedDevice = { id: info.device_id, name: info.name, platform: info.platform, scopes, url: base, routes: mergedRoutes, token, enabled: true, addedAt };
+  const extras: DeviceRoute[] = (opts.extraRoutes ?? [])
+    .map((r) => ({ ...inferRoute(norm(r.url)), kind: r.kind }))
+    .filter((r) => norm(r.url) !== base);
+  const seenUrls = new Set([base]);
+  const deduped: DeviceRoute[] = [nextRoute];
+  for (const r of [...extras, ...(existing?.routes ?? (existing ? [inferRoute(existing.url)] : []))]) {
+    const u = norm(r.url);
+    if (seenUrls.has(u)) continue;
+    seenUrls.add(u);
+    deduped.push(r);
+  }
+  const device: SavedDevice = { id: info.device_id, name: info.name, platform: info.platform, scopes, url: base, routes: deduped, token, enabled: true, addedAt };
   save([...list().filter(d => d.id !== device.id), device]);
   registry.get(device.id)?.destroy();
   registry.delete(device.id);
   reconcile();
   return device;
+}
+
+/** 通过 UU 远程风格「9 位设备码 + 6 位访问密码」自动定位并连接目标设备（先查云端目录，离线兜底局域网/Tailscale 自动发现） */
+export async function connectByDeviceCode(
+  rawDeviceCode: string,
+  rawPassword: string,
+  opts: {
+    localId?: string;
+    label: string;
+    persistent?: boolean;
+    localClient?: {
+      resolveDeviceCode(code: string, password: string): Promise<{
+        device_id: string;
+        name: string;
+        platform: string;
+        route_hints: { kind: "lan" | "tailscale" | "direct"; url: string }[];
+        online: boolean;
+        same_account: boolean;
+      }>;
+      discoverNearby(): Promise<{
+        peers: {
+          device_id: string;
+          name: string;
+          platform: string;
+          kind: "lan" | "tailscale";
+          url: string;
+          routes: { kind: "lan" | "tailscale" | "direct"; url: string }[];
+          device_code?: string | null;
+        }[];
+      }>;
+    };
+    controlUrl?: string;
+  },
+): Promise<{ device: SavedDevice; temporary: boolean }> {
+  if (isMock()) throw new DeviceError(0, "演示模式无法配对设备");
+  const deviceCode = rawDeviceCode.replace(/[\s-]+/g, "");
+  const password = rawPassword.replace(/[\s-]+/g, "").toUpperCase();
+  if (!/^[1-9]\d{8}$/.test(deviceCode)) throw new DeviceError(400, "请输入 9 位数字设备码");
+  if (password.length < 4) throw new DeviceError(400, "请输入对方设备上显示的访问密码");
+
+  let resolved: {
+    device_id: string;
+    name: string;
+    platform: string;
+    route_hints: { kind: "lan" | "tailscale" | "direct"; url: string }[];
+    online: boolean;
+    same_account: boolean;
+  } | null = null;
+  let resolveErr: unknown = null;
+
+  // 1. 优先查云端目录（带密码哈希校验 + 5 次锁定防爆破）
+  try {
+    if (opts.localClient) {
+      resolved = await opts.localClient.resolveDeviceCode(deviceCode, password);
+    } else {
+      const cpBase = norm(opts.controlUrl || "https://serviceagent.bbfss.net");
+      const res = await fetch(`${cpBase}/api/cp/device-code/resolve`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_code: deviceCode, password }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new DeviceError(
+          res.status,
+          (data && typeof data.message === "string" && data.message) || "设备码或访问密码不正确",
+        );
+      }
+      resolved = data;
+    }
+  } catch (e) {
+    resolveErr = e;
+    const status = (e as { status?: number })?.status;
+    // 密码明确错误或触发 429 限流时直接反馈，不再继续盲探
+    if (status === 429) throw e;
+  }
+
+  // 2. 若云端未命中（例如目标设备未登录云账号、纯内网离线），回退到本机局域网 / Tailscale 自动发现匹配设备码
+  const candidateRoutes: { kind: RouteKind; url: string }[] = [];
+  const pushRoute = (kind: RouteKind, rawUrl: string) => {
+    const u = norm(rawUrl);
+    if (!u || candidateRoutes.some((r) => r.url === u)) return;
+    candidateRoutes.push({ kind, url: u });
+  };
+
+  if (resolved) {
+    if (resolved.device_id === opts.localId || resolved.device_id === getHostConn().info?.device_id) {
+      throw new DeviceError(0, "这是本机设备码，无需添加自己");
+    }
+    if (resolved.same_account && resolved.online && registry.has(resolved.device_id)) {
+      throw new DeviceError(0, `「${resolved.name}」已在当前账号下自动互联，无需重复添加`);
+    }
+    const order: Record<string, number> = { lan: 0, tailscale: 1, direct: 2 };
+    for (const h of [...resolved.route_hints].sort((a, b) => (order[a.kind] ?? 9) - (order[b.kind] ?? 9))) {
+      pushRoute(h.kind, h.url);
+    }
+  }
+
+  if (!candidateRoutes.length && opts.localClient) {
+    try {
+      const scan = await opts.localClient.discoverNearby();
+      const hit = scan.peers.find((p) => p.device_code?.replace(/[\s-]+/g, "") === deviceCode);
+      if (hit) {
+        resolved = resolved ?? {
+          device_id: hit.device_id,
+          name: hit.name,
+          platform: hit.platform,
+          route_hints: hit.routes,
+          online: true,
+          same_account: false,
+        };
+        pushRoute(hit.kind, hit.url);
+        for (const r of hit.routes) pushRoute(r.kind, r.url);
+      }
+    } catch {
+      /* ignore local discovery fallback error */
+    }
+  }
+
+  if (!resolved) {
+    if (resolveErr instanceof Error) throw resolveErr;
+    throw new DeviceError(401, "设备码或访问密码不正确");
+  }
+
+  if (!candidateRoutes.length) {
+    throw new DeviceError(
+      0,
+      `已核验「${resolved.name}」，但两台设备当前无可达直连线路。请连同一 Wi-Fi / 同一 Tailscale，或两台设备登录同一账号自动走云中继。`,
+    );
+  }
+
+  // 3. 并发探测全部候选路由，优先选通最快的一条完成配对
+  let winner: { kind: RouteKind; url: string } | null = null;
+  try {
+    winner = await Promise.any(
+      candidateRoutes.map(async (r) => {
+        const info = await call<EnvInfo>(r.url, "/api/env/info", {}, 2500);
+        if (resolved && info.device_id !== resolved.device_id) {
+          throw new DeviceError(421, "目标设备身份不匹配");
+        }
+        return r;
+      }),
+    );
+  } catch {
+    throw new DeviceError(
+      0,
+      `已核验「${resolved.name}」，但当前网络无法直达该设备。请确认两台设备在同一局域网或同一 Tailscale，或登录同一账号自动走云中继。`,
+    );
+  }
+
+  const device = await addDevice(winner.url, password, {
+    localId: opts.localId,
+    label: opts.label,
+    kind: winner.kind,
+    deviceCode,
+    persistent: opts.persistent,
+    extraRoutes: candidateRoutes,
+  });
+  return { device, temporary: !opts.persistent };
 }
 
 /** 为已有设备追加一条额外直连线路（如局域网 / Tailscale / 公网 HTTPS / SSH 本地转发）并校验目标设备身份 */
