@@ -43,8 +43,7 @@ def rider_message_bubbles(messages: list[dict] | None = None, *, text: str | Non
         item["text"] = item["text"].replace("【同事已发】", "").strip()
     visible = [item for item in items if item["text"] and not INTERNAL_MESSAGE_STATE.search(item["text"])]
     if not visible:
-        return [{"text": "我帮你看下。", "pause": "none"}]
-    visible[0]["pause"] = "none"
+        return [{"text": "我帮你看下。"}]
     return visible
 
 
@@ -62,7 +61,6 @@ def markdown_issue(text: str) -> str | None:
     description=(
         "向当前骑手发送微信聊天回复（所有给骑手看的话都必须通过本工具发出，直接输出的纯文本骑手看不到）。"
         "把回复按完整语义单元放进 messages 数组（通常 1 到 3 条气泡，最多 4 条，每条内部可正常用 \\n 排版换行）。"
-        "第 1 条气泡 pause 必须是 none（立刻发出）；后续气泡按聊天节奏选 none、brief（约 1 秒）或 natural（约 1.5 秒）。"
         "continuing=false（默认）表示本轮最终回复，发完即结束（若还需调用 handoff_human 等工具，须先调用或与本工具同轮调用，不要先单独发 continuing=false）；"
         "常规查岗位、查知识库查完直接发最终回复，不要先发“我帮你看看/查一下”等过场应声（仅耗时较长确实需先安抚时才偶用 continuing=true）。"
         "必须是纯文本：微信、QQ 不渲染 Markdown，不要用 **、#、```、表格或 [文字](链接)。"
@@ -83,13 +81,8 @@ def markdown_issue(text: str) -> str | None:
                             "type": "string",
                             "description": "单条纯文本气泡内容（气泡内排版换行直接用 \\n，严禁 Markdown）",
                         },
-                        "pause": {
-                            "type": "string",
-                            "enum": ["none", "brief", "natural"],
-                            "description": "发送本条气泡前的停顿档位；第 1 条必须为 none",
-                        },
                     },
-                    "required": ["text", "pause"],
+                    "required": ["text"],
                 },
             },
             "continuing": {

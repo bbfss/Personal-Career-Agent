@@ -2,8 +2,8 @@
 
 环境变量：PCA_WORKSPACE（默认 workspace/，不存在时用 examples/workspace 初始化）、PCA_DB（默认 data/console.db）、
 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL（旧配置，自动成为 id=env 的模型服务）、PCA_SECRETS（默认与会话库同目录的
-secrets.json）、AMAP_KEY、PCA_BUBBLE_DELAY（基准气泡间隔秒，默认 0.8，实际按字数与随机抖动发送；设 0 关闭）、
-PCA_INBOUND_DEBOUNCE（入站防抖合并窗口秒，默认 3.0；设 0 关闭）、PCA_INBOUND_MAX_WAIT（入站合并最长等待秒，默认 10.0）、
+secrets.json）、AMAP_KEY、PCA_INBOUND_DEBOUNCE（入站防抖合并窗口秒，默认 3.0；设 0 关闭）、
+PCA_INBOUND_MAX_WAIT（入站合并最长等待秒，默认 10.0）、
 PCA_WEB_DIST（前端构建目录，默认 web/dist）、PCA_AUTO_PROPOSE（默认启用）、
 PCA_AUTO_PROPOSE_DEBOUNCE（自动提议防抖秒数，默认 3.0）。
 AI 员工见 core/agent_registry.py，模型服务见 core/llm.py。
@@ -593,7 +593,6 @@ def create_app() -> FastAPI:
         merge_started = prepare_release_persona_merge(S.ws.root, device_dir)
         S.store = Store(db, persona_merge_started_at=merge_started)
         S.config = {
-            "bubble_delay": _env_float("PCA_BUBBLE_DELAY", 0.8),
             "inbound_debounce": _env_float("PCA_INBOUND_DEBOUNCE", DEFAULT_INBOUND_DEBOUNCE),
             "inbound_max_wait": _env_float("PCA_INBOUND_MAX_WAIT", DEFAULT_INBOUND_MAX_WAIT),
             "secrets_path": str(llm.secrets_path(db)),
@@ -1673,13 +1672,13 @@ def create_app() -> FastAPI:
                             **{k: draft_meta.get(k) for k in ("agent_id", "persona_id", "persona_version") if draft_meta.get(k)},
                         },
                     )
-                    sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="human", delay=0)
+                    sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="human")
                 else:
                     send_ctx = agent_loop._with_meta(
                         ctx("agent", cid),
                         {**draft_meta, "turn_id": turn_id, "draft_id": draft_id, "approved_by": "human"},
                     )
-                    sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="agent", delay=0)
+                    sent_messages = deliver_text(send_ctx.channel_for(cid), cid, final_text, role="agent")
             except Exception:
                 return _reopen_and_502("消息发送失败，已保留审批方案")
 

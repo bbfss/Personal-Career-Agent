@@ -66,8 +66,7 @@ INTERNAL_REPLY = re.compile(
 EMPTY_REPLY_REMINDER = "你还没有输出给骑手的回复文字。请直接给出简短口语的回复内容，不要只调用工具不说话。"
 MISSING_SEND_MESSAGE_EMPTY_REMINDER = (
     "你还没有调用 send_message 向骑手发送回复（直接输出纯文本或留空骑手都看不到）。"
-    "请把要说的内容拆成 1 到 3 条自然聊天气泡，直接调用 send_message(messages=[...], continuing=false) 发送"
-    "（第 1 条 pause 必须为 none）。"
+    "请把要说的内容拆成 1 到 3 条自然聊天气泡，直接调用 send_message(messages=[...], continuing=false) 发送。"
 )
 
 
@@ -704,10 +703,7 @@ def _loop(
         )
         # 兼容纯文本回退：转人工会使当前轮次失效，须先完成渠道投递。
         if deferred_handoffs and text and ctx.turn_current():
-            items = [
-                {"text": b, "pause": "none" if i == 0 else "brief"}
-                for i, b in enumerate(split_bubbles(text))
-            ]
+            items = [{"text": b} for b in split_bubbles(text)]
             receipt = deliver_bubbles_with_receipt(ctx.channel_for(contact_id), contact_id, items)
             if receipt["sent"]:
                 delivery_state["delivered_messages"].extend(receipt["sent"])
@@ -839,8 +835,8 @@ def _run_tool_rounds(
                         "content": (
                             f"上一条回复未发送，触发校验错误：{err}。"
                             "请结合上一条内容，把要说的话整理成 1 到 3 条自然聊天气泡，"
-                            "直接调用 send_message(messages=[{\"text\": ..., \"pause\": ...}], continuing=false) 发送"
-                            "（第 1 条 pause 必须为 none；不要直接输出纯文本，不要解释或道歉）。"
+                            "直接调用 send_message(messages=[{\"text\": ...}], continuing=false) 发送"
+                            "（不要直接输出纯文本，不要解释或道歉）。"
                         ),
                     },
                 ]

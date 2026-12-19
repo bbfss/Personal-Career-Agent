@@ -9,7 +9,6 @@ from core import reply_delivery
 from core.channels_adapter import CHANNELS, WebChannel, build_channels, register_channel
 from core.reply_delivery import (
     auto_split_enabled,
-    compute_bubble_delay,
     deliver_text,
     deliver_with_receipt,
     humanize_ai_bubbles,
@@ -58,78 +57,51 @@ def test_split_bubbles_strict_sep_preserves_newlines():
     assert ingest_split_bubbles(spaced) == ["站点地址：\n\n文三路88号"]
 
 
-def test_compute_bubble_delay_random_and_length_bounds(monkeypatch):
-    assert compute_bubble_delay(0, "你好") == 0.0
-    assert compute_bubble_delay(-1, "你好") == 0.0
-
-    # 固定随机因子时，长气泡停顿长于短气泡，且落在边界内
-    monkeypatch.setattr(reply_delivery.random, "uniform", lambda lo, hi: (lo + hi) / 2)
-    short_d = compute_bubble_delay(0.8, "好嘞")
-    long_d = compute_bubble_delay(0.8, "这边东站目前晚班还有两个名额，今天下午三点后都可以过来面试")
-    assert 0.8 * 0.4 <= short_d < long_d <= 0.8 * 2.4
-
-    # 随机抖动生效：不同随机数得到不同停顿，且支持自定义 min/max
-    samples = iter([0.7, 1.3])
-    monkeypatch.setattr(reply_delivery.random, "uniform", lambda _lo, _hi: next(samples))
-    d1 = compute_bubble_delay(1.0, "一二三四五六七八九十十一十二十三十四", min_delay=0.5, max_delay=1.2)
-    d2 = compute_bubble_delay(1.0, "一二三四五六七八九十十一十二十三十四", min_delay=0.5, max_delay=1.2)
-    assert 0.5 <= d1 < d2 <= 1.2
-
-
-def test_deliver_with_receipt_sleep_and_turn_version_interruption(tmp_path, monkeypatch):
+def test_deliver_with_receipt_no_sleep_and_turn_version_interruption(tmp_path):
     ws = _workspace(tmp_path)
     store = Store(":memory:")
-    ch = WebChannel(store, ws, config={"bubble_delay": 0.6})
+    ch = WebChannel(store, ws)
     cid = "demo-r001"
     ch.turn_version = store.turn_version(cid)
 
-    sleeps: list[float] = []
-    factors = iter([0.75, 1.25])
-    monkeypatch.setattr(reply_delivery.random, "uniform", lambda _lo, _hi: next(factors))
-    monkeypatch.setattr(reply_delivery.time, "sleep", sleeps.append)
-
-    # 1) 正常连发 3 条气泡：停顿 2 次，按随机抖动生效且回执完整
+    # 1) 正常连发 3 条气泡：由渠道层自行控制延迟，reply_delivery 层不额外 sleep，回执完整
     receipt = deliver_with_receipt(ch, cid, "第一条<sep>第二条\n明细<sep>第三条")
     assert receipt["total"] == 3
     assert receipt["interrupted"] is False
     assert [m["text"] for m in receipt["sent"]] == ["第一条", "第二条\n明细", "第三条"]
-    assert len(sleeps) == 2
-    assert all(0.6 * 0.4 <= s <= 0.6 * 2.4 for s in sleeps)
-    assert sleeps[0] != sleeps[1]
 
     # 2) 中途被骑手插话 / 人工接管改变 turn_version：第 1 条后立刻截断停发
     cid2 = "demo-r002"
-    ch2 = WebChannel(store, ws, config={"bubble_delay": 0.5})
+    ch2 = WebChannel(store, ws)
     ch2.turn_version = store.turn_version(cid2)
-    sleeps2: list[float] = []
-    monkeypatch.setattr(reply_delivery.random, "uniform", lambda lo, hi: (lo + hi) / 2)
+    orig_send_one = ch2.send_one_text
+    sent_count = 0
 
-    def interrupt_during_pause(sec: float) -> None:
-        sleeps2.append(sec)
-        # 在第 1 条与第 2 条之间的停顿窗口触发人工接管，使 turn_version 失效
-        store.set_status(cid2, "human")
+    def interrupt_after_first(contact_id: str, text: str, role: str | None = None):
+        nonlocal sent_count
+        msg = orig_send_one(contact_id, text, role=role)
+        sent_count += 1
+        if sent_count == 1:
+            store.set_status(cid2, "human")
+        return msg
 
-    monkeypatch.setattr(reply_delivery.time, "sleep", interrupt_during_pause)
+    ch2.send_one_text = interrupt_after_first  # type: ignore[method-assign]
     receipt2 = deliver_with_receipt(ch2, cid2, "气泡1<sep>气泡2<sep>气泡3")
     assert receipt2["total"] == 3
     assert receipt2["interrupted"] is True
     assert [m["text"] for m in receipt2["sent"]] == ["气泡1"]
-    assert len(sleeps2) == 1 and 0.5 * 0.4 <= sleeps2[0] <= 0.5 * 2.4  # 第 2 条被拒绝后立即 break，绝不继续停顿发第 3 条
+    assert sent_count == 2  # 第 2 条发现 turn_version 失效返回 None 后立即 break，绝不尝试第 3 条
     assert [m["text"] for m in store.messages(cid2) if m["role"] == "agent"] == ["气泡1"]
 
-    # 3) 显式 delay=0 覆盖配置，deliver_text 按 <sep> 拆条、保留无 <sep> 的单条多行气泡
+    # 3) deliver_text 按 <sep> 拆条、保留无 <sep> 的单条多行气泡
     cid3 = "demo-r003"
-    ch3 = WebChannel(store, ws, config={"bubble_delay": 2.0})
-    sleeps3: list[float] = []
-    monkeypatch.setattr(reply_delivery.time, "sleep", sleeps3.append)
-    sent3 = deliver_text(ch3, cid3, "快发一<sep>快发二", role="human", delay=0)
+    ch3 = WebChannel(store, ws)
+    sent3 = deliver_text(ch3, cid3, "快发一<sep>快发二", role="human")
     assert [m["text"] for m in sent3] == ["快发一", "快发二"]
     assert all(m["role"] == "human" for m in sent3)
-    assert sleeps3 == []
 
     single_multiline = deliver_text(ch3, cid3, "站点地址：\n杭州东站西广场", role="human")
     assert [m["text"] for m in single_multiline] == ["站点地址：\n杭州东站西广场"]
-    assert sleeps3 == []
 
 
 def test_deliver_with_receipt_compat_mock_channel_without_send_one_text():
@@ -144,7 +116,7 @@ def test_deliver_with_receipt_compat_mock_channel_without_send_one_text():
             return [{"text": b} for b in split_bubbles(text)]
 
     ch = LegacyMockChannel()
-    receipt = deliver_with_receipt(ch, "r1", "一<sep>二", delay=0)
+    receipt = deliver_with_receipt(ch, "r1", "一<sep>二")
     assert receipt == {"sent": [{"text": "一"}, {"text": "二"}], "total": 2, "interrupted": False}
     assert ch.calls == [("r1", "一<sep>二")]
 
@@ -156,20 +128,18 @@ def test_deliver_with_receipt_compat_mock_channel_without_send_one_text():
             self.calls.append((contact_id, text))
 
     vch = VoidMockChannel()
-    assert deliver_with_receipt(vch, "r2", "你好", delay=0) == {"sent": [], "total": 1, "interrupted": False}
+    assert deliver_with_receipt(vch, "r2", "你好") == {"sent": [], "total": 1, "interrupted": False}
     assert vch.calls == [("r2", "你好")]
 
 
 def test_channels_adapter_primitives_registry_and_send_message_bubbles(tmp_path, monkeypatch):
     ws = _workspace(tmp_path)
     store = Store(":memory:")
-    ch = WebChannel(store, ws, config={"bubble_delay": 5.0})
+    ch = WebChannel(store, ws)
     ch.meta = {"agent_id": "xiaoqi"}
     ch.turn_version = store.turn_version("demo-r001")
 
-    monkeypatch.setattr(reply_delivery.time, "sleep", lambda _: (_ for _ in ()).throw(AssertionError("不应触发 sleep")))
-
-    # send_one_text 是纯单条原语：不拆 <sep> / 换行，不 sleep
+    # send_one_text 是纯单条原语：不拆 <sep> / 换行
     one = ch.send_one_text("demo-r001", "原文保留<sep>不拆\n行")
     assert one is not None and one["text"] == "原文保留<sep>不拆\n行"
     assert one["meta"] == {"agent_id": "xiaoqi"}
@@ -179,7 +149,7 @@ def test_channels_adapter_primitives_registry_and_send_message_bubbles(tmp_path,
     assert ch.send_one_text("demo-r001", "过期消息") is None
 
     # send_text 走统一投递层拆气泡
-    ch_fast = WebChannel(store, ws, config={"bubble_delay": 0})
+    ch_fast = WebChannel(store, ws)
     sent = ch_fast.send_text("demo-r002", "第一段<sep>第二段第一行\n第二段第二行")
     assert [m["text"] for m in sent] == ["第一段", "第二段第一行\n第二段第二行"]
 
@@ -388,26 +358,26 @@ def test_agent_loop_auto_splits_api_llm_reply_without_sep(tmp_path, monkeypatch)
         "你平时想跑全职还是兼职呀？",
     ]
 
-    # 4) 验证结构化 pause 档位（none=0s / brief≈1.0s / natural≈1.5s）精确生效
-    from core import reply_delivery
-
-    slept: list[float] = []
-    monkeypatch.setattr(reply_delivery.time, "sleep", slept.append)
-    monkeypatch.setattr(reply_delivery.random, "uniform", lambda a, b: 1.0)
-    ch_paced = WebChannel(store, ws, config={"bubble_delay": 0.8, "bubble_delay_jitter": 0.0})
+    # 4) 验证结构化气泡序列直接顺序投递（兼容忽略旧版 pause 字段，reply_delivery 层不再额外 sleep）
+    ch_direct = WebChannel(store, ws)
     cid_pace = "demo-r004"
     receipt = reply_delivery.deliver_bubbles_with_receipt(
-        ch_paced,
+        ch_direct,
         cid_pace,
         [
-            {"text": "第一条立刻发", "pause": "none"},
-            {"text": "第二条零停顿", "pause": "none"},
-            {"text": "第三条短停顿", "pause": "brief"},
-            {"text": "第四条自然停顿", "pause": "natural"},
+            {"text": "第一条立刻发"},
+            {"text": "第二条顺发", "pause": "none"},
+            {"text": "第三条顺发", "pause": "brief"},
+            {"text": "第四条顺发", "pause": "natural"},
         ],
     )
     assert len(receipt["sent"]) == 4 and receipt["interrupted"] is False
-    assert len(slept) == 2 and slept[1] > slept[0] > 0
+    assert [m["text"] for m in receipt["sent"]] == [
+        "第一条立刻发",
+        "第二条顺发",
+        "第三条顺发",
+        "第四条顺发",
+    ]
 
     # 5) 关闭 require_send_message 时保留纯文本自动拆气泡兜底能力（供无工具旧模型/离线模式使用）
     cid_legacy = "demo-r005"
@@ -459,5 +429,6 @@ def test_persona_and_prompt_sep_alignment():
         assert "send_message" in text and "messages" in text
     assert send_tool.name == "send_message" and "messages" in send_tool.description
     assert send_tool.parameters["required"] == ["messages"]
-    item_props = send_tool.parameters["properties"]["messages"]["items"]["properties"]
-    assert item_props["pause"]["enum"] == ["none", "brief", "natural"]
+    item_schema = send_tool.parameters["properties"]["messages"]["items"]
+    assert item_schema["required"] == ["text"]
+    assert "pause" not in item_schema["properties"]
