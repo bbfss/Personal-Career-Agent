@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from core import distill, history_import, proposing as p
+from core import history_import, offline_learning, proposing as p
 from core.agent_registry import Staff
 from core.store import Store
 from core.workspace import Workspace
@@ -383,7 +383,7 @@ def test_four_way_clustering_is_stable_and_conflicts_override_confirm(backend):
     store.set_boss_acks([prop["id"]], True)
     assert store.boss_feed(48)["alerts"][0]["handled_at"] is not None
     new_data = {**prop, "after_text": "交付需要预约", "payload": {**prop["payload"], "action": "conflict"}}
-    updated, created = distill._persist_candidate(
+    updated, created = offline_learning._persist_candidate(
         store, store.get_proposal_run(run["id"]), new_data, rows[:3], NOW, ws.domain(), set(),
     )
     assert not created and updated["id"] == prop["id"]
@@ -609,7 +609,7 @@ def test_proposal_review_endpoints(tmp_path, monkeypatch):
 
 def test_cluster_batches_large_pending_sets_and_bounds_summaries(backend):
     store, ws = backend
-    from core import distill as d
+    from core import offline_learning as d
 
     store.add_observations([
         {"contact_id": "a", "persona_id": "one", "kind": "fact",

@@ -1,4 +1,4 @@
-"""Explicit, version-bound corrections and side-effect-free text replay."""
+"""在线学习（online_learning）：聊天现场即时人工纠正、版本绑定写回与无副作用回放验证。"""
 import json
 import re
 import time
@@ -108,6 +108,7 @@ PROMPT = """根据员工的思路和正确回复修正当前 Playbook。聊天�
 新条件 add，拆分可同时 update 和 add。保留其他工具分支和原案例，明确被推翻的除外。
 输出 {"changes":[{"operation":"add","rule_id":null,"scene":"场景", ...规则字段}]}。
 仅使用提供的工具与 SOP（{"type":"sop","sop_id":"编号"}）。把正确回法完整放入对应分支的 examples。
+只归纳业务场景、处理思路与边界，不要写死“句中不用逗号”“只发一句”等机械标点或字数限制，表达口吻交给 examples 示范体现。
 业务事实和公司 SOP 变更不写入个人规则，无法归纳时返回空 changes。""" + FORMAT
 
 
@@ -161,7 +162,7 @@ def learn(ctx, mid, target, strategy, reply, undo=None):
             raise Problem("未找到可学习的处理方式，请检查是否属于知识或流程变更")
         note = sample["comment"]
         pair = (sample["context"][-1]["content"], sample["chosen"])
-        from .distill import _dialogue, _live_decision
+        from .offline_learning import _dialogue, _live_decision
         found = False
         for change in changes:
             if not isinstance(change, dict):

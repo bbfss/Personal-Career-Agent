@@ -1832,13 +1832,13 @@ def create_app() -> FastAPI:
         get_doc(cid)
         return S.store.annotations(cid)
 
-    from . import learning
+    from . import online_learning
 
     @app.get("/api/contacts/{cid}/messages/{mid}/corrections")
     def correction_history(cid: str, mid: int):
         get_doc(cid)
         try:
-            return learning.history(ctx(contact_id=cid), mid)
+            return online_learning.history(ctx(contact_id=cid), mid)
         except (annotations.AnnotationNotFoundError, annotations.AnnotationValidationError):
             raise HTTPException(404, "未找到 AI 回复") from None
 
@@ -1847,7 +1847,7 @@ def create_app() -> FastAPI:
         get_doc(cid)
         target = None if body.undo else proposal_settings_store().resolve(S.models)[1]
         try:
-            return learning.learn(ctx(contact_id=cid), mid, target, **body.model_dump())
+            return online_learning.learn(ctx(contact_id=cid), mid, target, **body.model_dump())
         except (annotations.AnnotationNotFoundError, annotations.AnnotationValidationError):
             raise HTTPException(404, "未找到 AI 回复") from None
 
@@ -1856,7 +1856,7 @@ def create_app() -> FastAPI:
         if not is_imported(cid):
             get_doc(cid)
         try:
-            return learning.replay(ctx(contact_id=cid), mid, proposal_settings_store().resolve(S.models)[1])
+            return online_learning.replay(ctx(contact_id=cid), mid, proposal_settings_store().resolve(S.models)[1])
         except (annotations.AnnotationNotFoundError, annotations.AnnotationValidationError):
             raise HTTPException(404, "未找到可回放消息") from None
 

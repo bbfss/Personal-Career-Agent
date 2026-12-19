@@ -1179,7 +1179,7 @@ def _prepare_turn(
         allow_nin=bool(voice_meta.get("staff_uses_nin", True)),
     )
     messages = _assemble_messages(prompt, hist, dynamic_ctx, compacted_msg)
-    from .learning import snapshot
+    from .online_learning import snapshot
     book_sha = snapshot(ctx.workspace, staff.get("playbook") or "")
     return {
         "tools": tools,
