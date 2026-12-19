@@ -382,8 +382,8 @@ export const SETTINGS_SEARCH_ITEMS: readonly SettingsSearchItem[] = [
     section: "environments",
     page: "environments",
     targetId: "setting-account-card",
-    keywords: ["账号", "登录", "登录云账号", "云同步", "本机独立运行", "退出", "注销", "用户", "account", "sign in", "sign out", "logout", "login", "sync", "zhanghao", "yuntongbu"],
-    hintTerms: ["云账号与同步状态"],
+    keywords: ["账号", "头像", "更换头像", "昵称", "修改昵称", "个人资料", "云同步", "退出", "注销", "用户", "account", "profile", "avatar", "nickname", "sign out", "logout", "sync", "zhanghao", "touxiang", "nicheng", "yuntongbu"],
+    hintTerms: ["头像、昵称与登录方式"],
   },
   {
     id: "desktop-role",

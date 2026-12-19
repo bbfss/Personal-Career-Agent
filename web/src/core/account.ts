@@ -1244,6 +1244,13 @@ export async function unlinkIdentity(id: string) {
   return refreshDirectory();
 }
 
+export async function updateAccountProfile(body: { display_name?: string; avatar?: string | null }): Promise<CloudAccount> {
+  const endpoint = desktop() ? "/api/account/profile" : "/api/cp/me";
+  const res = await api<{ account: CloudAccount }>("PATCH", endpoint, body);
+  patch({ account: res.account });
+  return res.account;
+}
+
 /** Confirmation displayed on the requesting endpoint after the approver commits a challenge. */
 export async function getEnrollConfirmation(id: string) {
   const key = await loadIdentity(currentAccount());

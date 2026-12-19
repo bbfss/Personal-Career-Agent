@@ -5,7 +5,8 @@ import mig02 from '../migrations/0002_audit_columns.sql?raw'
 import mig03 from '../migrations/0003_enroll_location.sql?raw'
 import mig04 from '../migrations/0004_endpoint_profiles.sql?raw'
 import mig05 from '../migrations/0005_stage3_kick_and_lan_guests.sql?raw'
-const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05
+import mig06 from '../migrations/0006_account_avatar.sql?raw'
+const migration = mig01 + '\n' + mig02 + '\n' + mig03 + '\n' + mig04 + '\n' + mig05 + '\n' + mig06
 import { createControlPlaneApp, type Bindings } from '../src'
 import { sqliteDb } from '../src/db'
 import { MemoryRoomHub } from '../src/hub'
@@ -63,7 +64,7 @@ it('integrates T1+T2 with signed room tickets, gated fresh-VPS join_mac claim, a
   })
   const app = createControlPlaneApp({ db, now: () => now, roomHub: hub })
 
-  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'owner', null, now, now)
+  await db.run('INSERT INTO accounts(id,display_name,contact_email,created_at,updated_at) VALUES(?,?,?,?,?)', account, 'owner', null, now, now)
   await db.run(
     "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,'desktop','Mac',?,?,?,?)",
     'sid-mac',
@@ -331,7 +332,7 @@ it('binds desktop OAuth linking to Bearer session without relying on browser acc
     now: () => now,
     fetch: async () => Response.json({ openid: 'wx-linked-1', unionid: 'u-linked' }),
   })
-  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'desktop-user', 'u@example.com', now, now)
+  await db.run('INSERT INTO accounts(id,display_name,contact_email,created_at,updated_at) VALUES(?,?,?,?,?)', account, 'desktop-user', 'u@example.com', now, now)
   await db.run(
     "INSERT INTO identities(id,account_id,provider,namespace,subject,email,email_verified_at,created_at) VALUES('id1',?,'email','pca-email','u@example.com','u@example.com',?,?)",
     account,
@@ -432,7 +433,7 @@ it('rejects duplicate active Fleet members, expired approved claims, and applies
   const approverPriv = await importSeed(vectors.identities.approver.ed25519_seed_hex)
   const initPriv = await importSeed(vectors.identities.initiator.ed25519_seed_hex)
   const app = createControlPlaneApp({ db, now: () => clock })
-  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'owner', null, clock, clock)
+  await db.run('INSERT INTO accounts(id,display_name,contact_email,created_at,updated_at) VALUES(?,?,?,?,?)', account, 'owner', null, clock, clock)
   await db.run(
     "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES('sid',?,'h','desktop','Mac',?,?,?,?)",
     account,

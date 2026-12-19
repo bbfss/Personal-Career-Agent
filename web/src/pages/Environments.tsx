@@ -3,14 +3,14 @@
 // 布局与交互参照 T3 Code（MIT）的 ConnectionsSettings、EnvironmentRow、EnvironmentsMap：分组卡片 + 设备行 + 连线地图；
 // 账号目录里的设备（云端）与离线配对的设备（Phase 2）合并显示；添加环境按电脑 / 服务器 / 手机分别引导。
 import {
-  ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, Cloud, CloudOff, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogIn, LogOut, Mail, MessagesSquare, Monitor, Plus, RefreshCw, Route, Server,
-  SlidersHorizontal, Smartphone, Terminal, Trash2, UserMinus, Wifi,
+  ArrowDown, ArrowUp, Camera, Check, ChevronDown, ChevronLeft, Cloud, Copy, Ellipsis, Globe, KeyRound, Laptop, Link2, LogOut, Mail, MessagesSquare, Monitor, Pencil, Plus, RefreshCw, Route, Server,
+  Shield, SlidersHorizontal, Smartphone, Terminal, Trash2, UserMinus, Wifi,
 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   addDevice, addDeviceRoute, ApiError, approveDeviceCode, createVpsEnrollToken, DeviceError, forgetDevice, hostedPairingLink, isControlOnly, pairingLink, parsePairing, platform,
   refreshDirectory, removeDeviceRoute, renameEndpoint, reorderDeviceRoutes, retryDevice, revokeLanGuest, revokeMember, routesOf, setDesktopRole, setDeviceEnabled, setScope,
-  unlinkIdentity, useAccount, useDesktopHostState, useDevices, watchDevices,
+  unlinkIdentity, updateAccountProfile, useAccount, useDesktopHostState, useDevices, watchDevices,
   type AccountMember, type ApiClient, type AuthSession, type DeviceKey, type DeviceRoute, type DeviceStatus, type NetworkAccess, type PairingCode, type RouteKind,
   type SavedDevice, type SshTunnelInfo,
 } from "../core";
@@ -341,7 +341,27 @@ const PHASE_TEXT: Record<DeviceStatus["phase"], string> = {
 };
 const errText = (e: unknown) => (e instanceof ApiError || e instanceof DeviceError ? e.message : accountError(e));
 
-const ROUTE_TEXT: Record<RouteKind, string> = { loopback: "本机", lan: "局域网", tailscale: "Tailscale", ssh: "SSH", connect: "云中继", direct: "直连" };
+const ROUTE_TEXT: Record<RouteKind, string> = { loopback: "本机", lan: "局域网", tailscale: "Tailscale", ssh: "SSH 隧道", connect: "云中继", direct: "公网直连" };
+function RouteKindIcon({ kind, className = "h-3 w-3 shrink-0" }: { kind?: RouteKind; className?: string }) {
+  switch (kind) {
+    case "loopback": return <Laptop className={className} aria-hidden />;
+    case "lan": return <Wifi className={className} aria-hidden />;
+    case "tailscale": return <Shield className={className} aria-hidden />;
+    case "ssh": return <Terminal className={className} aria-hidden />;
+    case "direct": return <Globe className={className} aria-hidden />;
+    case "connect": return <Cloud className={className} aria-hidden />;
+    default: return null;
+  }
+}
+const HINT_PRIORITY: Record<CloudDevice["route_hints"][number]["kind"], number> = { lan: 0, tailscale: 1, direct: 2 };
+function preferredCloudRouteKind(c?: CloudDevice): RouteKind {
+  if (c?.active_route?.kind) return c.active_route.kind;
+  if (c?.route_hints?.length) {
+    const sorted = [...c.route_hints].sort((a, b) => (HINT_PRIORITY[a.kind] ?? 9) - (HINT_PRIORITY[b.kind] ?? 9));
+    return sorted[0].kind;
+  }
+  return "connect";
+}
 const routeText = (url: string, status?: DeviceStatus) => (status?.routeKind ? ROUTE_TEXT[status.routeKind] : routeLabel(url));
 const isTroubled = (status?: DeviceStatus) => status?.phase === "offline" || status?.phase === "unauthorized" || status?.phase === "mismatch";
 const viewConversations = (id: DeviceKey) => {
@@ -350,10 +370,10 @@ const viewConversations = (id: DeviceKey) => {
 };
 const deviceIcon = (d: SavedDevice) =>
   d.platform === "linux" ? <Server /> : d.platform === "mac" || d.platform === "windows" || isPrivateHost(safeHost(d.url)) ? <Monitor /> : <Server />;
-/** 账号目录里的设备还没建立连接时，用目录的在线状态 */
+/** 账号目录里的设备还没建立连接时，用目录里的活跃线路或最佳可达路线 */
 const ms = (t: number) => (t < 1e12 ? t * 1000 : t);
 const cloudStatus = (c?: CloudDevice): DeviceStatus | undefined =>
-  c && { phase: c.online ? "online" : "offline", routeKind: "connect", lastSeen: c.last_seen_at ? ms(c.last_seen_at) : undefined };
+  c && { phase: c.online ? "online" : "offline", routeKind: preferredCloudRouteKind(c), lastSeen: c.last_seen_at ? ms(c.last_seen_at) : undefined };
 
 function useCountdown(until?: number) {
   const [now, setNow] = useState(() => Date.now() / 1000);
@@ -378,13 +398,52 @@ function CopyButton({ text, label = "复制" }: { text: string; label?: string }
 
 // ---------------------------------------------------------------- 账号
 
-export function AccountAvatar({ name, size = 36 }: { name: string; size?: number }) {
+const SAFE_AVATAR_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+export function AccountAvatar({ name, avatar, size = 36 }: { name: string; avatar?: string | null; size?: number }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => { setFailed(false); }, [avatar]);
+  const validImg = !!avatar && SAFE_AVATAR_URL.test(avatar) && !failed;
   const words = name.trim().split(/\s+/).filter(Boolean);
   const initials = /^[\x00-\x7f]+$/.test(name) ? words.slice(0, 2).map((w) => w[0]).join("").toUpperCase() : [...name.trim()].slice(0, 1).join("");
   return (
-    <span aria-hidden className="flex shrink-0 items-center justify-center rounded-full bg-primary font-semibold text-primary-fg"
-      style={{ width: size, height: size, fontSize: Math.round(size * 0.4) }}>{initials || "?"}</span>
+    <span aria-hidden className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-primary font-semibold text-primary-fg"
+      style={{ width: size, height: size, fontSize: Math.round(size * 0.4) }}>
+      {validImg
+        ? <img src={avatar!} alt="" className="h-full w-full object-cover" onError={() => setFailed(true)} />
+        : (initials || "?")}
+    </span>
   );
+}
+
+/** 将上传图片居中裁剪缩放为 160×160 WebP/JPEG data URL，避免超大原图进入数据库 */
+async function resizeAvatarFile(file: File): Promise<string> {
+  if (!file.type.startsWith("image/")) throw new Error("请选择 PNG、JPG 或 WebP 图片");
+  if (file.size > 10 * 1024 * 1024) throw new Error("图片不能超过 10 MB");
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("无法读取该图片"));
+      el.src = url;
+    });
+    const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+    const sx = Math.max(0, Math.floor(((img.naturalWidth || img.width) - side) / 2));
+    const sy = Math.max(0, Math.floor(((img.naturalHeight || img.height) - side) / 2));
+    const canvas = document.createElement("canvas");
+    canvas.width = 160;
+    canvas.height = 160;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("浏览器不支持图片裁剪");
+    ctx.drawImage(img, sx, sy, side, side, 0, 0, 160, 160);
+    let dataUrl = canvas.toDataURL("image/webp", 0.85);
+    if (!dataUrl.startsWith("data:image/webp")) dataUrl = canvas.toDataURL("image/jpeg", 0.86);
+    if (dataUrl.length > 96_000) dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 /** 待批准的入组请求：每行一个批准按钮，打开扫码优先的审批弹窗 */
@@ -988,8 +1047,10 @@ export interface TopoServer {
   online: boolean;
   /** 当前客户端到它的实时线路 */
   selfWire: WireState;
-  /** 本机 / 云中继 · 540 ms / 局域网 / 离线 / 授权失效 / 待批准 */
+  /** 本机 / 云中继 · 540 ms / 局域网 / Tailscale / 公网直连 · 离线 / 待批准 */
   selfLabel: string;
+  /** 连接方式标识，用于地图连线中点展示图标与远端客户端默认路线 */
+  routeKind?: RouteKind;
   pending?: boolean;
   local?: boolean;
   // 以下仅用于展示
@@ -1016,7 +1077,7 @@ export interface TopoClient {
   endpoint?: CloudEndpoint;
   member?: AccountMember;
 }
-export interface TopoLink { id: string; from: string; to: string; wire: WireState; label: string }
+export interface TopoLink { id: string; from: string; to: string; wire: WireState; label: string; routeKind?: RouteKind }
 export interface Topology { clients: TopoClient[]; servers: TopoServer[]; links: TopoLink[] }
 
 export const SELF_CLIENT = "self";
@@ -1078,20 +1139,44 @@ export function buildTopology({ self, endpoints, members, servers }: TopologyInp
   }
   remotes.sort((a, b) => Number(b.online) - Number(a.online));
 
-  const links: TopoLink[] = servers.map((s) => ({ id: `${SELF_CLIENT}>${s.id}`, from: SELF_CLIENT, to: s.id, wire: s.selfWire, label: s.selfLabel }));
+  const links: TopoLink[] = servers.map((s) => ({
+    id: `${SELF_CLIENT}>${s.id}`,
+    from: SELF_CLIENT,
+    to: s.id,
+    wire: s.selfWire,
+    label: s.selfLabel,
+    routeKind: s.routeKind,
+  }));
   const active = servers.filter((s) => !s.pending);
   for (const c of remotes) {
     for (const s of active) {
       if (c.endpoint?.device_id && c.endpoint.device_id === s.deviceId) continue;
       if (c.targets !== "*" && !(s.deviceId && c.targets.includes(s.deviceId))) continue;
       const live = c.online && s.online;
-      links.push({ id: `${c.id}>${s.id}`, from: c.id, to: s.id, wire: live ? "in-use" : "down", label: live ? `在线 · ${scopeText(c.scopes)}` : "离线" });
+      const remoteKind: RouteKind = s.routeKind && s.routeKind !== "loopback" ? s.routeKind : "connect";
+      const routeName = ROUTE_TEXT[remoteKind];
+      links.push({
+        id: `${c.id}>${s.id}`,
+        from: c.id,
+        to: s.id,
+        wire: live ? "in-use" : "down",
+        routeKind: remoteKind,
+        label: live ? routeName : `${routeName} · 离线`,
+      });
     }
   }
   for (const g of guests) {
     const host = g.hostDeviceId ? active.find((s) => s.deviceId === g.hostDeviceId) : undefined;
     if (!host) continue;
-    links.push({ id: `${g.id}>${host.id}`, from: g.id, to: host.id, wire: g.online && host.online ? "in-use" : "down", label: "局域网访客" });
+    const live = g.online && host.online;
+    links.push({
+      id: `${g.id}>${host.id}`,
+      from: g.id,
+      to: host.id,
+      wire: live ? "in-use" : "down",
+      routeKind: "lan",
+      label: live ? "局域网" : "局域网 · 离线",
+    });
   }
   return { clients: [me, ...remotes, ...guests], servers, links };
 }
@@ -1133,9 +1218,9 @@ export const toggleSelection = (cur: TopoSelection, next: { side: TopoSide; id: 
 const WIRE: Record<WireState, { cls: string; width: number; dash?: string; pill: string }> = {
   "in-use": { cls: "text-ok", width: 2, pill: "border-ok/60 font-medium text-fg" },
   trying: { cls: "text-warn", width: 1.5, dash: "1 4", pill: "border-warn/60 text-warn" },
-  down: { cls: "text-muted", width: 1.5, dash: "4 4", pill: "border-dashed border-line text-muted" },
+  down: { cls: "text-muted", width: 1.5, dash: "4 4", pill: "border-dashed border-input-line text-muted" },
   refused: { cls: "text-danger", width: 1.5, dash: "4 4", pill: "border-dashed border-danger/60 text-danger" },
-  off: { cls: "text-faint", width: 1.25, dash: "4 4", pill: "border-dashed border-line text-faint" },
+  off: { cls: "text-faint", width: 1.25, dash: "4 4", pill: "border-dashed border-input-line text-faint" },
 };
 function wireState(enabled: boolean, st?: DeviceStatus): WireState {
   if (!enabled) return "off";
@@ -1146,35 +1231,41 @@ function wireState(enabled: boolean, st?: DeviceStatus): WireState {
     default: return "trying";
   }
 }
-/** 当前客户端到某服务端的路线标签：本机 / 云中继 · 540 ms / 局域网 / 离线 / 授权失效 */
+/** 当前客户端到某服务端的路线标签：始终体现连接方式（本机 / 局域网 / Tailscale / 公网直连 / SSH 隧道 / 云中继） */
 function selfRouteLabel(route: string, enabled: boolean, st?: DeviceStatus) {
-  if (!enabled) return "已关闭";
+  if (!enabled) return `${route} · 已关闭`;
   switch (st?.phase) {
     case "online": return st.latencyMs !== undefined && st.routeKind !== "loopback" ? `${route} · ${st.latencyMs} ms` : route;
-    case "unauthorized": case "mismatch": return "授权失效";
-    case "offline": return "离线";
-    case "disabled": return "已关闭";
-    default: return "连接中";
+    case "unauthorized": case "mismatch": return `${route} · 授权失效`;
+    case "offline": return `${route} · 离线`;
+    case "disabled": return `${route} · 已关闭`;
+    default: return `${route} · 连接中`;
   }
 }
 
 /** 与地图连线同款的当前连接方式标签（列表行、本机行与详情条共用） */
-function RoutePill({ wire, label, onClick, title }: {
-  wire: WireState; label: string; onClick?: () => void; title?: string;
+function RoutePill({ wire, label, routeKind, onClick, title }: {
+  wire: WireState; label: string; routeKind?: RouteKind; onClick?: () => void; title?: string;
 }) {
   const cls = cx(
-    "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 tabular-nums shadow-[0_1px_2px_rgb(0_0_0/0.04)]",
+    "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 tabular-nums shadow-[0_1px_2px_rgb(0_0_0/0.04)]",
     WIRE[wire].pill,
     onClick && "cursor-pointer transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
+  );
+  const inner = (
+    <>
+      <RouteKindIcon kind={routeKind} />
+      <span>{label}</span>
+    </>
   );
   if (onClick) {
     return (
       <button type="button" className={cls} onClick={onClick} title={title ?? "查看或管理连接线路"}>
-        {label}
+        {inner}
       </button>
     );
   }
-  return <span className={cls} title={title}>{label}</span>;
+  return <span className={cls} title={title}>{inner}</span>;
 }
 
 const NODE_W = 224, NODE_H = 56, COL_GAP = 216, ROW_GAP = 14, PAD_X = 20, PAD_Y = 14, HEAD = 30;
@@ -1220,8 +1311,8 @@ function MapNode({ left, top, icon, dot, name, sub, subCls, badge, self, dashed,
   );
 }
 
-function TopologyMap({ topo, focus, onSelect, onAdd }: {
-  topo: Topology; focus: TopoFocus; onSelect: (sel: TopoSelection) => void; onAdd: () => void;
+function TopologyMap({ topo, focus, onSelect, onAdd, onManageRoutes }: {
+  topo: Topology; focus: TopoFocus; onSelect: (sel: TopoSelection) => void; onAdd: () => void; onManageRoutes?: (serverId: string) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(720);
@@ -1290,22 +1381,64 @@ function TopologyMap({ topo, focus, onSelect, onAdd }: {
             </g>
           ))}
         </svg>
-        {/* 路线标签：只显示聚焦连线的标签，放在曲线中点 */}
-        {wires.map((w) => (
-          <span
-            key={w.id}
-            aria-hidden={!w.on}
-            className={cx(
-              "pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 shadow-[0_1px_2px_rgb(0_0_0/0.04)] transition-opacity",
+        {/* 连线中点展示连接方式胶囊：聚焦连线清晰显示，点击远端服务端连线可直接管理线路；中点接近时沿曲线错开 */}
+        {(() => {
+          const showAmbient = wires.length <= 6;
+          const visible = wires.filter((w) => w.on || showAmbient);
+          // 计算三次贝塞尔曲线上参数 t 的坐标（与 SVG path M x1 y1 C mx y1 mx y2 x2 y2 严格一致）
+          const bezierAt = (y1: number, y2: number, t: number) => {
+            const mt = 1 - t;
+            const x = mt * mt * mt * x1 + 3 * mt * mt * t * mx + 3 * mt * t * t * mx + t * t * t * x2;
+            const y = mt * mt * mt * y1 + 3 * mt * mt * t * y1 + 3 * mt * t * t * y2 + t * t * t * y2;
+            return { x, y };
+          };
+          const placed: { x: number; y: number }[] = [];
+          return visible.map((w) => {
+            let t = 0.5;
+            let pt = bezierAt(w.y1, w.y2, t);
+            if (placed.some((p) => Math.abs(p.x - pt.x) < 76 && Math.abs(p.y - pt.y) < 22)) {
+              for (const cand of [0.38, 0.62, 0.3, 0.7]) {
+                const next = bezierAt(w.y1, w.y2, cand);
+                if (!placed.some((p) => Math.abs(p.x - next.x) < 76 && Math.abs(p.y - next.y) < 22)) {
+                  t = cand;
+                  pt = next;
+                  break;
+                }
+              }
+            }
+            placed.push(pt);
+            const canOpenRoutes = w.on && w.from === SELF_CLIENT && w.to !== "local" && !w.to.startsWith("req:") && !!onManageRoutes;
+            const cls = cx(
+              "absolute inline-flex -translate-x-1/2 -translate-y-1/2 items-center gap-1 whitespace-nowrap rounded-full border bg-panel px-2 py-px text-[11px] leading-4 tabular-nums shadow-[0_1px_2px_rgb(0_0_0/0.06)] transition-[opacity,background-color]",
               EASE,
               WIRE[w.wire].pill,
-              w.on ? "opacity-100" : "opacity-0",
-            )}
-            style={{ left: mx, top: (w.y1 + w.y2) / 2 }}
-          >
-            {w.label}
-          </span>
-        ))}
+              w.on ? "z-10 opacity-100" : "pointer-events-none opacity-55",
+              canOpenRoutes ? "cursor-pointer hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40" : "pointer-events-none",
+            );
+            const content = (
+              <>
+                <RouteKindIcon kind={w.routeKind} />
+                <span>{w.label}</span>
+              </>
+            );
+            return canOpenRoutes ? (
+              <button
+                key={w.id}
+                type="button"
+                title={`连接方式：${w.label}（点击管理线路）`}
+                className={cls}
+                style={{ left: pt.x, top: pt.y }}
+                onClick={(e) => { e.stopPropagation(); onManageRoutes!(w.to); }}
+              >
+                {content}
+              </button>
+            ) : (
+              <span key={w.id} className={cls} style={{ left: pt.x, top: pt.y }}>
+                {content}
+              </span>
+            );
+          });
+        })()}
         {clients.map((c, i) => (
           <MapNode
             key={c.id}
@@ -1506,45 +1639,108 @@ function MethodIcons({ identities }: { identities: CloudIdentity[] }) {
   );
 }
 
-/** 顶部账号卡：未登录说明本机正在独立运行，登录在弹窗中完成；已登录显示账号、同步状态与登录方式入口 */
+/** 顶部账号卡：直接展示已登录账号信息、头像更换与昵称编辑，以及登录方式绑定入口 */
 function AccountHeader({ hasOtherOnlineServer, onLan, onManageLogin }: {
   hasOtherOnlineServer: boolean; onLan: () => void; onManageLogin: () => void;
 }) {
   const st = useEnrollState();
+  const { local } = useDevices();
   const [loginOpen, setLoginOpen] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState("");
+  const [savingName, setSavingName] = useState(false);
+  const [savingAvatar, setSavingAvatar] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const nameInputRef = useRef<HTMLInputElement>(null);
   const signedIn = !!st.account;
   useEffect(() => {
     if (signedIn && loginOpen) {
       setLoginOpen(false);
-      toast("已登录云账号", "ok");
+      toast("已关联云账号", "ok");
     }
   }, [signedIn, loginOpen]);
 
+  const startNameEdit = () => {
+    if (!st.account) return;
+    setNameDraft(st.account.display_name);
+    setEditingName(true);
+    requestAnimationFrame(() => {
+      nameInputRef.current?.focus();
+      nameInputRef.current?.select();
+    });
+  };
+  const commitName = async () => {
+    if (!st.account || savingName) return;
+    const next = nameDraft.trim();
+    if (!next || next === st.account.display_name) {
+      setEditingName(false);
+      return;
+    }
+    setSavingName(true);
+    try {
+      await updateAccountProfile({ display_name: next });
+      setEditingName(false);
+      toast("已更新昵称", "ok");
+    } catch (e) {
+      toast(accountError(e), "error");
+    } finally {
+      setSavingName(false);
+    }
+  };
+  const pickAvatar = async (file?: File | null) => {
+    if (!file || savingAvatar) return;
+    setSavingAvatar(true);
+    try {
+      const dataUrl = await resizeAvatarFile(file);
+      await updateAccountProfile({ avatar: dataUrl });
+      toast("头像已更新", "ok");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : accountError(e), "error");
+    } finally {
+      setSavingAvatar(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+  const resetAvatar = async () => {
+    if (savingAvatar) return;
+    setSavingAvatar(true);
+    try {
+      await updateAccountProfile({ avatar: null });
+      toast("已恢复默认头像", "ok");
+    } catch (e) {
+      toast(accountError(e), "error");
+    } finally {
+      setSavingAvatar(false);
+    }
+  };
+
   let card: ReactNode;
   if (!st.account) {
+    // 仅在纯本机开发/局域网免账号访客模式下无云账号，作为安静的本机身份卡呈现而非主登录墙
     const controlOnly = isControlOnly();
+    const localTitle = local.name || (controlOnly ? "局域网访客" : "本机工作区");
     card = (
       <section id="setting-account-card" tabIndex={-1} aria-labelledby="account-card-title" className={ACCOUNT_CARD}>
-        <div className="flex flex-col gap-4 px-4 py-4 sm:flex-row sm:items-center">
+        <div className="flex flex-col gap-3.5 px-4 py-4 sm:flex-row sm:items-center sm:gap-4">
           <div className="flex min-w-0 flex-1 items-center gap-3.5">
-            <span aria-hidden className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-line/70 bg-sunken text-muted">
-              {controlOnly ? <Wifi className="h-5 w-5" /> : <Laptop className="h-5 w-5" />}
-            </span>
+            <AccountAvatar name={localTitle} size={44} />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <h2 id="account-card-title" className="text-[15px] font-semibold text-fg">{controlOnly ? "局域网直连" : "本机独立运行"}</h2>
+                <h2 id="account-card-title" className="truncate text-[15px] font-semibold text-fg">{localTitle}</h2>
                 <span className="inline-flex items-center gap-1 rounded-full bg-sunken px-2 py-px text-2xs font-medium text-muted ring-1 ring-inset ring-line/70">
-                  <CloudOff className="h-3 w-3" aria-hidden />未开启云同步
+                  {controlOnly ? "局域网会话" : "本机直连"}
                 </span>
               </div>
-              <p className="mt-0.5 text-2xs leading-4 text-muted">登录云账号后，同账号的电脑、服务器与手机自动互连。</p>
+              <p className="mt-0.5 truncate text-2xs text-muted">
+                {controlOnly ? "当前通过局域网配对访问，不依赖云端账号。" : "当前直接访问本机服务；如需跨设备自动同步可关联云账号。"}
+              </p>
             </div>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             {!controlOnly && (
-              <button type="button" className="btn-outline" onClick={onLan}><Wifi className="h-3.5 w-3.5" aria-hidden />局域网直连</button>
+              <button type="button" className="btn-outline" onClick={onLan}><Wifi className="h-3.5 w-3.5" aria-hidden />局域网配对</button>
             )}
-            <button type="button" className="btn-primary" onClick={() => setLoginOpen(true)}><LogIn className="h-3.5 w-3.5" aria-hidden />登录云账号</button>
+            <button type="button" className="btn-outline" onClick={() => setLoginOpen(true)}><Cloud className="h-3.5 w-3.5" aria-hidden />关联云账号</button>
           </div>
         </div>
         <DesktopRoleRow hasOtherOnlineServer={hasOtherOnlineServer} />
@@ -1552,29 +1748,109 @@ function AccountHeader({ hasOtherOnlineServer, onLan, onManageLogin }: {
     );
   } else {
     const a = st.account;
+    const joinedAt = a.created_at
+      ? new Date(ms(a.created_at)).toLocaleDateString("zh-CN", { year: "numeric", month: "numeric", day: "numeric" })
+      : null;
     card = (
       <section id="setting-account-card" tabIndex={-1} aria-label="账号" className={ACCOUNT_CARD}>
         <div className="flex flex-col gap-3.5 px-4 py-4 sm:flex-row sm:items-center sm:gap-4">
           <div className="flex min-w-0 flex-1 items-center gap-3.5">
-            <AccountAvatar name={a.display_name} size={44} />
-            <div className="min-w-0">
+            <div className="relative shrink-0">
+              <input
+                ref={fileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="sr-only"
+                aria-label="上传头像图片"
+                onChange={(e) => void pickAvatar(e.target.files?.[0])}
+              />
+              <button
+                type="button"
+                disabled={savingAvatar}
+                aria-label="更换头像"
+                title="点击更换头像"
+                onClick={() => fileRef.current?.click()}
+                className="group relative block rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-panel"
+              >
+                <AccountAvatar name={a.display_name} avatar={a.avatar} size={48} />
+                <span
+                  aria-hidden
+                  className={cx(
+                    "absolute inset-0 flex items-center justify-center rounded-full bg-black/50 text-white transition-opacity",
+                    savingAvatar ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100",
+                  )}
+                >
+                  {savingAvatar ? <Spinner className="h-4 w-4 text-white" /> : <Camera className="h-4 w-4" />}
+                </span>
+                <span
+                  aria-hidden
+                  className="absolute -bottom-0.5 -right-0.5 flex h-[18px] w-[18px] items-center justify-center rounded-full border border-line bg-panel text-muted shadow-sm transition-colors group-hover:border-primary/40 group-hover:text-fg"
+                >
+                  <Camera className="h-2.5 w-2.5" strokeWidth={2} />
+                </span>
+              </button>
+            </div>
+            <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <p className="min-w-0 truncate text-[15px] font-semibold text-fg">{a.display_name}</p>
+                {editingName ? (
+                  <form
+                    className="flex items-center gap-1.5"
+                    onSubmit={(e) => { e.preventDefault(); void commitName(); }}
+                  >
+                    <input
+                      ref={nameInputRef}
+                      type="text"
+                      aria-label="账号昵称"
+                      className="input h-7 w-44 px-2 py-0 text-sm font-medium"
+                      maxLength={40}
+                      disabled={savingName}
+                      value={nameDraft}
+                      onChange={(e) => setNameDraft(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setEditingName(false); } }}
+                    />
+                    <button type="submit" className="btn-primary h-7 px-2.5 text-xs" disabled={savingName || !nameDraft.trim()}>
+                      {savingName ? <Spinner className="h-3 w-3" /> : "保存"}
+                    </button>
+                    <button type="button" className="btn-ghost h-7 px-2 text-xs" disabled={savingName} onClick={() => setEditingName(false)}>
+                      取消
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    title="点击修改昵称"
+                    onClick={startNameEdit}
+                    className="group inline-flex max-w-full items-center gap-1.5 rounded-md px-1 -ml-1 text-left transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                  >
+                    <span className="truncate text-[15px] font-semibold text-fg">{a.display_name}</span>
+                    <Pencil className="h-3 w-3 shrink-0 text-faint opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden />
+                  </button>
+                )}
                 <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2 py-px text-2xs font-medium text-ok">
-                  <Cloud className="h-3 w-3" aria-hidden />云同步已开启
+                  <Cloud className="h-3 w-3" aria-hidden />已登录
                 </span>
                 {st.incoming.length > 0 && (
                   <span className="rounded-full bg-warn-soft px-2 py-px text-2xs font-medium text-warn">{st.incoming.length} 个待批准</span>
                 )}
               </div>
-              <p className="mt-0.5 truncate text-2xs text-muted">
-                {[a.contact_email ?? "未设置邮箱", st.members.length ? `${st.members.length} 台设备已加入` : null].filter(Boolean).join(" · ")}
-              </p>
+              <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-muted">
+                <span>{a.contact_email ?? "未绑定邮箱"}</span>
+                {st.members.length > 0 && <><span aria-hidden>·</span><span>{st.members.length} 台设备</span></>}
+                {joinedAt && <><span aria-hidden>·</span><span>加入于 {joinedAt}</span></>}
+                {a.avatar && (
+                  <>
+                    <span aria-hidden>·</span>
+                    <button type="button" className="text-action text-2xs" disabled={savingAvatar} onClick={() => void resetAvatar()}>
+                      恢复默认头像
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2">
             <button type="button" className="btn-outline" onClick={onManageLogin}>
-              <MethodIcons identities={st.identities} />管理登录方式
+              <MethodIcons identities={st.identities} />登录方式
             </button>
             <button type="button" className="btn-ghost" onClick={() => void signOut().catch((e) => toast(accountError(e), "error"))}>
               <LogOut className="h-4 w-4" aria-hidden />退出登录
@@ -1863,7 +2139,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
         label={<InlineEndpointName endpoint={ep} fallbackName={d.name} canEdit={canManageAll || ep?.public_key === st.self} />}
         subtitle={<span className={cx(status?.phase === "unauthorized" || status?.phase === "mismatch" ? "text-danger" : "")}>{deviceSubtitle(d, status)}</span>}
         dimmed={!d.enabled}>
-        <RoutePill wire={wire} label={label} onClick={() => setRoutesTargetId(d.id)} />
+        <RoutePill wire={wire} label={label} routeKind={status?.routeKind ?? preferredCloudRouteKind(cloud)} onClick={() => setRoutesTargetId(d.id)} />
         <DeviceActions id={d.id} enabled={d.enabled} status={status} />
         {!cloudOnly && <Switch checked={d.enabled} onChange={(v) => setDeviceEnabled(d.id, v)} label={`连接 ${d.name}`} />}
         <DeviceMenu device={d} cloud={cloud} canRemove={st.canApprove} onManageRoutes={() => setRoutesTargetId(d.id)} />
@@ -1883,7 +2159,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
       subtitle={localErr
         ? <span className="text-danger">{PHASE_TEXT[localStatus.phase]}</span>
         : info ? `AI 服务端 · ID ${info.device_id.slice(0, 8)}` : localStatus?.phase === "connecting" ? "读取中…" : PHASE_TEXT[localStatus?.phase ?? "offline"]}>
-      <RoutePill wire={wireState(true, localStatus)} label={selfRouteLabel("本机", true, localStatus)} />
+      <RoutePill wire={wireState(true, localStatus)} label={selfRouteLabel("本机", true, localStatus)} routeKind="loopback" />
       {(anyRemote || isTroubled(localStatus)) && <DeviceActions id="local" enabled status={localStatus} />}
     </EnvironmentRow>
   );
@@ -1892,18 +2168,20 @@ export default function Environments({ routeId }: { routeId?: string }) {
     ...(!localIsServer ? [] : [{
       id: "local", deviceId: info?.device_id ?? null, name: localEndpoint?.name ?? local.name, local: true,
       online: localStatus?.phase === "online" || !!localEndpoint?.online,
-      selfWire: wireState(true, localStatus), selfLabel: selfRouteLabel("本机", true, localStatus),
+      selfWire: wireState(true, localStatus), selfLabel: selfRouteLabel("本机", true, localStatus), routeKind: "loopback",
       icon: <Laptop />, dot: statusDotOf(true, localStatus), bad: localErr,
       sub: localStatus?.phase === "online" ? "本机 · AI 服务端" : PHASE_TEXT[localStatus?.phase ?? "connecting"],
     } satisfies TopoServer]),
     ...others.map((d): TopoServer => {
       const s = statusOf(d);
       const ep = endpointByDevice.get(d.id);
+      const cloud = cloudById.get(d.id);
+      const kind: RouteKind = s?.routeKind ?? preferredCloudRouteKind(cloud);
       const route = selfRouteLabel(routeText(d.url, s), d.enabled, s);
       return {
         id: d.id, deviceId: d.id, name: d.name,
-        online: ep?.online ?? cloudById.get(d.id)?.online ?? s?.phase === "online",
-        selfWire: wireState(d.enabled, s), selfLabel: route,
+        online: ep?.online ?? cloud?.online ?? s?.phase === "online",
+        selfWire: wireState(d.enabled, s), selfLabel: route, routeKind: kind,
         icon: deviceIcon(d), dot: statusDotOf(d.enabled, s), dim: !d.enabled, bad: s?.phase === "unauthorized" || s?.phase === "mismatch",
         sub: route,
       };
@@ -1957,7 +2235,7 @@ export default function Environments({ routeId }: { routeId?: string }) {
         headerAction={<button className="text-action" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" />添加环境</button>}>
         {view === "map" ? (
           <>
-            <TopologyMap topo={topo} focus={focus} onSelect={setSelection} onAdd={() => setAdding(true)} />
+            <TopologyMap topo={topo} focus={focus} onSelect={setSelection} onAdd={() => setAdding(true)} onManageRoutes={(id) => setRoutesTargetId(id)} />
             <MapFooter topo={topo} focus={focus} onReset={() => setSelection(null)} />
             {detail}
           </>

@@ -72,20 +72,24 @@ describe("connection topology model", () => {
     expect(t.links.some((l) => l.from !== SELF_CLIENT && l.to === "req:r1")).toBe(false);
   });
 
-  it("draws other clients' wires by both sides' presence", () => {
+  it("draws other clients' wires by both sides' presence with connection route labels", () => {
     const t = buildTopology(fixture());
-    expect(linkOf(t, "ep:fp-win", "dev-vps")).toMatchObject({ wire: "in-use", label: "在线 · 可操作" });
-    expect(linkOf(t, "ep:fp-win", "dev-desk")).toMatchObject({ wire: "down", label: "离线" });
-    expect(linkOf(t, "ep:fp-phone", "dev-vps")).toMatchObject({ wire: "down", label: "离线" });
+    expect(linkOf(t, "ep:fp-win", "dev-vps")).toMatchObject({ wire: "in-use", routeKind: "connect", label: "云中继" });
+    expect(linkOf(t, "ep:fp-win", "dev-desk")).toMatchObject({ wire: "down", routeKind: "connect", label: "云中继 · 离线" });
+    expect(linkOf(t, "ep:fp-phone", "dev-vps")).toMatchObject({ wire: "down", routeKind: "connect", label: "云中继 · 离线" });
+    const withTailscale = buildTopology(fixture({
+      servers: fixture().servers.map((s) => (s.id === "dev-vps" ? { ...s, routeKind: "tailscale" } : s)),
+    }));
+    expect(linkOf(withTailscale, "ep:fp-win", "dev-vps")).toMatchObject({ wire: "in-use", routeKind: "tailscale", label: "Tailscale" });
   });
 
   it("connects a LAN guest only to its host server", () => {
     const t = buildTopology(fixture());
     const guest = t.links.filter((l) => l.from === "lan:s1");
     expect(guest).toHaveLength(1);
-    expect(guest[0]).toMatchObject({ to: "dev-desk", label: "局域网访客", wire: "down" });
+    expect(guest[0]).toMatchObject({ to: "dev-desk", routeKind: "lan", label: "局域网 · 离线", wire: "down" });
     const hostOnline = buildTopology(fixture({ servers: fixture().servers.map((s) => (s.id === "dev-desk" ? { ...s, online: true } : s)) }));
-    expect(linkOf(hostOnline, "lan:s1", "dev-desk")?.wire).toBe("in-use");
+    expect(linkOf(hostOnline, "lan:s1", "dev-desk")).toMatchObject({ wire: "in-use", routeKind: "lan", label: "局域网" });
     const hostMissing = buildTopology(fixture({ servers: fixture().servers.filter((s) => s.id !== "dev-desk") }));
     expect(hostMissing.links.some((l) => l.from === "lan:s1")).toBe(false);
     expect(hostMissing.clients.some((c) => c.id === "lan:s1")).toBe(true);
