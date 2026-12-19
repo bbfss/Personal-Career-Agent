@@ -9,6 +9,7 @@ import { emailRoutes } from './auth/email'
 import { oauthRoutes } from './auth/oauth'
 import { appPkce } from './auth/app_pkce'
 import { deviceCodes } from './auth/device_code'
+import { pushLoginRoutes } from './auth/push_login'
 import { directory } from './directory/devices'
 import { fleet } from './fleet/routes'
 import { DurableObjectRoomHub } from './hub'
@@ -62,6 +63,7 @@ export function createControlPlaneApp(deps: Deps = {}) {
   oauthRoutes(app)
   appPkce(app)
   deviceCodes(app)
+  pushLoginRoutes(app)
   directory(app)
   fleet(app)
   app.get('/api/cp/.well-known/jwks.json', (c) => c.json({ keys: [publicJwk(jwtKey(c))] }))
