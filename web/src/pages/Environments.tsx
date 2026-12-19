@@ -1566,8 +1566,8 @@ function Disclosure({ icon, title, summary, defaultOpen, children }: {
 
 const fmtDate = (t: number) => new Date(t < 1e12 ? t * 1000 : t).toLocaleDateString("zh-CN");
 
-/** 登录方式：已绑定的 OAuth / 邮箱，可解绑或绑定更多 */
-function IdentityRows() {
+/** 登录方式：已绑定的邮箱 / 第三方账号、已登录设备批准状态，以及添加更多登录方式 */
+function IdentityRows({ approverCount }: { approverCount: number }) {
   const { identities } = useAccount();
   const p = useProviders();
   const [linkEmail, setLinkEmail] = useState(false);
@@ -1593,10 +1593,29 @@ function IdentityRows() {
           </EnvironmentRow>
         );
       })}
+      <EnvironmentRow
+        icon={<Smartphone />}
+        label="已登录设备批准"
+        subtitle={approverCount > 0 ? `${approverCount} 台可批准设备` : "需至少 1 台可操作设备"}
+      >
+        {approverCount > 0 ? (
+          <span className="rounded-full bg-ok-soft px-2 py-px text-2xs font-medium text-ok">可用</span>
+        ) : (
+          <span className="text-2xs text-muted">未就绪</span>
+        )}
+      </EnvironmentRow>
       {(more.length > 0 || p.email) && (
         <SettingsRow
-          title="绑定更多"
-          control={p.email && !linkEmail ? <button className="btn-outline" onClick={() => setLinkEmail(true)}><Plus className="h-4 w-4" />邮箱</button> : undefined}
+          title="添加登录方式"
+          control={
+            p.email ? (
+              linkEmail ? (
+                <button type="button" className="btn-ghost" onClick={() => setLinkEmail(false)}>取消</button>
+              ) : (
+                <button type="button" className="btn-outline" onClick={() => setLinkEmail(true)}><Plus className="h-4 w-4" />邮箱</button>
+              )
+            ) : undefined
+          }
         >
           {more.length > 0 && <div className="mt-2.5"><OAuthButtons ids={more} intent="link" /></div>}
           {linkEmail && (
@@ -1615,13 +1634,17 @@ function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
   const [changing, setChanging] = useState(false);
   const signedIn = !!st.account;
   const canManageAll = st.canApprove && st.member?.targets === "*";
+  const approverCount = st.members.filter((m) => m.scopes.includes("operate") && m.targets === "*").length;
   const toggle = async () => {
     setChanging(true);
     try { await setRequireApproval(!st.requireApproval); }
     catch (e) { toast(accountError(e), "error"); }
     finally { setChanging(false); }
   };
-  const providers = st.identities.map((i) => PROVIDER[i.provider]?.name).filter(Boolean);
+  const methods = [
+    ...st.identities.map((i) => PROVIDER[i.provider]?.name).filter(Boolean),
+    ...(approverCount > 0 ? ["已登录设备批准"] : []),
+  ];
   if (!signedIn && !hasLanServer) return null;
   return (
     <SettingsSection title="访问与安全">
@@ -1633,8 +1656,8 @@ function AccessSecurity({ hasLanServer }: { hasLanServer: boolean }) {
         />
       )}
       {signedIn && (
-        <Disclosure icon={<KeyRound />} title="登录方式" summary={providers.length ? `已绑定 ${providers.join(" · ")}` : "绑定 OAuth 或邮箱登录"}>
-          <IdentityRows />
+        <Disclosure icon={<KeyRound />} title="登录方式" summary={methods.length ? methods.join(" · ") : "添加邮箱或第三方登录"}>
+          <IdentityRows approverCount={approverCount} />
         </Disclosure>
       )}
       {hasLanServer && (

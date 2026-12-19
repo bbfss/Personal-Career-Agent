@@ -1662,6 +1662,16 @@ async def push_login_status(request: Request, body: dict):
     )
 
 
+@router.post("/api/account/push/cancel")
+async def push_login_cancel(request: Request, body: dict):
+    c = connector(request)
+    return await c.api(
+        "POST",
+        "/api/auth/push/cancel",
+        {"request_id": body.get("request_id"), "poll_token": body.get("poll_token")},
+    )
+
+
 @router.post("/api/account/push/respond")
 async def push_login_respond(request: Request, body: dict):
     c = connector(request)

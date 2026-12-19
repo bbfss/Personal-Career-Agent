@@ -25,7 +25,7 @@ import { localBase, localTokenHeaders } from "./api";
 import { getHostConn, mergeDirectory, setTunnelFactory, syncDirectoryPresence, syncEndpointNames } from "./devices";
 import { resetScope } from "./store";
 import { platform, isControlOnly, setControlOnly } from "./platform";
-import { b64, fingerprint, generateKey, hex, loadIdentity, raw, saveIdentity, sha, sign, type Identity } from "./tunnel/crypto";
+import { b64, deleteIdentity, fingerprint, generateKey, hex, loadIdentity, raw, readIdentity, saveIdentity, sha, sign, type Identity } from "./tunnel/crypto";
 import { computePin6Tag, pin6SigParts, verifyPin6Response, enrollment, signEntry, verifyEnrollment, verifyFleet } from "./tunnel/fleet";
 import { AccountRoom, type RoomTicket } from "./tunnel/room";
 import { connectBestTunnel } from "./tunnel/transport";
@@ -190,6 +190,7 @@ export interface PushLoginSession {
   expires_at: number;
   head_seq: number;
   head_hash: string;
+  approvers_online?: number | null;
 }
 export interface PushLoginStatus {
   status: "pending" | "approved" | "denied" | "expired";
@@ -201,8 +202,17 @@ export interface PushLoginStatus {
   approver_public_key: string | null;
   verify_attempts: number;
   response_pending: boolean;
+  approvers_online?: number | null;
 }
 const pendingPushKeys = new Map<string, Identity>();
+const pendingPushKeyName = (id: string) => `pending:${id}`;
+async function loadPendingPushKey(id: string): Promise<Identity | null> {
+  const mem = pendingPushKeys.get(id);
+  if (mem) return mem;
+  const saved = await readIdentity(pendingPushKeyName(id)).catch(() => null);
+  if (saved) pendingPushKeys.set(id, saved);
+  return saved;
+}
 export async function startPushLogin(email: string, name?: string): Promise<PushLoginSession> {
   if (desktop()) {
     return api<PushLoginSession>("POST", "/api/account/push/start", { email });
@@ -216,11 +226,33 @@ export async function startPushLogin(email: string, name?: string): Promise<Push
     platform: "web",
   });
   pendingPushKeys.set(res.request_id, candidate);
+  void saveIdentity(pendingPushKeyName(res.request_id), candidate).catch(() => {});
   return res;
 }
 export async function pollPushLogin(request_id: string, poll_token: string): Promise<PushLoginStatus> {
   const path = desktop() ? "/api/account/push/status" : "/api/auth/push/status";
   return api<PushLoginStatus>("POST", path, { request_id, poll_token });
+}
+export async function cancelPushLogin(
+  sessionInfo: Pick<PushLoginSession, "request_id" | "poll_token">,
+  options: { beacon?: boolean } = {},
+): Promise<void> {
+  pendingPushKeys.delete(sessionInfo.request_id);
+  void deleteIdentity(pendingPushKeyName(sessionInfo.request_id)).catch(() => {});
+  const payload = { request_id: sessionInfo.request_id, poll_token: sessionInfo.poll_token };
+  if (options.beacon && !desktop() && !mock && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+    try {
+      navigator.sendBeacon(
+        endpoint("/api/auth/push/cancel"),
+        new Blob([JSON.stringify(payload)], { type: "application/json" }),
+      );
+      return;
+    } catch {
+      /* fallback below */
+    }
+  }
+  const path = desktop() ? "/api/account/push/cancel" : "/api/auth/push/cancel";
+  await api("POST", path, payload).catch(() => {});
 }
 export async function respondPushLogin(
   sessionInfo: Pick<PushLoginSession, "request_id" | "poll_token">,
@@ -235,7 +267,7 @@ export async function respondPushLogin(
       pin,
     });
   }
-  const candidate = pendingPushKeys.get(sessionInfo.request_id);
+  const candidate = await loadPendingPushKey(sessionInfo.request_id);
   if (
     !candidate ||
     !status.challenge_nonce ||
@@ -269,7 +301,7 @@ export async function claimPushLogin(sessionInfo: Pick<PushLoginSession, "reques
     });
     return refreshDirectory();
   }
-  const candidate = pendingPushKeys.get(sessionInfo.request_id);
+  const candidate = await loadPendingPushKey(sessionInfo.request_id);
   if (!candidate) throw Error("INVALID_PUSH_SESSION");
   const sig = await sign(candidate.privateKey, `pca-push-claim-v1:${sessionInfo.request_id}`);
   const res = await api<{ ok: boolean; account: CloudAccount }>("POST", "/api/auth/push/claim", {
@@ -279,6 +311,7 @@ export async function claimPushLogin(sessionInfo: Pick<PushLoginSession, "reques
   });
   await saveIdentity(res.account.id, candidate);
   pendingPushKeys.delete(sessionInfo.request_id);
+  void deleteIdentity(pendingPushKeyName(sessionInfo.request_id)).catch(() => {});
   return refreshDirectory();
 }
 export async function startOAuthLogin(

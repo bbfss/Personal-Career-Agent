@@ -83,6 +83,52 @@ export async function saveIdentity(account: string, identity: Identity): Promise
     db.close();
   }
 }
+/** 仅读取已存在的持久化身份（不自动生成，用于刷新后恢复未完成的远程批准登录） */
+export async function readIdentity(key: string): Promise<Identity | null> {
+  const cached = identities.get(key);
+  if (cached) return cached;
+  if (typeof indexedDB === "undefined") return null;
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open("pca-fleet-keys", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("identities");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    const found = await new Promise<Identity | null>((resolve, reject) => {
+      const tx = db.transaction("identities", "readonly");
+      const get = tx.objectStore("identities").get(key);
+      get.onsuccess = () => resolve((get.result as Identity | undefined) ?? null);
+      get.onerror = () => reject(get.error);
+    });
+    if (found) identities.set(key, Promise.resolve(found));
+    return found;
+  } finally {
+    db.close();
+  }
+}
+/** 删除持久化临时身份（远程批准取消或认领完成后清理） */
+export async function deleteIdentity(key: string): Promise<void> {
+  identities.delete(key);
+  if (typeof indexedDB === "undefined") return;
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const req = indexedDB.open("pca-fleet-keys", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("identities");
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("identities", "readwrite");
+      tx.objectStore("identities").delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
 async function persistentIdentity(account: string): Promise<Identity> {
   if (typeof indexedDB === "undefined") return generateKey("Ed25519");
   const db = await new Promise<IDBDatabase>((resolve, reject) => {

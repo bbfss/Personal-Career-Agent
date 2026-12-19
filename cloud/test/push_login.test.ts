@@ -331,3 +331,147 @@ it('issues desktop bearer tokens when claiming a device push login', async () =>
   expect(body.refresh_token).toBeTruthy()
   expect(body.session_token).toBe(body.access_token)
 })
+
+it('cancels pending push login, reports online approver count, enforces reauth_at=0, and honors claim grace window', async () => {
+  let clock = v.genesis_entry.ts
+  const db = sqliteDb(new DatabaseSync(':memory:'), migration)
+  const jwtKey = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const jwk = await crypto.subtle.exportKey('jwk', jwtKey.privateKey)
+  const env = {
+    JWT_PRIVATE_JWK: JSON.stringify(jwk),
+    EMAIL_IP_LIMIT: { limit: async () => ({ success: true }) },
+  } as unknown as Bindings
+  const roomNotifier = vi.fn(async () => {})
+  const onlineSet = new Set<string>()
+  const app = createControlPlaneApp({
+    db,
+    now: () => clock,
+    roomNotifier,
+    onlineEndpoints: async () => onlineSet,
+  })
+  await db.run('INSERT INTO accounts VALUES(?,?,?,?,?)', account, 'Owner', 'owner@example.com', clock, clock)
+  await db.run(
+    "INSERT INTO sessions(id,account_id,refresh_hash,client_kind,client_label,reauth_at,expires_at,created_at,last_used_at) VALUES(?,?,?,'desktop','Mac',?,?,?,?)",
+    'sid-owner',
+    account,
+    'hash-owner',
+    clock,
+    clock + 900,
+    clock,
+    clock,
+  )
+  const ownerToken = await sign(jwk, account, 'sid-owner', clock)
+  const approverKey = await vectorSigningKey(vectors.identities.approver.ed25519_seed_hex)
+  const approverPub = v.genesis_entry.signer
+  const api = (path: string, body?: unknown, auth?: string) =>
+    app.request(
+      issuer + path,
+      {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: {
+          ...(auth ? { Authorization: 'Bearer ' + auth } : {}),
+          'Content-Type': 'application/json',
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      },
+      env,
+    )
+  expect((await api('/api/cp/fleet/log', v.genesis_entry, ownerToken)).status).toBe(200)
+
+  // 1. No online approvers -> approvers_online === 0, then cancel removes pending row and notifies room
+  const pair1 = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const pub1 = base64(new Uint8Array(await crypto.subtle.exportKey('raw', pair1.publicKey)))
+  const s1 = await (
+    await api('/api/auth/push/start', {
+      email: 'owner@example.com',
+      public_key: pub1,
+      kind: 'client',
+      name: 'iPhone',
+      platform: 'web',
+    })
+  ).json<{ request_id: string; poll_token: string; approvers_online: number | null }>()
+  expect(s1.approvers_online).toBe(0)
+
+  const cancelRes = await api('/api/auth/push/cancel', { request_id: s1.request_id, poll_token: s1.poll_token })
+  expect(cancelRes.status).toBe(200)
+  expect(await cancelRes.json()).toEqual({ ok: true, cancelled: true })
+  expect(roomNotifier).toHaveBeenCalledWith(
+    account,
+    expect.objectContaining({ type: 'fleet.enroll_resolved', request_id: s1.request_id, status: 'cancelled' }),
+    expect.anything(),
+  )
+  const pendingAfterCancel = await (await api('/api/cp/fleet/requests', undefined, ownerToken)).json<{
+    requests: unknown[]
+  }>()
+  expect(pendingAfterCancel.requests).toHaveLength(0)
+
+  // 2. Online approver detected, approved near expiry, still claimable within +120s grace, and session has reauth_at=0
+  const { fingerprint } = await import('../src/directory/devices')
+  onlineSet.add(await fingerprint(approverPub))
+  const pair2 = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const pub2 = base64(new Uint8Array(await crypto.subtle.exportKey('raw', pair2.publicKey)))
+  const s2 = await (
+    await api('/api/auth/push/start', {
+      email: 'owner@example.com',
+      public_key: pub2,
+      kind: 'client',
+      name: 'iPhone 2',
+      platform: 'web',
+    })
+  ).json<{ request_id: string; poll_token: string; expires_at: number; approvers_online: number | null }>()
+  expect(s2.approvers_online).toBe(1)
+
+  // Approve 5 seconds before expiry
+  clock = s2.expires_at - 5
+  const nonce = base64(crypto.getRandomValues(new Uint8Array(16)))
+  const chSig = await signBytes(approverKey, `pca-challenge-v1:${s2.request_id}:pin6:${nonce}`)
+  expect(
+    (
+      await api(
+        `/api/cp/fleet/requests/${s2.request_id}/challenge`,
+        { challenge_nonce: nonce, approver_public_key: approverPub, approver_sig: chSig, mode: 'pin6' },
+        ownerToken,
+      )
+    ).status,
+  ).toBe(200)
+  const addUnsigned = {
+    v: 1,
+    account_id: account,
+    seq: 1,
+    prev_hash: v.genesis_hash,
+    op: 'add',
+    subject: { public_key: pub2, kind: 'client', label: 'iPhone 2', platform: 'web' },
+    scopes: ['read'],
+    targets: '*',
+    ts: clock,
+    signer: approverPub,
+  }
+  const addEntry = {
+    ...addUnsigned,
+    sig: await signBytes(approverKey, 'pca-fleet-v1:' + jcsDumps(addUnsigned)),
+  }
+  expect(
+    (
+      await api(
+        `/api/cp/fleet/requests/${s2.request_id}/resolve`,
+        { status: 'approved', fleet_entry: addEntry },
+        ownerToken,
+      )
+    ).status,
+  ).toBe(200)
+
+  // 30s AFTER original expires_at (still inside +120s approval grace window) -> claim succeeds!
+  clock = s2.expires_at + 30
+  const claimSig = await signBytes(pair2.privateKey, 'pca-push-claim-v1:' + s2.request_id)
+  const claimRes = await api('/api/auth/push/claim', {
+    request_id: s2.request_id,
+    poll_token: s2.poll_token,
+    sig: claimSig,
+  })
+  expect(claimRes.status).toBe(200)
+  const [sessRow] = await db.rows<{ reauth_at: number }>(
+    "SELECT reauth_at FROM sessions WHERE account_id=? AND client_kind='web' ORDER BY created_at DESC LIMIT 1",
+    account,
+  )
+  expect(sessRow.reauth_at).toBe(0)
+})
